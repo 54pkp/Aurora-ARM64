@@ -42,6 +42,14 @@ pub struct CloudCapacity {
 impl CloudCapacity {
     /// Only the caller holding a fresh, admitted report may pass it here.
     pub fn from_fresh_report(config: Option<&CloudConfig>, report: Option<&CloudReport>) -> Self {
+        Self::from_fresh_report_with_quota(config, report, None)
+    }
+
+    /// A limit from the same admitted report read; Some(0) is a real response,
+    /// not a legacy sentinel. Never carry an observation across a read/session.
+    pub fn from_fresh_report_with_quota(
+        config: Option<&CloudConfig>, report: Option<&CloudReport>, applied_limit: Option<u64>,
+    ) -> Self {
         use CloudCapacitySource::*;
         let configured = config.map(|c| c.quota).filter(|n| *n > 0);
         let fresh = report.filter(|r| r.app_id != 0 && r.finished != 0 && r.errors.is_empty()
@@ -51,7 +59,7 @@ impl CloudCapacity {
         // CloudReport's legacy integer cannot express an explicit zero limit
         // versus an absent RPC field. Positive server limits are authoritative;
         // in the ambiguous case label positive PICS fallback as configured.
-        let measured_limit = fresh.map(|r| r.quota_bytes).filter(|n| *n != 0);
+        let measured_limit = fresh.and_then(|r| applied_limit.or_else(|| (r.quota_bytes != 0).then_some(r.quota_bytes)));
         Self {
             used, limit: measured_limit.or(configured),
             used_source: if used.is_some() { Measured } else { Unknown },
@@ -61,10 +69,11 @@ impl CloudCapacity {
     }
 }
 
-fn apply_quota_readout(report: &mut CloudReport, q: CCloudClientGetAppQuotaUsageResponse) {
+fn apply_quota_readout(report: &mut CloudReport, q: CCloudClientGetAppQuotaUsageResponse) -> Option<u64> {
     if let Some(limit) = q.max_num_bytes { report.quota_bytes = limit; }
     // Presence matters: explicit zero overrides the list total; absent retains it.
     if let Some(used) = q.existing_bytes { report.cloud_bytes = used; }
+    q.max_num_bytes
 }
 
 #[cfg(test)]
@@ -85,8 +94,17 @@ mod w13_capacity_tests {
     fn explicit_zero_usage_overrides_file_list_and_absence_keeps_measured_list() {
         let mut report = CloudReport { app_id: 9, finished: 1, cloud_bytes: 17,
             ..Default::default() };
-        apply_quota_readout(&mut report, CCloudClientGetAppQuotaUsageResponse::default());
+        let absent = apply_quota_readout(&mut report, CCloudClientGetAppQuotaUsageResponse::default());
         assert_eq!(report.cloud_bytes, 17);
+        assert_eq!(absent, None);
+        assert_eq!(CloudCapacity::from_fresh_report_with_quota(None, Some(&report), absent).limit, None);
+        let zero = apply_quota_readout(&mut report, CCloudClientGetAppQuotaUsageResponse {
+            max_num_bytes: Some(0), ..Default::default()
+        });
+        let configured = CloudConfig { quota: 100, ..Default::default() };
+        let capacity = CloudCapacity::from_fresh_report_with_quota(Some(&configured), Some(&report), zero);
+        assert_eq!((capacity.limit, capacity.limit_source), (Some(0), CloudCapacitySource::Measured));
+        assert_eq!(CloudCapacity::from_fresh_report_with_quota(None, None, zero).limit, None);
         apply_quota_readout(&mut report, CCloudClientGetAppQuotaUsageResponse {
             existing_bytes: Some(0), max_num_bytes: Some(40), ..Default::default()
         });
@@ -104,6 +122,56 @@ mod w13_capacity_tests {
         assert_eq!(CloudIssue::from_report(&report), Some(CloudIssue::Timeout));
         assert_eq!(CloudCapacity::from_fresh_report(None, Some(&report)).used, None);
         assert_eq!(CloudCapacity::from_fresh_report(None, Some(&report)).limit, None);
+    }
+}
+
+/// Identity of one actor-owned pending-save read. A SteamID alone cannot
+/// identify the login, connection, or read which produced the two lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloudPendingKey {
+    pub owner: model::SteamId,
+    pub login_epoch: u64,
+    pub connection: u64,
+    pub read: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudPendingPublication {
+    pub key: CloudPendingKey,
+    pub state: CloudPendingPublicationState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloudPendingPublicationState {
+    Loading,
+    Failed,
+    Ready {
+        pending: std::collections::BTreeSet<AppId>,
+        owned: std::collections::BTreeSet<AppId>,
+    },
+}
+
+/// Projection of the currently applied pair, not an intersection of the
+/// legacy untagged events. Ready is the only state with names or actions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CloudPendingReadout {
+    #[default]
+    Unauthenticated,
+    Loading,
+    Failed,
+    Stale,
+    Ready {
+        key: CloudPendingKey,
+        apps: std::collections::BTreeSet<AppId>,
+    },
+}
+
+impl CloudPendingReadout {
+    pub fn ready(&self) -> Option<(CloudPendingKey, &std::collections::BTreeSet<AppId>)> {
+        match self {
+            Self::Ready { key, apps } => Some((*key, apps)),
+            _ => None,
+        }
     }
 }
 
@@ -174,8 +242,10 @@ pub struct CloudRuntimeSummary {
     pub online: bool,
     pub active: std::collections::BTreeSet<AppId>,
     pub conflicts: std::collections::BTreeSet<AppId>,
-    // None is not zero: wait for the account-tagged queue confirmation.
+    // Compatibility projection: None is not zero. The full paired readout
+    // distinguishes stale, failed and not-yet-applied reads.
     pub pending: Option<std::collections::BTreeSet<AppId>>,
+    pub pending_readout: CloudPendingReadout,
     pub last: Option<(AppId, u64, CloudRunResult)>,
     // A later no-op check is not the last successful transfer.
     pub last_transfer: Option<(AppId, u64)>,
@@ -205,6 +275,7 @@ impl CloudRuntimeView {
                 s.active.clear();
                 s.conflicts.clear();
                 s.pending = None;
+                s.pending_readout = before.cloud_pending_readout_after(event);
                 s.last = None;
                 s.last_transfer = None;
                 s.awaiting_queue_owner = false;
@@ -213,6 +284,11 @@ impl CloudRuntimeView {
         }
         if before.steam_id != s.owner || s.owner == 0 ||
             before.phase != crate::state::Phase::LoggedIn || before.account == "demo" { return }
+        if matches!(event, Event::Link(_) | Event::CloudPendingPaired(_)) {
+            let next = before.cloud_pending_readout_after(event);
+            s.pending = next.ready().map(|(_, apps)| apps.clone());
+            s.pending_readout = next;
+        }
         match event {
             Event::Link(link) => {
                 s.online = *link == Link::Online;
@@ -221,14 +297,6 @@ impl CloudRuntimeView {
                     s.conflicts.clear();
                     s.awaiting_queue_owner = false;
                 }
-            }
-            Event::CloudPending(_) => { s.pending = None; s.awaiting_queue_owner = true; }
-            Event::CloudPendingOwned { owner, apps } if *owner == s.owner => {
-                // A successful engine read emits CloudPending first. A failed read
-                // emits only an empty ownership event; do not claim "zero pending".
-                s.pending = s.awaiting_queue_owner.then(|| apps.iter().copied()
-                    .filter(|id| *id != 0 && before.cloud_pending.contains(id)).collect());
-                s.awaiting_queue_owner = false;
             }
             Event::CloudSyncing { app_id } if before.online() && *app_id != 0 => {
                 s.online = true;
@@ -300,8 +368,9 @@ mod runtime_summary_tests {
         view.observe(&st, &Event::CloudPendingOwned { owner: 8, apps: vec![11] });
         assert!(view.snapshot().unwrap().pending.is_none());
         view.observe(&st, &Event::CloudPendingOwned { owner: 7, apps: vec![0, 11, 12] });
-        assert_eq!(view.snapshot().unwrap().pending.unwrap(), [11].into_iter().collect());
-        // Failed read: an empty owner event without a preceding list.
+        assert!(view.snapshot().unwrap().pending.is_none());
+        // An untagged pair and an empty owner update can prove neither
+        // ownership in this read generation nor an empty queue.
         view.observe(&st, &Event::CloudPendingOwned { owner: 7, apps: vec![] });
         assert!(view.snapshot().unwrap().pending.is_none());
         view.observe(&st, &Event::CloudSyncing { app_id: 11 });
@@ -1729,19 +1798,30 @@ pub(crate) async fn sync_reviewed(
     claim: &Result<crate::offline::Claim, &'static str>,
     automatic: bool,
 ) -> CloudReport {
-    let report = sync_reviewed_inner(
-        CloudTransport::Live(conn),
-        t,
-        mode,
-        keep_local,
-        keep_cloud,
-        valid,
-        review,
-        claim,
-        automatic,
-    )
-    .await;
-    finish_live_check(mode, conn.is_closed(), report)
+    sync_reviewed_with_quota(conn, t, mode, keep_local, keep_cloud, valid, review, claim, automatic).await.0
+}
+
+/// Keep RPC field-presence beside its report until the actor applies that
+/// exact Check. The legacy CloudReport ABI has no optional limit field.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sync_reviewed_with_quota(
+    conn: &Connection,
+    t: &Target,
+    mode: Mode,
+    keep_local: &[String],
+    keep_cloud: &[String],
+    valid: &(dyn Fn() -> bool + Sync),
+    review: &mut Review,
+    claim: &Result<crate::offline::Claim, &'static str>,
+    automatic: bool,
+) -> (CloudReport, Option<u64>) {
+    let mut limit = None;
+    let report = sync_reviewed_inner_with_quota(
+        CloudTransport::Live(conn), t, mode, keep_local, keep_cloud, valid, review, claim, automatic, &mut limit,
+    ).await;
+    let report = finish_live_check(mode, conn.is_closed(), report);
+    let fresh = mode == Mode::Check && report.errors.is_empty() && !report.review_changed;
+    (report, fresh.then_some(limit).flatten())
 }
 
 fn finish_live_check(mode: Mode, connection_closed: bool, mut report: CloudReport) -> CloudReport {
@@ -1768,6 +1848,25 @@ async fn sync_reviewed_inner(
     review: &mut Review,
     claim: &Result<crate::offline::Claim, &'static str>,
     automatic: bool,
+) -> CloudReport {
+    let mut ignored_limit = None;
+    sync_reviewed_inner_with_quota(
+        transport, t, mode, keep_local, keep_cloud, valid, review, claim, automatic, &mut ignored_limit,
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_reviewed_inner_with_quota(
+    transport: CloudTransport<'_>,
+    t: &Target,
+    mode: Mode,
+    keep_local: &[String],
+    keep_cloud: &[String],
+    valid: &(dyn Fn() -> bool + Sync),
+    review: &mut Review,
+    claim: &Result<crate::offline::Claim, &'static str>,
+    automatic: bool,
+    quota_limit: &mut Option<u64>,
 ) -> CloudReport {
     // quota_bytes records ONLY a server readout; PICS remains an independent source.
     let mut report = CloudReport { app_id: t.app_id, finished: now(), ..Default::default() };
@@ -1868,7 +1967,7 @@ async fn sync_reviewed_inner(
             )
             .await
             {
-                apply_quota_readout(&mut report, q);
+                *quota_limit = apply_quota_readout(&mut report, q);
             }
             list.files.is_empty()
         }
@@ -3996,7 +4095,7 @@ mod cloud_policy {
         emit(Event::CloudPendingOwned { owner: 77, apps: vec![440] });
         let back = view.snapshot().unwrap();
         assert!(back.online);
-        assert_eq!(back.pending.unwrap(), [440].into_iter().collect());
+        assert!(back.pending.is_none(), "legacy events are not a fresh paired queue");
 
         // Subsequent sync after reconnect completes and updates last_transfer cleanly.
         emit(Event::CloudSyncing { app_id: 440 });
@@ -4920,7 +5019,7 @@ mod cloud_policy {
         let while_down = view.snapshot().unwrap();
         assert!(!while_down.online);
         assert!(while_down.active.is_empty());
-        assert_eq!(while_down.pending.unwrap(), [app_id].into_iter().collect());
+        assert!(while_down.pending.is_none(), "disconnect cannot expose an old queue");
 
         // Connectivity returns: fresh check + KeepLocal sync uploads dirty save and emits clean recovery.
         emit(Event::Link(Link::Online));
@@ -4949,7 +5048,7 @@ mod cloud_policy {
         assert!(final_snap.online);
         assert!(final_snap.active.is_empty());
         assert!(final_snap.conflicts.is_empty());
-        assert!(final_snap.pending.unwrap().is_empty());
+        assert!(final_snap.pending.is_none(), "legacy empty is not confirmed empty");
         assert_eq!(final_snap.last, Some((app_id, finished_ts, CloudRunResult::Transferred)));
         assert_eq!(final_snap.last_transfer, Some((app_id, finished_ts)));
 

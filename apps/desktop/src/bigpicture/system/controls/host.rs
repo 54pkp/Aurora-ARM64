@@ -4,8 +4,7 @@ use super::{
 };
 use super::super::audio_mixer::{
     AppAudioStream, WpctlStatusSnapshot, parse_pactl_list_cards_bluetooth,
-    parse_pactl_list_sink_inputs, parse_wpctl_status, set_card_profile, set_default_source,
-    set_stream_mute,
+    parse_wpctl_status, set_card_profile, set_default_source,
 };
 use super::super::net_diag::{
     self, WifiNetworkDetails, WifiSecurity, build_nmcli_add_profile_args, build_nmcli_connect_open_args,
@@ -15,7 +14,7 @@ use super::super::net_diag::{
     parse_nmcli_wifi_scan, validate_wifi_ssid,
 };
 use super::super::telemetry::{self, Health};
-use crate::bigpicture::quick_access::app_volume_target::{Intent, StreamBackend, execute_pulse};
+use crate::bigpicture::quick_access::app_volume_target::{Intent, StreamBackend, execute_pulse, observe_pulse_tracks};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1334,14 +1333,10 @@ impl<E: Executor> Host<E> {
             Some(target)
         });
 
-        let mut streams = self
-            .exec
-            .command("pactl", &["list", "sink-inputs"])
-            .as_deref()
-            .map(parse_pactl_list_sink_inputs)
+        let mut streams = observe_pulse_tracks(&mut |tool, args| self.exec.command(tool, args), None)
             .unwrap_or_default();
 
-        let mut stream_backend = (!streams.is_empty()).then_some(StreamBackend::PulseSinkInput);
+        let mut stream_backend = (!streams.is_empty()).then_some(StreamBackend::ObservedPulseSinkInput);
         if streams.is_empty()
             && let Some(snap) = wpctl_snap
         {
@@ -1669,15 +1664,6 @@ impl<E: Executor> Host<E> {
             .command("/usr/bin/nmcli", &refs)
             .map(|_| ())
             .ok_or("Failed to disconnect Wi-Fi")
-    }
-
-    fn write_stream_mute(&mut self, stream_id: &str, muted: bool) -> bool {
-        let Ok(cmd) = set_stream_mute(stream_id, muted) else {
-            return false;
-        };
-        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
-        // Pulse stream ids must never be retried as PipeWire graph ids.
-        self.exec.command(&cmd.program, &args).is_some()
     }
 
     fn default_mic_target(&mut self) -> Option<Target> {
@@ -2023,9 +2009,6 @@ impl<E: Executor> Backend for Host<E> {
         fresh: &dyn Fn() -> bool,
     ) -> bool {
         execute_pulse(intent, max_safe_volume_pct, fresh, |tool, args| self.exec.command(tool, args))
-    }
-    fn set_stream_mute(&mut self, stream_id: &str, muted: bool) -> bool {
-        self.write_stream_mute(stream_id, muted)
     }
     fn set_mic_mute(&mut self, target: &Target, muted: bool, fresh: &dyn Fn() -> bool) -> bool {
         self.write_mic_change(target, None, Some(muted), fresh)

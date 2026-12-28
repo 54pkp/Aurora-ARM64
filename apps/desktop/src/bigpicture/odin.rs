@@ -171,6 +171,10 @@ pub(super) struct GameMenu {
     drawer: Option<Drawer>,
     toast_layer: Option<ToastOverlay>,
     notice_clock: Option<NoticeClock>,
+    managed_hud_context: Option<(u64, bool)>,
+    managed_hud_owner: Option<(u64, u64, u32, u64)>,
+    managed_probe_failed: bool,
+    gyro_observer: bool,
     warm: Option<WarmLayer>,
     retry: BridgeRetry,
     // InputPlumber and the authenticated compositor can report the same edge.
@@ -202,6 +206,13 @@ fn release_idle_controller<B>(target: Playback, controller: &mut Option<B>, draw
 }
 
 impl GameMenu {
+    /// Actual selected single-output observation of our passive worker, not
+    /// an egui frame/scale or a guessed active connector name. None before
+    /// the compositor reports this mapped output, including the initial
+    /// no-toast/no-layer case; root must not synthesize a key in that case.
+    pub(super) fn managed_game_hud_context(&self)->Option<(u64,bool)> {
+        self.managed_hud_context
+    }
     pub(super) fn has_unbridged_drawer(&self) -> bool {
         self.drawer.as_ref().is_some_and(|d| d.accepts_unbridged_pad(self.controller.is_some()))
     }
@@ -493,6 +504,14 @@ fn next_native_drawer_id() -> u64 {
         std::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1)).unwrap_or(0)
 }
 
+fn qam_epoch_id()->egui::Id {egui::Id::new("aurora.odin.qam-configure-generation")}
+pub(super) fn qam_configure_generation(ctx:&Context)->Option<u64> {
+    ctx.data(|d|d.get_temp::<u64>(qam_epoch_id())).filter(|g|*g!=0)
+}
+fn clear_qam_configure_generation(ctx:&Context) {
+    ctx.data_mut(|d|{d.remove_temp::<u64>(qam_epoch_id());});
+    super::publish_qam_configure_generation(ctx,None);
+}
 struct Drawer {
     runtime: Option<WarmLayer>,
     warm: bool,
@@ -502,6 +521,7 @@ struct Drawer {
     // Keep the inherited capture only until the replacement's first MAPPED.
     replacement_capture: Option<CaptureEpoch>,
     size: Option<[u32; 2]>,
+    input_epoch:u64,
     slot: bool,
     submitted: bool,
     mapped: bool,
@@ -675,6 +695,7 @@ impl Drawer {
     }
 
     fn take_warm(&mut self) -> Option<WarmLayer> {
+        if let Some(rt)=&self.runtime {clear_qam_configure_generation(&rt.ctx);}
         self.runtime.take()
     }
 
@@ -684,6 +705,8 @@ impl Drawer {
         self.keys.retain(|p| *p != Press::A);
     }
     fn revoke_input(&mut self) {
+        if let Some(rt)=&self.runtime {clear_qam_configure_generation(&rt.ctx);}
+        self.input_epoch=0;
         self.cancel_native_pad();
         drop(self.sheet.quick_access.take());
         self.pending_since = None;
@@ -919,6 +942,7 @@ impl Drawer {
                         Ok(_) => {}
                     }
                 }
+                clear_qam_configure_generation(&cached.ctx);
                 if !cached.host.show(trace) {
                     return None;
                 }
@@ -995,6 +1019,7 @@ impl Drawer {
             replacement_capture: None,
             switched_window_revision: None,
             size: None,
+            input_epoch:0,
             slot: false,
             submitted: false,
             mapped: false,
@@ -1071,8 +1096,31 @@ impl Drawer {
                     return false;
                 }
                 Err(mpsc::TryRecvError::Empty) => return true,
-                Ok(Message::Configure(size)) => {
+                Ok(Message::Configure(_, _)) if self.closing=>{
+                    if let Some(rt)=&self.runtime {clear_qam_configure_generation(&rt.ctx);}
+                }
+                Ok(Message::Configure(size,epoch)) => {
                     if self.trace { eprintln!("aurora-layer-step: configure"); }
+                    let first=self.input_epoch==0 && self.size.is_none();
+                    self.input_epoch=epoch;
+                    self.events.clear();
+                    self.unbridged_presses.clear();
+                    self.pending_since=None;
+                    self.cancel_native_pad();
+                    if first {
+                        self.keys.truncate(1);
+                        self.keys.retain(|k|overlay_trigger(*k).is_some());
+                    } else {self.keys.clear();}
+                    // Cancel a contact from the previous egui geometry before
+                    // any newly stamped touch can reach a changed row.
+                    self.events.push(egui::Event::PointerGone);
+                    self.events.push(egui::Event::PointerButton {pos:egui::pos2(-100.0,-100.0),
+                        button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE});
+                    if let Some(rt)=&self.runtime {
+                        rt.ctx.data_mut(|d|d.insert_temp(qam_epoch_id(),epoch));
+                        super::publish_qam_configure_generation(&rt.ctx,Some(epoch));
+                    }
+                    super::input::revoke_voice_input(main);
                     // Readback may already have arrived before Configure; reset damage
                     // so the first drawable frame always samples the shared monitor.
                     self.size = Some(size);
@@ -1124,8 +1172,16 @@ impl Drawer {
                     {
                         self.keyboard_focus = focus;
                         if focus == Some(false) {
+                            super::input::revoke_voice_input(main);
+                            self.events.clear();
+                            self.keys.clear();
+                            self.unbridged_presses.clear();
+                            self.pending_since=None;
                             self.cancel_native_pad();
                             self.qa_qam.clear();
+                            // The exclusive seat really left; don't re-arm
+                            // the retired generation on a later focus gain.
+                            if let Some(reply)=self.close(None) {send_steamworks_text_reply(&app.client,reply);}
                         }
                         if let Some(qa) = &mut self.sheet.quick_access {
                             qa.system_focus(focus != Some(false));
@@ -1138,7 +1194,7 @@ impl Drawer {
                         self.dirty = true;
                     }
                 }
-                Ok(Message::Input(e)) => {
+                Ok(Message::InputStamped(epoch, e)) if self.input_epoch != 0 && epoch == self.input_epoch => {
                     let battery_edge = matches!(&e, egui::Event::Key {
                         key: egui::Key::Enter | egui::Key::Escape, pressed: true, repeat: false, ..
                     });
@@ -1156,6 +1212,8 @@ impl Drawer {
                         self.dirty = true;
                     }
                 }
+                Ok(Message::Input(_) | Message::InputStamped(..) | Message::ManagedHudPresented(_)
+                    | Message::ManagedOutput{..})=>{}
             }
         }
     }
@@ -1475,7 +1533,7 @@ impl Drawer {
             if bp.menu.is_some() || bp.quick_access.is_some() {
                 let (pinned, opacity) = app.overlay.active_panel_pin_opacity();
                 let (recording_active, recording_elapsed) = super::recording_game_status(app);
-                let overlay_status = (app.overlay.ingame.is_some() || pinned || recording_active)
+                let mut overlay_status = (app.overlay.ingame.is_some() || pinned || recording_active)
                     .then(|| {
                         format_overlay_panel_status_with_recording(
                             pinned,
@@ -1484,6 +1542,12 @@ impl Drawer {
                             recording_elapsed,
                         )
                     });
+                if let Some(voice)=super::steam_ui::voice_projection(&app.state).label() {
+                    overlay_status=Some(match overlay_status {
+                        Some(current)=>format!("{current} · {voice}"),
+                        None=>voice,
+                    });
+                }
                 if menu::is_steam_skin(ui.ctx())
                     && let Some(menu) = bp.menu.as_ref().filter(|menu| menu.on_running_game_stack())
                 {
@@ -1665,6 +1729,8 @@ impl Drawer {
         let submitted = self.runtime.as_mut().is_some_and(|rt| {
             rt.host.submit(odin_layer::Frame {
                 navigation: self.navigation.clone(),
+                input_epoch:self.input_epoch,
+                managed_hud:None,
                 layout_size: [w, h],
                 floating_placement,
                 primitives,
@@ -1985,6 +2051,7 @@ struct ToastOverlay {
     host: Host,
     ctx: Context,
     size: Option<[u32; 2]>,
+    input_epoch:u64,
     slot: bool,
     closing: bool,
     dirty: bool,
@@ -1992,6 +2059,11 @@ struct ToastOverlay {
     next_wake: Option<Instant>,
     last_signature: NativeToastSignature,
     last_critical: Option<u8>,
+    managed_output: Option<u64>,
+    birth_owner: (u64, u64, Option<u32>, u64),
+    managed_ack: Option<odin_layer::ManagedHudDraw>,
+    managed_last: Option<(crate::overlay::ManagedGameHudKey, super::perf_hud_layout::PerfOverlayLevel)>,
+    managed_pending_sequence: Option<u64>,
     last_corner: Option<super::system::notif_rules::ToastCorner>,
     hud_timer: super::level_hud::LayerHudTimer,
     damage: damage::Damage,
@@ -2001,6 +2073,34 @@ impl Drop for ToastOverlay {
     fn drop(&mut self) {
         self.host.close();
     }
+}
+
+fn next_managed_draw_sequence()->u64 {
+    static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::AcqRel,Ordering::Acquire,|v|v.checked_add(1)).unwrap_or(0)
+}
+
+fn take_active_managed_hud_sequence(pending: &mut Option<u64>, presented: u64) -> bool {
+    if presented == 0 || *pending != Some(presented) {
+        return false;
+    }
+    *pending = None;
+    true
+}
+
+#[test]
+fn managed_hud_presentation_requires_a_matching_active_submission_once() {
+    let mut pending = None;
+    assert!(!take_active_managed_hud_sequence(&mut pending, 10));
+    pending = Some(11);
+    assert!(!take_active_managed_hud_sequence(&mut pending, 0));
+    assert!(!take_active_managed_hud_sequence(&mut pending, 10));
+    assert_eq!(pending, Some(11));
+    assert!(take_active_managed_hud_sequence(&mut pending, 11));
+    assert!(!take_active_managed_hud_sequence(&mut pending, 11));
+    pending = Some(12);
+    assert!(!take_active_managed_hud_sequence(&mut pending, 11));
+    assert!(take_active_managed_hud_sequence(&mut pending, 12));
 }
 
 impl ToastOverlay {
@@ -2033,6 +2133,7 @@ impl ToastOverlay {
             host,
             ctx,
             size: None,
+            input_epoch:0,
             slot: false,
             closing: false,
             dirty: true,
@@ -2040,6 +2141,11 @@ impl ToastOverlay {
             next_wake: None,
             last_signature: Vec::new(),
             last_critical: None,
+            managed_output: None,
+            birth_owner: (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision),
+            managed_ack: None,
+            managed_last: None,
+            managed_pending_sequence: None,
             hud_timer: Default::default(),
             last_corner: None,
             damage: damage::Damage::default(),
@@ -2050,6 +2156,8 @@ impl ToastOverlay {
         if !self.closing {
             self.closing = true;
             self.dirty = false;
+            self.managed_ack = None;
+            self.managed_pending_sequence = None;
             self.damage.reset();
             // Send Hide before closing wake so any queued Work::Render is
             // aborted without committing a buffer (W15.04).
@@ -2058,14 +2166,27 @@ impl ToastOverlay {
         }
     }
 
-    fn receive(&mut self) -> bool {
+    fn retire_managed_hud(&mut self, main: &Context, app: &mut SteamApp, revoke_binding: bool) {
+        if self.managed_last.take().is_some() || revoke_binding {
+            app.overlay.sync_managed_game_hud(main, None, None, false);
+        }
+        self.managed_ack = None;
+        self.managed_pending_sequence = None;
+    }
+
+    fn receive(&mut self, binding_reset: &mut bool) -> bool {
         loop {
             match self.host.events.try_recv() {
                 Ok(Message::Closed | Message::Hidden) | Err(mpsc::TryRecvError::Disconnected) => {
                     return false;
                 }
                 Err(mpsc::TryRecvError::Empty) => return true,
-                Ok(Message::Configure(size)) => {
+                Ok(Message::Configure(size,epoch)) => {
+                    *binding_reset |= self.managed_output.is_some();
+                    self.input_epoch = epoch;
+                    self.managed_ack = None;
+                    self.managed_pending_sequence = None;
+                    self.managed_output = None;
                     self.size = Some(size);
                     self.damage.reset();
                     self.dirty = true;
@@ -2077,19 +2198,66 @@ impl ToastOverlay {
                 Ok(Message::Ready) => {
                     self.slot = true;
                 }
-                Ok(Message::Input(_) | Message::KeyboardFocus(_) | Message::Text(_)
+                Ok(Message::ManagedOutput { generation, selected }) => {
+                    let next = (selected && generation != 0).then_some(generation);
+                    if self.managed_output != next {
+                        *binding_reset |= self.managed_output.is_some();
+                        self.managed_ack = None;
+                        self.managed_pending_sequence = None;
+                        self.dirty = true;
+                        self.damage.reset();
+                    }
+                    self.managed_output = next;
+                }
+                Ok(Message::ManagedHudPresented(draw)) => {
+                    if !self.closing
+                        && self.managed_output == Some(draw.key.output_generation)
+                        && self.managed_last == Some((draw.key, draw.level))
+                        && take_active_managed_hud_sequence(&mut self.managed_pending_sequence, draw.sequence)
+                    {
+                        self.managed_ack = Some(draw);
+                    }
+                }
+                Ok(Message::Input(_) | Message::InputStamped(..) | Message::KeyboardFocus(_) | Message::Text(_)
                     | Message::FloatingPlacement { .. } | Message::NotInserted | Message::CommitSent) => {}
             }
         }
     }
 
     fn draw(&mut self, main: &Context, app: &mut SteamApp, hud: &super::level_hud::LevelHud,
-        steam: bool, reduced: bool, show_hud: bool, show_battery: bool, notice_now: f64) -> bool {
-        if !self.receive() {
+        steam: bool, reduced: bool, show_hud: bool, show_battery: bool, notice_now: f64,
+        managed_key: Option<crate::overlay::ManagedGameHudKey>, battery: Option<f32>, managed_probe: bool) -> bool {
+        let mut binding_reset = false;
+        if !self.receive(&mut binding_reset) {
+            self.retire_managed_hud(main, app, managed_key.is_some());
             return false;
         }
         if self.closing {
+            self.retire_managed_hud(main, app, managed_key.is_some());
             return true;
+        }
+        let live_owner = (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision);
+        let managed_key = managed_key.filter(|key| {
+            self.birth_owner == live_owner && live_owner.2 == Some(key.app_id)
+        });
+        let lost_binding = binding_reset
+            || managed_key.is_some_and(|key| self.managed_output != Some(key.output_generation));
+        if lost_binding || (self.managed_last.is_some() && managed_key.is_none()) {
+            self.retire_managed_hud(main, app, lost_binding);
+        }
+        let managed = managed_key.filter(|key| self.managed_output == Some(key.output_generation))
+            .and_then(|key| app.overlay.managed_game_hud_layer(key).map(|level| (key, level)));
+        if self.managed_last != managed || binding_reset {
+            self.managed_last = managed;
+            self.managed_ack = None;
+            self.managed_pending_sequence = None;
+            self.dirty = true;
+            self.damage.reset();
+        }
+        if let Some(draw) = self.managed_ack.take()
+            && managed == Some((draw.key, draw.level))
+        {
+            app.overlay.note_managed_game_hud_layer_presented(draw.key, draw.level, draw.sequence);
         }
         let now_instant = Instant::now();
         let root_now = main.input(|i| i.time);
@@ -2109,19 +2277,36 @@ impl ToastOverlay {
         let hud_active = show_hud && hud.alive(hud_now);
         let (hud_changed, hud_delay) = self.hud_timer.poll(hud, hud_now, hud_active, reduced, steam);
         self.dirty |= hud_changed;
-        if !hud_active && critical.is_none() && (!has_renderable || app.overlay.ingame.is_some()) {
+        let probing = managed_probe && (now_instant < self.configure_deadline
+            || (binding_reset && self.managed_output.is_some()));
+        if managed_probe && managed.is_none() && !probing && !has_renderable && !hud_active && critical.is_none() {
+            self.close();
+            return false;
+        }
+        if managed.is_none() && !probing && !hud_active && critical.is_none() && (!has_renderable || app.overlay.ingame.is_some()) {
             self.close();
             return true;
         }
         // The launcher's ROOT can be occluded: let the already-active worker
         // wake logic at the next fade/expiry, without forcing a surface swap.
-        let delay = [native_notice_wait(&toasts, steam, reduced), hud_delay, critical.map(|_| Duration::from_secs(1))]
-            .into_iter().flatten().min();
+        let managed_delay = (managed.is_some() || probing).then_some(Duration::from_millis(250));
+        self.dirty |= managed_delay.is_some();
+        let delay = [
+            native_notice_wait(&toasts, steam, reduced),
+            hud_delay,
+            critical.map(|_| Duration::from_secs(1)),
+            managed_delay,
+        ].into_iter().flatten().min();
         if let Some(at) = next_layer_wake(&mut self.next_wake, now_instant, delay) {
-            if !self.host.wake_at(at) { self.close(); return true; }
+            if !self.host.wake_at(at) {
+                self.retire_managed_hud(main, app, managed_key.is_some());
+                self.close();
+                return true;
+            }
         }
         let Some([w, h]) = self.size else {
             if now_instant >= self.configure_deadline {
+                self.retire_managed_hud(main, app, managed_key.is_some());
                 self.close();
             }
             return true;
@@ -2149,8 +2334,17 @@ impl ToastOverlay {
         vp.monitor_size = Some(screen.size());
         vp.focused = Some(false);
         let t = &app.prefs.theme;
+        let mut managed_draw=None;
         let mut out = self.ctx.run_ui(raw, |ui| {
             let critical_rect = critical.and_then(|secs| SteamApp::paint_critical_battery_banner(ui.ctx(), t, secs, false).1);
+            managed_draw = None;
+            if let Some((key, level)) = managed {
+                // Mesh creation only proposes a draw. Only a matching actual
+                // Presented event can reach note_managed_game_hud_layer_presented.
+                managed_draw = app.overlay.paint_managed_game_hud_layer(key, ui.ctx(), &app._rt, battery)
+                    .then(|| odin_layer::ManagedHudDraw { key, level, sequence: next_managed_draw_sequence() })
+                    .filter(|draw| draw.sequence != 0);
+            }
             let occupied = hud.publish_exclusion(ui.ctx(), hud_now, !hud_active, steam);
             if app.overlay.ingame.is_none() {
                 paint_ingame_toasts_scoped(ui, screen, &toasts, t, hide_chat, 0.0, corner, occupied, critical_rect, steam, reduced);
@@ -2167,8 +2361,11 @@ impl ToastOverlay {
             return true;
         };
         self.slot = false;
+        let candidate_sequence = managed_draw.as_ref().map(|draw| draw.sequence);
         let submitted = self.host.submit(odin_layer::Frame {
             navigation: None,
+            input_epoch: self.input_epoch,
+            managed_hud: managed_draw,
             layout_size: [w, h],
             floating_placement: None,
             primitives,
@@ -2176,7 +2373,13 @@ impl ToastOverlay {
             ppp,
             textures: out.textures_delta,
         });
-        if !submitted {
+        if submitted {
+            self.managed_pending_sequence = candidate_sequence;
+            if candidate_sequence.is_none() {
+                self.retire_managed_hud(main, app, false);
+            }
+        } else {
+            self.retire_managed_hud(main, app, managed_key.is_some());
             self.close();
         }
         true
@@ -2307,6 +2510,62 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     {
         super::fence_recording_inactive(app);
     }
+    let owner=app.state.steam_id;
+    let login_epoch=app.state.launch_epoch;
+    let playing_revision=app.state.playing_revision;
+    let game=app.state.playing.filter(|id|*id!=0);
+    let bare=!app.demo && !app.exiting && app.bigpicture.active && app.state.online()
+        && owner!=0 && login_epoch!=0 && playing_revision!=0
+        && game.is_some_and(|id|app.bigpicture.playback==Playback::Steam(id))
+        && app.bigpicture.odin.drawer.is_none() && !app.bigpicture.odin.paused
+        && !app.bigpicture.osk_open() && !app.bigpicture.pin_modal_open()
+        && app.bigpicture.menu.is_none() && app.bigpicture.quick_access.is_none()
+        && !app.recording_private_surface() && !app.overlay.recording_covers_game()
+        && !main.input(|i|i.raw.focused)
+        && !app.resume.as_ref().is_some_and(|m|m.has_pending());
+    let owned=game.filter(|_|bare).map(|id|(owner,login_epoch,id,playing_revision));
+    let mut socket_ready=false;
+    if let Some((owner,epoch,app_id,revision))=owned {
+        // Actual C02 observer requires a current authenticated compositor
+        // receipt. Its result is NOT a keyboard capture or PTT permission.
+        socket_ready=matches!(crate::odin_sway::game_input::poll(owner,epoch,app_id,revision,true),
+            crate::odin_sway::game_input::Availability::Ready(_));
+        app.bigpicture.odin.gyro_observer=true;
+        crate::ingame::wake(main,Duration::from_millis(25));
+    } else if std::mem::take(&mut app.bigpicture.odin.gyro_observer) {
+        crate::odin_sway::game_input::revoke();
+    }
+    {
+    let bp = &mut app.bigpicture;
+    if bp.odin.managed_hud_owner!=owned {
+        bp.odin.managed_hud_owner=owned;
+        bp.odin.managed_probe_failed=false;
+        bp.odin.managed_hud_context=None;
+        app.overlay.sync_managed_game_hud(main,None,None,false);
+    }
+    // Only an output that was observed in THIS launch's passive worker can
+    // be used. No output at first map means OPEN; root cannot invent one.
+    let running_owner=(owner,login_epoch,game,playing_revision);
+    if let Some(layer)=bp.odin.toast_layer.as_mut() {
+        if layer.birth_owner!=running_owner {layer.close();}
+    }
+    if let Some(layer)=bp.odin.toast_layer.as_ref().filter(|layer|owned.is_some()
+        && !layer.closing && layer.birth_owner==running_owner) {
+        bp.odin.managed_hud_context=layer.managed_output.map(|generation|(generation,socket_ready));
+    } else {bp.odin.managed_hud_context=None;}
+    }
+    let observed=app.bigpicture.odin.managed_game_hud_context();
+    let foreground=owned.zip(observed).map(|((_,_,id,revision),(output,_))|(id,revision,output));
+    super::sync_managed_game_hud(app,main,foreground,observed.is_some_and(|(_,permit)|permit));
+    // Requested native level is resolved from C10/C08's actual read-only
+    // ProfileStore even before the output surface maps. Only a known, visible
+    // level and a live socket permit a bounded transparent output probe.
+    // The probe never paints a guessed HUD or acknowledges presentation.
+    let requested=owned.filter(|_|socket_ready && app.overlay.ingame.is_none())
+        .and_then(|(_,_,id,_)|app.bigpicture.managed_game_hud_profile.level(&app._rt,main,id));
+    if requested.is_some_and(|level|!level.is_visible()) {app.bigpicture.odin.managed_probe_failed=false;}
+    let managed_probe=requested.is_some_and(|level|level.is_visible())
+        && !app.bigpicture.odin.managed_probe_failed;
     let bp = &mut app.bigpicture;
     if bp.odin.handoff_login.observe(&app.state) {
         // Drop input collected while the old login still owned the view.
@@ -2363,7 +2622,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             bp.level_hud.observe(&bp.sys_status, now, qam);
         }
     }
-    let has_ingame_hud = game_levels && app.bigpicture.level_hud.alive(app.bigpicture.level_hud.presentation_time(main_now));
+    let managed_key = owned.and_then(|(_, _, app_id, launch_revision)| app.bigpicture.odin
+        .managed_game_hud_context().filter(|(_, permitted)| *permitted)
+        .map(|(output_generation, _)| crate::overlay::ManagedGameHudKey { app_id, launch_revision, output_generation }));
+    let managed_key = managed_key.filter(|_| game_levels && app.overlay.ingame.is_none());
+    let managed_probe = managed_probe && game_levels;
+    let has_managed_hud = managed_key.is_some_and(|key| app.overlay.managed_game_hud_layer(key).is_some());
+    let has_ingame_hud = managed_probe || has_managed_hud
+        || (game_levels && app.bigpicture.level_hud.alive(app.bigpicture.level_hud.presentation_time(main_now)));
     let has_ingame_battery = game_levels && app.native_critical_battery_remaining().is_some();
     let has_ingame_toasts = should_show_ingame_toast_layer(
         active,
@@ -2630,6 +2896,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let mut layer = std::mem::take(&mut bp.odin);
     let mut actions = vec![];
     let mut bridge_instant_action = false;
+    let opening=buttons.iter().any(|(key,_,_)|overlay_trigger(*key).is_some());
+    if opening || layer.drawer.is_some() {
+        super::input::revoke_voice_input(main);
+        crate::odin_sway::game_input::revoke();
+        layer.gyro_observer=false;
+        layer.managed_hud_context=None;
+        app.overlay.sync_managed_game_hud(main,None,None,false);
+    }
     if buttons.iter().any(|(key, _, _)| *key == Press::B) {
         if let Some(drawer) = layer.drawer.as_mut() { drawer.cancel_native_pad(); }
         buttons.retain(|(key, _, _)| *key == Press::B);
@@ -2917,7 +3191,11 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let has_feedback_toasts = has_visible_feedback_toasts(&app.toasts, notice_now);
     let show_hud = game_levels && layer.drawer.is_none() && bp.level_hud.alive(bp.level_hud.presentation_time(main_now));
     let show_battery = game_levels && layer.drawer.is_none() && app.native_critical_battery_remaining().is_some();
-    let want_toast_layer = show_hud || show_battery || (layer.drawer.is_none()
+    let managed_cover_clear = !opening && !layer.paused && layer.drawer.is_none();
+    let managed_key = managed_key.filter(|_| managed_cover_clear);
+    let managed_probe = managed_probe && managed_cover_clear;
+    let has_managed_hud = managed_key.is_some_and(|key| app.overlay.managed_game_hud_layer(key).is_some());
+    let want_toast_layer = managed_probe || has_managed_hud || show_hud || show_battery || (layer.drawer.is_none()
         && should_show_ingame_toast_layer(
             active,
             playing,
@@ -2931,12 +3209,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         ));
     if layer.toast_layer.is_none()
         && want_toast_layer
-        && (show_hud || show_battery || can_open_toast_overlay(playing, &app.toasts, notice_now))
+        && (managed_probe || has_managed_hud || show_hud || show_battery
+            || can_open_toast_overlay(playing, &app.toasts, notice_now))
     {
         let now = Instant::now();
         if layer.toast_retry.should_retry(now) || layer.toast_retry.remaining(now).is_none() {
-            let allow_scanout_bypass = toast_suppressed_for_scanout && (has_feedback_toasts || show_hud || show_battery);
-            match ToastOverlay::open(main, app, playing, allow_scanout_bypass, show_hud || show_battery, notice_now) {
+            let has_passive_feedback = show_hud || show_battery || has_managed_hud || managed_probe;
+            let allow_scanout_bypass = toast_suppressed_for_scanout && (has_feedback_toasts || has_passive_feedback);
+            match ToastOverlay::open(main, app, playing, allow_scanout_bypass, has_passive_feedback, notice_now) {
                 Ok(tl) => {
                     layer.toast_layer = Some(tl);
                     layer.toast_retry.on_started();
@@ -2955,13 +3235,21 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         }
         let closing = tl.closing;
         let reduced = super::merged_decky_live_accessibility(&app.prefs, bp.settings.ensure_accessibility_loaded()).0;
-        if !tl.draw(main, app, &bp.level_hud, bp.is_steam_skin(), reduced, show_hud, show_battery, notice_now) {
+        if !tl.draw(main, app, &bp.level_hud, bp.is_steam_skin(), reduced, show_hud, show_battery, notice_now,
+            managed_key, bp.sys_status.battery_percent.map(f32::from), managed_probe) {
+            if managed_probe && !has_managed_hud { layer.managed_probe_failed = true; }
             if !closing {
                 layer.toast_retry.on_failure(Instant::now());
             }
             layer.toast_layer = None;
         }
     }
+    // Receive() may have changed the real output during this very logic
+    // pass; the next root caller must see the new generation, not a stale one.
+    layer.managed_hud_context = layer.toast_layer.as_ref()
+        .filter(|tl| owned.is_some() && game_levels && managed_cover_clear
+            && app.overlay.ingame.is_none() && !tl.closing && tl.birth_owner == running_owner)
+        .and_then(|tl| tl.managed_output).map(|generation| (generation, socket_ready));
     release_idle_controller(target, &mut layer.controller, layer.drawer.as_mut());
     if target == Playback::Idle && layer.drawer.is_none() {
         layer.warm = None;
@@ -3139,9 +3427,14 @@ fn paint_ingame_toasts_scoped(
         screen.left() + 20.0
     } else { screen.right() - 20.0 - card_w };
     let (mut lo, mut hi) = (screen.top() + 20.0, screen.bottom() - footer.max(20.0));
-    for blocker in [occupied, critical].into_iter().flatten().filter(|rect| {
-        rect.is_finite() && rect.is_positive() && left_x < rect.right() && rect.left() < left_x + card_w
-    }) {
+    // An explicit native battery rect and the root's painted battery rect
+    // describe the same banner; prefer the rect painted in this pass.
+    let critical = critical.or_else(|| super::system::power::critical_countdown_rect(ui.ctx()));
+    for blocker in [occupied, critical, super::osk::painted_keyboard_rect(ui.ctx())]
+        .into_iter()
+        .flatten()
+        .filter(|rect| rect.is_finite() && rect.is_positive() && left_x < rect.right() && rect.left() < left_x + card_w)
+    {
         if blocker.center().y <= screen.center().y { lo = lo.max(blocker.bottom() + 8.0); }
         else { hi = hi.min(blocker.top() - 8.0); }
     }
@@ -3545,6 +3838,7 @@ mod tests {
             replacement_capture: None,
             switched_window_revision: None,
             size: None,
+            input_epoch:0,
             slot: false,
             submitted: false,
             mapped: false,

@@ -25,6 +25,7 @@ pub(crate) mod drm_probe;
 pub(crate) mod feedback;
 pub(crate) mod recording_scope;
 pub(crate) mod game_capture;
+pub(crate) mod game_input;
 mod focus;
 mod headroom;
 #[path = "odin_sway/ipc.rs"]

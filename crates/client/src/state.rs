@@ -29,6 +29,9 @@ pub struct CloudReadoutStamp {
     pub turn: u64,
     pub finished: bool,
     pub issue: Option<crate::cloud::CloudIssue>,
+    pub quota_read: u64,
+    pub quota_finished: bool,
+    pub quota_limit: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -143,6 +146,8 @@ pub struct State {
     pub achievement_refresh_failed: std::collections::HashSet<AppId>,
     pub downloads: HashMap<AppId, model::DownloadStatus>,
     pub download_queue: Vec<AppId>,
+    /// Actor event generation of destructive confirmation scope; not a byte/ETA counter.
+    #[doc(hidden)] pub download_consent_generation: u64,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub held: crate::download::held::Queue,
     pub wishlist: Option<Vec<(AppId, u64)>>,
@@ -213,12 +218,32 @@ pub struct State {
     pub cloud_pending: std::collections::HashSet<AppId>,
     /// For display only. Ownership of the record does not verify current files.
     pub cloud_pending_owned: std::collections::BTreeSet<AppId>,
+    // Epoch must be explicitly observed after identity/transport change.
+    #[doc(hidden)] pub cloud_pending_epoch: u64,
+    #[doc(hidden)] pub cloud_pending_key: Option<crate::cloud::CloudPendingKey>,
+    #[doc(hidden)] pub cloud_pending_paired: Option<crate::cloud::CloudPendingReadout>,
     /// Games currently being moved between library folders.
     pub moving: HashMap<AppId, TransferProgress>,
     /// Games currently being backed up.
     pub backing_up: HashMap<AppId, TransferProgress>,
     /// Backup currently being restored into a library folder.
     pub restoring: Option<RestoreProgress>,
+}
+
+#[derive(PartialEq, Eq)]
+struct DownloadConsentScope {
+    owner: SteamId,
+    epoch: u64,
+    signed_in: bool,
+    online: bool,
+    rows: Vec<(AppId, bool, bool, bool, bool, Option<std::path::PathBuf>)>,
+    queue: Vec<AppId>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    worker: Option<(AppId, u64, bool, bool)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    queued_target: Option<crate::download::held::CancelTarget>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    held: Vec<(AppId, u64, u64, u8, bool)>,
 }
 
 /// Progress of an in-flight move or backup operation.
@@ -434,7 +459,143 @@ impl State {
         }
     }
 
+    pub fn cloud_pending_readout(&self) -> &crate::cloud::CloudPendingReadout {
+        self.cloud_pending_paired.as_ref().unwrap_or(&crate::cloud::CloudPendingReadout::Unauthenticated)
+    }
+
+    /// Pure projection for the before-apply hook; the same reducer is used by apply.
+    pub fn cloud_pending_readout_after(&self, event: &Event) -> crate::cloud::CloudPendingReadout {
+        use crate::cloud::{CloudPendingPublicationState as P, CloudPendingReadout as R};
+        match event {
+            Event::Connecting | Event::LoginCancelled | Event::LoginFailed(_) | Event::LoggedOut { .. } => R::Unauthenticated,
+            Event::LoggedIn { .. } => if self.online() { R::Loading } else { R::Stale },
+            Event::LaunchEpoch { owner, epoch } if self.phase == Phase::LoggedIn
+                && self.steam_id == *owner && *epoch > self.launch_epoch => if self.online() { R::Loading } else { R::Stale },
+            Event::Link(link) if *link != crate::Link::Online => {
+                if self.phase == Phase::LoggedIn { R::Stale } else { R::Unauthenticated }
+            }
+            Event::CloudPendingPaired(publication) => {
+                let key = publication.key;
+                if !self.online() || self.phase != Phase::LoggedIn || self.account == "demo"
+                    || key.owner == 0 || key.owner != self.steam_id || key.login_epoch == 0
+                    || key.login_epoch != self.launch_epoch || key.login_epoch != self.cloud_pending_epoch
+                    || key.connection == 0 || key.read == 0
+                { return self.cloud_pending_readout().clone(); }
+                match &publication.state {
+                    P::Loading if self.cloud_pending_key.is_none_or(|old|
+                        old.connection == key.connection && old.read < key.read) => R::Loading,
+                    P::Failed if self.cloud_pending_key == Some(key)
+                        && matches!(self.cloud_pending_readout(), R::Loading) => R::Failed,
+                    P::Ready { pending, owned } if self.cloud_pending_key == Some(key)
+                        && matches!(self.cloud_pending_readout(), R::Loading) => {
+                        // Unknown/unproven legacy records are not a confirmed zero.
+                        if pending != owned || pending.contains(&0) { R::Failed }
+                        else { R::Ready { key, apps: owned.clone() } }
+                    }
+                    _ => self.cloud_pending_readout().clone(),
+                }
+            }
+            _ => self.cloud_pending_readout().clone(),
+        }
+    }
+
+    fn apply_cloud_pending_readout(&mut self, e: &Event) {
+        if !matches!(e, Event::Connecting | Event::LoginCancelled | Event::LoginFailed(_) | Event::LoggedOut { .. }
+            | Event::LoggedIn { .. } | Event::LaunchEpoch { .. } | Event::Link(_) | Event::CloudPendingPaired(_)) { return; }
+        use crate::cloud::CloudPendingPublicationState as P;
+        let next = self.cloud_pending_readout_after(e);
+        match e {
+            Event::Connecting | Event::LoginCancelled | Event::LoginFailed(_) | Event::LoggedOut { .. }
+            | Event::LoggedIn { .. } => {
+                self.cloud_pending_epoch = 0;
+                self.cloud_pending_key = None;
+                self.cloud_pending_owned.clear();
+            }
+            Event::LaunchEpoch { owner, epoch } if self.phase == Phase::LoggedIn && self.steam_id == *owner && *epoch > self.launch_epoch => {
+                self.cloud_pending_epoch = *epoch;
+                self.cloud_pending_key = None;
+                self.cloud_pending_owned.clear();
+            }
+            Event::Link(link) if *link != crate::Link::Online => {
+                self.cloud_pending_epoch = 0;
+                self.cloud_pending_key = None;
+                self.cloud_pending_owned.clear();
+            }
+            Event::CloudPendingPaired(p) if matches!(&p.state, P::Loading)
+                && self.online() && self.phase == Phase::LoggedIn && self.account != "demo"
+                && p.key.owner != 0 && p.key.owner == self.steam_id
+                && p.key.login_epoch != 0 && p.key.login_epoch == self.launch_epoch
+                && p.key.login_epoch == self.cloud_pending_epoch && p.key.connection != 0 && p.key.read != 0
+                && self.cloud_pending_key.is_none_or(|old| old.connection == p.key.connection && old.read < p.key.read) =>
+            { self.cloud_pending_key = Some(p.key); }
+            _ => {}
+        }
+        self.cloud_pending_paired = Some(next);
+    }
+
+    pub fn download_consent_revision(&self) -> u64 { self.download_consent_generation }
+
+    /// Same meaningful transfer identity and liveness used by destructive
+    /// confirmations, plus ordered queue and held worker/row tickets. No bytes,
+    /// elapsed time, rate, ETA or error text in the projection.
+    fn download_consent_scope(&self) -> DownloadConsentScope {
+        use model::DownloadPhase::{Done, Failed, Queued, Downloading};
+        let mut rows: Vec<_> = self.downloads.values()
+            .filter(|d| !matches!(d.phase, Done | Failed))
+            .map(|d| (d.app_id, d.paused, d.phase == Queued, d.phase == Downloading, d.verifying(), d.install_dir.clone()))
+            .collect();
+        rows.sort_unstable();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let (worker, queued_target, held) = {
+            use crate::download::held::Reason;
+            let worker = self.held.worker().map(|(id, job)|
+                (id, job, self.held.manually_paused(id), self.held.paused_for_game(id)));
+            let held = self.held.rows.iter().map(|r| {
+                let reason = match &r.reason {
+                    Reason::Saved => 0, Reason::Paused => 1, Reason::PausedFailure(_) => 2,
+                    Reason::Legacy => 3, Reason::Storage(_) => 4, Reason::Transfer(_) => 5,
+                    Reason::NotReady => 6, Reason::ReleaseChanged => 7,
+                };
+                (r.request.app_id, r.row_id, r.ticket, reason, r.commit_failed)
+            }).collect();
+            (worker, (!self.download_queue.is_empty()).then(|| self.held.queued_target()).flatten(), held)
+        };
+        DownloadConsentScope {
+            owner: self.steam_id, epoch: self.launch_epoch, signed_in: self.phase == Phase::LoggedIn,
+            online: self.online(), rows, queue: self.download_queue.clone(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            worker,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            queued_target,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            held,
+        }
+    }
+
     pub fn apply(&mut self, e: &Event) {
+        let mut relevant = matches!(e,
+            Event::Download(_) | Event::DownloadQueue(_) | Event::DownloadFinished { .. } | Event::VerifyFinished { .. }
+            | Event::Connecting | Event::LoggedIn { .. } | Event::LaunchEpoch { .. } | Event::Link(_)
+            | Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { relevant |= matches!(e, Event::HeldDownloads { owner, .. } if *owner != 0 && *owner == self.steam_id && self.phase == Phase::LoggedIn); }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = &mut relevant;
+        let before = relevant.then(|| self.download_consent_scope());
+        let revision = self.download_consent_generation;
+        // A same-account LoggedIn event starts a new authority before its
+        // numeric LaunchEpoch arrives; reset must never reuse the old revision.
+        let identity_boundary = matches!(e, Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. });
+        self.apply_event(e);
+        self.download_consent_generation = if identity_boundary ||
+            before.is_some_and(|prior| prior != self.download_consent_scope()) {
+            revision.wrapping_add(1).max(1)
+        } else { revision };
+    }
+
+    fn apply_event(&mut self, e: &Event) {
+        self.apply_cloud_pending_readout(e);
         match e {
             Event::Connecting => {
                 self.retire_voice();
@@ -681,7 +842,25 @@ impl State {
                 self.cloud_readout_turn = self.cloud_readout_turn.wrapping_add(1).max(1);
                 self.cloud_readouts.insert(*app_id, CloudReadoutStamp { owner: self.steam_id,
                     epoch: self.launch_epoch, app_id: *app_id, turn: self.cloud_readout_turn,
-                    finished: false, issue: None });
+                    finished: false, issue: None, quota_read: 0, quota_finished: false, quota_limit: None });
+            }
+            Event::CloudQuotaReadStarted { owner, epoch, app_id, read } => {
+                if *owner != 0 && self.online() && self.phase == Phase::LoggedIn && self.steam_id == *owner
+                    && *epoch == self.launch_epoch && *read != 0
+                    && let Some(stamp) = self.cloud_readouts.get_mut(app_id)
+                    && stamp.owner == *owner && stamp.epoch == *epoch && !stamp.finished && stamp.quota_read == 0
+                { stamp.quota_read = *read; }
+            }
+            Event::CloudQuotaReadFinished { owner, epoch, app_id, read, limit } => {
+                if *owner != 0 && self.online() && self.phase == Phase::LoggedIn && self.steam_id == *owner
+                    && *epoch == self.launch_epoch && *read != 0
+                    && let Some(stamp) = self.cloud_readouts.get_mut(app_id)
+                    && stamp.owner == *owner && stamp.epoch == *epoch && stamp.finished
+                    && stamp.quota_read == *read && !stamp.quota_finished
+                {
+                    stamp.quota_finished = true;
+                    stamp.quota_limit = *limit;
+                }
             }
             Event::CloudReport { report, held_launch } => {
                 let id = report.app_id;
@@ -1299,7 +1478,7 @@ impl State {
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Event::HeldDownloads { owner, state } => {
-                if *owner == self.steam_id {
+                if *owner != 0 && *owner == self.steam_id && self.phase == Phase::LoggedIn {
                     if let Some((id, _)) = state.worker().filter(|job| Some(*job) != self.held.worker()) {
                         self.retire_download_result(id);
                     }
@@ -1495,8 +1674,9 @@ impl State {
                 self.cloud_pending_owned.clear();
                 self.cloud_pending = list.iter().copied().collect();
             }
+            Event::CloudPendingPaired(_) => {} // applied by the shared reducer above
             Event::CloudPendingOwned { owner, apps } => {
-                if self.phase == Phase::LoggedIn && *owner != 0 && *owner == self.steam_id && self.account != "demo" {
+                if self.online() && self.phase == Phase::LoggedIn && *owner != 0 && *owner == self.steam_id && self.account != "demo" {
                     self.cloud_pending_owned = apps.iter().copied().filter(|a| *a != 0 && self.cloud_pending.contains(a)).collect();
                 }
             }
@@ -1554,7 +1734,10 @@ impl State {
         let report = (self.cloud_readout_stamp(app).is_some() && !self.cloud_syncing.contains(&app)
             && crate::cloud::ownership::supports_cloud(cfg))
             .then(|| self.cloud.get(&app)).flatten();
-        crate::cloud::CloudCapacity::from_fresh_report(cfg, report)
+        let quota = self.cloud_readout_stamp(app)
+            .filter(|stamp| stamp.quota_finished && stamp.quota_read != 0)
+            .and_then(|stamp| stamp.quota_limit);
+        crate::cloud::CloudCapacity::from_fresh_report_with_quota(cfg, report, quota)
     }
 
     /// The existing actor handles Check as read-only. No keep-local/remote
@@ -3338,4 +3521,104 @@ mod w13_cloud_readout_tests {
         s.apply(&Event::Link(crate::Link::Offline));
         assert!(s.cloud_recheck_command(42, dir).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn paired_pending_requires_current_begin_and_never_counts_unknown_as_empty() {
+    use crate::cloud::{CloudPendingKey, CloudPendingPublication, CloudPendingPublicationState as P, CloudPendingReadout as R};
+    let mut s = State::default();
+    let login = Event::LoggedIn { steam_id: 7, account: "fixture".into() };
+    s.apply(&login);
+    s.apply(&Event::Link(crate::Link::Online));
+    s.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+    let first = CloudPendingKey { owner: 7, login_epoch: 9, connection: 1, read: 1 };
+    let event = |key, state| Event::CloudPendingPaired(CloudPendingPublication { key, state });
+    let empty = || P::Ready { pending: Default::default(), owned: Default::default() };
+    s.apply(&event(first, empty()));
+    assert!(matches!(s.cloud_pending_readout(), R::Loading));
+    s.apply(&event(first, P::Loading));
+    let ready = event(first, empty());
+    assert!(matches!(s.cloud_pending_readout_after(&ready), R::Ready { apps, .. } if apps.is_empty()));
+    s.apply(&ready);
+    s.apply(&event(first, P::Failed));
+    assert!(matches!(s.cloud_pending_readout(), R::Ready { apps, .. } if apps.is_empty()));
+    let newer = CloudPendingKey { read: 2, ..first };
+    s.apply(&event(newer, P::Loading));
+    s.apply(&event(first, empty()));
+    assert!(matches!(s.cloud_pending_readout(), R::Loading));
+    s.apply(&event(newer, P::Ready { pending: [42].into_iter().collect(), owned: Default::default() }));
+    assert!(matches!(s.cloud_pending_readout(), R::Failed));
+    s.apply(&Event::Link(crate::Link::Offline));
+    s.apply(&Event::Link(crate::Link::Online));
+    s.apply(&event(newer, P::Loading));
+    s.apply(&event(newer, empty()));
+    assert!(matches!(s.cloud_pending_readout(), R::Stale));
+    s.apply(&login);
+    s.apply(&event(newer, P::Loading));
+    assert!(matches!(s.cloud_pending_readout(), R::Loading));
+    s.apply(&Event::LaunchEpoch { owner: 7, epoch: 10 });
+    let current = CloudPendingKey { login_epoch: 10, connection: 3, read: 3, ..first };
+    s.apply(&event(current, P::Loading));
+    s.apply(&event(current, empty()));
+    assert!(matches!(s.cloud_pending_readout(), R::Ready { key, .. } if *key == current));
+}
+
+#[cfg(test)]
+#[test]
+fn quota_zero_requires_the_same_finished_cloud_read() {
+    let mut s = State { steam_id: 7, account: "fixture".into(), launch_epoch: 9,
+        phase: Phase::LoggedIn, link: crate::Link::Online, ..Default::default() };
+    let app_id = 42;
+    let begin = |read| Event::CloudQuotaReadStarted { owner: 7, epoch: 9, app_id, read };
+    let finish = |read, limit| Event::CloudQuotaReadFinished { owner: 7, epoch: 9, app_id, read, limit };
+    let report = Event::CloudReport { report: model::CloudReport { app_id, finished: 1, ..Default::default() }, held_launch: None };
+    let syncing = Event::CloudSyncing { app_id };
+    s.apply(&syncing); s.apply(&begin(1));
+    s.apply(&finish(1, Some(0)));
+    assert!(!s.cloud_readouts[&app_id].quota_finished);
+    s.apply(&report); s.apply(&finish(1, Some(0)));
+    assert_eq!(s.cloud_readout_stamp(app_id).unwrap().quota_limit, Some(0));
+    s.apply(&finish(1, Some(9)));
+    assert_eq!(s.cloud_readout_stamp(app_id).unwrap().quota_limit, Some(0));
+    s.apply(&syncing); s.apply(&begin(2)); s.apply(&report);
+    s.apply(&finish(1, Some(0)));
+    assert!(!s.cloud_readout_stamp(app_id).unwrap().quota_finished);
+    s.apply(&finish(2, None));
+    assert_eq!(s.cloud_readout_stamp(app_id).unwrap().quota_limit, None);
+    s.apply(&Event::Link(crate::Link::Offline));
+    assert!(s.cloud_readout_stamp(app_id).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn download_consent_revision_observes_intermediate_pause_and_not_progress_noise() {
+    use model::{DownloadPhase, DownloadStatus};
+    let mut s = State::default();
+    let event = |paused, bytes, speed| Event::Download(DownloadStatus { app_id: 42, paused,
+        phase: DownloadPhase::Downloading, downloaded: bytes, speed, ..Default::default() });
+    s.apply(&event(false, 1, 10));
+    let first = s.download_consent_revision();
+    s.apply(&event(false, 2, 20));
+    assert_eq!(s.download_consent_revision(), first);
+    s.apply(&event(true, 2, 0));
+    let paused = s.download_consent_revision();
+    assert_ne!(paused, first);
+    s.apply(&event(false, 2, 20));
+    assert_ne!(s.download_consent_revision(), first);
+    assert_ne!(s.download_consent_revision(), paused);
+    let resumed = s.download_consent_revision();
+    s.apply(&Event::DownloadQueue(vec![42, 7]));
+    assert_ne!(s.download_consent_revision(), resumed);
+    let queued = s.download_consent_revision();
+    s.apply(&Event::DownloadQueue(vec![42, 7]));
+    assert_eq!(s.download_consent_revision(), queued);
+    s.apply(&Event::DownloadQueue(vec![7, 42]));
+    assert_ne!(s.download_consent_revision(), queued);
+    let reordered = s.download_consent_revision();
+    s.apply(&Event::DownloadFinished { app_id: 42, result: Err(crate::DownloadFinishError::Cancelled) });
+    assert_ne!(s.download_consent_revision(), reordered);
+    let terminal = s.download_consent_revision();
+    s.apply(&Event::LoggedOut { reason: "fixture".into() });
+    assert_ne!(s.download_consent_revision(), terminal);
 }

@@ -125,6 +125,10 @@ pub enum Request {
     /// Read the currently selected bindings when the launch revision changes.
     InputLayout { known_revision: Option<u64> },
     InputLayoutApplied { revision: u64 },
+    /// Obtain the current authenticated instance/document stamp; not an activation.
+    InputActionContext { revision: u64 },
+    /// A distinct post-dispatch observation of the game-side action mixer.
+    InputActionObserved(InputActionObservation),
     /// The game asked for Steam's overlay: `dialog` is "invite" (target: lobby
     /// id), "invite_connect" (target: connect string), one of
     /// ActivateGameOverlay's names ("friends", "players", "community"…), or
@@ -159,6 +163,44 @@ pub enum Request {
     /// A SteamNetworkingSockets signal (serialized
     /// `CMsgSteamNetworkingP2PRendezvous`) for another player, through Steam.
     Rendezvous { to: u64, data: Vec<u8> },
+}
+
+/// The source of an action observation, not a claim of physical report delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InputActionApi {
+    Native,
+    Legacy { slot: u8, connection: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputActionObservation {
+    pub instance: u64,
+    pub revision: u64,
+    pub layout_sha256: String,
+    pub device: u32,
+    pub sequence: u64,
+    pub api: InputActionApi,
+    pub set: Option<String>,
+    pub layers: Vec<String>,
+}
+
+impl InputActionObservation {
+    pub fn well_formed(&self) -> bool {
+        fn name(s: &str) -> bool {
+            !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
+        }
+        self.instance != 0 && self.device != 0 && self.sequence != 0
+            && self.layout_sha256.len() == 64
+            && self.layout_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            && match self.api {
+                InputActionApi::Native => self.set.as_deref().is_none_or(name),
+                InputActionApi::Legacy { slot, connection } =>
+                    slot < 4 && connection != 0 && self.set.is_none() && self.layers.is_empty(),
+            }
+            && self.layers.len() <= 16
+            && self.layers.iter().enumerate().all(|(i, layer)|
+                name(layer) && !self.layers[..i].contains(layer))
+    }
 }
 
 /// A saved Favorite or History server entry (`ISteamMatchmaking` / VDF).
@@ -457,6 +499,7 @@ pub enum Reply {
     /// A controller_mappings VDF (empty: none found) and where it came from.
     InputConfig { bindings: String, source: String },
     InputLayout { revision: u64, bindings: String, source: String },
+    InputActionContext { instance: u64, layout_sha256: String },
     /// EResult, the item's folder, size on disk and last update time.
     UgcDownloaded { eresult: i32, folder: String, size: u64, updated: u32 },
     LbFound { found: bool, id: i32, count: i32, sort: i32, display: i32, name: String },

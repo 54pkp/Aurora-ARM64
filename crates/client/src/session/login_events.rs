@@ -188,10 +188,13 @@ fn account_event(event: &Event) -> bool {
             | AchievementUnlocks { .. }
             | GameAchievementsUnlocked { .. }
             | CloudPending(_)
+            | CloudPendingPaired(_)
             | CloudPendingOwned { .. }
             | CloudSkipped { .. }
             | CloudSyncing { .. }
             | CloudReport { .. }
+            | CloudQuotaReadStarted { .. }
+            | CloudQuotaReadFinished { .. }
     )
 }
 

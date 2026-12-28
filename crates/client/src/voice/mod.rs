@@ -38,7 +38,8 @@ use machine::{Action, Input, Machine, Notice, Reply, Session};
 use model::SteamId;
 use model::voice::{
     AudioDevice, CallEnd, CallPhase, CallTarget, VoiceCallScope, VoiceEvent, VoiceOp,
-    VoiceRoomTicket, VoiceSessionScope, VoiceSettings, VoiceState,
+    VoiceRoomTicket, VoiceSessionScope, VoiceSettings, VoiceSettingsChange,
+    VoiceSettingsOutcome, VoiceSettingsReceipt, VoiceSettingsTicket, VoiceState,
 };
 use net::{Connection, Packet};
 use proto::webui::*;
@@ -81,6 +82,7 @@ enum Msg {
     ExpireInvite(VoiceSessionScope, SteamId, u64),
     SetupTimeout(VoiceCallScope),
     SaveSettings(VoiceSessionScope),
+    OfflineDeviceChecked(VoiceSessionScope, u64, bool, bool),
     Shutdown,
 }
 
@@ -240,7 +242,7 @@ impl Voice {
                 | VoiceOp::Accept(_)
                 | VoiceOp::Decline(_)
                 | VoiceOp::ListDevices
-                | VoiceOp::SetSettings(_)
+                | VoiceOp::ChangeSettings { .. }
         ) && ingress.session == Some(origin)
         {
             let _ = self.tx.send(Msg::Op(origin, op));
@@ -268,9 +270,9 @@ impl Voice {
         let ingress = self.ingress.lock().unwrap();
         if matches!(
             op,
-            VoiceOp::SetMuted(_)
+            VoiceOp::SetMuted(true)
+                | VoiceOp::GrantMicrophone { .. }
                 | VoiceOp::SetDeaf(_)
-                | VoiceOp::SetPersonVolume(_, _)
                 | VoiceOp::Leave
         ) && ingress.session == Some(call.session)
         {
@@ -493,6 +495,7 @@ fn ptt_config_valid(settings: &VoiceSettings) -> bool {
 fn sanitize_settings(mut settings: VoiceSettings) -> VoiceSettings {
     settings.input_volume = clean_gain(settings.input_volume);
     settings.output_volume = clean_gain(settings.output_volume);
+    settings.people_muted.retain(|id| *id != 0);
     settings.people.retain(|id, gain| {
         *gain = clean_gain(*gain);
         *id != 0 && *gain != 1.0
@@ -677,6 +680,43 @@ impl RoomVisits {
     fn take_move(&mut self) -> bool { std::mem::take(&mut self.move_allowed) }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SettingsField { Input, Output, InputGain, OutputGain, Ptt, PttKey, PersonGain(SteamId), PersonMute(SteamId) }
+
+impl SettingsField {
+    fn of(change: &VoiceSettingsChange) -> Self {
+        use VoiceSettingsChange::*;
+        match change {
+            Input(_) => Self::Input,
+            Output(_) => Self::Output,
+            InputGain(_) => Self::InputGain,
+            OutputGain(_) => Self::OutputGain,
+            PushToTalk(_) => Self::Ptt,
+            PushToTalkKey(_) => Self::PttKey,
+            PersonGain { who, .. } => Self::PersonGain(*who),
+            PersonMute { who, .. } => Self::PersonMute(*who),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SettingsEdits {
+    seen: u64,
+    fields: BTreeMap<SettingsField, u64>,
+    devices: BTreeMap<SettingsField, (VoiceSettingsTicket, VoiceSettingsChange)>,
+}
+
+impl SettingsEdits {
+    fn accepts(&mut self, ticket: VoiceSettingsTicket, field: SettingsField, revision: u64) -> bool {
+        if ticket.request == 0 || ticket.request <= self.seen { return false; }
+        self.seen = ticket.request;
+        // Interleaved independent changes may share the same based-on snapshot.
+        ticket.revision <= revision && revision < u64::MAX
+            && self.fields.get(&field).is_none_or(|changed| *changed <= ticket.revision)
+            && !self.devices.contains_key(&field)
+    }
+}
+
 struct Runner {
     conn: Option<Connection>,
     epoch: Arc<AtomicU64>,
@@ -697,6 +737,7 @@ struct Runner {
     retired: VecDeque<u64>,
     voice_chat: Option<u64>,
     save_pending: Option<VoiceSessionScope>,
+    edits: SettingsEdits,
     shown: VoiceState,
     shown_scope: Option<VoiceCallScope>,
 }
@@ -1172,6 +1213,7 @@ impl Runner {
                 Action::PersonGain(ssrc, gain) => {
                     self.engine(|engine| engine.set_person_gain(ssrc, gain))
                 }
+                Action::PersonMuted(ssrc, muted) => self.engine(|engine| engine.set_person_muted(ssrc, muted)),
                 Action::InputGain(gain) => self.engine(|engine| engine.set_input_gain(gain)),
                 Action::OutputGain(gain) => self.engine(|engine| engine.set_output_gain(gain)),
                 Action::PushToTalk(_) => {
@@ -1210,7 +1252,7 @@ impl Runner {
         }
     }
 
-    fn publish(&mut self, machine: &Machine) {
+    fn publish(&mut self, machine: &mut Machine) {
         let scope = machine.call_scope();
         let state = machine.state();
         if state != self.shown || scope != self.shown_scope {
@@ -1219,7 +1261,17 @@ impl Runner {
         }
         if scope != self.shown_scope {
             self.shown_scope = scope;
+            self.edits.devices.retain(|_, (ticket, _)| ticket.call == scope);
+            self.edits.fields.retain(|field, _| !matches!(field, SettingsField::PersonGain(_) | SettingsField::PersonMute(_)));
             (self.sink)(Event::VoiceScope(scope));
+        }
+        let capture = scope.filter(|s| self.engine.as_ref().is_some_and(|(c, _)| c == s))
+            .map(|s| (s, self.capture.ticket()));
+        if machine.settings.readback.capture != capture {
+            machine.settings.readback.capture = capture;
+            if machine.settings.readback.session.is_some() {
+                voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
+            }
         }
     }
 
@@ -1267,6 +1319,172 @@ impl Runner {
         for friend in others {
             self.drop_invite(machine, session, friend);
         }
+    }
+
+    fn settings_receipt(&self, machine: &mut Machine, ticket: VoiceSettingsTicket, change: VoiceSettingsChange,
+        outcome: VoiceSettingsOutcome) {
+        if self.is_current(machine, ticket.session) && ticket.call == machine.call_scope() {
+            machine.settings.readback.receipt = Some(VoiceSettingsReceipt { ticket, change, outcome });
+            voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
+        }
+    }
+
+    fn accept_settings_field(&mut self, machine: &mut Machine, ticket: VoiceSettingsTicket,
+        mut change: VoiceSettingsChange, outcome: VoiceSettingsOutcome, mut actions: Vec<Action>) {
+        if let VoiceSettingsChange::PersonGain { who, gain, .. } = &mut change {
+            *gain = machine.settings.volume_of(*who);
+        }
+        machine.settings.readback.revision += 1;
+        self.edits.fields.insert(SettingsField::of(&change), machine.settings.readback.revision);
+        machine.settings.readback.receipt = Some(VoiceSettingsReceipt { ticket, change, outcome });
+        actions.push(Action::SaveSettings);
+        self.actions(actions, machine);
+    }
+
+    fn edit_settings(&mut self, machine: &mut Machine, session: VoiceSessionScope, ticket: VoiceSettingsTicket,
+        change: VoiceSettingsChange) {
+        use VoiceSettingsChange::*;
+        use VoiceSettingsOutcome::*;
+        if ticket.session != session || !self.is_current(machine, session)
+            || ticket.call != machine.call_scope() || machine.settings.readback.session != Some(session) {
+            return;
+        }
+        let field = SettingsField::of(&change);
+        if !self.edits.accepts(ticket, field, machine.settings.readback.revision) {
+            self.settings_receipt(machine, ticket, change, Stale);
+            return;
+        }
+        let mut actions = Vec::new();
+        match &change {
+            Input(selected) | Output(selected) => {
+                if selected.as_deref().is_some_and(|id| id.is_empty() || id.len() > 1024) {
+                    self.settings_receipt(machine, ticket, change, Invalid);
+                    return;
+                }
+                let is_input = field == SettingsField::Input;
+                if let Some(call) = ticket.call {
+                    if machine.state().call.is_none_or(|c| c.phase != CallPhase::InCall)
+                        || self.engine.as_ref().is_none_or(|(live, _)| *live != call) {
+                        self.settings_receipt(machine, ticket, change, Unavailable);
+                        return;
+                    }
+                    let selected = selected.clone();
+                    if is_input {
+                        self.capture.revoke(|scope| scope == call);
+                        self.capture_ticket = None;
+                        let mute = machine.handle_session(session, machine::Input::Op(VoiceOp::SetMuted(true)));
+                        self.actions(mute, machine);
+                    }
+                    self.edits.devices.insert(field, (ticket, change));
+                    self.engine(|engine| if is_input {
+                        engine.set_input_device_scoped(ticket.request, selected)
+                    } else {
+                        engine.set_output_device_scoped(ticket.request, selected)
+                    });
+                } else {
+                    let id = selected.clone();
+                    let tx = self.tx.clone();
+                    self.edits.devices.insert(field, (ticket, change));
+                    tokio::task::spawn_blocking(move || {
+                        // With no active stream this verifies availability only;
+                        // the eventual opening still performs its own graph check.
+                        let available = voice::audio::try_devices().ok().is_some_and(|devices| {
+                            let list = if is_input { devices.inputs } else { devices.outputs };
+                            match id {
+                                Some(id) => list.iter().filter(|device| device.id == id).count() == 1,
+                                None => !list.is_empty(),
+                            }
+                        });
+                        let _ = tx.send(Msg::OfflineDeviceChecked(session, ticket.request, is_input, available));
+                    });
+                }
+                return;
+            }
+            InputGain(gain) | OutputGain(gain) => {
+                if !gain.is_finite() || !(0.0..=4.0).contains(gain) {
+                    self.settings_receipt(machine, ticket, change, Invalid);
+                    return;
+                }
+                if field == SettingsField::InputGain {
+                    machine.settings.input_volume = *gain;
+                    actions.push(Action::InputGain(*gain));
+                } else {
+                    machine.settings.output_volume = *gain;
+                    actions.push(Action::OutputGain(*gain));
+                }
+            }
+            PushToTalk(_) | PushToTalkKey(_) => {
+                let (enabled, key) = match &change {
+                    PushToTalk(enabled) => (*enabled, machine.settings.push_to_talk_key.clone()),
+                    PushToTalkKey(key) => (machine.settings.push_to_talk, key.clone()),
+                    _ => unreachable!(),
+                };
+                if (enabled || field == SettingsField::PttKey) && !ptt::known(&key) {
+                    self.settings_receipt(machine, ticket, change, Invalid);
+                    return;
+                }
+                if let Some(call) = ticket.call {
+                    self.capture.revoke(|scope| scope == call);
+                    self.capture_ticket = None;
+                    let mute = machine.handle_session(session, machine::Input::Op(VoiceOp::SetMuted(true)));
+                    self.actions(mute, machine);
+                }
+                machine.settings.push_to_talk = enabled;
+                machine.settings.push_to_talk_key = key.clone();
+                actions.push(Action::PushToTalk(enabled.then_some(key)));
+            }
+            PersonGain { who, stream_revision, gain } => {
+                let Some(ssrc) = ticket.call.and_then(|call| machine.participant_stream(call, *who, *stream_revision)) else {
+                    self.settings_receipt(machine, ticket, change, Stale);
+                    return;
+                };
+                if !gain.is_finite() || !(0.0..=4.0).contains(gain) {
+                    self.settings_receipt(machine, ticket, change, Invalid);
+                    return;
+                }
+                machine.settings.set_volume(*who, *gain);
+                actions.push(Action::PersonGain(ssrc, machine.settings.volume_of(*who)));
+            }
+            PersonMute { who, stream_revision, muted } => {
+                let Some(ssrc) = ticket.call.and_then(|call| machine.participant_stream(call, *who, *stream_revision)) else {
+                    self.settings_receipt(machine, ticket, change, Stale);
+                    return;
+                };
+                if *muted { machine.settings.people_muted.insert(*who); }
+                else { machine.settings.people_muted.remove(who); }
+                actions.push(Action::PersonMuted(ssrc, *muted));
+            }
+        }
+        let outcome = if ticket.call.is_none() { Preference } else { Applied };
+        self.accept_settings_field(machine, ticket, change, outcome, actions);
+    }
+
+    fn finish_device(&mut self, machine: &mut Machine, call: Option<VoiceCallScope>, request: u64,
+        input: bool, selection: Option<&Option<String>>, verified: bool) {
+        let field = if input { SettingsField::Input } else { SettingsField::Output };
+        let Some((ticket, pending_change)) = self.edits.devices.get(&field) else { return; };
+        let pending_selection = match pending_change {
+            VoiceSettingsChange::Input(value) | VoiceSettingsChange::Output(value) => value,
+            _ => return,
+        };
+        if ticket.request != request || ticket.call != call || machine.call_scope() != call
+            || selection.is_some_and(|selected| selected != pending_selection)
+            || !self.is_current(machine, ticket.session) {
+            return;
+        }
+        let Some((ticket, change)) = self.edits.devices.remove(&field) else { return; };
+        if !verified {
+            self.settings_receipt(machine, ticket, change, VoiceSettingsOutcome::Unavailable);
+            return;
+        }
+        match &change {
+            VoiceSettingsChange::Input(value) => machine.settings.input = value.clone(),
+            VoiceSettingsChange::Output(value) => machine.settings.output = value.clone(),
+            _ => return,
+        }
+        if call.is_some() { machine.confirmed_device(input); }
+        let result = if call.is_some() { VoiceSettingsOutcome::Applied } else { VoiceSettingsOutcome::Preference };
+        self.accept_settings_field(machine, ticket, change, result, Vec::new());
     }
 
     fn op(&mut self, machine: &mut Machine, session: VoiceSessionScope, op: VoiceOp) {
@@ -1320,21 +1538,13 @@ impl Runner {
                 self.remember_retired(id);
                 VoiceOp::Decline(friend)
             }
-            VoiceOp::SetMuted(false) => return,
-            VoiceOp::SetSettings(settings) => {
-                if !ptt_config_valid(&settings)
-                    && let Some(call) = machine.call_scope()
-                {
-                    self.capture.revoke(|scope| scope == call);
-                    self.capture_ticket = None;
-                    let mute = machine.handle_session(session, Input::Op(VoiceOp::SetMuted(true)));
-                    self.actions(mute, machine);
-                }
-                VoiceOp::SetSettings(sanitize_settings(settings))
+            VoiceOp::SetMuted(false) | VoiceOp::GrantMicrophone { .. } | VoiceOp::SetSettings(_) => return,
+            VoiceOp::ChangeSettings { ticket, change } => {
+                self.edit_settings(machine, session, ticket, change);
+                return;
             }
-            VoiceOp::SetPersonVolume(friend, gain) if friend != 0 => {
-                VoiceOp::SetPersonVolume(friend, clean_gain(gain))
-            }
+            // A bare SteamID cannot authorize a playback edit after a member
+            // leaves/rejoins. The native UI supplies a freshly projected stream ticket.
             VoiceOp::SetPersonVolume(_, _) => return,
             VoiceOp::ListDevices => {
                 let epoch = self.epoch.clone();
@@ -1484,6 +1694,25 @@ impl Runner {
                     t.engine_connected = true;
                 }
             }
+            Input::Engine(voice::EngineEvent::MediaLost) => {
+                self.capture.revoke(|scope| scope == call);
+                self.capture_ticket = None;
+                for field in [SettingsField::Input, SettingsField::Output] {
+                    if let Some((ticket, change)) = self.edits.devices.remove(&field) {
+                        self.settings_receipt(machine, ticket, change, VoiceSettingsOutcome::Unavailable);
+                    }
+                }
+            }
+            Input::Engine(voice::EngineEvent::InputDeviceApplied { request, selection, result }) => {
+                let verified = result.as_ref().ok().and_then(Option::as_ref)
+                    .is_some_and(|route| selection.as_ref().is_none_or(|id| id == &route.id));
+                self.finish_device(machine, Some(call), *request, true, Some(selection), verified);
+            }
+            Input::Engine(voice::EngineEvent::OutputDeviceApplied { request, selection, result }) => {
+                let verified = result.as_ref().ok().and_then(Option::as_ref)
+                    .is_some_and(|route| selection.as_ref().is_none_or(|id| id == &route.id));
+                self.finish_device(machine, Some(call), *request, false, Some(selection), verified);
+            }
             Input::Engine(voice::EngineEvent::NoMic(_)) if machine.microphone_authorized() => {
                 // V7 emits NoMic for both a device failure and loss of a
                 // granted media connection. Reset V1 on the same scope too.
@@ -1509,6 +1738,7 @@ impl Runner {
         self.retired.clear();
         self.clear_groups();
         machine.settings = VoiceSettings::default();
+        self.edits = SettingsEdits::default();
         self.publish(machine);
         (self.sink)(Event::VoiceSessionScope(None));
     }
@@ -1560,6 +1790,7 @@ async fn run(
         retired: VecDeque::new(),
         voice_chat: None,
         save_pending: None,
+        edits: SettingsEdits::default(),
         shown: VoiceState::default(),
         shown_scope: None,
     };
@@ -1580,6 +1811,7 @@ async fn run(
                 runner.conn = Some(conn);
                 (runner.sink)(Event::VoiceSessionScope(Some(scope)));
                 machine.settings = load_settings(scope.account);
+                machine.settings.readback.session = Some(scope);
                 voice_event(&runner.sink, VoiceEvent::Settings(machine.settings.clone()));
             }
             Msg::Disconnected(scope) if machine.session_scope() == Some(scope) => {
@@ -1631,14 +1863,16 @@ async fn run(
                 if machine.call_scope() != Some(call) {
                     continue;
                 }
-                if op == VoiceOp::SetMuted(false) {
+                if let VoiceOp::GrantMicrophone { capture_revision } = op {
                     if !ptt_config_valid(&machine.settings) {
                         (runner.sink)(Event::VoiceRejected(
                             "Choose a supported push-to-talk key before unmuting".into(),
                         ));
                         continue;
                     }
-                    if ticket == runner.capture.ticket()
+                    if ticket == capture_revision && capture_revision == runner.capture.ticket()
+                        && machine.settings.readback.capture == Some((call, capture_revision))
+                        && !runner.edits.devices.contains_key(&SettingsField::Input)
                         && machine
                             .state()
                             .call
@@ -1695,24 +1929,46 @@ async fn run(
                     );
                 }
             }
+            Msg::OfflineDeviceChecked(session, request, input, available) if runner.is_current(&machine, session) => {
+                runner.finish_device(&mut machine, None, request, input, None, available);
+            }
             Msg::SaveSettings(scope) if runner.save_pending == Some(scope) => {
                 runner.flush_settings(&machine);
             }
             Msg::Shutdown => {
                 if let Some(scope) = machine.session_scope() {
                     runner.detach(&mut machine, scope);
-                    runner.publish(&machine);
+                    runner.publish(&mut machine);
                 }
                 return;
             }
             _ => {}
         }
-        runner.publish(&machine);
+        runner.publish(&mut machine);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ui_w15_voice_edit_clock_merges_independent_changes_but_rejects_replay() {
+        use super::*;
+        let mut edits = SettingsEdits::default();
+        let ticket = |request, revision| VoiceSettingsTicket {
+            session: VoiceSessionScope { account: 7, epoch: 3 }, call: None, request, revision,
+        };
+        assert!(edits.accepts(ticket(1, 0), SettingsField::InputGain, 0));
+        edits.fields.insert(SettingsField::InputGain, 1);
+        assert!(edits.accepts(ticket(2, 0), SettingsField::OutputGain, 1));
+        edits.fields.insert(SettingsField::OutputGain, 2);
+        assert!(!edits.accepts(ticket(2, 2), SettingsField::Ptt, 2));
+        assert!(!edits.accepts(ticket(3, 0), SettingsField::InputGain, 2));
+        assert!(edits.accepts(ticket(4, 2), SettingsField::InputGain, 2));
+        edits.devices.insert(SettingsField::Input, (ticket(5, 2), VoiceSettingsChange::Input(None)));
+        assert!(!edits.accepts(ticket(6, 2), SettingsField::Input, 2));
+        assert!(edits.accepts(ticket(7, 2), SettingsField::OutputGain, 2));
+    }
+
     use super::*;
 
     #[test]

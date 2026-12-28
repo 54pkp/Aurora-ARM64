@@ -175,7 +175,7 @@ impl Draft {
         }
         // The DOM owns the original value; like a game field, cancellation is final.
         let mut osk = OskState::game_draft();
-        osk.allow_pinyin(!secret && i18n::language() == i18n::Lang::SimplifiedChinese);
+        osk.configure_private_field_pinyin(!secret, i18n::language() == i18n::Lang::SimplifiedChinese);
         osk.sync_target(Id::unique(("web-input", focus)), value);
         osk.caret = last;
         Some(Self {
@@ -266,14 +266,20 @@ impl Draft {
     }
 
     fn draw(&mut self, ui: &Ui, screen: Rect, s: f32, t: &Theme, now: f64, input: OskInput) -> Vec<OverlayAction> {
-        let top = screen.bottom() - osk::overlay_height_for_ctx(ui.ctx(), screen, s, &self.osk);
-        let bar =
-            Rect::from_min_max(pos2(screen.left(), (top - 92.0 * s).max(screen.top())), pos2(screen.right(), top));
+        self.osk.sync_prefs(ui.ctx());
+        let dock_top = osk::overlay_dock_at_top_for_ctx(ui.ctx(), screen, s, &self.osk);
+        let actions = osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Done"), input);
+        let Some(keyboard) = osk::painted_keyboard_rect(ui.ctx()) else { return actions; };
+        let bar = web_preview_rect(screen, keyboard, dock_top, 92.0 * s).intersect(ui.clip_rect());
+        if !ui.is_visible() || !bar.is_finite() || !bar.is_positive() {
+            return actions;
+        }
         // A Decky panel can be a clipped child of a much wider viewport.
         // Keep the preview in the same foreground order as the keyboard.
         let layer = egui::LayerId::new(egui::Order::Foreground, Id::unique("web-input-preview"));
-        let p = &ui.ctx().layer_painter(layer).with_clip_rect(screen);
+        let p = &ui.ctx().layer_painter(layer).with_clip_rect(bar);
         p.rect_filled(bar, 0.0, t.bg);
+        osk::reserve_keyboard_rect(ui.ctx(), bar);
         let caption = paint::line(
             p,
             pos2(bar.left() + 28.0 * s, bar.center().y),
@@ -311,8 +317,29 @@ impl Draft {
             self.osk.caret,
             self.anchor.map(|start| start..self.osk.caret),
         );
-        osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Done"), input)
+        actions
     }
+}
+
+fn web_preview_rect(screen: Rect, keyboard: Rect, dock_top: bool, height: f32) -> Rect {
+    // Preview follows the actual animated edge, not a bottom-only estimate.
+    let (top, bottom) = if dock_top {
+        (keyboard.bottom(), keyboard.bottom() + height)
+    } else {
+        (keyboard.top() - height, keyboard.top())
+    };
+    Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), bottom)).intersect(screen)
+}
+
+#[test]
+fn w15_web_preview_uses_the_actual_edge_for_both_docks() {
+    let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 800.0));
+    let top = Rect::from_min_max(pos2(80.0, 0.0), pos2(1200.0, 240.0));
+    let bottom = Rect::from_min_max(pos2(80.0, 560.0), pos2(1200.0, 800.0));
+    let above = web_preview_rect(screen, bottom, false, 84.0);
+    let below = web_preview_rect(screen, top, true, 84.0);
+    assert_eq!((above.top(), above.bottom()), (476.0, 560.0));
+    assert_eq!((below.top(), below.bottom()), (240.0, 324.0));
 }
 
 // The host batches button edges until the next WebKit keyboard frame.

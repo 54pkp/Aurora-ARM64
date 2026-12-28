@@ -15,7 +15,7 @@
 use crate::ifaces::{This, text};
 use crate::pads::{Pad, SteamInputPad};
 use crate::pads_shm::{self, PadCalibration};
-use crate::protocol::{Reply, Request};
+use crate::protocol::{InputActionApi, InputActionObservation, Reply, Request};
 use vdf::controller::{Control, LayoutDocument, Output};
 #[cfg(windows)]
 use crate::state::Bytes;
@@ -392,6 +392,11 @@ struct Input {
     pads: [Option<SteamInputPad>; 4],
     polled: Option<Instant>,
     cal: Option<PadCalibration>,
+    action_document: Option<InputActionDocument>,
+    action_sequence: u64,
+    action_outbox: HashMap<u32, (Instant, InputActionObservation)>,
+    early_action_observations: HashMap<u32, Instant>,
+    legacy_map_generation: Option<u64>,
 }
 
 static I: LazyLock<Mutex<Input>> = LazyLock::new(|| Mutex::new(Input::default()));
@@ -534,6 +539,13 @@ fn load_bindings_from_manifest(manifest_path: &str) -> Option<Bindings> {
     None
 }
 
+#[derive(Clone)]
+struct InputActionDocument {
+    instance: u64,
+    revision: u64,
+    sha256: String,
+}
+
 /// State of the supported revisioned InputLayout response path. A transport
 /// receipt is deliberately separate from what a later game poll observes.
 #[derive(Default)]
@@ -650,6 +662,57 @@ pub(crate) fn load() {
                 {
                     layout.ack = None;
                 }
+                if let Some(revision) = layout.known_revision {
+                    let need_context = {
+                        let s = st();
+                        (s.bindings.is_some() || s.legacy_map_generation.is_some()) && s.action_document.is_none()
+                    };
+                    if need_context
+                        && let Some(Reply::InputActionContext { instance, layout_sha256 }) =
+                            crate::ipc::request(Request::InputActionContext { revision })
+                        && instance != 0
+                        && layout_sha256.len() == 64
+                        && layout_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        let mut s = st();
+                        if s.bindings.is_some() || s.legacy_map_generation.is_some() {
+                            s.action_document = Some(InputActionDocument { instance, revision, sha256: layout_sha256 });
+                            poll(&mut s);
+                            for (device, observed_at) in std::mem::take(&mut s.early_action_observations) {
+                                if observed_at.elapsed() <= Duration::from_millis(750) {
+                                    s.queue_action_readback((1u64 << 32) | u64::from(device), observed_at);
+                                }
+                            }
+                        }
+                    }
+                    let batch = {
+                        let mut s = st();
+                        // Read current connections before draining. An observed
+                        // unplug removes that device's pending observation.
+                        poll(&mut s);
+                        std::mem::take(&mut s.action_outbox)
+                    };
+                    let legacy_batch = {
+                        let mut s = st();
+                        s.take_legacy_readbacks()
+                    };
+                    for observation in legacy_batch {
+                        let _ = crate::ipc::request(Request::InputActionObserved(observation));
+                    }
+                    for (device, (at, observation)) in batch {
+                        if at.elapsed() > Duration::from_millis(750) { continue; }
+                        if crate::ipc::request(Request::InputActionObserved(observation.clone())).is_none() {
+                            let mut s = st();
+                            if s.action_document.as_ref().is_some_and(|d|
+                                d.instance == observation.instance && d.revision == observation.revision
+                                    && d.sha256 == observation.layout_sha256)
+                                && s.pads.iter().flatten().any(|pad| pad.device_id == device) {
+                                // Never requeue over a newer operation or retry a definite rejection.
+                                s.action_outbox.entry(device).or_insert((at, observation));
+                            }
+                        }
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(500));
             }
         });
@@ -676,9 +739,14 @@ fn replace(text: &str, source: &str) -> bool {
     let bindings = doc.as_ref().and_then(Bindings::compile);
     let has = bindings.as_ref().is_some_and(|b| !b.presets.is_empty());
     let legacy = doc.as_ref().map(LayoutDocument::legacy_map).unwrap_or_default();
-    crate::pads::set_legacy_map(legacy);
+    let mapped = !legacy.0.is_empty();
+    let legacy_generation = crate::pads::set_legacy_map(legacy);
     let mut state = st();
+    state.legacy_map_generation = mapped.then_some(legacy_generation);
     state.polled = None;
+    state.action_document = None;
+    state.action_outbox.clear();
+    state.early_action_observations.clear();
     // Interned handles and game-selected active set/layers survive reloads.
     state.bindings = bindings;
     state.reconcile_layers();
@@ -763,6 +831,9 @@ impl Input {
     // manifest must remain intact across controller changes.
     fn clear_actions(&mut self) {
         self.active.clear();
+        self.action_document = None;
+        self.action_outbox.clear();
+        self.early_action_observations.clear();
         self.pads = [None; 4];
         self.polled = None;
         self.cal = None;
@@ -776,6 +847,8 @@ impl Input {
                 let handle = pad_handle(index, pad);
                 if slot_for(&next, handle).is_none() {
                     self.active.remove(&handle);
+                    self.action_outbox.remove(&pad.device_id);
+                    self.early_action_observations.remove(&pad.device_id);
                 }
             }
         }
@@ -814,6 +887,64 @@ impl Input {
             apply(&mut state);
             self.active.insert(handle, state);
         }
+    }
+
+    /// Reconstruct the effective state from the post-operation mixer, not the
+    /// requested handle or the presence of a loaded document. Anonymous
+    /// XInput slots have no independently linkable controller generation.
+    fn queue_action_readback(&mut self, handle: u64, observed_at: Instant) {
+        let stamp = self.action_document.clone();
+        let Some(bindings) = self.bindings.as_ref().filter(|b| !b.presets.is_empty()) else { return };
+        for (slot, pad) in self.pads.into_iter().enumerate().filter_map(|(n, p)| Some((n, p?))) {
+            if pad.device_id == 0 || self.pads.iter().flatten().filter(|p| p.device_id == pad.device_id).count() != 1 {
+                continue;
+            }
+            let derived = pad_handle(slot, pad);
+            if handle != ALL && derived != handle { continue; }
+            let Some(stamp) = stamp.as_ref() else {
+                self.early_action_observations.insert(pad.device_id, observed_at);
+                continue;
+            };
+            let Some((base, active_layers)) = self.action_state(derived) else { continue };
+            let set = if *base == IMPLICIT_SET {
+                bindings.first.clone()
+            } else {
+                named(&self.sets, *base).filter(|name|
+                    bindings.presets.contains_key(*name) && !bindings.layers.contains(*name)).cloned()
+            };
+            let layers: Vec<_> = active_layers.iter()
+                .filter_map(|n| named(&self.sets, *n))
+                .filter(|name| bindings.presets.contains_key(*name) && bindings.layers.contains(*name))
+                .cloned().collect();
+            let Some(sequence) = self.action_sequence.checked_add(1) else { return };
+            let next = InputActionObservation {
+                instance: stamp.instance, revision: stamp.revision, layout_sha256: stamp.sha256.clone(),
+                device: pad.device_id, sequence, api: InputActionApi::Native, set, layers,
+            };
+            if next.well_formed() {
+                self.action_sequence = sequence;
+                self.action_outbox.insert(pad.device_id, (observed_at, next));
+            }
+        }
+    }
+
+    fn take_legacy_readbacks(&mut self) -> Vec<InputActionObservation> {
+        let (Some(stamp), Some(map_generation)) = (&self.action_document, self.legacy_map_generation)
+            else { return Vec::new(); };
+        if self.stopped || !crate::pads::steam_input_enabled() { return Vec::new(); }
+        crate::pads::take_legacy_observations(map_generation).into_iter().flatten().filter_map(|sample| {
+            if sample.map_generation != map_generation || sample.observed_at.elapsed() > Duration::from_millis(750) {
+                return None;
+            }
+            self.action_sequence = self.action_sequence.checked_add(1)?;
+            let observed = InputActionObservation {
+                instance: stamp.instance, revision: stamp.revision, layout_sha256: stamp.sha256.clone(),
+                device: sample.device, sequence: self.action_sequence,
+                api: InputActionApi::Legacy { slot: sample.slot, connection: sample.connection },
+                set: None, layers: Vec::new(),
+            };
+            observed.well_formed().then_some(observed)
+        }).collect()
     }
 
     fn reconcile_layers(&mut self) {
@@ -945,6 +1076,7 @@ extern "C" fn activate_set(_t: This, handle: u64, set: u64) {
         let base = named(&s.sets, set).filter(|name| active_bindings(&s)
             .is_none_or(|b| !b.layers.contains(name) && b.presets.contains_key(*name))).map_or(0, |_| set);
         s.update_actions(handle, ActionUpdate::Set(base));
+        s.queue_action_readback(handle, Instant::now());
     }
 }
 
@@ -958,6 +1090,7 @@ extern "C" fn activate_layer(_t: This, handle: u64, layer: u64) {
             && active_bindings(&s).is_none_or(|b| b.layers.contains(name) && b.presets.contains_key(name))
         {
             s.update_actions(handle, ActionUpdate::Activate(layer));
+            s.queue_action_readback(handle, Instant::now());
         }
     }
 }
@@ -965,12 +1098,14 @@ extern "C" fn activate_layer(_t: This, handle: u64, layer: u64) {
 extern "C" fn deactivate_layer(_t: This, handle: u64, layer: u64) {
     if let Some(mut s) = action_input(handle) {
         s.update_actions(handle, ActionUpdate::Deactivate(layer));
+        s.queue_action_readback(handle, Instant::now());
     }
 }
 
 extern "C" fn deactivate_layers(_t: This, handle: u64) {
     if let Some(mut s) = action_input(handle) {
         s.update_actions(handle, ActionUpdate::ClearLayers);
+        s.queue_action_readback(handle, Instant::now());
     }
 }
 

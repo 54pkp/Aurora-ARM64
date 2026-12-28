@@ -60,7 +60,11 @@ struct CaptureGrant {
     // The supplier callback is nonblocking even while a nonblocking submit
     // holds the lease mutex; otherwise the callback would self-revoke.
     clock:Arc<(Instant,AtomicU64)>,
+    // Only an explicit first-party ordinary cover may finish an already
+    // admitted in-memory packet. This never permits acquisition of another.
+    ordinary_cover:Arc<std::sync::atomic::AtomicBool>,
     max_bytes:Arc<AtomicU64>,
+    ring_limits:Arc<Mutex<(usize,u64)>>,
     mode: Option<RecordingMode>,
     #[cfg(target_os = "linux")]
     audio: Option<RecordingAudioReceipt>,
@@ -68,7 +72,7 @@ struct CaptureGrant {
     audio_intent:Option<Arc<Mutex<Option<crate::odin_sway::game_capture::RecordingAudioIntent>>>>,
 }
 impl CaptureGrant {
-    fn new(scope: RecordingScope, seen: Instant) -> Self { Self { scope, seen: Arc::new(Mutex::new(Some(seen))),clock:Arc::new((seen,AtomicU64::new(CAPTURE_LEASE_MS))),max_bytes:Arc::new(AtomicU64::new(u64::MAX)),mode:None,
+    fn new(scope: RecordingScope, seen: Instant) -> Self { Self { scope, seen: Arc::new(Mutex::new(Some(seen))),clock:Arc::new((seen,AtomicU64::new(CAPTURE_LEASE_MS))),ordinary_cover:Arc::new(std::sync::atomic::AtomicBool::new(false)),max_bytes:Arc::new(AtomicU64::new(u64::MAX)),ring_limits:Arc::new(Mutex::new((usize::MAX,u64::MAX))),mode:None,
         #[cfg(target_os = "linux")]
         audio: None,
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
@@ -78,7 +82,7 @@ impl CaptureGrant {
     #[cfg(target_os = "linux")]
     fn submit_if_current<T>(&self, submit: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         let last = self.seen.lock().map_err(|_|io::Error::other("recording lease unavailable"))?;
-        if !last.is_some_and(|t| t.elapsed().as_millis() <= CAPTURE_LEASE_MS as u128) {
+        if self.budget()==0 || !last.is_some_and(|t| t.elapsed().as_millis() <= CAPTURE_LEASE_MS as u128) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         // The lease lock spans ONE nonblocking first-byte write, not a frame.
@@ -98,7 +102,24 @@ impl CaptureGrant {
         #[cfg(target_os="linux")]
         if let Some(audio)=self.audio.as_ref(){audio.revoke();}
     }
-    fn set_budget(&self,bytes:u64){self.max_bytes.store(bytes,Ordering::Release);}
+    #[cfg(target_os="linux")]
+    fn fence_ordinary_cover(&self)->bool{
+        let Ok(mut seen)=self.seen.lock() else{return false;};
+        if !seen.is_some_and(|t|t.elapsed().as_millis()<=u128::from(CAPTURE_LEASE_MS)){return false;}
+        // Synchronized with submit_if_current: no packet can gain admission
+        // after this point. A writer with an accepted prefix owns private bytes.
+        self.ordinary_cover.store(true,Ordering::Release);
+        *seen=None;self.clock.1.store(0,Ordering::Release);true
+    }
+    fn set_budget(&self,bytes:u64){
+        self.max_bytes.fetch_min(bytes,Ordering::AcqRel);
+        let mut limit=self.ring_limits.lock().unwrap_or_else(|e|e.into_inner());
+        limit.1=limit.1.min(self.budget());
+    }
+    fn limit_segments(&self,count:usize){
+        let mut limit=self.ring_limits.lock().unwrap_or_else(|e|e.into_inner());
+        limit.0=limit.0.min(count);
+    }
     fn budget(&self)->u64{self.max_bytes.load(Ordering::Acquire)}
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
     fn with_audio_intent(&mut self)->Result<(),&'static str>{
@@ -402,14 +423,15 @@ pub(crate) struct RecordingSaveReceipt {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct PublicationPermit(Arc<Mutex<bool>>);
+pub(crate) struct PublicationPermit(Arc<Mutex<bool>>,Option<Instant>);
 impl PublicationPermit {
-    pub(crate) fn new()->Self{Self(Arc::new(Mutex::new(true)))}
+    pub(crate) fn new()->Self{Self::through(None)}
+    fn through(until:Option<Instant>)->Self{Self(Arc::new(Mutex::new(true)),until)}
     pub(crate) fn revoke(&self){if let Ok(mut valid)=self.0.lock(){*valid=false;}}
-    pub(crate) fn valid(&self)->bool{self.0.lock().is_ok_and(|v|*v)}
+    pub(crate) fn valid(&self)->bool{self.0.lock().is_ok_and(|v|*v)&&self.1.is_none_or(|until|Instant::now()<until)}
     pub(crate) fn publish<T>(&self, action:impl FnOnce()->Result<T,&'static str>)->Result<T,&'static str>{
         let mut valid=self.0.lock().map_err(|_|"Recording publication authorization unavailable")?;
-        if !*valid{return Err("Recording publication authorization revoked");}
+        if !*valid||self.1.is_some_and(|until|Instant::now()>=until){return Err("Recording publication authorization revoked");}
         *valid=false; // one-shot terminal commit, even if publication fails
         action()
     }
@@ -432,6 +454,8 @@ struct AsyncSaveStatus {
 #[cfg(target_os = "linux")]
 enum Capture {
     External(std::process::Child),
+    #[cfg(test)]
+    FrozenFixture, // synthetic closed file, no capture/device/process
     Native(screencopy::Capture),
 }
 
@@ -441,18 +465,20 @@ impl Capture {
         match self {
             Self::External(child) => matches!(wait_through_interrupt(|| child.try_wait()), Ok(None)),
             Self::Native(worker) => worker.running(),
+            #[cfg(test)] Self::FrozenFixture=>true,
         }
     }
     fn ready(&self) -> bool {
-        match self { Self::External(_) => true, Self::Native(capture) => capture.ready() }
+        match self { Self::External(_) => true, Self::Native(capture) => capture.ready(), #[cfg(test)] Self::FrozenFixture=>true }
     }
     fn audio_expected(&self) -> bool {
-        match self { Self::External(_) => false, Self::Native(capture) => capture.audio_expected() }
+        match self { Self::External(_) => false, Self::Native(capture) => capture.audio_expected(), #[cfg(test)] Self::FrozenFixture=>false }
     }
     fn finish(&mut self) -> bool {
         match self {
             Self::External(child) => stop_child_gracefully(child),
             Self::Native(worker) => worker.finish(),
+            #[cfg(test)] Self::FrozenFixture=>true,
         }
     }
 }
@@ -593,6 +619,15 @@ impl ReplayLedger{
 }
 #[cfg(any(target_os="linux",test))]
 struct ReplayReadLease{ledger:Arc<ReplayLedger>,begin:u64,end:u64,sealed:Option<Vec<ClosedReplaySegment>>}
+#[cfg(target_os="linux")]
+struct SealedManual {
+    scope:RecordingScope, ticket:u64, expires:Instant,
+    directory:Arc<tempfile::TempDir>, staging:PathBuf, output:PathBuf,
+    expected_audio:bool, max_bytes:u64, remaining:u64,
+    // The only writer is synchronously fenced before this handle exists.
+    // This worker only closes the encoder. It never exports or publishes.
+    closed:std::thread::JoinHandle<Result<TrimSourceStamp,&'static str>>,
+}
 #[cfg(target_os="linux")]
 struct SealedReplay{
     scope:RecordingScope, expires:Instant, directory:Arc<tempfile::TempDir>, pin:ReplayReadLease,
@@ -1634,6 +1669,10 @@ pub(crate) struct RecordingManager {
     #[cfg(target_os = "linux")]
     sealed_replay: Option<SealedReplay>,
     #[cfg(target_os = "linux")]
+    sealed_manual:Option<SealedManual>,
+    #[cfg(target_os = "linux")]
+    covered:Option<(RecordingScope,Instant)>,
+    #[cfg(target_os = "linux")]
     child: Mutex<Option<Capture>>,
 }
 
@@ -1699,6 +1738,10 @@ impl RecordingManager {
             #[cfg(target_os = "linux")]
             sealed_replay: None,
             #[cfg(target_os = "linux")]
+            sealed_manual:None,
+            #[cfg(target_os = "linux")]
+            covered:None,
+            #[cfg(target_os = "linux")]
             child: Mutex::new(None),
         }
     }
@@ -1741,6 +1784,10 @@ impl RecordingManager {
             #[cfg(target_os = "linux")]
             sealed_replay: None,
             #[cfg(target_os = "linux")]
+            sealed_manual:None,
+            #[cfg(target_os = "linux")]
+            covered:None,
+            #[cfg(target_os = "linux")]
             child: Mutex::new(None),
         }
     }
@@ -1760,8 +1807,8 @@ impl RecordingManager {
         let now = Instant::now();
         let next = scope.filter(RecordingScope::valid);
         #[cfg(target_os="linux")]
-        if self.sealed_replay.as_ref().is_some_and(|s|now>=s.expires
-            ||next.as_ref().is_some_and(|new|new!=&s.scope)){self.sealed_replay=None;}
+        if next.is_none() || self.covered.as_ref().is_some_and(|(old,until)|
+            now>=*until || next.as_ref()!=Some(old)) { self.clear_sealed_replay(); }
         let same = self.observed.as_ref().is_some_and(|(old, seen)| next.as_ref()==Some(old)
             && now.saturating_duration_since(*seen).as_millis() <= CAPTURE_LEASE_MS as u128);
         if same && self.consent.as_ref().is_none_or(|g| g.renew(now)) {
@@ -1770,7 +1817,12 @@ impl RecordingManager {
         }
         // A covered tail is admitted only via its explicit sealed scope. The
         // previously live save tickets are revoked when that observation dies.
-        if self.observed.is_some()||next.is_some(){self.revoke_save_permits();}
+        let returning_to_cover_owner={
+            #[cfg(target_os="linux")] { self.covered.as_ref().is_some_and(|(s,until)|
+                next.as_ref()==Some(s)&&now<*until) }
+            #[cfg(not(target_os="linux"))] {false}
+        };
+        if !returning_to_cover_owner && (self.observed.is_some()||next.is_some()){self.revoke_save_permits();}
         if let Some(grant) = self.consent.take() { grant.revoke(); }
         if self.background_armed { self.stop_background_capture(); }
         if matches!(self.state, RecordingState::Recording { .. }) {
@@ -1779,6 +1831,15 @@ impl RecordingManager {
         }
         self.capture_scope = None;
         self.observed = next.map(|s|(s,now));
+    }
+    /// Only a trusted same-instance Guide/QAM observer may call this. This
+    /// method never renews capture, creates a ticket, or extends a deadline.
+    pub(crate) fn observe_covered_scope(&mut self,scope:&RecordingScope){
+        #[cfg(target_os="linux")]
+        if self.capture_scope.is_none() && self.covered.as_ref().is_some_and(|(s,until)|
+            s==scope&&Instant::now()<*until){self.observed=None;return;}
+        let _=scope;
+        self.observe_running_scope(None);
     }
     pub(crate) fn running_scope(&self) -> Option<RecordingScope> {
         self.observed.as_ref().filter(|(_,seen)| seen.elapsed().as_millis() <= CAPTURE_LEASE_MS as u128).map(|(s,_)|s.clone())
@@ -1873,7 +1934,13 @@ impl RecordingManager {
             self.pending_ring = None;
             let mut report = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
             match result {
-                Ok(ring) => { self.ring = Some(ring); report.ring_issue = None; }
+                Ok(ring) if self.background_armed && self.consent.as_ref().is_some_and(|g|
+                    g.valid() && g.budget()>0 && Arc::ptr_eq(&g.ring_limits,&ring.limits)
+                    && self.capture_scope.as_ref()==Some(&g.scope)) => {
+                    self.ring=Some(ring);report.ring_issue=None;
+                }
+                Ok(ring) => {drop(report);self.background_armed=false;self.revoke_capture();
+                    drop(ring);return;}
                 Err(e) => { self.background_armed = false; if let Some(g)=self.consent.take(){g.revoke();} self.capture_scope=None; report.ring_issue = Some(e); }
             }
         }
@@ -1953,6 +2020,7 @@ impl RecordingManager {
                     let remaining=cfg.max_storage_bytes().saturating_sub(used);
                     if remaining==0 { return Err("Recording storage limit reached"); }
                     grant.set_budget(remaining);
+                    if grant.budget()==0{return Err("Replay storage limit reached");}
                     let ring_dir = dir.join(RING_SUBDIR_NAME);
                     ensure_safe_directory(&dir).and_then(|_| ensure_safe_directory(&ring_dir))
                         .map_err(|_| "Unable to access the replay buffer directory")?;
@@ -1965,7 +2033,8 @@ impl RecordingManager {
                     let ledger=Arc::new(ReplayLedger::new(directory.path().to_owned(),prefix));
                     let children = Arc::new(Mutex::new(spawn_linux_ring_recorder(recorder, cfg.quality, ledger.clone(),grant.clone())?));
                     let stop_flag = Arc::new(AtomicBool::new(false));
-                    let limits = Arc::new(Mutex::new((max_segments,remaining)));
+                    grant.limit_segments(max_segments);
+                    let limits=grant.ring_limits.clone();
                     let mut ring = RingCapture { directory: directory.clone(), started_unix_secs: now_unix_secs(),
                         worker: None, stop_flag: stop_flag.clone(), quality: cfg.quality, limits: limits.clone(), children: children.clone(),ledger:ledger.clone() };
                     if worker_cancel.load(Ordering::Acquire) || !grant.valid() { return Err("Replay start cancelled"); }
@@ -2029,8 +2098,9 @@ impl RecordingManager {
         }
         #[cfg(target_os = "linux")]
         if let Some(ring) = &self.ring {
-            *ring.limits.lock().unwrap_or_else(|e| e.into_inner()) =
-                (live_segment_limit(&self.config),self.consent.as_ref().map_or(0,CaptureGrant::budget));
+            let mut limit=ring.limits.lock().unwrap_or_else(|e|e.into_inner());
+            limit.0=limit.0.min(live_segment_limit(&self.config));
+            limit.1=limit.1.min(self.consent.as_ref().map_or(0,CaptureGrant::budget));
         }
     }
 
@@ -2132,6 +2202,20 @@ impl RecordingManager {
             // The preference is saved; capture requires the separate explicit action.
             self.background_armed = false;
         }
+        // Disk preferences may loosen the next explicit grant, never this
+        // one. Pending startup, pruner and encoder share these same atomics.
+        #[cfg(target_os="linux")]
+        {
+            if clamped.max_storage_bytes()<self.config.max_storage_bytes(){
+                self.clear_sealed_replay();
+                if let Some(g)=&self.consent {
+                    let left=self.recordings_dir.as_deref().and_then(|root|recording_usage(root).ok())
+                        .map_or(0,|usage|clamped.max_storage_bytes().saturating_sub(usage.saved_bytes));
+                    g.set_budget(left);
+                }
+            }
+            if let Some(g)=&self.consent{g.limit_segments(live_segment_limit(&clamped));}
+        }
         self.config = clamped;
         if self.config.mode == RecordingMode::Off {
             self.clear_sealed_replay();
@@ -2144,8 +2228,9 @@ impl RecordingManager {
         // but never implicitly starts a new display capture.
         #[cfg(target_os = "linux")]
         if let Some(ring) = &self.ring {
-            *ring.limits.lock().unwrap_or_else(|e| e.into_inner()) =
-                (live_segment_limit(&self.config),self.consent.as_ref().map_or(0,CaptureGrant::budget));
+            let mut limit=ring.limits.lock().unwrap_or_else(|e|e.into_inner());
+            limit.0=limit.0.min(live_segment_limit(&self.config));
+            limit.1=limit.1.min(self.consent.as_ref().map_or(0,CaptureGrant::budget));
         }
         if self.effective_capture_mode() != RecordingMode::Background { self.stop_background_capture(); }
         Ok(())
@@ -2462,6 +2547,8 @@ impl RecordingManager {
         if !matches!(self.state, RecordingState::Recording { .. }) { return Ok(None); }
         let requested_app_id = match self.state { RecordingState::Recording { app_id, .. } => app_id, _ => None };
         let receipt_scope=self.capture_scope.take();
+        #[cfg(target_os="linux")]
+        let admitted_budget=self.consent.as_ref().map_or(u64::MAX,CaptureGrant::budget);
         if let Some(g)=self.consent.take(){g.revoke();}
         self.state = RecordingState::Saving;
 
@@ -2506,7 +2593,7 @@ impl RecordingManager {
                     recordings_dir,
                     max_bytes,
                     ffmpeg,
-                    &permit,worker_scope.as_ref(),job_id,
+                    &permit,worker_scope.as_ref(),job_id,admitted_budget,
                 );
                 #[cfg(not(target_os = "linux"))]
                 let result = {
@@ -2528,7 +2615,7 @@ impl RecordingManager {
                     }
                     #[cfg(not(target_os="linux"))]
                     Ok((path,ms))=>(Ok(Some(path)),Some(ms),None),
-                    Err(e)=>(Err(e),None,preserve_capture_dir(staging_lease)),
+                    Err(e)=>(Err(e),None,if allow_publish && permit.valid(){preserve_capture_dir(staging_lease)}else{None}),
                 };
                 record_scoped_save_receipt(&async_save,job_id,requested_app_id,receipt_path,worker_scope,result,ms,recovery);
             });
@@ -2546,7 +2633,8 @@ impl RecordingManager {
             if remaining == 0 && !self.is_recording() {
                 self.state = RecordingState::Idle;
             }
-            let recovery=preserve_capture_dir(capture_dir.lock().unwrap_or_else(|e|e.into_inner()).take());
+            let staging=capture_dir.lock().unwrap_or_else(|e|e.into_inner()).take();
+            let recovery=if allow_publish{preserve_capture_dir(staging)}else{None};
             record_scoped_save_receipt(&self.async_save,job_id,requested_app_id,expected.clone(),receipt_scope,Err("Failed to spawn recording save worker"),None,recovery);
             return Err("Failed to spawn recording save worker");
         }
@@ -2571,7 +2659,7 @@ impl RecordingManager {
             if duration_secs==0{return Err("Empty replay interval");}
             let read=ring.ledger.admit(duration_secs.min(DEFAULT_CLIP_DURATION_SECS))?;
             let directory=ring.directory.clone();
-            self.enqueue_replay(scope,read,directory)
+            self.enqueue_replay(scope,read,directory,None)
         }
     }
     /// Freeze only already-closed fragments and stop the stream before cover.
@@ -2590,15 +2678,113 @@ impl RecordingManager {
             self.stop_background_capture();
             self.sealed_replay=None;
             let (directory,pin)=frozen?;
-            self.sealed_replay=Some(SealedReplay{scope:scope.clone(),
-                expires:Instant::now()+Duration::from_secs(20),directory,pin});
+            let until=Instant::now()+Duration::from_secs(20);
+            self.covered=Some((scope.clone(),until));self.observed=None;
+            self.sealed_replay=Some(SealedReplay{scope:scope.clone(),expires:until,directory,pin});
             Ok(())
+        }
+    }
+    /// Only closed contiguous media counts; menu dwell/live recorder time
+    /// cannot increase this value. Manual recordings never create a replay pin.
+    pub(crate) fn sealed_replay_duration_ms(&self,scope:&RecordingScope,cap_secs:u32)->Option<u64>{
+        #[cfg(target_os="linux")] {
+            let seal=self.sealed_replay.as_ref().filter(|s|&s.scope==scope&&Instant::now()<s.expires)?;
+            let ms=seal.pin.end.checked_sub(seal.pin.begin)?
+                .min(u64::from(cap_secs.min(DEFAULT_CLIP_DURATION_SECS))*1000);
+            return (ms>0).then_some(ms);
+        }
+        #[cfg(not(target_os="linux"))] {let _=(scope,cap_secs);None}
+    }
+    /// Only on a proven ordinary same-instance overlay BEFORE it appears.
+    /// The capture grant is revoked synchronously; private drain is not save.
+    pub(crate) fn seal_manual_for_cover(&mut self,scope:&RecordingScope)->Result<u64,&'static str>{
+        #[cfg(not(target_os="linux"))] {let _=scope;Err(unavailable_reason())}
+        #[cfg(target_os="linux")] {
+            if let Some(ticket)=self.sealed_manual_ticket(scope){return Ok(ticket);}
+            if self.background_armed || !matches!(self.state,RecordingState::Recording{..})
+                || self.active_scope().as_ref()!=Some(scope) {
+                self.observe_running_scope(None);return Err("No current manual recording to stop");
+            }
+            let remaining=self.consent.as_ref().map_or(0,CaptureGrant::budget);
+            if !self.consent.as_ref().is_some_and(CaptureGrant::fence_ordinary_cover){
+                self.observe_running_scope(None);return Err("Manual recording authorization expired");
+            }
+            self.revoke_save_permits();self.revoke_capture();self.observed=None;
+            self.state=RecordingState::Idle;
+            let mut child=self.child.lock().unwrap_or_else(|e|e.into_inner()).take()
+                .ok_or("No active recording source")?;
+            let expected_audio=child.audio_expected();
+            let directory=self.capture_dir.take().ok_or("Recording source unavailable")?;
+            let staging=self.active_staging.take().ok_or("Recording source unavailable")?;
+            let output=self.active_output.take().ok_or("Recording output unavailable")?;
+            let guard=directory.clone();let part=staging.clone();
+            let closed=std::thread::Builder::new().name("aurora-rec-cover-close".into()).spawn(move||{
+                let _guard=guard;
+                if !child.finish(){return Err("Recording could not close cleanly");}
+                let stamp=TrimSourceStamp::read(&part)?;
+                if stamp.len==0 || stamp.len>remaining{return Err("No recording within the current quota");}
+                Ok(stamp)
+            }).map_err(|_|"Could not close the recording")?;
+            let ticket=next_recording_save_job();let expires=Instant::now()+Duration::from_secs(20);
+            self.covered=Some((scope.clone(),expires));
+            self.sealed_manual=Some(SealedManual{scope:scope.clone(),ticket,expires,directory,
+                staging,output,expected_audio,max_bytes:self.config.max_storage_bytes(),remaining,closed});
+            Ok(ticket)
+        }
+    }
+    pub(crate) fn sealed_manual_ticket(&self,scope:&RecordingScope)->Option<u64>{
+        #[cfg(target_os="linux")] {return self.sealed_manual.as_ref()
+            .filter(|s|&s.scope==scope&&Instant::now()<s.expires).map(|s|s.ticket);}
+        #[cfg(not(target_os="linux"))] {let _=scope;None}
+    }
+    pub(crate) fn discard_sealed_manual(&mut self,scope:&RecordingScope,ticket:u64)->bool{
+        #[cfg(target_os="linux")] {
+            if self.sealed_manual_ticket(scope)==Some(ticket){self.sealed_manual=None;return true;}
+        }
+        let _=(scope,ticket);false
+    }
+    pub(crate) fn save_sealed_manual(&mut self,scope:&RecordingScope,ticket:u64)
+        ->Result<RecordingSaveAdmission,&'static str>{
+        #[cfg(not(target_os="linux"))] {let _=(scope,ticket);Err(unavailable_reason())}
+        #[cfg(target_os="linux")] {
+            if self.sealed_manual_ticket(scope)!=Some(ticket){return Err("Manual recording ticket expired or changed");}
+            let root=self.recordings_dir.clone().ok_or("Recording directory unavailable")?;
+            let ffmpeg=self.effective_caps().ffmpeg;
+            let frozen=self.sealed_manual.take().ok_or("Manual recording was already consumed")?;
+            let permit=PublicationPermit::through(Some(frozen.expires));
+            let admission=RecordingSaveAdmission{scope:scope.clone(),job_id:ticket,expected_path:frozen.output.clone()};
+            let shared=self.async_save.clone();
+            {
+                let mut st=shared.lock().unwrap_or_else(|e|e.into_inner());
+                st.in_flight+=1;st.scoped_pending.insert(ticket,scope.clone());st.save_permits.insert(ticket,permit.clone());
+            }
+            let save_scope=scope.clone();let expected=admission.expected_path.clone();
+            let spawned=std::thread::Builder::new().name("aurora-rec-cover-save".into()).spawn(move||{
+                let _dir=frozen.directory;
+                let result=(||{
+                    let stamp=frozen.closed.join().map_err(|_|"Recording close worker failed")??;
+                    if stamp!=TrimSourceStamp::read(&frozen.staging)?||stamp.len>frozen.remaining{
+                        return Err("Sealed recording source changed");
+                    }
+                    publish_closed_manual(Some(frozen.expected_audio),Some(frozen.staging),Some(frozen.output),
+                        Some(root),frozen.max_bytes,ffmpeg,&permit,Some(&save_scope),ticket,Some(stamp),frozen.remaining)
+                })();
+                let ms=result.as_ref().ok().map(|(_,ms)|*ms);
+                record_scoped_save_receipt(&shared,ticket,Some(save_scope.app_id),Some(expected),
+                    Some(save_scope),result.map(|(path,_)|Some(path)),ms,None);
+            });
+            if spawned.is_err(){
+                record_scoped_save_receipt(&self.async_save,ticket,Some(scope.app_id),Some(admission.expected_path.clone()),
+                    Some(scope.clone()),Err("Could not start recording save"),None,None);
+                return Err("Could not start recording save");
+            }
+            self.state=RecordingState::Saving;Ok(admission)
         }
     }
     /// Call on logout/handoff even if visual observation remains None.
     pub(crate) fn clear_sealed_replay(&mut self){
         #[cfg(target_os="linux")]
-        { self.sealed_replay=None; self.revoke_save_permits(); }
+        { self.sealed_replay=None; self.sealed_manual=None;self.covered=None;self.revoke_save_permits(); }
     }
     /// Only the independently verified original owner and launch may save a tail.
     pub(crate) fn save_sealed_recent_clip(&mut self,scope:&RecordingScope,duration_secs:u32)
@@ -2609,12 +2795,12 @@ impl RecordingManager {
             let seal=self.sealed_replay.as_ref().filter(|s|&s.scope==scope).ok_or("No sealed replay for this game session")?;
             if duration_secs==0{return Err("Empty replay interval");}
             let read=seal.pin.shorter_sealed_tail(duration_secs.min(DEFAULT_CLIP_DURATION_SECS))?;
-            let directory=seal.directory.clone();
-            self.enqueue_replay(scope,read,directory)
+            let directory=seal.directory.clone();let until=seal.expires;
+            self.enqueue_replay(scope,read,directory,Some(until))
         }
     }
     #[cfg(target_os="linux")]
-    fn enqueue_replay(&mut self,scope:&RecordingScope,read:ReplayReadLease,directory:Arc<tempfile::TempDir>)
+    fn enqueue_replay(&mut self,scope:&RecordingScope,read:ReplayReadLease,directory:Arc<tempfile::TempDir>,expires:Option<Instant>)
         ->Result<RecordingSaveAdmission,&'static str>{
         let caps=self.effective_caps();
         let Some(RecorderBackend::NativeGameCaptureFfmpeg{ffmpeg,encoder})=caps.recorder
@@ -2629,7 +2815,7 @@ impl RecordingManager {
         let admission=RecordingSaveAdmission{job_id,expected_path:expected.clone(),scope:scope.clone()};
         let shared=self.async_save.clone();let worker_shared=shared.clone();
         let worker_scope=scope.clone();let worker_path=expected.clone();
-        let permit=PublicationPermit::new();
+        let permit=PublicationPermit::through(expires);
         {
             let mut status=shared.lock().unwrap_or_else(|e|e.into_inner());
             if status.in_flight>=2{return Err("Replay save is busy");}
@@ -3158,16 +3344,23 @@ fn persist_stage_noclobber(stage:&Path,target:&Path)->Result<(),&'static str>{
 fn finalize_manual_recording_worker(
     child:Option<Capture>,staging:Option<PathBuf>,output:Option<PathBuf>,recordings_dir:Option<PathBuf>,max_bytes:u64,ffmpeg:Option<PathBuf>,
 )->Result<(PathBuf,u64),&'static str>{
-    finalize_manual_recording_with_permit(child,staging,output,recordings_dir,max_bytes,ffmpeg,&PublicationPermit::new(),None,0)
+    finalize_manual_recording_with_permit(child,staging,output,recordings_dir,max_bytes,ffmpeg,&PublicationPermit::new(),None,0,u64::MAX)
 }
 #[cfg(target_os = "linux")]
 fn finalize_manual_recording_with_permit(
     mut child:Option<Capture>,staging:Option<PathBuf>,output:Option<PathBuf>,
-    recordings_dir:Option<PathBuf>,_max_bytes:u64,ffmpeg:Option<PathBuf>,
-    permit:&PublicationPermit,scope:Option<&RecordingScope>,job_id:u64,
+    recordings_dir:Option<PathBuf>,max_bytes:u64,ffmpeg:Option<PathBuf>,
+    permit:&PublicationPermit,scope:Option<&RecordingScope>,job_id:u64,admitted_budget:u64,
 )->Result<(PathBuf,u64),&'static str>{
     let expected_audio=child.as_ref().map(Capture::audio_expected);
     if let Some(proc)=child.as_mut() && !proc.finish(){return Err("Recording encoder could not finalize the stream");}
+    publish_closed_manual(expected_audio,staging,output,recordings_dir,max_bytes,ffmpeg,permit,scope,job_id,None,admitted_budget)
+}
+#[cfg(target_os="linux")]
+fn publish_closed_manual(expected_audio:Option<bool>,staging:Option<PathBuf>,output:Option<PathBuf>,
+    recordings_dir:Option<PathBuf>,max_bytes:u64,ffmpeg:Option<PathBuf>,permit:&PublicationPermit,
+    scope:Option<&RecordingScope>,job_id:u64,frozen_stamp:Option<TrimSourceStamp>,admitted_budget:u64,
+)->Result<(PathBuf,u64),&'static str>{
     if !permit.valid(){return Err("Recording publication authorization revoked");}
     let (Some(part),Some(out),Some(root))=(staging,output,recordings_dir) else{return Err("Recording produced no video data");};
     if !is_valid_non_empty_file(&part){return Err("Recording produced no video data");}
@@ -3175,6 +3368,13 @@ fn finalize_manual_recording_with_permit(
     let ffmpeg=ffmpeg.ok_or("Recording verification requires ffmpeg")?;
     let probe=find_executable_in_path("ffprobe").ok_or("Recording verification requires ffprobe")?;
     let stamp=TrimSourceStamp::read(&part)?;
+    if frozen_stamp.is_some_and(|frozen|frozen!=stamp){return Err("Sealed recording source changed");}
+    if stamp.len>admitted_budget{return Err("Recording exceeded its authorized budget");}
+    let check_budget=|candidate:&Path|->Result<(),&'static str>{
+        let used=recording_usage(&root).map_err(|_|"Recording quota unavailable")?.saved_bytes;
+        if TrimSourceStamp::read(candidate)?.len>max_bytes.saturating_sub(used).min(admitted_budget){return Err("Recording storage limit reached");}
+        Ok(())
+    };
     let raw_ms=verified_video(&ffmpeg,&probe,&part).ok_or("Recording source could not be decoded")?;
     let source_audio=encoded_game_audio(&probe,&part).ok_or("Recording audio layout could not be verified")?;
     if expected_audio.is_some_and(|wanted|wanted!=source_audio){return Err("Recording did not contain the approved audio layout");}
@@ -3188,7 +3388,7 @@ fn finalize_manual_recording_with_permit(
         && let Some(ms)=verified_video(&ffmpeg,&probe,&tmp).filter(|d|tail_output_duration_ok(*d,raw_ms))
         && fs::File::open(&tmp).and_then(|f|f.sync_all()).is_ok(){
         return permit.publish(||{
-            persist_stage_noclobber(&tmp,&out)?;
+            check_budget(&tmp)?;persist_stage_noclobber(&tmp,&out)?;
             if let Some(scope)=scope{persist_published_asset(&root,scope,job_id,&out,ms).map_err(|_|"Recording asset index could not be committed")?;}
             Ok((out,ms))
         });
@@ -3199,7 +3399,7 @@ fn finalize_manual_recording_with_permit(
     if TrimSourceStamp::read(&part)?!=stamp{return Err("Recording source changed during export");}
     fs::File::open(&part).and_then(|f|f.sync_all()).map_err(|_|"Recording writeback failed")?;
     permit.publish(||{
-        persist_stage_noclobber(&part,&fallback)?;
+        check_budget(&part)?;persist_stage_noclobber(&part,&fallback)?;
         if let Some(scope)=scope{persist_published_asset(&root,scope,job_id,&fallback,raw_ms).map_err(|_|"Recording asset index could not be committed")?;}
         Ok((fallback,raw_ms))
     })
@@ -4549,6 +4749,13 @@ mod ui_w09_k3_scope_tests{
 mod ui_w10_rolling_replay_tests{
     use super::*;
     const PREFIX:&str="ring_777_";
+    fn scope(account:u64,app_id:u32,session:u64,output:&str)->RecordingScope{
+        RecordingScope{account,app_id,session,output:output.into()}
+    }
+    #[cfg(target_os="linux")]
+    fn manager(root:&Path)->RecordingManager{
+        RecordingManager::new_for_test(root.join("cfg.json"),root.join("recordings"),BackendCaps::default())
+    }
     fn ledger(dir:&Path)->Arc<ReplayLedger>{Arc::new(ReplayLedger::new(dir.to_owned(),PREFIX.into()))}
     fn frame_range(l:&ReplayLedger,base:Instant,wall:SystemTime,first:u64,last:u64){
         for i in first..=last{let d=Duration::from_millis(i*100);l.note_frame(base+d,wall+d).unwrap();}
@@ -4631,6 +4838,103 @@ mod ui_w10_rolling_replay_tests{
         let seven=l.admit_at(7,now).unwrap();assert_eq!((seven.begin,seven.end),(25000,32000));
         let thirty=l.admit_at(60,now).unwrap();assert_eq!((thirty.begin,thirty.end),(2000,32000));
         assert!(l.note_source_frame(now,40_000_000_000).is_err());assert!(!l.healthy());
+    }
+    #[test]
+    fn ui_w15_grant_can_only_tighten_even_for_a_late_worker(){
+        let g=CaptureGrant::new(scope(2,3,4,"DSI-1"),Instant::now());
+        let late=g.clone();g.set_budget(700);g.limit_segments(15);
+        late.set_budget(3000);late.limit_segments(65);
+        assert_eq!(*late.ring_limits.lock().unwrap(),(15,700));
+        g.set_budget(70);late.set_budget(9000);
+        assert_eq!(g.budget(),70);assert_eq!(late.budget(),70);
+        let expired=PublicationPermit::through(Some(Instant::now()-Duration::from_millis(1)));
+        assert!(!expired.valid());assert!(expired.publish::<()>(||panic!("expired")).is_err());
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn ui_w15_only_same_unexpired_closed_media_counts_zero_seven_thirty(){
+        let tmp=tempfile::tempdir().unwrap();
+        let mut mgr=manager(tmp.path());let a=scope(2,3,4,"DSI-1");
+        let directory=Arc::new(tempfile::tempdir().unwrap());let l=ledger(directory.path());
+        let now=Instant::now();
+        assert_eq!(mgr.sealed_replay_duration_ms(&a,30),None);
+        for i in 0..=350 {
+            l.note_source_frame(now,1_000_000+i*100_000_000).unwrap();
+            if i>0 && i%10==0 {closed(&l,i/10-1,(i/10-1)*1000,i*100);}
+            if i==70 || i==350{
+                let until=now+Duration::from_secs(20);
+                mgr.covered=Some((a.clone(),until));
+                mgr.sealed_replay=Some(SealedReplay{scope:a.clone(),expires:until,
+                    directory:directory.clone(),pin:l.seal_closed_prefix().unwrap()});
+                assert_eq!(mgr.sealed_replay_duration_ms(&a,0),None);
+                assert_eq!(mgr.sealed_replay_duration_ms(&a,30),Some((i*100).min(30000)));
+                assert_eq!(mgr.sealed_replay_duration_ms(&scope(2,3,5,"DSI-1"),30),None);
+            }
+        }
+        mgr.sealed_replay.as_mut().unwrap().expires=now;
+        assert_eq!(mgr.sealed_replay_duration_ms(&a,30),None);
+    }
+    #[cfg(target_os="linux")]
+    fn cover_fixture(mgr:&mut RecordingManager,scope:&RecordingScope,root:&Path,data:&[u8])->u64{
+        fs::create_dir_all(root).unwrap();
+        mgr.observe_running_scope(Some(scope.clone()));
+        mgr.authorize_scope(scope).unwrap();
+        let work=Arc::new(tempfile::Builder::new().prefix(".capture-").tempdir_in(root).unwrap());
+        let path=work.path().join("capture.mkv");fs::write(&path,data).unwrap();
+        mgr.active_staging=Some(path);mgr.active_output=Some(root.join("aurora_clip_3_test.mp4"));
+        mgr.capture_dir=Some(work);*mgr.child.lock().unwrap()=Some(Capture::FrozenFixture);
+        mgr.state=RecordingState::Recording{started_unix_secs:1,app_id:Some(scope.app_id)};
+        let ticket=mgr.seal_manual_for_cover(scope).unwrap();mgr.observe_covered_scope(scope);
+        assert!(mgr.active_scope().is_none());assert!(mgr.running_scope().is_none());
+        assert_eq!(mgr.sealed_replay_duration_ms(scope,30),None);
+        assert!(mgr.save_sealed_recent_clip(scope,30).is_err());ticket
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn ui_w15_ordinary_cover_is_private_one_shot_and_privacy_retires_tickets(){
+        let tmp=tempfile::tempdir().unwrap();let mut m=manager(tmp.path());let root=tmp.path().join("recordings");
+        let a=scope(2,3,4,"DSI-1");let other=scope(9,3,4,"DSI-1");
+        for reason in ["discard","focus","account","exit","expired","empty"] {
+            let t=cover_fixture(&mut m,&a,&root,if reason=="empty"{b""}else{b"anonymous-data"});
+            assert_eq!(m.seal_manual_for_cover(&a),Ok(t));assert_eq!(m.sealed_manual_ticket(&a),Some(t));assert!(!m.discard_sealed_manual(&other,t));
+            assert!(m.save_sealed_manual(&a,t+1).is_err());assert!(m.published_asset(a.account,t).is_none());
+            match reason {
+                "discard"=>assert!(m.discard_sealed_manual(&a,t)),
+                "focus"=>m.observe_running_scope(None),
+                "account"=>m.observe_covered_scope(&other),
+                "exit"=>m.clear_sealed_replay(),
+                "expired"=>m.sealed_manual.as_mut().unwrap().expires=Instant::now(),
+                _=>{assert!(m.save_sealed_manual(&a,t).is_ok());
+                    m.wait_for_save_for_test(Duration::from_secs(2));assert!(m.save_receipt(&a,t).unwrap().result.is_err());}
+            }
+            assert!(m.save_sealed_manual(&a,t).is_err());assert!(m.published_asset(a.account,t).is_none());
+        }
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn ui_w15_manual_qam_stop_one_actual_mkv_receipt(){
+        use std::os::unix::fs::PermissionsExt;
+        let ffmpeg=find_executable_in_path("ffmpeg").expect("B4 needs ffmpeg");
+        assert!(find_executable_in_path("ffprobe").is_some(),"B4 needs ffprobe");
+        let tmp=tempfile::tempdir().unwrap();let raw=tmp.path().join("red.mkv");
+        assert!(media_command(&ffmpeg).args(["-nostdin","-v","error","-f","lavfi","-i",
+            "color=c=red:s=16x16:r=10:d=1","-an","-c:v","ffv1"]).arg(&raw).status().unwrap().success());
+        // Controlled remux failure only. Verification decodes genuine silent
+        // fixture bytes with the real ffmpeg; publication must return MKV.
+        let wrapper=tmp.path().join("synthetic-remux-failure");
+        fs::write(&wrapper,format!("#!/bin/sh\nfor a do if [ \"$a\" = -movflags ]; then exit 1; fi; done\nexec '{}' \"$@\"\n",
+            ffmpeg.display())).unwrap();
+        fs::set_permissions(&wrapper,fs::Permissions::from_mode(0o700)).unwrap();
+        let root=tmp.path().join("recordings");let a=scope(2,3,4,"DSI-1");let mut m=manager(tmp.path());
+        m.backend_override.as_mut().unwrap().ffmpeg=Some(wrapper);
+        let t=cover_fixture(&mut m,&a,&root,&fs::read(raw).unwrap());
+        let job=m.save_sealed_manual(&a,t).unwrap();
+        assert!(m.save_sealed_manual(&a,t).is_err());assert!(!m.discard_sealed_manual(&a,t));
+        m.wait_for_save_for_test(Duration::from_secs(18));
+        let asset=m.published_asset(a.account,job.job_id).expect("verified real output path");
+        assert_eq!(asset.container,RecordingAssetContainer::Matroska);assert!(!job.expected_path.exists());
+        assert_eq!(asset.path,job.expected_path.with_extension("mkv"));
+        assert_eq!(m.save_receipt(&a,t).unwrap().result.unwrap(),asset.path);
     }
     #[test]
     fn ui_w13_publication_permit_revoked_or_duplicate_never_executes(){

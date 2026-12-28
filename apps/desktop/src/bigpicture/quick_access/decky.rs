@@ -2319,6 +2319,7 @@ struct ReceiptTextEdit {
     keyboard: osk::OskState,
     input: osk::OskInput,
     physical_events: Vec<egui::Event>,
+    physical_preedit: bool,
     opened_frame: u64,
     painted: Option<u64>,
     cancel: bool,
@@ -2327,19 +2328,31 @@ struct ReceiptTextEdit {
 impl ReceiptTextEdit {
     fn new(target: ReceiptTextTarget, value: String, frame: u64) -> Self {
         let mut keyboard = osk::OskState::game_draft();
-        keyboard.allow_pinyin(target.field == ReceiptField::Name && i18n::language() == i18n::Lang::SimplifiedChinese);
+        keyboard.configure_private_field_pinyin(target.field == ReceiptField::Name,
+            i18n::language() == i18n::Lang::SimplifiedChinese);
         keyboard.sync_target(target.field.id().with((target.owner, target.view, target.receipt)), &value);
         Self {
-            target, value, keyboard, input: Default::default(), physical_events: Vec::new(),
+            target, value, keyboard, input: Default::default(), physical_events: Vec::new(), physical_preedit: false,
             opened_frame: frame, painted: None, cancel: false,
         }
     }
 
     fn physical(&mut self, ctx: &egui::Context) {
-        if self.physical_events.is_empty() {
+        let ordinary = self.target.field == ReceiptField::Name;
+        let events = std::mem::take(&mut self.physical_events);
+        if events.iter().any(|e| matches!(e, egui::Event::Ime(_))) {
+            self.keyboard.retire_for_physical_text();
+        }
+        let (events, preedit, claim) = receipt_physical_frame(events, ordinary, self.physical_preedit);
+        self.physical_preedit = preedit;
+        if claim {
+            // Prevent this IME/edit frame from also issuing R2 or a touch
+            // confirmation. A later isolated press may submit.
+            self.keyboard.reserve_physical_draft_frame(ctx);
+        }
+        if events.is_empty() {
             return;
         }
-        let events = std::mem::take(&mut self.physical_events);
         let outside = ctx.input_mut(|i| std::mem::replace(&mut i.events, events));
         let before = self.value.clone();
         let caret = self.keyboard.caret;
@@ -2347,7 +2360,7 @@ impl ReceiptTextEdit {
         // Cut and Copy were removed by the caller. Use the existing local editor
         // for scalar caret motion, select-all, literal paste and Pinyin.
         let (changed, _) = osk::edit_physical_segment(
-            &mut self.keyboard, &mut self.value, ctx, false, false, true, false,
+            &mut self.keyboard, &mut self.value, ctx, false, false, ordinary, false,
         );
         ctx.input_mut(|i| i.events = outside);
         if self.value.chars().count() > RECEIPT_TEXT_LIMIT
@@ -2381,6 +2394,7 @@ impl ReceiptTextEdit {
             ui.ctx().request_repaint();
             return None;
         }
+        self.keyboard.sync_prefs(ui.ctx());
         self.physical(ui.ctx());
         let input = std::mem::take(&mut self.input);
         for action in osk::draw_overlay(&mut self.keyboard, ui, theme, s, screen, now, t!("Done"), input) {
@@ -2401,18 +2415,49 @@ impl ReceiptTextEdit {
     }
 }
 
+fn receipt_physical_frame(
+    events: Vec<egui::Event>, ordinary: bool, pending: bool,
+) -> (Vec<egui::Event>, bool, bool) {
+    use egui::{Event, ImeEvent, Key};
+    let ime = events.iter().any(|e| matches!(e, Event::Ime(_)));
+    let mut active = ordinary && pending;
+    let mut claim = pending || ime;
+    let mut edits = Vec::new();
+    for event in events {
+        match event {
+            Event::Ime(ImeEvent::Enabled) => {}
+            Event::Ime(ImeEvent::Preedit(s)) if ordinary => { active = !s.is_empty(); }
+            Event::Ime(ImeEvent::Commit(s)) if ordinary => {
+                active = false;
+                if !s.is_empty() { edits.push(Event::Paste(s)); }
+            }
+            Event::Ime(ImeEvent::Disabled) => { active = false; }
+            Event::Ime(_) => {}
+            // A native backend can emit Text beside the same platform IME
+            // commit. The owned platform transaction wins, and protected
+            // fields (here numeric App ID) exclude it altogether.
+            Event::Text(_) | Event::Paste(_) if ime || active || pending => {}
+            Event::Text(_) | Event::Paste(_) => { claim = true; edits.push(event); }
+            Event::Key { key: Key::Enter, .. } => {}
+            Event::Key { pressed: true, .. } if ime || active || pending => {}
+            Event::Key { pressed: true, .. } => { claim = true; edits.push(event); }
+            _ => {}
+        }
+    }
+    (edits, active, claim)
+}
+
 // Suppress the non-typing QAM map, not real global Guide/Menu/QAM keys.
 // This also consumes text from a draft invalidated before the mapping stage.
 fn capture_receipt_text_keys(ctx: &egui::Context, draft: Option<&mut ReceiptTextEdit>) {
-    use egui::{Event, ImeEvent, Key};
+    use egui::{Event, Key};
     let events = ctx.input_mut(|i| {
         let mut events = Vec::new();
         i.events.retain(|event| {
             match event {
                 Event::Key { key: Key::F1 | Key::F2 | Key::Home, modifiers, .. } if modifiers.is_none() => return true,
-                Event::Ime(ImeEvent::Commit(text)) => events.push(Event::Text(text.clone())),
-                Event::Key { .. } | Event::Text(_) | Event::Paste(_) => events.push(event.clone()),
-                Event::Ime(_) | Event::Copy | Event::Cut => {}
+                Event::Ime(_) | Event::Key { .. } | Event::Text(_) | Event::Paste(_) => events.push(event.clone()),
+                Event::Copy | Event::Cut => {}
                 _ => return true,
             }
             false
@@ -4484,6 +4529,22 @@ mod tests {
                 assert_eq!(panel.receipts.issued[&69].appids, std::collections::BTreeSet::from([570]));
             }
         }
+    }
+
+    #[test]
+    fn w15_receipt_platform_commit_owns_physical_frame_once_and_excludes_numeric_fields() {
+        use egui::{Event, ImeEvent};
+        let same = || vec![
+            Event::Ime(ImeEvent::Preedit("ni".into())), Event::Text("你".into()),
+            Event::Ime(ImeEvent::Commit("你".into())),
+        ];
+        let (edits, pending, claim) = receipt_physical_frame(same(), true, true);
+        assert!(!pending && claim);
+        assert!(matches!(edits.as_slice(), [Event::Paste(units)] if units == "你"));
+        let (edits, pending, claim) = receipt_physical_frame(same(), false, false);
+        assert!(edits.is_empty() && !pending && claim);
+        assert!(receipt_physical_frame(Vec::new(), true, true).2,
+            "wait across a platform preedit frame instead of treating RT as Done");
     }
 
     #[test]

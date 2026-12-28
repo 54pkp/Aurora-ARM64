@@ -1245,11 +1245,16 @@ fn voice_bare_allowed(op: &VoiceOp) -> bool {
 }
 fn voice_session_allowed(scope: VoiceSessionScope, owner: SteamId, op: &VoiceOp) -> bool {
     owner != 0 && scope.account == owner && scope.epoch != 0
-        && matches!(op, VoiceOp::CallFriend(_) | VoiceOp::Accept(_) | VoiceOp::Decline(_) | VoiceOp::ListDevices | VoiceOp::SetSettings(_))
+        && match op {
+            VoiceOp::ChangeSettings { ticket, .. } => ticket.session == scope
+                && ticket.request != 0 && ticket.call.is_none_or(|call| call.session == scope),
+            VoiceOp::CallFriend(_) | VoiceOp::Accept(_) | VoiceOp::Decline(_) | VoiceOp::ListDevices => true,
+            _ => false,
+        }
 }
 fn voice_call_allowed(scope: VoiceCallScope, owner: SteamId, op: &VoiceOp) -> bool {
     owner != 0 && scope.session.account == owner && scope.session.epoch != 0
-        && scope.generation != 0 && matches!(op, VoiceOp::SetMuted(_) | VoiceOp::SetDeaf(_) | VoiceOp::SetPersonVolume(..) | VoiceOp::Leave)
+        && scope.generation != 0 && matches!(op, VoiceOp::SetMuted(true) | VoiceOp::GrantMicrophone { .. } | VoiceOp::SetDeaf(_) | VoiceOp::Leave)
 }
 
 // Every authenticated transport owns its actor and revocable sink. Never
@@ -1385,9 +1390,15 @@ mod j1_voice_routing_tests {
         assert!(voice_session_allowed(session, 7, &VoiceOp::CallFriend(9)));
         assert!(!voice_session_allowed(session, 8, &VoiceOp::CallFriend(9)));
         assert!(!voice_session_allowed(session, 7, &VoiceOp::SetMuted(false)));
-        assert!(voice_session_allowed(session, 7, &VoiceOp::SetSettings(Default::default())));
+        assert!(!voice_session_allowed(session, 7, &VoiceOp::SetSettings(Default::default())));
         assert!(voice_session_allowed(session, 7, &VoiceOp::ListDevices));
-        assert!(voice_call_allowed(call, 7, &VoiceOp::SetMuted(false)));
+        let ticket = model::voice::VoiceSettingsTicket { session, call: Some(call), revision: 1, request: 2 };
+        let change = model::voice::VoiceSettingsChange::Input(None);
+        assert!(voice_session_allowed(session, 7, &VoiceOp::ChangeSettings { ticket, change: change.clone() }));
+        assert!(!voice_session_allowed(VoiceSessionScope { epoch: 2, ..session }, 7, &VoiceOp::ChangeSettings { ticket, change }));
+        assert!(!voice_call_allowed(call, 7, &VoiceOp::SetMuted(false)));
+        assert!(voice_call_allowed(call, 7, &VoiceOp::GrantMicrophone { capture_revision: 1 }));
+        assert!(!voice_call_allowed(call, 8, &VoiceOp::GrantMicrophone { capture_revision: 1 }));
         assert!(!voice_call_allowed(call, 8, &VoiceOp::SetMuted(false)));
         assert!(!voice_call_allowed(call, 7, &VoiceOp::CallFriend(9)));
         // Actor/Machine compares the actual current epoch, generation and target.
@@ -3627,6 +3638,10 @@ enum CloudUpdate {
     Ready(crate::cloud::Target, cloud_policy::Permit, CloudGuard),
     Finished {
         generation: u64,
+        owner: SteamId,
+        login_epoch: u64,
+        read: u64,
+        applied_limit: Option<u64>,
         permit: cloud_policy::Permit,
         guard: CloudGuard,
         dir: std::path::PathBuf,
@@ -3816,6 +3831,8 @@ struct Online {
     cloud_runs: HashMap<AppId, crate::cloud::ownership::Run>,
     cloud_reviews: HashMap<AppId, crate::cloud::Review>,
     cloud_turn: u64,
+    cloud_pending_read: std::sync::atomic::AtomicU64,
+    cloud_report_read: u64,
     /// Install folders of games we started (for the upload after they close).
     launched_dirs: HashMap<AppId, std::path::PathBuf>,
     queue: std::collections::VecDeque<crate::download::InstallRequest>,
@@ -6095,6 +6112,8 @@ async fn online(
         launch_epoch: next_launch_epoch(),
         other_device_playing: None,
         cloud_turn: 0,
+        cloud_pending_read: std::sync::atomic::AtomicU64::new(0),
+        cloud_report_read: 0,
         launched_dirs: HashMap::new(),
         queue: Default::default(),
         frozen_dlc_seen: HashSet::new(),
@@ -6190,6 +6209,12 @@ async fn online(
     let mut stopping = HashMap::<AppId, u64>::new();
     // Installers, Workshop and shaders keep independent worker identities.
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<StepMessage<()>>();
+    #[cfg(not(windows))]
+    let (prefix_tx, mut prefix_rx) = mpsc::unbounded_channel::<(
+        crate::LaunchScope, std::path::PathBuf, crate::LaunchArgs,
+        launch::odin_helper::Setup, Result<launch::PrefixReadback, String>)>();
+    #[cfg(windows)]
+    let (_prefix_tx, mut prefix_rx) = mpsc::unbounded_channel::<()>();
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<StepMessage<Sink>>();
     let (sh_tx, mut sh_rx) = mpsc::unbounded_channel::<StepMessage<std::sync::Arc<std::sync::atomic::AtomicBool>>>();
     // Verifications that ended.
@@ -6365,53 +6390,55 @@ async fn online(
             // First launch in a new Proton prefix, no install script to
             // create it: set it up so our steamclient answers from the start.
             #[cfg(not(windows))]
-            let setup = app
-                .filter(|_| mode == Some(crate::LaunchMode::Aurora) && script.is_none() && !busy && !st.prefix_setups.attempted(app_id))
-                .and_then(|a| launch::prefix_setup(a, &install_dir));
-            #[cfg(windows)]
-            let setup: Option<std::process::Command> = None;
+            let setup = match app.filter(|_| mode == Some(crate::LaunchMode::Aurora) && script.is_none() && !busy) {
+                Some(app) => match launch::prefix_setup(app, &install_dir) {
+                    Ok(launch::PrefixPreparation::NotApplicable) => None,
+                    Ok(launch::PrefixPreparation::Ready(readback)) => {
+                        if let Err(error) = readback.recheck(app, &install_dir) {
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            preparations.finish(app_id);
+                            st.launch_failed(app_id, crate::LaunchPhase::Spawn, error.message().into(), sink);
+                            continue;
+                        }
+                        None
+                    }
+                    Ok(launch::PrefixPreparation::SetupRequired(initializer)) => Some(initializer),
+                    Err(error) => {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        preparations.finish(app_id);
+                        st.launch_failed(app_id, crate::LaunchPhase::Spawn, error.message().into(), sink);
+                        continue;
+                    }
+                },
+                None => None,
+            };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let queued = preparations.queued(app_id);
-            if let Some(mut cmd) = setup {
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if let Err(error) = crate::odin_uri::attach(app_id, &mut cmd, &[]) {
-                    st.launch_failed(app_id, crate::LaunchPhase::Spawn, error, sink);
-                    continue;
-                }
+            #[cfg(not(windows))]
+            if let Some(initializer) = setup {
+                let scope = st.launch_scope(app_id, crate::LaunchPhase::Spawn);
                 let Some(ticket) = st.prefix_setups.begin(app_id) else { continue };
                 sink(Event::InstallScript { app_id, step: Some("Proton setup".into()) });
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 preparations.wait_for_files(app_id, turn);
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                let sink = sink.clone();
-                let reply = StepReply::new(launch_tx.clone(), (turn, app_id, install_dir, args, (), None));
+                let tx = prefix_tx.clone();
                 tokio::task::spawn_blocking(move || {
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if let Err(error) = reply.check(&queued) {
-                        drop(ticket);
-                        reply.finish(Some(error));
-                        return;
-                    }
-                    let started = std::time::Instant::now();
-                    match launch::run_quietly(&mut cmd, Duration::from_secs(180)) {
-                        Ok(()) => tracing::info!("Proton prefix for {app_id} set up in {:.1}s", started.elapsed().as_secs_f32()),
-                        Err(e) => {
-                            tracing::warn!("Proton prefix setup for {app_id}: {e}");
-                            if launch::STANDALONE_ARM {
-                                // Leave the prefix intact. Never start a game
-                                // after a failed initialization on this path.
-                                drop(ticket);
-                                reply.finish(Some(e.message().into()));
-                                return;
-                            }
+                    // The lease is kept in the receipt until the actor checks
+                    // the exact launch scope, even if initialization fails.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        {
+                            if queued.upgrade().is_none() { return Err("Game launch cancelled.".into()); }
+                            args.check_selected_copy(app_id, &install_dir)?;
+                            if queued.upgrade().is_none() { return Err("Game launch cancelled.".into()); }
                         }
-                    }
-                    ticket.completed();
-                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    sink(Event::InstallScript { app_id, step: None });
-                    reply.finish(None);
+                        initializer.run(Duration::from_secs(180)).map_err(|e| e.message().into())
+                    })).unwrap_or_else(|_| Err("Proton prefix preparation did not finish.".into()));
+                    let _ = tx.send((scope, install_dir, args, ticket, result));
                 });
-            } else if let Some(p) = script {
+                continue;
+            }
+            if let Some(p) = script {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let ticket = if crate::installscript::odin_install::enabled() {
                     match crate::installscript::odin_install::reserve(app_id) {
@@ -8389,6 +8416,8 @@ async fn online(
                     st.apps_fresh = true;
                     st.pump(sink, &dl_tx);
                 }
+                // The complete current catalog can now resolve owned pending rows.
+                st.send_pending_saves(sink);
                 // Downloads that were running or queued when the app closed
                 // carry on (files already on disk are checked and kept).
                 if !st.downloads_restored {
@@ -8501,6 +8530,48 @@ async fn online(
                 sink(Event::DownloadFinished { app_id, result: result.map_err(crate::DownloadFinishError::from) });
                 st.pump(sink, &dl_tx);
                 st.save_downloads(sink);
+            }
+            Some(prefix) = prefix_rx.recv() => {
+                #[cfg(windows)]
+                let _ = prefix;
+                #[cfg(not(windows))]
+                {
+                    let (scope, dir, args, lease, result) = prefix;
+                    let app_id = scope.app_id;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        if !preparations.owns_files(app_id, scope.turn) { continue; }
+                        sink(Event::InstallScript { app_id, step: None });
+                        if !preparations.files_done(app_id, scope.turn) { continue; }
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    sink(Event::InstallScript { app_id, step: None });
+                    let current = scope == st.launch_scope(app_id, crate::LaunchPhase::Spawn)
+                        && scope.owner != 0 && scope.login_epoch != 0 && scope.turn != 0
+                        && !st.running.contains_key(&app_id) && !st.pending_play.contains(&app_id);
+                    if !current {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        preparations.finish(app_id);
+                        continue;
+                    }
+                    let checked = result.and_then(|readback| {
+                        let app = st.apps.get(&app_id).ok_or_else(|| "Game metadata changed during prefix setup.".to_string())?;
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        args.check_selected_copy(app_id, &dir)?;
+                        // This is the current actor's same-copy readback, not a
+                        // worker exit code or remembered AppID completion.
+                        readback.recheck(app, &dir).map_err(|error| error.message().into())
+                    });
+                    drop(lease);
+                    if let Err(reason) = checked {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        preparations.finish(app_id);
+                        st.launch_failed(app_id, crate::LaunchPhase::Spawn, reason, sink);
+                        continue;
+                    }
+                    // Re-enter the normal launch path, including Ready recheck.
+                    launch_now!(app_id, dir, args);
+                }
             }
             Some((_turn, app_id, dir, args, (), error)) = launch_rx.recv() => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -11505,6 +11576,19 @@ impl Online {
         sink(Event::GameStarted { app_id });
     }
 
+    fn action_ipc_layout(&self, app: AppId, token: &str, pid: u32)
+        -> Option<(u64, tokio::sync::MutexGuard<'_, crate::input_config::LaunchLayout>)> {
+        // Existing authenticated launch token plus actual tracked PID. No
+        // AppID-only authority, no old PID or preview document admission.
+        if self.me == 0 || self.launch_epoch == 0 || pid == 0 || token.is_empty()
+            || self.launch_tokens.get(&app).is_none_or(|t| t != token)
+            || self.running.get(&app).copied() != Some(pid) { return None; }
+        let (instance, live) = self.layout_authority.get(&app)?;
+        if *instance == 0 || !live.load(std::sync::atomic::Ordering::Acquire) { return None; }
+        let cache = self.launch_layouts.get(&app)?.try_lock().ok()?;
+        Some((*instance, cache))
+    }
+
     /// A request from a game running with our steamclient DLL.
     fn ipc_call(&mut self, call: crate::ipc::Call, _sink: &Sink, chat_sink: &Sink, reads: &mut achievement_reads::Reads) {
         use crate::ipc::protocol::{Reply, Request};
@@ -11961,6 +12045,24 @@ impl Online {
                     let _ = reply.send(response);
                 });
             }
+            Request::InputActionContext { revision } => {
+                let result = self.action_ipc_layout(app_id, &token, pid).and_then(|(instance, cache)| {
+                    cache.action_observation_context(me, self.launch_epoch, app_id, &token, instance, revision)
+                });
+                let response = match result {
+                    Some((instance, layout_sha256)) => Reply::InputActionContext { instance, layout_sha256 },
+                    None => Reply::Err { message: "Current action context is unavailable.".into() },
+                };
+                let _ = reply.send(response);
+            }
+            Request::InputActionObserved(observation) => {
+                let accepted = self.action_ipc_layout(app_id, &token, pid).is_some_and(|(instance, cache)| {
+                    cache.record_action_observation(me, self.launch_epoch, app_id, &token, instance, pid, &observation)
+                });
+                let _ = reply.send(if accepted { Reply::Ok } else {
+                    Reply::Err { message: "Action observation is no longer current.".into() }
+                });
+            }
             Request::InputLayoutApplied { revision } => {
                 if self.launch_tokens.get(&app_id) == Some(&token)
                     && let Some(mut cache) = self.launch_layouts.get(&app_id).and_then(|c| c.try_lock().ok())
@@ -12365,6 +12467,7 @@ fn qa_ipc_request_allowed(req: &crate::ipc::protocol::Request, app_id: AppId) ->
         | UgcSubscribe { .. } | UgcVote { .. } | UgcDownload { .. } | UgcCreateItem { .. }
         | UgcUpdateItem(_) | UgcDeleteItem { .. } | Inventory(_) | ItemDefs
         | PlayedWith { .. } | InputConfig | InputLayout { .. } | InputLayoutApplied { .. }
+        | InputActionContext { .. } | InputActionObserved(_)
         | GameInvite { .. } | Rendezvous { .. } => Err(DENIED),
     }
 }
@@ -12710,16 +12813,34 @@ impl Online {
     }
 
     fn send_pending_saves(&self, sink: &Sink) {
-        match offline::pending_for_ui(self.me) {
+        use crate::cloud::{CloudPendingKey, CloudPendingPublication, CloudPendingPublicationState as P};
+        // One synchronous actor read owns both halves. Begin and terminal
+        // share all four fields; no synthetic empty on failure.
+        let read = self.cloud_pending_read.load(std::sync::atomic::Ordering::Relaxed).checked_add(1);
+        let key = read.filter(|_| self.link == Link::Online && self.me != 0 && self.launch_epoch != 0)
+            .and_then(|read| Some(CloudPendingKey { owner: self.me, login_epoch: self.launch_epoch,
+                connection: self.generation.checked_add(1)?, read }));
+        if let Some(key) = key {
+            self.cloud_pending_read.store(key.read, std::sync::atomic::Ordering::Relaxed);
+            sink(Event::CloudPendingPaired(CloudPendingPublication { key, state: P::Loading }));
+        }
+        let state = match offline::pending_for_ui(self.me) {
             Ok((all, apps)) => {
+                let pending: std::collections::BTreeSet<_> = all.iter().copied().collect();
+                let owned: std::collections::BTreeSet<_> = apps.iter().copied().collect();
                 sink(Event::CloudPending(all));
                 sink(Event::CloudPendingOwned { owner: self.me, apps });
+                if self.apps_fresh && self.cache_gaps.is_empty()
+                    && pending == owned && pending.iter().all(|id| *id != 0 && self.apps.contains_key(id)) {
+                    P::Ready { pending, owned }
+                } else { P::Failed }
             }
             Err(reason) => {
-                sink(Event::CloudPendingOwned { owner: self.me, apps: Vec::new() });
                 sink(Event::Error(reason.into()));
+                P::Failed
             }
-        }
+        };
+        if let Some(key) = key { sink(Event::CloudPendingPaired(CloudPendingPublication { key, state })); }
     }
 
     /// Write the offline cache (only from live data).
@@ -12804,10 +12925,13 @@ impl Online {
             self.launch_receipt(app_id, crate::LaunchPhase::Cloud, crate::LaunchOutcome::Advanced, sink);
         }
         sink(Event::CloudSyncing { app_id });
+        self.cloud_report_read = self.cloud_report_read.wrapping_add(1).max(1);
+        let (owner, login_epoch, read) = (self.me, self.launch_epoch, self.cloud_report_read);
+        sink(Event::CloudQuotaReadStarted { owner, epoch: login_epoch, app_id, read });
         let (conn, tx, generation) = (self.conn.clone(), self.cloud_tx.clone(), self.generation);
         let progress_sink = sink.clone();
         tokio::spawn(async move {
-            use crate::cloud::{Mode, delete_if, sync_reviewed};
+            use crate::cloud::{Mode, delete_if, sync_reviewed_with_quota};
             let valid = || permit.valid();
             let started = valid() && choice.as_ref().is_none_or(|ticket| ticket.begin_io());
             if started && let Some(ticket) = &choice && ticket.origin().is_none() {
@@ -12823,32 +12947,33 @@ impl Online {
                 }
                 Ok(())
             };
-            let report = if !started || !valid() {
-                model::CloudReport { app_id, errors: vec![(String::new(), "Cloud operation not started or interrupted.".into())], ..Default::default() }
+            let (report, applied_limit) = if !started || !valid() {
+                (model::CloudReport { app_id, errors: vec![(String::new(), "Cloud operation not started or interrupted.".into())], ..Default::default() }, None)
             } else if let Err(error) = check_copy() {
-                model::CloudReport {
+                (model::CloudReport {
                     app_id, errors: vec![(String::new(), error)], ..Default::default()
-                }
+                }, None)
             } else {
                 match &work {
-                    CloudWork::Sync(mode, local, remote, _) => sync_reviewed(&conn, &target, *mode, local, remote, &valid, &mut review, &claim, false).await,
-                    CloudWork::Upload => sync_reviewed(&conn, &target, Mode::Upload, &[], &[], &valid, &mut review, &claim, true).await,
+                    CloudWork::Sync(mode, local, remote, _) => sync_reviewed_with_quota(&conn, &target, *mode, local, remote, &valid, &mut review, &claim, false).await,
+                    CloudWork::Upload => sync_reviewed_with_quota(&conn, &target, Mode::Upload, &[], &[], &valid, &mut review, &claim, true).await,
                     CloudWork::Delete(names) => {
                         let deleted = delete_if(&conn, &target, names, &valid).await;
-                        let mut report = if valid() {
-                            sync_reviewed(&conn, &target, Mode::Check, &[], &[], &valid, &mut review, &claim, false).await
+                        let (mut report, _) = if valid() {
+                            sync_reviewed_with_quota(&conn, &target, Mode::Check, &[], &[], &valid, &mut review, &claim, false).await
                         } else {
-                            model::CloudReport { app_id, ..Default::default() }
+                            (model::CloudReport { app_id, ..Default::default() }, None)
                         };
                         if let Err(e) = deleted {
                             report.errors.push((String::new(), format!("Couldn't delete from Steam Cloud: {e}")));
                         }
-                        report
+                        // Deletion is not a read-only capacity observation.
+                        (report, None)
                     }
                 }
             };
             let _ = tx.send(CloudUpdate::Finished {
-                generation, permit, guard, dir: target.install_dir, report, claim, review, work, then_launch, choice,
+                generation, owner, login_epoch, read, applied_limit, permit, guard, dir: target.install_dir, report, claim, review, work, then_launch, choice,
             });
         });
     }
@@ -12875,7 +13000,7 @@ impl Online {
 
     fn finish_cloud(&mut self, update: CloudUpdate, sink: &Sink) -> Option<(AppId, std::path::PathBuf, crate::LaunchArgs)> {
         use crate::cloud::Mode;
-        let CloudUpdate::Finished { generation, permit, guard, dir, mut report, claim, review, work, then_launch, choice } = update else {
+        let CloudUpdate::Finished { generation, owner, login_epoch, read, applied_limit, permit, guard, dir, mut report, claim, review, work, then_launch, choice } = update else {
             if let CloudUpdate::Ready(target, permit, guard) = update
                 && permit.valid() && self.cache_refresh.can_publish(self.link == Link::Online)
                 && !self.cloud_files_busy(target.app_id) && !self.cloud_reviews.contains_key(&target.app_id)
@@ -12887,9 +13012,9 @@ impl Online {
             }
             return None;
         };
-        if generation != self.generation || self.link != Link::Online {
-            return None;
-        }
+        if generation != self.generation || self.link != Link::Online || owner == 0
+            || owner != self.me || login_epoch != self.launch_epoch || read == 0
+        { return None; }
         let app_id = report.app_id;
         let current_choice = self.cloud_choices.get(&app_id).map(|(ticket, _)| ticket);
         if current_choice != choice.as_ref() { return None; }
@@ -12921,6 +13046,27 @@ impl Online {
         if changed {
             self.send_pending_saves(sink);
         }
+        // The accepted original report and continuation authorization must still
+        // match, even if a worker returned a successful scan after replacement.
+        let continuation_current = launch.as_ref().is_some_and(|args| {
+            permit.valid() && turn == Some(self.cloud_turn)
+                && !self.cloud_files_busy(app_id) && !self.verifying.contains_key(&app_id)
+                && !self.active.as_ref().is_some_and(|(id, _)| *id == app_id)
+                && self.cloud_target(app_id, &dir).is_some()
+                && self.apps.get(&app_id).is_some_and(|app| self.game_launch_mode(app, &dir, args)
+                    .is_ok_and(|mode| mode.uses_aurora_sync()))
+                && launch::safe_connect_args(&args.connect).is_ok()
+        });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let continuation_current = continuation_current && launch.as_ref().is_some_and(|args| args.check_selected_copy(app_id, &dir).is_ok());
+        let exact_choice = accepted.as_ref().is_none_or(|(ticket, scope)| {
+            ticket.owner() == self.me && ticket.epoch() == self.launch_epoch && ticket.app_id() == app_id
+                && scope.is_some_and(|s| s == self.launch_scope(app_id, crate::LaunchPhase::Cloud))
+                && matches!(&work, CloudWork::Sync(_, _, _, Some(key)) if ticket.exact_report(key))
+        });
+        if launch.is_some() && (!continuation_current || !exact_choice) {
+            report.errors.push((String::new(), "The original launch, installed copy or Steam Cloud permission changed.".into()));
+        }
         if let Some(current) = review.publish(&mut report) {
             self.cloud_reviews.insert(app_id, current);
         }
@@ -12933,14 +13079,18 @@ impl Online {
                 launch.clone().filter(|_| origin.is_some())));
             sink(Event::CloudReviewOrigin { owner: self.me, epoch: self.launch_epoch, app_id, report: key.clone(), origin });
         }
+        let limit = if matches!(&work, CloudWork::Sync(Mode::Check, ..))
+            && !failed && !changed_review && permit.valid() { applied_limit } else { None };
         sink(Event::CloudReport { report, held_launch: launch.clone().filter(|_| conflict && !failed) });
+        sink(Event::CloudQuotaReadFinished { owner, epoch: login_epoch, app_id, read, limit });
         if let Some(scope) = origin {
             sink(Event::LaunchScoped { scope, outcome: crate::LaunchOutcome::HeldCloudReview });
         }
         drop(guard);
         // Last current-holder check is at the actor continuation boundary, after I/O and lock release.
         // Successful revocation can never race with a subsequent launch.
-        let mut continue_launch = !failed && !conflict && !changed_review && permit.valid() && launch.is_some();
+        let mut continue_launch = !failed && !conflict && !changed_review && permit.valid()
+            && continuation_current && exact_choice && launch.is_some();
         if let Some((ticket, scope)) = accepted {
             if ticket.revoked() {
                 continue_launch = false;

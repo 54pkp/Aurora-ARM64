@@ -5799,60 +5799,268 @@ fn prefix_knows_client(app: &OwnedApp, install_dir: &Path) -> bool {
     user_reg.and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|r| user_reg_knows_client(&r, is64))
 }
 
-/// Before the first launch of an Aurora Proton game in a new prefix: run a
-/// quick prefix initializer with the bridge on (about 15 s, Steam not needed),
-/// which creates the prefix, writes `ActiveProcess\SteamClientDll{,64}`, and
-/// seeds a nonzero `ActiveProcess\ActiveUser` dword. Without it that first
-/// launch would keep the bridge, which finds no Steam: no online, and games
-/// that need Steam quit (Crab Game, Bloons TD 6, TUNIC). `None` when ready.
+
 #[cfg(not(windows))]
-pub(crate) fn prefix_setup(app: &OwnedApp, install_dir: &Path) -> Option<Command> {
-    match checked_prefix_setup(app, install_dir) {
-        Ok(setup) => setup,
-        Err(reason) => {
-            if crate::store::qa_play_active() {
-                tracing::warn!(app_id = app.app_id, %reason, "private prefix setup refused");
-            }
-            None
+pub(crate) use proton_preflight::PrepareFailure;
+
+#[cfg(not(windows))]
+pub(crate) enum PrefixPreparation {
+    NotApplicable,
+    Ready(PrefixReadback),
+    SetupRequired(PrefixInitializer),
+}
+
+#[cfg(not(windows))]
+struct PrefixCopy {
+    app_id: AppId,
+    install: odin_launch::PrefixNode,
+    exe: odin_launch::PrefixNode,
+    tool_key: String,
+    tool_template: Vec<String>,
+    tool_dir: odin_launch::PrefixNode,
+    tool_entry: odin_launch::PrefixNode,
+    steam_root: odin_launch::PrefixNode,
+    runtime: Option<odin_launch::PrefixNode>,
+    private: Option<PathBuf>,
+    data_path: PathBuf,
+    parent: odin_launch::PrefixNode,
+    manifest_path: Option<PathBuf>,
+    manifest: Option<odin_launch::PrefixNode>,
+    bitness: Option<bool>,
+}
+
+#[cfg(not(windows))]
+impl PrefixCopy {
+    fn check_sources(&self) -> Result<(), PrepareFailure> {
+        for pin in [&self.install, &self.exe, &self.tool_dir, &self.tool_entry, &self.steam_root, &self.parent]
+            .into_iter().chain(self.runtime.iter()).chain(self.manifest.iter()) {
+            pin.recheck()?;
         }
+        if self.manifest.is_none()
+            && let Some(path) = &self.manifest_path
+            && odin_launch::PrefixNode::optional(path, false)?.is_some()
+        {
+            return Err(PrepareFailure::ScopeChanged);
+        }
+        Ok(())
+    }
+
+    fn check_plan(&self, app: &OwnedApp, install: &Path) -> Result<(), PrepareFailure> {
+        if app.app_id != self.app_id {
+            return Err(PrepareFailure::ScopeChanged);
+        }
+        self.install.check(install)?;
+        let private = odin_launch::private_play_root(app.app_id).map_err(|_| PrepareFailure::ScopeChanged)?;
+        if private != self.private
+            || prefix_setup_data(install, app.app_id, private.as_deref())? != self.data_path {
+            return Err(PrepareFailure::ScopeChanged);
+        }
+        let plan = linux::plan(app, install).map_err(|_| PrepareFailure::ScopeChanged)?;
+        let (key, dir, (entry, template), runtime) = plan.prefix_tool().ok_or(PrepareFailure::ScopeChanged)?;
+        self.steam_root.check(plan.prefix_steam_root().ok_or(PrepareFailure::ScopeChanged)?)?;
+        if key != self.tool_key || template != self.tool_template || pe_is_64bit(&plan.exe(install)) != self.bitness {
+            return Err(PrepareFailure::ScopeChanged);
+        }
+        self.exe.check(&plan.exe(install))?;
+        self.tool_dir.check(dir)?;
+        self.tool_entry.check(&entry)?;
+        match (&self.runtime, runtime) {
+            (Some(pin), Some(path)) => pin.check(path)?,
+            (None, None) => (),
+            _ => return Err(PrepareFailure::ScopeChanged),
+        }
+        self.check_sources()
+    }
+
+    fn pfx_path(&self) -> PathBuf {
+        self.data_path.join("pfx")
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) struct PrefixReadback {
+    copy: PrefixCopy,
+    data: odin_launch::PrefixNode,
+    pfx: odin_launch::PrefixNode,
+    registered: odin_launch::ActiveRegistration,
+}
+
+#[cfg(not(windows))]
+impl PrefixReadback {
+    /// Blocking filesystem recheck of the original copy. The actor must still
+    /// bind this result to its current owner/login/App/turn before continuing.
+    pub(crate) fn recheck(&self, app: &OwnedApp, install: &Path) -> Result<(), PrepareFailure> {
+        self.copy.check_plan(app, install)?;
+        self.data.check(&self.copy.data_path)?;
+        let pfx_path = self.copy.pfx_path();
+        self.pfx.check(&pfx_path)?;
+        let current = odin_launch::registration(&self.pfx, &pfx_path, self.copy.bitness)?;
+        if current.as_ref() != Some(&self.registered) {
+            return Err(PrepareFailure::RegistrationUnverified);
+        }
+        self.data.recheck()?;
+        self.copy.check_sources()
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) struct PrefixInitializer {
+    command: Command,
+    copy: PrefixCopy,
+    data: odin_launch::PrefixNode,
+    existing_pfx: Option<odin_launch::PrefixNode>,
+}
+
+#[cfg(not(windows))]
+impl PrefixInitializer {
+    pub(crate) fn run(mut self, limit: Duration) -> Result<PrefixReadback, PrepareFailure> {
+        use odin_launch::PrefixNode;
+        self.copy.check_sources()?;
+        self.data.check(&self.copy.data_path)?;
+        let pfx_path = self.copy.pfx_path();
+        match &self.existing_pfx {
+            Some(pfx) => pfx.check(&pfx_path)?,
+            None if PrefixNode::optional(&pfx_path, true)?.is_some() => return Err(PrepareFailure::ScopeChanged),
+            None => (),
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        crate::odin_uri::attach(self.copy.app_id, &mut self.command, &[]).map_err(|_| PrepareFailure::ScopeChanged)?;
+        run_quietly(&mut self.command, limit).map_err(classify_prefix_exit)?;
+        // A successful helper is only evidence that a process exited with
+        // code 0. No continuation until real registration is read afterwards.
+        self.copy.check_sources()?;
+        self.data.check(&self.copy.data_path)?;
+        let fresh_pfx = self.existing_pfx.is_none();
+        let pfx = match self.existing_pfx {
+            Some(pfx) => { pfx.check(&pfx_path)?; pfx }
+            None => PrefixNode::optional(&pfx_path, true)?.ok_or(PrepareFailure::RegistrationUnverified)?,
+        };
+        if fresh_pfx && !pfx.below(&self.data) {
+            return Err(PrepareFailure::ScopeChanged);
+        }
+        let registered = odin_launch::registration(&pfx, &pfx_path, self.copy.bitness)?
+            .ok_or(PrepareFailure::RegistrationUnverified)?;
+        self.data.recheck()?;
+        self.copy.check_sources()?;
+        Ok(PrefixReadback { copy: self.copy, data: self.data, pfx, registered })
+    }
+}
+
+#[cfg(not(windows))]
+fn classify_prefix_exit(failure: odin_helper::Failure) -> PrepareFailure {
+    use std::os::unix::process::ExitStatusExt;
+    match failure {
+        odin_helper::Failure::Start(e) => PrepareFailure::from_io(&e),
+        odin_helper::Failure::Timeout(_) => PrepareFailure::TimedOut,
+        odin_helper::Failure::Cleanup(_) => PrepareFailure::CleanupUnverified,
+        odin_helper::Failure::Exited(s) => match (s.code(), s.signal()) {
+            (Some(code), _) => PrepareFailure::HelperExit(code),
+            (None, Some(signal)) => PrepareFailure::HelperSignal(signal),
+            _ => PrepareFailure::Unknown,
+        },
+        odin_helper::Failure::Command(_) => PrepareFailure::Unknown,
+    }
+}
+
+#[cfg(not(windows))]
+fn prefix_setup_data(install_dir: &Path, app_id: AppId, private: Option<&Path>) -> Result<PathBuf, PrepareFailure> {
+    if STANDALONE_ARM {
+        odin_launch::prefix_for_root(install_dir, app_id, private).map_err(|_| PrepareFailure::Unavailable)
+    } else {
+        local::compat::compat_data(install_dir, app_id).ok_or(PrepareFailure::Unavailable)
     }
 }
 
 #[cfg(not(windows))]
 fn prefix_setup_args() -> Vec<String> {
-    vec!["/c".into(), "reg add HKCU\\Software\\Valve\\Steam\\ActiveProcess /v ActiveUser /t REG_DWORD /d 1 /f >nul 2>&1 & exit /b 0".into()]
+    // Propagate the registry command's real status instead of forcing exit 0.
+    vec!["/c".into(), "reg add HKCU\\Software\\Valve\\Steam\\ActiveProcess /v ActiveUser /t REG_DWORD /d 1 /f >nul 2>&1".into()]
 }
 
+/// Read the current compatibility selection before deciding whether setup
+/// applies. Never turn a failed plan or unreadable prefix into NotApplicable.
 #[cfg(not(windows))]
-fn checked_prefix_setup(app: &OwnedApp, install_dir: &Path) -> Result<Option<Command>, String> {
-    let private = odin_launch::private_play_root(app.app_id)?;
-    if prefix_knows_client(app, install_dir) {
-        return Ok(None);
+pub(crate) fn prefix_setup(app: &OwnedApp, install_dir: &Path) -> Result<PrefixPreparation, PrepareFailure> {
+    use odin_launch::PrefixNode;
+    if app.app_id == 0 {
+        return Err(PrepareFailure::Unavailable);
     }
-    let plan = linux::plan(app, install_dir)?;
-    if !plan.uses_proton() {
-        return Ok(None);
+    let private = odin_launch::private_play_root(app.app_id).map_err(|_| PrepareFailure::ScopeChanged)?;
+    let plan = linux::plan(app, install_dir).map_err(|_| PrepareFailure::Unavailable)?;
+    let Some((tool_key, tool_dir, (tool_entry, tool_template), runtime)) = plan.prefix_tool() else {
+        return Ok(PrefixPreparation::NotApplicable);
+    };
+    let steam_root = plan.prefix_steam_root().ok_or(PrepareFailure::Unavailable)?;
+    let data_path = prefix_setup_data(install_dir, app.app_id, private.as_deref())?;
+    let pfx_path = data_path.join("pfx");
+    let outer_parent = data_path.parent().and_then(Path::parent).ok_or(PrepareFailure::Unavailable)?;
+    let manifest_path = (private.is_none() && STANDALONE_ARM)
+        .then(|| outer_parent.join(format!("appmanifest_{}.acf", app.app_id)));
+    let manifest = manifest_path.as_deref().map(|path| PrefixNode::optional(path, false)).transpose()?.flatten();
+    let exe = plan.exe(install_dir);
+    let copy = PrefixCopy {
+        app_id: app.app_id,
+        install: PrefixNode::read(install_dir, true)?,
+        exe: PrefixNode::read(&exe, false)?,
+        tool_key: tool_key.to_owned(),
+        tool_template,
+        tool_dir: PrefixNode::read(tool_dir, true)?,
+        tool_entry: PrefixNode::read(&tool_entry, false)?,
+        steam_root: PrefixNode::read(steam_root, true)?,
+        runtime: runtime.map(|p| PrefixNode::read(p, false)).transpose()?,
+        parent: PrefixNode::read(outer_parent, true)?,
+        private,
+        data_path,
+        manifest_path,
+        manifest,
+        bitness: pe_is_64bit(&exe),
+    };
+    let before = PrefixNode::optional(&copy.data_path, true)?;
+    let pfx = PrefixNode::optional(&pfx_path, true)?;
+    let registered = match &pfx {
+        Some(pin) => odin_launch::registration(pin, &pfx_path, copy.bitness)?,
+        None => None,
+    };
+    if let Some(registered) = registered {
+        let data = before.ok_or(PrepareFailure::ScopeChanged)?;
+        let pfx = pfx.ok_or(PrepareFailure::ScopeChanged)?;
+        data.recheck()?;
+        copy.check_sources()?;
+        return Ok(PrefixPreparation::Ready(PrefixReadback { copy, data, pfx, registered }));
     }
-    // Our DLLs, copied into the prefix as on a real launch. Stage the shim
-    // before touching the prefix so a missing/invalid ARM64 pair fails closed.
-    // Unlike the game path, this initializer is reached before command().
-    // Require the exact private ARM64 plan before the first shim/prefix write.
+    // Validate first, then use precisely that plan to stage its helper.
     #[cfg(target_os = "linux")]
-    if private.is_some() { plan.preflight(install_dir, "")?; plan.bind_private_arm64()?; }
-    let root = local::find_steam_root().ok_or(odin_launch::ROOT)?;
-    let shim = linux::client_shim(&root, app.app_id)?;
-    let mut cmd = plan.checked_in_prefix(
-        app,
-        install_dir,
-        "cmd",
-        &prefix_setup_args(),
-    )?;
-    cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", shim);
-    if let Some(private) = private {
-        linux::verify_private_shim_files(&private)?;
-        linux::verify_private_child(&cmd, &private, app.app_id, &private.join("tmp"))?;
+    if copy.private.is_some() {
+        plan.preflight(install_dir, "").map_err(|_| PrepareFailure::Unavailable)?;
+        plan.bind_private_arm64().map_err(|_| PrepareFailure::ScopeChanged)?;
     }
-    Ok(Some(cmd))
+    copy.check_plan(app, install_dir)?;
+    let shim = linux::client_shim(steam_root, app.app_id).map_err(|_| PrepareFailure::Unknown)?;
+    let args = prefix_setup_args();
+    let expected = plan.prefix_command_shape(&args).ok_or(PrepareFailure::ScopeChanged)?;
+    let mut command = plan.checked_prefix_command(app, install_dir, "cmd", &args)
+        .map_err(linux::PrefixCommandError::typed)?;
+    if command.get_program() != expected.get_program() || !command.get_args().eq(expected.get_args()) {
+        return Err(PrepareFailure::ScopeChanged);
+    }
+    copy.check_plan(app, install_dir)?;
+    let bound = command.get_envs().find(|(key, _)| *key == "STEAM_COMPAT_DATA_PATH")
+        .and_then(|(_, value)| value).map(Path::new);
+    if bound != Some(copy.data_path.as_path()) {
+        return Err(PrepareFailure::ScopeChanged);
+    }
+    command.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", shim);
+    if let Some(private) = &copy.private {
+        linux::verify_private_shim_files(private).map_err(|_| PrepareFailure::ScopeChanged)?;
+        linux::verify_private_child(&command, private, app.app_id, &private.join("tmp"))
+            .map_err(|_| PrepareFailure::ScopeChanged)?;
+    }
+    let data = match before {
+        Some(pin) => { pin.recheck()?; pin }
+        None => PrefixNode::read(&copy.data_path, true)?,
+    };
+    copy.check_sources()?;
+    Ok(PrefixPreparation::SetupRequired(PrefixInitializer { command, copy, data, existing_pfx: pfx }))
 }
 
 pub(crate) mod odin_helper;
@@ -5868,47 +6076,41 @@ pub(crate) fn run_quietly(cmd: &mut Command, limit: Duration) -> Result<(), odin
         return odin_helper::run(cmd, limit);
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    run_quietly_legacy(cmd, limit).map_err(odin_helper::Failure::Command)
+    run_quietly_legacy(cmd, limit)
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-fn run_quietly_legacy(cmd: &mut Command, limit: Duration) -> Result<(), String> {
+fn run_quietly_legacy(cmd: &mut Command, limit: Duration) -> Result<(), odin_helper::Failure> {
+    use odin_helper::Failure;
     use std::process::Stdio;
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(Failure::Start)?;
     let start = Instant::now();
     let failure = loop {
         match child.try_wait() {
             Ok(Some(s)) if s.success() => return Ok(()),
-            Ok(Some(s)) => return Err(format!("exited with {s}")),
+            Ok(Some(s)) => return Err(Failure::Exited(s)),
             Err(e) if e.kind() != std::io::ErrorKind::Interrupted => {
-                // A Unix ECHILD can mean that another waiter already reaped it.
-                // A recycled numeric pid must never be signalled as our child.
                 #[cfg(unix)]
                 if e.raw_os_error() == Some(libc::ECHILD) {
-                    return Err(format!("initializer is no longer waitable: {e}"));
+                    return Err(Failure::Cleanup("initializer is no longer waitable".into()));
                 }
-                break format!("could not poll initializer: {e}");
+                break Failure::Cleanup("could not poll initializer".into());
             }
             Ok(None) | Err(_) => {}
         }
         let remaining = limit.saturating_sub(start.elapsed());
         if remaining.is_zero() {
-            break format!("initializer exceeded {}s", limit.as_secs());
+            break Failure::Timeout(limit.as_secs());
         }
         std::thread::sleep(remaining.min(Duration::from_millis(200)));
     };
-    // A failed poll does not imply that this direct child has exited.
-    // Only its owned handle is used; never clean up by executable name.
-    if let Err(stop) = child.kill() {
-        // It may have exited between poll and termination. Reap if already
-        // finished, but do not block forever if an alive child cannot be stopped.
+    if child.kill().is_err() {
         return match child.try_wait() {
             Ok(Some(_)) => Err(failure),
-            Ok(None) => Err(format!("{failure}; initializer still running; could not stop it: {stop}")),
-            Err(e) => Err(format!("{failure}; could not stop initializer: {stop}; could not verify exit: {e}")),
+            _ => Err(Failure::Cleanup("could not stop or verify initializer exit".into())),
         };
     }
-    child.wait().map_err(|e| format!("{failure}; could not reap initializer: {e}"))?;
+    child.wait().map_err(|_| Failure::Cleanup("could not reap initializer".into()))?;
     Err(failure)
 }
 
@@ -6029,6 +6231,36 @@ mod linux {
     use model::{LaunchOption, OwnedApp};
     use std::path::{Path, PathBuf};
     use std::process::Command;
+
+    pub(super) enum PrefixCommandError {
+        Gate(String),
+        Io(std::io::Error, &'static str),
+    }
+
+    impl From<String> for PrefixCommandError {
+        fn from(message: String) -> Self { Self::Gate(message) }
+    }
+
+    impl From<&'static str> for PrefixCommandError {
+        fn from(message: &'static str) -> Self { Self::Gate(message.into()) }
+    }
+
+    impl PrefixCommandError {
+        pub(super) fn typed(self) -> super::PrepareFailure {
+            // Only the I/O source carries OS errno, not the message text.
+            match self {
+                Self::Io(error, _) => super::PrepareFailure::from_io(&error),
+                Self::Gate(_) => super::PrepareFailure::Unavailable,
+            }
+        }
+
+        fn original_message(self) -> String {
+            match self {
+                Self::Gate(message) => message,
+                Self::Io(_, message) => message.into(),
+            }
+        }
+    }
 
     /// How a game starts here: its executable, and the Proton to run it
     /// with when it's a Windows program.
@@ -7168,6 +7400,20 @@ mod linux {
             self.tool.is_some()
         }
 
+        pub(super) fn prefix_steam_root(&self) -> Option<&Path> {
+            self.steam_root.as_deref()
+        }
+
+        pub(super) fn prefix_tool(&self) -> Option<(&str, &Path, (PathBuf, Vec<String>), Option<&Path>)> {
+            let tool = self.tool.as_ref()?;
+            let recipe = tool.commandline().unwrap_or_else(|| (tool.script(), Vec::new()));
+            Some((&tool.name, &tool.dir, recipe, self.runtime.as_deref()))
+        }
+
+        pub(super) fn prefix_command_shape(&self, args: &[String]) -> Option<Command> {
+            Some(super::build_compat_tool_command(self.tool.as_ref()?, self.runtime.as_deref(), "waitforexitandrun", "cmd", args))
+        }
+
         /// Run read-only Proton/Wine preflight validation before prefix creation
         /// or process spawn so corrupt/missing tools surface an actionable error.
         pub fn preflight(
@@ -7204,6 +7450,10 @@ mod linux {
         /// A pending installer can outlive a removable library or runtime.
         /// Re-check before the first write and never change the selected tool.
         fn prepare_prefix(&self, tool: &CompatTool, app: &OwnedApp, install_dir: &Path) -> Result<(PathBuf, Option<PathBuf>), String> {
+            self.prepare_prefix_checked(tool, app, install_dir).map_err(PrefixCommandError::original_message)
+        }
+
+        fn prepare_prefix_checked(&self, tool: &CompatTool, app: &OwnedApp, install_dir: &Path) -> Result<(PathBuf, Option<PathBuf>), PrefixCommandError> {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             super::wine_version::validate_plan(app.app_id, Some(tool), self.runtime.as_deref())?;
             if super::STANDALONE_ARM {
@@ -7224,15 +7474,20 @@ mod linux {
                     private_client_shim(root)?;
                     #[cfg(target_os = "linux")]
                     self.bind_private_arm64()?;
-                    make_private_dir(&data)?;
+                    use std::os::unix::fs::DirBuilderExt;
+                    match std::fs::DirBuilder::new().mode(0o700).create(&data) {
+                        Ok(()) => (),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                        Err(e) => return Err(PrefixCommandError::Io(e, odin_launch::PREFIX)),
+                    }
                     odin_launch::private_entry(root, &data, true, false)?;
                 } else {
-                    std::fs::create_dir_all(&data).map_err(|_| odin_launch::PREFIX)?;
+                    std::fs::create_dir_all(&data).map_err(|e| PrefixCommandError::Io(e, odin_launch::PREFIX))?;
                 }
                 return Ok((data, private));
             }
-            let data = compat::compat_data(install_dir, app.app_id).unwrap_or_else(|| install_dir.join("compatdata"));
-            let _ = std::fs::create_dir_all(&data);
+            let data = compat::compat_data(install_dir, app.app_id).ok_or(odin_launch::PREFIX)?;
+            std::fs::create_dir_all(&data).map_err(|e| PrefixCommandError::Io(e, odin_launch::PREFIX))?;
             Ok((data, None))
         }
 
@@ -7247,9 +7502,13 @@ mod linux {
         }
 
         pub(super) fn checked_in_prefix(&self, app: &OwnedApp, install_dir: &Path, program: &str, args: &[String]) -> Result<Command, String> {
+            self.checked_prefix_command(app, install_dir, program, args).map_err(PrefixCommandError::original_message)
+        }
+
+        pub(super) fn checked_prefix_command(&self, app: &OwnedApp, install_dir: &Path, program: &str, args: &[String]) -> Result<Command, PrefixCommandError> {
             let tool = self.tool.as_ref().ok_or("not a Proton game")?;
             let root = self.steam_root.clone().unwrap_or_default();
-            let (data, private) = self.prepare_prefix(tool, app, install_dir)?;
+            let (data, private) = self.prepare_prefix_checked(tool, app, install_dir)?;
             let mut cmd = super::build_compat_tool_command(
                 tool,
                 self.runtime.as_deref(),

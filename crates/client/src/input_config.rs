@@ -121,6 +121,72 @@ pub struct ActionSetSummary {
     pub bindings: Vec<(String, String, Vec<String>)>,
 }
 
+/// Actual Steam Input API state after a game call. This is not an editor
+/// selection, a layout document acknowledgement or a virtual pad sample.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedInputActionSet {
+    pub set: Option<String>,
+    pub layers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputActionReadout {
+    pub native: Option<ObservedInputActionSet>,
+    pub legacy: Option<ObservedInputActionSet>,
+    pub virtual_output_verified: bool,
+}
+
+impl ActionSetSummary {
+    /// Only the exact live foreground launch, document and controller
+    /// generation can contribute to the applied runtime layer.
+    pub fn input_action_readout(app: AppId, account: u32, revision: u64, digest: &str,
+        device: u32) -> Option<InputActionReadout> {
+        if !crate::pads::action_input_device_is_current(device) { return None; }
+        let runtime = action_runtime().lock().unwrap_or_else(|e| e.into_inner());
+        let current = foreground_current(&runtime, app, Instant::now())?;
+        if current.proof.account != account || current.proof.revision != revision
+            || current.proof.digest != digest { return None; }
+        let summarize = |entry: &RuntimeActionReceipt| {
+            use crate::ipc::protocol::InputActionApi;
+            (entry.launch.ptr_eq(&Arc::downgrade(&current.launch))
+                && entry.active_epoch == current.active_epoch
+                && fresh(entry.at, Instant::now(), Duration::from_secs(2))
+                && entry.observation.instance == current.launch.key.instance
+                && entry.observation.revision == revision
+                && entry.observation.layout_sha256 == digest
+                && match entry.observation.api {
+                    InputActionApi::Native => true,
+                    InputActionApi::Legacy { slot, connection } =>
+                        crate::pads::action_input_legacy_route_is_current(device, slot, connection),
+                })
+                .then(|| ObservedInputActionSet {
+                    set: entry.observation.set.clone(),
+                    layers: entry.observation.layers.clone(),
+                })
+        };
+        let native = runtime.native.get(&device).and_then(summarize);
+        let legacy = runtime.legacy.get(&device).and_then(summarize);
+        let virtual_output_verified = runtime.virtual_write.as_ref().is_some_and(|entry| {
+            entry.generation == device && entry.launch.ptr_eq(&Arc::downgrade(&current.launch))
+                && entry.active_epoch == current.active_epoch && fresh(entry.at, Instant::now(), SDL_READY_MAX_AGE)
+                && runtime.foreground.as_ref().and_then(|fg| fg.sdl_ready.as_ref())
+                    .is_some_and(|sdl| sdl.identity == entry.identity && fresh(sdl.at, Instant::now(), SDL_READY_MAX_AGE))
+        });
+        Some(InputActionReadout { native, legacy, virtual_output_verified })
+    }
+
+    pub fn input_action_device_generation(device_id: &str) -> Option<u32> {
+        crate::pads::action_input_device_generation(device_id)
+    }
+}
+
+struct RuntimeActionReceipt {
+    launch: Weak<StagedActionLaunch>,
+    active_epoch: u64,
+    at: Instant,
+    pid: u32,
+    observation: crate::ipc::protocol::InputActionObservation,
+}
 
 /// SHA-256 over canonical parsed layout, matching the editor's prior SHA256
 /// field. Kept here because this crate has no sha2 dependency; use standard
@@ -220,6 +286,9 @@ struct ForegroundPublication {
 struct ActionRuntime {
     latest: HashMap<AppId,Weak<StagedActionLaunch>>,
     foreground:Option<ForegroundPublication>,
+    native: HashMap<u32, RuntimeActionReceipt>,
+    legacy: HashMap<u32, RuntimeActionReceipt>,
+    virtual_write: Option<VirtualActionWrite>,
 }
 static ACTION_RUNTIME: OnceLock<Mutex<ActionRuntime>> = OnceLock::new();
 static ACTIVE_ACTIVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -514,6 +583,59 @@ impl LaunchLayout {
         Some((proof.revision,proof.digest.clone()))
     }
 
+    pub(crate) fn action_observation_context(&self, owner: u64, login_epoch: u64,
+        app: AppId, token: &str, instance: u64, revision: u64) -> Option<(u64, String)> {
+        let key = ActionLaunchKey::new(owner, login_epoch, app, token, instance)?;
+        let launch = self.action_launch.as_ref()?;
+        let proof = self.candidate()?;
+        if launch.key != key || !launch.proof.ptr_eq(&Arc::downgrade(proof))
+            || proof.revision != revision || !launch.layout_ack.load(Acquire) { return None; }
+        let runtime = action_runtime().lock().unwrap_or_else(|e| e.into_inner());
+        latest_launch(&runtime, launch).then(|| (instance, proof.digest.clone()))
+    }
+
+    /// The session supplies the authenticated actor, not a PID claimed by the
+    /// wire message. Never infer a legacy or virtual output from a native call.
+    pub(crate) fn record_action_observation(&self, owner: u64, login_epoch: u64,
+        app: AppId, token: &str, instance: u64, pid: u32,
+        observation: &crate::ipc::protocol::InputActionObservation) -> bool {
+        use crate::ipc::protocol::InputActionApi;
+        let current_route = match observation.api {
+            InputActionApi::Native => crate::pads::action_input_device_is_current(observation.device),
+            InputActionApi::Legacy { slot, connection } =>
+                crate::pads::action_input_legacy_route_is_current(observation.device, slot, connection),
+        };
+        if pid == 0 || !current_route || !observation.well_formed()
+            || instance != observation.instance
+            || self.action_observation_context(owner, login_epoch, app, token, instance, observation.revision)
+                .is_none_or(|(_, digest)| digest != observation.layout_sha256) { return false; }
+        let Some(launch) = self.action_launch.as_ref() else { return false; };
+        let Some(proof) = self.candidate() else { return false; };
+        let unique = |name: &str, layer| proof.sets.iter().filter(|item|
+            item.is_layer == layer && item.name.eq_ignore_ascii_case(name)).count() == 1;
+        if observation.set.as_deref().is_some_and(|name| !unique(name, false))
+            || (observation.set.is_none() && !observation.layers.is_empty())
+            || observation.layers.iter().any(|name| !unique(name, true)) { return false; }
+        let mut runtime = action_runtime().lock().unwrap_or_else(|e| e.into_inner());
+        if !latest_launch(&runtime, launch) || selection(app) != (proof.revision, proof.choice.clone()) { return false; }
+        let weak = Arc::downgrade(launch);
+        let receipts = match observation.api {
+            InputActionApi::Native => &mut runtime.native,
+            InputActionApi::Legacy { .. } => &mut runtime.legacy,
+        };
+        if receipts.get(&observation.device).is_some_and(|old|
+            old.launch.ptr_eq(&weak) && (old.pid != pid || old.observation.sequence >= observation.sequence)) {
+            return false;
+        }
+        receipts.retain(|_, old| old.launch.upgrade().is_some_and(|old| old.live.load(Acquire)));
+        if receipts.len() >= 16 && !receipts.contains_key(&observation.device) { return false; }
+        receipts.insert(observation.device, RuntimeActionReceipt {
+            launch: weak, active_epoch: ACTIVE_ACTIVATION.load(Acquire), at: Instant::now(),
+            pid, observation: observation.clone(),
+        });
+        true
+    }
+
     /// Called only by the authenticated session after resolving the cache and
     /// rechecking its current full owner, login generation, launch token and
     /// independently identified instance. Staging alone grants no activity.
@@ -605,6 +727,8 @@ impl LaunchLayout {
         if runtime.latest.get(&launch.key.app).is_some_and(|old|old.ptr_eq(&weak)){
             runtime.latest.remove(&launch.key.app);
         }
+        runtime.native.retain(|_, entry| !entry.launch.ptr_eq(&weak));
+        runtime.legacy.retain(|_, entry| !entry.launch.ptr_eq(&weak));
         if runtime.foreground.as_ref().is_some_and(|fg|fg.launch.ptr_eq(&weak)){runtime.foreground=None;}
     }
 
@@ -1628,7 +1752,39 @@ fn active_game_controller_config_scoped(current:&CurrentAction,identity: &serde_
 pub(crate) enum ScopedActionSet {
     Legacy,
     Unavailable,
-    Ready(GameControllerRuntimeConfig),
+    Ready(GameControllerRuntimeConfig, VirtualActionStamp),
+}
+
+pub(crate) struct VirtualActionStamp {
+    current: CurrentAction,
+    identity: serde_json::Value,
+}
+
+struct VirtualActionWrite {
+    launch: Weak<StagedActionLaunch>,
+    active_epoch: u64,
+    generation: u32,
+    identity: serde_json::Value,
+    at: Instant,
+}
+
+impl VirtualActionStamp {
+    /// Report only the actual scoped R5 kernel emission. It says nothing about
+    /// whether a game subsequently consumed the corresponding pad event.
+    pub(crate) fn record_kernel_write(&self, generation: u32, connection: &str) {
+        if generation == 0 || self.identity.get("device").and_then(|d| d.get("id"))
+            .and_then(serde_json::Value::as_str) != Some(connection) { return; }
+        let mut runtime = action_runtime().lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if foreground_current(&runtime, self.current.proof.app, now)
+            .is_none_or(|next| !same_publication(&next, &self.current))
+            || runtime.foreground.as_ref().and_then(|fg| fg.sdl_ready.as_ref())
+                .is_none_or(|sdl| sdl.identity != self.identity || !fresh(sdl.at, now, SDL_READY_MAX_AGE)) { return; }
+        runtime.virtual_write = Some(VirtualActionWrite {
+            launch: Arc::downgrade(&self.current.launch), active_epoch: self.current.active_epoch,
+            generation, identity: self.identity.clone(), at: now,
+        });
+    }
 }
 
 fn valid_sdl_device(device:&serde_json::Value)->bool{
@@ -1664,10 +1820,10 @@ pub(crate) fn runtime_action_set_for_device(app: AppId, device: Option<&serde_js
         // records that scoped handoff *only*, not a generated event or a
         // native/legacy/virtual receiver activation.
         if !note_sdl_ready(&current,&identity){return None;}
-        Some(config)
+        Some((config, VirtualActionStamp { current, identity }))
     })();
     match result{
-        Some(config)=>ScopedActionSet::Ready(config),
+        Some((config, stamp))=>ScopedActionSet::Ready(config, stamp),
         None=>{clear_sdl_receipt(app);ScopedActionSet::Unavailable}
     }
 }

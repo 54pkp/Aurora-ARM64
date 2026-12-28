@@ -1869,6 +1869,8 @@ fn restore_game_focus(
 /// An unverified or ambiguous scene must not issue a focus command.
 #[cfg(target_os = "linux")]
 pub(crate) fn restore_game_focus_via_sway(app_id: Option<u32>) -> bool {
+    // Focus restoration is not a gyro grant. Retire the old target before leaving the menu.
+    super::game_input::revoke();
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 

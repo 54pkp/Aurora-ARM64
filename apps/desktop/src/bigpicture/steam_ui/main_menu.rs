@@ -54,6 +54,8 @@ pub(crate) enum MainMenuTarget {
     Guides(AppId),
     Notes(AppId),
     GameRecording(AppId),
+    SaveRecentRecording(crate::app::client_lifecycle::RecordingIdentity, std::time::Instant),
+    RecordingMedia(crate::app::client_lifecycle::RecordingIdentity),
     GameDetails(AppId),
     SwitchWindows(AppId),
     ExitGame(AppId),
@@ -84,8 +86,17 @@ pub(crate) struct MainMenuRunningGame {
     pub in_game: bool,
     pub notes_available: bool,
     pub recording_available: bool,
+    pub recording: Option<RunningRecording>,
     /// Set only when the host can revalidate an owned alternate window.
     pub can_switch_windows: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RunningRecording {
+    pub launch: crate::app::client_lifecycle::RecordingIdentity,
+    pub sealed_ticket: Option<std::time::Instant>,
+    pub savable_ms: Option<u64>,
+    pub recent: Option<crate::app::client_lifecycle::RecentRecordingState>,
 }
 
 /// Read-only presentation model built by `menu.rs::build_main_menu_model`.
@@ -293,11 +304,15 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
 pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<MainMenuRow> {
     use MainMenuTarget as Target;
     let id = running.app_id;
-    let mut rows = Vec::with_capacity(9);
+    let mut rows = Vec::with_capacity(11);
     let mut add = |key: &str, icon: &'static str, label: &str, target, danger| {
+        let id = match target {
+            Target::SaveRecentRecording(launch, ticket) => main_menu_item_id(key).with((launch, ticket)),
+            Target::RecordingMedia(launch) => main_menu_item_id(key).with(launch),
+            _ => main_menu_item_id(key),
+        };
         rows.push(MainMenuRow {
-            id: main_menu_item_id(key), icon, label: label.to_owned(),
-            end_mark: "", active_route: false, danger, target,
+            id, icon, label: label.to_owned(), end_mark: "", active_route: false, danger, target,
         });
     };
     // Outside the in-game surface, Leave would exit Big Picture, not resume.
@@ -311,7 +326,25 @@ pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<Main
         add("running-notes", icons::NOTE, t!("Notes"), Target::Notes(id), false);
     }
     if running.recording_available {
-        add("running-recording", icons::CAMERA, t!("Game Recording"), Target::GameRecording(id), false);
+        use crate::app::client_lifecycle::RecentRecordingState as Recent;
+        let label = match running.recording.and_then(|recording| recording.recent) {
+            Some(Recent::Saving) => t!("Game Recording: Saving clip…").to_owned(),
+            Some(Recent::Saved { duration_ms }) => t!("Game Recording: Clip saved ({seconds}s)", seconds = format!("{:.1}", duration_ms as f64 / 1000.0)).to_owned(),
+            Some(Recent::Failed) => t!("Game Recording: Unable to save clip").to_owned(),
+            None => t!("Game Recording").to_owned(),
+        };
+        add("running-recording", icons::CAMERA, &label, Target::GameRecording(id), false);
+        if let Some(recording) = running.recording {
+            if let (Some(ticket), Some(ms)) = (recording.sealed_ticket, recording.savable_ms) {
+                let seconds = format!("{:.1}", ms as f64 / 1000.0);
+                let label = t!("Save last {seconds}s", seconds = seconds);
+                add("running-save-replay", icons::CAMERA, &label, Target::SaveRecentRecording(recording.launch, ticket), false);
+            }
+            #[cfg(target_os = "linux")]
+            if matches!(recording.recent, Some(Recent::Saved { .. })) {
+                add("running-recording-media", icons::CAMERA, t!("Open recordings in Media"), Target::RecordingMedia(recording.launch), false);
+            }
+        }
     }
     add("game", icons::INFO, t!("View game details"), Target::GameDetails(id), false);
     if running.can_switch_windows {
@@ -370,7 +403,11 @@ fn paint_menu_row(
         let primary = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
         let down = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
         let visible = active && primitives::selection_row_visible(rect, clip.intersect(ui.clip_rect()));
-        let pointer_id = ui.id().with((row.id, owner_game));
+        let pointer_id = match row.target {
+            MainMenuTarget::SaveRecentRecording(launch, ticket) => ui.id().with((row.id, owner_game, launch, ticket)),
+            MainMenuTarget::RecordingMedia(launch) => ui.id().with((row.id, owner_game, launch)),
+            _ => ui.id().with((row.id, owner_game)),
+        };
         let (pointer_ok, _) = primitives::visible_selection_pointer(ui, pointer_id, rect,
             clip.intersect(ui.clip_rect()), visible, primary, down);
         // Generic item still registers invisible rows so D-pad can navigate there;
@@ -736,6 +773,7 @@ mod tests {
                 in_game: true,
                 notes_available: false,
                 recording_available: false,
+                recording: None,
                 can_switch_windows: false,
             }),
             ..idle.clone()
@@ -926,7 +964,7 @@ mod tests {
     fn w29_long_running_title_stays_on_one_line_before_the_caret() {
         let running = MainMenuRunningGame {
             app_id: 440, name: "正在运行的超长游戏名称".repeat(32), icon_uri: None,
-            in_game: true, notes_available: false, recording_available: false, can_switch_windows: false,
+            in_game: true, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
         };
         let entry = running_game_entry(&running, false);
         let ctx = egui::Context::default();
@@ -959,7 +997,7 @@ mod tests {
         let app = 440;
         let mut running = MainMenuRunningGame {
             app_id: app, name: "Team Fortress 2".to_owned(), icon_uri: None,
-            in_game: true, notes_available: true, recording_available: true, can_switch_windows: false,
+            in_game: true, notes_available: true, recording_available: true, recording: None, can_switch_windows: false,
         };
         let normal = [
             Target::ResumeGame, Target::ControllerSettings(app), Target::Achievements(app),

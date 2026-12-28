@@ -1401,9 +1401,10 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let support = signed_in && (f.app.state.notifications.as_ref().is_some_and(|ns|
         ns.items.iter().any(|n| !n.read && n.kind == 11 && n.ticket.is_some()))
         || f.app.state.profiles.get(&owner).is_some_and(|p| p.steam_id == owner && p.vac_banned));
-    let voice_link = (!f.app.demo).then(|| super::voice_header_link(&f.app.state)).flatten();
-    // Do not use a stale group membership as an actual local call. The
-    // authenticated voice session and call generation determine the badge.
+    let voice = if f.app.demo { super::VoiceProjection::default() }
+        else { super::voice_projection(&f.app.state) };
+    let voice_link = voice.header_link();
+    // A cached room membership is not a current voice receipt.
     let party = voice_link.is_some();
     // Odin only has a manual updater; do not translate "not checked" or ordinary
     // game/plugin downloads into a client update. A measured critical alert is real.
@@ -1420,6 +1421,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     if shell_label.is_none()&&!f.app.demo {
         shell_label=bp.sys_status.header_radio_notice();
     }
+    if shell_label.is_none()&&!f.app.demo {shell_label=voice.label();}
     let frame_ctx = ui.ctx().clone();
     let frame_time = f.now;
     let frame_layout = |page: &Page, group| {

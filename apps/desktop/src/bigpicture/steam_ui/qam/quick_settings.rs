@@ -188,6 +188,107 @@ pub(crate) struct QuickSettingsAvailability {
     pub auto_scale_disabled: Option<&'static str>,
 }
 
+/// An input lease describes what was actually drawn, not what the worker's
+/// current default might become while this contact remains down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct QuickSettingsDragScope {
+    pub account: u64,
+    pub login: u64,
+    pub launch_epoch: u64,
+    pub game: Option<u32>,
+    pub launch_revision: u64,
+    pub drawer: u64,
+    pub visit: u64,
+    pub page_visit: u64,
+    pub configure: Option<u64>,
+    pub viewport: egui::ViewportId,
+    pub pixels_per_point: u32,
+    pub bounds: Rect,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct QuickSettingsDragTargets {
+    pub scope: Option<QuickSettingsDragScope>,
+    pub brightness: Option<u64>,
+    pub volume: Option<u64>,
+    pub microphone: Option<u64>,
+}
+
+/// Retain exact typed endpoint equality without exposing a worker's private
+/// endpoint type or putting identifying strings into focus ids or diagnostics.
+pub(crate) fn observe_qam_endpoint<T: Clone + PartialEq + Send + Sync + 'static>(
+    ctx: &egui::Context, row: &'static str, current: Option<&T>,
+) -> Option<u64> {
+    let id = Id::new(("qam-live-target", row));
+    ctx.data_mut(|data| {
+        let (previous, generation) = data.get_temp::<(Option<T>, u64)>(id).unwrap_or((None, 0));
+        let changed = previous.as_ref() != current;
+        let generation = if changed {
+            match generation.checked_add(1) {
+                Some(next) => next,
+                None => {
+                    data.insert_temp(id, (None::<T>, generation));
+                    return None;
+                }
+            }
+        } else { generation };
+        if changed { data.insert_temp(id, (current.cloned(), generation)); }
+        current.map(|_| generation).filter(|g| *g != 0)
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum QamContact {
+    Mouse,
+    Touch(egui::TouchDeviceId, egui::TouchId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct QamLevelDrag {
+    row: Id,
+    endpoint: u64,
+    scope: QuickSettingsDragScope,
+    target: Rect,
+    contact: QamContact,
+    frame: u64,
+}
+
+fn drag_contact(
+    events: &[egui::Event], prior: Option<QamContact>, pressed: bool, target: Rect,
+) -> Option<QamContact> {
+    use egui::{Event, TouchPhase};
+    let mut touched = false;
+    let mut contact = None;
+    let mut ended = false;
+    let mut started = false;
+    let mut mouse_start = None;
+    for e in events {
+        match *e {
+            Event::WindowFocused(false) | Event::PointerGone => return None,
+            Event::Touch { device_id, id, phase, pos, .. } => {
+                touched = true;
+                let actual = QamContact::Touch(device_id, id);
+                if contact.is_some_and(|value| value != actual) || ended { return None; }
+                contact = Some(actual);
+                match phase {
+                    TouchPhase::Start if !started && pressed && prior.is_none() && target.contains(pos) => { started = true; }
+                    TouchPhase::Move if prior == Some(actual) || pressed && target.contains(pos) => {}
+                    TouchPhase::End if pressed && prior.is_none() && target.contains(pos) => { ended = true; }
+                    _ => return None,
+                }
+            }
+            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
+                if mouse_start.replace(pos).is_some() { return None; }
+            }
+            _ => {}
+        }
+    }
+    if touched {
+        return contact.filter(|actual| started || prior == Some(*actual));
+    }
+    if pressed { mouse_start.filter(|pos| target.contains(*pos)).map(|_| QamContact::Mouse) } else { prior }
+}
+
 /// Render the canonical 4-section SteamOS Quick Settings controls using the single
 /// shared [`panel_paint`] geometry (`1.42×` calibrated scale, `42.5 CSS px` toggles,
 /// `44 CSS px` sliders, whole-row bottom-clip guard). Returns `(next_y, intent)`.
@@ -227,6 +328,32 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
     place: Place,
     model: &QuickSettingsSectionsModel,
     availability: QuickSettingsAvailability,
+) -> (f32, Option<QuickSettingsSectionIntent>) {
+    #[cfg(test)]
+    let drag = QuickSettingsDragTargets {
+        scope: Some(QuickSettingsDragScope {
+            account: 1, login: 1, launch_epoch: 1, game: None, launch_revision: 0,
+            drawer: 1, visit: 1, page_visit: 1, configure: Some(1),
+            viewport: ui.ctx().viewport_id(), pixels_per_point: ui.ctx().pixels_per_point().to_bits(),
+            bounds: viewport,
+        }),
+        brightness: Some(1), volume: Some(2), microphone: Some(3),
+    };
+    #[cfg(not(test))]
+    let drag = QuickSettingsDragTargets::default();
+    draw_scoped_quick_settings_sections(
+        ui, focus, step_item, step_delta, content_pane, viewport, start_y,
+        scale, active, allow_partial_bottom, place, model, availability, drag,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_scoped_quick_settings_sections(
+    ui: &Ui, focus: &mut Focus, step_item: Option<Id>, step_delta: i32,
+    content_pane: Rect, viewport: Rect, start_y: f32, scale: f32,
+    active: bool, allow_partial_bottom: bool, place: Place,
+    model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability,
+    drag: QuickSettingsDragTargets,
 ) -> (f32, Option<QuickSettingsSectionIntent>) {
     use QuickSettingsSectionIntent as Intent;
     let s = panel_paint::sanitize_scale(scale);
@@ -273,17 +400,15 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
             i.pointer.interact_pos(),
         )
     });
-    let mut may_continue = if active {
-        ui.ctx().data_mut(|data| {
-            let previous = data.get_temp::<(Id, u64)>(drag_key);
-            data.remove::<(Id, u64)>(drag_key);
-            previous.filter(|(_, last)| {
-                pointer_down && !pointer_pressed && frame.saturating_sub(*last) <= 1
-            })
+    let drag_scope = drag.scope.filter(|_| active && !ui.ctx().will_discard());
+    let mut may_continue = ui.ctx().data_mut(|data| {
+        let previous = data.get_temp::<QamLevelDrag>(drag_key);
+        data.remove::<QamLevelDrag>(drag_key);
+        previous.filter(|ticket| {
+            Some(ticket.scope) == drag_scope && pointer_down && !pointer_pressed
+                && ticket.frame.checked_add(1) == Some(frame)
         })
-    } else {
-        None
-    };
+    });
     let mut drag_owner = None;
 
     let mut draw_slider = |y: &mut f32,
@@ -292,7 +417,8 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
                        icon: QamRowIcon,
                        pct: Option<u8>,
                        min_pct: u8,
-                       writable: bool|
+                       writable: bool,
+                       endpoint: Option<u64>|
      -> Option<u8> {
         let rect = Rect::from_min_max(
             egui::pos2(content_pane.left(), *y),
@@ -331,31 +457,32 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
             s,
             knob_scale,
         );
-        if !(interactive && writable) {
-            return None;
-        }
+        if !interactive { return None; }
         let pct = measured?;
         let target = Rect::from_center_size(
             track.center(),
             egui::vec2(track.width(), panel_paint::SLIDER_HANDLE_DIAMETER_CSS * s),
-        )
-        .intersect(visible);
-        let inside = target.is_positive() && ui.rect_contains_pointer(target);
-        let begins_here = inside && pointer_pressed && pointer_down
-            && pointer_origin.is_some_and(|origin| target.contains(origin))
-            && hit.as_ref().and_then(|h| h.response.as_ref()).is_some_and(|r| r.is_pointer_button_down_on());
-        if begins_here || may_continue.is_some_and(|(owner, _)| owner == id) {
-            drag_owner = Some(id);
-            // A later slider may be under the held cursor, but it is not
-            // the owner. Do not transfer the gesture on a cross-row drag.
-            may_continue = None;
-        }
-        // A fast tap may begin and end in one frame and never become held.
-        let tap = pointer_pressed && !pointer_down
-            && hit.as_ref().and_then(|h| h.response.as_ref()).is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-        if let Some(pos) = pointer_pos.filter(|pos| {
-            inside && target.contains(*pos) && (drag_owner == Some(id) || tap)
-        }) {
+        );
+        let whole = visible.contains_rect(rect) && clip.contains_rect(rect) && target.is_positive();
+        let inside = whole && ui.rect_contains_pointer(target);
+        let prior = may_continue.take_if(|p| p.row == id).filter(|ticket| {
+            Some(ticket.endpoint) == endpoint && ticket.target == target && whole
+        });
+        let contact = ui.input(|i| drag_contact(&i.events, prior.map(|p| p.contact), pointer_pressed, target));
+        let response = hit.as_ref().and_then(|h| h.response.as_ref());
+        let began = inside && writable && pointer_pressed
+            && pointer_origin.is_none_or(|origin| target.contains(origin))
+            && response.is_some_and(|r| r.is_pointer_button_down_on() || (!pointer_down && r.clicked_by(egui::PointerButton::Primary)));
+        let dragging = if let (Some(scope), Some(endpoint), Some(contact)) = (drag_scope, endpoint, contact) {
+            if began || prior.is_some_and(|p| p.contact == contact) {
+                if pointer_down {
+                    drag_owner = Some(QamLevelDrag { row: id, endpoint, scope, target, contact, frame });
+                }
+                true
+            } else { false }
+        } else { false };
+        if !writable { return None; }
+        if let Some(pos) = pointer_pos.filter(|pos| inside && target.contains(*pos) && dragging) {
             let thumb_r = (panel_paint::SLIDER_HANDLE_DIAMETER_CSS * 0.5) * s;
             let travel_min = (track.left() + thumb_r).min(track.center().x);
             let travel_max = (track.right() - thumb_r).max(travel_min);
@@ -453,6 +580,7 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
         model.brightness_pct,
         5,
         model.can_set_brightness && reason.is_none(),
+        drag.brightness,
     ) {
         intent = Some(Intent::SetBrightness(next));
     }
@@ -476,6 +604,7 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
         model.volume_pct,
         0,
         model.can_set_volume,
+        drag.volume,
     ) && intent.is_none()
     {
         intent = Some(Intent::SetVolume(next));
@@ -489,13 +618,14 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
             Some(mic_pct),
             0,
             true,
+            drag.microphone,
         )
         && intent.is_none()
     {
         intent = Some(Intent::SetMicrophone(next));
     }
-    if let Some(id) = drag_owner {
-        ui.ctx().data_mut(|data| data.insert_temp(drag_key, (id, frame)));
+    if let Some(ticket) = drag_owner {
+        ui.ctx().data_mut(|data| data.insert_temp(drag_key, ticket));
     }
     y += panel_paint::SECTION_GAP_CSS * s;
 
@@ -699,6 +829,19 @@ mod tests {
             egui::Shape::Text(t) => t.galley.text().contains(t!("Backlight unavailable")),
             _ => false,
         }));
+    }
+
+    #[test]
+    fn w15_quick_settings_endpoint_generations_use_exact_identity() {
+        let ctx = egui::Context::default();
+        let old = (8_u32, 14_u64, "name");
+        let new = (8_u32, 15_u64, "name");
+        let first = observe_qam_endpoint(&ctx, "test", Some(&old)).unwrap();
+        assert_eq!(observe_qam_endpoint(&ctx, "test", Some(&old)), Some(first));
+        let replacement = observe_qam_endpoint(&ctx, "test", Some(&new)).unwrap();
+        assert_ne!(first, replacement);
+        assert_eq!(observe_qam_endpoint(&ctx, "test", None::<&(u32, u64, &str)>), None);
+        assert_ne!(observe_qam_endpoint(&ctx, "test", Some(&new)), Some(replacement));
     }
 
     #[test]

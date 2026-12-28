@@ -428,6 +428,9 @@ pub struct BigPicture {
     quick_access: Option<quick_access::QuickAccess>,
     // One return ticket for a Settings visit explicitly entered from QAM.
     qam_return_section: Option<quick_access::Section>,
+    qam_voice_return: Option<QamVoiceReturn>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    managed_game_hud_profile: quick_access::ManagedHudProfile,
     pub(crate) system: system::SystemMonitor,
     /// Logind capability/actions for the system power submenu. No bus work
     /// happens until the user opens that page.
@@ -842,6 +845,7 @@ impl BigPicture {
     }
 
     pub fn open_quick_access(&mut self, ctx: &egui::Context, section: quick_access::Section, now: f64) {
+        self.qam_voice_return = None;
         self.close_m3_overlays();
         self.support_pending = None;
         self.store_handoff = None;
@@ -858,6 +862,7 @@ impl BigPicture {
 
     pub fn open_menu(&mut self, now: f64) {
         self.qam_return_section = None;
+        self.qam_voice_return = None;
         self.close_m3_overlays();
         self.support_pending = None;
         self.store_handoff = None;
@@ -1797,6 +1802,67 @@ impl BigPicture {
         true
     }
 
+    fn begin_qam_voice(
+        &mut self, state: &client::State, ctx: &egui::Context, route: steam_ui::VoiceRoute, now: f64,
+    ) -> Option<QamVoiceOrigin> {
+        let scope = steam_ui::voice_session(state)?;
+        let surface = self.surface;
+        let configure = qam_visible_configure_generation(ctx, self.in_game());
+        if !self.active || self.chat_input_blocked || self.recording_drawer_blocked()
+            || osk::painted_keyboard_rect(ctx).is_some()
+            || !handoff::focused(ctx) || ctx.will_discard() || self.menu.is_some()
+            || state.launch_epoch == 0 || state.launching.is_some()
+            || (state.playing.is_some() && state.playing_revision == 0)
+            || (self.in_game() && configure.is_none())
+            || matches!(self.page(), Page::Voice(..))
+        { return None; }
+        let depth = self.stack.len();
+        if !self.open_voice(state, route, now, false)
+            || self.stack.len() != depth + 1
+        { return None; }
+        if self.focus_arbitrator.active_layer() == focus_arbitrator::ForegroundLayer::RightQam {
+            self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
+        }
+        self.queued.clear();
+        self.handoff_tap = None;
+        self.osk.cancel_confirm();
+        Some(QamVoiceOrigin {
+            scope, launch_epoch: state.launch_epoch, game: state.playing, revision: state.playing_revision,
+            configure, surface, route, depth,
+        })
+    }
+
+    fn return_to_qam_from_voice(&mut self, state: &client::State, ctx: &egui::Context, now: f64) -> bool {
+        let Some(saved) = self.qam_voice_return.as_ref() else { return false; };
+        let origin = saved.origin;
+        if self.stack.len() != origin.depth + 1 || self.page() != Page::Voice(origin.scope, origin.route) {
+            return false;
+        }
+        let Some(QamVoiceReturn { mut drawer, origin }) = self.qam_voice_return.take() else { return false; };
+        if !origin.matches(state, ctx) || !self.active || self.chat_input_blocked
+            || self.recording_drawer_blocked() || self.quick_access.is_some() || self.menu.is_some()
+            || osk::painted_keyboard_rect(ctx).is_some() || !handoff::focused(ctx) || ctx.will_discard()
+        { return false; }
+        self.back(now);
+        self.surface = origin.surface;
+        self.queued.clear();
+        self.handoff_tap = None;
+        drawer.resume_after_voice();
+        self.quick_access = Some(drawer);
+        self.apply_focus_event(focus_arbitrator::FocusEvent::OpenRightQam);
+        ctx.request_repaint();
+        true
+    }
+
+    fn cancel_voice_review_on_physical_back(&mut self, state: &client::State, ctx: &egui::Context) -> bool {
+        let Page::Voice(scope, _) = self.page() else { return false; };
+        if steam_ui::voice_session(state) != Some(scope) || self.recording_drawer_blocked()
+            || !handoff::focused(ctx) || self.chat_input_blocked || ctx.will_discard()
+        { return false; }
+        let visit = self.page_focus_epoch;
+        screens::cancel_pending_voice(self, ctx, scope, visit)
+    }
+
     /// A lost or replaced connection invalidates voice routes even when the
     /// Steam account is unchanged. Return to the existing origin, never to a
     /// cached peer/call confirmation from a previous login.
@@ -1805,6 +1871,14 @@ impl BigPicture {
         let invalid = self.stack.iter().position(|page| {
             matches!(page, Page::Voice(scope, _) if Some(*scope) != current)
         });
+        if self.qam_voice_return.as_ref().is_some_and(|saved| {
+            Some(saved.origin.scope) != current || saved.origin.launch_epoch != state.launch_epoch
+                || saved.origin.game != state.playing || saved.origin.revision != state.playing_revision
+                || state.launching.is_some()
+                || self.stack.get(saved.origin.depth) != Some(&Page::Voice(saved.origin.scope, saved.origin.route))
+        }) {
+            self.qam_voice_return = None;
+        }
         if let Some(index) = invalid {
             input::reset_voice_ptt();
             self.stack.truncate(index);
@@ -2055,6 +2129,12 @@ impl BigPicture {
         if self.focus_arbitrator.active_layer() == focus_arbitrator::ForegroundLayer::RightQam {
             self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
         }
+    }
+
+    fn recording_drawer_blocked(&self) -> bool {
+        self.pin_modal_open() || self.cloud_conflict.is_open() || self.activate_product.is_open()
+            || self.is_lock_screen_active() || self.launch_dialog || self.osk_open()
+            || self.shortcut_picker.is_some() || self.guide_chord_sheet
     }
 
     fn can_restore_qam(&self) -> bool {
@@ -2374,6 +2454,85 @@ fn detail_edge_step(dir: Option<Dir>, moved: bool, height: f32, viewport: f32, s
 }
 
 /// Drain controller events even when the root window has no frame to draw.
+#[derive(Clone, Copy)]
+struct QamVoiceOrigin {
+    scope: model::voice::VoiceSessionScope,
+    launch_epoch: u64,
+    game: Option<AppId>,
+    revision: u64,
+    configure: Option<u64>,
+    surface: PictureSurface,
+    route: steam_ui::VoiceRoute,
+    depth: usize,
+}
+impl QamVoiceOrigin {
+    fn matches(self, state: &client::State, ctx: &egui::Context) -> bool {
+        let native = self.surface != PictureSurface::Launcher;
+        steam_ui::voice_session(state) == Some(self.scope) && state.launch_epoch == self.launch_epoch
+            && state.playing == self.game && state.playing_revision == self.revision
+            && state.launching.is_none() && (!native || self.configure.is_some())
+            && self.configure == qam_visible_configure_generation(ctx, native)
+    }
+}
+
+struct QamVoiceReturn {
+    drawer: quick_access::QuickAccess,
+    origin: QamVoiceOrigin,
+}
+
+fn qam_configure_id(ctx: &egui::Context) -> Id {
+    Id::new(("native-qam-configured-output", ctx.viewport_id()))
+}
+
+/// 06 publishes only from a real native Configure/retirement on this exact
+/// layer context. No frame-count, size or cached output name substitutes.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn publish_qam_configure_generation(ctx: &egui::Context, generation: Option<u64>) {
+    let id = qam_configure_id(ctx);
+    ctx.data_mut(|data| {
+        if let Some(generation) = generation.filter(|&value| value != 0) {
+            data.insert_temp(id, generation);
+        } else {
+            data.remove::<u64>(id);
+        }
+    });
+}
+
+fn qam_visible_configure_generation(ctx: &egui::Context, native: bool) -> Option<u64> {
+    native.then(|| ctx.data(|data| data.get_temp::<u64>(qam_configure_id(ctx)))).flatten()
+}
+
+/// 06 calls this on trusted native foreground/output observations and on loss,
+/// including ordinary frames when the QAM is closed. A profile is only level
+/// intent; only the present provider may write its first presentation receipt.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn sync_managed_game_hud(
+    app: &mut SteamApp, ctx: &egui::Context, foreground: Option<(u32, u64, u64)>, permitted: bool,
+) {
+    let current = foreground.filter(|&(app_id, launch_revision, output_generation)| {
+        app_id != 0 && output_generation != 0 && launch_revision != 0
+            && app.state.playing == Some(app_id) && app.state.playing_revision == launch_revision
+            && app.state.launch_epoch != 0 && signed_recording_owner(app).is_some()
+    });
+    let key = current.map(|(app_id, launch_revision, output_generation)| {
+        crate::overlay::ManagedGameHudKey { app_id, launch_revision, output_generation }
+    });
+    let permitted = permitted && key.is_some() && !app.demo && !app.exiting
+        && app.state.launching.is_none() && !app.recording_private_surface()
+        && !app.bigpicture.recording_drawer_blocked()
+        && !app.resume.as_ref().is_some_and(|m| m.has_pending());
+    let level = key.filter(|_| permitted).and_then(|key| {
+        // The current drawer's actual in-memory value wins immediately. When
+        // there is no drawer, use the same read-only ProfileStore resolver.
+        if let Some(drawer) = &mut app.bigpicture.quick_access {
+            drawer.managed_game_hud_level(&app._rt, ctx, key.app_id)
+        } else {
+            app.bigpicture.managed_game_hud_profile.level(&app._rt, ctx, key.app_id)
+        }
+    });
+    app.overlay.sync_managed_game_hud(ctx, key, level, permitted);
+}
+
 pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !app.demo && !app.exiting {
@@ -3336,6 +3495,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) {
                     && publication_matches(&receipt.result, receipt.duration_ms, &asset.path,
                         asset.duration_ms, asset.container, &asset.sha256)
             });
+            app.recording_ui.record_recent_result(scope, receipt.job_id, verified.map(|asset| asset.duration_ms));
             if let Some(asset) = verified {
                 app.recording_ui.mark_published(scope.account, scope.app_id);
                 notices.push((t!("Clip saved locally"), format!("{} ms", asset.duration_ms)));
@@ -3381,6 +3541,9 @@ pub(crate) struct RecordingControlSnapshot {
     pub review_elsewhere: bool,
     pub can_review: bool,
     pub can_save: bool,
+    pub sealed_ticket: Option<Instant>,
+    pub savable_ms: Option<u64>,
+    pub recent: Option<crate::app::client_lifecycle::RecentRecordingState>,
     pub can_revoke: bool,
     pub elapsed: u64,
     pub app_id: Option<u32>,
@@ -3391,7 +3554,14 @@ pub(crate) fn recording_controls(app: &SteamApp, surface: RecordingSurface) -> R
     let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
     let mode = effective_recording_mode(launch, manager.config().mode);
     let active = manager.active_scope().filter(|scope| Some(recording_scope_identity(scope)) == launch);
-    let sealed = app.recording_ui.sealed(launch, Instant::now());
+    let now = Instant::now();
+    let sealed = app.recording_ui.sealed(launch, now);
+    let (sealed_ticket, savable_ms) = if mode == RecordingMode::Background && !app.recording_ui.recent_busy(launch) {
+        let duration = app.recording_ui.sealed_for_save(launch, now)
+            .and_then(|scope| manager.sealed_replay_duration_ms(scope, 30))
+            .filter(|&ms| ms > 0);
+        (duration.and_then(|_| app.recording_ui.sealed_ticket(launch, now)), duration)
+    } else { (None, None) };
     let reviewing = app.recording_ui.is_reviewing(surface);
     let awaiting_return = app.recording_ui.awaiting_return();
     let review_elsewhere = !reviewing && !awaiting_return && app.recording_ui.has_review();
@@ -3403,7 +3573,10 @@ pub(crate) fn recording_controls(app: &SteamApp, surface: RecordingSurface) -> R
         review_elsewhere,
         can_review: mode != RecordingMode::Off && active.is_none() && sealed.is_none()
             && app.recording_ui.target(launch).is_some(),
-        can_save: mode == RecordingMode::Background && sealed.is_some(),
+        can_save: sealed_ticket.is_some() && savable_ms.is_some(),
+        sealed_ticket,
+        savable_ms,
+        recent: app.recording_ui.recent_state(launch),
         can_revoke: active.is_some() || sealed.is_some(),
         elapsed: active.as_ref().map_or(0, |_| manager.elapsed_secs(system::recording::now_unix_secs())),
         app_id: app.recording_ui.target(launch).map(|scope| scope.app_id),
@@ -3417,6 +3590,10 @@ pub(crate) fn recording_game_status(app: &SteamApp) -> (bool, u64) {
 
 pub(crate) fn request_recording_control(app: &mut SteamApp, surface: RecordingSurface,
     action: RecordingUiAction) -> Result<(), &'static str> {
+    if surface == RecordingSurface::RunningMenu && action != RecordingUiAction::SaveRecent {
+        // This surface has no consent rows; opening it cannot issue a grant.
+        return Err("Recording state changed");
+    }
     if action == RecordingUiAction::Cancel {
         clear_property_recording_review();
         app.recording_ui.cancel();
@@ -3464,19 +3641,27 @@ pub(crate) fn request_recording_control(app: &mut SteamApp, surface: RecordingSu
             }
         }
         RecordingUiAction::SaveRecent if mode == RecordingMode::Background => {
-            if let Some(sealed) = app.recording_ui.sealed(launch, instant).cloned() {
-                manager.save_sealed_recent_clip(&sealed, 30).map(|_| ())
-            } else if surface == RecordingSurface::Hotkey {
+            if app.recording_ui.recent_busy(launch) {
+                return Err("Replay save is busy");
+            }
+            let (admission, from_seal) = if let Some(sealed) = app.recording_ui.sealed_for_save(launch, instant).cloned() {
+                if manager.sealed_replay_duration_ms(&sealed, 30).filter(|&ms| ms > 0).is_none() {
+                    return Err("No authorized saved replay is available");
+                }
+                (manager.save_sealed_recent_clip(&sealed, 30)?, true)
+            } else if surface == RecordingSurface::Hotkey && app.recording_ui.sealed(launch, instant).is_none() {
                 // The live command is only legal with an exact manager scope;
                 // a covered surface is allowed to save *only* the sealed tail.
                 let scope = manager.active_scope().filter(|scope| {
                     Some(recording_scope_identity(scope)) == launch
                         && manager.running_scope().as_ref() == Some(scope)
                 }).ok_or("Recording scope changed or expired")?;
-                manager.save_recent_clip_scoped(&scope, 30).map(|_| ())
+                (manager.save_recent_clip_scoped(&scope, 30)?, false)
             } else {
-                Err("No authorized saved replay is available")
-            }
+                return Err("No authorized saved replay is available");
+            };
+            app.recording_ui.record_recent_admission(admission.scope, admission.job_id, from_seal);
+            Ok(())
         }
         _ => Err("Recording state changed"),
     }
@@ -4723,6 +4908,16 @@ impl BigPicture {
                         press = true;
                         nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
                     }
+                    Press::B if !from_keys && !app.exiting && !app.demo
+                        && self.cancel_voice_review_on_physical_back(&app.state, &ctx) => {
+                        // The visible voice review owns this B before Properties or navigation.
+                        press = false;
+                        dir = None;
+                        submit = false;
+                        nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
+                        ctx.request_repaint();
+                        break;
+                    }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     Press::B if self.cancel_move_review() || self.cancel_family_review() || self.cancel_layout_review() => {
                         press = false;
@@ -4732,6 +4927,8 @@ impl BigPicture {
                     }
                     Press::B => {
                         if dismiss_recording_policy_on_back(self, &ctx, signed_recording_owner(app))
+                            || (!from_keys && steam_ui::game_menus::consume_properties_physical_back(
+                                self, &ctx, (app.state.steam_id != 0).then_some(app.state.steam_id)))
                             || steam_ui::game_menus::dismiss_properties_dropdown_on_back(
                             self, &ctx, (app.state.steam_id != 0).then_some(app.state.steam_id))
                             || self.consume_steam_home_back() || settings::consume_active_settings_back(self)
@@ -4745,6 +4942,12 @@ impl BigPicture {
                             ctx.request_repaint();
                             nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
                             break;
+                        }
+                        if !app.exiting && !app.demo && self.return_to_qam_from_voice(&app.state, &ctx, now) {
+                            nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
+                            ctx.request_repaint();
+                            // The exact old drawer becomes interactive only in a later pass.
+                            return;
                         }
                         let leaving_search = self.is_steam_skin() && self.page() == Page::Search;
                         self.back(now);
@@ -11449,6 +11652,30 @@ mod w08_voice_navigation_tests {
         state.phase = client::state::Phase::LoggedIn;
         state.voice_session_scope = Some(VoiceSessionScope { account: state.steam_id, epoch: 1 });
         state
+    }
+
+    #[test]
+    fn w15_qam_voice_return_uses_actual_configure_and_launch() {
+        let mut state = online();
+        state.launch_epoch = 7;
+        state.playing = Some(19);
+        state.playing_revision = 11;
+        let ctx = egui::Context::default();
+        publish_qam_configure_generation(&ctx, Some(55));
+        let origin = QamVoiceOrigin { scope: state.voice_session_scope.unwrap(), launch_epoch: 7,
+            game: Some(19), revision: 11, configure: Some(55), surface: PictureSurface::Drawer,
+            route: VoiceRoute::Friends(None), depth: 0 };
+        assert!(origin.matches(&state, &ctx));
+        publish_qam_configure_generation(&ctx, Some(56));
+        assert!(!origin.matches(&state, &ctx));
+        publish_qam_configure_generation(&ctx, Some(55));
+        state.playing_revision = 12;
+        assert!(!origin.matches(&state, &ctx));
+        state.playing_revision = 11;
+        state.voice_session_scope = None;
+        assert!(!origin.matches(&state, &ctx));
+        publish_qam_configure_generation(&ctx, None);
+        assert_eq!(qam_visible_configure_generation(&ctx, true), None);
     }
 
     #[test]

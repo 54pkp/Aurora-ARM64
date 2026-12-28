@@ -25,6 +25,46 @@ pub(super) enum Leader {
     Unknown,
 }
 
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ExitEvidence {
+    UserStopped,
+    NoVerifiedWindow,
+    Code(i32),
+    Signal(i32),
+    Unknown,
+}
+
+impl ExitEvidence {
+    pub(super) fn observed(leader: Leader, signal: Option<i32>, cancelled: bool, window_verified: bool) -> Self {
+        if cancelled {
+            return Self::UserStopped;
+        }
+        match leader {
+            Leader::Exited(Some(0)) if !window_verified => Self::NoVerifiedWindow,
+            Leader::Exited(Some(code)) => Self::Code(code),
+            Leader::Exited(None) => signal.map_or(Self::Unknown, Self::Signal),
+            // A busy/failed poll is never evidence of a signal or a normal exit.
+            Leader::Live | Leader::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[test]
+fn w15_exit_evidence_separates_signal_stop_no_window_and_unknown() {
+    for (leader, signal, cancelled, started, expected) in [
+        (Leader::Exited(None), Some(15), false, false, ExitEvidence::Signal(15)),
+        (Leader::Exited(None), None, false, false, ExitEvidence::Unknown),
+        (Leader::Unknown, Some(15), false, false, ExitEvidence::Unknown),
+        (Leader::Exited(Some(0)), None, false, false, ExitEvidence::NoVerifiedWindow),
+        (Leader::Exited(Some(0)), None, false, true, ExitEvidence::Code(0)),
+        (Leader::Exited(Some(137)), None, false, false, ExitEvidence::Code(137)),
+        (Leader::Exited(Some(255)), Some(15), true, false, ExitEvidence::UserStopped),
+    ] {
+        assert_eq!(ExitEvidence::observed(leader, signal, cancelled, started), expected);
+    }
+}
+
 /// Minimum observed active runtime before a clean exit (`code == Some(0)`)
 /// without a verified game window is treated as a quiet exit rather than a
 /// launch failure. Immediate wrapper exits and any non-zero/signal exit still

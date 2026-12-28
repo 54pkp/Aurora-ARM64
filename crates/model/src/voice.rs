@@ -7,7 +7,7 @@
 
 use crate::SteamId;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Who or what a call is with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -63,12 +63,16 @@ pub enum CallPhase {
     /// Waiting for the friend to pick up.
     Ringing,
     InCall,
+    /// Already admitted, but the media path is not usable yet.
+    Reconnecting,
 }
 
 /// Someone in a call.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Participant {
     pub steam_id: SteamId,
+    /// Current actor-issued member stream binding; zero until verified.
+    pub stream_revision: u64,
     pub talking: bool,
     /// They muted their microphone.
     pub muted: bool,
@@ -118,6 +122,55 @@ pub enum CallEnd {
     Failed(String),
 }
 
+/// A single edit against the settings and call observed by this session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceSettingsTicket {
+    pub session: VoiceSessionScope,
+    pub call: Option<VoiceCallScope>,
+    pub revision: u64,
+    pub request: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VoiceSettingsChange {
+    Input(Option<String>),
+    Output(Option<String>),
+    InputGain(f32),
+    OutputGain(f32),
+    PushToTalk(bool),
+    PushToTalkKey(String),
+    PersonGain { who: SteamId, stream_revision: u64, gain: f32 },
+    PersonMute { who: SteamId, stream_revision: u64, muted: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceSettingsOutcome {
+    Applied,
+    /// Preference only, not proof that a device stream is open.
+    Preference,
+    Stale,
+    Unavailable,
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceSettingsReceipt {
+    pub ticket: VoiceSettingsTicket,
+    pub change: VoiceSettingsChange,
+    pub outcome: VoiceSettingsOutcome,
+}
+
+/// Actor readback travels with the existing Settings event, never on disk.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VoiceSettingsReadback {
+    pub session: Option<VoiceSessionScope>,
+    pub revision: u64,
+    pub receipt: Option<VoiceSettingsReceipt>,
+    /// Exact current call and synchronous capture revision. A confirmation
+    /// displayed before loss, revoke or route changes may not grant later.
+    pub capture: Option<(VoiceCallScope, u64)>,
+}
+
 /// Your voice chat settings. Saved on this computer, like Steam's.
 ///
 /// These preferences are not consent to microphone capture. The call machine
@@ -136,11 +189,15 @@ pub struct VoiceSettings {
     pub push_to_talk_key: String,
     /// Volume per person, when it isn't the normal 1.0.
     pub people: HashMap<SteamId, f32>,
+    /// Local playback mute never overwrites the saved gain.
+    pub people_muted: HashSet<SteamId>,
+    #[serde(skip)]
+    pub readback: VoiceSettingsReadback,
 }
 
 impl Default for VoiceSettings {
     fn default() -> Self {
-        Self { input: None, output: None, input_volume: 1.0, output_volume: 1.0, push_to_talk: false, push_to_talk_key: "Mouse4".into(), people: HashMap::new() }
+        Self { input: None, output: None, input_volume: 1.0, output_volume: 1.0, push_to_talk: false, push_to_talk_key: "Mouse4".into(), people: HashMap::new(), people_muted: HashSet::new(), readback: VoiceSettingsReadback::default() }
     }
 }
 
@@ -149,7 +206,12 @@ impl VoiceSettings {
         self.people.get(&who).copied().unwrap_or(1.0)
     }
 
-    /// Set someone's volume (0 to 4); the normal 1.0 isn't kept.
+    /// Whether this participant's local playback is muted, independently of gain.
+    pub fn muted_for_me(&self, who: SteamId) -> bool {
+        self.people_muted.contains(&who)
+    }
+
+    /// Set gain without modifying independent playback mute.
     pub fn set_volume(&mut self, who: SteamId, volume: f32) {
         let v = volume.clamp(0.0, 4.0);
         if (v - 1.0).abs() < 0.005 {
@@ -171,9 +233,11 @@ pub enum VoiceOp {
     /// Hang up, or leave the channel.
     Leave,
     SetMuted(bool),
+    GrantMicrophone { capture_revision: u64 },
     SetDeaf(bool),
     SetPersonVolume(SteamId, f32),
     SetSettings(VoiceSettings),
+    ChangeSettings { ticket: VoiceSettingsTicket, change: VoiceSettingsChange },
     /// List microphones and speakers (answers with [`VoiceEvent::Devices`]).
     ListDevices,
 }
@@ -207,6 +271,20 @@ mod tests {
         s.set_volume(1, 9.0);
         s.set_volume(2, -1.0);
         assert_eq!((s.volume_of(1), s.volume_of(2)), (4.0, 0.0));
+    }
+
+    #[test]
+    fn ui_w15_voice_independent_local_mute_keeps_gain() {
+        let mut settings = VoiceSettings::default();
+        settings.set_volume(71, 2.75);
+        settings.people_muted.insert(71);
+        assert!(settings.muted_for_me(71));
+        assert_eq!(settings.volume_of(71), 2.75);
+        settings.set_volume(71, 0.0);
+        assert!(settings.muted_for_me(71));
+        settings.people_muted.remove(&71);
+        assert_eq!(settings.volume_of(71), 0.0);
+        assert!(!settings.muted_for_me(71));
     }
 
     #[test]

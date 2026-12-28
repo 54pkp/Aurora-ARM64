@@ -5,7 +5,7 @@ use super::{
     BigPicture, DrawerRows, Frame, Step, icons, level, play_sound, qa_button, qa_caption, qa_id,
     qa_tile, qa_toggle, t,
 };
-use super::{paint, w};
+use super::{app_volume_target::AudioScope, paint, w};
 use egui::{Align2, pos2};
 
 // A malformed snapshot must never drive a slider or a write past 100%.
@@ -410,7 +410,7 @@ pub(super) struct Panel {
     mixer: super::app_volume_target::Mixer,
     mixer_open: bool,
     mixer_button_frame: Option<u64>,
-    audio_owner: Option<(u64, Option<u32>)>,
+    audio_owner: Option<AudioScope>,
     last_output: Option<Output>,
     last_volume: Option<u8>,
     last_mute: Option<(bool, Option<u16>, bool)>,
@@ -456,6 +456,26 @@ impl Panel {
         true
     }
 
+    fn sync_audio_scope(&mut self, bp: &mut BigPicture, f: &Frame<'_>, eligible: bool) -> Option<AudioScope> {
+        let s = &f.app.state;
+        let owner = (eligible && !f.app.demo && !f.app.exiting
+            && s.steam_id != 0 && s.launch_epoch != 0
+            && matches!(&s.phase, client::state::Phase::LoggedIn))
+            .then_some(AudioScope {
+                account: s.steam_id,
+                login: s.launch_epoch,
+                playing: s.playing.filter(|id| *id != 0),
+                playing_revision: s.playing_revision,
+            });
+        if self.audio_owner != owner {
+            self.app_volume.reset();
+            self.mixer.reset();
+            self.audio_owner = owner;
+        }
+        bp.system.publish_qam_audio_scope(owner);
+        owner
+    }
+
     /// The Steam Game Mode route uses the same owner/receipt-bound mixer
     /// worker, never a default-sink write or a second native control panel.
     pub(super) fn show_game_volume(
@@ -467,25 +487,22 @@ impl Panel {
         action_free: bool,
     ) -> bool {
         let game = f.app.state.playing.filter(|id| *id != 0);
-        let owner = (f.app.state.steam_id, game);
-        if self.audio_owner != Some(owner) {
-            self.reset_app_volume();
-            self.audio_owner = Some(owner);
-        }
+        let eligible = rows.active && super::super::handoff::focused(rows.ui.ctx())
+            && !rows.ui.ctx().will_discard();
+        let owner = self.sync_audio_scope(bp, f, eligible);
         let Some(game) = game else {
             self.app_volume.reset();
             return false;
         };
         let control = &bp.sys_status.controls;
-        let publication = (!f.app.demo && !control.unavailable && !control.switching)
+        let publication = (!f.app.demo && !control.unavailable && !control.loading && !control.switching)
             .then(|| control.app_stream_backend.map(|backend| super::app_volume_target::Publication {
-                backend, streams: &control.app_streams,
+                backend, owner, streams: &control.app_streams,
             }))
             .flatten();
-        let eligible = rows.active && !f.app.exiting && super::super::handoff::focused(rows.ui.ctx());
         let pending = control.pending_mixer;
         let ctx = rows.ui.ctx().clone();
-        let intent = self.app_volume.draw_live_game(rows, step, game, publication, eligible && action_free, pending);
+        let intent = self.app_volume.draw_live_game(rows, step, game, publication, owner.is_some() && action_free, pending);
         if let Some(intent) = intent {
             if bp.system.set_qam_stream_volume(intent, &ctx) {
                 play_sound(bp, f, Cue::FocusMove);
@@ -506,7 +523,7 @@ impl Panel {
     ) -> bool {
         let ctx = rows.ui.ctx().clone();
         let eligible = rows.active && !f.app.exiting && !f.app.demo
-            && super::super::handoff::focused(&ctx);
+            && super::super::handoff::focused(&ctx) && !ctx.will_discard();
         if !eligible {
             self.dismiss_mixer();
         }
@@ -526,14 +543,29 @@ impl Panel {
         if !self.mixer_open {
             return toggled;
         }
+        self.show_mixer_rows(rows, bp, f, step, action_free && !toggled) || toggled
+    }
+
+    /// Contents-only entry for a native Quick Settings mixer subpage.
+    pub(super) fn show_mixer_rows(
+        &mut self,
+        rows: &mut DrawerRows<'_>,
+        bp: &mut BigPicture,
+        f: &Frame<'_>,
+        step: Step,
+        action_free: bool,
+    ) -> bool {
+        let ctx = rows.ui.ctx().clone();
+        let eligible = rows.active && super::super::handoff::focused(&ctx) && !ctx.will_discard();
+        let owner = self.sync_audio_scope(bp, f, eligible);
         let control = &bp.sys_status.controls;
         let publication = (!control.unavailable && !control.loading && !control.switching)
             .then(|| control.app_stream_backend.map(|backend| super::app_volume_target::Publication {
-                backend, streams: &control.app_streams,
+                backend, owner, streams: &control.app_streams,
             }))
             .flatten();
         let intent = self.mixer.draw(
-            rows, step, publication, eligible && action_free && !toggled, control.pending_mixer,
+            rows, step, publication, owner.is_some() && action_free, control.pending_mixer,
         );
         if let Some(intent) = intent {
             if bp.system.set_qam_stream_volume(intent, &ctx) {
@@ -542,7 +574,7 @@ impl Panel {
             }
             return true;
         }
-        toggled
+        false
     }
 
     pub(super) fn mixer_button_id() -> egui::Id {
@@ -699,6 +731,8 @@ impl Panel {
     }
 
     pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &Frame<'_>, step: Step) {
+        let owner = self.sync_audio_scope(bp, f, rows.active
+            && super::super::handoff::focused(rows.ui.ctx()) && !rows.ui.ctx().will_discard());
         let sys = &bp.sys_status;
         let controls = &sys.controls;
         let ctx = rows.ui.ctx().clone();
@@ -1012,11 +1046,12 @@ impl Panel {
             }
             let publication = controls.app_stream_backend.map(|backend| super::app_volume_target::Publication {
                 backend,
+                owner,
                 streams: &controls.app_streams,
             });
             if let Some(intent) = self.app_volume.draw(
                 rows, step, f.app.state.playing, publication,
-                !f.app.demo && !f.app.exiting && !controls.unavailable && !controls.switching,
+                owner.is_some() && !controls.loading && !controls.unavailable && !controls.switching,
                 controls.pending_mixer,
             ) && bp.system.set_qam_stream_volume(intent, &ctx) {
                 play_sound(bp, f, Cue::FocusMove);
@@ -1058,6 +1093,11 @@ impl Panel {
             } else if !controls.loading {
                 rows.note(t!("Cannot read brightness."));
             }
+        }
+        // The fallback host section exposes the same exact-track mixer.
+        // Steam Quick Settings may call this widget in its native section.
+        if !controls.unavailable {
+            self.show_mixer(rows, bp, f, step, true);
         }
         rows.separator();
     }

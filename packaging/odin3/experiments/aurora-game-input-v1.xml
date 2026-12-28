@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="aurora_game_input_v1">
+  <copyright>Copyright (c) 2026 Aurora contributors; SPDX-License-Identifier: MIT</copyright>
+  <interface name="aurora_game_input_v1" version="1">
+    <description summary="private managed game relative-input lease">
+      Only the compositor-authenticated Aurora launcher may bind. No capture
+      grant is needed or inherited. No keyboard, absolute pointer, virtual
+      device, desktop or arbitrary surface input is exposed. An observation is
+      one synchronous fresh receipt, not a permission to target by PID alone.
+      The compositor validates its own seat, keyboard and pointer focus, sole
+      eligible managed game root, process birth, exclusive output and the
+      already-bound unique relative-pointer resource. Scope identifiers are
+      nonzero opaque values within this compositor connection, not wl_surface
+      object IDs or injection targets. A focus event replaces the preceding
+      receipt; revocation invalidates the entire epoch before another move.
+      Epoch and serial never wrap or repeat on the compositor. Hold at most
+      one request in flight; the server sends exactly one observation reply.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="observe">
+      <description summary="fresh observation of an exact launcher instance">
+        Launch instance is a bounded ASCII instance identifier from the
+        authenticated launcher, not a credential. The compositor also pins
+        the actual game and launcher processes and verifies the managed scope.
+        Refreshing the exact scope and relative resource keeps the epoch but
+        issues a new serial. Otherwise revoke before a new epoch or unavailable.
+      </description>
+      <arg name="app_id" type="uint"/>
+      <arg name="game_pid" type="uint"/>
+      <arg name="launch_instance" type="string"/>
+    </request>
+    <request name="move">
+      <description summary="relative delta within the currently observed game">
+        Nonzero strictly next sequence per epoch. Deltas are signed integers,
+        pixels in the relative-pointer protocol coordinate convention, bounded
+        to -2048..2048. No cursor warp, hit-testing, seat-wide motion or retry.
+        Exact lease, focus and target resource are rechecked immediately before
+        dispatch. Ack only acknowledges the targeted protocol event dispatch,
+        never consumption by the game. Failed/late/stale sequences do not move.
+      </description>
+      <arg name="epoch" type="uint"/>
+      <arg name="seq" type="uint"/>
+      <arg name="dx" type="int"/>
+      <arg name="dy" type="int"/>
+    </request>
+    <request name="release">
+      <arg name="epoch" type="uint"/>
+    </request>
+    <event name="focus">
+      <arg name="epoch" type="uint"/>
+      <arg name="surface" type="uint"/>
+      <arg name="seat" type="uint"/>
+      <arg name="serial" type="uint"/>
+      <arg name="launch_instance" type="string"/>
+    </event>
+    <event name="revoked"><arg name="epoch" type="uint"/></event>
+    <event name="ack">
+      <arg name="epoch" type="uint"/>
+      <arg name="seq" type="uint"/>
+      <arg name="delivered" type="uint" summary="one means exact protocol event dispatched"/>
+    </event>
+    <event name="unavailable"/>
+  </interface>
+</protocol>

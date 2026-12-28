@@ -31,14 +31,23 @@ fn refresh_calibration_subtitle(status: Option<&panel_refresh::PanelCalibrationS
     }
 }
 
-fn hdr_readout(guard: color_pass::HdrColorGuard, sampled: Option<bool>) -> Row {
-    // A disabled software guard does not establish the scanout's color mode.
-    let value = hdr_guard_notice(guard).unwrap_or_else(|| match sampled {
+fn hdr_readout(_guard: color_pass::HdrColorGuard, sampled: Option<bool>) -> Row {
+    // Do not transform a software protection latch or an unknown report into
+    // evidence of the physical output mode.
+    let value = match sampled {
         Some(true) => t!("HDR on"),
         Some(false) => t!("SDR"),
         None => t!("Unknown"),
-    });
+    };
     Row::Info { label: t!("HDR Color Guard").into(), value: value.into() }
+}
+
+/// Exact compositor feedback for the current wake only. Missing feedback is
+/// not SDR and cannot clear the last known active hardware protection.
+pub(in crate::bigpicture) fn display_hdr_output_sample(ctx: &egui::Context) -> Option<bool> {
+    ctx.data(|d| d.get_temp::<(u64, Option<bool>)>(Id::unique("display-hdr-sample")))
+        .filter(|(epoch, _)| *epoch == current_wake_epoch())
+        .and_then(|(_, hdr)| hdr)
 }
 
 fn night_preview_active(cfg: display_ergonomics::NightModeConfig, minute: impl FnOnce() -> Option<u16>) -> bool {
@@ -161,9 +170,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                     if current_wake_epoch() != wake_epoch { return; }
                     let sample = summary.as_ref().and_then(|s| s.hdr);
                     repaint_ctx.data_mut(|d| d.insert_temp(Id::unique("display-hdr-sample"), (wake_epoch, sample)));
-                    color_pass::set_live_output_hdr_active(
-                        summary.as_ref().is_some_and(|s| s.hdr == Some(true)),
-                    );
+                    if let Some(hdr) = sample {
+                        color_pass::set_live_output_hdr_active(hdr);
+                    }
                     color_pass::set_live_direct_scanout_active(
                         summary.as_ref().is_some_and(|s| {
                             matches!(
@@ -205,7 +214,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         f.actions.push(Action::Toast(message));
     }
     let color_settings = bp.settings.color_engine.settings.sanitized();
-    let hdr_notice = hdr_guard_notice(bp.settings.color_engine.hdr_guard);
+    let sampled_hdr = display_hdr_output_sample(ctx);
+    let hdr_protected = bp.settings.display_hdr_protected();
+    let hdr_notice = hdr_guard_notice(bp.settings.color_engine.hdr_guard)
+        .or_else(|| hdr_protected.then_some(t!("Display color adjustment is paused to preserve HDR color.")));
     let preset_idx = color_pass::ColorPreset::ALL
         .iter()
         .position(|p| *p == color_settings.preset)
@@ -245,12 +257,6 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             bp.settings.accessibility_cfg.colorblind_mode,
             bp.settings.accessibility_cfg.colorblind_strength,
         );
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let sampled_hdr = ctx.data(|d| d.get_temp::<(u64, Option<bool>)>(Id::unique("display-hdr-sample")))
-        .filter(|(epoch, _)| *epoch == current_wake_epoch())
-        .and_then(|(_, hdr)| hdr);
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let sampled_hdr = None;
     if let Some(rx) = &bp.settings.dock_rx {
         match rx.try_recv() {
             Ok((revision, persisted, _probes)) => {
@@ -316,7 +322,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     let mut out = vec![
         Row::ColorPreview {
             params: preview_params,
-            hdr_bypass: hdr_notice.is_some(),
+            hdr_bypass: hdr_protected,
         },
         choice(
             "disp-refresh-rate",
@@ -503,7 +509,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         out.extend(accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, false, None));
     }
     out.extend([
-        hdr_readout(bp.settings.color_engine.hdr_guard, sampled_hdr),
+        match (hdr_readout(bp.settings.color_engine.hdr_guard, sampled_hdr), hdr_notice) {
+            (Row::Info { label, value }, Some(note)) => Row::Info { label, value: format!("{value}\n{note}") },
+            (row, _) => row,
+        },
         Row::Info {
             label: t!("Dock & External Display Profile").into(),
             value: dock_summary,
@@ -1203,6 +1212,7 @@ pub(super) fn ensure_display_color_loaded(settings: &mut SettingsState, ctx: &eg
     });
 }
 
+#[cfg(test)]
 fn commit_sdr_edit<T>(protected: bool, mut candidate: T, edit: impl FnOnce(&mut T),
     save: impl FnOnce(&T) -> std::io::Result<()>, publish: impl FnOnce(T)) -> std::io::Result<bool> {
     if protected { return Ok(false); }
@@ -1214,18 +1224,28 @@ fn commit_sdr_edit<T>(protected: bool, mut candidate: T, edit: impl FnOnce(&mut 
 
 fn edit_display_color(settings: &mut SettingsState, ctx: &egui::Context, actions: &mut Vec<Action>,
     edit: impl FnOnce(&mut color_pass::DisplayColorEngine, &mut display_ergonomics::NightModeConfig)) -> bool {
-    let candidate = (settings.color_engine, settings.night_mode);
-    match commit_sdr_edit(settings.display_hdr_protected(), candidate, |(engine, night)| edit(engine, night),
-        |(engine, night)| persist_display_color_parts(engine.settings, *night),
-        |(engine, night)| {
-            settings.color_engine = engine;
-            settings.night_mode = night;
+    if settings.display_hdr_protected() { return false; }
+    let (mut engine, mut night) = (settings.color_engine, settings.night_mode);
+    let expected = DisplayColorPersist { color_settings: engine.settings, night_mode: night };
+    edit(&mut engine, &mut night);
+    let desired = DisplayColorPersist {
+        color_settings: engine.settings.sanitized(),
+        night_mode: display_ergonomics::NightModeConfig { color_temp_kelvin: night.clamped_kelvin(), ..night },
+    };
+    if desired == expected { return false; }
+    let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
+    match display_ergonomics::persist_preference_fields(&path, &expected, &desired, DisplayColorPersist::default()) {
+        Ok(observed) => {
+            // Preserve live HDR guard and unrelated fields while publishing the
+            // re-read persisted values. Failed persistence never updates them.
+            settings.color_engine.settings = observed.color_settings.sanitized();
+            settings.night_mode = observed.night_mode;
             ctx.data_mut(|d| {
-                d.insert_temp(Id::unique("aurora_display_color_engine"), engine);
-                d.insert_temp(Id::unique("aurora_night_mode_config"), night);
+                d.insert_temp(Id::unique("aurora_display_color_engine"), settings.color_engine);
+                d.insert_temp(Id::unique("aurora_night_mode_config"), settings.night_mode);
             });
-        }) {
-        Ok(applied) => applied,
+            true
+        }
         Err(error) => {
             display_save_error(actions, t!("Could not save display settings."), error);
             false
@@ -1876,9 +1896,8 @@ pub(super) fn scale_preview_actions(bp: &BigPicture, ctx: &egui::Context) -> Vec
 
 fn reload_scale_after_failed_save(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) {
     if let Ok(observed) = display_ergonomics::read_scale_preferences() {
-        if let Some(view) = display_ergonomics::view_scale_preference(&observed, f.app.prefs.bigpicture_scale) {
-            f.app.prefs.bigpicture_scale = view.effective_multiplier();
-        }
+        // Persisted V is authoritative on the next layout. Do not turn Auto's
+        // neutral calculation input into an overwrite of the legacy manual scale.
         super::super::steam_ui::settings_paint::publish_native_text_scale(ctx, observed.ui_text_scale_pct);
         let _ = crate::bigpicture::publish_decky_live_accessibility_keys(ctx, &f.app.prefs, &observed);
         bp.settings.publish_view_scale_config(observed);
@@ -2091,6 +2110,15 @@ mod refresh_subtitle_tests {
         assert_eq!(hdr_guard_notice(HdrColorGuard::HDR_ACTIVE), Some(hdr));
         assert_eq!(hdr_guard_notice(HdrColorGuard::AUTO_HDR_ACTIVE), Some(auto));
         assert_eq!(hdr_guard_notice(HdrColorGuard { hdr_active: true, auto_hdr_active: true }), Some(hdr));
+    }
+
+    #[test]
+    fn w15_output_hdr_unknown_is_not_a_guard_assertion() {
+        for (sample, expected) in [(None, t!("Unknown")), (Some(false), t!("SDR")), (Some(true), t!("HDR on"))] {
+            for guard in [color_pass::HdrColorGuard::HDR_ACTIVE, color_pass::HdrColorGuard::SDR] {
+                assert!(matches!(hdr_readout(guard, sample), Row::Info { value, .. } if value == expected));
+            }
+        }
     }
 
     #[test]

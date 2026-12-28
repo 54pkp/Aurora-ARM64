@@ -1,0 +1,547 @@
+//! Managed, target-bound native game relative input. No global mouse,
+//! no device discovery authority, and no virtual-pointer fallback.
+//! The root observer owns the pad lease; only this private Wayland worker
+//! owns the compositor connection. The sampler's sink never calls pad APIs.
+use super::recording_scope::{self, Key as CandidateKey, ManagedPeer};
+use client::pads::{GyroForegroundLease, GyroInputEndpoint, GyroOutputReceipt, GyroTargetRelativeSink};
+use std::{
+    io, os::fd::{AsFd, AsRawFd},
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Release, AcqRel}}, mpsc},
+    thread, time::{Duration, Instant},
+};
+use tokio::runtime::Builder;
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+    protocol::{wl_callback, wl_registry}};
+
+mod protocol {
+    use wayland_client;
+    use wayland_client::protocol::*;
+    pub mod __interfaces {
+        use wayland_client::protocol::__interfaces::*;
+        wayland_scanner::generate_interfaces!("../../packaging/odin3/experiments/aurora-game-input-v1.xml");
+    }
+    use self::__interfaces::*;
+    wayland_scanner::generate_client_code!("../../packaging/odin3/experiments/aurora-game-input-v1.xml");
+}
+use protocol::aurora_game_input_v1::{AuroraGameInputV1 as Input, Event as Notice, Request as WireRequest};
+
+const OBSERVE_EVERY: Duration=Duration::from_millis(25);
+const OBSERVE_DEADLINE: Duration=Duration::from_millis(45);
+const FOCUS_MAX_AGE: Duration=Duration::from_millis(80);
+const ROOT_MAX_AGE: Duration=Duration::from_millis(90);
+const MOVE_BUDGET: Duration=Duration::from_millis(12);
+const TICK: Duration=Duration::from_millis(1);
+const RETRY: Duration=Duration::from_millis(150);
+const START_TIMEOUT: Duration=Duration::from_secs(1);
+const MAX_DELTA: u32=2048;
+// Covers revoke before waiting on the observer/lease lock. Old workers and
+// sink clones cannot reacquire after any root revocation.
+static ROOT_REVOCATION:AtomicU64=AtomicU64::new(0);
+
+fn invalid()->io::Error{io::Error::other("managed game input unavailable or revoked")}
+fn recent(at:Instant,now:Instant,max:Duration)->bool{
+    now.checked_duration_since(at).is_some_and(|age|age<max)
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct Key { owner:u64, login:u64, app:u32, launch:u64 }
+impl Key {
+    fn new(owner:u64,login:u64,app:u32,launch:u64)->Option<Self>{
+        (owner!=0 && login!=0 && app!=0 && launch!=0).then_some(Self{owner,login,app,launch})
+    }
+    fn candidate(self)->CandidateKey{CandidateKey{owner:self.owner,app:self.app,launch:self.launch}}
+    /// The account itself stays in this process. Compositor receives an
+    /// opaque launch stamp and independently pins the exact PID birth/cgroup.
+    fn instance(self,pid:u32,born:u64)->Option<String>{
+        (pid>1 && born!=0).then(||format!("{:016x}-{:016x}-{:08x}-{:016x}",self.login,self.launch,pid,born))
+    }
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct Target { epoch:u32, surface:u32, seat:u32, instance:String }
+#[derive(Clone,Debug)]
+struct FocusReceipt { target:Target, serial:u32, sent_at:Instant }
+impl FocusReceipt {
+    fn fresh(&self,now:Instant)->bool{recent(self.sent_at,now,FOCUS_MAX_AGE)}
+}
+
+/// At most one observe in flight, tied to the request's actual send time.
+/// A duplicate/unsolicited/late serial is not a new foreground observation.
+struct Observations {
+    instance:String, pending:Option<Instant>, current:Option<FocusReceipt>, last_serial:u32,
+}
+impl Observations {
+    fn new(instance:String)->Self{Self{instance,pending:None,current:None,last_serial:0}}
+    fn begin(&mut self,now:Instant)->bool{
+        if self.pending.is_some(){return false;}
+        self.pending=Some(now);true
+    }
+    fn accept(&mut self,epoch:u32,surface:u32,seat:u32,serial:u32,instance:String,now:Instant)->bool{
+        let Some(sent_at)=self.pending.take() else{return false;};
+        if epoch==0 || surface==0 || seat==0 || serial==0 || serial<=self.last_serial
+            || instance!=self.instance || !recent(sent_at,now,OBSERVE_DEADLINE){return false;}
+        let target=Target{epoch,surface,seat,instance};
+        // Compositor must revoke before replacing a target. Never auto-follow
+        // a different surface, seat or epoch on an existing object.
+        if self.current.as_ref().is_some_and(|old|old.target!=target){return false;}
+        self.last_serial=serial;
+        self.current=Some(FocusReceipt{target,serial,sent_at});true
+    }
+}
+
+struct Shared {
+    live:AtomicBool,
+    root_generation:u64,
+    started:Instant,
+    heartbeat_ns:AtomicU64,
+    focus:Mutex<Option<FocusReceipt>>,
+}
+impl Shared {
+    fn new()->Self{Self{live:AtomicBool::new(true),root_generation:ROOT_REVOCATION.load(Acquire),
+        started:Instant::now(),heartbeat_ns:AtomicU64::new(0),focus:Mutex::new(None)}}
+    fn ns(&self,now:Instant)->Option<u64>{u64::try_from(now.checked_duration_since(self.started)?.as_nanos()).ok()}
+    fn live(&self,now:Instant)->bool{
+        let last=self.heartbeat_ns.load(Acquire);
+        // A concurrent heartbeat may be after the caller's captured instant.
+        // Use a fresh monotonic timestamp, never extend the stored heartbeat.
+        self.live.load(Acquire) && self.root_generation!=u64::MAX
+            && self.root_generation==ROOT_REVOCATION.load(Acquire)
+            && self.ns(now.max(Instant::now())).and_then(|n|n.checked_sub(last))
+                .is_some_and(|age|u128::from(age)<ROOT_MAX_AGE.as_nanos())
+            && self.live.load(Acquire) && self.root_generation==ROOT_REVOCATION.load(Acquire)
+    }
+    fn touch(&self){
+        if self.live.load(Acquire) && let Some(ns)=self.ns(Instant::now()){self.heartbeat_ns.store(ns,Release);}
+    }
+    fn retire(&self){
+        // Irreversible atomic cancellation even if a metadata lock is held.
+        // The sampler may be under its own lock; never wait on this one.
+        self.live.store(false,Release);
+        if let Ok(mut focus)=self.focus.try_lock(){*focus=None;}
+    }
+    fn current(&self,now:Instant)->Option<FocusReceipt>{
+        if !self.live(now){return None;}
+        let focus=self.focus.try_lock().ok()?.as_ref().filter(|r|r.fresh(now.max(Instant::now()))).cloned()?;
+        self.live(now).then_some(focus)
+    }
+    fn same(&self,target:&Target,now:Instant)->bool{
+        self.current(now).is_some_and(|r| &r.target==target)
+    }
+    fn publish(&self,observation:Option<FocusReceipt>){
+        if !self.live(Instant::now()){return;}
+        if let Ok(mut focus)=self.focus.lock(){
+            if self.live(Instant::now()){*focus=observation;}
+        }else{self.live.store(false,Release);}
+    }
+}
+
+struct Motion {
+    target:Target,
+    dx:i32,dy:i32,
+    deadline:Instant,
+    gate:Arc<AtomicBool>,
+    reply:mpsc::SyncSender<bool>,
+}
+impl Motion {
+    fn allowed(&self,shared:&Shared,now:Instant)->bool{
+        now<self.deadline && self.gate.load(Acquire) && shared.same(&self.target,now)
+            && (self.dx!=0 || self.dy!=0) && self.dx.unsigned_abs()<=MAX_DELTA && self.dy.unsigned_abs()<=MAX_DELTA
+            && Instant::now()<self.deadline
+    }
+}
+
+/// Runs under the sampler's output mutex: no lease/endpoint calls, no
+/// blocking channel send, no reentrancy, no retry. The private worker checks
+/// the same one-shot grant and focus before submitting every wire request.
+fn relative_sink(shared:Arc<Shared>,sender:mpsc::SyncSender<Motion>,target:Target,gate:Arc<AtomicBool>)->GyroTargetRelativeSink{
+    Arc::new(move |dx,dy|{
+        let now=Instant::now();
+        let Some(deadline)=now.checked_add(MOVE_BUDGET) else{return false;};
+        let (reply,receive)=mpsc::sync_channel(1);
+        let motion=Motion{target:target.clone(),dx,dy,deadline,gate:gate.clone(),reply};
+        if !motion.allowed(&shared,now) || sender.try_send(motion).is_err(){
+            gate.store(false,Release);shared.retire();return false;
+        }
+        let ok=matches!(receive.recv_timeout(deadline.saturating_duration_since(Instant::now())),Ok(true))
+            && Instant::now()<deadline && gate.load(Acquire) && shared.same(&target,Instant::now());
+        if !ok{gate.store(false,Release);shared.retire();}
+        // A positive result means the exact compositor relative-pointer
+        // event was enqueued, NOT that the game sampled/consumed it.
+        ok
+    })
+}
+
+struct PendingMove { motion:Motion, seq:u32, ack:Option<bool> }
+impl PendingMove {
+    fn accept_ack(&mut self,epoch:u32,seq:u32,delivered:u32)->bool{
+        if self.ack.is_some() || epoch!=self.motion.target.epoch || seq!=self.seq || delivered>1{return false;}
+        self.ack=Some(delivered==1);true
+    }
+}
+
+struct Wire {
+    shared:Arc<Shared>,
+    global:Option<u32>,
+    proxy:Option<Input>,
+    registry_done:bool,
+    observations:Observations,
+    pending:Option<PendingMove>,
+    next_seq:u32,
+    published_serial:u32,
+}
+impl Wire {
+    fn fail(&mut self){
+        self.shared.retire();
+        if let Some(pending)=self.pending.take(){let _=pending.motion.reply.try_send(false);}
+    }
+    /// Publish only after the full dispatch batch; Focus then Revoke, or Ack
+    /// then Revoke in one batch must not hand a positive receipt to the host.
+    fn settle(&mut self)->io::Result<()>{
+        let now=Instant::now();
+        if !self.shared.live(now){self.fail();return Err(invalid());}
+        if self.observations.pending.is_some_and(|when|!recent(when,now,OBSERVE_DEADLINE)){
+            self.fail();return Err(invalid());
+        }
+        let observation=self.observations.current.as_ref().filter(|r|r.fresh(now));
+        let serial=observation.map_or(0,|r|r.serial);
+        if serial!=self.published_serial{
+            self.shared.publish(observation.cloned());
+            self.published_serial=serial;
+        }
+        if self.pending.as_ref().is_some_and(|p|!p.motion.allowed(&self.shared,now)){
+            self.fail();return Err(invalid());
+        }
+        if self.pending.as_ref().is_some_and(|p|p.ack.is_some()){
+            let p=self.pending.take().expect("ack for current pending");
+            let ok=p.ack==Some(true) && p.motion.allowed(&self.shared,Instant::now());
+            let sent=p.motion.reply.try_send(ok).is_ok();
+            if !ok || !sent {self.fail();return Err(invalid());}
+        }
+        Ok(())
+    }
+    fn submit(&mut self,motion:Motion)->io::Result<()>{
+        if self.pending.is_some() || !motion.allowed(&self.shared,Instant::now()){
+            let _=motion.reply.try_send(false);self.fail();return Err(invalid());
+        }
+        let Some(seq)=self.next_seq.checked_add(1).filter(|n|*n!=0) else{
+            let _=motion.reply.try_send(false);self.fail();return Err(invalid());
+        };
+        self.next_seq=seq;
+        let epoch=motion.target.epoch;
+        let request=WireRequest::Move{epoch,seq,dx:motion.dx,dy:motion.dy};
+        self.pending=Some(PendingMove{motion,seq,ack:None});
+        if self.pending.as_ref().is_none_or(|p|!p.motion.allowed(&self.shared,Instant::now())){
+            self.fail();return Err(invalid());
+        }
+        self.proxy.as_ref().ok_or_else(invalid)?.send_request(request).map_err(|_|invalid())?;
+        Ok(())
+    }
+}
+impl Dispatch<wl_registry::WlRegistry,()> for Wire{
+    fn event(s:&mut Self,registry:&wl_registry::WlRegistry,event:wl_registry::Event,
+        _: &(),_:&Connection,q:&QueueHandle<Self>){
+        match event{
+            wl_registry::Event::Global{name,interface,version} if interface=="aurora_game_input_v1"=>{
+                if version<1 || s.global.is_some(){s.fail();return;}
+                s.global=Some(name);s.proxy=Some(registry.bind(name,1,q,()));
+            }
+            wl_registry::Event::GlobalRemove{name} if s.global==Some(name)=>s.fail(),
+            _=>{}
+        }
+    }
+}
+impl Dispatch<wl_callback::WlCallback,()> for Wire{
+    fn event(s:&mut Self,_:&wl_callback::WlCallback,_:wl_callback::Event,
+        _: &(),_:&Connection,_:&QueueHandle<Self>){s.registry_done=true;}
+}
+impl Dispatch<Input,()> for Wire{
+    fn event(s:&mut Self,proxy:&Input,event:Notice,_:&(),_:&Connection,_:&QueueHandle<Self>){
+        if !s.shared.live(Instant::now()){s.fail();return;}
+        if s.proxy.as_ref()!=Some(proxy){s.fail();return;}
+        let ok=match event{
+            Notice::Focus{epoch,surface,seat,serial,launch_instance}=>{
+                s.observations.accept(epoch,surface,seat,serial,launch_instance,Instant::now())
+            }
+            Notice::Ack{epoch,seq,delivered}=>{
+                s.pending.as_mut().is_some_and(|p|p.accept_ack(epoch,seq,delivered))
+            }
+            // Even stale/unknown revoke is terminal. No newer scene may
+            // inherit this object, grant, input queue or motion history.
+            Notice::Revoked{..}=>false,
+            _=>false, // includes unavailable and unknown notices
+        };
+        if !ok{s.fail();}
+    }
+}
+
+fn pump(conn:&Connection,queue:&mut EventQueue<Wire>,state:&mut Wire)->io::Result<()>{
+    queue.dispatch_pending(state).map_err(|_|invalid())?;
+    state.settle()?;
+    // A move can be queued but not yet written. Recheck revocation/grant
+    // immediately before flushing the transport; on failure drop the socket
+    // and buffered requests instead of trying to flush a final release.
+    let now=Instant::now();
+    if !state.shared.live(now) || state.pending.as_ref().is_some_and(|p|!p.motion.allowed(&state.shared,now)){
+        state.fail();return Err(invalid());
+    }
+    queue.flush().map_err(|_|invalid())?;
+    let Some(guard)=queue.prepare_read() else{return Ok(())};
+    let mut fd=libc::pollfd{fd:conn.as_fd().as_raw_fd(),events:libc::POLLIN,revents:0};
+    // SAFETY: valid live Wayland fd, one pollfd, bounded 1ms.
+    let ready=unsafe{libc::poll(&mut fd,1,TICK.as_millis() as i32)};
+    if ready<0{
+        let e=io::Error::last_os_error();
+        if e.kind()==io::ErrorKind::Interrupted{return Ok(());}
+        return Err(e);
+    }
+    if ready>0{
+        if fd.revents!=libc::POLLIN{return Err(invalid());}
+        guard.read().map_err(|_|invalid())?;
+        queue.dispatch_pending(state).map_err(|_|invalid())?;
+    }
+    state.settle()
+}
+
+struct Worker {
+    shared:Arc<Shared>,
+    commands:mpsc::SyncSender<Motion>,
+}
+impl Worker {
+    fn spawn(key:Key)->io::Result<Self>{
+        let shared=Arc::new(Shared::new());
+        let (commands,incoming)=mpsc::sync_channel(1);
+        let work=shared.clone();
+        thread::Builder::new().name("odin-game-input".into()).spawn(move||{
+            let _=run(key,&work,incoming);
+            work.retire();
+        })?;
+        Ok(Self{shared,commands})
+    }
+}
+impl Drop for Worker{fn drop(&mut self){self.shared.retire();}}
+
+fn run(key:Key,shared:&Arc<Shared>,incoming:mpsc::Receiver<Motion>)->io::Result<()>{
+    // Existing authenticated launcher/compositor peer checks (sibling PID
+    // birth, socket peer credentials) and read-only tree/output/seat
+    // candidate. This does NOT open/capture any frame, require a recording
+    // grant or grant IMU authority. Only private Focus notices can do so.
+    let rt=Builder::new_current_thread().enable_io().enable_time().build()?;
+    let peer=ManagedPeer::current().ok_or_else(invalid)?;
+    let candidate=rt.block_on(recording_scope::inspect(key.candidate(),&peer)).ok_or_else(invalid)?;
+    let pid=candidate.scene.view.pid;
+    let instance=key.instance(pid,candidate.scene.started).ok_or_else(invalid)?;
+    let socket=rt.block_on(peer.connect_display()).ok_or_else(invalid)?;
+    if !shared.live(Instant::now()){return Err(invalid());}
+    let conn=Connection::from_socket(socket).map_err(|_|invalid())?;
+    let mut queue=conn.new_event_queue::<Wire>();
+    let handle=queue.handle();
+    let _registry=conn.display().get_registry(&handle,());
+    conn.display().sync(&handle,());
+    let mut wire=Wire{shared:shared.clone(),global:None,proxy:None,registry_done:false,
+        observations:Observations::new(instance),pending:None,next_seq:0,published_serial:0};
+    let limit=Instant::now()+START_TIMEOUT;
+    while !wire.registry_done{
+        if Instant::now()>=limit{return Err(invalid());}
+        pump(&conn,&mut queue,&mut wire)?;
+    }
+    let proxy=wire.proxy.clone().ok_or_else(invalid)?;
+    let mut next=Instant::now();
+    let outcome=(||{
+        while shared.live(Instant::now()){
+            // Revoke notices always processed before queued motion.
+            pump(&conn,&mut queue,&mut wire)?;
+            let now=Instant::now();
+            if now>=next && wire.observations.pending.is_none(){
+                if !wire.observations.begin(now){return Err(invalid());}
+                proxy.observe(key.app,pid,wire.observations.instance.clone());
+                next=now+OBSERVE_EVERY;
+            }
+            if wire.pending.is_none(){
+                match incoming.try_recv(){
+                    Ok(motion)=>wire.submit(motion)?,
+                    Err(mpsc::TryRecvError::Empty)=>{},
+                    Err(mpsc::TryRecvError::Disconnected)=>break,
+                }
+            }
+        }
+        Ok(())
+    })();
+    // Always fail closed by dropping the authenticated Wayland connection
+    // and its server object. Never flush a destructor/release on shutdown:
+    // the same transport may contain a buffered, now-revoked Move request.
+    // The compositor's resource/client destruction revokes the exact epoch.
+    wire.fail();
+    outcome
+}
+
+/// Real observer integration is supplied by the current launcher root.
+/// No default/synthetic owner, epoch or launch ID may reach this API.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum Availability{
+    NoOwnedSession,Checking,MissingTarget,WaitingDevice,Ready(GyroOutputReceipt),
+}
+struct Active {
+    target:Target,device:GyroInputEndpoint,serial:u32,gate:Arc<AtomicBool>,
+    lease:GyroForegroundLease,
+}
+impl Drop for Active{
+    fn drop(&mut self){self.gate.store(false,Release);}
+}
+struct Observer{
+    key:Option<Key>,worker:Option<Worker>,active:Option<Active>,used_serial:u32,next:Instant,
+}
+impl Observer{
+    fn new()->Self{Self{key:None,worker:None,active:None,used_serial:0,next:Instant::now()}}
+    fn reset(&mut self){
+        // Invalidate the shared sink before synchronously dropping its lease.
+        if let Some(worker)=&self.worker{worker.shared.retire();}
+        self.active=None;self.worker=None;self.key=None;self.used_serial=0;self.next=Instant::now();
+    }
+    fn retire_worker(&mut self){
+        if let Some(worker)=&self.worker{worker.shared.retire();}
+        self.active=None;self.worker=None;self.used_serial=0;self.next=Instant::now()+RETRY;
+    }
+}
+fn observer()->&'static Mutex<Observer>{
+    static OBSERVER:OnceLock<Mutex<Observer>>=OnceLock::new();
+    OBSERVER.get_or_init(||Mutex::new(Observer::new()))
+}
+
+/// Must be called before any cover/menu/Guide/QAM/OSK/text input/modal,
+/// account or launch replacement, logout, suspend, or owning root exit.
+pub(crate) fn revoke(){
+    let _=ROOT_REVOCATION.fetch_update(AcqRel,Acquire,|n|n.checked_add(1));
+    if let Ok(mut observer)=observer().lock(){observer.reset();}
+}
+
+/// Call in the owning launcher logic at least every ~25ms; the host's
+/// uncovered flag is only a revocation condition, never a focus grant.
+/// All IDs must be re-observed from the current authenticated login+launch.
+pub(crate) fn poll(owner:u64,login_epoch:u64,app_id:u32,playing_revision:u64,uncovered:bool)->Availability{
+    let Some(key)=Key::new(owner,login_epoch,app_id,playing_revision).filter(|_|uncovered) else{
+        revoke();return Availability::NoOwnedSession;
+    };
+    let Ok(mut state)=observer().lock() else{return Availability::MissingTarget;};
+    if state.key!=Some(key){state.reset();state.key=Some(key);}
+    if state.worker.as_ref().is_some_and(|w|!w.shared.live(Instant::now())){
+        state.retire_worker();return Availability::MissingTarget;
+    }
+    if state.worker.is_none(){
+        if Instant::now()<state.next{return Availability::MissingTarget;}
+        state.next=Instant::now()+RETRY;
+        match Worker::spawn(key){
+            Ok(worker)=>{state.worker=Some(worker);return Availability::Checking;}
+            Err(_)=>return Availability::MissingTarget,
+        }
+    }
+    let Some(worker)=state.worker.as_ref() else{return Availability::MissingTarget;};
+    worker.shared.touch();
+    let shared=worker.shared.clone();
+    let commands=worker.commands.clone();
+    let Some(receipt)=shared.current(Instant::now()) else{
+        state.active=None;return Availability::Checking;
+    };
+    let Some(device)=client::pads::gyro_live_endpoint().filter(|d|d.app==app_id && d.device_generation!=0 && !d.id.is_empty()) else{
+        state.active=None;return Availability::WaitingDevice;
+    };
+    if state.active.as_ref().is_some_and(|a|a.target!=receipt.target || a.device!=device || !a.gate.load(Acquire)){
+        state.active=None;
+        state.used_serial=state.used_serial.max(receipt.serial);
+        return Availability::Checking; // next fresh observation, new lease and cold motion anchor
+    }
+    if let Some(active)=state.active.as_mut(){
+        if receipt.serial>active.serial{
+            if !shared.same(&receipt.target,Instant::now()) || !active.lease.renew()
+                || !shared.same(&receipt.target,Instant::now()){
+                state.active=None;state.used_serial=state.used_serial.max(receipt.serial);
+                return Availability::Checking;
+            }
+            active.serial=receipt.serial;
+            state.used_serial=receipt.serial;
+        }
+        let result=state.active.as_ref().map(|a|a.lease.receipt()).unwrap_or(GyroOutputReceipt::Unavailable);
+        if !shared.same(&receipt.target,Instant::now()) || state.active.as_ref().is_none_or(|a|!a.gate.load(Acquire)){
+            state.active=None;return Availability::Checking;
+        }
+        return if result==GyroOutputReceipt::Unavailable{Availability::Checking}else{Availability::Ready(result)};
+    }
+    if receipt.serial<=state.used_serial{return Availability::Checking;}
+    state.used_serial=receipt.serial;
+    if !shared.same(&receipt.target,Instant::now()){return Availability::Checking;}
+    let gate=Arc::new(AtomicBool::new(true));
+    let sink=relative_sink(shared.clone(),commands,receipt.target.clone(),gate.clone());
+    // Session revision comes from actual root launch scope; pad engine also
+    // allocates a fresh grant epoch and discards retained motion on changes.
+    let Some(lease)=client::pads::authorize_gyro_foreground(app_id,playing_revision,
+        device.device_generation,&device.id,Some(sink)) else{
+        gate.store(false,Release);return Availability::WaitingDevice;
+    };
+    if !shared.same(&receipt.target,Instant::now()){
+        gate.store(false,Release);drop(lease);return Availability::Checking;
+    }
+    state.active=Some(Active{target:receipt.target,device,serial:receipt.serial,gate,lease});
+    Availability::Checking
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn target()->Target{Target{epoch:4,surface:7,seat:3,instance:"fixture".into()}}
+    #[test]
+    fn w15_observe_needs_new_response_same_epoch_and_fresh_serial(){
+        let now=Instant::now();
+        let mut observe=Observations::new("fixture".into());
+        assert!(!observe.accept(4,7,3,1,"fixture".into(),now));
+        assert!(observe.begin(now));
+        assert!(!observe.begin(now));
+        assert!(observe.accept(4,7,3,1,"fixture".into(),now+Duration::from_millis(3)));
+        assert!(observe.current.as_ref().unwrap().fresh(now+Duration::from_millis(79)));
+        assert!(!observe.current.as_ref().unwrap().fresh(now+FOCUS_MAX_AGE));
+        assert!(observe.begin(now+Duration::from_millis(25)));
+        assert!(!observe.accept(4,7,3,1,"fixture".into(),now+Duration::from_millis(26)));
+        assert!(observe.begin(now+Duration::from_millis(30)));
+        assert!(!observe.accept(4,8,3,2,"fixture".into(),now+Duration::from_millis(31)));
+        assert!(observe.begin(now+Duration::from_millis(35)));
+        assert!(!observe.accept(4,7,3,3,"different".into(),now+Duration::from_millis(36)));
+        assert!(observe.begin(now));
+        assert!(!observe.accept(4,7,3,4,"fixture".into(),now+OBSERVE_DEADLINE));
+    }
+    #[test]
+    fn w15_scope_restart_device_gate_and_late_ack_fail_closed(){
+        let key=Key::new(41,7,42,12).unwrap();
+        assert_ne!(key.instance(200,50),key.instance(200,51));
+        assert_ne!(key.instance(200,50),Key::new(41,8,42,12).unwrap().instance(200,50));
+        assert_ne!(key.instance(200,50),Key::new(41,7,42,13).unwrap().instance(200,50));
+        assert!(Key::new(0,7,42,12).is_none());
+        assert!(Key::new(41,0,42,12).is_none());
+        let shared=Shared::new();let now=Instant::now();
+        shared.publish(Some(FocusReceipt{target:target(),serial:1,sent_at:now}));
+        let gate=Arc::new(AtomicBool::new(true));let (reply,_rx)=mpsc::sync_channel(1);
+        let motion=Motion{target:target(),dx:1,dy:-2,deadline:now+MOVE_BUDGET,gate:gate.clone(),reply};
+        assert!(motion.allowed(&shared,now+Duration::from_millis(1)));
+        assert!(!motion.allowed(&shared,now+MOVE_BUDGET));
+        let mut pending=PendingMove{motion,seq:9,ack:None};
+        assert!(!pending.accept_ack(4,8,1));
+        assert!(!pending.accept_ack(5,9,1));
+        assert!(!pending.accept_ack(4,9,2));
+        assert!(pending.accept_ack(4,9,1));
+        assert!(!pending.accept_ack(4,9,1));
+        gate.store(false,Release);
+        assert!(!pending.motion.allowed(&shared,now+Duration::from_millis(1)));
+        shared.retire();
+        assert!(shared.current(now).is_none());
+    }
+    #[test]
+    fn w15_sink_never_replays_timeout_or_accepts_unsolicited_success(){
+        // Pure synthetic channel: no managed peer or device is opened.
+        let shared=Arc::new(Shared::new());let now=Instant::now();
+        shared.publish(Some(FocusReceipt{target:target(),serial:1,sent_at:now}));
+        let (tx,rx)=mpsc::sync_channel(1);
+        let gate=Arc::new(AtomicBool::new(true));
+        let sink=relative_sink(shared.clone(),tx,target(),gate.clone());
+        assert!(!sink(1,1)); // receiver never ACKs; bounded timeout and cancelled
+        let old=rx.try_recv().expect("synthetic queued motion");
+        assert!(!old.allowed(&shared,Instant::now()));
+        assert!(!sink(2,2));assert!(rx.try_recv().is_err());
+    }
+}

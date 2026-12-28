@@ -1,6 +1,8 @@
 {
+        let back_key = installed_back_key(ui.ctx());
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if manage::progress_show(bp, ui, f, id, &mut y, width) {
+                ui.ctx().data_mut(|d| d.remove::<InstalledBackReceipt>(back_key));
                 f.view = orig_view;
                 f.pad = orig_pad;
                 f.s = orig_s;
@@ -17,6 +19,7 @@
                 &mut y,
                 width,
             ) {
+                ui.ctx().data_mut(|d| d.remove::<InstalledBackReceipt>(back_key));
                 f.view = orig_view;
                 f.pad = orig_pad;
                 f.s = orig_s;
@@ -87,8 +90,10 @@
             let returning_move = bp.installed_move_picker_return_pending(id);
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let returning_move = false;
+            let retired = ui.ctx().data_mut(|d| d.remove_temp::<InstalledBackReceipt>(back_key.with("retired")))
+                .is_some_and(|receipt| installed_back_current(receipt, copy.account, copy.app, copy.visit, frame));
             let visible = old.as_ref().filter(|v| {
-                base_enabled && copy_live && v.copy == copy
+                !retired && base_enabled && copy_live && v.copy == copy
                     && ((v.frame..=v.frame.saturating_add(1)).contains(&frame)
                         || (returning_move && matches!(&v.panel, FilePanel::Move))
                         || (returning_uninstall && matches!(&v.panel, FilePanel::Manage)))
@@ -713,14 +718,27 @@
             if ui.ctx().current_pass_index() == 0 {
                 ui.ctx().data_mut(|d| {
                     if let Some(panel) = next_panel {
+                        let opener = match &panel {
+                            FilePanel::Manage => manage_id,
+                            FilePanel::Move => move_id,
+                            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                            FilePanel::Review(_) => move_id,
+                        };
+                        d.insert_temp(back_key, InstalledBackReceipt {
+                            owner: copy.account, app: copy.app, visit: copy.visit, frame, opener,
+                        });
                         d.insert_temp(panel_key, PanelVisit { copy, panel, frame });
                     } else {
                         d.remove::<PanelVisit>(panel_key);
+                        d.remove::<InstalledBackReceipt>(back_key);
                     }
                 });
             }
             } else {
-                ui.ctx().data_mut(|d| d.remove::<PanelVisit>(panel_key));
+                ui.ctx().data_mut(|d| {
+                    d.remove::<PanelVisit>(panel_key);
+                    d.remove::<InstalledBackReceipt>(back_key);
+                });
                 if odin_body {
                     paint_properties_card_info(
                         ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),

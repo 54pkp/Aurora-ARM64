@@ -1173,6 +1173,19 @@ impl std::fmt::Debug for QaTabReport {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Default)]
+pub(super) struct ManagedHudProfile(perf_profile::Panel);
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl ManagedHudProfile {
+    pub(super) fn level(
+        &mut self, rt: &tokio::runtime::Runtime, ctx: &egui::Context, app_id: AppId,
+    ) -> Option<crate::overlay::PerfOverlayLevel> {
+        self.0.managed_game_hud_level(rt, ctx, app_id)
+    }
+}
+
 pub struct QuickAccess {
     pub section: Section,
     tabs: &'static [Section],
@@ -1240,6 +1253,13 @@ fn current_wake_epoch() -> u64 {
 }
 
 impl QuickAccess {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn managed_game_hud_level(
+        &mut self, rt: &tokio::runtime::Runtime, ctx: &egui::Context, app_id: AppId,
+    ) -> Option<crate::overlay::PerfOverlayLevel> {
+        self.perf_profile.managed_game_hud_level(rt, ctx, app_id)
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn check_decky_detail(&mut self, detail: Option<u32>) {
         if self.decky.detail_changed(detail) {
@@ -1651,6 +1671,15 @@ impl QuickAccess {
 
     // The layer may call input once per key before the next paint. An A
     // accompanying navigation must not reach a row that was not yet shown.
+    pub(super) fn resume_after_voice(&mut self) {
+        self.visit = self.visit.saturating_add(1);
+        self.stop.0 = None;
+        self.closing = None;
+        self.tab_motion = QamTabMotion::default();
+        self.pending = PendingInput { block_activate: true, ..Default::default() };
+        self.body_input_gate.selected(self.active_steam_tab());
+    }
+
     fn block_navigation_activation(&mut self) {
         self.pending.press = false;
         self.pending.block_activate = true;
@@ -3032,7 +3061,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let (login, game_instance) = f.app.qam_identity_epochs();
     let logged_in = f.app.state.phase == client::state::Phase::LoggedIn
         && f.app.state.steam_id != 0 && !f.app.login.cancelling && f.app.login.signing_in.is_none();
-    let modal_clear = !bp.osk_open() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+    let modal_clear = !bp.osk_open() && super::osk::painted_keyboard_rect(ui.ctx()).is_none()
+        && !bp.pin_modal_open() && !bp.is_lock_screen_active()
         && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
         && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none() && bp.game_gear_menu.is_none();
     let stop_key = playing.filter(|id| *id != 0 && logged_in && !f.app.demo
@@ -3079,6 +3109,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let mut body_ui = clipped_child(ui, viewport, body_clip);
     let body_active = qam_body_input_active(&mut body_ui, active, body_input_blocked);
     let mut close = header_close;
+    let mut voice_origin = None;
     if pinned {
         let bounds = Rect::from_min_max(pos2(content_pane.left(), banner_top), pos2(content_pane.right(), body_top));
         let clip = bounds.intersect(outer_clip);
@@ -3232,6 +3263,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                         section.scroll.pos > 0.5,
                         &mut drawer.night_mode,
                         &mut drawer.mic_level_pct,
+                        drawer.instance, drawer.visit, login,
+                        modal_clear && focused && !animating && !close,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         &mut drawer.controls,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3343,7 +3376,15 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                     true
                 } else { false }
             }
-            Section::Friends => friend_rows(&mut rows, bp, f, &mut drawer.friend_cache, gap12),
+            Section::Friends => {
+                if steam_skin && !f.app.demo && !f.app.exiting && !close && !animating && modal_clear
+                    && let Some(route) = qam_voice_row(&mut rows, bp, f, drawer.instance, drawer.visit)
+                {
+                    voice_origin = bp.begin_qam_voice(&f.app.state, rows.ui.ctx(), route, now);
+                }
+                if voice_origin.is_some() { true }
+                else { friend_rows(&mut rows, bp, f, &mut drawer.friend_cache, gap12) }
+            },
             #[cfg(target_os = "linux")]
             Section::Decky => {
                 let detail = match bp.page() {
@@ -3387,6 +3428,10 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     if close || drawer.closing.is_some() || help_active || active_section != Section::Performance {
         drawer.perf_status.leave();
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if close || drawer.closing.is_some() || help_active || active_section != Section::System {
+        drawer.controls.reset_app_volume();
     }
     let height = rows.y - top + if steam_skin { STEAM_QAM_BOTTOM_SPACE * s } else { 16.0 * s };
     if !close && bp.active && bp.page_focus_epoch == motion_epoch && let Some(wait) = rail_icon_wake {
@@ -3629,7 +3674,43 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if let Some(scope) = report_scope.filter(|scope| drawer.report.owner() == Some((scope.account, scope.login))) {
         f.app.set_qam_report_draft(scope.account, scope.login, drawer.report.draft());
     }
-    bp.quick_access = Some(drawer);
+    if let Some(origin) = voice_origin {
+        bp.qam_voice_return = Some(super::QamVoiceReturn { drawer, origin });
+    } else {
+        bp.quick_access = Some(drawer);
+    }
+}
+
+fn qam_voice_row(
+    rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>, instance: u64, visit: u64,
+) -> Option<super::steam_ui::VoiceRoute> {
+    let state = &f.app.state;
+    let scope = super::steam_ui::voice_session(state)?;
+    let route = super::steam_ui::voice_header_link(state)
+        .map_or(super::steam_ui::VoiceRoute::Friends(None), |link| link.route);
+    if !super::steam_ui::voice_route_available(state, route) || !rows.active
+        || !rows.ui.is_enabled() || rows.ui.ctx().will_discard() || !super::handoff::focused(rows.ui.ctx())
+    { return None; }
+    let rect = steam_qam_field_rect(rows, 48.0);
+    let clip = rows.clip.intersect(rows.ui.clip_rect());
+    let visible = super::recording_full_rect(rect, clip);
+    let id = qa_id("friend-voice");
+    let hit = rows.focus.item(rows.ui, id, rect, if visible { clip } else { Rect::NOTHING }, rows.place);
+    let prior_owner = rows.ui.id().with((id, instance, visit, scope.account, scope.epoch))
+        .with((state.launch_epoch, state.playing, state.playing_revision,
+            super::qam_visible_configure_generation(rows.ui.ctx(), bp.in_game())));
+    let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
+    let primary = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let down = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
+    let (pointer_ok, _) = super::steam_ui::primitives::visible_selection_pointer(
+        rows.ui, prior_owner, rect, clip, visible, primary, down,
+    );
+    steam_skin_panels::paint_qam_action_row(rows.ui.painter(), rect, icons::CHAT,
+        t!("Voice chat"), "", hit.focused && visible, false, rows.s, &SteamSkinPalette::steam_deck_dark());
+    let repeated = rows.ui.input(|i| i.events.iter().any(|event| matches!(event,
+        egui::Event::Key { pressed: true, repeat: true, .. })));
+    (visible && hit.activated && !repeated && rows.focus.last_dir.is_none()
+        && (!clicked || pointer_ok)).then_some(route)
 }
 
 fn draw_header(
@@ -5894,12 +5975,17 @@ fn steam_quick_settings_rows(
     allow_partial_bottom: bool,
     night_mode: &mut NightModeConfig,
     mic_level_pct: &mut Option<u8>,
+    drawer_instance: u64,
+    drawer_visit: u64,
+    login: u64,
+    input_clear: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] controls: &mut host_controls::Panel,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] recording: &mut SteamQamRecording,
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))] palette: &SteamSkinPalette,
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))] recording_notice: &mut Option<String>,
 ) -> bool {
-    use quick_settings::{QuickSettingsAvailability, QuickSettingsSectionIntent, QuickSettingsSectionsModel};
+    use quick_settings::{QuickSettingsAvailability, QuickSettingsDragScope, QuickSettingsDragTargets,
+        QuickSettingsSectionIntent, QuickSettingsSectionsModel, observe_qam_endpoint};
 
     let ctx = rows.ui.ctx().clone();
     let _ = bp.settings.ensure_accessibility_loaded();
@@ -5933,13 +6019,18 @@ fn steam_quick_settings_rows(
         },
         if f.app.demo || sys.controls.unavailable || sys.controls.loading || sys.controls.switching
             || sys.controls.pending_mixer || sys.controls.mic_source_id.is_none()
+            || sys.controls.qam_microphone_target().is_none()
         { None } else { sys.controls.mic_volume_pct },
         accepts_quick_writes && !sys.controls.unavailable && !sys.controls.pending_light
             && sys.can_set_brightness && sys.controls.light.is_some() && sys.brightness_percent.is_some(),
         accepts_quick_writes && !sys.controls.unavailable && !sys.controls.loading && !sys.controls.switching
-            && sys.can_set_volume && sys.controls.current.is_some() && sys.controls.raw_volume.is_some(),
+            && sys.can_set_volume && sys.controls.raw_volume.is_some()
+            && sys.controls.current.as_ref().is_some_and(|out| {
+                sys.controls.qam_audio_endpoint() == Some(&out.target)
+            }),
         accepts_quick_writes && !sys.controls.unavailable && !sys.controls.loading && !sys.controls.switching
-            && !sys.controls.pending_mixer && sys.controls.mic_source_id.is_some() && sys.can_set_mic,
+            && !sys.controls.pending_mixer && sys.controls.mic_source_id.is_some() && sys.can_set_mic
+            && sys.controls.qam_microphone_target().is_some(),
     );
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (airplane_mode, wifi_enabled, mic_live_pct, can_set_brightness, can_set_volume, can_set_mic) = (
@@ -5955,14 +6046,14 @@ fn steam_quick_settings_rows(
     let (brightness_pct, volume_pct, volume_muted, bluetooth_enabled) = {
         let c = &sys.controls;
         let readable = !f.app.demo && !c.unavailable;
+        let output_readable = readable && !c.loading && !c.switching && c.raw_volume.is_some()
+            && c.current.as_ref().is_some_and(|out| c.qam_audio_endpoint() == Some(&out.target));
         (
             if readable && !c.pending_light && c.light.is_some() && c.light_raw.is_some() {
                 sys.brightness_percent.map(|v| v.min(100))
             } else { None },
-            if readable && !c.loading && !c.switching && c.current.is_some() {
-                c.raw_volume.map(|v| v.min(100) as u8)
-            } else { None },
-            readable && !c.pending_audio && sys.volume_muted,
+            if output_readable { c.raw_volume.map(|v| v.min(100) as u8) } else { None },
+            output_readable && !c.pending_audio && sys.volume_muted,
             if readable { sys.bluetooth_toggle_target().map(|next| !next) } else { None },
         )
     };
@@ -6022,7 +6113,31 @@ fn steam_quick_settings_rows(
         night_mode: night_mode.enabled,
         auto_scale_ui: view_scale.as_ref().map(|value| value.is_auto()),
     };
-    let (end_y, action) = quick_settings::draw_quick_settings_sections_with_availability(
+    let native = bp.in_game();
+    let configure = super::qam_visible_configure_generation(&ctx, native);
+    let drag_scope = (input_clear && !f.app.demo && !f.app.exiting && login != 0
+        && f.app.state.steam_id != 0 && f.app.state.launch_epoch != 0
+        && f.app.state.launching.is_none()
+        && (!native || configure.is_some())
+        && (f.app.state.playing.is_none() || f.app.state.playing_revision != 0))
+        .then_some(QuickSettingsDragScope {
+            account: f.app.state.steam_id, login, launch_epoch: f.app.state.launch_epoch,
+            game: f.app.state.playing, launch_revision: f.app.state.playing_revision,
+            drawer: drawer_instance, visit: drawer_visit, page_visit: bp.page_focus_epoch,
+            configure, viewport: ctx.viewport_id(),
+            pixels_per_point: ctx.pixels_per_point().to_bits(), bounds: viewport,
+        });
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let drag = QuickSettingsDragTargets {
+        scope: drag_scope,
+        brightness: observe_qam_endpoint(&ctx, "backlight",
+            sys.controls.light.as_ref().filter(|_| !sys.controls.unavailable && !sys.controls.loading)),
+        volume: observe_qam_endpoint(&ctx, "output", sys.controls.qam_audio_endpoint()),
+        microphone: observe_qam_endpoint(&ctx, "microphone", sys.controls.qam_microphone_target()),
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let drag = QuickSettingsDragTargets { scope: drag_scope, ..Default::default() };
+    let (end_y, action) = quick_settings::draw_scoped_quick_settings_sections(
         rows.ui,
         rows.focus,
         step.item,
@@ -6036,6 +6151,7 @@ fn steam_quick_settings_rows(
         rows.place,
         &model,
         availability,
+        drag,
     );
     rows.y = end_y;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6083,7 +6199,9 @@ fn steam_quick_settings_rows(
         QuickSettingsSectionIntent::SetVolume(pct) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if can_set_volume && accepts_quick_writes
-                && let Some(output) = bp.sys_status.controls.current.clone()
+                && let Some(output) = bp.sys_status.controls.current.as_ref().filter(|out| {
+                    bp.sys_status.controls.qam_audio_endpoint() == Some(&out.target)
+                }).cloned()
             {
                 play_sound(bp, f, Cue::FocusMove);
                 bp.system.set_levels(&output, Some(pct.min(100)), false, &ctx);
@@ -6105,11 +6223,12 @@ fn steam_quick_settings_rows(
                 && !bp.sys_status.controls.pending_mixer
                 && super::handoff::focused(&ctx)
                 && let Some(source_id) = bp.sys_status.controls.mic_source_id.clone()
+                && let Some(expected) = bp.sys_status.controls.qam_microphone_target().cloned()
+                && bp.system.set_qam_mic_gain(&expected, &source_id, clamped, &ctx)
             {
                 // The host writer owns the concrete device-generation check.
                 // Do not claim success optimistically or change its mute state.
                 play_sound(bp, f, Cue::FocusMove);
-                bp.system.set_mic_gain(&source_id, clamped, &ctx);
                 ctx.request_repaint();
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -6448,7 +6567,7 @@ fn recording_rows(
     steam_skin: bool,
     recording_notice: &mut Option<String>,
 ) -> bool {
-    use crate::app::client_lifecycle::RecordingSurface;
+    use crate::app::client_lifecycle::{RecentRecordingState, RecordingSurface};
     use super::{RecordingUiAction, recording_controls, request_recording_control};
     let surface = RecordingSurface::QuickAccess;
     let control = recording_controls(f.app, surface);
@@ -6473,13 +6592,26 @@ fn recording_rows(
         if cancelled { Some(RecordingUiAction::Cancel) }
         else if confirmed { Some(RecordingUiAction::Confirm) } else { None }
     } else {
-        if matches!(&control.state, Some(RecordingState::Saving)) {
-            rows.note(t!("Saving recording clip…"));
+        match control.recent {
+            Some(RecentRecordingState::Saving) => rows.note(t!("Saving recording clip…")),
+            Some(RecentRecordingState::Saved { duration_ms }) => {
+                let seconds = format!("{:.1}", duration_ms as f64 / 1000.0);
+                rows.note(&t!("Clip saved locally ({seconds}s)", seconds = seconds));
+            }
+            Some(RecentRecordingState::Failed) => rows.note(t!("Unable to save clip")),
+            None if matches!(&control.state, Some(RecordingState::Saving)) => {
+                rows.note(t!("Saving recording clip…"));
+            }
+            None => {}
         }
         let review = control.can_review
             && qa_button(rows, qa_id("recording-consent-review"), icons::PLAY, t!("Start recording"), "", false);
-        let save = control.can_save
-            && qa_button(rows, qa_id("recording-save-30s"), icons::DOWNLOAD, t!("Save 30s clip"), "", false);
+        let save = control.can_save && !bp.recording_drawer_blocked()
+            && control.savable_ms.zip(control.sealed_ticket).is_some_and(|(ms, ticket)| {
+                let seconds = format!("{:.1}", ms as f64 / 1000.0);
+                let label = t!("Save last {seconds}s", seconds = seconds);
+                qa_button(rows, qa_id("recording-save-30s").with(ticket), icons::DOWNLOAD, &label, "", false)
+            });
         let revoke = control.can_revoke
             && qa_button(rows, qa_id("recording-stop"), icons::STOP, t!("Stop recording"), "", true);
         if revoke { Some(RecordingUiAction::Revoke) }

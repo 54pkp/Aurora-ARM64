@@ -45,7 +45,7 @@ mod layer {
     use std::ffi::{CStr, c_char, c_void};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, LazyLock, Mutex};
     use std::time::Instant;
 
@@ -83,6 +83,7 @@ mod layer {
     type ChainKey = (usize, VkSwapchainKHR);
     struct Entry {
         surface: SurfaceKey,
+        present_source: u64,
         retired: AtomicBool,
         state: Mutex<SwapchainState>,
     }
@@ -169,7 +170,7 @@ mod layer {
     static SURFACES: LazyLock<Mutex<HashMap<SurfaceKey, SurfaceKind>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     static SWAPCHAINS: LazyLock<Mutex<Swapchains>> = LazyLock::new(|| Mutex::new(Swapchains::default()));
     static FPS: LazyLock<Mutex<Option<FpsTracker>>> = LazyLock::new(|| Mutex::new(None));
-    static LAST_FPS: AtomicU32 = AtomicU32::new(0);
+    static NEXT_PRESENT_SOURCE: AtomicU64 = AtomicU64::new(1);
 
     unsafe fn load_inst_fn<T>(gipa: PFN_vkGetInstanceProcAddr, inst: VkInstance, name: &CStr) -> Option<T> {
         let p = unsafe { gipa(inst, name.as_ptr()) }?;
@@ -617,6 +618,7 @@ mod layer {
                 let can_color_att = (ci.imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
                 SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).live.insert((dev_key, sw), Arc::new(Entry {
                     surface: (inst_key, ci.surface),
+                    present_source: NEXT_PRESENT_SOURCE.fetch_add(1, Ordering::Relaxed),
                     retired: AtomicBool::new(false),
                     state: Mutex::new(SwapchainState {
                         device, device_key: dev_key, format: ci.imageFormat,
@@ -645,6 +647,11 @@ mod layer {
         if let Some(f) = f {
             unsafe { f(device, swapchain, p_allocator) };
         }
+    }
+
+    fn accepted_present(result: VkResult, per_chain: Option<VkResult>) -> bool {
+        matches!(result, VK_SUCCESS | VK_SUBOPTIMAL_KHR)
+            && per_chain.is_none_or(|r| matches!(r, VK_SUCCESS | VK_SUBOPTIMAL_KHR))
     }
 
     unsafe extern "C" fn hooked_queue_present(
@@ -689,6 +696,8 @@ mod layer {
         // chain `done_sem` so concurrent `vkDestroySwapchainKHR` /
         // `vkDestroyDevice` cannot destroy `slot.done_sem` mid-present.
         let mut sw = sw_entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut native_present = None;
+        let mut drew_overlay = false;
         let done_sem = catch_unwind(AssertUnwindSafe(|| unsafe {
             if sw_entry.retired.load(Ordering::Acquire) {
                 return None;
@@ -725,14 +734,18 @@ mod layer {
             input::ensure_started();
             net::shared().update_size(sw.width, sw.height);
 
-            // Emit FPS once a second for Aurora's FPS counter overlay.
-            if let Ok(mut g) = FPS.lock() {
+            // Leave the legacy non-Wayland timing path unchanged. Native
+            // Wayland only observes the selected, accepted real present below.
+            if matches!(target, Some(SurfaceKind::Wayland)) {
+                if pi.swapchainCount == 1 {
+                    native_present = Some(net::shared().connection_generation());
+                }
+            } else if let Ok(mut g) = FPS.lock() {
                 let st = g.get_or_insert_with(|| FpsTracker { frames: 0, since: Instant::now() });
                 st.frames += 1;
                 let elapsed = st.since.elapsed().as_secs_f32();
                 if elapsed >= 1.0 {
                     let fps = (st.frames as f32 / elapsed).round() as u32;
-                    LAST_FPS.store(fps, Ordering::Relaxed);
                     net::shared().send(FromGame::Fps(fps));
                     st.frames = 0;
                     st.since = Instant::now();
@@ -772,6 +785,7 @@ mod layer {
                 return None;
             };
             let (done_sem, shot_res) = with_queue(queue, || renderer.process_present(queue, img_idx, wait_sems, frame.as_ref(), tex_ops, take_shot));
+            drew_overlay = done_sem.is_some() && renderer.submitted_overlay_draw();
             match shot_res {
                 Some(Ok((w, h, rgb))) => net::shared().send_screenshot_rgb(w, h, rgb),
                 Some(Err(())) => net::shared().send(FromGame::Screenshot(false)),
@@ -782,17 +796,34 @@ mod layer {
         .ok()
         .flatten();
 
-        if let Some(done_sem) = done_sem {
+        let res = if let Some(done_sem) = done_sem {
             let mut modified_pi = pi;
             modified_pi.waitSemaphoreCount = 1;
             modified_pi.pWaitSemaphores = &done_sem;
-            let res = with_queue(queue, || unsafe { present_fn(queue, &modified_pi) });
-            drop(sw);
-            record_result(res)
+            with_queue(queue, || unsafe { present_fn(queue, &modified_pi) })
         } else {
-            drop(sw);
-            passthrough()
+            with_queue(queue, || unsafe { present_fn(queue, p_present_info) })
+        };
+        if let Some(generation) = native_present && accepted_present(res, None)
+            && !sw_entry.retired.load(Ordering::Acquire)
+        {
+            let per_chain = (!pi.pResults.is_null()).then(|| unsafe { *pi.pResults });
+            if accepted_present(res, per_chain) {
+                net::shared().accepted_wayland_present(generation, sw_entry.present_source,
+                    done_sem.is_some() && drew_overlay);
+            }
         }
+        drop(sw);
+        record_result(res)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn uiw15_present_evidence_needs_driver_and_chain_success() {
+        assert!(accepted_present(VK_SUCCESS, None));
+        assert!(accepted_present(VK_SUBOPTIMAL_KHR, Some(VK_SUCCESS)));
+        assert!(!accepted_present(VK_ERROR_OUT_OF_DATE_KHR, Some(VK_SUCCESS)));
+        assert!(!accepted_present(VK_SUCCESS, Some(VK_ERROR_SURFACE_LOST_KHR)));
     }
 
     #[cfg(test)]
@@ -849,6 +880,7 @@ mod layer {
             let mut chains = Swapchains::default();
             let make = |instance| Arc::new(Entry {
                 surface: (instance, 99), retired: AtomicBool::new(false),
+                present_source: NEXT_PRESENT_SOURCE.fetch_add(1, Ordering::Relaxed),
                 state: Mutex::new(SwapchainState {
                     device: ptr::null_mut(), device_key: 7, format: 0, can_copy_src: false,
                     width: 0, height: 0, renderer: None, init_failed: false,

@@ -95,20 +95,43 @@ impl VoiceRoute {
     }
 }
 
+// Observational gate for the existing, pre-navigation ROOT capture owner.
+// Reading the menu state cannot arm the microphone or synthesize pad input.
+#[cfg(target_os = "linux")]
+pub(crate) fn voice_root_ui_open(bp: &super::BigPicture, ctx: &egui::Context) -> bool {
+    bp.active && !bp.in_game() && !bp.osk_open()
+        && bp.menu.is_none() && bp.quick_access.is_none() && !bp.pin_modal_open()
+        && !bp.cloud_conflict.is_open() && !bp.launch_dialog && !bp.activate_product.is_open()
+        && bp.shortcut_picker.is_none() && bp.game_gear_menu.is_none()
+        && bp.library_filter_drawer.is_none() && !bp.guide_chord_sheet
+        && ctx.viewport_id() == egui::ViewportId::ROOT
+        && !ctx.egui_wants_keyboard_input()
+        && ctx.input(|i| i.modifiers == egui::Modifiers::NONE)
+}
+
 /// Current authenticated CM voice scope, not a cached roster or a numeric
 /// SteamId cast. A new login of the same account must get a different epoch.
 pub(in crate::bigpicture) fn voice_session(state: &client::State) -> Option<VoiceSessionScope> {
-    if state.steam_id == 0 || !state.online() || state.phase != client::state::Phase::LoggedIn {
+    if state.steam_id == 0 || state.account == "demo" || !state.online()
+        || state.phase != client::state::Phase::LoggedIn
+    {
         return None;
     }
-    state.voice_session_scope.filter(|s| s.account == state.steam_id)
+    state.voice_session_scope.filter(|s| s.account == state.steam_id && s.epoch != 0)
 }
 
-fn scoped_call_target(state: &client::State) -> Option<CallTarget> {
+fn scoped_voice_call(
+    state: &client::State,
+) -> Option<(&model::voice::Call, model::voice::VoiceCallScope)> {
     let session = voice_session(state)?;
     let call = state.voice.call.as_ref()?;
     let scope = state.voice_call_scope?;
-    (scope.session == session && scope.target == call.target).then_some(call.target)
+    (scope.session == session && scope.generation != 0 && scope.target == call.target)
+        .then_some((call, scope))
+}
+
+fn scoped_call_target(state: &client::State) -> Option<CallTarget> {
+    scoped_voice_call(state).map(|(call, _)| call.target)
 }
 
 pub(in crate::bigpicture) fn voice_route_available(state: &client::State, route: VoiceRoute) -> bool {
@@ -143,16 +166,9 @@ impl VoiceHeaderLink {
     }
 }
 
-/// A header badge testifies only to current session state. A roster's
-/// members_in_voice entries are 32-bit account numbers, not live call scope
-/// or SSRCs; neither stale memberships nor another user's presence imply a call.
+/// A header badge testifies only to current session state, not roster membership.
 pub(in crate::bigpicture) fn voice_header_link(state: &client::State) -> Option<VoiceHeaderLink> {
-    voice_session(state)?;
-    let incoming = state.voice.incoming.iter().any(|id| *id != 0 && *id != state.steam_id);
-    if let Some(target) = scoped_call_target(state) {
-        return Some(VoiceHeaderLink { route: VoiceRoute::for_target(target), incoming });
-    }
-    incoming.then_some(VoiceHeaderLink { route: VoiceRoute::Friends(None), incoming: true })
+    voice_projection(state).header_link()
 }
 
 /// Both a scoped call and incoming requests can coexist. Keep the active
@@ -177,6 +193,80 @@ pub(in crate::bigpicture) fn voice_companion_route(state: &client::State, curren
 pub(in crate::bigpicture) fn voice_room_member_count(group: &model::ChatGroup) -> usize {
     group.voice_channels().flat_map(|room| room.members_in_voice.iter().copied())
         .filter(|id| *id != 0).collect::<std::collections::HashSet<u32>>().len()
+}
+
+// One projection for the launcher header, native game layer and transient
+// notices. Incoming is independent from an actually scoped call generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VoiceNoticeKey {
+    Incoming(VoiceSessionScope),
+    Call(model::voice::VoiceCallScope, model::voice::CallPhase, bool),
+}
+
+impl VoiceNoticeKey {
+    pub(crate) fn label(self) -> &'static str {
+        use model::voice::CallPhase;
+        match self {
+            Self::Incoming(_) => "Incoming voice call",
+            Self::Call(_, CallPhase::Connecting, _) => "Connecting voice",
+            Self::Call(_, CallPhase::Ringing, _) => "Ringing",
+            Self::Call(_, CallPhase::Reconnecting, _) => "Reconnecting voice (listen only)",
+            Self::Call(_, CallPhase::InCall, true) => "In call (muted)",
+            Self::Call(_, CallPhase::InCall, false) => "In voice call",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct VoiceProjection {
+    pub incoming: Option<VoiceNoticeKey>,
+    pub call: Option<VoiceNoticeKey>,
+}
+
+impl VoiceProjection {
+    pub(crate) fn contains(self, key: VoiceNoticeKey) -> bool {
+        self.incoming == Some(key) || self.call == Some(key)
+    }
+
+    pub(crate) fn label(self) -> Option<String> {
+        match (self.call, self.incoming) {
+            (Some(c), Some(i)) => Some(format!("{} · {}", i18n::tr_dyn(c.label()), i18n::tr_dyn(i.label()))),
+            (Some(k), None) | (None, Some(k)) => Some(i18n::tr_dyn(k.label())),
+            (None, None) => None,
+        }
+    }
+
+    pub(in crate::bigpicture) fn header_link(self) -> Option<VoiceHeaderLink> {
+        let incoming = self.incoming.is_some();
+        if let Some(VoiceNoticeKey::Call(scope, ..)) = self.call {
+            return Some(VoiceHeaderLink { route: VoiceRoute::for_target(scope.target), incoming });
+        }
+        incoming.then_some(VoiceHeaderLink { route: VoiceRoute::Friends(None), incoming: true })
+    }
+}
+
+pub(crate) fn voice_projection(state: &client::State) -> VoiceProjection {
+    let Some(session) = voice_session(state) else { return VoiceProjection::default(); };
+    let incoming = state.voice.incoming.iter().any(|&id| id != 0 && id != state.steam_id)
+        .then_some(VoiceNoticeKey::Incoming(session));
+    let call = scoped_voice_call(state).map(|(call, scope)| {
+        VoiceNoticeKey::Call(scope, call.phase, call.muted || call.mic_problem.is_some())
+    });
+    VoiceProjection { incoming, call }
+}
+
+#[cfg(test)]
+#[test]
+fn w15_voice_projection_keeps_current_call_and_incoming_separate() {
+    use model::voice::{VoiceSessionScope,VoiceCallScope,CallTarget,CallPhase};
+    let s=VoiceSessionScope{account:7,epoch:8};
+    let c=VoiceCallScope{session:s,generation:9,target:CallTarget::Friend(10)};
+    let key=VoiceNoticeKey::Call(c,CallPhase::Reconnecting,true);
+    let projection=VoiceProjection {incoming:Some(VoiceNoticeKey::Incoming(s)),call:Some(key)};
+    assert!(projection.contains(key));
+    assert!(projection.contains(VoiceNoticeKey::Incoming(s)));
+    assert!(!projection.contains(VoiceNoticeKey::Call(c,CallPhase::InCall,false)));
+    assert!(!projection.contains(VoiceNoticeKey::Incoming(VoiceSessionScope{account:7,epoch:11})));
 }
 
 #[cfg(test)]
@@ -239,5 +329,36 @@ mod w08_voice_route_tests {
         let mut s = state();
         s.chat_groups.insert(g.id, g);
         assert!(voice_route_available(&s, VoiceRoute::Group(20)));
+    }
+
+    #[test]
+    fn w15_voice_projection_rejects_stale_or_unscoped_entries() {
+        let mut s = state();
+        let target = CallTarget::Friend(model::account_to_steam_id(2));
+        s.voice.call = Some(Call { target, phase: CallPhase::InCall, people: vec![],
+            muted: false, deaf: false, mic_problem: None, speaker_problem: None });
+        s.voice.incoming = vec![0, s.steam_id];
+        let session = s.voice_session_scope.unwrap();
+        let mut scope = VoiceCallScope { session, generation: 0, target };
+        s.voice_call_scope = Some(scope);
+        assert!(voice_projection(&s).label().is_none());
+        assert!(voice_header_link(&s).is_none());
+
+        scope.generation = 3;
+        scope.target = CallTarget::Friend(model::account_to_steam_id(4));
+        s.voice_call_scope = Some(scope);
+        assert!(voice_projection(&s).call.is_none());
+
+        scope.target = target;
+        s.voice_call_scope = Some(scope);
+        s.voice.incoming.push(model::account_to_steam_id(5));
+        let projection = voice_projection(&s);
+        assert!(projection.contains(VoiceNoticeKey::Call(scope, CallPhase::InCall, false)));
+        assert!(projection.contains(VoiceNoticeKey::Incoming(session)));
+        assert_eq!(projection.header_link(), voice_header_link(&s));
+
+        s.voice_session_scope.as_mut().unwrap().epoch = 0;
+        assert!(voice_projection(&s).label().is_none());
+        assert!(voice_header_link(&s).is_none());
     }
 }

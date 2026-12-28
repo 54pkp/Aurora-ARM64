@@ -124,6 +124,7 @@ fn poll(fd: RawFd, events: i16) -> Result<i16> {
 // Submit whole frames: honoring a stop between rows feeds FFmpeg a truncated
 // rawvideo packet at EOF. Once a frame starts, drain it with ONE bounded
 // deadline (not a fresh timeout for every padded screen row).
+#[cfg(test)]
 fn write_frame(pixels: &[u8], stride: usize, row: usize, stop: &AtomicBool,
     mut write: impl FnMut(&[u8]) -> Result<usize>, mut writable: impl FnMut() -> Result<()>) -> Result<()> {
     let deadline = Instant::now() + TIMEOUT;
@@ -430,14 +431,21 @@ impl PcmFeed {
         let worker=thread::Builder::new().name("aurora-rec-game-pcm".into()).spawn(move||{
             let current=|source:&GameAudio|!flag.load(Ordering::Acquire)&&grant.valid()&&game.is_live()&&source.is_current(epoch);
             let mut previous=0;let mut previous_ms=None;let mut sent_header=false;
+            let mut last_accepted=Instant::now();
             let mut partial=false;
             let result=(||->Result<()>{
                 while current(&source){
+                    if origin.load(Ordering::Acquire)!=0 && last_accepted.elapsed()>=TIMEOUT {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
                     let Some(packet)=source.next_pcm(Instant::now()+TICK)? else {continue;};
                     if !current(&source){return Err(cancelled());}
                     if packet.epoch!=epoch || packet.pts_ns<=previous || packet.pcm.is_empty()
                         || packet.pcm.len()>MAX_PCM_BYTES || packet.pcm.len()%4!=0 {
                         return Err(io::Error::other("invalid current-game PCM packet"));
+                    }
+                    if !now_monotonic_ns()?.checked_sub(packet.pts_ns).is_some_and(|age|age<=FRESH_NS){
+                        return Err(io::Error::other("stale game PCM source"));
                     }
                     previous=packet.pts_ns;
                     let start=origin.load(Ordering::Acquire);
@@ -447,23 +455,31 @@ impl PcmFeed {
                     let ms=relative_pts(start,packet.pts_ns,previous_ms)?;
                     let prefix=packet_prefix(ms,packet.pcm.len());
                     let header=if sent_header{Vec::new()}else{packet_header(None)?};
-                    partial=true;
+                    let until=Instant::now()+Duration::from_nanos(FRESH_NS);
+                    let mut accepted=false;
+                    // All packet bytes are private already. Only finish this
+                    // SAME admitted packet on a trusted ordinary menu cover.
                     for mut bytes in [header.as_slice(),prefix.as_slice(),packet.pcm.as_slice()] {
-                    let until=Instant::now()+Duration::from_millis(200);
-                    while !bytes.is_empty(){
-                        if !current(&source){return Err(cancelled());}
-                        check(&flag,until)?;
-                        match grant.submit_if_current(||{
-                            if !game.is_live()||!source.is_current(epoch){return Err(cancelled());}
-                            pipe.write(bytes)
-                        }){
-                            Ok(0)=>return Err(io::ErrorKind::WriteZero.into()),Ok(n)=>bytes=&bytes[n..],
-                            Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{poll(pipe.as_raw_fd(),libc::POLLOUT)?;},
-                            Err(e)=>return Err(e),
+                        while !bytes.is_empty(){
+                            if Instant::now()>=until{return Err(io::ErrorKind::TimedOut.into());}
+                            let drain=accepted&&grant.ordinary_cover.load(Ordering::Acquire);
+                            let result=if drain {pipe.write(bytes)} else {
+                                grant.submit_if_current(||{
+                                    if flag.load(Ordering::Acquire)||!game.is_live()||!source.is_current(epoch){return Err(cancelled());}
+                                    pipe.write(bytes)
+                                })
+                            };
+                            match result {
+                                Ok(0)=>return Err(io::ErrorKind::WriteZero.into()),
+                                Ok(n)=>{accepted=true;partial=true;bytes=&bytes[n..];},
+                                Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{poll(pipe.as_raw_fd(),libc::POLLOUT)?;},
+                                Err(e) if e.kind()==io::ErrorKind::Interrupted && accepted &&
+                                    grant.ordinary_cover.load(Ordering::Acquire)=>continue,
+                                Err(e)=>return Err(e),
+                            }
                         }
                     }
-                    }
-                    partial=false;sent_header=true;previous_ms=Some(ms);
+                    partial=false;sent_header=true;previous_ms=Some(ms);last_accepted=Instant::now();
                     status.store(1,Ordering::Release);
                 }
                 Ok(())
@@ -486,6 +502,10 @@ impl PcmFeed {
 }
 impl Drop for PcmFeed{fn drop(&mut self){let _=self.finish();}}
 
+fn frame_wait_expired(now:Instant,ready:bool,startup:Instant,last_frame:Instant)->bool{
+    if ready {now.saturating_duration_since(last_frame)>=TIMEOUT} else {now>=startup}
+}
+
 fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target,
     ready:&AtomicBool,grant:&CaptureGrant)->Result<()>{
     if !grant.valid(){return Err(cancelled());}
@@ -507,13 +527,17 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
         while !stop.load(Ordering::Acquire)&&grant.valid()&&game.is_live(){
             if target.replay().is_some_and(|l|!l.healthy()){return Err(io::Error::other("replay close receipt timeline invalid"));}
             if audio.as_ref().is_some_and(PcmFeed::failed){return Err(io::Error::other("game PCM stopped before authorization ended"));}
-            if !ready.load(Ordering::Acquire)&&Instant::now()>=startup{return Err(io::ErrorKind::TimedOut.into());}
+            // A stream of rejected/stale descriptors is not progress. Both
+            // absolute deadlines apply even if next_frame never returns None.
+            if frame_wait_expired(Instant::now(),ready.load(Ordering::Acquire),startup,last_frame){
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if grant.budget()==0{return Err(io::Error::other("recording quota exhausted"));}
             if let Target::Manual(p)=&target && std::fs::metadata(p).is_ok_and(|m|m.len()>=grant.budget()){break;}
             let tick=Instant::now();
             let frame=match game.next_frame(){
                 Ok(Some(frame))=>frame,
-                Ok(None) if last_frame.elapsed()<TIMEOUT||frames==0=>continue,
-                Ok(None)=>return Err(io::Error::other("current game stopped publishing")),
+                Ok(None)=>continue,
                 Err(e) if !game.is_live()=>{let _=e;break;},
                 Err(e)=>return Err(e),
             };
@@ -525,33 +549,44 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 Err(e) if e.kind()==io::ErrorKind::TimedOut=>continue,
                 Err(e)=>return Err(e),
             }
+            if codec.is_none(){
+                // Roundtrip uses synthetic bytes at the authorized geometry.
+                // Do NOT redeem audio on the metadata/probe frame: negotiation
+                // can outlive that frame. First real video must independently
+                // pass epoch/order, scope, freshness and layout again.
+                drop(frame);
+                admitted=Some(spec);
+                let dir=target.directory().ok_or_else(||io::Error::other("invalid recording directory"))?;
+                codec=Some(target_roundtrip(path,spec,dir,grant,&stop,startup)?);
+                continue;
+            }
             if encoder.is_none(){
                 let epoch=frame.epoch;
-                // Redeem exactly the first immutable frame before releasing it.
-                // The provider checks worker/candidate identity and epoch.
+                input_current(&game,grant,&stop,frame.pts_ns)?;
                 let receipt=if let Some(intent)=grant.audio_intent.as_ref(){
                     let intent=intent.lock().map_err(|_|cancelled())?.take().ok_or_else(cancelled)?;
                     let game=game.0.lock().map_err(|_|cancelled())?;
                     Some(game.confirm_game_audio(intent,&frame)?)
                 }else{grant.audio.clone()};
-                drop(frame); // Release metadata probe frame without reading any pixels.
-                admitted=Some(spec);
-                let dir=target.directory().ok_or_else(||io::Error::other("invalid recording directory"))?;
-                let checked=target_roundtrip(path,spec,dir,grant,&stop,startup)?;
-                if !grant.valid()||!game.is_live(){return Err(cancelled());}
                 let audio_src=receipt.as_ref().map(|r|recording_audio::open(&grant.scope,epoch,r)).transpose()?;
+                let checked=codec.as_ref().ok_or_else(cancelled)?;
                 let (enc,pcm)=Encoder::start(path,spec,checked.encode,quality,&target,audio_src.is_some())?;
                 if let Some(source)=audio_src {
                     let fd=pcm.ok_or_else(||io::Error::other("PCM transport unavailable"))?;
                     audio=Some(PcmFeed::start(source,fd,grant.clone(),game.clone(),epoch,latest.clone(),origin.clone())?);
                 }
-                codec=Some(checked);encoder=Some(enc);
-                continue; // the next frame must still match the same live epoch.
+                encoder=Some(enc);
             }
             pixels.resize(size,0);
-            input_current(&game,grant,&stop,frame.pts_ns)?;
+            match input_current(&game,grant,&stop,frame.pts_ns){
+                Err(e) if e.kind()==io::ErrorKind::TimedOut=>continue,
+                result=>result?,
+            }
             frame.file().read_exact_at(&mut pixels,0)?; // exact immutable read-only snapshot supplied by 02
-            input_current(&game,grant,&stop,frame.pts_ns)?;
+            match input_current(&game,grant,&stop,frame.pts_ns){
+                Err(e) if e.kind()==io::ErrorKind::TimedOut=>continue,
+                result=>result?,
+            }
             let captured_at=Instant::now();
             let start=match origin.load(Ordering::Acquire){0=>frame.pts_ns,v=>v};
             let ms=relative_pts(start,frame.pts_ns,prior_ms)?;
@@ -563,15 +598,31 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
             let out=encoder.as_mut().and_then(|e|e.child.stdin.as_mut())
                 .ok_or_else(||io::Error::other("encoder video pipe closed"))?;
             let fd=out.as_raw_fd();
-            partial=true;
-            let mut write=|bytes:&[u8]|{
-                input_current(&game,grant,&stop,frame.pts_ns)?;
-                grant.submit_if_current(||{if !game.is_live(){return Err(cancelled());} out.write(bytes)})
-            };
-            for h in [&header,&prefix] {if !h.is_empty(){
-                write_frame(h,h.len(),h.len(),&stop,&mut write,||poll(fd,libc::POLLOUT).map(|_|()))?;
-            }}
-            write_frame(&pixels,spec.stride as usize,spec.row()?,&stop,&mut write,||poll(fd,libc::POLLOUT).map(|_|()))?;
+            // Single admission for this exact, already-copied packet. Safety
+            // checks still run before every write in the normal live path.
+            // The bounded cover drain is private; no subsequent GameFrame or
+            // read of its fd can be obtained after the grant fence.
+            let until=captured_at+Duration::from_nanos(FRESH_NS);
+            let mut accepted=false;
+            for mut bytes in [header.as_slice(),prefix.as_slice()].into_iter()
+                .chain(pixels.chunks_exact(spec.stride as usize).map(|r|&r[..spec.width as usize*4])) {
+                while !bytes.is_empty(){
+                    if Instant::now()>=until{return Err(io::ErrorKind::TimedOut.into());}
+                    let drain=accepted&&grant.ordinary_cover.load(Ordering::Acquire);
+                    let wrote=if drain{out.write(bytes)}else{
+                        input_current(&game,grant,&stop,frame.pts_ns).and_then(|()|
+                            grant.submit_if_current(||{if !game.is_live(){return Err(cancelled());}out.write(bytes)}))
+                    };
+                    match wrote{
+                        Ok(0)=>return Err(io::ErrorKind::WriteZero.into()),
+                        Ok(n)=>{partial=true;accepted=true;bytes=&bytes[n..];},
+                        Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{poll(fd,libc::POLLOUT)?;},
+                        Err(e) if e.kind()==io::ErrorKind::Interrupted && accepted &&
+                            grant.ordinary_cover.load(Ordering::Acquire)=>continue,
+                        Err(e)=>return Err(e),
+                    }
+                }
+            }
             partial=false;
             input_current(&game,grant,&stop,frame.pts_ns)?;
             if let Some(ledger)=target.replay(){ledger.note_source_frame(captured_at,frame.pts_ns).map_err(io::Error::other)?;}
@@ -643,6 +694,13 @@ mod tests{
         assert!(relative_pts(start,start+37_999_999,Some(37)).is_err());
         assert_ne!(packet_prefix(37,16),packet_prefix(112,16));
         assert!(packet_header(None).unwrap().windows(13).any(|b|b==b"A_PCM/INT/LIT"));
+    }
+    #[test]
+    fn ui_w15_stale_frames_or_silence_cannot_renew_source_deadlines(){
+        let t=Instant::now();
+        assert!(!frame_wait_expired(t+Duration::from_millis(20),true,t+STARTUP,t));
+        assert!(frame_wait_expired(t+TIMEOUT,true,t+STARTUP,t));
+        assert!(frame_wait_expired(t+STARTUP,false,t+STARTUP,t));
     }
     #[test]
     fn ui_w12_recording_rejects_foreign_epoch_replay_and_out_of_order_timestamp(){

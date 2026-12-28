@@ -291,6 +291,9 @@ impl NotificationPolicy {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PolicyReadState { Saved, FirstUse, Invalid, Unreadable }
+
 struct LivePolicyCache {
     policy: NotificationPolicy,
     last_check: Instant,
@@ -299,6 +302,7 @@ struct LivePolicyCache {
     // exact contents of the last successfully decoded revision are a receipt.
     last_good: Option<Vec<u8>>,
     loaded_once: bool,
+    read: PolicyReadState,
 }
 
 impl Default for LivePolicyCache {
@@ -309,6 +313,7 @@ impl Default for LivePolicyCache {
             path: PathBuf::new(),
             last_good: None,
             loaded_once: false,
+            read: PolicyReadState::FirstUse,
         }
     }
 }
@@ -329,6 +334,21 @@ pub(crate) fn live_policy() -> NotificationPolicy {
     let lock = LIVE_POLICY.get_or_init(|| Mutex::new(LivePolicyCache::default()));
     let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
     cache.get(&client::store::config_dir().join(NOTIF_RULES_FILENAME))
+}
+
+/// The bounded cache tracks the last actual disk read separately from
+/// the last valid active policy. A warm settings view uses both.
+pub(crate) fn live_policy_readback() -> (NotificationPolicy, PolicyReadState) {
+    let mut cache = LIVE_POLICY.get_or_init(|| Mutex::new(LivePolicyCache::default()))
+        .lock().unwrap_or_else(|e| e.into_inner());
+    let policy = cache.get(&client::store::config_dir().join(NOTIF_RULES_FILENAME));
+    (policy, cache.read)
+}
+
+pub(crate) fn invalidate_live_policy_readback() {
+    if let Some(cache) = LIVE_POLICY.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).loaded_once = false;
+    }
 }
 
 pub(crate) fn read_policy_revision(path: &Path) -> io::Result<Vec<u8>> {
@@ -369,22 +389,32 @@ impl LivePolicyCache {
         }
         match read_policy_revision(path) {
             Ok(bytes) => {
+                self.read = PolicyReadState::Saved;
                 if self.last_good.as_deref() != Some(bytes.as_slice()) {
                     if let Ok(policy) = serde_json::from_slice(&bytes) {
                         self.policy = policy;
                         self.last_good = Some(bytes);
-                    } else if self.last_good.is_none() {
-                        self.policy = NotificationPolicy::protected_default();
+                    } else {
+                        self.read = PolicyReadState::Invalid;
+                        if self.last_good.is_none() {
+                            self.policy = NotificationPolicy::protected_default();
+                        }
                     }
                 }
             }
             // First use has normal defaults. A gap after a known-good save is
             // not consent to disclose previews; an explicit saved default is.
             Err(err) if err.kind() == io::ErrorKind::NotFound && self.last_good.is_none() => {
+                self.read = PolicyReadState::FirstUse;
                 self.policy = NotificationPolicy::default();
             }
-            Err(_) if self.last_good.is_none() => self.policy = NotificationPolicy::protected_default(),
-            Err(_) => {}
+            Err(err) => {
+                self.read = if err.kind() == io::ErrorKind::InvalidData { PolicyReadState::Invalid }
+                    else { PolicyReadState::Unreadable };
+                if self.last_good.is_none() {
+                    self.policy = NotificationPolicy::protected_default();
+                }
+            }
         }
         // An unreadable/half-written update must never silently unmute the last
         // valid policy, expose previews, or change the selected corner.

@@ -5,9 +5,9 @@
 use crate::wire::{FromGame, Input, MOD_SHIFT, Mesh, TexSet, ToGame};
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_OVERLAY_MODS: u8 = MOD_SHIFT;
 const DEFAULT_OVERLAY_VK: u32 = 0x09; // VK_TAB
@@ -39,6 +39,47 @@ struct TexState {
     resync: bool,
 }
 
+/// Per authenticated connection and Wayland swapchain, never per app-name.
+#[derive(Clone, Copy)]
+struct AcceptedPresent {
+    sequence: u64,
+    accepted_at: Instant,
+    included_overlay_draw: bool,
+}
+
+#[derive(Default)]
+struct PresentWindow {
+    source: Option<(u64, u64)>,
+    start: Option<Instant>,
+    frames: u32,
+    last: Option<AcceptedPresent>,
+}
+
+impl PresentWindow {
+    fn observe(&mut self, source: (u64, u64), at: Instant, drew_overlay: bool) -> Option<u32> {
+        if self.source != Some(source) {
+            self.source = Some(source);
+            self.start = Some(at);
+            self.frames = 0;
+            self.last = None;
+        } else if self.last.is_some_and(|p| at.checked_duration_since(p.accepted_at)
+            .is_none_or(|age| age > Duration::from_secs(2)))
+        {
+            self.start = Some(at);
+            self.frames = 0;
+        }
+        let sequence = self.last.map_or(1, |p| p.sequence.saturating_add(1));
+        self.last = Some(AcceptedPresent { sequence, accepted_at: at, included_overlay_draw: drew_overlay });
+        self.frames = self.frames.saturating_add(1);
+        let elapsed = at.checked_duration_since(self.start?)?;
+        if elapsed < Duration::from_secs(1) { return None; }
+        let fps = (f64::from(self.frames.saturating_sub(1)) / elapsed.as_secs_f64()).round() as u32;
+        self.frames = 1;
+        self.start = Some(at);
+        (fps > 0).then_some(fps)
+    }
+}
+
 /// Latest overlay frame received from Aurora.
 pub struct Frame {
     pub pixels_per_point: f32,
@@ -58,6 +99,9 @@ pub struct Shared {
     shot_mods: AtomicU8,
     shot_vk: AtomicU32,
     out_tx: Mutex<Option<mpsc::Sender<FromGame>>>,
+    connection_generation: AtomicU64,
+    present_connected: AtomicBool,
+    present_window: Mutex<PresentWindow>,
     started: AtomicBool,
     shutdown: AtomicBool,
 }
@@ -82,6 +126,9 @@ impl Shared {
             shot_mods: AtomicU8::new(sh.0),
             shot_vk: AtomicU32::new(sh.1),
             out_tx: Mutex::new(None),
+            connection_generation: AtomicU64::new(0),
+            present_connected: AtomicBool::new(false),
+            present_window: Mutex::new(PresentWindow::default()),
             started: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         }
@@ -144,6 +191,40 @@ impl Shared {
                 let _ = tx.send(msg);
             }
         }
+    }
+
+    pub(crate) fn connection_generation(&self) -> u64 {
+        if self.present_connected.load(Ordering::Acquire) {
+            self.connection_generation.load(Ordering::Acquire)
+        } else { 0 }
+    }
+
+    pub(crate) fn accepted_wayland_present(&self, generation: u64, chain: u64, drew_overlay: bool) {
+        if generation == 0 || generation != self.connection_generation() { return; }
+        let fps = {
+            let Ok(mut window) = self.present_window.lock() else { return };
+            if generation != self.connection_generation() { return; }
+            window.observe((generation, chain), Instant::now(), drew_overlay)
+        };
+        if let Some(fps) = fps && let Ok(tx) = self.out_tx.lock()
+            && generation == self.connection_generation() && let Some(tx) = tx.as_ref()
+        {
+            // The legacy field carries FPS only, not flags or sequences.
+            let _ = tx.send(FromGame::Fps(fps));
+        }
+    }
+
+    /// Accepted by the presentation API, not a physical scanout receipt.
+    #[allow(dead_code)]
+    pub(crate) fn accepted_present_readback(&self, generation: u64, chain: u64)
+        -> Option<(u64, Duration, bool)>
+    {
+        let window = self.present_window.lock().ok()?;
+        let last = window.last?;
+        let age = Instant::now().checked_duration_since(last.accepted_at)?;
+        (generation != 0 && generation == self.connection_generation()
+            && window.source == Some((generation, chain)) && age < Duration::from_millis(1500))
+            .then_some((last.sequence, age, last.included_overlay_draw))
     }
 
     pub fn send_input(&self, modifiers: u8, events: Vec<Input>) {
@@ -320,6 +401,9 @@ impl Shared {
     /// or swapchain never inherits stale frames, pending screenshot requests,
     /// or half-uploaded texture atlases.
     pub(crate) fn reset_connection_state(&self) {
+        self.present_connected.store(false, Ordering::Release);
+        self.connection_generation.fetch_add(1, Ordering::AcqRel);
+        *self.present_window.lock().unwrap_or_else(|e| e.into_inner()) = PresentWindow::default();
         self.set_open_local(false);
         self.shot_requested.store(false, Ordering::Release);
         *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -339,6 +423,9 @@ impl Shared {
     /// Cleanly release overlay state when the last Vulkan instance shuts down.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        self.present_connected.store(false, Ordering::Release);
+        self.connection_generation.fetch_add(1, Ordering::AcqRel);
+        *self.present_window.lock().unwrap_or_else(|e| e.into_inner()) = PresentWindow::default();
         self.set_open_local(false);
         self.shot_requested.store(false, Ordering::Release);
         *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -440,6 +527,7 @@ fn start_client() {
                 continue;
             }
             *shared().out_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+            shared().present_connected.store(true, Ordering::Release);
 
             let tx_join = std::thread::Builder::new().name("aurora-vk-overlay-tx".into()).spawn(move || {
                 while let Ok(msg) = rx.recv() {
@@ -496,6 +584,23 @@ fn start_client() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uiw15_native_present_window_separates_chain_connection_and_overlay() {
+        let now = Instant::now();
+        let mut window = PresentWindow::default();
+        assert_eq!(window.observe((1, 10), now, true), None);
+        assert!(window.last.unwrap().included_overlay_draw);
+        assert_eq!(window.observe((1, 10), now + Duration::from_secs(1), false), Some(1));
+        assert_eq!(window.last.unwrap().sequence, 2);
+        assert!(!window.last.unwrap().included_overlay_draw);
+        for source in [(1, 11), (2, 11)] {
+            assert_eq!(window.observe(source, now + Duration::from_secs(2), false), None);
+            assert_eq!(window.last.unwrap().sequence, 1);
+        }
+        assert_eq!(window.observe((2, 11), now + Duration::from_secs(5), true), None);
+        assert_eq!(window.last.unwrap().sequence, 2);
+    }
 
     fn sample_tex(id: u64, rgba: Vec<u8>) -> TexSet {
         TexSet {

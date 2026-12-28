@@ -182,7 +182,7 @@ diff --git a/sway/game_capture.c b/sway/game_capture.c
 new file mode 100644
 --- /dev/null
 +++ b/sway/game_capture.c
-@@ -0,0 +1,500 @@
+@@ -0,0 +1,516 @@
 +// Private current-game capture. Never read a compositor output or desktop.
 +#ifndef _GNU_SOURCE
 +#define _GNU_SOURCE
@@ -223,7 +223,8 @@ new file mode 100644
 +	struct sway_seat *seat;
 +	struct wlr_surface *surface;
 +	struct wl_listener commit, destroy, unmap, focus, seat_destroy;
-+	uint64_t epoch, sequence, outstanding, commit_no, last_pts;
++	uint64_t epoch, sequence, outstanding, commit_no, last_pts, delivered_commit;
++	uint64_t wanted_pts; /* latest eligible buffer attach, no second GPU job */
 +	uint32_t last_seq, app, width, height;
 +	pid_t owner, game;
 +	int owner_fd, game_fd;
@@ -239,7 +240,8 @@ new file mode 100644
 +	struct wlr_vk_game_frame *job;
 +	struct wl_event_source *timer;
 +	uint64_t epoch, commit_no, pts, deadline;
-+	uint32_t current, format;
++	struct wlr_surface *source; /* pinned by active surface destroy/unmap listeners */
++	uint32_t format;
 +};
 +static struct pending_frame *pending_frame;
 +static uint64_t now_ns(void) {
@@ -451,7 +453,12 @@ new file mode 100644
 +			cap->outstanding || cap->sequence == UINT64_MAX) return R(STALE_EPOCH);
 +	uint32_t why = eligibility(cap);
 +	if (why) return why;
-+	if (cap->surface->current.seq != p->current || cap->commit_no != p->commit_no) return R(SOURCE_LOST);
++	/* Replacing a buffer does not replace its pinned game surface. The job
++	 * owns the original buffer and release fence; never retag its PTS/commit. */
++	if (cap->surface != p->source || p->commit_no <= cap->delivered_commit ||
++			p->commit_no > cap->commit_no || p->pts <= cap->last_pts) return R(SOURCE_LOST);
++	uint64_t now = now_ns();
++	if (!now || now < p->pts || now >= p->deadline) return R(UNAVAILABLE);
 +	uint32_t format;
 +	if (!safe_format(cap, &format) || format != p->format) return R(UNSUPPORTED_BUFFER);
 +	return 0;
@@ -474,12 +481,8 @@ new file mode 100644
 +		cap = p->cap; /* revoke atomically detaches this job */
 +	}
 +	uint32_t why = cap ? pending_reason(p) : R(STALE_EPOCH);
-+	bool superseded = cap && cap->surface && cap->surface->current.seq != p->current
-+		&& !eligibility(cap);
-+	if (cap && (!now || now >= p->deadline)) { why = R(UNAVAILABLE); superseded = false; }
 +	if (why) {
-+		if (cap && !superseded) capture_revoke(cap, why, true);
-+		else p->cap = NULL; /* a valid newer commit is only a dropped frame */
++		if (cap) capture_revoke(cap, why, true);
 +		wlr_vk_game_frame_cancel(p->job);
 +	}
 +	enum wlr_vk_game_frame_status status = wlr_vk_game_frame_poll(p->job);
@@ -519,6 +522,7 @@ new file mode 100644
 +	uint64_t seq = ++cap->sequence;
 +	cap->outstanding = seq;
 +	cap->last_pts = p->pts;
++	cap->delivered_commit = p->commit_no;
 +	aurora_game_capture_v1_send_frame(cap->resource, HI(cap->epoch), LO(cap->epoch),
 +		HI(seq), LO(seq), HI(p->commit_no), LO(p->commit_no), HI(p->pts), LO(p->pts),
 +		cap->width, cap->height, stride, p->format, fd);
@@ -526,30 +530,19 @@ new file mode 100644
 +	finish_pending(p);
 +	return 0;
 +}
-+static void game_commit(struct wl_listener *l, void *data) {
-+	struct capture *cap = wl_container_of(l, cap, commit);
++/* Only the exact current buffer attachment may launch a job. A state-only
++ * commit never gets a timestamp or borrows bytes from a later buffer. */
++static void begin_wanted(struct capture *cap) {
++	if (!cap->wanted_pts || pending_frame || cap->outstanding) return;
++	uint64_t pts = cap->wanted_pts;
++	cap->wanted_pts = 0;
 +	uint32_t why = eligibility(cap);
 +	if (why) { capture_revoke(cap, why, true); return; }
-+	uint32_t current = cap->surface->current.seq;
-+	uint32_t delta = current - cap->last_seq;
-+	if (!delta) return;
-+	if (UINT64_MAX - cap->commit_no < delta) { capture_revoke(cap, R(SOURCE_LOST), true); return; }
-+	cap->last_seq = current;
-+	cap->commit_no += delta;
-+	/* No sampling before explicit start. A superseded pending frame cannot
-+	 * become a newer commit's frame; credit and job limits stay separate. */
-+	if (pending_frame) {
-+		if (pending_frame->cap == cap) {
-+			pending_frame->cap = NULL;
-+			wlr_vk_game_frame_cancel(pending_frame->job);
-+		}
-+		return;
-+	}
-+	if (!cap->approved || cap->outstanding ||
++	if (!cap->approved || cap->surface->current.seq != cap->last_seq ||
 +			!(cap->surface->current.committed & WLR_SURFACE_STATE_BUFFER)) return;
-+	uint64_t pts = now_ns();
-+	if (!pts || pts > UINT64_MAX - 250000000) { capture_revoke(cap, R(UNAVAILABLE), true); return; }
-+	if (cap->last_pts && pts - cap->last_pts < 33333333) return;
++	uint64_t now = now_ns();
++	if (!now || now < pts || now - pts >= 150000000 || pts > UINT64_MAX - 150000000 ||
++			pts <= cap->last_pts || (cap->last_pts && pts - cap->last_pts < 33333333)) return;
 +	uint32_t format;
 +	if (!safe_format(cap, &format)) { capture_revoke(cap, R(UNSUPPORTED_BUFFER), true); return; }
 +	struct pending_frame *p = calloc(1, sizeof(*p));
@@ -557,9 +550,9 @@ new file mode 100644
 +	p->cap = cap;
 +	p->epoch = cap->epoch;
 +	p->commit_no = cap->commit_no;
-+	p->current = current;
++	p->source = cap->surface;
 +	p->pts = pts;
-+	p->deadline = pts + 250000000;
++	p->deadline = pts + 150000000;
 +	p->format = format;
 +	p->timer = wl_event_loop_add_timer(wl_display_get_event_loop(server.wl_display), pending_tick, p);
 +	if (!p->timer) { free(p); capture_revoke(cap, R(UNAVAILABLE), true); return; }
@@ -577,6 +570,26 @@ new file mode 100644
 +		finish_pending(p);
 +		capture_revoke(cap, R(UNAVAILABLE), true);
 +	}
++}
++
++static void game_commit(struct wl_listener *l, void *data) {
++	struct capture *cap = wl_container_of(l, cap, commit);
++	uint32_t why = eligibility(cap);
++	if (why) { capture_revoke(cap, why, true); return; }
++	uint32_t current = cap->surface->current.seq;
++	if (current == cap->last_seq) return;
++	cap->last_seq = current;
++	/* A non-buffer commit cannot launch anything. Do not cancel a pinned
++	 * readback from the same epoch; its input cannot mutate under our lock. */
++	cap->wanted_pts = 0;
++	if (!cap->approved || !(cap->surface->current.committed & WLR_SURFACE_STATE_BUFFER)) return;
++	uint64_t pts = now_ns();
++	if (cap->commit_no == UINT64_MAX || !pts || pts > UINT64_MAX - 150000000) {
++		capture_revoke(cap, R(UNAVAILABLE), true); return;
++	}
++	cap->commit_no++;
++	cap->wanted_pts = pts;
++	begin_wanted(cap);
 +	(void)data;
 +}
 +static void probe_request(struct wl_client *client, struct wl_resource *resource,
@@ -606,7 +619,7 @@ new file mode 100644
 +	cap->epoch = ++epoch_counter;
 +	cap->last_seq = cap->surface->current.seq;
 +	cap->commit_no = (uint64_t)cap->last_seq + 1;
-+	cap->last_pts = 0;
++	cap->last_pts = cap->delivered_commit = cap->wanted_pts = 0;
 +	cap->commit.notify = game_commit;
 +	cap->destroy.notify = lost_surface;
 +	cap->unmap.notify = lost_map;
@@ -644,7 +657,10 @@ new file mode 100644
 +static void release_request(struct wl_client *client, struct wl_resource *resource, uint32_t hi, uint32_t lo) {
 +	struct capture *cap = wl_resource_get_user_data(resource);
 +	if (active == cap && cap->approved && cap->outstanding &&
-+			cap->outstanding == join(hi, lo) && peer(client) == cap->owner) cap->outstanding = 0;
++			cap->outstanding == join(hi, lo) && peer(client) == cap->owner) {
++		cap->outstanding = 0;
++		begin_wanted(cap);
++	}
 +}
 +static void stop_request(struct wl_client *client, struct wl_resource *resource, uint32_t hi, uint32_t lo) {
 +	struct capture *cap = wl_resource_get_user_data(resource);

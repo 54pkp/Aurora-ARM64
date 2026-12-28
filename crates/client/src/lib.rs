@@ -966,6 +966,8 @@ pub enum Event {
     OfflinePlaytime(Vec<(AppId, u64, u64)>),
     /// Games whose Steam Cloud upload waits for a connection (full list).
     CloudPending(Vec<AppId>),
+    /// Same owner/login/connection/read publication, not two independent list events.
+    CloudPendingPaired(crate::cloud::CloudPendingPublication),
     /// Full-owner subset of the current pending list, for display only.
     CloudPendingOwned { owner: SteamId, apps: Vec<AppId> },
     /// A game started offline without its Steam Cloud download.
@@ -1038,6 +1040,9 @@ pub enum Event {
     /// Result of a Steam Cloud sync. `held_launch` is set when the game
     /// wasn't started because of conflicts (its launch arguments).
     CloudReport { report: model::CloudReport, held_launch: Option<LaunchArgs> },
+    /// Same actor read as CloudSyncing / CloudReport; optional quota is not a sentinel.
+    CloudQuotaReadStarted { owner: SteamId, epoch: u64, app_id: AppId, read: u64 },
+    CloudQuotaReadFinished { owner: SteamId, epoch: u64, app_id: AppId, read: u64, limit: Option<u64> },
     GameStopped { app_id: AppId },
     /// A game was stopped because its Steam DRM refused Aurora's
     /// steamclient; Play it again (it now starts on Valve's engine).

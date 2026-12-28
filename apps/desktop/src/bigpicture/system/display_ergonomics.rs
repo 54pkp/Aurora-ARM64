@@ -600,6 +600,124 @@ pub(crate) fn save_json_atomic_private(path: &Path, json: &str) -> std::io::Resu
     result
 }
 
+fn apply_preference_delta(
+    expected: &serde_json::Value, desired: &serde_json::Value,
+    observed: &serde_json::Value, raw: &mut serde_json::Value,
+) -> std::io::Result<()> {
+    use serde_json::Value;
+    use std::io::{Error, ErrorKind};
+    if expected == desired {
+        return Ok(());
+    }
+    if let (Value::Object(before), Value::Object(after), Value::Object(disk)) =
+        (expected, desired, observed)
+    {
+        // The typed schemas retained compatibility defaults on read. Start an
+        // omitted parent from those defaults, but preserve unknown raw siblings.
+        if !raw.is_object() { *raw = observed.clone(); }
+        let stored = raw.as_object_mut().ok_or_else(|| Error::other("preference is not an object"))?;
+        let keys: std::collections::BTreeSet<_> = before.keys().chain(after.keys()).collect();
+        for key in keys {
+            let previous = before.get(key);
+            let next = after.get(key);
+            if previous == next { continue; }
+            match (previous, next, disk.get(key)) {
+                (Some(old), Some(new), Some(now)) => {
+                    let slot = stored.entry(key.clone()).or_insert_with(|| now.clone());
+                    apply_preference_delta(old, new, now, slot)?;
+                }
+                (None, Some(new), now) if now.is_none() || now == next => {
+                    stored.insert(key.clone(), new.clone());
+                }
+                (Some(old), None, now) if now.is_none() || now == Some(old) => {
+                    stored.remove(key);
+                }
+                _ => return Err(Error::new(ErrorKind::WouldBlock, "preference field changed")),
+            }
+        }
+    } else if observed == expected || observed == desired {
+        *raw = desired.clone();
+    } else {
+        return Err(Error::new(ErrorKind::WouldBlock, "preference field changed"));
+    }
+    Ok(())
+}
+
+pub(crate) fn merge_preference_fields<T>(
+    expected: &T, desired: &T, observed: &T, raw: &mut serde_json::Value,
+) -> std::io::Result<T>
+where T: serde::Serialize + serde::de::DeserializeOwned {
+    let invalid = |error| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+    apply_preference_delta(
+        &serde_json::to_value(expected).map_err(invalid)?,
+        &serde_json::to_value(desired).map_err(invalid)?,
+        &serde_json::to_value(observed).map_err(invalid)?, raw,
+    )?;
+    serde_json::from_value(raw.clone()).map_err(invalid)
+}
+
+/// Merge an explicit edit with the latest owner-private file, preserving
+/// fields outside the edit and refusing conflicting newer values. The byte
+/// comparison detects changes up to replacement; it is not a cross-process lock.
+pub(crate) fn persist_preference_fields<T>(
+    path: &Path, expected: &T, desired: &T, defaults: T,
+) -> std::io::Result<T>
+where T: serde::Serialize + serde::de::DeserializeOwned + PartialEq {
+    use std::io::{Error, ErrorKind, Read};
+    static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    const LIMIT: u64 = 64 * 1024;
+    let _lock = GUARD.lock().map_err(|_| Error::other("preference store unavailable"))?;
+    let read = || -> std::io::Result<Option<Vec<u8>>> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        if !meta.is_file() || meta.len() > LIMIT {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid preference file"));
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        std::fs::File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(Error::new(ErrorKind::InvalidData, "preference file exceeds limit"));
+        }
+        Ok(Some(bytes))
+    };
+    let invalid = |error| Error::new(ErrorKind::InvalidData, error);
+    let revision = read()?;
+    let (observed, mut raw): (T, serde_json::Value) = if let Some(bytes) = &revision {
+        let raw: serde_json::Value = serde_json::from_slice(bytes).map_err(invalid)?;
+        if !raw.is_object() { return Err(Error::new(ErrorKind::InvalidData, "invalid preference document")); }
+        (serde_json::from_value(raw.clone()).map_err(invalid)?, raw)
+    } else {
+        let raw = serde_json::to_value(&defaults).map_err(invalid)?;
+        (defaults, raw)
+    };
+    let merged = merge_preference_fields(expected, desired, &observed, &mut raw)?;
+    if merged == observed { return Ok(observed); }
+    let next = serde_json::to_string_pretty(&raw).map_err(invalid)?;
+    if next.len() as u64 > LIMIT || read()? != revision {
+        return Err(Error::new(ErrorKind::WouldBlock, "preference revision changed"));
+    }
+    save_json_atomic_private(path, &next)?;
+    if read()?.as_deref() != Some(next.as_bytes()) {
+        return Err(Error::new(ErrorKind::WouldBlock, "preference readback differed"));
+    }
+    Ok(merged)
+}
+
+#[test]
+fn w15_preference_delta_preserves_siblings_and_rejects_stale_touch() {
+    use serde_json::json;
+    let before = json!({"night":{"enabled":false,"kelvin":3500},"text":100});
+    let after = json!({"night":{"enabled":true,"kelvin":3500},"text":100});
+    let disk = json!({"night":{"enabled":false,"kelvin":4700},"text":130});
+    let mut raw = json!({"night":{"enabled":false,"kelvin":4700,"future":7},"text":130,"external":4});
+    apply_preference_delta(&before, &after, &disk, &mut raw).unwrap();
+    assert_eq!(raw, json!({"night":{"enabled":true,"kelvin":4700,"future":7},"text":130,"external":4}));
+    let conflict = json!({"night":{"enabled":false,"kelvin":6500},"text":100});
+    assert!(apply_preference_delta(&before, &conflict, &disk, &mut raw).is_err());
+}
+
 impl Default for PowerSleepPolicy {
     fn default() -> Self {
         Self {
@@ -1504,11 +1622,16 @@ pub(crate) fn commit_accessibility_appearance(
 ) -> std::io::Result<AccessibilityConfig> {
     use std::io::{Error, ErrorKind};
     let _guard = ACCESSIBILITY_PREFS_WRITE.lock().map_err(|_| Error::other("accessibility store unavailable"))?;
-    let observed = read_accessibility_preferences_at(path, true)?;
-    if observed != *expected || desired.ui_view_scale != expected.ui_view_scale {
-        return Err(Error::new(ErrorKind::WouldBlock, "accessibility preference changed"));
+    if desired.ui_view_scale != expected.ui_view_scale {
+        return Err(Error::new(ErrorKind::WouldBlock, "appearance edit cannot change interface scale"));
     }
-    write_accessibility_confirmed(path, &desired.clone().sanitized())
+    // A changed V can invalidate the coordinates/focus of the initiating
+    // control; require a fresh action. Other unrelated appearance fields merge.
+    if read_accessibility_preferences_at(path, true)?.ui_view_scale != expected.ui_view_scale {
+        return Err(Error::new(ErrorKind::WouldBlock, "interface scale preference changed"));
+    }
+    persist_preference_fields(path, &expected.clone().sanitized(), &desired.clone().sanitized(),
+        AccessibilityConfig::default())
 }
 
 #[cfg(test)]

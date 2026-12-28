@@ -21,9 +21,31 @@ pub(crate) fn matches_session(state: &client::State, expected: Option<model::Ste
     expected.is_some() && session_owner(state) == expected
 }
 
-fn owns_pending_save(state: &client::State, id: model::AppId) -> bool {
-    session_owner(state).is_some() && id != 0
-        && state.cloud_pending_owned.contains(&id) && state.cloud_pending.contains(&id)
+use client::cloud::{CloudPendingKey, CloudPendingReadout};
+
+pub(crate) fn current_pending(
+    state: &client::State,
+) -> Option<(CloudPendingKey, &std::collections::BTreeSet<model::AppId>)> {
+    let (key, apps) = state.cloud_pending_readout().ready()?;
+    (cloud_live(state) && session_owner(state) == Some(key.owner)
+        && key.login_epoch != 0 && key.login_epoch == state.launch_epoch
+        && key.connection != 0 && key.read != 0)
+        .then_some((key, apps))
+}
+
+pub(crate) fn owns_pending_save(state: &client::State, key: CloudPendingKey, id: model::AppId) -> bool {
+    id != 0 && current_pending(state).is_some_and(|(current, apps)| current == key && apps.contains(&id))
+}
+
+pub(crate) fn pending_save_summary(readout: &CloudPendingReadout) -> Option<String> {
+    Some(match readout {
+        CloudPendingReadout::Unauthenticated => return None,
+        CloudPendingReadout::Loading => t!("Checking pending cloud saves…").into(),
+        CloudPendingReadout::Failed => t!("Could not check pending cloud saves").into(),
+        CloudPendingReadout::Stale => t!("Pending saves not current. Reconnect to check.").into(),
+        CloudPendingReadout::Ready { apps, .. } if apps.is_empty() => t!("No pending cloud saves").into(),
+        CloudPendingReadout::Ready { apps, .. } => t!("{n} games pending sync", n = apps.len()),
+    })
 }
 
 /// A queue entry identifies an app, never permission to upload its saves.
@@ -44,10 +66,8 @@ pub(crate) fn pending_save_rows(state: &client::State, local: &local::LocalState
 fn pending_save_rows_for(
     state: &client::State, games: &[model::InstalledGame], incomplete: &[std::path::PathBuf],
 ) -> Vec<PendingSaveRow> {
-    if session_owner(state).is_none() || state.cloud_pending_owned.is_empty() {
-        return Vec::new();
-    }
-    state.cloud_pending_owned.iter().copied().filter(|id| owns_pending_save(state, *id)).map(|app| {
+    let Some((_, apps)) = current_pending(state) else { return Vec::new() };
+    apps.iter().copied().filter(|id| *id != 0).map(|app| {
         // Never consult local installation names, paths or cross-login name caches.
         let owned = state.apps.as_ref().and_then(|apps| apps.get(&app)).filter(|a| a.app_id == app);
         let mut label = t!("App {id}", id = app);
@@ -80,66 +100,19 @@ fn pending_save_rows_for(
 }
 
 #[test]
-fn pending_saves_survive_a_missing_catalog_without_exposing_other_logins() {
+fn legacy_queue_events_cannot_publish_personal_rows() {
     use client::{Event, Link, State};
     let mut s = State::default();
-    let login = |steam_id| Event::LoggedIn { steam_id, account: "fixture".into() };
-    let owned = |owner| Event::CloudPendingOwned { owner, apps: vec![9, 0, 5, 9] };
-    let from_copies = |s: &State, games: &[model::InstalledGame]| pending_save_rows_for(s, games, &[]);
-    let rows = |s: &State| from_copies(s, &[]);
-    s.apply(&login(1));
-    s.apply(&Event::CloudPending(vec![9, 8]));
-    s.apply(&owned(2));
-    assert!(rows(&s).is_empty());
-    s.apply(&owned(1));
-    let missing = rows(&s);
-    assert_eq!(missing.len(), 1);
-    assert_eq!(missing[0].app, 9);
-    assert!(missing[0].note.is_some());
-    let game = model::InstalledGame {
-        app_id: 9, name: "local-only".into(), install_dir: "private-dir".into(), library: "private-lib".into(),
-        size_on_disk: 0, last_updated: None, last_update_bytes: None, last_played: None, playtime_minutes: None,
-        state: model::InstallState::Installed,
-    };
-    let mut app = model::OwnedApp { app_id: 9, name: "Sample".into(), ..Default::default() };
-    s.apps = Some([(9, app.clone())].into());
-    let one = std::slice::from_ref(&game);
-    assert!(from_copies(&s, one)[0].note.is_some());
-    app.cloud = Some(Default::default());
-    s.apps = Some([(9, app)].into());
-    s.apply(&Event::Link(Link::Offline));
-    assert!(from_copies(&s, one)[0].note.is_some());
-    s.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 1 }));
-    assert!(from_copies(&s, one)[0].note.is_some());
+    s.apply(&Event::LoggedIn { steam_id: 1, account: "fixture".into() });
     s.apply(&Event::Link(Link::Online));
-    assert!(from_copies(&s, &[game.clone(), game.clone()])[0].note.is_some());
-    let ready = from_copies(&s, one);
-    assert!(ready[0].note.is_none() && ready[0].label.contains("Sample"));
-    assert!(!ready[0].label.contains("local-only") && !ready[0].label.contains("private-"));
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        let mut local = local::LocalState::default();
-        local.games.push(game.clone());
-        local.installations.push(game.clone());
-        assert!(pending_save_rows(&s, &local)[0].note.is_none());
-        let mut sd = game.clone();
-        sd.library = "/run/media/fixture".into();
-        sd.install_dir = "/run/media/fixture/steamapps/common/Demo".into();
-        local.installations.push(sd);
-        assert_eq!(pending_save_rows(&s, &local)[0].note, Some(t!("Multiple installations")));
-        local.installations.pop();
-        local.incomplete_scans.push(game.library.clone());
-        assert!(pending_save_rows(&s, &local)[0].note.is_some());
-        local.installations.clear();
-        assert_eq!(pending_save_rows(&s, &local)[0].note, Some(t!("Cloud settings unavailable")));
-    }
-    s.apply(&Event::CloudPending(vec![8]));
-    assert!(rows(&s).is_empty());
-    s.apply(&Event::CloudPending(vec![9]));
-    s.apply(&owned(1));
-    s.apply(&login(2));
-    s.apply(&owned(1));
-    assert!(rows(&s).is_empty());
+    s.apply(&Event::CloudPending(vec![9, 8]));
+    s.apply(&Event::CloudPendingOwned { owner: 1, apps: vec![9] });
+    assert!(pending_save_rows_for(&s, &[], &[]).is_empty());
+    s.apply(&Event::Link(Link::Offline));
+    s.apply(&Event::LoggedIn { steam_id: 1, account: "fixture".into() });
+    s.apply(&Event::CloudPendingOwned { owner: 1, apps: vec![9] });
+    assert!(current_pending(&s).is_none());
+    assert!(pending_save_rows_for(&s, &[], &[]).is_empty());
 }
 
 /// A saved login couldn't reach Steam.
@@ -260,7 +233,7 @@ fn bind_cloud_event(app: &SteamApp, event: &Event) {
         Event::LoggedIn { steam_id, account } if !app.demo && account != "demo" && *steam_id != 0 => Some(*steam_id),
         Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginFailed(_) |
         Event::LoginCancelled | Event::Connecting | Event::ConnectionError { .. } => None,
-        Event::CloudPending(_) | Event::CloudPendingOwned { .. } | Event::Link(_) |
+        Event::CloudPendingPaired(_) | Event::Link(_) |
         Event::CloudSyncing { .. } | Event::CloudReport { .. }
             if !app.demo => session_owner(&app.state),
         _ => return,
@@ -304,6 +277,19 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
     }
     bind_cloud_event(app, e);
     match e {
+        Event::CloudChoiceReceipt { status, .. }
+            if !app.demo && crate::bigpicture::cloud_conflict::choice_terminal_notice(status).is_some() =>
+        {
+            // Terminal-only; the ordinary FIFO apply is idempotent for the
+            // same exact ticket. Consume once without depending on a modal.
+            app.state.apply(e);
+            for (_, receipt) in app.state.take_cloud_choice_terminal_receipts() {
+                if let Some(notice) = crate::bigpicture::cloud_conflict::choice_terminal_notice(&receipt) {
+                    app.toast(now, t!("Steam Cloud"), notice);
+                }
+            }
+        }
+        Event::LaunchScoped { scope, outcome } => crate::launch_popup::observe_scoped_outcome(app, *scope, outcome, now),
         Event::ConnectionError { account, message, offline_ready } => {
             // The client has already admitted the account-tagged error. Reuse the existing
             // one-time offline flow and its owner/cache checks; leave the user's defaults alone.
@@ -362,8 +348,8 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
         }
         Event::CloudSkipped { app_id } => {
             if session_owner(&app.state).is_none() { return; }
-            let name = app.state.app_name(*app_id).unwrap_or_default().to_string();
-            app.toast(now, name, t!("Offline. Cloud check skipped."));
+            if *app_id == 0 || app.state.launching != Some(*app_id) { return; }
+            app.toast(now, t!("Steam Cloud"), t!("Offline. Cloud check skipped."));
         }
         _ => {}
     }
@@ -1025,7 +1011,7 @@ fn cloud_ownership_offers_restore_when_any_conflict_has_remote_copy() {
 
 /// Draw a small "cloud upload waiting" mark on a game page's play bar.
 pub fn cloud_pending(ui: &mut Ui, t: &Theme, state: &client::State, app_id: model::AppId) {
-    if !owns_pending_save(state, app_id) {
+    if !current_pending(state).is_some_and(|(_, apps)| app_id != 0 && apps.contains(&app_id)) {
         return;
     }
     let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());

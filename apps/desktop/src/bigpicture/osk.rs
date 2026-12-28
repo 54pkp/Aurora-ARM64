@@ -553,7 +553,6 @@ impl OskState {
 
     /// Only one editing stream may mutate an external draft in a frame.
     /// Cancellation still owns the frame when the overlay observes it.
-    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn reserve_physical_draft_frame(&mut self, ctx: &egui::Context) {
         self.physical_draft_frame = Some(ctx.cumulative_frame_nr());
     }
@@ -570,7 +569,6 @@ impl OskState {
     }
 
     /// Committed physical text is literal; an old OSK word or held cap cannot join it.
-    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn retire_for_physical_text(&mut self) {
         self.cancel_preedit();
         self.cancel_confirm();
@@ -767,7 +765,7 @@ impl OskState {
         self.apply_preferences(loaded);
     }
 
-    fn sync_prefs(&mut self, ctx: &egui::Context) {
+    pub(super) fn sync_prefs(&mut self, ctx: &egui::Context) {
         let ctx_prefs = ctx.data(|d| {
             d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))
                 .map(OskPreferences::sanitized)
@@ -868,6 +866,14 @@ impl OskState {
             self.set_emoji_learning(false);
         }
         self.set_pinyin_policy(allowed, true);
+    }
+
+    /// For web/Decky fields, the saved language menu (not the UI locale)
+    /// admits Pinyin. Only opt into it as the initial layout in Chinese UI.
+    /// Protected/numeric fields get literal input and never learn from edits.
+    pub(super) fn configure_private_field_pinyin(&mut self, allowed: bool, chinese_ui: bool) {
+        self.set_emoji_learning(false);
+        self.set_pinyin_policy(allowed, allowed && chinese_ui);
     }
 
     /// The UI language chooses the initial layout, not the languages enabled for Search.
@@ -2423,6 +2429,26 @@ fn effective_steam_osk_scale(ctx: &egui::Context, screen: Rect, s: f32, state: &
     }
 }
 
+/// Register only a region actually drawn by the active keyboard owner.
+pub(crate) fn reserve_keyboard_rect(ctx: &egui::Context, rect: Rect) {
+    crate::shell::reserve_keyboard_rect(ctx, rect);
+}
+
+/// A clipped keyboard region actually drawn in this viewport and pass.
+pub(crate) fn painted_keyboard_rect(ctx: &egui::Context) -> Option<Rect> {
+    crate::shell::painted_keyboard_rect(ctx)
+}
+
+pub(super) fn overlay_dock_at_top_for_ctx(
+    ctx: &egui::Context, screen: Rect, s: f32, state: &OskState,
+) -> bool {
+    if is_steam_skin(ctx) {
+        SteamOskGeometry::measure(effective_steam_osk_scale(ctx, screen, s, state)).dock_top(screen, state)
+    } else {
+        dock_at_top(state, screen)
+    }
+}
+
 /// Explicit first-frame measurement for hosts (e.g. standalone game OSK)
 /// outside the Big Picture frame guard, including before any OSK has painted.
 pub(super) fn overlay_height_for_ctx(ctx: &egui::Context, screen: Rect, s: f32, state: &OskState) -> f32 {
@@ -3027,6 +3053,10 @@ fn draw_panel(
             p.rect_filled(panel, 0.0, apply_panel_opacity(panel_fill, state));
             w::gradient(&p, edge, edge_ink.gamma_multiply(0.25), edge_ink.gamma_multiply(0.75), true);
         }
+    }
+
+    if ui.is_visible() {
+        reserve_keyboard_rect(ui.ctx(), panel.intersect(p.clip_rect()));
     }
 
     let mut input = input;

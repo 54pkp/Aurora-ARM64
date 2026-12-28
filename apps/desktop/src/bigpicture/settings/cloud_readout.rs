@@ -1,6 +1,6 @@
 //! Cloud uses the existing launcher policy, not a new flag or account-wide sync.
 use i18n::t;
-use client::cloud::{BackupInventory, CloudRunResult, CloudRuntimeView};
+use client::cloud::{BackupInventory, CloudPendingKey, CloudPendingReadout, CloudRunResult, CloudRuntimeView};
 use super::super::Frame;
 use super::{Act, Row, Page, act, action_row, flag, toggle};
 
@@ -27,10 +27,10 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
     rows.push(info(t!("Games syncing"), s.active.len()));
     rows.push(info(t!("Games with conflicts"), if s.online { s.conflicts.len().to_string() }
         else { t!("Reconnect to review").into() }));
-    let (pending_count, check_rows) = pending_readout(s.online, s.pending.as_ref(), |id| {
-        game_action(&view, id, GameAction::Check)
+    let (pending_count, check_rows) = pending_readout(s.online, &s.pending_readout, |key, id| {
+        game_action(&view, id, GameAction::Check(key))
     });
-    rows.push(pending_count);
+    if let Some(pending_count) = pending_count { rows.push(pending_count); }
     let last = s.last.map(|(id, stamp, result)| {
         let outcome = match result {
             CloudRunResult::Checked => t!("Checked; no transfer"),
@@ -69,24 +69,29 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
     }
     let mut browse = s.backup_apps.clone();
     browse.extend(s.conflicts.iter().copied());
-    browse.extend(s.pending.iter().flatten().copied());
     if let Some((id, _, _)) = s.last { browse.insert(id); }
     for id in browse { add_game(id, GameAction::Browse); }
     rows
 }
 
-// One account-owned snapshot supplies both skins. Losing the link does not
-// lose the verified queue; an unverified snapshot is never displayed as zero.
+// Share the account pending projection. Unknown or stale data does not
+// construct a button, and a previously rendered callback must recheck its key.
 fn pending_readout(
     online: bool,
-    pending: Option<&std::collections::BTreeSet<model::AppId>>,
-    mut check: impl FnMut(model::AppId) -> Act,
-) -> (Row, Vec<Row>) {
-    let count = pending.map(|set| set.len().to_string()).unwrap_or_else(|| t!("Not yet verified").into());
-    let games = pending.into_iter().flatten().map(|&id| {
-        game_row(online, id, GameAction::Check, || check(id))
-    }).collect();
-    (info(t!("Pending offline saves (games)"), count), games)
+    pending: &CloudPendingReadout,
+    mut check: impl FnMut(CloudPendingKey, model::AppId) -> Act,
+) -> (Option<Row>, Vec<Row>) {
+    let status = if !online && pending.ready().is_some() {
+        &CloudPendingReadout::Stale
+    } else {
+        pending
+    };
+    let count = crate::offline_ui::pending_save_summary(status)
+        .map(|text| info(t!("Pending offline saves (games)"), text));
+    let games = status.ready().map(|(key, apps)| apps.iter().copied().filter(|id| *id != 0).map(|id| {
+        game_row(online, id, GameAction::Check(key), || check(key, id))
+    }).collect()).unwrap_or_default();
+    (count, games)
 }
 
 fn info(label: &str, value: impl ToString) -> Row {
@@ -104,16 +109,14 @@ fn unavailable(f: &mut Frame<'_>) {
 }
 
 #[derive(Clone, Copy)]
-enum GameAction { Check, Review, Browse }
+enum GameAction { Check(CloudPendingKey), Review, Browse }
 
 fn game_row(online: bool, id: model::AppId, action: GameAction, make_action: impl FnOnce() -> Act) -> Row {
-    // Keep the account-owned pending entry visible while offline, without
-    // creating a focusable button or even constructing its dispatch callback.
-    if !online && matches!(action, GameAction::Check) {
-        return info(&t!("App {id}", id = id), t!("Pending saves. Reconnect to check."));
+    if !online && matches!(action, GameAction::Check(_) | GameAction::Review) {
+        return info(t!("Cloud action unavailable"), t!("Reconnect to review"));
     }
     let (key, icon, label) = match action {
-        GameAction::Check => ("check", ui::icons::REFRESH, t!("Check pending saves: App {id}", id = id)),
+        GameAction::Check(_) => ("check", ui::icons::REFRESH, t!("Check pending saves: App {id}", id = id)),
         GameAction::Review => ("review", ui::icons::WARNING, t!("Review conflicts: App {id}", id = id)),
         GameAction::Browse => ("browse", ui::icons::FOLDER, t!("Cloud files and backups: App {id}", id = id)),
     };
@@ -142,8 +145,7 @@ fn game_action(view: &CloudRuntimeView, id: model::AppId, action: GameAction) ->
                 lib.is_app_busy(cx, id) || lib.launch_dialog_pending() || lib.has_cloud_hold()).unwrap_or(true)
         { unavailable(f); return }
         match action {
-            GameAction::Check if f.app.state.cloud_pending_owned.contains(&id)
-                && f.app.state.cloud_pending.contains(&id) => {
+            GameAction::Check(key) if crate::offline_ui::owns_pending_save(&f.app.state, key, id) => {
                 f.app.client.send(client::Command::CloudSync { app_id: id, install_dir: dir,
                     mode: client::cloud::Mode::Check, keep_local: vec![], keep_cloud: vec![], then_launch: None });
             }
@@ -169,46 +171,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn offline_pending_is_read_only_and_builds_no_action() {
-        let id = 41;
-        let row = game_row(false, id, GameAction::Check, || panic!("offline check must have no action"));
-        assert!(matches!(row, Row::Info { label, value } if label == t!("App {id}", id = id)
-            && value == t!("Pending saves. Reconnect to check.")));
-    }
-
-    #[test]
-    fn online_pending_keeps_its_game_check_button() {
-        let id = 41;
-        let row = game_row(true, id, GameAction::Check, || act(|_, _, _| {}));
-        assert!(matches!(row, Row::Button { key, .. } if key == "cloud-check-41"));
-    }
-
-    #[test]
-    fn same_owned_queue_survives_disconnect_without_an_offline_dispatch() {
-        let ids = [41, 73].into_iter().collect();
-        for online in [false, true] {
-            let mut built = Vec::new();
-            let (count, rows) = pending_readout(online, Some(&ids), |id| {
-                built.push(id);
-                act(|_, _, _| {})
-            });
-            assert!(matches!(count, Row::Info { value, .. } if value == "2"));
-            assert_eq!(rows.len(), 2);
-            if online {
-                assert_eq!(built, [41, 73]);
-                for (row, id) in rows.iter().zip([41, 73]) {
-                    assert!(matches!(row, Row::Button { key, .. } if *key == format!("cloud-check-{id}")));
-                }
-            } else {
-                assert!(built.is_empty());
-                assert!(rows.iter().all(|r| matches!(r, Row::Info { .. })));
-            }
+    fn pending_buttons_exist_only_for_the_current_finished_read() {
+        let key = CloudPendingKey { owner: 7, login_epoch: 2, connection: 3, read: 4 };
+        let ready = CloudPendingReadout::Ready { key, apps: [41, 73].into_iter().collect() };
+        for status in [
+            CloudPendingReadout::Unauthenticated,
+            CloudPendingReadout::Loading,
+            CloudPendingReadout::Failed,
+            CloudPendingReadout::Stale,
+            CloudPendingReadout::Ready { key, apps: Default::default() },
+        ] {
+            let (count, buttons) = pending_readout(true, &status, |_, _| panic!("not a confirmed pending app"));
+            assert_eq!(count.is_none(), matches!(status, CloudPendingReadout::Unauthenticated));
+            assert!(buttons.is_empty());
         }
-        for (pending, expected) in [(Some(&std::collections::BTreeSet::new()), "0"), (None, t!("Not yet verified"))] {
-            let (count, rows) = pending_readout(false, pending, |_| panic!("no owned pending game"));
-            assert!(matches!(count, Row::Info { value, .. } if value == expected));
-            assert!(rows.is_empty());
-        }
+        let (_, offline) = pending_readout(false, &ready, |_, _| panic!("offline never builds a button"));
+        assert!(offline.is_empty());
+        let mut built = Vec::new();
+        let (_, buttons) = pending_readout(true, &ready, |read, id| {
+            built.push((read, id));
+            act(|_, _, _| {})
+        });
+        assert_eq!(built, [(key, 41), (key, 73)]);
+        assert_eq!(buttons.len(), 2);
     }
 
     #[test]

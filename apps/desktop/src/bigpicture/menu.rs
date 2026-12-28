@@ -1901,10 +1901,63 @@ pub(super) fn show_with_picture_scale(
             ui.ctx().request_repaint();
         }
         Some(MenuAction::RunningRecording(id)) => {
-            // Opening this control never starts audio/video or grants capture.
-            if !f.app.demo && id != 0 && f.app.state.steam_id != 0 && f.app.state.playing == Some(id) {
-                menu.set_view(View::RunningRecording(id));
-                menu.running_recorder.identity = Some((f.app.state.steam_id, id, f.app.state.playing_revision));
+            // Navigation alone grants no recording or audio permission.
+            let identity = (f.app.state.steam_id, id, f.app.state.playing_revision);
+            if active && steam_skin && menu.closing.is_none()
+                && matches!(menu.view, View::RunningGame(current) if current == id)
+                && menu.running_origin == Some(identity)
+                && super::signed_recording_owner(f.app) == Some(identity.0)
+                && id != 0 && identity.2 != 0 && f.app.state.playing == Some(id)
+                && f.app.state.launching.is_none() && !bp.recording_drawer_blocked()
+            {
+                if has_running_overlay(f.app, id) {
+                    f.app.overlay.open_for_game_request(ui.ctx());
+                    f.app.overlay.open_ingame_panel(super::steam_skin_overlay::OverlayMenuItem::GameRecording, id);
+                    menu.closing = Some(now);
+                } else if bp.surface == super::PictureSurface::Launcher {
+                    if bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings) {
+                        bp.open(Page::Settings, now);
+                        ui.ctx().request_repaint();
+                        return;
+                    }
+                    menu.navigated = true;
+                    bp.open_settings_at(super::settings::GAME_RECORDING, now);
+                    menu.closing = Some(now);
+                } else if super::recording_identity(f.app) == Some(identity) {
+                    // The managed native drawer's scope-bound review remains
+                    // reachable without a live Vulkan overlay.
+                    menu.set_view(View::RunningRecording(id));
+                    menu.running_recorder.identity = Some(identity);
+                } else {
+                    f.actions.push(Action::Toast(t!("Unavailable").into()));
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+        Some(MenuAction::SaveRunningRecording(launch, ticket)) => {
+            use crate::app::client_lifecycle::RecordingSurface;
+            if super::recording_identity(f.app) == Some(launch)
+                && menu.closing.is_none() && matches!(menu.view, View::RunningGame(id) if id == launch.1)
+                && !bp.recording_drawer_blocked()
+                && super::recording_controls(f.app, RecordingSurface::RunningMenu).sealed_ticket == Some(ticket)
+                && let Err(reason) = super::request_recording_control(
+                    f.app, RecordingSurface::RunningMenu, super::RecordingUiAction::SaveRecent)
+            {
+                f.actions.push(Action::Toast(i18n::tr(reason).into()));
+            }
+            ui.ctx().request_repaint();
+        }
+        #[cfg(target_os = "linux")]
+        Some(MenuAction::OpenRunningRecordingMedia(launch)) => {
+            use crate::app::client_lifecycle::{RecentRecordingState, RecordingSurface};
+            if super::recording_identity(f.app) == Some(launch)
+                && menu.closing.is_none() && !bp.recording_drawer_blocked()
+                && matches!(super::recording_controls(f.app, RecordingSurface::RunningMenu).recent,
+                    Some(RecentRecordingState::Saved { .. }))
+            {
+                menu.navigated = true;
+                bp.open(Page::Media(launch.1), now);
+                menu.closing = Some(now);
             }
             ui.ctx().request_repaint();
         }
@@ -2036,6 +2089,9 @@ enum MenuAction {
     Page(Page),
     RunningNotes(AppId),
     RunningRecording(AppId),
+    SaveRunningRecording(crate::app::client_lifecycle::RecordingIdentity, std::time::Instant),
+    #[cfg(target_os = "linux")]
+    OpenRunningRecordingMedia(crate::app::client_lifecycle::RecordingIdentity),
     SwitchRunningWindow(AppId),
     QuickAccess,
     Fullscreen,
@@ -2638,7 +2694,8 @@ fn build_main_menu_model(
     app: &super::SteamApp,
     can_switch_windows: bool,
 ) -> steam_ui::main_menu::MainMenuModel {
-    use steam_ui::main_menu::{MainMenuModel, MainMenuRoute, MainMenuRunningGame};
+    use crate::app::client_lifecycle::RecordingSurface;
+    use steam_ui::main_menu::{MainMenuModel, MainMenuRoute, MainMenuRunningGame, RunningRecording};
     let state = &app.state;
 
     let active_route = match bp.page() {
@@ -2663,9 +2720,31 @@ fn build_main_menu_model(
             .map(|hash| model::art::icon(app_id, hash)),
         in_game: bp.in_game(),
         notes_available: !app.demo && state.steam_id != 0 && app_id != 0,
-        // W12 has a real generation-scoped native recording control; its
-        // review/confirm path, rather than an overlay bridge, owns permission.
-        recording_available: !app.demo && state.steam_id != 0 && app_id != 0,
+        // The overlay, the root Settings consent page and the native drawer
+        // all navigate without granting capture. A managed native game need
+        // not have a Vulkan hook to reach its generation-scoped review.
+        recording_available: super::signed_recording_owner(app) == Some(state.steam_id)
+            && app_id != 0 && state.playing_revision != 0 && state.launching.is_none()
+            && !bp.recording_drawer_blocked()
+            && (has_running_overlay(app, app_id)
+                || bp.surface == super::PictureSurface::Launcher
+                || super::recording_identity(app) == Some((state.steam_id, app_id, state.playing_revision))),
+        recording: super::recording_identity(app)
+            .filter(|launch| {
+                !app.demo
+                    && state.steam_id != 0
+                    && *launch == (state.steam_id, app_id, state.playing_revision)
+                    && !bp.recording_drawer_blocked()
+            })
+            .map(|launch| {
+                let control = super::recording_controls(app, RecordingSurface::RunningMenu);
+                RunningRecording {
+                    launch,
+                    sealed_ticket: control.sealed_ticket,
+                    savable_ms: control.savable_ms,
+                    recent: control.recent,
+                }
+            }),
         can_switch_windows,
     });
 
@@ -2692,6 +2771,11 @@ fn map_main_menu_target(
         MainMenuTarget::Guides(id) => MenuAction::Page(Page::Embedded("guides".into(), Some(id.to_string()))),
         MainMenuTarget::Notes(id) => MenuAction::RunningNotes(id),
         MainMenuTarget::GameRecording(id) => MenuAction::RunningRecording(id),
+        MainMenuTarget::SaveRecentRecording(launch, ticket) => MenuAction::SaveRunningRecording(launch, ticket),
+        #[cfg(target_os = "linux")]
+        MainMenuTarget::RecordingMedia(launch) => MenuAction::OpenRunningRecordingMedia(launch),
+        #[cfg(not(target_os = "linux"))]
+        MainMenuTarget::RecordingMedia(_) => MenuAction::Tab(Tab::Library),
         MainMenuTarget::GameDetails(id) => MenuAction::Page(Page::Game(id)),
         MainMenuTarget::SwitchWindows(id) => MenuAction::SwitchRunningWindow(id),
         MainMenuTarget::ExitGame(id) => MenuAction::View(View::ConfirmStop(id)),
@@ -4926,7 +5010,7 @@ mod power_tests {
             active_route: MainMenuRoute::Home,
             running_game: Some(MainMenuRunningGame {
                 app_id, name: "Anonymous game".into(), icon_uri: None,
-                in_game: true, notes_available: false, recording_available: false, can_switch_windows: false,
+                in_game: true, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
             }),
             settings_update_pending: false,
         };

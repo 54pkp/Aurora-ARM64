@@ -90,6 +90,7 @@ pub enum Action {
     Deaf(bool),
     Speakers(Vec<u32>),
     PersonGain(u32, f32),
+    PersonMuted(u32, bool),
     InputGain(f32),
     OutputGain(f32),
     PushToTalk(Option<String>),
@@ -118,6 +119,7 @@ struct Active {
     /// We picked up their call (so there's no ringing step).
     answered: bool,
     engine_up: bool,
+    media_lost: bool,
     session: Option<Session>,
     join_started: bool,
     joined: bool,
@@ -126,6 +128,8 @@ struct Active {
     remote_version: Option<u64>,
     people: BTreeMap<SteamId, Participant>,
     roster: Roster,
+    streams: BTreeMap<SteamId, (u32, u64)>,
+    next_stream_revision: u64,
     no_mic: Option<String>,
     no_speakers: Option<String>,
 }
@@ -244,7 +248,8 @@ impl Machine {
     /// Explicitly unmute this exact call after fresh user consent.
     /// Starting the transport and choosing a device are not consent.
     pub fn grant_microphone(&mut self, scope: VoiceCallScope) -> Vec<Action> {
-        if self.call_scope() != Some(scope) || self.microphone_grant == Some(scope) {
+        if self.call_scope() != Some(scope) || self.microphone_grant == Some(scope)
+            || self.active.as_ref().is_none_or(|a| a.media_lost) {
             return Vec::new();
         }
         self.microphone_grant = Some(scope);
@@ -284,6 +289,25 @@ impl Machine {
         self.microphone_grant = None;
     }
 
+    /// Resolve a displayed member ticket against the same live call and
+    /// unique authenticated transport stream, not the user's display name.
+    pub fn participant_stream(&self, call: VoiceCallScope, who: SteamId, revision: u64) -> Option<u32> {
+        let a = self.active.as_ref()?;
+        if who == 0 || who == self.me || revision == 0 || self.call_scope() != Some(call)
+            || !a.joined || a.media_lost || a.people.get(&who)?.stream_revision != revision {
+            return None;
+        }
+        let &(ssrc, current) = a.streams.get(&who)?;
+        (current == revision && a.roster.account(ssrc).map(person) == Some(who)).then_some(ssrc)
+    }
+
+    pub fn confirmed_device(&mut self, input: bool) {
+        if let Some(active) = &mut self.active {
+            if input { active.no_mic = None; }
+            else { active.no_speakers = None; }
+        }
+    }
+
     pub fn deaf(&self) -> bool {
         self.deaf
     }
@@ -293,7 +317,7 @@ impl Machine {
         let muted = self.muted();
         let call = self.active.as_ref().map(|a| Call {
             target: a.target,
-            phase: a.phase,
+            phase: if a.joined && a.media_lost { CallPhase::Reconnecting } else { a.phase },
             people: a.people.values().cloned().map(|mut person| {
                 if person.steam_id == self.me {
                     person.muted = muted;
@@ -393,7 +417,7 @@ impl Machine {
                 self.send_status(out);
             }
             // An account-scoped or legacy operation cannot reopen a microphone.
-            VoiceOp::SetMuted(false) => {}
+            VoiceOp::SetMuted(false) | VoiceOp::GrantMicrophone { .. } => {}
             VoiceOp::SetDeaf(deaf) => {
                 self.deaf = deaf;
                 out.push(Action::Deaf(deaf));
@@ -407,7 +431,10 @@ impl Machine {
                 }
                 out.push(Action::SaveSettings);
             }
-            VoiceOp::SetSettings(new) => {
+            VoiceOp::SetSettings(mut new) => {
+                // Legacy compatibility cannot replace the actor clock or mute.
+                new.readback = self.settings.readback.clone();
+                new.people_muted = self.settings.people_muted.clone();
                 let old = std::mem::replace(&mut self.settings, new);
                 if self.active.is_some() {
                     let s = &self.settings;
@@ -429,7 +456,7 @@ impl Machine {
                 }
                 out.push(Action::SaveSettings);
             }
-            VoiceOp::ListDevices => {}
+            VoiceOp::ListDevices | VoiceOp::ChangeSettings { .. } => {}
         }
     }
 
@@ -454,6 +481,7 @@ impl Machine {
             voice_chat: None,
             answered: false,
             engine_up: false,
+            media_lost: false,
             session: None,
             join_started: false,
             joined: false,
@@ -462,6 +490,8 @@ impl Machine {
             remote_version: None,
             people: BTreeMap::new(),
             roster: Roster::default(),
+            streams: BTreeMap::new(),
+            next_stream_revision: 0,
             no_mic: None,
             no_speakers: None,
         });
@@ -516,8 +546,12 @@ impl Machine {
                 self.try_join(out);
             }
             EngineEvent::NoMic(why) => {
-                a.no_mic = Some(why);
-                self.send_status(out);
+                // The engine may report the just-revoked grant immediately
+                // after MediaLost; do not mislabel it as an unavailable device.
+                if !a.media_lost {
+                    a.no_mic = Some(why);
+                    self.send_status(out);
+                }
             }
             EngineEvent::NoSpeakers(why) => a.no_speakers = Some(why),
             EngineEvent::Talking(list) => {
@@ -526,6 +560,24 @@ impl Machine {
                     p.talking = talking.contains(&p.steam_id);
                 }
             }
+            EngineEvent::MediaLost => {
+                if a.media_lost { return; }
+                a.media_lost = true;
+                a.engine_up = false;
+                for p in a.people.values_mut() { p.talking = false; }
+                self.reset_microphone();
+                out.push(Action::Transmit(false));
+                self.send_status(out);
+            }
+            EngineEvent::MediaBack => {
+                if !a.media_lost { return; }
+                a.media_lost = false;
+                a.engine_up = true;
+                // Same transport may listen again, but needs a fresh grant to send.
+                self.try_join(out);
+                self.send_status(out);
+            }
+            EngineEvent::InputDeviceApplied { .. } | EngineEvent::OutputDeviceApplied { .. } => {}
             EngineEvent::Failed(why) => self.fail(why, out),
         }
     }
@@ -637,7 +689,6 @@ impl Machine {
                 }
             }
             Notice::Remote { kind, version, streams } => {
-                let volumes: Vec<(u32, f32)> = streams.iter().map(|(s, acct)| (*s, self.settings.volume_of(person(*acct)))).collect();
                 let Some(a) = &mut self.active else { return };
                 if a.remote_version.is_some_and(|old| version < old) {
                     return;
@@ -653,9 +704,49 @@ impl Machine {
                     return;
                 }
                 a.remote_version = Some(version);
-                a.roster.set(streams);
+                let mut by_ssrc = BTreeMap::<u32, u32>::new();
+                let mut conflicting = std::collections::BTreeSet::new();
+                for (ssrc, account) in streams {
+                    if ssrc == 0 || account == 0 || person(account) == self.me { continue; }
+                    if by_ssrc.insert(ssrc, account).is_some_and(|old| old != account) {
+                        conflicting.insert(ssrc);
+                    }
+                }
+                let mut counts = BTreeMap::<u32, usize>::new();
+                for (&ssrc, &acct) in &by_ssrc {
+                    if !conflicting.contains(&ssrc) { *counts.entry(acct).or_default() += 1; }
+                }
+                let pairs: Vec<_> = by_ssrc.into_iter().filter(|(ssrc, acct)|
+                    !conflicting.contains(ssrc) && counts.get(acct) == Some(&1)).collect();
+                let mut next_streams = BTreeMap::new();
+                for p in a.people.values_mut() { p.stream_revision = 0; }
+                for &(ssrc, acct) in &pairs {
+                    let who = person(acct);
+                    let bound = if let Some(&(old_ssrc, revision)) = a.streams.get(&who)
+                        && old_ssrc == ssrc { revision } else {
+                        let Some(next) = a.next_stream_revision.checked_add(1) else { continue };
+                        a.next_stream_revision = next;
+                        next
+                    };
+                    next_streams.insert(who, (ssrc, bound));
+                    a.people.entry(who).or_insert(Participant { steam_id: who, ..Default::default() })
+                        .stream_revision = bound;
+                }
+                // A reused numeric stream must discard the old decoder queue
+                // before the new user's gain/mute and the final allowlist.
+                if a.streams.iter().any(|(who, old)| next_streams.get(who) != Some(old)) {
+                    out.push(Action::Speakers(a.streams.iter().filter_map(|(who, old)|
+                        (next_streams.get(who) == Some(old)).then_some(old.0)).collect()));
+                }
+                a.streams = next_streams;
+                let routed: Vec<_> = pairs.into_iter().filter(|(ssrc, acct)|
+                    a.streams.get(&person(*acct)).is_some_and(|(active, _)| active == ssrc)).collect();
+                a.roster.set(routed);
+                for (&who, &(ssrc, _)) in &a.streams {
+                    out.push(Action::PersonGain(ssrc, self.settings.volume_of(who)));
+                    out.push(Action::PersonMuted(ssrc, self.settings.muted_for_me(who)));
+                }
                 out.push(Action::Speakers(a.roster.ssrcs()));
-                out.extend(volumes.into_iter().map(|(s, v)| Action::PersonGain(s, v)));
                 if kind == "offer"
                     && let Some(session) = a.session
                 {
@@ -708,6 +799,12 @@ impl Machine {
                     && let Some(a) = &mut self.active
                 {
                     a.people.remove(&user);
+                    if let Some((ssrc, _)) = a.streams.remove(&user) {
+                        let remaining: Vec<_> = a.roster.ssrcs().into_iter().filter(|id| *id != ssrc)
+                            .filter_map(|id| a.roster.account(id).map(|acct| (id, acct))).collect();
+                        a.roster.set(remaining);
+                        out.push(Action::Speakers(a.roster.ssrcs()));
+                    }
                 }
             }
             Notice::Status { voice_chat, user, muted, deaf, no_mic } => {
@@ -981,7 +1078,8 @@ mod tests {
         in_room(&mut m);
         notice(&mut m, Notice::UserJoined { voice_chat: 77, user: FRIEND });
         let a = notice(&mut m, Notice::Remote { kind: "offer".into(), version: 3, streams: vec![(500, 2)] });
-        assert_eq!(a, [Action::Speakers(vec![500]), Action::PersonGain(500, 1.0), Action::Acknowledge { version: 3, session: SESSION }]);
+        assert_eq!(a, [Action::PersonGain(500, 1.0), Action::PersonMuted(500, false),
+            Action::Speakers(vec![500]), Action::Acknowledge { version: 3, session: SESSION }]);
         m.handle(Input::Engine(EngineEvent::Talking(vec![ME, 500])));
         let c = m.state().call.unwrap();
         assert!(c.people.iter().all(|p| p.talking), "{:?}", c.people);
@@ -1009,6 +1107,40 @@ mod tests {
         let a = op(&mut m, VoiceOp::SetPersonVolume(FRIEND, 0.5));
         assert_eq!(a, [Action::PersonGain(500, 0.5), Action::SaveSettings]);
         assert_eq!(m.settings.volume_of(FRIEND), 0.5);
+    }
+
+    #[test]
+    fn ui_w15_voice_loss_without_grant_and_restoration_are_listen_only() {
+        let mut m = machine();
+        in_room(&mut m);
+        let lost = m.handle(Input::Engine(EngineEvent::MediaLost));
+        assert_eq!(phase(&m), Some(CallPhase::Reconnecting));
+        assert!(lost.contains(&Action::Transmit(false)));
+        assert!(!m.microphone_authorized());
+        m.handle(Input::Engine(EngineEvent::NoMic("revoked by media loss".into())));
+        let back = m.handle(Input::Engine(EngineEvent::MediaBack));
+        assert_eq!(phase(&m), Some(CallPhase::InCall));
+        assert!(m.state().call.unwrap().mic_problem.is_none());
+        assert!(!m.microphone_authorized());
+        assert!(!back.contains(&Action::Transmit(true)));
+    }
+
+    #[test]
+    fn ui_w15_voice_member_reentry_and_ambiguous_rebinding_retire_old_ticket() {
+        let mut m = machine();
+        in_room(&mut m);
+        let remote = |version, streams| Notice::Remote { kind: "answer".into(), version, streams };
+        notice(&mut m, remote(1, vec![(500, 2)]));
+        let old = m.state().call.unwrap().people.into_iter().find(|p| p.steam_id == FRIEND).unwrap().stream_revision;
+        assert_ne!(old, 0);
+        notice(&mut m, Notice::UserLeft { voice_chat: 77, user: FRIEND });
+        notice(&mut m, Notice::UserJoined { voice_chat: 77, user: FRIEND });
+        notice(&mut m, remote(2, vec![(500, 2)]));
+        let fresh = m.state().call.unwrap().people.into_iter().find(|p| p.steam_id == FRIEND).unwrap().stream_revision;
+        assert_ne!(old, fresh);
+        let actions = notice(&mut m, remote(3, vec![(500, 2), (500, 3)]));
+        assert!(actions.contains(&Action::Speakers(vec![])));
+        assert!(!actions.iter().any(|a| matches!(a, Action::PersonGain(..) | Action::PersonMuted(..))));
     }
 
     #[test]

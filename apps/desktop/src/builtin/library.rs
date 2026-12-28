@@ -2375,6 +2375,7 @@ impl Library {
         { self.cloud_hold = None; }
         self.refresh_terminal_cloud_hold(ctx.state);
         let Some(hold) = &mut self.cloud_hold else { return };
+        if hold.watch.as_ref().is_some_and(ChoiceWatch::is_backgrounded) { return; }
         if hold.watch.is_none() && hold.cancel_wait.is_none()
             && (verified_origin(ctx.state, &hold.report) != Some(Some(hold.scope))
                 || !ctx.state.matches_applied_launch_outcome(&hold.scope, &client::LaunchOutcome::HeldCloudReview))
@@ -2531,8 +2532,19 @@ impl Library {
         if escaped { choice = Some(0); draft = None; }
         if choice == Some(0) {
             if let Some(watch) = hold.watch.as_mut() {
-                if watch.close_only() { self.cloud_hold = None; }
-                else if watch.can_cancel() {
+                if watch.rejected_before_admission()
+                    && verified_origin(ctx.state, &hold.report) == Some(Some(scope))
+                    && ctx.state.matches_applied_launch_outcome(&scope, &client::LaunchOutcome::HeldCloudReview)
+                {
+                    // A refusal before admission leaves the exact review
+                    // intact; reopen with a new frame and no source draft.
+                    hold.watch = None;
+                    hold.opened_frame = None;
+                    hold.draft = None;
+                } else if watch.close_only() {
+                    watch.dismiss_presentation();
+                    hold.draft = None;
+                } else if watch.can_cancel() {
                     ctx.send(watch.ticket.cancel_command());
                     // Ctx.send has no admission result. Wait for a real receipt.
                     watch.requested_cancel(true);

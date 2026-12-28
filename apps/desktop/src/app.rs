@@ -633,6 +633,7 @@ pub struct Activate {
 #[derive(Clone, Copy)]
 enum ToastKind {
     Feedback,
+    Voice(crate::bigpicture::steam_ui::VoiceNoticeKey),
     DownloadComplete,
     Chat,
     Steam(i32, u64), // notification type and stable inbox ID, or zero
@@ -707,6 +708,7 @@ impl PopupPolicy {
     fn allows(self, kind: ToastKind) -> bool {
         match kind {
             ToastKind::Feedback => true,
+            ToastKind::Voice(_)=>self.chat,
             ToastKind::DownloadComplete => self.download_complete,
             ToastKind::Chat => self.chat,
             // The Steam inbox can also announce the sender of a new message.
@@ -717,7 +719,7 @@ impl PopupPolicy {
 
     fn allows_sound(self, kind: ToastKind) -> bool {
         match kind {
-            ToastKind::Feedback => false,
+            ToastKind::Feedback | ToastKind::Voice(_)=>false,
             ToastKind::DownloadComplete => self.download_sound,
             _ => self.sound && self.allows(kind),
         }
@@ -2327,6 +2329,10 @@ impl SteamApp {
             in_game,
             &rules,
         );
+        // Retire old call generations (including same-account relogin) before
+        // either renderer can copy a notice. No private caller/room names.
+        let voice=crate::bigpicture::steam_ui::voice_projection(&self.state);
+        self.toasts.retain(|t|!matches!(t.kind,ToastKind::Voice(key) if !voice.contains(key)));
         // Remove already visible details before either renderer reads the queue.
         let newly_private = policy.hide_chat_previews && !self.prefs.hide_chat_previews;
         self.prefs.hide_chat_previews = policy.hide_chat_previews;
@@ -2696,6 +2702,11 @@ impl SteamApp {
             };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let resumed_play = window_start == crate::launch_popup::StartReceipt::TransportResumed;
+            let voice_projection_before=crate::bigpicture::steam_ui::voice_projection(&self.state);
+            #[cfg(target_os="linux")]
+            let voice_before=(self.state.voice_session_scope,self.state.voice_call_scope,
+                self.state.voice_settings.push_to_talk,self.state.voice_settings.push_to_talk_key.clone(),
+                self.state.voice.call.as_ref().map(|c|(c.phase,c.muted,c.mic_problem.is_some())));
             self.state.apply(&e);
             // Even an account/reconnect round-trip within one event-drain
             // invalidates a queued or accepted request from an older epoch.
@@ -2706,6 +2717,24 @@ impl SteamApp {
                     | Event::GameLaunching { .. } | Event::GameStarted { .. } | Event::GameStopped { .. })
             {
                 self.client_lifecycle_session = self.client_lifecycle_session.saturating_add(1);
+            }
+            #[cfg(target_os = "linux")]
+            if voice_before != (
+                self.state.voice_session_scope,
+                self.state.voice_call_scope,
+                self.state.voice_settings.push_to_talk,
+                self.state.voice_settings.push_to_talk_key.clone(),
+                self.state.voice.call.as_ref().map(|c| (c.phase, c.muted, c.mic_problem.is_some())),
+            ) {
+                self.reset_voice_ptt();
+                crate::bigpicture::input::revoke_voice_input(ctx);
+            }
+            let voice_projection = crate::bigpicture::steam_ui::voice_projection(&self.state);
+            self.toasts.retain(|t| !matches!(t.kind, ToastKind::Voice(key) if !voice_projection.contains(key)));
+            for key in [voice_projection.incoming, voice_projection.call].into_iter().flatten() {
+                if !voice_projection_before.contains(key) && popups.allows(ToastKind::Voice(key)) && !self.demo {
+                    self.push_toast(ToastKind::Voice(key), now, i18n::tr_dyn(key.label()), "");
+                }
             }
             // QAM's account/login and game identities are independent of the
             // supervised client-lifecycle fence. A same-account LoggedIn is a
@@ -5566,6 +5595,8 @@ impl SteamApp {
         let binding = binding?;
         if self.hidden || self.exiting || self.confirm_exit || self.login.cancelling || self.login.signing_in.is_some()
             || self.state.phase != Phase::LoggedIn || self.state.link != client::Link::Online || self.state.steam_id == 0
+            || self.state.account == "demo" || !self.anti_cheat_notices.is_empty()
+            || !self.steam_handoffs.is_empty() || self.critical_battery_banner_secs.is_some()
         {
             return None;
         }
@@ -5671,6 +5702,10 @@ impl eframe::App for SteamApp {
             }
         }
         self.handle_tray(ctx, frame, &mut actions);
+        #[cfg(target_os="linux")]
+        self.bigpicture.voice_root_tick(ctx,&self.state,!self.hidden && !self.exiting
+            && !self.demo && frame.is_window_attached() && self.anti_cheat_notices.is_empty()
+            && self.steam_handoffs.is_empty() && self.critical_battery_banner_secs.is_none());
         // A minimized Wayland window may receive no further paints. A
         // temporary focus change alone says nothing about visibility.
         let watching = self.bigpicture.watching_broadcast();
@@ -5682,6 +5717,11 @@ impl eframe::App for SteamApp {
             self.close_community_broadcast();
         }
         if self.exiting {
+            #[cfg(target_os = "linux")]
+            self.reset_voice_ptt();
+            crate::bigpicture::input::revoke_voice_input(ctx);
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            crate::odin_sway::game_input::revoke();
             return;
         }
         self.handle_links(ctx, frame, &mut actions);
@@ -5789,7 +5829,10 @@ impl eframe::App for SteamApp {
         #[cfg(target_os = "linux")]
         if ctx.viewport_id() == egui::ViewportId::ROOT {
             if self.voice_ptt.scope().is_some()
-                && (!frame.is_window_attached() || !ctx.input(|i| i.raw.focused))
+                && (!frame.is_window_attached()
+                    || !crate::bigpicture::steam_ui::voice_root_ui_open(&self.bigpicture, ctx)
+                    || !ctx.input(|i| i.raw.focused && i.viewport().focused != Some(false)
+                        && i.viewport().minimized != Some(true)))
             {
                 self.reset_voice_ptt();
             } else {
@@ -5848,17 +5891,39 @@ impl eframe::App for SteamApp {
                 if raw_input.viewport_id == egui::ViewportId::ROOT {
                     self.reset_voice_ptt();
                 }
+                crate::bigpicture::input::revoke_voice_input(_ctx);
                 raw_input.events.retain(|e| matches!(e, egui::Event::WindowFocused(_)));
                 raw_input.events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
                 return;
             }
         }
         #[cfg(target_os = "linux")]
-        let voice_press = if self.tray.wayland() {
-            let binding = self.voice_ptt_binding();
-            let scope = self.voice_ptt_scope(binding);
-            // This is the native ROOT stream, before gamepad/nav synthesis.
-            self.voice_ptt.before_navigation(raw_input, binding, scope, voice_root_ptt::publish)
+        let voice_press = if self.tray.wayland() && raw_input.viewport_id == egui::ViewportId::ROOT {
+            use egui::Key;
+            // Inspect the native ROOT batch before feed_input synthesizes nav.
+            // Menus, keyboard editing and reserved navigation own their batch.
+            let blocked = !raw_input.focused || raw_input.modifiers != egui::Modifiers::NONE
+                || raw_input.viewports.get(&egui::ViewportId::ROOT)
+                    .is_some_and(|v| v.focused == Some(false) || v.minimized == Some(true))
+                || raw_input.events.iter().any(|e| {
+                    matches!(e, egui::Event::WindowFocused(false))
+                        || matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. }
+                            if *modifiers != egui::Modifiers::NONE
+                                || matches!(*key, Key::Tab | Key::Space | Key::F1 | Key::F2
+                                    | Key::Escape | Key::Home | Key::ArrowUp | Key::ArrowDown
+                                    | Key::ArrowLeft | Key::ArrowRight | Key::Enter
+                                    | Key::PageUp | Key::PageDown | Key::Q | Key::E | Key::X
+                                    | Key::Y | Key::M | Key::OpenBracket | Key::CloseBracket
+                                    | Key::W | Key::A | Key::S | Key::D))
+                });
+            if blocked || !crate::bigpicture::steam_ui::voice_root_ui_open(&self.bigpicture, _ctx) {
+                self.reset_voice_ptt();
+                false
+            } else {
+                let binding = self.voice_ptt_binding();
+                let scope = self.voice_ptt_scope(binding);
+                self.voice_ptt.before_navigation(raw_input, binding, scope, voice_root_ptt::publish)
+            }
         } else { false };
         #[cfg(not(target_os = "linux"))]
         let voice_press = false;

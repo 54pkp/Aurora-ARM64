@@ -44,6 +44,43 @@ pub(crate) use sdl_mapping::repair_sdl_mapping_line;
 use model::AppId;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration as ActionDeviceDuration, Instant as ActionDeviceInstant};
+
+// Windows reports only identifiable SDL slots on the shared native route;
+// Linux reports the virtual output's physical source generation, never a
+// native SDK receipt. Anonymous XInput slots have no such correlation.
+type ActionInputDevice = (u32, String, Option<(u8, u32)>);
+type ActionDeviceSnapshot = (ActionDeviceInstant, Vec<ActionInputDevice>);
+static ACTION_INPUT_DEVICES: OnceLock<Mutex<ActionDeviceSnapshot>> = OnceLock::new();
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn publish_action_input_devices(devices: Vec<ActionInputDevice>) {
+    let now = ActionDeviceInstant::now();
+    let cell = ACTION_INPUT_DEVICES.get_or_init(|| Mutex::new((now, Vec::new())));
+    *cell.lock().unwrap_or_else(|e| e.into_inner()) = (now, devices);
+}
+
+fn current_action_input_device(test: impl Fn(&ActionInputDevice) -> bool,
+    route: impl Fn(&ActionInputDevice) -> bool) -> Option<u32> {
+    let snapshot = ACTION_INPUT_DEVICES.get()?.lock().ok()?;
+    if snapshot.0.elapsed() > ActionDeviceDuration::from_millis(250) { return None; }
+    let mut matches = snapshot.1.iter().filter(|entry| test(entry));
+    let entry = matches.next()?;
+    (entry.0 != 0 && matches.next().is_none() && route(entry)).then_some(entry.0)
+}
+
+pub(crate) fn action_input_device_is_current(generation: u32) -> bool {
+    current_action_input_device(|entry| entry.0 == generation, |_| true).is_some()
+}
+
+pub(crate) fn action_input_legacy_route_is_current(generation: u32, slot: u8, connection: u32) -> bool {
+    connection != 0 && current_action_input_device(|entry| entry.0 == generation,
+        |entry| entry.2 == Some((slot, connection))).is_some()
+}
+
+pub(crate) fn action_input_device_generation(connection: &str) -> Option<u32> {
+    current_action_input_device(|entry| entry.1 == connection, |_| true)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ControllerFamily {
@@ -2883,6 +2920,7 @@ mod platform {
             let mut launcher_pads = Vec::with_capacity(pads.len());
             let mut haptic_targets = Vec::new();
             let mut shm_idx = 0usize;
+            let mut action_devices = Vec::new();
             let mut vpad_idx = 0usize;
             let mut xbox_skipped = 0usize;
 
@@ -2982,6 +3020,7 @@ mod platform {
                     if let Some(s) = shared {
                         let calibrated = published[shm_idx].next(raw_state);
                         s.slots[shm_idx].write(Some(calibrated));
+                        action_devices.push((o.id, o.conn_id.clone(), Some((shm_idx as u8, s.slots[shm_idx].rumble_generation()))));
                         let raw_want = s.slots[shm_idx].rumble();
                         let want = super::scale_rumble_motors(
                             ergo.rumble,
@@ -3082,6 +3121,7 @@ mod platform {
                 true
             });
 
+            super::publish_action_input_devices(action_devices);
             for (_, stamp) in rumble_targets { super::record_pulse(Some(stamp), false); }
             super::update_haptic_scope(haptic_targets);
             let _ = super::dispatch_sdl_haptic(|id, low, high, ms, _, _| {
@@ -3742,6 +3782,7 @@ mod platform {
         id: u32,
         // SDL may recycle its ID after the subsystem is reinitialized.
         launcher_id: u32,
+        last_action_vpad_buttons: Option<u16>,
         gp: Gp,
         name: String,
         cal_key: String,
@@ -4325,6 +4366,7 @@ mod platform {
                         extended_gate: Default::default(),
                         id,
                         launcher_id,
+                        last_action_vpad_buttons: None,
                         gp,
                         name,
                         cal_key,
@@ -4387,6 +4429,7 @@ mod platform {
             let mut haptic_targets = Vec::new();
             let mut slot_idx = 0usize;
             let mut vpad_idx = 0usize;
+            let mut action_devices = Vec::new();
             gyro_events.clear();
             let gyro_stream_ok = timed_gyro && sdl_dyn::gyro_events(sdl,&mut gyro_events);
             let companion_rumble = pads.iter().any(|p| pair.is_companion(p.kernel_input.as_deref()) && p.has_rumble);
@@ -4429,6 +4472,7 @@ mod platform {
                 if pair.defer_input(o.kernel_input.as_deref()) {
                     if let Some(mut vp) = o.vpad.take() { let _ = vp.flush_neutral(); }
                     o.r5 = Default::default();
+                    o.last_action_vpad_buttons = None;
                     o.aim.reset_motion();
                     o.gyro_endpoint.revoke();
                     o.sdl_rates.discard();
@@ -4466,7 +4510,7 @@ mod platform {
                 let r5_cfg = match &scoped {
                     crate::input_config::ScopedActionSet::Legacy => game_cfg.as_ref(),
                     crate::input_config::ScopedActionSet::Unavailable => None,
-                    crate::input_config::ScopedActionSet::Ready(config) => Some(config),
+                    crate::input_config::ScopedActionSet::Ready(config, _) => Some(config),
                 };
                 // Only the local R5 state context consumes the selected set;
                 // this is NOT a native game's action-set activation/ACK.
@@ -4613,6 +4657,7 @@ mod platform {
                             buttons, paddles, sticks, triggers, &pad_cal, &ergo,
                             game_cfg.as_ref(), paddle_mapping, None,
                         );
+                        let new_r5_buttons = r5_mask & !base.buttons;
                         base.buttons |= r5_mask;
                         let mut scope_guard = super::gyro_output_state()
                             .lock().unwrap_or_else(|e| e.into_inner());
@@ -4640,7 +4685,12 @@ mod platform {
                             super::apply_gyro_projection(output, &mut vstate);
                         }
                         let projected = vstate != base;
+                        // Kernel write receipt is distinct from native game consumption.
+                        let introduced = o.last_action_vpad_buttons
+                            .filter(|_| !flush_neutral && !super::inspection::active())
+                            .is_some_and(|previous| (vstate.buttons & new_r5_buttons & !previous) != 0);
                         let written = vp.update_written(vstate);
+                        o.last_action_vpad_buttons = written.as_ref().ok().map(|_| vstate.buttons);
                         if let Ok(did_write) = &written {
                             if target.is_some() && projected && *did_write {
                                 scope_guard.ack(super::GyroOutputReceipt::VirtualPadWritten);
@@ -4680,7 +4730,7 @@ mod platform {
                             scope_guard.clear();
                             o.gyro_output_aim.reset_motion();
                             o.gyro_scope = None;
-                            if let Err(err) = written {
+                            if let Err(err) = &written {
                                 tracing::warn!("controllers: virtual pad write failed for {} ({err}); recreating uinput device", o.name);
                             }
                             // A replacement device receives only the physical base report.
@@ -4699,6 +4749,10 @@ mod platform {
                             }
                         }
                         drop(scope_guard);
+                        if introduced && matches!(written, Ok(true))
+                            && let crate::input_config::ScopedActionSet::Ready(_, stamp) = &scoped {
+                            stamp.record_kernel_write(o.launcher_id, &device_id);
+                        }
                         if !recreate_failed && let Some((raw_low, raw_high)) = vp.poll_rumble() {
                             let (low, high) = super::scale_rumble_motors(
                                 ergo.rumble,
@@ -4715,12 +4769,15 @@ mod platform {
                     }
                     if o.vpad.is_some() {
                         vpad_idx += 1;
+                        action_devices.push((o.launcher_id, pair.bound_id(o.kernel_input.as_deref(), &o.conn_id).into_owned(), None));
                     } else {
+                        o.last_action_vpad_buttons = None;
                         super::revoke_gyro_device(o.launcher_id);
                         o.gyro_scope = None;
                         o.gyro_output_aim.reset_motion();
                     }
                 } else {
+                    o.last_action_vpad_buttons = None;
                     if let Some(mut vp) = o.vpad.take() { let _ = vp.flush_neutral(); }
                     super::revoke_gyro_device(o.launcher_id);
                     o.gyro_scope = None;
@@ -4775,6 +4832,7 @@ mod platform {
                 }
                 true
             });
+            super::publish_action_input_devices(action_devices);
             // Dispatch after retiring disconnected handles. Never send to a same-model
             // replacement or a purported companion that wasn't verified with this composite.
             let rumble_dispatched = !motor_requests.is_empty();

@@ -1677,6 +1677,7 @@ fn w09_a1_mixer_snapshot_exposes_a_concrete_generation_for_writes() {
     script.push("wpctl inspect @DEFAULT_AUDIO_SOURCE@", Some(W09_SOURCE));
     script.push("wpctl get-volume 55", Some("Volume: 0.64\n"));
     script.push("wpctl inspect @DEFAULT_AUDIO_SOURCE@", Some(W09_SOURCE));
+    script.push("pactl info", None);
     script.push("pactl list sink-inputs", Some(""));
     script.push("pactl list cards", Some(""));
     let mut host = script.host();
@@ -1698,6 +1699,7 @@ fn mixer_snapshot_falls_back_to_wpctl_get_volume_and_pactl_or_none() {
     );
     script.push("wpctl get-volume 55", Some("Volume: 0.82 [MUTED]\n"));
     script.push("wpctl inspect @DEFAULT_AUDIO_SOURCE@", None);
+    script.push("pactl info", None);
     script.push("pactl list sink-inputs", Some(""));
     script.push("pactl list cards", Some(""));
     let mut host = script.host();
@@ -1717,6 +1719,7 @@ fn mixer_snapshot_falls_back_to_wpctl_get_volume_and_pactl_or_none() {
     );
     pulse.push("pactl get-source-mute @DEFAULT_SOURCE@", Some("Mute: no\n"));
     pulse.push("wpctl inspect @DEFAULT_AUDIO_SOURCE@", None);
+    pulse.push("pactl info", None);
     pulse.push("pactl list sink-inputs", Some(""));
     pulse.push("pactl list cards", Some(""));
     let mut host = pulse.host();
@@ -1732,6 +1735,7 @@ fn mixer_snapshot_falls_back_to_wpctl_get_volume_and_pactl_or_none() {
     none.push("wpctl get-volume @DEFAULT_AUDIO_SOURCE@", None);
     none.push("pactl get-source-volume @DEFAULT_SOURCE@", None);
     none.push("wpctl inspect @DEFAULT_AUDIO_SOURCE@", None);
+    none.push("pactl info", None);
     none.push("pactl list sink-inputs", None);
     none.push("pactl list cards", None);
     let mut host = none.host();
@@ -1936,4 +1940,21 @@ fn w11_network_control_retains_only_fresh_connected_non_busy_receipt() {
     s.complete(Report { health: Health { wifi: Wifi::Disconnected, ..Default::default() }, ..Default::default() });
     assert!(s.report.wifi.as_ref().unwrap().scoped_details.is_none());
     assert!(!s.queued.read_wifi && s.queued.wifi.is_none());
+}
+
+#[test]
+fn w15_qam_endpoint_accessors_require_concrete_current_publications() {
+    let target = w09_target();
+    let mut published = super::Controls {
+        current: Some(super::Output { target: target.clone(), label: "fixture".into() }),
+        mic_source_id: Some("@DEFAULT_SOURCE@".into()),
+        ..Default::default()
+    };
+    assert_eq!(published.qam_audio_endpoint(), Some(&target));
+    assert_eq!(published.qam_microphone_target(), None);
+    published.mic_endpoint = Some(target.clone());
+    assert_eq!(published.qam_microphone_target(), Some(&target));
+    published.switching = true;
+    assert_eq!(published.qam_audio_endpoint(), None);
+    assert_eq!(published.qam_microphone_target(), None);
 }

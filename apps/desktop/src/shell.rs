@@ -1828,6 +1828,7 @@ fn protected_notice_slot(
             pin(r.left() - gap - preferred.width(), first.top()),
             pin(r.right() + gap, first.top()),
             pin(first.left(), r.top() - gap - preferred.height()),
+            pin(first.left(), r.bottom() + gap),
         ]
     }));
     candidates.filter(|r| blocked.iter().all(|b| !r.shrink(0.01).intersects(b.expand(gap))))
@@ -1974,6 +1975,76 @@ impl ToastVisuals {
 }
 
 /// The oldest hidden preview cannot affect the four cards actually painted.
+fn painted_keyboard_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("w15-osk-painted-rect", ctx.viewport_id()))
+}
+
+/// Register only a region already painted by the active keyboard owner.
+/// Multiple pieces (for example the web preview and key panel) share a pass.
+pub(crate) fn reserve_keyboard_rect(ctx: &egui::Context, rect: Rect) {
+    let rect = rect.intersect(ctx.content_rect());
+    if !rect.is_finite() || !rect.is_positive() {
+        return;
+    }
+    let pass = ctx.cumulative_pass_nr();
+    let key = painted_keyboard_key(ctx);
+    ctx.data_mut(|data| {
+        let combined = data.get_temp::<(u64, Rect)>(key)
+            .filter(|(stamp, _)| *stamp == pass)
+            .map_or(rect, |(_, previous)| previous.union(rect));
+        data.insert_temp(key, (pass, combined));
+    });
+}
+
+/// The clipped keyboard region actually drawn in this viewport and pass.
+/// Consumers must read this after the keyboard paint; absence is not an estimate.
+pub(crate) fn painted_keyboard_rect(ctx: &egui::Context) -> Option<Rect> {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|data| data.get_temp::<(u64, Rect)>(painted_keyboard_key(ctx)))
+        .filter(|(stamp, _)| *stamp == pass)
+        .map(|(_, rect)| rect)
+}
+
+fn keyboard_notice_bounds(viewport: Rect, keyboard: Option<Rect>) -> (f32, f32) {
+    let (mut top, mut bottom) = (viewport.top(), viewport.bottom());
+    if let Some(keyboard) = keyboard {
+        // A dock is edge-anchored during its whole visible animation. A
+        // centered/custom region is handled by the normal collision search.
+        if keyboard.top() <= viewport.top() + 1.0 {
+            top = keyboard.bottom() + 8.0;
+        }
+        if keyboard.bottom() >= viewport.bottom() - 1.0 {
+            bottom = keyboard.top() - 8.0;
+        }
+    }
+    (top, bottom)
+}
+
+#[test]
+fn w15_keyboard_regions_are_pass_local_and_reserve_either_dock() {
+    let ctx = egui::Context::default();
+    let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+    let top = Rect::from_min_max(pos2(40.0, -5.0), pos2(900.0, 165.0));
+    let band = Rect::from_min_max(pos2(40.0, 165.0), pos2(900.0, 220.0));
+    let bottom = Rect::from_min_max(pos2(40.0, 370.0), view.max);
+    let run = |time, mut f: Option<&mut dyn FnMut(&egui::Context)>| {
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(view), time: Some(time), ..Default::default() },
+            |ui| if let Some(f) = f.as_deref_mut() { f(ui.ctx()); });
+    };
+    run(1.0, Some(&mut |ctx| {
+        reserve_keyboard_rect(ctx, top);
+        reserve_keyboard_rect(ctx, band);
+        let live = painted_keyboard_rect(ctx).unwrap();
+        assert_eq!(live, top.intersect(view).union(band));
+        assert_eq!(keyboard_notice_bounds(view, Some(live)), (228.0, 540.0));
+    }));
+    run(2.0, Some(&mut |ctx| {
+        assert_eq!(painted_keyboard_rect(ctx), None);
+        reserve_keyboard_rect(ctx, bottom);
+        assert_eq!(keyboard_notice_bounds(view, painted_keyboard_rect(ctx)), (0.0, 362.0));
+    }));
+}
+
 fn toast_expiry_delay(visible: impl Iterator<Item = f64>, now: f64) -> Option<std::time::Duration> {
     visible.filter(|until| *until > now).min_by(f64::total_cmp)
         .map(|until| std::time::Duration::from_secs_f64((until - now).clamp(0.016, 60.0)))
@@ -2013,7 +2084,10 @@ fn render_toasts(
     let chrome = steam_skin.then(|| steam_chrome_footprint(ctx)).flatten();
     let footer_top = steam_skin.then(|| steam_footer_safe_rect(ctx)).flatten()
         .map(|footer| footer.top() - 8.0);
-    let limit_bottom = (viewport.bottom() - bottom_inset).min(footer_top.unwrap_or(viewport.bottom()));
+    let keyboard = painted_keyboard_rect(ctx);
+    let (keyboard_top_floor, keyboard_bottom_limit) = keyboard_notice_bounds(viewport, keyboard);
+    let limit_bottom = (viewport.bottom() - bottom_inset).min(footer_top.unwrap_or(viewport.bottom()))
+        .min(keyboard_bottom_limit);
     let corner = preferred_notice_corner(corner, leading.is_some());
     let mut v = ToastVisuals::compute(
         t, viewport.width(), bottom_inset.max(viewport.bottom() - limit_bottom),
@@ -2034,7 +2108,7 @@ fn render_toasts(
     }
     let hud = steam_skin.then(|| level_hud_exclusion(ctx)).flatten();
     let critical = steam_skin.then(|| crate::bigpicture::system::power::critical_countdown_rect(ctx)).flatten();
-    let scoped_slot = protected || critical.is_some();
+    let scoped_slot = protected || critical.is_some() || keyboard.is_some();
     let count = if scoped_slot { 1 } else { 4 };
     let needs_geometry = scoped_slot || hud.is_some();
     let moved = needs_geometry.then(|| {
@@ -2056,9 +2130,10 @@ fn render_toasts(
             // controls. Keep that portion of the form out of the candidate
             // space, and also avoid the current measured focus rectangle.
             let leading_floor = leading.map_or(viewport.top() + 4.0, |header|
-                viewport.top() + (header + 100.0 * text_factor).max(viewport.height() * 0.42));
+                viewport.top() + (header + 100.0 * text_factor).max(viewport.height() * 0.42))
+                .max(keyboard_top_floor);
             let focused = chrome.filter(|_| protected).and_then(|c| c.focused);
-            let blocked: Vec<_> = hud.into_iter().chain(critical).chain(focused).collect();
+            let blocked: Vec<_> = hud.into_iter().chain(critical).chain(focused).chain(keyboard).collect();
             protected_notice_slot(viewport, limit_bottom, leading_floor, preferred, &blocked, v.card_gap)
         } else {
             // HUD relocation must not undercut a real footer or OSK inset.

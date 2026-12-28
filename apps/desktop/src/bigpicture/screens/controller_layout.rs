@@ -673,7 +673,7 @@ enum SteamRowAction {
     CycleStickDeadzone,
     CycleBackPaddle(usize),
     CycleGyroBehavior,
-    InspectDpad,
+    InspectDpad(usize),
     CycleActionSet,
     CycleRadialMenuCount,
     CycleRadialMenuSlot(usize),
@@ -713,15 +713,19 @@ fn build_steam_controller_spec(
     ));
     actions.push((ControllerBindingSection::Buttons, SteamRowAction::CycleVirtualTarget));
 
-    // D-Pad
-    rows.push(BindingRowSpec::new(
-        ControllerBindingSection::Dpad,
-        "DPAD",
-        t!("Directional Pad"),
-        t!("8-Way Standard"),
-        None,
-    ));
-    actions.push((ControllerBindingSection::Dpad, SteamRowAction::InspectDpad));
+    // D-Pad: the document supplies the displayed binding, never a hard-coded
+    // default direction or a claim that the game has already applied it.
+    let dpad = DpadRows::read(action_sets.map(|ctx| &ctx.document));
+    for (i, glyph) in ["↑", "↓", "←", "→"].into_iter().enumerate() {
+        rows.push(BindingRowSpec::new(
+            ControllerBindingSection::Dpad,
+            glyph,
+            [t!("D-Pad Up"), t!("D-Pad Down"), t!("D-Pad Left"), t!("D-Pad Right")][i],
+            dpad.bindings[i].clone(),
+            Some(dpad.behavior.clone()),
+        ));
+        actions.push((ControllerBindingSection::Dpad, SteamRowAction::InspectDpad(i)));
+    }
 
     // Triggers
     rows.push(BindingRowSpec::new(
@@ -1645,6 +1649,7 @@ pub(in crate::bigpicture) struct Picker {
     key_base: Option<LayoutDocument>,
     key_draft: Option<LayoutDocument>,
     key_failed: bool,
+    key_device: Option<(String, &'static str, u16, u16, Option<usize>, Option<u32>)>,
     key_return: Option<(client::Control, bool)>,
     help_return: bool,
     preview_kind: VirtualMenuPreviewKind,
@@ -1674,6 +1679,76 @@ pub(in crate::bigpicture) struct Picker {
 const FACE_KEYS: [client::Control; 4] = [client::Control::A, client::Control::B, client::Control::X, client::Control::Y];
 const DPAD_KEYS: [client::Control; 4] = [client::Control::Up, client::Control::Down, client::Control::Left, client::Control::Right];
 
+fn dpad_device_scope() -> Option<(String, &'static str, u16, u16, Option<usize>, Option<u32>)> {
+    let snapshot = client::poll_controllers();
+    let [detected] = snapshot.controllers.as_slice() else { return None; };
+    let d = CalDevice::from_pad(detected)?;
+    let generation = client::ActionSetSummary::input_action_device_generation(&d.id);
+    Some((d.id, d.backend, d.vendor, d.product, d.slot, generation))
+}
+
+struct DpadRows {
+    behavior: String,
+    bindings: [String; 4],
+    native: [bool; 4],
+}
+
+impl DpadRows {
+    fn read(doc: Option<&LayoutDocument>) -> Self {
+        let mut out = Self {
+            behavior: t!("Source layout unavailable").into(),
+            bindings: std::array::from_fn(|_| t!("Unknown").into()),
+            native: [false; 4],
+        };
+        let Some(doc) = doc else { return out; };
+        let mappings = doc.mappings();
+        let presets = || mappings.iter().filter(|(k, _)| k.eq_ignore_ascii_case("preset"))
+            .filter_map(|(_, v)| v.as_obj());
+        let preset = presets().find(|p| p.str("id") == Some("0")).or_else(|| presets().next());
+        let links = preset.and_then(|p| p.obj("group_source_bindings"));
+        let mut groups = links.into_iter().flat_map(|l| l.iter()).filter_map(|(id, value)| {
+            let mut tokens = value.as_str()?.split_whitespace();
+            (tokens.next()? == "dpad" && tokens.next()? == "active").then_some(id)
+        });
+        let group = groups.next().filter(|_| groups.next().is_none()).and_then(|id| {
+            let mut matching = mappings.iter().filter_map(|(k, v)| {
+                let group = v.as_obj()?;
+                (k.eq_ignore_ascii_case("group") && group.str("id") == Some(id)).then_some(group)
+            });
+            let selected = matching.next()?;
+            matching.next().is_none().then_some(selected)
+        });
+        out.behavior = group.and_then(|g| g.str("mode")).filter(|s| !s.trim().is_empty())
+            .map(|mode| mode.trim().chars().filter(|c| !c.is_control()).take(48).collect::<String>())
+            .filter(|mode| !mode.is_empty()).unwrap_or_else(|| t!("D-Pad behavior not declared").into());
+        let (_, sets) = client::parse_vdf_summary(&doc.write());
+        let set = preset.and_then(|p| p.str("name")).and_then(|name| {
+            let mut selectable = sets.iter().filter(|s| !s.is_layer && s.name == name);
+            let selected = selectable.next()?;
+            selectable.next().is_none().then_some(selected)
+        });
+        let legacy = doc.legacy_map();
+        for (i, key) in DPAD_KEYS.into_iter().enumerate() {
+            let (source, input) = key.steam();
+            let direct: Vec<_> = set.into_iter().flat_map(|s| &s.bindings).filter(|(src, input_name, _)|
+                src == source && input_name == input).flat_map(|(_, _, names)| names).cloned().collect();
+            let group_action = group.is_some_and(|g| g.obj("gameactions").is_some());
+            out.native[i] = !direct.is_empty() || group_action;
+            let mapped: Vec<_> = legacy.0.get(&key).into_iter().flatten().map(|v| v.display_label()).collect();
+            let mut labels = direct;
+            labels.extend(mapped);
+            if !labels.is_empty() {
+                out.bindings[i] = labels.join(", ");
+            } else if group_action {
+                out.bindings[i] = t!("Game action (native Steam Input)").into();
+            } else if group.is_some_and(|g| g.obj("inputs").is_some_and(|inputs| inputs.obj(input).is_none())) {
+                out.bindings[i] = t!("Unbound").into();
+            }
+        }
+        out
+    }
+}
+
 fn key_card(key: client::Control) -> Option<(cfg_paint::ConfiguratorNavTab, usize)> {
     FACE_KEYS.iter().position(|&k| k == key).map(|i| (cfg_paint::ConfiguratorNavTab::Buttons, i))
         .or_else(|| DPAD_KEYS.iter().position(|&k| k == key).map(|i| (cfg_paint::ConfiguratorNavTab::Dpad, i)))
@@ -1697,6 +1772,7 @@ impl Picker {
         self.config_review=Some(review);
     }
     fn open_key(&mut self, key: client::Control, gear: bool, saved: &BindingChoice, root: &Path, scope: Visit) {
+        self.key_device = if DPAD_KEYS.contains(&key) { dpad_device_scope() } else { None };
         self.key_base = key_source(root, scope, saved);
         self.key_draft = self.key_base.clone();
         self.key_failed = false;
@@ -1834,6 +1910,7 @@ impl Picker {
         self.return_to_entry = true;
         self.key_base = None;
         self.key_draft = None;
+        self.key_device = None;
         self.key_return = None;
         self.help_return = false;
         self.overview_r5 = false;
@@ -1854,6 +1931,7 @@ impl Picker {
         if let View::KeyBinding(key, gear) = self.view {
             self.key_base = None;
             self.key_draft = None;
+            self.key_device = None;
             self.key_failed = false;
             self.key_return = Some((key, gear));
             self.switch(View::Browse);
@@ -2923,6 +3001,9 @@ fn draw_steam_configurator_editor(
         }
         Tab::Dpad => {
             y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Directional Pad"));
+            let source = selected_action_document(f, scope, saved);
+            let dpad = DpadRows::read(source.as_ref());
+            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, &dpad.behavior);
             for (idx, (ic, lbl)) in [
                 (Icon::DpadUp, t!("D-Pad Up")), (Icon::DpadDown, t!("D-Pad Down")),
                 (Icon::DpadLeft, t!("D-Pad Left")), (Icon::DpadRight, t!("D-Pad Right")),
@@ -2930,11 +3011,11 @@ fn draw_steam_configurator_editor(
                 if !editable_key_source(saved) {
                     let card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
                     cfg_paint::paint_binding_row_card_icon(ui.painter(), card, cs, false, Some(ic), family,
-                        lbl, t!("External layout (read-only)"), false, State::Disabled, State::Disabled);
+                        lbl, &dpad.bindings[idx], false, State::Disabled, State::Disabled);
                     y += card_h + card_gap;
                     continue;
                 }
-                let (primary, gear) = paint_binding_icon(bp, &mut y, idx, ic, lbl, t!("Edit binding"), false);
+                let (primary, gear) = paint_binding_icon(bp, &mut y, idx, ic, lbl, &dpad.bindings[idx], false);
                 if (primary || gear) && !bp.focus.moved {
                     picker.open_key(DPAD_KEYS[idx], gear, saved, &f.app.local.steam_root, scope);
                     ui.ctx().request_repaint();
@@ -4446,8 +4527,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             View::KeyBinding(control, gear) => {
                 heading(ui, f, &mut y, &format!("{} · {}", control.name(),
                     if gear { t!("Binding settings") } else { t!("Edit binding") }));
+                let dpad_index = DPAD_KEYS.iter().position(|&key| key == control);
+                if dpad_index.is_some() && picker.key_device != dpad_device_scope() {
+                    picker.back();
+                    ui.ctx().request_repaint();
+                }
+                let dpad = dpad_index.map(|_| DpadRows::read(picker.key_base.as_ref()));
+                let native_dpad = dpad_index.zip(dpad.as_ref()).is_some_and(|(i, d)| d.native[i]);
+                if let Some((i, d)) = dpad_index.zip(dpad.as_ref()) {
+                    note(ui, f, &mut y, &format!("{} · {}", d.behavior, d.bindings[i]));
+                }
                 let mut save = false;
-                if let Some(doc) = picker.key_draft.as_mut() {
+                if native_dpad {
+                    note(ui, f, &mut y, t!("This native game action cannot be edited as a legacy button binding."));
+                } else if let Some(doc) = picker.key_draft.as_mut() {
                     if saved == BindingChoice::Auto {
                         note(ui, f, &mut y, t!("Starting from a new automatic gamepad layout."));
                     }
@@ -4480,7 +4573,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 if save && !picker.key_failed {
                     let do_save = || {
                         let account = model::account_id(scope.owner);
-                        if client::app_binding(id) != saved || key_source(&f.app.local.steam_root, scope, &saved) != picker.key_base {
+                        if client::app_binding(id) != saved || key_source(&f.app.local.steam_root, scope, &saved) != picker.key_base
+                            || (dpad_index.is_some() && picker.key_device != dpad_device_scope()) {
                             return None;
                         }
                         let mut draft = picker.key_draft.clone()?;
@@ -4961,12 +5055,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             }
                             continue;
                         }
+                        if let SteamRowAction::InspectDpad(i) = action
+                            && let Some((key, gear)) = picker.key_return
+                            && DPAD_KEYS[i] == key {
+                            picker.key_return = None;
+                            restore_template_focus(bp, if gear && row_rect.width() > 2.0 * paint::MIN_HIT_TARGET_PX {
+                                gear_id
+                            } else { row_id });
+                        }
                         if matches!(action, SteamRowAction::CycleGyroBehavior) && picker.restore_gyro_focus {
                             bp.focus.current = Some(row_id);
                             picker.restore_gyro_focus = false;
                         }
-                        let narrow_r5=matches!(action,SteamRowAction::CycleBackPaddle(3));
-                        let (field,gear_rect)=if narrow_r5 && row_rect.width()>2.0*paint::MIN_HIT_TARGET_PX {
+                        let has_gear = matches!(action, SteamRowAction::CycleBackPaddle(3) | SteamRowAction::InspectDpad(_));
+                        let (field,gear_rect)=if has_gear && row_rect.width()>2.0*paint::MIN_HIT_TARGET_PX {
                             let w=paint::MIN_HIT_TARGET_PX.max(40.0*s);
                             let g=Rect::from_min_max(pos2(row_rect.right()-w,row_rect.top()),row_rect.max);
                             (Rect::from_min_max(row_rect.min,pos2(g.left()-3.0*s,row_rect.bottom())),Some(g))
@@ -4975,7 +5077,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         if let Some(g)=gear_rect {
                             let gear=bp.focus.item(ui,gear_id,g,ui.clip_rect(),Place::Page);
                             paint::line(ui.painter(),g.center(),egui::Align2::CENTER_CENTER,icons::GEAR,w::font(20.0*s),ui.visuals().text_color(),g.width());
-                            if ready && gear.activated {picker.gap4_restore_r5_gear=Some(true);picker.r5_save_failed=false;picker.switch(View::R5(R5Page::Menu));ui.ctx().request_repaint();}
+                            if ready && gear.activated && !bp.focus.moved {
+                                if let SteamRowAction::InspectDpad(i) = action {
+                                    picker.open_key(DPAD_KEYS[i], true, &saved, &f.app.local.steam_root, scope);
+                                } else {
+                                    picker.gap4_restore_r5_gear=Some(true);
+                                    picker.r5_save_failed=false;
+                                    picker.switch(View::R5(R5Page::Menu));
+                                }
+                                ui.ctx().request_repaint();
+                            }
                         }
                         if hit.focused {
                             focused_row_action = Some(action);
@@ -5010,7 +5121,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                 SteamRowAction::CycleGyroBehavior => {
                                     picker.open_config_review(ReviewKind::Gyro,origin,f,scope,&saved);
                                 }
-                                SteamRowAction::InspectDpad => {},
+                                SteamRowAction::InspectDpad(i) => {
+                                    if !bp.focus.moved {
+                                        picker.open_key(DPAD_KEYS[i], false, &saved, &f.app.local.steam_root, scope);
+                                    }
+                                }
                                 SteamRowAction::CycleActionSet => {
                                     picker.open_config_review(ReviewKind::ActionSet,origin,f,scope,&saved);
                                 }

@@ -20,7 +20,7 @@ use super::focus::Dir;
 
 /// Stop held PTT on a lost root focus or retired session. The key edge
 /// acquisition itself belongs to J5, using only real Aurora root events.
-pub(super) fn reset_voice_ptt() {
+pub(crate) fn reset_voice_ptt() {
     #[cfg(target_os = "linux")]
     client::voice::ptt::reset();
 }
@@ -51,7 +51,7 @@ impl PadVoiceEdges {
         let mut down=pads.iter().filter(|p|p.buttons & bit !=0);
         let first=down.next();
         if first.is_none() { self.neutral=true; self.owner=None; return false; }
-        if down.next().is_some() || pads.iter().any(|p|p.misc || p.buttons & (BTN_GUIDE|BTN_START|BTN_BACK|BTN_A|BTN_B)!=0) {
+        if down.next().is_some() || pads.iter().any(|p|p.misc || p.buttons & (BTN_GUIDE|BTN_START|BTN_BACK|BTN_A|BTN_B|BTN_X|BTN_Y|BTN_LB|BTN_RB|BTN_DPAD_UP|BTN_DPAD_DOWN|BTN_DPAD_LEFT|BTN_DPAD_RIGHT)!=0) {
             self.neutral=false; self.owner=None; return false;
         }
         let id=first.unwrap().id;
@@ -63,16 +63,13 @@ impl PadVoiceEdges {
 #[cfg(all(target_os="linux",target_arch="aarch64"))]
 mod pad_voice {
     use super::*;
-    use model::voice::{CallPhase,CallTarget};
+    use model::voice::CallTarget;
     use client::voice::ptt;
     #[derive(Clone,Copy,PartialEq,Eq)]
     pub(super) struct Scope(ptt::PadCall,&'static str,u16);
     pub(super) fn scope(state:&client::State)->Option<Scope> {
-        if !state.online() || !state.voice_settings.push_to_talk || state.steam_id==0 { return None; }
-        let s=state.voice_session_scope.filter(|s|s.account==state.steam_id && s.epoch!=0)?;
-        let call=state.voice.call.as_ref()?;
-        let c=state.voice_call_scope.filter(|c|c.session==s && c.generation!=0 && c.target==call.target)?;
-        if call.phase!=CallPhase::InCall || call.muted || call.mic_problem.is_some(){return None;}
+        let c=super::live_ptt_call(state)?;
+        let s=c.session;
         // The voice actor/Engine still require their own positive per-call mic
         // grant. Neither a button nor this projection calls SetMuted/grant.
         let (key,bit)=match state.voice_settings.push_to_talk_key.as_str() {
@@ -125,6 +122,146 @@ mod pad_voice {
             if let Some(pad)=frame.pads.iter_mut().find(|p|p.id==id){pad.buttons &= !bit;}
         }
         NEEDS_LEVELS.store(r.scope.is_some() || !r.consumed.is_empty(),Ordering::Release);
+    }
+}
+
+// A root event can never borrow a call from a different connection or a
+// reconnecting/listen-only call. The actor/engine still own explicit consent.
+#[cfg(target_os="linux")]
+fn live_ptt_call(state:&client::State) -> Option<model::voice::VoiceCallScope> {
+    use model::voice::CallPhase;
+    if !state.online() || state.account=="demo" || !state.voice_settings.push_to_talk || state.steam_id==0 {return None;}
+    let session=state.voice_session_scope.filter(|s|s.account==state.steam_id && s.epoch!=0)?;
+    let call=state.voice.call.as_ref()?;
+    state.voice_call_scope.filter(|c|c.session==session && c.generation!=0
+        && c.target==call.target && call.phase==CallPhase::InCall && !call.muted && call.mic_problem.is_none())
+}
+
+#[cfg(any(test,target_os="linux"))]
+fn root_key_name(key:Key)->String {
+    match key {
+        Key::Backtick=>"Backquote".into(),
+        Key::Num0=>"0".into(), Key::Num1=>"1".into(), Key::Num2=>"2".into(),
+        Key::Num3=>"3".into(), Key::Num4=>"4".into(), Key::Num5=>"5".into(),
+        Key::Num6=>"6".into(), Key::Num7=>"7".into(), Key::Num8=>"8".into(), Key::Num9=>"9".into(),
+        key=>format!("{key:?}"),
+    }
+}
+
+#[cfg(any(test,target_os="linux"))]
+fn root_navigation_key(key:Key)->bool {
+    matches!(key,Key::Tab|Key::Space|Key::F1|Key::F2|Key::Escape|Key::Home
+        |Key::ArrowUp|Key::ArrowDown|Key::ArrowLeft|Key::ArrowRight|Key::Enter
+        |Key::PageUp|Key::PageDown|Key::Q|Key::E|Key::X|Key::Y|Key::M
+        |Key::OpenBracket|Key::CloseBracket|Key::W|Key::A|Key::S|Key::D)
+}
+
+#[cfg(target_os="linux")]
+#[derive(Clone,Default)]
+struct RootVoiceRoute {
+    binding:Option<(model::voice::VoiceCallScope,String,u64)>,
+    held:bool,
+}
+#[cfg(target_os="linux")]
+fn root_voice_id()->egui::Id {egui::Id::new("aurora.root-voice-ptt-route")}
+#[cfg(target_os="linux")]
+fn retire_root_voice(ctx:&egui::Context) {
+    let had=ctx.data_mut(|d|d.remove_temp::<RootVoiceRoute>(root_voice_id())).is_some_and(|v|v.binding.is_some());
+    if had {reset_voice_ptt();}
+}
+
+/// Bound to the native root UI, never generated footer keys or other viewports.
+pub(crate) fn revoke_voice_input(ctx:&egui::Context) {
+    #[cfg(target_os="linux")]
+    {
+        retire_root_voice(ctx);
+        reset_voice_ptt();
+        #[cfg(target_arch="aarch64")]
+        pad_voice::arm(None);
+    }
+    #[cfg(not(target_os="linux"))]
+    let _=ctx;
+}
+
+impl super::BigPicture {
+    #[cfg(target_os="linux")]
+    fn voice_context_open(&self,ctx:&egui::Context,visible:bool)->bool {
+        visible && self.active && !self.in_game() && !self.osk_open()
+            && self.menu.is_none() && self.quick_access.is_none() && !self.pin_modal_open()
+            && !self.cloud_conflict.is_open() && !self.launch_dialog && !self.activate_product.is_open()
+            && self.shortcut_picker.is_none() && self.game_gear_menu.is_none()
+            && self.library_filter_drawer.is_none() && !self.guide_chord_sheet
+            && ctx.viewport_id()==egui::ViewportId::ROOT && !ctx.egui_wants_keyboard_input()
+            && !ctx.input(|i| i.modifiers != Modifiers::NONE)
+    }
+
+    #[cfg(target_os="linux")]
+    pub(crate) fn voice_root_tick(&self,ctx:&egui::Context,state:&client::State,visible:bool) {
+        let open=self.voice_context_open(ctx,visible) && ctx.input(|i|i.raw.focused
+            && i.viewport().focused!=Some(false) && i.viewport().minimized!=Some(true)
+            && !i.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false))));
+        let binding=ctx.data(|d|d.get_temp::<RootVoiceRoute>(root_voice_id())).and_then(|r|r.binding);
+        if !open || binding.as_ref().is_some_and(|(c,k,g)|Some(*c)!=live_ptt_call(state)
+            || k!=&state.voice_settings.push_to_talk_key || *g!=client::voice::ptt::pad_generation()) {
+            retire_root_voice(ctx);
+        }
+        #[cfg(target_arch="aarch64")]
+        if !open {pad_voice::arm(None);}
+    }
+
+    #[cfg(target_os="linux")]
+    pub(crate) fn voice_root_raw_input(&self,ctx:&egui::Context,state:&client::State,raw:&mut egui::RawInput,visible:bool) {
+        use client::voice::ptt;
+        if raw.viewport_id!=egui::ViewportId::ROOT {return;}
+        // Evaluate before feed_input adds synthetic controller keys. A batch
+        // containing a reserved navigation/chord or focus loss cannot open PTT,
+        // regardless of event order. Modal/editing owns the entire batch.
+        let blocked=!raw.focused || raw.modifiers!=Modifiers::NONE
+            || raw.viewports.get(&egui::ViewportId::ROOT).is_some_and(|v|v.focused==Some(false)||v.minimized==Some(true))
+            || raw.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false))
+                || matches!(e,egui::Event::Key{key,pressed:true,modifiers,..} if root_navigation_key(*key)||*modifiers!=Modifiers::NONE));
+        if blocked || !self.voice_context_open(ctx,visible) {
+            revoke_voice_input(ctx); return;
+        }
+        let key=&state.voice_settings.push_to_talk_key;
+        let Some(call)=live_ptt_call(state).filter(|_|ptt::root_keys().any(|k|k==key)) else {
+            retire_root_voice(ctx); return;
+        };
+        let generation=ptt::pad_generation();
+        let binding=(call,key.clone(),generation);
+        let mut route=ctx.data(|d|d.get_temp::<RootVoiceRoute>(root_voice_id())).unwrap_or_default();
+        if route.binding.as_ref()!=Some(&binding) {
+            if route.binding.is_some() {reset_voice_ptt();}
+            route=RootVoiceRoute {binding:Some((call,key.clone(),ptt::pad_generation())),held:false};
+            // Never reinterpret a batch observed across a retired call/key.
+            ctx.data_mut(|d|d.insert_temp(root_voice_id(),route));
+            return;
+        }
+        for event in &raw.events {
+            let level=match event {
+                egui::Event::Key{key:logical,physical_key:Some(physical),pressed,repeat,modifiers}
+                    if root_key_name(*physical)==*key && !root_navigation_key(*logical)
+                        && !root_navigation_key(*physical) && *modifiers==Modifiers::NONE
+                        && (!*pressed || !*repeat)=>Some(*pressed),
+                egui::Event::PointerButton{button,pressed,modifiers,..} if *modifiers==Modifiers::NONE => {
+                    let name=match button {egui::PointerButton::Middle=>"MouseMiddle",
+                        egui::PointerButton::Extra1=>"Mouse4",egui::PointerButton::Extra2=>"Mouse5",_=>""};
+                    (name==key.as_str()).then_some(*pressed)
+                }
+                _=>None,
+            };
+            if let Some(down)=level {
+                if ptt::pad_generation()!=generation {retire_root_voice(ctx);return;}
+                if route.held!=down {
+                    ptt::set_key(key,down);
+                    route.held=down;
+                }
+                // Legacy keyboard setter isn't atomic with actor consent epoch;
+                // recheck immediately and retire on any intervening reset.
+                if ptt::pad_generation()!=generation {revoke_voice_input(ctx);return;}
+            }
+        }
+        ctx.data_mut(|d|d.insert_temp(root_voice_id(),route));
     }
 }
 
@@ -236,13 +373,11 @@ impl super::BigPicture {
     // The launcher and the in-game layer have independent focus owners.
     // Never drain the SDL queue here: Guide must still wake a hidden launcher.
     pub(super) fn guard_launcher(&mut self, ctx: &egui::Context, visible: bool, state: &client::State) {
-        let voice_open = visible && self.active && !self.in_game() && !self.osk_open() && self.menu.is_none()
-            && self.quick_access.is_none() && !self.pin_modal_open() && !self.cloud_conflict.is_open()
-            && !self.launch_dialog && !self.activate_product.is_open() && self.shortcut_picker.is_none()
-            && self.game_gear_menu.is_none() && self.library_filter_drawer.is_none()
-            && ctx.viewport_id()==egui::ViewportId::ROOT && ctx.input(|i|i.raw.focused
-                && i.viewport().focused!=Some(false) && i.viewport().minimized!=Some(true)
-                && !i.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false))));
+        self.voice_root_tick(ctx,state,visible);
+        let voice_open = self.voice_context_open(ctx,visible) && ctx.input(|i|i.raw.focused
+            && i.viewport().focused!=Some(false) && i.viewport().minimized!=Some(true)
+            && !i.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false))
+                || matches!(e,egui::Event::Key{key,pressed:true,..} if root_navigation_key(*key))));
         pad_voice::arm(voice_open.then(||pad_voice::scope(state)).flatten());
         if visible && self.active && self.page() == super::Page::Settings
             && ctx.data(|d| d.get_temp::<PadFocus>(egui::Id::NULL)).is_some_and(|focus| focus.take_inventory_change())
@@ -3101,4 +3236,15 @@ mod w12_pad_voice_tests {
         assert!(!g.update(&[p(2,0),p(1,0)],2,b));
         assert!(g.update(&[p(2,b),p(1,0)],2,b));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w15_ptt_reserved_navigation_keys_never_become_capture() {
+    for key in [Key::Tab,Key::Space,Key::F1,Key::F2,Key::Escape,Key::Home,Key::Q,Key::W] {
+        assert!(root_navigation_key(key));
+    }
+    assert!(!root_navigation_key(Key::F20));
+    assert_eq!(root_key_name(Key::Num1),"1");
+    assert_eq!(root_key_name(Key::Backtick),"Backquote");
 }

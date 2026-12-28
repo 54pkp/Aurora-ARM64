@@ -163,6 +163,9 @@ impl Browser {
             r.finished==report.finished&&r.errors==report.errors&&r.review_changed==report.review_changed
                 &&r.uploaded==report.uploaded&&r.downloaded==report.downloaded&&r.conflicts.len()==report.conflicts.len()
                 &&r.cloud_files==report.cloud_files&&r.cloud_bytes==report.cloud_bytes
+                &&r.quota_bytes==report.quota_bytes
+                &&r.conflicts.iter().map(|c|(&c.name,c.local_time,c.local_size,c.cloud_time,c.cloud_size))
+                    .eq(report.conflicts.iter().map(|c|(&c.name,c.local_time,c.local_size,c.cloud_time,c.cloud_size)))
                 &&r.files.iter().map(|f|(&f.raw,&f.name,f.size,f.time)).eq(report.files.iter().map(|f|(&f.raw,&f.name,f.size,f.time)))
                 &&match (&r.review,&report.review){(None,None)=>true,(Some(a),Some(b))=>std::sync::Arc::ptr_eq(a,b),_=>false});
         if current{self.finish_with_stamp(stamp,report);}

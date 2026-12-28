@@ -7,7 +7,7 @@
 //! enumeration opens a graph connection and playback opens a sink. PCM never
 //! leaves the process pipes or goes to disk.
 
-use super::{Device, Devices, OnFrame, Pull, Stream};
+use super::{Device, DeviceRoute, Devices, OnFrame, Pull, Stream};
 use crate::codec::{FRAME, SAMPLE_RATE};
 use serde_json::Value;
 use std::io::{self, Read, Write};
@@ -21,6 +21,7 @@ const FRAME_BYTES: usize = FRAME * 2;
 const PERIOD: Duration = Duration::from_millis(20);
 const TICK: Duration = Duration::from_millis(20);
 const STALL: Duration = Duration::from_secs(2);
+const START_PROBE: Duration = Duration::from_millis(100);
 const PROBE_PERIOD: Duration = Duration::from_millis(1600);
 const DUMP_LIMIT: Duration = Duration::from_millis(1000);
 const DUMP_BYTES: u64 = 4 * 1024 * 1024;
@@ -46,14 +47,25 @@ struct Endpoint {
     // PipeWire object serials (not recyclable graph IDs) pin the stream to the
     // object validated in this graph. Saved selections remain node.name.
     serial: u64,
+    node: u64,
     direction: Direction,
 }
+
+#[derive(Debug)]
+struct GraphLink { from: u64, to: u64, active: bool }
+
+#[derive(Debug)]
+struct GraphStream { node: u64, serial: u64, client: u64, direction: Direction }
 
 #[derive(Debug, Default)]
 struct Graph {
     endpoints: Vec<Endpoint>,
     default_input: Option<String>,
     default_output: Option<String>,
+    instance: Option<u64>,
+    clients: Vec<(u64, u64)>,
+    streams: Vec<GraphStream>,
+    links: Vec<GraphLink>,
 }
 
 fn number(value: &Value) -> Option<u64> {
@@ -79,8 +91,43 @@ impl Graph {
         let mut graph = Self::default();
         for entry in &entries {
             match entry["type"].as_str() {
+                Some("PipeWire:Interface:Core") if number(&entry["id"]) == Some(0) => {
+                    let cookie = number(&entry["info"]["cookie"]).filter(|cookie| *cookie != 0)
+                        .ok_or("PipeWire core did not report an instance cookie")?;
+                    if graph.instance.replace(cookie).is_some() {
+                        return Err("ambiguous PipeWire core instance".into());
+                    }
+                }
+                Some("PipeWire:Interface:Client") => {
+                    // Server-injected peer credentials; never a node's client-
+                    // supplied application.process.id or its display name.
+                    if let (Some(id), Some(pid)) = (
+                        number(&entry["id"]),
+                        number(&entry["info"]["props"]["pipewire.sec.pid"]).filter(|pid| *pid != 0),
+                    ) { graph.clients.push((id, pid)); }
+                }
+                Some("PipeWire:Interface:Link") => {
+                    let info = &entry["info"];
+                    if let (Some(from), Some(to)) = (number(&info["output-node-id"]), number(&info["input-node-id"])) {
+                        graph.links.push(GraphLink { from, to, active: info["state"].as_str() == Some("active") });
+                    }
+                }
                 Some("PipeWire:Interface:Node") => {
                     let props = &entry["info"]["props"];
+                    let Some(node) = number(&entry["id"]).filter(|id| *id != 0) else { continue; };
+                    let stream_direction = match props["media.class"].as_str() {
+                        Some("Stream/Input/Audio") => Some(Direction::Input),
+                        Some("Stream/Output/Audio") => Some(Direction::Output),
+                        _ => None,
+                    };
+                    if let Some(direction) = stream_direction {
+                        if let (Some(client), Some(serial)) = (number(&props["client.id"]),
+                            number(&props["object.serial"]).filter(|serial| *serial != 0))
+                        {
+                            graph.streams.push(GraphStream { node, serial, client, direction });
+                        }
+                        continue;
+                    }
                     let direction = match props["media.class"].as_str() {
                         Some("Audio/Source" | "Audio/Source/Virtual") => Direction::Input,
                         Some("Audio/Sink" | "Audio/Sink/Virtual") => Direction::Output,
@@ -106,6 +153,7 @@ impl Graph {
                     graph.endpoints.push(Endpoint {
                         device: Device { id: id.to_owned(), name: name.to_owned() },
                         serial,
+                        node,
                         direction,
                     });
                 }
@@ -140,12 +188,13 @@ impl Graph {
     }
 
     fn pick(&self, direction: Direction, requested: Option<&str>) -> Result<&Endpoint, String> {
+        let _ = self.instance.ok_or("PipeWire core instance unavailable")?;
         let id = requested
             .or_else(|| self.default_id(direction))
             .ok_or_else(|| format!("no PipeWire default {}", direction.label()))?;
         let mut found = self.endpoints.iter().filter(|p| p.direction == direction && p.device.id == id);
         let endpoint = found.next().ok_or_else(|| format!("PipeWire {} is unavailable", direction.label()))?;
-        if found.next().is_some() {
+        if found.next().is_some() || self.endpoints.iter().filter(|p| p.serial == endpoint.serial || p.node == endpoint.node).count() != 1 {
             return Err(format!("ambiguous PipeWire {} selection", direction.label()));
         }
         Ok(endpoint)
@@ -164,14 +213,48 @@ impl Graph {
         items
     }
 
-    fn check_route(&self, chosen: &Endpoint, follows_default: bool) -> Result<(), String> {
+    fn route(&self, chosen: &Endpoint) -> Result<DeviceRoute, String> {
+        Ok(DeviceRoute {
+            id: chosen.device.id.clone(), serial: chosen.serial,
+            instance: self.instance.ok_or("PipeWire core instance unavailable")?,
+        })
+    }
+
+    fn check_route(&self, chosen: &Endpoint, route: &DeviceRoute, follows_default: bool) -> Result<(), String> {
         if follows_default && self.default_id(chosen.direction) != Some(chosen.device.id.as_str()) {
             return Err(format!("default PipeWire {} changed; reopen explicitly", chosen.direction.label()));
         }
-        if self.pick(chosen.direction, Some(&chosen.device.id))?.serial != chosen.serial {
+        let current = self.pick(chosen.direction, Some(&chosen.device.id))?;
+        if self.route(current)? != *route || current.node != chosen.node {
             return Err(format!("PipeWire {} was replaced; reopen explicitly", chosen.direction.label()));
         }
         Ok(())
+    }
+
+    /// Match the private pw-cat child's server-credentialed stream node and
+    /// every link in its audio direction, not a writable pipe or a display ID.
+    /// No link yet is pending; a link to any other endpoint is a hard fault.
+    fn stream_linked(&self, chosen: &Endpoint, pid: u32) -> Result<Option<(u64, u64)>, String> {
+        let mut streams = self.streams.iter().filter(|stream| {
+            stream.direction == chosen.direction
+                && self.clients.iter().any(|&(id, peer)| id == stream.client && peer == u64::from(pid))
+                && self.clients.iter().filter(|&&(id, _)| id == stream.client).count() == 1
+        });
+        let Some(stream) = streams.next() else { return Ok(None); };
+        if streams.next().is_some() {
+            return Err("ambiguous PipeWire voice stream for the current client".into());
+        }
+        let mut active = false;
+        for link in &self.links {
+            let other = match chosen.direction {
+                Direction::Input if link.to == stream.node => link.from,
+                Direction::Output if link.from == stream.node => link.to,
+                _ => continue,
+            };
+            if other != chosen.node { return Err("PipeWire voice stream connected to a different route".into()); }
+            active |= link.active;
+        }
+        Ok(active.then_some((stream.node, stream.serial)))
     }
 }
 
@@ -230,6 +313,7 @@ fn snapshot(stop: &AtomicBool) -> Result<Graph, String> {
 
 pub fn devices() -> Result<Devices, String> {
     let graph = snapshot(&AtomicBool::new(false))?;
+    let _ = graph.instance.ok_or("PipeWire core instance unavailable")?;
     Ok(Devices { inputs: graph.list(Direction::Input), outputs: graph.list(Direction::Output) })
 }
 
@@ -260,6 +344,7 @@ fn client(direction: Direction, serial: u64) -> Command {
 struct Signal {
     stop: AtomicBool,
     pulse: AtomicU64,
+    verified: AtomicBool,
     failure: Mutex<Option<String>>,
     io_thread: Mutex<Option<ThreadId>>,
 }
@@ -346,11 +431,16 @@ enum Pump {
 }
 
 struct Running {
+    route: DeviceRoute,
     signal: Arc<Signal>,
     supervisor: Option<JoinHandle<()>>,
 }
 
 impl Stream for Running {
+    fn route(&self) -> Option<DeviceRoute> {
+        (self.signal.verified.load(Ordering::Acquire) && !self.signal.stopping()).then(|| self.route.clone())
+    }
+
     fn failure(&self) -> Option<String> {
         self.signal.failure.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -372,6 +462,7 @@ impl Drop for Running {
 
 fn supervise(
     chosen: Endpoint,
+    route: DeviceRoute,
     follows_default: bool,
     pump: Pump,
     signal: Arc<Signal>,
@@ -389,17 +480,26 @@ fn supervise(
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         let builder = thread::Builder::new().name(format!("voice-pw-{}-io", chosen.direction.label()));
         let io = match pump {
-            Pump::Capture(callback) => {
+            Pump::Capture(mut callback) => {
                 let pipe = child.0.stdout.take().ok_or("missing PipeWire capture pipe")?;
                 builder.spawn(move || {
-                    let result = capture(pipe, callback, &state);
+                    let gate = state.clone();
+                    let guarded: OnFrame = Box::new(move |pcm| {
+                        if gate.verified.load(Ordering::Acquire) && !gate.stopping() { callback(pcm); }
+                    });
+                    let result = capture(pipe, guarded, &state);
                     let _ = done_tx.send(result);
                 })
             }
-            Pump::Playback(callback) => {
+            Pump::Playback(mut callback) => {
                 let pipe = child.0.stdin.take().ok_or("missing PipeWire playback pipe")?;
                 builder.spawn(move || {
-                    let result = playback(pipe, callback, &state);
+                    let gate = state.clone();
+                    let guarded: Pull = Box::new(move |pcm| {
+                        if gate.verified.load(Ordering::Acquire) && !gate.stopping() { callback(pcm); }
+                        else { pcm.fill(0.0); }
+                    });
+                    let result = playback(pipe, guarded, &state);
                     let _ = done_tx.send(result);
                 })
             }
@@ -416,9 +516,12 @@ fn supervise(
     };
 
     let mut ready = Some(ready);
+    let pid = child.0.id();
+    let started = Instant::now();
     let mut last_pulse = 0;
-    let mut last_io = Instant::now();
-    let mut next_probe = last_io + PROBE_PERIOD;
+    let mut last_io = started;
+    let mut next_probe = started;
+    let mut linked_stream = None;
     let fault = loop {
         if signal.stopping() {
             break None;
@@ -434,33 +537,51 @@ fn supervise(
             Ok(None) => {}
             Err(e) => break Some(format!("cannot monitor pw-cat: {e}")),
         }
+        if ready.is_some() && started.elapsed() >= STALL + DUMP_LIMIT {
+            break Some(format!("PipeWire {} did not confirm its active route and media", chosen.direction.label()));
+        }
+        // Probe immediately before granting the path and independently of
+        // later PCM: a stale pw-cat pipe can remain writable without a route.
+        if Instant::now() >= next_probe {
+            let probe = snapshot(&signal.stop).and_then(|graph| {
+                graph.check_route(&chosen, &route, follows_default)?;
+                graph.stream_linked(&chosen, pid)
+            });
+            match probe {
+                Ok(Some(identity)) if linked_stream.is_none() => {
+                    if !matches!(child.0.try_wait(), Ok(None)) {
+                        break Some("PipeWire client exited before route confirmation".into());
+                    }
+                    linked_stream = Some(identity);
+                    last_pulse = signal.pulse.load(Ordering::Relaxed);
+                    last_io = Instant::now();
+                    signal.verified.store(true, Ordering::Release);
+                }
+                Ok(Some(identity)) if linked_stream == Some(identity) => {}
+                Ok(Some(_)) => break Some(format!("PipeWire {} stream was replaced", chosen.direction.label())),
+                Ok(None) if linked_stream.is_none() => {}
+                Ok(None) => break Some(format!("PipeWire {} lost its active route", chosen.direction.label())),
+                Err(_) if signal.stopping() => break None,
+                Err(error) => break Some(error),
+            }
+            next_probe = Instant::now() + if signal.verified.load(Ordering::Acquire) { PROBE_PERIOD } else { START_PROBE };
+        }
         let pulse = signal.pulse.load(Ordering::Relaxed);
         if pulse != last_pulse {
             last_pulse = pulse;
             last_io = Instant::now();
-            // Readiness means complete pipe I/O, not a physical loopback
-            // measurement. Later device/routing errors surface via failure().
-            if let Some(tx) = ready.take() {
+            // Require service proof AND a complete post-proof frame. This is
+            // not a physical loopback measurement.
+            if signal.verified.load(Ordering::Acquire) && let Some(tx) = ready.take() {
                 let _ = tx.send(Ok(()));
             }
         } else if last_io.elapsed() >= STALL {
             break Some(format!("PipeWire {} stopped transferring frames", chosen.direction.label()));
         }
-        // Detect changed defaults and disappearing/reused nodes independently
-        // of data flow (PipeWire can still supply silence on a stale stream).
-        if Instant::now() >= next_probe {
-            let probe = snapshot(&signal.stop).and_then(|graph| graph.check_route(&chosen, follows_default));
-            if let Err(error) = probe {
-                if signal.stopping() {
-                    break None;
-                }
-                break Some(error);
-            }
-            next_probe = Instant::now() + PROBE_PERIOD;
-        }
         thread::park_timeout(TICK);
     };
 
+    signal.verified.store(false, Ordering::Release);
     signal.stop.store(true, Ordering::Release);
     // Stop/reap native audio before joining I/O, so blocked capture/read or
     // playback/write wakes up even if its PipeWire graph stopped making progress.
@@ -475,29 +596,45 @@ fn supervise(
     let _ = io.join();
 }
 
-fn open(direction: Direction, requested: Option<&str>, pump: Pump) -> Result<Box<dyn Stream>, String> {
+pub fn resolve_input(device: Option<&str>) -> Result<DeviceRoute, String> {
+    let graph = snapshot(&AtomicBool::new(false))?;
+    graph.route(graph.pick(Direction::Input, device)?)
+}
+
+fn open(direction: Direction, requested: Option<&str>, expected: Option<&DeviceRoute>, pump: Pump) -> Result<Box<dyn Stream>, String> {
     let signal = Arc::new(Signal::default());
-    let chosen = snapshot(&signal.stop)?.pick(direction, requested)?.clone();
+    let graph = snapshot(&signal.stop)?;
+    let chosen = graph.pick(direction, requested)?.clone();
+    let route = graph.route(&chosen)?;
+    if expected.is_some_and(|expected| expected != &route) {
+        return Err(format!("PipeWire {} changed; select and authorize it again", direction.label()));
+    }
     let state = signal.clone();
+    let actual = route.clone();
     let follows_default = requested.is_none();
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let supervisor = thread::Builder::new().name(format!("voice-pw-{}", direction.label()))
-        .spawn(move || supervise(chosen, follows_default, pump, state, ready_tx))
+        .spawn(move || supervise(chosen, actual, follows_default, pump, state, ready_tx))
         .map_err(|e| e.to_string())?;
-    let stream = Running { signal, supervisor: Some(supervisor) };
+    let stream = Running { route, signal, supervisor: Some(supervisor) };
     match ready_rx.recv_timeout(STALL + DUMP_LIMIT + TICK) {
-        Ok(Ok(())) => Ok(Box::new(stream)),
+        Ok(Ok(())) if stream.route().is_some() => Ok(Box::new(stream)),
+        Ok(Ok(())) => Err(format!("PipeWire {} lost its route during setup", direction.label())),
         Ok(Err(error)) => Err(error),
         Err(_) => Err(format!("timed out opening PipeWire {}", direction.label())),
     }
 }
 
 pub fn open_input(device: Option<&str>, on_frame: OnFrame) -> Result<Box<dyn Stream>, String> {
-    open(Direction::Input, device, Pump::Capture(on_frame))
+    open_input_pinned(device, None, on_frame)
+}
+
+pub fn open_input_pinned(device: Option<&str>, pin: Option<&DeviceRoute>, on_frame: OnFrame) -> Result<Box<dyn Stream>, String> {
+    open(Direction::Input, device, pin, Pump::Capture(on_frame))
 }
 
 pub fn open_output(device: Option<&str>, pull: Pull) -> Result<Box<dyn Stream>, String> {
-    open(Direction::Output, device, Pump::Playback(pull))
+    open(Direction::Output, device, None, Pump::Playback(pull))
 }
 
 #[cfg(test)]
@@ -507,15 +644,16 @@ mod tests {
 
     // Synthetic CLI-shaped graph; never invokes PipeWire or reaches any device.
     const GRAPH: &[u8] = br#"[
+        {"id":0,"type":"PipeWire:Interface:Core","info":{"cookie":501}},
         {"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[
           {"subject":0,"key":"default.audio.source","value":{"name":"mic.usb"}},
           {"subject":0,"key":"default.audio.sink","value":"{\"name\":\"sink.usb\"}"}
         ]},
-        {"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"mic.builtin","object.serial":21,"media.class":"Audio/Source"}}},
-        {"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"mic.usb","object.serial":"22","media.class":"Audio/Source","node.description":"USB microphone"}}},
-        {"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"sink.usb","object.serial":23,"media.class":"Audio/Sink"}}},
-        {"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"sink.usb.monitor","object.serial":24,"media.class":"Audio/Source"}}},
-        {"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"app.rec","object.serial":25,"media.class":"Stream/Input/Audio"}}}
+        {"id":11,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"mic.builtin","object.serial":21,"media.class":"Audio/Source"}}},
+        {"id":12,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"mic.usb","object.serial":"22","media.class":"Audio/Source","node.description":"USB microphone"}}},
+        {"id":13,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"sink.usb","object.serial":23,"media.class":"Audio/Sink"}}},
+        {"id":14,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"sink.usb.monitor","object.serial":24,"media.class":"Audio/Source"}}},
+        {"id":15,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"app.rec","object.serial":25,"media.class":"Stream/Input/Audio"}}}
     ]"#;
 
     #[test]
@@ -535,15 +673,42 @@ mod tests {
     fn audio_pipewire_reports_default_change_hot_unplug_and_serial_reuse() {
         let mut graph = Graph::parse(GRAPH).unwrap();
         let chosen = graph.pick(Direction::Input, None).unwrap().clone();
+        let pin = graph.route(&chosen).unwrap();
         graph.default_input = Some("mic.builtin".into());
-        assert!(graph.check_route(&chosen, true).is_err());
-        assert!(graph.check_route(&chosen, false).is_ok());
+        assert!(graph.check_route(&chosen, &pin, true).is_err());
+        assert!(graph.check_route(&chosen, &pin, false).is_ok());
+        graph.instance = Some(502); // server restart can reuse the same name and serial
+        assert!(graph.check_route(&chosen, &pin, false).is_err());
+        graph.instance = Some(501);
         graph.endpoints.iter_mut().find(|p| p.serial == 22).unwrap().serial = 30;
-        assert!(graph.check_route(&chosen, false).is_err());
+        assert!(graph.check_route(&chosen, &pin, false).is_err());
         graph.endpoints.retain(|p| p.serial != 30);
-        assert!(graph.check_route(&chosen, false).is_err());
+        assert!(graph.check_route(&chosen, &pin, false).is_err());
         graph.default_input = Some("sink.usb.monitor".into());
         assert!(graph.pick(Direction::Input, None).is_err());
+    }
+
+    #[test]
+    fn w15_pipewire_output_needs_server_peer_active_link_and_unique_target() {
+        let mut entries: Vec<Value> = serde_json::from_slice(GRAPH).unwrap();
+        entries.extend(serde_json::from_str::<Vec<Value>>(r#"[
+            {"id":31,"type":"PipeWire:Interface:Client","info":{"props":{"pipewire.sec.pid":"9321"}}},
+            {"id":32,"type":"PipeWire:Interface:Node","info":{"props":{"media.class":"Stream/Output/Audio","client.id":31,"object.serial":700,"application.process.id":8321}}},
+            {"id":33,"type":"PipeWire:Interface:Link","info":{"output-node-id":32,"input-node-id":13,"state":"paused"}}
+        ]"#).unwrap());
+        let graph = Graph::parse(&serde_json::to_vec(&entries).unwrap()).unwrap();
+        let chosen = graph.pick(Direction::Output, None).unwrap().clone();
+        assert_eq!(graph.stream_linked(&chosen, 9321).unwrap(), None);
+        entries.last_mut().unwrap()["info"]["state"] = Value::from("active");
+        let graph = Graph::parse(&serde_json::to_vec(&entries).unwrap()).unwrap();
+        assert_eq!(graph.stream_linked(&chosen, 9321).unwrap(), Some((32, 700)));
+        assert_eq!(graph.stream_linked(&chosen, 8321).unwrap(), None);
+        entries.last_mut().unwrap()["info"]["input-node-id"] = Value::from(70);
+        let graph = Graph::parse(&serde_json::to_vec(&entries).unwrap()).unwrap();
+        assert!(graph.stream_linked(&chosen, 9321).is_err());
+        let mut graph = Graph::parse(GRAPH).unwrap();
+        graph.endpoints.push(Endpoint { node: 75, serial: chosen.serial, ..chosen.clone() });
+        assert!(graph.pick(Direction::Output, None).is_err());
     }
 
     #[test]

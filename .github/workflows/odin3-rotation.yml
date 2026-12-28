@@ -15,6 +15,9 @@ on:
       - packaging/odin3/experiments/sway-1.12-game-capture.patch
       - packaging/odin3/experiments/aurora-game-capture-v1.xml
       - tools/test_odin3_game_capture.py
+      - packaging/odin3/experiments/sway-1.12-game-input.patch
+      - packaging/odin3/experiments/aurora-game-input-v1.xml
+      - tools/test_odin3_game_input.py
       - packaging/odin3/experiments/odin-present.h
       - tools/test-odin3-present-history.c
       - tools/test-odin3-touch-edges.c
@@ -97,6 +100,14 @@ jobs:
           test ! -e "sway-$SWAY_REV/protocols/aurora-game-capture-v1.xml"
           cp "$capture_xml" "sway-$SWAY_REV/protocols/"
           cmp "$capture_xml" "sway-$SWAY_REV/protocols/aurora-game-capture-v1.xml"
+          input_patch="packaging/odin3/experiments/sway-1.12-game-input.patch"
+          input_xml="packaging/odin3/experiments/aurora-game-input-v1.xml"
+          python3 -B tools/test_odin3_game_input.py
+          patch --batch --forward --fuzz=0 -p1 -d "sway-$SWAY_REV" < "$input_patch" | tee input-apply.log
+          if grep -Eiq 'offset|fuzz|reversed|failed|skipping|saving rejects' input-apply.log; then exit 1; fi
+          test ! -e "sway-$SWAY_REV/protocols/aurora-game-input-v1.xml"
+          cp "$input_xml" "sway-$SWAY_REV/protocols/"
+          cmp "$input_xml" "sway-$SWAY_REV/protocols/aurora-game-input-v1.xml"
           meson setup sway-build "sway-$SWAY_REV" --buildtype=release --wrap-mode=nofallback \
             --prefix="$prefix" --libdir=lib64 -Dman-pages=disabled -Ddefault-wallpaper=false
           meson compile -C sway-build
@@ -137,6 +148,14 @@ jobs:
             echo "runtime_capture_test=NOT_RUN_BY_BUILD"
             sha256sum "$wlr_capture_patch" "$capture_patch" "$capture_xml" "$name/sway" "$name/swaymsg" "$name/libwlroots-0.20.so"
           } > "$name.game-capture.txt"
+          grep -aFq 'aurora_game_input_v1' "$name/sway"
+          {
+            echo "sway_rev=$SWAY_REV"
+            echo "protocol=aurora_game_input_v1"
+            echo "scope=authenticated-current-root-and-unique-relative-resource"
+            echo "runtime_input_test=NOT_RUN_BY_BUILD"
+            sha256sum "$input_patch" "$input_xml" "$name/sway" "$name/swaymsg" "$name/libwlroots-0.20.so"
+          } > "$name.game-input.txt"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@v7
@@ -147,6 +166,7 @@ jobs:
             Odin3-Sway-Rotation-Lab.tar.gz.sha256
             Odin3-Sway-Rotation-Lab.titleless-stack.txt
             Odin3-Sway-Rotation-Lab.game-capture.txt
+            Odin3-Sway-Rotation-Lab.game-input.txt
           if-no-files-found: error
       - name: Compare independent touch and composition changes against the rotation build
         shell: bash

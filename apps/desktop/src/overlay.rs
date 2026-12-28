@@ -494,6 +494,134 @@ enum ConfirmStopInput {
     Click(ConfirmStopChoice),
 }
 
+pub(crate) use crate::bigpicture::perf_hud_layout::PerfOverlayLevel;
+
+/// Authority comes from the current playing session and native output, never
+/// the selected detail page, a previous QAM frame, or the FPS visibility setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ManagedGameHudKey {
+    pub app_id: AppId,
+    pub launch_revision: u64,
+    pub output_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManagedGameHudPath {
+    Hook,
+    NativeLayer,
+}
+
+/// A selected route or a renderer sample never proves presentation. The layer
+/// can acknowledge its exact sequence; the legacy Vulkan transport only emits
+/// FPS, so hook's presented_sequence is absent until its own wire is upgraded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ManagedGameHudReceipt {
+    pub path: ManagedGameHudPath,
+    pub effective_level: PerfOverlayLevel,
+    pub presented_sequence: Option<u64>,
+    pub sample_age: Option<std::time::Duration>,
+}
+
+const MANAGED_HUD_SAMPLE_MAX_AGE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+type ScopedHookSample = (ManagedGameHudKey, Instant, u32);
+type ScopedLayerPresent = (ManagedGameHudKey, PerfOverlayLevel, u64);
+
+#[derive(Default)]
+struct ManagedGameHud {
+    key: Option<ManagedGameHudKey>,
+    level: Option<PerfOverlayLevel>,
+    permitted: bool,
+    hook_sample: Option<ScopedHookSample>,
+    hook_sample_floor: Option<Instant>,
+    layer_presented: Option<ScopedLayerPresent>,
+}
+
+impl ManagedGameHud {
+    fn selection(&self, key: ManagedGameHudKey, hook_bound: bool)
+        -> Option<(PerfOverlayLevel, ManagedGameHudPath)>
+    {
+        let level = self.level?;
+        (self.key == Some(key) && self.permitted && level.is_visible()).then_some((
+            level,
+            if hook_bound { ManagedGameHudPath::Hook } else { ManagedGameHudPath::NativeLayer },
+        ))
+    }
+
+    fn hook_fps(&self, key: ManagedGameHudKey, now: Instant) -> Option<(u32, std::time::Duration)> {
+        let (owner, at, fps) = self.hook_sample?;
+        let age = now.checked_duration_since(at)?;
+        (owner == key && age < MANAGED_HUD_SAMPLE_MAX_AGE && fps > 0).then_some((fps, age))
+    }
+
+    fn retire_evidence(&mut self) {
+        self.hook_sample = None;
+        // Legacy FPS is windowed. Do not put an in-flight window from a
+        // previous scoped surface/configuration into a newly selected HUD.
+        self.hook_sample_floor = Some(Instant::now() + std::time::Duration::from_millis(1100));
+        self.layer_presented = None;
+    }
+}
+
+#[cfg(test)]
+mod w15_managed_game_hud_tests {
+    use super::*;
+
+    fn key() -> ManagedGameHudKey {
+        ManagedGameHudKey { app_id: 7, launch_revision: 19, output_generation: 2 }
+    }
+
+    #[test]
+    fn uiw15_policy_off_through_four_levels_then_off_never_uses_legacy_counter() {
+        let expected = key();
+        let mut state = ManagedGameHud { key: Some(expected), permitted: true, ..Default::default() };
+        assert!(state.selection(expected, true).is_none());
+        for level in PerfOverlayLevel::ALL.into_iter().chain([PerfOverlayLevel::Off]) {
+            state.level = Some(level);
+            assert_eq!(state.selection(expected, true), level.is_visible()
+                .then_some((level, ManagedGameHudPath::Hook)));
+            assert_eq!(state.selection(expected, false), level.is_visible()
+                .then_some((level, ManagedGameHudPath::NativeLayer)));
+        }
+        state.level = Some(PerfOverlayLevel::FullVertical);
+        state.permitted = false;
+        assert!(state.selection(expected, true).is_none());
+        assert!(state.selection(expected, false).is_none());
+    }
+
+    #[test]
+    fn uiw15_same_app_relaunch_output_switch_and_retirement_hide_stale_evidence() {
+        let owner = key();
+        let now = Instant::now();
+        let mut state = ManagedGameHud {
+            key: Some(owner), level: Some(PerfOverlayLevel::HorizontalBar), permitted: true,
+            hook_sample: Some((owner, now, 60)), layer_presented: Some((owner, PerfOverlayLevel::HorizontalBar, 2)),
+            ..Default::default()
+        };
+        assert_eq!(state.hook_fps(owner, now).map(|(fps, _)| fps), Some(60));
+        assert!(state.hook_fps(owner, now + MANAGED_HUD_SAMPLE_MAX_AGE).is_none());
+        for other in [ManagedGameHudKey { launch_revision: 20, ..owner },
+            ManagedGameHudKey { output_generation: 3, ..owner }]
+        {
+            assert!(state.selection(other, true).is_none());
+            assert!(state.hook_fps(other, now).is_none());
+        }
+        state.retire_evidence();
+        assert!(state.layer_presented.is_none());
+        assert!(state.hook_fps(owner, now).is_none());
+    }
+
+    #[test]
+    fn uiw15_no_hook_sample_stays_unknown_even_with_old_history() {
+        let mut old = crate::bigpicture::perf_hud_layout::FrametimeRing::default();
+        old.push(16.0);
+        let snap = perf_hud_snapshot_for_overlay(None, &old, None, false, Default::default());
+        assert_eq!(snap.native_fps, None);
+        assert_eq!(snap.sanitized_frametime_ms(), None);
+        assert_eq!(snap.scanout_mode, None);
+    }
+}
+
 pub struct Overlay {
     pub open: bool,
     /// Keep the panels open while the standalone window is hidden on Alt+Tab.
@@ -570,8 +698,7 @@ pub struct Overlay {
     /// Rolling frametime history (ms) feeding the native 5-level SteamOS Perf HUD.
     frametime_history: crate::bigpicture::perf_hud_layout::FrametimeRing,
     standalone_sample: crate::bigpicture::quick_access::framegen_status::StandaloneHudSampler,
-    /// Active SteamOS performance overlay level (0..=4).
-    perf_overlay_level: crate::bigpicture::perf_hud_layout::PerfOverlayLevel,
+    managed_game_hud: ManagedGameHud,
     /// Whether the Steam hold-Guide chord cheat-sheet overlay is currently shown.
     show_chord_sheet: bool,
     /// Focused item in the Steam in-game left overlay drawer.
@@ -732,7 +859,7 @@ impl Overlay {
             fps: None,
             frametime_history: crate::bigpicture::perf_hud_layout::FrametimeRing::default(),
             standalone_sample: Default::default(),
-            perf_overlay_level: crate::bigpicture::perf_hud_layout::PerfOverlayLevel::FpsOnly,
+            managed_game_hud: ManagedGameHud::default(),
             show_chord_sheet: false,
             steam_drawer_focus: crate::bigpicture::steam_skin_overlay::OverlayFocusTarget::ResumeGame,
             confirm_stop: None,
@@ -867,6 +994,7 @@ impl Overlay {
     /// (see `sync_hotkey`), so it keeps working normally everywhere else
     /// and the overlay never pops up over other apps.
     pub fn game_started(&mut self, app_id: AppId, enabled: bool) {
+        self.managed_game_hud = ManagedGameHud::default();
         self.standalone_sample.hide();
         self.confirm_stop = None;
         self.flush_notes();
@@ -1020,6 +1148,7 @@ impl Overlay {
     }
 
     pub fn game_stopped(&mut self, ctx: &egui::Context) {
+        self.managed_game_hud = ManagedGameHud::default();
         self.standalone_sample.hide();
         self.confirm_stop = None;
         if self.ingame.is_none() && (self.open || self.passthrough.is_some()) {
@@ -1435,7 +1564,100 @@ impl Overlay {
         self.capture_gate.claim(key, busy, now)
     }
 
+    /// Called by the current session/output owner, even when the QAM is closed.
+    /// Unknown policy, permission loss, and Off all withdraw the old HUD.
+    #[allow(dead_code)] // W15-10 owns the lifecycle/QAM producer.
+    pub(crate) fn sync_managed_game_hud(
+        &mut self,
+        ctx: &egui::Context,
+        key: Option<ManagedGameHudKey>,
+        level: Option<PerfOverlayLevel>,
+        permitted: bool,
+    ) {
+        let key = key.filter(|key| key.app_id != 0
+            && key.launch_revision != 0 && key.output_generation != 0
+            && self.game.is_some_and(|(app, _)| app == key.app_id));
+        let permitted = permitted && key.is_some();
+        if (self.managed_game_hud.key, self.managed_game_hud.level, self.managed_game_hud.permitted)
+            == (key, level, permitted)
+        {
+            return;
+        }
+        self.managed_game_hud = ManagedGameHud { key, level, permitted, ..Default::default() };
+        self.managed_game_hud.retire_evidence();
+        self.standalone_sample.hide();
+        self.frametime_history.clear();
+        if let Some(session) = &self.ingame {
+            session.wake_now();
+        }
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    fn managed_hud_hook_bound(&self, key: ManagedGameHudKey) -> bool {
+        self.ingame.as_ref().is_some_and(|s| s.is_active_for(Some(key.app_id))) && !self.suspended
+    }
+
+    /// The Wayland host may attach ONE non-interactive layer only for this lease.
+    #[allow(dead_code)] // W15-06 owns the surface and output callback.
+    pub(crate) fn managed_game_hud_layer(&self, key: ManagedGameHudKey) -> Option<PerfOverlayLevel> {
+        let (level, path) = self.managed_game_hud.selection(key, self.managed_hud_hook_bound(key))?;
+        (path == ManagedGameHudPath::NativeLayer && self.enabled && !self.suspended).then_some(level)
+    }
+
+    /// Draw once in an output-owned passive layer. This only creates meshes;
+    /// callers acknowledge display separately through the real present callback.
+    #[allow(dead_code)]
+    pub(crate) fn paint_managed_game_hud_layer(
+        &mut self, key: ManagedGameHudKey, ctx: &egui::Context,
+        rt: &tokio::runtime::Runtime, battery_percent: Option<f32>,
+    ) -> bool {
+        use crate::bigpicture::{perf_hud_layout, quick_access::framegen_status};
+        let Some(level) = self.managed_game_hud_layer(key) else { return false };
+        let scope = standalone_scope(level, true, Some((key.app_id, key.launch_revision)), Some(key.app_id));
+        let measured = self.standalone_sample.sample_for_output(scope, key.output_generation, rt, ctx);
+        let snapshot = perf_hud_snapshot_for_overlay(None, &Default::default(), battery_percent, false, measured);
+        framegen_status::with_standalone_snapshot(ctx, || {
+            perf_hud_layout::paint_perf_hud_current_locale(
+                ctx, level, &snapshot, perf_hud_layout::HudCorner::TopLeft,
+            ).is_some()
+        })
+    }
+
+    /// An actual compositor-presented callback, never the egui build/commit.
+    #[allow(dead_code)]
+    pub(crate) fn note_managed_game_hud_layer_presented(
+        &mut self, key: ManagedGameHudKey, level: PerfOverlayLevel, sequence: u64,
+    ) {
+        if sequence == 0 || self.managed_game_hud_layer(key) != Some(level) {
+            return;
+        }
+        if self.managed_game_hud.layer_presented.is_some_and(|(_, _, previous)| sequence <= previous) {
+            return;
+        }
+        self.managed_game_hud.layer_presented = Some((key, level, sequence));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn managed_game_hud_receipt(&self, key: ManagedGameHudKey) -> Option<ManagedGameHudReceipt> {
+        if self.suspended {
+            return None;
+        }
+        let (effective_level, path) =
+            self.managed_game_hud.selection(key, self.managed_hud_hook_bound(key))?;
+        let presented_sequence = (path == ManagedGameHudPath::NativeLayer)
+            .then_some(self.managed_game_hud.layer_presented).flatten()
+            .filter(|(owner, level, _)| *owner == key && *level == effective_level)
+            .map(|(_, _, sequence)| sequence);
+        let sample_age = (path == ManagedGameHudPath::Hook)
+            .then(|| self.managed_game_hud.hook_fps(key, Instant::now()).map(|(_, age)| age)).flatten();
+        Some(ManagedGameHudReceipt { path, effective_level, presented_sequence, sample_age })
+    }
+
     fn renderer_boundary(&mut self) {
+        self.managed_game_hud.retire_evidence();
+        self.standalone_sample.hide();
+        self.fps = None;
+        self.frametime_history.clear();
         let app_id = self.game.map_or(0, |(id, _)| id);
         self.retire_presentation(app_id);
         self.screenshot_saves.clear();
@@ -2016,6 +2238,8 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         // screenshot key; incoming screenshot payloads are still rejected.
         session.send_config(client::ingame::wire::MOD_SHIFT, 0x09, 0,
             renderer_screenshot_vk(client::ingame::parent_screenshot_allowed()));
+        app.overlay.managed_game_hud.retire_evidence();
+        app.overlay.standalone_sample.hide();
         app.overlay.ingame = Some(session);
         // Let go of Shift+Tab now: the game handles it.
         app.overlay.checked = None;
@@ -2059,10 +2283,19 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         return;
     }
     if let Some(fps) = res.fps {
-        app.overlay.fps = Some(fps);
-        if fps > 0 {
+        let key = app.overlay.managed_game_hud.key.filter(|key|
+            enabled && key.app_id == origin_app && current == Some(origin_app)
+            && app.state.playing == Some(origin_app)
+            && app.state.playing_revision == key.launch_revision
+            && app.overlay.managed_game_hud.permitted
+            && app.overlay.managed_game_hud.hook_sample_floor.is_some_and(|not_before| Instant::now() >= not_before)
+            && app.overlay.managed_game_hud.level.is_some_and(PerfOverlayLevel::is_visible));
+        if let Some(key) = key.filter(|_| fps > 0) {
+            app.overlay.managed_game_hud.hook_sample = Some((key, Instant::now(), fps));
             app.overlay.frametime_history.push(1000.0_f32 / fps as f32);
+            s.wake_now();
         }
+        app.overlay.fps = Some(fps);
     }
     if (!enabled || current != Some(origin_app)) && app.overlay.open {
         release_overlay_focus(&s.ctx, true);
@@ -2659,7 +2892,27 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
     // Opened or closed here (tray, a game's dialog request): tell the game.
     s.set_open_for(active_game, app.overlay.open && enabled);
     let active = app.overlay.open && enabled && session_ok;
-    let fps_visible = app.prefs.fps_counter != crate::builtin::settings::FpsCorner::Off && app.overlay.fps.is_some();
+    let managed = is_steam_skin(app, ctx);
+    let managed_key = app.overlay.managed_game_hud.key.filter(|key|
+        session_ok && !app.overlay.suspended && enabled && !app.demo
+        && app.state.playing == Some(key.app_id) && app.state.playing_revision == key.launch_revision);
+    let fps_visible = if managed {
+        managed_key.and_then(|key| app.overlay.managed_game_hud.selection(key, true)).is_some()
+    } else {
+        app.prefs.fps_counter != crate::builtin::settings::FpsCorner::Off && app.overlay.fps.is_some()
+    };
+    if fps_visible && managed {
+        if let Some((_, age)) = managed_key.and_then(|key| app.overlay.managed_game_hud.hook_fps(key, Instant::now())) {
+            ctx.request_repaint_after_for(MANAGED_HUD_SAMPLE_MAX_AGE.saturating_sub(age), egui::ViewportId::ROOT);
+        }
+        // A stopped producer must visibly retire its sample even while the
+        // connection is alive. Do not force every frame to be due while idle.
+        if app.overlay.managed_game_hud.hook_sample.is_some_and(|(_, at, _)| at.elapsed() >= MANAGED_HUD_SAMPLE_MAX_AGE) {
+            app.overlay.managed_game_hud.hook_sample = None;
+            app.overlay.frametime_history.clear();
+            s.wake_now();
+        }
+    }
     let feedback_only = suppress_passive_in_drm();
     let toast_sig = overlay_toast_signature(app.overlay.hud_quiet.allowed(&app.toasts), app.prefs.hide_chat_previews, feedback_only);
     let has_toasts = !toast_sig.is_empty();
@@ -5182,25 +5435,23 @@ fn sync_overlay_active_skin_ctx(ctx: &egui::Context, steam_skin: bool) {
 }
 
 fn perf_hud_snapshot_for_overlay(
-    fps: u32,
+    fps: Option<u32>,
     history: &crate::bigpicture::perf_hud_layout::FrametimeRing,
     battery_percent: Option<f32>,
     ingame: bool,
     metrics: crate::bigpicture::quick_access::framegen_status::StandaloneMetrics,
 ) -> crate::bigpicture::perf_hud_layout::PerfHudSnapshot {
     let mut snap = crate::bigpicture::perf_hud_layout::PerfHudSnapshot {
-        native_fps: Some(fps as f32),
+        native_fps: fps.filter(|n| *n > 0).map(|n| n as f32),
         framegen_output_fps: metrics.output_fps,
         generated_frames: metrics.generated,
         direct_scanout: metrics.direct,
-        frametime_ms: (fps > 0).then(|| 1000.0_f32 / fps as f32),
-        frametime_history: history.clone(),
+        frametime_ms: fps.filter(|n| *n > 0).map(|n| 1000.0_f32 / n as f32),
+        frametime_history: if fps.is_some() { history.clone() } else { Default::default() },
         battery_percent,
-        scanout_mode: Some(if ingame {
-            "In-Game Hook".to_string()
-        } else {
-            "Composited".to_string()
-        }),
+        scanout_mode: if ingame { Some("In-Game Hook".to_owned()) } else {
+            metrics.direct.map(|direct| if direct { "Direct Scanout" } else { "Composited" }.to_owned())
+        },
         ..Default::default()
     };
     if snap.frametime_history.is_empty()
@@ -5221,37 +5472,44 @@ fn standalone_scope(
 }
 
 fn fps_hud(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<AppId>) {
-    use crate::bigpicture::perf_hud_layout::{self, HudCorner, PerfOverlayLevel};
+    use crate::bigpicture::perf_hud_layout::{self, HudCorner};
     use crate::builtin::settings::FpsCorner;
     let corner = app.prefs.fps_counter;
-    let Some(hud_corner) = HudCorner::from_fps_corner(corner) else {
-        app.overlay.standalone_sample.hide();
-        return;
-    };
-    let Some(fps) = app.overlay.fps else { app.overlay.standalone_sample.hide(); return };
-    let steam_skin = is_steam_skin(app, ctx);
-    let level = app.overlay.perf_overlay_level;
-    let scope = standalone_scope(level, !app.overlay.suspended, app.standalone_hud_launch(),
-        capture.or_else(|| app.overlay.game.as_ref().map(|(id, _)| *id)));
-    let measured = app.overlay.standalone_sample.sample(scope, &app._rt, ctx);
-    if steam_skin || level > PerfOverlayLevel::FpsOnly {
-        let active_level = if level == PerfOverlayLevel::Off {
-            PerfOverlayLevel::FpsOnly
-        } else {
-            level
+    if is_steam_skin(app, ctx) {
+        let selected = app.overlay.managed_game_hud.key.and_then(|key| {
+            if app.demo || app.overlay.suspended || !app.overlay.enabled || !app.prefs.overlay_enabled
+                || capture != Some(key.app_id) || app.state.playing != capture
+                || app.state.playing_revision != key.launch_revision
+            {
+                return None;
+            }
+            app.overlay.managed_game_hud.selection(key, true).map(|(level, _)| (key, level))
+        });
+        let Some((key, level)) = selected else {
+            // Non-hook frames belong to the native layer owner. Off, missing
+            // data or explicitly blocked never revives the independent FPS.
+            return;
         };
+        let scope = standalone_scope(level, true, Some((key.app_id, key.launch_revision)), capture);
+        let measured = app.overlay.standalone_sample.sample_for_output(
+            scope, key.output_generation, &app._rt, ctx,
+        );
+        let fps = app.overlay.managed_game_hud.hook_fps(key, Instant::now()).map(|(value, _)| value);
         let snapshot = perf_hud_snapshot_for_overlay(
             fps,
             &app.overlay.frametime_history,
             app.bigpicture.sys_status.battery_percent.map(f32::from),
-            capture.is_some(),
+            true,
             measured,
         );
         crate::bigpicture::quick_access::framegen_status::with_standalone_snapshot(ctx, || {
-            let _ = perf_hud_layout::paint_perf_hud_current_locale(ctx, active_level, &snapshot, hud_corner);
+            let _ = perf_hud_layout::paint_perf_hud_current_locale(
+                ctx, level, &snapshot, HudCorner::from_fps_corner(corner).unwrap_or(HudCorner::TopLeft),
+            );
         });
         return;
     }
+    let Some(fps) = app.overlay.fps else { return };
     let (align, offset) = match corner {
         FpsCorner::Off => return,
         FpsCorner::TopLeft => (Align2::LEFT_TOP, vec2(12.0, if app.overlay.open { STRIP + 10.0 } else { 10.0 })),
@@ -5907,7 +6165,7 @@ mod overlay_page_tests {
         let mut ring = FrametimeRing::new(8);
         ring.push(16.67);
         ring.push(16.5);
-        let snap = perf_hud_snapshot_for_overlay(60, &ring, Some(82.0), true,
+        let snap = perf_hud_snapshot_for_overlay(Some(60), &ring, Some(82.0), true,
             crate::bigpicture::quick_access::framegen_status::StandaloneMetrics {
                 output_fps: Some(105.0), generated: Some(5), direct: Some(false),
             });

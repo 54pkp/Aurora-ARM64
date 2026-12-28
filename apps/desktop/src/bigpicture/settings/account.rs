@@ -301,10 +301,12 @@ pub(super) fn library_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
         },
     ];
     out.push(library_product_row());
-    let expected = crate::offline_ui::session_owner(&f.app.state);
+    let expected = crate::offline_ui::current_pending(&f.app.state).map(|(key, _)| key);
     let rows = crate::offline_ui::pending_save_rows(&f.app.state, &f.app.local);
-    if !rows.is_empty() {
-        out.push(Row::Info { label: t!("Pending cloud saves").into(), value: rows.len().to_string() });
+    if crate::offline_ui::session_owner(&f.app.state).is_some() {
+        if let Some(value) = crate::offline_ui::pending_save_summary(f.app.state.cloud_pending_readout()) {
+            out.push(Row::Info { label: t!("Pending cloud saves").into(), value });
+        }
     }
     for row in rows {
         let id = row.app;
@@ -318,7 +320,8 @@ pub(super) fn library_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
                 danger: false,
                 checked: false,
                 act: act(move |bp, f, _| {
-                    if !bp.in_game() && crate::offline_ui::matches_session(&f.app.state, expected)
+                    if !bp.in_game() && expected.is_some_and(|key|
+                        crate::offline_ui::owns_pending_save(&f.app.state, key, id))
                         && crate::offline_ui::pending_save_rows(&f.app.state, &f.app.local)
                             .iter().any(|row| row.app == id && row.note.is_none())
                     {

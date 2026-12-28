@@ -137,6 +137,7 @@ pub struct OverlayRenderer {
     slots: Vec<FrameSlot>,
     textures: HashMap<u64, Texture>,
     submit_gen: u64,
+    submitted_overlay_draw: bool,
     retired_tex: Vec<(u64, Texture)>,
 }
 
@@ -739,6 +740,7 @@ impl OverlayRenderer {
             slots,
             textures: HashMap::new(),
             submit_gen: 0,
+            submitted_overlay_draw: false,
             retired_tex: Vec::new(),
         })
     }
@@ -934,6 +936,11 @@ impl OverlayRenderer {
         Some(Texture { image, mem, view, set, width: w, height: h, linear })
     }
 
+    /// A real indexed draw accepted by queue_submit, not an upload or copy.
+    pub(crate) fn submitted_overlay_draw(&self) -> bool {
+        self.submitted_overlay_draw
+    }
+
     pub unsafe fn process_present(
         &mut self,
         queue: VkQueue,
@@ -943,6 +950,8 @@ impl OverlayRenderer {
         tex_ops: Vec<TexOp>,
         take_shot: bool,
     ) -> (Option<VkSemaphore>, Option<Result<(u32, u32, Vec<u8>), ()>>) {
+        self.submitted_overlay_draw = false;
+        let mut recorded_overlay_draw = false;
         let idx = image_index as usize;
         if idx >= self.slots.len() {
             return (None, take_shot.then_some(Err(())));
@@ -1431,6 +1440,7 @@ impl OverlayRenderer {
                                                 ptr::null(),
                                             );
                                             (self.dd.cmd_draw_indexed)(cmd, icount, 1, idx_base, vtx_base, 0);
+                                            recorded_overlay_draw = true;
                                         }
                                     }
                                 }
@@ -1481,6 +1491,7 @@ impl OverlayRenderer {
             }
             return (None, take_shot.then_some(Err(())));
         }
+        self.submitted_overlay_draw = recorded_overlay_draw;
         self.submit_gen = self.submit_gen.wrapping_add(1);
         self.slots[idx].last_submit_gen = self.submit_gen;
         self.slots[idx].fence_pending = true;
@@ -1852,6 +1863,7 @@ pub(crate) mod tests {
             }],
             textures,
             submit_gen: 1,
+            submitted_overlay_draw: false,
             retired_tex: vec![(
                 1,
                 Texture { image: 201, mem: 202, view: 203, set: 204, width: 8, height: 8, linear: false },

@@ -47,7 +47,33 @@ fn save_notif_policy_to_path(
 }
 
 pub(super) fn save_notif_policy_to_disk(policy: &notif_rules::NotificationPolicy) -> std::io::Result<()> {
-    save_notif_policy_to_path(&client::store::config_dir().join(NOTIF_RULES_FILENAME), policy)
+    save_notif_policy_to_path(&client::store::config_dir().join(NOTIF_RULES_FILENAME), policy)?;
+    notif_rules::invalidate_live_policy_readback();
+    Ok(())
+}
+
+fn apply_live_notif_change(
+    current: &mut notif_rules::NotificationPolicy,
+    change: impl FnOnce(&mut notif_rules::NotificationPolicy),
+) -> Option<Action> {
+    let mut desired = current.clone();
+    change(&mut desired);
+    if desired == *current { return None; }
+    let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
+    match display_ergonomics::persist_preference_fields(&path, current, &desired,
+        notif_rules::NotificationPolicy::default())
+    {
+        Ok(observed) => {
+            *current = observed;
+            notif_rules::invalidate_live_policy_readback();
+            NOTIF_FILE_STATE.set((NotifRead::Saved, false));
+            None
+        }
+        Err(_) => {
+            NOTIF_FILE_STATE.set((NOTIF_FILE_STATE.get().0, true));
+            Some(Action::Toast(t!("Could not save notification settings. The change was not applied.").into()))
+        }
+    }
 }
 
 fn protected_notif_view(mut active: notif_rules::NotificationPolicy) -> notif_rules::NotificationPolicy {
@@ -70,6 +96,7 @@ fn notif_load_view(
     }
 }
 
+#[cfg(test)]
 fn apply_notif_change(
     current: &mut notif_rules::NotificationPolicy,
     change: impl FnOnce(&mut notif_rules::NotificationPolicy),
@@ -372,9 +399,9 @@ fn local_notification_cell(
         act(move |bp, f, _| {
             // Recheck dependencies against the actual settings state at activation.
             if channel_disabled_note(&bp.settings.notif_policy, category, channel).is_none() {
-                f.actions.extend(apply_notif_change(&mut bp.settings.notif_policy, |next| {
+                f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy, |next| {
                     next.toggle_cell(category, channel);
-                }, save_notif_policy_to_disk));
+                }));
             }
         }),
     )
@@ -439,6 +466,18 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
         let (policy, read) = notif_load_view(load_notif_policy_from_disk(), notif_rules::live_policy);
         bp.settings.notif_policy = policy;
         NOTIF_FILE_STATE.set((read, false));
+    } else {
+        // Use the same bounded disk revision cache as the pop-up renderer.
+        // A stale last-good runtime projection isn't a successful disk read.
+        use notif_rules::PolicyReadState::*;
+        let (policy, read) = notif_rules::live_policy_readback();
+        let read = match read {
+            Saved => { bp.settings.notif_policy = policy; NotifRead::Saved }
+            FirstUse => { bp.settings.notif_policy = policy; NotifRead::FirstUse }
+            Invalid => { bp.settings.notif_policy = protected_notif_view(policy); NotifRead::Corrupt }
+            Unreadable => { bp.settings.notif_policy = protected_notif_view(policy); NotifRead::Unreadable }
+        };
+        NOTIF_FILE_STATE.set((read, NOTIF_FILE_STATE.get().1));
     }
     let policy = &bp.settings.notif_policy;
     let schedule = policy.popup_schedule();
@@ -456,9 +495,9 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
             menu_step(PopupSchedule::ALL.map(popup_schedule_label), Some(schedule_idx), |bp, f, _, change| {
                 let target = change.item(&PopupSchedule::ALL, bp.settings.notif_policy.popup_schedule());
                 if target != bp.settings.notif_policy.popup_schedule() {
-                    f.actions.extend(apply_notif_change(&mut bp.settings.notif_policy, |next| {
+                    f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy, |next| {
                         next.set_popup_schedule(target);
-                    }, save_notif_policy_to_disk));
+                    }));
                 }
             }),
         ),
@@ -468,9 +507,9 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
             t!("Mute the app's toast sounds without changing individual event preferences."),
             policy.play_popup_sounds,
             act(|bp, f, _| {
-                f.actions.extend(apply_notif_change(&mut bp.settings.notif_policy, |next| {
+                f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy, |next| {
                     next.play_popup_sounds = !next.play_popup_sounds;
-                }, save_notif_policy_to_disk));
+                }));
             }),
         ),
         toggle(
@@ -488,9 +527,9 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
             corner_idx == 0,
             corner_idx + 1 >= TOAST_CORNERS.len(),
             menu_step(TOAST_CORNERS.map(toast_corner_label), Some(corner_idx), |bp, f, _, change| {
-                f.actions.extend(apply_notif_change(&mut bp.settings.notif_policy, |next| {
+                f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy, |next| {
                     next.corner = change.item(&TOAST_CORNERS, next.corner);
-                }, save_notif_policy_to_disk));
+                }));
             }),
         ),
         toggle(

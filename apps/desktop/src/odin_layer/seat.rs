@@ -21,6 +21,10 @@ pub(super) struct Input {
     touch: Option<wl_touch::WlTouch>,
     position: Option<Pos2>,
     finger: Option<(i32, Pos2)>,
+    held_keys: Vec<u32>,
+    blocked_keys: Vec<u32>,
+    held_buttons: Vec<u32>,
+
 }
 
 impl Input {
@@ -40,6 +44,33 @@ impl Input {
 
     fn on_pointer_leave(&mut self) {
         self.pointer_enter_serial = None;
+        self.held_buttons.clear();
+    }
+
+    // A held contact belongs to the old geometry. Its release may retire
+    // physical state, but cannot activate a newly configured row.
+    pub(super) fn retire_configure(&mut self) {
+        self.finger=None;
+        self.position=None;
+        for key in self.held_keys.drain(..) {
+            if !self.blocked_keys.contains(&key) {self.blocked_keys.push(key);}
+        }
+        self.held_buttons.clear();
+    }
+
+    fn keyboard_enter(&mut self, bytes:&[u8]) {
+        self.held_keys.clear();
+        self.blocked_keys=bytes.chunks_exact(4)
+            .map(|b|u32::from_ne_bytes([b[0],b[1],b[2],b[3]])).collect();
+    }
+
+    fn new_edge(held:&mut Vec<u32>,code:u32,down:bool)->bool {
+        if down {
+            if held.contains(&code) {return false;}
+            held.push(code); true
+        } else if let Some(i)=held.iter().position(|k|*k==code) {
+            held.swap_remove(i); true
+        } else {false}
     }
 
     /// Clear any cursor image attached to this layer surface so Sway does not
@@ -109,6 +140,7 @@ impl State {
         // intentional no-focus lease never pretends to own keyboard focus.
         if self.seat.keyboard_focus == Some(true) && next != Some(true) {
             self.cancel_touch();
+            self.seat.retire_configure();
         }
         self.seat.keyboard_focus = next;
         self.send(Message::KeyboardFocus(next));
@@ -171,7 +203,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     ) {
         // One surface per connection. Pointer Leave, touch Up and output
         // migration are not keyboard focus changes. Ignore a retired seat.
-        if s.seat.keyboard.as_ref() != Some(keyboard) {
+        if s.phase != super::WorkerPhase::Active || s.seat.keyboard.as_ref() != Some(keyboard) {
             return;
         }
         if s.navigation.active() {
@@ -181,7 +213,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             return;
         }
         match event {
-            wl_keyboard::Event::Enter { .. } => return s.keyboard_focus(Some(true)),
+            wl_keyboard::Event::Enter { ref keys, .. } => {
+                s.seat.keyboard_enter(keys);
+                return s.keyboard_focus(Some(true));
+            }
             wl_keyboard::Event::Leave { .. } => return s.keyboard_focus(Some(false)),
             _ => {}
         }
@@ -190,8 +225,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             state: WEnum::Value(status),
             ..
         } = event
-            && let Some(key) = nav(key)
+            && s.seat.keyboard_focus==Some(true)
         {
+            let down=status==wl_keyboard::KeyState::Pressed;
+            if let Some(i)=s.seat.blocked_keys.iter().position(|k|*k==key) {
+                if !down {s.seat.blocked_keys.swap_remove(i);}
+                return;
+            }
+            if !Input::new_edge(&mut s.seat.held_keys,key,down) {return;}
+            let Some(key)=nav(key) else {return;};
             s.input(Event::Key {
                 key,
                 physical_key: Some(key),
@@ -277,6 +319,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 ..
             } => {
                 let Some(p) = s.seat.position else { return };
+                if s.seat.pointer_enter_serial.is_none()
+                    || !Input::new_edge(&mut s.seat.held_buttons,button,status==wl_pointer::ButtonState::Pressed) {return;}
                 let b = match button {
                     0x110 => PointerButton::Primary,
                     0x111 => PointerButton::Secondary,
@@ -359,4 +403,21 @@ mod tests {
         seat.on_pointer_leave();
         assert_eq!(seat.pointer_enter_serial, None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w15_configure_retirement_ignores_old_contact_release_and_held_key() {
+    let mut input=Input::default();
+    input.finger=Some((1,pos(10.0,10.0)));
+    input.held_keys.push(57);
+    input.held_buttons.push(0x110);
+    input.retire_configure();
+    assert!(input.finger.is_none() && input.position.is_none());
+    assert_eq!(input.blocked_keys,[57]);
+    assert!(!Input::new_edge(&mut input.held_buttons,0x110,false));
+    assert!(Input::new_edge(&mut input.held_buttons,0x110,true));
+    assert!(!Input::new_edge(&mut input.held_buttons,0x110,true));
+    input.keyboard_enter(&59_u32.to_ne_bytes());
+    assert_eq!(input.blocked_keys,[59]);
 }

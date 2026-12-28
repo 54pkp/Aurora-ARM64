@@ -287,19 +287,16 @@ impl LaunchProgress {
             return None;
         }
         match outcome {
-            client::LaunchOutcome::Failed(message) => {
+            client::LaunchOutcome::Failed(_) | client::LaunchOutcome::CloudFailed(_) => {
+                let text = scoped_failure_copy(outcome)?;
                 p.cancel_request = CancelRequest::Idle;
-                p.stage = Stage::Failed { message: message.clone(), preformatted: false };
-                self.scoped_popup = None;
-                Some(false)
-            }
-            client::LaunchOutcome::CloudFailed(message) => {
-                p.cancel_request = CancelRequest::Idle;
-                p.retry_allowed = false;
-                p.stage = Stage::Failed {
-                    message: format!("{message}\n{}", t!("Review Steam Cloud before choosing whether to play locally.")),
-                    preformatted: true,
+                let message = if matches!(outcome, client::LaunchOutcome::CloudFailed(_)) {
+                    p.retry_allowed = false;
+                    format!("{text}\n{}", t!("Review Steam Cloud before choosing whether to play locally."))
+                } else {
+                    text.to_owned()
                 };
+                p.stage = Stage::Failed { message, preformatted: true };
                 self.scoped_popup = None;
                 Some(false)
             }
@@ -364,6 +361,103 @@ impl LaunchProgress {
             _ => Preparation::Pending,
         }
     }
+}
+
+// Actor events arrive before State::apply. Match its admission rules rather
+// than converting a later same-AppID, another login, or a repeated terminal
+// event into a failure for an unrelated popup.
+fn admits_scoped_outcome(
+    state: &client::State, scope: &client::LaunchScope, outcome: &client::LaunchOutcome,
+) -> bool {
+    use client::LaunchOutcome::*;
+    if state.phase != client::state::Phase::LoggedIn || state.steam_id == 0
+        || state.steam_id != scope.owner || state.launch_epoch == 0
+        || state.launch_epoch != scope.login_epoch || scope.app_id == 0 || scope.turn == 0
+    {
+        return false;
+    }
+    if matches!(outcome, Begun) {
+        return state.launch_scope.is_none_or(|old| scope.turn > old.turn);
+    }
+    state.matches_launch_receipt(scope) && (
+        !state.launch_outcome.as_ref().is_some_and(client::LaunchOutcome::terminal)
+        || (state.launch_scope == Some(*scope) && state.launch_outcome == Some(HeldCloudReview)
+            && matches!(outcome, Cancelled))
+    )
+}
+
+fn scoped_failure_copy(outcome: &client::LaunchOutcome) -> Option<&'static str> {
+    use client::LaunchOutcome::*;
+    match outcome {
+        CloudFailed(reason) => Some(crate::bigpicture::cloud_conflict::issue_reason(
+            client::cloud::CloudIssue::from_choice_failure(reason),
+        )),
+        Failed(reason) => Some(match reason.as_str() {
+            "The prefix filesystem is full or its quota is exhausted. Free space on the game library and retry." =>
+                t!("Not enough space to prepare the game. Free space on the selected library and retry."),
+            "The system reported insufficient memory while preparing the game. Close other apps and retry." =>
+                t!("Not enough memory to prepare the game. Close other apps and retry."),
+            "The system denied access to Proton preparation. Check the selected library or runtime permissions." =>
+                t!("Proton preparation was denied. Check the selected library or compatibility tool permissions."),
+            "Proton preparation timed out. The game was not started." =>
+                t!("Proton preparation timed out. The game was not started."),
+            "The selected game copy or compatibility tool is unavailable. Reconnect its library or check Compatibility." =>
+                t!("The selected game copy or compatibility tool is unavailable."),
+            "The game copy, compatibility tool or prefix changed during preparation. Press Play again." =>
+                t!("The launch target changed during preparation. Press Play again."),
+            "Proton finished without a verified registration in this prefix. The game was not started." =>
+                t!("Proton registration could not be verified. The game was not started."),
+            "Proton preparation exited unsuccessfully. Check the compatibility tool and try again." |
+            "A system signal interrupted Proton preparation. The game was not started." =>
+                t!("Proton preparation stopped before the game started."),
+            "Proton preparation stopped, but cleanup could not be verified. Check for remaining setup processes before retrying." =>
+                t!("Proton preparation stopped. Cleanup is unconfirmed; check before retrying."),
+            "This Steam account is playing on another device." =>
+                t!("This Steam account is playing on another device."),
+            "Offline" => t!("The game could not start offline."),
+            // Do not include game save, library, tool, account, or raw error text.
+            _ => t!("Launch failed. The game was not started."),
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) fn observe_scoped_outcome(
+    app: &mut SteamApp, scope: client::LaunchScope, outcome: &client::LaunchOutcome, now: f64,
+) {
+    use client::LaunchOutcome::*;
+    // This pre-State hook only retains the notice for an absent launch card.
+    // The post-State observer is the sole writer for a visible card and its
+    // binding; Started must retain it until the actual GameStarted witness.
+    if app.demo || app.launch_popup.as_ref().is_some_and(|p| p.app_id == scope.app_id)
+        || !admits_scoped_outcome(&app.state, &scope, outcome)
+    {
+        return;
+    }
+    if matches!(outcome, client::LaunchOutcome::Cancelled) {
+        app.toast(now, t!("Launch cancelled"), "");
+    } else if let Some(text) = scoped_failure_copy(outcome) {
+        app.toast(now, t!("Launch failed"), text);
+    }
+}
+
+#[test]
+fn scoped_launch_failure_does_not_relabel_another_turn_or_leak_raw_detail() {
+    use client::{Event, LaunchOutcome as O, LaunchPhase, LaunchScope, State};
+    let mut s = State::default();
+    s.steam_id = 7;
+    s.launch_epoch = 4;
+    s.phase = client::state::Phase::LoggedIn;
+    let scope = LaunchScope { owner: 7, login_epoch: 4, app_id: 9, turn: 5, phase: LaunchPhase::Prepare };
+    s.apply(&Event::LaunchScoped { scope, outcome: O::Begun });
+    let outcome = O::Failed("synthetic secret save path".into());
+    assert!(admits_scoped_outcome(&s, &scope, &outcome));
+    assert!(!admits_scoped_outcome(&s, &LaunchScope { login_epoch: 3, ..scope }, &outcome));
+    assert!(!admits_scoped_outcome(&s, &LaunchScope { turn: 4, ..scope }, &outcome));
+    assert!(!scoped_failure_copy(&outcome).unwrap().contains("secret"));
+    s.apply(&Event::LaunchScoped { scope, outcome: outcome.clone() });
+    assert!(!admits_scoped_outcome(&s, &scope, &outcome));
+    assert!(scoped_failure_copy(&O::Started).is_none());
 }
 
 pub enum Stage {
@@ -1977,6 +2071,17 @@ mod tests {
         assert!(matches!(popup.as_ref().unwrap().stage, Stage::Launching));
         assert_eq!(progress.observe_window_start(&Event::GameStarted { app_id: spawn.app_id }, &state, popup.as_ref()),
             StartReceipt::VerifiedGameWindow);
+    }
+
+    #[test]
+    fn w15_admitted_failure_sanitizes_the_exact_visible_card() {
+        use client::{LaunchMode, LaunchOutcome};
+        let (mut progress, mut state, mut popup, scope) = scoped_pending_window(LaunchMode::Aurora);
+        let failure = LaunchOutcome::Failed("synthetic secret save path".into());
+        assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, scope, failure), Some(false));
+        assert!(matches!(&popup.as_ref().unwrap().stage,
+            Stage::Failed { message, preformatted: true }
+                if message.as_str() == t!("Launch failed. The game was not started.")));
     }
 
     #[test]

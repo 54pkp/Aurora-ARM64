@@ -1077,6 +1077,9 @@ pub(super) struct Panel {
     pending_load: Option<oneshot::Receiver<Result<(ProfileStore, LoadStatus), std::io::ErrorKind>>>,
     load_retry: Option<Instant>,
     store: ProfileStore,
+    hud_profile_read: Option<oneshot::Receiver<(ProfileStore, LoadStatus)>>,
+    hud_profile_cache: Option<(Instant, ProfileStore)>,
+    hud_profile_last_read: Option<Instant>,
     last_app: Option<AppId>,
     #[cfg(test)]
     active_override_app: Option<AppId>,
@@ -1116,6 +1119,60 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    /// Read the same active profile as QAM, including its live edits. Opening an
+    /// overlay before QAM was visited must not create or edit the profile store.
+    pub(super) fn managed_game_hud_level(
+        &mut self,
+        rt: &tokio::runtime::Runtime,
+        ctx: &egui::Context,
+        app_id: AppId,
+    ) -> Option<PerfOverlayLevel> {
+        if app_id == 0 {
+            return None;
+        }
+        if self.store_ready() && !self.corrupt_fallback {
+            self.hud_profile_read = None;
+            self.hud_profile_cache = None;
+            return Some(PerfOverlayLevel::from_profile_level(
+                self.store.active_profile(Some(app_id)).overlay_level,
+            ));
+        }
+        let now = Instant::now();
+        if let Some(receiver) = &mut self.hud_profile_read {
+            match receiver.try_recv() {
+                Ok((store, status)) => {
+                    self.hud_profile_read = None;
+                    self.hud_profile_cache =
+                        (status != LoadStatus::CorruptFallback).then_some((now, store));
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.hud_profile_read = None;
+                    self.hud_profile_cache = None;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+        const CHECK: Duration = Duration::from_secs(2);
+        if self.hud_profile_read.is_none()
+            && self.hud_profile_last_read.is_none_or(|at| now.saturating_duration_since(at) >= CHECK)
+        {
+            let ctx = ctx.clone();
+            let (sender, receiver) = oneshot::channel();
+            self.hud_profile_read = Some(receiver);
+            self.hud_profile_last_read = Some(now);
+            rt.spawn_blocking(move || {
+                if sender.send(client::perf_profile::read_local_profiles()).is_ok() {
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+            });
+        }
+        self.hud_profile_cache.as_ref()
+            .filter(|(at, _)| now.saturating_duration_since(*at) <= CHECK * 2)
+            .map(|(_, store)| PerfOverlayLevel::from_profile_level(
+                store.active_profile(Some(app_id)).overlay_level,
+            ))
+    }
+
     fn active_extra(&self, active_app: Option<AppId>) -> ExtraPerfOptions {
         let p = self.store.active_profile(active_app);
         ExtraPerfOptions {
@@ -1159,6 +1216,9 @@ impl Panel {
         self.loaded = false;
         self.pending_load = None;
         self.load_retry = None;
+        self.hud_profile_read = None;
+        self.hud_profile_cache = None;
+        self.hud_profile_last_read = None;
         self.last_app = None;
         #[cfg(test)]
         {

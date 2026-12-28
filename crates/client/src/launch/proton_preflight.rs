@@ -9,6 +9,74 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+
+/// Evidence from prefix preparation. These cases are populated from actual
+/// I/O or an observed process status, never inferred from a wrapper code.
+#[cfg(any(not(windows), test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PrepareFailure {
+    StorageFull,
+    OutOfMemory,
+    AccessDenied,
+    TimedOut,
+    Unavailable,
+    ScopeChanged,
+    RegistrationUnverified,
+    HelperExit(i32),
+    HelperSignal(i32),
+    CleanupUnverified,
+    Unknown,
+}
+
+#[cfg(any(not(windows), test))]
+impl PrepareFailure {
+    pub(crate) fn from_io(error: &std::io::Error) -> Self {
+        #[cfg(unix)]
+        match error.raw_os_error() {
+            Some(libc::ENOSPC | libc::EDQUOT) => return Self::StorageFull,
+            Some(libc::ENOMEM) => return Self::OutOfMemory,
+            Some(libc::EACCES | libc::EPERM | libc::EROFS) => return Self::AccessDenied,
+            _ => {}
+        }
+        match error.kind() {
+            std::io::ErrorKind::PermissionDenied => Self::AccessDenied,
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => Self::Unavailable,
+            std::io::ErrorKind::TimedOut => Self::TimedOut,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::StorageFull => "The prefix filesystem is full or its quota is exhausted. Free space on the game library and retry.",
+            Self::OutOfMemory => "The system reported insufficient memory while preparing the game. Close other apps and retry.",
+            Self::AccessDenied => "The system denied access to Proton preparation. Check the selected library or runtime permissions.",
+            Self::TimedOut => "Proton preparation timed out. The game was not started.",
+            Self::Unavailable => "The selected game copy or compatibility tool is unavailable. Reconnect its library or check Compatibility.",
+            Self::ScopeChanged => "The game copy, compatibility tool or prefix changed during preparation. Press Play again.",
+            Self::RegistrationUnverified => "Proton finished without a verified registration in this prefix. The game was not started.",
+            Self::HelperExit(_) => "Proton preparation exited unsuccessfully. Check the compatibility tool and try again.",
+            Self::HelperSignal(_) => "A system signal interrupted Proton preparation. The game was not started.",
+            Self::CleanupUnverified => "Proton preparation stopped, but cleanup could not be verified. Check for remaining setup processes before retrying.",
+            Self::Unknown => "Proton preparation failed for an unconfirmed reason. The game was not started.",
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w15_prepare_failures_use_errno_not_wrapper_exit_codes() {
+    use std::io::{Error, ErrorKind};
+    assert_eq!(PrepareFailure::from_io(&Error::from(ErrorKind::PermissionDenied)), PrepareFailure::AccessDenied);
+    assert_eq!(PrepareFailure::from_io(&Error::from(ErrorKind::TimedOut)), PrepareFailure::TimedOut);
+    assert_eq!(PrepareFailure::from_io(&Error::other("exit=137; not memory evidence")), PrepareFailure::Unknown);
+    assert_ne!(PrepareFailure::HelperExit(137).message(), PrepareFailure::OutOfMemory.message());
+    #[cfg(unix)] {
+        assert_eq!(PrepareFailure::from_io(&Error::from_raw_os_error(libc::ENOSPC)), PrepareFailure::StorageFull);
+        assert_eq!(PrepareFailure::from_io(&Error::from_raw_os_error(libc::ENOMEM)), PrepareFailure::OutOfMemory);
+    }
+}
+
 /// Pre-contracted prefix for missing compatibility tool errors (`G05.04`).
 pub const MISSING_COMPAT_TOOL_PREFIX: &str = "Selected compatibility tool '";
 /// Pre-contracted suffix for missing compatibility tool errors (`G05.04`).

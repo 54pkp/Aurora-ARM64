@@ -1,6 +1,10 @@
 """Offline contract assertions. They do not run a compositor or capture pixels."""
 from pathlib import Path
 import unittest
+import json
+import shutil
+import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,6 +37,8 @@ class PrivateJobModel:
         self.job = None
         self.credit = None
         self.frames = []
+        self.delivered_commit = 0
+        self.wanted = None
         self.next_seq = 0
 
     def start(self, token):
@@ -40,16 +46,23 @@ class PrivateJobModel:
         self.current = token
         self.approved = True
 
-    def commit(self, token, source):
-        if self.job:
-            # Pending queue is bounded, even under 120Hz producer churn.
-            if token != self.job["token"]:
-                self.job["cancelled"] = True
-            self.current = token
+    def commit(self, token, source, buffer=True):
+        if not self.approved or self.current is None:
+            return False
+        if token[:-1] != self.current[:-1]:
+            self.revoke()
+            return False
+        if not buffer:
+            self.wanted = None
+            return False
+        if token[-1] < self.current[-1] or token[-1] <= self.delivered_commit:
             return False
         self.current = token
-        if not self.approved or self.credit is not None:
+        if self.job or self.credit is not None:
+            if self.job is None or token[-1] > self.job["token"][-1]:
+                self.wanted = (token, bytes(source))
             return False
+        self.wanted = None
         self.job = dict(token=token, source=bytes(source), submitted=False, cancelled=False, pinned=True)
         return True
 
@@ -65,6 +78,7 @@ class PrivateJobModel:
     def revoke(self):
         self.approved = False
         self.current = None
+        self.wanted = None
         self.credit = None
         if self.job:
             self.job["cancelled"] = True
@@ -78,8 +92,9 @@ class PrivateJobModel:
             self.revoke()
             return None
         job, self.job = self.job, None
-        if not job["submitted"] or job["cancelled"] or not self.approved or job["token"] != self.current:
+        if not job["submitted"] or job["cancelled"] or not self.approved or job["token"][:-1] != self.current[:-1] or job["token"][-1] <= self.delivered_commit:
             return None
+        self.delivered_commit = job["token"][-1]
         self.next_seq += 1
         self.credit = self.next_seq
         self.frames.append(job["source"])
@@ -88,6 +103,8 @@ class PrivateJobModel:
     def release(self, seq):
         if self.credit == seq:
             self.credit = None
+            if self.wanted:
+                self.commit(*self.wanted)
 
 
 class Model:
@@ -156,7 +173,21 @@ class Contract(unittest.TestCase):
             self.assertNotIn(forbidden, c + v)
         commit = c.split("static void game_commit", 1)[1].split("static void probe_request", 1)[0]
         self.assertLess(commit.index("eligibility(cap)"), commit.index("!cap->approved"))
-        self.assertLess(commit.index("!cap->approved"), commit.index("wlr_vk_game_frame_begin"))
+        self.assertLess(commit.index("!cap->approved"), commit.index("begin_wanted(cap)"))
+        self.assertNotIn("wlr_vk_game_frame_cancel", commit)
+        self.assertIn("WLR_SURFACE_STATE_BUFFER", commit)
+        begin = c.split("static void begin_wanted", 1)[1].split("static void game_commit", 1)[0]
+        begin_job = begin.index("wlr_vk_game_frame_begin(cap->surface)")
+        for gate in ("eligibility(cap)", "pending_frame", "cap->outstanding",
+                     "cap->surface->current.seq != cap->last_seq", "WLR_SURFACE_STATE_BUFFER"):
+            self.assertLess(begin.index(gate), begin_job)
+        for bind in ("p->source = cap->surface", "p->epoch = cap->epoch",
+                     "p->commit_no = cap->commit_no", "p->pts = pts"):
+            self.assertLess(begin.index(bind), begin_job)
+        validate = c.split("static uint32_t pending_reason", 1)[1].split("static void finish_pending", 1)[0]
+        for part in ["eligibility(cap)", "cap->surface != p->source", "p->commit_no <= cap->delivered_commit",
+                     "p->pts <= cap->last_pts", "now >= p->deadline"]:
+            self.assertIn(part, validate)
         self.assertNotIn("seal_frame(", commit)
         self.assertNotIn("wlr_vk_game_frame_read(", commit)
         self.assertNotIn("vkQueueSubmit", commit)
@@ -168,10 +199,14 @@ class Contract(unittest.TestCase):
         reason = c.split("static uint32_t pending_reason(", 1)[1].split("static void finish_pending", 1)[0]
         for gate in ("active != cap", "!cap->approved", "cap->epoch != p->epoch",
                      "cap->outstanding", "cap->sequence == UINT64_MAX", "eligibility(cap)",
-                     "cap->surface->current.seq != p->current", "cap->commit_no != p->commit_no",
-                     "format != p->format"):
+                     "cap->surface != p->source", "p->commit_no <= cap->delivered_commit",
+                     "p->commit_no > cap->commit_no", "p->pts <= cap->last_pts",
+                     "now < p->pts", "now >= p->deadline", "format != p->format"):
             self.assertIn(gate, reason)
         self.assertIn("wlr_vk_game_frame_cancel(p->job)", tick)
+        delivery = tick.split("static void begin_wanted", 1)[0]
+        self.assertIn("HI(p->commit_no), LO(p->commit_no), HI(p->pts), LO(p->pts)", delivery)
+        self.assertNotRegex(delivery, r"\bp->(?:commit_no|pts)\s*=(?!=)")
         probe = c.split("static void probe_request(", 1)[1].split("static void start_request(", 1)[0]
         self.assertLess(probe.index("if (pending_frame || (active && active != cap))"),
                         probe.index("capture_revoke(cap, R(STOPPED), true)"))
@@ -203,7 +238,7 @@ class Contract(unittest.TestCase):
                          "VK_QUEUE_FAMILY_FOREIGN_EXT", "VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL",
                          "vkCmdCopyImage(j->command, texture->image", "vkCmdCopyImageToBuffer(j->command, j->target",
                          "VK_ACCESS_HOST_READ_BIT", "vkGetFenceStatus", "VK_MEMORY_PROPERTY_HOST_COHERENT_BIT",
-                         "r->stage.last_timeline_point", "vkGetSemaphoreCounterValueKHR"):
+                         "stage.last_timeline_point", "j->upload_point", "vkGetSemaphoreCounterValueKHR"):
             self.assertIn(required, v)
         begin = v.split("wlr_vk_game_frame_begin(", 1)[1].split("static int unprotected_mem", 1)[0]
         self.assertLess(begin.index("wlr_buffer_lock(client->source)"), begin.index("state_signal_release_with_buffer"))
@@ -235,13 +270,14 @@ class Contract(unittest.TestCase):
             m.release(seq + 1)
             self.assertFalse(m.commit(token, game))
             m.release(seq)
-            self.assertTrue(m.commit(token, game))
+            self.assertFalse(m.commit(token, game))  # no replay of the acknowledged commit
+            self.assertTrue(m.commit(token[:-1] + (2,), game))
 
     def test_synthetic_timeout_revoke_late_completion_and_identity_reuse(self):
         token = (7, 9, 42, 101, 1001, 8, 1)
         pixels = bytes([0, 0, 255, 0]) * 16
         # Reconnect, PID reuse, epoch change, different App, owner, newer commit.
-        for axis in range(len(token)):
+        for axis in range(len(token)-1):
             changed = list(token); changed[axis] += 1; changed = tuple(changed)
             m = PrivateJobModel(); m.start(token); m.commit(token, pixels); m.acquire(True)
             self.assertFalse(m.commit(changed, bytes([0, 255, 0, 0]) * 16))
@@ -272,9 +308,87 @@ class Contract(unittest.TestCase):
             next_token = token[:-1] + (n,)
             self.assertFalse(m.commit(next_token, b"new"))
             self.assertIs(m.job, first)
-        self.assertIsNone(m.complete(True))
-        self.assertEqual(m.frames, [])
-        self.assertIsNone(m.job)
+        seq, frame = m.complete(True)
+        self.assertEqual((frame, m.delivered_commit), (b"fixture", 1))
+        self.assertEqual(m.frames, [b"fixture"])
+        m.release(seq)
+        self.assertEqual(m.job["token"][-1], 1001)  # one deferred demand, no backlog
+        m.acquire(True)
+        self.assertFalse(m.commit(token[:-1]+(1002,), b"not-new", buffer=False))
+        self.assertEqual(m.complete(True)[1], b"new")
+        self.assertEqual(m.delivered_commit, 1001)
+
+    def test_synthetic_newer_same_epoch_preserves_pinned_frame_but_revoke_drops_it(self):
+        original = (7, 9, 42, 101, 1001, 8, 1)
+        successor = original[:-1] + (2,)
+        old_bytes, new_bytes = b"original", b"successor"
+        for revoke in (False, True):
+            with self.subTest(revoke=revoke):
+                m = PrivateJobModel()
+                m.start(original)
+                self.assertTrue(m.commit(original, old_bytes))
+                self.assertTrue(m.acquire(True))
+                pinned = m.job
+                self.assertFalse(m.commit(successor, new_bytes))
+                self.assertEqual(m.current, successor)
+                self.assertIs(m.job, pinned)
+                self.assertEqual((pinned["token"], pinned["source"]), (original, old_bytes))
+                if revoke:
+                    m.revoke()
+                    self.assertIsNone(m.wanted)
+                    self.assertIs(m.job, pinned)
+                    self.assertTrue(pinned["pinned"])
+                    self.assertIsNone(m.complete(True))
+                    self.assertIsNone(m.job)
+                    self.assertIsNone(m.credit)
+                    self.assertEqual((m.delivered_commit, m.frames), (0, []))
+                else:
+                    seq, frame = m.complete(True)
+                    self.assertEqual((frame, m.delivered_commit), (old_bytes, 1))
+                    self.assertEqual(m.frames, [old_bytes])
+                    m.release(seq + 1)
+                    self.assertIsNone(m.job)
+                    self.assertEqual(m.credit, seq)
+                    m.release(seq)
+                    self.assertEqual(m.job["token"], successor)
+                    self.assertTrue(m.acquire(True))
+                    self.assertEqual(m.complete(True)[1], new_bytes)
+                    self.assertEqual((m.delivered_commit, m.frames), (2, [old_bytes, new_bytes]))
+    def test_cover_api_has_no_automatic_publication_path(self):
+        source = (ROOT / "apps/desktop/src/bigpicture/system/recording.rs").read_text(encoding="utf-8")
+        stop = source.split("pub(crate) fn seal_manual_for_cover(", 1)[1].split("pub(crate) fn sealed_manual_ticket", 1)[0]
+        self.assertLess(stop.index("fence_ordinary_cover"), stop.index("child.finish()"))
+        for forbidden in ("persist_stage_noclobber", "publish_closed_manual(", "enqueue_replay(", "record_scoped_save_receipt"):
+            self.assertNotIn(forbidden, stop)
+        save = source.split("pub(crate) fn save_sealed_manual(", 1)[1].split("pub(crate) fn clear_sealed_replay", 1)[0]
+        self.assertLess(save.index("sealed_manual_ticket(scope)!=Some(ticket)"), save.index("self.sealed_manual.take()"))
+        self.assertLess(save.index("frozen.closed.join()"), save.index("publish_closed_manual("))
+        self.assertIn("PublicationPermit::through(Some(frozen.expires))", save)
+        self.assertIn("if next.is_none() || self.covered", source)
+        self.assertIn("g.valid() && g.budget()>0 && Arc::ptr_eq", source)
+        self.assertIn("self.max_bytes.fetch_min(bytes", source)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "offline fixture needs FFmpeg")
+    def test_silent_synthetic_mkv_is_an_actual_decodable_path(self):
+        # Independent container smoke, not a call to the Rust manager, device,
+        # game socket or screen. The registered native manager test exercises
+        # the receipt's actual fallback path when its real remux is rejected.
+        with tempfile.TemporaryDirectory(prefix="w15-c11-mkv-") as private:
+            actual = Path(private) / "anonymous.mkv"
+            expected = actual.with_suffix(".mp4")
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                            "color=c=red:s=16x16:r=10:d=1", "-an", "-c:v", "ffv1",
+                            str(actual)], check=True, timeout=15, capture_output=True)
+            stream = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                "stream=codec_type:format=format_name,duration", "-of", "json", str(actual)],
+                check=True, capture_output=True, timeout=10)
+            result = json.loads(stream.stdout)
+            self.assertEqual([x["codec_type"] for x in result["streams"]], ["video"])
+            self.assertIn("matroska", result["format"]["format_name"])
+            self.assertAlmostEqual(float(result["format"]["duration"]), 1.0, places=2)
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(actual),
+                            "-map", "0:v:0", "-an", "-f", "null", "-"], check=True, timeout=10, capture_output=True)
+            self.assertTrue(actual.is_file()); self.assertFalse(expected.exists())
 
     def test_workflow_pins_matching_private_pair(self):
         y = WORKFLOW.read_text(encoding="utf-8")

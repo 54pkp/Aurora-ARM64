@@ -3,7 +3,7 @@
 use super::{
     AppId, LaunchTx, LaunchUpdate, odin_stop,
     odin_start_proof::inspect_owned_snapshot,
-    odin_tracking::{Change, FullscreenHints, Leader, Scope, State, Views, Windows, eligible_window_comm, owned_path, populated},
+    odin_tracking::{Change, ExitEvidence, FullscreenHints, Leader, Scope, State, Views, Windows, eligible_window_comm, owned_path, populated},
 };
 use serde_json::Value;
 use std::{
@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, ErrorKind},
-    os::unix::fs::MetadataExt,
+    os::unix::{fs::MetadataExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::Child,
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
@@ -153,18 +153,18 @@ impl RunUpdate {
     }
 }
 
-// Only the reaped exit status and the cancellation bit enter this UI text.
-/// Numeric shell conventions are recovery hints, not proof of the underlying cause.
-fn format_unverified_exit_reason(cancelled: bool, code: Option<i32>) -> Cow<'static, str> {
-    if cancelled {
-        return Cow::Borrowed("Game launch cancelled.");
-    }
-    match code {
-        Some(255) => Cow::Borrowed("Launcher exit code 255 before the game window was ready. Check the selected compatibility tool and the drive containing the game."),
-        Some(126) => Cow::Borrowed("Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed."),
-        Some(127) => Cow::Borrowed("Launcher exit code 127 before the game window was ready. Check that the launcher and its required runtime files are installed."),
-        Some(code) => Cow::Owned(format!("Launcher exit code {code} before the game window was ready.")),
-        None => Cow::Borrowed("A system signal terminated the launcher before the game window was ready."),
+// Report observed facts only. Numeric shell conventions are recovery hints,
+// not proof of a particular compatibility, permission or memory fault.
+fn format_unverified_exit_reason(evidence: ExitEvidence) -> Cow<'static, str> {
+    match evidence {
+        ExitEvidence::UserStopped => Cow::Borrowed("Game launch cancelled."),
+        ExitEvidence::Code(255) => Cow::Borrowed("Launcher exit code 255 before the game window was ready. Check the selected compatibility tool and the drive containing the game."),
+        ExitEvidence::Code(126) => Cow::Borrowed("Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed."),
+        ExitEvidence::Code(127) => Cow::Borrowed("Launcher exit code 127 before the game window was ready. Check that the launcher and its required runtime files are installed."),
+        ExitEvidence::Code(code) => Cow::Owned(format!("Launcher exit code {code} before the game window was ready.")),
+        ExitEvidence::Signal(signal) => Cow::Owned(format!("A system signal ({signal}) terminated the launcher before the game window was ready.")),
+        ExitEvidence::NoVerifiedWindow => Cow::Borrowed("The launcher exited with code 0, but no game window was verified."),
+        ExitEvidence::Unknown => Cow::Borrowed("No game window or reliable launcher exit reason could be verified."),
     }
 }
 
@@ -509,6 +509,7 @@ impl Probe {
         let mut state = State::default();
         let mut warned = false;
         let mut leader = Leader::Live;
+        let mut leader_signal = None;
         let app_id = self.app_id;
         let send = |edge| tx.send((app_id, LaunchUpdate::Scoped(RunUpdate { run: Arc::downgrade(stop), edge })));
         let mut owned = None;
@@ -526,7 +527,8 @@ impl Probe {
                 leader = match status {
                     Ok(Some(status)) => {
                         just_exited = true;
-                        tracing::info!(app_id, code = ?status.code(), success = status.success(), "private launcher exited");
+                        leader_signal = status.signal();
+                        tracing::info!(app_id, code = ?status.code(), signal = ?leader_signal, success = status.success(), "private launcher exited");
                         if send(Edge::LeaderExited(child.id())).is_err() {
                             return;
                         }
@@ -604,6 +606,8 @@ impl Probe {
                     }
                 }
                 Some(Change::Stopped) => {
+                    let evidence = ExitEvidence::observed(leader, leader_signal, cancelled, true);
+                    tracing::info!(app_id, ?evidence, "verified game scope ended");
                     let _ = send(Edge::Stopped);
                     return;
                 }
@@ -611,14 +615,16 @@ impl Probe {
                     tracing::info!(
                         app_id,
                         elapsed_secs = start.elapsed().as_secs(),
-                        "launcher exited cleanly after runtime without a verified game window; suppressing error toast"
+                        evidence = ?ExitEvidence::observed(leader, leader_signal, cancelled, false),
+                        "launcher exited after active runtime without a verified game window"
                     );
                     let _ = send(Edge::Clean);
                     return;
                 }
-                Some(Change::Failed(code)) => {
-                    tracing::warn!(app_id, ?code, "launcher closed before a game window was verified");
-                    let reason = format_unverified_exit_reason(cancelled, code);
+                Some(Change::Failed(_)) => {
+                    let evidence = ExitEvidence::observed(leader, leader_signal, cancelled, false);
+                    tracing::warn!(app_id, ?evidence, "launcher closed before a game window was verified");
+                    let reason = format_unverified_exit_reason(evidence);
                     let _ = send(Edge::Failed(reason));
                     return;
                 }
@@ -643,27 +649,30 @@ impl Probe {
 
 #[cfg(test)]
 mod receipts {
-    use super::{format_unverified_exit_reason, report_clean_unverified, report_unverified};
+    use super::{ExitEvidence, format_unverified_exit_reason, report_clean_unverified, report_unverified};
     use crate::{Event, State};
 
     #[test]
     fn cancellation_wins_over_exit_code_or_signal() {
-        for code in [Some(255), Some(0), None] {
-            assert_eq!(format_unverified_exit_reason(true, code), "Game launch cancelled.");
+        for (code, signal) in [(Some(255), None), (Some(0), None), (None, Some(15))] {
+            let observed = ExitEvidence::observed(super::Leader::Exited(code), signal, true, false);
+            assert_eq!(format_unverified_exit_reason(observed), "Game launch cancelled.");
         }
     }
 
     #[test]
     fn status_diagnostics_reach_the_public_error_without_paths_or_retries() {
-        for (code, hint, other_hint) in [
-            (Some(255), "selected compatibility tool", "drive containing the game"),
-            (Some(126), "execute permission", "runtime"),
-            (Some(127), "launcher", "required runtime files"),
-            (Some(42), "exit code 42", "window"),
-            (None, "system signal", "before the game window"),
+        for (evidence, hint, other_hint) in [
+            (ExitEvidence::Code(255), "selected compatibility tool", "drive containing the game"),
+            (ExitEvidence::Code(126), "execute permission", "runtime"),
+            (ExitEvidence::Code(127), "launcher", "required runtime files"),
+            (ExitEvidence::Code(42), "exit code 42", "window"),
+            (ExitEvidence::Signal(15), "system signal (15)", "before the game window"),
+            (ExitEvidence::NoVerifiedWindow, "exit", "no game window"),
+            (ExitEvidence::Unknown, "reliable", "could be verified"),
         ] {
             let mut events = Vec::new();
-            report_unverified(7, false, false, Some(format_unverified_exit_reason(false, code)), |e| events.push(e));
+            report_unverified(7, false, false, Some(format_unverified_exit_reason(evidence)), |e| events.push(e));
             let [Event::LaunchCancelled { app_id: 7 }, Event::Error(msg)] = events.as_slice() else {
                 panic!("expected cancellation followed only by a diagnostic");
             };
@@ -678,7 +687,7 @@ mod receipts {
     fn formatted_failure_respects_supersession_drm_and_clean_exit() {
         for (superseded, relaunch) in [(true, false), (true, true), (false, true)] {
             let mut events = Vec::new();
-            report_unverified(7, relaunch, superseded, Some(format_unverified_exit_reason(false, Some(255))), |e| events.push(e));
+            report_unverified(7, relaunch, superseded, Some(format_unverified_exit_reason(ExitEvidence::Code(255))), |e| events.push(e));
             if superseded {
                 assert!(matches!(events.as_slice(), [Event::LaunchCancelled { app_id: 7 }]));
             } else {

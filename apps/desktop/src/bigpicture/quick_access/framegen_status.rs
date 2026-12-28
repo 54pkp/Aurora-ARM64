@@ -622,6 +622,7 @@ impl Observed {
 #[derive(Default)]
 pub(crate) struct StandaloneHudSampler {
     scope: Option<Launch>,
+    output_generation: Option<u64>,
     scope_started: Option<std::time::SystemTime>,
     last_poll: Option<std::time::Instant>,
     observed: Option<Observed>,
@@ -631,6 +632,7 @@ pub(crate) struct StandaloneHudSampler {
 impl StandaloneHudSampler {
     pub(crate) fn hide(&mut self) {
         self.scope = None;
+        self.output_generation = None;
         self.scope_started = None;
         self.observed = None;
         if let Some((_, task)) = self.pending.take() { task.abort(); }
@@ -638,12 +640,24 @@ impl StandaloneHudSampler {
 
     pub(crate) fn sample(&mut self, launch: Option<Launch>, rt: &tokio::runtime::Runtime,
         ctx: &egui::Context) -> StandaloneMetrics {
+        self.sample_scoped(launch, None, rt, ctx)
+    }
+
+    pub(crate) fn sample_for_output(&mut self, launch: Option<Launch>, output_generation: u64,
+        rt: &tokio::runtime::Runtime, ctx: &egui::Context) -> StandaloneMetrics {
+        let generation = (output_generation != 0).then_some(output_generation);
+        self.sample_scoped(launch.filter(|_| generation.is_some()), generation, rt, ctx)
+    }
+
+    fn sample_scoped(&mut self, launch: Option<Launch>, output_generation: Option<u64>,
+        rt: &tokio::runtime::Runtime, ctx: &egui::Context) -> StandaloneMetrics {
         use tokio::sync::oneshot::error::TryRecvError;
         use crate::bigpicture::perf_hud_layout::{HudObservation, stage_standalone_observation};
         stage_standalone_observation(ctx, None);
-        if self.scope != launch {
+        if self.scope != launch || self.output_generation != output_generation {
             self.hide();
             self.scope = launch;
+            self.output_generation = output_generation;
             self.scope_started = launch.map(|_| std::time::SystemTime::now());
         }
         let Some(key) = launch.filter(|(id, _)| *id != 0) else { return StandaloneMetrics::default() };

@@ -467,11 +467,13 @@ pub(crate) struct ChoiceWatch {
     irrevocable: bool,
     admitted:bool,
     bypass:bool,
+    backgrounded: bool,
 }
 impl ChoiceWatch {
     pub(crate) fn new(ticket: client::CloudChoiceTicket) -> Self {
         Self { ticket, status: None, since: std::time::Instant::now(), cancelling: None,
-            cancel_not_sent: false, irrevocable: false,admitted:false,bypass:false }
+            cancel_not_sent: false, irrevocable: false,admitted:false,bypass:false,
+            backgrounded: false }
     }
     pub(crate) fn current(&self, state: &client::State) -> bool {
         self.ticket.owner() == state.steam_id && self.ticket.epoch() == state.launch_epoch
@@ -509,6 +511,23 @@ impl ChoiceWatch {
         matches!(self.status, Some(client::CloudChoiceStatus::Rejected(_) | client::CloudChoiceStatus::Failed(_)))
     }
     pub(crate) fn close_only(&self) -> bool { self.irrevocable || self.failed() }
+
+    pub(crate) fn dismiss_presentation(&mut self) {
+        if self.close_only() { self.backgrounded = true; }
+    }
+
+    pub(crate) fn is_backgrounded(&self) -> bool { self.backgrounded }
+
+    pub(crate) fn rejected_before_admission(&self) -> bool {
+        !self.admitted && matches!(self.status, Some(client::CloudChoiceStatus::Rejected(_)))
+    }
+
+    fn can_return_to_manual_review(&self, state: &client::State, report: &CloudReport) -> bool {
+        self.rejected_before_admission() && self.current(state) && self.ticket.origin().is_none()
+            && self.ticket.matches_review_report(report) && verified_origin(state, report) == Some(None)
+            && !state.cloud_syncing.contains(&report.app_id)
+            && state.playing != Some(report.app_id) && state.launching != Some(report.app_id)
+    }
     pub(crate) fn can_cancel(&self) -> bool { !self.close_only() && self.cancelling.is_none() && !self.finished() }
     pub(crate) fn requested_cancel(&mut self, sent: bool) {
         self.cancel_not_sent = !sent;
@@ -619,7 +638,9 @@ impl ReviewSession {
     fn cancel_label(&self) -> &'static str {
         if self.hold_cancel.is_some() { t!("Cancelling…") }
         else if let Some(watch) = &self.watch {
-            if watch.failed()&&!watch.admitted()&&self.origin.is_some(){t!("Cancel")}else{watch.cancel_label()}
+            if watch.rejected_before_admission() && self.origin.is_none() { t!("Back to review") }
+            else if watch.failed() && !watch.admitted() && self.origin.is_some() { t!("Cancel") }
+            else { watch.cancel_label() }
         }
         else { t!("Cancel") }
     }
@@ -851,6 +872,7 @@ impl ReviewSession {
 #[derive(Default)]
 pub(crate) struct ReviewModal {
     session: Option<ReviewSession>,
+    unavailable_hold: Option<client::LaunchScope>,
 }
 
 impl ReviewModal {
@@ -1091,10 +1113,8 @@ pub(crate) fn sync_state(
     let owner = app.state.steam_id;
     let epoch = app.state.launch_epoch;
     let live = (!app.demo || crate::demo::mock_cloud_active()) && crate::offline_ui::cloud_live(&app.state);
-    if live {
-        for (_ticket,status) in app.state.take_cloud_choice_terminal_receipts(){
-            if let Some(notice)=choice_terminal_notice(&status){actions.push(extensions::Action::Toast(notice.into()));}
-        }
+    if !live {
+        bp.cloud_conflict.unavailable_hold = None;
     }
     if bp.cloud_conflict.session.as_ref().is_some_and(|s| !live || owner == 0 || s.owner != owner
         || (s.login_epoch != 0 && s.login_epoch != epoch)) { bp.cloud_conflict.close(); }
@@ -1153,15 +1173,29 @@ pub(crate) fn sync_state(
     if finished {
         bp.cloud_conflict.close();
         if let Some((scope, report)) = retire {
-            screens::with_library(app, actions, |lib, _| lib.clear_scoped_cloud_hold(scope, &report));
+            screens::with_library(app, actions, |lib, ctx|
+                lib.clear_scoped_cloud_hold_after_receipt(ctx.state, scope, &report));
         }
     }
     // Mode switches must not create a second submission from the same held
     // review. The Library retains the same exact pending ticket for desktop.
     if bp.cloud_conflict.session.is_none() && live {
         let pending = screens::with_library(app, actions, |lib, ctx| lib.pending_scoped_cloud_hold(ctx.state)).flatten();
-        if let Some((scope, report, args, watch, cancel_wait, cancel_rejected)) = pending {
-            if let Ok(Some(dir)) = resolve_hold_install_dir(app, scope.app_id, &args) {
+        if let Some((scope, report, args, mut watch, cancel_wait, cancel_rejected)) = pending {
+            let mut show = true;
+            if let Some(watch) = watch.as_mut() {
+                watch.observe(&app.state);
+                if watch.is_backgrounded() {
+                    show = false;
+                    if watch.finished() || watch.bypass_admitted() {
+                        screens::with_library(app, actions, |lib, ctx|
+                            lib.clear_scoped_cloud_hold_after_receipt(ctx.state, scope, &report));
+                    }
+                    // Library's scoped report consumer may publish a genuinely
+                    // new review. A hidden ticket must not re-open its old one.
+                }
+            }
+            if show && let Ok(Some(dir)) = resolve_hold_install_dir(app, scope.app_id, &args) {
                 let drive = DriveLocation::for_install(app, &dir);
                 let mut session = ReviewSession::open(owner, scope.app_id, dir, report, Some(args), drive, frame);
                 session.login_epoch = epoch;
@@ -1212,8 +1246,10 @@ pub(crate) fn sync_state(
                     }
                     Ok(None) | Err(_) => {
                         bp.cloud_conflict.close();
-                        actions.push(extensions::Action::Toast(t!("The selected game installation is unavailable.").into()));
-                        screens::with_library(app, actions, |lib, _| lib.clear_scoped_cloud_hold(scope, &report));
+                        if bp.cloud_conflict.unavailable_hold != Some(scope) {
+                            bp.cloud_conflict.unavailable_hold = Some(scope);
+                            actions.push(extensions::Action::Toast(t!("The selected game installation is unavailable.").into()));
+                        }
                     }
                 }
             } else { bp.cloud_conflict.sync_launch_hold(owner, None, frame); }
@@ -1718,7 +1754,16 @@ pub(crate) fn show(
                 let mut close = false;
                 if let Some(session) = bp.cloud_conflict.session.as_mut() {
                     if session.hold_cancel.is_some(){ /* wait for the exact actor reply */ }
-                    else if session.watch.as_ref().is_some_and(|w|w.failed()&&!w.admitted())&&session.origin.is_some(){
+                    else if session.origin.is_none() && session.watch.as_ref().is_some_and(|watch|
+                        watch.can_return_to_manual_review(&f.app.state, &session.report))
+                    {
+                        // Explicit rejection before admission: return to the same
+                        // review with no armed overwrite and no resubmission.
+                        session.watch = None;
+                        session.resolving = None;
+                        session.reset_controls(frame);
+                    }
+                    else if session.watch.as_ref().is_some_and(ChoiceWatch::rejected_before_admission)&&session.origin.is_some(){
                         // The actor rejected this ticket before accepting it.
                         // Cancel the original held launch by its own scope, never
                         // silently discard it or send a new launch.
@@ -1748,11 +1793,13 @@ pub(crate) fn show(
                 }
                 if close {
                     if let Some(session) = bp.cloud_conflict.take() {
-                        // Closing the UI does not terminate the operation.
-                        // State owns its independent exact terminal inbox.
-                        if let Some(scope)=session.origin
-                            &&session.watch.as_ref().is_some_and(|watch|watch.admitted_for(scope,&session.report)){
-                            screens::with_library(f.app,f.actions,|lib,_|lib.clear_scoped_cloud_hold(scope,&session.report));
+                        // Dismiss the presentation, not the pending holder.
+                        // A later signed receipt, not this click, retires it.
+                        if let (Some(scope), Some(mut watch)) = (session.origin, session.watch) {
+                            watch.dismiss_presentation();
+                            screens::with_library(f.app, f.actions, |lib, _|
+                                lib.remember_scoped_cloud_work(scope, &session.report, Some(watch),
+                                    session.hold_cancel, session.hold_cancel_rejected));
                         }
                     }
                 }

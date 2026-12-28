@@ -22,7 +22,7 @@
 
 //! Bounded per-SSRC jitter buffer, PLC/FEC and 20ms mono output.
 use crate::codec::{Decoder, FRAME, MAX_DECODED, MAX_PACKET_BYTES};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 const PREBUFFER: usize = 2;
 const MAX_QUEUE: usize = 15;
@@ -78,6 +78,15 @@ impl Speaker {
                 false
             }
         }
+    }
+    fn clear_pending_audio(&mut self) {
+        if let Some((&last, _)) = self.queue.last_key_value() {
+            self.played_through = Some(self.played_through.map_or(last, |prior| prior.max(last)));
+        }
+        self.queue.clear();
+        self.next = None;
+        self.talking = 0;
+        self.reset_decoder();
     }
     fn push(&mut self, seq: u64, p: &[u8]) {
         if p.is_empty()
@@ -166,7 +175,7 @@ impl Speaker {
             }
         }
     }
-    fn mix_into(&mut self, out: &mut [f32]) {
+    fn mix_into(&mut self, out: &mut [f32], muted: bool) {
         // A malformed or short packet cannot cause unbounded callback work.
         for _ in 0..MAX_QUEUE {
             if self.decoded.len() >= FRAME || !self.decode_next() {
@@ -184,7 +193,7 @@ impl Speaker {
         for slot in out.iter_mut().take(FRAME) {
             let s = self.decoded.pop_front().unwrap_or(0.0);
             power += s * s;
-            *slot += s * self.gain;
+            if !muted { *slot += s * self.gain; }
         }
         if (power / FRAME as f32).sqrt() > TALKING_LEVEL {
             self.talking = TALKING_HOLD;
@@ -199,6 +208,7 @@ impl Speaker {
 pub struct Mixer {
     speakers: HashMap<u32, Speaker>,
     gains: HashMap<u32, f32>,
+    muted: HashSet<u32>,
     master: f32,
     deaf: bool,
 }
@@ -240,6 +250,14 @@ impl Mixer {
             s.gain = g;
         }
     }
+    pub fn set_muted(&mut self, ssrc: u32, muted: bool) {
+        if !muted { self.muted.remove(&ssrc); }
+        else if self.muted.len() < MAX_SPEAKERS { self.muted.insert(ssrc); }
+    }
+    /// A recovered transport must not play queued samples from before loss.
+    pub fn clear_received_audio(&mut self) {
+        for speaker in self.speakers.values_mut() { speaker.clear_pending_audio(); }
+    }
     pub fn set_master(&mut self, gain: f32) {
         self.master = sane_gain(gain);
     }
@@ -250,6 +268,7 @@ impl Mixer {
     pub fn retain(&mut self, ssrcs: &[u32]) {
         self.speakers.retain(|id, _| ssrcs.contains(id));
         self.gains.retain(|id, _| ssrcs.contains(id));
+        self.muted.retain(|id| ssrcs.contains(id));
     }
     /// Exact playback frame; incompatible backend shape is silent without advancing.
     pub fn pull(&mut self, out: &mut [f32]) {
@@ -257,8 +276,8 @@ impl Mixer {
         if out.len() != FRAME {
             return;
         }
-        for s in self.speakers.values_mut() {
-            s.mix_into(out);
+        for (id, s) in &mut self.speakers {
+            s.mix_into(out, self.muted.contains(id));
         }
         if self.deaf {
             out.fill(0.0);
@@ -372,6 +391,33 @@ mod tests {
         assert_eq!(m.speakers.len(), 1);
         assert!(m.gains.keys().all(|&id| id == 1));
     }
+    #[test]
+    fn w15_person_mute_preserves_gain_and_clears_departed_ssrc() {
+        let p = packets(18);
+        let mut m = Mixer::new(1.0);
+        m.set_gain(7, 2.5);
+        m.set_muted(7, true);
+        for seq in 0..8 {
+            m.push(7, seq as u64, &p[seq]);
+            assert_eq!(rms(&pull(&mut m)), 0.0);
+        }
+        assert_eq!(m.gains[&7], 2.5);
+        m.set_muted(7, false);
+        let mut heard = false;
+        for seq in 8..18 {
+            m.push(7, seq as u64, &p[seq]);
+            heard |= rms(&pull(&mut m)) > 0.0;
+        }
+        assert!(heard);
+        m.set_muted(7, true);
+        m.clear_received_audio();
+        assert_eq!(m.gains[&7], 2.5);
+        assert!(m.muted.contains(&7));
+        assert_eq!(rms(&pull(&mut m)), 0.0);
+        m.retain(&[]);
+        assert!(!m.muted.contains(&7) && !m.gains.contains_key(&7));
+    }
+
     #[test]
     fn v6_mix_wrong_shape_gain_deafen_and_clip() {
         let p = packets(30);

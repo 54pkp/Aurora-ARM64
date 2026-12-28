@@ -5,6 +5,183 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use super::PrepareFailure;
+
+/// A descriptor pins the original filesystem entry across async preparation:
+/// the same local pathname, or even a new process reusing the same AppId,
+/// is not a substitute for the captured copy.
+pub(super) struct PrefixNode {
+    source: PathBuf,
+    canonical: PathBuf,
+    file: std::fs::File,
+    fingerprint: (u64, u64, Option<(u64, i64, i64, i64, i64)>),
+}
+
+impl PrefixNode {
+    fn fingerprint(meta: &std::fs::Metadata) -> (u64, u64, Option<(u64, i64, i64, i64, i64)>) {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.is_file().then(|| (
+            meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(),
+        )))
+    }
+
+    pub(super) fn read(source: &Path, directory: bool) -> Result<Self, PrepareFailure> {
+        let io = |e| PrepareFailure::from_io(&e);
+        let canonical = source.canonicalize().map_err(io)?;
+        let before = std::fs::metadata(&canonical).map_err(io)?;
+        if if directory { !before.is_dir() } else { !before.is_file() } {
+            return Err(PrepareFailure::Unavailable);
+        }
+        // Reject non-regular entries before opening. O_NONBLOCK also prevents
+        // a substituted FIFO from stalling preparation before the fstat check.
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(&canonical).map_err(io)?;
+        let actual = file.metadata().map_err(io)?;
+        let fingerprint = Self::fingerprint(&actual);
+        if fingerprint != Self::fingerprint(&before)
+            || (if directory { !actual.is_dir() } else { !actual.is_file() }) {
+            return Err(PrepareFailure::ScopeChanged);
+        }
+        let entry = Self { source: source.to_owned(), canonical, file, fingerprint };
+        entry.check(source)?;
+        Ok(entry)
+    }
+
+    pub(super) fn optional(source: &Path, dir: bool) -> Result<Option<Self>, PrepareFailure> {
+        match source.symlink_metadata() {
+            Ok(_) => Self::read(source, dir).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(PrepareFailure::from_io(&e)),
+        }
+    }
+
+    pub(super) fn check(&self, source: &Path) -> Result<(), PrepareFailure> {
+        let removed_or_io = |e: std::io::Error| match PrepareFailure::from_io(&e) {
+            PrepareFailure::Unavailable => PrepareFailure::ScopeChanged,
+            failure => failure,
+        };
+        if self.source != source || source.canonicalize().map_err(removed_or_io)? != self.canonical
+            || Self::fingerprint(&self.file.metadata().map_err(removed_or_io)?) != self.fingerprint
+            || Self::fingerprint(&source.metadata().map_err(removed_or_io)?) != self.fingerprint {
+            return Err(PrepareFailure::ScopeChanged);
+        }
+        Ok(())
+    }
+
+    pub(super) fn recheck(&self) -> Result<(), PrepareFailure> {
+        self.check(&self.source)
+    }
+
+    pub(super) fn below(&self, root: &Self) -> bool {
+        self.canonical != root.canonical && self.canonical.starts_with(&root.canonical)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct ActiveRegistration {
+    user: u32,
+    dll32: Option<String>,
+    dll64: Option<String>,
+}
+
+fn parse_registration(text: &str, is64: Option<bool>) -> Option<ActiveRegistration> {
+    if !text.starts_with("WINE REGISTRY Version 2") {
+        return None;
+    }
+    const SECTION: &str = "Software\\\\Valve\\\\Steam\\\\ActiveProcess";
+    let mut active = false;
+    let mut seen = false;
+    let mut user = None;
+    let mut dll32 = None;
+    let mut dll64 = None;
+    for line in text.lines().map(str::trim) {
+        if let Some(section) = line.strip_prefix('[') {
+            active = section.split_once(']').is_some_and(|(name, _)| name.eq_ignore_ascii_case(SECTION));
+            if active && std::mem::replace(&mut seen, true) {
+                return None;
+            }
+        } else if active && let Some((key, value)) = line.split_once('=') {
+            let (key, value) = (key.trim(), value.trim());
+            if key.eq_ignore_ascii_case("\"ActiveUser\"") {
+                let actual = u32::from_str_radix(value.strip_prefix("dword:")?, 16).ok()?;
+                if user.replace(actual).is_some() { return None; }
+            } else {
+                let (slot, name) = if key.eq_ignore_ascii_case("\"SteamClientDll\"") {
+                    (&mut dll32, "steamclient.dll")
+                } else if key.eq_ignore_ascii_case("\"SteamClientDll64\"") {
+                    (&mut dll64, "steamclient64.dll")
+                } else {
+                    continue;
+                };
+                let value = value.strip_prefix('"')?.strip_suffix('"')?;
+                if value.len() > 4096 || value.chars().any(char::is_control) {
+                    return None;
+                }
+                // An unrelated registry value with a similar name is not setup proof.
+                if !value.rsplit(['/', '\\']).next()?.eq_ignore_ascii_case(name) {
+                    return None;
+                }
+                if slot.replace(value.to_owned()).is_some() { return None; }
+            }
+        }
+    }
+    let user = user.filter(|u| *u != 0)?;
+    let registered = match is64 {
+        Some(true) => dll64.is_some(),
+        Some(false) => dll32.is_some(),
+        None => dll32.is_some() || dll64.is_some(),
+    };
+    registered.then_some(ActiveRegistration { user, dll32, dll64 })
+}
+
+pub(super) fn registration(pfx: &PrefixNode, path: &Path, is64: Option<bool>) -> Result<Option<ActiveRegistration>, PrepareFailure> {
+    use std::io::Read;
+    const MAX_REGISTRY_BYTES: u64 = 16 * 1024 * 1024;
+    let Some(mut reg) = PrefixNode::optional(&path.join("user.reg"), false)? else { return Ok(None); };
+    if !reg.below(pfx) {
+        return Err(PrepareFailure::ScopeChanged);
+    }
+    let mut text = String::new();
+    (&mut reg.file).take(MAX_REGISTRY_BYTES + 1).read_to_string(&mut text)
+        .map_err(|e| PrepareFailure::from_io(&e))?;
+    reg.recheck()?;
+    pfx.check(path)?;
+    if text.len() as u64 > MAX_REGISTRY_BYTES {
+        return Err(PrepareFailure::RegistrationUnverified);
+    }
+    Ok(parse_registration(&text, is64))
+}
+
+#[cfg(test)]
+#[test]
+fn w15_prefix_success_requires_actual_registration_and_current_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let pfx = temp.path().join("pfx");
+    std::fs::create_dir(&pfx).unwrap();
+    let pin = PrefixNode::read(&pfx, true).unwrap();
+    // A helper exit of zero with a missing or unrelated registration is not Ready.
+    assert!(registration(&pin, &pfx, Some(true)).unwrap().is_none());
+    let correct = r#"WINE REGISTRY Version 2
+[Software\\Valve\\Steam\\ActiveProcess]
+"ActiveUser"=dword:00000001
+"SteamClientDll64"="C:\\steamclient64.dll"
+"#;
+    let reg = pfx.join("user.reg");
+    std::fs::write(&reg, correct.replace("steamclient64.dll", "different.dll")).unwrap();
+    assert!(registration(&pin, &pfx, Some(true)).unwrap().is_none());
+    std::fs::write(&reg, format!("{correct}\n\"ActiveUser\"=dword:00000000\n")).unwrap();
+    assert!(registration(&pin, &pfx, Some(true)).unwrap().is_none());
+    std::fs::write(&reg, correct).unwrap();
+    assert!(registration(&pin, &pfx, Some(true)).unwrap().is_some());
+    assert!(registration(&pin, &pfx, Some(false)).unwrap().is_none());
+    std::fs::rename(&pfx, temp.path().join("old-pfx")).unwrap();
+    std::fs::create_dir(&pfx).unwrap();
+    std::fs::write(&reg, correct).unwrap();
+    assert_eq!(pin.check(&pfx), Err(PrepareFailure::ScopeChanged));
+}
+
+
 pub(super) const LIBRARY: &str = "The game folder is unavailable. Check the library drive or SD card.";
 const REMOVABLE_LIBRARY: &str = "The selected removable library is unavailable. Reconnect the same SD card or drive, then return to the game and retry.";
 pub(super) const GAME_FILE: &str = "The game executable is missing. Verify the game files.";

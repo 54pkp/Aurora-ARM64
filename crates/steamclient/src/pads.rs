@@ -612,14 +612,32 @@ struct LegacyState {
     map: LegacyMap,
     packets: [Option<PacketHistory>; 4],
     revision: u64,
+    observations: [Option<LegacyPadObservation>; 4],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LegacyPadObservation {
+    pub map_generation: u64,
+    pub observed_at: Instant,
+    pub slot: u8,
+    pub device: u32,
+    pub connection: u32,
 }
 
 static LEGACY: LazyLock<Mutex<LegacyState>> = LazyLock::new(|| Mutex::new(LegacyState::default()));
 
-pub(crate) fn set_legacy_map(map: LegacyMap) {
+pub(crate) fn set_legacy_map(map: LegacyMap) -> u64 {
     let mut legacy = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
     legacy.map = map;
     legacy.revision = legacy.revision.wrapping_add(1);
+    legacy.observations = [None; 4];
+    legacy.revision
+}
+
+pub(crate) fn take_legacy_observations(map_generation: u64) -> [Option<LegacyPadObservation>; 4] {
+    let mut legacy = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
+    if legacy.revision != map_generation { return [None; 4]; }
+    std::mem::take(&mut legacy.observations)
 }
 
 #[cfg(windows)]
@@ -667,13 +685,13 @@ fn forget_translated_packet(index: usize) {
     }
 }
 
-fn translated(index: usize, sample: Sample, family: u8, source: PacketSource) -> Pad {
+fn translated(index: usize, sample: Sample, family: u8, source: PacketSource) -> (Pad, Option<u64>) {
     if index >= 4 {
-        return sample.pad;
+        return (sample.pad, None);
     }
     if !steam_input_enabled() || !pads_shm::family_allowed(family_mask(), family) {
         forget_translated_packet(index);
-        return sample.pad;
+        return (sample.pad, None);
     }
     let mut state = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
     let previous = state.packets[index].filter(|entry| entry.source == source);
@@ -701,7 +719,45 @@ fn translated(index: usize, sample: Sample, family: u8, source: PacketSource) ->
         reported,
         remapped,
     });
-    reported
+    (reported, changes_raw_state.then_some(state.revision))
+}
+
+fn prepare_legacy_observation(source: PacketSource, map_generation: Option<u64>, mut raw: Pad,
+    delivered: Pad, ex: bool, neutral: bool) -> Option<LegacyPadObservation> {
+    let PacketSource::Shared { slot, device_id, connection } = source else { return None; };
+    if slot >= 4 || device_id == 0 || connection == 0 || neutral { return None; }
+    // XInputGetState suppresses Guide even without a remap. Normalization and
+    // a synthetic packet increment by themselves are not mapped output.
+    if !ex { raw.buttons &= !GUIDE; }
+    raw.packet = delivered.packet;
+    (raw != delivered).then_some(LegacyPadObservation {
+        map_generation: map_generation?, observed_at: Instant::now(),
+        slot: slot as u8, device: device_id, connection,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_delivery_requires_changed_payload_and_known_route() {
+    let raw = Pad { buttons: GUIDE, ..Default::default() };
+    let delivered = Pad { packet: 7, ..Default::default() };
+    let source = PacketSource::Shared { slot: 2, device_id: 42, connection: 8 };
+    assert!(prepare_legacy_observation(source, Some(5), raw, delivered, false, false).is_none());
+    assert!(prepare_legacy_observation(source, Some(5), raw, delivered, true, true).is_none());
+    assert!(prepare_legacy_observation(PacketSource::NativeXInput, Some(5), raw, delivered, true, false).is_none());
+    assert!(prepare_legacy_observation(source, None, raw, delivered, true, false).is_none());
+    let observed = prepare_legacy_observation(source, Some(5), raw, delivered, true, false).unwrap();
+    assert_eq!((observed.slot, observed.device, observed.connection, observed.map_generation), (2, 42, 8, 5));
+}
+
+fn record_legacy_delivery(slot: &pads_shm::Slot, observation: LegacyPadObservation) {
+    if slot.rumble_generation() != observation.connection
+        || slot.read().is_none_or(|s| s.device_id != observation.device)
+        || slot.rumble_generation() != observation.connection { return; }
+    let mut state = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
+    if state.revision == observation.map_generation {
+        state.observations[observation.slot as usize] = Some(observation);
+    }
 }
 
 /// True when the immediate caller lives inside a loaded `sdl*.dll` module.
@@ -783,7 +839,7 @@ fn serve_get_state_with_shared<'slot>(
     if r == ERROR_SUCCESS {
         if !out.is_null() {
             let raw = unsafe { out.read_unaligned() };
-            let mut p = translated(
+            let (mut p, _) = translated(
                 i as usize, Sample { pad: raw, ..Default::default() },
                 pads_shm::SLOT_FAMILY_XBOX, PacketSource::NativeXInput,
             );
@@ -809,9 +865,9 @@ fn serve_get_state_with_shared<'slot>(
         if slot.rumble_generation() != connection {
             return None;
         }
-        Some((st, PacketSource::Shared { slot: k, device_id: st.device_id, connection }))
+        Some((st, PacketSource::Shared { slot: k, device_id: st.device_id, connection }, slot))
     }) {
-        Some((st, source)) => {
+        Some((st, source, slot)) => {
             if !LOGGED_SERVED[i as usize].swap(true, Ordering::Relaxed) {
                 crate::log!("pads: serving shared controller on XInput slot {i} (family {})", st.family);
             }
@@ -820,13 +876,16 @@ fn serve_get_state_with_shared<'slot>(
                 paddles: st.paddles,
                 gyro: shared_gyro(i as usize),
             };
-            let mut p = translated(i as usize, sample, st.family, source);
+            let (mut p, map_generation) = translated(i as usize, sample, st.family, source);
             if !ex {
                 p.buttons &= !GUIDE;
             }
             let neutral = !XINPUT_ENABLED.load(Ordering::Acquire) || crate::overlay::is_open();
             apply_neutral_and_packet(i as usize, &mut p, neutral);
             unsafe { out.write_unaligned(p) };
+            if let Some(observation) = prepare_legacy_observation(source, map_generation, sample.pad, p, ex, neutral) {
+                record_legacy_delivery(slot, observation);
+            }
             ERROR_SUCCESS
         }
         None => {

@@ -68,7 +68,7 @@ diff --git a/render/vulkan/game_capture.c b/render/vulkan/game_capture.c
 new file mode 100644
 --- /dev/null
 +++ b/render/vulkan/game_capture.c
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,382 @@
 +#include <drm_fourcc.h>
 +#include <linux/sync_file.h>
 +#include <stdint.h>
@@ -96,6 +96,8 @@ new file mode 100644
 +	struct wlr_buffer *client_buffer, *source;
 +	struct wlr_drm_syncobj_timeline *acquire;
 +	uint64_t acquire_point;
++	struct wlr_vk_command_buffer *upload_cb;
++	uint64_t prior_cb_point, upload_point;
 +	uint32_t width, height, format;
 +	VkCommandPool pool;
 +	VkCommandBuffer command;
@@ -201,6 +203,14 @@ new file mode 100644
 +			return NULL;
 +		}
 +	}
++	/* The extra client-buffer lock forces future SHM updates to allocate a
++	 * different upload texture (wlr_client_buffer_apply_damage). Pin the
++	 * current upload batch as well; later unrelated batches are not ours. */
++	if (!texture->dmabuf_imported) {
++		job->upload_cb = texture->renderer->stage.cb;
++		job->prior_cb_point = job->upload_cb ? job->upload_cb->timeline_point : 0;
++		job->upload_point = texture->renderer->stage.last_timeline_point;
++	}
 +	wl_list_insert(&jobs, &job->link);
 +	return job;
 +}
@@ -238,17 +248,23 @@ new file mode 100644
 +		struct sync_file_info info = {0};
 +		int ret = ioctl(fd, SYNC_IOC_FILE_INFO, &info);
 +		close(fd);
-+		return ret == 0 && info.status == 1 ? 1 : -1;
++		if (ret != 0 || info.status < 0) return -1;
++		return info.status == 1 ? 1 : 0;
 +	}
 +	/* SHM is an owned GPU texture, not released mutable SHM. Wait for
 +	 * wlroots' actual batched upload to be submitted and complete. Never
 +	 * flush/wait the display's staging queue from a surface commit callback.
 +	 */
 +	struct wlr_vk_renderer *r = j->renderer;
-+	if (r->stage.cb) return 0;
++	if (j->upload_cb) {
++		uint64_t point = j->upload_cb->timeline_point;
++		if (point <= j->prior_cb_point) return 0;
++		j->upload_point = point;
++		j->upload_cb = NULL;
++	}
 +	uint64_t done = 0;
 +	if (r->dev->api.vkGetSemaphoreCounterValueKHR(r->dev->dev, r->timeline_semaphore, &done) != VK_SUCCESS) return -1;
-+	return done >= r->stage.last_timeline_point ? 1 : 0;
++	return done >= j->upload_point ? 1 : 0;
 +}
 +
 +static VkImageMemoryBarrier image_barrier(VkImage image, VkImageLayout old_layout,

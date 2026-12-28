@@ -1,0 +1,614 @@
+diff --git a/protocols/meson.build b/protocols/meson.build
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -9,6 +9,8 @@
+ protocols = [
+ 	'aurora-odin-menu-v1.xml',
+ 	'aurora-game-capture-v1.xml',
++	'aurora-game-input-v1.xml',
++	wl_protocol_dir / 'unstable/relative-pointer/relative-pointer-unstable-v1.xml',
+ 	wl_protocol_dir / 'stable/tablet/tablet-v2.xml',
+ 	wl_protocol_dir / 'stable/xdg-shell/xdg-shell.xml',
+ 	wl_protocol_dir / 'staging/cursor-shape/cursor-shape-v1.xml',
+diff --git a/sway/meson.build b/sway/meson.build
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -9,6 +9,7 @@
+ 	'main.c',
+ 	'odin_menu.c',
+ 	'game_capture.c',
++	'game_input.c',
+ 	'realtime.c',
+ 	'scene_descriptor.c',
+ 	'server.c',
+diff --git a/sway/server.c b/sway/server.c
+--- a/sway/server.c
++++ b/sway/server.c
+@@ -63,6 +63,7 @@
+ #include "sway/server.h"
+ #include "sway/odin_menu.h"
+ #include "sway/game_capture.h"
++#include "sway/game_input.h"
+ #include "sway/input/cursor.h"
+ #include "sway/tree/root.h"
+ #include "sway/tree/workspace.h"
+@@ -146,7 +147,7 @@
+ 	const struct wlr_security_context_v1_state *security_context =
+ 		wlr_security_context_manager_v1_lookup_client(
+ 		server.security_context_manager_v1, (struct wl_client *)client);
+-	if (odin_menu_global(global) || odin_capture_global(global)) {
++	if (odin_menu_global(global) || odin_capture_global(global) || odin_game_input_global(global)) {
+ 		return !security_context && odin_menu_trusted(client);
+ 	}
+ 	if (is_privileged(global)) {
+@@ -540,6 +541,7 @@
+ 	}
+ 	odin_menu_init(server->wl_display);
+ 	odin_capture_init(server->wl_display);
++	odin_game_input_init(server->wl_display);
+ 	if (!wlr_viewporter_create(server->wl_display)) {
+ 		sway_log(SWAY_ERROR, "Failed to create viewporter");
+ 		return false;
+diff --git a/sway/desktop/layer_shell.c b/sway/desktop/layer_shell.c
+--- a/sway/desktop/layer_shell.c
++++ b/sway/desktop/layer_shell.c
+@@ -11,6 +11,7 @@
+ #include "log.h"
+ #include "sway/scene_descriptor.h"
+ #include "sway/game_capture.h"
++#include "sway/game_input.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/input-manager.h"
+@@ -285,6 +286,7 @@
+ }
+ 
+ static void handle_map(struct wl_listener *listener, void *data) {
++	odin_game_input_revoke();
+ 	odin_capture_revoke_occluded();
+ 	struct sway_layer_surface *surface = wl_container_of(listener,
+ 			surface, map);
+diff --git a/sway/lock.c b/sway/lock.c
+--- a/sway/lock.c
++++ b/sway/lock.c
+@@ -4,6 +4,7 @@
+ #include "log.h"
+ #include "sway/input/cursor.h"
+ #include "sway/game_capture.h"
++#include "sway/game_input.h"
+ #include "sway/input/keyboard.h"
+ #include "sway/input/seat.h"
+ #include "sway/layers.h"
+@@ -257,6 +258,7 @@
+ }
+ 
+ static void handle_session_lock(struct wl_listener *listener, void *data) {
++	odin_game_input_revoke();
+ 	odin_capture_revoke_locked();
+ 	struct wlr_session_lock_v1 *lock = data;
+ 	struct wl_client *client = wl_resource_get_client(lock->resource);
+diff --git a/sway/tree/view.c b/sway/tree/view.c
+--- a/sway/tree/view.c
++++ b/sway/tree/view.c
+@@ -20,6 +20,7 @@
+ #include "log.h"
+ #include "sway/criteria.h"
+ #include "sway/game_capture.h"
++#include "sway/game_input.h"
+ #include "sway/commands.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/desktop/idle_inhibit_v1.h"
+@@ -814,6 +815,7 @@
+ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
+ 			  bool fullscreen, struct wlr_output *fullscreen_output,
+ 			  bool decoration) {
++	odin_game_input_revoke();
+ 	odin_capture_revoke_occluded();
+ 	if (!sway_assert(view->surface == NULL, "cannot map mapped view")) {
+ 		return;
+@@ -973,6 +975,7 @@
+ }
+ 
+ void view_unmap(struct sway_view *view) {
++	odin_game_input_revoke();
+ 	odin_capture_revoke_occluded();
+ 	wl_signal_emit_mutable(&view->events.unmap, view);
+ 
+diff --git a/sway/desktop/xdg_shell.c b/sway/desktop/xdg_shell.c
+--- a/sway/desktop/xdg_shell.c
++++ b/sway/desktop/xdg_shell.c
+@@ -8,6 +8,7 @@
+ #include "log.h"
+ #include "sway/decoration.h"
+ #include "sway/game_capture.h"
++#include "sway/game_input.h"
+ #include "sway/scene_descriptor.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/cursor.h"
+@@ -25,6 +26,7 @@
+ 	struct wlr_scene_tree *parent, struct wlr_scene_tree *image_capture_parent);
+ 
+ static void popup_handle_new_popup(struct wl_listener *listener, void *data) {
++	odin_game_input_revoke();
+ 	odin_capture_revoke_occluded();
+ 	struct sway_xdg_popup *popup =
+ 		wl_container_of(listener, popup, new_popup);
+@@ -369,6 +371,7 @@
+ }
+ 
+ static void handle_new_popup(struct wl_listener *listener, void *data) {
++	odin_game_input_revoke();
+ 	odin_capture_revoke_occluded();
+ 	struct sway_xdg_shell_view *xdg_shell_view =
+ 		wl_container_of(listener, xdg_shell_view, new_popup);
+diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
+--- a/sway/desktop/transaction.c
++++ b/sway/desktop/transaction.c
+@@ -5,6 +5,7 @@
+ #include <wlr/types/wlr_buffer.h>
+ #include "sway/config.h"
+ #include "sway/game_capture.h"
++#include "sway/game_input.h"
+ #include "sway/scene_descriptor.h"
+ #include "sway/desktop/idle_inhibit_v1.h"
+ #include "sway/desktop/transaction.h"
+@@ -721,6 +722,7 @@
+  * Apply a transaction to the "current" state of the tree.
+  */
+ static void transaction_apply(struct sway_transaction *transaction) {
++	odin_game_input_revalidate();
+ 	odin_capture_revalidate();
+ 	sway_log(SWAY_DEBUG, "Applying transaction %p", transaction);
+ 	if (debug.txn_timings) {
+diff --git a/sway/desktop/output.c b/sway/desktop/output.c
+--- a/sway/desktop/output.c
++++ b/sway/desktop/output.c
+@@ -22,6 +22,7 @@
+ #include "log.h"
+ #include "sway/config.h"
+ #include "sway/game_capture.h"
++#include "sway/game_input.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/input/seat.h"
+@@ -317,6 +318,7 @@
+ }
+ 
+ static void handle_frame(struct wl_listener *listener, void *user_data) {
++	odin_game_input_revalidate();
+ 	odin_capture_revalidate();
+ 	struct sway_output *output =
+ 		wl_container_of(listener, output, frame);
+diff --git a/sway/game_input.c b/sway/game_input.c
+new file mode 100644
+--- /dev/null
++++ b/sway/game_input.c
+@@ -0,0 +1,413 @@
++// Private managed-game IMU relative input. No cursor movement or global device.
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include <limits.h>
++#include <poll.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <unistd.h>
++#include <wayland-server-core.h>
++#include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_relative_pointer_v1.h>
++#include <wlr/types/wlr_security_context_v1.h>
++#include <wlr/types/wlr_seat.h>
++#include <wlr/types/wlr_xdg_shell.h>
++#include "aurora-game-input-v1-protocol.h"
++#include "relative-pointer-unstable-v1-protocol.h"
++#include "sway/game_input.h"
++#include "sway/odin_menu.h"
++#include "sway/input/input-manager.h"
++#include "sway/input/seat.h"
++#include "sway/layers.h"
++#include "sway/output.h"
++#include "sway/server.h"
++#include "sway/tree/root.h"
++#include "sway/tree/workspace.h"
++
++#define INSTANCE_MAX 96
++#define LEASE_US 100000
++#define DELTA_MAX 2048
++
++struct game_input {
++	struct wl_resource *resource;
++	struct sway_seat *seat;
++	struct wlr_surface *surface;
++	struct sway_output *output;
++	struct wlr_relative_pointer_v1 *pointer;
++	struct wl_listener kfocus, pfocus, surface_destroy, unmap, seat_destroy, pointer_destroy, output_destroy;
++	struct wl_event_source *expiry;
++	uint64_t seen_us;
++	uint32_t epoch, seq, app;
++	pid_t owner, game;
++	int owner_fd, game_fd;
++	char instance[INSTANCE_MAX + 1];
++};
++static struct game_input *active;
++static uint32_t epoch_counter, serial_counter;
++
++static uint64_t clock_us(void) {
++	struct timespec ts;
++	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0)
++		return 0;
++	return (uint64_t)ts.tv_sec * 1000000 + (uint64_t)ts.tv_nsec / 1000;
++}
++static pid_t peer(const struct wl_client *client) {
++	pid_t pid;
++	uid_t uid;
++	wl_client_get_credentials(client, &pid, &uid, NULL);
++	return uid == geteuid() && pid > 1 ? pid : 0;
++}
++static bool trusted(struct wl_client *client) {
++	return odin_menu_trusted(client) &&
++		!wlr_security_context_manager_v1_lookup_client(
++			server.security_context_manager_v1, client);
++}
++static int pin_pid(pid_t pid) {
++#ifdef SYS_pidfd_open
++	return syscall(SYS_pidfd_open, pid, 0);
++#else
++	(void)pid;
++	return -1;
++#endif
++}
++static bool live(int fd) {
++	struct pollfd p = { .fd = fd, .events = POLLIN };
++	return fd >= 0 && poll(&p, 1, 0) == 0;
++}
++static bool valid_instance(const char *instance) {
++	if (!instance) return false;
++	size_t size = strnlen(instance, INSTANCE_MAX + 1);
++	if (!size || size > INSTANCE_MAX) return false;
++	for (size_t i = 0; i < size; ++i) {
++		unsigned char c = instance[i];
++		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++				(c >= '0' && c <= '9') || c == '-' || c == '_' ||
++				c == ':' || c == '.')) return false;
++	}
++	return true;
++}
++// Native launcher-created cgroup v2 game scope, independent of capture,
++ // window names, menus and client-asserted process identity.
++static bool scope_matches(struct game_input *in) {
++	char path[64], expected[96], line[4097];
++	snprintf(path, sizeof(path), "/proc/%d/cgroup", (int)in->game);
++	snprintf(expected, sizeof(expected), "app-aurora-game%u-%d.scope",
++		in->app, (int)in->owner);
++	FILE *f = fopen(path, "re");
++	if (!f) return false;
++	bool valid = fgets(line, sizeof(line), f) && strchr(line, '\n') &&
++		fgetc(f) == EOF && !ferror(f) && !strncmp(line, "0::/", 4);
++	fclose(f);
++	if (!valid) return false;
++	char *save = NULL;
++	bool found = false;
++	for (char *p = strtok_r(line + 4, "/\n", &save); p;
++			p = strtok_r(NULL, "/\n", &save)) {
++		if (!strncmp(p, "app-aurora-game", strlen("app-aurora-game"))) {
++			if (found || strcmp(p, expected)) return false;
++			found = true;
++		} else if (!found && strstr(p, ".scope")) {
++			return false;
++		}
++	}
++	return found;
++}
++struct visible_views { struct game_input *in; unsigned game, owner, other; };
++static void count_view(struct sway_container *con, void *data) {
++	struct visible_views *v = data;
++	struct sway_view *view = con->view;
++	if (!view || !view->surface || !view->surface->mapped) return;
++	if (view->surface == v->in->surface) {
++		++v->game;
++	} else if (view->type == SWAY_VIEW_XDG_SHELL &&
++			view->pid == v->in->owner && !con->node.destroying &&
++			peer(wl_resource_get_client(view->surface->resource)) == view->pid &&
++			odin_menu_trusted(wl_resource_get_client(view->surface->resource)) &&
++			!view_is_visible(view) &&
++			con->pending.fullscreen_mode == FULLSCREEN_NONE &&
++			con->current.fullscreen_mode == FULLSCREEN_NONE) {
++		++v->owner;
++	} else {
++		++v->other;
++	}
++}
++static void count_surface(struct wlr_surface *surface, int sx, int sy, void *data) {
++	if (surface->mapped) ++*(unsigned *)data;
++	(void)sx; (void)sy;
++}
++static struct wlr_relative_pointer_v1 *exact_pointer(struct game_input *in) {
++	struct wlr_relative_pointer_manager_v1 *manager = server.relative_pointer_manager;
++	if (!manager || !in->surface || !in->seat) return NULL;
++	struct wlr_seat *seat = in->seat->wlr_seat;
++	struct wl_client *game_client = wl_resource_get_client(in->surface->resource);
++	struct wlr_seat_client *client = seat->pointer_state.focused_client;
++	if (!client || client->client != game_client || client->seat != seat ||
++			seat->keyboard_state.focused_client != client) return NULL;
++	struct wlr_relative_pointer_v1 *candidate = NULL, *p;
++	wl_list_for_each(p, &manager->relative_pointers, link) {
++		if (!p->resource || !p->pointer_resource || p->seat != seat ||
++				wl_resource_get_client(p->resource) != game_client ||
++				wl_resource_get_client(p->pointer_resource) != game_client ||
++				wlr_seat_client_from_pointer_resource(p->pointer_resource) != client)
++			continue;
++		if (candidate) return NULL; // Ambiguous, not a broadcast.
++		candidate = p;
++	}
++	return candidate;
++}
++static bool eligible(struct game_input *in) {
++	if (!in || !in->resource || !trusted(wl_resource_get_client(in->resource)) ||
++			peer(wl_resource_get_client(in->resource)) != in->owner ||
++			!live(in->owner_fd) || !live(in->game_fd) ||
++			server.session_lock.lock || !server.input ||
++			wl_list_length(&server.input->seats) != 1 ||
++			!in->seat || !in->surface || !in->surface->mapped) return false;
++	struct sway_seat *seat = wl_container_of(server.input->seats.next, seat, link);
++	if (seat != in->seat || seat->focused_layer || seat->has_exclusive_layer ||
++			odin_menu_shields(seat) || !odin_menu_default_op(seat) ||
++			seat->wlr_seat->keyboard_state.focused_surface != in->surface ||
++			seat->wlr_seat->pointer_state.focused_surface != in->surface ||
++			wlr_seat_keyboard_has_grab(seat->wlr_seat) ||
++			wlr_seat_pointer_has_grab(seat->wlr_seat)) return false;
++	struct sway_container *con = seat_get_focused_container(seat);
++	if (!con || con->node.destroying || !con->view ||
++			con->view->type != SWAY_VIEW_XDG_SHELL ||
++			con->view->surface != in->surface || con->view->pid != in->game ||
++			peer(wl_resource_get_client(in->surface->resource)) != in->game ||
++			!scope_matches(in) || !con->view->wlr_xdg_toplevel->current.activated)
++		return false;
++	struct sway_workspace *ws = con->pending.workspace;
++	if (!ws || ws->node.destroying || !ws->output || ws->output != in->output ||
++			ws->output->node.destroying || !ws->output->enabled ||
++			!ws->output->wlr_output || !ws->output->wlr_output->enabled ||
++			con->current.workspace != ws || ws->current.output != ws->output ||
++			con->pending.fullscreen_mode != FULLSCREEN_WORKSPACE ||
++			con->current.fullscreen_mode != FULLSCREEN_WORKSPACE ||
++			ws->fullscreen != con || ws->current.fullscreen != con ||
++			output_get_active_workspace(ws->output) != ws ||
++			ws->output->current.active_workspace != ws ||
++			!view_is_visible(con->view)) return false;
++	struct sway_layer_surface *layer;
++	wl_list_for_each(layer, &ws->output->layer_surfaces, link) {
++		if (layer->layer_surface->surface->mapped) return false;
++	}
++	struct visible_views views = { .in = in };
++	root_for_each_container(count_view, &views);
++	if (views.game != 1 || views.owner != 1 || views.other) return false;
++	unsigned count = 0;
++	wlr_xdg_surface_for_each_surface(con->view->wlr_xdg_toplevel->base,
++		count_surface, &count);
++	return count == 1 && wlr_surface_has_buffer(in->surface);
++}
++static bool fresh(struct game_input *in, uint64_t now) {
++	return now && in->seen_us && now >= in->seen_us &&
++		now - in->seen_us < LEASE_US;
++}
++static void close_pins(struct game_input *in) {
++	if (in->owner_fd >= 0) close(in->owner_fd);
++	if (in->game_fd >= 0) close(in->game_fd);
++	in->owner_fd = in->game_fd = -1;
++}
++static void revoke(struct game_input *in, bool notify) {
++	if (!in || !in->epoch) return;
++	uint32_t epoch = in->epoch;
++	// First remove authority, before any callback/receipt or new scope.
++	in->epoch = 0;
++	in->seq = 0;
++	in->seen_us = 0;
++	if (active == in) active = NULL;
++	if (in->expiry) {
++		wl_event_source_remove(in->expiry);
++		in->expiry = NULL;
++	}
++	wl_list_remove(&in->kfocus.link);
++	wl_list_remove(&in->pfocus.link);
++	wl_list_remove(&in->surface_destroy.link);
++	wl_list_remove(&in->unmap.link);
++	wl_list_remove(&in->seat_destroy.link);
++	wl_list_remove(&in->pointer_destroy.link);
++	wl_list_remove(&in->output_destroy.link);
++	in->pointer = NULL;
++	in->surface = NULL;
++	in->output = NULL;
++	in->seat = NULL;
++	close_pins(in);
++	if (notify) aurora_game_input_v1_send_revoked(in->resource, epoch);
++}
++void odin_game_input_revoke(void) { revoke(active, true); }
++void odin_game_input_revalidate(void) {
++	if (active && (!fresh(active, clock_us()) || !eligible(active) ||
++			exact_pointer(active) != active->pointer)) revoke(active, true);
++}
++static int expired(void *data) {
++	revoke(data, true);
++	return 0;
++}
++#define LOST(name, member) \
++static void name(struct wl_listener *l, void *data) { \
++	struct game_input *in = wl_container_of(l, in, member); \
++	revoke(in, true); (void)data; \
++}
++LOST(lost_kfocus, kfocus)
++LOST(lost_pfocus, pfocus)
++LOST(lost_surface, surface_destroy)
++LOST(lost_map, unmap)
++LOST(lost_seat, seat_destroy)
++LOST(lost_pointer, pointer_destroy)
++LOST(lost_output, output_destroy)
++#undef LOST
++
++static bool report_focus(struct game_input *in, uint64_t now) {
++	if (!now || serial_counter == UINT32_MAX || !in->expiry ||
++			wl_event_source_timer_update(in->expiry, LEASE_US / 1000) < 0)
++		return false;
++	in->seen_us = now;
++	// Opaque, per-epoch paired IDs, not protocol IDs of foreign surfaces.
++	aurora_game_input_v1_send_focus(in->resource, in->epoch, in->epoch,
++		in->epoch, ++serial_counter, in->instance);
++	return true;
++}
++static void observe(struct wl_client *client, struct wl_resource *resource,
++		uint32_t app, uint32_t game_pid, const char *instance) {
++	struct game_input *in = wl_resource_get_user_data(resource);
++	uint64_t now = clock_us();
++	if (!now || !trusted(client) || !app || game_pid <= 1 ||
++			game_pid > INT_MAX || !valid_instance(instance)) goto reject;
++	if (active && active != in) goto reject;
++	if (in->epoch && in->app == app && in->game == (pid_t)game_pid &&
++			in->owner == peer(client) && !strcmp(in->instance, instance) &&
++			fresh(in, now) && eligible(in) && exact_pointer(in) == in->pointer) {
++		if (report_focus(in, now)) return;
++		goto reject;
++	}
++	revoke(in, true);
++	if (!server.input || wl_list_length(&server.input->seats) != 1 ||
++			epoch_counter == UINT32_MAX || serial_counter == UINT32_MAX)
++		goto reject;
++	in->owner = peer(client);
++	in->game = (pid_t)game_pid;
++	in->app = app;
++	if (!in->owner || in->game == in->owner) goto reject;
++	in->seat = wl_container_of(server.input->seats.next, in->seat, link);
++	in->surface = in->seat->wlr_seat->keyboard_state.focused_surface;
++	if (!in->surface || peer(wl_resource_get_client(in->surface->resource)) != in->game)
++		goto reject;
++	struct sway_container *con = seat_get_focused_container(in->seat);
++	if (!con || !con->pending.workspace || !con->pending.workspace->output) goto reject;
++	in->output = con->pending.workspace->output;
++	in->owner_fd = pin_pid(in->owner);
++	in->game_fd = pin_pid(in->game);
++	if (!eligible(in) || !(in->pointer = exact_pointer(in))) goto reject;
++	in->expiry = wl_event_loop_add_timer(wl_display_get_event_loop(server.wl_display),
++		expired, in);
++	if (!in->expiry) goto reject;
++	memcpy(in->instance, instance, strlen(instance) + 1);
++	in->epoch = ++epoch_counter;
++	in->seq = 0;
++	in->kfocus.notify = lost_kfocus;
++	in->pfocus.notify = lost_pfocus;
++	in->surface_destroy.notify = lost_surface;
++	in->unmap.notify = lost_map;
++	in->seat_destroy.notify = lost_seat;
++	in->pointer_destroy.notify = lost_pointer;
++	in->output_destroy.notify = lost_output;
++	wl_signal_add(&in->seat->wlr_seat->keyboard_state.events.focus_change, &in->kfocus);
++	wl_signal_add(&in->seat->wlr_seat->pointer_state.events.focus_change, &in->pfocus);
++	wl_signal_add(&in->surface->events.destroy, &in->surface_destroy);
++	wl_signal_add(&in->surface->events.unmap, &in->unmap);
++	wl_signal_add(&in->seat->wlr_seat->events.destroy, &in->seat_destroy);
++	wl_signal_add(&in->pointer->events.destroy, &in->pointer_destroy);
++	wl_signal_add(&in->output->node.events.destroy, &in->output_destroy);
++	active = in;
++	// Initial report must itself be fresh following potentially slow checks.
++	now = clock_us();
++	if (eligible(in) && exact_pointer(in) == in->pointer && report_focus(in, now)) return;
++reject:
++	revoke(in, true);
++	close_pins(in);
++	in->surface = NULL;
++	in->output = NULL;
++	in->seat = NULL;
++	in->pointer = NULL;
++	aurora_game_input_v1_send_unavailable(resource);
++}
++static void move(struct wl_client *client, struct wl_resource *resource,
++		uint32_t epoch, uint32_t seq, int32_t dx, int32_t dy) {
++	struct game_input *in = wl_resource_get_user_data(resource);
++	uint32_t delivered = 0;
++	uint64_t now = clock_us();
++	if (active != in || !epoch || epoch != in->epoch || !seq ||
++			in->seq == UINT32_MAX || seq != in->seq + 1 ||
++			peer(client) != in->owner || !trusted(client)) goto reply;
++	// Consume the sequence even when a well-formed attempt is refused;
++	// it may not later be replayed against this or a replacement target.
++	in->seq = seq;
++	if (!fresh(in, now) || !eligible(in) || exact_pointer(in) != in->pointer) {
++		revoke(in, true);
++		goto reply;
++	}
++	if (dx < -DELTA_MAX || dx > DELTA_MAX || dy < -DELTA_MAX || dy > DELTA_MAX ||
++			(!dx && !dy)) goto reply;
++	// Commit point: server runs on one event loop, with no dispatch, hit-test,
++	// device event, seat-wide broadcast or cursor warp between this check and
++	// the single pre-existing resource's relative_motion event.
++	struct wlr_relative_pointer_v1 *target = exact_pointer(in);
++	if (!eligible(in) || !target || target != in->pointer || exact_pointer(in) != target) {
++		revoke(in, true);
++		goto reply;
++	}
++	now = clock_us();
++	if (!fresh(in, now) || !live(in->owner_fd) || !live(in->game_fd) ||
++			exact_pointer(in) != target) {
++		revoke(in, true);
++		goto reply;
++	}
++	zwp_relative_pointer_v1_send_relative_motion(target->resource,
++		(uint32_t)(now >> 32), (uint32_t)now,
++		wl_fixed_from_int(dx), wl_fixed_from_int(dy),
++		wl_fixed_from_int(dx), wl_fixed_from_int(dy));
++	delivered = 1;
++reply:
++	aurora_game_input_v1_send_ack(resource, epoch, seq, delivered);
++}
++static void release(struct wl_client *client, struct wl_resource *resource, uint32_t epoch) {
++	struct game_input *in = wl_resource_get_user_data(resource);
++	if (in->epoch == epoch && peer(client) == in->owner) revoke(in, true);
++}
++static void destroy(struct wl_client *client, struct wl_resource *resource) {
++	wl_resource_destroy(resource); (void)client;
++}
++static const struct aurora_game_input_v1_interface implementation = {
++	.destroy = destroy, .observe = observe, .move = move, .release = release,
++};
++static void unbind(struct wl_resource *resource) {
++	struct game_input *in = wl_resource_get_user_data(resource);
++	revoke(in, false);
++	close_pins(in);
++	free(in);
++}
++static void bind_input(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
++	(void)data;
++	if (!trusted(client)) {
++		wl_client_post_implementation_error(client, "unauthorized private game input"); return;
++	}
++	struct game_input *in = calloc(1, sizeof(*in));
++	if (!in) { wl_client_post_no_memory(client); return; }
++	in->owner_fd = in->game_fd = -1;
++	in->resource = wl_resource_create(client, &aurora_game_input_v1_interface, version, id);
++	if (!in->resource) { free(in); wl_client_post_no_memory(client); return; }
++	wl_resource_set_implementation(in->resource, &implementation, in, unbind);
++}
++bool odin_game_input_global(const struct wl_global *global) {
++	return wl_global_get_interface(global) == &aurora_game_input_v1_interface;
++}
++void odin_game_input_init(struct wl_display *display) {
++	const char *enable = getenv("WLR_ODIN_MENU_NAV");
++	if (enable && !strcmp(enable, "1"))
++		wl_global_create(display, &aurora_game_input_v1_interface, 1, NULL, bind_input);
++}
+diff --git a/include/sway/game_input.h b/include/sway/game_input.h
+new file mode 100644
+--- /dev/null
++++ b/include/sway/game_input.h
+@@ -0,0 +1,10 @@
++#ifndef SWAY_GAME_INPUT_H
++#define SWAY_GAME_INPUT_H
++#include <stdbool.h>
++struct wl_global;
++struct wl_display;
++bool odin_game_input_global(const struct wl_global *global);
++void odin_game_input_init(struct wl_display *display);
++void odin_game_input_revalidate(void);
++void odin_game_input_revoke(void);
++#endif

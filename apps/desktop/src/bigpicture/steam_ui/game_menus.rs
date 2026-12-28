@@ -2529,6 +2529,81 @@ pub(crate) fn dismiss_properties_dropdown_on_back(
     true
 }
 
+#[derive(Clone, Copy)]
+struct InstalledBackReceipt {
+    owner: model::SteamId,
+    app: AppId,
+    visit: (u64, u64),
+    frame: u64,
+    opener: Id,
+}
+
+fn installed_back_key(ctx: &egui::Context) -> Id {
+    Id::unique(("w15-installed-back-receipt", ctx.viewport_id()))
+}
+
+fn installed_back_current(
+    receipt: InstalledBackReceipt, owner: model::SteamId, app: AppId, visit: (u64, u64), frame: u64,
+) -> bool {
+    owner != 0 && receipt.owner == owner && receipt.app == app && receipt.visit == visit
+        && (receipt.frame..=receipt.frame.saturating_add(1)).contains(&frame)
+}
+
+#[test]
+fn w15_installed_back_receipt_cannot_pop_an_other_visit() {
+    let receipt = InstalledBackReceipt {
+        owner: 7, app: 41, visit: (3, 12), frame: 18, opener: Id::unique("installed-open"),
+    };
+    assert!(installed_back_current(receipt, 7, 41, (3, 12), 18));
+    assert!(installed_back_current(receipt, 7, 41, (3, 12), 19));
+    assert!(!installed_back_current(receipt, 7, 41, (3, 12), 20));
+    assert!(!installed_back_current(receipt, 8, 41, (3, 12), 19));
+    assert!(!installed_back_current(receipt, 7, 42, (3, 12), 19));
+    assert!(!installed_back_current(receipt, 7, 41, (4, 12), 19));
+}
+
+/// Native B arbitration before page pop. Danger first, then the current text
+/// draft, then the strictly same-visit installed files child, then a choice.
+pub(crate) fn consume_properties_physical_back(
+    bp: &mut BigPicture, ctx: &egui::Context, owner: Option<model::SteamId>,
+) -> bool {
+    let Page::GameManage(app) = bp.page() else { return false };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if bp.cancel_move_review() {
+        bp.focus.take_press();
+        ctx.request_repaint();
+        return true;
+    }
+    if bp.manage.cancel_inline_confirm(&mut bp.focus) {
+        bp.focus.take_press();
+        ctx.request_repaint();
+        return true;
+    }
+    if bp.osk_open() && bp.close_osk() {
+        bp.focus.take_press();
+        ctx.request_repaint();
+        return true;
+    }
+    let key = installed_back_key(ctx);
+    let receipt = ctx.data_mut(|d| d.remove_temp::<InstalledBackReceipt>(key));
+    if bp.manage.property_tab == GamePropertiesTab::InstalledFiles
+        && let (Some(owner), Some(receipt)) = (owner, receipt)
+        && installed_back_current(
+            receipt, owner, app, (bp.page_focus_epoch, bp.page_since.to_bits()), ctx.cumulative_frame_nr(),
+        )
+    {
+        ctx.data_mut(|d| d.insert_temp(key.with("retired"), receipt));
+        bp.focus.take_press();
+        bp.focus.set_first_page_entry(false);
+        bp.focus.current = Some(receipt.opener);
+        bp.focus.by_pointer = false;
+        bp.focus.moved = true;
+        ctx.request_repaint();
+        return true;
+    }
+    dismiss_properties_dropdown_on_back(bp, ctx, owner)
+}
+
 fn live_properties_dropdown_scope(
     bp: &BigPicture, ui: &Ui, id: AppId, owner: Option<model::SteamId>, inline_confirm: bool,
 ) -> Option<PropertiesDropdownScope> {

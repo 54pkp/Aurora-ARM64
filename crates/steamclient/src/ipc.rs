@@ -105,6 +105,8 @@ fn request_name(request: &Request) -> &'static str {
         Request::InputConfig => "InputConfig",
         Request::InputLayout { .. } => "InputLayout",
         Request::InputLayoutApplied { .. } => "InputLayoutApplied",
+        Request::InputActionContext { .. } => "InputActionContext",
+        Request::InputActionObserved(..) => "InputActionObserved",
         Request::Overlay { .. } => "Overlay",
         Request::TextInputOpen { .. } => "TextInputOpen",
         Request::TextInputDismiss { .. } => "TextInputDismiss",

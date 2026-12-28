@@ -1,62 +1,34 @@
 //! The short-lived Proton prefix initializer. Never use this for a game,
 //! a persistent server, a shared prefix, or a process found by name.
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum Stage {
-    Running,
-    Completed,
-}
-
-/// Only a completed setup can be skipped by a subsequent launch. While a
-/// worker is active, Play must not fall through to starting the game.
+/// A lease stops overlapping initializers; completion is never cached by AppId.
+/// Only the actor's current scoped readback can authorize the continuation.
 #[derive(Default)]
-pub(crate) struct PrefixSetups(Arc<Mutex<HashMap<u32, Stage>>>);
+pub(crate) struct PrefixSetups(Arc<Mutex<HashSet<u32>>>);
 
 impl PrefixSetups {
     pub(crate) fn running(&self, id: u32) -> bool {
-        self.0.lock().unwrap().get(&id) == Some(&Stage::Running)
-    }
-
-    pub(crate) fn attempted(&self, id: u32) -> bool {
-        self.0.lock().unwrap().contains_key(&id)
+        self.0.lock().unwrap().contains(&id)
     }
 
     pub(crate) fn begin(&self, id: u32) -> Option<Setup> {
-        use std::collections::hash_map::Entry;
-        if id == 0 {
+        if id == 0 || !self.0.lock().unwrap().insert(id) {
             return None;
         }
-        let mut jobs = self.0.lock().unwrap();
-        let Entry::Vacant(entry) = jobs.entry(id) else { return None };
-        entry.insert(Stage::Running);
-        Some(Setup {
-            id,
-            jobs: Arc::clone(&self.0),
-        })
+        Some(Setup { id, jobs: Arc::clone(&self.0) })
     }
 }
 
 pub(crate) struct Setup {
     id: u32,
-    jobs: Arc<Mutex<HashMap<u32, Stage>>>,
-}
-
-impl Setup {
-    pub(crate) fn completed(self) {
-        self.jobs.lock().unwrap().insert(self.id, Stage::Completed);
-    }
+    jobs: Arc<Mutex<HashSet<u32>>>,
 }
 
 impl Drop for Setup {
     fn drop(&mut self) {
-        // A failed or cancelled worker leaves no sticky "already initialized"
-        // state. A subsequent explicit Play can retry.
-        let mut jobs = self.jobs.lock().unwrap();
-        if jobs.get(&self.id) == Some(&Stage::Running) {
-            jobs.remove(&self.id);
-        }
+        self.jobs.lock().unwrap().remove(&self.id);
     }
 }
 
@@ -319,10 +291,14 @@ mod isolated {
         loop {
             match child_exited_nowait(child.id()) {
                 Ok(true) => {
-                    let flush_grace = Duration::from_millis(500).min(limit.saturating_sub(start.elapsed()));
+                    let observed_elapsed = start.elapsed();
+                    let flush_grace = Duration::from_millis(500).min(limit.saturating_sub(observed_elapsed));
                     let cleanup = drain_and_cleanup_private_session(&child, flush_grace);
                     let status = child.wait().map_err(|e| Failure::Cleanup(e.to_string()))?;
                     cleanup.map_err(|e| Failure::Cleanup(e.to_string()))?;
+                    if observed_elapsed > limit {
+                        return Err(Failure::Timeout(limit.as_secs()));
+                    }
                     return if status.success() {
                         Ok(())
                     } else {
@@ -398,15 +374,14 @@ mod tests {
         let other = jobs.begin(9).unwrap();
         drop(running);
         assert!(!jobs.running(7));
-        assert!(!jobs.attempted(7));
         assert!(jobs.running(9));
         let retry = jobs.begin(7).unwrap();
-        retry.completed();
+        drop(retry);
         assert!(!jobs.running(7));
-        assert!(jobs.attempted(7));
-        assert!(jobs.begin(7).is_none());
+        // Even an earlier successful run cannot bless this new turn by AppId.
+        assert!(jobs.begin(7).is_some());
         drop(other);
-        assert!(!jobs.attempted(9));
+        assert!(!jobs.running(9));
     }
 
     #[test]

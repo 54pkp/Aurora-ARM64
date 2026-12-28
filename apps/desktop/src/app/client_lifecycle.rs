@@ -463,6 +463,7 @@ pub(crate) fn identity(scope: &RecordingScope) -> RecordingIdentity {
 pub(crate) enum RecordingSurface {
     Settings,
     QuickAccess,
+    RunningMenu,
     Hotkey,
 }
 
@@ -502,6 +503,19 @@ impl TerminalCursor {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecentRecordingState {
+    Saving,
+    Saved { duration_ms: u64 },
+    Failed,
+}
+
+struct SealedTail {
+    scope: RecordingScope,
+    expires: Instant,
+    spent: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct RecordingUiLifecycle {
     owner: Option<u64>,
@@ -509,7 +523,9 @@ pub(crate) struct RecordingUiLifecycle {
     /// Last attested scope, only for pinning a consent target. It is not a grant.
     target: Option<RecordingScope>,
     review: Option<RecordingReview>,
-    sealed: Option<(RecordingScope, Instant)>,
+    sealed: Option<SealedTail>,
+    pending_recent: Option<(RecordingScope, u64)>,
+    last_recent: Option<(RecordingScope, RecentRecordingState)>,
     terminal: TerminalCursor,
     published: VecDeque<(u32, u64)>,
     publish_revision: u64,
@@ -528,6 +544,8 @@ impl RecordingUiLifecycle {
         }
         if changed {
             self.launch = launch;
+            self.pending_recent = None;
+            self.last_recent = None;
             self.revoke();
         }
         changed
@@ -618,7 +636,7 @@ impl RecordingUiLifecycle {
     }
 
     pub(crate) fn expire(&mut self, now: Instant, mode: RecordingMode) -> bool {
-        if self.sealed.as_ref().is_some_and(|(_, expiry)| *expiry <= now) {
+        if self.sealed.as_ref().is_some_and(|tail| tail.expires <= now) {
             self.sealed = None;
         }
         let expired = self.review.as_ref().is_some_and(|r| r.expires <= now || r.mode != mode);
@@ -648,13 +666,60 @@ impl RecordingUiLifecycle {
     pub(crate) fn remember_seal(&mut self, scope: RecordingScope, now: Instant) {
         // The manager owns the authoritative expiry; this short UI lease
         // only prevents offering a stale button and never extends eligibility.
-        self.sealed = Some((scope, now + RETURN_WINDOW));
+        // A same-scope live export already in progress owns this tail at the
+        // cover edge; opening another drawer never creates a second ticket.
+        if self.sealed(Some(identity(&scope)), now) == Some(&scope) {
+            return;
+        }
+        let spent = self.pending_recent.as_ref().is_some_and(|(admitted, _)| *admitted == scope);
+        self.sealed = Some(SealedTail { scope, expires: now + RETURN_WINDOW, spent });
     }
 
     pub(crate) fn sealed(&self, launch: Option<RecordingIdentity>, now: Instant) -> Option<&RecordingScope> {
-        self.sealed.as_ref().and_then(|(scope, expiry)| {
-            (now < *expiry && Some(identity(scope)) == launch).then_some(scope)
-        })
+        self.sealed.as_ref()
+            .filter(|tail| now < tail.expires && Some(identity(&tail.scope)) == launch)
+            .map(|tail| &tail.scope)
+    }
+
+    pub(crate) fn sealed_for_save(&self, launch: Option<RecordingIdentity>, now: Instant) -> Option<&RecordingScope> {
+        self.sealed(launch, now).filter(|_| self.sealed.as_ref().is_some_and(|tail| !tail.spent))
+    }
+
+    pub(crate) fn sealed_ticket(&self, launch: Option<RecordingIdentity>, now: Instant) -> Option<Instant> {
+        self.sealed_for_save(launch, now).and_then(|_| self.sealed.as_ref().map(|tail| tail.expires))
+    }
+
+    pub(crate) fn recent_busy(&self, launch: Option<RecordingIdentity>) -> bool {
+        self.pending_recent.as_ref().is_some_and(|(scope, _)| Some(identity(scope)) == launch)
+    }
+
+    pub(crate) fn record_recent_admission(&mut self, scope: RecordingScope, job_id: u64, from_seal: bool) {
+        if from_seal && let Some(tail) = self.sealed.as_mut().filter(|tail| tail.scope == scope) {
+            tail.spent = true;
+        }
+        self.last_recent = None;
+        self.pending_recent = Some((scope, job_id));
+    }
+
+    pub(crate) fn record_recent_result(&mut self, scope: &RecordingScope, job_id: u64, duration_ms: Option<u64>) {
+        if !self.pending_recent.as_ref().is_some_and(|(expected, id)| expected == scope && *id == job_id) {
+            return;
+        }
+        self.pending_recent = None;
+        let state = match duration_ms {
+            Some(duration_ms) => RecentRecordingState::Saved { duration_ms },
+            None => RecentRecordingState::Failed,
+        };
+        self.last_recent = Some((scope.clone(), state));
+    }
+
+    pub(crate) fn recent_state(&self, launch: Option<RecordingIdentity>) -> Option<RecentRecordingState> {
+        if self.recent_busy(launch) {
+            return Some(RecentRecordingState::Saving);
+        }
+        self.last_recent.as_ref()
+            .filter(|(scope, _)| Some(identity(scope)) == launch && self.target.as_ref() == Some(scope))
+            .map(|(_, state)| *state)
     }
 
     pub(crate) fn clear_seal(&mut self) {
@@ -692,6 +757,33 @@ mod tests {
 
     fn scope(owner: u64, session: u64, output: &str) -> RecordingScope {
         RecordingScope { account: owner, app_id: 77, session, output: output.into() }
+    }
+
+    #[test]
+    fn w15_replay_one_cover_ticket_and_exact_terminal() {
+        let mut ui = RecordingUiLifecycle::default();
+        let now = Instant::now();
+        let game = scope(1, 2, "first-output");
+        let key = Some(identity(&game));
+        ui.bind(Some(1), key);
+        ui.observe(&game);
+        ui.remember_seal(game.clone(), now);
+        assert_eq!(ui.sealed_for_save(key, now), Some(&game));
+        ui.record_recent_admission(game.clone(), 42, true);
+        // Other surfaces and another cover frame still see a spent ticket.
+        ui.remember_seal(game.clone(), now + Duration::from_secs(1));
+        assert_eq!(ui.sealed_for_save(key, now), None);
+        ui.record_recent_result(&scope(1, 2, "different-output"), 42, Some(30000));
+        ui.record_recent_result(&game, 41, Some(30000));
+        assert_eq!(ui.recent_state(key), Some(RecentRecordingState::Saving));
+        ui.record_recent_result(&game, 42, Some(12789));
+        assert_eq!(ui.recent_state(key), Some(RecentRecordingState::Saved { duration_ms: 12789 }));
+        ui.record_recent_result(&game, 42, None);
+        assert_eq!(ui.sealed_for_save(key, now), None);
+        let new_launch = Some(identity(&scope(1, 3, "first-output")));
+        ui.bind(Some(1), new_launch);
+        assert_eq!(ui.recent_state(new_launch), None);
+        assert_eq!(ui.sealed_for_save(new_launch, now), None);
     }
 
     #[test]

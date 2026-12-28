@@ -51,8 +51,17 @@ impl Wake {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ManagedHudDraw {
+    pub key: crate::overlay::ManagedGameHudKey,
+    pub level: crate::bigpicture::perf_hud_layout::PerfOverlayLevel,
+    pub sequence: u64,
+}
+
 pub(crate) struct Frame {
     pub navigation: Option<Navigation>,
+    pub input_epoch:u64,
+    pub managed_hud:Option<ManagedHudDraw>,
     pub layout_size: [u32; 2],
     pub floating_placement: Option<FloatingPlacement>,
     pub ppp: f32,
@@ -78,12 +87,15 @@ pub(crate) struct KeyboardTarget {
 }
 
 pub(crate) enum Message {
-    Configure([u32; 2]),
+    Configure([u32; 2], u64),
     FloatingPlacement { request: TextRequestKey, placement: Option<FloatingPlacement> },
     /// A queued layout was superseded before commit. No frame callback is due.
     Redraw,
     Ready,
-    Input(egui::Event),
+    Input(egui::Event), // Converted at State::send, including navigation protocol edges.
+    InputStamped(u64,egui::Event),
+    ManagedHudPresented(ManagedHudDraw),
+    ManagedOutput {generation:u64,selected:bool},
     /// None restores virtual controller focus when there is no keyboard.
     KeyboardFocus(Option<bool>),
     Text(text::Status),
@@ -171,6 +183,7 @@ impl Host {
             repaint: Wake::new(&repaint),
             phase: WorkerPhase::Active,
             surface_epoch: 0,
+            input_epoch:0,
             navigation: Default::default(),
             first_menu_callback: false,
             menu_keyboard_entered: std::cell::Cell::new(false),
@@ -179,6 +192,7 @@ impl Host {
             size: None,
             exact_size: None,
             watch_outputs: false,
+            watch_managed_output:false,
             placement_outputs: Vec::new(),
             output_epoch: 0,
             clock_id: None,
@@ -296,6 +310,7 @@ struct State {
     repaint: Wake,
     phase: WorkerPhase,
     surface_epoch: u64,
+    input_epoch:u64,
     navigation: navigation::Route,
     first_menu_callback: bool,
     // Actual keyboard Enter/Leave of our native menu surface. A former
@@ -306,6 +321,7 @@ struct State {
     size: Option<[u32; 2]>,
     exact_size: Option<[u32; 2]>,
     watch_outputs: bool,
+    watch_managed_output:bool,
     placement_outputs: Vec<PlacementOutput>,
     output_epoch: u64,
     clock_id: Option<u32>,
@@ -320,6 +336,12 @@ impl State {
     }
 
     fn send(&self, message: Message) {
+        let message=match message {
+            Message::Input(event) if self.phase==WorkerPhase::Active && self.size.is_some() && self.input_epoch!=0=>
+                Message::InputStamped(self.input_epoch,event),
+            Message::Input(_)=>return,
+            other=>other,
+        };
         if let Message::KeyboardFocus(focus) = &message {
             if *focus == Some(true) { self.menu_keyboard_entered.set(true); }
             else if self.menu_keyboard_entered.get() { self.menu_keyboard_revoked.set(true); }
@@ -347,6 +369,17 @@ impl PlacementOutput {
 }
 
 impl State {
+    // A real compositor output observation. Unlike a DPI/frame counter,
+    // generation is renewed on actual output/configure events, and remains
+    // absent unless the private compositor exposes exactly one entered output.
+    fn report_output(&mut self) {
+        self.output_epoch=next_input_epoch();
+        if self.watch_managed_output {
+            self.send(Message::ManagedOutput {generation:self.output_epoch,
+                selected:self.output_epoch!=0 && self.placement_outputs.len()==1
+                    && self.entered_output_name().is_some()});
+        }
+    }
     fn entered_output_name(&self) -> Option<&str> {
         let mut entered = self.placement_outputs.iter().filter(|o| o.entered);
         let o = entered.next()?;
@@ -358,6 +391,7 @@ impl State {
         global: u32, version: u32, q: &QueueHandle<Self>) {
         if self.watch_outputs && version >= 4 && !self.placement_outputs.iter().any(|o| o.global == global) {
             self.placement_outputs.push(PlacementOutput::new(global, registry.bind(global, 4, q, ())));
+            if self.watch_managed_output {self.report_output();}
         }
     }
 }
@@ -378,7 +412,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
             wl_registry::Event::GlobalRemove { name } => {
                 if let Some(idx) = state.placement_outputs.iter().position(|o| o.global == name) {
                     state.placement_outputs.remove(idx).output.release();
-                    state.output_epoch = state.output_epoch.wrapping_add(1);
+                    state.report_output();
                 }
             }
             _ => {}
@@ -401,7 +435,6 @@ impl Dispatch<wl_output::WlOutput, ()> for State {
         let Some(info) = state.placement_outputs.iter_mut().find(|p| p.output.id() == output.id()) else {
             return;
         };
-        state.output_epoch = state.output_epoch.wrapping_add(1);
         match event {
             wl_output::Event::Name { name } => {
                 info.unambiguous &= info.name.as_deref().is_none_or(|old| old == name.as_str());
@@ -412,9 +445,11 @@ impl Dispatch<wl_output::WlOutput, ()> for State {
                 info.scale = Some(factor);
                 info.done = false;
             }
+            wl_output::Event::Geometry{..} | wl_output::Event::Mode{..}=>info.done=false,
             wl_output::Event::Done => info.done = true,
             _ => {}
         }
+        state.report_output();
     }
 }
 
@@ -427,6 +462,7 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state.phase!=WorkerPhase::Active {return;}
         let (output, entered) = match event {
             wl_surface::Event::Enter { output } => (output, true),
             wl_surface::Event::Leave { output } => (output, false),
@@ -434,9 +470,14 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
         };
         if let Some(info) = state.placement_outputs.iter_mut().find(|p| p.output.id() == output.id()) {
             info.entered = entered;
-            state.output_epoch = state.output_epoch.wrapping_add(1);
+            state.report_output();
         }
     }
+}
+
+fn next_input_epoch()->u64 {
+    static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::AcqRel,Ordering::Acquire,|v|v.checked_add(1)).unwrap_or(0)
 }
 
 impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
@@ -457,14 +498,21 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
                     if width == 0 { old[0] } else { width },
                     if height == 0 { old[1] } else { height },
                 ];
-                if state.size != Some(size) {
-                    let first = state.size.is_none();
-                    state.size = Some(size);
-                    state.send(Message::Configure(size));
-                    if first {
-                        state.send(Message::Ready);
-                    }
-                }
+                // Every compositor configure, including a same-size one,
+                // retires the former pointer/layout visit. Never replay input
+                // collected for another scale or a previous warm surface.
+                let first=state.size.is_none();
+                // An acquired menu navigation lease was tied to the previous
+                // surface layout; its old capture cannot be reinterpreted.
+                if !first && state.navigation.active() {state.navigation.revoke();}
+                state.seat.retire_configure();
+                state.input_epoch=next_input_epoch();
+                if state.input_epoch==0 {state.closed=true;return;}
+                state.size=Some(size);
+                state.send(Message::Configure(size,state.input_epoch));
+                state.report_output();
+                if first {state.send(Message::Ready);}
+
             }
             _ => {}
         }
@@ -528,6 +576,35 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, &'static str> fo
             let secs = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
             let nanos = Duration::new(secs, tv_nsec).as_nanos();
             eprintln!("aurora-layer-present: {label} {nanos}");
+        }
+    }
+}
+
+struct ManagedHudFeedback {
+    draw:ManagedHudDraw,
+    surface:u64,
+    input:u64,
+    output:u64,
+    synced:AtomicBool,
+    invalid:AtomicBool,
+}
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback,ManagedHudFeedback> for State {
+    fn event(s:&mut Self,_:&wp_presentation_feedback::WpPresentationFeedback,
+        event:wp_presentation_feedback::Event,ticket:&ManagedHudFeedback,_:&Connection,_:&QueueHandle<Self>) {
+        if s.phase!=WorkerPhase::Active || s.closed || s.surface_epoch!=ticket.surface
+            || s.input_epoch!=ticket.input || s.output_epoch!=ticket.output
+            || s.placement_outputs.len()!=1 || s.entered_output_name().is_none()
+            || ticket.draw.key.output_generation!=ticket.output {return;}
+        match event {
+            wp_presentation_feedback::Event::SyncOutput{output} => {
+                let exact=s.placement_outputs.iter().any(|o|o.entered && o.output.id()==output.id());
+                if exact {ticket.synced.store(true,Ordering::Release);}
+                else {ticket.invalid.store(true,Ordering::Release);}
+            }
+            wp_presentation_feedback::Event::Presented{..} if ticket.synced.load(Ordering::Acquire)
+                && !ticket.invalid.load(Ordering::Acquire) =>
+                s.send(Message::ManagedHudPresented(ticket.draw)),
+            _=>{}
         }
     }
 }
@@ -638,7 +715,8 @@ fn worker(
     let q = queue.handle();
     let floating = keyboard.as_ref().and_then(|request| request.floating.as_ref())
         .filter(|req| target.as_ref().is_some_and(|t| t.can_locate_floating(req.pid)));
-    state.watch_outputs = floating.is_some();
+    state.watch_outputs = floating.is_some() || passive;
+    state.watch_managed_output=passive;
     if state.watch_outputs {
         // Observe output enter/leave and later hotplug without changing surface placement.
         let outputs = globals.contents().with_list(|list| list.iter().filter(|g| g.interface == "wl_output")
@@ -657,6 +735,7 @@ fn worker(
         let return_layer = (!passive).then(crate::odin_sway::nested::Layer::enter).flatten();
         state.phase = WorkerPhase::Active;
         state.surface_epoch = state.surface_epoch.wrapping_add(1);
+        state.input_epoch=0;
         state.first_menu_callback = namespace == "aurora-game-menu"
             && crate::odin_session::is_drm_session();
         state.menu_keyboard_entered.set(false);
@@ -672,6 +751,7 @@ fn worker(
         let mut placement = floating.cloned().map(FloatingRefresh::new);
         let mut placement_epoch = state.output_epoch;
         for output in &mut state.placement_outputs { output.entered = false; }
+        if passive {state.report_output();}
         // This controls geometry polling only. Commits retain their independent
         // peer/field/focus verification and protected-input checks.
         let xwayland = target.as_ref().is_some_and(Guard::floating_is_xwayland);
@@ -907,7 +987,7 @@ fn worker(
                         && (!floating_configured
                             || frame.floating_placement != placement.as_ref().and_then(|p| p.current));
                     // Return the slot without registering a callback or mapping a stale buffer.
-                    if frame.layout_size != size || stale_placement {
+                    if frame.input_epoch!=state.input_epoch || frame.layout_size != size || stale_placement {
                         renderer.as_mut().unwrap().update_textures_only(frame);
                         if state.trace { eprintln!("aurora-layer-step: skip"); }
                         state.send(Message::Redraw);
@@ -962,6 +1042,18 @@ fn worker(
                             presentation.get_or_insert_with(|| globals.bind(&q, 1..=1, ()).ok());
                         if let Some(p) = feedback {
                             p.feedback(&surface, &q, label);
+                        }
+                    }
+                    if let Some(draw)=frame.managed_hud.filter(|d|d.sequence!=0)
+                        && passive && draw.key.output_generation==state.output_epoch
+                        && state.placement_outputs.len()==1 && state.entered_output_name().is_some()
+                    {
+                        let feedback=presentation.get_or_insert_with(||globals.bind(&q,1..=1,()).ok());
+                        if let Some(p)=feedback {
+                            p.feedback(&surface,&q,ManagedHudFeedback {
+                                draw,surface:state.surface_epoch,input:state.input_epoch,
+                                output:state.output_epoch,synced:AtomicBool::new(false),invalid:AtomicBool::new(false),
+                            });
                         }
                     }
                     if state.trace { eprintln!("aurora-layer-step: paint"); }

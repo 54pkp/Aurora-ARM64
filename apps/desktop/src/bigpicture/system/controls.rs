@@ -1,6 +1,6 @@
 //! Odin system controls. Only the worker is allowed to touch an audio or
 //! backlight backend. Cached requests are explicitly marked as unconfirmed.
-use super::super::quick_access::app_volume_target::{Intent, Publication, StreamBackend};
+use super::super::quick_access::app_volume_target::{AudioScope, Intent, Publication, StreamBackend};
 use super::audio_mixer::{
     self, AppAudioStream, AudioDeviceKind, AudioOutputDevice, AudioPrefsCache, AudioUiPrefs,
     BluetoothAudioCardInfo, HeadphoneUnplugGuard,
@@ -229,6 +229,7 @@ pub struct Controls {
     pub app_streams: Vec<AppAudioStream>,
     pub(in crate::bigpicture) app_stream_backend: Option<StreamBackend>,
     pub mic_source_id: Option<String>,
+    pub(in crate::bigpicture) mic_endpoint: Option<Target>,
     pub mic_volume_pct: Option<u8>,
     pub mic_muted: Option<bool>,
     pub pending_mixer: bool,
@@ -245,6 +246,23 @@ pub struct Controls {
 }
 
 impl Controls {
+    /// The master slider may capture this exact output on press. Alias or
+    /// unavailable publications are never a writable drag destination.
+    pub(in crate::bigpicture) fn qam_audio_endpoint(&self) -> Option<&Target> {
+        if self.unavailable || self.loading || self.switching {
+            return None;
+        }
+        self.current.as_ref().map(|output| &output.target)
+    }
+
+    /// Gain/mute gestures cannot adopt a default alias or stale source label.
+    pub(in crate::bigpicture) fn qam_microphone_target(&self) -> Option<&Target> {
+        if self.unavailable || self.loading || self.switching {
+            return None;
+        }
+        self.mic_endpoint.as_ref()
+    }
+
     /// This is distinct from the legacy AP picker/detail cache. A current
     /// connected receipt and non-busy controls are required for publication.
     pub(crate) fn wifi_network_details(&self) -> Option<&WifiNetworkDetails> {
@@ -390,10 +408,6 @@ enum MixerRequest {
         intent: Intent,
         max_safe_volume_pct: u8,
     },
-    StreamMute {
-        stream_id: String,
-        muted: bool,
-    },
     MicMute {
         target: Target,
         muted: bool,
@@ -508,9 +522,6 @@ trait Backend {
         _max_safe_volume_pct: u8,
         _fresh: &dyn Fn() -> bool,
     ) -> bool {
-        false
-    }
-    fn set_stream_mute(&mut self, _stream_id: &str, _muted: bool) -> bool {
         false
     }
     fn set_mic_mute(&mut self, _target: &Target, _muted: bool, _fresh: &dyn Fn() -> bool) -> bool {
@@ -1346,9 +1357,6 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
                     backend.begin(deadline.min(Instant::now() + Duration::from_millis(900)));
                     backend.set_qam_stream_volume(intent, *max_safe_volume_pct, &fresh)
                 }
-                MixerRequest::StreamMute { stream_id, muted } => {
-                    backend.set_stream_mute(stream_id, *muted)
-                }
                 MixerRequest::MicMute { target, muted } => {
                     backend.begin(deadline.min(Instant::now() + Duration::from_millis(900)));
                     backend.set_mic_mute(target, *muted, &fresh)
@@ -1434,6 +1442,7 @@ struct State {
     eager_light_at: Option<Instant>,
     radios_at: Option<Instant>,
     mixer_at: Option<Instant>,
+    qam_audio_owner: Option<(AudioScope, Arc<std::sync::atomic::AtomicBool>)>,
     network_details_at: Option<Instant>,
     unplug_guard: HeadphoneUnplugGuard,
     audio_prefs_cache: Option<AudioPrefsCache>,
@@ -1879,6 +1888,7 @@ impl State {
             state.app_streams = m.streams.clone();
             state.app_stream_backend = m.stream_backend;
             state.mic_source_id = m.mic_source_id.clone();
+            state.mic_endpoint = m.mic_target.clone();
             state.mic_volume_pct = m.mic_volume_pct;
             state.mic_muted = m.mic_muted;
             state.bt_audio_cards = m.bt_audio_cards.clone();
@@ -2351,7 +2361,22 @@ impl SystemMonitor {
         });
     }
 
-    pub(in crate::bigpicture) fn set_qam_stream_volume(&mut self, intent: Intent, ctx: &egui::Context) -> bool {
+    pub(in crate::bigpicture) fn publish_qam_audio_scope(&mut self, owner: Option<AudioScope>) {
+        let mut shared = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if owner == shared.qam_audio_owner.as_ref().map(|(scope, _)| *scope) {
+            return;
+        }
+        if let Some((_, lease)) = shared.qam_audio_owner.take() {
+            lease.store(false, std::sync::atomic::Ordering::Release);
+        }
+        shared.qam_audio_owner = owner.map(|scope| {
+            (scope, Arc::new(std::sync::atomic::AtomicBool::new(true)))
+        });
+    }
+
+    // Both gain and mute reach the same identity-bound worker. A numeric ID
+    // alone cannot enqueue either operation.
+    pub(in crate::bigpicture) fn set_qam_stream_volume(&mut self, mut intent: Intent, ctx: &egui::Context) -> bool {
         let mut accepted = false;
         self.update(Some(ctx), |s| {
             if s.unavailable || s.switching() || s.active_fast.mixer.is_some() || s.queued.mixer.is_some()
@@ -2361,26 +2386,16 @@ impl SystemMonitor {
             }
             let Some(mixer) = s.report.mixer.as_ref() else { return };
             let Some(backend) = mixer.stream_backend else { return };
-            if intent.authorize(Publication { backend, streams: &mixer.streams }).is_none() {
+            let Some((owner, lease)) = s.qam_audio_owner.as_ref() else { return };
+            if intent.authorize(Publication { backend, owner: Some(*owner), streams: &mixer.streams }).is_none() {
                 return;
             }
+            intent.bind_owner_lease(Arc::clone(lease));
             let max_safe_volume_pct = s.live_audio_prefs().max_safe_volume_pct;
             s.queued.mixer = Some(MixerRequest::QamStreamVolume { intent, max_safe_volume_pct });
             accepted = true;
         });
         accepted
-    }
-
-    pub fn set_stream_mute(&mut self, stream_id: &str, muted: bool, ctx: &egui::Context) {
-        let stream_id = stream_id.to_owned();
-        self.update(Some(ctx), |s| {
-            if let Some(mixer) = s.report.mixer.as_mut()
-                && let Some(stream) = mixer.streams.iter_mut().find(|st| st.stream_id == stream_id)
-            {
-                stream.muted = muted;
-            }
-            s.queued.mixer = Some(MixerRequest::StreamMute { stream_id, muted });
-        });
     }
 
     pub fn set_mic_mute(&mut self, source_id: &str, muted: bool, ctx: &egui::Context) {
@@ -2393,6 +2408,29 @@ impl SystemMonitor {
                 s.queued.mixer = Some(MixerRequest::MicMute { target, muted });
             }
         });
+    }
+
+    pub(in crate::bigpicture) fn set_qam_mic_gain(
+        &mut self, expected: &Target, source_id: &str, volume_pct: u8, ctx: &egui::Context,
+    ) -> bool {
+        let mut accepted = false;
+        self.update(Some(ctx), |s| {
+            if s.switching() || s.active_fast.mixer.is_some() || s.queued.mixer.is_some()
+                || s.mixer_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(6)) {
+                return;
+            }
+            if let Some(mixer) = s.report.mixer.as_ref()
+                && mixer.mic_source_id.as_deref() == Some(source_id)
+                && mixer.mic_target.as_ref() == Some(expected)
+            {
+                s.queued.mixer = Some(MixerRequest::MicGain {
+                    target: expected.clone(),
+                    volume_pct: volume_pct.min(super::audio_mixer::MAX_VOLUME_PCT),
+                });
+                accepted = true;
+            }
+        });
+        accepted
     }
 
     pub fn set_mic_gain(&mut self, source_id: &str, volume_pct: u8, ctx: &egui::Context) {
