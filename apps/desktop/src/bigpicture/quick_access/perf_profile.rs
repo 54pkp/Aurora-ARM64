@@ -64,6 +64,7 @@ const FPS_TOGGLE_ICON: &str = icons::CHART_BAR;
 const TEARING_ICON: &str = icons::SWAP;
 const HALF_RATE_ICON: &str = icons::GRID;
 const GPU_CLOCK_ICON: &str = icons::CLOCK;
+const TDP_ICON: &str = icons::FIRE;
 
 fn telemetry_quantity(value: impl std::fmt::Display, unit: &str) -> String {
     format!("{value}\u{00A0}{unit}")
@@ -1700,7 +1701,7 @@ fn unread_steam_profile(rows: &mut DrawerRows<'_>, has_app: bool, basic: bool,
         disabled_native_toggle(rows, icon, label, None, reason.label());
     }
     if native_system_power {
-        rows.note(native_tdp_note(false));
+        native_tdp_controls(rows, false);
     }
     disabled_native_toggle(rows, GPU_CLOCK_ICON, t!("Manual GPU clock"), None, reason.label());
     qa_disabled_perf_choice(rows, icons::MONITOR, t!("Refresh rate"), reason);
@@ -1740,6 +1741,42 @@ fn unavailable_half_rate_reason(native_build: bool, running: Option<AppId>,
     }
 }
 
+// The conditional group belongs to the native Odin advanced page, between
+// Half-rate shading and Manual GPU. An unverified System limit has no value
+// or set/release authority: paint the real switch outline and an empty rail,
+// not an Off toggle, invented watt range, or a thumb at the minimum.
+fn native_tdp_controls(rows: &mut DrawerRows<'_>, profile_available: bool) {
+    use super::super::steam_skin::{SpMetrics, SpPalette};
+    use super::super::steam_ui::primitives::compute_sp_slider_geometry;
+
+    disabled_native_toggle(rows, TDP_ICON, "TDP", None, native_tdp_note(profile_available));
+
+    // Match a standard no-tick QAM slider's field and rail geometry. The
+    // ordinary value painter always adds a thumb, even at fraction 0; here
+    // only its value-independent track is appropriate. No input target,
+    // retained selection, or action survives a missing readback/provider.
+    let rect = super::steam_qam_field_rect(rows, 64.0);
+    let clip = rect.intersect(rows.clip).intersect(rows.ui.clip_rect());
+    if !clip.is_positive() { return; }
+    let s = rows.s;
+    let pad = (16.0 * s).min(rect.width() * 0.16);
+    let slider_s = s.max((rect.width() / 300.0).min(s * 1.3).min(4.0));
+    let h = (SpMetrics::SLIDER_TRACK_HEIGHT * slider_s).max(4.0);
+    let extent = (SpMetrics::SLIDER_HANDLE_DIAMETER * 0.5 + SpMetrics::SLIDER_FOCUS_HALO_PX) * slider_s;
+    let y = rect.bottom() - (18.0 * s).max(extent);
+    let bar = egui::Rect::from_min_size(pos2(rect.left() + pad, y - h * 0.5),
+        vec2((rect.width() - 2.0 * pad).max(1.0), h));
+    let geometry = compute_sp_slider_geometry(bar, 0.0, slider_s);
+    let mut painter = rows.ui.painter().with_clip_rect(clip.intersect(rows.ui.painter().clip_rect()));
+    painter.set_opacity(rows.ui.opacity() * 0.55);
+    paint::line(&painter, pos2(rect.left() + pad, rect.top() + 20.0 * s),
+        Align2::LEFT_CENTER, t!("Power limit"), w::font_semibold(16.0 * s),
+        SteamSkinPalette::steam_deck_dark().text_primary, bar.width());
+    if geometry.track.is_positive() {
+        painter.rect_filled(geometry.track, paint::radius(geometry.track_radius), SpPalette::SLIDER_TRACK_UNFILLED);
+    }
+}
+
 fn native_tdp_note(profile_available: bool) -> &'static str {
     use armada_power::managed_limit::{power_limit_readout, PowerDomain, PowerLimitAvailability};
     // An Odin system power limit is independent of GPU mode, battery draw,
@@ -1748,7 +1785,7 @@ fn native_tdp_note(profile_available: bool) -> &'static str {
         PowerLimitAvailability::NoVerifiedProvider if profile_available =>
             t!("Power limit unavailable. Try a performance profile instead."),
         PowerLimitAvailability::NoVerifiedProvider =>
-            t!("System power limit unavailable"),
+            t!("No verified power-limit provider"),
     }
 }
 
@@ -3675,10 +3712,7 @@ impl Panel {
                     && !self.armada.apply_busy.load(Ordering::Acquire)
                     && sample.and_then(ArmadaSample::preset).is_some();
                 if native_system_power {
-                    // Steam's conditional power-limit group belongs here,
-                    // before Manual GPU. Odin does not attest a limit provider,
-                    // so keep the native extension's status but no fake switch.
-                    rows.note(native_tdp_note(profile_available));
+                    native_tdp_controls(rows, profile_available);
                 }
                 let observed_gpu = gpu_sample(sample.map(|sample| &sample.telemetry));
                 let capability = sample.and_then(|sample| sample.telemetry.gpu_capability.clone());
@@ -7510,7 +7544,7 @@ mod tests {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
-        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 1250.0));
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 1450.0));
         let theme = ui::Theme::daylight();
         use super::super::PerfUnavailableReason as Reason;
         for (reason, native_power) in [(Reason::ProfileLoading, false), (Reason::Unknown, true)] {
@@ -7527,7 +7561,7 @@ mod tests {
                 assert!(rows.y > 780.0, "real control shapes must not collapse into one note");
                 for key in ["perf-profile-overlay", "perf-profile-per-game", "perf-armada-profile",
                     "perf-profile-fps-limit", "perf-profile-fps-disabled", "perf-profile-tearing",
-                    "perf-manual-gpu", "perf-profile-scaling-mode", "perf-profile-reset"] {
+                    "perf-tdp-limit", "perf-tdp-watts", "perf-manual-gpu", "perf-profile-scaling-mode", "perf-profile-reset"] {
                     assert!(!rows.focus.exists(qa_id(key)), "{key} registered while the store was unread");
                 }
             });
@@ -7541,18 +7575,60 @@ mod tests {
             }
             let mut controls = vec![t!("Disable Frame Limit"), t!("Allow tearing"),
                 t!("Half-rate shading")];
-            if native_power { controls.push(native_tdp_note(false)); }
+            if native_power { controls.extend(["TDP", native_tdp_note(false), t!("Power limit")]); }
             controls.extend([t!("Manual GPU clock"), t!("Refresh rate")]);
             for pair in controls.windows(2) {
                 assert!(y(pair[0]).expect(pair[0]) < y(pair[1]).expect(pair[1]), "reordered: {pair:?}");
             }
             assert_eq!(y(native_tdp_note(false)).is_some(), native_power);
-            assert!(y("TDP").is_none(), "a missing power-limit provider never paints a disabled switch");
+            assert_eq!(y("TDP").is_some(), native_power);
+            assert_eq!(y(t!("Power limit")).is_some(), native_power);
+            assert_eq!(y(TDP_ICON).is_some(), native_power);
             let glyphs = [FPS_TOGGLE_ICON, TEARING_ICON, HALF_RATE_ICON, GPU_CLOCK_ICON];
             for (i, glyph) in glyphs.iter().enumerate() {
                 assert!(!glyphs[..i].contains(glyph), "repeated performance glyph");
                 assert!(y(glyph).is_some(), "performance glyph not painted");
             }
+        }
+    }
+
+    #[test]
+    fn w43_unverified_tdp_has_one_empty_rail_no_knob_or_mutation_target() {
+        use crate::bigpicture::focus::{Focus, Place};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let theme = ui::Theme::daylight();
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(650.0, 420.0));
+        for (scale, profile_available) in [(1.0, false), (1.5, true)] {
+            let mut end = 0.0;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut focus = Focus::default();
+                focus.begin(ui, None, true);
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: egui::Rangef::new(40.0, 540.0), y: 20.0, s: scale, active: true,
+                    place: Place::Page, open_style: true };
+                native_tdp_controls(&mut rows, profile_available);
+                end = rows.y;
+                for item in ["perf-tdp-limit", "perf-tdp-watts"] {
+                    assert!(!rows.focus.exists(qa_id(item)));
+                }
+            });
+            out.textures_delta.clear();
+            let slider_top = end - 64.0 * scale;
+            let rails: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.center().y > slider_top && r.rect.width() > 5.0 * r.rect.height() => Some(r.rect),
+                _ => None,
+            }).collect();
+            assert_eq!(rails.len(), 1, "only the unfilled rail belongs to the slider");
+            assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Circle(c) if rails[0].expand(2.0 * scale).contains(c.center))));
+            let captions: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()), _ => None,
+            }).collect();
+            assert!(captions.contains(&"TDP") && captions.contains(&t!("Power limit")));
+            assert!(captions.contains(&native_tdp_note(profile_available)));
+            assert!(!captions.iter().any(|c| *c == t!("Off") || c.chars().any(|v| v.is_ascii_digit())),
+                "absent authority cannot paint an off, measured or permitted wattage");
         }
     }
 
@@ -7567,7 +7643,7 @@ mod tests {
         let power = power_limit_readout(PowerDomain::System);
         assert_eq!(power.availability, PowerLimitAvailability::NoVerifiedProvider);
         assert_eq!((power.writable, power.readback_mw, power.legal_range_mw), (false, None, None));
-        assert_eq!(native_tdp_note(false), t!("System power limit unavailable"));
+        assert_eq!(native_tdp_note(false), t!("No verified power-limit provider"));
         assert_eq!(native_tdp_note(true), t!("Power limit unavailable. Try a performance profile instead."));
     }
 
