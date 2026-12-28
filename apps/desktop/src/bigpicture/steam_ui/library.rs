@@ -4892,8 +4892,9 @@ fn draw_sort_choice(
 }
 
 fn sort_menu_viewport(bounds: Rect, screen: Rect, s: f32) -> (Rect, f32) {
-    // Measured official card at x=695..1226, y=105..1001. A narrow viewport
-    // still gets a full-size (scrollable) row rather than shrinking the text.
+    // Accessible/compact fallback keeps its larger labels and full row
+    // height. Include Cancel in the same content extent rather than cropping
+    // the card to just the ten options.
     let inset = (12.0 * s).min(bounds.width() * 0.05);
     let width = (screen.width() * (532.0 / 1920.0)).max(220.0 * s)
         .min(bounds.width() - 2.0 * inset);
@@ -4904,15 +4905,13 @@ fn sort_menu_viewport(bounds: Rect, screen: Rect, s: f32) -> (Rect, f32) {
     let row = paint::row_height(50.5, s);
     let available = bounds.bottom() - top;
     let fit = available / rows;
-    // A 1px-ish per-row correction on the 1920x1080 reference avoids a
-    // needless scrollbar caused by clipping only the last row's blank pad.
-    // A genuinely short viewport still scrolls with full-sized targets.
     let row = if fit < row && fit >= paint::MIN_HIT_TARGET_PX && row - fit <= 0.9 * s {
         fit
     } else {
         row
     };
-    let height = (row * rows).min(available);
+    let content = row * rows + paint::row_height(44.0, s) + (2.0 * s).max(1.0);
+    let height = content.min(available);
     (Rect::from_min_size(pos2(bounds.center().x - width * 0.5, top), vec2(width, height)), row)
 }
 
@@ -4930,11 +4929,15 @@ pub(super) fn w201_sort_chrome_unit(ui: &Ui, full: Rect, s: f32) -> Option<f32> 
     sort_picker_reference(bounds, screen, s, ui.ctx().pixels_per_point()).map(|r| r.unit)
 }
 
-// Reference values are physical pixels of the o-35 1920x1080 sample.
-// Use viewport units, not a fixed screen/DPI or the runtime artwork.
-const SORT_PICKER_REFERENCE_PITCH: f32 = 91.2;
-const W201_SORT_RASTER_PITCH: f32 = 547.0 / 6.0;
-const SORT_PICKER_REFERENCE_FIRST_BASELINE: f32 = 56.0;
+// Current official library.sort-open.default: 280×48 CSS option cells,
+// 2 CSS separator, 11 rows including Cancel, 16 CSS text. Calibrate design
+// units at 1.42; scale for viewport/DPI and respect accessible enlargement.
+const SORT_PICKER_REFERENCE_WIDTH: f32 = 280.0 * 1.42;
+const SORT_PICKER_REFERENCE_PITCH: f32 = 48.0 * 1.42;
+const SORT_PICKER_REFERENCE_SEPARATOR: f32 = 2.0 * 1.42;
+const W201_SORT_RASTER_PITCH: f32 = SORT_PICKER_REFERENCE_PITCH;
+const SORT_PICKER_REFERENCE_FIRST_BASELINE: f32 = 42.0;
+const SORT_PICKER_REFERENCE_TEXT_FACTOR: f32 = (16.0 * 1.42) / 30.4;
 
 #[derive(Clone, Copy)]
 struct SortPickerReference {
@@ -4947,6 +4950,12 @@ struct SortPickerReference {
 impl SortPickerReference {
     fn snap(self, value: f32) -> f32 {
         (value * self.pixels_per_point).round() / self.pixels_per_point
+    }
+
+    fn content_height(self) -> f32 {
+        let nominal = self.row_h * (SORT_MENU_ENTRIES.len() as f32 + 1.0)
+            + SORT_PICKER_REFERENCE_SEPARATOR * self.unit;
+        (nominal * self.pixels_per_point).floor() / self.pixels_per_point
     }
 }
 
@@ -4961,15 +4970,22 @@ fn sort_picker_reference(bounds: Rect, screen: Rect, s: f32, ppp: f32) -> Option
         return None;
     }
     let inset = (12.0*s).min(bounds.width()*0.05);
-    let width = (532.0*unit).min(bounds.width()-2.0*inset);
+    let width = (SORT_PICKER_REFERENCE_WIDTH * unit).min(bounds.width()-2.0*inset);
     if width < 160.0*s { return None; }
     let head = (screen.top() + chrome::header_height(screen,s)).max(bounds.top());
-    let top = head + (33.0*unit).min(bounds.height()*0.05);
-    let y2 = (top + 897.0*unit).min(bounds.bottom());
-    if y2 - top < row_h { return None; }
+    let available = bounds.bottom() - head;
+    if available < row_h { return None; }
+    let nominal = row_h * (SORT_MENU_ENTRIES.len() as f32 + 1.0)
+        + SORT_PICKER_REFERENCE_SEPARATOR * unit;
+    // Floor the content extent to a physical edge once. The visible card,
+    // scroll extent and trailing Cancel use this exact same measurement.
+    let content_height = (nominal * ppp).floor() / ppp;
+    let height = content_height.min(available);
+    let top = ((head + bounds.bottom()) * 0.5 - height * 0.5 - 19.0 * unit)
+        .clamp(head, (bounds.bottom() - height).max(head));
     let x1 = (bounds.center().x - width/2.0 + unit).clamp(bounds.left(),bounds.right()-width);
     let physical = |p: Pos2| pos2((p.x*ppp).round()/ppp, (p.y*ppp).round()/ppp);
-    let card = Rect::from_min_max(physical(pos2(x1,top)),physical(pos2(x1+width,y2))).intersect(bounds);
+    let card = Rect::from_min_max(physical(pos2(x1,top)),physical(pos2(x1+width,top+height))).intersect(bounds);
     card.is_positive().then_some(SortPickerReference { card, row_h, unit, pixels_per_point: ppp })
 }
 
@@ -4983,9 +4999,9 @@ impl SortPickerRow {
     fn new(viewport: Rect, index: usize, row_h: f32, scroll: f32, reference: Option<SortPickerReference>) -> Self {
         let top = viewport.top() + index as f32 * row_h - scroll;
         let rect = if let Some(r) = reference {
-            // W13a official F4 focuses 0..6 start at 105,196,287,378,469,560,652.
-            // The paint/hit boundary floors a fractional CSS edge; the text
-            // baseline still uses the unsnapped nominal pitch measured earlier.
+            // Current official option edges share the 48 CSS pitch. Floor
+            // each physical boundary once for both the paint and hit rect,
+            // while the text baseline uses the unsnapped nominal position.
             let pitch = row_h * (W201_SORT_RASTER_PITCH / SORT_PICKER_REFERENCE_PITCH);
             let edge = |i: usize| {
                 let physical = (viewport.top() - scroll + i as f32 * pitch) * r.pixels_per_point;
@@ -5097,7 +5113,7 @@ impl SortPickerReferenceLabel {
     }
 
     fn baseline(self, r: SortPickerReference, row: SortPickerRow) -> f32 {
-        let correction = if self == Self::FriendsHan { -0.4 } else { 0.0 };
+        let correction = if self == Self::FriendsHan { -0.4 * SORT_PICKER_REFERENCE_TEXT_FACTOR } else { 0.0 };
         r.snap(row.ideal_top + (SORT_PICKER_REFERENCE_FIRST_BASELINE + correction) * r.unit)
     }
 
@@ -5168,9 +5184,10 @@ struct SortPickerText {
 impl SortPickerText {
     fn new(s: f32, high_contrast: bool, reference: Option<SortPickerReference>) -> Self {
         Self {
-            side: reference.map_or(15.0 * s, |r| 26.1 * r.unit),
-            size: reference.map_or(if high_contrast { 18.0 * s } else { 17.0 * s }, |r| 30.5 * r.unit),
-            lift: reference.map_or(0.0, |r| -1.5 * r.unit),
+            side: reference.map_or(15.0 * s, |r| 14.0 * 1.42 * r.unit),
+            size: reference.map_or(if high_contrast { 18.0 * s } else { 17.0 * s },
+                |r| 30.5 * SORT_PICKER_REFERENCE_TEXT_FACTOR * r.unit),
+            lift: reference.map_or(0.0, |r| -1.5 * SORT_PICKER_REFERENCE_TEXT_FACTOR * r.unit),
             badge_size: 13.0 * s,
             badge_gap: 10.0 * s,
             high_contrast,
@@ -5195,7 +5212,7 @@ impl SortPickerText {
         });
         let mut job = if let Some((r, style)) = reference {
             let mut job = LayoutJob::default();
-            style.append(p, &mut job, label, ink, r.unit, !self.high_contrast);
+            style.append(p, &mut job, label, ink, r.unit * SORT_PICKER_REFERENCE_TEXT_FACTOR, !self.high_contrast);
             job.wrap.max_width = available;
             job
         } else {
@@ -5472,7 +5489,10 @@ fn draw_sort_picker(
     };
     let (mut card, row_h) = if let Some(r) = reference { (r.card, r.row_h) }
         else { sort_menu_viewport(bounds, screen, s) };
-    let cancel_h = paint::row_height(44.0, s);
+    let cancel_h = reference.map_or_else(|| paint::row_height(44.0, s), |r| r.row_h);
+    let separator = if game_sort {
+        reference.map_or((2.0 * s).max(1.0), |r| SORT_PICKER_REFERENCE_SEPARATOR * r.unit)
+    } else { 0.0 };
     if !game_sort {
         // The shorter list uses the ordinary shell and scrolling controls,
         // never the ten-row game picker's reference artwork/geometry.
@@ -5506,7 +5526,7 @@ fn draw_sort_picker(
     } else {
         content_rows
     };
-    let height = rows_height + cancel_h;
+    let height = reference.map_or(rows_height + separator + cancel_h, SortPickerReference::content_height);
     let old_touch = state.w08_touch.contact.as_ref().map(|c| (c.device, c.id));
     let touch = if state.w08_controls { state.w08_touch.read(ui, list) } else { W08TouchSample::default() };
     touch.apply(&mut state.scroll);
@@ -5581,8 +5601,10 @@ fn draw_sort_picker(
     // At the end of the scroll use the exact clip edge, avoiding a rounding
     // gap that could make a fully revealed row fail containment indefinitely.
     let cancel_bottom = viewport.bottom() + ((height - viewport.height()) - painted_pos);
+    let cancel_bottom = reference.map_or(cancel_bottom, |r| r.snap(cancel_bottom));
+    let cancel_top = reference.map_or(cancel_bottom - cancel_h, |r| r.snap(cancel_bottom - cancel_h));
     let cancel_rect = Rect::from_min_max(
-        pos2(viewport.left(), cancel_bottom - cancel_h),
+        pos2(viewport.left(), cancel_top),
         pos2(viewport.right(), cancel_bottom),
     );
     let controller_confirm = controller_target == Some(cancel_id);
@@ -5600,10 +5622,35 @@ fn draw_sort_picker(
         let row = SortPickerRow::new(list, i, row_h, painted_pos, reference);
         attempt = attempt.or(draw_sort_picker_row(&body, &mut state.focus, entry, row, list, current, text));
     }
-    let cancel = primitives::sp_button(
-        &body, &mut state.focus, cancel_id, cancel_rect, viewport,
-        None, t!("Cancel"), SpButtonKind::Neutral, None, s,
-    );
+    if game_sort && let Some(i) = entries.len().checked_sub(1) {
+        let last = SortPickerRow::new(list, i, row_h, painted_pos, reference).rect;
+        let gap = Rect::from_min_max(pos2(viewport.left(), last.bottom()), pos2(viewport.right(), cancel_rect.top()));
+        if gap.is_positive() {
+            body.painter().with_clip_rect(viewport).rect_filled(gap, CornerRadius::ZERO, Color32::BLACK);
+        }
+    }
+    let cancel = if reference.is_some() {
+        let hit = state.focus.item(&body, cancel_id, cancel_rect, viewport, Place::Page);
+        let p = body.painter().with_clip_rect(cancel_rect.intersect(viewport));
+        let ink = if hit.focused {
+            state.focus.hide_ring();
+            p.rect_filled(cancel_rect, CornerRadius::ZERO, SpPalette::HIGH_EMPHASIS);
+            SpPalette::FOCUS_INK
+        } else { SpPalette::GREYNEUTRAL_12 };
+        if let Some(response) = &hit.response {
+            let _ = response.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, body.is_enabled(), t!("Cancel")));
+        }
+        paint::line(&p, cancel_rect.left_center() + vec2(text.side, text.lift),
+            Align2::LEFT_CENTER, t!("Cancel"), w::font(text.size), ink,
+            (cancel_rect.width() - 2.0 * text.side).max(1.0));
+        hit
+    } else {
+        primitives::sp_button(
+            &body, &mut state.focus, cancel_id, cancel_rect, viewport,
+            None, t!("Cancel"), SpButtonKind::Neutral, None, s,
+        )
+    };
     let cancel_touch = cancel.response.as_ref().is_some_and(|r| r.clicked());
     state.focus.end(&[active_id], active_id);
     // Do not launch a second focus-follow scroll when a pointer just
@@ -5638,7 +5685,7 @@ fn draw_sort_picker(
             return (None, true);
         }
         // An offscreen/newly revealed row consumes this press, never queues it.
-        state.scroll.reveal(rows_height, height, viewport.height(), 0.0);
+        state.scroll.reveal(height - cancel_h, height, viewport.height(), 0.0);
         state.scroll.clamp(height, viewport.height());
         state.sort_cancel_pointer = None;
         if state.scroll.pos != state.scroll.target {
@@ -9861,7 +9908,7 @@ mod tests {
         for (u, ppp) in [(1.0, 1.0), (0.5, 2.0)] {
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0*u, 1008.0*u));
             let r = sort_picker_reference(screen, screen, 1.8*u, ppp).unwrap();
-            let edges = [105.,196.,287.,378.,469.,560.,652.,743.];
+            let edges = [145.,213.,281.,349.,417.,485.,553.,622.];
             for i in 0..7 {
                 let row = SortPickerRow::new(r.card, i, r.row_h, 0., Some(r));
                 assert_eq!((row.rect.top()*ppp, row.rect.bottom()*ppp), (edges[i], edges[i+1]));
@@ -9886,7 +9933,7 @@ mod tests {
                 assert_eq!(w201_sort_chrome_unit(ui, full, 1.8).is_some(), actual == Some(false));
                 assert_eq!(draw_sort_menu(&mut state,ui,drawer,1.8,LibrarySortMode::Title,true), (None,false));
                 let r = state.focus.focused().unwrap().0;
-                assert_eq!(r.left()==695. && r.top()==105., actual==Some(false));
+                assert_eq!(r.left()==762. && r.top()==145., actual==Some(false));
             }); out.textures_delta.clear();
         }
     }
@@ -10081,8 +10128,9 @@ mod tests {
         };
         let wide = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let r = candidate(wide, 1.8, 1.0, wide).unwrap();
-        assert_eq!(r.card, Rect::from_min_max(pos2(695.0, 105.0), pos2(1227.0, 1002.0)));
-        assert!((r.row_h - 91.2).abs() < 0.001);
+        assert_eq!(r.card, Rect::from_min_max(pos2(762.0, 145.0), pos2(1160.0, 897.0)));
+        assert!((r.row_h - 68.16).abs() < 0.001);
+        assert_eq!(r.card.height(), r.content_height());
         let scaled = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let r2 = candidate(scaled, 1.2, 1.5, scaled).unwrap();
         assert!((r2.card.left() * 1.5 - r.card.left()).abs() < 0.01);
@@ -10102,7 +10150,7 @@ mod tests {
     fn w33_sort_picker_reference_draws_flat_card_and_applies_normal_ink_only() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let drawer = Rect::from_min_max(screen.min, pos2(1920.0, 1008.0));
-        let card = Rect::from_min_max(pos2(695.0, 105.0), pos2(1227.0, 1002.0));
+        let card = Rect::from_min_max(pos2(762.0, 145.0), pos2(1160.0, 897.0));
         for high in [false, true] {
             let ctx = egui::Context::default();
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high));
@@ -10122,12 +10170,16 @@ mod tests {
                 if r.rect == card && r.fill == SpPalette::GREYNEUTRAL_6)), !high);
             if !high {
                 assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
-                    if r.rect == Rect::from_min_max(pos2(695.0, 105.0), pos2(1227.0, 196.0))
+                    if r.rect == Rect::from_min_max(pos2(762.0, 145.0), pos2(1160.0, 213.0))
                         && r.fill == SpPalette::HIGH_EMPHASIS)));
                 assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
                     if r.fill == Color32::from_black_alpha(217))));
-                // All ten targets now scroll so even the last row can be fully focused.
-                assert_eq!(state.scroll.pos, 0.0);
+                // Current standard reference fits every choice plus Cancel
+                // and its disjoint separator without a hidden eleventh row.
+                assert_eq!((state.scroll.pos, state.scroll.target), (0.0, 0.0));
+                assert!(card.contains_rect(state.sort_cancel_painted.expect("visible Cancel").0));
+                assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+                    if r.fill == Color32::BLACK && r.rect.top() == 826.0 && r.rect.bottom() == 829.0)));
             }
             let sizes = |shape: &Shape, label| match shape {
                 Shape::Text(t) if t.galley.text() == label => Some(t.galley.job.sections[0].format.font_id.size),
@@ -10135,9 +10187,55 @@ mod tests {
             };
             let labels: Vec<_> = shapes.iter().filter_map(|s| sizes(s, SortMenuEntry::Mode(LibrarySortMode::Title).label())).collect();
             let title_label = SortMenuEntry::Mode(LibrarySortMode::Title).label();
-            let reference_size = if title_label.chars().all(sort_picker_han) { 30.4 } else { 30.5 };
+            let reference_size = (if title_label.chars().all(sort_picker_han) { 30.4 } else { 30.5 })
+                * SORT_PICKER_REFERENCE_TEXT_FACTOR;
             assert_eq!(labels, [if high { 18.0 * 1.8 } else { reference_size }]);
             assert_eq!(shapes.iter().filter_map(|s| sizes(s, t!("Unavailable"))).count(), 0);
+        }
+    }
+
+    #[test]
+    fn w34_current_sort_reference_registers_all_ten_and_cancel_without_scroll_at_standard() {
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let drawer = Rect::from_min_max(full.min, pos2(1920.0, 1008.0));
+        for scale in [1.8, 2.25, 2.7] {
+            let ctx = egui::Context::default();
+            let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                assert_eq!(draw_sort_menu(&mut state, ui, drawer, scale, LibrarySortMode::Title, true), (None, false));
+                let title = ui.ctx().read_response(sort_menu_id(LibrarySortMode::Title)).unwrap().interact_rect;
+                assert!(title.height() >= paint::MIN_HIT_TARGET_PX);
+                assert!(state.focus.exists(w08_sort_cancel_id()));
+                if scale == 1.8 {
+                    let paint = state.sort_choice_painted.as_ref().expect("same complete standard frame");
+                    assert_eq!(paint.rows.len(), 10);
+                    let cancel = state.sort_cancel_painted.expect("Cancel is part of the first visible page").0;
+                    let last = paint.rows.last().unwrap().rect;
+                    assert_eq!(ui.ctx().read_response(w08_sort_cancel_id()).unwrap().interact_rect, cancel);
+                    assert!(paint.scope.clip.contains_rect(cancel) && !last.intersects(cancel));
+                    assert!((cancel.top() - last.bottom() - 2.84).abs() < 1.0);
+                    assert_eq!((state.scroll.pos, state.scroll.target), (0.0, 0.0));
+                } else {
+                    let last = SORT_MENU_ENTRIES.last().unwrap().id();
+                    assert!(state.focus.exists(last), "large layout keeps every keyboard row");
+                    // A wide enlarged card remains scrollable instead of reducing the row or text size.
+                    let expected = SORT_PICKER_REFERENCE_PITCH * scale / 1.8;
+                    assert!(title.height() >= expected - 1.0);
+                }
+            }).textures_delta.clear();
+            if scale == 1.8 {
+                state.focus.current = Some(w08_sort_cancel_id());
+                assert!(!state.handle_press(Press::A, 0.2));
+                ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                    assert_eq!(draw_sort_menu(&mut state, ui, drawer, scale, LibrarySortMode::Title, true), (None, true));
+                }).textures_delta.clear();
+            }
+            // Independent B always closes without returning a sort update.
+            let mut back = LibraryFilterDrawerState::sort_menu(0.0);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                assert_eq!(draw_sort_menu(&mut back, ui, drawer, scale, LibrarySortMode::Title, true), (None, false));
+            }).textures_delta.clear();
+            assert!(back.handle_press(Press::B, 0.3));
         }
     }
 
@@ -10181,12 +10279,12 @@ mod tests {
             let viewport = r.card;
             let first = SortPickerRow::new(viewport, 0, r.row_h, 0.0, Some(r));
             let last = SortPickerRow::new(viewport, 9, r.row_h, 0.0, Some(r));
-            assert_eq!((viewport.left() * ppp, viewport.top() * ppp), (695.0, 105.0));
-            assert_eq!((viewport.right() * ppp, viewport.bottom() * ppp), (1227.0, 1002.0));
-            assert_eq!(first.rect.bottom() * ppp, 196.0);
-            assert_eq!((last.rect.top() * ppp, last.rect.bottom() * ppp), (925.0, 1016.0));
-            assert_eq!(SortPickerReferenceLabel::Han.baseline(r, first) * ppp, 161.0);
-            assert_eq!(SortPickerReferenceLabel::Han.baseline(r, last) * ppp, 982.0);
+            assert_eq!((viewport.left() * ppp, viewport.top() * ppp), (762.0, 145.0));
+            assert_eq!((viewport.right() * ppp, viewport.bottom() * ppp), (1160.0, 897.0));
+            assert_eq!(first.rect.bottom() * ppp, 213.0);
+            assert_eq!((last.rect.top() * ppp, last.rect.bottom() * ppp), (758.0, 826.0));
+            assert_eq!(SortPickerReferenceLabel::Han.baseline(r, first) * ppp, 187.0);
+            assert_eq!(SortPickerReferenceLabel::Han.baseline(r, last) * ppp, 800.0);
             for i in 1..SORT_MENU_ENTRIES.len() {
                 let a = SortPickerRow::new(viewport, i - 1, r.row_h, 0.0, Some(r));
                 let b = SortPickerRow::new(viewport, i, r.row_h, 0.0, Some(r));
@@ -10217,17 +10315,18 @@ mod tests {
             let text = SortPickerText::new(1.8, false, Some(r));
             for (entry, label, size, sections) in cases {
                 let (pos, galley) = text.layout_label(ui.painter(), entry, label, row, 440.0, ink);
-                assert!((pos.x - 721.1).abs() < 0.001);
+                assert!((pos.x - 781.88).abs() < 0.001);
                 assert_eq!(galley.job.text, label);
                 assert!(!galley.elided);
                 assert_eq!(galley.job.sections.len(), sections);
                 let fmt = &galley.job.sections[0].format;
-                assert!((fmt.font_id.size - size).abs() < 0.001);
-                assert_eq!(fmt.font_id, w::font(size));
+                let expected_size = size * SORT_PICKER_REFERENCE_TEXT_FACTOR;
+                assert!((fmt.font_id.size - expected_size).abs() < 0.001);
+                assert_eq!(fmt.font_id, w::font(expected_size));
                 assert_eq!(fmt.color, ink);
                 if sections == 2 {
-                    assert!((fmt.extra_letter_spacing - 0.53).abs() < 0.001);
-                    assert_eq!(galley.job.sections[1].format.font_id, w::font(30.4));
+                    assert!((fmt.extra_letter_spacing - 0.53 * SORT_PICKER_REFERENCE_TEXT_FACTOR).abs() < 0.001);
+                    assert_eq!(galley.job.sections[1].format.font_id, w::font(30.4 * SORT_PICKER_REFERENCE_TEXT_FACTOR));
                 }
             }
             let fallback = SortPickerText::new(1.8, true, None);
@@ -10254,7 +10353,7 @@ mod tests {
             let (_, fallback) = text.layout_label(
                 ui.painter(), SortMenuEntry::Mode(LibrarySortMode::FriendsPlaying), W52_SORT_FRIENDS_LABEL, row, 420.0, ink,
             );
-            assert_eq!(fallback.job.sections[0].format.font_id, w::font(29.4));
+            assert_eq!(fallback.job.sections[0].format.font_id, w::font(29.4 * SORT_PICKER_REFERENCE_TEXT_FACTOR));
             original_families = Some(ui.ctx().fonts(|fonts| fonts.definitions().families.clone()));
             w52_queue_sort_friends_face(ui.ctx());
         });
@@ -10279,7 +10378,7 @@ mod tests {
             assert_eq!(glyphs.job.sections.len(), 1);
             assert!(!glyphs.elided);
             let style = &glyphs.job.sections[0].format;
-            assert_eq!(style.font_id, egui::FontId::new(30.4, family));
+            assert_eq!(style.font_id, egui::FontId::new(30.4 * SORT_PICKER_REFERENCE_TEXT_FACTOR, family));
             assert_eq!(style.color, ink);
         });
         second.textures_delta.clear();
@@ -10302,9 +10401,9 @@ mod tests {
             let friends = SortMenuEntry::Mode(LibrarySortMode::FriendsPlaying);
             let title = SortMenuEntry::Mode(LibrarySortMode::Title);
             for (text, entry, label, size) in [
-                (normal, friends, "朋友正在玩", 29.4),
-                (normal, friends, "Friends playing", 30.5),
-                (normal, title, W52_SORT_FRIENDS_LABEL, 30.4),
+                (normal, friends, "朋友正在玩", 29.4 * SORT_PICKER_REFERENCE_TEXT_FACTOR),
+                (normal, friends, "Friends playing", 30.5 * SORT_PICKER_REFERENCE_TEXT_FACTOR),
+                (normal, title, W52_SORT_FRIENDS_LABEL, 30.4 * SORT_PICKER_REFERENCE_TEXT_FACTOR),
                 (accessible, friends, W52_SORT_FRIENDS_LABEL, 18.0 * 1.8),
                 (regular_non_reference, friends, W52_SORT_FRIENDS_LABEL, 17.0 * 1.8),
             ] {
@@ -10345,7 +10444,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let text = SortPickerText::new(1.8, false, Some(r));
             assert_eq!(sort_picker_scroll_height(ui, r.card, r.row_h, text), r.row_h * 10.0);
-            let shorter = Rect::from_min_max(r.card.min, pos2(r.card.right(), 975.0));
+            let shorter = Rect::from_min_max(r.card.min, pos2(r.card.right(), r.card.top() + r.row_h * 9.5));
             assert_eq!(sort_picker_scroll_height(ui, shorter, r.row_h, text), r.row_h * 10.0);
             assert_eq!(SORT_MENU_ENTRIES.iter().filter(|e| e.selectable().is_some()).count(), 10);
             assert!(SORT_MENU_ENTRIES.last().unwrap().selectable().is_some());
@@ -10362,8 +10461,8 @@ mod tests {
         let (act, close, shapes) = sort_frame_observe(&ctx, &mut state, screen, 1.8, &model, vec![], |ui, state| {
             let title = sort_menu_id(LibrarySortMode::Title);
             let hit = ui.ctx().read_response(title).expect("real focused row").interact_rect;
-            assert!((hit.left() - 695.0).abs() < 2.0 && (hit.width() - 532.0).abs() < 2.0);
-            assert!((hit.top() - 105.0).abs() < 2.0 && (hit.height() - 91.0).abs() < 2.0);
+            assert!((hit.left() - 762.0).abs() < 2.0 && (hit.width() - 397.6).abs() < 2.0);
+            assert!((hit.top() - 145.0).abs() < 2.0 && (hit.height() - 68.16).abs() < 2.0);
             assert_eq!(state.focus.current, Some(title));
             for entry in SORT_MENU_ENTRIES {
                 assert_eq!(state.focus.exists(entry.id()), entry.selectable().is_some());
@@ -10372,8 +10471,8 @@ mod tests {
         });
         assert_eq!((act, close), (None, false));
         assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
-            if r.fill == SpPalette::HIGH_EMPHASIS && (r.rect.width() - 532.0).abs() < 2.0
-                && (r.rect.height() - 91.0).abs() < 2.0)));
+            if r.fill == SpPalette::HIGH_EMPHASIS && (r.rect.width() - 397.6).abs() < 2.0
+                && (r.rect.height() - 68.16).abs() < 2.0)));
         let painted: Vec<_> = shapes.iter().filter_map(|shape| match shape {
             Shape::Text(t) if SORT_MENU_ENTRIES.map(SortMenuEntry::label).contains(&t.galley.text()) => {
                 Some(t.galley.text())
@@ -10403,7 +10502,7 @@ mod tests {
                 },
             );
             assert_eq!((action, close), (None, false));
-            let label_size = if high_contrast { 18.0 * s } else { 30.5 };
+            let label_size = if high_contrast { 18.0 * s } else { 30.5 * SORT_PICKER_REFERENCE_TEXT_FACTOR };
             let caption_ink = if high_contrast { SpPalette::GREYNEUTRAL_12 } else { SpPalette::GREYNEUTRAL_11 };
             let mut captions = 0;
             let mut labels = Vec::new();
@@ -10667,26 +10766,30 @@ mod tests {
             assert!(ctx.read_response(id).is_some_and(|r|r.interact_rect.is_positive()));
             // Independently exercise direct focus and A before a settled paint.
             // The direction+A route above must not stand in for this case.
+            // Standard now genuinely shows Cancel at the first paint. Use
+            // the real short viewport for the independent offscreen branch.
+            let direct_screen=Rect::from_min_size(Pos2::ZERO,vec2(640.,360.));
             let direct_ctx=egui::Context::default();
             let mut direct=LibraryFilterDrawerState::sort_menu(0.);
-            let (action,close,_)=w07_sort_frame(&direct_ctx,&mut direct,screen,scale,&model,vec![]);
+            let (action,close,_)=w07_sort_frame(&direct_ctx,&mut direct,direct_screen,scale,&model,vec![]);
             assert_eq!((action,close),(None,false));
+            assert!(direct.sort_cancel_painted.is_none());
             direct.focus.current=Some(id);
             assert!(!direct.handle_press(Press::A,0.2));
-            let (action,close,_)=w07_sort_frame(&direct_ctx,&mut direct,screen,scale,&model,vec![]);
+            let (action,close,_)=w07_sort_frame(&direct_ctx,&mut direct,direct_screen,scale,&model,vec![]);
             assert_eq!((action,close),(None,false));
             direct.scroll.pos=direct.scroll.target;
-            let (action,close,_)=sort_frame_observe(&direct_ctx,&mut direct,screen,scale,&model,vec![],|ui,state|{
+            let (action,close,_)=sort_frame_observe(&direct_ctx,&mut direct,direct_screen,scale,&model,vec![],|ui,state|{
                 let (row,clip)=state.sort_cancel_painted.expect("fully painted direct Cancel");
                 assert!(clip.contains_rect(row));
                 assert!(ui.ctx().read_response(id).is_some_and(|r|r.interact_rect.is_positive()));
             });
             assert_eq!((action,close),(None,false));
-            let (action,close,_)=w07_sort_frame(&direct_ctx,&mut direct,screen,scale,&model,vec![]);
+            let (action,close,_)=w07_sort_frame(&direct_ctx,&mut direct,direct_screen,scale,&model,vec![]);
             assert_eq!((action,close),(None,false));
             assert!(direct_ctx.read_response(id).is_some_and(|r|r.interact_rect.is_positive()));
             assert!(!direct.handle_press(Press::A,0.3));
-            let (action,close,_)=w07_sort_frame(&direct_ctx,&mut direct,screen,scale,&model,vec![]);
+            let (action,close,_)=w07_sort_frame(&direct_ctx,&mut direct,direct_screen,scale,&model,vec![]);
             assert_eq!((action,close),(None,true));
             assert_eq!(model.sort_mode,LibrarySortMode::Title);
             assert!(!state.handle_press(Press::A,0.3));
