@@ -494,7 +494,12 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
     let current = selected.as_u32()?;
     if min >= max { return None; }
     let item = qa_id("perf-profile-fps-limit");
-    let rect = super::steam_qam_field_rect(rows, 76.0);
+    let title = t!("FPS limit");
+    let caption = fps_and_observed_refresh(selected, enabled, refresh_mhz);
+    let width = rows.span.span() + 2.0 * QAM_CONTENT_PAD_X * rows.s;
+    let height = super::super::steam_ui::qam::performance::paired_performance_row_height(
+        rows.ui.painter(), width, rows.s, title, &caption);
+    let rect = super::steam_qam_field_rect(rows, height);
     let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(rows.ui.painter().clip_rect());
     let visible = rect.intersect(clip);
     let interactive = enabled && rows.active && rows.ui.is_enabled();
@@ -507,17 +512,14 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
         }
         hit.focused
     } else { false };
-    let mut painter = rows.ui.painter().clone();
+    let mut painter = rows.ui.painter().with_clip_rect(visible);
     if !enabled { painter.set_opacity(rows.ui.opacity() * 0.55); }
     let fraction = (current.saturating_sub(min) as f32 / (max - min) as f32).clamp(0.0, 1.0);
     let min_text = min.to_string();
     let max_text = max.to_string();
     let ticks = [min_text.as_str(), max_text.as_str()];
-    let bar = super::paint_steam_sp_slider_row_with_focus(
-        &painter, rect, None, Some(&ticks), t!("FPS limit"),
-        &fps_and_observed_refresh(selected, enabled, refresh_mhz),
-        fraction, focused, rows.s, &SteamSkinPalette::steam_deck_dark(),
-        super::QamSliderRail::Standard,
+    let bar = super::super::steam_ui::qam::performance::paint_performance_slider(
+        &painter, rect, title, &caption, enabled.then_some(fraction), &ticks, focused, rows.s,
         interactive.then_some(super::primitives::SpSliderFocus { id: item, animate: visible.is_positive() }),
     );
     if !interactive || !visible.is_positive() { return None; }
@@ -567,7 +569,7 @@ fn tearing_with_help(rows: &mut DrawerRows<'_>, step: Step, on: bool) -> Option<
         return qa_toggle(rows, step, item, TEARING_ICON, t!("Allow tearing"), on);
     }
     rows.focus.mark_steppable(item);
-    let rect = super::steam_qam_field_rect(rows, 48.0);
+    let rect = super::steam_qam_switch_rect(rows, item, TEARING_ICON, t!("Allow tearing"));
     let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
     let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
     super::paint_steam_sp_toggle_row(rows.ui.painter(), rect, item, TEARING_ICON,
@@ -704,6 +706,10 @@ fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
             continue;
         };
         let result = save_to_path_verified(&path, &store);
+        // A verified global value is current; on possibly partial failure
+        // withdraw it and let the next ROOT frame read the actual store.
+        let launcher_refresh = settle_launcher_level_for_save(&path,
+            result.as_ref().ok().map(|readback| readback.global.overlay_level));
         let wake = {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             st.flushed_gen = st.flushed_gen.max(seq);
@@ -725,6 +731,7 @@ fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
         };
         if let Some(ctx) = wake {
             ctx.request_repaint();
+            if launcher_refresh { ctx.request_repaint_of(egui::ViewportId::ROOT); }
         }
     }
 }
@@ -824,6 +831,11 @@ impl AsyncSaver {
         let seq = self.next_gen;
         if !self.ensure_worker() {
             let result = save_to_path_verified(&path, &store);
+            if settle_launcher_level_for_save(&path,
+                result.as_ref().ok().map(|readback| readback.global.overlay_level))
+                && let Some(ctx) = &ctx {
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
             let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             st.flushed_gen = seq;
             return match result {
@@ -1793,13 +1805,13 @@ fn unread_steam_profile(rows: &mut DrawerRows<'_>, has_app: bool, basic: bool,
         (FPS_TOGGLE_ICON, t!("Disable Frame Limit")),
         (TEARING_ICON, t!("Allow tearing")),
         (HALF_RATE_ICON, t!("Half-rate shading")),
+        (GPU_CLOCK_ICON, t!("Manual GPU clock")),
     ] {
         disabled_native_toggle(rows, icon, label, None, reason.label());
     }
     if native_system_power {
         native_tdp_controls(rows, false);
     }
-    disabled_native_toggle(rows, GPU_CLOCK_ICON, t!("Manual GPU clock"), None, reason.label());
     qa_disabled_perf_choice(rows, icons::MONITOR, t!("Refresh rate"), reason);
     let modes = [ScalingMode::Auto, ScalingMode::Integer, ScalingMode::Fit,
         ScalingMode::Stretch, ScalingMode::Fill].map(scaling_mode_label);
@@ -1837,8 +1849,8 @@ fn unavailable_half_rate_reason(native_build: bool, running: Option<AppId>,
     }
 }
 
-// The conditional group belongs to the native Odin advanced page, between
-// Half-rate shading and Manual GPU. An unverified System limit has no value
+// This native Odin advanced group follows the stock Manual GPU row.
+// An unverified System limit has no value
 // or set/release authority: paint the real switch outline and an empty rail,
 // not an Off toggle, invented watt range, or a thumb at the minimum.
 fn native_tdp_controls(rows: &mut DrawerRows<'_>, profile_available: bool) {
@@ -3712,6 +3724,8 @@ impl Panel {
         let mut memory_only_reset = false;
         if show_advanced {
             let scope = self.store.active_scope(active_app);
+            let mut fps_receipt = None;
+            let mut half_rate_receipt = None;
             if steam_skin {
                 let running = f.app.state.playing.filter(|&id| id != 0);
                 let live_scope = running.is_some() && self.store.scope_applies_live(scope, running);
@@ -3758,7 +3772,7 @@ impl Panel {
                     let target = self.store.active_profile(active_app).fps_limit;
                     let (source, phase, refresh) = native.frame_limit_at(target, Instant::now());
                     if let Some(delay) = refresh { rows.ui.ctx().request_repaint_after(delay); }
-                    compact_perf_note(rows, &super::perf_status::frame_limit_caption(target, source, phase));
+                    fps_receipt = Some(super::perf_status::frame_limit_caption(target, source, phase));
                 }
             } else {
                 let fps_delta = qa_choice(rows, step, qa_id("perf-profile-fps-limit"), icons::CHART_BAR,
@@ -3788,7 +3802,7 @@ impl Panel {
                     .is_some_and(|next| self.update_active_extra(active_app, |e| e.half_rate_shading = next));
                 changed |= edited;
                 if steam_skin {
-                    rows.note(native_phase_caption(if edited { NativePerfPhase::Selected } else { half_phase }));
+                    half_rate_receipt = Some(native_phase_caption(if edited { NativePerfPhase::Selected } else { half_phase }));
                 }
             } else if steam_skin {
                 let reason = unavailable_half_rate_reason(
@@ -3810,9 +3824,6 @@ impl Panel {
                     && self.armada.apply.is_none()
                     && !self.armada.apply_busy.load(Ordering::Acquire)
                     && sample.and_then(ArmadaSample::preset).is_some();
-                if native_system_power {
-                    native_tdp_controls(rows, profile_available);
-                }
                 let observed_gpu = gpu_sample(sample.map(|sample| &sample.telemetry));
                 let capability = sample.and_then(|sample| sample.telemetry.gpu_capability.clone());
                 // A live read-only capability is still useful, but is not a
@@ -3998,6 +4009,11 @@ impl Panel {
                         _ => t!("GPU target not confirmed"),
                     });
                 }
+                // Retain the actual feedback and Odin extension, but do not
+                // interleave their extra height before the four stock controls.
+                if let Some(receipt) = fps_receipt { compact_perf_note(rows, &receipt); }
+                if let Some(receipt) = half_rate_receipt { rows.note(receipt); }
+                if native_system_power { native_tdp_controls(rows, profile_available); }
             }
 
             let refresh_delta = qa_choice(
@@ -4814,14 +4830,75 @@ pub(crate) fn paint_launcher_hud(
 // A passive reader of the existing *global* profile only. It never opens an
 // editor, creates a config directory or resolves a running game's override.
 // One worker at a time; an unreadable/stale store withdraws the overlay.
+#[derive(Default)]
 struct LauncherHudLevel {
     confirmed: Option<OverlayLevel>,
     checked: Option<Instant>,
     in_flight: bool,
+    superseded: bool,
+}
+impl LauncherHudLevel {
+    fn effective(&self, now: Instant) -> OverlayLevel {
+        let fresh = self.checked.and_then(|t| now.checked_duration_since(t))
+            .is_some_and(|age| age < Duration::from_secs(3));
+        if fresh { self.confirmed.unwrap_or(OverlayLevel::Off) } else { OverlayLevel::Off }
+    }
+
+    fn begin(&mut self, now: Instant) -> bool {
+        if self.in_flight || self.checked.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
+            return false;
+        }
+        self.in_flight = true;
+        self.superseded = false;
+        true
+    }
+
+    fn save_settled(&mut self, verified: Option<OverlayLevel>, now: Instant) -> bool {
+        let seen = self.checked.is_some() || self.in_flight;
+        if !seen { return false; }
+        // Save readback was already verified by the existing persistence
+        // worker. Do not flash an active HUD Off on an unrelated valid edit.
+        self.confirmed = verified;
+        self.checked = verified.map(|_| now);
+        self.superseded = self.in_flight;
+        true
+    }
+
+    // Off-to-Off is passive: an unchanged readback is not another frame
+    // source. A superseded read must release the single slot and permit one
+    // fresh post-save check; visible results and active-to-Off still redraw.
+    fn finish(&mut self, before: OverlayLevel, level: Option<OverlayLevel>, now: Instant) -> bool {
+        self.in_flight = false;
+        if std::mem::take(&mut self.superseded) {
+            // Never let an older read replace a newer verified save. A failed
+            // save, on the other hand, needs one fresh disk read.
+            return self.checked.is_none();
+        }
+        self.confirmed = level;
+        self.checked = Some(now);
+        let effective = self.effective(now);
+        effective != before || effective != OverlayLevel::Off
+    }
 }
 static LAUNCHER_HUD_LEVEL: Mutex<LauncherHudLevel> = Mutex::new(LauncherHudLevel {
-    confirmed: None, checked: None, in_flight: false,
+    confirmed: None, checked: None, in_flight: false, superseded: false,
 });
+
+fn settle_launcher_level_for_save(path: &std::path::Path, verified: Option<OverlayLevel>) -> bool {
+    // Tests/isolated profiles must not invalidate the actual launcher policy.
+    #[cfg(test)]
+    { let _ = (path, verified); false }
+    #[cfg(not(test))]
+    {
+        if client::store::preview_root().is_some()
+            || std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1")
+            || path != default_profiles_path().as_path() {
+            return false;
+        }
+        LAUNCHER_HUD_LEVEL.lock().unwrap_or_else(|p| p.into_inner())
+            .save_settled(verified, Instant::now())
+    }
+}
 
 fn launcher_global_overlay_level(
     ctx: &egui::Context, rt: &tokio::runtime::Runtime, isolated: bool,
@@ -4832,22 +4909,18 @@ fn launcher_global_overlay_level(
     }
     let now = Instant::now();
     let mut state = LAUNCHER_HUD_LEVEL.lock().unwrap_or_else(|p| p.into_inner());
-    let fresh = state.checked.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(3));
-    let level = if fresh { state.confirmed.unwrap_or(OverlayLevel::Off) } else { OverlayLevel::Off };
-    if !state.in_flight && state.checked.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1)) {
-        state.in_flight = true;
+    let level = state.effective(now);
+    if state.begin(now) {
+        let before = level;
         let ctx = ctx.clone();
         rt.spawn(async move {
             let level = tokio::task::spawn_blocking(|| {
                 let (store, status) = client::perf_profile::read_local_profiles();
                 (status != LoadStatus::CorruptFallback).then_some(store.global.overlay_level)
             }).await.ok().flatten();
-            let mut state = LAUNCHER_HUD_LEVEL.lock().unwrap_or_else(|p| p.into_inner());
-            state.confirmed = level;
-            state.checked = Some(Instant::now());
-            state.in_flight = false;
-            drop(state);
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            let repaint = LAUNCHER_HUD_LEVEL.lock().unwrap_or_else(|p| p.into_inner())
+                .finish(before, level, Instant::now());
+            if repaint { ctx.request_repaint_of(egui::ViewportId::ROOT); }
         });
     }
     level
@@ -4914,8 +4987,12 @@ pub(crate) fn paint_root_launcher_hud(
         return;
     }
     let level = launcher_global_overlay_level(ctx, rt, isolated);
-    // Refresh only while the confirmed launcher preference is enabled.
-    ctx.request_repaint_after(Duration::from_millis(500));
+    // Off retires retained cadence immediately. Only a real profile save,
+    // a changed policy readback, or ordinary ROOT activity should wake it.
+    if !effective_launcher_hud(rb, visible, running, level).is_visible() {
+        retire();
+        return;
+    }
     let frame = ctx.cumulative_frame_nr();
     let mut snap = ctx.data(|d| d.get_temp::<LauncherHudCadence>(cadence)).unwrap_or_default()
         .snapshot(frame, Instant::now());
@@ -4925,6 +5002,9 @@ pub(crate) fn paint_root_launcher_hud(
         retire();
         return;
     }
+    // A successfully painted active HUD retains the existing slow refresh.
+    // Never arm this recurring wake for Off or an unavailable paint.
+    ctx.request_repaint_after(Duration::from_millis(500));
     let pass = ctx.cumulative_pass_nr();
     let index = ctx.current_pass_index();
     let install = ctx.data_mut(|d| {
@@ -4950,6 +5030,39 @@ pub(crate) fn paint_root_launcher_hud(
             });
         }));
     }
+}
+
+#[test]
+fn w47_launcher_level_off_readback_is_passive_and_save_rechecks_current_policy() {
+    let t = Instant::now();
+    let mut level = LauncherHudLevel::default();
+    assert_eq!(level.effective(t), OverlayLevel::Off);
+    assert!(level.begin(t));
+    assert!(!level.begin(t));
+    assert!(!level.finish(OverlayLevel::Off, Some(OverlayLevel::Off), t));
+    assert!(!level.begin(t + Duration::from_millis(500)));
+
+    // A later real ROOT activity may read again, but identical Off must
+    // not create another activity by itself.
+    let later = t + Duration::from_secs(2);
+    assert!(level.begin(later));
+    assert!(level.save_settled(Some(OverlayLevel::Detailed), later));
+    assert_eq!(level.effective(later), OverlayLevel::Detailed);
+    assert!(!level.begin(later)); // only one outstanding read
+    assert!(!level.finish(OverlayLevel::Off, Some(OverlayLevel::Off), later));
+    assert_eq!(level.effective(later), OverlayLevel::Detailed); // old read cannot overwrite save
+    let next = later + Duration::from_secs(1);
+    assert!(level.begin(next));
+    assert!(level.finish(OverlayLevel::Detailed, Some(OverlayLevel::Off), next));
+    assert_eq!(level.effective(next), OverlayLevel::Off);
+    assert!(!level.begin(next));
+    let failed = next + Duration::from_secs(1);
+    assert!(level.begin(failed));
+    assert!(level.save_settled(None, failed)); // possibly partial save failure
+    assert!(level.finish(OverlayLevel::Off, Some(OverlayLevel::Detailed), failed));
+    assert!(level.begin(failed)); // exact post-failure read, not old speculative state
+    assert!(!level.finish(OverlayLevel::Off, None, failed));
+    assert_eq!(level.effective(failed), OverlayLevel::Off);
 }
 
 #[test]
@@ -7729,9 +7842,9 @@ mod tests {
                 assert!(y(caption).is_some(), "{caption} not painted");
             }
             let mut controls = vec![t!("Disable Frame Limit"), t!("Allow tearing"),
-                t!("Half-rate shading")];
+                t!("Half-rate shading"), t!("Manual GPU clock")];
             if native_power { controls.extend(["TDP", native_tdp_note(false), t!("Power limit")]); }
-            controls.extend([t!("Manual GPU clock"), t!("Refresh rate")]);
+            controls.push(t!("Refresh rate"));
             for pair in controls.windows(2) {
                 assert!(y(pair[0]).expect(pair[0]) < y(pair[1]).expect(pair[1]), "reordered: {pair:?}");
             }
@@ -7742,8 +7855,17 @@ mod tests {
             let glyphs = [FPS_TOGGLE_ICON, TEARING_ICON, HALF_RATE_ICON, GPU_CLOCK_ICON];
             for (i, glyph) in glyphs.iter().enumerate() {
                 assert!(!glyphs[..i].contains(glyph), "repeated performance glyph");
-                assert!(y(glyph).is_some(), "performance glyph not painted");
             }
+            // Each control now paints a vector in its own measured icon column
+            // rather than a label-font icon; count independently clipped rows.
+            let mut glyph_rows: Vec<f32> = out.shapes.iter()
+                .filter(|shape| (shape.clip_rect.left() - 40.0).abs() < 0.001
+                    && (shape.clip_rect.width() - 36.0).abs() < 0.001
+                    && !matches!(&shape.shape, egui::Shape::Text(_)))
+                .map(|shape| shape.clip_rect.top()).collect();
+            glyph_rows.sort_by(f32::total_cmp);
+            glyph_rows.dedup_by(|a, b| (*a - *b).abs() < 0.001);
+            assert_eq!(glyph_rows.len(), glyphs.len(), "missing measured stock glyph row");
         }
     }
 

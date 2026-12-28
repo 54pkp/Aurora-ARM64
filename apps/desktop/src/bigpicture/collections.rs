@@ -3951,8 +3951,8 @@ mod tests {
     #[test]
     fn w38_collection_title_and_count_stay_inside_real_high_scale_tile() {
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            let p = ctx.layer_painter(egui::LayerId::background());
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.ctx().layer_painter(egui::LayerId::background());
             let long = "收藏超长名字 FavoriteMIXED".repeat(16);
             for s in [1.0, 1.25, 1.42, 1.5] {
                 let tile = Rect::from_min_size(pos2(50.0, 40.0), vec2(110.0 * s, 110.0 * s));
@@ -3965,6 +3965,7 @@ mod tests {
                 assert!(y + title.size().y + 6.0 * s + count.size().y <= area.bottom() + 0.01);
             }
         });
+        out.textures_delta.clear();
     }
 
     #[test]
@@ -4891,7 +4892,7 @@ mod tests {
         let collection: BTreeSet<_> = (1..=500).filter(|id| id % 3 == 0).map(Member::Steam).collect();
         let mut filter = LibraryFilterState { install_scope: LibraryInstallScope::InstalledLocal,
             ..Default::default() };
-        filter.extra.categories.insert(2);
+        filter.extra.categories = vec![2];
         let project = |rows: &[CollectionCatalogRow], filter: &LibraryFilterState| {
             let rule = dynamic_rule(filter).unwrap();
             let eligible = project_catalog(owner, &rule, rows).unwrap();

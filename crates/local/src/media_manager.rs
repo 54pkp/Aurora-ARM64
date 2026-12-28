@@ -615,8 +615,10 @@ pub fn clip_trim_limit_secs<R: std::io::Read + std::io::Seek>(r: &mut R) -> Opti
     u32::try_from(clip_trim_limit_ms(r)? / 1000).ok()
 }
 
-/// Conservative container limit in whole milliseconds; never rounds a fractional
-/// endpoint up. The exporter must additionally prove coverage with decoded video PTS.
+/// Conservative presentation limit in whole milliseconds; never rounds a fractional
+/// endpoint up. For a nonfragmented MP4 with one proven video track, the movie
+/// header cannot extend that track's own presentation duration. The exporter
+/// must still prove actual decoded video PTS coverage.
 pub fn clip_trim_limit_ms<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<u64> {
     measured_clip_bounds(r).map(|(limit, _)| limit)
 }
@@ -686,6 +688,171 @@ fn measured_clip_bounds<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<(
         }
         None
     }
+    // A movie-level duration may be the maximum of video and a longer audio
+    // track. tkhd duration is in the movie timescale (presentation timeline).
+    // The native MP4 decoder uses the video's mdhd duration/timescale, so
+    // convert each separately and cap at both when known; an edit list cannot
+    // extend the admitted interval past the decoder endpoint. Restrict these
+    // bounds only for exactly one video track, no mvex, and a complete bounded
+    // walk. This is still not proof of decoded PTS coverage.
+    fn mp4_video_bounds(r: &mut (impl Read + Seek), limit: u64) -> Option<(u64, u32)> {
+        fn header(r: &mut (impl Read + Seek), pos: u64, limit: u64, budget: &mut usize)
+            -> Option<([u8; 4], u64, u64)>
+        {
+            *budget = budget.checked_sub(1)?;
+            if pos.checked_add(8)? > limit { return None; }
+            r.seek(SeekFrom::Start(pos)).ok()?;
+            let size = u32::from_be_bytes(bytes(r)?);
+            let kind = bytes::<4>(r)?;
+            let len = match size {
+                0 => limit.checked_sub(pos)?,
+                1 => u64::from_be_bytes(bytes(r)?),
+                n => u64::from(n),
+            };
+            let payload = r.stream_position().ok()?;
+            let end = pos.checked_add(len)?;
+            if end < payload || end > limit || end <= pos { return None; }
+            Some((kind, payload, end))
+        }
+        fn movie_scale(r: &mut (impl Read + Seek), payload: u64, end: u64) -> Option<u32> {
+            if payload >= end { return None; }
+            r.seek(SeekFrom::Start(payload)).ok()?;
+            let offset = match bytes::<1>(r)?[0] {0 => 12, 1 => 20, _ => return None};
+            if payload.checked_add(offset + 4)? > end { return None; }
+            r.seek(SeekFrom::Start(payload + offset)).ok()?;
+            let scale = u32::from_be_bytes(bytes(r)?);
+            (scale != 0).then_some(scale)
+        }
+        fn track_ticks(r: &mut (impl Read + Seek), payload: u64, end: u64) -> Option<u64> {
+            if payload >= end { return None; }
+            r.seek(SeekFrom::Start(payload)).ok()?;
+            let (offset, count) = match bytes::<1>(r)?[0] {
+                0 => (20, 4), 1 => (28, 8), _ => return None,
+            };
+            if payload.checked_add(offset + count)? > end { return None; }
+            r.seek(SeekFrom::Start(payload + offset)).ok()?;
+            let duration = if count == 4 {
+                let v = u32::from_be_bytes(bytes(r)?);
+                if v == u32::MAX { return None; }
+                u64::from(v)
+            } else {
+                let v = u64::from_be_bytes(bytes(r)?);
+                if v == u64::MAX { return None; }
+                v
+            };
+            (duration != 0).then_some(duration)
+        }
+        fn media_bounds(r: &mut (impl Read + Seek), payload: u64, end: u64) -> Option<(u64, u32)> {
+            if payload >= end { return None; }
+            r.seek(SeekFrom::Start(payload)).ok()?;
+            let (offset, count) = match bytes::<1>(r)?[0] {
+                0 => (12, 4), 1 => (20, 8), _ => return None,
+            };
+            if payload.checked_add(offset + 4 + count)? > end { return None; }
+            r.seek(SeekFrom::Start(payload + offset)).ok()?;
+            let scale = u32::from_be_bytes(bytes(r)?);
+            if scale == 0 { return None; }
+            let ticks = if count == 4 {
+                let v = u32::from_be_bytes(bytes(r)?);
+                if v == u32::MAX { return None; }
+                u64::from(v)
+            } else {
+                let v = u64::from_be_bytes(bytes(r)?);
+                if v == u64::MAX { return None; }
+                v
+            };
+            if ticks == 0 { return None; }
+            let ns_ticks = u128::from(ticks) * 1_000_000_000;
+            let scale = u128::from(scale);
+            bounds(ns_ticks / scale, ns_ticks % scale != 0)
+        }
+        fn track(r: &mut (impl Read + Seek), mut pos: u64, limit: u64, budget: &mut usize)
+            -> Option<([u8; 4], Option<u64>, Option<(u64, u32)>)>
+        {
+            let mut handler = None;
+            let mut ticks = None;
+            let mut media = None;
+            let mut seen_tkhd = false;
+            let mut seen_mdia = false;
+            let mut seen_mdhd = false;
+            while pos < limit {
+                let (kind, payload, end) = header(r, pos, limit, budget)?;
+                match &kind {
+                    b"tkhd" => {
+                        if seen_tkhd { return None; }
+                        seen_tkhd = true;
+                        ticks = track_ticks(r, payload, end);
+                    }
+                    b"mdia" => {
+                        if seen_mdia { return None; }
+                        seen_mdia = true;
+                        let mut child = payload;
+                        while child < end {
+                            let (tag, data, child_end) = header(r, child, end, budget)?;
+                            if &tag == b"hdlr" {
+                                if handler.is_some() || data.checked_add(12)? > child_end { return None; }
+                                r.seek(SeekFrom::Start(data + 8)).ok()?;
+                                handler = Some(bytes::<4>(r)?);
+                            } else if &tag == b"mdhd" {
+                                if seen_mdhd { return None; }
+                                seen_mdhd = true;
+                                media = media_bounds(r, data, child_end);
+                            }
+                            child = child_end;
+                        }
+                    }
+                    _ => {}
+                }
+                pos = end;
+            }
+            Some((handler?, ticks, media))
+        }
+        let mut budget = 256usize;
+        let mut pos = 0u64;
+        let (mut pos, movie_end) = loop {
+            if pos >= limit { return None; }
+            let (tag, data, end) = header(r, pos, limit, &mut budget)?;
+            if &tag == b"moov" { break (data, end); }
+            pos = end;
+        };
+        let mut scale = None;
+        let mut video_count = 0usize;
+        let mut video_ticks = None;
+        let mut video_media = None;
+        while pos < movie_end {
+            let (tag, data, end) = header(r, pos, movie_end, &mut budget)?;
+            match &tag {
+                b"mvhd" => {
+                    if scale.is_some() { return None; }
+                    scale = Some(movie_scale(r, data, end)?);
+                }
+                b"mvex" => return None, // fragment header may not cover final duration
+                b"trak" => {
+                    let (handler, ticks, media) = track(r, data, end, &mut budget)?;
+                    if &handler == b"vide" {
+                        video_count += 1;
+                        video_ticks = ticks;
+                        video_media = media;
+                    }
+                }
+                _ => {}
+            }
+            pos = end;
+        }
+        if video_count != 1 { return None; }
+        let scale = u128::from(scale?);
+        let presentation = video_ticks.and_then(|ticks| {
+            let ns_ticks = u128::from(ticks) * 1_000_000_000;
+            bounds(ns_ticks / scale, ns_ticks % scale != 0)
+        });
+        match (presentation, video_media) {
+            (Some(p), Some(m)) => Some((p.0.min(m.0), p.1.min(m.1))),
+            (Some(p), None) => Some(p),
+            (None, Some(m)) => Some(m),
+            (None, None) => None,
+        }
+    }
+
     fn vint(r: &mut impl Read, id: bool) -> Option<(u64, bool)> {
         let first = bytes::<1>(r)?[0];
         let n = first.leading_zeros() as usize + 1;
@@ -730,7 +897,13 @@ fn measured_clip_bounds<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<(
 
     let len = r.seek(SeekFrom::End(0)).ok()?;
     r.seek(SeekFrom::Start(0)).ok()?;
-    if bytes::<4>(r)? == [0x1a, 0x45, 0xdf, 0xa3] { ebml(r, len) } else { mp4(r, 0, len) }
+    if bytes::<4>(r)? == [0x1a, 0x45, 0xdf, 0xa3] {
+        ebml(r, len)
+    } else {
+        let movie = mp4(r, 0, len)?;
+        let video = mp4_video_bounds(r, len);
+        Some(video.map_or(movie, |video| (movie.0.min(video.0), movie.1.min(video.1))))
+    }
 }
 
 /// A bounded, read-only structural test, not a decoder. Refuse header-only/truncated
@@ -2105,6 +2278,56 @@ mod tests {
             0x15,0x49,0xa9,0x66,0x8b,0x44,0x89,0x88];
         webm.extend(f64::from_bits(500.0f64.to_bits()-1).to_be_bytes());
         assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&webm)), Some(499));
+    }
+
+    #[test]
+    fn w49_mp4_trim_metadata_cannot_extend_sole_video_to_audio_movie_end() {
+        use std::io::Cursor;
+        let box_ = mp4_fixture_box;
+        let movie = |scale: u32, ticks: u32, video: u64, other_video: bool, fragment: bool, decoder_ticks: u32| {
+            let mut mvhd = vec![0; 100];
+            mvhd[12..16].copy_from_slice(&scale.to_be_bytes());
+            mvhd[16..20].copy_from_slice(&ticks.to_be_bytes());
+            let track = |kind: &[u8; 4], duration: u64, v1: bool| {
+                let mut tkhd = vec![0; 96];
+                if v1 {
+                    tkhd[0] = 1;
+                    tkhd[28..36].copy_from_slice(&duration.to_be_bytes());
+                } else {
+                    tkhd[20..24].copy_from_slice(&(duration as u32).to_be_bytes());
+                }
+                let mut hdlr = vec![0; 24];
+                hdlr[8..12].copy_from_slice(kind);
+                // Deliberately a different media timescale from the movie.
+                let mut mdhd = vec![0; 24];
+                mdhd[12..16].copy_from_slice(&48_000u32.to_be_bytes());
+                let media_ticks = if kind == b"vide" { decoder_ticks } else { 480_000 };
+                mdhd[16..20].copy_from_slice(&media_ticks.to_be_bytes());
+                box_(b"trak", &[box_(b"tkhd", &tkhd),
+                    box_(b"mdia", &[box_(b"mdhd", &mdhd), box_(b"hdlr", &hdlr)].concat())].concat())
+            };
+            let mut moov = box_(b"mvhd", &mvhd);
+            moov.extend(track(b"soun", u64::from(ticks), false));
+            moov.extend(track(b"vide", video, true));
+            if other_video { moov.extend(track(b"vide", u64::from(ticks), false)); }
+            if fragment { moov.extend(box_(b"mvex", &[])); }
+            [box_(b"ftyp", b"isom\0\0\0\0"), box_(b"moov", &moov)].concat()
+        };
+        let mixed = movie(90_000, 900_000, 423_001, false, false, 480_000);
+        assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&mixed)), Some(4700));
+        assert_eq!(clip_duration_secs(&mut Cursor::new(&mixed)), Some(5));
+        let short = movie(1000, 2000, 499, false, false, 480_000);
+        assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&short)), Some(499));
+        assert_eq!(clip_duration_secs(&mut Cursor::new(&short)), Some(1));
+        // A longer edited presentation must not extend beyond the decoder's
+        // media-clock guard (4.50002083s, 4500 whole ms).
+        let decoder_short = movie(90_000, 900_000, 630_000, false, false, 216_001);
+        assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&decoder_short)), Some(4500));
+        for uncertain in [movie(90_000, 900_000, 0, false, false, 0),
+            movie(90_000, 900_000, 423_001, true, false, 480_000),
+            movie(90_000, 900_000, 423_001, false, true, 480_000)] {
+            assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&uncertain)), Some(10_000));
+        }
     }
 
     #[test]

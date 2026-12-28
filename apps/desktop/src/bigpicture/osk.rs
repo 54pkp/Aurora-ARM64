@@ -767,6 +767,9 @@ pub struct OskState {
     launcher_x_down: bool,
     launcher_x_fresh: bool,
     backspace_repeat: Option<BackspaceRepeat>,
+    // Physical Backspace is independent of the painted X/cap hold. Its
+    // repeat tail may only edit the domain and modifier mode of a fresh edge.
+    physical_backspace: Option<(bool, bool)>, // (preedit, word)
     // A deletion pointer press already edited once: its eventual click must
     // never delete again, even after the repeat itself was retired.
     backspace_pointer_release: bool,
@@ -862,6 +865,7 @@ impl Default for OskState {
             launcher_x_down: false,
             launcher_x_fresh: false,
             backspace_repeat: None,
+            physical_backspace: None,
             backspace_pointer_release: false,
             extended_popup: None,
             extended_release_fence: false,
@@ -1027,11 +1031,13 @@ impl OskState {
     fn erase_preedit(&mut self) {
         self.pinyin.backspace();
         if self.pinyin.is_empty() {
+            self.physical_backspace = None;
             self.retire_word_focus();
         }
     }
 
     fn cancel_preedit(&mut self) {
+        self.physical_backspace = None;
         self.reset_preedit_keys();
         if self.composing() {
             self.retire_word_focus();
@@ -1419,6 +1425,7 @@ impl OskState {
     }
 
     fn switch_layout(&mut self) {
+        self.physical_backspace = None;
         self.set_steam_extra_page(SteamExtraPage::Keyboard);
         self.emoji_mode = false;
         if self.composing() {
@@ -1891,7 +1898,8 @@ enum PhysicalEdit {
     // A Key+Text pair already claimed by the frame's visible candidate
     // page remains a candidate (or a retired event), never literal text.
     Candidate { slot: usize, repeat: bool },
-    Backspace(bool),
+    Backspace { word: bool, repeat: bool },
+    BackspaceRelease,
     Action(OverlayAction),
 }
 
@@ -2030,7 +2038,11 @@ fn edit_physical_with_policy(
             Event::Copy | Event::Cut if composition_allowed && !copy_allowed => return false,
             Event::Copy => PhysicalEdit::Action(OverlayAction::Copy),
             Event::Cut => PhysicalEdit::Action(OverlayAction::Cut),
-            Event::Key { key, pressed: true, modifiers, .. } => {
+            Event::Key { key: Key::Backspace, pressed: false, .. } => {
+                edits.push(PhysicalEdit::BackspaceRelease);
+                return false;
+            }
+            Event::Key { key, pressed: true, modifiers, repeat, .. } => {
                 let action = match key {
                     Key::PageUp | Key::PageDown | Key::Tab | Key::Escape => {
                         navigating = true;
@@ -2047,7 +2059,10 @@ fn edit_physical_with_policy(
                         return false;
                     }
                     Key::Backspace => {
-                        edits.push(PhysicalEdit::Backspace(modifiers.ctrl || modifiers.mac_cmd || modifiers.alt));
+                        edits.push(PhysicalEdit::Backspace {
+                            word: modifiers.ctrl || modifiers.mac_cmd || modifiers.alt,
+                            repeat: *repeat,
+                        });
                         return false;
                     }
                     Key::Delete => OverlayAction::ForwardDelete,
@@ -2075,14 +2090,34 @@ fn edit_physical_with_policy(
     // Secret/guard owners deliberately do not enter the composition path.
     // Keep their physical Enter for the owning form's existing navigation.
     // For the template draft this only owns a frame with active preedit.
-    if composition_allowed && (copy_allowed || composing) && (!edits.is_empty() || tab != 0) {
+    let has_edit = edits.iter().any(|edit| !matches!(edit, PhysicalEdit::BackspaceRelease));
+    if composition_allowed && (copy_allowed || composing) && (has_edit || tab != 0) {
         state.preedit_edit_frame = Some(ctx.cumulative_frame_nr());
         ctx.input_mut(|input| input.events.retain(|e|
             !matches!(e, Event::Key { key: Key::Enter, .. })));
     }
     let max_chars = guard_code.then_some(5);
     let mut handled = false;
-    for (index, edit) in edits.into_iter().enumerate() {
+    let mut edit_index = 0;
+    for edit in edits {
+        if matches!(edit, PhysicalEdit::BackspaceRelease) {
+            state.physical_backspace = None;
+            continue;
+        }
+        let index = edit_index;
+        edit_index += 1;
+        if let PhysicalEdit::Backspace { word, repeat } = &edit {
+            let domain = (state.composing(), *word);
+            if *repeat && state.physical_backspace != Some(domain) {
+                // The last syllable, modifier mode or owner changed. A held
+                // key is not a new request to erase committed Han/emoji text.
+                state.physical_backspace = None;
+                continue;
+            }
+            state.physical_backspace = Some(domain);
+        } else {
+            state.physical_backspace = None;
+        }
         if let PhysicalEdit::Candidate { slot, repeat } = &edit {
             // Candidate identity belongs to the visible preedit at capture,
             // not the current string length. A prior candidate/correction
@@ -2118,7 +2153,7 @@ fn edit_physical_with_policy(
                 continue;
             }
             // Backspace first edits the preedit, just like X on the controller.
-            if let PhysicalEdit::Backspace(word) = &edit {
+            if let PhysicalEdit::Backspace { word, .. } = &edit {
                 if *word {
                     state.cancel_preedit();
                 } else {
@@ -2152,9 +2187,10 @@ fn edit_physical_with_policy(
             // Fail closed even if this match is later moved or reused:
             // a candidate has no literal payload and is consumed above.
             PhysicalEdit::Candidate { .. } => continue,
-            PhysicalEdit::Backspace(word) => {
+            PhysicalEdit::Backspace { word, .. } => {
                 delete_before_caret(state, text, word);
             }
+            PhysicalEdit::BackspaceRelease => continue,
             PhysicalEdit::Action(OverlayAction::Cut) if !copy_allowed => {}
             PhysicalEdit::Action(action) => {
                 let outcome = apply_overlay_action(state, text, action, max_chars, guard_code);
@@ -3128,6 +3164,26 @@ fn overlay_metrics(screen: Rect, s: f32, state: &OskState) -> (f32, f32, f32, f3
 pub(super) fn keyboard_neighbor(
     caps: &[(Id, Rect)], source: Option<Id>, dir: Dir, stepped: Option<Id>,
 ) -> Option<Id> {
+    // Pinyin and the first key row can share a hit-band edge. Geometric
+    // Focus then considers a key with a smaller x-gap a horizontal neighbor.
+    // The candidate row owns Left/Right, including its painted page arrows.
+    if matches!(dir, Dir::Left | Dir::Right)
+        && let Some(source) = source
+    {
+        let candidate = |slot: usize| Id::unique(("bp-osk-pinyin", slot));
+        let visible = |id| caps.iter().any(|&(cap, _)| cap == id);
+        if let Some(slot) = (1..=7).find(|&slot| candidate(slot) == source)
+            && visible(source)
+        {
+            let adjacent = if dir == Dir::Right {
+                (slot + 1..=7).chain(1..slot).find(|&i| visible(candidate(i)))
+            } else {
+                (1..slot).rev().chain((slot + 1..=7).rev()).find(|&i| visible(candidate(i)))
+            };
+            // A one-item rail keeps its focus rather than leaking sideways.
+            return Some(adjacent.map_or(source, candidate));
+        }
+    }
     if stepped.is_none() || matches!(dir, Dir::Left | Dir::Right) {
         wrap_focus_target(caps, source, dir).or(stepped)
     } else {
@@ -3472,6 +3528,9 @@ fn submit_key_id() -> Id {
 }
 
 fn commit_candidate(state: &mut OskState, index: usize, out: &mut Vec<OverlayAction>) {
+    // Direct pointer candidate selection bypasses compose, including when
+    // it commits only a prefix and leaves a different spelling suffix.
+    state.physical_backspace = None;
     if let Some(word) = state.pinyin.commit(index) {
         // The same slot may now show a different word for the remaining syllables.
         state.discard_presses();
@@ -3502,6 +3561,9 @@ pub(super) fn draft_escape_edge(event: &egui::Event) -> bool {
 /// Only committed text goes to the edit field, search service or chat.
 fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAction>) {
     use OverlayAction::*;
+    // A soft-key or pad action is a different edit stream. It may reopen or
+    // replace the spelling without granting the old physical repeat a lease.
+    state.physical_backspace = None;
     if state.cancel_owner && matches!(action, Escape | Hide) {
         state.reset_focus();
         state.cancel_confirm();
@@ -4142,20 +4204,18 @@ fn draw_panel(
     // but the newly painted legends must be armed for the next fresh press.
     let before_step = state.focus.current;
     state.focus.begin(&panel_ui, input.dir, input.confirm);
-    // Compact Steam keys can also match Focus's chip-strip fallback, which
-    // advances to a different row. At a keyboard edge the same row wins.
-    if let Some(dir) = input.dir {
+    // Honor only directions admitted by this Focus input frame. Then use the
+    // last visible caps, not an unregistered target or a replayed raw direction.
+    if let Some(dir) = state.focus.last_dir {
         scratch.navigation_caps.extend(
             state.last_caps.iter().copied()
                 .filter(|&(_, rect)| complete_cap(rect, cap_scope.clip)),
         );
-        if let Some(wrapped) = keyboard_neighbor(
+        if let Some(neighbor) = keyboard_neighbor(
             &scratch.navigation_caps, before_step, dir, state.focus.current.filter(|_| state.focus.moved),
-        ) && state.focus.current != Some(wrapped)
+        ) && state.focus.current != Some(neighbor)
         {
-            state.focus.current = Some(wrapped);
-            state.focus.moved = true;
-            state.focus.by_pointer = false;
+            state.focus.redirect_direction(neighbor);
             state.focus.changed_at = now;
             panel_ui.ctx().request_repaint();
         }
@@ -7533,6 +7593,59 @@ mod tests {
         assert_ne!(first.3, next.3, "fresh next-frame literal is not fenced by retired candidate");
     }
 
+
+    #[test]
+    fn w47_physical_backspace_repeat_stays_in_its_preedit_and_owner_domain() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut state = OskState::default();
+        let mut text = "甲A👩‍💻乙".to_owned();
+        state.sync_target(Id::unique("w47-edit-first"), &text);
+        state.caret = 5; // after the complete joined emoji, before 乙.
+        preedit(&mut state, "sh");
+        let key = |pressed, repeat| Event::Key {
+            key: Key::Backspace, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE,
+        };
+        let run = |state: &mut OskState, text: &mut String, events: Vec<Event>, time| {
+            let mut pending = Some(events);
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+                if let Some(events) = pending.take() {
+                    ui.ctx().input_mut(|i| i.events = events);
+                    result = Some(edit_physical(state, text, ui.ctx(), true, false, true));
+                }
+            });
+            out.textures_delta.clear();
+            result.unwrap()
+        };
+        // Same down: sh -> s -> empty. Extra repeats in this and later frames
+        // cannot delete the committed emoji or neighboring Latin/Han symbols.
+        assert!(!run(&mut state, &mut text, vec![key(true, false), key(true, true), key(true, true)], 1.0));
+        assert!(!state.composing());
+        assert_eq!((text.as_str(), state.caret), ("甲A👩‍💻乙", 5));
+        assert!(!run(&mut state, &mut text, vec![key(true, true)], 1.1));
+        assert_eq!(text, "甲A👩‍💻乙");
+        // Reopening the same spelling domain is not the original down.
+        preedit(&mut state, "n");
+        assert!(!run(&mut state, &mut text, vec![key(true, true)], 1.15));
+        assert_eq!(state.pinyin.preedit(), "n");
+        state.cancel_preedit();
+        // A fresh down after release may delete; same-domain repeat remains
+        // useful and removes only the intended preceding cluster.
+        assert!(!run(&mut state, &mut text, vec![key(false, false)], 1.2));
+        assert!(run(&mut state, &mut text, vec![key(true, false)], 1.3));
+        assert_eq!((text.as_str(), state.caret), ("甲A乙", 2));
+        assert!(run(&mut state, &mut text, vec![key(true, true)], 1.4));
+        assert_eq!((text.as_str(), state.caret), ("甲乙", 1));
+
+        let mut next = "新👩‍💻B".to_owned();
+        state.sync_target(Id::unique("w47-edit-next"), &next);
+        assert!(!run(&mut state, &mut next, vec![key(true, true)], 1.5));
+        assert_eq!(next, "新👩‍💻B");
+        assert!(run(&mut state, &mut next, vec![key(false, false), key(true, false)], 1.6));
+        assert_eq!(next, "新👩‍💻");
+    }
+
     #[test]
     fn w30_retired_candidate_preserves_unpaired_text_paste_and_nonvisible_slots() {
         use egui::{Event, Key, Modifiers};
@@ -8018,6 +8131,86 @@ mod tests {
         state.apply_preferences(prefs(vec![En, Zh]));
         state.configure_launcher_pinyin(true, false, true);
         assert_eq!(state.current_language(), Zh);
+    }
+
+    #[test]
+    fn w49_english_library_search_globe_candidates_back_and_route_retirement() {
+        use super::super::{Page, Tab, launcher_pinyin_search_field};
+        use OskInputLanguage::{EnUsQwerty as En, ZhCnPinyin as Zh};
+
+        let library = Page::Tab(Tab::Library);
+        let search_enabled = launcher_pinyin_search_field(&library, true, false, true);
+        assert!(search_enabled);
+        assert!(!launcher_pinyin_search_field(&library, false, false, true));
+        assert!(!launcher_pinyin_search_field(&library, true, false, false));
+        assert!(!launcher_pinyin_search_field(&Page::Settings, true, false, true));
+        assert!(launcher_pinyin_search_field(&Page::Search, false, false, true));
+
+        let mut state = OskState::default();
+        state.apply_preferences(OskPreferences {
+            enabled_languages: vec![En, Zh], ..Default::default()
+        });
+        let mut query = "Game ".to_owned();
+        state.sync_target(Id::unique("bp-osk-lib"), &query);
+        state.configure_launcher_pinyin(search_enabled, false, false);
+        assert_eq!(state.current_language(), En);
+        state.switch_layout(); // explicit globe, not automatic locale change
+        state.configure_launcher_pinyin(search_enabled, false, false);
+        assert_eq!(state.current_language(), Zh);
+
+        let mut out = Vec::new();
+        for c in "shi".chars() {
+            compose(&mut state, OverlayAction::Char(c), &mut out);
+        }
+        assert!(out.is_empty() && state.composing());
+        assert_eq!(query, "Game ");
+        assert!(state.pinyin.page_count() >= 2);
+        compose(&mut state, OverlayAction::PageDown, &mut out);
+        assert_eq!(state.pinyin.page(), 2);
+        let selected = state.pinyin.candidates()[0].to_owned();
+        commit_candidate(&mut state, 0, &mut out);
+        for action in out.drain(..) {
+            apply_overlay_action(&mut state, &mut query, action, None, false);
+        }
+        assert_eq!(query, format!("Game {selected}"));
+
+        for c in "ni".chars() {
+            compose(&mut state, OverlayAction::Char(c), &mut out);
+        }
+        assert!(state.composing() && out.is_empty());
+        let ctx = m5_steam_context();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        w112_settle_overlay(&ctx, &mut state, &theme, screen, 0.72, 0.7, "Search");
+        let draw_back = |state: &mut OskState, now| {
+            let mut actions = Vec::new();
+            let mut pending = Some(OskInput { back: true, ..Default::default() });
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                if let Some(input) = pending.take() {
+                    actions = draw_overlay(state, ui, &theme, 0.72, screen, now, "Search", input);
+                }
+            }).textures_delta.clear();
+            actions
+        };
+        assert!(draw_back(&mut state, 1.0).is_empty());
+        assert!(!state.composing());
+        assert_eq!(query, format!("Game {selected}"));
+        assert_eq!(draw_back(&mut state, 1.1), [OverlayAction::Hide]);
+
+        state.configure_launcher_pinyin(search_enabled, false, false);
+        if state.current_language() != Zh { state.switch_layout(); }
+        compose(&mut state, OverlayAction::Char('n'), &mut out);
+        assert!(state.composing());
+        // Even an allowed search-to-search route must retire the old preedit.
+        state.sync_target(Id::unique("bp-osk-search"), "new query");
+        assert!(!state.composing());
+        assert!(state.pinyin.candidates().is_empty());
+        // Activation/PIN/private beta owns typing instead of the ordinary field.
+        state.configure_launcher_pinyin(true, true, false);
+        assert_eq!(state.current_language(), En);
+        assert!(!state.composing());
+        state.switch_layout();
+        assert_eq!(state.current_language(), En);
     }
 
     #[test]
@@ -11845,17 +12038,48 @@ mod tests {
         frame(&mut state, 1.1, OskInput::default());
         preedit(&mut state, "a");
         let first = Id::unique(("bp-osk-pinyin", 2usize));
+        let next = Id::unique(("bp-osk-pinyin", 3usize));
         state.focus.current = Some(first);
-        frame(&mut state, 1.2, OskInput::default());
+        assert!(frame(&mut state, 1.2, OskInput::default()).is_empty());
+        assert_eq!(state.focus.current, Some(first));
+        assert!(state.last_caps.iter().any(|&(id, _)| id == next), "next candidate was presented");
         assert!(frame(&mut state, 1.3, OskInput {
             dir: Some(Dir::Right), confirm: true, rt: true, ..Default::default()
         }).is_empty());
         assert!(state.composing());
         assert_ne!(state.focus.current, Some(first));
-        let next = Id::unique(("bp-osk-pinyin", 3usize));
         assert_eq!(state.focus.current, Some(next));
         let word: Vec<_> = state.pinyin.candidates()[1].chars().map(OverlayAction::Char).collect();
         assert_eq!(frame(&mut state, 1.4, OskInput { confirm: true, ..Default::default() }), word);
+    }
+
+    #[test]
+    fn w48_candidate_horizontal_prefers_visible_rail_over_touching_key_row() {
+        let id = |slot: usize| Id::unique(("bp-osk-pinyin", slot));
+        let band = Rect::from_min_size(pos2(60.0, 400.0), vec2(1200.0, 44.0));
+        let layout = layout_candidate_bar(band, 3, 1.42);
+        let first = id(2);
+        let second = id(3);
+        let last = id(4);
+        let next = id(7);
+        let key = Id::unique(("bp-osk-k", 0usize, 5usize));
+        let key_rect = Rect::from_min_size(
+            pos2(layout.candidate_rects[0].right(), band.bottom()), vec2(44.0, 44.0),
+        );
+        let caps = [
+            (first, layout.candidate_rects[0]),
+            (second, layout.candidate_rects[1]),
+            (last, layout.candidate_rects[2]),
+            (next, layout.next_btn),
+            (key, key_rect),
+        ];
+        assert_eq!(keyboard_neighbor(&caps, Some(first), Dir::Right, Some(key)), Some(second));
+        assert_eq!(keyboard_neighbor(&caps, Some(second), Dir::Left, Some(key)), Some(first));
+        assert_eq!(keyboard_neighbor(&caps, Some(first), Dir::Left, Some(key)), Some(next));
+        assert_eq!(keyboard_neighbor(&caps, Some(next), Dir::Right, Some(key)), Some(first));
+        assert_eq!(keyboard_neighbor(&caps[1..], Some(second), Dir::Left, Some(key)), Some(next));
+        assert_eq!(keyboard_neighbor(&caps[3..], Some(next), Dir::Right, Some(key)), Some(next));
+        assert_eq!(keyboard_neighbor(&caps, Some(first), Dir::Down, Some(key)), Some(key));
     }
 
     #[test]

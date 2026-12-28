@@ -122,6 +122,53 @@ fn claim_power_edit_frame(ctx: &egui::Context) -> bool {
         true
     })
 }
+// The settings AC sensor is independent of charge state (Full or Stopped
+// does not prove AC). Reuse its measured receipt; do not add a producer.
+const IDLE_POWER_MAX_AGE: Duration = Duration::from_secs(7);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ChargePowerStamp {
+    revision: u64,
+    source: Option<IdlePowerSource>,
+}
+
+#[derive(Clone, Copy)]
+struct ChargePowerObservation {
+    boundary: ChargeScope,
+    requested: Instant,
+    stamp: ChargePowerStamp,
+}
+
+impl ChargePowerObservation {
+    fn key() -> Id { Id::unique("aurora-charge-idle-power-source") }
+
+    fn view(self, boundary: ChargeScope, now: Instant) -> ChargePowerStamp {
+        if self.boundary != boundary { return ChargePowerStamp::default(); }
+        if now.saturating_duration_since(self.requested) >= IDLE_POWER_MAX_AGE {
+            return ChargePowerStamp { source: None, ..self.stamp };
+        }
+        self.stamp
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn observe(previous: Option<Self>, boundary: ChargeScope, requested: Instant, published: Instant,
+        source: Option<IdlePowerSource>) -> Self {
+        let previous = previous.filter(|p| p.boundary == boundary);
+        let old = previous.map_or(ChargePowerStamp::default(), |p| p.stamp);
+        // A delayed result must not re-open a revision that was already stale
+        // while that observation was running, even if the AC bit is identical.
+        let expired = previous.is_some_and(|p| old.source.is_some()
+            && published.saturating_duration_since(p.requested) >= IDLE_POWER_MAX_AGE);
+        let revision = if old.source != source || expired { old.revision.wrapping_add(1) } else { old.revision };
+        Self { boundary, requested, stamp: ChargePowerStamp { revision, source } }
+    }
+}
+
+fn charge_power_stamp(get: impl FnOnce(Id) -> Option<ChargePowerObservation>, boundary: ChargeScope,
+    now: Instant) -> ChargePowerStamp {
+    get(ChargePowerObservation::key()).map_or(ChargePowerStamp::default(), |p| p.view(boundary, now))
+}
+
 // Instant does not advance across Linux suspend. Use the existing Odin
 // monitor's prepare/loss stamp as well as the published wake generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +177,11 @@ struct ChargeScope {
     wake: u64,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     input: Option<crate::odin_resume::InputStamp>,
+    power: ChargePowerStamp,
+}
+
+impl ChargeScope {
+    fn boundary(self) -> Self { Self { power: ChargePowerStamp::default(), ..self } }
 }
 
 #[derive(Clone)]
@@ -141,16 +193,18 @@ struct ChargeGate {
 
 impl ChargeGate {
     fn capture(ctx: &egui::Context, visit: u64) -> Self {
-        let _ = ctx;
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         let input = ctx.data(|d| d.get_temp::<crate::odin_resume::Input>(Id::NULL));
+        let boundary = ChargeScope {
+            visit,
+            wake: super::system::current_wake_epoch(),
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            input: input.as_ref().map(crate::odin_resume::Input::stamp),
+            power: ChargePowerStamp::default(),
+        };
+        let power = ctx.data(|d| charge_power_stamp(|key| d.get_temp(key), boundary, Instant::now()));
         Self {
-            scope: ChargeScope {
-                visit,
-                wake: super::system::current_wake_epoch(),
-                #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-                input: input.as_ref().map(crate::odin_resume::Input::stamp),
-            },
+            scope: ChargeScope { power, ..boundary },
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             input,
         }
@@ -170,6 +224,14 @@ impl ChargeGate {
     fn current(&self) -> bool {
         self.current_at(super::system::current_wake_epoch())
     }
+
+    fn power_current(&self, get: impl FnOnce(Id) -> Option<ChargePowerObservation>) -> bool {
+        charge_power_stamp(get, self.scope.boundary(), Instant::now()) == self.scope.power
+    }
+
+    fn live(&self, ctx: &egui::Context) -> bool {
+        self.current() && ctx.data(|d| self.power_current(|key| d.get_temp(key)))
+    }
 }
 
 #[derive(Clone)]
@@ -181,6 +243,7 @@ struct ChargeProbeMemo {
 struct ChargeJournal {
     scope: ChargeScope,
     request:armada_power::ChargeRequest, result:Option<armada_power::ChargeResult>,
+    evidence: ChargeReceiptEvidence,
 }
 fn cap_key()->Id{Id::unique("w16-charge-capability")}
 fn journal_key()->Id{Id::unique("w16-charge-request")}
@@ -232,13 +295,16 @@ fn current_charge_view(ctx: &egui::Context, gate: &ChargeGate) -> ChargeView {
     #[cfg(target_os = "linux")]
     {
         if !gate.current() { return ChargeView::Waiting; }
-        ctx.data(|d| d.get_temp::<ChargeProbeMemo>(cap_key()))
-            .map_or(ChargeView::Waiting, |memo| memo.view_for(gate.scope, Instant::now()))
+        ctx.data(|d| {
+            if !gate.power_current(|key| d.get_temp(key)) { return ChargeView::Waiting; }
+            d.get_temp::<ChargeProbeMemo>(cap_key())
+                .map_or(ChargeView::Waiting, |memo| memo.view_for(gate.scope, Instant::now()))
+        })
     }
 }
 fn refresh_charge_probe(f: &Frame, ctx: &egui::Context, gate: &ChargeGate) -> ChargeView {
     #[cfg(target_os = "linux")]
-    if !f.app.demo && !charge_pending(ctx) && gate.current() {
+    if !f.app.demo && !charge_pending(ctx) && gate.live(ctx) {
         let scope = gate.scope;
         let now = Instant::now();
         let launch = ctx.data_mut(|d| {
@@ -259,10 +325,10 @@ fn refresh_charge_probe(f: &Frame, ctx: &egui::Context, gate: &ChargeGate) -> Ch
             let ctx = ctx.clone();
             let gate = gate.clone();
             f.app._rt.spawn_blocking(move || {
-                if !gate.current() { return; }
+                if !gate.live(&ctx) { return; }
                 let value = armada_power::probe_charge_capability();
                 ctx.data_mut(|d| {
-                    if gate.current()
+                    if gate.current() && gate.power_current(|key| d.get_temp(key))
                         && d.get_temp::<ChargeProbeMemo>(cap_key())
                             .is_some_and(|m| m.scope == scope && m.request == now && m.running)
                     {
@@ -308,6 +374,41 @@ fn charge_receipt_view(
             ChargeReceiptView::Outcome(Unconfirmed(None)),
         result => ChargeReceiptView::Outcome(result),
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ChargeReceiptEvidence {
+    expired: bool,
+    lost_failure_value: bool,
+}
+
+impl ChargeReceiptEvidence {
+    fn project(&mut self, result: Option<armada_power::ChargeResult>, same_policy: bool,
+        current: Option<(bool, u8)>, fresh_probe_pending: bool) -> ChargeReceiptView {
+        use armada_power::ChargeResult::Unconfirmed;
+        use ChargeReceiptView::{Expired, Outcome};
+        if self.expired { return Expired; }
+        let result = match result {
+            Some(Unconfirmed(Some(_))) if self.lost_failure_value => Some(Unconfirmed(None)),
+            value => value,
+        };
+        let view = charge_receipt_view(result, same_policy, current, fresh_probe_pending);
+        // An actual incompatible/failed read retires previous evidence. The
+        // same numerical threshold on a later sample is not that old receipt.
+        if view == Expired {
+            self.expired = true;
+        } else if !fresh_probe_pending && matches!(result, Some(Unconfirmed(Some(_))))
+            && view == Outcome(Unconfirmed(None)) {
+            self.lost_failure_value = true;
+        }
+        view
+    }
+}
+
+fn charge_threshold_visible(saved: Option<armada_power::ChargeLimitPolicy>) -> bool {
+    // A known Off policy needs no range well, but an unreadable preference
+    // is not Off. Keep disabled controls visible with their short reason.
+    saved.is_none_or(|policy| policy.enabled)
 }
 
 pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
@@ -453,27 +554,30 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             publish_sleep_preference(&mut bp.settings.power_sleep_policy, proposed, ctx);
         }),
     ));
-    append_idle_policy_readback(&mut out, prefs.sleep, f, ctx);
+    append_idle_policy_readback(&mut out, prefs.sleep, f, ctx, visit);
     if let Some(reason) = ctx.data(|d| d.get_temp::<String>(Id::unique(SLEEP_SAVE_ERROR))) {
         out.push(Row::Info {
             label: t!("Sleep preference write not confirmed").into(),
             value: reason,
         });
     }
-    // Keep the actual Toggle/Slider even while probing, unavailable or stale.
+    // Keep the toggle and any applicable slider even while probing, unavailable or stale.
     // The value is the saved preference; only a matching request readback
     // below it may say that this attempt was applied.
     let charge_gate = ChargeGate::capture(ctx, visit);
     let charge_scope = charge_gate.scope;
     let charge = refresh_charge_probe(f, ctx, &charge_gate);
-    let pending=charge_pending(ctx);
+    let journal = charge_journal(ctx).filter(|j| j.scope == charge_scope && charge_gate.live(ctx));
+    let pending = charge_pending(ctx);
+    let pending_here = journal.as_ref().is_some_and(|j| j.result.is_none());
     let cap=charge.writable().cloned();
     let saved = if prefs.wake == charge_scope.wake { prefs.charge } else { None };
     let known = saved.is_some();
-    let enabled=cap.is_some()&&!pending&&known&&!f.app.demo;
+    let enabled=cap.is_some()&&!pending&&known&&!f.app.demo&&charge_gate.live(ctx);
     let pol=saved.unwrap_or(bp.settings.charge_limit_policy).sanitized();
     let pct=pol.threshold_pct;
-    let note=if pending{t!("Charge limit request pending")}
+    let note=if pending_here{t!("Charge limit request pending")}
+        else if pending { ChargeView::Waiting.message() }
         else if !known { t!("Charge limit preference could not be read") }
         else { charge.message() };
     let toggle_cap=cap.clone();
@@ -482,22 +586,27 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             let mut next=pol;next.enabled=!pol.enabled;
             charge_edit(bp,f,ctx,charge_scope,toggle_cap,pol,next,true,None);
         })));
-    let step_cap=cap.clone();
-    let thresh_label=if known { t!("Charge limit threshold ({pct}%)",pct=pct) }
-        else { t!("Charge limit threshold").into() };
-    let frac=f32::from(pct.saturating_sub(armada_power::CHARGE_LIMIT_MIN_PCT))
-        /f32::from(armada_power::CHARGE_LIMIT_MAX_PCT-armada_power::CHARGE_LIMIT_MIN_PCT);
-    out.push(slider_choice("power-charge-limit-pct",&thresh_label,note,
-        if known { format!("{pct}%") } else { t!("Unknown").into() },
-        !enabled||pct<=armada_power::CHARGE_LIMIT_MIN_PCT,!enabled||pct>=armada_power::CHARGE_LIMIT_MAX_PCT,frac,
-        step_act(move|bp,f,ctx,delta|{
-            let mut next=pol;next.set_threshold_pct(super::step_charge_limit_pct(pol.threshold_pct,delta));
-            charge_edit(bp,f,ctx,charge_scope,step_cap,pol,next,next.enabled,None);
-        })));
+    if charge_threshold_visible(saved) {
+        let step_cap = cap.clone();
+        let thresh_label = if known { t!("Charge limit threshold ({pct}%)",pct=pct) }
+            else { t!("Charge limit threshold").into() };
+        let frac = if known {
+            f32::from(pct.saturating_sub(armada_power::CHARGE_LIMIT_MIN_PCT))
+                / f32::from(armada_power::CHARGE_LIMIT_MAX_PCT - armada_power::CHARGE_LIMIT_MIN_PCT)
+        } else { 0.0 };
+        out.push(slider_choice("power-charge-limit-pct", &thresh_label, note,
+            if known { format!("{pct}%") } else { t!("Unknown").into() },
+            !enabled || pct <= armada_power::CHARGE_LIMIT_MIN_PCT,
+            !enabled || pct >= armada_power::CHARGE_LIMIT_MAX_PCT, frac,
+            step_act(move|bp,f,ctx,delta|{
+                let mut next=pol;next.set_threshold_pct(super::step_charge_limit_pct(pol.threshold_pct,delta));
+                charge_edit(bp,f,ctx,charge_scope,step_cap,pol,next,next.enabled,None);
+            })));
+    }
     out.push(Row::Info{label:t!("Battery charge limit").into(),value:note.into()});
     // While a write awaits its terminal receipt, the pre-write measurement
     // must not be presented as a fresh post-write hardware reading.
-    if !pending && let ChargeView::Probe(sample)=&charge{
+    if !pending && charge_gate.live(ctx) && let ChargeView::Probe(sample)=&charge{
         let value=match sample{
             armada_power::ChargeProbe::Writable(cap)=>Some(cap.threshold_pct),
             armada_power::ChargeProbe::ReadOnly(pct)=>Some(*pct),
@@ -505,12 +614,23 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         };
         if let Some(value)=value{out.push(Row::Info{label:t!("Charge limit (current hardware reading)").into(),value:format!("{value}%")});}
     }
-    if let Some(j) = charge_journal(ctx).filter(|j| j.scope == charge_scope && charge_gate.current()) {
+    if let Some(mut j) = journal {
         use armada_power::ChargeResult::*;
         use ChargeReceiptView::*;
         let current = cap.as_ref().map(|c| (c.generation == j.request.before.generation, c.threshold_pct));
         let fresh_probe_pending = matches!(&charge, ChargeView::Waiting | ChargeView::Stale);
-        let message = match charge_receipt_view(j.result, saved == Some(j.request.policy), current, fresh_probe_pending) {
+        let old_evidence = j.evidence;
+        let view = j.evidence.project(j.result, saved == Some(j.request.policy), current, fresh_probe_pending);
+        if j.evidence != old_evidence {
+            ctx.data_mut(|d| {
+                if d.get_temp::<ChargeJournal>(journal_key()).is_some_and(|old|
+                    old.scope == j.scope && old.request == j.request && old.result == j.result && old.evidence == old_evidence)
+                {
+                    d.insert_temp(journal_key(), j.clone());
+                }
+            });
+        }
+        let message = match view {
             Pending => t!("Charge limit request pending").into(),
             Verifying => ChargeView::Waiting.message().into(),
             Expired => t!("Charge limit confirmation expired").into(),
@@ -599,9 +719,8 @@ impl IdleTimer {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn idle_policy_readback(f: &Frame, ctx: &egui::Context) -> Option<super::super::system::power::IdlePolicyReadback> {
+fn idle_policy_readback(f: &Frame, ctx: &egui::Context, visit: u64) -> Option<super::super::system::power::IdlePolicyReadback> {
     const PERIOD: Duration = Duration::from_secs(4);
-    const MAX_AGE: Duration = Duration::from_secs(7);
     let requested = Id::unique("aurora_idle_policy_read_requested");
     let result = Id::unique("aurora_idle_policy_read_result");
     if f.app.demo
@@ -613,23 +732,31 @@ fn idle_policy_readback(f: &Frame, ctx: &egui::Context) -> Option<super::super::
     {
         return None;
     }
+    let gate = ChargeGate::capture(ctx, visit);
+    if !gate.current() { return None; }
+    let boundary = gate.scope.boundary();
     let now = Instant::now();
     let start = ctx.data_mut(|d| {
-        let due = d.get_temp::<Instant>(requested)
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= PERIOD);
+        let due = d.get_temp::<(ChargeScope, Instant)>(requested)
+            .is_none_or(|(scope, prev)| scope != boundary || now.saturating_duration_since(prev) >= PERIOD);
         if due {
-            d.insert_temp(requested, now);
+            d.insert_temp(requested, (boundary, now));
         }
         due
     });
     if start {
         let ctx = ctx.clone();
         f.app._rt.spawn(async move {
+            if !gate.current() { return; }
             let observed = super::super::system::power::read_idle_policy().await;
             ctx.data_mut(|d| {
-                // A late worker cannot replace a newer read.
-                if d.get_temp::<Instant>(requested) == Some(now) {
-                    d.insert_temp(result, (now, observed));
+                // Do not accept an AC observation from a previous visit, wake
+                // or prepare cycle. Its source and revision travel together.
+                if gate.current() && d.get_temp::<(ChargeScope, Instant)>(requested) == Some((boundary, now)) {
+                    let key = ChargePowerObservation::key();
+                    let previous = d.get_temp::<ChargePowerObservation>(key);
+                    d.insert_temp(key, ChargePowerObservation::observe(previous, boundary, now, Instant::now(), observed.source));
+                    d.insert_temp(result, (boundary, now, observed));
                 }
             });
             ctx.request_repaint();
@@ -637,17 +764,17 @@ fn idle_policy_readback(f: &Frame, ctx: &egui::Context) -> Option<super::super::
     }
     ctx.request_repaint_after(PERIOD);
     ctx.data(|d| {
-        d.get_temp::<(Instant, super::super::system::power::IdlePolicyReadback)>(result)
-            .filter(|(at, _)| now.saturating_duration_since(*at) < MAX_AGE)
-            .map(|(_, observed)| observed)
+        d.get_temp::<(ChargeScope, Instant, super::super::system::power::IdlePolicyReadback)>(result)
+            .filter(|(scope, at, _)| *scope == boundary && now.saturating_duration_since(*at) < IDLE_POWER_MAX_AGE)
+            .map(|(_, _, observed)| observed)
     })
 }
 
-fn append_idle_policy_readback(out: &mut Vec<Row>, sp: Option<PowerSleepPolicy>, f: &Frame, ctx: &egui::Context) {
+fn append_idle_policy_readback(out: &mut Vec<Row>, sp: Option<PowerSleepPolicy>, f: &Frame, ctx: &egui::Context, visit: u64) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (source, lock) = {
         use super::super::system::power::{Blocked, Failure};
-        match idle_policy_readback(f, ctx) {
+        match idle_policy_readback(f, ctx, visit) {
             Some(observed) => {
                 let source = match observed.source {
                     None => t!("Unknown: no confirmed AC sensor reading").into(),
@@ -685,7 +812,7 @@ fn append_idle_policy_readback(out: &mut Vec<Row>, sp: Option<PowerSleepPolicy>,
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (source, lock) = {
-        let _ = (sp, f, ctx);
+        let _ = (sp, f, ctx, visit);
         (
             t!("Unavailable on this platform").to_string(),
             t!("Unavailable on this platform"),
@@ -914,7 +1041,7 @@ fn retryable_charge(
     ticket: u64,
     current: &armada_power::ChargeCapability,
 ) -> bool {
-    retryable_charge_receipt(j.request.ticket, j.request.policy, j.result, saved, ticket,
+    !j.evidence.expired && retryable_charge_receipt(j.request.ticket, j.request.policy, j.result, saved, ticket,
         current.generation == j.request.before.generation)
 }
 
@@ -931,7 +1058,7 @@ fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,scope:ChargeScope,
     // Revalidate the exact row's current observation before even saving a new
     // hardware-affecting preference. Background result/visit cannot retarget it.
     let gate = ChargeGate::capture(ctx, scope.visit);
-    if gate.scope != scope || !gate.current() { return; }
+    if gate.scope != scope || !gate.live(ctx) { return; }
     let Some(observed) = preference_view_current(bp, ctx, scope.visit) else { return; };
     if observed.charge != Some(before)||charge_pending(ctx)||bp.settings.charge_limit_policy.sanitized()!=before
         ||current_charge_view(ctx,&gate).writable()!=Some(&cap)||f.app.demo{return;}
@@ -939,7 +1066,7 @@ fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,scope:ChargeScope,
     if let Some(ticket) = retry_ticket {
         if !charge_journal(ctx).is_some_and(|j| j.scope == scope && retryable_charge(&j, observed.charge, ticket, &cap)) { return; }
     } else if before == next { return; }
-    if !claim_power_edit_frame(ctx) || !gate.current() { return; }
+    if !claim_power_edit_frame(ctx) || !gate.live(ctx) { return; }
     if save_charge_limit_policy_to_disk(before,next).is_err(){
         // A removed file means known defaults; unreadable data is unknown.
         // Keep the last known UI value only as a disabled, unconfirmed display.
@@ -966,7 +1093,9 @@ fn spawn_hardware_charge_limit(f: &Frame, ctx: &egui::Context, gate: ChargeGate,
         use std::sync::atomic::Ordering;
         let scope = gate.scope;
         ctx.data_mut(|d| {
-            d.insert_temp(journal_key(), ChargeJournal { scope, request: request.clone(), result: None });
+            d.insert_temp(journal_key(), ChargeJournal {
+                scope, request: request.clone(), result: None, evidence: ChargeReceiptEvidence::default(),
+            });
             // A worker receipt is never a new UI probe, even when it observed
             // success. Drop the old sample now, not a newer sample at callback time.
             if d.get_temp::<ChargeProbeMemo>(cap_key()).is_some_and(|m| m.scope == scope) {
@@ -975,7 +1104,7 @@ fn spawn_hardware_charge_limit(f: &Frame, ctx: &egui::Context, gate: ChargeGate,
         });
         let ctx = ctx.clone();
         f.app._rt.spawn_blocking(move || {
-            let live = || CHARGE_REQUEST.load(Ordering::Acquire) == request.ticket && gate.current();
+            let live = || CHARGE_REQUEST.load(Ordering::Acquire) == request.ticket && gate.live(&ctx);
             let current = || live()
                 && read_charge_pref(&client::store::config_dir().join(CHARGE_LIMIT_FILENAME)).ok().flatten() == Some(request.policy)
                 && live();
@@ -985,7 +1114,9 @@ fn spawn_hardware_charge_limit(f: &Frame, ctx: &egui::Context, gate: ChargeGate,
                     || d.get_temp::<ChargeJournal>(journal_key())
                         .is_none_or(|j| j.scope != scope || j.request != request || j.result.is_some())
                 { return; }
-                d.insert_temp(journal_key(), ChargeJournal { scope, request, result: Some(result) });
+                d.insert_temp(journal_key(), ChargeJournal {
+                    scope, request, result: Some(result), evidence: ChargeReceiptEvidence::default(),
+                });
             });
             ctx.request_repaint();
         });
@@ -1058,7 +1189,7 @@ mod w16_charge_pref_tests{
     fn w42_charge_capability_does_not_cross_power_visits_or_expiry() {
         use armada_power::ChargeProbe::ReadOnly;
         let at = Instant::now();
-        let scope = ChargeScope { visit: 7, wake: 3, input: None };
+        let scope = ChargeScope { visit: 7, wake: 3, input: None, power: ChargePowerStamp::default() };
         let memo = ChargeProbeMemo { scope, request: at, running: false, observed: Some((at, ReadOnly(80))) };
         assert!(matches!(memo.clone().view_for(scope, at), ChargeView::Probe(ReadOnly(80))));
         assert!(matches!(memo.clone().view_for(ChargeScope { visit: 8, ..scope }, at), ChargeView::Waiting));
@@ -1068,11 +1199,68 @@ mod w16_charge_pref_tests{
     }
 
     #[test]
+    fn w48_charge_observed_power_change_refresh_loss_and_replug_retire_old_scope() {
+        use IdlePowerSource::{Ac, Battery};
+        let ctx = egui::Context::default();
+        let at = Instant::now();
+        let scope = ChargeGate::capture(&ctx, 7).scope.boundary();
+        let ac = ChargePowerObservation::observe(None, scope, at, at, Some(Ac));
+        let next = at + Duration::from_secs(4);
+        let refresh = ChargePowerObservation::observe(Some(ac), scope, next, next, Some(Ac));
+        assert_eq!(ac.stamp, refresh.stamp);
+        ctx.data_mut(|d| d.insert_temp(ChargePowerObservation::key(), ac));
+        let old = ChargeGate::capture(&ctx, 7);
+        assert!(old.live(&ctx));
+        let unplug = ChargePowerObservation::observe(Some(ac), scope, next, next, Some(Battery));
+        ctx.data_mut(|d| d.insert_temp(ChargePowerObservation::key(), unplug));
+        assert!(!old.live(&ctx));
+        let replug = ChargePowerObservation::observe(Some(unplug), scope, next, next, Some(Ac));
+        assert_ne!(replug.stamp, ac.stamp); // same AC value is not the same observation.
+        let lost = ChargePowerObservation::observe(Some(replug), scope, next, next, None);
+        assert_eq!(lost.stamp.source, None);
+        assert_ne!(lost.stamp, ChargePowerStamp::default());
+        let expired = at + IDLE_POWER_MAX_AGE;
+        assert_eq!(ac.view(scope, expired).source, None);
+        let delayed = ChargePowerObservation::observe(Some(ac), scope, next, expired, Some(Ac));
+        assert_ne!(delayed.stamp, ac.stamp);
+        assert_eq!(ac.view(ChargeScope { visit: 8, ..scope }, at), ChargePowerStamp::default());
+        assert_eq!(ac.view(ChargeScope { wake: scope.wake.wrapping_add(1), ..scope }, at), ChargePowerStamp::default());
+    }
+
+    #[test]
+    fn w48_charge_levels_rebuild_from_saved_policy_without_turning_unknown_off() {
+        let off = armada_power::ChargeLimitPolicy { enabled: false, threshold_pct: 85 };
+        assert!(!charge_threshold_visible(Some(off)));
+        assert!(charge_threshold_visible(None));
+        let reenabled = armada_power::ChargeLimitPolicy { enabled: true, ..off };
+        assert!(charge_threshold_visible(Some(reenabled)));
+        assert_eq!(reenabled.threshold_pct, 85);
+        assert_eq!(step_charge_limit_pct(reenabled.threshold_pct, 1), 90);
+        assert_eq!(off.effective_dbus_level(), 0);
+    }
+
+    #[test]
+    fn w48_failed_charge_readback_cannot_resurrect_old_confirmation_or_failure_value() {
+        use armada_power::ChargeResult::{Applied, Unconfirmed};
+        use ChargeReceiptView::{Expired, Outcome, Verifying};
+        let mut evidence = ChargeReceiptEvidence::default();
+        assert_eq!(evidence.project(Some(Applied(80)), true, None, true), Verifying);
+        assert_eq!(evidence.project(Some(Applied(80)), true, Some((true, 80)), false), Outcome(Applied(80)));
+        assert_eq!(evidence.project(Some(Applied(80)), true, None, false), Expired);
+        assert_eq!(evidence.project(Some(Applied(80)), true, Some((true, 80)), false), Expired);
+        let mut failure = ChargeReceiptEvidence::default();
+        assert_eq!(failure.project(Some(Unconfirmed(Some(70))), true, None, true), Outcome(Unconfirmed(None)));
+        assert!(!failure.lost_failure_value);
+        assert_eq!(failure.project(Some(Unconfirmed(Some(70))), true, None, false), Outcome(Unconfirmed(None)));
+        assert_eq!(failure.project(Some(Unconfirmed(Some(70))), true, Some((true, 70)), false), Outcome(Unconfirmed(None)));
+    }
+
+    #[test]
     fn w45_charge_gate_revokes_pre_sleep_requests_and_samples() {
         use crate::odin_resume::{Action, Input};
         let (input, transition) = Input::test_pair();
         let gate_at = |wake| ChargeGate {
-            scope: ChargeScope { visit: 7, wake, input: Some(input.stamp()) },
+            scope: ChargeScope { visit: 7, wake, input: Some(input.stamp()), power: ChargePowerStamp::default() },
             input: Some(input.clone()),
         };
         let displayed = gate_at(3);

@@ -821,6 +821,207 @@ impl SteamToastPose {
     }
 }
 
+// ROOT's ordinary stack used the corner offset but did not bound the combined
+// height of its wrapped cards. Leave the established routes and fitting stacks
+// alone; only a stack that cannot fit uses this measured, paint-only fallback.
+struct LauncherToastCopy {
+    title: String,
+    body: String,
+    elapsed: u32,
+}
+
+struct LauncherToastCard {
+    title: std::sync::Arc<egui::Galley>,
+    body: Option<std::sync::Arc<egui::Galley>>,
+    elapsed: u32,
+    height: f32,
+}
+
+struct LauncherToastStack {
+    viewport: Rect,
+    width: f32,
+    scale: f32,
+    text: f32,
+    corner: Align2,
+}
+
+impl LauncherToastStack {
+    fn x(&self) -> f32 {
+        if self.corner.x() == egui::Align::Min {
+            self.viewport.left() + 20.0 * self.scale
+        } else {
+            self.viewport.right() - 20.0 * self.scale - self.width
+        }
+    }
+
+    fn legacy_rect(&self, height: f32, bottom_inset: f32) -> Rect {
+        let y = if self.corner.y() == egui::Align::Min {
+            self.viewport.top() + 48.0 * self.scale
+        } else {
+            self.viewport.bottom() - (48.0 * self.scale).max(bottom_inset) - height
+        };
+        Rect::from_min_size(pos2(self.x(), y), vec2(self.width, height))
+    }
+
+    fn band(&self, header: Rect, footer: Rect, bottom_inset: f32, focus: Option<Rect>) -> Rect {
+        let preferred = self.legacy_rect(0.0, bottom_inset);
+        let top = (self.viewport.top() + 48.0 * self.scale).max(header.bottom() + 6.0 * self.scale);
+        let bottom = (self.viewport.bottom() - (48.0 * self.scale).max(bottom_inset))
+            .min(footer.top() - 8.0);
+        let mut band = Rect::from_min_max(pos2(preferred.left(), top), pos2(preferred.right(), bottom));
+        // The entry sweeps toward this column from the edge; do not paint
+        // through a live focused target on the way in, either.
+        let mut sweep = band;
+        if self.corner.x() == egui::Align::Min { sweep.min.x = self.viewport.left(); }
+        else { sweep.max.x = self.viewport.right(); }
+        if let Some(focus) = focus.filter(|r| r.is_finite() && r.is_positive())
+            .map(|r| r.expand(8.0 * self.scale)).filter(|r| r.intersects(sweep))
+        {
+            let above = (focus.top() - top).max(0.0);
+            let below = (bottom - focus.bottom()).max(0.0);
+            if above >= below { band.max.y = focus.top().min(bottom); }
+            else { band.min.y = focus.bottom().max(top); }
+        }
+        band
+    }
+
+    fn card(&self, ctx: &egui::Context, notice: &LauncherToastCopy, title_rows: usize, body_rows: usize) -> LauncherToastCard {
+        let width = (self.width - (22.0 * self.scale).round() - (16.0 * self.scale).round() - 4.0).max(1.0);
+        let measure = |copy: &str, font, rows| {
+            let mut job = egui::text::LayoutJob::simple(copy.to_owned(), font, Color32::PLACEHOLDER, width);
+            job.wrap.max_rows = rows;
+            job.wrap.break_anywhere = rows == 1;
+            ctx.fonts_mut(|fonts| fonts.layout_job(job))
+        };
+        let title = measure(&notice.title, w::font_semibold(15.5 * self.scale * self.text), title_rows);
+        let body = (body_rows != 0 && !notice.body.is_empty())
+            .then(|| measure(&notice.body, w::font(14.0 * self.scale * self.text), body_rows));
+        let height = 2.0 * (12.0 * self.scale).round() + 4.0 + title.size().y
+            + body.as_ref().map_or(0.0, |g| g.size().y + 4.0);
+        LauncherToastCard { title, body, elapsed: notice.elapsed, height }
+    }
+
+    fn bounded(&self, ctx: &egui::Context, notices: &[LauncherToastCopy], band: Rect) -> Vec<LauncherToastCard> {
+        let mut remaining = band.height();
+        let mut selected = Vec::new();
+        // Keep a newest-first prefix. Never leapfrog a live newer card or
+        // create a new timer for one that did not fit this pass.
+        for notice in notices {
+            let card = [(2, 2), (2, 1), (1, 1), (1, 0)].into_iter()
+                .map(|(title, body)| self.card(ctx, notice, title, body))
+                .find(|card| card.height <= remaining);
+            let Some(card) = card else { break };
+            remaining -= card.height + 8.0 * self.scale;
+            selected.push(card);
+        }
+        selected
+    }
+
+    fn paint(&self, ctx: &egui::Context, cards: Vec<LauncherToastCard>, band: Rect, reduced: bool) {
+        let gap = 8.0 * self.scale;
+        let height = cards.iter().map(|card| card.height).sum::<f32>()
+            + gap * cards.len().saturating_sub(1) as f32;
+        let mut y = if self.corner.y() == egui::Align::Min { band.top() } else { band.bottom() - height };
+        let clip = Rect::from_min_max(pos2(self.viewport.left(), band.top()), pos2(self.viewport.right(), band.bottom()))
+            .intersect(self.viewport);
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground,
+            egui::Id::unique(("w47-bounded-launcher-toasts", ctx.viewport_id())))).with_clip_rect(clip);
+        for card in cards {
+            let Some(pose) = SteamToastPose::for_frame(ctx, card.elapsed, crate::app::Toast::DURATION_MS,
+                self.corner, reduced) else { break };
+            let rect = Rect::from_min_size(pos2(band.left() + pose.dx, y), vec2(band.width(), card.height));
+            let p = painter.with_clip_rect(clip.intersect(rect));
+            let alpha = pose.alpha;
+            let radius = paint::radius(4.0 * self.scale);
+            painter.add(Shadow { offset: [0, (8.0 * self.scale).round() as i8],
+                blur: (24.0 * self.scale).round() as u8, spread: 0,
+                color: Color32::from_black_alpha((120.0 * alpha) as u8) }.as_shape(rect, radius));
+            p.rect_filled(rect, radius, COLOR_PANEL_BG.gamma_multiply(alpha));
+            p.rect_stroke(rect, radius, Stroke::new(self.scale.clamp(1.0, 2.0),
+                SpPalette::GREYNEUTRAL_8.gamma_multiply(alpha)), StrokeKind::Inside);
+            let bar_pos = pos2(rect.left() + 9.0 * self.scale, rect.top() + 10.0 * self.scale);
+            p.rect_filled(Rect::from_min_size(bar_pos,
+                vec2(3.0 * self.scale, (rect.height() - 20.0 * self.scale).max(0.0))),
+                paint::radius(2.0 * self.scale), COLOR_STEAM_BLUE.gamma_multiply(alpha));
+            let text_at = pos2(rect.left() + (22.0 * self.scale).round() + 2.0,
+                rect.top() + (12.0 * self.scale).round() + 2.0);
+            let body_at = text_at + vec2(0.0, card.title.size().y + 4.0);
+            p.galley(text_at, card.title, SpPalette::HIGH_EMPHASIS.gamma_multiply(alpha));
+            if let Some(body) = card.body {
+                p.galley(body_at, body, SpPalette::GREYNEUTRAL_12.gamma_multiply(alpha));
+            }
+            y += card.height + gap;
+        }
+    }
+}
+
+fn request_launcher_toast_expiry(ctx: &egui::Context, toasts: &[crate::app::Toast], now: f64) {
+    if let Some(until) = toasts.iter().map(|toast| toast.until)
+        .filter(|until| until.is_finite() && *until > now).min_by(f64::total_cmp)
+    {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((until - now).clamp(0.016, 60.0)));
+    }
+}
+
+/// Return true only after handling overflow, or while the real modal owner
+/// covers the stack. The standard shell still owns all other presentation.
+pub(crate) fn handle_launcher_toast_overflow(
+    app: &mut crate::app::SteamApp, ctx: &egui::Context, bottom_inset: f32, scale: f32,
+) -> bool {
+    use super::focus_arbitrator::ForegroundLayer;
+    let now = ctx.input(|i| i.time);
+    if app.toasts.is_empty() || ctx.viewport_id() != egui::ViewportId::ROOT { return false; }
+    let bp = &app.bigpicture;
+    let layer = bp.focus_arbitrator.active_layer();
+    if layer == ForegroundLayer::ModalDialog {
+        crate::shell::coalesce_feedback(&mut app.toasts, now);
+        request_launcher_toast_expiry(ctx, &app.toasts, now);
+        return true;
+    }
+    if layer != ForegroundLayer::LauncherBase || bp.in_game() || bp.osk_open()
+        || bp.level_hud.alive(bp.level_hud.presentation_time(now))
+        || crate::shell::toast_top_inset(ctx).is_some() || crate::shell::painted_keyboard_rect(ctx).is_some()
+    {
+        return false;
+    }
+    let Some(header) = super::steam_ui::chrome::launcher_toast_header(ctx) else { return false };
+    let Some(footer) = crate::shell::steam_footer_safe_rect(ctx) else { return false };
+    let viewport = ctx.content_rect();
+    if !(viewport.is_finite() && viewport.is_positive() && scale.is_finite() && bottom_inset.is_finite()) {
+        return false;
+    }
+    let scale = scale.clamp(1.0, 2.2);
+    let width = (320.0 * scale + (22.0 * scale).round() + (16.0 * scale).round() + 4.0)
+        .min((viewport.width() - 40.0 * scale).max(0.0));
+    let stack = LauncherToastStack {
+        viewport, width, scale, text: crate::shell::steam_notice_text_factor(ctx),
+        corner: policy_toast_anchor(super::system::notif_rules::live_policy().corner),
+    };
+    let focus = bp.focus.focused().map(|(rect, _)| rect);
+    crate::shell::coalesce_feedback(&mut app.toasts, now);
+    let notices: Vec<_> = app.toasts.iter().rev().filter_map(|toast| {
+        let elapsed = crate::shell::steam_notice_elapsed_ms(toast, now)?;
+        let (title, body) = toast.display_parts(app.prefs.hide_chat_previews);
+        Some(LauncherToastCopy { title, body, elapsed })
+    }).take(4).collect();
+    if notices.is_empty() { return false; }
+    let band = stack.band(header, footer, bottom_inset, focus);
+    let originals: Vec<_> = notices.iter().map(|notice| stack.card(ctx, notice, 8, 8)).collect();
+    let legacy_height = originals.iter().map(|card| card.height + 8.0 * scale + 4.0).sum();
+    if band.contains_rect(stack.legacy_rect(legacy_height, bottom_inset))
+        && originals.iter().all(|card| !card.title.elided && card.body.as_ref().is_none_or(|body| !body.elided))
+    {
+        return false;
+    }
+    request_launcher_toast_expiry(ctx, &app.toasts, now);
+    if band.is_positive() && width >= 80.0 * scale {
+        let reduced = toast_reduced_motion(&mut app.bigpicture, &app.prefs);
+        stack.paint(ctx, stack.bounded(ctx, &notices, band), band, reduced);
+    }
+    true
+}
+
+
 /// Paint a pre-laid-out card, clipping animation to the space owned by this stack.
 pub(crate) fn paint_steam_toast_at(
     painter: &Painter,
@@ -1688,6 +1889,55 @@ mod tests {
         let chord = compute_chord_sheet_layout_with_entries(nan_vp, &xbox_chords);
         assert!(rect_is_finite(chord.modal_rect));
         assert_non_negative(chord.modal_rect, "nan chord modal");
+    }
+
+    #[test]
+    fn w47_bounded_launcher_stack_keeps_wrapped_burst_out_of_same_frame_navigation() {
+        let viewport = Rect::from_min_size(pos2(21.0, 27.0), vec2(740.0, 540.0));
+        for text in [1.0, 1.25, 1.5] {
+            for corner in [Align2::LEFT_TOP, Align2::RIGHT_TOP, Align2::LEFT_BOTTOM, Align2::RIGHT_BOTTOM] {
+                let ctx = egui::Context::default();
+                let header = Rect::from_min_max(viewport.min, pos2(viewport.right(), viewport.top() + 78.0));
+                let footer = Rect::from_min_max(pos2(viewport.left(), viewport.bottom() - 78.0), viewport.max);
+                let stack = LauncherToastStack { viewport, width: 540.0, scale: 1.5, text, corner };
+                let focus = Rect::from_min_size(
+                    pos2(stack.x(), viewport.center().y + 62.0), vec2(24.0, 32.0),
+                );
+                let notices = ["Achievement", "Background download", "Saved replay", "Fourth notice"]
+                    .into_iter().enumerate().map(|(i, label)| LauncherToastCopy {
+                        title: format!("{label}: {}", "Офлайн 通知 délibérément très longue ".repeat(28)),
+                        body: "Synthetic detail that wraps repeatedly. ".repeat(48),
+                        elapsed: 500 + i as u32 * 100,
+                    }).collect::<Vec<_>>();
+                let band = stack.band(header, footer, 72.0, Some(focus));
+                assert!(band.is_positive() && viewport.contains_rect(band));
+                assert!(band.top() > header.bottom() && band.bottom() < footer.top());
+                assert!(!band.intersects(focus));
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(viewport), time: Some(1.0), ..Default::default()
+                }, |ui| {
+                    let ordinary: f32 = notices.iter().map(|c| stack.card(ui.ctx(), c, 8, 8).height + 12.0).sum();
+                    assert!(!band.contains_rect(stack.legacy_rect(ordinary, 72.0)));
+                    let cards = stack.bounded(ui.ctx(), &notices, band);
+                    assert!((1..4).contains(&cards.len()), "oldest cards wait for actual room");
+                    assert!(cards.iter().all(|card| card.title.elided && card.title.rows.len() <= 2));
+                    assert!(cards.iter().enumerate().all(|(index, card)| card.elapsed == notices[index].elapsed));
+                    let used = cards.iter().map(|card| card.height).sum::<f32>()
+                        + 12.0 * cards.len().saturating_sub(1) as f32;
+                    assert!(used <= band.height() + 0.01);
+                    let opener = ui.interact(focus, egui::Id::unique("w47-synthetic-dialog-opener"), egui::Sense::click());
+                    opener.request_focus();
+                    let focus_before = ui.ctx().memory(|memory| memory.focused());
+                    stack.paint(ui.ctx(), cards, band, false);
+                    assert_eq!(ui.ctx().memory(|memory| memory.focused()), focus_before);
+                });
+                let painted: Vec<_> = output.shapes.iter().filter(|shape|
+                    matches!(shape.shape, egui::Shape::Text(_)) && shape.clip_rect.is_positive()).collect();
+                assert!(!painted.is_empty());
+                assert!(painted.iter().all(|shape| band.expand(0.01).contains_rect(shape.clip_rect)));
+                output.textures_delta.clear();
+            }
+        }
     }
 
     #[test]

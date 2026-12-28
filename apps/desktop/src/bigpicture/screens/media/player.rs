@@ -487,6 +487,7 @@ enum PlaybackAction {
 struct SelectionPreview {
     key: TrimReviewKey,
     launch_epoch: u64,
+    draft_instance: u64,
 }
 
 fn selection_contains(range: ClipTrimRangeMs, seconds: f64) -> bool {
@@ -508,16 +509,33 @@ fn selection_must_stop(range: ClipTrimRangeMs, ticket: u64, clock: f64, ended: b
 }
 
 impl SelectionPreview {
-    fn matches(&self, active: Option<&TrimReviewKey>, launch_epoch: u64, source_current: bool) -> bool {
-        source_current && launch_epoch != 0 && self.launch_epoch == launch_epoch
-            && active == Some(&self.key)
+    fn owns_draft(&self, active: Option<(u64, &TrimReviewKey)>) -> bool {
+        active == Some((self.draft_instance, &self.key))
+    }
+
+    fn draft_binding(g: &Gallery) -> Option<(u64, TrimReviewKey)> {
+        let draft = g.trim.as_ref()?;
+        Some((draft.draft_instance, draft.review_key()?))
+    }
+
+    fn owns_current_draft(&self, g: &Gallery) -> bool {
+        let binding = Self::draft_binding(g);
+        self.owns_draft(binding.as_ref().map(|(instance, key)| (*instance, key)))
+    }
+
+    fn matches(&self, active: Option<(u64, &TrimReviewKey)>, launch_epoch: u64,
+        source_current: impl FnOnce() -> bool) -> bool
+    {
+        launch_epoch != 0 && self.launch_epoch == launch_epoch
+            && self.owns_draft(active) && source_current()
     }
 
     fn selected(&self, g: &Gallery, app: &SteamApp, scope: AppId, page_epoch: u64) -> bool {
-        let active = g.trim.as_ref().and_then(TrimModalState::review_key);
-        let current = trim_visit(app, scope, page_epoch).is_some()
-            && self.key.current() && g.album.as_ref().and_then(Album::current_local_path).as_ref() == Some(&self.key.source);
-        self.matches(active.as_ref(), app.state.launch_epoch, current)
+        let binding = Self::draft_binding(g);
+        self.matches(binding.as_ref().map(|(instance, key)| (*instance, key)), app.state.launch_epoch,
+            || trim_visit(app, scope, page_epoch).is_some()
+                && self.key.current()
+                && g.album.as_ref().and_then(Album::current_local_path).as_ref() == Some(&self.key.source))
     }
 
     fn bounds_ok(&self, seconds: f64) -> bool { selection_contains(self.key.range, seconds) }
@@ -585,7 +603,8 @@ impl Session {
         g: &Gallery, app: &SteamApp, ctx: &egui::Context, key: TrimReviewKey,
         origin: Id, view_epoch: u64,
     ) -> Option<Self> {
-        let selection = SelectionPreview { key, launch_epoch: app.state.launch_epoch };
+        let draft_instance = g.trim.as_ref()?.draft_instance;
+        let selection = SelectionPreview { key, launch_epoch: app.state.launch_epoch, draft_instance };
         Self::open_inner(g, app, ctx, selection.key.source.clone(), origin, view_epoch, Some(selection))
     }
 
@@ -982,10 +1001,24 @@ fn draw_rail(
     }
 }
 
+// The viewport summary may lag a raw loss-of-focus event by one input
+// pass. The earlier explicit retirement wins, even if focus returns in
+// the same batch: no old decode/PCM or pointer draft can cross that loss.
+fn playback_focus_live(raw_focused: bool, viewport_focused: Option<bool>,
+    minimized: Option<bool>, focus_lost_event: bool) -> bool
+{
+    raw_focused && viewport_focused != Some(false) && minimized != Some(true) && !focus_lost_event
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) -> bool {
     let Some(mut s) = bp.media.local_player.take() else { return false; };
-    let visible = ui.is_enabled() && ui.is_visible() && area.intersect(ui.clip_rect()).is_positive()
-        && ui.ctx().input(|i| i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
+    // Paintability is independent of authority: if a visible UI is disabled
+    // or loses window focus we must still replace the previous image with black.
+    let paintable = ui.is_visible() && area.intersect(ui.clip_rect()).is_positive();
+    let visible = ui.is_enabled() && paintable && ui.ctx().input(|i| playback_focus_live(
+        i.raw.focused, i.viewport().focused, i.viewport().minimized,
+        i.raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))),
+    ));
     let valid = visible && s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx());
     if !valid || (s.closing.is_none() && !s.lease.renew_visible()) {
         s.close();
@@ -1030,20 +1063,23 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     if s.closing.is_some() {
         // Clear the viewport before any stopping message: do not leave a
         // previously rendered frame visible through revocation/worker join.
-        if visible {
+        if paintable {
             ui.painter().with_clip_rect(area.intersect(ui.clip_rect()))
                 .rect_filled(area, 0.0, Color32::BLACK);
         }
         if s.is_quiescent() {
             if s.return_visit_current(&bp.media,f.app,bp.page_focus_epoch,ui.ctx()){
                 let source_current=s.selected(&bp.media,f.app,bp.page_focus_epoch,ui.ctx());
-                if s.selection.is_some(){
+                if let Some(preview) = &s.selection {
                     if source_current {
                         // The exact original draft/range remains; never grant
                         // endpoint review or sound on returning from preview.
+                        bp.focus.take_press();
                         bp.media.pending_focus=Some(s.origin);
                         restore_focus(&mut bp.focus,s.origin);
-                    }else{
+                    } else if preview.owns_current_draft(&bp.media) {
+                        // Revocation may retire this exact draft, never a
+                        // replacement draft or its newly edited range.
                         bp.media.cancel_trim(&mut bp.focus);
                     }
                 }else if bp.media.schedule_asset_return(){
@@ -1487,6 +1523,17 @@ mod tests{
     }
 
     #[test]
+    fn w49_player_raw_focus_loss_retires_even_with_stale_viewport_summary() {
+        assert!(playback_focus_live(true, Some(true), Some(false), false));
+        assert!(playback_focus_live(true, None, None, false));
+        assert!(!playback_focus_live(false, Some(true), Some(false), false));
+        assert!(!playback_focus_live(true, Some(true), Some(false), true));
+        assert!(!playback_focus_live(true, None, None, true));
+        assert!(!playback_focus_live(true, Some(false), Some(false), false));
+        assert!(!playback_focus_live(true, Some(true), Some(true), false));
+    }
+
+    #[test]
     fn w27_selection_preview_is_half_open_and_requires_the_real_authorized_frame_ticket() {
         let range = ClipTrimRangeMs { start_ms: 3_000, end_ms: 8_000 };
         for pts in [3.0, 5.5, 7.999] {
@@ -1528,20 +1575,22 @@ mod tests{
     }
 
     #[test]
-    fn w27_selection_preview_ticket_dies_on_range_login_source_or_draft_replacement() {
+    fn w47_selection_preview_does_not_own_a_reopened_draft_or_changed_source_range() {
         let fixture = Fixture::new();
         let key = TrimReviewKey { source: fixture.a.clone(),
             stamp: recording::TrimSourceStamp::read(&fixture.a).unwrap(),
             range: ClipTrimRangeMs { start_ms: 1_000, end_ms: 3_000 }, total: 8_000 };
-        let preview = SelectionPreview { key: key.clone(), launch_epoch: 5 };
-        assert!(preview.matches(Some(&key), 5, true));
-        assert!(!preview.matches(Some(&key), 5, false));
-        assert!(!preview.matches(Some(&key), 6, true));
-        assert!(!preview.matches(None, 5, true));
+        let preview = SelectionPreview { key: key.clone(), launch_epoch: 5, draft_instance: 17 };
+        assert!(preview.matches(Some((17, &key)), 5, || true));
+        assert!(!preview.matches(Some((17, &key)), 5, || false));
+        assert!(!preview.matches(Some((17, &key)), 6, || panic!("old login cannot read the source")));
+        assert!(!preview.matches(Some((18, &key)), 5, || panic!("replaced draft cannot read the source")));
+        assert!(!preview.owns_draft(Some((18, &key))), "same source/range in a reopened draft is new");
+        assert!(!preview.owns_draft(None));
         let other = TrimReviewKey { range: ClipTrimRangeMs { start_ms: 1_000, end_ms: 4_000 }, ..key.clone() };
-        assert!(!preview.matches(Some(&other), 5, true));
+        assert!(!preview.owns_draft(Some((17, &other))));
         let other = TrimReviewKey { source: fixture.root.join("other.mp4"), ..key.clone() };
-        assert!(!preview.matches(Some(&other), 5, true));
+        assert!(!preview.owns_draft(Some((17, &other))));
         assert!(!preview.bounds_ok(3.0));
     }
 

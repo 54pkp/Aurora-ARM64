@@ -470,6 +470,7 @@ pub struct SettingsState {
     bt_rx: Option<std::sync::mpsc::Receiver<BluetoothProbeSnapshot>>,
     bt_scan: Option<bluez_manager::BluetoothScanSession>,
     bt_pair_session: Option<std::sync::Arc<bluez_manager::BtPairSession>>,
+    bt_pair_origin: Option<system::BtPairOrigin>,
     bt_pair_modal: Option<BtPairModal>,
     bt_forget_confirm: Option<system::BtForgetConfirm>,
     /// Wave 23: Live OSK preferences (`$XDG_CONFIG_HOME/aurora/osk_prefs.json`).
@@ -849,10 +850,114 @@ fn notification_matrix_current(receipt: Option<(u64,u64,egui::ViewportId)>, fram
 }
 
 
+type AccountNoticeScope=(model::SteamId,u64,u64,egui::ViewportId);
+
+#[derive(Clone)]
+struct AccountMatrixReceipt {
+    scope: AccountNoticeScope,
+    frame: u64,
+    rows: Vec<Id>,
+    visible: Vec<(Id,Rect,bool,bool)>,
+}
+impl AccountMatrixReceipt {
+    fn precedes(&self, scope:AccountNoticeScope, frame:u64)->bool {
+        self.scope==scope && self.frame.checked_add(1)==Some(frame)
+    }
+    fn presented(&self,scope:AccountNoticeScope,frame:u64,witness:(Id,Rect,bool,bool))->bool{
+        self.precedes(scope,frame)&&self.visible.contains(&witness)
+    }
+}
+
+#[derive(Clone,Copy)]
+struct AccountNoticeBookmark { owner:model::SteamId, login:u64, viewport:egui::ViewportId, cell:Id }
+impl AccountNoticeBookmark {
+    fn matches(self,scope:AccountNoticeScope)->bool {
+        (self.owner,self.login,self.viewport)==(scope.0,scope.1,scope.3)
+    }
+}
+#[derive(Clone,Copy)]
+struct AccountNoticeRestore { scope:AccountNoticeScope, cell:Id, waiting_at:Id }
+
+fn account_matrix_receipt_key(viewport:egui::ViewportId)->Id {Id::new(("w48-account-matrix",viewport))}
+fn account_matrix_bookmark_key(viewport:egui::ViewportId)->Id {Id::new(("w48-account-bookmark",viewport))}
+fn account_matrix_restore_key(viewport:egui::ViewportId)->Id {Id::new(("w48-account-restore",viewport))}
+
+fn account_matrix_cell(row:usize,col:usize)->Option<Id> {
+    Some(Id::unique(("bp-set-row",NOTIFICATIONS,notification_provider::matrix_key(row,col)?.as_str())))
+}
+fn account_matrix_position(source:Id, rows:&[Id])->Option<(usize,usize)> {
+    if !rows.contains(&source){return None;}
+    for row in 0.. {
+        let Some(first)=account_matrix_cell(row,0) else{break;};
+        if first==source{return Some((row,0));}
+        for col in 1..3 {if account_matrix_cell(row,col)==Some(source){return Some((row,col));}}
+    }
+    None
+}
+fn account_matrix_neighbour(source:Id, dir:Dir, rows:&[Id])->Option<Id> {
+    let (row,col)=account_matrix_position(source,rows)?;
+    let (dr,dc)=match dir{Dir::Up=>(-1,0),Dir::Down=>(1,0),Dir::Left=>(0,-1),Dir::Right=>(0,1)};
+    let (mut r,mut c)=(row as isize,col as isize);
+    loop {
+        r+=dr;c+=dc;
+        let id=account_matrix_cell(usize::try_from(r).ok()?,usize::try_from(c).ok()?)?;
+        if rows.contains(&id){return Some(id);}
+    }
+}
+
+#[test]
+fn w48_account_matrix_traversal_stays_same_axis_and_checks_scope() {
+    let a=account_matrix_cell(0,1).unwrap();let b=account_matrix_cell(1,1).unwrap();
+    let c=account_matrix_cell(3,1).unwrap();let last=account_matrix_cell(3,2).unwrap();
+    let rows=vec![a,b,c,last];
+    assert_eq!(account_matrix_neighbour(a,Dir::Down,&rows),Some(b));
+    assert_eq!(account_matrix_neighbour(b,Dir::Down,&rows),Some(c)); // unreturned category skipped
+    assert_eq!(account_matrix_neighbour(c,Dir::Right,&rows),Some(last));
+    assert_eq!(account_matrix_neighbour(last,Dir::Right,&rows),None);
+    let scope=(7,9,11,egui::ViewportId::ROOT);
+    let rect=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(60.0,55.0));
+    let witness=(a,rect,true,true);
+    let receipt=AccountMatrixReceipt{scope,frame:3,rows,visible:vec![witness]};
+    assert!(receipt.precedes(scope,4));
+    assert!(receipt.presented(scope,4,witness));
+    assert!(!receipt.presented(scope,4,(a,rect,false,true))); // changed true readback
+    assert!(!receipt.presented(scope,4,(a,rect,true,false))); // newly pending
+    assert!(!receipt.presented(scope,4,(a,rect.translate(egui::vec2(0.0,5.0)),true,true)));
+    assert!(!receipt.presented(scope,4,(b,rect,true,true))); // not actually visible
+    assert!(!receipt.presented(scope,5,witness));
+    assert!(!receipt.precedes((8,9,11,scope.3),4));
+    assert!(!receipt.precedes((7,10,11,scope.3),4));
+    assert!(!receipt.precedes((7,9,12,scope.3),4));
+    assert!(!receipt.precedes(scope,5));
+    let bookmark=AccountNoticeBookmark{owner:7,login:9,viewport:scope.3,cell:a};
+    assert!(bookmark.matches((7,9,12,scope.3)));
+    assert!(!bookmark.matches((7,10,12,scope.3)));
+}
+
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     if bp.settings.section != AUDIO || f.app.demo { bp.settings.audio_readback.retire(); }
     // The same ROOT counters can recur in another egui context. The proof
     // must be present in this context's own memory as well as this visit.
+    let account_key=account_matrix_receipt_key(ui.ctx().viewport_id());
+    let account=ui.ctx().data(|d|d.get_temp::<AccountMatrixReceipt>(account_key));
+    let account_scope=notification_provider::matrix_scope(bp,f,ui.ctx());
+    if bp.is_steam_skin() && bp.settings.section==NOTIFICATIONS
+        && !bp.focus.by_pointer && !settings_dropdown_open(bp) && !settings_dropdown_closed_this_frame(bp,ui.ctx())
+        && !bp.settings.steam_theme_nav.is_open() && bp.settings.controller_hub.is_none()
+        && bp.settings.gap18_advanced_parent.is_none()
+        && let (Some(prior),Some(scope))=(account.as_ref(),account_scope)
+        && prior.precedes(scope,ui.ctx().cumulative_frame_nr())
+        && let (Some((from,_)),Some(dir))=(bp.focus.direction_source(),bp.focus.last_dir)
+        && let Some(target)=account_matrix_neighbour(from,dir,&prior.rows)
+            .or_else(||(dir==Dir::Right && account_matrix_position(from,&prior.rows)
+                .is_some_and(|(_,col)|col==2)).then_some(from))
+    {
+        bp.focus.take_press();
+        bp.focus.redirect_direction(target);
+        bp.settings.last_focus=Some(target);
+        bp.settings.rows_paused=None;
+        bp.focus.last_dir=None;
+    }
     let matrix_receipt_id = notification_matrix_receipt_id(ui.ctx().viewport_id());
     let context_receipt = ui.ctx().data(|d| d.get_temp::<(u64,u64,egui::ViewportId)>(matrix_receipt_id));
     if bp.is_steam_skin() && bp.settings.section == NOTIFICATIONS
@@ -881,6 +986,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     bp.settings.notification_matrix_receipt = None;
     ui.ctx().data_mut(|d| d.remove::<(u64,u64,egui::ViewportId)>(matrix_receipt_id));
     let height = SettingsPageLayout::draw_page(bp, ui, f);
+    let scope=notification_provider::matrix_scope(bp,f,ui.ctx());
+    let frame=ui.ctx().cumulative_frame_nr();
+    let painted=ui.ctx().data(|d|d.get_temp::<AccountMatrixReceipt>(account_key))
+        .is_some_and(|receipt|Some(receipt.scope)==scope && receipt.frame==frame);
+    if !painted {ui.ctx().data_mut(|d|d.remove::<AccountMatrixReceipt>(account_key));}
     if bp.page() != Page::Settings || bp.settings.section != AUDIO || f.app.demo {
         bp.settings.audio_readback.retire();
     }

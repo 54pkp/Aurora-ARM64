@@ -4,7 +4,7 @@
 
 /// When the existing one-line columns would clip content, measure one stacked
 /// card. Its height is also the scroll extent and the complete-row hit target.
-pub(in crate::bigpicture) struct StackedPropertyController {
+pub(crate) struct StackedPropertyController {
     pub height: f32,
     pub x: f32,
     pub title_y: f32,
@@ -15,7 +15,7 @@ pub(in crate::bigpicture) struct StackedPropertyController {
     pub text: [std::sync::Arc<egui::Galley>; 3],
 }
 
-pub(in crate::bigpicture) fn stacked_property_controller(
+pub(crate) fn stacked_property_controller(
     painter: &egui::Painter,
     labels: [&str; 3],
     fonts: [egui::FontId; 3],
@@ -84,9 +84,9 @@ mod w45_property_controller_layout_tests {
     #[test]
     fn compact_150_percent_keeps_long_title_note_and_value_in_same_card() {
         let ctx = Context::default();
-        let _ = ctx.run(RawInput::default(), |ctx| {
+        ctx.run_ui(RawInput::default(), |ui| {
             let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 800.0));
-            let painter = Painter::new(ctx.clone(), LayerId::background(), rect);
+            let painter = Painter::new(ui.ctx().clone(), LayerId::background(), rect);
             let words = [
                 "A very long game title for a narrow handheld display · Steam Input",
                 "Изменения вступают в силу после перезапуска игры.",
@@ -111,14 +111,14 @@ mod w45_property_controller_layout_tests {
                 assert!(value.right() <= layout.well.right() - layout.well_pad - 2.0 * layout.chevron + 1.0);
                 assert!(layout.text.iter().all(|galley| !galley.elided));
             }
-        });
+        }).textures_delta.clear();
     }
 
     #[test]
     fn ordinary_wide_card_retains_the_existing_presentation() {
         let ctx = Context::default();
-        let _ = ctx.run(RawInput::default(), |ctx| {
-            let painter = Painter::new(ctx.clone(), LayerId::background(), Rect::EVERYTHING);
+        ctx.run_ui(RawInput::default(), |ui| {
+            let painter = Painter::new(ui.ctx().clone(), LayerId::background(), Rect::EVERYTHING);
             for odin in [false, true] {
                 assert!(stacked_property_controller(
                     &painter, ["Game · Steam Input", "Changes apply on restart.", "Use default"],
@@ -126,7 +126,7 @@ mod w45_property_controller_layout_tests {
                     820.0, 1.0, odin,
                 ).is_none());
             }
-        });
+        }).textures_delta.clear();
     }
 }
 

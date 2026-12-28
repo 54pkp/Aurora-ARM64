@@ -542,8 +542,13 @@ pub(super) fn draw_selected(
     let clip = ui.clip_rect();
     let column = Rect::from_min_max(pos2(left, clip.top()), pos2(left + width, clip.bottom()));
     let drag_id = scope.back_id().with(("diagram-body", selection.group, selection.surface == ViewSurface::Desktop));
-    let dy = cfg_paint::summary_scroll_drag(ui, drag_id, column, armed);
-    if dy != 0.0 {
+    let armed = armed && ui.is_enabled() && ui.ctx().current_pass_index() == 0
+        && !ui.ctx().will_discard();
+    let drag = (armed && column.is_positive()).then(|| ui.interact(column, drag_id, egui::Sense::drag()));
+    let dragging = drag.as_ref().is_some_and(|hit| hit.dragged_by(egui::PointerButton::Primary));
+    let drag_owned = dragging || drag.as_ref().is_some_and(|hit| hit.drag_stopped());
+    let dy = if dragging { ui.input(|input| input.pointer.delta().y) } else { 0.0 };
+    if dy.is_finite() && dy != 0.0 {
         // Same host scrolling as the wheel, including below the diagram in
         // the full mapping list; no second offset to lose on group changes.
         ui.input_mut(|input| input.smooth_scroll_delta.y += dy);
@@ -560,9 +565,12 @@ pub(super) fn draw_selected(
     let color = if hit.focused { Color32::BLACK } else { SpPalette::HIGH_EMPHASIS };
     paint::line(p, back.left_center() + vec2(10.0 * s, 0.0), egui::Align2::LEFT_CENTER,
         t!("Back"), w::font(19.0 * s), color, (back.width() - 20.0 * s).max(1.0));
-    if armed && ui.is_enabled() && ui.ctx().current_pass_index() == 0 && !focus.moved && hit.activated {
+    if armed && !drag_owned && clip.contains_rect(back) && !focus.moved && hit.activated {
         return (back.bottom() - top, Some(ViewLayoutIntent::Back));
     }
+    // Scrolling the read-only sheet must not switch the surface or group
+    // from the release of the very same gesture.
+    let armed = armed && !drag_owned;
     y = back.bottom() + 12.0 * s;
     let gap = 8.0 * s;
     let half = ((width - gap) * 0.5).max(1.0);

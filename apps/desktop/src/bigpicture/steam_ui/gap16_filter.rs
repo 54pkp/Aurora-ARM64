@@ -71,6 +71,38 @@ struct FilterDrawerScope {
     sort: (LibrarySortMode, Option<LibrarySortMode>),
 }
 
+#[derive(Clone, Copy)]
+struct FilterHint {
+    frame: u64,
+    scope: FilterScope,
+    family: GlyphFamily,
+}
+
+fn filter_hint_key(ui: &Ui) -> Id {
+    Id::new(("filter-device-hint", ui.ctx().viewport_id()))
+}
+
+pub(super) fn publish_filter_hint(ui: &Ui, model: &LibraryModel, keyboard: bool, family: GlyphFamily) {
+    let hint = model.filter_scope.filter(|_| ui.ctx().viewport_id() == egui::ViewportId::ROOT)
+        .and_then(|scope| {
+            let family = if keyboard { GlyphFamily::Keyboard } else if family != GlyphFamily::Keyboard {
+                family
+            } else { return None; };
+            Some(FilterHint { frame: ui.ctx().cumulative_frame_nr(), scope, family })
+        });
+    let key = filter_hint_key(ui);
+    ui.data_mut(|d| match hint {
+        Some(hint) => d.insert_temp(key, hint),
+        None => d.remove::<FilterHint>(key),
+    });
+}
+
+fn live_filter_hint(ui: &Ui, model: &LibraryModel) -> Option<GlyphFamily> {
+    ui.data(|d| d.get_temp::<FilterHint>(filter_hint_key(ui)))
+        .filter(|hint| hint.frame == ui.ctx().cumulative_frame_nr() && Some(hint.scope) == model.filter_scope)
+        .map(|hint| hint.family)
+}
+
 impl FilterDrawerScope {
     fn of(model: &LibraryModel) -> Self {
         Self {
@@ -1292,19 +1324,69 @@ fn actionable(rect: Rect, clip: Rect) -> bool {
 }
 
 fn checkbox_height(p: &Painter, viewport: Rect, row_h: f32, scale: f32, row: &Choice) -> f32 {
-    row_h.max(row_text_height(p, viewport.width() - 60.0 * scale, &row.label, 15.0 * scale, 8.0 * scale))
+    row_h.max(row_text_height(p, viewport.width() - 66.0 * scale, &row.label, 14.0 * scale, 6.0 * scale))
+}
+
+fn centered_groups(m: &LibraryModel, selection: &FilterValues) -> Vec<(Group, Vec<Choice>)> {
+    Group::ALL.into_iter().map(|group| {
+        let mut rows = choices(group, m, selection).into_iter().filter(|row|
+            !matches!(&row.action, Some(LibraryAction::ToggleCategory(44))) || row.checked
+        ).collect::<Vec<_>>();
+        if group == Group::Status {
+            // The top tick is a read-only summary. The actual installed facet
+            // lives here, immediately after the one and only Ready checkbox.
+            if let Some(ready) = rows.iter_mut().find(|row| row.id == Id::unique("gap16-ready-to-play")) {
+                ready.label = t!("Ready to play|library-filter").into();
+            }
+            let index = usize::from(selection.ready.is_some());
+            if let Some(old) = rows.iter().position(|row| row.id == drawer_scope_id(InstallScope::InstalledLocal)) {
+                let mut row = rows.remove(old);
+                // Preserve the old actual toggle from the standalone row.
+                // Installed-tab implicit selection stays read-only.
+                if row.checked && row.action.is_some() {
+                    row.action = Some(LibraryAction::SetInstallScope(InstallScope::All));
+                }
+                rows.insert(index.min(rows.len()), row);
+            }
+        }
+        (group, rows)
+    }).filter(|(_, rows)| !rows.is_empty()).collect()
+}
+
+fn inline_installed_summary(p: &Painter, viewport: Rect, y: f32, s: f32, ink: Color32) -> f32 {
+    let label = InstallScope::InstalledLocal.localized_label();
+    let h = (29.0*s).max(row_text_height(p, viewport.width()-28.0*s, label, 14.0*s, 4.0*s));
+    let center = pos2(viewport.left()+11.0*s, y+h*0.5);
+    let stroke=Stroke::new(1.6*s,ink);
+    p.line_segment([center+vec2(-5.0,0.0)*s,center+vec2(-1.5,4.0)*s],stroke);
+    p.line_segment([center+vec2(-1.5,4.0)*s,center+vec2(6.0,-5.0)*s],stroke);
+    let text=Rect::from_min_max(pos2(viewport.left()+23.0*s,y),pos2(viewport.right(),y+h));
+    wrapped_row_text(p,text,label,14.0*s,ink);
+    y+h
+}
+
+/// Footer actions are the tail of the same scroll content, never reserved
+/// above the global footer or painted over the status group.
+fn scroll_tail_buttons(viewport: Rect, y: f32, height: f32, gap: f32) -> (Rect, Rect) {
+    let width=((viewport.width()-gap)*0.5).max(1.0);
+    let cancel=Rect::from_min_size(pos2(viewport.left(), y), vec2(width,height));
+    let apply=Rect::from_min_size(pos2(cancel.right()+gap,y),vec2(width,height));
+    (cancel,apply)
 }
 
 // A very long translated label may exceed the entire scroll viewport.
 // Keep its checkbox in the same leading, actionable band that is revealed.
 fn checkbox_center_y(rect: Rect, scale: f32) -> f32 {
-    rect.top() + 0.5 * rect.height().min((36.0 * scale).max(paint::MIN_HIT_TARGET_PX))
+    rect.top() + 0.5 * rect.height().min((29.0 * scale).max(paint::MIN_HIT_TARGET_PX))
 }
 
 fn draw_checkbox(state: &mut LibraryFilterDrawerState, body: &Ui, p: &Painter,
     viewport: Rect, y: f32, h: f32, s: f32, normal: Color32, row: &Choice, blocked: bool) -> bool {
-    let r = Rect::from_min_size(pos2(viewport.left()+10.0*s,y),vec2((viewport.width()-20.0*s).max(1.0),h));
-    let role = if matches!(&row.action,
+    let inset=(16.0*s).min(viewport.width()*0.12);
+    let r = Rect::from_min_size(pos2(viewport.left()+inset,y),vec2((viewport.width()-2.0*inset).max(1.0),h));
+    let role = if row.id == drawer_scope_id(InstallScope::InstalledLocal) {
+        egui::Role::CheckBox
+    } else if matches!(&row.action,
         Some(LibraryAction::SetInstallScope(_) | LibraryAction::SetPlayed(_)
             | LibraryAction::SetFacetLanguage(_) | LibraryAction::ToggleTag(_) | LibraryAction::ToggleDeckFilter(_))) {
         egui::Role::RadioButton
@@ -1314,11 +1396,12 @@ fn draw_checkbox(state: &mut LibraryFilterDrawerState, body: &Ui, p: &Painter,
         |focus| facet_hit(body, focus, row.id, r, viewport, &row.label, role, row.checked, row.action.is_some()));
     let focused=state.focus.current==Some(row.id) && row.action.is_some();
     if focused { p.rect_filled(r,CornerRadius::ZERO,Color32::WHITE); }
-    let u=(s*0.72).min(r.height()/32.0);
-    check(p,Rect::from_center_size(pos2(r.left()+15.0*s,checkbox_center_y(r,s)),vec2(30.0*u,30.0*u)),
+    let unit=s.min(r.width()/90.0);
+    let u=(16.0*unit/30.0).min(r.height()/32.0);
+    check(p,Rect::from_center_size(pos2(r.left()+20.0*unit,checkbox_center_y(r,s)),vec2(30.0*u,30.0*u)),
         row.checked,u,focused,row.action.is_some());
-    wrapped_row_text(p, Rect::from_min_max(pos2(r.left()+34.0*s,r.top()),pos2((r.right()-6.0*s).max(r.left()+35.0*s),r.bottom())),
-        &row.label,15.0*s,if focused{FOCUS}else{normal});
+    wrapped_row_text(p, Rect::from_min_max(pos2(r.left()+36.0*unit,r.top()),pos2((r.right()-6.0*unit).max(r.left()+37.0*unit),r.bottom())),
+        &row.label,14.0*s,if focused{FOCUS}else{normal});
     activated
 }
 
@@ -1391,10 +1474,11 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     let p=ui.painter().with_clip_rect(panel.intersect(bounds));
     p.rect_filled(panel,CornerRadius::ZERO,Color32::from_rgb(16,22,29));
     let inset=(width*0.059).max(12.0*s).min(width*0.13);
-    let row_h=(36.0*s).max(paint::MIN_HIT_TARGET_PX);
-    let footer_h=(row_h+12.0*s).min(panel.height()*0.32);
-    let viewport=Rect::from_min_max(panel.min+vec2(inset,12.0*s),
-        pos2(panel.right()-inset,panel.bottom()-footer_h)).intersect(bounds);
+    let row_h=(29.0*s).max(paint::MIN_HIT_TARGET_PX);
+    let radio_h=(40.0*s).max(paint::MIN_HIT_TARGET_PX);
+    let footer_h=(40.0*s).max(paint::MIN_HIT_TARGET_PX);
+    let viewport=Rect::from_min_max(panel.min+vec2(inset,18.0*s),
+        pos2(panel.right()-inset,panel.bottom()-2.0*s)).intersect(bounds);
     if !viewport.is_positive(){return (None,false);}
     let body=menu::clipped_child(ui,viewport,viewport);
     let paintp=body.painter().with_clip_rect(viewport);
@@ -1407,13 +1491,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     let suppress_input=std::mem::take(&mut state.gap16.suppress_input);
     let mut blocked=opening || suppress_input || touch.blocks_tap || !first_pass || !active;
 
-    let groups: Vec<_> = Group::ALL.into_iter().map(|group| {
-        let rows = choices(group,m,&selection).into_iter().filter(|row|
-            row.id != drawer_scope_id(InstallScope::InstalledLocal)
-            && (!matches!(&row.action,Some(LibraryAction::ToggleCategory(44))) || row.checked)
-        ).collect::<Vec<_>>();
-        (group,rows)
-    }).filter(|(_, rows)| !rows.is_empty()).collect();
+    let groups = centered_groups(m, &selection);
 
     // An unselected dynamic option can disappear on refresh. Never use a
     // stale ordinal or let Focus::end fall through to the Apply button.
@@ -1437,10 +1515,11 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         matches!(d, Dir::Up | Dir::Down) || in_footer && matches!(d, Dir::Left | Dir::Right)
     });
     let press=std::mem::take(&mut state.press);
-    state.focus.begin_drawer(&body,dir.filter(|_|!blocked),!blocked&&raw_dir.is_none()&&press,|_|false,false);
-    // The fixed footer is a two-button row, not part of the scroll body's
-    // geometric left/right search. Override that tentative move before any
-    // item can consume input, including at narrow scales and scrolled rows.
+    let scroll_in_motion=(state.scroll.pos-state.scroll.target).abs()>0.5;
+    state.focus.begin_drawer(&body,dir.filter(|_|!blocked),
+        !blocked&&!scroll_in_motion&&raw_dir.is_none()&&press,|_|false,false);
+    // The scroll tail is a two-button row. Override the tentative horizontal
+    // move before any item consumes input, including when the tail is clipped.
     if !blocked && in_footer && matches!(raw_dir, Some(Dir::Left | Dir::Right)) {
         let target = match (current, raw_dir) {
             (Some(id), Some(Dir::Right)) if id == cancel_id() && state.draft_dirty() => centered_apply_id(),
@@ -1450,19 +1529,36 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         };
         state.focus.redirect_direction(target);
     }
+    // Directions still navigate while revealing a target; an old A/pointer
+    // edge must not authorize a partially animated tail or facet.
+    blocked |= scroll_in_motion;
     let scroll=state.scroll.pos.max(0.0);
     let start=viewport.top()-scroll;
-    let mut y=start+8.0*s;
+    let mut y=start+12.0*s;
     let gap=6.0*s;
     let high=is_high_contrast_ctx(ui.ctx());
     let normal=if high{Color32::WHITE}else{INK};
     let mut action=None;
     let mut enter_group=None;
-    let title=w::font_bold(25.0*s);
+    let title=w::font_bold(26.0*s);
     paint::line(&paintp,pos2(viewport.left(),y),Align2::LEFT_TOP,t!("Library filters|library-filter"),title,Color32::WHITE,viewport.width());
-    y+=34.0*s;
-    let info=paint::wrapped(&paintp,pos2(viewport.left(),y),
-        t!("Choose which games to show in your library and collections."),w::font(15.0*s),MUTED,viewport.width(),4);
+    y+=38.0*s;
+    let info_label=format!("{} {}", t!("Choose which games to show in your library and collections."),
+        t!("These filters affect all library views and collections."));
+    let prompt=live_filter_hint(ui,m).map(|family| {
+        let glyph=if family==GlyphFamily::Keyboard {SteamGlyph::KeyCap("F3")}
+            else {SteamGlyph::from_press(Press::X,family)};
+        let scale=s*0.82;
+        let width=super::super::glyphs::measure_prompt_item(&paintp,glyph,t!("Filters"),family,scale);
+        (family,glyph,scale,width)
+    }).filter(|(_,_,_,width)| *width < viewport.width()*0.4);
+    let reserved=prompt.as_ref().map_or(0.0,|(_,_,_,width)| *width+8.0*s);
+    let info=paint::wrapped(&paintp,pos2(viewport.left(),y),&info_label,
+        w::font(14.0*s),MUTED,(viewport.width()-reserved).max(1.0),8);
+    if let Some((family,glyph,scale,width))=prompt {
+        super::super::glyphs::paint_prompt_item(&paintp,pos2(viewport.right()-width, info.center().y),
+            glyph,t!("Filters"),family,super::super::glyphs::GlyphStyle::FooterLight,scale);
+    }
     y=info.bottom()+18.0*s;
     let [heading,compatible,untested,all]=steamos_filter_labels(i18n::language());
     let heading_h=row_text_height(&paintp,viewport.width(),heading,17.0*s,8.0*s).max(26.0*s);
@@ -1476,7 +1572,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
             SteamOsFilter::All=>t!("Show all games, including those that may not run well on SteamOS."),
         };
         let (r, activated) = draw_steamos_filter_row(&body, &paintp, &mut state.focus,
-            &mut state.gap16.steamos_taps[index], viewport, y, row_h, s, normal, mode, label, desc, chosen,
+            &mut state.gap16.steamos_taps[index], viewport, y, radio_h, s, normal, mode, label, desc, chosen,
             blocked, Some(&mut state.gap16.live_input));
         if activated&&action.is_none(){
             action=Some(LibraryAction::SetSteamOsFilter(mode));
@@ -1486,7 +1582,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     let deck_label=t!("Use Steam Deck filters|library-filter");
     let deck_desc=t!("Steam Deck ratings may not apply to your device.");
     let dh1=(32.0*s).max(row_text_height(&paintp,viewport.width()-20.0*s,deck_label,16.0*s,8.0*s));
-    let dh2=(row_h+22.0*s-dh1).max(row_text_height(&paintp,viewport.width()-20.0*s,deck_desc,13.0*s,6.0*s));
+    let dh2=(radio_h+21.0*s-dh1).max(row_text_height(&paintp,viewport.width()-20.0*s,deck_desc,13.0*s,6.0*s));
     let deck=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),dh1+dh2));
     let deck_id = deck_options_id();
     let (_, toggle_advanced) = state.gap16.live_input.control(&body, &mut state.focus, deck_id,
@@ -1496,28 +1592,9 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     wrapped_row_text(&paintp,Rect::from_min_max(deck.min+vec2(12.0*s,0.0),pos2((deck.right()-8.0*s).max(deck.left()+13.0*s),deck.top()+dh1)),deck_label,16.0*s,if deck_focused{FOCUS}else{normal});
     wrapped_row_text(&paintp,Rect::from_min_max(pos2(deck.left()+12.0*s,deck.top()+dh1),pos2((deck.right()-8.0*s).max(deck.left()+13.0*s),deck.bottom())),deck_desc,13.0*s,if deck_focused{FOCUS}else{MUTED});
     y=deck.bottom()+gap;
-    let mut ready_change=None;
-    if state.w08_controls {
-        if let Some(checked)=selection.ready {
-            let ready=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),row_h));
-            let (_, activate_ready) = state.gap16.live_input.control_meaning(&body, &mut state.focus, ready_id(),
-                ready, viewport, blocked, Some((LibraryAction::ToggleReady, checked)),
-                |focus| Some(paint_ready_choice(&body, focus, ready, viewport, checked, s)));
-            if activate_ready && action.is_none() && !toggle_advanced {
-                ready_change=Some(!checked);
-            }
-            y=ready.bottom()+gap;
-        }
-        line(&paintp,pos2(viewport.left(),y+10.0*s),viewport.width(),&rating_legend(),13.0*s,MUTED,false);
-        y+=24.0*s;
+    if scope_hint_for(m.active_tab,selection.install)==Some(InstallScope::InstalledLocal) {
+        y=inline_installed_summary(&paintp,viewport,y,s,normal)+gap;
     }
-    let installed=scope_hint_for(m.active_tab,selection.install)==Some(InstallScope::InstalledLocal);
-    let installed_row=Choice{id:drawer_scope_id(InstallScope::InstalledLocal),label:InstallScope::InstalledLocal.localized_label().into(),
-        checked:installed,action:if m.active_tab==LibraryTab::Installed&&selection.install==InstallScope::All{None}
-        else{Some(LibraryAction::SetInstallScope(if installed{InstallScope::All}else{InstallScope::InstalledLocal}))}};
-    let h=checkbox_height(&paintp,viewport,row_h,s,&installed_row);
-    if draw_checkbox(state,&body,&paintp,viewport,y,h,s,normal,&installed_row,blocked)&&action.is_none(){action=installed_row.action;}
-    y+=h+2.0*s;
     if state.gap16.advanced {
         for (mode,id,label) in [(DeckFilter::Verified,drawer_deck_verified_id(),t!("Deck Verified")),
             (DeckFilter::PlayableOrVerified,drawer_deck_playable_id(),t!("Deck Playable"))] {
@@ -1528,9 +1605,9 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         }
     }
     for (group,rows) in &groups {
-        let header_h=(32.0*s).max(row_text_height(&paintp,viewport.width()-24.0*s,group.title(),17.0*s,8.0*s));
+        let header_h=(42.0*s).max(row_text_height(&paintp,viewport.width()-32.0*s,group.title(),18.0*s,12.0*s));
         let heights: Vec<_>=rows.iter().map(|row|checkbox_height(&paintp,viewport,row_h,s,row)).collect();
-        let h=header_h+heights.iter().map(|h|*h+2.0*s).sum::<f32>()+10.0*s;
+        let h=header_h+heights.iter().map(|h|*h+2.0*s).sum::<f32>()+8.0*s;
         let panel_group=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),h));
         paintp.rect_filled(panel_group,CornerRadius::ZERO,SpPalette::GREYNEUTRAL_6);
         let heading=Rect::from_min_size(panel_group.min,vec2(panel_group.width(),header_h));
@@ -1539,8 +1616,8 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
             heading, viewport, blocked, |focus| Some(button(&body, focus, group_id, heading, viewport, group.title())));
         let group_focused = state.focus.current == Some(group_id);
         if group_focused {paintp.rect_filled(heading,CornerRadius::ZERO,Color32::WHITE);}
-        wrapped_row_text(&paintp,Rect::from_min_max(heading.min+vec2(12.0*s,0.0),pos2((heading.right()-12.0*s).max(heading.left()+13.0*s),heading.bottom())),
-            group.title(),17.0*s,if group_focused{FOCUS}else{normal});
+        wrapped_row_text(&paintp,Rect::from_min_max(heading.min+vec2(16.0*s,0.0),pos2((heading.right()-16.0*s).max(heading.left()+17.0*s),heading.bottom())),
+            group.title(),18.0*s,if group_focused{FOCUS}else{Color32::WHITE});
         if activate_group && enter_group.is_none() {
             enter_group=state.gap16.choice_anchor(*group,rows).map(|id|(*group,id));
         }
@@ -1595,34 +1672,34 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         if activated { prepared } else { None }
     } else { None };
 
-    // Fixed affirmative/Cancel row; a group edit never redirects to it.
-    let footer=Rect::from_min_max(pos2(viewport.left(),viewport.bottom()+6.0*s),pos2(viewport.right(),panel.bottom()-6.0*s));
-    let bw=((footer.width()-gap)*0.5).max(1.0);
-    let cancel=Rect::from_min_size(footer.min,vec2(bw,footer.height()));
-    let apply=Rect::from_min_size(pos2(cancel.right()+gap,footer.top()),vec2(bw,footer.height()));
-    let (_, activate_cancel) = state.gap16.live_input.control(ui, &mut state.focus, cancel_id(),
-        cancel, footer, blocked, |focus| Some(primitives::sp_button(ui, focus, cancel_id(), cancel,
-            footer, None, t!("Cancel"), SpButtonKind::Neutral, None, s)));
+    // Both actions are ordinary clipped scroll content. They never obscure
+    // the official first viewport or receive a click before being revealed.
+    let (cancel,apply)=scroll_tail_buttons(viewport,y,footer_h,gap);
+    let (_, activate_cancel) = state.gap16.live_input.control(&body, &mut state.focus, cancel_id(),
+        cancel, viewport, blocked, |focus| Some(primitives::sp_button(&body, focus, cancel_id(), cancel,
+            viewport, None, t!("Cancel"), SpButtonKind::Neutral, None, s)));
     let dirty=state.draft_dirty();
     let apply_id = centered_apply_id();
     let activate_apply=if dirty {
-        state.gap16.live_input.control(ui, &mut state.focus, apply_id, apply, footer, blocked,
-            |focus| Some(primitives::sp_button(ui, focus, apply_id, apply, footer, None,
+        state.gap16.live_input.control(&body, &mut state.focus, apply_id, apply, viewport, blocked,
+            |focus| Some(primitives::sp_button(&body, focus, apply_id, apply, viewport, None,
                 t!("Apply"), SpButtonKind::Neutral, None, s))).1
     } else {
-        p.rect_filled(apply,CornerRadius::ZERO,SpPalette::GREYNEUTRAL_6);
-        wrapped_row_text(&p,apply.shrink(8.0*s),t!("Apply"),16.0*s,MUTED);
-        if apply.is_positive(){ui.interact(apply,centered_apply_id(),egui::Sense::hover()).widget_info(||
+        paintp.rect_filled(apply,CornerRadius::ZERO,SpPalette::GREYNEUTRAL_6);
+        wrapped_row_text(&paintp,apply.shrink(8.0*s),t!("Apply"),16.0*s,MUTED);
+        let visible=apply.intersect(viewport);
+        if visible.is_positive(){body.interact(visible,centered_apply_id(),egui::Sense::hover()).widget_info(||
             egui::WidgetInfo::labeled(egui::Role::Button,false,t!("Apply")));}
         false
     };
 
-    if activate_cancel && actionable(cancel,footer) {return state.finish_filter_live(ui,live,false);}
-    if activate_apply && action.is_none() && ready_change.is_none() && enter_group.is_none() && !toggle_advanced {
+    y=cancel.bottom()+12.0*s;
+    if activate_cancel && actionable(cancel,viewport) {return state.finish_filter_live(ui,live,false);}
+    if activate_apply && action.is_none() && enter_group.is_none() && !toggle_advanced {
         return state.finish_filter_live(ui,live,true);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if let Some(draft) = save_dynamic && action.is_none() && ready_change.is_none()
+    if let Some(draft) = save_dynamic && action.is_none()
         && enter_group.is_none() && !toggle_advanced
     {
         // The outer drawer wraps this intent in the same FilterScope. It
@@ -1660,9 +1737,8 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         state.gap16.anchors[group as usize]=Some(id);
         group
     });
-    let footer_focused=matches!(current,Some(id) if id==cancel_id()||id==centered_apply_id());
-    let focused_content=if footer_focused{None}else{state.focus.focused().and_then(|(r,_)|
-        current.map(|id|(id,r.top()-viewport.top()+scroll)))};
+    let focused_content=state.focus.focused().and_then(|(r,_)|
+        current.map(|id|(id,r.top()-viewport.top()+scroll)));
     let shift=state.gap16.anchor_shift(focused_content);
     let content=(y-start).max(0.0);
     let reveal=state.gap16.reveal.take().filter(|id|Some(*id)==current);
@@ -1674,12 +1750,12 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     // inventory insertion/removal. Preserve the old screen anchor instead.
     // The helper still paints the thumb at this frame's actual scroll.
     menu::scroll_body_with_follow(&body,&state.focus,&mut state.scroll,viewport,content,0.0,true,
-        !footer_focused&&!touch.blocks_tap&&!reflow);
+        !touch.blocks_tap&&!reflow);
     if reflow {
         apply_anchor_reflow(&mut state.scroll, shift, content, viewport.height());
         ui.ctx().request_repaint();
     }
-    if !footer_focused && !touch.blocks_tap && !manual_wheel
+    if !touch.blocks_tap && !manual_wheel
         && (reveal.is_some() || (!blocked && (press || state.focus.moved)))
         && let Some((r, _)) = state.focus.focused()
     {
@@ -1696,9 +1772,6 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     if !blocked && !toggle_advanced && enter_group.is_none() {
         if let Some(action)=action {
             state.stage_filter(action);
-            ui.ctx().request_repaint();
-        } else if let Some(ready)=ready_change {
-            state.stage_ready(ready);
             ui.ctx().request_repaint();
         }
     }
@@ -1728,6 +1801,76 @@ mod w40_library_filter_tests {
             can_manage_local_collections: false, remote_play_notice: None,
             loading_library: false, offline_library_empty: false,
         }
+    }
+
+    #[test]
+    fn w49_centered_filter_status_has_one_ready_and_real_installed_toggle() {
+        let mut m=model(LibraryTab::AllGames,"");
+        let mut selected=FilterValues::from_model(&m,None);
+        selected.ready=Some(true);
+        for install in [InstallScope::All,InstallScope::InstalledLocal] {
+            selected.install=install;
+            let groups=centered_groups(&m,&selected);
+            assert_eq!(groups[0].0,Group::Mode);
+            assert_eq!(groups[1].0,Group::Status);
+            let rows=&groups[1].1;
+            assert_eq!(rows[0].id,Id::unique("gap16-ready-to-play"));
+            assert_eq!(rows[0].action,Some(LibraryAction::ToggleReady));
+            assert_eq!(rows[1].id,drawer_scope_id(InstallScope::InstalledLocal));
+            assert_eq!(rows[1].checked,install==InstallScope::InstalledLocal);
+            assert_eq!(rows[1].action,Some(LibraryAction::SetInstallScope(
+                if rows[1].checked {InstallScope::All}else{InstallScope::InstalledLocal})));
+            assert_eq!(groups.iter().flat_map(|(_, rows)|rows).filter(|row|
+                row.action==Some(LibraryAction::ToggleReady)).count(),1);
+        }
+        m.active_tab=LibraryTab::Installed;
+        selected.install=InstallScope::All;
+        let groups=centered_groups(&m,&selected);
+        assert!(groups[1].1[1].checked && groups[1].1[1].action.is_none());
+        selected.ready=None;
+        assert_eq!(centered_groups(&m,&selected)[1].1[0].id,drawer_scope_id(InstallScope::InstalledLocal));
+    }
+
+    #[test]
+    fn w49_scroll_tail_is_not_visible_until_revealed_and_uses_same_input_gate() {
+        for scale in [1.0,1.42,1.5] {
+            let viewport=Rect::from_min_size(pos2(20.0,70.0),vec2(300.0,420.0));
+            let h=(40.0*scale).max(paint::MIN_HIT_TARGET_PX);
+            let y=viewport.bottom()+124.0;
+            let (cancel,apply)=scroll_tail_buttons(viewport,y,h,6.0*scale);
+            assert!(!cancel.intersects(viewport)&&!apply.intersects(viewport));
+            assert!(FilterControlPaint::visible(cancel,viewport).is_none());
+            assert!(FilterControlPaint::visible(apply,viewport).is_none());
+            let delta=y+h-viewport.bottom();
+            let (cancel,apply)=scroll_tail_buttons(viewport,y-delta,h,6.0*scale);
+            assert!(cancel.right()<apply.left());
+            assert!(FilterControlPaint::visible(cancel,viewport).is_some());
+            assert!(FilterControlPaint::visible(apply,viewport).is_some());
+        }
+    }
+
+    #[test]
+    fn w49_filter_hint_requires_current_paint_scope_and_real_device() {
+        let ctx=egui::Context::default();
+        let m=model(LibraryTab::AllGames,"");
+        let mut other=model(LibraryTab::AllGames,"");
+        other.filter_scope=Some(FilterScope{owner:42,visit:11,epoch:19});
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+            assert_eq!(live_filter_hint(ui,&m),None);
+            publish_filter_hint(ui,&m,true,GlyphFamily::Xbox);
+            assert_eq!(live_filter_hint(ui,&m),Some(GlyphFamily::Keyboard));
+            assert_eq!(live_filter_hint(ui,&other),None);
+            publish_filter_hint(ui,&m,false,GlyphFamily::SteamDeck);
+            assert_eq!(live_filter_hint(ui,&m),Some(GlyphFamily::SteamDeck));
+            publish_filter_hint(ui,&m,false,GlyphFamily::Keyboard);
+            assert_eq!(live_filter_hint(ui,&m),None);
+            publish_filter_hint(ui,&m,false,GlyphFamily::Xbox);
+        });
+        out.textures_delta.clear();
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+            assert_eq!(live_filter_hint(ui,&m),None);
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

@@ -917,6 +917,8 @@ struct ClosedReplaySegment {
 #[cfg(any(target_os="linux",test))]
 #[derive(Default)]
 struct ReplayLedgerState{
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    capture_wake: Option<super::recording_audio::WakeFence>,
     origin:Option<(Instant,SystemTime)>,
     last_frame:Option<Instant>,
     latest_ms:u64,
@@ -938,6 +940,15 @@ struct ReplayLedger{
     root:PathBuf,prefix:String,
     state:Mutex<ReplayLedgerState>,changed:std::sync::Condvar,
 }
+#[cfg(any(target_os = "linux", test))]
+impl ReplayLedgerState {
+    fn capture_wake_current(&self) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.capture_wake.map_or(cfg!(test), |wake| wake.ensure_current().is_ok()) }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { true }
+    }
+}
 #[cfg(any(target_os="linux",test))]
 fn csv_ms(s:&str)->Option<u64>{
     let v=s.parse::<f64>().ok()?;
@@ -957,7 +968,16 @@ impl ReplayLedger{
         state.source_stopped = true;
         self.changed.notify_all();
     }
-    fn healthy(&self)->bool{self.state.lock().is_ok_and(|s|!s.ended&&s.error.is_none())}
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn bind_capture_wake(&self, wake: super::recording_audio::WakeFence) -> Result<(), &'static str> {
+        let mut s = self.state.lock().map_err(|_| "Replay ledger unavailable")?;
+        if s.ended || s.source_stopped || s.error.is_some() || s.capture_wake.is_some() {
+            return Err("Replay source cannot be reassigned");
+        }
+        s.capture_wake = Some(wake);
+        Ok(())
+    }
+    fn healthy(&self)->bool{self.state.lock().is_ok_and(|s|!s.ended&&s.error.is_none()&&s.capture_wake_current())}
 
     fn remember_source(state: &mut ReplayLedgerState, at: Instant, ms: u64) {
         state.last_frame = Some(at);
@@ -975,6 +995,7 @@ impl ReplayLedger{
     fn note_source_frame(&self,at:Instant,pts_ns:u64)->Result<(),&'static str>{
         let mut s=self.state.lock().map_err(|_|"Replay ledger unavailable")?;
         if s.error.is_some() || s.ended { return Err("Replay segment timeline closed"); }
+        if !s.capture_wake_current() { return Err("Replay source crossed suspend or wake generation"); }
         if s.source_stopped {
             // A packet already fed just before the source fence can report
             // late. Do not advance proof, and let the producer drain normally.
@@ -1040,6 +1061,7 @@ impl ReplayLedger{
             if state.error.is_some() || state.ended {
                 return Err("Replay source ended before segment verification");
             }
+            if !state.capture_wake_current() { return Err("Replay source crossed suspend or wake generation"); }
             if state.source_stopped { return Err(REPLAY_SOURCE_STOPPED); }
             if waited && Instant::now() >= until {
                 return Err("Timed out verifying replay segment source");
@@ -1099,6 +1121,7 @@ impl ReplayLedger{
     fn admit(self:&Arc<Self>,seconds:u32)->Result<ReplayReadLease,&'static str>{self.admit_at(seconds,Instant::now())}
     fn admit_at(self:&Arc<Self>,seconds:u32,now:Instant)->Result<ReplayReadLease,&'static str>{
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        if !s.capture_wake_current() { return Err("Replay source crossed suspend or wake generation"); }
         if s.error.is_some()||s.ended||s.source_stopped||s.origin.is_none()||s.latest_ms==0||s.last_frame.is_none_or(|last|now.saturating_duration_since(last).as_millis()>MAX_CAPTURE_GAP_MS as u128){return Err("Replay has no live frame timeline yet");}
         if s.readers>=4{return Err("Replay save is busy");}
         if seconds==0{return Err("Empty replay interval");}
@@ -1273,6 +1296,7 @@ impl ReplayReadTicket {
     fn proved_segments(&self, state: &ReplayLedgerState, cutoff: Instant)
         -> Result<Option<Vec<ClosedReplaySegment>>, &'static str>
     {
+        if !state.capture_wake_current() { return Err("Replay source crossed suspend or wake generation"); }
         let deadline = *self.deadline.get().ok_or("No active replay read deadline")?;
         let mut seal = self.seal.lock().map_err(|_| "Replay seal unavailable")?;
         if let Some(frozen) = seal.as_ref() {
@@ -1421,6 +1445,8 @@ impl RingCapture {
         let state = self.ledger.state.try_lock().ok()?;
         let result = if let Some(reason) = state.error {
             (RecordingReadbackPhase::Failed { reason }, 0)
+        } else if !state.capture_wake_current() {
+            (RecordingReadbackPhase::Failed { reason: "Replay source crossed suspend or wake generation" }, 0)
         } else if self.stop_flag.load(Ordering::Acquire) || state.source_stopped {
             (RecordingReadbackPhase::Stopping, 0)
         } else if state.ended || children.is_empty() || !children.iter_mut().all(Capture::running) {
@@ -2980,10 +3006,15 @@ impl RecordingManager {
     pub(crate) fn completed_save_receipts(&self, scope: &RecordingScope) -> Vec<RecordingSaveReceipt> {
         self.async_save.lock().unwrap_or_else(|e|e.into_inner()).completed.values().filter(|r|r.scope.as_ref()==Some(scope)).cloned().collect()
     }
-    /// Caller supplies the actual currently authenticated account, not a browsing identity.
-    pub(crate) fn completed_save_receipts_for_account(&self, account: u64) -> Vec<RecordingSaveReceipt> {
-        if account==0 { return Vec::new(); }
-        self.async_save.lock().unwrap_or_else(|e|e.into_inner()).completed.values().filter(|r|r.scope.as_ref().is_some_and(|s|s.account==account)).cloned().collect()
+    /// Advisory gallery snapshot. Never wait for the recorder worker on paint.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_completed_save_receipts_for_account(account: u64) -> Option<Vec<RecordingSaveReceipt>> {
+        if account == 0 { return None; }
+        let manager = GLOBAL_MANAGER.get()?.try_lock().ok()?;
+        let status = manager.async_save.try_lock().ok()?;
+        Some(status.completed.values().rev()
+            .filter(|r| r.scope.as_ref().is_some_and(|s| s.account == account) && r.result.is_ok())
+            .take(64).cloned().collect())
     }
     pub(crate) fn save_receipt(&self, scope: &RecordingScope, job_id: u64) -> Option<RecordingSaveReceipt> {
         self.async_save.lock().unwrap_or_else(|e|e.into_inner()).completed.get(&job_id).filter(|r|r.scope.as_ref()==Some(scope)).cloned()
@@ -4532,6 +4563,13 @@ fn persist_published_asset(root:&Path,scope:&RecordingScope,job_id:u64,path:&Pat
     read_published_asset(root,scope.account,job_id).filter(|loaded|loaded==&receipt)
         .ok_or_else(||io::Error::other("asset manifest readback failed"))
 }
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::bigpicture) fn persist_fixture_recording_asset(
+    root: &Path, scope: &RecordingScope, job: u64, path: &Path, duration: u64,
+) -> io::Result<RecordingAssetReceipt> {
+    persist_published_asset(root, scope, job, path, duration)
+}
+
 #[cfg(target_os="linux")]
 fn read_published_asset(root:&Path,owner:u64,job_id:u64)->Option<RecordingAssetReceipt>{
     read_published_asset_with(root,owner,job_id,&|_|true)
@@ -4663,6 +4701,10 @@ pub(crate) fn storage_owned_recording_assets(
 pub(crate) fn owned_recording_stamp_current(asset:&RecordingAssetReceipt)->bool{
     TrimSourceStamp::read(&asset.path).ok()==Some(asset.stamp)
 }
+#[cfg(target_os = "linux")]
+pub(crate) fn owned_recording_file_current(asset: &RecordingAssetReceipt, file: &fs::File) -> bool {
+    trim_asset_metadata_matches(file, asset.stamp) && owned_recording_stamp_current(asset)
+}
 #[cfg(target_os="linux")]
 pub(crate) fn owned_recording_asset(root:&Path,owner:u64,path:&Path)->Option<RecordingAssetReceipt>{
     let asset=owned_recording_assets(root,owner).remove(path)?;
@@ -4677,16 +4719,24 @@ pub(crate) fn trim_source_receipt(root:&Path,owner:u64,path:&Path,expected:TrimS
     (current()&&asset.stamp==expected).then_some(asset)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn checked_recording_publication(
+    root: &Path, expected: &RecordingScope, job: u64, path: &Path, current: impl Fn() -> bool,
+) -> Option<RecordingAssetReceipt> {
+    if !current() { return None; }
+    let asset = read_published_asset(root, expected.account, job)?;
+    if &asset.scope != expected || asset.path != path { return None; }
+    let mut file = open_trim_asset(&asset).ok()?;
+    let digest = digest_open_asset(&mut file, path, asset.stamp, &current).ok()?;
+    (digest == asset.sha256
+        && read_published_asset(root, expected.account, job).as_ref() == Some(&asset)
+        && current()).then_some(asset)
+}
+
 #[cfg(target_os="linux")]
 pub(crate) fn checked_trim_publication(root:&Path,expected:&RecordingScope,job:u64,path:&Path,cancelled:&AtomicBool)
     ->Option<RecordingAssetReceipt>{
-    if cancelled.load(Ordering::Acquire){return None;}
-    let asset=read_published_asset(root,expected.account,job)?;
-    if &asset.scope!=expected||asset.path!=path{return None;}
-    let mut file=open_trim_asset(&asset).ok()?;
-    let digest=digest_open_asset(&mut file,path,asset.stamp,&||!cancelled.load(Ordering::Acquire)).ok()?;
-    (digest==asset.sha256&&read_published_asset(root,expected.account,job).as_ref()==Some(&asset)
-        &&!cancelled.load(Ordering::Acquire)).then_some(asset)
+    checked_recording_publication(root, expected, job, path, || !cancelled.load(Ordering::Acquire))
 }
 
 #[cfg(target_os="linux")]
@@ -5451,7 +5501,17 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
 ->(Result<PublishedClip,&'static str>,Option<PathBuf>){
     use std::io::Write;
     if target.parent()!=Some(root)||!is_supported_clip_extension(target){return (Err("Invalid replay destination"),None);}
-    let current=||permit.valid();
+    // Retain only the clock stamp, not a stale ring reference/pin, after the
+    // exact source fragments have been copied for the authorized export.
+    #[cfg(target_arch = "aarch64")]
+    let source_wake = read.ledger.state.lock().ok().and_then(|state| state.capture_wake);
+    let wake_current = || {
+        #[cfg(target_arch = "aarch64")]
+        { source_wake.map_or(cfg!(test), |wake| wake.ensure_current().is_ok()) }
+        #[cfg(not(target_arch = "aarch64"))]
+        { true }
+    };
+    let current=||permit.valid() && wake_current();
     if !current() || !scope.valid() || job_id==0{return (Err("Recording publication authorization revoked"),None);}
     let Some(coverage)=read.coverage else{return (Err("Replay source coverage unavailable"),None);};
     let selected = match read.wait_closed() {
@@ -5566,9 +5626,14 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
         fs::File::open(&stage).and_then(|f|f.sync_all()).map_err(|_|"Replay writeback failed")?;
         if TrimSourceStamp::read(&stage)?!=stamp{return Err("Replay staging file changed during verification");}
         quota.publish(root,&stage,stamp,target,permit,|| {
-            if !permit.not_expired() || !scope.valid() || job_id==0{return Err("Recording publication authorization revoked");}
+            if !wake_current() || !permit.not_expired() || !scope.valid() || job_id==0{
+                return Err("Recording publication authorization revoked");
+            }
             Ok(())
-        },||publish_finished_clip(root,&stage,stamp,target,measured,scope,job_id,permit))
+        },||{
+            if !wake_current(){return Err("Replay source crossed suspend or wake generation");}
+            publish_finished_clip(root,&stage,stamp,target,measured,scope,job_id,permit)
+        })
     })();
     // A linked file already occupies quota even if its asset index fails.
     // Do not let another press duplicate that visible file. Pre-link failures
@@ -5577,7 +5642,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
     // A hard scope/permission revocation must not retain a new private
     // recovery copy of that previous source. Keep recoverable failures only
     // while the already admitted publication authority has not been revoked.
-    let recovery=if result.is_err()&&copied&&permit.not_expired(){Some(work.keep())}else{None};
+    let recovery=if result.is_err()&&copied&&permit.not_expired()&&wake_current(){Some(work.keep())}else{None};
     (result,recovery)
 }
 

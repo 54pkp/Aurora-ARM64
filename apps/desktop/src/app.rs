@@ -1343,9 +1343,27 @@ use crate::bigpicture::system::notif_rules::{
     ControllerNotice, ControllerNoticeKind, FriendPresenceFeed, FriendPresenceKind, FriendPresenceNotice,
 };
 
+// In-memory identity for an admitted, verified replay publication only.
+// No filename, receipt digest or display text is part of this key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ReplayFeedbackKey {
+    account: u64,
+    app_id: u32,
+    session: u64,
+    launch_epoch: u64,
+    job_id: u64,
+}
+
+impl ReplayFeedbackKey {
+    pub(crate) fn new(account: u64, app_id: u32, session: u64, launch_epoch: u64, job_id: u64) -> Self {
+        Self { account, app_id, session, launch_epoch, job_id }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ToastKind {
     Feedback,
+    ReplayFeedback(ReplayFeedbackKey),
     Voice(crate::bigpicture::steam_ui::VoiceNoticeKey),
     DownloadComplete,
     Chat,
@@ -1468,7 +1486,7 @@ impl PopupPolicy {
 
     fn allows(self, kind: ToastKind) -> bool {
         match kind {
-            ToastKind::Feedback => true,
+            ToastKind::Feedback | ToastKind::ReplayFeedback(_) => true,
             ToastKind::Voice(_)=>self.chat,
             ToastKind::DownloadComplete => self.download_complete,
             ToastKind::Chat => self.chat,
@@ -1482,7 +1500,7 @@ impl PopupPolicy {
 
     fn allows_sound(self, kind: ToastKind) -> bool {
         match kind {
-            ToastKind::Feedback | ToastKind::Voice(_)=>false,
+            ToastKind::Feedback | ToastKind::ReplayFeedback(_) | ToastKind::Voice(_)=>false,
             ToastKind::DownloadComplete => self.download_sound,
             ToastKind::Chat => self.chat_sound,
             ToastKind::FriendPresence(notice) => self.friend_presentation(notice.kind).sound,
@@ -1646,7 +1664,14 @@ impl Toast {
     }
 
     pub(crate) fn is_feedback(&self) -> bool {
-        matches!(self.kind, ToastKind::Feedback)
+        matches!(self.kind, ToastKind::Feedback | ToastKind::ReplayFeedback(_))
+    }
+
+    pub(crate) fn replay_feedback_key(&self) -> Option<ReplayFeedbackKey> {
+        match self.kind {
+            ToastKind::ReplayFeedback(key) => Some(key),
+            _ => None,
+        }
     }
 
     fn keep(&self, policy: PopupPolicy, privacy_enabled_now: bool) -> bool {
@@ -1662,6 +1687,11 @@ impl Toast {
     #[cfg(test)]
     pub(crate) fn feedback_for_test(title: impl Into<String>, body: impl Into<String>, until: f64) -> Self {
         Self { kind: ToastKind::Feedback, title: title.into(), body: body.into(), until }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replay_feedback_for_test(key: ReplayFeedbackKey, title: impl Into<String>, body: impl Into<String>, until: f64) -> Self {
+        Self { kind: ToastKind::ReplayFeedback(key), title: title.into(), body: body.into(), until }
     }
 }
 
@@ -2250,6 +2280,47 @@ mod popup_policy_tests {
             assert!(!hidden.keep(PopupPolicy::new(true, true, true), false));
             assert_eq!(hidden.keep(PopupPolicy::new(false, true, false), false), matches!(kind, ToastKind::Chat));
         }
+    }
+
+    #[test]
+    fn w49_verified_replay_feedback_keeps_feedback_policy_and_retires_at_login() {
+        let key = ReplayFeedbackKey::new(11, 22, 33, 44, 55);
+        let kind = ToastKind::ReplayFeedback(key);
+        let quiet = PopupPolicy::new(false, true, false);
+        assert!(quiet.allows(kind));
+        assert!(!quiet.allows_sound(kind));
+        let mut cards = vec![Toast::preview(kind, 1.0, true, || ("fixture saved".into(), "30000 ms".into()))];
+        assert!(cards[0].is_feedback());
+        assert!(cards[0].replay_feedback_key() == Some(key));
+        assert!(cards[0].keep(quiet, true));
+        assert_eq!(cards[0].display_parts(true), ("fixture saved".to_owned(), "30000 ms".to_owned()));
+        assert_eq!(cards[0].until, 6.0);
+        retire_login_notices(&mut cards, &mut Vec::new(), &Event::LoginCancelled);
+        assert!(cards.is_empty());
+    }
+
+    #[test]
+    fn w47_mixed_toast_burst_preserves_source_order_and_original_deadlines() {
+        let make = |kind, at, title: &str| {
+            Toast::preview(kind, at, false, || (title.to_owned(), String::new()))
+        };
+        let mut cards = vec![
+            make(ToastKind::Steam(24, 41), 1.0, "Synthetic Steam inbox receipt"),
+            make(ToastKind::DownloadComplete, 1.125, "Synthetic download receipt"),
+            make(ToastKind::Feedback, 1.25, "Synthetic saved replay receipt"),
+        ];
+        crate::shell::coalesce_feedback(&mut cards, 2.0);
+        let reverse: Vec<_> = cards.iter().rev().map(|receipt| receipt.title.as_str()).collect();
+        assert_eq!(reverse, ["Synthetic saved replay receipt", "Synthetic download receipt", "Synthetic Steam inbox receipt"]);
+        assert_eq!(cards.iter().map(|receipt| receipt.until).collect::<Vec<_>>(), [6.0, 6.125, 6.25]);
+
+        // Concealing and later revealing a render slot cannot issue or renew a receipt.
+        assert_eq!(crate::shell::steam_notice_elapsed_ms(&cards[2], 6.125), Some(4875));
+        crate::shell::coalesce_feedback(&mut cards, 6.125);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].until, 6.25);
+        retire_login_notices(&mut cards, &mut Vec::new(), &Event::LoginCancelled);
+        assert!(cards.is_empty());
     }
 
     #[test]
@@ -4281,6 +4352,10 @@ impl SteamApp {
         self.push_toast(ToastKind::Feedback, now, title, body);
     }
 
+    pub(crate) fn toast_verified_replay(&mut self, now: f64, key: ReplayFeedbackKey, title: impl Into<String>, body: impl Into<String>) {
+        self.push_toast(ToastKind::ReplayFeedback(key), now, title, body);
+    }
+
     fn push_toast(&mut self, kind: ToastKind, now: f64, title: impl Into<String>, body: impl Into<String>) {
         self.bigpicture
             .apply_focus_event(crate::bigpicture::focus_arbitrator::FocusEvent::ToastArrived);
@@ -5955,31 +6030,32 @@ impl SteamApp {
                     self.client.send(Command::JoinChatGroup { group_id, chat_id, invite_code: code });
                 }
                 Action::ToggleOverlay => {
+                    use crate::overlay::ManualOverlayToggle;
+                    use crate::bigpicture::focus_arbitrator::ForegroundLayer;
+
+                    let owner = self.bigpicture.focus_arbitrator.active_game_app_id();
+                    let plan = self.overlay.plan_action_toggle(owner, self.prefs.overlay_enabled);
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if !self.overlay.open { crate::bigpicture::fence_recording_cover(self, true); }
-                    self.overlay.toggle();
-                    if self.overlay.open {
-                        if let Some((app_id, _)) = self.overlay.game {
-                            self.bigpicture.apply_focus_event(
-                                crate::bigpicture::focus_arbitrator::FocusEvent::OpenInGameOverlay { app_id },
-                            );
-                            self.client.send(Command::OverlayActivated {
-                                app_id,
-                                active: true,
-                                user_initiated: true,
-                            });
-                        }
-                    } else {
-                        self.bigpicture.apply_focus_event(
-                            crate::bigpicture::focus_arbitrator::FocusEvent::CloseTopOverlay,
-                        );
-                        if let Some((app_id, _)) = self.overlay.game {
-                            self.client.send(Command::OverlayActivated {
-                                app_id,
-                                active: false,
-                                user_initiated: true,
-                            });
-                        }
+                    if matches!(plan, ManualOverlayToggle::Opened(Some(_))) {
+                        crate::bigpicture::fence_recording_cover(self, true);
+                    }
+                    let restore_game_focus = match plan {
+                        ManualOverlayToggle::Closed(Some(app_id)) =>
+                            self.bigpicture.focus_arbitrator.should_restore_after_game_overlay_close(app_id),
+                        ManualOverlayToggle::Closed(None) => owner.is_none()
+                            && self.overlay.game.is_none()
+                            && self.overlay.ingame.is_none()
+                            && self.bigpicture.focus_arbitrator.active_layer() == ForegroundLayer::LauncherBase,
+                        _ => false,
+                    };
+                    let outcome = self.overlay.apply_action_toggle(plan, restore_game_focus);
+                    if let Some((app_id, active, event)) = outcome.game_transition() {
+                        self.bigpicture.apply_focus_event(event);
+                        self.client.send(Command::OverlayActivated {
+                            app_id,
+                            active,
+                            user_initiated: true,
+                        });
                     }
                 }
                 Action::ToggleSmallMode => self.prefs.small_mode = !self.prefs.small_mode,
@@ -8854,9 +8930,23 @@ impl eframe::App for SteamApp {
         };
         self.refresh_popups();
         let notice_rect = self.root_notice(&ctx);
-        crate::shell::toasts(
-            self, &ctx, toast_bottom_inset, toast_scale, toast_steam_skin, notice_rect,
-        );
+        // Only the ordinary Steam launcher is eligible for the measured
+        // overflow fallback; sign-in, the desktop, and ROOT banner collisions
+        // retain the existing renderer and exclusion rules.
+        let handled_launcher_toasts = toast_steam_skin && signed_in && notice_rect.is_none() && {
+            if let Some(message) = crate::links::take_page_error(&ctx) {
+                tracing::warn!(error = %message, "Page link error");
+                self.toast(ctx.input(|i| i.time), crate::builtin::library::format_generic_io_error(&message), "");
+            }
+            crate::bigpicture::steam_skin_overlay::handle_launcher_toast_overflow(
+                self, &ctx, toast_bottom_inset, toast_scale,
+            )
+        };
+        if !handled_launcher_toasts {
+            crate::shell::toasts(
+                self, &ctx, toast_bottom_inset, toast_scale, toast_steam_skin, notice_rect,
+            );
+        }
         crate::builtin::chat_render::show_lightbox(&ctx, &self.prefs.theme);
         if !big_picture || self.bigpicture.is_windowed() {
             if signed_in || self.bigpicture.is_windowed() {

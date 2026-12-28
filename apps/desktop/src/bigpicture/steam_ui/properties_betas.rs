@@ -109,6 +109,7 @@
         keyboard: Option<OskState>,
         keyboard_opened: u64,
         changed_frame: u64,
+        presentation: Option<Id>,
         pending: Option<Pending>,
         grant: Option<Grant>,
         last_request: Option<u64>,
@@ -119,7 +120,7 @@
             Self {
                 scope, last_pass: pass, last_frame: frame, draft: Code::new(),
                 draft_until: None, keyboard: None, keyboard_opened: frame,
-                changed_frame: frame, pending: None, grant: None,
+                changed_frame: frame, presentation: None, pending: None, grant: None,
                 last_request: None, note: None,
             }
         }
@@ -149,6 +150,19 @@
             self.draft.clear();
             self.draft_until = None;
         }
+        fn observe_presentation(&mut self, presentation: Id, frame: u64) -> bool {
+            let changed = self.presentation.replace(presentation).is_some_and(|old| old != presentation);
+            if changed {
+                // A real submitted check stays attached to the same account,
+                // visit and request. Do not replay it on a language change.
+                // An unfinished editor is closed; a finished draft needs a
+                // newly painted Check Code rather than old Enter/A.
+                if self.keyboard.is_some() { self.cancel_edit(frame); }
+                else { self.changed_frame = frame; }
+            }
+            changed
+        }
+
         fn can_send(&self, frame: u64) -> bool {
             frame != self.changed_frame && self.keyboard.is_none()
                 && self.pending.is_none() && self.draft.used > 0
@@ -848,6 +862,29 @@
 
             let scope: Scope = (1, 2, 3, 4, 5);
             let now = Instant::now();
+            // The app/locale boundary is independent of server proof.
+            let mut locale_visit = Visit::new(scope, 1, 1);
+            let en = Id::new(("en", "english"));
+            let fr = Id::new(("fr", "english"));
+            let french_game = Id::new(("fr", "french"));
+            assert!(!locale_visit.observe_presentation(en, 1));
+            locale_visit.start_edit(2, now);
+            locale_visit.draft.push('x');
+            assert!(locale_visit.observe_presentation(fr, 3));
+            assert!(locale_visit.keyboard.is_none());
+            assert!(locale_visit.draft.bytes.iter().all(|&byte| byte == 0));
+            assert!(!locale_visit.can_send(3));
+            locale_visit.draft.push('y'); // Already-finished draft, no live editor.
+            assert!(locale_visit.observe_presentation(french_game, 4));
+            assert!(!locale_visit.can_send(4));
+            assert!(!locale_visit.observe_presentation(french_game, 5));
+            assert!(locale_visit.can_send(5));
+            let (_respond, receive) = tokio::sync::oneshot::channel();
+            locale_visit.send_check(5, now, |_, _, _| Some(receive));
+            let pending_request = locale_visit.pending.as_ref().unwrap().request;
+            assert!(locale_visit.observe_presentation(en, 6));
+            assert_eq!(locale_visit.pending.as_ref().unwrap().request, pending_request);
+            assert!(!locale_visit.can_send(7));
             let mut v = Visit::new(scope, 0, 0);
             for ch in "fakeé".chars() { v.draft.push(ch); }
             assert_eq!(v.draft.masked(), "•••••");
@@ -963,6 +1000,8 @@
             && !bp.in_game() && !blocked_by_game && !f.app.exiting)
         .map(|owner| (owner, state.launch_epoch, id, bp.page_since.to_bits(), bp.page_focus_epoch));
     let viewport_id = ui.ctx().viewport_id();
+    let ui_locale = i18n::language().code();
+    let beta_presentation = Id::new((ui_locale, snap.language.as_str()));
     let volatile_key = Id::new(("w13-private-beta-volatile", viewport_id));
     let install_hook_key = volatile_key.with("retire-hook");
     let (volatile, install_hook) = ui.ctx().data_mut(|d| {
@@ -1032,7 +1071,21 @@
     }
     let mut private = volatile.lock().unwrap_or_else(|e| e.into_inner());
     let was_pending = private.as_ref().filter(|visit| visit.pending.is_some()).map(|visit|visit.scope);
+    let prior_editor = private.as_ref().filter(|visit| visit.keyboard.is_some())
+        .map(|visit| visit.scope);
     track_visit(&mut private, private_scope, pass, frame, now);
+    let presentation_changed = private.as_mut().is_some_and(|visit|
+        visit.observe_presentation(beta_presentation, frame));
+    if presentation_changed || prior_editor.is_some_and(|scope| {
+        private.as_ref().is_none_or(|visit| visit.scope != scope || visit.keyboard.is_none())
+    }) {
+        retire_private_beta_back(ui.ctx());
+        fence_private_beta_input(ui.ctx());
+        discard_private_beta_events(ui.ctx());
+        ui.ctx().data_mut(|d| d.remove::<u64>(volatile_key.with("enter")));
+        bp.focus.take_press();
+        ui.ctx().request_repaint();
+    }
     // Drain the foreground controller edge before any public branch/button can
     // see it while the scoped local keyboard owns input.
     let editor_open = private.as_ref().is_some_and(|visit| visit.keyboard.is_some());
@@ -1043,7 +1096,10 @@
     // A newly repainted private pane still fences mutations this frame,
     // but must not hide a valid public opener while handing focus back from B.
     let public_switch_allowed = public_review_available && !private_blocks_mutation;
-    let (editor_dir, editor_confirm) = take_private_beta_edges(ui.ctx(), private_scope);
+    let edges = take_private_beta_edges(ui.ctx(), private_scope);
+    let (editor_dir, editor_confirm) = if private_beta_input_fenced(ui.ctx()) {
+        (None, false)
+    } else { edges };
     if editor_open { bp.focus.take_press(); }
 
             if wide_fields.is_none() && !odin_body {
@@ -1119,7 +1175,7 @@
             .fold(0u64, |sum, (_, _, bytes)| sum.saturating_add(*bytes));
         let signature = Id::new((owner, login_epoch, visit, id, &g.library, &g.install_dir,
             (g.last_updated, g.last_update_bytes, g.size_on_disk), &bp.manage.installed_build,
-            &snap.branch, target.build_id, target.updated, exact));
+            &snap.branch, target.build_id, target.updated, exact)).with(beta_presentation);
         Ok((preview, signature))
     };
     let candidate = switch_id.map(|_| current_review(bp));
@@ -1129,7 +1185,8 @@
         && !defer_copy && !blocked_by_game && !snap.dlc_pending && bp.manage.dlc_plan.is_none()
         && !bp.in_game() && !f.app.demo && !exiting)
         .map(|owner| Id::new((owner, login_epoch, visit, id,
-            installed.as_ref().map(|g|(&g.library,&g.install_dir,g.last_updated)), &bp.manage.installed_build)));
+            installed.as_ref().map(|g|(&g.library,&g.install_dir,g.last_updated)),
+            &bp.manage.installed_build, beta_presentation)));
     let selection_scope = presentation_scope.filter(|_|public_switch_allowed);
     let pick_signature = |branch: &model::Branch| selection_scope.and_then(|scope|
         owned.as_ref().and_then(|o| public_beta_pick_signature(o,id,&branch.name,scope,&snap.branch)));
@@ -1186,7 +1243,7 @@
             bp.focus.current = Some(focus_return);
         }
     }
-    let no_reuse = touch_cancel || retire_preview
+    let no_reuse = touch_cancel || retire_preview || private_beta_input_fenced(ui.ctx())
         || ui.ctx().data(|d| d.get_temp::<u64>(fence_key)) == Some(frame);
 
     // Remember actual selectable IDs for this exact visit. If a refresh
@@ -1325,7 +1382,9 @@
             picked=true;
             let target_name=branch.name.clone();
             let committed=with_library(f.app,f.actions,|lib,cx|{
-                if lib.game_manage_snapshot(id).branch!=snap.branch || lib.is_app_busy(cx,id)
+                let issued = lib.game_manage_snapshot(id);
+                if issued.branch != snap.branch || issued.language != snap.language
+                    || i18n::language().code() != ui_locale || lib.is_app_busy(cx,id)
                     || cx.state.steam_id!=live_owner.unwrap_or_default() || cx.state.launch_epoch!=login_epoch
                     || !cx.state.online() || cx.state.playing==Some(id) || cx.state.launching==Some(id)
                 {return false;}
@@ -1442,6 +1501,10 @@
                     // are checked again. A true return is a request, not proof
                     // that the worker accepted it or that files changed.
                     dispatched = with_library(f.app, f.actions, |lib, cx| {
+                        let live = lib.game_manage_snapshot(id);
+                        if i18n::language().code() != ui_locale || live.language != snap.language {
+                            return false;
+                        }
                         lib.submit_public_beta_switch(cx, owner, login_epoch, g,
                             &bp.manage.installed_build, &target.name, target.build_id, target.updated,
                             &manifests, frozen_volume.as_ref())
@@ -1559,7 +1622,8 @@
         let overlay_bounds = WideBody::beta_overlay_bounds(screen,ui.ctx().content_rect(),
             clip.intersect(ui.clip_rect()),field);
         let settled = private.as_ref().is_some_and(|v|v.changed_frame!=frame);
-        let private_input = scope_focus.filter(|_| inputs_allowed && !picked && !no_reuse && settled);
+        let private_input = scope_focus.filter(|_| inputs_allowed && !picked && !no_reuse && settled)
+            .map(|scope| scope.with(beta_presentation));
         let mut return_from_check = private_beta_result_return(was_pending,private.as_ref(),
             bp.focus.current,check_id,field_id).is_some();
         if return_from_check {
@@ -1642,7 +1706,13 @@
             paint::line(&painter, pos2(field.left() + 10.0 * unit, field.center().y),
                 Align2::LEFT_CENTER, &mask, w::font(16.0 * unit), SpPalette::HIGH_EMPHASIS,
                 (field.width() - 20.0 * unit).max(0.0));
-            if editing && frame != visit.keyboard_opened && ui.ctx().current_pass_index() == 0 {
+            if touch_cancel {
+                if let Some(keyboard) = visit.keyboard.as_mut() { keyboard.discard_presses(); }
+            }
+            if editing && !touch_cancel && frame != visit.keyboard_opened
+                && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+                && i18n::language().code() == ui_locale
+            {
                 // We never publish copy/cut/paste or pass plaintext to an egui
                 // text widget/undo stack. Enter closes the editor, never sends.
                 let mut finish = ui.ctx().data(|d| d.get_temp::<u64>(volatile_key.with("enter"))) == Some(pass);
@@ -1734,7 +1804,7 @@
             if check_focusable || checking_owner { beta_focus_only(ui,&mut bp.focus,check_id,check,clip); }
             paint_wrapped_beta_check(ui, &mut bp.focus, check_id, check, clip, &check_label, &caption, false)
         };
-        if requested && let Some(visit) = private.as_mut() {
+        if requested && i18n::language().code() == ui_locale && let Some(visit) = private.as_mut() {
             visit.send_check(frame, now, |(owner, epoch, app_id, _, _), request, text| {
                 f.app.client.try_check_app_beta(owner, epoch, app_id, request, text)
             });

@@ -798,6 +798,229 @@ pub(crate) fn parse_nmcli_wifi_scan(raw: &str, saved: &[SavedWifiNetwork]) -> Ve
     out
 }
 
+/// Positive, read-only Ethernet projection. An activated link is not proof
+/// of Internet access, and no Wi-Fi or Steam account status feeds this type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EthernetStatus {
+    Connected,
+    NoInternet,
+    Disconnected,
+    Connecting,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct EthernetRoutes {
+    pub(crate) ipv4: String,
+    pub(crate) gateway4: String,
+    pub(crate) ipv6: Option<(std::net::Ipv6Addr, u8)>,
+    pub(crate) gateway6: Option<std::net::Ipv6Addr>,
+    pub(crate) dns: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct EthernetReadback {
+    pub(crate) status: EthernetStatus,
+    pub(crate) routes: Option<EthernetRoutes>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct EthernetSample {
+    pub(super) device: String,
+    pub(super) device_path: String,
+    pub(super) activation: Option<String>,
+    pub(super) state: u32,
+    pub(super) routes: EthernetRoutes,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct EthernetWitness {
+    pub(super) carrier: bool,
+    pub(super) ip4: Option<String>,
+    pub(super) ip6: Option<String>,
+    pub(super) default4: bool,
+    pub(super) default6: bool,
+    pub(super) connectivity: [u32; 2],
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn ethernet_samples(raw: &str) -> Option<Vec<EthernetSample>> {
+    let mut wired = Vec::new();
+    let mut paths = std::collections::BTreeSet::new();
+    for sample in nmcli_device_samples(raw).into_values().filter(|row| row.is_ethernet()) {
+        // A duplicate/malformed record cannot authenticate a known port.
+        if wired.len() == 4 || sample.duplicate_device || sample.identity_changed
+            || !nm_object_path(&sample.device_path, "/org/freedesktop/NetworkManager/Devices/")
+            || !paths.insert(sample.device_path.clone())
+        {
+            return None;
+        }
+        let activation = match sample.activation_path.as_str() {
+            "" | "/" | "--" => None,
+            path if nm_object_path(path, "/org/freedesktop/NetworkManager/ActiveConnection/") => {
+                Some(path.to_owned())
+            }
+            _ => return None,
+        };
+        wired.push(EthernetSample {
+            device: sample.detail.device,
+            device_path: sample.device_path,
+            activation,
+            state: sample.state?,
+            routes: EthernetRoutes {
+                ipv4: sample.detail.ip4_address,
+                gateway4: sample.detail.gateway,
+                ipv6: sample.ipv6.address,
+                gateway6: sample.ipv6.gateway,
+                dns: sample.detail.dns,
+            },
+        });
+    }
+    (!wired.is_empty()).then_some(wired)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn project_ethernet(
+    samples: Vec<EthernetSample>, witnesses: Vec<EthernetWitness>,
+) -> Option<EthernetReadback> {
+    use EthernetStatus::*;
+    if samples.is_empty() || samples.len() != witnesses.len() {
+        return None;
+    }
+    let mut links = Vec::new();
+    let mut routes = Vec::new();
+    for (sample, witness) in samples.into_iter().zip(witnesses) {
+        let status = match (sample.state, witness.carrier, sample.activation.as_ref()) {
+            // Carrier down revokes an old activation even before NM changes State.
+            (_, false, _) | (30, _, None) => Disconnected,
+            (100, true, Some(_)) => {
+                let mut scoped = sample.routes;
+                if witness.ip4.is_none() {
+                    scoped.ipv4.clear();
+                }
+                if !witness.default4 || witness.ip4.is_none() {
+                    scoped.gateway4.clear();
+                }
+                if witness.ip6.is_none() {
+                    scoped.ipv6 = None;
+                }
+                if !witness.default6 || witness.ip6.is_none() {
+                    scoped.gateway6 = None;
+                }
+                scoped.dns.retain(|server| match server.parse::<std::net::IpAddr>() {
+                    Ok(std::net::IpAddr::V4(_)) => witness.ip4.is_some(),
+                    Ok(std::net::IpAddr::V6(_)) => witness.ip6.is_some(),
+                    Err(_) => false,
+                });
+                routes.push(scoped);
+                if witness.connectivity == [1, 1] { NoInternet } else { Connected }
+            }
+            (40..=99, true, _) => Connecting,
+            _ => Unknown,
+        };
+        links.push(status);
+    }
+    let status = if links.contains(&Connected) {
+        Connected
+    } else if links.contains(&NoInternet) {
+        // A second transitioning/unverified link rules out aggregate NoInternet.
+        if links.iter().all(|link| matches!(link, NoInternet | Disconnected)) {
+            NoInternet
+        } else {
+            Connected
+        }
+    } else if links.contains(&Connecting) {
+        Connecting
+    } else if links.iter().all(|link| *link == Disconnected) {
+        Disconnected
+    } else {
+        Unknown
+    };
+    Some(EthernetReadback {
+        status,
+        // Do not build a synthetic route from multiple activated ports.
+        routes: if routes.len() == 1 { routes.pop() } else { None },
+    })
+}
+
+#[cfg(test)]
+mod w49_ethernet_projection_tests {
+    use super::*;
+
+    const WIFI: &str = concat!(
+        "GENERAL.DEVICE:wlan-fixture\nGENERAL.TYPE:wifi\nGENERAL.STATE:100 (connected)\n",
+        "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/4\n",
+        "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/9\n",
+        "GENERAL.CONNECTION:wireless-only\nIP4.ADDRESS[1]:203.0.113.3/24\n",
+        "IP4.GATEWAY:203.0.113.1\nIP4.DNS[1]:203.0.113.53\n",
+    );
+    const WIRED: &str = concat!(
+        "GENERAL.DEVICE:eth-fixture\nGENERAL.TYPE:ethernet\nGENERAL.STATE:100 (connected)\n",
+        "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/5\n",
+        "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/8\n",
+        "IP4.ADDRESS[1]:192.0.2.10/24\nIP4.GATEWAY:192.0.2.1\nIP4.DNS[1]:192.0.2.53\n",
+        "IP6.ADDRESS[1]:2001:db8::2/64\nIP6.GATEWAY:fe80::1\nIP6.DNS[1]:2001:db8::53\n",
+    );
+
+    fn witness(carrier: bool, connectivity: [u32; 2]) -> EthernetWitness {
+        EthernetWitness {
+            carrier,
+            ip4: Some("/org/freedesktop/NetworkManager/IP4Config/10".into()),
+            ip6: Some("/org/freedesktop/NetworkManager/IP6Config/20".into()),
+            default4: true,
+            default6: false,
+            connectivity,
+        }
+    }
+
+    #[test]
+    fn w49_ethernet_wired_and_wifi_use_distinct_same_port_leases() {
+        assert!(ethernet_samples(WIFI).is_none());
+        let both = format!("{WIFI}{WIRED}");
+        let sample = ethernet_samples(&both).unwrap();
+        assert_eq!(sample.len(), 1);
+        assert_eq!(sample[0].device, "eth-fixture");
+        let mut proof = witness(true, [4, 1]);
+        let online = project_ethernet(sample.clone(), vec![proof.clone()]).unwrap();
+        assert_eq!(online.status, EthernetStatus::Connected);
+        let route = online.routes.unwrap();
+        assert_eq!(route.ipv4, "192.0.2.10/24");
+        assert_eq!(route.gateway4, "192.0.2.1");
+        assert_eq!(route.ipv6.unwrap().0.to_string(), "2001:db8::2");
+        assert_eq!(route.gateway6, None);
+        assert_eq!(route.dns, ["192.0.2.53", "2001:db8::53"]);
+        assert_eq!(parse_nmcli_device_detail(&both).unwrap().gateway, "203.0.113.1");
+        proof.connectivity = [1, 1];
+        proof.ip4 = None;
+        let local = project_ethernet(sample.clone(), vec![proof]).unwrap();
+        assert_eq!(local.status, EthernetStatus::NoInternet);
+        let route = local.routes.unwrap();
+        assert!(route.ipv4.is_empty() && route.gateway4.is_empty());
+        assert_eq!(route.dns, ["2001:db8::53"]);
+        // Positive link loss cannot carry the previous route back even if
+        // NetworkManager has not yet retired the active connection object.
+        let unplugged = project_ethernet(sample, vec![witness(false, [4, 4])]).unwrap();
+        assert_eq!(unplugged.status, EthernetStatus::Disconnected);
+        assert!(unplugged.routes.is_none());
+    }
+
+    #[test]
+    fn w49_ethernet_refuses_half_records_and_never_crosses_active_ports() {
+        assert!(ethernet_samples(&format!("{WIRED}{WIRED}")).is_none());
+        assert!(ethernet_samples(&format!("{WIRED}GENERAL.DEVICE:eth-fixture\n")).is_none());
+        let virtual_device = WIRED.replace("TYPE:ethernet", "TYPE:bridge");
+        assert!(ethernet_samples(&virtual_device).is_none());
+        let second = WIRED.replace("eth-fixture", "usb-fixture").replace("Devices/5", "Devices/6")
+            .replace("ActiveConnection/8", "ActiveConnection/12");
+        let two_ports = ethernet_samples(&format!("{WIRED}{second}")).unwrap();
+        let result = project_ethernet(two_ports, vec![witness(true, [4, 4]), witness(true, [4, 4])]).unwrap();
+        assert_eq!(result.status, EthernetStatus::Connected);
+        assert!(result.routes.is_none(), "multiple leases must not share addresses or gateways");
+    }
+}
+
 /// A link lease is not a proof of Internet access. Connectivity here is the
 /// optional, per-device NetworkManager readback, never inferred from SSID,
 /// an address, or a successful read on another interface.
@@ -848,7 +1071,7 @@ pub(crate) struct WifiDnsFailure<'a> {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
-struct NmcliWifiSample {
+struct NmcliDeviceSample {
     detail: WifiConnectionDetail,
     ipv6: WifiIpv6Readback,
     kind: String,
@@ -857,6 +1080,7 @@ struct NmcliWifiSample {
     device_path: String,
     activation_path: String,
     identity_changed: bool,
+    duplicate_device: bool,
     // A different Wi-Fi interface is changing state. Keep the old
     // association available for generic diagnostics, not a scoped receipt
     // paired with separately sampled status during this transition.
@@ -864,7 +1088,7 @@ struct NmcliWifiSample {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-impl NmcliWifiSample {
+impl NmcliDeviceSample {
     fn clear_lease(&mut self) {
         self.detail.ssid.clear();
         self.detail.ip4_address.clear();
@@ -877,15 +1101,19 @@ impl NmcliWifiSample {
     fn is_wifi(&self) -> bool {
         matches!(self.kind.as_str(), "wifi" | "802-11-wireless")
     }
+
+    fn is_ethernet(&self) -> bool {
+        matches!(self.kind.as_str(), "ethernet" | "802-3-ethernet")
+    }
 }
 
-/// Reduce a single read to the latest whole record per actual interface name.
-/// An update on another device, including Ethernet, does not extend a lease.
+/// Reduce a single read to the latest whole record per interface. The
+/// Ethernet consumer also rejects duplicate device records within that read.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn select_nmcli_wifi(raw: &str) -> Result<NmcliWifiSample, WifiLinkReadback> {
+fn nmcli_device_samples(raw: &str) -> std::collections::BTreeMap<String, NmcliDeviceSample> {
     fn finish(
-        sample: &mut NmcliWifiSample,
-        latest: &mut std::collections::BTreeMap<String, NmcliWifiSample>,
+        sample: &mut NmcliDeviceSample,
+        latest: &mut std::collections::BTreeMap<String, NmcliDeviceSample>,
     ) {
         let mut row = std::mem::take(sample);
         if !is_valid_net_device(&row.detail.device) {
@@ -897,6 +1125,14 @@ fn select_nmcli_wifi(raw: &str) -> Result<NmcliWifiSample, WifiLinkReadback> {
             row.kind = "wifi".to_owned();
             row.state = None;
             row.clear_lease();
+        }
+        if let Some(old) = latest.get(&row.detail.device) {
+            row.duplicate_device = true;
+            if row.kind.is_empty() && old.is_ethernet() {
+                // An incomplete replacement must not revive older wired/IP evidence.
+                row.kind = "ethernet".to_owned();
+                row.clear_lease();
+            }
         }
         latest.insert(row.detail.device.clone(), row);
     }
@@ -928,7 +1164,7 @@ fn select_nmcli_wifi(raw: &str) -> Result<NmcliWifiSample, WifiLinkReadback> {
             .then_some(address)
     }
 
-    let mut row = NmcliWifiSample::default();
+    let mut row = NmcliDeviceSample::default();
     let mut latest = std::collections::BTreeMap::new();
     for line in raw.lines().map(str::trim) {
         if line.is_empty() {
@@ -1044,13 +1280,18 @@ fn select_nmcli_wifi(raw: &str) -> Result<NmcliWifiSample, WifiLinkReadback> {
         }
     }
     finish(&mut row, &mut latest);
+    latest
+}
 
+/// An update on another device cannot extend the Wi-Fi association lease.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn select_nmcli_wifi(raw: &str) -> Result<NmcliDeviceSample, WifiLinkReadback> {
     let mut active = None;
     let mut transitioning = false;
     let mut disconnected = false;
     let mut unresolved = false;
     let mut incomplete = false;
-    for sample in latest.into_values().filter(NmcliWifiSample::is_wifi) {
+    for sample in nmcli_device_samples(raw).into_values().filter(NmcliDeviceSample::is_wifi) {
         match sample.state {
             Some(100) => {
                 if active.replace(sample).is_some() {

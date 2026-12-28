@@ -8,7 +8,7 @@ use super::audio_mixer::{
 };
 use super::display_ergonomics::{BacklightCurve, ODIN3_MAX_BRIGHTNESS};
 use super::net_diag::{
-    SavedWifiNetwork, ScopedWifiReadback, WifiConnectionDetail, WifiNetwork, WifiNetworkDetails,
+    EthernetReadback, SavedWifiNetwork, ScopedWifiReadback, WifiConnectionDetail, WifiNetwork, WifiNetworkDetails,
     WifiSecurity, is_valid_nmcli_uuid, validate_wifi_ssid,
 };
 use super::{RUNTIME_TOUCHSCREEN, SystemStatus, host_hardware_info, local_clock_hm};
@@ -40,6 +40,9 @@ const RADIO_JOB_DEADLINE: Duration = Duration::from_secs(5);
 const WIFI_JOB_DEADLINE: Duration = Duration::from_secs(20);
 const WIFI_DETAIL_RECHECK: Duration = Duration::from_secs(4);
 const WIFI_DETAIL_VALID: Duration = Duration::from_secs(7);
+const ETHERNET_RECHECK: Duration = Duration::from_secs(5);
+const ETHERNET_VALID: Duration = Duration::from_secs(7);
+const ETHERNET_PROBE_BUDGET: Duration = Duration::from_millis(1200);
 const RADIO_FRESH_WINDOW: Duration = Duration::from_secs(4);
 const NETWORK_OBSERVATION_VALID: Duration = Duration::from_secs(15);
 const NETWORK_RECHECK_DELAY: Duration = Duration::from_secs(3);
@@ -431,6 +434,7 @@ pub struct Controls {
     pub wifi_detail: Option<WifiConnectionDetail>,
     pub(crate) wifi_network_details: Option<WifiNetworkDetails>,
     scoped_wifi_readback: Option<ScopedWifiReadback>,
+    ethernet_readback: Option<EthernetReadback>,
     /// Aggregate picker/serialization interlock, including discovery scans.
     pub wifi_busy: bool,
     /// A queued or active association/profile mutation, not discovery/readback.
@@ -500,6 +504,11 @@ impl Controls {
 
     pub(super) fn bluetooth_read_pending(&self) -> bool {
         self.pending_bluetooth_radio
+    }
+
+    /// Wired evidence is independent of Wi-Fi power/pending state.
+    pub(crate) fn ethernet_readback(&self) -> Option<&EthernetReadback> {
+        self.ethernet_readback.as_ref()
     }
 
     /// This is distinct from the legacy AP picker/detail cache. A current
@@ -699,6 +708,7 @@ struct Job {
     read_radios: bool,
     read_mixer: bool,
     read_wifi: bool,
+    read_ethernet: bool,
     require_muted: bool,
     audio_queued_at: Option<Instant>,
     light_queued_at: Option<Instant>,
@@ -725,6 +735,7 @@ impl Job {
             && !self.read_radios
             && !self.read_mixer
             && !self.read_wifi
+            && !self.read_ethernet
             && self.audio.is_none()
             && self.light.is_none()
             && self.radio.is_none()
@@ -792,6 +803,9 @@ trait Backend {
     fn wifi_snapshot(&mut self, _rescan: bool) -> WifiSnapshot {
         WifiSnapshot::default()
     }
+    fn ethernet_readback(&mut self) -> Option<EthernetReadback> {
+        None
+    }
     fn wifi_snapshot_with_details(&mut self) -> (WifiSnapshot, Option<(ScopedWifiReadback, Instant)>) {
         (self.wifi_snapshot(false), None)
     }
@@ -828,6 +842,8 @@ struct Report {
     mixer: Option<MixerSnapshot>,
     wifi: Option<WifiSnapshot>,
     wifi_route_details: Option<(ScopedWifiReadback, NetworkObservation)>,
+    // Capture attempt also retires stale evidence on provider failure.
+    ethernet_readback: Option<(Option<EthernetReadback>, NetworkObservation)>,
     // Worker completion of an attempted Wi-Fi read; scheduling throttle,
     // never authority for the scoped detail payload's own timestamp.
     wifi_read_finished: Option<Instant>,
@@ -1757,6 +1773,20 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
     if job.read_clock {
         report.clock = minute().map(|(epoch, _)| (epoch, local_clock_hm().0));
     }
+    if job.read_ethernet && running() {
+        // Independent, low-priority read on the existing slow worker. A Wi-Fi
+        // radio or scan is neither a prerequisite nor an Ethernet sample.
+        let at = Instant::now();
+        let deadline = at + ETHERNET_PROBE_BUDGET;
+        backend.begin(deadline);
+        let result = backend.ethernet_readback();
+        if running() {
+            let result = result.filter(|_| Instant::now() < deadline);
+            report.ethernet_readback = Some((result, NetworkObservation {
+                generation: job.network_generation, at,
+            }));
+        }
+    }
     report
 }
 
@@ -2042,6 +2072,7 @@ impl State {
             || self.queued.read_radios
             || self.queued.read_mixer
             || self.queued.read_wifi
+            || self.queued.read_ethernet
             || self.queued.radio.is_some()
             || self.queued.wifi.is_some()
     }
@@ -2097,6 +2128,7 @@ impl State {
             read_radios: std::mem::take(&mut self.queued.read_radios),
             read_mixer: std::mem::take(&mut self.queued.read_mixer),
             read_wifi: std::mem::take(&mut self.queued.read_wifi),
+            read_ethernet: std::mem::take(&mut self.queued.read_ethernet),
             radio_queued_at: self.queued.radio_queued_at.take(),
             wifi_queued_at: self.queued.wifi_queued_at.take(),
             read_sysfs: std::mem::take(&mut self.queued.read_sysfs),
@@ -2183,6 +2215,14 @@ impl State {
                 self.wifi_receipt_epoch = self.wifi_receipt_epoch.wrapping_add(1);
                 self.report.wifi_status = report.wifi_status.take();
             }
+        }
+        if job.read_ethernet && report.network_generation == job.network_generation
+            && let Some((received, stamp)) = report.ethernet_readback.take()
+            && stamp.generation == job.network_generation
+            && self.report.ethernet_readback.as_ref()
+                .is_none_or(|(_, old)| stamp.supersedes(*old))
+        {
+            self.report.ethernet_readback = Some((received, stamp));
         }
         self.merge_network(&job, &mut report, Instant::now());
         let obsolete_qam = matches!(&job.audio, Some(Request::QamOutput { ticket, .. })
@@ -2688,6 +2728,12 @@ impl State {
                 // Historical proof is not a current source after a route loss.
                 receipt.outcome = QamMixerOutcome::RejectedStale;
             }
+        }
+        if !state.unavailable {
+            state.ethernet_readback = self.report.ethernet_readback.as_ref()
+                .filter(|(_, stamp)| now.checked_duration_since(stamp.at)
+                    .is_some_and(|age| age < ETHERNET_VALID))
+                .and_then(|(readback, _)| readback.clone());
         }
         let wifi_associated =
             !state.unavailable && !state.wifi_read_pending() && status.health.wifi == Wifi::Connected;
@@ -3405,6 +3451,20 @@ impl SystemMonitor {
             }
         });
         ctx.request_repaint_after(WIFI_DETAIL_RECHECK);
+    }
+
+    /// Only visible Steam Game Mode Internet panels queue this passive read;
+    /// the UI never runs a device query or borrows the wireless cache.
+    pub(crate) fn refresh_ethernet_details(&mut self, ctx: &egui::Context) {
+        self.update(Some(ctx), |s| {
+            if !s.unavailable && !s.active.read_ethernet && !s.queued.read_ethernet
+                && s.report.ethernet_readback.as_ref()
+                    .is_none_or(|(_, stamp)| stamp.at.elapsed() >= ETHERNET_RECHECK)
+            {
+                s.queued.read_ethernet = true;
+            }
+        });
+        ctx.request_repaint_after(ETHERNET_RECHECK);
     }
 
     pub fn scan_wifi(&mut self, ctx: &egui::Context) {
@@ -5215,6 +5275,31 @@ mod w32_radio_observation_tests {
     }
 }
 
+
+#[cfg(test)]
+#[test]
+fn w49_ethernet_publication_expires_and_failure_retires_it_independently() {
+    let now = Instant::now();
+    let mut state = State::default();
+    let observed = EthernetReadback {
+        status: super::net_diag::EthernetStatus::Connected,
+        routes: None,
+    };
+    let job = |generation| Job { read_ethernet: true, network_generation: generation, ..Job::default() };
+    let report = |generation, at, readback| Report {
+        network_generation: generation,
+        ethernet_readback: Some((readback, NetworkObservation { generation, at })),
+        ..Report::default()
+    };
+    state.complete_job(job(1), report(1, now, Some(observed.clone())), None);
+    assert_eq!(state.cached_at(now).controls.ethernet_readback(), Some(&observed));
+    assert!(state.cached_at(now).controls.scoped_wifi_readback().is_none());
+    assert!(state.cached_at(now + ETHERNET_VALID).controls.ethernet_readback().is_none());
+    // A failed newer attempt removes the cache and a stale receipt can't revive it.
+    state.complete_job(job(2), report(2, now + Duration::from_millis(1), None), None);
+    state.complete_job(job(1), report(1, now, Some(observed)), None);
+    assert!(state.cached_at(now + Duration::from_millis(2)).controls.ethernet_readback().is_none());
+}
 
 #[cfg(test)]
 mod w41_scoped_wifi_publication_tests {

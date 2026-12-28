@@ -70,6 +70,20 @@ impl Source {
         }
     }
 
+    fn retire(&mut self) {
+        self.verified = None;
+        self.request = None;
+        self.reply = None;
+        self.due = None;
+        self.retired_scan = self.scan.is_some();
+        self.absent = Some(Lookup::Paused);
+    }
+
+    fn discovery_pending(&self) -> bool {
+        self.verified.is_none() && self.scan.is_some() && !self.retired_scan
+            && self.absent == Some(Lookup::Checking)
+    }
+
     fn refresh(&mut self, target: Target, now: Instant) {
         if self.verified.as_ref().is_some_and(|v| v.expires <= now) {
             self.verified = None;
@@ -97,11 +111,14 @@ impl Source {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.scan = None;
-                    self.retired_scan = false;
-                    self.finish_scan(Err(Lookup::Refused), now);
+                    if std::mem::take(&mut self.retired_scan) {
+                        self.due = Some(now);
+                    } else {
+                        self.finish_scan(Err(Lookup::Refused), now);
+                    }
                 }
                 Err(TryRecvError::Empty) => {
-                    if now.saturating_duration_since(*start) >= TIMEOUT
+                    if !self.retired_scan && now.saturating_duration_since(*start) >= TIMEOUT
                         && self.absent != Some(Lookup::TimedOut)
                     {
                         // Leave the receiver attached until the one worker exits;
@@ -123,6 +140,7 @@ impl Source {
             .spawn(move || { let _ = tx.send(linux::inspect(target)); }).is_ok()
         {
             self.scan = Some((now, rx));
+            if self.verified.is_none() { self.absent = Some(Lookup::Checking); }
         } else {
             self.finish_scan(Err(Lookup::Refused), now);
         }
@@ -154,16 +172,9 @@ impl NativePort {
 
     pub(super) fn suspend(&mut self) {
         for source in &mut self.sources {
-            source.verified = None;
-            source.request = None;
-            source.reply = None;
-            source.due = None;
-            // Keep the existing receiver to bound work, but discard its
-            // eventual result before re-adopting the source on re-entry.
-            if source.scan.is_some() {
-                source.retired_scan = true;
-                source.absent = Some(Lookup::Paused);
-            }
+            // Keep any existing receiver to bound work, but discard every
+            // outcome from that visit before re-adopting a source.
+            source.retire();
         }
     }
 
@@ -177,8 +188,15 @@ impl NativePort {
         })
     }
 
+    pub(super) fn discovery_pending(&self, target: Target) -> bool {
+        self.sources[target.index()].discovery_pending()
+    }
+
     pub(super) fn reprobe(&mut self, target: Target, now: Instant) {
         let source = &mut self.sources[target.index()];
+        // A manually requested recheck must obtain a later observation, not
+        // publish the result or failure of the previous in-flight scan.
+        source.retire();
         source.due = Some(now);
         source.refresh(target, now);
     }
@@ -194,7 +212,10 @@ impl ReadPort for NativePort {
         {
             let source = &self.sources[target.index()];
             if let Some(v) = &source.verified { return Contact::Bound(v.peer.clone()); }
-            return Contact::Unavailable(source.absent.unwrap_or(match target {
+            return Contact::Unavailable(source.absent.map(|lookup| {
+                // Checking is a local UI phase, not an authenticated contact.
+                if lookup == Lookup::Checking { Lookup::Paused } else { lookup }
+            }).unwrap_or(match target {
                 Target::Os => Lookup::NoOsAdapter,
                 Target::Client => Lookup::ManualArchive,
             }));
@@ -222,6 +243,52 @@ impl ReadPort for NativePort {
 
     fn take_readback(&mut self, target: Target) -> Option<Readback> {
         self.sources[target.index()].reply.take()
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn retired_discovery_cannot_report_timeout_or_disconnect_to_next_visit() {
+        let now = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut source = Source {
+            scan: Some((now, rx)), absent: Some(Lookup::Checking), ..Source::default()
+        };
+        assert!(source.discovery_pending());
+        source.retire();
+        let later = now + TIMEOUT;
+        source.refresh(Target::Os, later);
+        assert!(source.scan.is_some()); // bounded worker, no replacement yet
+        assert_eq!(source.absent, Some(Lookup::Paused));
+        assert!(!source.discovery_pending());
+        drop(tx);
+        source.refresh(Target::Os, later);
+        assert!(source.scan.is_none());
+        assert_eq!(source.absent, Some(Lookup::Paused));
+        assert!(source.verified.is_none() && source.reply.is_none());
+    }
+
+    #[test]
+    fn retired_discovery_cannot_republish_success_after_recheck() {
+        let now = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut port = NativePort::default();
+        let target = Target::Os;
+        port.sources[target.index()].scan = Some((now, rx));
+        port.reprobe(target, now + Duration::from_millis(10));
+        tx.send(Ok(Verified {
+            peer: super::super::managed::fake_peer(target, 1),
+            revision: 1, expires: now + TIMEOUT, current: Channel::Beta,
+            allowed: vec![Channel::Beta], candidate: Some("1.2.3".into()),
+            deployment: "fixture".into(), source: "fixture".into(),
+        })).map_err(|_| ()).unwrap();
+        port.refresh(now + Duration::from_millis(20));
+        let source = &port.sources[target.index()];
+        assert_eq!(source.absent, Some(Lookup::Paused));
+        assert!(source.verified.is_none() && source.reply.is_none());
     }
 }
 

@@ -3,6 +3,25 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Compare the received payload against the report which State actually applied.
+/// A matching AppID alone, or a legacy cached listing, is not a receipt.
+pub(super) fn same_report(a: &model::CloudReport, b: &model::CloudReport) -> bool {
+    a.app_id == b.app_id && a.finished == b.finished && a.errors == b.errors
+        && a.review_changed == b.review_changed && a.uploaded == b.uploaded
+        && a.downloaded == b.downloaded && a.up_to_date == b.up_to_date
+        && a.cloud_files == b.cloud_files && a.cloud_bytes == b.cloud_bytes
+        && a.quota_bytes == b.quota_bytes
+        && a.cloud_list_size_incomplete == b.cloud_list_size_incomplete
+        && a.cloud_usage_reported_by_quota == b.cloud_usage_reported_by_quota
+        && a.conflicts.iter().map(|c| (&c.name,c.local_time,c.local_size,c.cloud_time,c.cloud_size))
+            .eq(b.conflicts.iter().map(|c| (&c.name,c.local_time,c.local_size,c.cloud_time,c.cloud_size)))
+        && a.files.iter().map(|f| (&f.raw,&f.name,f.size,f.time,f.size_reported))
+            .eq(b.files.iter().map(|f| (&f.raw,&f.name,f.size,f.time,f.size_reported)))
+        && match (&a.review,&b.review) {
+            (None,None) => true, (Some(a),Some(b)) => std::sync::Arc::ptr_eq(a,b), _ => false
+        }
+}
+
 /// Display metadata only. Listing/selection identity still uses the original
 /// fields and current owner/readout stamp.
 pub(super) fn file_size_label(file: &model::CloudFile) -> String {
@@ -111,6 +130,34 @@ impl Browser {
         self.frame = Some(frame);
     }
 
+    /// Real renderer: a different login, install selection or interrupted
+    /// visible visit cannot inherit the previous request/list/confirmation.
+    pub fn bind_current(&mut self, state: &client::State, app: u32, dir: &Path,
+        frame: u64, focused: bool) {
+        let owner = state.steam_id;
+        let epoch = state.launch_epoch;
+        if !crate::offline_ui::cloud_live(state) || epoch == 0 || app == 0
+            || dir.as_os_str().is_empty() {
+            *self = Self::default();
+            return;
+        }
+        let new_visit = self.bound_epoch != Some(epoch)
+            || !self.scope.as_ref().is_some_and(|(o,a,d)| (*o,*a,d.as_path()) == (owner,app,dir))
+            || self.frame.is_none_or(|last| frame < last || frame - last > 1);
+        if new_visit {
+            *self = Self::default();
+        }
+        self.bind(owner, app, dir, frame, focused);
+        if new_visit {
+            self.bound_epoch = Some(epoch);
+            // The previously admitted turn belongs to an earlier view. Only
+            // a later accepted begin can pair with this view's next request.
+            self.last_turn = state.cloud_pending_readout_stamp(app)
+                .or_else(|| state.cloud_readout_stamp(app))
+                .map_or(0, |stamp| stamp.turn);
+        }
+    }
+
     pub fn request(&mut self, now: Instant) {
         self.checking_stamp=None;self.listed_stamp=None;
         self.selection = None;
@@ -145,10 +192,9 @@ impl Browser {
     /// The Library event consumer must pass the current applied State, not
     /// guess a report cycle from an AppID or an arbitrary queue event.
     pub fn started_scoped(&mut self,state:&client::State,app:u32,now:Instant){
-        let Some(stamp)=state.cloud_readouts.get(&app).copied().filter(|stamp|
-            state.online()&&state.phase==client::state::Phase::LoggedIn&&state.steam_id!=0
-                &&stamp.owner==state.steam_id&&stamp.epoch==state.launch_epoch&&stamp.app_id==app
-                &&!stamp.finished&&state.cloud_syncing.contains(&app)) else{return};
+        let Some(stamp)=state.cloud_pending_readout_stamp(app).filter(|stamp|
+            stamp.app_id == app && stamp.owner == state.steam_id && stamp.epoch == state.launch_epoch)
+            else { return };
         self.start_with_stamp(stamp,now);
     }
     fn start_with_stamp(&mut self,stamp:client::state::CloudReadoutStamp,now:Instant){
@@ -165,15 +211,7 @@ impl Browser {
     pub fn finished_scoped(&mut self,state:&client::State,report:&model::CloudReport){
         let Some(stamp)=state.cloud_readout_stamp(report.app_id) else{return};
         // State must have applied this report, not a late report with the same AppID.
-        let current=state.cloud.get(&report.app_id).is_some_and(|r|
-            r.finished==report.finished&&r.errors==report.errors&&r.review_changed==report.review_changed
-                &&r.uploaded==report.uploaded&&r.downloaded==report.downloaded&&r.conflicts.len()==report.conflicts.len()
-                &&r.cloud_files==report.cloud_files&&r.cloud_bytes==report.cloud_bytes
-                &&r.quota_bytes==report.quota_bytes
-                &&r.conflicts.iter().map(|c|(&c.name,c.local_time,c.local_size,c.cloud_time,c.cloud_size))
-                    .eq(report.conflicts.iter().map(|c|(&c.name,c.local_time,c.local_size,c.cloud_time,c.cloud_size)))
-                &&r.files.iter().map(|f|(&f.raw,&f.name,f.size,f.time)).eq(report.files.iter().map(|f|(&f.raw,&f.name,f.size,f.time)))
-                &&match (&r.review,&report.review){(None,None)=>true,(Some(a),Some(b))=>std::sync::Arc::ptr_eq(a,b),_=>false});
+        let current=state.cloud.get(&report.app_id).is_some_and(|r| same_report(r,report));
         if current{self.finish_with_stamp(stamp,report);}
     }
     fn finish_with_stamp(&mut self,stamp:client::state::CloudReadoutStamp,report:&model::CloudReport){
@@ -181,7 +219,13 @@ impl Browser {
             ||!self.checking_stamp.is_some_and(|start|start.owner==stamp.owner&&start.epoch==stamp.epoch
                 &&start.app_id==stamp.app_id&&start.turn==stamp.turn){return;}
         self.finished(report);
-        if matches!(self.phase,Phase::Listed(_))&&stamp.issue.is_none(){self.listed_stamp=Some(stamp);}
+        if matches!(self.phase,Phase::Listed(_)) {
+            if stamp.issue.is_none() {
+                self.listed_stamp=Some(stamp);
+            } else {
+                self.phase=Phase::Failed;
+            }
+        }
     }
     pub fn finished(&mut self, report: &model::CloudReport) {
         if !self.scope.as_ref().is_some_and(|s| s.1 == report.app_id) { return; }
@@ -215,6 +259,14 @@ impl Browser {
     pub fn listed(&self, report: &model::CloudReport) -> bool {
         self.scope.as_ref().is_some_and(|s| s.1 == report.app_id)
             && matches!(&self.phase, Phase::Listed(snapshot) if snapshot.matches(report))
+    }
+
+    pub fn listed_current(&self, state: &client::State, report: &model::CloudReport) -> bool {
+        self.listed(report) && self.listed_stamp.is_some_and(|stamp|
+            state.cloud_readout_stamp(report.app_id).is_some_and(|now|
+                now.owner == stamp.owner && now.epoch == stamp.epoch && now.app_id == stamp.app_id
+                && now.turn == stamp.turn && now.issue.is_none())
+            && state.cloud.get(&report.app_id).is_some_and(|r| same_report(r, report)))
     }
 
     pub fn confirm(&mut self, report: &model::CloudReport, frame: u64) -> Option<Vec<String>> {
@@ -383,6 +435,40 @@ mod tests {
                 if limit.is_some() { CloudCapacitySource::Measured } else { CloudCapacitySource::Unknown },
             );
         }
+    }
+
+    #[test]
+    fn w48_browser_current_visit_requires_new_applied_turn_and_same_account() {
+        use client::{Event,Link,State,state::Phase};
+        let mut state=State::default();
+        state.phase=Phase::LoggedIn; state.link=Link::Online; state.steam_id=1;
+        state.account="fixture".into(); state.launch_epoch=2;
+        let mut b=Browser::default();
+        let now=Instant::now();
+        let report=sample();
+        state.apply(&Event::CloudSyncing { app_id: 10 });
+        b.bind_current(&state,10,Path::new("/a"),1,true);
+        b.request(now);
+        b.started_scoped(&state,10,now); // older turn, before current visit
+        state.apply(&Event::CloudReport { report:report.clone(),held_launch:None });
+        b.finished_scoped(&state,&report);
+        assert!(!b.listed_current(&state,&report));
+        b.request(now);
+        state.apply(&Event::CloudSyncing { app_id: 10 });
+        b.started_scoped(&state,10,now);
+        state.apply(&Event::CloudReport { report:report.clone(),held_launch:None });
+        let mut stale=report.clone(); stale.cloud_bytes=81;
+        b.finished_scoped(&state,&stale);
+        assert!(!b.listed_current(&state,&report));
+        b.finished_scoped(&state,&report);
+        assert!(b.listed_current(&state,&report));
+        b.bind_current(&state,20,Path::new("/b"),2,true);
+        assert!(!b.listed_current(&state,&report));
+        b.bind_current(&state,10,Path::new("/a"),3,true);
+        assert!(!b.listed_current(&state,&report));
+        state.apply(&Event::LaunchEpoch { owner:1,epoch:3 });
+        b.bind_current(&state,10,Path::new("/a"),4,true);
+        assert!(!b.listed_current(&state,&report) && b.selection.is_none());
     }
 
     #[test]
