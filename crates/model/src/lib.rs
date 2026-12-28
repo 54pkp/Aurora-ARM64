@@ -2671,6 +2671,14 @@ pub mod chat {
 
     const STICKER_SOURCE: &str = "https://community.fastly.steamstatic.com/economy/sticker/";
 
+    /// A user-provided URL to an official sticker resource is still a link,
+    /// not trusted preview evidence. Also applies when reading legacy Image rows.
+    pub fn is_sticker_resource_url(url: &str) -> bool {
+        const STATIC: &str = "https://community.fastly.steamstatic.com/economy/stickerstatic/";
+        [STICKER_SOURCE, STATIC].iter().any(|prefix|
+            url.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix)))
+    }
+
     fn sticker_segment(s: &str) -> bool {
         (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     }
@@ -2687,6 +2695,7 @@ pub mod chat {
     fn sticker_type<'a>(args: &'a str) -> Option<&'a str> {
         if args.len() > 256 || args.chars().any(char::is_control) { return None; }
         let mut key = None;
+        let mut limit = false;
         for field in args.split_ascii_whitespace() {
             let (name, raw) = field.split_once('=')?;
             let value = if raw.starts_with('"') {
@@ -2694,7 +2703,7 @@ pub mod chat {
             } else { raw };
             match name {
                 "type" if key.is_none() && sticker_segment(value) => key = Some(value),
-                "limit" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {},
+                "limit" if !limit && (1..=10).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit()) => limit = true,
                 _ => return None,
             }
         }
@@ -2905,7 +2914,11 @@ pub mod chat {
         if media.iter().any(|m| m.url == trimmed) {
             return;
         }
-        let (kind, trusted) = if force_image {
+        let sticker_link = is_sticker_resource_url(trimmed);
+        let label = if sticker_link && force_image && label.is_none() { Some("[sticker]".to_owned()) } else { label };
+        let (kind, trusted) = if sticker_link {
+            (ChatMediaKind::Link, false)
+        } else if force_image {
             (ChatMediaKind::Image, is_trusted_media_host(host))
         } else if youtube_id_from_url(trimmed).is_some() {
             (ChatMediaKind::Video, true)
@@ -2983,6 +2996,9 @@ pub mod chat {
         let mut media = Vec::new();
         let mut open_url: Option<(Option<String>, usize)> = None;
         let mut open_img: Option<(Option<String>, String)> = None;
+        // An explicit-looking tag inside a quoted, hidden or literal region
+        // isn't an attachment. Distinct counters fail closed on mismatched tags.
+        let mut sticker_barriers = [0usize; 6];
         let mut rest = raw;
         while let Some(c) = rest.chars().next() {
             // Steam escapes a literal "[" as "\[".
@@ -3003,6 +3019,11 @@ pub mod chat {
                     let name = tag.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '=').next().unwrap_or("");
                     if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                         let lower_name = name.to_ascii_lowercase();
+                        if let Some(n) = ["code", "noparse", "spoiler", "quote", "url", "img"].iter()
+                            .position(|&v| v == lower_name) {
+                            let depth = &mut sticker_barriers[n];
+                            *depth = if closing { depth.saturating_sub(1) } else { depth.saturating_add(1) };
+                        }
                         match lower_name.as_str() {
                             "gameinvite" | "lobbyinvite" if !closing => invite = invite.or_else(|| invite_from(tag)),
                             "invite" | "inviteurl" if !closing => group_invite = group_invite.or_else(|| group_invite_from(tag)),
@@ -3014,7 +3035,7 @@ pub mod chat {
                                 out.push(']');
                                 if let Some(key) = key
                                     && rest[end + 1..].starts_with("[/sticker]")
-                                    && open_img.is_none() && open_url.is_none() && media.len() < MAX_CHAT_MEDIA
+                                    && sticker_barriers == [0; 6] && media.len() < MAX_CHAT_MEDIA
                                 {
                                     media.push(ChatMedia { kind: ChatMediaKind::Sticker, url: format!("{STICKER_SOURCE}{key}"),
                                         label: Some(key.to_owned()), trusted: true });
@@ -3195,9 +3216,32 @@ pub mod chat {
                 "[sticker type=../x][/sticker]", "[sticker type=x%2Fy][/sticker]",
                 "[sticker type=x\ny][/sticker]", "[sticker type=x]unterminated",
                 "[sticker type=x type=y][/sticker]", "[url]x[sticker type=x][/sticker][/url]",
-                "[img][sticker type=x][/sticker][/img]", &long,
+                "[img][sticker type=x][/sticker][/img]", "[code][sticker type=x][/sticker][/code]",
+                "[noparse][sticker type=x][/sticker][/noparse]", "[spoiler][sticker type=x][/sticker][/spoiler]",
+                "[quote][sticker type=x][/sticker][/quote]", "[url][url][/url][sticker type=x][/sticker][/url]",
+                "[sticker type=x limit=0 limit=0][/sticker]", &long,
             ] {
                 assert!(parse_message(raw).media.iter().all(|m| m.kind != ChatMediaKind::Sticker), "{raw}");
+            }
+        }
+
+        #[test]
+        fn sticker_source_urls_never_become_auto_loadable_images_and_old_kinds_still_decode() {
+            use serde::Deserialize;
+            for (n, (name, kind)) in [("Image", ChatMediaKind::Image), ("Video", ChatMediaKind::Video),
+                ("Link", ChatMediaKind::Link)].into_iter().enumerate() {
+                let de = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name);
+                assert_eq!(ChatMediaKind::deserialize(de).unwrap(), kind);
+                assert_eq!(kind as usize, n);
+            }
+            for path in ["sticker", "stickerstatic"] {
+                let href = format!("https://community.fastly.steamstatic.com/economy/{path}/Test");
+                for raw in [href.clone(), format!("[img]{href}[/img]")] {
+                    let parsed = parse_message(&raw);
+                    assert_eq!(parsed.media.len(), 1);
+                    let m = &parsed.media[0];
+                    assert_eq!((m.kind, m.trusted, received_sticker_key(m)), (ChatMediaKind::Link, false, None));
+                }
             }
         }
 

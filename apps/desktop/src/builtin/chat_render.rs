@@ -404,6 +404,9 @@ pub fn render_media(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia]) {
         match m.kind {
             // Legacy desktop callers lack a preview-policy ticket; retain the model text instead.
             ChatMediaKind::Sticker => {},
+            // Older caches may have classified a user-provided sticker URL as
+            // an Image. Do not let that stale classification enter HTTP/lightbox.
+            ChatMediaKind::Image if model::chat::is_sticker_resource_url(&m.url) => {},
             ChatMediaKind::Image => {
                 ui.add_space(4.0);
                 if m.trusted || revealed.contains(&m.url) {

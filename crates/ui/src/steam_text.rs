@@ -1387,7 +1387,9 @@ mod tests {
             fn id(&self) -> &str { "w36.synthetic.sticker-miss" }
             fn load(&self, _: &egui::Context, uri: &str) -> BytesLoadResult {
                 self.0.lock().unwrap().push(uri.to_owned());
-                Err(LoadError::Loading("private offline fixture".into()))
+                if uri.ends_with("/Synthetic_Broken") {
+                    Ok(egui::load::BytesPoll::Ready { size: None, bytes: vec![1, 2, 3].into(), mime: None })
+                } else { Err(LoadError::Loading("private offline fixture".into())) }
             }
             fn forget(&self, _: &str) {}
             fn forget_all(&self) {}
@@ -1403,12 +1405,15 @@ mod tests {
             assert!(!paint_received_sticker(ui, rect, "../Fixture", 16.0, Color32::WHITE));
             assert!(loader.0.lock().unwrap().is_empty());
             assert!(!paint_received_sticker(ui, rect, "Synthetic_Missing_Long_Name", 16.0, Color32::WHITE));
+            assert!(!paint_received_sticker(ui, rect, "Synthetic_Broken", 16.0, Color32::WHITE));
         });
         let seen = loader.0.lock().unwrap();
         assert!(seen.iter().any(|s| s == "aurora-cached-art:https://community.fastly.steamstatic.com/economy/sticker/Synthetic_Missing_Long_Name"));
         assert!(!seen.iter().any(|s| s.starts_with("http:") || s.starts_with("https:")));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
             if t.galley.text().contains('…'))), "offline short-name fallback remains readable");
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text().contains("[Synthetic_Broken]"))));
         out.textures_delta.clear();
     }
 
