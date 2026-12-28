@@ -1346,21 +1346,33 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                     break;
                 }
                 let color = seg.tone.color();
+                // A free-text value must not take the space needed to identify its row.
+                // Measure its label first, then ellipsize only the remaining value cell.
+                let text_label = (seg.text_value && !seg.label.is_empty())
+                    .then(|| clipped.layout_no_wrap(seg.label.clone(), font.clone(), label_color));
+                let value_room = text_label.as_ref().map_or(room, |label| {
+                    (room - label.size().x - label_gap).max(0.0)
+                });
+                if value_room <= 0.0 {
+                    continue;
+                }
                 let mut value = clipped.layout_no_wrap(seg.value.clone(), font.clone(), color);
-                if value.size().x > room || value.size().y > row_h {
+                if value.size().x > value_room || value.size().y > row_h {
                     // A clipped number could claim a different measurement.
                     // Free-text rows may keep a prefix; numeric readings may not.
                     value = if seg.text_value {
-                        ellipsize_hud_text(&clipped, &seg.value, &font, color, room)
+                        ellipsize_hud_text(&clipped, &seg.value, &font, color, value_room)
                     } else {
                         clipped.layout_no_wrap("…".to_owned(), font.clone(), color)
                     };
                 }
-                if value.size().x > room || value.size().y > row_h {
+                if value.size().x > value_room || value.size().y > row_h {
                     continue;
                 }
                 let label_room = (room - value.size().x - label_gap).max(0.0);
-                let label = if label_room > 0.0 {
+                let label = if let Some(label) = text_label {
+                    (label.size().y <= row_h).then_some(label)
+                } else if label_room > 0.0 {
                     let mut label = clipped.layout_no_wrap(seg.label.clone(), font.clone(), label_color);
                     if label.size().x > label_room {
                         label = ellipsize_hud_text(&clipped, &seg.label, &font, label_color, label_room);
@@ -1879,6 +1891,8 @@ mod tests {
                 let rect = hud_text_rect(&layout);
                 let mut rendered = Vec::new();
                 let mut long_text_elided = false;
+                let mut complete_scanout_label = false;
+                let scanout_label = labels_for(HudLocale::ZhCn).scanout;
                 for shape in output.shapes {
                     if let Shape::Text(text) = shape.shape {
                         let ink = text.galley.rect.translate(text.pos.to_vec2());
@@ -1893,6 +1907,9 @@ mod tests {
                         if text.galley.text().starts_with("长进程显示名/") {
                             long_text_elided = text.galley.elided;
                         }
+                        if text.galley.text() == scanout_label && !text.galley.elided {
+                            complete_scanout_label = true;
+                        }
                         rendered.push((text.galley.text().to_owned(), ink));
                     }
                 }
@@ -1906,6 +1923,7 @@ mod tests {
                 }
                 if level == PerfOverlayLevel::FullVertical {
                     assert!(found("18446744073709551615") && long_text_elided, "{dpi} {rendered:?}");
+                    assert!(complete_scanout_label, "{dpi} {level:?}: lost scanout label");
                 }
                 if dpi == 1.5 && level == PerfOverlayLevel::HorizontalBar {
                     assert!(layout.rows.len() > 1, "narrow localized bar must wrap");
