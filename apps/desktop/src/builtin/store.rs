@@ -4016,12 +4016,47 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(client::Command::IgnoreApp { app_id: 413150, ignore: false })));
         assert!(rx.try_recv().is_err());
 
+        // An offline preference request fails before a queue step exists.
         online_state.apply(&client::Event::Link(client::Link::Offline));
         let (next, actions) = with_ctx_actions(&online_state, &tx, |ctx| {
             online_store.bp_discovery_ignore_and_advance(ctx, 2, 413150)
         });
         assert_eq!(next, None);
+        assert!(matches!(actions.as_slice(), [extensions::Action::Toast(msg)] if msg == i18n::t!("You're offline")));
+        assert!(!online_store.bp_discovery_advancing());
+        assert!(rx.try_recv().is_err());
+
+        // After a fresh online ignore is dispatched, the queue-step feedback
+        // belongs only to its exact receipt. A stale success cannot advance it.
+        online_state.apply(&client::Event::Link(client::Link::Online));
+        online_state.ignored_apps.remove(&413150);
+        let (next, actions) = with_ctx_actions(&online_state, &tx, |ctx| {
+            online_store.bp_discovery_ignore_and_advance(ctx, 2, 413150)
+        });
+        assert_eq!(next, None);
+        assert!(actions.is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(client::Command::IgnoreApp { app_id: 413150, ignore: true })
+        ));
+        let request = match rx.try_recv() {
+            Ok(client::Command::SkipDiscoveryQueueItem { app_id: 413150, request, .. }) => {
+                request.upgrade().expect("the step is still pending")
+            }
+            other => panic!("expected a queue step, got {other:?}"),
+        };
+        let stale = client::Event::DiscoverySkipped { request: std::sync::Arc::new(()), confirmed: true };
+        assert!(run_event(&mut online_store, &online_state, &stale).is_empty());
+        assert!(online_store.bp_discovery_advancing());
+        assert_eq!(with_ctx(&online_state, &tx, |ctx| online_store.bp_discovery_poll_advance(ctx, 2)), None);
+
+        let rejected = client::Event::DiscoverySkipped { request: request.clone(), confirmed: false };
+        let actions = run_event(&mut online_store, &online_state, &rejected);
         assert!(matches!(actions.as_slice(), [extensions::Action::Toast(msg)] if msg == i18n::t!("Steam didn't confirm this queue step. Try again.")));
+        let late = client::Event::DiscoverySkipped { request, confirmed: true };
+        assert!(run_event(&mut online_store, &online_state, &late).is_empty());
+        assert!(!online_store.bp_discovery_advancing());
+        assert_eq!(with_ctx(&online_state, &tx, |ctx| online_store.bp_discovery_poll_advance(ctx, 2)), None);
         assert!(rx.try_recv().is_err());
     }
 }
