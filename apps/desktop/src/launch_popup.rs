@@ -558,11 +558,58 @@ impl LaunchProgress {
         }
     }
 
+    // Compute feedback and modal ownership while this exact terminal still
+    // has its original card. Clean unverified exit and DRM handoff share
+    // Cancelled as retirement, but are not user cancellation requests.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn scoped_cancel_ui(
+        &self, popup: Option<&LaunchPopup>, state: &client::State, scope: &client::LaunchScope,
+    ) -> Option<(Option<LaunchDismissNotice>, bool)> {
+        if !state.matches_applied_launch_outcome(scope, &client::LaunchOutcome::Cancelled) {
+            return None;
+        }
+        let p = popup.filter(|p| p.app_id == scope.app_id && matches!(p.stage, Stage::Launching))?;
+        let binding = self.scoped_popup.filter(|b|
+            b.matches(scope.owner, scope.login_epoch, scope.app_id, scope.turn, p.instance))?;
+        let notice = matches!(p.cancel_request, CancelRequest::Sent(_) | CancelRequest::TimedOut)
+            .then(|| {
+                if self.window_start.is_some_and(|w| w.account == scope.owner
+                    && w.app_id == scope.app_id && w.popup_instance == binding.instance
+                    && w.local_observer) {
+                    LaunchDismissNotice::CancelledPending
+                } else {
+                    LaunchDismissNotice::Cancelled
+                }
+            });
+        Some((notice, self.progress_modal_owner == Some(p.instance)))
+    }
+
     pub(crate) fn observe_scoped(
         &mut self, popup: &mut Option<LaunchPopup>, state: &client::State,
         scope: &client::LaunchScope, outcome: &client::LaunchOutcome, now: f64,
     ) -> Option<bool> {
         if !state.matches_applied_launch_outcome(scope, outcome) { return None; }
+        if matches!(outcome, client::LaunchOutcome::Failed(_) | client::LaunchOutcome::CloudFailed(_)
+            | client::LaunchOutcome::Cancelled) {
+            // The new actor terminal is already scoped and applied. Retire
+            // only that exact window/abort witness, never an AppID-only old
+            // receipt or the unverified window of a replacement popup.
+            if let Some(binding) = self.scoped_popup.filter(|b|
+                b.matches(scope.owner, scope.login_epoch, scope.app_id, scope.turn, b.instance)) {
+                let belongs = |w: &PendingWindowStart| w.account == scope.owner
+                    && w.app_id == scope.app_id && w.popup_instance == binding.instance;
+                self.window_start = self.window_start.filter(|w| !belongs(w));
+                self.window_mode = self.window_mode.filter(|w| !belongs(w));
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                self.detached_window_start = self.detached_window_start.filter(|(_, old)| !old.same_turn(scope));
+                self.detached_window_mode = self.detached_window_mode.filter(|(_, old)| !old.same_turn(scope));
+                if self.abort_ticket.as_ref().is_some_and(|(_, old, _)| old.same_turn(scope)) {
+                    self.abort_ticket = None;
+                }
+            }
+        }
         // Only an applied actor event can establish a selected-copy turn.
         // A receipt is not a success, a window witness, or a cloud choice.
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -633,6 +680,7 @@ impl LaunchProgress {
                 Some(false)
             }
             client::LaunchOutcome::Cancelled => {
+                let _ = self.take_owned_progress_modal(p);
                 *popup = None;
                 self.scoped_popup = None;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -750,6 +798,14 @@ fn scoped_failure_copy_for_target(
                 "This Steam account is playing on another device." =>
                     t!("This Steam account is playing on another device."),
                 "Offline" => t!("The game could not start offline."),
+                "Game launch could not be verified." if native =>
+                    t!("Game launch could not be verified."),
+                "Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed." if native =>
+                    t!("Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed."),
+                "Launcher exit code 127 before the game window was ready. Check that the launcher and its required runtime files are installed." if native =>
+                    t!("Launcher exit code 127 before the game window was ready. Check that the launcher and its required runtime files are installed."),
+                "Launcher exit code 255 before the game window was ready. Check the selected compatibility tool and the drive containing the game." if native =>
+                    t!("Launcher exit code 255 before the game window was ready. Check the selected compatibility tool and the drive containing the game."),
                 // Do not include game save, library, tool, account, or raw error text.
                 _ => t!("Launch failed. The game was not started."),
             })
@@ -3720,6 +3776,83 @@ mod tests {
         }
         let spawn = begin_scoped_window(&mut progress, &mut state, &mut popup, mode, 2, 3);
         (progress, state, popup, spawn)
+    }
+
+    #[test]
+    fn w38_async_native_terminal_is_current_card_only_and_retires_pending_window() {
+        use client::{LaunchMode, LaunchOutcome as O};
+        for cancelled in [false, true] {
+            let (mut progress, mut state, mut popup, old) = scoped_pending_window(LaunchMode::Aurora);
+            assert!(progress.window_start.is_some());
+            // The worker of turn 3 exits after a new popup and turn 4.
+            popup = Some(LaunchPopup::new(42, "New launch".into(), 2.0));
+            let next = begin_scoped_window(&mut progress, &mut state, &mut popup, LaunchMode::Aurora, old.login_epoch, old.turn + 1);
+            let current_witness = progress.window_start;
+            assert!(current_witness.is_some());
+            let failed = O::Failed("Game launch could not be verified.".into());
+            let terminal = if cancelled { O::Cancelled } else { failed };
+            assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, old, terminal.clone()), None);
+            assert_eq!(progress.window_start, current_witness);
+            assert_eq!(state.launch_scope, Some(next));
+            assert_eq!(state.launching, Some(42));
+            assert!(matches!(popup.as_ref().unwrap().stage, Stage::Launching));
+            assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, next, terminal.clone()), Some(cancelled));
+            assert!(progress.window_start.is_none());
+            assert!(progress.launch_menu_ticket(&state, popup.as_ref()).is_none());
+            assert!(state.launching.is_none() && state.playing.is_none());
+            if cancelled {
+                assert!(popup.is_none());
+            } else {
+                let p = popup.as_ref().unwrap();
+                assert!(matches!(p.stage, Stage::Failed { preformatted: true, .. }));
+                assert!(matches!(p.cancel_request, CancelRequest::Idle));
+            }
+            assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, next, terminal), None);
+        }
+    }
+
+    #[test]
+    fn w38_scoped_cancel_feedback_requires_current_request_and_modal_owner() {
+        use client::{Event, LaunchMode, LaunchOutcome as O};
+        for request in [CancelRequest::Idle, CancelRequest::Sent(1.0), CancelRequest::TimedOut] {
+            let (mut progress, mut state, mut popup, old) = scoped_pending_window(LaunchMode::Aurora);
+            popup = Some(LaunchPopup::new(42, "Replacement".into(), 2.0));
+            let next = begin_scoped_window(&mut progress, &mut state, &mut popup,
+                LaunchMode::Aurora, old.login_epoch, old.turn + 1);
+            popup.as_mut().unwrap().cancel_request = request;
+            progress.record_progress_modal(popup.as_ref(), true);
+            state.apply(&Event::LaunchScoped { scope: old, outcome: O::Cancelled });
+            assert_eq!(progress.scoped_cancel_ui(popup.as_ref(), &state, &old), None);
+            assert!(progress.progress_modal_owner.is_some());
+            // Use the actual reducer and pre-apply window observation as app.rs.
+            let event = Event::LaunchScoped { scope: next, outcome: O::Cancelled };
+            let receipt = progress.observe_window_start(&event, &state, popup.as_ref());
+            state.apply(&event);
+            progress.observe(&event, &state, receipt);
+            let notice = if request == CancelRequest::Idle { None }
+                else { Some(LaunchDismissNotice::CancelledPending) };
+            assert_eq!(progress.scoped_cancel_ui(popup.as_ref(), &state, &next), Some((notice, true)));
+            assert_eq!(progress.observe_scoped(&mut popup, &state, &next, &O::Cancelled, 3.0), Some(true));
+            assert!(popup.is_none() && progress.progress_modal_owner.is_none());
+            assert_eq!(progress.scoped_cancel_ui(popup.as_ref(), &state, &next), None);
+        }
+    }
+
+    #[test]
+    fn w38_native_observer_hints_are_fixed_safe_copy() {
+        use client::LaunchOutcome as O;
+        for reason in [
+            "Game launch could not be verified.",
+            "Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed.",
+            "Launcher exit code 127 before the game window was ready. Check that the launcher and its required runtime files are installed.",
+            "Launcher exit code 255 before the game window was ready. Check the selected compatibility tool and the drive containing the game.",
+        ] {
+            let outcome=O::Failed(reason.to_owned());
+            assert_eq!(scoped_failure_copy_for_target(&outcome, true, false), Some(i18n::tr(reason)));
+        }
+        let outcome=O::Failed("Game launch could not be verified. private account path".into());
+        assert_eq!(scoped_failure_copy_for_target(&outcome, true, false),
+            Some(i18n::tr("Launch failed. The game was not started.")));
     }
 
     #[test]
