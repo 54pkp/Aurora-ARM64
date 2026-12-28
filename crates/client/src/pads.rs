@@ -1711,7 +1711,11 @@ impl GyroOutputState {
             active.and(clock).map(|c| (t.epoch, t.session, c))
         });
         let relative_active = active.is_some_and(|cfg| cfg.behavior == gyro::GyroBehavior::AsMouse);
-        if !relative_active || *scope != next || next.is_none() {
+        if *scope != next || next.is_none() {
+            self.cancel_pending_relative();
+            aim.retire_scope();
+        } else if !relative_active {
+            // Ordinary absolute-stick frames do not retire their live gate.
             self.cancel_pending_relative();
             aim.reset_motion();
         }
@@ -1720,7 +1724,7 @@ impl GyroOutputState {
             target = None;
             next = None;
             self.endpoint = None;
-            aim.reset_motion();
+            aim.retire_scope();
         }
         let scope_changed = *scope != next;
         // Releasing the gate retires the aim scope, not the foreground lease.
@@ -8490,6 +8494,59 @@ mod tests {
             gyro::GyroBias {offset_deg_s:rate,calibrated:true});
         assert_eq!(project(&mut aim,true,true,held),base);
         assert_eq!(project(&mut aim,true,true,held),base); // actual stationary corrected sample
+    }
+
+    #[test]
+    fn w44_replaced_live_gyro_scope_requires_a_post_boundary_fresh_report() {
+        use gyro::{AimStream, GyroActivation, GyroBehavior, GyroConfig, GyroTriggerState, MotionClock};
+        use std::time::{Duration, Instant};
+
+        for activation in [GyroActivation::AlwaysOn, GyroActivation::ButtonHold] {
+            for behavior in [GyroBehavior::AsMouse, GyroBehavior::AsRightStick] {
+                let cfg = GyroConfig { behavior, activation, activation_button_mask: 0x1000,
+                    deadzone_deg_s: 0.0, ..Default::default() };
+                let mut state = GyroOutputState {
+                    target: Some(GyroOutputTarget {
+                        epoch: 1, session: 4, app: 42, device: 9, id: "pad-9".into(),
+                        expires: Instant::now() + Duration::from_secs(60), relative: None,
+                    }),
+                    ..Default::default()
+                };
+                let mut aim = AimStream::default();
+                aim.configure(42, Some(cfg), Default::default());
+                let mut scope = Some((1, 4, MotionClock::Sdl));
+                let trigger = GyroTriggerState { button_hold: true, ..Default::default() };
+                // Identical short-circuit order to the native vpad and
+                // companion production callsites, with no output sink.
+                let tick = |state: &mut GyroOutputState, aim: &mut AimStream,
+                            scope: &mut Option<(u64, u64, MotionClock)>, clock, fresh| {
+                    let (target, current) = state.prepare_aim_scope(aim, scope, 42, 9, "pad-9",
+                        true, Some(clock), fresh, Some(cfg), trigger);
+                    assert!(target.is_some());
+                    aim.admit_live(scope.is_some(), fresh, trigger) && current
+                };
+
+                let _ = tick(&mut state, &mut aim, &mut scope, MotionClock::Sdl, true);
+                assert!(tick(&mut state, &mut aim, &mut scope, MotionClock::Sdl, true));
+                assert!(tick(&mut state, &mut aim, &mut scope, MotionClock::Sdl, false));
+                // Each independent replacement must retire Active, even
+                // when the scope-registration batch contains a fresh report.
+                for (epoch, session, clock) in [
+                    (2, 4, MotionClock::Sdl),
+                    (2, 5, MotionClock::Sdl),
+                    (2, 5, MotionClock::SdlDevice),
+                ] {
+                    let target = state.target.as_mut().unwrap();
+                    target.epoch = epoch;
+                    target.session = session;
+                    assert!(!tick(&mut state, &mut aim, &mut scope, clock, true));
+                    assert!(!tick(&mut state, &mut aim, &mut scope, clock, false));
+                    assert!(!tick(&mut state, &mut aim, &mut scope, clock, false));
+                    assert!(tick(&mut state, &mut aim, &mut scope, clock, true));
+                    assert!(tick(&mut state, &mut aim, &mut scope, clock, false));
+                }
+            }
+        }
     }
 
     #[test]
