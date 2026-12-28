@@ -50,6 +50,9 @@ pub struct Focus {
     // the controller is retired through its release; no late click replays.
     pointer_contact_quarantined: bool,
     pointer_quarantine_frame: Option<u64>,
+    // A native Touch::Cancel may precede (or follow) its projected primary
+    // release. A cancelled contact can never turn into a click/sound.
+    cancelled_pointer_release: bool,
     // First active registration after a covered/changed view is a restore
     // pass, not a navigation/activation pass over yesterday's geometry.
     restoring: bool,
@@ -57,6 +60,10 @@ pub struct Focus {
     // A restored offscreen opener must actually be revealed before a later
     // fresh confirm can act on it. This is separate from normal scroll motion.
     restore_reveal: Option<Id>,
+    // Direction observed while a restored opener was still being revealed.
+    // Native pads already cancel repeats at B until physical neutral; this
+    // also fences continuous directional input and raw held keyboard keys.
+    restore_direction: Option<Dir>,
     /// The focus moved by D-pad/keys this frame (scroll it into view).
     pub moved: bool,
     pub last_dir: Option<Dir>,
@@ -108,9 +115,11 @@ impl Default for Focus {
             drawer_pointer_blocked: false,
             pointer_contact_quarantined: false,
             pointer_quarantine_frame: None,
+            cancelled_pointer_release: false,
             restoring: false,
             resume_frame: None,
             restore_reveal: None,
+            restore_direction: None,
             moved: false,
             last_dir: None,
             direction_source_id: None,
@@ -240,11 +249,29 @@ impl Focus {
             self.pointer_return_fence = false;
         }
         let clip = ui.clip_rect();
+        let cancelled_contact = ui.input(|i| i.events.iter().any(|event|
+            matches!(event, egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. })));
+        let (primary_down_edge, primary_up_edge) = ui.input(|i| (
+            i.pointer.primary_pressed(),
+            i.events.iter().any(|event| matches!(event,
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. })),
+        ));
+        let awaiting_cancelled_release = self.cancelled_pointer_release;
+        // Only an actual new down may supersede an old cancellation, and a
+        // release sharing that frame remains blocked. Never infer a release
+        // just from the temporary absence of the synthetic pointer.
+        let cancel_blocks_pointer = cancelled_contact
+            || (awaiting_cancelled_release && (!primary_down_edge || primary_up_edge));
+        if cancelled_contact {
+            self.cancelled_pointer_release = !primary_up_edge;
+        } else if primary_up_edge || primary_down_edge {
+            self.cancelled_pointer_release = false;
+        }
         // Keep a directional controller move authoritative and retire its competing
         // contact. With confirm alone, a genuine hit may own the frame instead.
         let pointer_owns = dir.is_none() && !replay && !self.restoring
             && !self.pointer_return_fence && !self.pointer_contact_quarantined
-            && self.pointer_quarantine_frame != Some(frame)
+            && !cancel_blocks_pointer && self.pointer_quarantine_frame != Some(frame)
             && ui.is_enabled() && ui.is_visible()
             && ui.input(|i| i.events.iter().any(|event| match event {
                 egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, .. } =>
@@ -257,7 +284,34 @@ impl Focus {
         let unpainted_return = resumed && self.current.is_some()
             && !self.last.iter().any(|item| Some(item.id) == self.current);
         let controller_owned = !replay && !pointer_owns && !unpainted_return && !self.restoring;
-        let dir = if controller_owned { dir } else { None };
+        // A returned logical opener must be painted in the live viewport
+        // before direction can leave it, just as before A can activate it.
+        // Do not treat a repeat gap on a physically held keyboard key as a
+        // fresh direction. Native pad B already retires its physical repeats.
+        let key_held = |direction| {
+            use egui::Key;
+            let (arrow, letter) = match direction {
+                Dir::Up => (Key::ArrowUp, Key::W),
+                Dir::Down => (Key::ArrowDown, Key::S),
+                Dir::Left => (Key::ArrowLeft, Key::A),
+                Dir::Right => (Key::ArrowRight, Key::D),
+            };
+            ui.input(|i| i.key_down(arrow) || i.key_down(letter))
+        };
+        if resumed {
+            self.restore_direction = self.restore_reveal.and_then(|_|
+                dir.or_else(|| [Dir::Up, Dir::Down, Dir::Left, Dir::Right]
+                    .into_iter().find(|d| key_held(*d))));
+        } else if self.restore_reveal.is_some() {
+            if dir.is_some() { self.restore_direction = dir; }
+        } else if self.restore_direction.is_some_and(|held|
+            dir != Some(held) && (dir.is_some() || !key_held(held)))
+        {
+            self.restore_direction = None;
+        }
+        let repeat_return = self.restore_direction.is_some() && dir == self.restore_direction;
+        // Ordinary scrolling has neither a reveal nor a return repeat fence.
+        let dir = if controller_owned && self.restore_reveal.is_none() && !repeat_return { dir } else { None };
         let press = controller_owned && press && !self.activation_claimed && self.restore_reveal.is_none();
         self.press = press;
         self.moved = unpainted_return;
@@ -283,10 +337,10 @@ impl Focus {
         // Fence a covered or competing contact through its release, without
         // discarding a neutral restore pass's real hit geometry.
         let block_pointer = self.restoring || self.pointer_contact_quarantined || competing_contact
-            || self.pointer_quarantine_frame == Some(frame) || self.pointer_return_fence;
+            || cancel_blocks_pointer || self.pointer_quarantine_frame == Some(frame) || self.pointer_return_fence;
         self.pointer_contact_quarantined = block_pointer && contact_down;
         self.pointer_quarantine_frame = block_pointer.then_some(frame);
-        self.drawer_pointer_blocked = replay || self.pointer_return_fence
+        self.drawer_pointer_blocked = replay || self.pointer_return_fence || cancel_blocks_pointer
             || (block_pointer && (contact_down || contact_edge));
         if block_pointer && (contact_down || contact_edge) {
             self.press = false;
@@ -330,6 +384,7 @@ impl Focus {
         self.discard_ring_visuals();
         self.paused = true;
         self.restoring = false;
+        self.restore_direction = None;
         self.pointer_contact_quarantined = true;
         self.drawer_pointer_blocked = true;
         self.pointer_return_fence = true;
@@ -1020,6 +1075,13 @@ impl DrawerPointerDrag {
                     }
                     out.blocked |= std::mem::take(&mut self.drain_release);
                 }
+                Event::Touch { phase: egui::TouchPhase::Cancel, .. } => {
+                    // Wayland can deliver Cancel with a synthetic pointer
+                    // release in either order. Neither can complete a tap.
+                    self.contact = None;
+                    self.drain_release = true;
+                    out.blocked = true;
+                }
                 Event::PointerGone | Event::WindowFocused(false) => {
                     if self.contact.take().is_some() {
                         self.drain_release = true;
@@ -1454,6 +1516,97 @@ mod tests {
                 assert_eq!(focus.current, Some(opener));
             });
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w47_returned_opener_rejects_held_direction_until_visible_and_neutral() {
+        use egui::{Event, Key, Modifiers, pos2, vec2};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0));
+        let clip = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 104.0));
+        let opener = Id::new("w47-return-opener");
+        let next = Id::new("w47-return-neighbor");
+        let first = Rect::from_min_size(pos2(20.0, 16.0), vec2(150.0, 40.0));
+        let second = Rect::from_min_size(pos2(20.0, 68.0), vec2(150.0, 30.0));
+        let keyboard_edge = |pressed, repeat| Event::Key {
+            key: Key::ArrowDown, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE,
+        };
+        let mut focus = Focus { current: Some(opener), ..Default::default() };
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, opener, first, clip, Place::Page);
+            focus.item(ui, next, second, clip, Place::Page);
+        }).textures_delta.clear();
+        focus.pause_frame();
+        for (events, hidden, expected) in [
+            (vec![keyboard_edge(true, false)], true, opener),
+            (vec![keyboard_edge(true, true)], true, opener),
+            (vec![keyboard_edge(true, true)], false, opener),
+            (vec![], false, opener), // no repeat edge: the physical key is still down
+            (vec![keyboard_edge(true, true)], false, opener),
+            (vec![keyboard_edge(false, false)], false, opener),
+            (vec![keyboard_edge(true, false)], false, next),
+        ] {
+            let offset = if hidden { vec2(0.0, 120.0) } else { vec2(0.0, 0.0) };
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let dir = crate::bigpicture::input::keyboard(ui.ctx(), false).into_iter().find_map(|p|
+                    if let crate::bigpicture::Press::Move(dir) = p { Some(dir) } else { None });
+                focus.begin(ui, dir, false);
+                assert!(!focus.item(ui, opener, first.translate(offset), clip, Place::Page).activated);
+                assert!(!focus.item(ui, next, second.translate(offset), clip, Place::Page).activated);
+                focus.end(&[opener], next);
+                assert_eq!(focus.current, Some(expected));
+                if hidden { assert!(focus.moved, "hidden opener still asks the host to reveal it"); }
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w47_touch_cancel_never_projects_a_focus_click_or_confirm_cue() {
+        use super::super::nav_sound::{self, Cue, PlaybackPolicy};
+        use egui::{Event, Modifiers, PointerButton, TouchPhase, pos2, vec2};
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0));
+        let row = Rect::from_min_size(pos2(24.0, 32.0), vec2(180.0, 56.0));
+        let point = row.center();
+        let id = Id::new("w47-cancelled-touch-row");
+        let edge = |pressed| Event::PointerButton {
+            pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let touch = |phase| Event::Touch {
+            device_id: egui::TouchDeviceId(7), id: egui::TouchId(1),
+            phase, pos: point, force: None,
+        };
+        let policy = PlaybackPolicy { ui_nav_sounds: true, do_not_disturb: false,
+            system_muted: false, volume_percent: Some(60) };
+        for order in [0, 1, 2] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus { current: Some(id), ..Default::default() };
+            let (_, cues) = nav_sound::record_test_cues(|| {
+                let mut frame = |events: Vec<Event>, activated: bool| {
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                        let _owner = nav_sound::input_frame(ui.ctx());
+                        nav_sound::set_input_policy(ui.ctx(), policy);
+                        focus.begin(ui, None, false);
+                        assert_eq!(focus.item(ui, id, row, screen, Place::Page).activated, activated);
+                    }).textures_delta.clear();
+                };
+                frame(vec![], false);
+                frame(vec![touch(TouchPhase::Start), Event::PointerMoved(point), edge(true)], false);
+                match order {
+                    0 => frame(vec![touch(TouchPhase::Cancel), edge(false)], false),
+                    1 => frame(vec![edge(false), touch(TouchPhase::Cancel)], false),
+                    _ => {
+                        frame(vec![touch(TouchPhase::Cancel)], false);
+                        frame(vec![], false);
+                        frame(vec![edge(false)], false);
+                    }
+                }
+                // A genuinely new pointer contact can still activate normally.
+                frame(vec![Event::PointerMoved(point), edge(true)], false);
+                frame(vec![edge(false)], true);
+            });
+            assert_eq!(cues, [Cue::Confirm]);
         }
     }
 
@@ -2581,6 +2734,29 @@ mod drawer_drag_contract {
         assert!(drag.update(&[left(p, true), Event::PointerMoved(pos2(20.0, 70.0)),
             Event::PointerMoved(p), left(p, false)], bounds, true).blocked);
     }
+    #[test]
+    fn w47_drawer_touch_cancel_drains_projected_release_in_every_order() {
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 300.0));
+        let p = pos2(36.0, 88.0);
+        let cancel = || Event::Touch {
+            device_id: egui::TouchDeviceId(7), id: egui::TouchId(1),
+            phase: egui::TouchPhase::Cancel, pos: p, force: None,
+        };
+        for cancellation in [vec![cancel(), left(p, false)], vec![left(p, false), cancel()], vec![cancel()]] {
+            let mut drag = DrawerPointerDrag::default();
+            assert!(!drag.update(&[left(p, true)], bounds, true).blocked);
+            let stopped = drag.update(&cancellation, bounds, true);
+            assert!(stopped.blocked);
+            assert_eq!(stopped.scroll, 0.0);
+            assert!(drag.contact.is_none());
+            if cancellation.len() == 1 {
+                assert!(drag.update(&[], bounds, true).blocked);
+                assert!(drag.update(&[left(p, false)], bounds, true).blocked);
+            }
+            assert!(!drag.update(&[left(p, true), left(p, false)], bounds, true).blocked);
+        }
+    }
+
     #[test]
     fn w12_drawer_drag_scope_focus_loss_and_horizontal_do_not_scroll() {
         let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 300.0));
