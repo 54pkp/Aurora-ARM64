@@ -1296,12 +1296,64 @@ pub enum GyroOutputReceipt {
     TargetRelativeWritten,
 }
 
+/// Different real output boundaries; neither says the game consumed a sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GyroWriteKind {
+    VirtualPadWritten,
+    TargetRelativeEnqueued,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GyroLastWrite {
+    pub sequence: u64,
+    pub kind: GyroWriteKind,
+    pub written_at: std::time::Instant,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GyroOutputReadback {
+    pub current: GyroOutputReceipt,
+    pub last_write: Option<GyroLastWrite>,
+}
+
+/// Nonblocking observation of one compositor request in the current lease.
+/// The worker sends a monotonic time only after a valid target-bound ACK.
+pub struct GyroRelativePending {
+    deadline: std::time::Instant,
+    proof: std::sync::mpsc::Receiver<Option<std::time::Instant>>,
+    gate: Arc<std::sync::atomic::AtomicBool>,
+}
+
+enum RelativeProof {
+    Waiting,
+    Enqueued(std::time::Instant),
+    Rejected,
+}
+
+impl GyroRelativePending {
+    pub fn new(
+        deadline: std::time::Instant,
+        proof: std::sync::mpsc::Receiver<Option<std::time::Instant>>,
+        gate: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self { Self { deadline, proof, gate } }
+
+    fn poll(&self, now: std::time::Instant) -> RelativeProof {
+        use std::sync::{atomic::Ordering, mpsc::TryRecvError};
+        if !self.gate.load(Ordering::Acquire) { return RelativeProof::Rejected; }
+        match self.proof.try_recv() {
+            Ok(Some(at)) if at < self.deadline && at <= now.max(std::time::Instant::now()) => RelativeProof::Enqueued(at),
+            Err(TryRecvError::Empty) if now < self.deadline => RelativeProof::Waiting,
+            _ => RelativeProof::Rejected,
+        }
+    }
+
+    fn abort(self) { self.gate.store(false, std::sync::atomic::Ordering::Release); }
+}
+
 /// Only the native compositor's target-bound write path may supply this sink.
-/// It must synchronously revalidate the same foreground surface/session before
-/// delivery and return true only after the write. Bounded and non-reentrant:
-/// it must not call the lease API while the sampler holds its output lock.
-/// Never use a global mouse.
-pub type GyroTargetRelativeSink = std::sync::Arc<dyn Fn(i32,i32)->bool + Send + Sync>;
+/// It enqueues at most one bounded request and returns immediately; must not
+/// reenter any pad lease or use a global mouse. A request alone is not an ACK.
+pub type GyroTargetRelativeSink = Arc<dyn Fn(i32, i32) -> Option<GyroRelativePending> + Send + Sync>;
 
 #[derive(Clone)]
 struct GyroOutputTarget {
@@ -1322,9 +1374,18 @@ struct GyroOutputState {
     endpoint: Option<(GyroInputEndpoint,std::time::Instant)>,
     target: Option<GyroOutputTarget>,
     receipt: GyroOutputReceipt,
+    last_write: Option<GyroLastWrite>,
+    last_sequence: u64,
+    pending_relative: Option<GyroRelativePending>,
 }
 impl GyroOutputState {
-    fn clear(&mut self) { self.target=None; self.receipt=GyroOutputReceipt::Unavailable; }
+    fn clear(&mut self) {
+        if let Some(pending) = self.pending_relative.take() { pending.abort(); }
+        self.target = None;
+        self.receipt = GyroOutputReceipt::Unavailable;
+        self.last_write = None;
+        self.last_sequence = 0;
+    }
     fn valid(&mut self, app:model::AppId, device:u32, id:&str, ready:bool)->Option<GyroOutputTarget> {
         let now=std::time::Instant::now();
         if ready && self.target.as_ref().is_some_and(|t|t.app==app && t.device==device && t.id==id && now<t.expires) {
@@ -1340,7 +1401,39 @@ impl GyroOutputState {
         if valid && app!=0 && device!=0 {self.endpoint=Some((GyroInputEndpoint{app,device_generation:device,id:id.to_owned()},std::time::Instant::now()));}
         else {self.endpoint=None;self.clear();}
     }
-    fn ack(&mut self, receipt:GyroOutputReceipt) { self.receipt=receipt; }
+    fn readback(&self, epoch: u64, now: std::time::Instant) -> GyroOutputReadback {
+        if self.target.as_ref().is_some_and(|target| target.epoch == epoch && target.expires > now) {
+            GyroOutputReadback { current: self.receipt, last_write: self.last_write }
+        } else {
+            GyroOutputReadback::default()
+        }
+    }
+
+    fn record_write(&mut self, kind: GyroWriteKind, at: std::time::Instant) {
+        if self.target.is_none() || self.last_write.is_some_and(|last| at < last.written_at) { return; }
+        if let Some(sequence) = self.last_sequence.checked_add(1) {
+            self.last_sequence = sequence;
+            self.last_write = Some(GyroLastWrite { sequence, kind, written_at: at });
+        }
+    }
+
+    fn settle_relative(&mut self, now: std::time::Instant, from_current_sample: bool) -> bool {
+        match self.pending_relative.as_ref().map(|pending| pending.poll(now)) {
+            Some(RelativeProof::Rejected) => { self.clear(); false }
+            Some(RelativeProof::Enqueued(at)) => {
+                self.pending_relative = None;
+                self.record_write(GyroWriteKind::TargetRelativeEnqueued, at);
+                if from_current_sample { self.receipt = GyroOutputReceipt::TargetRelativeWritten; }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn ack_virtual(&mut self) {
+        self.receipt = GyroOutputReceipt::VirtualPadWritten;
+        self.record_write(GyroWriteKind::VirtualPadWritten, std::time::Instant::now());
+    }
 }
 fn gyro_output_state()-> &'static Mutex<GyroOutputState> {
     static STATE:OnceLock<Mutex<GyroOutputState>>=OnceLock::new();
@@ -1367,11 +1460,15 @@ impl GyroForegroundLease {
         }
         false
     }
-    pub fn receipt(&self)->GyroOutputReceipt {
-        let state=gyro_output_state().lock().unwrap_or_else(|e|e.into_inner());
-        if state.target.as_ref().is_some_and(|t|t.epoch==self.epoch && t.expires>std::time::Instant::now()) { state.receipt }
-        else { GyroOutputReceipt::Unavailable }
+    pub fn readback(&self) -> GyroOutputReadback {
+        let state = gyro_output_state().lock().unwrap_or_else(|e| e.into_inner());
+        state.readback(self.epoch, std::time::Instant::now())
     }
+
+    pub fn receipt(&self) -> GyroOutputReceipt { self.readback().current }
+
+    /// History of the exact still-live lease, distinct from this sample's Idle.
+    pub fn last_write(&self) -> Option<GyroLastWrite> { self.readback().last_write }
 }
 impl Drop for GyroForegroundLease {
     fn drop(&mut self){
@@ -2309,6 +2406,316 @@ impl DetectionSnapshot {
         let guard = PASSIVE_BUS.get_or_init(PassiveBus::default).attach(Arc::new(callback));
         platform::ensure_ui_reader();
         guard
+    }
+}
+
+/// Minimal controller metadata only; no control events, serials or motion stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PadInventoryEntry {
+    pub instance_generation: u32,
+    pub connection: ConnectionKind,
+    pub battery_percent: Option<u8>,
+}
+
+/// A real (possibly empty) inventory heartbeat, not a retained low-battery bit.
+/// No source, a stopped reader, or a stale snapshot is not a valid inventory.
+#[derive(Clone, Debug, Default)]
+pub struct PadInventorySnapshot {
+    pub valid: bool,
+    pub sampled_at: Option<std::time::Instant>,
+    pub devices: Vec<PadInventoryEntry>,
+}
+
+const INVENTORY_STALE: std::time::Duration = std::time::Duration::from_secs(3);
+type InventoryCallback = dyn Fn(&PadInventorySnapshot) + Send + Sync;
+
+struct InventoryListener {
+    callback: Box<InventoryCallback>,
+    enabled: std::sync::atomic::AtomicBool,
+    delivered: Mutex<Option<u64>>,
+}
+
+impl InventoryListener {
+    fn deliver(&self, serial: u64, snapshot: &PadInventorySnapshot) {
+        use std::sync::atomic::Ordering;
+        // Serialize the initial cached delivery against a fresh producer frame.
+        // The bus lock is never held during user callbacks.
+        let mut delivered = self.delivered.lock().unwrap_or_else(|e| e.into_inner());
+        if self.enabled.load(Ordering::Acquire) && delivered.is_none_or(|old| old < serial) {
+            *delivered = Some(serial);
+            (self.callback)(snapshot);
+        }
+    }
+}
+
+#[derive(Default)]
+struct InventoryState {
+    listeners: Vec<std::sync::Weak<InventoryListener>>,
+    activation: u64,
+    serial: u64,
+    snapshot: PadInventorySnapshot,
+}
+
+#[derive(Default)]
+struct InventoryBus(Mutex<InventoryState>);
+
+impl InventoryBus {
+    fn attach(&self, callback: impl Fn(&PadInventorySnapshot) + Send + Sync + 'static) -> InventoryReader<'_> {
+        let listener = Arc::new(InventoryListener {
+            callback: Box::new(callback),
+            enabled: std::sync::atomic::AtomicBool::new(true),
+            delivered: Mutex::new(None),
+        });
+        let (serial, initial) = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if state.listeners.is_empty() {
+                state.activation = state.activation.saturating_add(1);
+                state.snapshot = PadInventorySnapshot::default();
+            }
+            state.listeners.push(Arc::downgrade(&listener));
+            let current = state.snapshot.sampled_at.is_some_and(|t| t.elapsed() < INVENTORY_STALE);
+            (state.serial, if current { state.snapshot.clone() } else { PadInventorySnapshot::default() })
+        };
+        listener.deliver(serial, &initial);
+        InventoryReader { bus: self, listener }
+    }
+
+    fn activation(&self) -> Option<u64> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (!state.listeners.is_empty()).then_some(state.activation)
+    }
+
+    fn publish(&self, activation: u64, snapshot: PadInventorySnapshot) {
+        let (serial, listeners) = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if state.activation != activation || state.listeners.is_empty() { return; }
+            let Some(serial) = state.serial.checked_add(1) else { return; };
+            state.serial = serial;
+            state.snapshot = snapshot.clone();
+            (serial, state.listeners.iter().filter_map(std::sync::Weak::upgrade).collect::<Vec<_>>())
+        };
+        for listener in listeners { listener.deliver(serial, &snapshot); }
+    }
+}
+
+struct InventoryReader<'a> {
+    bus: &'a InventoryBus,
+    listener: Arc<InventoryListener>,
+}
+
+impl Drop for InventoryReader<'_> {
+    fn drop(&mut self) {
+        self.listener.enabled.store(false, std::sync::atomic::Ordering::Release);
+        let id = Arc::downgrade(&self.listener);
+        let mut state = self.bus.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.listeners.retain(|cb| !cb.ptr_eq(&id));
+        if state.listeners.is_empty() { state.snapshot = PadInventorySnapshot::default(); }
+    }
+}
+
+static INVENTORY: OnceLock<InventoryBus> = OnceLock::new();
+
+/// Subscribe to the native Linux controller inventory. This independent guard
+/// never starts the full input/inspection reader or a gyro/IMU source.
+pub fn observe_inventory(
+    callback: impl Fn(&PadInventorySnapshot) + Send + Sync + 'static,
+) -> impl Drop + Send + Sync {
+    let guard = INVENTORY.get_or_init(InventoryBus::default).attach(callback);
+    #[cfg(not(windows))]
+    platform::ensure_inventory_reader();
+    guard
+}
+
+#[cfg(any(not(windows), test))]
+struct InventoryInstances<K> {
+    known: std::collections::HashMap<K, PadInventoryEntry>,
+}
+
+#[cfg(any(not(windows), test))]
+impl<K: std::hash::Hash + Eq> InventoryInstances<K> {
+    fn new() -> Self { Self { known: std::collections::HashMap::new() } }
+
+    fn replace(
+        &mut self,
+        devices: impl IntoIterator<Item = (K, ConnectionKind, Option<u8>)>,
+        at: std::time::Instant,
+    ) -> PadInventorySnapshot {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let new_generation = || {
+            let mut current = NEXT.load(Ordering::Relaxed);
+            loop {
+                let next = current.checked_add(1)?;
+                match NEXT.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => return Some(current),
+                    Err(observed) => current = observed,
+                }
+            }
+        };
+        let mut known = std::collections::HashMap::new();
+        let mut rows = Vec::new();
+        for (key, connection, battery_percent) in devices {
+            if known.contains_key(&key) { continue; }
+            let generation = self.known.get(&key).filter(|entry| entry.connection == connection)
+                .map(|entry| entry.instance_generation)
+                .or_else(new_generation);
+            let Some(instance_generation) = generation else { continue; };
+            let entry = PadInventoryEntry {
+                instance_generation,
+                connection,
+                battery_percent: battery_percent.filter(|pct| *pct <= 100),
+            };
+            known.insert(key, entry);
+            rows.push(entry);
+        }
+        self.known = known;
+        PadInventorySnapshot { valid: true, sampled_at: Some(at), devices: rows }
+    }
+}
+#[cfg(test)]
+mod w17_inventory_receipt_tests {
+    use super::*;
+    use std::sync::{atomic::{AtomicBool, Ordering}, mpsc};
+    use std::time::{Duration, Instant};
+
+    fn target(now: Instant, epoch: u64) -> GyroOutputTarget {
+        GyroOutputTarget {
+            epoch, session: 8, app: 42, device: 7, id: "synthetic-instance".into(),
+            expires: now + Duration::from_millis(100), relative: None,
+        }
+    }
+
+    #[test]
+    fn w17_inventory_only_uses_its_own_guard_and_valid_empty_heartbeat() {
+        assert!(INVENTORY_STALE > Duration::from_secs(1));
+        let input_bus = PassiveBus::default();
+        let inventory = InventoryBus::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let writes = seen.clone();
+        let guard = inventory.attach(move |s| writes.lock().unwrap().push((s.valid, s.devices.len())));
+        let epoch = inventory.activation().unwrap();
+        let mut instances = InventoryInstances::<u32>::new();
+        let now = Instant::now();
+        inventory.publish(epoch, instances.replace([], now));
+        assert_eq!(*seen.lock().unwrap(), [(false, 0), (true, 0)]);
+        assert!(!input_bus.active.load(Ordering::Acquire));
+        {
+            let input_guard = input_bus.attach(Arc::new(|_| {}));
+            assert!(input_bus.active.load(Ordering::Acquire));
+            drop(input_guard);
+        }
+        assert!(!input_bus.active.load(Ordering::Acquire));
+        assert_eq!(inventory.activation(), Some(epoch));
+        drop(guard);
+        assert!(inventory.activation().is_none());
+        let next = inventory.attach(|state| assert!(!state.valid));
+        assert_ne!(inventory.activation(), Some(epoch));
+        inventory.publish(epoch, instances.replace([(1, ConnectionKind::Wireless, Some(9))], now));
+        drop(next);
+    }
+
+    #[test]
+    fn w17_inventory_same_name_replug_and_reclassification_never_reuse_battery() {
+        let mut instances = InventoryInstances::<u32>::new();
+        let now = Instant::now();
+        let a = instances.replace([(1, ConnectionKind::Wireless, Some(12))], now);
+        let id = a.devices[0].instance_generation;
+        let b = instances.replace([(1, ConnectionKind::Wireless, Some(11))], now + Duration::from_secs(1));
+        assert_eq!(b.devices[0].instance_generation, id);
+        assert!(b.sampled_at > a.sampled_at);
+        let c = instances.replace([(1, ConnectionKind::Wired, None)], now);
+        assert_ne!(c.devices[0].instance_generation, id);
+        assert_eq!(c.devices[0].battery_percent, None);
+        assert!(instances.replace([], now).devices.is_empty());
+        let d = instances.replace([(1, ConnectionKind::Wireless, None)], now);
+        assert_ne!(d.devices[0].instance_generation, id);
+        assert_eq!(d.devices[0].battery_percent, None);
+    }
+
+    #[test]
+    fn w17_success_then_neutral_preserves_history_not_current_readiness() {
+        let now = Instant::now();
+        let mut state = GyroOutputState { target: Some(target(now, 1)), ..Default::default() };
+        state.ack_virtual();
+        let first = state.readback(1, now).last_write.unwrap();
+        assert_eq!(first.kind, GyroWriteKind::VirtualPadWritten);
+        assert_eq!(first.sequence, 1);
+        assert!(state.valid(42, 7, "synthetic-instance", true).is_some());
+        let later = state.readback(1, now + Duration::from_millis(25));
+        assert_eq!(later.current, GyroOutputReceipt::Idle);
+        assert_eq!(later.last_write, Some(first));
+        assert_eq!(state.readback(1, now + Duration::from_millis(100)), GyroOutputReadback::default());
+        state.clear();
+        state.target = Some(target(now, 2));
+        assert_eq!(state.readback(1, now).last_write, None);
+        assert_eq!(state.readback(2, now).last_write, None);
+    }
+
+    #[test]
+    fn w17_relative_ack_does_not_block_120hz_and_only_latched_exact_lease_survives() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(12);
+        let gate = Arc::new(AtomicBool::new(true));
+        let (send, proof) = mpsc::sync_channel(1);
+        let mut state = GyroOutputState {
+            target: Some(target(now, 1)),
+            receipt: GyroOutputReceipt::Idle,
+            pending_relative: Some(GyroRelativePending::new(deadline, proof, gate.clone())),
+            ..Default::default()
+        };
+        assert!(state.settle_relative(now + Duration::from_micros(8_333), false));
+        assert!(state.pending_relative.is_some());
+        assert_eq!(state.last_write, None);
+        send.try_send(Some(now + Duration::from_millis(10))).unwrap();
+        assert!(state.settle_relative(now + Duration::from_millis(25), false));
+        assert_eq!(state.receipt, GyroOutputReceipt::Idle);
+        assert_eq!(state.last_write.unwrap().kind, GyroWriteKind::TargetRelativeEnqueued);
+        let (late, proof) = mpsc::sync_channel(1);
+        state.pending_relative = Some(GyroRelativePending::new(deadline, proof, gate.clone()));
+        late.try_send(Some(deadline)).unwrap();
+        assert!(!state.settle_relative(now + Duration::from_millis(25), false));
+        assert!(state.last_write.is_none());
+        assert!(!gate.load(Ordering::Acquire));
+        assert_eq!(state.receipt, GyroOutputReceipt::Unavailable);
+        let (late, proof) = mpsc::sync_channel(1);
+        let next_gate = Arc::new(AtomicBool::new(true));
+        state.target = Some(target(now, 2));
+        state.pending_relative = Some(GyroRelativePending::new(deadline, proof, next_gate.clone()));
+        state.clear(); // Focus loss or newer device rejects the old sender.
+        assert!(!next_gate.load(Ordering::Acquire));
+        assert!(late.try_send(Some(now)).is_err());
+        assert_eq!(state.last_write, None);
+    }
+
+    #[test]
+    fn w17_relative_current_receipt_needs_confirmed_same_sample_write() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(12);
+        let (send, proof) = mpsc::sync_channel(1);
+        let gate = Arc::new(AtomicBool::new(true));
+        let mut state = GyroOutputState {
+            target: Some(target(now, 1)),
+            receipt: GyroOutputReceipt::Idle,
+            pending_relative: Some(GyroRelativePending::new(deadline, proof, gate)),
+            ..Default::default()
+        };
+        assert!(state.settle_relative(now, true));
+        assert_eq!(state.receipt, GyroOutputReceipt::Idle);
+        assert!(state.last_write.is_none());
+        send.try_send(Some(now + Duration::from_millis(1))).unwrap();
+        assert!(state.settle_relative(now + Duration::from_millis(2), true));
+        assert_eq!(state.receipt, GyroOutputReceipt::TargetRelativeWritten);
+        let actual = state.last_write.unwrap();
+        assert_eq!(actual.sequence, 1);
+        assert_eq!(actual.kind, GyroWriteKind::TargetRelativeEnqueued);
+        assert!(state.pending_relative.is_none());
+        assert!(state.valid(42, 7, "synthetic-instance", true).is_some());
+        assert!(state.settle_relative(now + Duration::from_millis(3), false));
+        assert_eq!(state.receipt, GyroOutputReceipt::Idle);
+        assert_eq!(state.last_write, Some(actual));
+        state.clear();
+        assert_eq!(state.receipt, GyroOutputReceipt::Unavailable);
+        assert!(state.last_write.is_none());
     }
 }
 
@@ -3354,6 +3761,102 @@ mod platform {
             if std::thread::Builder::new().name("pads-linux".into()).spawn(read_loop).is_ok() {
                 *running = true;
             }
+        }
+    }
+
+    // The top-bar subscriber runs only this metadata worker. Do not share the
+    // SDL/evdev reader lifetime: it initializes gamepads, haptics and OdinMotion.
+    static INVENTORY_RUNNING: Mutex<bool> = Mutex::new(false);
+
+    pub(super) fn ensure_inventory_reader() {
+        let mut running = INVENTORY_RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if !*running && std::thread::Builder::new().name("pads-inventory".into())
+            .spawn(inventory_loop).is_ok()
+        {
+            *running = true;
+        }
+    }
+
+    #[derive(Hash, PartialEq, Eq)]
+    struct InventoryDevice {
+        kernel: PathBuf,
+        device: u64,
+        inode: u64,
+        vendor: u16,
+        product: u16,
+        family: ControllerFamily,
+    }
+
+    // Follow only the controller's own kernel input/HID parent, never the
+    // handset battery or a same-name/serial guess in the global power tree.
+    fn scoped_pad_battery(kernel: &Path) -> Option<u8> {
+        for node in kernel.ancestors().take(3) {
+            let hid = std::fs::read_link(node.join("subsystem")).ok()
+                .is_some_and(|p| p.file_name() == Some(std::ffi::OsStr::new("hid")));
+            if node != kernel && !hid { continue; }
+            if let Ok(entries) = std::fs::read_dir(node.join("power_supply")) {
+                let mut batteries = entries.filter_map(Result::ok).map(|e| e.path()).filter(|path| {
+                    std::fs::read_to_string(path.join("type")).is_ok_and(|t| t.trim() == "Battery")
+                        && match std::fs::read_to_string(path.join("scope")) {
+                            Ok(scope) => scope.trim() == "Device",
+                            // Some drivers do not export scope. Only the exact
+                            // physical HID parent's own battery may omit it.
+                            Err(err) => hid && err.kind() == std::io::ErrorKind::NotFound,
+                        }
+                });
+                let first = batteries.next()?;
+                if batteries.next().is_some() { return None; }
+                if std::fs::read_to_string(first.join("present")).is_ok_and(|p| p.trim() != "1") { return None; }
+                return std::fs::read_to_string(first.join("capacity")).ok()?
+                    .trim().parse::<u8>().ok().filter(|pct| *pct <= 100);
+            }
+            if hid { break; }
+        }
+        None
+    }
+
+    fn inventory_loop() {
+        use std::os::unix::fs::MetadataExt;
+        let Some(bus) = super::INVENTORY.get() else { return; };
+        let mut activation = None;
+        let mut instances = super::InventoryInstances::new();
+        let events = UeventMonitor::open();
+        loop {
+            let Some(current) = bus.activation() else {
+                let mut running = INVENTORY_RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+                if bus.activation().is_none() { *running = false; return; }
+                continue;
+            };
+            if activation != Some(current) {
+                activation = Some(current);
+                instances = super::InventoryInstances::new();
+            }
+            let now = Instant::now();
+            let snapshot = match try_discover_sysfs_pads(Path::new("/sys/class/input"), Path::new("/dev/input")) {
+                Ok(pads) => instances.replace(pads.into_iter().filter_map(|pad| {
+                    let kernel = pad.kernel_path?;
+                    let event = pad.event_node?;
+                    let before = std::fs::metadata(&kernel).ok()?;
+                    let battery = if pad.connection == ConnectionKind::Wireless {
+                        scoped_pad_battery(&kernel)
+                    } else { None };
+                    let after = std::fs::metadata(&kernel).ok()?;
+                    if (before.dev(), before.ino()) != (after.dev(), after.ino())
+                        || evdev_identity(&event).as_ref() != Some(&kernel)
+                    { return None; }
+                    Some((InventoryDevice { kernel, device: before.dev(), inode: before.ino(),
+                        vendor: pad.vendor_id, product: pad.product_id, family: pad.family }, pad.connection, battery))
+                }), now),
+                Err(_) => {
+                    instances = super::InventoryInstances::new();
+                    super::PadInventorySnapshot::default()
+                }
+            };
+            bus.publish(current, snapshot);
+            // Input/hidraw hotplug wakes the next observation immediately.
+            // The 1s timeout provides real fresh evidence even with no changes.
+            if let Some(events) = &events { events.wait_or_sleep(1000); }
+            else { std::thread::sleep(Duration::from_secs(1)); }
         }
     }
 
@@ -4501,8 +5004,9 @@ mod platform {
                 let (conn,batt) = if ui_on || (sole_input && game_id != 0) {
                     sdl_dyn::connection_and_battery(sdl,o.gp)
                 } else { (super::ConnectionKind::Unknown,None) };
+                let device_id = pair.bound_id(o.kernel_input.as_deref(), &o.conn_id).into_owned();
                 let device = sole_input.then(|| serde_json::json!({
-                    "id": pair.bound_id(o.kernel_input.as_deref(), &o.conn_id).into_owned(),
+                    "id": &device_id,
                     "backend": "SDL3", "vendor": o.vendor, "product": o.product,
                     "slot": slot, "transport": format!("{:?}",conn),
                 }));
@@ -4550,8 +5054,9 @@ mod platform {
                     && (virtual_include_xbox || o.family != ControllerFamily::Xbox);
                 let bound_imu = imu_frame.filter(|_| pair.bound_primary(o.kernel_input.as_deref()));
                 let report_now = Instant::now();
-                // A cached SDL_GetGamepadSensorData value cannot renew a timed report.
-                let sdl_gyro_selected = timed_gyro && o.has_gyro && motion.is_some();
+                // Prefer the physically bound SDL gyro exclusively, even when its timed
+                // report is absent. Cached/duplicate companion data cannot renew that source.
+                let sdl_gyro_selected = o.has_gyro;
                 let sdl_expired = o.sdl_rates.expire(report_now);
                 if sdl_expired {
                     o.aim.reset_motion();
@@ -4624,6 +5129,7 @@ mod platform {
                 o.gyro_route_clock = clock;
                 if o.gyro_output_aim.configure(game_id, gyro_config, gyro_bias) {
                     o.gyro_scope = None;
+                    super::revoke_gyro_device(o.launcher_id);
                 }
                 // Do not duplicate the verified InputPlumber-owned game device.
                 if want_vpad {
@@ -4665,9 +5171,15 @@ mod platform {
                             && game_id == crate::input_config::active_game_app_id()
                             && rate.is_some() && clock.is_some() && gyro_config.is_some();
                         scope_guard.observe(game_id, o.launcher_id, gyro_endpoint_id.as_ref(), ready);
-                        let target = scope_guard.valid(
+                        let mut target = scope_guard.valid(
                             game_id, o.launcher_id, gyro_endpoint_id.as_ref(), ready,
                         );
+                        // A matching ACK from a prior sample is history, not a current
+                        // input receipt. Never wait under the 120Hz pad output lock.
+                        if target.is_some() && !scope_guard.settle_relative(Instant::now(), false) {
+                            target = None;
+                            scope_guard.endpoint = None;
+                        }
                         let next = target.as_ref().and_then(|t| clock.map(|c| (t.epoch, t.session, c)));
                         let scope_changed = o.gyro_scope != next;
                         if scope_changed || next.is_none() {
@@ -4677,6 +5189,8 @@ mod platform {
                         // Never project a pre-grant held value through a new lease.
                         if !scope_changed || next.is_none() || fresh {
                             o.gyro_scope = next;
+                        } else {
+                            o.gyro_scope = None;
                         }
                         let mut vstate = base;
                         if !scope_changed && next.is_some()
@@ -4693,12 +5207,18 @@ mod platform {
                         o.last_action_vpad_buttons = written.as_ref().ok().map(|_| vstate.buttons);
                         if let Ok(did_write) = &written {
                             if target.is_some() && projected && *did_write {
-                                scope_guard.ack(super::GyroOutputReceipt::VirtualPadWritten);
+                                scope_guard.ack_virtual();
                             }
                             let mut rel = crate::vpad::RelativeMotion::default();
                             let sink = target.as_ref().and_then(|t| t.relative.as_ref());
-                            if !scope_changed && sink.is_some()
-                                && gyro_config.is_some_and(|cfg| cfg.behavior == super::gyro::GyroBehavior::AsMouse)
+                            let relative_mode = gyro_config.is_some_and(|cfg| cfg.behavior == super::gyro::GyroBehavior::AsMouse);
+                            // Drop motion while an earlier compositor request is in flight;
+                            // do not integrate, replay, or accumulate it for a later sample.
+                            if relative_mode && scope_guard.pending_relative.is_some() {
+                                o.gyro_output_aim.reset_motion();
+                            }
+                            if !scope_changed && sink.is_some() && relative_mode
+                                && scope_guard.pending_relative.is_none()
                                 && o.gyro_output_aim.begin_relative(true, trigger)
                             {
                                 if sdl_gyro_selected {
@@ -4713,12 +5233,14 @@ mod platform {
                                     rel = o.gyro_output_aim.relative(sample, trigger);
                                 }
                             }
-                            if !rel.is_empty() {
+                            if !rel.is_empty() && scope_guard.pending_relative.is_none() {
                                 // The compositor sink revalidates the exact current target.
                                 // Never write relative events to a global uinput pointer.
-                                if sink.is_some_and(|send| send(rel.dx, rel.dy)) {
-                                    scope_guard.ack(super::GyroOutputReceipt::TargetRelativeWritten);
-                                } else {
+                                // A pending request is not a successful current output.
+                                scope_guard.pending_relative = sink.and_then(|send| send(rel.dx, rel.dy));
+                                if scope_guard.pending_relative.is_none()
+                                    || !scope_guard.settle_relative(Instant::now(), true)
+                                {
                                     o.gyro_output_aim.reset_motion();
                                     o.gyro_scope = None;
                                     scope_guard.endpoint = None;
@@ -4961,9 +5483,11 @@ mod platform {
     }
 
     pub(super) fn discover_sysfs_pads(sys_class_input: &Path, dev_input: &Path) -> Vec<SysfsPad> {
-        let Ok(rd) = std::fs::read_dir(sys_class_input) else {
-            return Vec::new();
-        };
+        try_discover_sysfs_pads(sys_class_input, dev_input).unwrap_or_default()
+    }
+
+    fn try_discover_sysfs_pads(sys_class_input: &Path, dev_input: &Path) -> std::io::Result<Vec<SysfsPad>> {
+        let rd = std::fs::read_dir(sys_class_input)?;
         let mut js_by_dev: HashMap<PathBuf, PathBuf> = HashMap::new();
         let mut events: Vec<(String, PathBuf)> = Vec::new();
         for e in rd.flatten() {
@@ -5021,7 +5545,7 @@ mod platform {
                 js_node,
             });
         }
-        out
+        Ok(out)
     }
 
     #[repr(C)]

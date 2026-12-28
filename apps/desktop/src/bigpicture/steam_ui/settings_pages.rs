@@ -13,6 +13,14 @@ pub(super) const THEME_CRUMB: &str = "subpage-breadcrumb";
 pub(super) const SKIN: &str = "appearance-interface-skin";
 pub(super) const DEFAULT_THEME: &str = "theme-default";
 
+/// Native recording only filters rows; the shared production row owns its
+/// translated note, value, limit and activation semantics.
+fn steam_recording_parameter_visible(mode: crate::bigpicture::system::recording::RecordingMode, choice_key: Option<&str>) -> bool {
+    use crate::bigpicture::system::recording::RecordingMode;
+    mode != RecordingMode::Off
+        && !(choice_key==Some("rec-buffer-min") && mode!=RecordingMode::Background)
+}
+
 /// The leading groups follow official Odin 3 shots o-76/o-78..o-82.
 /// A divider has neither a Settings page nor a focus target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +263,18 @@ mod tests {
 
     fn keys(rows: &[Row]) -> Vec<&str> {
         rows.iter().filter_map(row_key).collect()
+    }
+
+    #[test]
+    fn w18_recording_parameters_preserve_storage_in_manual_and_background() {
+        use crate::bigpicture::system::recording::RecordingMode::*;
+        for key in [Some("rec-max-storage"),Some("rec-buffer-min"),None] {
+            assert!(!steam_recording_parameter_visible(Off,key));
+            assert!(steam_recording_parameter_visible(Background,key));
+        }
+        assert!(steam_recording_parameter_visible(Manual,Some("rec-max-storage")));
+        assert!(!steam_recording_parameter_visible(Manual,Some("rec-buffer-min")));
+        assert!(steam_recording_parameter_visible(Manual,None));
     }
 
     #[test]
@@ -2135,19 +2155,17 @@ mod categories {
             let mut out = Vec::new();
             let mut session_rows = Vec::new();
             if let Some(i) = mode_row { out.push(base.remove(i)); }
-            if mode != RecordingMode::Off {
-                for mut row in base {
-                    if matches!(&row, Row::Button { key, .. } if key.starts_with("rec-consent-") || matches!(key.as_str(),"rec-sealed-save"|"rec-revoke")) {
-                        session_rows.push(row);
-                        continue;
-                    }
-                    match &mut row {
-                        Row::Choice { key, .. } if key=="rec-buffer-min" && mode!=RecordingMode::Background => continue,
-                        Row::Choice { key,note,.. } if key=="rec-max-storage" => {
-                            *note = t!("Bound temporary replay storage. Saved clips are not automatically deleted; review saved recordings in Media.").into();
-                        }
-                        _ => {},
-                    }
+            // Keep common provider's authoritative current rows (including
+            // saved total quota and retained clips), not a second stale note.
+            for row in base {
+                let key = match &row { Row::Choice { key, .. } => Some(key.as_str()), _ => None };
+                if !crate::bigpicture::steam_ui::settings_pages::steam_recording_parameter_visible(mode, key) {
+                    continue;
+                }
+                if matches!(&row, Row::Button { key, .. } if key.starts_with("rec-consent-")
+                    || matches!(key.as_str(), "rec-sealed-save" | "rec-revoke")) {
+                    session_rows.push(row);
+                } else {
                     out.push(row);
                 }
             }

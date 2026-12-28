@@ -1528,6 +1528,194 @@ fn virtual_osk_theme_frame(
     out.textures_delta.clear();
 }
 
+// Exercise the production host and picker with an in-memory preference saver.
+// Every conflict begins on a real option other than the saved/live row.
+#[derive(Clone, Copy, Debug)]
+enum W17OskPicker { Position, Theme }
+
+impl W17OskPicker {
+    fn len(self) -> usize {
+        match self {
+            Self::Position => OskPositionMode::ALL.len(),
+            Self::Theme => OskThemePreset::ALL.len(),
+        }
+    }
+
+    fn live_index(self, bp: &BigPicture) -> usize {
+        match self {
+            Self::Position => OskPositionMode::ALL.iter()
+                .position(|v| *v == bp.settings.osk_prefs.position).unwrap(),
+            Self::Theme => OskThemePreset::ALL.iter()
+                .position(|v| *v == bp.settings.osk_prefs.theme).unwrap(),
+        }
+    }
+
+    fn root(self) -> Id {
+        match self {
+            Self::Position => osk_position_dropdown::root_focus_id(),
+            Self::Theme => osk_position_dropdown::theme_root_focus_id(),
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Position => t!("Keyboard position"),
+            Self::Theme => t!("Keyboard theme"),
+        }
+    }
+
+    fn open(self, ctx: &egui::Context, bp: &mut BigPicture) {
+        match self {
+            Self::Position => virtual_position_open(ctx, bp),
+            Self::Theme => virtual_osk_theme_open(ctx, bp),
+        }
+    }
+
+    fn frame(
+        self, ctx: &egui::Context, bp: &mut BigPicture,
+        mut presses: Vec<(super::super::Press, bool)>,
+        events: Vec<egui::Event>, focused: bool, writes: &mut Vec<usize>,
+    ) {
+        use super::super::Press;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 740.0));
+        let mut out = ctx.run_ui(egui::RawInput {
+            events, focused, screen_rect: Some(screen), ..Default::default()
+        }, |ui| {
+            let should_block_confirm = presses.iter().any(|&(p, _)| matches!(p, Press::Move(_)));
+            let frame = capture_settings_dropdown(bp, ctx, &mut presses, true, focused);
+            assert!(frame.blocks_background && presses.is_empty(), "{self:?}: no parent input leak");
+            if should_block_confirm && settings_dropdown_open(bp) {
+                assert!(frame.raw_move && !frame.confirm, "{self:?}: original batch owns Move");
+            }
+            match self {
+                Self::Position => resolve_osk_position_dropdown(bp, ui, screen, 1.0, &frame,
+                    |p| writes.push(OskPositionMode::ALL.iter().position(|v| *v == p.position).unwrap())),
+                Self::Theme => resolve_osk_theme_dropdown(bp, ui, screen, 1.0, &frame,
+                    |p| writes.push(OskThemePreset::ALL.iter().position(|v| *v == p.theme).unwrap())),
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    fn fixture(self) -> (egui::Context, BigPicture, Vec<usize>) {
+        let ctx = egui::Context::default();
+        let mut bp = virtual_position_host(&ctx, OskPositionMode::ALL[0]);
+        set_osk_theme(&mut bp.settings, &ctx, OskThemePreset::ALL[0], |_| {});
+        super::super::paint::set_reduced_motion_ctx(&ctx, true);
+        let mut writes = Vec::new();
+        self.prepare(&ctx, &mut bp, &mut writes);
+        (ctx, bp, writes)
+    }
+
+    fn prepare(self, ctx: &egui::Context, bp: &mut BigPicture, writes: &mut Vec<usize>) {
+        use super::super::Press;
+        assert_eq!(self.live_index(bp), 0);
+        self.open(ctx, bp);
+        self.frame(ctx, bp, vec![], vec![], true, writes);
+        // Navigate to the last, non-live row. Subsequent Down will bump that
+        // boundary; Up stays non-live even for the three-option position list.
+        for _ in 1..self.len() {
+            self.frame(ctx, bp, vec![(Press::Move(Dir::Down), false)], vec![], true, writes);
+            assert!(writes.is_empty());
+            assert!(settings_dropdown_open(bp));
+        }
+        assert_eq!(self.live_index(bp), 0);
+        let response = ctx.read_response(Id::unique(("sp-dropdown-opt", self.title(), self.len() - 1)))
+            .expect("actual final option response");
+        assert!(response.rect.is_positive());
+    }
+
+    fn assert_return(self, bp: &mut BigPicture) {
+        assert!(!settings_dropdown_open(bp));
+        assert_eq!(bp.page(), Page::Settings);
+        assert_eq!(bp.focus.current, Some(self.root()));
+        assert_eq!(bp.scroller("rows").pos, 27.0);
+        assert_eq!(bp.scroller("rows").target, 53.0);
+    }
+}
+
+#[test]
+fn w17_osk_dropdown_original_move_a_batch_and_boundary_need_fresh_a() {
+    use super::super::Press;
+    for picker in [W17OskPicker::Position, W17OskPicker::Theme] {
+        for dir in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
+            for a_first in [false, true] {
+                let (ctx, mut bp, mut writes) = picker.fixture();
+                let mut presses = vec![(Press::Move(dir), false), (Press::A, true)];
+                if a_first { presses.reverse(); }
+                picker.frame(&ctx, &mut bp, presses, vec![], true, &mut writes);
+                assert!(writes.is_empty(), "{picker:?} {dir:?} order={a_first}");
+                assert!(settings_dropdown_open(&bp));
+                assert_eq!(picker.live_index(&bp), 0);
+                // Only Up moved one row; Left/Right were filtered, Down bumped.
+                let expected = if dir == Dir::Up { picker.len() - 2 } else { picker.len() - 1 };
+                picker.frame(&ctx, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
+                assert_eq!(writes, [expected], "{picker:?} {dir:?} order={a_first}: one fresh A");
+                assert_eq!(picker.live_index(&bp), expected);
+                picker.assert_return(&mut bp);
+            }
+        }
+    }
+}
+
+#[test]
+fn w17_osk_dropdown_touch_release_with_original_move_cannot_save() {
+    use super::super::Press;
+    for picker in [W17OskPicker::Position, W17OskPicker::Theme] {
+        for dir in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
+            let (ctx, mut bp, mut writes) = picker.fixture();
+            let target = picker.len() - 1;
+            let pos = ctx.read_response(Id::unique(("sp-dropdown-opt", picker.title(), target)))
+                .expect("actual fully visible pointer row").rect.center();
+            // egui integrations deliver paired Touch + primary pointer events.
+            // No physical device or system touch input is used.
+            let touch = |pressed| vec![
+                egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                    phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                    pos, force: None },
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                    pressed, modifiers: egui::Modifiers::NONE },
+            ];
+            picker.frame(&ctx, &mut bp, vec![], touch(true), true, &mut writes);
+            assert!(writes.is_empty());
+            // The primitive sees a real owned release, but Move in the same
+            // frame forbids any write, even if horizontal and filtered away.
+            picker.frame(&ctx, &mut bp, vec![(Press::A, false), (Press::Move(dir), false)],
+                touch(false), true, &mut writes);
+            assert!(writes.is_empty());
+            assert!(settings_dropdown_open(&bp));
+            assert_eq!(picker.live_index(&bp), 0);
+            picker.frame(&ctx, &mut bp, vec![(Press::A, true)], vec![], true, &mut writes);
+            assert_eq!(writes, [target]);
+            picker.assert_return(&mut bp);
+        }
+    }
+}
+
+#[test]
+fn w17_osk_dropdown_nonlive_back_escape_blur_beat_a_and_restore_parent() {
+    use super::super::Press;
+    for picker in [W17OskPicker::Position, W17OskPicker::Theme] {
+        for cause in 0..4 {
+            let (ctx, mut bp, mut writes) = picker.fixture();
+            let a = (Press::A, false);
+            let b = (Press::B, false);
+            let (presses, events, focused) = match cause {
+                0 => (vec![a, b], vec![], true),
+                1 => (vec![b, a], vec![], true),
+                2 => (vec![a], vec![egui::Event::Key {key: egui::Key::Escape,
+                    physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE}], true),
+                _ => (vec![a], vec![egui::Event::WindowFocused(false)], false),
+            };
+            picker.frame(&ctx, &mut bp, presses, events, focused, &mut writes);
+            assert!(writes.is_empty());
+            assert_eq!(picker.live_index(&bp), 0);
+            picker.assert_return(&mut bp);
+        }
+    }
+}
+
 #[test]
 fn m5_osk_theme_host_selects_once_and_paints_next_real_keycap() {
     use super::super::{Press, steam_skin_osk::OskSkinColors};

@@ -266,8 +266,20 @@ impl LaunchProgress {
         &mut self, popup: &mut Option<LaunchPopup>, state: &client::State,
         scope: &client::LaunchScope, outcome: &client::LaunchOutcome, now: f64,
     ) -> Option<bool> {
-        let p = popup.as_mut().filter(|p| p.app_id == scope.app_id)?;
         if !state.matches_applied_launch_outcome(scope, outcome) { return None; }
+        // Only an applied actor event can establish a selected-copy turn.
+        // A receipt is not a success, a window witness, or a cloud choice.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let _ = settle_selected_copy(self, popup, state, now, Some(*scope));
+        }
+        let p = popup.as_mut().filter(|p| p.app_id == scope.app_id)?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if p.copy_pending.is_some() || p.copy_origin.as_ref().is_some_and(|(_, accepted)|
+            accepted.is_none_or(|accepted| !accepted.same_turn(scope)))
+        {
+            return None; // a different/older Play cannot claim a selected-copy card
+        }
         if matches!(outcome, client::LaunchOutcome::Begun) {
             if !state.matches_launch_receipt(scope) || !matches!(p.stage, Stage::Launching) {
                 return None;
@@ -508,9 +520,28 @@ pub struct LaunchPopup {
     cancel_unavailable: bool,
     retry_allowed: bool,
     preparation_detail: Option<String>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    copy_origin: Option<(client::LaunchCopyTicket, Option<client::LaunchScope>)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    copy_pending: Option<(client::LaunchCopyTicket, Option<PlaybackPolicy>)>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+thread_local! {
+    static LIBRARY_COPY: std::cell::RefCell<Option<client::LaunchCopyTicket>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn note_library_copy(ticket: client::LaunchCopyTicket) {
+    LIBRARY_COPY.with(|pending| *pending.borrow_mut() = Some(ticket));
 }
 
 impl LaunchPopup {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn expect_initial_copy(&mut self, ticket: client::LaunchCopyTicket) {
+        self.copy_origin = Some((ticket.clone(), None));
+        self.copy_pending = Some((ticket, None));
+    }
+
     pub fn new(app_id: AppId, name: String, now: f64) -> Self {
         static NEXT_INSTANCE: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
@@ -526,6 +557,10 @@ impl LaunchPopup {
             cancel_unavailable: false,
             retry_allowed: true,
             preparation_detail: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            copy_origin: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            copy_pending: None,
         }
     }
 }
@@ -549,8 +584,15 @@ pub(crate) fn retire_verified_start(
 pub(crate) fn on_library_launch_sent(
     popup: &mut Option<LaunchPopup>, big_picture: bool, app_id: AppId, name: &str, now: f64,
 ) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let ticket = LIBRARY_COPY.with(|pending| pending.borrow_mut().take())
+        .filter(|ticket| ticket.app_id() == app_id && !ticket.expired());
     if big_picture && !popup.as_ref().is_some_and(|p| p.app_id == app_id && matches!(p.stage, Stage::Launching)) {
-        *popup = Some(LaunchPopup::new(app_id, name.to_owned(), now));
+        #[allow(unused_mut)]
+        let mut new_popup = LaunchPopup::new(app_id, name.to_owned(), now);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(ticket) = ticket { new_popup.expect_initial_copy(ticket); }
+        *popup = Some(new_popup);
     }
 }
 
@@ -957,11 +999,110 @@ fn run_retry_if_playable(activate: bool, main: crate::builtin::library::MainActi
     true
 }
 
+fn popup_allows_retry(popup: Option<&LaunchPopup>, app_id: AppId) -> bool {
+    popup.is_some_and(|p| p.app_id == app_id && p.retry_allowed && matches!(p.stage, Stage::Failed { .. }))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn copy_owner_valid(state: &client::State, ticket: &client::LaunchCopyTicket) -> bool {
+    state.phase == client::state::Phase::LoggedIn && !state.account.is_empty()
+        && state.account != "demo" && ticket.matches_context(state.steam_id, state.launch_epoch)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchPopup>,
+    state: &client::State, now: f64, applied: Option<client::LaunchScope>) -> Option<bool> {
+    let popup = slot.as_mut()?;
+    // Login / epoch revocation closes only this old selected-copy card and
+    // its own proof. Offline alone does not invalidate the visible failure.
+    let revoked = popup.copy_origin.as_ref().is_some_and(|(ticket, _)| !copy_owner_valid(state, ticket))
+        || popup.copy_pending.as_ref().is_some_and(|(ticket, _)| !copy_owner_valid(state, ticket));
+    if revoked {
+        let instance=popup.instance;
+        if progress.scoped_popup.is_some_and(|b| b.instance==instance) { progress.scoped_popup=None; }
+        if progress.window_start.is_some_and(|b| b.popup_instance==instance) { progress.window_start=None; }
+        if progress.window_mode.is_some_and(|b| b.popup_instance==instance) { progress.window_mode=None; }
+        if progress.abort_ticket.as_ref().is_some_and(|(b,_)| b.popup_instance==instance) { progress.abort_ticket=None; }
+        if progress.progress_modal_owner==Some(instance) { progress.progress_modal_owner=None; }
+        *slot=None;
+        return None;
+    }
+    let (ticket, policy) = popup.copy_pending.as_ref()?;
+    let receipt = state.launch_copy_receipt.as_ref().filter(|r| r.ticket.same_attempt(ticket));
+    let accepted = receipt.and_then(|r| match r.status {
+        client::LaunchCopyStatus::Accepted(scope) if state.online() && !ticket.expired()
+            && ticket.app_id()==popup.app_id && scope.app_id==popup.app_id
+            && ticket.matches_context(scope.owner,scope.login_epoch)
+            && state.launch_scope.is_some_and(|actual| actual.same_turn(&scope))
+            && applied.is_none_or(|actual| actual.same_turn(&scope)) => Some(scope),
+        _ => None,
+    });
+    if let Some(scope) = accepted {
+        let policy = *policy;
+        popup.copy_origin = Some((ticket.clone(), Some(scope)));
+        popup.copy_pending = None;
+        popup.stage = Stage::Launching;
+        popup.since = now;
+        popup.focus = PopupFocus::default();
+        popup.failure_focus = FailureFocus::default();
+        popup.cancel_request = CancelRequest::Idle;
+        popup.cancel_unavailable = false;
+        popup.preparation_detail = None;
+        // The exact new worker receipt is the only way a same-instance retry
+        // can replace its old scoped turn. Nothing in the pre-State hook writes it.
+        progress.scoped_popup=Some(ScopedPopup {
+            owner:scope.owner,epoch:scope.login_epoch,app:scope.app_id,turn:scope.turn,instance:popup.instance,
+        });
+        if let Some(policy) = policy { nav_sound::play_with_policy(Cue::Confirm, policy); }
+        // A late accepted receipt may arrive after a scoped terminal event.
+        // Route it once through the same post-State reducer (including held
+        // cloud review, nonretryable cloud failure, and real Started witness).
+        if applied.is_none()
+            && let Some(actual)=state.launch_scope.filter(|actual| actual.same_turn(&scope))
+            && let Some(outcome)=state.launch_outcome.as_ref().filter(|outcome| outcome.terminal())
+        {
+            return progress.observe_scoped(slot,state,&actual,outcome,now);
+        }
+    } else if !state.online() || ticket.expired()
+        || receipt.is_some_and(|r| matches!(r.status, client::LaunchCopyStatus::Rejected))
+    {
+        popup.copy_pending = None;
+        if matches!(popup.stage, Stage::Launching) {
+            popup.stage = Stage::Failed { message: t!("Game is unavailable").into(), preformatted: true };
+        }
+    }
+    None
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn settle_copy_admission(app: &mut SteamApp, now: f64, applied: Option<client::LaunchScope>) {
+    if app.demo { return; }
+    if settle_selected_copy(&mut app.launch_progress,&mut app.launch_popup,&app.state,now,applied)==Some(true) {
+        app.toast(now,t!("Game launch cancelled."),String::new());
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn exact_retry(app: &mut SteamApp, app_id: AppId, actions: &mut Vec<extensions::Action>) -> Option<(model::InstalledGame, local::odin_storage::LibraryId, client::LaunchArgs)> {
+    if !retry_context_clear(app_id, app.state.playing, app.state.launching)
+        || !app.state.online() || !popup_allows_retry(app.launch_popup.as_ref(), app_id) { return None; }
+    let popup = app.launch_popup.as_ref()?;
+    if popup.copy_pending.is_some() { return None; }
+    let (origin, _) = popup.copy_origin.as_ref()?;
+    if !copy_owner_valid(&app.state, origin) { return None; }
+    let env = extensions::Env { state: &app.state, local: &app.local, theme: &app.prefs.theme,
+        zoom: app.prefs.zoom, client: &app.client, actions };
+    app.registry.with_ext::<crate::builtin::library::Library, _>("library", env,
+        |lib, cx| lib.retry_copy_args(cx, origin)).flatten()
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn retry_library_launch(app: &mut SteamApp, app_id: AppId, activate: bool, actions: &mut Vec<extensions::Action>) -> bool {
     use crate::builtin::library::Library;
     // main_action may also mean Stop, Install, Update, or pause a download.
     // Never execute those from a failure popup, including on a stale click.
-    if !retry_context_clear(app_id, app.state.playing, app.state.launching) { return false; }
+    if !retry_context_clear(app_id, app.state.playing, app.state.launching)
+        || !popup_allows_retry(app.launch_popup.as_ref(), app_id) { return false; }
     let env = extensions::Env {
         state: &app.state, local: &app.local, theme: &app.prefs.theme,
         zoom: app.prefs.zoom, client: &app.client, actions,
@@ -975,6 +1116,8 @@ fn retry_library_launch(app: &mut SteamApp, app_id: AppId, activate: bool, actio
 /// In Big Picture the separate, always-on-top viewport cannot consume
 /// launcher pad events. Keep the error visible until explicitly dismissed.
 pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: bool) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    settle_copy_admission(app, ctx.input(|i| i.time), None);
     let Some(LaunchPopup {
         app_id,
         name,
@@ -1000,8 +1143,10 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let (headline, guidance) = format_launch_failure_for_stage(error, preformatted, zh_cn);
     let focused = crate::bigpicture::handoff::focused(ctx);
     let pad = app.bigpicture.take_launch_failure_pad();
-    let retryable = app.launch_popup.as_ref().is_some_and(|p| p.retry_allowed)
-        && retry_library_launch(app, app_id, false, &mut Vec::new());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let retryable = exact_retry(app, app_id, &mut Vec::new()).is_some();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let retryable = retry_library_launch(app, app_id, false, &mut Vec::new());
     let (pointer_down, pointer_released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
     let (direction, accept, back, key_fresh, key_down, key_released) = ctx.input_mut(|i| {
         let key_down = i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space);
@@ -1174,16 +1319,28 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     }
     app.launch_popup.as_mut().expect("checked failure popup").failure_focus = failure;
     let Some(action) = action else { return };
-    app.launch_popup = None;
     match action {
         FailureAction::Retry => {
             let mut actions = Vec::new();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some((game, volume, args)) = exact_retry(app, app_id, &mut actions) {
+                let ticket = app.launch_popup.as_ref().and_then(|popup| popup.copy_origin.as_ref())
+                    .and_then(|(origin, _)| origin.retry(app.state.steam_id, app.state.launch_epoch, &game, volume));
+                if let Some(ticket) = ticket && app.client.try_launch_selected(ticket.clone(), args) {
+                    if let Some(popup) = app.launch_popup.as_mut() {
+                        popup.copy_pending = Some((ticket, Some(policy)));
+                    }
+                }
+                // Keep failed card, including on send/rejection/timeout.
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if retry_library_launch(app, app_id, true, &mut actions) {
+                app.launch_popup = None;
                 nav_sound::play_with_policy(Cue::Confirm, policy);
                 app.apply_actions(ctx, actions);
             }
         }
-        FailureAction::Close => { nav_sound::play_with_policy(Cue::Back, policy); }
+        FailureAction::Close => { app.launch_popup = None; nav_sound::play_with_policy(Cue::Back, policy); }
     }
     ctx.request_repaint();
 }
@@ -1218,6 +1375,8 @@ fn preparation_detail(state: &client::State, app: AppId) -> Option<String> {
 }
 
 pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option<(i8, bool, bool)>) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    settle_copy_admission(app, ctx.input(|i| i.time), None);
     if let Some(p) = app.launch_popup.as_mut() {
         p.cancel_request.expire(ctx.input(|i| i.time));
         p.preparation_detail = preparation_detail(&app.state, p.app_id);
@@ -1404,6 +1563,8 @@ pub(crate) fn dismiss_if_stale_or_cancelled(app: &mut SteamApp, msg: &str) -> Op
 }
 
 pub(crate) fn expire_progress(app: &mut SteamApp, now: f64) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    settle_copy_admission(app, now, None);
     if let Some(p) = app.launch_popup.as_mut() {
         p.cancel_request.expire(now);
     }
@@ -1955,6 +2116,8 @@ fn progress_card_scaled_with_abort(
 }
 
 pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    settle_copy_admission(app, ctx.input(|i| i.time), None);
     let Some(p) = &app.launch_popup else { return };
     let now = ctx.input(|i| i.time);
     // Close a moment after the game is up, or if nothing happened for a while.
@@ -2082,6 +2245,29 @@ mod tests {
         assert!(matches!(&popup.as_ref().unwrap().stage,
             Stage::Failed { message, preformatted: true }
                 if message.as_str() == t!("Launch failed. The game was not started.")));
+    }
+
+    #[test]
+    fn w17_current_cloud_failure_retires_retry_authority() {
+        use client::{Event, Link, LaunchOutcome, LaunchPhase, LaunchScope};
+        let mut progress=LaunchProgress::default();
+        let mut state=client::State::default();
+        let mut popup=Some(LaunchPopup::new(42,"Fixture".into(),1.0));
+        for event in [odin_login(), Event::Link(Link::Online), Event::LaunchEpoch { owner:7,epoch:2 }] {
+            odin_step(&mut progress,&mut state,popup.as_ref(),event);
+        }
+        let begin=LaunchScope{owner:7,login_epoch:2,app_id:42,turn:3,phase:LaunchPhase::Prepare};
+        assert_eq!(scoped_step(&mut progress,&mut state,&mut popup,begin,LaunchOutcome::Begun),None);
+        let cloud=LaunchScope{phase:LaunchPhase::Cloud,..begin};
+        assert_eq!(scoped_step(&mut progress,&mut state,&mut popup,cloud,LaunchOutcome::Advanced),None);
+        assert!(!popup_allows_retry(popup.as_ref(),42));
+        assert_eq!(scoped_step(&mut progress,&mut state,&mut popup,cloud,
+            LaunchOutcome::CloudFailed("synthetic private detail".into())),Some(false));
+        assert!(!popup.as_ref().unwrap().retry_allowed);
+        assert!(!popup_allows_retry(popup.as_ref(),42));
+        assert!(!popup_allows_retry(popup.as_ref(),43));
+        assert!(matches!(&popup.as_ref().unwrap().stage,Stage::Failed {message,preformatted:true}
+            if !message.contains("synthetic private detail")));
     }
 
     #[test]

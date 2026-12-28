@@ -225,6 +225,8 @@ pub enum Command {
     SetPersonaState(PersonaState),
     /// Start an installed game from its folder.
     Launch { app_id: AppId, install_dir: PathBuf, args: LaunchArgs },
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    LaunchSelected { ticket: LaunchCopyTicket, args: LaunchArgs },
     /// Start a game without the Steam Cloud check (after a conflict, "play anyway").
     LaunchWithoutCloud { app_id: AppId, install_dir: PathBuf, args: LaunchArgs },
     /// Answer exactly one pending handoff. No remembered consent.
@@ -611,6 +613,8 @@ impl std::fmt::Debug for Command {
             Command::CancelLogin => f.write_str("CancelLogin"),
             Command::ForgetAccount { account } => f.debug_struct("ForgetAccount").field("account", account).finish(),
             Command::SetPersonaState(s) => f.debug_tuple("SetPersonaState").field(s).finish(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::LaunchSelected { ticket, .. } => f.debug_tuple("LaunchSelected").field(ticket).finish(),
             Command::Launch { app_id, install_dir, args } => f.debug_struct("Launch").field("app_id", app_id).field("install_dir", install_dir).field("args", args).finish(),
             Command::LaunchWithoutCloud { app_id, install_dir, args } => f.debug_struct("LaunchWithoutCloud").field("app_id", app_id).field("install_dir", install_dir).field("args", args).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -939,6 +943,147 @@ impl LaunchOutcome {
     }
 }
 
+/// One deliberate Play admission for one installed copy. Path and mount
+/// evidence are local-only, never Debug or transport text. Retry issues a new
+/// attempt with the same identity, not a new default AppID selection.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone)]
+pub struct LaunchCopyTicket {
+    owner: SteamId,
+    login_epoch: u64,
+    attempt: u64,
+    game: model::InstalledGame,
+    volume: local::odin_storage::LibraryId,
+    canonical: PathBuf,
+    expires: std::time::Instant,
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl std::fmt::Debug for LaunchCopyTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchCopyTicket").field("app_id", &self.game.app_id)
+            .field("attempt", &self.attempt).finish_non_exhaustive()
+    }
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl LaunchCopyTicket {
+    pub fn issue(owner: SteamId, login_epoch: u64, game: &model::InstalledGame,
+        volume: local::odin_storage::LibraryId) -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if owner == 0 || login_epoch == 0 || game.app_id == 0
+            || game.state != model::InstallState::Installed || volume.root() != game.library.as_path()
+        { return None; }
+        volume.check_launch(&game.install_dir).ok()?;
+        let canonical = game.install_dir.canonicalize().ok()?;
+        let attempt = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+        Some(Self { owner, login_epoch, attempt, game: game.clone(), volume, canonical,
+            expires: std::time::Instant::now() + std::time::Duration::from_secs(15) })
+    }
+    pub fn app_id(&self) -> AppId { self.game.app_id }
+    pub fn attempt(&self) -> u64 { self.attempt }
+    pub fn expired(&self) -> bool { std::time::Instant::now() >= self.expires }
+    pub fn matches_context(&self, owner: SteamId, epoch: u64) -> bool {
+        owner != 0 && epoch != 0 && self.owner == owner && self.login_epoch == epoch
+    }
+    pub fn matches_row(&self, game: &model::InstalledGame) -> bool {
+        game.app_id == self.game.app_id && game.install_dir == self.game.install_dir
+            && game.library == self.game.library && game.state == model::InstallState::Installed
+    }
+    pub fn retry_candidate(&self, game: &model::InstalledGame, volume: &local::odin_storage::LibraryId) -> bool {
+        // Legacy mount IDs can be recycled after an unplug; no retry if the
+        // kernel cannot distinguish a remount from the original selection.
+        self.matches_row(game) && self.volume == *volume && self.volume.can_restore()
+    }
+    pub fn copy_matches(&self, game: &model::InstalledGame, volume: &local::odin_storage::LibraryId) -> bool {
+        self.retry_candidate(game, volume) && self.current_copy()
+    }
+    fn current_copy(&self) -> bool {
+        self.volume.check_launch(&self.game.install_dir).is_ok()
+            && self.game.install_dir.canonicalize().ok().as_ref() == Some(&self.canonical)
+    }
+    pub fn same_attempt(&self, other: &Self) -> bool {
+        self.attempt == other.attempt && self.matches_context(other.owner, other.login_epoch)
+            && self.matches_row(&other.game) && self.volume == other.volume && self.canonical == other.canonical
+    }
+    pub fn retry(&self, owner: SteamId, epoch: u64, game: &model::InstalledGame,
+        volume: local::odin_storage::LibraryId) -> Option<Self> {
+        if !self.matches_context(owner, epoch) || !self.copy_matches(game, &volume) { return None; }
+        let fresh = Self::issue(owner, epoch, game, volume)?;
+        (fresh.canonical == self.canonical).then_some(fresh)
+    }
+}
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+mod launch_copy_tests {
+    use super::*;
+    fn fixture(attempt: u64, mount: u64) -> LaunchCopyTicket {
+        // Synthetic identity only: do not probe a device, filesystem or login.
+        let volume = serde_json::from_value(serde_json::json!({
+            "root":"/fixture/B", "canonical":"/fixture/B", "boot":"fixture",
+            "mount":mount, "unique_mount":mount, "mount_point":"/fixture/B",
+            "device":1, "root_inode":2, "apps_inode":3, "apps_device":1
+        })).unwrap();
+        LaunchCopyTicket { owner: 7, login_epoch: 11, attempt, volume,
+            canonical: PathBuf::from("/fixture/B/steamapps/common/Play"),
+            game: model::InstalledGame {
+                app_id: 42, name:"fixture".into(), library:PathBuf::from("/fixture/B"),
+                install_dir:PathBuf::from("/fixture/B/steamapps/common/Play"), size_on_disk:0,
+                last_updated:None,last_update_bytes:None,last_played:None,playtime_minutes:None,
+                state:model::InstallState::Installed,
+            },
+            expires:std::time::Instant::now()+std::time::Duration::from_secs(15),
+        }
+    }
+    #[test]
+    fn exact_copy_ticket_does_not_follow_default_or_remount() {
+        let b = fixture(1, 19);
+        let mut a=b.game.clone();
+        a.library=PathBuf::from("/fixture/A");
+        a.install_dir=PathBuf::from("/fixture/A/steamapps/common/Play");
+        assert!(!b.matches_row(&a));
+        assert!(b.matches_row(&b.game));
+        assert!(b.retry_candidate(&b.game,&b.volume));
+        assert!(!b.retry_candidate(&b.game,&fixture(2,20).volume));
+        assert!(!b.matches_context(7,12));
+        assert!(!b.matches_context(8,11));
+        assert!(!b.same_attempt(&fixture(2,19)));
+        assert!(!b.same_attempt(&fixture(1,20)));
+        assert!(b.same_attempt(&fixture(1,19)));
+        let mut stale=b.clone(); stale.expires=std::time::Instant::now();
+        assert!(stale.expired());
+        a=b.game.clone();a.state=model::InstallState::UpdateRequired;
+        assert!(!b.matches_row(&a));
+    }
+    #[test]
+    fn copy_receipt_rejects_replay_and_relogin() {
+        let mut state = State::default();
+        state.steam_id=7;state.launch_epoch=11;state.account="fixture".into();
+        state.phase=state::Phase::LoggedIn;state.link=Link::Online;
+        let b=fixture(1,19);
+        let scope=LaunchScope { owner:7,login_epoch:11,app_id:42,turn:1,phase:LaunchPhase::Prepare };
+        let event=|ticket,status| Event::LaunchCopyReceipt(LaunchCopyReceipt {ticket,status});
+        state.apply(&event(b.clone(),LaunchCopyStatus::Accepted(scope)));
+        assert!(matches!(state.launch_copy_receipt.as_ref().unwrap().status,LaunchCopyStatus::Accepted(_)));
+        state.apply(&event(b,LaunchCopyStatus::Rejected));
+        assert!(matches!(state.launch_copy_receipt.as_ref().unwrap().status,LaunchCopyStatus::Accepted(_)));
+        state.apply(&Event::LaunchScoped {scope,outcome:LaunchOutcome::Begun});
+        let fresh=fixture(2,19);
+        state.apply(&event(fresh.clone(),LaunchCopyStatus::Accepted(scope)));
+        assert_eq!(state.launch_copy_receipt.as_ref().unwrap().ticket.attempt(),1);
+        state.apply(&event(fresh.clone(),LaunchCopyStatus::Rejected));
+        assert_eq!(state.launch_copy_receipt.as_ref().unwrap().ticket.attempt(),2);
+        state.apply(&Event::LaunchEpoch {owner:7,epoch:12});
+        assert!(state.launch_copy_receipt.is_none());
+        state.apply(&event(fresh,LaunchCopyStatus::Rejected));
+        assert!(state.launch_copy_receipt.is_none());
+    }
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Debug, Clone, Copy)]
+pub enum LaunchCopyStatus { Accepted(LaunchScope), Rejected }
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Debug, Clone)]
+pub struct LaunchCopyReceipt { pub ticket: LaunchCopyTicket, pub status: LaunchCopyStatus }
+
 /// Opaque identity of a specific worker, launch turn and installed copy.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ShaderPreparationTicket {
@@ -990,6 +1135,8 @@ impl std::fmt::Debug for LaunchPreparationReceipt {
 #[derive(Debug, Clone)]
 pub enum Event {
     LaunchEpoch { owner: SteamId, epoch: u64 },
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    LaunchCopyReceipt(LaunchCopyReceipt),
     CloudReviewOrigin { owner: SteamId, epoch: u64, app_id: AppId, report: Arc<()>, origin: Option<LaunchScope> },
     DlcPlanReceipt { owner: SteamId, login_epoch: u64, app_id: AppId, ticket: u64, accepted: bool },
     CloudChoiceReceipt { ticket: CloudChoiceTicket, status: CloudChoiceStatus },
@@ -1778,8 +1925,18 @@ impl Client {
         self.resolve_cloud(report, install_dir, keep_local, keep_cloud, then_launch);
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn try_launch_selected(&self, ticket: LaunchCopyTicket, args: LaunchArgs) -> bool {
+        !ticket.expired() && matches!(&self.tx, ClientTx::Engine(..))
+            && self.send_with_review(Command::LaunchSelected { ticket, args }, None)
+    }
+
     fn send_with_review(&self, mut cmd: Command, review: Option<Arc<()>>) -> bool {
         match &mut cmd {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::LaunchSelected { ticket, args } => {
+                args.generation = self.generations.lock().unwrap_or_else(|e| e.into_inner()).grant(ticket.app_id());
+            }
             Command::Launch { app_id, args, .. } | Command::LaunchWithoutCloud { app_id, args, .. }
                 | Command::CloudSync { app_id, then_launch: Some(args), .. } => {
                 args.generation = self.generations.lock().unwrap_or_else(|e| e.into_inner()).grant(*app_id);

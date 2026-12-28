@@ -154,8 +154,9 @@ impl<T: PickerValue> KeyboardDropdown<T> {
 
     /// Mirrors the verified Interface Skin dropdown's isolated Focus, frame
     /// suppression, and input ownership. The root is painted non-interactive.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw(
+    fn draw(
         &mut self,
         ui: &Ui,
         screen: Rect,
@@ -164,6 +165,21 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         lang: i18n::Lang,
         dir: Option<Dir>,
         confirm: bool,
+    ) -> PickerOutcome<T> {
+        self.draw_with_batch(ui, screen, scale, live, lang, dir, confirm, dir.is_some())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_with_batch(
+        &mut self,
+        ui: &Ui,
+        screen: Rect,
+        scale: f32,
+        live: T,
+        lang: i18n::Lang,
+        dir: Option<Dir>,
+        confirm: bool,
+        raw_move: bool,
     ) -> PickerOutcome<T> {
         let Some(opened) = self.opened else {
             return PickerOutcome::Closed;
@@ -186,12 +202,18 @@ impl<T: PickerValue> KeyboardDropdown<T> {
             return PickerOutcome::Open;
         }
 
+        // Defend the leaf independently, also for callers passing a direction
+        // without the original host batch. Neither a filtered Left/Right nor
+        // pointer ownership may resurrect a suppressed confirmation.
+        let moved_in_batch = raw_move || dir.is_some();
         let pointer = ui.input(|i| {
             i.pointer.primary_pressed() || i.pointer.primary_down() || i.pointer.primary_released()
+                || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))
         });
         let dir = dir.filter(|dir| !pointer && matches!(dir, Dir::Up | Dir::Down));
         self.focus
-            .begin_drawer(ui, dir, confirm && !pointer, |_| false, false);
+            .begin_drawer(ui, dir, confirm && !pointer && !moved_in_batch, |_| false, false);
+        let prior_focus = self.focus.current;
         let options: Vec<_> = T::OPTIONS.iter().map(|mode| mode.label(lang)).collect();
         match primitives::sp_dropdown_overlay(
             ui,
@@ -208,6 +230,16 @@ impl<T: PickerValue> KeyboardDropdown<T> {
                 PickerOutcome::Cancelled
             }
             SpDropdownOutcome::Selected(i) => {
+                // The primitive can still deliver a real owned pointer release
+                // when the batch also contains Move. That is not consent.
+                // Its compatibility overlay retains stable option IDs, so keep
+                // the previous logical focus and await a distinct fresh input.
+                if moved_in_batch {
+                    self.focus.current = prior_focus;
+                    self.focus.by_pointer = false;
+                    ctx.request_repaint();
+                    return PickerOutcome::Open;
+                }
                 self.cancel(ctx);
                 let Some(to) = T::OPTIONS.get(i).copied().filter(|to| *to != live) else {
                     return PickerOutcome::Cancelled;
