@@ -4296,12 +4296,12 @@ mod w195_gap4_settings {
         let mut sheet=ListedDropdown::default();
         let drive=|sheet:&mut ListedDropdown,open,dir,confirm,current| {
             let mut result=None;
-            let mut output=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),..Default::default()},|ui|{
-                let prefs=DisplayResolutionPrefs{game_max:current,..Default::default()};
+            let mut output=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),..std::default::Default::default()},|ui|{
+                let prefs=DisplayResolutionPrefs{game_max:current,..std::default::Default::default()};
                 let Row::Choice{label:title,value,step,..}=display::resolution_choice(prefs,true) else{panic!("real cap choice")};
                 let origin=ListedChoiceOrigin {section:DISPLAY,row,title,value,options:step.menu.clone().unwrap()};
                 sheet.route_row(&ctx,origin,step,open);
-                let input=SettingsDropdownFrame {dir,confirm,..Default::default()};
+                let input=SettingsDropdownFrame {dir,confirm,..std::default::Default::default()};
                 result=sheet.draw(ui,screen,1.8,&input,Some(1.0)).map(|(_,id,pick)|{
                     assert_eq!(id,row);
                     pick.map(|(_,index)|index) // never invoke production write in this fixture
