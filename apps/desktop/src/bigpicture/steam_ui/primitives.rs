@@ -749,8 +749,16 @@ struct CoverLayers {
 }
 
 fn cover_is_live(ctx: &egui::Context, texture: egui::load::SizedTexture) -> bool {
+    let size=texture.size;
+    if !size.x.is_finite() || !size.y.is_finite() || size.x<=0.0 || size.y<=0.0{return false;}
     match texture.id {
-        egui::TextureId::Managed(_) => ctx.tex_manager().read().meta(texture.id).is_some(),
+        // An old decoder receipt can still name an allocated ID whose
+        // storage now has different dimensions. Never sample it with the
+        // old UV/aspect or take it as a Ready replacement.
+        egui::TextureId::Managed(_) => ctx.tex_manager().read().meta(texture.id)
+            .is_some_and(|meta|size==vec2(meta.size[0] as f32,meta.size[1] as f32)),
+        // The synthetic/external User texture contract has no egui-managed
+        // metadata. Its provided finite dimensions are still required.
         egui::TextureId::User(_) => true,
     }
 }
@@ -789,7 +797,7 @@ impl ResidentCoverCache {
         &self, ctx: &egui::Context, key: ResidentCoverKey, art: ResidentArt, now: f64, reduced: bool,
     ) -> CoverLayers {
         let solid = || CoverLayers { base: None, opacity: 1.0 };
-        if key.app_id == 0 || key.account == 0 { return solid(); }
+        if key.app_id == 0 || key.account == 0 || !cover_is_live(ctx,art.texture) { return solid(); }
         self.with_entry(key, |entry, alt| {
             let prior = entry.art.take().filter(|p| cover_is_live(ctx, p.texture));
             // A new animated frame of one resident URI is not a new cover.
@@ -828,6 +836,35 @@ impl ResidentCoverCache {
 
     fn remove(&self, key: ResidentCoverKey) {
         self.entries.lock().retain(|(k, _)| *k != key);
+    }
+
+    /// A checked failure of a newly requested size is not a failure of the
+    /// already decoded, still listed source. Permit only this exact owner's
+    /// same cover kind and URI family, never an old account/app/removed
+    /// candidate or the same bucket's permanent Missing result.
+    fn retain_other_bucket(&self,ctx:&egui::Context,key:ResidentCoverKey,urls:&[&str],px:Vec2)
+        ->Option<egui::load::SizedTexture>{
+        if key.app_id==0 || key.account==0{return None;}
+        self.with_entry(key,|entry,_|{
+            let matches=|art:&ResidentArt|{
+                let Some((base,cover,_,_))=w::parse_sized(&art.uri_hint) else{return false;};
+                if !cover || !urls.contains(&base)||!cover_is_live(ctx,art.texture){return false;}
+                let target=w::sized_url(base,px,true);
+                target!=art.uri_hint && w::parse_sized(&target).is_some()
+            };
+            // A fade never promotes an unseen or revoked candidate on a miss.
+            let visible=entry.fade.as_ref()
+                .filter(|f|(0.0..0.075).contains(&(ctx.input(|i|i.time)-f.start)))
+                .and_then(|f|f.base.as_ref())
+                .filter(|(a,exact)|*exact&&matches(a))
+                .map(|(a,_)|a.clone());
+            let art=visible.or_else(||entry.art.as_ref().filter(|a|matches(a)).cloned())?;
+            let texture=art.texture;
+            entry.art=Some(art);
+            entry.fade=None;
+            entry.loading=false;
+            Some(texture)
+        })
     }
 
     fn lookup_live(
@@ -1014,13 +1051,28 @@ fn paint_capsule_card(
         }
     };
 
-    let (status, resolved) = if meta.is_some_and(|m| m.upstream_pending.is_pending()) && urls.is_empty() {
+    let (mut status, mut resolved) = if meta.is_some_and(|m| m.upstream_pending.is_pending()) && urls.is_empty() {
         (w::CoverStatus::Loading, None)
     } else if urls.is_empty() {
         (w::CoverStatus::Missing, None)
     } else {
         w::cover_texture_first_with_uri(ui, request_size, urls)
     };
+
+    // A custom candidate may be Missing while the same owner's local
+    // 2x probe is still Pending. Do not erase its last usable thumbnail
+    // or flash title before all current sources have actually been checked.
+    if status==w::CoverStatus::Missing && meta.is_some_and(|m|m.upstream_pending.is_pending()){
+        status=w::CoverStatus::Loading;
+    }
+    if resolved.as_ref().is_some_and(|(texture,_)|!cover_is_live(ui.ctx(),*texture)){
+        // The loader reported Ready for a retired/resized texture. Forget
+        // only its exact URI so the approved current source can re-decode.
+        // Never paint or promote this stale receipt.
+        if let Some((_,uri_hint))=resolved.take(){ui.ctx().forget_image(&uri_hint);}
+        status=w::CoverStatus::Loading;
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(32));
+    }
 
     // In QA only, inspect actual clipped paint output (including accidental
     // fallback text during loading), independent of placeholder control flow.
@@ -1063,12 +1115,20 @@ fn paint_capsule_card(
             }
         }
         (w::CoverStatus::Missing, _) => {
-            if let Some(m) = meta {
-                resident_cover_cache(ui).remove(m.resident_key());
+            let retained=meta.and_then(|m|resident_cover_cache(ui).retain_other_bucket(
+                ui.ctx(),m.resident_key(),urls,request_size*ui.pixels_per_point()));
+            if let Some(texture)=retained && paint_texture(texture,true,1.0){
+                // The older size is still real, current-source decoded art.
+                // Record the actual available cover as Ready, not fake Pending.
+                status=w::CoverStatus::Ready;
+                resident=true;
+                true
+            }else{
+                if let Some(m)=meta{resident_cover_cache(ui).remove(m.resident_key());}
+                paint_unloaded_capsule_background(p,shown,cr);
+                placeholder(p,shown);
+                false
             }
-            paint_unloaded_capsule_background(p, shown, cr);
-            placeholder(p, shown);
-            false
         }
     };
 
@@ -4786,6 +4846,58 @@ mod tests {
     }
 
     #[test]
+    fn w47_resident_texture_size_and_retirement_match_exact_storage() {
+        use egui::load::SizedTexture;
+        let ctx=egui::Context::default();
+        let cache=ResidentCoverCache::default();
+        let key=ResidentCoverKey{account:7,app_id:42,kind:CapsuleCoverKind::Portrait,
+            source:Id::unique("w47-resident-dimension")};
+        let mut handle=ctx.load_texture("synthetic-w47",egui::ColorImage::filled([8,12],Color32::WHITE),egui::TextureOptions::LINEAR);
+        let tex=|size|SizedTexture::new(handle.id(),size);
+        let old=tex(vec2(8.0,12.0));
+        assert!(cover_is_live(&ctx,old));
+        let invalid=tex(vec2(16.0,24.0));
+        assert!(!cover_is_live(&ctx,invalid));
+        cache.ready(&ctx,key,ResidentArt{texture:old,uri_hint:"synthetic-1x".into()},0.0,true);
+        cache.ready(&ctx,key,ResidentArt{texture:invalid,uri_hint:"synthetic-stale".into()},0.1,true);
+        assert_eq!(cache.lookup_live(&ctx,key).unwrap().0.size,old.size);
+        let other=ResidentCoverKey{app_id:43,..key};
+        assert!(cache.lookup_live(&ctx,other).is_none());
+        handle.set(egui::ColorImage::filled([16,24],Color32::WHITE),egui::TextureOptions::LINEAR);
+        assert!(!cover_is_live(&ctx,old));
+        assert!(cache.lookup_live(&ctx,key).is_none());
+        let resized=SizedTexture::new(handle.id(),vec2(16.0,24.0));
+        assert!(cover_is_live(&ctx,resized));
+        cache.ready(&ctx,key,ResidentArt{texture:resized,uri_hint:"synthetic-2x".into()},0.2,true);
+        assert_eq!(cache.lookup_live(&ctx,key).unwrap().0.size,resized.size);
+        drop(handle);
+        assert!(!cover_is_live(&ctx,resized));
+        assert!(cache.lookup_live(&ctx,key).is_none());
+    }
+
+    #[test]
+    fn w47_resident_missing_higher_bucket_only_retains_current_same_source() {
+        use egui::load::SizedTexture;
+        let ctx=egui::Context::default();
+        let cache=ResidentCoverCache::default();
+        let key=ResidentCoverKey{account:7,app_id:42,kind:CapsuleCoverKind::Portrait,source:Id::new("fixture-root")};
+        let url="https://cdn.example/fixture/42/capsule.jpg";
+        let other="https://cdn.example/fixture/43/capsule.jpg";
+        let px1=vec2(128.0,192.0);
+        let px2=vec2(256.0,384.0);
+        let texture=SizedTexture::new(egui::TextureId::User(1),px1);
+        cache.ready(&ctx,key,ResidentArt{texture,uri_hint:w::sized_url(url,px1,true)},0.0,true);
+        assert_eq!(cache.retain_other_bucket(&ctx,key,&[url],px2).unwrap().id,texture.id);
+        assert!(cache.retain_other_bucket(&ctx,key,&[url],px1).is_none());
+        assert!(cache.retain_other_bucket(&ctx,key,&[other],px2).is_none());
+        assert!(cache.retain_other_bucket(&ctx,ResidentCoverKey{app_id:43,..key},&[url],px2).is_none());
+        assert!(cache.retain_other_bucket(&ctx,ResidentCoverKey{account:8,..key},&[url],px2).is_none());
+        assert!(cache.retain_other_bucket(&ctx,ResidentCoverKey{kind:CapsuleCoverKind::Header,..key},&[url],px2).is_none());
+        cache.remove(key);
+        assert!(cache.retain_other_bucket(&ctx,key,&[url],px2).is_none());
+    }
+
+    #[test]
     fn re8_capsule_retains_resident_texture_on_loading_matte_on_cold_loading_and_title_only_on_missing() {
         use std::sync::{
             Arc, Mutex,
@@ -4943,6 +5055,9 @@ mod tests {
 
         // Frame 7: Permanent HTTP 404 (CoverStatus::Missing) paints title fallback cleanly!
         loader.phase.store(MISSING, Ordering::Relaxed);
+        let pending_missing=run_card(7,0.0,&[url],true);
+        assert!(has_tex(&pending_missing,egui::TextureId::User(501))&&!has_title(&pending_missing),
+            "a failed first candidate cannot retire the live thumbnail while the app probe is pending");
         let f7 = run_card(7, 0.0, &[url], false);
         assert!(has_title(&f7), "CoverStatus::Missing must paint title-text fallback");
         assert!(!has_tex(&f7, egui::TextureId::User(501)));
