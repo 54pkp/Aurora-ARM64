@@ -119,13 +119,21 @@ struct CaptureControl {
 
 impl CaptureControl {
     fn revoke(&self, applies: impl FnOnce(VoiceCallScope) -> bool) {
+        self.cut(applies, false);
+    }
+
+    fn retire(&self, applies: impl FnOnce(VoiceCallScope) -> bool) {
+        self.cut(applies, true);
+    }
+
+    fn cut(&self, applies: impl FnOnce(VoiceCallScope) -> bool, terminal: bool) {
         let slot = self.current.lock().unwrap();
         if let Some((scope, engine)) = slot.as_ref()
             && applies(*scope)
         {
             self.revision.fetch_add(1, Ordering::AcqRel);
             if let Some(engine) = engine.upgrade() {
-                stop_capture(&engine);
+                if terminal { engine.retire_call(); } else { stop_capture(&engine); }
             }
         }
     }
@@ -179,7 +187,7 @@ impl Voice {
         ingress.groups = None;
         ingress.session = Some(scope);
         self.epoch.store(scope.epoch, Ordering::Release);
-        self.capture.revoke(|_| true);
+        self.capture.retire(|_| true);
         if self.tx.send(Msg::Connection(conn, scope)).is_err() {
             ingress.session = None;
             self.epoch.store(0, Ordering::Release);
@@ -214,7 +222,7 @@ impl Voice {
             ingress.session = None;
             ingress.groups = None;
             self.epoch.store(0, Ordering::Release);
-            self.capture.revoke(|call| call.session == scope);
+            self.capture.retire(|call| call.session == scope);
             let _ = self.tx.send(Msg::Disconnected(scope));
         }
     }
@@ -233,7 +241,9 @@ impl Voice {
             VoiceOp::Leave | VoiceOp::SetMuted(true) | VoiceOp::ListDevices
         ) {
             self.current(|scope| {
-                if matches!(op, VoiceOp::Leave | VoiceOp::SetMuted(true)) {
+                if matches!(op, VoiceOp::Leave) {
+                    self.capture.retire(|call| call.session == scope);
+                } else if matches!(op, VoiceOp::SetMuted(true)) {
                     self.capture.revoke(|call| call.session == scope);
                 }
                 Msg::Op(scope, op)
@@ -288,7 +298,9 @@ impl Voice {
                 | VoiceOp::Leave
         ) && ingress.session == Some(call.session)
         {
-            if matches!(op, VoiceOp::Leave | VoiceOp::SetMuted(true)) {
+            if matches!(op, VoiceOp::Leave) {
+                self.capture.retire(|active| active == call);
+            } else if matches!(op, VoiceOp::SetMuted(true)) {
                 self.capture.revoke(|active| active == call);
             }
             let _ = self.tx.send(Msg::CallOp(call, op, self.capture.ticket()));
@@ -298,14 +310,14 @@ impl Voice {
     pub fn revoke_friend(&self, friend: SteamId) {
         self.current(|scope| {
             self.capture
-                .revoke(|c| c.session == scope && c.target == CallTarget::Friend(friend));
+                .retire(|c| c.session == scope && c.target == CallTarget::Friend(friend));
             Msg::RevokeFriend(scope, friend)
         });
     }
 
     pub fn revoke_room(&self, group: u64, room: Option<u64>) {
         self.current(|scope| {
-            self.capture.revoke(|c| {
+            self.capture.retire(|c| {
                 c.session == scope
                     && matches!(c.target, CallTarget::Room { group: g, room: id }
                     if g == group && room.is_none_or(|r| r == id))
@@ -375,7 +387,7 @@ impl Voice {
 impl Drop for Voice {
     fn drop(&mut self) {
         self.epoch.store(0, Ordering::Release);
-        self.capture.revoke(|_| true);
+        self.capture.retire(|_| true);
         let _ = self.tx.send(Msg::Shutdown);
     }
 }
@@ -1474,9 +1486,10 @@ impl Runner {
         let setup = self.engine_setup.checked_add(1).ok_or("Voice setup identity exhausted")?;
         self.engine_setup = setup;
         self.capture_proof = None;
-        let engine = Arc::new(Engine::start(
+        let engine = Arc::new(Engine::start_scoped(
             link,
             config,
+            Self::pad_call(call),
             Box::new(move |event| {
                 let _ = callback.send(Msg::EngineEvent(call, setup, event));
             }),
@@ -1487,10 +1500,10 @@ impl Runner {
             let capture = Arc::downgrade(&self.capture);
             let armed = self.room_lease.is_some_and(|(g, r, lease)| g == group && r == room
                 && self.groups.as_ref().is_some_and(|registry| registry.arm_voice_capture_stop(g, r, lease, move || {
-                    if let Some(capture) = capture.upgrade() { capture.revoke(|live| live == call); }
+                    if let Some(capture) = capture.upgrade() { capture.retire(|live| live == call); }
                 })));
             if !armed {
-                self.capture.revoke(|live| live == call);
+                self.capture.retire(|live| live == call);
                 return Err("Voice room membership changed".into());
             }
         }
@@ -1528,15 +1541,15 @@ impl Runner {
             let mut slot = self.capture.current.lock().unwrap();
             if slot
                 .as_ref()
-                .is_some_and(|(registered, _)| *registered == scope)
+                .is_some_and(|(registered, weak)| *registered == scope && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&engine)))
             {
                 *slot = None;
             }
-            stop_capture(&engine);
-            // Worker join follows the synchronous capture and PCM fence.
+            engine.retire_call();
+            // Only resource destruction/join is deferred. Both directions of
+            // this exact transport are already terminal, even on delayed Drop.
             tokio::task::spawn_blocking(move || drop(engine));
         }
-        ptt::reset();
     }
 
     fn report(&self, call: VoiceCallScope, voice_chat: u64, s: Session) {
@@ -1718,15 +1731,22 @@ impl Runner {
                         );
                     }
                 }
+                Action::Transmit(false) if self.engine.as_ref().is_some_and(|(old, _)| Some(*old) != call) => {
+                    self.engine(Engine::retire_call);
+                }
                 Action::Transmit(on) => self.transmit(on, machine),
                 Action::Mute(true) => self.transmit(false, machine),
                 Action::Mute(false) => {} // Only the scoped transmit gate may open input.
                 Action::Deaf(on) => self.engine(|engine| engine.set_deaf(on)),
-                Action::Speakers(list) => self.engine(|engine| engine.set_speakers(list)),
-                Action::PersonGain(ssrc, gain) => {
-                    self.engine(|engine| engine.set_person_gain(ssrc, gain))
+                Action::RefreshReceive => {
+                    if let Some((live, engine)) = &self.engine
+                        && call == Some(*live) && self.is_current(machine, live.session) {
+                        let members = machine.receive_members();
+                        // Ingress-side membership withdrawal is fenced in
+                        // Engine as well: an already queued action cannot reopen it.
+                        engine.set_receive_members(Self::pad_call(*live), members);
+                    }
                 }
-                Action::PersonMuted(ssrc, muted) => self.engine(|engine| engine.set_person_muted(ssrc, muted)),
                 Action::InputGain(gain) => self.engine(|engine| engine.set_input_gain(gain)),
                 Action::OutputGain(gain) => self.engine(|engine| engine.set_output_gain(gain)),
                 Action::PushToTalk(_) => {
@@ -2037,25 +2057,25 @@ impl Runner {
                 actions.push(Action::PushToTalk(enabled.then_some(key)));
             }
             PersonGain { who, stream_revision, gain } => {
-                let Some(ssrc) = ticket.call.and_then(|call| machine.participant_stream(call, *who, *stream_revision)) else {
+                if ticket.call.and_then(|call| machine.participant_stream(call, *who, *stream_revision)).is_none() {
                     self.settings_receipt(machine, ticket, change, Stale);
                     return;
-                };
+                }
                 if !gain.is_finite() || !(0.0..=4.0).contains(gain) {
                     self.settings_receipt(machine, ticket, change, Invalid);
                     return;
                 }
                 machine.settings.set_volume(*who, *gain);
-                actions.push(Action::PersonGain(ssrc, machine.settings.volume_of(*who)));
+                actions.push(Action::RefreshReceive);
             }
             PersonMute { who, stream_revision, muted } => {
-                let Some(ssrc) = ticket.call.and_then(|call| machine.participant_stream(call, *who, *stream_revision)) else {
+                if ticket.call.and_then(|call| machine.participant_stream(call, *who, *stream_revision)).is_none() {
                     self.settings_receipt(machine, ticket, change, Stale);
                     return;
-                };
+                }
                 if *muted { machine.settings.people_muted.insert(*who); }
                 else { machine.settings.people_muted.remove(who); }
-                actions.push(Action::PersonMuted(ssrc, *muted));
+                actions.push(Action::RefreshReceive);
             }
         }
         let outcome = if ticket.call.is_none() { Preference } else { Applied };
@@ -2564,7 +2584,7 @@ async fn run(
                     && machine.state().call.is_some_and(|c| c.phase == CallPhase::InCall)
                     && runner.room_wire.can_move(call) && runner.visits.take_move()
                 {
-                    runner.capture.revoke(|live| live == call);
+                    runner.capture.retire(|live| live == call);
                     let actions = machine.handle_session(call.session, Input::Notice(Notice::Rejoin { group, room }));
                     if let Some(next) = machine.call_scope().filter(|next| *next != call) {
                         runner.room_wire.move_to(call, next);

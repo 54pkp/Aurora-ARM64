@@ -623,6 +623,202 @@ const PERSONA_FLAGS: u32 = 1 | 2 | 16 | 64 | 256 | 4096;
 
 mod achievement_reads;
 mod cloud_policy;
+
+// A prefix initializer's error remains typed until its own worker receipt is
+// reduced. Ordinary failures and pre-spawn cancellation have different cleanup
+// evidence from a possibly still-running initializer.
+#[cfg(not(windows))]
+enum PrefixJobError {
+    CancelledBeforeStart,
+    CopyChanged(String),
+    Prepare(launch::PrepareFailure),
+}
+
+#[cfg(not(windows))]
+impl PrefixJobError {
+    fn message(self) -> String {
+        match self {
+            Self::CancelledBeforeStart => "Game launch cancelled.".into(),
+            Self::CopyChanged(reason) => reason,
+            Self::Prepare(reason) => reason.message().into(),
+        }
+    }
+
+    fn cleanup_unverified(&self) -> bool {
+        matches!(self, Self::Prepare(launch::PrepareFailure::CleanupUnverified))
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct RetainedPrefix {
+    scope: crate::LaunchScope,
+    instance: u64,
+    // Both the original initializer identity and the actual filesystem lease
+    // survive cancellation, stale receipt and actor/channel replacement.
+    _initializer: launch::odin_helper::Setup,
+    files: cloud_policy::CopyUse,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+static PREFIX_CLEANUP_UNVERIFIED: std::sync::Mutex<Vec<RetainedPrefix>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn prefix_cleanup_unverified(scope: &crate::LaunchScope) -> bool {
+    if scope.owner == 0 || scope.login_epoch == 0 || scope.app_id == 0 || scope.turn == 0 {
+        return false;
+    }
+    PREFIX_CLEANUP_UNVERIFIED.lock().unwrap_or_else(|e| e.into_inner())
+        .iter().any(|old| old.instance != 0 && old.scope.same_turn(scope))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn prefix_cleanup_blocks_copy(path: &std::path::Path) -> bool {
+    let Ok(key) = cloud_policy::CopyKey::new(path) else { return false; };
+    PREFIX_CLEANUP_UNVERIFIED.lock().unwrap_or_else(|e| e.into_inner())
+        .iter().any(|old| old.files.key().overlaps(&key))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn prefix_cleanup_blocks_ticket(ticket: &crate::LaunchCopyTicket, owner: SteamId, login: u64) -> bool {
+    ticket.matches_context(owner, login) && ticket.current_copy()
+        && prefix_cleanup_blocks_copy(&ticket.canonical)
+}
+
+// Read-only, generic reason. No path, account or process identity escapes.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn prefix_cleanup_block_reason() -> &'static str {
+    launch::PrepareFailure::CleanupUnverified.message()
+}
+
+#[cfg(not(windows))]
+struct PrefixWorkerLease {
+    scope: crate::LaunchScope,
+    instance: u64,
+    setup: Option<launch::odin_helper::Setup>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    files: Option<cloud_policy::CopyUse>,
+    started: bool,
+    verified: bool,
+}
+
+#[cfg(not(windows))]
+impl PrefixWorkerLease {
+    fn begin_run(&mut self) { self.started = true; }
+
+    fn observe_result(&mut self, result: &Result<launch::PrefixReadback, PrefixJobError>) {
+        // Only the same worker's typed terminal result can attest cleanup.
+        // Do not infer it from elapsed time, current AppID, or receiving any reply.
+        if self.setup.is_none() { return; } // already transferred; a duplicate cannot release it
+        self.verified = !self.started || !result.as_ref().err().is_some_and(PrefixJobError::cleanup_unverified);
+        if !self.verified {
+            self.retain_unverified();
+        }
+    }
+
+    fn retain_unverified(&mut self) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let (Some(initializer), Some(files)) = (self.setup.take(), self.files.take()) {
+            let instance = initializer.instance();
+            debug_assert_eq!(self.instance, instance);
+            // Transfer real copy occupancy before retiring the actor-local
+            // scheduling entry. A different disk copy of the same AppID is
+            // not blocked forever. The old physical copy is not released.
+            let mut retained = PREFIX_CLEANUP_UNVERIFIED.lock().unwrap_or_else(|e| e.into_inner());
+            initializer.detach_active();
+            retained.push(RetainedPrefix { scope: self.scope, instance, _initializer: initializer, files });
+        }
+    }
+
+    fn matches_scope(&self, scope: crate::LaunchScope) -> bool {
+        self.instance != 0 && self.scope == scope
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for PrefixWorkerLease {
+    fn drop(&mut self) {
+        // If the worker panics or the actor/receiver disappears after it
+        // entered initialization, lack of a verified receipt is not cleanup.
+        if self.started && !self.verified { self.retain_unverified(); }
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+mod prefix_cleanup_receipt_tests {
+    use super::*;
+
+    fn fixture(label: &str) -> (crate::LaunchScope, std::path::PathBuf, std::path::PathBuf) {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-w29-prefix-{label}-{n}"));
+        (crate::LaunchScope { owner: 777, login_epoch: 19, app_id: 42, turn: n as u64, phase: crate::LaunchPhase::Spawn },
+         root.join("copy-a"), root.join("copy-b"))
+    }
+
+    fn lease(jobs: &launch::odin_helper::PrefixSetups, scope: crate::LaunchScope, dir: &std::path::Path)
+        -> PrefixWorkerLease {
+        let setup = jobs.begin(scope.app_id).unwrap();
+        PrefixWorkerLease { scope, instance: setup.instance(), setup: Some(setup),
+            files: Some(cloud_policy::CopyUse::claim(scope.owner, scope.login_epoch, scope.app_id, dir).unwrap()),
+            started: false, verified: false }
+    }
+
+    #[test]
+    fn cleanup_unverified_late_duplicate_and_relogin_keep_only_actual_copy() {
+        let (scope, a, b) = fixture("unverified");
+        let jobs = launch::odin_helper::PrefixSetups::default();
+        let mut old = lease(&jobs, scope, &a);
+        old.begin_run();
+        let replacement = crate::LaunchScope { login_epoch: scope.login_epoch + 1, turn: scope.turn + 1, ..scope };
+        assert!(!old.matches_scope(replacement)); // cancelled/late receipt never belongs to the new turn
+        let failure = Err(PrefixJobError::Prepare(launch::PrepareFailure::CleanupUnverified));
+        old.observe_result(&failure);
+        old.observe_result(&failure); // duplicate terminal cannot transfer twice
+        old.observe_result(&Err(PrefixJobError::Prepare(launch::PrepareFailure::TimedOut)));
+        assert!(prefix_cleanup_unverified(&scope));
+        assert!(!prefix_cleanup_unverified(&replacement));
+        assert!(prefix_cleanup_blocks_copy(&a));
+        assert!(!prefix_cleanup_blocks_copy(&b));
+        assert!(cloud_policy::CopyUse::claim(replacement.owner, replacement.login_epoch, replacement.app_id, &a).is_err());
+        let other = lease(&jobs, replacement, &b);
+        drop(old);
+        assert!(jobs.running(replacement.app_id));
+        assert!(prefix_cleanup_blocks_copy(&a));
+        drop(other);
+        assert!(!jobs.running(replacement.app_id));
+    }
+
+    #[test]
+    fn normal_failure_and_prestart_cancel_release_for_same_copy_retry() {
+        let (scope, a, _) = fixture("verified");
+        let jobs = launch::odin_helper::PrefixSetups::default();
+        let mut first = lease(&jobs, scope, &a);
+        first.observe_result(&Err(PrefixJobError::CancelledBeforeStart));
+        drop(first);
+        let mut second = lease(&jobs, scope, &a);
+        second.begin_run();
+        second.observe_result(&Err(PrefixJobError::Prepare(launch::PrepareFailure::TimedOut)));
+        drop(second);
+        assert!(!prefix_cleanup_unverified(&scope));
+        assert!(!prefix_cleanup_blocks_copy(&a));
+        let next = lease(&jobs, crate::LaunchScope { turn: scope.turn + 1, ..scope }, &a);
+        drop(next);
+    }
+
+    #[test]
+    fn entered_worker_without_verified_receipt_keeps_physical_copy() {
+        let (scope, a, b) = fixture("drop");
+        let jobs = launch::odin_helper::PrefixSetups::default();
+        let mut first = lease(&jobs, scope, &a);
+        first.begin_run();
+        drop(first);
+        assert!(prefix_cleanup_unverified(&scope));
+        assert!(prefix_cleanup_blocks_copy(&a));
+        assert!(!prefix_cleanup_blocks_copy(&b));
+        assert!(!jobs.running(scope.app_id));
+    }
+}
 pub(super) mod beta_access;
 pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
@@ -7187,7 +7383,7 @@ async fn online(
     #[cfg(not(windows))]
     let (prefix_tx, mut prefix_rx) = mpsc::unbounded_channel::<(
         crate::LaunchScope, std::path::PathBuf, crate::LaunchArgs,
-        launch::odin_helper::Setup, Result<launch::PrefixReadback, String>)>();
+        PrefixWorkerLease, Result<launch::PrefixReadback, PrefixJobError>)>();
     #[cfg(windows)]
     let (_prefix_tx, mut prefix_rx) = mpsc::unbounded_channel::<()>();
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<StepMessage<Sink>>();
@@ -7287,6 +7483,12 @@ async fn online(
             let (app_id, install_dir, args): (AppId, std::path::PathBuf, crate::LaunchArgs) = ($app_id, $install_dir, $args);
             let preadmitted: Option<CloudGuard> = $preadmitted;
             let held_pause = preadmitted.is_some();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if prefix_cleanup_blocks_copy(&install_dir) {
+                preparations.finish(app_id);
+                st.launch_failed(app_id, crate::LaunchPhase::Spawn, prefix_cleanup_block_reason().into(), sink);
+                continue;
+            }
             if st.prefix_setups.running(app_id) {
                 continue;
             }
@@ -7385,7 +7587,20 @@ async fn online(
             // First launch in a new Proton prefix, no install script to
             // create it: set it up so our steamclient answers from the start.
             #[cfg(not(windows))]
-            let setup = match app.filter(|_| mode == Some(crate::LaunchMode::Aurora) && script.is_none() && !busy) {
+            let prefix_candidate = app.filter(|_| mode == Some(crate::LaunchMode::Aurora) && script.is_none() && !busy);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let mut prefix_files = if prefix_candidate.is_some() {
+                match st.claim_copy(app_id, &install_dir) {
+                    Some(files) => Some(files),
+                    None => {
+                        preparations.finish(app_id);
+                        st.launch_failed(app_id, crate::LaunchPhase::Spawn, cloud_policy::COPY_BUSY.into(), sink);
+                        continue;
+                    }
+                }
+            } else { None };
+            #[cfg(not(windows))]
+            let setup = match prefix_candidate {
                 Some(app) => match launch::prefix_setup(app, &install_dir) {
                     Ok(launch::PrefixPreparation::NotApplicable) => None,
                     Ok(launch::PrefixPreparation::Ready(readback)) => {
@@ -7413,6 +7628,11 @@ async fn online(
             if let Some(initializer) = setup {
                 let scope = st.launch_scope(app_id, crate::LaunchPhase::Spawn);
                 let Some(ticket) = st.prefix_setups.begin(app_id) else { continue };
+                let instance = ticket.instance();
+                let mut lease = PrefixWorkerLease { scope, instance, setup: Some(ticket),
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    files: prefix_files.take(),
+                    started: false, verified: false };
                 sink(Event::InstallScript { app_id, step: Some("Proton setup".into()) });
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 preparations.wait_for_files(app_id, turn);
@@ -7423,16 +7643,25 @@ async fn online(
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         {
-                            if queued.upgrade().is_none() { return Err("Game launch cancelled.".into()); }
-                            args.check_selected_copy(app_id, &install_dir)?;
-                            if queued.upgrade().is_none() { return Err("Game launch cancelled.".into()); }
+                            if queued.upgrade().is_none() { return Err(PrefixJobError::CancelledBeforeStart); }
+                            if !lease.files.as_ref().is_some_and(|files| files.matches(&install_dir)) {
+                                return Err(PrefixJobError::Prepare(launch::PrepareFailure::ScopeChanged));
+                            }
+                            args.check_selected_copy(app_id, &install_dir).map_err(PrefixJobError::CopyChanged)?;
+                            if queued.upgrade().is_none() { return Err(PrefixJobError::CancelledBeforeStart); }
                         }
-                        initializer.run(Duration::from_secs(180)).map_err(|e| e.message().into())
-                    })).unwrap_or_else(|_| Err("Proton prefix preparation did not finish.".into()));
-                    let _ = tx.send((scope, install_dir, args, ticket, result));
+                        lease.begin_run();
+                        initializer.run(Duration::from_secs(180)).map_err(PrefixJobError::Prepare)
+                    })).unwrap_or_else(|_| Err(PrefixJobError::Prepare(
+                        if lease.started { launch::PrepareFailure::CleanupUnverified }
+                        else { launch::PrepareFailure::Unknown })));
+                    lease.observe_result(&result);
+                    let _ = tx.send((scope, install_dir, args, lease, result));
                 });
                 continue;
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            drop(prefix_files);
             if let Some(p) = script {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
@@ -7631,6 +7860,12 @@ async fn online(
     macro_rules! launch_cloud {
         ($app_id:expr, $install_dir:expr, $args:expr) => {{
             let (app_id, install_dir, args): (AppId, std::path::PathBuf, crate::LaunchArgs) = ($app_id, $install_dir, $args);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if prefix_cleanup_blocks_copy(&install_dir) {
+                preparations.finish(app_id);
+                st.launch_failed(app_id, crate::LaunchPhase::Spawn, prefix_cleanup_block_reason().into(), sink);
+                continue;
+            }
             if st.prefix_setups.running(app_id) {
                 continue;
             }
@@ -7898,6 +8133,15 @@ async fn online(
                 }
                 Some(Command::CloudSync { .. } | Command::CloudDelete { .. }) if st.link != Link::Online => {
                     sink(Event::StoreError("Steam is offline".into()));
+                }
+                // A quarantined physical copy cannot be retried by Detail Play,
+                // local-only Play or Cloud continuation even after a new login.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::Launch { install_dir, .. } | Command::LaunchWithoutCloud { install_dir, .. }
+                    | Command::CloudSync { install_dir, then_launch: Some(_), .. })
+                    if prefix_cleanup_blocks_copy(&install_dir) =>
+                {
+                    sink(Event::StoreError(prefix_cleanup_block_reason().into()));
                 }
                 // A cancelled child keeps its reservation until a verified exit.
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -9880,10 +10124,15 @@ async fn online(
                 {
                     let (scope, dir, args, lease, result) = prefix;
                     let app_id = scope.app_id;
+                    if !lease.matches_scope(scope) { continue; }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
                         if !preparations.owns_files(app_id, scope.turn) { continue; }
                         sink(Event::InstallScript { app_id, step: None });
+                        // This retires only the per-actor scheduling entry.
+                        // An unverified worker already transferred the actual
+                        // CopyUse and initializer to its scoped quarantine,
+                        // including cancelled/late/receiver-dropped results.
                         if !preparations.files_done(app_id, scope.turn) { continue; }
                     }
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -9893,13 +10142,18 @@ async fn online(
                         && !st.running.contains_key(&app_id) && !st.pending_play.contains(&app_id);
                     if !current {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        preparations.finish(app_id);
+                        if preparations.turn(app_id) == Some(scope.turn) { preparations.finish(app_id); }
                         continue;
                     }
-                    let checked = result.and_then(|readback| {
+                    let checked = result.map_err(PrefixJobError::message).and_then(|readback| {
                         let app = st.apps.get(&app_id).ok_or_else(|| "Game metadata changed during prefix setup.".to_string())?;
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        args.check_selected_copy(app_id, &dir)?;
+                        {
+                            if !lease.files.as_ref().is_some_and(|files| files.matches(&dir)) {
+                                return Err("The game copy, compatibility tool or prefix changed during preparation. Press Play again.".into());
+                            }
+                            args.check_selected_copy(app_id, &dir)?;
+                        }
                         // This is the current actor's same-copy readback, not a
                         // worker exit code or remembered AppID completion.
                         readback.recheck(app, &dir).map_err(|error| error.message().into())
@@ -12741,6 +12995,11 @@ impl Online {
             sink(Event::Error("Library is still loading, try again in a moment".into()));
             return Ok(());
         };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if prefix_cleanup_blocks_copy(dir) {
+            sink(Event::Error(prefix_cleanup_block_reason().into()));
+            return Ok(());
+        }
         if self.prefix_setups.running(app_id) {
             return Ok(());
         }

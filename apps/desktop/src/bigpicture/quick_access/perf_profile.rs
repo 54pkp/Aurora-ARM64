@@ -1071,6 +1071,23 @@ impl<T: Copy + Eq> NativePerfLane<T> {
     }
 }
 
+// Separate retry authorization from displayed outcome. A reopened panel or
+// a newly Ready compositor never creates a user action. The failed/previous
+// attempt and current trusted resource generation identify this offer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NativeScaleRetry {
+    pub(crate) ready: NativePerfTicket,
+    pub(crate) attempt: NativePerfTicket,
+    pub(crate) desired: ScalingMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct NativeScalingView {
+    pub(crate) retry: Option<NativeScaleRetry>,
+    pub(crate) previous_success: Option<ScalingMode>,
+    pub(crate) unconfirmed: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct NativePerfUi {
     context: Option<NativePerfContext>,
@@ -1079,6 +1096,8 @@ struct NativePerfUi {
     selected: Option<PerformanceProfile>,
     half_rate: NativePerfLane<bool>,
     scaling: NativePerfLane<ScalingMode>,
+    scaling_view: NativeScalingView,
+    scaling_retry_requested: Option<NativeScaleRetry>,
     frame_pacing: NativePerfLane<FpsLimit>,
 }
 
@@ -1092,6 +1111,9 @@ impl NativePerfUi {
             }
             if old.scaling_mode != new.scaling_mode {
                 self.scaling.retire(true);
+                self.scaling_view.retry = None;
+                self.scaling_view.unconfirmed = false;
+                self.scaling_retry_requested = None;
             }
             if old.fps_limit != new.fps_limit {
                 self.frame_pacing.retire(true);
@@ -1211,7 +1233,86 @@ pub(crate) fn publish_native_scaling(
     context: NativePerfContext,
     incoming: Option<NativePerfFeedback<ScalingMode>>,
 ) -> bool {
-    publish_native_perf(ctx, context, incoming, None, |p| p.scaling_mode, |s| &mut s.scaling)
+    let accepted = publish_native_perf(ctx, context, incoming, None, |p| p.scaling_mode, |s| &mut s.scaling);
+    if accepted && incoming.is_none() {
+        ctx.data_mut(|d| {
+            let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
+            if let Some(mut state) = d.get_temp::<NativePerfUi>(id) {
+                if state.context == Some(context) {
+                    state.scaling_view = NativeScalingView::default();
+                    state.scaling_retry_requested = None;
+                    d.insert_temp(id, state);
+                }
+            }
+        });
+    }
+    accepted
+}
+
+fn scaling_ui_matches(state: &NativePerfUi, context: NativePerfContext, login: u64,
+    visit: Option<u64>, desired: ScalingMode) -> bool {
+    login != 0 && state.context == Some(context) && state.login == Some(login)
+        && state.drawer_visit == visit && state.selected.is_some_and(|p| p.scaling_mode == desired)
+}
+
+/// Only the actual current native owner publishes this associated outcome,
+/// readiness and history. Rejection remains visible when a new lease becomes
+/// ready, until the user explicitly requests a new ticket.
+pub(crate) fn publish_native_scaling_view(
+    ctx: &egui::Context, context: NativePerfContext, login: u64, visit: Option<u64>,
+    desired: ScalingMode, feedback: Option<NativePerfFeedback<ScalingMode>>, view: NativeScalingView,
+) -> bool {
+    let accepted = ctx.data_mut(|d| {
+        let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
+        let mut state = d.get_temp::<NativePerfUi>(id)?;
+        if !scaling_ui_matches(&state, context, login, visit, desired) { return None; }
+        let changed = state.scaling.publish_at(context, desired, feedback, None)?;
+        if let Some(offer) = view.retry {
+            if offer.ready.context != context || offer.attempt.context != context
+                || offer.desired != desired || offer.ready.request_id != 0 || offer.attempt.request_id == 0
+                || offer.ready.connection_generation == 0 || offer.ready.output_generation == 0
+                || offer.ready.resource_generation == 0 {
+                return None;
+            }
+        }
+        let view_changed = state.scaling_view != view;
+        if state.scaling_view.retry != view.retry {
+            state.scaling_retry_requested = None;
+        }
+        state.scaling_view = view;
+        if changed || view_changed { d.insert_temp(id, state); }
+        Some(changed || view_changed)
+    });
+    if accepted == Some(true) { ctx.request_repaint(); }
+    accepted.is_some()
+}
+
+fn queue_native_scaling_retry(ctx: &egui::Context, context: NativePerfContext,
+    login: u64, visit: Option<u64>, offer: NativeScaleRetry) -> bool {
+    ctx.data_mut(|d| {
+        let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
+        let Some(mut state) = d.get_temp::<NativePerfUi>(id) else { return false; };
+        if !scaling_ui_matches(&state, context, login, visit, offer.desired)
+            || state.scaling_view.retry != Some(offer) || state.scaling_retry_requested.is_some() {
+            return false;
+        }
+        state.scaling_retry_requested = Some(offer);
+        d.insert_temp(id, state);
+        true
+    })
+}
+
+pub(crate) fn take_native_scaling_retry(ctx: &egui::Context, context: NativePerfContext,
+    login: u64, visit: Option<u64>, expected: Option<NativeScaleRetry>) -> bool {
+    ctx.data_mut(|d| {
+        let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
+        let Some(mut state) = d.get_temp::<NativePerfUi>(id) else { return false; };
+        let Some(offer) = state.scaling_retry_requested.take() else { return false; };
+        let accepted = expected == Some(offer) && state.scaling_view.retry == Some(offer)
+            && scaling_ui_matches(&state, context, login, visit, offer.desired);
+        d.insert_temp(id, state);
+        accepted
+    })
 }
 
 /// Only the pacing executor can acknowledge the independent limiter request.
@@ -3259,9 +3360,16 @@ impl Panel {
             let game_display_override = if owns_native && scope == ProfileScope::Global {
                 display_scaling
             } else { None };
+            let scale_desired = game_display_override.unwrap_or(extra.scaling_mode);
             let (scaling_edit, scaling_phase) = if owns_native {
-                native.scaling.view(game_display_override.unwrap_or(extra.scaling_mode))
+                native.scaling.view(scale_desired)
             } else { (false, NativePerfPhase::Unavailable) };
+            let scaling_view = if owns_native { native.scaling_view } else { NativeScalingView::default() };
+            let scale_failed = scaling_view.unconfirmed
+                || matches!(scaling_phase, NativePerfPhase::Rejected | NativePerfPhase::TimedOut);
+            let retry_offer = scaling_view.retry.filter(|offer| offer.desired == scale_desired);
+            let scaling_edit = (scaling_edit || retry_offer.is_some()) && (!scale_failed || retry_offer.is_some());
+            let mut scaling_edited = false;
             let scaling_mode_capable = if steam_skin { scaling_edit }
                 else { !client::odin_sway_direct_resolution() && is_gamescope_session() };
             if scaling_mode_capable {
@@ -3273,9 +3381,11 @@ impl Panel {
                     e.scaling_mode = scaling_mode_step(extra.scaling_mode, delta);
                 });
                 changed |= edited;
+                scaling_edited = edited && game_display_override.is_none();
                 if steam_skin {
-                    let fresh = edited && game_display_override.is_none();
-                    rows.note(native_phase_caption(if fresh { NativePerfPhase::Selected } else { scaling_phase }));
+                    if scaling_edited || !scaling_view.unconfirmed {
+                        rows.note(native_phase_caption(if scaling_edited { NativePerfPhase::Selected } else { scaling_phase }));
+                    }
                 }
             } else if steam_skin {
                 let ticks = [ScalingMode::Auto, ScalingMode::Integer, ScalingMode::Fit,
@@ -3284,6 +3394,30 @@ impl Panel {
                     super::PerfUnavailableReason::Native(scaling_phase));
                 if owns_native {
                     rows.note(&t!("Selected scaling mode: {mode}", mode = scaling_mode_label(extra.scaling_mode)));
+                }
+            }
+
+            if steam_skin && owns_native && !scaling_edited {
+                if scaling_view.unconfirmed {
+                    rows.note(t!("Hardware did not confirm the requested performance settings."));
+                }
+                if !matches!(scaling_phase, NativePerfPhase::Applied { .. })
+                    && let Some(mode) = scaling_view.previous_success {
+                    let label = if i18n::language() == i18n::Lang::SimplifiedChinese {
+                        "上次确认的缩放模式（历史记录，非当前生效）"
+                    } else {
+                        "Previously confirmed scaling mode (not current readback)"
+                    };
+                    rows.note(&format!("{}: {}", label, scaling_mode_label(mode)));
+                }
+                if let Some(offer) = retry_offer
+                    && let Some(context) = native_context
+                    && rows.active
+                    && qa_button(rows, qa_id("perf-profile-scaling-retry"), icons::REFRESH, t!("Retry"), "", false)
+                    && !rows.ui.ctx().will_discard()
+                    && queue_native_scaling_retry(rows.ui.ctx(), context, f.app.state.launch_epoch, native.drawer_visit, offer)
+                {
+                    rows.ui.ctx().request_repaint();
                 }
             }
 
@@ -4671,6 +4805,53 @@ mod uiw07_native_performance_tests {
             context, connection_generation: 1, output_generation: output,
             resource_generation: 2, request_id: request,
         }
+    }
+
+    #[test]
+    fn w29_scaling_retry_offer_is_exact_scope_ready_attempt_and_explicit_once() {
+        use NativePerfPhase::*;
+        let ui = egui::Context::default();
+        let context = NativePerfContext { owner: 1, app: 3, playing_revision: 4 };
+        let profile = PerformanceProfile { scaling_mode: ScalingMode::Fit, ..Default::default() };
+        let visit = Some(11);
+        begin_native_perf_drawer(&ui, 11);
+        select_native_perf_scoped(&ui, Some(context), Some(2), Some(profile));
+        let attempt = w18_ticket(context, 1, 1);
+        let ready = NativePerfTicket { connection_generation: 2, output_generation: 3,
+            resource_generation: 4, request_id: 0, ..attempt };
+        let offer = NativeScaleRetry { ready, attempt, desired: ScalingMode::Fit };
+        let failed = NativePerfFeedback { ticket: attempt, desired: ScalingMode::Fit, phase: Rejected };
+        let view = NativeScalingView { retry: Some(offer), previous_success: Some(ScalingMode::Auto), unconfirmed: false };
+        assert!(publish_native_scaling_view(&ui, context, 2, visit, ScalingMode::Fit, Some(failed), view));
+        assert_eq!(native_perf_state(&ui).scaling.view(ScalingMode::Fit), (true, Rejected));
+        assert_eq!(native_perf_state(&ui).scaling_view.previous_success, Some(ScalingMode::Auto));
+        assert!(!take_native_scaling_retry(&ui, context, 2, visit, Some(offer)));
+        assert!(!queue_native_scaling_retry(&ui, context, 3, visit, offer));
+        assert!(!queue_native_scaling_retry(&ui, context, 2, Some(12), offer));
+        assert!(queue_native_scaling_retry(&ui, context, 2, visit, offer));
+        assert!(!queue_native_scaling_retry(&ui, context, 2, visit, offer));
+        let newer = NativeScaleRetry { ready: NativePerfTicket { output_generation: 5, ..ready }, ..offer };
+        assert!(!take_native_scaling_retry(&ui, context, 2, visit, Some(newer)));
+        assert!(queue_native_scaling_retry(&ui, context, 2, visit, offer));
+        assert!(take_native_scaling_retry(&ui, context, 2, visit, Some(offer)));
+        assert!(!take_native_scaling_retry(&ui, context, 2, visit, Some(offer)));
+        assert!(queue_native_scaling_retry(&ui, context, 2, visit, offer));
+        assert!(publish_native_scaling_view(&ui, context, 2, visit, ScalingMode::Fit, Some(failed),
+            NativeScalingView { retry: Some(newer), ..view }));
+        assert!(!take_native_scaling_retry(&ui, context, 2, visit, Some(newer)));
+        let successful = NativePerfFeedback { ticket: NativePerfTicket { request_id: 2, ..ready },
+            phase: Applied { sequence: 8 }, ..failed };
+        assert!(publish_native_scaling_view(&ui, context, 2, visit, ScalingMode::Fit, Some(successful),
+            NativeScalingView { previous_success: Some(ScalingMode::Fit), ..Default::default() }));
+        assert_eq!(native_perf_state(&ui).scaling.view(ScalingMode::Fit), (true, Applied { sequence: 8 }));
+        assert!(!publish_native_scaling_view(&ui, context, 2, visit, ScalingMode::Fit, Some(failed), view));
+        select_native_perf_scoped(&ui, Some(context), Some(3), Some(profile));
+        assert!(!publish_native_scaling_view(&ui, context, 2, visit, ScalingMode::Fit, Some(failed), view));
+        assert!(!queue_native_scaling_retry(&ui, context, 2, visit, offer));
+        begin_native_perf_drawer(&ui, 12);
+        select_native_perf_scoped(&ui, Some(context), Some(3), Some(profile));
+        assert!(native_perf_state(&ui).scaling_view.retry.is_none());
+        assert!(!queue_native_scaling_retry(&ui, context, 3, Some(12), offer));
     }
 
     #[test]

@@ -155,6 +155,156 @@ pub(super) fn hub_tab(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app
     }
 }
 
+/// The default SteamGameMode All tab reads only public screenshots and artwork
+/// through scoped native Reader receipts. The full workshop/browser routes and
+/// mutation-capable item renderer are deliberately not available here.
+pub(super) fn public_media_all(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId) {
+    for kind in [FileKind::Screenshots, FileKind::Art] {
+        ui.push_id(("public-media-section", app, kind), |ui| {
+            public_media_section(hv, ui, t, io, app, kind);
+        });
+        ui.add_space(18.0);
+    }
+}
+
+fn public_media_retry(ui: &mut Ui, t: &Theme, io: &mut Io, ticket: hub::ReaderTicket) {
+    let button = w::button(ui, t, Some(icons::REFRESH), &t!("Try again"), w::Kind::Secondary, w::Size::Sm);
+    if let Some(hit) = io.media_hit(ui, &button) {
+        io.offer_reader(hit, ReaderAction::MediaRetry { ticket });
+    }
+}
+
+fn public_media_section(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId, kind: FileKind) {
+    ui.label(w::text_semibold(kind_label(kind), 20.0, t.text));
+    ui.add_space(6.0);
+    let (ticket, page) = match hv.read_public_media(io, app, kind) {
+        None => {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            return w::loading(ui, t, &t!("Loading…"));
+        }
+        Some(Err(message)) => {
+            ui.label(w::text(i18n::tr_dyn(&message), 14.0, t.text_dim));
+            if let Some(ticket) = hv.active_media_ticket(kind) {
+                ui.horizontal_wrapped(|ui| {
+                    public_media_retry(ui, t, io, ticket.clone());
+                    let current = hv.media_page_number(app, kind);
+                    if current > 1 {
+                        let back = w::button(ui, t, Some(icons::CARET_LEFT), &t!("Previous"), w::Kind::Secondary, w::Size::Sm);
+                        if let Some(hit) = io.media_hit(ui, &back) {
+                            io.offer_reader(hit, ReaderAction::MediaPage { page: current - 1, ticket });
+                        }
+                    }
+                });
+            }
+            return;
+        }
+        Some(Ok(receipt)) => receipt,
+    };
+    if page.genuine_empty() {
+        ui.label(w::text(t!("Nothing here yet"), 15.0, t.text_dim));
+    } else if page.items.is_empty() {
+        // Rejected/malformed/missing rows or a live list shrinking on a later
+        // page are not evidence that this community has never shared anything.
+        ui.label(w::text(t!("No public content on this page."), 15.0, t.text_dim));
+    } else {
+        let gap = 14.0;
+        let width = ui.available_width().max(1.0);
+        let cols = (((width + gap) / (240.0 + gap)).floor() as usize).clamp(1, 4);
+        let cw = ((width - gap * (cols - 1) as f32) / cols as f32).max(1.0);
+        for row in page.items.chunks(cols) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for entry in row {
+                    ui.push_id(("public-media-card", app, kind, page.page, entry.id), |ui| {
+                        ui.vertical(|ui| {
+                            if let Some(hit) = public_media_card(ui, t, io, entry, cw) {
+                                io.offer_reader(hit, ReaderAction::MediaOpen { entry: entry.clone(), ticket: ticket.clone() });
+                            }
+                        });
+                    });
+                }
+            });
+            ui.add_space(gap);
+        }
+    }
+    if page.incomplete {
+        ui.label(w::text(t!("Some community content is unavailable."), 14.0, t.text_dim));
+        public_media_retry(ui, t, io, ticket.clone());
+    }
+    let max_page = page.total.div_ceil(hub::PUBLIC_MEDIA_PAGE_SIZE).clamp(1, hub::PUBLIC_MEDIA_MAX_PAGE);
+    if page.page > 1 || page.next_page().is_some() {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(page.page > 1, |ui| {
+                let resp = w::button(ui, t, Some(icons::CARET_LEFT), &t!("Previous"), w::Kind::Secondary, w::Size::Sm);
+                if let Some(hit) = io.media_hit(ui, &resp) {
+                    io.offer_reader(hit, ReaderAction::MediaPage { page: page.page - 1, ticket: ticket.clone() });
+                }
+            });
+            // The total may have shrunk; don't invent a page count.
+            let caption = if page.page > max_page { t!("Page {page}", page = page.page) }
+                else { t!("Page {page} of {pages}", page = page.page, pages = max_page) };
+            ui.label(w::text(caption, 13.0, t.text_dim));
+            ui.add_enabled_ui(page.next_page().is_some(), |ui| {
+                let resp = w::button(ui, t, Some(icons::CARET_RIGHT), &t!("Next"), w::Kind::Secondary, w::Size::Sm);
+                if let Some(hit) = io.media_hit(ui, &resp)
+                    && let Some(next) = page.next_page()
+                {
+                    io.offer_reader(hit, ReaderAction::MediaPage { page: next, ticket: ticket.clone() });
+                }
+            });
+        });
+    }
+}
+
+fn public_media_picture(ui: &Ui, t: &Theme, rect: Rect, url: &str) {
+    if !ui.is_rect_visible(rect) { return; }
+    // Defence at the actual loader boundary. No link, raw URL, profile or
+    // unverified image is handed to a browser or any other handler.
+    if hub::public_media_url(url).is_none() || !super::reader_image(url) {
+        w::placeholder(ui, t, rect, &t!("Image unavailable"), t.corner_small());
+        return;
+    }
+    ui.painter().rect_filled(rect, t.corner_small(), t.raised);
+    if !w::paint_contain(ui, rect, url, Align2::CENTER_CENTER) {
+        match w::image_state(ui, url) {
+            w::ImageState::Loading => w::skeleton(ui, t, rect, t.corner_small()),
+            _ => w::placeholder(ui, t, rect, &t!("Image unavailable"), t.corner_small()),
+        }
+    }
+}
+
+fn public_media_card(ui: &mut Ui, t: &Theme, io: &mut Io, entry: &hub::PublicMediaEntry, width: f32) -> Option<ReaderHit> {
+    egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).show(ui, |ui| {
+        ui.set_width(width);
+        let title = if entry.title.trim().is_empty() { kind_label(entry.kind) } else { entry.title.clone() };
+        let (rect, response) = ui.allocate_exact_size(vec2(width, (width * 9.0 / 16.0).max(1.0)), Sense::click());
+        public_media_picture(ui, t, rect, &entry.preview);
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.hovered() {
+            ui.painter().rect_stroke(rect, t.corner_small(), Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+        }
+        let hit = io.media_hit(ui, &response);
+        ui.add(egui::Label::new(w::text_semibold(title, 14.0, t.text)).truncate());
+        hit
+    }).inner
+}
+
+pub(super) fn public_media_detail(ui: &mut Ui, t: &Theme, io: &mut Io, selection: &super::MediaSelection) {
+    let entry = &selection.entry;
+    let title = if entry.title.trim().is_empty() { kind_label(entry.kind) } else { entry.title.clone() };
+    let back = w::button(ui, t, Some(icons::BACK), &t!("Back"), w::Kind::Secondary, w::Size::Sm);
+    if let Some(hit) = io.media_hit(ui, &back) {
+        io.offer_reader(hit, ReaderAction::MediaClose { ticket: selection.ticket.clone() });
+    }
+    ui.add_space(8.0);
+    ui.label(w::text_semibold(title, 22.0, t.text));
+    ui.label(w::text(kind_label(entry.kind), 14.0, t.text_dim));
+    let width = ui.available_width().max(1.0);
+    let h = (width * 9.0 / 16.0).clamp(1.0, 460.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
+    public_media_picture(ui, t, rect, &entry.image);
+}
+
 /// The hub's front: this week's most popular of everything, mixed like Steam's.
 fn all(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId) {
     let l = ListState::default();

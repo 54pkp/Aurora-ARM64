@@ -362,6 +362,10 @@ enum GuideAction {
 enum ReaderAction {
     Route(View),
     Guide { entry: Box<FileEntry>, ticket: ReaderTicket },
+    MediaOpen { entry: hub::PublicMediaEntry, ticket: ReaderTicket },
+    MediaPage { page: u32, ticket: ReaderTicket },
+    MediaRetry { ticket: ReaderTicket },
+    MediaClose { ticket: ReaderTicket },
     Filter(GuideAction),
 }
 
@@ -444,6 +448,14 @@ impl<'a> Io<'a> {
         Some(ReaderHit { source, anchor: Some(response.id) })
     }
 
+    /// Register with the host even when clipped, but do not commit a partly
+    /// visible or dragged-over media control. The host supplies the fresh A
+    /// edge and cancels competing input on page change/back.
+    fn media_hit(&mut self, ui: &Ui, response: &egui::Response) -> Option<ReaderHit> {
+        let picked = self.hit(ui, response)?;
+        (ui.clip_rect().contains_rect(response.rect) && !response.dragged()).then_some(picked)
+    }
+
     fn activate(&mut self, ui: &Ui, response: egui::Response) -> bool {
         self.reader_hit = self.hit(ui, &response);
         self.reader_hit.is_some()
@@ -512,6 +524,27 @@ impl Default for ListState {
     }
 }
 
+fn media_slot(kind: FileKind) -> Option<u8> {
+    match kind {
+        FileKind::Screenshots => Some(5),
+        FileKind::Art => Some(6),
+        _ => None,
+    }
+}
+
+fn media_entry_matches(app: AppId, kind: FileKind, entry: &hub::PublicMediaEntry) -> bool {
+    app != 0 && entry.app == app && entry.kind == kind && entry.id != 0
+        && media_slot(kind).is_some()
+        && hub::public_media_url(&entry.preview).is_some() && reader_image(&entry.preview)
+        && hub::public_media_url(&entry.image).is_some() && reader_image(&entry.image)
+}
+
+struct MediaSelection {
+    ticket: ReaderTicket,
+    entry: hub::PublicMediaEntry,
+    anchor: Option<egui::Id>,
+}
+
 /// Draws community views and remembers their per-page state. The main
 /// window has one; the overlay has its own with a back button.
 #[derive(Default)]
@@ -543,6 +576,9 @@ pub struct HubView {
     user_game_search: String,
     reader_slots: HashMap<u8, (ReaderTicket, std::time::Instant, ReaderLoad)>,
     native_guide: Option<FileEntry>,
+    media_pages: HashMap<(AppId, FileKind), u32>,
+    media_receipts: HashMap<FileKind, (ReaderTicket, hub::PublicMediaPage)>,
+    native_media: Option<MediaSelection>,
     native_returns: Vec<(Option<egui::Id>, Option<FileEntry>)>,
     guide_edit: Option<GuideEdit>,
 }
@@ -561,6 +597,9 @@ impl HubView {
             self.stack.clear();
             self.native_returns.clear();
             self.native_guide = None;
+            self.native_media = None;
+            self.media_receipts.clear();
+            self.media_pages.clear();
             self.guide_edit = None;
             self.reader_slots.clear();
         }
@@ -588,6 +627,10 @@ impl HubView {
             ReaderTarget::Guides(_) => 0, ReaderTarget::Guide { .. } => 1,
             ReaderTarget::Comments { .. } => 2, ReaderTarget::Topics { .. } => 3,
             ReaderTarget::Thread { .. } => 4,
+            ReaderTarget::PublicMedia { kind, .. } => match media_slot(*kind) {
+                Some(slot) => slot,
+                None => return Some(Err("Not available in the read-only community reader.".into())),
+            },
         };
         let lang = io.lang();
         if retry || self.reader_slots.get(&slot).is_none_or(|(v, _, _)| {
@@ -614,6 +657,77 @@ impl HubView {
         None
     }
 
+    fn media_page_number(&self, app: AppId, kind: FileKind) -> u32 {
+        self.media_pages.get(&(app, kind)).copied().unwrap_or(1)
+    }
+
+    /// The exact observed page is retained separately from the cache's raw
+    /// return value. Kind/page/owner/login/app/language/attempt must all match.
+    fn media_ticket(&self, visit: ReaderVisit, ticket: &ReaderTicket) -> Option<(FileKind, u32, u8)> {
+        let ReaderTarget::PublicMedia { kind, page } = &ticket.target else { return None };
+        let (kind, page) = (*kind, *page);
+        let slot = media_slot(kind)?;
+        if self.current() != Some(&View::Hub { app: visit.app, tab: HubTab::All })
+            || ticket.app != visit.app || ticket.login_generation != visit.generation
+            || ticket.owner == 0 || ticket.attempt == 0 || ticket.language != self.language
+            || page != self.media_page_number(visit.app, kind)
+            || !self.reader_slots.get(&slot).is_some_and(|(active, _, _)| active == ticket)
+        { return None; }
+        Some((kind, page, slot))
+    }
+
+    fn observed_media(&self, visit: ReaderVisit, ticket: &ReaderTicket) -> Option<&hub::PublicMediaPage> {
+        let (kind, page, slot) = self.media_ticket(visit, ticket)?;
+        if !self.reader_slots.get(&slot).is_some_and(|(_, _, status)| *status == ReaderLoad::Observed) {
+            return None;
+        }
+        self.media_receipts.get(&kind).and_then(|(observed, result)| {
+            (observed == ticket && result.kind == kind && result.page == page).then_some(result)
+        })
+    }
+
+    fn read_public_media(
+        &mut self, io: &mut Io, app: AppId, kind: FileKind,
+    ) -> Option<Result<(ReaderTicket, hub::PublicMediaPage), String>> {
+        let visit = io.reader_visit?;
+        let page = self.media_page_number(app, kind);
+        self.media_receipts.remove(&kind);
+        let slot = media_slot(kind)?;
+        let target = ReaderTarget::PublicMedia { kind, page };
+        match self.reader_page(io, app, target, false)? {
+            Ok(ReaderPage::PublicMedia(result))
+                if result.kind == kind && result.page == page
+                    && result.items.iter().all(|item| media_entry_matches(app, kind, item)) =>
+            {
+                let ticket = self.reader_slots.get(&slot)?.0.clone();
+                if self.media_ticket(visit, &ticket).is_none() {
+                    return Some(Err("The community reader session changed.".into()));
+                }
+                self.media_receipts.insert(kind, (ticket.clone(), result.clone()));
+                Some(Ok((ticket, result)))
+            }
+            Ok(_) => Some(Err("Could not load community content.".into())),
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    fn active_media_ticket(&self, kind: FileKind) -> Option<ReaderTicket> {
+        self.reader_slots.get(&media_slot(kind)?).map(|(ticket, _, _)| ticket.clone())
+    }
+
+    fn media_selection_current(&self, io: &Io) -> bool {
+        let Some(selected) = &self.native_media else { return false };
+        let Some(visit) = io.reader_visit else { return false };
+        let ticket = &selected.ticket;
+        let item = &selected.entry;
+        if native_reader_owner(io.state) != Some((ticket.owner, ticket.login_generation))
+            || io.lang() != ticket.language || !media_entry_matches(visit.app, item.kind, item)
+            || !self.observed_media(visit, ticket).is_some_and(|page| page.items.contains(item))
+        { return false; }
+        matches!(io.state.hub.reader(ticket), Some(Ok(ReaderPage::PublicMedia(page)))
+            if page.kind == item.kind && page.items.contains(item))
+    }
+
     pub(crate) fn retire_reader_commands(&mut self, commands: &[Command]) {
         self.reader_slots.retain(|_, (ticket, _, _)| {
             !commands.iter().any(|command| matches!(command, Command::Hub(Request::Reader(queued)) if queued == ticket))
@@ -638,6 +752,49 @@ impl HubView {
         let mut out = ReaderUpdate::default();
         if choice.visit != visit { return out; }
         match choice.action {
+            ReaderAction::MediaOpen { entry, ticket } if self.guide_edit.is_none() && self.native_media.is_none() => {
+                if media_entry_matches(visit.app, entry.kind, &entry)
+                    && self.observed_media(visit, &ticket).is_some_and(|page| page.items.contains(&entry))
+                {
+                    self.native_media = Some(MediaSelection { ticket, entry, anchor: choice.hit.anchor });
+                    out.focus = Some(None);
+                    // Leave independent page receipts intact for back; host
+                    // retires only unsubmitted requests queued this frame.
+                    out.retire_requests = true;
+                }
+            }
+            ReaderAction::MediaPage { page, ticket } if self.native_media.is_none() => {
+                if let Some((kind, current, slot)) = self.media_ticket(visit, &ticket)
+                    && self.reader_slots.get(&slot).is_some_and(|(_, _, status)| *status != ReaderLoad::Pending)
+                    && (current > 1 && page == current - 1
+                        || self.observed_media(visit, &ticket).is_some_and(|result| result.next_page() == Some(page)))
+                {
+                    self.media_pages.insert((visit.app, kind), page);
+                    self.media_receipts.remove(&kind);
+                    self.reader_slots.remove(&slot);
+                    out.focus = Some(None);
+                    out.retire_requests = true;
+                }
+            }
+            ReaderAction::MediaRetry { ticket } if self.native_media.is_none() => {
+                if let Some((kind, _, slot)) = self.media_ticket(visit, &ticket)
+                    && self.reader_slots.get(&slot).is_some_and(|(_, _, status)| *status != ReaderLoad::Pending)
+                {
+                    self.media_receipts.remove(&kind);
+                    self.reader_slots.remove(&slot);
+                    out.focus = Some(None);
+                    out.retire_requests = true;
+                }
+            }
+            ReaderAction::MediaClose { ticket } => {
+                if self.media_ticket(visit, &ticket).is_some()
+                    && self.native_media.as_ref().is_some_and(|selected| selected.ticket == ticket)
+                    && let Some(selected) = self.native_media.take()
+                {
+                    out.focus = Some(selected.anchor);
+                    out.retire_requests = true;
+                }
+            }
             ReaderAction::Filter(action) if self.current() == Some(&View::Guides(visit.app)) => {
                 return self.apply_guide_action(visit.app, action, choice.hit);
             }
@@ -659,6 +816,8 @@ impl HubView {
                     let previous = std::mem::replace(&mut self.native_guide, selected);
                     self.native_returns.push((choice.hit.anchor, previous));
                     self.open(view, false);
+                    self.native_media = None;
+                    self.media_receipts.clear();
                     self.reader_slots.clear();
                     out.focus = Some(None);
                     out.retire_requests = true;
@@ -734,9 +893,13 @@ impl HubView {
         if let Some(app) = self.guide_edit.as_ref().map(|e| e.app) {
             return self.apply_guide_action(app, GuideAction::CancelSearch, ReaderHit { source: ReaderSource::Confirm, anchor: None }).focus;
         }
+        if let Some(selected) = self.native_media.take() {
+            return Some(selected.anchor);
+        }
         let (anchor, previous) = self.native_returns.pop()?;
         self.stack.pop();
         self.native_guide = previous;
+        self.media_receipts.clear();
         self.reader_slots.clear();
         self.scroll_to = None;
         Some(anchor)
@@ -794,7 +957,13 @@ impl HubView {
             self.language = language;
             self.asked.clear();
             self.reader_slots.clear();
+            self.media_receipts.clear();
+            self.media_pages.clear();
+            self.native_media = None;
             self.scroll_to = None;
+        }
+        if self.native_media.is_some() && !self.media_selection_current(io) {
+            self.native_media = None;
         }
         let Some(view) = self.stack.last().cloned() else {
             w::empty(ui, t, icons::USERS, t!("Community"), t!("Open a game's community hub from its library page."));
@@ -809,9 +978,13 @@ impl HubView {
             });
             ui.add_space(2.0);
         }
-        let salt = match forum::page_key(&view) {
-            Some(key) => format!("hub-scroll-{view:?}-{}", self.pages.get(&key).copied().unwrap_or(1)),
-            None => format!("hub-scroll-{view:?}"),
+        let salt = if let Some(selected) = &self.native_media {
+            format!("hub-media-detail-{view:?}-{}-{:?}", selected.entry.id, selected.entry.kind)
+        } else {
+            match forum::page_key(&view) {
+                Some(key) => format!("hub-scroll-{view:?}-{}", self.pages.get(&key).copied().unwrap_or(1)),
+                None => format!("hub-scroll-{view:?}"),
+            }
         };
         egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show(ui, |ui| {
             let pad = if io.overlay { 4.0 } else { 24.0 };
@@ -823,7 +996,11 @@ impl HubView {
                 View::Hub { app, tab: HubTab::All } if io.native() => {
                     self.hub_header(ui, t, io, *app, HubTab::All);
                     w::centered(ui, 1240.0, pad, |ui| {
-                        ui.label(w::text(t!("Browse guides and discussions."), 15.0, t.text_dim));
+                        if let Some(selected) = &self.native_media {
+                            files::public_media_detail(ui, t, io, selected);
+                        } else {
+                            files::public_media_all(self, ui, t, io, *app);
+                        }
                     });
                 }
                 View::Hub { app, tab } => {
@@ -1206,6 +1383,87 @@ fn file_query(app: AppId, kind: FileKind, l: &ListState, per_page: u32, page: u3
 mod tests {
     use super::*;
 
+
+    fn media_fixture(visit: ReaderVisit, kind: FileKind, page: u32, attempt: u64) -> (ReaderTicket, hub::PublicMediaEntry) {
+        let ticket = ReaderTicket { owner: 9, login_generation: visit.generation, app: visit.app,
+            language: "english".into(), attempt, target: ReaderTarget::PublicMedia { kind, page } };
+        let item = hub::PublicMediaEntry { id: 17, app: visit.app, kind, title: "anonymous".into(),
+            preview: "https://images.steamusercontent.com/fixture".into(),
+            image: "https://images.steamusercontent.com/fixture-full".into() };
+        (ticket, item)
+    }
+
+    #[test]
+    fn w29_media_exact_observed_card_and_independent_pages_restore_focus() {
+        let visit = ReaderVisit { app: 42, generation: 10, token: 3 };
+        let mut h = HubView::default();
+        h.open(View::Hub { app: visit.app, tab: HubTab::All }, true);
+        h.language = "english";
+        let (shot, card) = media_fixture(visit, FileKind::Screenshots, 1, 71);
+        let (art, art_card) = media_fixture(visit, FileKind::Art, 1, 72);
+        for (ticket, item) in [(&shot, &card), (&art, &art_card)] {
+            h.reader_slots.insert(media_slot(item.kind).unwrap(), (ticket.clone(), std::time::Instant::now(), ReaderLoad::Observed));
+            h.media_receipts.insert(item.kind, (ticket.clone(), hub::PublicMediaPage {
+                kind: item.kind, page: 1, total: 30, items: vec![item.clone()], incomplete: true,
+            }));
+        }
+        let anchor = egui::Id::new("public-card");
+        let hit = ReaderHit { source: ReaderSource::Confirm, anchor: Some(anchor) };
+        let wrong = hub::PublicMediaEntry { id: 18, ..card.clone() };
+        for (v, ticket, entry) in [
+            (visit, shot.clone(), wrong),
+            (visit, art.clone(), card.clone()),
+            (ReaderVisit { token: 4, ..visit }, shot.clone(), card.clone()),
+            (visit, ReaderTicket { attempt: 70, ..shot.clone() }, card.clone()),
+            (visit, ReaderTicket { login_generation: 11, ..shot.clone() }, card.clone()),
+            (visit, ReaderTicket { owner: 10, ..shot.clone() }, card.clone()),
+        ] {
+            assert!(!h.apply_reader_choice(visit, ReaderChoice { visit: v, hit, action: ReaderAction::MediaOpen { entry, ticket } }, |_| true).retire_requests);
+        }
+        assert!(h.native_media.is_none());
+        let mut choice = None;
+        reader_offer(&mut choice, visit, ReaderHit { source: ReaderSource::Pointer, anchor: None },
+            ReaderAction::MediaOpen { entry: art_card, ticket: art.clone() });
+        reader_offer(&mut choice, visit, hit, ReaderAction::MediaOpen { entry: card.clone(), ticket: shot.clone() });
+        assert!(h.apply_reader_choice(visit, choice.unwrap(), |_| false).retire_requests);
+        assert_eq!(h.native_media.as_ref().map(|m| &m.entry), Some(&card));
+        assert_eq!(h.reader_back(), Some(Some(anchor)));
+        assert_eq!(h.reader_back(), None);
+        assert!(h.apply_reader_choice(visit, ReaderChoice { visit, hit, action: ReaderAction::MediaPage { page: 2, ticket: shot.clone() } }, |_| false).retire_requests);
+        assert_eq!(h.media_page_number(visit.app, FileKind::Screenshots), 2);
+        assert_eq!(h.media_page_number(visit.app, FileKind::Art), 1);
+        assert!(h.observed_media(visit, &art).is_some());
+        assert!(h.observed_media(visit, &shot).is_none());
+        assert!(!h.apply_reader_choice(visit, ReaderChoice { visit, hit, action: ReaderAction::MediaRetry { ticket: shot } }, |_| false).retire_requests);
+    }
+
+    #[test]
+    fn w29_media_retry_retires_only_failed_slot_and_pending_cannot_open() {
+        let visit = ReaderVisit { app: 42, generation: 10, token: 3 };
+        let mut h = HubView::default();
+        h.open(View::Hub { app: visit.app, tab: HubTab::All }, true);
+        h.language = "english";
+        let (shot, item) = media_fixture(visit, FileKind::Screenshots, 1, 71);
+        let (art, _) = media_fixture(visit, FileKind::Art, 1, 72);
+        h.reader_slots.insert(5, (shot.clone(), std::time::Instant::now(), ReaderLoad::Pending));
+        h.reader_slots.insert(6, (art, std::time::Instant::now(), ReaderLoad::Pending));
+        let hit = ReaderHit { source: ReaderSource::Confirm, anchor: None };
+        assert!(!h.apply_reader_choice(visit, ReaderChoice { visit, hit, action: ReaderAction::MediaOpen { entry: item, ticket: shot.clone() } }, |_| false).retire_requests);
+        assert!(!h.apply_reader_choice(visit, ReaderChoice { visit, hit, action: ReaderAction::MediaRetry { ticket: shot.clone() } }, |_| false).retire_requests);
+        h.reader_slots.get_mut(&5).unwrap().2 = ReaderLoad::Expired;
+        assert!(h.apply_reader_choice(visit, ReaderChoice { visit, hit, action: ReaderAction::MediaRetry { ticket: shot } }, |_| false).retire_requests);
+        assert!(!h.reader_slots.contains_key(&5));
+        assert!(h.reader_slots.contains_key(&6));
+        // An exact failed later page can return to the preceding page, but
+        // cannot invent a next page or borrow another kind's page receipt.
+        h.media_pages.insert((visit.app, FileKind::Screenshots), 2);
+        let (failed, _) = media_fixture(visit, FileKind::Screenshots, 2, 73);
+        h.reader_slots.insert(5, (failed.clone(), std::time::Instant::now(), ReaderLoad::Observed));
+        assert!(!h.apply_reader_choice(visit, ReaderChoice { visit, hit, action: ReaderAction::MediaPage { page: 3, ticket: failed.clone() } }, |_| false).retire_requests);
+        assert!(h.apply_reader_choice(visit, ReaderChoice { visit, hit, action: ReaderAction::MediaPage { page: 1, ticket: failed } }, |_| false).retire_requests);
+        assert_eq!(h.media_page_number(visit.app, FileKind::Screenshots), 1);
+        assert!(h.reader_slots.contains_key(&6));
+    }
 
     fn guide_fixture(app: AppId, generation: u64, attempt: u64) -> ReaderTicket {
         ReaderTicket {

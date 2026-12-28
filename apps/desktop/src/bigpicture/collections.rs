@@ -3,7 +3,7 @@ use super::screens::library_search::{copy_titles, usable_title};
 use super::steam_skin::SpPalette;
 use super::steam_ui::modals::zoo;
 use super::{BigPicture, Frame, Page, screens::{compact_row, heading}};
-use client::collections::local::{self, Edit, Error, RenameError, RenameReceipt, RenameTarget, Shelf, TitleRule};
+use client::collections::local::{self, Edit, Error, RenameError, RenameReceipt, RenameTarget, Shelf, TitleRule, Member};
 use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
@@ -282,10 +282,23 @@ impl Local {
         // Clear every private projection before reusing this vector for the current account.
         groups.retain(|(key, _)| !key.starts_with('\0'));
         if let Some(shelf) = &self.shelf {
-            for (i, group) in shelf.groups().iter().enumerate() {
-                groups.push((self.key(shelf.id(i)), group.games.clone()));
+            for (i, _) in shelf.groups().iter().enumerate() {
+                let id = shelf.id(i);
+                groups.push((self.key(id), shelf.native_member_ids(id).unwrap_or_default()));
             }
         }
+    }
+
+    /// Aggregate/drill/filter from a single current, current-owner catalog.
+    /// Persisted membership is not proof that the row is still available.
+    pub(crate) fn resolve_members(&mut self, owner: SteamId, key: &str, catalog: &[CollectionCatalogRow])
+        -> Option<CollectionResolution> {
+        self.refresh(owner);
+        if owner == 0 || self.owner != owner || catalog.iter().any(|row| row.owner != owner) { return None; }
+        let id = key.rsplit('/').next()?.parse().ok()?;
+        if self.key(id) != key { return None; }
+        let members = self.shelf.as_ref()?.members(id).ok()?;
+        Some(resolve_collection_set(owner, &members, catalog))
     }
 
     /// Snapshot Aurora-local Shelf collections for `(owner, app)` (`(group_key, name, count, is_member)`).
@@ -305,7 +318,8 @@ impl Local {
             .enumerate()
             .map(|(i, group)| {
                 let key = shelf.id(i);
-                (key, group.name.clone(), group.games.len(), app != 0 && group.games.contains(&app))
+                (key, group.name.clone(), shelf.member_count(key).unwrap_or(0),
+                    app != 0 && shelf.native_member_ids(key).is_ok_and(|ids| ids.contains(&app)))
             })
             .collect()
     }
@@ -1486,7 +1500,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     if let Mode::Delete(key) | Mode::Rename(key) = mode {
         if let Some(shelf) = bp.local_groups.shelf.as_ref() {
             if let Some((_, group)) = shelf.groups().iter().enumerate().find(|(i, _)| shelf.id(*i) == key) {
-                heading(ui, f, &mut y, &collection_label(&group.name, group.games.len()));
+                heading(ui, f, &mut y, &collection_label(&group.name, shelf.member_count(key).unwrap_or(0)));
             }
         }
     }
@@ -1523,7 +1537,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         return y - top + 32.0 * s;
     };
     let groups: Vec<_> = shelf.groups().iter().enumerate()
-        .map(|(i, g)| (shelf.id(i), g.name.clone(), g.games.len(), g.games.contains(&app))).collect();
+        .map(|(i, g)| (shelf.id(i), g.name.clone(), shelf.member_count(shelf.id(i)).unwrap_or(0),
+            shelf.native_member_ids(shelf.id(i)).is_ok_and(|ids| ids.contains(&app)))).collect();
     let draft = bp.local_groups.draft.clone();
     let mut edit = None;
     if let Mode::Delete(key) = mode {
@@ -2161,13 +2176,64 @@ fn draw_create_preview(ui: &mut Ui, focus: &mut super::focus::Focus, input: &mut
 }
 
 
+/// Only these typed routes may be used by the Collection consumer. The
+/// shortcut key is an ephemeral current catalog route, not its storage ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CreateSource { Owned, ImportedShortcut }
+pub(crate) enum CollectionMemberRoute { Steam(AppId), Shortcut(Id) }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CreateCandidate { id: AppId, title: String, source: CreateSource }
+pub(crate) struct CollectionCatalogRow {
+    pub(crate) owner: SteamId,
+    pub(crate) member: Member,
+    pub(crate) title: String,
+    pub(crate) route: CollectionMemberRoute,
+}
 
-fn create_candidates(f: &mut Frame, owner: SteamId) -> Option<Vec<CreateCandidate>> {
+impl CollectionCatalogRow {
+    fn valid(&self, owner: SteamId) -> bool {
+        self.owner == owner && self.member.valid(owner) && match (&self.member, self.route) {
+            (Member::Steam(id), CollectionMemberRoute::Steam(route)) => *id == route,
+            (Member::Shortcut { .. }, CollectionMemberRoute::Shortcut(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CollectionResolution {
+    pub(crate) rows: Vec<CollectionCatalogRow>,
+    pub(crate) missing: usize,
+}
+
+/// Use a fresh catalog for both counting and final activation. Never use the
+/// numeric ID, title or an old shortcut key as fallback when identity changes.
+pub(crate) fn resolve_collection_member(owner: SteamId, member: &Member, catalog: &[CollectionCatalogRow])
+    -> Option<CollectionCatalogRow> {
+    if !member.valid(owner) { return None; }
+    let wanted = member.resolved_identity()?;
+    let mut found = catalog.iter().filter(|row| row.valid(owner) && row.member == wanted);
+    let row = found.next()?;
+    if found.next().is_some() || catalog.iter().any(|other| other.valid(owner)
+        && other.member != row.member && other.route == row.route) { return None; }
+    Some(row.clone())
+}
+
+pub(crate) fn resolve_collection_set(owner: SteamId, members: &BTreeSet<Member>, catalog: &[CollectionCatalogRow])
+    -> CollectionResolution {
+    let mut rows = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut missing = 0;
+    for member in members {
+        let Some(row) = resolve_collection_member(owner, member, catalog) else {
+            missing += 1; continue;
+        };
+        if seen.insert(row.member.clone()) { rows.push(row); }
+    }
+    rows.sort_by(|a,b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then(a.member.cmp(&b.member)));
+    CollectionResolution { rows, missing }
+}
+
+pub(crate) fn collection_catalog(f: &mut Frame, owner: SteamId) -> Option<Vec<CollectionCatalogRow>> {
     if f.app.demo || super::identity::viewer(&f.app.state) != Some(owner) { return None; }
     super::screens::with_library(f.app, f.actions, |lib, ctx| {
         if super::identity::viewer(ctx.state) != Some(owner) || lib.bp_shortcut_count_for(owner).is_none() { return None; }
@@ -2180,32 +2246,37 @@ fn create_candidates(f: &mut Frame, owner: SteamId) -> Option<Vec<CreateCandidat
             if id == 0 || app.app_id != id || !matches!(app.kind.as_str(), "game" | "demo" | "")
                 || !usable_title(&app.name) || hidden.is_some_and(|h| h.contains(&id))
                 || !lib.visible_to_plugins(id) { continue; }
-            insert_create_candidate(&mut by_id, CreateCandidate { id, title: app.name.clone(), source: CreateSource::Owned });
+            insert_create_candidate(&mut by_id, CollectionCatalogRow {
+                owner, member: Member::Steam(id), title: app.name.clone(), route: CollectionMemberRoute::Steam(id),
+            });
         }
-        for (id, title) in lib.imported_shortcut_names(owner) {
-            if id != 0 && usable_title(title) && !hidden.is_some_and(|h| h.contains(&id)) {
-                // Even an excluded owned ID cannot be repurposed as a shortcut.
+        for row in lib.collection_shortcut_members(owner) {
+            let id = row.member.app_id();
+            if id != 0 && usable_title(&row.title) && !hidden.is_some_and(|h| h.contains(&id)) {
+                // Preserve current collision safety, even for an excluded Steam ID.
                 if apps.contains_key(&id) { by_id.insert(id, None); }
-                else { insert_create_candidate(&mut by_id, CreateCandidate { id, title: title.to_owned(), source: CreateSource::ImportedShortcut }); }
+                else { insert_create_candidate(&mut by_id, CollectionCatalogRow {
+                    owner, member: row.member, title: row.title, route: CollectionMemberRoute::Shortcut(row.key),
+                }); }
             }
         }
         let mut rows: Vec<_> = by_id.into_values().flatten().collect();
-        rows.sort_by(|a,b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then(a.id.cmp(&b.id)));
+        rows.sort_by(|a,b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then(a.member.cmp(&b.member)));
         Some(rows)
     }).flatten()
 }
 
-fn insert_create_candidate(rows: &mut std::collections::BTreeMap<AppId, Option<CreateCandidate>>, row: CreateCandidate) {
+fn insert_create_candidate(rows: &mut std::collections::BTreeMap<AppId, Option<CollectionCatalogRow>>, row: CollectionCatalogRow) {
     // Ambiguous same-number rows cannot be committed as one inferred member.
-    rows.entry(row.id).and_modify(|old| *old = None).or_insert(Some(row));
+    rows.entry(row.member.app_id()).and_modify(|old| *old = None).or_insert(Some(row));
 }
 
 #[derive(Debug)]
 struct RuleReview {
     generation: u64,
     rule: TitleRule,
-    members: BTreeSet<AppId>,
-    matched_rows: Vec<CreateCandidate>,
+    members: BTreeSet<Member>,
+    matched_rows: Vec<CollectionCatalogRow>,
     added: usize,
     removed: usize,
 }
@@ -2259,24 +2330,27 @@ fn step_title_rule(bp: &mut BigPicture, f: &mut Frame, owner: SteamId, key: u64,
             bp.library_cache = None;
             return Err(Error::Stale);
         }
-        let index = (0..fresh.groups().len()).find(|&i| fresh.id(i) == key).ok_or(Error::Stale)?;
-        let catalog = create_candidates(f, owner).ok_or(Error::Stale)?;
-        let members = rule.project(catalog.iter().map(|row| (row.id, row.title.as_str())))?;
-        let matched_rows: Vec<_> = catalog.into_iter().filter(|row| members.contains(&row.id)).collect();
+        let current = fresh.members(key)?;
+        let catalog = collection_catalog(f, owner).ok_or(Error::Stale)?;
+        let members = rule.project_members(owner, catalog.iter().map(|row| (row.member.clone(), row.title.as_str())))?;
+        let matched_rows: Vec<_> = catalog.iter().filter(|row| members.contains(&row.member)).cloned().collect();
         let generation = fresh.generation();
         if let Some(review) = editor.review.take().filter(|r| r.rule == rule) {
-            if review.generation != generation || review.members != members || review.matched_rows != matched_rows {
+            if review.generation != generation || review.members != members
+                || !review.matched_rows.iter().map(|row| (&row.member, &row.title))
+                    .eq(matched_rows.iter().map(|row| (&row.member, &row.title))) {
                 return Err(Error::Stale);
             }
             if super::identity::viewer(&f.app.state) != Some(owner) { return Err(Error::Account); }
-            let receipt = fresh.recompute_title_rule(owner, generation, key, rule, members)?;
+            let receipt = fresh.recompute_title_members(owner, generation, key, rule, members)?;
             bp.local_groups.shelf = Some(fresh);
             bp.local_groups.revision = local::revision();
             bp.library_cache = None;
             Ok(Some(receipt))
         } else {
-            let current = &fresh.groups()[index].games;
-            let added = members.difference(current).count();
+            let current: BTreeSet<_> = current.into_iter().map(|m|
+                resolve_collection_member(owner, &m, &catalog).map_or(m, |row| row.member)).collect();
+            let added = members.difference(&current).count();
             let removed = current.difference(&members).count();
             editor.review = Some(RuleReview { generation, rule, members, matched_rows, added, removed });
             Ok(None)
@@ -2311,8 +2385,8 @@ struct AccountCreateEditor {
     owner: SteamId,
     page_epoch: u64,
     shelf: Option<Shelf>,
-    candidates: Option<Vec<CreateCandidate>>,
-    selected: std::collections::BTreeMap<AppId, CreateSource>,
+    candidates: Option<Vec<CollectionCatalogRow>>,
+    selected: BTreeSet<Member>,
     name: String,
     filter: String,
     page: usize,
@@ -2337,19 +2411,20 @@ impl AccountCreateEditor {
             Ok(shelf) => self.shelf = Some(shelf),
             Err(e) => { self.shelf = None; self.error = Some(message(e)); }
         }
-        self.candidates = create_candidates(f, self.owner);
+        self.candidates = collection_catalog(f, self.owner);
         if self.candidates.is_none() { self.error = Some(t!("Unavailable")); }
         self.page = 0;
     }
-    fn select(&mut self, row: &CreateCandidate) {
-        if self.selected.get(&row.id) == Some(&row.source) { self.selected.remove(&row.id); }
-        else if self.selected.len() < local::MAX_CREATE_MEMBERS { self.selected.insert(row.id, row.source); }
+    fn select(&mut self, row: &CollectionCatalogRow) {
+        if !row.valid(self.owner) { return; }
+        if self.selected.remove(&row.member) { return; }
+        if self.selected.len() < local::MAX_CREATE_MEMBERS { self.selected.insert(row.member.clone()); }
         else { self.error = Some(t!("Unavailable")); }
     }
-    fn selection_in(&self, rows: &[CreateCandidate]) -> bool {
-        let available: std::collections::BTreeMap<_,_> = rows.iter().map(|row| (row.id, row.source)).collect();
+    fn selection_in(&self, rows: &[CollectionCatalogRow]) -> bool {
         !self.selected.is_empty() && self.selected.len() <= local::MAX_CREATE_MEMBERS
-            && self.selected.iter().all(|(id, source)| *id != 0 && available.get(id) == Some(source))
+            && self.selected.iter().all(|member| !matches!(member, Member::Legacy(_))
+                && resolve_collection_member(self.owner, member, rows).is_some())
     }
     fn name_or_filter(&mut self, field: CreateField) -> &mut String {
         match field { CreateField::Name => &mut self.name, CreateField::Filter => &mut self.filter }
@@ -2358,13 +2433,12 @@ impl AccountCreateEditor {
         if !self.bound(owner, epoch) || f.app.demo || super::identity::viewer(&f.app.state) != Some(owner) {
             return Err(Error::Account);
         }
-        let fresh = create_candidates(f, owner).ok_or(Error::Stale)?;
+        let fresh = collection_catalog(f, owner).ok_or(Error::Stale)?;
         if !self.selection_in(&fresh) { return Err(Error::Stale); }
         // Recheck the same owner after deriving members, before the only write.
         if super::identity::viewer(&f.app.state) != Some(owner) { return Err(Error::Account); }
-        let ids = self.selected.keys().copied().collect();
         let shelf = self.shelf.as_mut().ok_or(Error::Storage)?;
-        shelf.create_many(owner, shelf.generation(), &self.name, &ids)
+        shelf.create_members(owner, shelf.generation(), &self.name, &self.selected)
     }
 }
 
@@ -2447,10 +2521,11 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
     for (i, candidate) in rows.iter().enumerate() {
         let r = row(list_top + i as f32 * (h + gap));
         if r.bottom() > nav_y - gap { break; }
-        let selected = editor.selected.get(&candidate.id) == Some(&candidate.source);
-        let hit = zoo::zoo_action_row(&child, focus, id(3, candidate.id as u64), r, clip,
+        let selected = editor.selected.contains(&candidate.member);
+        let row_id = Id::unique(("bp-account-collection-member", editor.owner, editor.page_epoch, &candidate.member));
+        let hit = zoo::zoo_action_row(&child, focus, row_id, r, clip,
             Some(if selected { icons::CHECK } else { icons::BOOKS }), &candidate.title,
-            if selected { t!("Selected") } else if candidate.source == CreateSource::ImportedShortcut { t!("Local") } else { "" },
+            if selected { t!("Selected") } else if matches!(&candidate.member, Member::Shortcut { .. }) { t!("Local") } else { "" },
             selected, false, s);
         if collection_d01_positive(&child, allowed, hit.activated && !focus.moved, card, r, clip) {
             changed_row = Some((*candidate).clone()); break;
@@ -3151,9 +3226,41 @@ mod tests {
     }
 
     #[test]
+    fn w29_collection_resolver_never_falls_back_to_reused_number_or_title() {
+        use client::collections::local::ShortcutSource;
+        let old = Member::Shortcut { owner: 41, app_id: 77, source: ShortcutSource::Plugin, entity: "a".repeat(64) };
+        let replacement = Member::Shortcut { owner: 41, app_id: 77, source: ShortcutSource::Plugin, entity: "b".repeat(64) };
+        let make = |member, owner, key| CollectionCatalogRow { owner, member,
+            title: "Same title".into(), route: CollectionMemberRoute::Shortcut(Id::new(key)) };
+        let original = make(old.clone(), 41, "old");
+        let reused = make(replacement, 41, "new");
+        let changed_key = make(old.clone(), 41, "same-entity-new-target");
+        let steam = CollectionCatalogRow { owner: 41, member: Member::Steam(77),
+            title: "Same title".into(), route: CollectionMemberRoute::Steam(77) };
+        assert_eq!(resolve_collection_member(41, &old, &[original.clone()]), Some(original.clone()));
+        assert_eq!(resolve_collection_member(41, &old, &[changed_key.clone()]), Some(changed_key.clone()));
+        assert_eq!(resolve_collection_member(41, &old, &[reused.clone()]), None);
+        assert_eq!(resolve_collection_member(41, &old, &[steam.clone()]), None);
+        assert_eq!(resolve_collection_member(42, &old, &[original.clone()]), None);
+        assert_eq!(resolve_collection_member(41, &Member::Legacy(77), &[original.clone()]), None);
+        assert_eq!(resolve_collection_member(41, &Member::Legacy(77), &[steam.clone()]), Some(steam.clone()));
+        let mixed = resolve_collection_set(41, &BTreeSet::from([old.clone(), Member::Steam(77)]),
+            &[steam.clone(), original.clone()]);
+        assert_eq!((mixed.rows.len(), mixed.missing), (2, 0));
+        let retired = resolve_collection_set(41, &BTreeSet::from([old.clone()]), &[reused.clone()]);
+        assert_eq!((retired.rows.len(), retired.missing), (0, 1));
+        let mut editor = AccountCreateEditor::new(41, 9);
+        editor.select(&original);
+        assert!(editor.selection_in(&[changed_key]));
+        assert!(!editor.selection_in(&[reused]));
+        assert!(!editor.selection_in(&[steam]));
+    }
+
+    #[test]
     fn w09_create_selection_rejects_wrong_visit_reused_id_and_empty() {
-        let owned = CreateCandidate { id: 7, title: "Example title".into(), source: CreateSource::Owned };
-        let shortcut = CreateCandidate { id: 7, title: "Other source".into(), source: CreateSource::ImportedShortcut };
+        let owned = CollectionCatalogRow { owner: 41, member: Member::Steam(7), title: "Example title".into(), route: CollectionMemberRoute::Steam(7) };
+        let shortcut = CollectionCatalogRow { owner: 41, member: Member::Shortcut { owner: 41, app_id: 7,
+            source: local::ShortcutSource::UserImport, entity: "a".repeat(64) }, title: "Other source".into(), route: CollectionMemberRoute::Shortcut(Id::new("other")) };
         let mut editor = AccountCreateEditor::new(41, 99);
         assert!(editor.bound(41, 99));
         assert!(!editor.bound(42, 99));
@@ -3166,7 +3273,7 @@ mod tests {
         editor.name = "Keep draft".into();
         editor.error = Some(message(Error::Stale));
         assert_eq!(editor.name, "Keep draft");
-        assert_eq!(editor.selected.get(&7), Some(&CreateSource::Owned));
+        assert!(editor.selected.contains(&Member::Steam(7)));
         let mut map = std::collections::BTreeMap::new();
         insert_create_candidate(&mut map, owned);
         insert_create_candidate(&mut map, shortcut);
@@ -3178,7 +3285,7 @@ mod tests {
         let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::LibraryRoot).unwrap();
         let mut editor = AccountCreateEditor::new(41, 99);
         editor.name = "Do not write".into();
-        editor.selected.insert(7, CreateSource::Owned);
+        editor.selected.insert(Member::Steam(7));
         let mut local = Local { owner: 41, preview_visit: Some(visit), create_editor: Some(editor), ..Default::default() };
         local.discard_editor();
         assert!(local.create_editor.is_none());

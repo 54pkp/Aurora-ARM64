@@ -139,6 +139,8 @@ pub(crate) enum PrimaryCtaKind {
     /// Non-progress operations (e.g. sync, uninstall, held failure).
     Status { label: String, icon: &'static str },
     Running { can_resume: bool },
+    /// Another game is active; this is that game's menu, not this game's Stop.
+    CurrentGameMenu,
     /// Soundtracks strictly expose `Browse files` (or `Store Page` if not downloaded).
     SoundtrackBrowse { downloaded: bool },
 }
@@ -2318,6 +2320,9 @@ fn resolve_primary_cta(model: &GameDetailModel) -> (Option<&'static str>, String
                 Some(frac),
             )
         }
+        PrimaryCtaKind::CurrentGameMenu => (
+            Some(icons::LIST), t!("Current game menu").to_uppercase(), SpButtonKind::Neutral, None,
+        ),
         PrimaryCtaKind::Running { can_resume } => {
             let text = if *can_resume {
                 t!("Resume").to_uppercase()
