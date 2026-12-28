@@ -8492,6 +8492,9 @@ fn draw_properties_inner(
                 // The filter belongs to the local preferences, not to this
                 // game's visit/sheet. An unknown scope never borrows its value.
                 let show_all = compat_scope.as_ref().and_then(|_| f.app.compatibility_show_all());
+                #[cfg(test)]
+                let show_all = show_all.or_else(|| compat_scope.as_ref().and_then(|_|
+                    f.app.properties_compatibility_fixture_show_all()));
                 let summary = owned.as_ref().zip(compat_scope.as_ref()).map(|(app, scope)| {
                     cached_steam_compat_tool_summary(ui, bp, scope.owner, id, installed.as_ref(), app)
                 });
@@ -9476,6 +9479,10 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = crate::app::SteamApp::new(&cc, None);
         assert!(app.demo);
+        #[cfg(target_os = "linux")]
+        if !cloud_only {
+            app.seed_properties_compatibility_fixture(profile.path());
+        }
         // Select the normal presentation using synthetic account/library data.
         // The constructed client remains the demo client; the store is disabled.
         app.demo = false;
@@ -9602,7 +9609,39 @@ mod tests {
             scene.at(general, Place::Bar);
             assert!(scene.bp.focus.direction_source().is_none());
             assert!(!scene.bp.focus.take_press(), "no opener A replay");
+            if cloud_only && client::STANDALONE_ARM {
+                // The actual first Library frame is just as passive as Home:
+                // a quota visit is not consent to capture or verify a copy.
+                // Exercise capture and the real failed check only after
+                // file disclosure and a fresh explicit Refresh below.
+                let selection = &scene.bp.manage.cloud_selection;
+                assert!(selection.source().is_none(), "cold library entry is file-free");
+                assert!(!selection.ready(ctx.cumulative_frame_nr()));
+                assert!(!selection.failed_request(&scene.app.state),
+                    "the fresh library visit has not attempted a copy check in its entry frame");
+                assert!(!selection.waiting(&scene.app.state));
+                assert!(selection.report(&scene.app.state).is_none());
+                let rx = cloud_rx.as_mut().expect("isolated native command channel");
+                while let Ok(cmd) = rx.try_recv() {
+                    assert!(!matches!(cmd, Command::CloudSync { .. } | Command::CheckCloudCopy { .. } | Command::CloudDelete { .. }),
+                        "fresh library entry must not dispatch cloud I/O");
+                }
+            }
             scene.frame(None, false, 0);
+            if cloud_only && client::STANDALONE_ARM {
+                // Settling geometry must not silently grant file consent.
+                let selection = &scene.bp.manage.cloud_selection;
+                assert!(selection.source().is_none());
+                assert!(!selection.ready(ctx.cumulative_frame_nr()));
+                assert!(!selection.failed_request(&scene.app.state));
+                assert!(!selection.waiting(&scene.app.state));
+                assert!(selection.report(&scene.app.state).is_none());
+                let rx = cloud_rx.as_mut().expect("isolated native command channel");
+                while let Ok(cmd) = rx.try_recv() {
+                    assert!(!matches!(cmd, Command::CloudSync { .. } | Command::CheckCloudCopy { .. } | Command::CloudDelete { .. }),
+                        "settled cold library entry must not dispatch file work");
+                }
+            }
             let first = scene.enter(general, false, installed);
             assert_eq!(scene.bp.focus.direction_source(), Some((general.id(), Place::Bar)));
             if cloud_only {
@@ -9613,10 +9652,14 @@ mod tests {
                     assert!(scene.bp.manage.cloud_selection.source().is_none(),
                         "Library and Home entry use the same file-free cold path");
                     assert!(!scene.bp.manage.cloud_selection.failed_request(&scene.app.state),
-                        "the fresh library visit has not attempted a copy check in its entry frame");
+                        "entering General is not explicit file verification");
                     scene.frame(None,false,0);
-                    assert!(!scene.bp.manage.cloud_selection.ready(ctx.cumulative_frame_nr()));
-                    assert!(!scene.bp.manage.cloud_selection.waiting(&scene.app.state));
+                    let selection = &scene.bp.manage.cloud_selection;
+                    assert!(selection.source().is_none());
+                    assert!(!selection.ready(ctx.cumulative_frame_nr()));
+                    assert!(!selection.waiting(&scene.app.state));
+                    assert!(!selection.failed_request(&scene.app.state));
+                    assert!(selection.report(&scene.app.state).is_none());
                 }
                 scene.w105_general_cloud_traversal();
                 if let Some(rx) = &mut cloud_rx && client::STANDALONE_ARM {
@@ -9642,6 +9685,14 @@ mod tests {
 
             // The real Steam Play page has exactly two focusable rows on
             // either platform, for installed and uninstalled games alike.
+            #[cfg(target_os = "linux")]
+            {
+                assert!(!scene.app.compatibility_controls_writable(),
+                    "the isolated preview never gets ordinary write permission");
+                assert_eq!(scene.app.compatibility_show_all(), None);
+                assert_eq!(scene.app.properties_compatibility_fixture_show_all(), Some(false),
+                    "focus fixture uses a genuinely persisted, read-back synthetic receipt");
+            }
             scene.shoulder(1, compat);
             let tool = scene.enter(compat, false, installed);
             let all = Id::unique(("w194-compat-all", scene.app.state.steam_id, id));
@@ -10116,6 +10167,12 @@ mod tests {
             let id = self.id;
             let source = self.bp.manage.cloud_selection.source().expect("current copy").clone();
             assert!(source.still_current());
+            let game = self.app.local.games.iter().find(|g| g.app_id == id).unwrap();
+            let exact = client::CloudReportSource::capture(
+                self.app.state.steam_id, self.app.state.launch_epoch, id, &game.install_dir)
+                .expect("actual isolated native copy scope after disclosure");
+            assert!(exact.still_current(), "fixture ACF and native library must match");
+            assert_eq!(source, exact);
             let scope = self.bp.manage.cloud_selection.touch_scope(true,None);
             let refresh = manage::cloud_properties_row_id("bp-manage-cloud-check",id,scope);
             let sync = manage::cloud_properties_row_id("bp-manage-cloud-sync",id,scope);
@@ -10123,9 +10180,45 @@ mod tests {
                 assert!(!matches!(cmd,Command::CloudSync { .. } | Command::CheckCloudCopy { .. }),
                     "navigation must not dispatch cloud I/O");
             }
-            // Re-enter the real General rows and deliberately select Sync
-            // only after its actual visible focus was registered.
+            // The passive traversal above has disclosed file tools but never
+            // authorized a check. Re-enter the actual General body and use a
+            // new visible Refresh press. The custom channel cannot execute
+            // the Engine-only CheckCloudCopy, so prove the actual rejection
+            // rather than synthesizing a failure on cold Properties entry.
             self.frame(Some(Dir::Right),false,0);
+            for _ in 0..12 {
+                if self.bp.focus.current == Some(refresh) { break; }
+                self.frame(Some(Dir::Down),false,0);
+            }
+            self.frame(None,false,0);
+            self.w105_assert_row(refresh,t!("Refresh cloud files"));
+            let selection = &self.bp.manage.cloud_selection;
+            assert_eq!(selection.source(),Some(&source));
+            assert!(selection.ready(self.ctx.cumulative_frame_nr()));
+            assert!(!selection.failed_request(&self.app.state));
+            assert!(!selection.waiting(&self.app.state));
+            assert!(selection.report(&self.app.state).is_none());
+            self.frame(None,true,0);
+            let selection = &self.bp.manage.cloud_selection;
+            assert_eq!(selection.source(),Some(&source));
+            assert!(selection.failed_request(&self.app.state),
+                "explicit native check must report the real isolated-channel rejection");
+            assert!(!selection.waiting(&self.app.state));
+            assert!(selection.report(&self.app.state).is_none());
+            self.frame(None,false,0);
+            self.w105_assert_row(refresh,t!("Retry cloud verification"));
+            let selection = &self.bp.manage.cloud_selection;
+            assert!(selection.ready(self.ctx.cumulative_frame_nr()));
+            assert!(selection.failed_request(&self.app.state));
+            assert!(!selection.waiting(&self.app.state));
+            assert!(selection.report(&self.app.state).is_none(),
+                "a failed explicit probe must not become a successful report on later paints");
+            while let Ok(cmd) = rx.try_recv() {
+                assert!(!matches!(cmd, Command::CloudSync { .. } | Command::CheckCloudCopy { .. } | Command::CloudDelete { .. }),
+                    "isolated client rejected Refresh before file I/O; no automatic retry or sync");
+            }
+            // The independent original Sync lifecycle still starts with a
+            // fresh press only after its actual visible focus was registered.
             for _ in 0..12 {
                 if self.bp.focus.current == Some(sync) { break; }
                 self.frame(Some(Dir::Down),false,0);

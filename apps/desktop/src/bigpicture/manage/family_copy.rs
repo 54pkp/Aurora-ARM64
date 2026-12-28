@@ -505,6 +505,14 @@ impl ManageState {
             {
                 let key = (me, *app_id);
                 let target = Target { key, family: *family_id, lender: *lender };
+                // A known local ID has an exact immutable target. A reply
+                // naming another app/family/lender is not an unknown desktop
+                // mutation and cannot fence that other game's current view.
+                if panel.pending.is_some_and(|(request, known)| request == *request_id && known != target)
+                    || panel.superseded.get(request_id).is_some_and(|known| *known != target)
+                {
+                    return;
+                }
                 let started = panel.waiting_since;
                 let matched = panel.receipt(*request_id, target);
                 // Retired local request IDs are independent of the open
@@ -1229,8 +1237,10 @@ mod tests {
         };
         state.family_event(&receipt(13, 91, 8), 7);
         state.family_event(&receipt(12, 92, 8), 7);
+        assert!(state.family_copy.fresh((7, 92)), "known wrong-app reply is not an unrelated write");
         state.family_event(&receipt(12, 91, 7), 7);
         assert!(state.family_copy.fresh((7, 91)));
+        assert_eq!(state.family_copy.superseded.get(&request_id), Some(&target));
         state.family_event(&receipt(12, 91, 8), 7);
         assert!(!state.family_copy.fresh((7, 91)));
         assert!(state.family_copy.fresh((7, 92)));
@@ -1238,6 +1248,28 @@ mod tests {
         assert!(!state.family_copy.superseded.contains_key(&request_id));
         state.family_event(&report, 7);
         assert!(state.family_copy.fresh((7, 91)));
+    }
+
+    #[test]
+    fn w50_known_pending_request_cannot_fence_another_visible_app() {
+        let mut state = ManageState::default();
+        state.family_details = Some((7, 91));
+        state.family_copy = ready();
+        let (request_id, target) = state.family_copy.confirm(
+            Catalog::build(&group(), (7, 91)).as_ref(), 11, None).unwrap();
+        state.dismiss_family();
+        state.family_details = Some((7, 92));
+        let reply = |app_id| Event::PreferredCopyChanged {
+            request_id, steam_id: 7, family_id: 12, app_id, lender: 8, result: Ok(()),
+        };
+        state.family_event(&reply(92), 7);
+        assert_eq!(state.family_copy.pending, Some((request_id, target)));
+        assert!(state.family_copy.fresh((7, 92)));
+        assert!(state.family_copy.accepted.is_none());
+        state.family_event(&reply(91), 7);
+        assert!(state.family_copy.pending.is_none());
+        assert!(!state.family_copy.fresh((7, 91)));
+        assert!(state.family_copy.fresh((7, 92)));
     }
 
     #[test]

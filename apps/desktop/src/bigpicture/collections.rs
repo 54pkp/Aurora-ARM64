@@ -66,7 +66,12 @@ fn preview_input_ready(input: &mut PreviewInput, focus: &mut super::focus::Focus
     }
     let ready = input.begin(frame, ui.input(|i| i.pointer.any_down()));
     if !ready {
-        focus.pause_frame();
+        // This is the current foreground preview, not a covered parent.
+        // Drain inherited A/pointer edges without pausing its live geometry:
+        // pause_frame would impose an additional restore-only pass and stop
+        // the newly armed Cancel from receiving its genuine press origin.
+        let _ = focus.take_press();
+        focus.suppress_drawer_pointer();
         focus.current = Some(default);
         focus.by_pointer = false;
     }
