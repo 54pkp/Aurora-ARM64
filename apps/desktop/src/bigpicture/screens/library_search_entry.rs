@@ -330,6 +330,12 @@ fn open_store_more(bp: &mut BigPicture, visit: &mut Visit, key: projection::Stor
     true
 }
 
+// A zero-card category can be a partition of a *partial* library reply.
+// Only complete source evidence certifies that matching category is empty.
+fn complete_empty_category<T>(rows: &Projection<T>) -> bool {
+    matches!(rows, Projection::Ready(_) | Projection::Empty)
+}
+
 fn projected_store_stage<T>(waiting_for_locale: bool, rows: &Projection<T>)
     -> crate::bigpicture::qa_state::SearchStoreStage {
     use crate::bigpicture::qa_state::SearchStoreStage as Stage;
@@ -367,11 +373,31 @@ fn begin_shoulder_tab(
     Some(next)
 }
 
+fn selected_search_tab(current: SearchTab, shoulder: Option<SearchTab>, pill: Option<SearchTab>) -> SearchTab {
+    // The already admitted shoulder edge owns category changes even when a
+    // pointer is simultaneously released on the outgoing pill.
+    shoulder.or(pill).unwrap_or(current)
+}
+
 fn settle_switched_tab_focus(bp: &mut BigPicture, next: SearchTab, by_shoulder: bool) {
     let target = tab_focus_id(next);
     bp.preferred = Some(target);
     if by_shoulder {
         bp.focus.redirect_direction(target);
+    }
+}
+
+fn restore_search_result_focus(bp: &mut BigPicture, visit: &Visit) {
+    // Same-query Back may lack the ordinary stack's pointer focus. Restore
+    // any exact semantic result anchor, not only Friends. The actual
+    // registered current grid revalidates it and reveals its current rect.
+    if bp.focus.current.is_none()
+        && let Some(anchor) = visit.focus_anchor()
+    {
+        bp.focus.current = Some(focus_id(anchor));
+    }
+    if visit.focus_anchor().is_some_and(|anchor| bp.focus.current == Some(focus_id(anchor))) {
+        bp.focus.moved = true;
     }
 }
 
@@ -777,6 +803,10 @@ fn search_friend_rows(state: &client::State, raw_query: &str, allow_idle: bool) 
         .collect()
 }
 
+fn search_session(f: &Frame) -> (u64,u64) {
+    (f.app.state.launch_epoch, f.app.qam_identity_epochs().0)
+}
+
 fn owner(bp: &BigPicture, f: &Frame) -> Owner {
     let state = &f.app.state;
     Owner {
@@ -956,11 +986,28 @@ impl SearchCardActivation {
         if prior.is_some() && fresh {
             return true;
         }
+        self.reveal(bp, ui, rect);
+        false
+    }
+
+    /// The independent Y shortcut still belongs to the same focused,
+    /// fully settled card as A, not a partially painted or relocated row.
+    fn focused_shortcut_ready(&self, anchor: FocusAnchor, rect: Rect, hit: &crate::bigpicture::focus::Hit) -> bool {
+        self.active && self.settled && self.controller_owner == Some(focus_id(anchor))
+            && hit.focused && self.current.shown(anchor, rect).is_some()
+            && self.previous.as_ref().and_then(|p|p.shown(anchor,rect))
+                .is_some_and(|p|p.focused_since.is_some())
+    }
+
+    fn reveal(&self, bp: &mut BigPicture, ui: &Ui, rect: Rect) {
+        let clip = self.current.clip;
+        if !rect.is_finite() || !rect.is_positive() || !clip.is_finite() || !clip.is_positive() {
+            return;
+        }
         let sc = bp.scroller("page");
         let start = rect.top() - clip.top() + sc.pos;
         sc.reveal(start, start + rect.height(), clip.height(), 0.0);
         ui.ctx().request_repaint();
-        false
     }
 
     fn save(self, ui: &Ui) {
@@ -1029,6 +1076,42 @@ mod card_activation_tests {
     }
 
     #[test]
+    fn w36_friend_profile_and_y_share_exact_focused_visible_card_receipt() {
+        let visit = visit();
+        let key = visit.friend_key(0x1_0000_0042).unwrap();
+        let mut bp = BigPicture::default();
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_size(pos2(0.0,0.0),vec2(300.0,200.0));
+        let visible = Rect::from_min_size(pos2(40.0,40.0),vec2(100.0,65.0));
+        let clipped = visible.translate(vec2(0.0,130.0));
+        let now = std::time::Instant::now();
+        let mut previous: Option<SearchCardPaint> = None;
+        for (tick,(rect,slot,press,profile,chat)) in [
+            (clipped,7,true,false,false),  // first A merely reveals
+            (visible,7,false,false,false), // first visible neutral registration
+            (visible,7,true,true,true),   // exact new A; Y is also now eligible
+            (visible,8,true,false,false), // async reorder within current visit
+            (visible,8,false,false,true), // fresh exact focused row after reorder
+        ].into_iter().enumerate() {
+            let anchor = FocusAnchor::Friend { key, slot };
+            ctx.run_ui(egui::RawInput {screen_rect:Some(clip),..Default::default()},|ui| {
+                let id=focus_id(anchor);
+                bp.focus.current=Some(id);
+                bp.focus.begin(ui,None,press);
+                let hit=bp.focus.item(ui,id,rect,clip,Place::Page);
+                let current=SearchCardPaint {frame:tick as u64,visit:1,tab:SearchTab::Friends,clip,
+                    pad_tap:None,cards:Vec::new()};
+                let mut gate=SearchCardActivation {previous:previous.take().filter(|p|p.continuous_with(&current)),
+                    current,active:true,settled:true,controller_owner:Some(id),repeated_confirm:false,
+                    pad_release:None,sampled_at:now+std::time::Duration::from_millis(tick as u64)};
+                assert_eq!(gate.accept(&mut bp,ui,anchor,rect,&hit),profile,"profile tick {tick}");
+                assert_eq!(gate.focused_shortcut_ready(anchor,rect,&hit),chat,"Y tick {tick}");
+                previous=Some(gate.current);
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w25_painted_identity_never_transfers_between_sources_visits_or_queries() {
         let mut visit = visit();
         let anchor = |v: &Visit| FocusAnchor::Row(v.key(Source::Library, 42));
@@ -1087,7 +1170,9 @@ impl Entry {
         let owner = owner(bp, f);
         let mut visit = ui.ctx().data(|d| d.get_temp::<Visit>(key())).unwrap_or_default();
         let mut ext = ui.ctx().data(|d| d.get_temp::<SearchTabExt>(ext_key())).unwrap_or_default();
-        if visit.account_changed(&owner){
+        let account_changed = visit.account_changed(&owner);
+        let session_changed = visit.sync_session(search_session(f));
+        if account_changed || session_changed {
             bp.query.clear();
             bp.submitted.clear();
             bp.search_osk_open=false;
@@ -1118,21 +1203,7 @@ impl Entry {
             bp.focus.moved = true;
         } else if return_from_result {
             bp.search_osk_open = false;
-            if bp.focus.current.is_none()
-                && let Some(anchor @ FocusAnchor::Friend { .. }) = visit.focus_anchor()
-            {
-                // The current grid will revalidate this semantic ID, even
-                // when the page stack had no pointer focus to restore.
-                bp.focus.current = Some(focus_id(anchor));
-            }
-            // Focus::begin_frame runs after arrive and clears moved. Reveal
-            // the surviving semantic row in its *current* shelf ordering.
-            if visit
-                .focus_anchor()
-                .is_some_and(|anchor| bp.focus.current == Some(focus_id(anchor)))
-            {
-                bp.focus.moved = true;
-            }
+            restore_search_result_focus(bp, &visit);
         }
         Self {
             owner,
@@ -1235,7 +1306,7 @@ impl Entry {
         } else {
             None
         };
-        let mut next_tab = shoulder_tab.unwrap_or(self.ext.tab);
+        let mut picked_pill = None;
         // Paint-only under the OSK. Do not register a background focus item
         // (even a disabled egui widget still reaches Focus::item).
         for (i, tab) in tabs.iter().copied().enumerate() {
@@ -1260,9 +1331,10 @@ impl Entry {
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             if let (Some(q),Some(start))=(qa_tool.as_mut(),qa_pill) { q.pill(&p,start,pill_rect); }
             if browse && self.accepts_inputs() && hit.activated {
-                next_tab = tab;
+                picked_pill = Some(tab);
             }
         }
+        let next_tab = selected_search_tab(self.ext.tab, shoulder_tab, picked_pill);
         let switched = next_tab != self.ext.tab;
         let switch = switched.then(|| {
             let from = tabs.iter().position(|t| *t == self.ext.tab).unwrap_or(0);
@@ -1276,7 +1348,7 @@ impl Entry {
             && !bp.launch_dialog && ui.opacity() >= 0.99 && bp.slide.abs() < 0.001
             && crate::bigpicture::handoff::focused(ui.ctx())
             && !f.app.prefs.bigpicture_instant_menus && !paint::is_reduced_motion_ctx(ui.ctx());
-        let scope = uncovered.then(|| Id::new(("mt14-search", self.owner.account,
+        let scope = uncovered.then(|| Id::new(("mt14-search", self.owner.account, search_session(f),
             self.owner.language, self.owner.country.as_deref(), self.owner.online, self.owner.demo,
             self.owner.store_allowed, bp.page_since.to_bits(), epoch, &query,
             visibility.as_ref().map(|v| (v.owner, v.revision)))));
@@ -1373,7 +1445,8 @@ impl Entry {
                     use crate::bigpicture::qa_state::{self, SearchStoreStage as Stage};
                     let mut stage = Stage::Unavailable;
                     let mut total = None;
-                    let (polled, rows) = store_source(self.owner.can_read_store(), || {
+                    let (polled, rows) = store_source(self.owner.can_read_store()
+                        && self.visit.session_current(search_session(f)) && self.owner == owner(bp,f), || {
                         with_store(f.app, f.actions, |st, cx| {
                             if !submitted {
                                 // One non-CJK letter never auto-submits. It is not an in-flight request.
@@ -1607,17 +1680,23 @@ impl Entry {
                                     s,
                                 );
                             }
+                            // Register every real Friend card with the same
+                            // continuous full-rect proof as Library/Store.
+                            let profile_ready = card_activation.accept(bp, ui, anchor, card.container, &hit);
                             let allowed = activate && friend_update != FriendGridUpdate::Replaced
-                                && ui.ctx().current_pass_index() == 0
-                                && self.friend_allowed(bp, f, key, epoch, &hit,
-                                    card.container.intersect(clip).is_positive());
-                            let chat_ready = allowed && friend_y_owner == Some(fid);
+                                && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+                                && self.friend_allowed(bp, f, key, epoch, &hit);
+                            let chat_ready = allowed && !bp.focus.moved && friend_y_owner == Some(fid)
+                                && card_activation.focused_shortcut_ready(anchor, card.container, &hit);
                             super::publish_search_friend_y(bp, ui, fid, chat_ready);
-                            if allowed && (hit.activated || (f.y && chat_ready)) {
+                            if allowed && f.y && !hit.activated && friend_y_owner == Some(fid) && !chat_ready {
+                                card_activation.reveal(bp, ui, card.container);
+                            }
+                            if allowed && (profile_ready || (f.y && !hit.activated && chat_ready)) {
                                 // Both pointer and controller opens store the
                                 // same scoped source before the stack saves it.
                                 self.visit.remember_focus(anchor);
-                                let page = if hit.activated {
+                                let page = if profile_ready {
                                     Page::Friend(key.steam_id)
                                 } else {
                                     Page::Chat(ChatTarget::Friend(key.steam_id))
@@ -1643,7 +1722,8 @@ impl Entry {
                             }
                             if card_activation.accept(bp, ui, anchor, card.container, &hit) {
                                 let current_owner = owner(bp, f);
-                                if open_store_more(bp, &mut self.visit, key, &current_owner, f.now) {
+                                if self.visit.session_current(search_session(f))
+                                    && open_store_more(bp, &mut self.visit, key, &current_owner, f.now) {
                                     self.save(ui);
                                     return grid.bottom - top + 24.0 * s;
                                 }
@@ -1716,7 +1796,6 @@ impl Entry {
                 if let Some(q) = &mut qa_tool { q.observe_grid(bp, &grid.cards); }
                 y = grid.bottom + 24.0 * s;
             }
-            card_activation.save(ui);
             if cards.is_empty() {
                 // Empty / status notices for the active tab when zero unified cards exist.
                 match self.ext.tab {
@@ -1725,15 +1804,17 @@ impl Entry {
                             if friend_ready { t!("No friends to show") } else { t!("Unavailable") }, false);
                     }
                     SearchTab::Library => match lib_rows {
-                        Projection::Ready(_) | Projection::Partial(_, _) | Projection::Empty => {
+                        status if complete_empty_category(&status) => {
                             notice(ui, left, s, &mut y, t!("No matching games"), false);
                         }
+                        Projection::Partial(_, _) => (), // Common partial notice below; the category is not known empty.
                         status => status_notice(ui, left, s, &mut y, status, false),
                     },
                     SearchTab::Tools => match lib_rows {
-                        Projection::Ready(_) | Projection::Partial(_, _) | Projection::Empty => {
+                        status if complete_empty_category(&status) => {
                             notice(ui, left, s, &mut y, t!("No results"), false);
                         }
+                        Projection::Partial(_, _) => (), // Partial catalog cannot certify zero matching tools.
                         status => status_notice(ui, left, s, &mut y, status, false),
                     },
                     SearchTab::Store => {
@@ -1824,10 +1905,10 @@ impl Entry {
                     if browse && bp.focus.current == Some(focus_id(anchor)) {
                         focus_candidates[1] = Some(anchor);
                     }
-                    if activate
-                        && hit.activated
+                    if card_activation.accept(bp, ui, anchor, rect, &hit)
                         && bp.page() == Page::Search
                         && !bp.search_osk_open
+                        && self.visit.session_current(search_session(f))
                         && self.visit.retry_store(
                             retry_key,
                             &owner(bp, f),
@@ -1844,6 +1925,7 @@ impl Entry {
                     y = rect.bottom() + 14.0 * s;
                 }
             }
+            card_activation.save(ui);
         }
 
         if counts_changed {
@@ -1872,6 +1954,7 @@ impl Entry {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         if let Some(q)=qa_tool && !switched && transition.is_none() && qa_tools::enabled(ui,bp,f) {
             let stamp = qa_stamp.filter(|_| self.owner == owner(bp,f)
+                && self.visit.session_current(search_session(f))
                 && bp.query_changed.to_bits() == epoch && !self.transitioned);
             q.finish(ui,bp,self.ext.tab,tabs,activate,stamp);
         }
@@ -1891,10 +1974,13 @@ impl Entry {
 
     fn friend_allowed(
         &self, bp: &BigPicture, f: &Frame, key: projection::FriendKey, epoch: u64,
-        hit: &crate::bigpicture::focus::Hit, visible: bool,
+        hit: &crate::bigpicture::focus::Hit,
     ) -> bool {
-        visible && hit.focused && bp.page() == Page::Search
+        // Semantic eligibility only; the shared card paint witness separately
+        // admits full, fresh A/pointer/Y events.
+        hit.focused && bp.page() == Page::Search
             && !bp.search_osk_open && bp.query_changed.to_bits() == epoch
+            && self.visit.session_current(search_session(f))
             && self.visit.friend_current(key, &owner(bp, f), bp.query.trim(), epoch)
             && f.app.state.friends.get(&key.steam_id) == Some(&model::Relationship::Friend)
     }
@@ -1903,6 +1989,7 @@ impl Entry {
         bp.page() == Page::Search
             && !bp.search_osk_open
             && bp.query_changed.to_bits() == epoch
+            && self.visit.session_current(search_session(f))
             && self.visit.current(key, &owner(bp, f), bp.query.trim(), epoch)
     }
 }
@@ -2302,6 +2389,43 @@ mod tests {
         assert_eq!(SearchTab::Store.shoulder(false, true, &SearchTab::ALL), Some(SearchTab::Tools));
         assert_eq!(SearchTab::Tools.shoulder(false, true, &SearchTab::ALL), Some(SearchTab::All));
         assert_eq!(SearchTab::All.shoulder(true, false, &SearchTab::ALL), Some(SearchTab::Tools));
+    }
+
+    #[test]
+    fn w36_search_shoulder_wins_outgoing_pointer_pill_and_partial_is_not_empty() {
+        assert_eq!(selected_search_tab(SearchTab::Library,Some(SearchTab::Friends),Some(SearchTab::Library)),SearchTab::Friends);
+        assert_eq!(selected_search_tab(SearchTab::All,Some(SearchTab::Tools),Some(SearchTab::Store)),SearchTab::Tools);
+        assert_eq!(selected_search_tab(SearchTab::Library,None,Some(SearchTab::Store)),SearchTab::Store);
+        assert!(complete_empty_category(&Projection::<Vec<u32>>::Empty));
+        assert!(complete_empty_category(&Projection::Ready(vec![1_u32])));
+        for status in [PartialStatus::Loading,PartialStatus::Offline] {
+            assert!(!complete_empty_category(&Projection::Partial(vec![1_u32],status)));
+        }
+        assert!(!complete_empty_category(&Projection::<Vec<u32>>::Loading));
+        assert!(!complete_empty_category(&Projection::<Vec<u32>>::Unavailable));
+    }
+
+    #[test]
+    fn w36_search_back_recovers_exact_library_and_store_anchor_without_resetting_scroll() {
+        let (mut visit, who) = w19_friend_visit(42);
+        let mut bp = BigPicture::default();
+        for source in [Source::Library,Source::Store] {
+            let anchor=FocusAnchor::Row(visit.key(source,99));
+            visit.remember_focus(anchor);
+            assert_eq!(visit.focus_anchor(),Some(anchor));
+            bp.focus.current=None;
+            bp.scroller("page").pos=123.0;
+            bp.scroller("page").target=123.0;
+            restore_search_result_focus(&mut bp,&visit);
+            assert_eq!(bp.focus.current,Some(focus_id(anchor)));
+            assert!(bp.focus.moved);
+            assert_eq!((bp.scroller("page").pos,bp.scroller("page").target),(123.0,123.0));
+        }
+        assert_eq!(visit.sync(who,"same",1,2,true),(false,true));
+        assert_eq!(visit.focus_anchor(),Some(FocusAnchor::Row(visit.key(Source::Store,99))));
+        bp.focus.current=Some(tab_focus_id(SearchTab::Library));
+        restore_search_result_focus(&mut bp,&visit);
+        assert_eq!(bp.focus.current,Some(tab_focus_id(SearchTab::Library))); // user moved, do not steal focus
     }
 
     #[test]

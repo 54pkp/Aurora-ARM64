@@ -749,11 +749,33 @@ impl Term {
         })
     }
 
-    /// Zero-allocation stack-bitset check for whether this term matches starting
-    /// at the very first non-separator character of `name` (Pinyin or literal prefix).
+    /// Check the first non-separator character only (Pinyin or literal prefix).
+    /// Ordinary terms use a stack bitset; long multilingual terms retain the
+    /// same bounded offset frontier as matches(), without restarting mid-title.
     fn matches_at_start(&self, name: &str) -> bool {
-        if self.key.is_empty() || name.is_empty() || self.key.len() > 128 {
+        if self.key.is_empty() || name.is_empty() {
             return false;
+        }
+        if self.key.len() > 128 {
+            let (mut active, mut next) = (vec![0], Vec::new());
+            let mut matched = false;
+            for_each_folded(name, |ch| {
+                if self.skip_separators && separator(ch) {
+                    return false;
+                }
+                let readings = if self.has_latin { spellings(ch) } else { &[] };
+                for at in active.drain(..) {
+                    if self.advance_at(at, ch, readings, |pos| next.push(pos)) {
+                        matched = true;
+                        return true;
+                    }
+                }
+                next.sort_unstable();
+                next.dedup();
+                std::mem::swap(&mut active, &mut next);
+                active.is_empty()
+            });
+            return matched;
         }
         let mut active: u128 = 1u128;
         let mut matched = false;
@@ -1162,6 +1184,22 @@ mod tests {
         rank_filtered_entries("hades", &mut entries, |e| (e.0, e.1, e.2, e.3));
         let ids: Vec<u32> = entries.iter().map(|e| e.0).collect();
         assert_eq!(ids, vec![3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn w36_long_multilingual_pinyin_prefix_keeps_priority_over_mid_title() {
+        let raw = format!("{}ÉЖ", "zhong".repeat(26));
+        let title = format!("{}éж", "中".repeat(26));
+        let mid = format!("前{title}");
+        let term = Term::new(&raw);
+        assert!(term.key.len() > 128);
+        assert!(term.matches(&title) && term.matches(&mid));
+        assert!(term.matches_at_start(&title));
+        assert!(!term.matches_at_start(&mid));
+
+        let mut rows = vec![(1, mid.as_str(), true, 1000), (2, title.as_str(), false, 0)];
+        rank_filtered_entries(&raw, &mut rows, |r| (r.0, r.1, r.2, r.3));
+        assert_eq!(rows.iter().map(|row| row.0).collect::<Vec<_>>(), [2, 1]);
     }
 
     #[test]
