@@ -154,17 +154,17 @@ pub(crate) fn display_scaling_heading() -> &'static str {
 /// bottom-clipping protection above the global footer bar.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QuickSettingsSectionsModel {
-    pub brightness_pct: u8,
+    pub brightness_pct: Option<u8>,
     pub can_set_brightness: bool,
-    pub volume_pct: u8,
+    pub volume_pct: Option<u8>,
     pub volume_muted: bool,
     pub can_set_volume: bool,
     pub microphone_pct: Option<u8>,
-    pub airplane_mode: bool,
-    pub wifi_enabled: bool,
-    pub bluetooth_enabled: bool,
+    pub airplane_mode: Option<bool>,
+    pub wifi_enabled: Option<bool>,
+    pub bluetooth_enabled: Option<bool>,
     pub night_mode: bool,
-    pub auto_scale_ui: bool,
+    pub auto_scale_ui: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +183,8 @@ pub(crate) enum QuickSettingsSectionIntent {
 pub(crate) struct QuickSettingsAvailability {
     pub airplane_disabled: Option<&'static str>,
     pub wifi_disabled: Option<&'static str>,
+    pub bluetooth_disabled: Option<&'static str>,
+    pub brightness_disabled: Option<&'static str>,
     pub auto_scale_disabled: Option<&'static str>,
 }
 
@@ -288,7 +290,7 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
                        focus: &mut Focus,
                        key: &'static str,
                        icon: QamRowIcon,
-                       pct: u8,
+                       pct: Option<u8>,
                        min_pct: u8,
                        writable: bool|
      -> Option<u8> {
@@ -300,10 +302,10 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
         // Geometry/visibility admits registration, not just painting. A clipped
         // row must not steal A, create navigation geometry, or play a focus cue.
         let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
-        let interactive = row_can_interact(rect);
+        let interactive = pct.is_some() && row_can_interact(rect) && visible.intersect(clip).is_positive();
         let id = row_id(key);
-        // A read-only visible level may remain in the reading order, but must
-        // not claim the actionable step geometry of a writable slider.
+        // Known read-only levels retain their reading location, not step/write.
+        // Unknown levels register neither focus nor a fabricated value.
         if interactive && writable {
             focus.mark_steppable(id);
         }
@@ -312,8 +314,8 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
         if focused {
             focus.hide_ring();
         }
-        let pct = pct.min(100);
-        let frac = f32::from(pct) / 100.0;
+        let measured = pct.map(|pct| pct.min(100));
+        let frac = measured.map_or(f32::NAN, |p| f32::from(p) / 100.0);
         let border_clip = panel_paint::row_border_paint_clip(visible, viewport, ui_clip, s);
         let painter = ui.painter().with_clip_rect(border_clip);
         let knob_scale = primitives::slider_handle_scale(&painter, rect, focused,
@@ -332,6 +334,7 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
         if !(interactive && writable) {
             return None;
         }
+        let pct = measured?;
         let target = Rect::from_center_size(
             track.center(),
             egui::vec2(track.width(), panel_paint::SLIDER_HANDLE_DIAMETER_CSS * s),
@@ -375,7 +378,7 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
                        key: &'static str,
                        icon: QamRowIcon,
                        label: &str,
-                       on: bool,
+                       on: Option<bool>,
                        disabled_reason: Option<&str>|
      -> Option<bool> {
         let rect = Rect::from_min_max(
@@ -383,8 +386,16 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
             egui::pos2(content_pane.right(), *y + panel_paint::TOGGLE_ROW_HEIGHT_CSS * s),
         );
         *y = rect.bottom();
-        let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
-        let interactive = disabled_reason.is_none() && row_can_interact(rect);
+        // Stable logical row/surface identity, independent of scroll Y and label.
+        let motion_id = ui.id().with(row_id(key));
+        let motion_lease = motion_id.with("qam-toggle-observed-owner");
+        let Some(visible) = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom) else {
+            ui.ctx().data_mut(|data| data.remove::<u64>(motion_lease));
+            return None;
+        };
+        let reason = disabled_reason.or_else(|| on.is_none().then(|| t!("Unknown")));
+        let interactive = active && reason.is_none() && on.is_some() && row_can_interact(rect)
+            && visible.intersect(clip).is_positive();
         let hit = interactive.then(|| focus.item(ui, row_id(key), rect, visible.intersect(clip), place));
         let focused = hit.as_ref().is_some_and(|h| h.focused);
         if focused {
@@ -392,19 +403,48 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
         }
         let border_clip = panel_paint::row_border_paint_clip(visible, viewport, ui_clip, s);
         let mut painter = ui.painter().with_clip_rect(border_clip);
-        let disabled_title = disabled_reason.map(|reason| format!("{label} · {reason}"));
+        let disabled_title = reason.map(|reason| format!("{label} · {reason}"));
         if disabled_title.is_some() {
             painter.set_opacity(ui.opacity() * 0.55);
         }
-        panel_paint::paint_qam_toggle_row(
-            &painter, rect, span, icon, disabled_title.as_deref().unwrap_or(label),
-            on, focused, true, s,
-        );
-        hit.is_some_and(|h| h.activated).then_some(!on)
+        let title = disabled_title.as_deref().unwrap_or(label);
+        // Only a real, visible, input-owning readback can continue motion.
+        // Retire the local lease on unknown/covered/disabled/focus-lost rows;
+        // the next observed value settles the shared sampler with that value,
+        // never a fabricated Off state or stale animation.
+        let motion_live = interactive && active && ui.opacity() >= 0.99
+            && visible.intersect(clip).is_positive()
+            && !paint::is_reduced_motion_ctx(ui.ctx())
+            && super::super::super::handoff::focused(ui.ctx());
+        let continuing = ui.ctx().data_mut(|data| {
+            let last = data.get_temp::<u64>(motion_lease);
+            if motion_live { data.insert_temp(motion_lease, frame); }
+            else { data.remove::<u64>(motion_lease); }
+            last.is_some_and(|last| frame >= last && frame.saturating_sub(last) <= 1)
+        });
+        if let Some(on) = on {
+            let sample = primitives::toggle_motion_sample(ui.ctx(), motion_id, on, motion_live && continuing);
+            panel_paint::paint_qam_toggle_row_sampled(
+                &painter, rect, span, icon, title, on, focused, true, s, Some(sample),
+            );
+        } else {
+            // An unobserved radio/scale state does not have an Off (or On) thumb.
+            let label_cell = Rect::from_min_max(
+                egui::pos2(span.min, rect.top()), egui::pos2(span.max, rect.bottom()),
+            );
+            super::super::chrome::paint_cell_label(&painter, label_cell, title,
+                w::font_medium(15.0 * s), SteamSkinPalette::steam_deck_dark().text_primary);
+        }
+        on.filter(|_| active && hit.is_some_and(|h| h.activated)).map(|on| !on)
     };
 
     // 1. 亮度
-    section(&mut y, t!("Brightness"));
+    let reason = availability.brightness_disabled.or_else(|| {
+        if model.brightness_pct.is_none() { Some(t!("Backlight unavailable")) }
+        else if !model.can_set_brightness { Some(t!("Read-only")) } else { None }
+    });
+    let heading = reason.map(|why| format!("{} \u{00b7} {why}", t!("Brightness")));
+    section(&mut y, heading.as_deref().unwrap_or(t!("Brightness")));
     if let Some(next) = draw_slider(
         &mut y,
         focus,
@@ -412,14 +452,17 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
         QamRowIcon::BrightnessSun,
         model.brightness_pct,
         5,
-        model.can_set_brightness,
+        model.can_set_brightness && reason.is_none(),
     ) {
         intent = Some(Intent::SetBrightness(next));
     }
     y += panel_paint::SECTION_GAP_CSS * s;
 
     // 2. 音频 (音量 + 可选麦克风)
-    section(&mut y, t!("Audio"));
+    let audio_heading = model.volume_pct.is_none().then(|| format!(
+        "{} · {}: {}", t!("Audio"), t!("Volume"), t!("Unknown"),
+    ));
+    section(&mut y, audio_heading.as_deref().unwrap_or(t!("Audio")));
     let vol_icon = if model.volume_muted {
         QamRowIcon::VolumeMuted
     } else {
@@ -443,7 +486,7 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
             focus,
             "microphone",
             QamRowIcon::Microphone,
-            mic_pct,
+            Some(mic_pct),
             0,
             true,
         )
@@ -489,7 +532,7 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
         QamRowIcon::Bluetooth,
         t!("Bluetooth"),
         model.bluetooth_enabled,
-        None,
+        availability.bluetooth_disabled,
     ) && intent.is_none()
     {
         intent = Some(Intent::ToggleBluetooth(next));
@@ -500,7 +543,7 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
         "night-mode",
         QamRowIcon::NightMode,
         t!("Night mode"),
-        model.night_mode,
+        Some(model.night_mode),
         None,
     )
     .is_some()
@@ -588,10 +631,10 @@ mod tests {
         let mut sample = |time, row, can_set, step| {
             let mut intent = None;
             let model = QuickSettingsSectionsModel {
-                brightness_pct: 50, can_set_brightness: can_set, volume_pct: 50,
+                brightness_pct: Some(50), can_set_brightness: can_set, volume_pct: Some(50),
                 volume_muted: false, can_set_volume: true, microphone_pct: Some(50),
-                airplane_mode: false, wifi_enabled: true, bluetooth_enabled: false,
-                night_mode: false, auto_scale_ui: false,
+                airplane_mode: Some(false), wifi_enabled: Some(true), bluetooth_enabled: Some(false),
+                night_mode: false, auto_scale_ui: Some(false),
             };
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
                 ..Default::default() }, |ui| {
@@ -628,6 +671,37 @@ mod tests {
     }
 
     #[test]
+    fn w14_unknown_brightness_keeps_visible_row_but_no_value_or_step() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 700.0));
+        let pane = Rect::from_min_size(egui::pos2(300.0, 0.0), vec2(300.0, 700.0));
+        let mut focus = Focus::default();
+        let id = row_id("brightness");
+        let model = QuickSettingsSectionsModel {
+            brightness_pct: None, can_set_brightness: true, volume_pct: Some(50),
+            volume_muted: false, can_set_volume: true, microphone_pct: None,
+            airplane_mode: Some(false), wifi_enabled: Some(true), bluetooth_enabled: Some(false),
+            night_mode: false, auto_scale_ui: Some(false),
+        };
+        let mut intent = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.current = Some(id);
+            focus.begin(ui, None, true);
+            (_, intent) = draw_quick_settings_sections(ui, &mut focus, Some(id), 1,
+                pane, screen, 20.0, 1.0, true, false, Place::Page, &model);
+        });
+        out.textures_delta.clear();
+        assert!(intent.is_none());
+        assert!(!focus.exists(id));
+        assert!(!focus.was_steppable(id));
+        assert!(focus.exists(row_id("volume")));
+        assert!(out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text().contains(t!("Backlight unavailable")),
+            _ => false,
+        }));
+    }
+
+    #[test]
     fn w06_quick_settings_pointer_cannot_acquire_a_slider_mid_gesture() {
         use egui::{Event, Modifiers, PointerButton};
 
@@ -651,10 +725,10 @@ mod tests {
                     (_, intent) = draw_quick_settings_sections(
                         ui, &mut focus, None, 0, pane, screen, 20.0, 1.0, true, false,
                         Place::Page, &QuickSettingsSectionsModel {
-                            brightness_pct: 50, can_set_brightness: true,
-                            volume_pct: 50, volume_muted: false, can_set_volume: true,
-                            microphone_pct: Some(50), airplane_mode: false, wifi_enabled: false,
-                            bluetooth_enabled: false, night_mode: false, auto_scale_ui: false,
+                            brightness_pct: Some(50), can_set_brightness: true,
+                            volume_pct: Some(50), volume_muted: false, can_set_volume: true,
+                            microphone_pct: Some(50), airplane_mode: Some(false), wifi_enabled: Some(false),
+                            bluetooth_enabled: Some(false), night_mode: false, auto_scale_ui: Some(false),
                         },
                     );
                 },
@@ -703,17 +777,17 @@ mod tests {
                 let mut focus = Focus::default();
                 let id = row_id(key);
                 let model = QuickSettingsSectionsModel {
-                    brightness_pct: 50,
+                    brightness_pct: Some(50),
                     can_set_brightness: writable,
-                    volume_pct: 50,
+                    volume_pct: Some(50),
                     volume_muted: false,
                     can_set_volume: writable,
                     microphone_pct: None,
-                    airplane_mode: false,
-                    wifi_enabled: false,
-                    bluetooth_enabled: false,
+                    airplane_mode: Some(false),
+                    wifi_enabled: Some(false),
+                    bluetooth_enabled: Some(false),
                     night_mode: false,
-                    auto_scale_ui: false,
+                    auto_scale_ui: Some(false),
                 };
 
                 ctx.run_ui(
@@ -775,17 +849,17 @@ mod tests {
         let launcher = Rect::from_min_max(screen.min, egui::pos2(screen.right(), 1080.0 - 40.0 * 1.42));
         let (layout, s) = rail::compute_calibrated_qam_layout(launcher, 1.495, 1.0, 100, false, 1.0, false);
         let model = QuickSettingsSectionsModel {
-            brightness_pct: 48,
+            brightness_pct: Some(48),
             can_set_brightness: true,
-            volume_pct: 10,
+            volume_pct: Some(10),
             volume_muted: false,
             can_set_volume: true,
             microphone_pct: Some(77),
-            airplane_mode: false,
-            wifi_enabled: true,
-            bluetooth_enabled: false,
+            airplane_mode: Some(false),
+            wifi_enabled: Some(true),
+            bluetooth_enabled: Some(false),
             night_mode: false,
-            auto_scale_ui: true,
+            auto_scale_ui: Some(true),
         };
         let ctx = egui::Context::default();
         let mut focus = Focus::default();
@@ -828,10 +902,10 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let pane = Rect::from_min_size(Pos2::new(400.0, 0.0), vec2(365.0, 600.0));
         let model = QuickSettingsSectionsModel {
-            brightness_pct: 50, can_set_brightness: true, volume_pct: 50,
+            brightness_pct: Some(50), can_set_brightness: true, volume_pct: Some(50),
             volume_muted: false, can_set_volume: true, microphone_pct: None,
-            airplane_mode: false, wifi_enabled: true, bluetooth_enabled: false,
-            night_mode: false, auto_scale_ui: false,
+            airplane_mode: Some(false), wifi_enabled: Some(true), bluetooth_enabled: Some(false),
+            night_mode: false, auto_scale_ui: Some(false),
         };
         let header = panel_paint::SECTION_HEADER_HEIGHT_CSS + panel_paint::SECTION_HEADER_GAP_CSS;
         let wifi_top = 3.0 * header + 2.0 * (panel_paint::SLIDER_ROW_HEIGHT_CSS
@@ -860,6 +934,32 @@ mod tests {
                 );
                 assert_eq!(actual, expected, "{key}, full={full}, disabled={disabled}, paint_partial={allow_partial_bottom}");
                 assert_eq!(focus.exists(id), full && !disabled);
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w14_unobserved_volume_wifi_and_auto_do_not_own_input() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 700.0));
+        let pane = Rect::from_min_size(Pos2::new(300.0, 0.0), vec2(400.0, 700.0));
+        let model = QuickSettingsSectionsModel {
+            brightness_pct: Some(50), can_set_brightness: true, volume_pct: None,
+            volume_muted: false, can_set_volume: true, microphone_pct: None,
+            airplane_mode: None, wifi_enabled: None, bluetooth_enabled: None,
+            night_mode: false, auto_scale_ui: None,
+        };
+        for key in ["volume", "system-airplane", "system-wifi", "system-bluetooth", "auto-scale-ui"] {
+            let ctx = egui::Context::default();
+            let id = row_id(key);
+            let mut focus = Focus::default();
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(id);
+                focus.begin(ui, None, true);
+                let (_, intent) = draw_quick_settings_sections(
+                    ui, &mut focus, Some(id), 1, pane, screen, 0.0, 1.0, true, false, Place::Page, &model,
+                );
+                assert_eq!(intent, None, "{key} must not emit a write without readback");
+                assert!(!focus.exists(id), "{key} must not be an input target without readback");
             }).textures_delta.clear();
         }
     }

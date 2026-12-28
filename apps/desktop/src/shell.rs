@@ -1691,6 +1691,33 @@ pub(crate) fn toast_top_inset(ctx: &egui::Context) -> Option<f32> {
         .map(|(_, value)| value)
 }
 
+/// A short reason for a native shell action that was not accepted. The
+/// calling consumer owns the current visit, capability and busy readback;
+/// unknown supervision is not permission to issue lifecycle commands.
+pub(crate) fn native_shell_action_reason(
+    scope_current: bool, link: client::Link, requires_online: bool,
+    requires_supervisor: bool, supervised: bool, busy: bool,
+) -> Option<&'static str> {
+    if !scope_current { Some(t!("Action no longer available")) }
+    else if busy { Some(t!("Busy")) }
+    else if requires_online && link!=client::Link::Online {
+        Some(if matches!(link,client::Link::Reconnecting{..}) {t!("Reconnecting…")}else{t!("Steam offline")})
+    } else if requires_supervisor && !supervised { Some(t!("Client supervisor unavailable")) }
+    else { None }
+}
+
+#[cfg(test)]
+#[test]
+fn w14_native_shell_short_reasons_never_treat_missing_scope_as_permission() {
+    use client::Link;
+    assert!(native_shell_action_reason(false,Link::Online,false,false,false,false).is_some());
+    assert!(native_shell_action_reason(true,Link::Online,false,true,false,false).is_some());
+    assert!(native_shell_action_reason(true,Link::Online,false,false,true,true).is_some());
+    assert!(native_shell_action_reason(true,Link::Offline,true,false,true,false).is_some());
+    assert!(native_shell_action_reason(true,Link::Offline,false,false,false,false).is_none());
+    assert!(native_shell_action_reason(true,Link::Online,true,true,true,false).is_none());
+}
+
 /// Ownership receipt for the chrome actually painted in this viewport and pass.
 #[derive(Clone, Copy)]
 struct SteamChromeFootprint {

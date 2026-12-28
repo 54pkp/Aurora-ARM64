@@ -500,7 +500,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         ));
     }
     if !steam_skin {
-        out.extend(accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, false));
+        out.extend(accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, false, None));
     }
     out.extend([
         hdr_readout(bp.settings.color_engine.hdr_guard, sampled_hdr),
@@ -578,7 +578,6 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             // actual sensor source is integrated and verified.
             out.push(toggle_enabled("disp-adaptive-brightness", t!("Enable Adaptive Brightness"),
                 t!("Ambient light sensor not verified"), false, false, act(|_, _, _| {})));
-            out.push(responsive_ui_row(bp, f));
             if let Some(row) = automatic_image_row(&plan, f, ctx) {
                 out.push(row);
             }
@@ -595,9 +594,17 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         } else {
             // This slider owns text/accessibility, not the host's Interface
             // size or automatic layout scale. It also works while auto is on.
-            let scale = accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, true).remove(0);
-            steam_launcher_display_rows(overview, scale, bp.settings.display_color_expanded,
-                !bp.settings.display_hdr_protected(), vib_idx, temp_idx, night_temp_idx)
+            let mut overview = overview;
+            overview.push(responsive_ui_row(bp, f, ctx));
+            let mut text_rows = accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, true, Some(ctx));
+            let scale = text_rows.remove(0);
+            let mut rows = steam_launcher_display_rows(overview, scale, bp.settings.display_color_expanded,
+                !bp.settings.display_hdr_protected(), vib_idx, temp_idx, night_temp_idx);
+            if let Some(index) = rows.iter().position(|row| matches!(row, Row::Choice {key, ..} if key == "disp-acc-text-scale")) {
+                rows.insert(index + 1, super::account::view_scale_row(bp, f, Some(ctx)));
+                rows.splice(index + 2..index + 2, scale_preview_actions(bp, ctx));
+            }
+            rows
         }
     } else {
         out
@@ -773,41 +780,25 @@ pub(super) fn steam_display_rows(mut rows: Vec<Row>, brightness: Row) -> Vec<Row
     rows
 }
 
-#[cfg(target_os = "linux")]
-fn responsive_ui_row(bp: &BigPicture, f: &Frame) -> Row {
-    use display_ergonomics::commit_view_scale_preference;
-    let pref = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
-    let active = pref.is_some_and(|value| value.is_auto());
-    let note = if active && f.app.prefs.bigpicture_scale == 1.0 {
-        t!("Responsive launcher scale: {scale}×. Turn off to restore the previous manual scale.",
-            scale = format!("{:.2}", f.s))
-    } else if active {
-        t!("Saved settings").to_owned()
-    } else {
-        t!("Use the launcher's responsive scale for the current display.").to_owned()
+fn responsive_ui_row(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Row {
+    let observed = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
+    let draft = scale_preview(ctx, bp.settings.section).and_then(|p| p.view());
+    let visible = draft.map(|(_, next)| next).or(observed);
+    let active = visible.is_some_and(|value| value.is_auto());
+    let note = match visible {
+        Some(ViewScalePreference::Auto { restore }) => {
+            let actual = rendered_settings_scale(ctx);
+            auto_view_scale_status(actual, restore)
+        }
+        Some(_) => t!("Use the launcher's responsive scale for the current display.").to_owned(),
+        None => t!("Could not read interface scale settings.").to_owned(),
     };
     toggle_enabled("disp-auto-ui-scale", t!("Automatically Scale User Interface"), &note,
-        active, pref.is_some(), act(move |bp, f, ctx| {
-            if f.app.demo || bp.in_game() || !dock_profile::live_dock_session()
-                || !crate::bigpicture::handoff::focused(ctx)
-            {
-                return;
-            }
-            let Some(expected) = pref else { return; };
-            let Some(next) = expected.request_auto(!active) else { return; };
-            let legacy = f.app.prefs.bigpicture_scale;
-            match commit_view_scale_preference(legacy, expected, next) {
-                Ok(observed) => {
-                    bp.settings.publish_view_scale_config(observed);
-                    f.app.prefs.bigpicture_scale = next.effective_multiplier();
-                    let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
-                        ctx, &f.app.prefs, &bp.settings.accessibility_cfg,
-                    );
-                    ctx.request_repaint();
-                }
-                Err(error) => display_save_error(
-                    f.actions, t!("Could not save accessibility settings."), error,
-                ),
+        active, observed.is_some() && !f.app.demo && !f.app.exiting, act(move |bp, f, ctx| {
+            let Some(expected) = observed else { return; };
+            let Some(current) = visible else { return; };
+            if let Some(next) = current.request_auto(!current.is_auto()) {
+                stage_view_scale(bp, f, ctx, expected, next);
             }
         }))
 }
@@ -1117,6 +1108,28 @@ pub(super) fn save_accessibility_to_disk(cfg: &accessibility::AccessibilityConfi
 #[cfg(test)]
 mod w09_st04_scale_tests {
     use super::*;
+
+    #[test]
+    fn w14_scale_preview_expires_on_route_or_frame_loss_without_committing() {
+        let preview = SettingsScalePreview {
+            section: ACCESSIBILITY, frame: 8, edit: ScaleEdit::Text { expected: 125, next: 130 },
+        };
+        assert_eq!(preview.text(), Some((125, 130)));
+        assert!(preview.is_current(ACCESSIBILITY, 8));
+        assert!(preview.is_current(ACCESSIBILITY, 9));
+        assert!(!preview.is_current(DISPLAY, 8));
+        assert!(!preview.is_current(ACCESSIBILITY, 10));
+        assert!(!preview.is_current(ACCESSIBILITY, 7));
+        assert!(ScaleEdit::Text { expected: 125, next: 125 }.unchanged());
+    }
+
+    #[test]
+    fn w14_text_scale_real_choices_do_not_include_the_legacy_readback() {
+        for (i, expected) in [100, 110, 120, 130, 140, 150].into_iter().enumerate() {
+            assert_eq!(next_text_scale_pct(125, ChoiceChange::Pick(i)), Some(expected));
+        }
+        assert_eq!(next_text_scale_pct(125, ChoiceChange::Pick(6)), None);
+    }
 
     #[test]
     fn text_save_reopen_does_not_rewrite_the_exact_host_preference() {
@@ -1674,6 +1687,205 @@ pub(super) fn start_dock_probe(
     rx
 }
 
+use display_ergonomics::ViewScalePreference;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ScaleEdit {
+    Text { expected: u8, next: u8 },
+    View { expected: ViewScalePreference, next: ViewScalePreference },
+}
+
+impl ScaleEdit {
+    fn unchanged(self) -> bool {
+        match self {
+            Self::Text { expected, next } => expected == next,
+            Self::View { expected, next } => expected == next,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SettingsScalePreview {
+    section: usize,
+    frame: u64,
+    edit: ScaleEdit,
+}
+
+impl SettingsScalePreview {
+    pub(super) fn text(self) -> Option<(u8, u8)> {
+        match self.edit {
+            ScaleEdit::Text { expected, next } => Some((expected, next)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn view(self) -> Option<(ViewScalePreference, ViewScalePreference)> {
+        match self.edit {
+            ScaleEdit::View { expected, next } => Some((expected, next)),
+            _ => None,
+        }
+    }
+
+    fn is_current(self, section: usize, frame: u64) -> bool {
+        self.section == section && frame.saturating_sub(self.frame) <= 1 && self.frame <= frame
+    }
+}
+
+fn scale_preview_id() -> Id {
+    Id::unique("aurora-settings-scale-local-preview")
+}
+
+pub(super) fn scale_preview(ctx: &egui::Context, section: usize) -> Option<SettingsScalePreview> {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<SettingsScalePreview>(scale_preview_id()))
+        .filter(|p| p.is_current(section, frame))
+}
+
+pub(super) fn refresh_scale_preview(
+    ctx: &egui::Context, section: usize, keep: bool,
+) -> Option<SettingsScalePreview> {
+    let frame = ctx.cumulative_frame_nr();
+    let preview = if keep { scale_preview(ctx, section) } else { None };
+    ctx.data_mut(|d| {
+        if let Some(p) = preview {
+            d.insert_temp(scale_preview_id(), SettingsScalePreview { frame, ..p });
+        } else {
+            d.remove::<SettingsScalePreview>(scale_preview_id());
+        }
+    });
+    preview
+}
+
+fn scale_changes_allowed(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+    matches!(bp.page(), Page::Settings) && !f.app.demo && !f.app.exiting
+        && crate::bigpicture::handoff::focused(ctx)
+}
+
+fn stage_scale(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, edit: ScaleEdit, key: &str) {
+    if !scale_changes_allowed(bp, f, ctx) { return; }
+    let section = bp.settings.section;
+    if edit.unchanged() {
+        refresh_scale_preview(ctx, section, false);
+    } else {
+        let preview = SettingsScalePreview { section, frame: ctx.cumulative_frame_nr(), edit };
+        ctx.data_mut(|d| d.insert_temp(scale_preview_id(), preview));
+    }
+    let row = Id::unique(("bp-set-row", section, key));
+    bp.focus.redirect_direction(row);
+    bp.settings.last_focus = Some(row);
+    ctx.request_repaint();
+}
+
+pub(super) fn stage_view_scale(
+    bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, expected: ViewScalePreference, next: ViewScalePreference,
+) {
+    if bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale) != Some(expected) { return; }
+    stage_scale(bp, f, ctx, ScaleEdit::View { expected, next }, "gen-scale");
+}
+
+pub(super) fn record_settings_page_scale(ctx: &egui::Context, page: f32, css_physical: f32) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora-settings-rendered-scale"), (frame, page, css_physical)));
+}
+
+fn same_frame_settings_scale(ctx: &egui::Context) -> Option<(u64, f32, f32)> {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<(u64, f32, f32)>(Id::unique("aurora-settings-rendered-scale")))
+        .filter(|(at, _, _)| *at == frame)
+}
+
+pub(super) fn rendered_settings_scale(ctx: &egui::Context) -> Option<f32> {
+    same_frame_settings_scale(ctx).map(|(_, _, css_physical)| css_physical)
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+}
+
+pub(super) fn recorded_settings_page_scale(ctx: &egui::Context) -> Option<f32> {
+    same_frame_settings_scale(ctx).map(|(_, page, _)| page).filter(|scale| scale.is_finite() && *scale > 0.0)
+}
+
+pub(super) fn auto_view_scale_status(effective: Option<f32>, restore: f32) -> String {
+    let previous = format!("{}%", (restore * 100.0).round() as u32);
+    match effective {
+        Some(current) => t!("Automatic: {current}×; turning it off restores {previous}.",
+            current = format!("{current:.2}"), previous = previous),
+        None => t!("Automatic; turning it off restores {previous}.", previous = previous),
+    }
+}
+
+pub(super) fn scale_preview_actions(bp: &BigPicture, ctx: &egui::Context) -> Vec<Row> {
+    let Some(preview) = scale_preview(ctx, bp.settings.section) else { return Vec::new(); };
+    let preview_label = if preview.text().is_some() { t!("Previewing text size") } else { t!("Previewing interface size") };
+    vec![
+        Row::Info { label: preview_label.into(), value: t!("Not saved").into() },
+        action_row("disp-scale-save", icons::CHECK, t!("Save scale"), act(|bp, f, ctx| {
+            if !scale_changes_allowed(bp, f, ctx) { return; }
+            let Some(preview) = scale_preview(ctx, bp.settings.section) else { return; };
+            refresh_scale_preview(ctx, bp.settings.section, false);
+            match preview.edit {
+                ScaleEdit::Text { expected, next } => {
+                    let cfg = &mut bp.settings.accessibility_cfg;
+                    let expected_config = cfg.clone().sanitized();
+                    let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
+                    let result = match TEXT_SCALE_STEPS.iter().position(|&p| p == next) {
+                        Some(index) if cfg.ui_text_scale_pct == expected =>
+                            update_text_scale(cfg, ChoiceChange::Pick(index), |desired| {
+                                display_ergonomics::commit_accessibility_appearance(&path, &expected_config, desired)
+                            }),
+                        _ => Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "text scale preference changed")),
+                    };
+                    match result {
+                        Ok(_) => {
+                            super::super::steam_ui::settings_paint::publish_native_text_scale(ctx, cfg.ui_text_scale_pct);
+                            let _ = crate::bigpicture::publish_decky_live_accessibility_keys(ctx, &f.app.prefs, cfg);
+                        }
+                        Err(error) => {
+                            reload_scale_after_failed_save(bp, f, ctx);
+                            display_save_error(f.actions, t!("Could not save accessibility settings."), error);
+                        }
+                    }
+                }
+                ScaleEdit::View { expected, next } => {
+                    if bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale) == Some(expected) {
+                        if !crate::bigpicture::quick_access::apply_view_scale_preference(bp, f, ctx, expected, next) {
+                            reload_scale_after_failed_save(bp, f, ctx);
+                        }
+                    } else {
+                        reload_scale_after_failed_save(bp, f, ctx);
+                        f.actions.push(Action::Toast(t!("Could not save accessibility settings.").into()));
+                    }
+                }
+            }
+            let key = if preview.text().is_some() {"disp-acc-text-scale"} else {"gen-scale"};
+            let row = Id::unique(("bp-set-row", bp.settings.section, key));
+            bp.focus.redirect_direction(row);
+            bp.settings.last_focus = Some(row);
+            ctx.request_repaint();
+        })),
+        action_row("disp-scale-cancel", icons::X, t!("Cancel preview"), act(|bp, _, ctx| {
+            if let Some(preview) = scale_preview(ctx, bp.settings.section) {
+                refresh_scale_preview(ctx, bp.settings.section, false);
+                let key = if preview.text().is_some() {"disp-acc-text-scale"} else {"gen-scale"};
+                let row = Id::unique(("bp-set-row", bp.settings.section, key));
+                bp.focus.redirect_direction(row);
+                bp.settings.last_focus = Some(row);
+            }
+            ctx.request_repaint();
+        })),
+    ]
+}
+
+fn reload_scale_after_failed_save(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) {
+    if let Ok(observed) = display_ergonomics::read_scale_preferences() {
+        if let Some(view) = display_ergonomics::view_scale_preference(&observed, f.app.prefs.bigpicture_scale) {
+            f.app.prefs.bigpicture_scale = view.effective_multiplier();
+        }
+        super::super::steam_ui::settings_paint::publish_native_text_scale(ctx, observed.ui_text_scale_pct);
+        let _ = crate::bigpicture::publish_decky_live_accessibility_keys(ctx, &f.app.prefs, &observed);
+        bp.settings.publish_view_scale_config(observed);
+    }
+}
+
+
 // Keep an exact readback for previously stored off-grid values. Relative
 // movement first enters the next legal step in the requested direction,
 // while touch and dropdown picks address exact rungs.
@@ -1721,14 +1933,17 @@ fn edit_accessibility_appearance(
     Ok(())
 }
 
-pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, steam_ui: bool) -> Vec<Row> {
+pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, steam_ui: bool, ctx: Option<&egui::Context>) -> Vec<Row> {
     let _ = bp.settings.ensure_accessibility_loaded();
     let cb_mode = bp.settings.accessibility_cfg.colorblind_mode;
     let cb_idx = accessibility::ColorblindFilterMode::ALL
         .iter()
         .position(|m| *m == cb_mode)
         .unwrap_or(0);
-    let txt_pct = accessibility::clamp_ui_text_scale_pct(bp.settings.accessibility_cfg.ui_text_scale_pct);
+    let observed = bp.settings.accessibility_cfg.ui_text_scale_pct;
+    let txt_pct = ctx.and_then(|ctx| scale_preview(ctx, bp.settings.section))
+        .and_then(|preview| preview.text()).map_or(observed, |(_, next)| next);
+    let scoped = ctx.is_some() && steam_ui;
     let min = TEXT_SCALE_STEPS[0];
     let max = TEXT_SCALE_STEPS[TEXT_SCALE_STEPS.len() - 1];
     let scale_choice = choice(
@@ -1741,7 +1956,13 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
         menu_step(
             TEXT_SCALE_STEPS.map(|pct| format!("{pct}%")),
             TEXT_SCALE_STEPS.iter().position(|pct| *pct == txt_pct),
-            |bp, f, ctx, change| {
+            move |bp, f, ctx, change| {
+                if scoped {
+                    if let Some(next) = next_text_scale_pct(txt_pct, change) {
+                        stage_scale(bp, f, ctx, ScaleEdit::Text { expected: observed, next }, "disp-acc-text-scale");
+                    }
+                    return;
+                }
                 let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
                 let expected = bp.settings.accessibility_cfg.clone().sanitized();
                 match update_text_scale(&mut bp.settings.accessibility_cfg, change, |desired| {
@@ -1775,7 +1996,7 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
     } else {
         scale_choice
     };
-    vec![
+    let mut rows = vec![
         scale_choice,
         toggle(
             "disp-acc-high-contrast",
@@ -1847,7 +2068,11 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
                 );
             }),
         ),
-    ]
+    ];
+    if let Some(ctx) = ctx && bp.settings.section == ACCESSIBILITY {
+        rows.splice(1..1, scale_preview_actions(bp, ctx));
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -2083,6 +2308,14 @@ impl SettingsState {
         &self, legacy_manual: f32,
     ) -> Option<display_ergonomics::ViewScalePreference> {
         display_ergonomics::view_scale_preference(&self.accessibility_cfg, legacy_manual)
+    }
+
+    /// Layout consumers should use the persisted V mode on cold open.
+    /// Auto deliberately returns a neutral input to the real DPI algorithm.
+    pub(in crate::bigpicture) fn loaded_view_scale_multiplier(&mut self, legacy_manual: f32) -> f32 {
+        let saved = self.ensure_accessibility_loaded();
+        display_ergonomics::view_scale_preference(saved, legacy_manual)
+            .map_or(legacy_manual, ViewScalePreference::effective_multiplier)
     }
 
     pub(in crate::bigpicture) fn publish_view_scale_config(

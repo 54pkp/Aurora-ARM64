@@ -17,7 +17,7 @@ use super::super::perf_hud_layout::{HudLocale, PerfOverlayLevel};
 use super::super::steam_skin::SpPalette;
 use super::super::steam_skin_panels::SteamSkinPalette;
 use super::super::system::armada_power::{
-    self, ArmadaPowerError, ArmadaPowerProfile, ArmadaPowerTelemetry, ArgvCommand,
+    self, ArmadaPowerError, ArmadaPowerProfile, ArmadaPowerTelemetry, ArgvCommand, GpuPolicyState,
 };
 use super::super::system::panel_refresh::{
     self, OdinRefreshRate, PanelRefreshError, PanelRefreshReceipt, PanelRefreshRequest,
@@ -1208,6 +1208,8 @@ impl Panel {
             self.saver.request_flush_async();
             self.last_app = normalized;
             self.refresh_observation_floor = Some(Instant::now());
+            self.panel_mode_pending = None;
+            self.panel_mode_sample = None;
             if self.store_ready() { trace_scope(&self.store, normalized, "observe_app", true, None); }
             self.armada_pending = None;
             self.armada_telemetry = None; // A's readback must not be displayed for B or Home.
@@ -1249,6 +1251,8 @@ impl Panel {
                 self.refresh_write_seq.fetch_add(1, Ordering::SeqCst);
                 self.refresh_apply_pending = None;
                 self.refresh_error = None;
+                self.panel_mode_pending = None;
+                self.panel_mode_sample = None;
                 #[cfg(target_os = "linux")]
                 self.armada_write_seq.fetch_add(1, Ordering::SeqCst);
             }
@@ -1893,7 +1897,7 @@ impl Panel {
                 && self.store.scope_applies_live(self.store.active_scope(active_app), Some(id))
                 && pre_launch_target(active_app, Some(id)).is_none())
                 && let Some((gpu, cpu)) = armada_power::tuning_results(f.app.state.steam_id, app, f.app.state.playing_revision) {
-                if !gpu { rows.note(t!("GPU clock setting not confirmed")); }
+                let _ = gpu; // GPU target receipts are shown separately beside the control.
                 if !cpu { rows.note(t!("CPU scheduler setting not confirmed")); }
             }
         }
@@ -1998,87 +2002,149 @@ impl Panel {
                 debug_assert_eq!(native_perf_route(NativePerfControl::Tdp, false), NativePerfRoute::Unwired);
                 super::qa_disabled_perf_toggle(rows, qa_id("perf-tdp-limit"),
                     icons::LIGHTNING, "TDP");
+                use super::super::steam_ui::qam::performance::{gpu_exact_notch, gpu_notch_target, gpu_hz_label};
                 let observed_gpu = gpu_sample(self.armada_telemetry.as_ref());
-                let gpu_route = native_perf_route(NativePerfControl::Gpu, observed_gpu.is_some());
-                if gpu_route == NativePerfRoute::ArmadaGamePolicy {
-                    let (_, observed) = observed_gpu.expect("route requires usable telemetry");
-                    let mut configured = profile.manual_gpu_clock_mhz;
-                    let original = configured;
+                let capability = self.armada_telemetry.as_ref().and_then(|t| t.gpu_capability.clone());
+                // A live read-only capability is still useful, but is not a
+                // write authorization. Never infer legal steps from a target.
+                let targets = capability.as_ref().and_then(|cap| cap.writable_targets());
+                let can_write = native_perf_route(NativePerfControl::Gpu, targets.is_some()) == NativePerfRoute::ArmadaGamePolicy;
+                let mut configured = profile.manual_gpu_clock_mhz;
+                let original = configured;
+                let running = f.app.state.playing.filter(|&id| id != 0);
+                let effective_owner = running.is_some_and(|id| self.store.active_scope(Some(id)) == self.store.active_scope(active_app));
+                #[cfg(target_os = "linux")]
+                let policy_state = if effective_owner {
+                    capability.as_ref().and_then(|cap| running.and_then(|app|
+                        armada_power::tuning_gpu_state(f.app.state.steam_id, app, f.app.state.playing_revision, &cap.generation)))
+                } else { None };
+                #[cfg(not(target_os = "linux"))]
+                let policy_state: Option<GpuPolicyState> = None;
+                // While pending no next choice may overtake a still-unknown
+                // write. Explicit removal only releases the preference; it
+                // cannot force the daemon to Auto or assume a rollback.
+                let pending_gpu = policy_state == Some(GpuPolicyState::Pending);
+                if can_write && !pending_gpu {
+                    let targets = targets.expect("writable requires explicit exact set");
                     if let Some(on) = qa_toggle(rows, step, qa_id("perf-manual-gpu"),
                         icons::SLIDERS, t!("Manual GPU clock"), configured.is_some()) {
-                        configured = on.then_some(observed.clamp(160, 1100));
-                        changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = configured);
+                        if !on { configured = None; }
+                        else if let Some((_, observed)) = observed_gpu.filter(|(_, mhz)| gpu_exact_notch(targets, *mhz).is_some()) {
+                            configured = Some(observed);
+                        } else {
+                            // No exact current legal target: require a fresh
+                            // explicit step below, not a closest/default write.
+                            rows.note(t!("Choose a supported GPU clock explicitly."));
+                        }
                     }
-                    if let Some(mhz) = configured
-                        && let Some(i) = qa_notch_slider(rows, step, "perf-gpu-mhz", icons::SLIDERS,
-                            t!("GPU clock"), &telemetry_quantity(mhz, "MHz"), 95,
-                            usize::from((mhz.clamp(160, 1100) - 160 + 5) / 10), None)
-                    {
-                        configured = Some(160 + i as u16 * 10);
-                        changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = configured);
+                    match configured.and_then(|mhz| gpu_exact_notch(targets, mhz)) {
+                        Some(index) if targets.len() > 1 => {
+                            let labels: Vec<String> = targets.iter().map(|v| telemetry_quantity(v, "MHz")).collect();
+                            let ticks: Vec<&str> = labels.iter().map(String::as_str).collect();
+                            let value = telemetry_quantity(targets[index], "MHz");
+                            if let Some(i) = qa_notch_slider(rows, step, "perf-gpu-mhz", icons::SLIDERS,
+                                t!("GPU clock target"), &value, targets.len(), index,
+                                (targets.len() <= 8).then_some(ticks.as_slice()))
+                                && let Some(next) = gpu_notch_target(targets, i)
+                            { configured = Some(next); }
+                        }
+                        Some(index) => rows.note(t!("Only one supported target: {value}", value = telemetry_quantity(targets[index], "MHz"))),
+                        None => {
+                            if let Some(old) = configured {
+                                rows.note(t!("Saved target {value} is not a currently authorized GPU step.", value = telemetry_quantity(old, "MHz")));
+                            }
+                            // Invalid old candidate remains intact until an
+                            // explicit fresh edit. No forged slider index.
+                            let delta = qa_choice(rows, step, qa_id("perf-gpu-select-supported"), icons::SLIDERS,
+                                t!("Select supported GPU clock"), t!("Not selected"));
+                            if delta != 0 {
+                                configured = if delta < 0 { targets.last().copied() } else { targets.first().copied() };
+                            }
+                        }
                     }
-                    let effective_owner = f.app.state.playing.filter(|&id| id != 0)
-                        .is_some_and(|id| self.store.active_scope(Some(id)) == self.store.active_scope(active_app));
                     #[cfg(target_os = "linux")]
                     if !isolated && effective_owner
-                        && let Some((true, current)) = observed_gpu
-                        && let Some(want) = configured.filter(|want| *want != current)
-                        && let Some(app) = f.app.state.playing
+                        && let (Some(capability), Some((true, current)), Some(want), Some(app)) =
+                            (capability.as_ref(), observed_gpu, configured, running)
+                        && original == configured && want != current
                         && qa_button(rows, qa_id("perf-manual-gpu-takeover"), icons::SLIDERS,
                             t!("Take over existing manual GPU clock"), "", false)
                         && rows.active
-                        && armada_power::authorize_manual_takeover(f.app.state.steam_id, app, f.app.state.playing_revision, current, want)
+                        && armada_power::authorize_manual_takeover(f.app.state.steam_id, app, f.app.state.playing_revision, current, want, capability)
                     {
                         self.armada_checked = None;
                         self.armada_pending = None;
                     }
-                    if original != configured {
-                        // Never let a poll initiated before this edit certify it.
-                        self.armada_pending = None;
-                        self.armada_checked = None;
-                        self.armada_telemetry = None;
-                        rows.ui.ctx().request_repaint();
-                    }
-                    if !effective_owner {
-                        rows.note(t!("Applies the next time this game starts."));
-                    } else if original != configured {
-                        rows.note(t!("Waiting for hardware confirmation"));
-                    } else if let Some(want) = configured {
-                        // A matching provider property is not an instantaneous
-                        // physical clock reading or proof of ownership.
-                        if !gpu_observed_matches(want, observed_gpu) {
-                            rows.note(t!("Hardware did not confirm the requested performance settings."));
-                        }
-                    } else {
-                        // None requests release of our lease, not Auto. A
-                        // previously manual baseline may be correctly restored.
-                        rows.note(t!("No game GPU clock override; system mode is independent."));
-                    }
-                } else if profile.manual_gpu_clock_mhz.is_some() {
-                    // Missing telemetry must not imprison an old opt-in.
-                    // Permit only removal: the independent writer restores
-                    // its original verified lease when it can safely do so.
+                    #[cfg(target_os = "linux")]
+                    if !isolated && effective_owner && original == configured
+                        && policy_state == Some(GpuPolicyState::Failed)
+                        && let (Some(capability), Some(app)) = (capability.as_ref(), running)
+                        && qa_button(rows, qa_id("perf-manual-gpu-retry"), icons::REFRESH, t!("Retry GPU clock"), "", false)
+                        && rows.active && armada_power::retry_gpu_target(f.app.state.steam_id, app, f.app.state.playing_revision, capability)
+                    { self.armada_checked = None; self.armada_pending = None; }
+                } else if configured.is_some() {
                     if qa_toggle(rows, step, qa_id("perf-manual-gpu"), icons::SLIDERS,
-                        t!("Manual GPU clock"), true) == Some(false) {
-                        changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = None);
-                        self.armada_pending = None;
-                        self.armada_checked = None;
-                    }
-                    rows.note(t!("GPU readback unavailable. You can remove the game override."));
-                    super::qa_disabled_perf_slider(rows, t!("GPU clock"), &["160 MHz", "1100 MHz"]);
+                        t!("Manual GPU clock"), true) == Some(false) { configured = None; }
+                    rows.note(t!("You can remove the saved GPU override; removal does not claim a hardware change."));
                 } else {
                     let id = qa_id("perf-manual-gpu");
                     let rect = super::steam_qam_field_rect(rows, 48.0);
+                    let reason = if pending_gpu { t!("Waiting for hardware confirmation") }
+                        else if capability.is_none() { t!("GPU capabilities not confirmed") }
+                        else { t!("GPU write authorization not confirmed") };
                     super::paint_steam_sp_toggle_row_with_reason(
                         &rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect().intersect(rows.clip)),
                         rect, id, icons::SLIDERS, t!("Manual GPU clock"),
-                        profile.manual_gpu_clock_mhz.is_some(), false, rows.s,
-                        &SteamSkinPalette::steam_deck_dark(), Some(t!("Unavailable")), rows.ui.opacity());
-                    if profile.manual_gpu_clock_mhz.is_some() {
-                        // Keep the paired range visible while telemetry is missing.
-                        // No active target, no stale frequency or forged success.
-                        super::qa_disabled_perf_slider(rows, t!("GPU clock"), &["160 MHz", "1100 MHz"]);
+                        false, false, rows.s, &SteamSkinPalette::steam_deck_dark(), Some(reason), rows.ui.opacity());
+                }
+                // Report exact available kernel OPPs as read-only facts,
+                // not a promise the managed service can set every value.
+                if let Some(capability) = &capability {
+                    rows.note(t!("Available GPU frequencies (device readback)"));
+                    for chunk in capability.available_hz.chunks(6) {
+                        rows.note(&chunk.iter().map(|hz| gpu_hz_label(*hz)).collect::<Vec<_>>().join(" · "));
                     }
+                    if let Some(hz) = capability.current_hz {
+                        rows.note(&t!("Measured GPU frequency: {value}", value = gpu_hz_label(hz)));
+                    } else { rows.note(t!("Measured GPU frequency unavailable")); }
+                    if !can_write { rows.note(t!("Managed GPU clock write authorization unavailable")); }
+                } else {
+                    rows.note(t!("GPU device frequencies not confirmed"));
+                }
+                if let Some((manual, target)) = observed_gpu {
+                    rows.note(&t!("Provider GPU target: {value}", value = telemetry_quantity(target, "MHz")));
+                    rows.note(if manual { t!("GPU: manual") } else { t!("GPU: auto") });
+                }
+                if let Some(mhz) = configured {
+                    rows.note(&t!("Saved GPU target: {value}", value = telemetry_quantity(mhz, "MHz")));
+                }
+                if original != configured {
+                    changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = configured);
+                    self.armada_pending = None;
+                    self.armada_checked = None;
+                    self.armada_telemetry = None;
+                    rows.ui.ctx().request_repaint();
+                }
+                if !effective_owner && configured.is_some() {
+                    rows.note(t!("Applies the next time this game starts, if authorized."));
+                } else if original != configured {
+                    rows.note(t!("Waiting for hardware confirmation"));
+                } else if pending_gpu {
+                    rows.note(t!("GPU clock request unresolved; no repeat write until confirmed."));
+                } else if configured.is_none() {
+                    rows.note(t!("No game GPU clock override; system mode is independent."));
+                } else if policy_state == Some(GpuPolicyState::ConfirmedTarget)
+                    && configured.is_some_and(|want| gpu_observed_matches(want, observed_gpu)) {
+                    rows.note(t!("GPU target confirmed; actual frequency may differ."));
+                } else {
+                    rows.note(match policy_state {
+                        Some(GpuPolicyState::NotLegal) => t!("Saved clock is not an authorized device step."),
+                        Some(GpuPolicyState::DeviceChanged) => t!("GPU device changed; old request retired."),
+                        Some(GpuPolicyState::ExternalChange) => t!("Existing GPU mode or target changed; review before taking over."),
+                        Some(GpuPolicyState::Failed) => t!("GPU request not sent or failed; retry explicitly."),
+                        Some(GpuPolicyState::AuthorizationUnknown) => t!("GPU write authorization not confirmed"),
+                        _ => t!("GPU target not confirmed"),
+                    });
                 }
             }
 
@@ -2314,7 +2380,10 @@ impl Panel {
                 if let Some(mode) = tel.gpu_manual {
                     parts.push(if mode { t!("GPU: manual") } else { t!("GPU: auto") }.to_owned());
                 }
-                if let Some(mhz) = tel.gpu_clock_mhz { parts.push(telemetry_quantity(mhz, "MHz")); }
+                if let Some(mhz) = tel.gpu_clock_mhz { parts.push(t!("Provider GPU target: {value}", value = telemetry_quantity(mhz, "MHz"))); }
+                if let Some(hz) = tel.gpu_capability.as_ref().and_then(|cap| cap.current_hz) {
+                    parts.push(t!("Measured GPU frequency: {value}", value = super::super::steam_ui::qam::performance::gpu_hz_label(hz)));
+                }
                 if let Some(lavd) = tel.cpu_lavd {
                     parts.push(scheduler_readout(lavd));
                 }
@@ -2895,8 +2964,7 @@ fn native_perf_route(control: NativePerfControl, gpu_sample_available: bool) -> 
     }
 }
 fn gpu_sample(tel: Option<&ArmadaPowerTelemetry>) -> Option<(bool, u16)> {
-    tel.and_then(|t| t.gpu_manual.zip(t.gpu_clock_mhz))
-        .filter(|(_, mhz)| (160..=1100).contains(mhz))
+    tel.and_then(|t| t.gpu_manual.zip(t.gpu_clock_mhz)).filter(|(_, mhz)| *mhz != 0)
 }
 fn gpu_observed_matches(desired: u16, observed: Option<(bool, u16)>) -> bool {
     // Only an explicit target has a comparable provider readback. Absence of

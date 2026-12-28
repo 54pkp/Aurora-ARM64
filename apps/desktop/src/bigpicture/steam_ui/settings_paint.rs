@@ -24,6 +24,28 @@ pub(crate) fn publish_native_text_scale(ctx: &egui::Context, pct: u8) {
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique(NATIVE_TEXT_SCALE_KEY), pct));
 }
 
+fn settings_text_preview_id() -> egui::Id {
+    egui::Id::unique("aurora-settings-text-preview-frame")
+}
+
+pub(crate) fn publish_settings_text_preview(ctx: &egui::Context, pct: Option<u8>) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        if let Some(pct) = pct {
+            d.insert_temp(settings_text_preview_id(), (frame, pct));
+        } else {
+            d.remove::<(u64, u8)>(settings_text_preview_id());
+        }
+    });
+}
+
+pub(crate) fn settings_text_scale_pct(ctx: &egui::Context) -> u8 {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<(u64, u8)>(settings_text_preview_id()))
+        .filter(|(at, _)| *at == frame)
+        .map_or_else(|| native_text_scale_pct(ctx), |(_, pct)| pct)
+}
+
 pub(crate) fn native_text_scale_pct(ctx: &egui::Context) -> u8 {
     ctx.data(|data| data.get_temp::<u8>(egui::Id::unique(NATIVE_TEXT_SCALE_KEY)))
         .unwrap_or(DEFAULT_UI_TEXT_SCALE_PCT)
@@ -584,7 +606,7 @@ pub(crate) fn launcher_category_content(
 pub(crate) fn launcher_category_galley(
     p: &Painter, label: &str, mut font: FontId, ink: Color32, width: f32, ink_scale: f32,
 ) -> std::sync::Arc<egui::Galley> {
-    let text_scale = text_scale_factor(native_text_scale_pct(p.ctx()));
+    let text_scale = text_scale_factor(settings_text_scale_pct(p.ctx()));
     font.size = 16.0 * ink_scale * text_scale;
     let mut job = LayoutJob::simple(label.to_owned(), font, ink, width.max(1.0));
     for section in &mut job.sections {
@@ -2109,4 +2131,16 @@ fn w11_native_text_metrics_consume_all_six_t_values_independent_of_decky_v() {
             }
         }
     }).textures_delta.clear();
+}
+
+#[cfg(test)]
+#[test]
+fn w14_settings_text_preview_does_not_publish_a_live_scale_or_survive_clearing() {
+    let ctx = egui::Context::default();
+    publish_native_text_scale(&ctx, 125);
+    publish_settings_text_preview(&ctx, Some(150));
+    assert_eq!(settings_text_scale_pct(&ctx), 150);
+    assert_eq!(native_text_scale_pct(&ctx), 125);
+    publish_settings_text_preview(&ctx, None);
+    assert_eq!(settings_text_scale_pct(&ctx), 125);
 }

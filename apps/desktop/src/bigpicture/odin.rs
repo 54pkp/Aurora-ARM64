@@ -1221,8 +1221,9 @@ impl Drawer {
             return true;
         }
         let Some([w, h]) = self.size else { return true };
-        let hud_now = root.level_hud.presentation_time(main.input(|i| i.time));
-        let show_hud = self.sheet.quick_access.is_none() && root.level_hud.alive(hud_now);
+        let root_now = main.input(|i| i.time);
+        let hud_now = root.level_hud.presentation_time(root_now);
+        let show_hud = root.level_hud.alive(hud_now);
         let drawer_skin = super::steam_skin_switch::ActiveSkin::SteamGameMode;
         let reduced = super::merged_decky_live_accessibility(
             &app.prefs, root.settings.ensure_accessibility_loaded()).0;
@@ -1302,6 +1303,7 @@ impl Drawer {
             let acc = root.settings.ensure_accessibility_loaded();
             super::merged_decky_live_accessibility(&app.prefs, acc)
         };
+        let view_multiplier = root.settings.loaded_view_scale_multiplier(app.prefs.bigpicture_scale);
         let mut out = ctx.run_ui(raw, |ui| {
             transitioned = false;
             qa_candidate = None;
@@ -1313,10 +1315,8 @@ impl Drawer {
                 f32::from(merged_scale_pct) / 100.0,
             );
             let _skin_frame_guard = super::SteamSkinFrameGuard::enter(bp.is_steam_skin());
-            if show_hud {
-                let theme = overlay_hud_theme(&app.prefs.theme, drawer_skin);
-                root.level_hud.paint_frame(ui.ctx(), &theme, hud_now, merged_rm, false, bp.is_steam_skin());
-            }
+            // Paint the level HUD only after the real active child below.
+            // Only its visible, target-matching slider can replace it.
             let critical_rect = critical.and_then(|secs| {
                 let (cancel, rect) = SteamApp::paint_critical_battery_banner(ui.ctx(), &app.prefs.theme, secs, battery_owner);
                 if cancel && app.cancel_critical_battery_countdown() { ui.ctx().request_repaint(); }
@@ -1327,9 +1327,11 @@ impl Drawer {
                 if let Some(qa) = &mut bp.quick_access {
                     qa.capture_receipt_text(ui.ctx(), None);
                 }
-                let s = bp.compute_scale(ui.ctx(), screen, app.prefs.bigpicture_scale);
+                let s = bp.compute_scale(ui.ctx(), screen, view_multiplier);
                 let editor_theme = super::steam_skin_switch::resolved_frame_theme(&app.prefs.theme, drawer_skin);
                 editor.frame(ui, screen, s, &editor_theme, now, &mut self.keys);
+                root.level_hud.paint_frame(ui.ctx(), &overlay_hud_theme(&app.prefs.theme, drawer_skin),
+                    hud_now, merged_rm, !show_hud, bp.is_steam_skin());
                 if qa_front && editor.qa_visible() && qa_state::LayerLabels::enabled(ui.ctx()) {
                     let keys = editor.qa_public_keys().then(|| (editor.qa_language(), editor.qa_preedit_len()));
                     qa_candidate = qa_state::drawer_frame(qa_state::DrawerView::Keyboard(editor.qa_trigger(), keys), bp, &app.state, ui.ctx());
@@ -1345,6 +1347,12 @@ impl Drawer {
                 root.drafts.cancel_confirmation();
                 std::mem::swap(&mut root.drafts, &mut bp.drafts);
                 bp.frame(app, ui, actions);
+                if show_hud {
+                    let hidden = root.level_hud.same_target_slider_visible(ui.ctx(),
+                        bp.quick_access.as_ref(), &bp.sys_status);
+                    root.level_hud.paint_frame(ui.ctx(), &overlay_hud_theme(&app.prefs.theme, drawer_skin),
+                        hud_now, merged_rm, hidden, bp.is_steam_skin());
+                }
                 bp.drafts.cancel_confirmation();
                 std::mem::swap(&mut root.drafts, &mut bp.drafts);
                 if let Some(before) = painted {
@@ -1421,7 +1429,11 @@ impl Drawer {
                 }
             }
             bp.sys_status = bp.system.snapshot(bp.quick_access.is_some(), Some(ui.ctx()));
-            let s = bp.compute_scale(ui.ctx(), screen, app.prefs.bigpicture_scale);
+            let s = bp.compute_scale(ui.ctx(), screen, view_multiplier);
+            // The native layout uses this actual scale. Consumption occurs
+            // only after its real QAM/Guide painter is done in this same pass.
+            let view = root.settings.cached_view_scale_preference(app.prefs.bigpicture_scale);
+            qa_state::record_render_readback(ui.ctx(), merged_scale_pct, view, s, s);
             let t = app.prefs.theme.clone();
             let mut frame = Frame {
                 app,
@@ -1491,11 +1503,14 @@ impl Drawer {
                         ui, screen, s, bp.device == Device::Keyboard, overlay_status.as_deref(),
                     );
                 }
+                let same_slider = root.level_hud.same_target_slider_visible(ui.ctx(),
+                    bp.quick_access.as_ref(), &bp.sys_status);
+                let hidden = !show_hud || same_slider;
+                let occupied = root.level_hud.publish_exclusion(ui.ctx(), hud_now, hidden, bp.is_steam_skin());
+                root.level_hud.paint_frame(ui.ctx(), &overlay_hud_theme(&app.prefs.theme, drawer_skin),
+                    hud_now, merged_rm, hidden, bp.is_steam_skin());
                 if app.overlay.ingame.is_none() && !app.toasts.is_empty() {
                     let notices: Vec<_> = visible_notices(&app.toasts, notice_now, direct_scanout_toast_suppressed()).collect();
-                    let occupied = if bp.quick_access.is_none() {
-                        root.level_hud.occupied_rect(screen, super::steam_skin_overlay::policy_toast_anchor(corner), hud_now)
-                    } else { None };
                     let footer = 56.0_f32.max(super::steam_ui::chrome::footer_height(screen, s));
                     paint_ingame_toasts_scoped(ui, screen, &notices, &app.prefs.theme,
                         app.prefs.hide_chat_previews, footer, corner, occupied, critical_rect, steam, merged_rm);
@@ -2134,10 +2149,9 @@ impl ToastOverlay {
         vp.monitor_size = Some(screen.size());
         vp.focused = Some(false);
         let t = &app.prefs.theme;
-        let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
-        let occupied = if hud_active { hud.occupied_rect(screen, anchor, hud_now) } else { None };
         let mut out = self.ctx.run_ui(raw, |ui| {
             let critical_rect = critical.and_then(|secs| SteamApp::paint_critical_battery_banner(ui.ctx(), t, secs, false).1);
+            let occupied = hud.publish_exclusion(ui.ctx(), hud_now, !hud_active, steam);
             if app.overlay.ingame.is_none() {
                 paint_ingame_toasts_scoped(ui, screen, &toasts, t, hide_chat, 0.0, corner, occupied, critical_rect, steam, reduced);
             }
@@ -2347,7 +2361,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         if bp.level_hud.needs_audio_refresh(now) {
             bp.sys_status = bp.system.snapshot(true, Some(main));
             bp.level_hud.observe(&bp.sys_status, now, qam);
-        } else if qam { bp.level_hud.clear(); }
+        }
     }
     let has_ingame_hud = game_levels && app.bigpicture.level_hud.alive(app.bigpicture.level_hud.presentation_time(main_now));
     let has_ingame_battery = game_levels && app.native_critical_battery_remaining().is_some();
@@ -3087,6 +3101,7 @@ fn paint_ingame_footer_hint_strip(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn paint_ingame_toasts(
     ui: &egui::Ui, screen: Rect, toasts: &[crate::app::Toast], t: &ui::Theme,
@@ -3097,6 +3112,7 @@ fn paint_ingame_toasts(
     paint_ingame_toasts_refs(ui, screen, &refs, t, hide_chat_previews, footer, corner, occupied);
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn paint_ingame_toasts_refs(
     ui: &egui::Ui, screen: Rect, toasts: &[(&crate::app::Toast,u32)], t: &ui::Theme,

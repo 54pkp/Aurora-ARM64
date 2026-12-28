@@ -853,7 +853,7 @@ mod row_renderer {
             // All 21+ SteamOS launcher categories lock to the single 1.42× ruler when
             // calibrated; uncalibrated/accessible/in-game and AuroraDefault retain legacy scale.
             let calibrated = steam_skin && launcher_page_scale.is_some();
-            let s = launcher_page_scale.unwrap_or(f.s);
+            let s = launcher_page_scale.or_else(|| display::recorded_settings_page_scale(ui.ctx())).unwrap_or(f.s);
             let section = bp.settings.section;
             let pos = bp.scroller("rows").pos;
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -882,7 +882,10 @@ mod row_renderer {
                     |style| 11.0 * style.unit,
                 )
             };
-            let field_label_font = if calibrated {
+            let text = if steam_skin {
+                settings_paint::text_scale_factor(settings_paint::settings_text_scale_pct(ui.ctx()))
+            } else { 1.0 };
+            let mut field_label_font = if calibrated {
                 w::font(16.0 * control_scale)
             } else {
                 gap_style.map_or_else(
@@ -890,7 +893,7 @@ mod row_renderer {
                     |style| w::font(30.0 * style.unit),
                 )
             };
-            let field_note_font = if calibrated {
+            let mut field_note_font = if calibrated {
                 w::font(12.0 * control_scale)
             } else {
                 w::font(gap_style.map_or(
@@ -898,6 +901,8 @@ mod row_renderer {
                     |style| (if gap1b_cards { 23.0 } else { 25.0 }) * style.unit,
                 ))
             };
+            field_label_font.size *= text;
+            field_note_font.size *= text;
             let field_height = |label_h: f32, note_h: f32, has_note: bool| -> f32 {
                 if calibrated || gap2 {
                     // Measured SteamOS `/zoo/fieldlayouts` fields: 64 CSS px (90.9px @ 1.42) for
@@ -2117,7 +2122,7 @@ mod categories {
                 LIBRARY => account::library_rows(bp, f, flags),
                 FRIENDS_CHAT => account::friends_chat_rows(flags),
                 SETTINGS_HOME => account::home_rows(bp, f, flags),
-                INTERFACE => account::interface_rows(bp, f, flags, steam_launcher),
+                INTERFACE => account::interface_rows(bp, f, ctx, flags, steam_launcher),
                 CLOUD_READOUT => cloud_readout::rows(flags.cloud, f.app.prefs.bp_manage_screenshots_after_game),
                 REMOTE_READOUT => gap1a::remote_rows(),
                 FAMILY_READOUT => security::family_readout_rows(bp, f, ctx),
@@ -2130,7 +2135,7 @@ mod categories {
                 #[cfg(target_os = "linux")]
                 COMPATIBILITY => notifications::compatibility_rows(bp),
                 SYSTEM => system::system_rows(bp, f, ctx, steam_skin, _gap2_system),
-                ACCESSIBILITY => accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, steam_skin),
+                ACCESSIBILITY => accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, steam_skin, steam_skin.then_some(ctx)),
                 DISPLAY => display::display_rows(bp, f, ctx, steam_skin),
                 AUDIO => system::audio_rows(bp, f, ctx),
                 BLUETOOTH => system::bluetooth_rows(bp, f, ctx),
@@ -2339,11 +2344,17 @@ mod categories {
                     list_rows.insert(layout, help);
                 }
             }
+            if !account::desktop_settings_available(bp, f) {
+                // Native storage, account and settings continue to work; only
+                // secondary routes that would leave this shell are filtered.
+                list_rows.retain(|row| !matches!(row, Row::Button { key, .. }
+                    if matches!(key.as_str(), "gen-desktop" | "storage-desktop")));
+            }
             if bp.in_game() {
                 for row in &mut list_rows {
                     let label = match row {
                         Row::Button { key, label, .. }
-                            if matches!(key.as_str(), "ctrl-advanced" | "gen-desktop" | "storage-desktop" | "acct-signout") => label,
+                            if matches!(key.as_str(), "ctrl-advanced" | "acct-signout") => label,
                         Row::Toggle { key, label, .. } if key == "gen-fullscreen" => label,
                         _ => continue,
                     };
@@ -2608,18 +2619,41 @@ mod columns {
     impl SettingsPageLayout {
         pub(in crate::bigpicture::settings) fn draw_columns(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, steam_skin: bool, s: f32) -> f32 {
             let steam_launcher = !bp.in_game();
-            let screen = ui.ctx().content_rect();
-            let ppp = ui.ctx().pixels_per_point();
-            let standard = steam_skin && steam_launcher && settings_reference_accessible(bp, ui);
+            let ctx = ui.ctx();
+            let screen = ctx.content_rect();
+            let ppp = ctx.pixels_per_point();
+            let section = bp.settings.section;
+            let scale_section = matches!(section, DISPLAY | ACCESSIBILITY | INTERFACE);
+            // The existing Back action gives focus to the rail. That retires a
+            // preview as does leaving Settings, changing section or losing focus.
+            let in_body = bp.focus.current.or(bp.settings.last_focus)
+                .is_some_and(|id| !crate::bigpicture::is_bar_id(id) && !(0..=VOICE_READOUT).any(|i| id == nav_id(i)));
+            let preview = display::refresh_scale_preview(ctx, section,
+                steam_skin && scale_section && in_body && crate::bigpicture::handoff::focused(ctx));
+            let text_preview = preview.and_then(|draft| draft.text()).map(|(_, next)| next);
+            super::settings_paint::publish_settings_text_preview(ctx, text_preview);
+            let legacy = f.app.prefs.bigpicture_scale;
+            let saved_view = bp.settings.loaded_view_scale_multiplier(legacy);
+            let user_view = preview.and_then(|draft| draft.view())
+                .map_or(saved_view, |(_, next)| next.effective_multiplier());
+            // Use the real responsive computation. Preview remains in this
+            // Settings renderer and never updates Prefs, QAM or other pages.
+            let s = if scale_section && (user_view - legacy).abs() > f32::EPSILON {
+                bp.compute_scale(ctx, screen, user_view)
+            } else { s };
+            let standard = steam_skin && steam_launcher && settings_reference_accessible(bp, ui)
+                && text_preview.is_none_or(|pct| pct == 100)
+                && (!scale_section || (user_view - 1.0).abs() <= f32::EPSILON);
             let reference = gap1a::Reference::detect(
                 screen, f.view, s, ppp, standard && bp.is_steam_skin(), || true);
             // The native Steam launcher shell owns its scale even when an
             // optional page-body reference is not available on this frame.
             let shell = standard.then(|| super::settings_paint::launcher_shell_metrics(
-                screen, f.view, s, ppp, f.app.prefs.bigpicture_scale,
+                screen, f.view, s, ppp, user_view,
                 steam_settings_reference_scale(1.0))).flatten();
             let frame_scale = s;
             let s = shell.map_or(s, |m| m.page_scale);
+            display::record_settings_page_scale(ctx, s, steam_settings_control_scale(s, steam_skin && steam_launcher) * ppp);
             let body_view = shell.map_or(f.view, |m| {
                 super::settings_paint::calibrated_launcher_view(screen, f.view, frame_scale, m.rail_scale)
             });
@@ -2799,6 +2833,11 @@ mod columns {
                 gap1a::rail::draw(bp, ui, f, steam_layout, body_top, &list, semantic_rows, skin_overlay);
 
             // Read section *after* processing the rail hit, so drawing and input agree on the same frame.
+            if bp.settings.section != section {
+                display::refresh_scale_preview(ctx, bp.settings.section, false);
+                super::settings_paint::publish_settings_text_preview(ctx, None);
+                if preview.is_some() { ctx.request_repaint(); }
+            }
             let calibrated_launcher = shell.is_some();
             let body_control_scale = steam_settings_control_scale(s, steam_skin && steam_launcher);
             let body_reference = reference.map(|r| {

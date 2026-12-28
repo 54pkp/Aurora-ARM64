@@ -168,42 +168,55 @@ pub(super) fn ensure_library_product_row(rows: &mut Vec<Row>) {
     }
 }
 
+/// The same stored ViewScalePreference and confirmed writer serve QAM,
+/// Display and Interface. Settings can preview locally before asking to save.
+pub(super) fn view_scale_row(bp: &BigPicture, f: &Frame, scope: Option<&egui::Context>) -> Row {
+    use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
+    let observed = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
+    let shown = scope.and_then(|ctx| display::scale_preview(ctx, bp.settings.section))
+        .and_then(|draft| draft.view()).map(|(_, candidate)| candidate).or(observed);
+    let bp_scale = shown.map_or(DEFAULT_BP_SCALE, ViewScalePreference::manual_restore_value);
+    let is_auto = shown.is_some_and(ViewScalePreference::is_auto);
+    let size_idx = nearest_f32_index(&SIZES, bp_scale);
+    let note = if is_auto {
+        display::auto_view_scale_status(scope.and_then(display::rendered_settings_scale), bp_scale)
+    } else {
+        t!("Scales the launcher layout without changing the accessibility text size.").to_owned()
+    };
+    if observed.is_none() || f.app.demo || f.app.exiting {
+        return Row::Info { label: t!("Interface size").into(), value: t!("Unavailable").into() };
+    }
+    let preview = scope.is_some();
+    choice(
+        "gen-scale", t!("Interface size"), &note,
+        if is_auto { t!("Automatic").into() } else { format!("{}%", (bp_scale * 100.0).round() as u32) },
+        size_idx == 0 && !is_auto, size_idx + 1 >= SIZES.len() && !is_auto,
+        menu_step(SIZES.map(|size| format!("{}%", (size * 100.0).round() as u32)),
+            (!is_auto).then(|| SIZES.iter().position(|size| *size == bp_scale)).flatten(),
+            move |bp, f, ctx, change| {
+                let Some(expected) = observed else { return; };
+                let Some(current) = shown else { return; };
+                let manual = match change {
+                    ChoiceChange::Step(delta) => step_bp_scale(bp_scale, delta),
+                    ChoiceChange::Pick(i) => match SIZES.get(i) { Some(&scale) => scale, None => return },
+                };
+                if let Some(next) = current.request_manual(manual) {
+                    if preview {
+                        display::stage_view_scale(bp, f, ctx, expected, next);
+                    } else {
+                        crate::bigpicture::quick_access::apply_view_scale_preference(bp, f, ctx, expected, next);
+                    }
+                }
+            }),
+    )
+}
+
 /// Shared host rows: no new preference names, backend or duplicated mutation.
 pub(super) fn local_interface_rows(bp: &BigPicture, f: &Frame, saved_scroll_speed: f32, smooth_scroll: bool) -> [Row; 6] {
-    use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
-    let scale_pref = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
-    let is_auto = scale_pref.is_some_and(ViewScalePreference::is_auto);
-    let bp_scale = clamp_bp_scale(match scale_pref {
-        Some(ViewScalePreference::Auto { restore }) => restore,
-        Some(ViewScalePreference::Manual(value)) => value,
-        None => f.app.prefs.bigpicture_scale,
-    });
-    let size_idx = nearest_f32_index(&SIZES, bp_scale);
     let scroll_speed = clamp_scroll_speed(saved_scroll_speed);
     let scroll_idx = nearest_f32_index(&SCROLL_SPEEDS, scroll_speed);
     [
-        choice(
-            "gen-scale",
-            t!("Interface size"),
-            t!("Scales Big Picture text and tiles for your TV or handheld screen."),
-            if is_auto { t!("Automatic").into() } else { format!("{}%", (bp_scale * 100.0).round() as u32) },
-            size_idx == 0 && !is_auto,
-            size_idx + 1 >= SIZES.len() && !is_auto,
-            menu_step(
-                SIZES.map(|size| format!("{}%", (size * 100.0).round() as u32)),
-                (!is_auto).then(|| SIZES.iter().position(|size| *size == bp_scale)).flatten(),
-                move |bp, f, ctx, change| {
-                    let Some(expected) = scale_pref else { return; };
-                    let manual = match change {
-                        ChoiceChange::Step(delta) => step_bp_scale(bp_scale, delta),
-                        ChoiceChange::Pick(i) => SIZES[i],
-                    };
-                    if let Some(next) = expected.request_manual(manual) {
-                        crate::bigpicture::quick_access::apply_view_scale_preference(bp, f, ctx, expected, next);
-                    }
-                },
-            ),
-        ),
+        view_scale_row(bp, f, None),
         toggle(
             "gen-instant-menus",
             t!("Instant menus"),
@@ -338,13 +351,15 @@ pub(super) fn home_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> 
     ]
 }
 
-pub(super) fn interface_rows(bp: &BigPicture, f: &Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
-    interface_rows_for_surface(
-        local_interface_rows(bp, f, flags.scroll_speed, flags.smooth_scroll),
-        steam_launcher,
-        client::STANDALONE_ARM,
-        || startup_big_picture_row(bp, f),
-    )
+pub(super) fn interface_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
+    let mut rows = local_interface_rows(bp, f, flags.scroll_speed, flags.smooth_scroll);
+    if steam_launcher { rows[0] = view_scale_row(bp, f, Some(ctx)); }
+    let mut rows = interface_rows_for_surface(rows, steam_launcher, client::STANDALONE_ARM || f.app.demo,
+        || startup_big_picture_row(bp, f));
+    if let Some(index) = rows.iter().position(|row| matches!(row, Row::Choice {key, ..} if key == "gen-scale")) {
+        rows.splice(index + 1..index + 1, display::scale_preview_actions(bp, ctx));
+    }
+    rows
 }
 
 fn interface_rows_for_surface(
@@ -813,38 +828,44 @@ fn startup_big_picture_row(bp: &BigPicture, f: &Frame) -> Row {
 pub(super) fn general_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> Vec<Row> {
     let [scale, animations, navigation_sounds, language, scroll_speed, smooth_scrolling] =
         local_interface_rows(bp, f, flags.scroll_speed, flags.smooth_scroll);
-    vec![
-        scale,
-        animations,
-        navigation_sounds,
-        toggle(
+    let mut rows = vec![scale, animations, navigation_sounds];
+    if desktop_settings_available(bp, f) {
+        rows.push(toggle(
             "gen-fullscreen",
             t!("Fullscreen"),
             t!("Press F11 to switch at any time in Big Picture."),
             !bp.is_windowed(),
             act(|bp, _, ctx| bp.toggle_fullscreen(ctx)),
-        ),
-        startup_big_picture_row(bp, f),
-        language,
-        scroll_speed,
-        smooth_scrolling,
-        toggle(
+        ));
+        rows.push(startup_big_picture_row(bp, f));
+    }
+    rows.extend([language, scroll_speed, smooth_scrolling, toggle(
             "gen-auto-offline",
             t!("Start offline when Steam is unreachable"),
             t!("Automatically fall back to cached offline mode if no network is available."),
             f.app.prefs.auto_offline,
             act(|_, f, _| f.app.prefs.auto_offline = !f.app.prefs.auto_offline),
-        ),
-        Row::Button {
+        )]);
+    if desktop_settings_available(bp, f) {
+        rows.push(Row::Button {
             key: "gen-desktop".into(),
             icon: icons::GEAR,
             label: t!("All settings (leaves Big Picture)").to_string(),
             danger: false,
             checked: false,
             act: act(|bp, f, ctx| {
-                bp.leave(ctx);
-                f.actions.push(Action::Navigate { page: "settings".into(), arg: None });
+                if desktop_settings_available(bp, f) {
+                    bp.leave(ctx);
+                    f.actions.push(Action::Navigate { page: "settings".into(), arg: None });
+                }
             }),
-        },
-    ]
+        });
+    }
+    rows
+}
+
+pub(super) fn desktop_settings_available(bp: &BigPicture, f: &Frame) -> bool {
+    // The host behind a standalone/overlay launcher cannot navigate to desktop
+    // settings even when a button with that key exists in an older row supplier.
+    !client::STANDALONE_ARM && !bp.in_game() && !f.app.demo && !f.app.exiting
 }

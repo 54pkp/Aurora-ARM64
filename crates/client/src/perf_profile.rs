@@ -340,7 +340,10 @@ pub struct PerformanceProfile {
 impl PerformanceProfile {
     pub fn sanitize(&mut self) {
         self.sharpness = clamp_sharpness(self.sharpness);
-        self.manual_gpu_clock_mhz = self.manual_gpu_clock_mhz.filter(|mhz| (160..=1100).contains(mhz));
+        // Stored values are intent, not evidence of a current GPU OPP or
+        // authorization. Preserve nonzero legacy choices verbatim until the
+        // current managed device confirms an exact legal step.
+        self.manual_gpu_clock_mhz = self.manual_gpu_clock_mhz.filter(|mhz| *mhz != 0);
     }
 }
 
@@ -2093,8 +2096,10 @@ mod tests {
         let mut p: PerformanceProfile = serde_json::from_str("{}").unwrap();
         assert_eq!((p.manual_gpu_clock_mhz, p.cpu_lavd), (None, None));
         p.manual_gpu_clock_mhz = Some(1101); p.sanitize();
+        assert_eq!(p.manual_gpu_clock_mhz, Some(1101)); // preserve old candidate; runtime authority decides
+        p.manual_gpu_clock_mhz = Some(0); p.sanitize();
         assert_eq!(p.manual_gpu_clock_mhz, None);
-        p.manual_gpu_clock_mhz = Some(1100); p.cpu_lavd = Some(true);
+        p.manual_gpu_clock_mhz = Some(1150); p.cpu_lavd = Some(true);
         assert_eq!(serde_json::from_str::<PerformanceProfile>(&serde_json::to_string(&p).unwrap()).unwrap(), p);
     }
 

@@ -270,6 +270,45 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Verify and configure FFmpeg 8.1.4 SDK for native codec
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive=ffmpeg-8.1.4.tar.xz
+          curl --fail --show-error --location --proto '=https' --tlsv1.2 \
+            https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz -o "$archive"
+          echo "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac  $archive" | sha256sum --check --strict
+          tar -xJf "$archive"
+          sdk="$RUNNER_TEMP/ffmpeg-8.1.4"
+          runtime="$RUNNER_TEMP/ffmpeg-8.1.4-fixture"
+          cd "$sdk"
+          ./configure --prefix="$runtime" --disable-everything --disable-programs \
+            --disable-doc --disable-network --disable-autodetect --disable-avdevice \
+            --disable-avformat --disable-avfilter --disable-static --enable-shared \
+            --enable-decoder=h264,aac --enable-encoder=aac
+          # Build isolated libraries from the same verified source to exercise
+          # real, original synthetic RGBA and silence; never ship these libs.
+          make -j2
+          make install
+          test -f "$sdk/libavutil/avconfig.h"
+          test -f "$runtime/lib/libavcodec.so.62"
+          printf 'AURORA_FFMPEG_SDK=%s\n' "$sdk" >> "$GITHUB_ENV"
+          printf 'AURORA_CODEC_FIXTURE_ROOT=%s\n' "$runtime" >> "$GITHUB_ENV"
+      - name: Require native codec real synthetic H264 and AAC tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Test-only compiler selection. Production build below uses only
+          # /usr/lib64 and must NOT inherit this variable or fixture rpath.
+          export AURORA_CODEC_TEST_LIBDIR="$AURORA_CODEC_FIXTURE_ROOT/lib"
+          export LD_LIBRARY_PATH="$AURORA_CODEC_TEST_LIBDIR"
+          logfile="$RUNNER_TEMP/aurora-local-codec.log"
+          cargo test --release --locked -p video --lib -- local_codec::tests:: --test-threads=1 | tee "$logfile"
+          grep -Fxq 'test local_codec::tests::local_codec_input_output_limits ... ok' "$logfile"
+          grep -Fxq 'test local_codec::tests::real::real_h264_synthetic_rgba_pts_and_flush ... ok' "$logfile"
+          grep -Fxq 'test local_codec::tests::real::real_aac_silent_pcm_pts_and_flush ... ok' "$logfile"
+          grep -Fq 'test result: ok. 3 passed; 0 failed; 0 ignored;' "$logfile"
       - name: Compile Aurora and Linux helpers
         run: cargo build --release --locked -p aurora -p vk_overlay -p html_shim -p html_helper
       - name: Compile odin-standalone Linux ARM64 steamclient.so

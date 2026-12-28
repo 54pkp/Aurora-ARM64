@@ -897,6 +897,8 @@ pub(crate) struct PanelRefreshStore {
 
 static PANEL_REFRESH_STORE: OnceLock<Mutex<PanelRefreshStore>> = OnceLock::new();
 static REFRESH_APPLY_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(target_os = "linux")]
+static ACTIVE_REFRESH_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn open_unique_temp(dir: &Path, base_name: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1439,13 +1441,13 @@ impl PanelRefreshStore {
     /// changes (e.g. restoring baseline `120 Hz` when a `60 Hz`-overridden game exits).
     #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn observe_active_game(&mut self, active_app: Option<u32>) -> Option<OdinRefreshRate> {
-        if self.last_active_app == active_app {
-            return None;
-        }
-        let prev = self.effective_rate(self.last_active_app);
+        let active_app = active_app.filter(|&id| id != 0);
+        if self.last_active_app == active_app { return None; }
         self.last_active_app = active_app;
-        let next = self.effective_rate(active_app);
-        (prev != next).then_some(next)
+        // Even equal saved targets do not prove the physical mode after a
+        // failed, pending or superseded previous game's switch. Every new
+        // context reconciles the current effective target under the writer lock.
+        Some(self.effective_rate(active_app))
     }
 }
 
@@ -1475,9 +1477,12 @@ pub(crate) fn reconcile_active_game_refresh_background(active_app: Option<u32>) 
     }
     let transition = PanelRefreshStore::global().lock().ok().and_then(|mut store| {
         let from = store.last_active_app;
-        store.observe_active_game(active_app).map(|rate| (from, rate))
+        store.observe_active_game(active_app).map(|rate| {
+            let generation = ACTIVE_REFRESH_GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            (from, rate, generation)
+        })
     });
-    if let Some((from, expected)) = transition {
+    if let Some((from, expected, generation)) = transition {
         tracing::info!(
             from_app = ?from,
             to_app = ?active_app,
@@ -1487,27 +1492,32 @@ pub(crate) fn reconcile_active_game_refresh_background(active_app: Option<u32>) 
         if let Err(err) = std::thread::Builder::new()
             .name("aurora-panel-refresh".to_owned())
             .spawn(move || {
-                // Serialize mode changes with manual QAM switches. Drop a superseded
-                // event rather than writing it after another game has been selected.
+                // Serialize with manual QAM switches. Every context gets its
+                // own generation, including equal targets and no override.
                 let _writer = REFRESH_APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let active_app = active_app.filter(|&id| id != 0);
+                let current = || ACTIVE_REFRESH_GENERATION.load(Ordering::Acquire) == generation
+                    && Some(client::pads::active_game_app_id()).filter(|id| *id != 0) == active_app;
+                if !current() { return; }
                 let rate = {
-                    let store = PanelRefreshStore::global()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    // A -> B -> C can leave B and C with equal rates and only
-                    // one queued worker. Always converge on C in that case.
-                    store.effective_rate(store.last_active_app)
+                    let store = PanelRefreshStore::global().lock().unwrap_or_else(|e| e.into_inner());
+                    if store.last_active_app != active_app { return; }
+                    store.effective_rate(active_app)
                 };
                 let Some(endpoint) = BoundRefresh::open() else { return; };
                 let Some(previous) = endpoint.probe() else {
                     tracing::warn!("panel refresh skipped: DSI-1 mode unavailable");
                     return;
                 };
-                let still_current = PanelRefreshStore::global().lock().is_ok_and(|store|
-                    store.effective_rate(store.last_active_app) == rate
-                        && store.last_active_app == Some(client::pads::active_game_app_id()).filter(|id| *id != 0));
-                if !still_current { return; }
-                match switch_refresh(previous, rate, &mut |next| endpoint.apply(next), &mut || endpoint.probe()) {
+                let still_current = || current() && PanelRefreshStore::global().lock().is_ok_and(|store|
+                    store.effective_rate(store.last_active_app) == rate && store.last_active_app == active_app);
+                if !still_current() { return; }
+                // Also guard a possible rollback; an old job cannot send
+                // a second setter after a newer launch context took ownership.
+                match switch_refresh(previous, rate, &mut |next| {
+                    if !still_current() { return Err("refresh context superseded"); }
+                    endpoint.apply(next)
+                }, &mut || endpoint.probe()) {
                     Ok(_) => tracing::info!(target_hz = rate.as_hz(), "panel refresh confirmed"),
                     Err(err) => tracing::warn!(%err, "panel refresh failed"),
                 }
@@ -1777,6 +1787,7 @@ mod w21_refresh_tests {
         store.set_game_override(24, OdinRefreshRate::Hz60).unwrap();
         assert_eq!(store.observe_active_game(Some(24)), Some(OdinRefreshRate::Hz60));
         assert_eq!(store.observe_active_game(Some(25)), Some(OdinRefreshRate::Hz120));
+        assert_eq!(store.observe_active_game(None), Some(OdinRefreshRate::Hz120));
         assert_eq!(store.observe_active_game(None), None);
         assert_eq!(store.current_target_rate(), OdinRefreshRate::Hz120);
         // Do not synthesize custom modes missing from the calibrated panel contract.

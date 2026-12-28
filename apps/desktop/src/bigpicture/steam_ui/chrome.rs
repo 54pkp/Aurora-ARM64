@@ -147,19 +147,123 @@ fn re5_left(page: &Page, group: SteamHeaderGroup, signed_in: bool, browser: bool
     Re5Left::Icon
 }
 
-/// Read an existing warm inventory at low frequency instead of turning a header repaint
-/// into continuous SDL inspection. A missing percentage or a wired pad is not an alert.
-fn re5_controller_alert(ctx: &egui::Context) -> bool {
-    use std::time::{Duration,Instant};
-    let id = Id::unique("re5-header-controller-charge");
-    if let Some((_,low)) = ctx.data(|d| d.get_temp::<(Instant,bool)>(id))
-        .filter(|(when,_)| when.elapsed() < Duration::from_secs(30)) {
-        return low;
+// A passive readback belongs to the actual controller instance and transport,
+// not the number of attached devices. Logic owns the subscription; paint reads
+// just its published bool. The existing native reader supplies the observations.
+#[derive(Default)]
+struct PadAlertCache {
+    identities: Vec<(String, client::pads::ConnectionKind)>,
+    measured_at: Option<std::time::Instant>,
+    published_at: Option<std::time::Instant>,
+    low: bool,
+}
+impl PadAlertCache {
+    fn observe(&mut self, sample: &client::pads::DetectionSnapshot, now: std::time::Instant) -> bool {
+        use client::pads::ConnectionKind;
+        let mut identities: Vec<_> = sample.controllers.iter()
+            .map(|p| (p.id.clone(), p.connection)).collect();
+        identities.sort_by(|a,b| a.0.cmp(&b.0));
+        let complete = identities.iter().all(|(id, _)| !id.is_empty())
+            && identities.windows(2).all(|w| w[0].0 != w[1].0)
+            && sample.note.is_none();
+        let changed = self.identities != identities;
+        let low = complete && sample.controllers.iter().any(|pad|
+            pad.connection == ConnectionKind::Wireless
+            && pad.battery_percent.is_some_and(|pct| pct <= 15));
+        // A missing/removed/reclassified low source invalidates immediately.
+        // A new sample can establish an alert on a changed inventory or cadence,
+        // but no old bool crosses that boundary.
+        let due = self.measured_at.is_none_or(|at| now.saturating_duration_since(at) >= std::time::Duration::from_secs(30));
+        if changed || due || !complete || (self.low && !low) {
+            self.identities = identities;
+            self.measured_at = Some(now);
+            self.low = low;
+        }
+        self.low
     }
-    let low = client::connected_pad_summary().total > 0 && client::poll_controllers().controllers.iter().any(|pad|
-        pad.connection == client::pads::ConnectionKind::Wireless && pad.battery_percent.is_some_and(|pct| pct <= 15));
-    ctx.data_mut(|d| d.insert_temp(id,(Instant::now(),low)));
-    low
+}
+
+fn controller_alert_key() -> Id { Id::unique("w14-header-controller-charge") }
+
+pub(crate) struct HeaderControllerObserver {
+    _guard: Box<dyn Send+Sync>,
+    cache: std::sync::Arc<std::sync::Mutex<Option<PadAlertCache>>>,
+}
+impl Drop for HeaderControllerObserver {
+    fn drop(&mut self) {
+        // Retire publication before the caller clears its UI cache. Even a
+        // reader callback already copied out of the passive bus cannot republish.
+        *self.cache.lock().unwrap_or_else(|e|e.into_inner())=None;
+    }
+}
+pub(crate) fn observe_header_controller_alert(ctx: &egui::Context) -> HeaderControllerObserver {
+    let ctx = ctx.clone();
+    let cache=std::sync::Arc::new(std::sync::Mutex::new(Some(PadAlertCache::default())));
+    let callback_cache=cache.clone();
+    let guard=client::pads::DetectionSnapshot::observe_inputs(move |sample| {
+        let mut lock=callback_cache.lock().unwrap_or_else(|e|e.into_inner());
+        let Some(cache)=lock.as_mut() else { return; };
+        let now=std::time::Instant::now();
+        let before=cache.low;
+        let low=cache.observe(sample,now);
+        let changed=before!=low||cache.published_at.is_none();
+        if changed || cache.published_at.is_none_or(|t|now.saturating_duration_since(t)>=std::time::Duration::from_secs(1)) {
+            cache.published_at=Some(now);
+            ctx.data_mut(|d|d.insert_temp(controller_alert_key(),(now,low)));
+            if changed { ctx.request_repaint_of(egui::ViewportId::ROOT); }
+        }
+    });
+    HeaderControllerObserver{_guard:Box::new(guard),cache}
+}
+
+pub(crate) fn clear_header_controller_alert(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<(std::time::Instant,bool)>(controller_alert_key()));
+}
+
+fn re5_controller_alert(ctx: &egui::Context) -> bool {
+    let Some((at,true))=ctx.data(|d|d.get_temp::<(std::time::Instant,bool)>(controller_alert_key())) else { return false; };
+    let remain=std::time::Duration::from_secs(3).saturating_sub(at.elapsed());
+    if remain.is_zero() { return false; }
+    ctx.request_repaint_after(remain);
+    true
+}
+
+fn steam_connection_label(state: &client::State) -> Option<&'static str> {
+    match state.link {
+        client::Link::Offline => Some(t!("Steam offline")),
+        client::Link::Reconnecting { .. } => Some(t!("Reconnecting…")),
+        client::Link::Online => None,
+    }
+}
+
+// Never paint a disconnected avatar as online just because a cached Persona
+// survived a transport loss. Steam link and presence are separate facts.
+fn connected_presence(link: client::Link, presence: UserPresence) -> UserPresence {
+    if link == client::Link::Online { presence } else { UserPresence::Offline }
+}
+
+fn paint_steam_connection(p: &Painter, layout: &TopBarLayout, text: &str) {
+    let Some(cells) = layout.live else { return; };
+    let bar = layout.bar_rect.intersect(p.clip_rect());
+    let left = if layout.search_rect.is_positive() { layout.search_rect.right() } else { bar.left() };
+    let right = [cells.controller,layout.download_rect,cells.settings,cells.support,
+        layout.bell_rect.is_positive().then_some(layout.bell_rect),cells.chat,
+        layout.recording_rect,cells.party,layout.bt_rect,Some(layout.wifi_rect),
+        layout.battery_rect,Some(layout.clock_rect),Some(layout.avatar_rect)]
+        .into_iter().flatten().filter(|r| r.is_positive()).map(|r| r.left())
+        .fold(bar.right(),f32::min);
+    let s = layout.status_unit;
+    let gap = Rect::from_min_max(pos2(left+5.0*s,bar.top()),pos2(right-5.0*s,bar.bottom()));
+    if !gap.is_positive() { return; }
+    let font = w::font(18.0*s);
+    let g = p.layout_no_wrap(text.to_owned(),font.clone(),SpPalette::HIGH_EMPHASIS);
+    let size = g.size()+vec2(10.0*s,4.0*s);
+    if size.x <= gap.width() && size.y <= gap.height() {
+        let r=Rect::from_center_size(pos2(gap.right()-size.x*0.5,gap.center().y),size);
+        let p=p.with_clip_rect(gap);
+        p.rect_filled(r,primitives::corner_radius(4.0*s),Color32::from_rgb(65,54,34));
+        p.text(r.center(),Align2::CENTER_CENTER,text,font,SpPalette::HIGH_EMPHASIS);
+    }
 }
 
 #[cfg(test)]
@@ -593,23 +697,111 @@ fn footer_cover_owns_input(bp: &BigPicture, ctx: &egui::Context) -> bool {
 }
 
 fn publish_footer_footprint(bp: &BigPicture, ui: &Ui, bar: Rect, text_factor: f32) {
+    let focus=if let Some(gear)=&bp.game_gear_menu { &gear.focus }
+        else if let Some(drawer)=&bp.library_filter_drawer { &drawer.focus }
+        else if let Some(menu)=&bp.menu { menu.focus() }
+        else { &bp.focus };
     crate::shell::set_steam_chrome_footprint(
         ui.ctx(),
         bar.intersect(ui.clip_rect()),
         text_factor,
-        bp.focus.focused().map(|(r, _)| r),
+        focus.focused().map(|(r, _)| r),
         bp.osk_open() || bp.guide_chord_sheet || bp.is_lock_screen_active(),
     );
 }
 
 /// Invalidate a held pointer even if the next foreground's slot has exactly
 /// the same label (e.g. Select on a page vs Select in a dialog).
-fn footer_action_scope(bp: &BigPicture) -> (String, u16, Option<Id>) {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FooterScope {
+    route: String,
+    visit: u64,
+    opened: u64,
+    layer: super::super::focus_arbitrator::ForegroundLayer,
+    flags: u16,
+    focus: Option<Id>,
+    sublayer: String,
+}
+fn footer_action_scope(bp: &BigPicture) -> FooterScope {
     let owners = [bp.in_game(), bp.quick_access.is_some(), bp.menu.is_some(), bp.game_gear_menu.is_some(),
         bp.library_filter_drawer.is_some(), bp.cloud_conflict.is_open(), bp.activate_product.is_open(),
-        bp.pin_modal_open(), bp.shortcut_picker.is_some()];
+        bp.pin_modal_open(), bp.shortcut_picker.is_some(), bp.launch_dialog,
+        super::super::settings::settings_dropdown_visible(bp)];
     let flags = owners.into_iter().enumerate().fold(0, |mask, (bit, set)| mask | ((set as u16) << bit));
-    (bp.page().key(), flags, bp.focus.current)
+    let (focus,sublayer) = if let Some(gear) = &bp.game_gear_menu {
+        (gear.focus.current, format!("gear:{:?}:{}:{}",gear.view,gear.app_id,gear.opened_at.to_bits()))
+    } else if let Some(drawer) = &bp.library_filter_drawer {
+        (drawer.focus.current,format!("filter:{}:{}",drawer.is_sort_menu(),drawer.opened_at.to_bits()))
+    } else if let Some(menu) = &bp.menu {
+        (menu.focus().current,format!("menu:{}:{}:{}",menu.gap6_main_root(),menu.power_footer_guide_active(),menu.back_label()))
+    } else if let Some(qam) = &bp.quick_access {
+        (bp.focus.current,format!("qam:{:?}",qam.section))
+    } else {
+        (bp.focus.current,String::new())
+    };
+    FooterScope { route: bp.page().key(), visit: bp.page_focus_epoch, opened: bp.page_since.to_bits(),
+        layer:bp.focus_arbitrator.active_layer(),flags,focus,sublayer }
+}
+
+#[derive(Clone)]
+struct FooterPressStamp {
+    scope: FooterScope,
+    press: Option<Press>,
+    rect: Rect,
+    last_frame: u64,
+    session: Option<(u64,u64,u64)>,
+}
+fn footer_session_key() -> Id { Id::unique("w14-footer-session") }
+fn footer_queue_key() -> Id { Id::unique("w14-footer-queued") }
+fn footer_session(ctx: &egui::Context) -> Option<(u64,u64,u64)> {
+    ctx.data(|d| d.get_temp(footer_session_key()))
+}
+/// A footer release is only a fresh press on the same complete visible action.
+/// Holds are retired if the target disappears, moves, changes focus or owner.
+fn footer_fresh_click(ui:&Ui, response:&egui::Response, scope:&FooterScope, press:Option<Press>, hit:Rect) -> bool {
+    let ctx=ui.ctx();
+    let frame=ctx.cumulative_frame_nr();
+    let session=footer_session(ctx);
+    let key=response.id.with("w14-press-owner");
+    let pressed=ui.input(|i|i.pointer.primary_pressed());
+    let down=ui.input(|i|i.pointer.primary_down());
+    let released=ui.input(|i|i.pointer.primary_released());
+    let retained=!ctx.will_discard();
+    ctx.data_mut(|d| {
+        let previous=d.get_temp::<FooterPressStamp>(key);
+        let current=previous.filter(|p|p.scope==*scope && p.press==press && p.rect==hit
+            && p.session==session && frame>=p.last_frame && frame-p.last_frame<=1);
+        let accepted=released && response.clicked() && current.is_some() && retained;
+        if pressed && response.is_pointer_button_down_on() && !released {
+            d.insert_temp(key,FooterPressStamp{scope:scope.clone(),press,rect:hit,last_frame:frame,session});
+        } else if down && let Some(mut p)=current {
+            p.last_frame=frame;d.insert_temp(key,p);
+        } else { d.remove::<FooterPressStamp>(key); }
+        accepted
+    })
+}
+fn queue_footer_press(bp:&mut BigPicture, ctx:&egui::Context, scope:&FooterScope, press:Press) {
+    if bp.pointer_hint.is_some() || footer_action_scope(bp)!=*scope || ctx.will_discard() { return; }
+    bp.pointer_hint=Some(press);
+    ctx.data_mut(|d|d.insert_temp(footer_queue_key(),(scope.clone(),press)));
+    ctx.request_repaint();
+}
+/// Existing app logic runs before the next ROOT UI input consumption. Fence
+/// queued synthetic footer edges after account handoff or intervening navigation.
+pub(crate) fn sync_footer_session(ctx:&egui::Context,bp:&mut BigPicture,session:(u64,u64,u64)) {
+    let previous=footer_session(ctx);
+    let queued=ctx.data_mut(|d|{
+        d.insert_temp(footer_session_key(),session);
+        d.get_temp::<(FooterScope,Press)>(footer_queue_key())
+    });
+    if let Some((scope,press))=queued {
+        let still_queued=bp.pointer_hint==Some(press);
+        let stale=previous!=Some(session)||footer_action_scope(bp)!=scope||footer_cover_owns_input(bp,ctx);
+        if still_queued && stale { bp.pointer_hint=None; }
+        if !still_queued || stale {
+            ctx.data_mut(|d|d.remove::<(FooterScope,Press)>(footer_queue_key()));
+        }
+    }
 }
 
 /// Unified reserved `<BasicFooter>` height shared by `mod.rs::frame` (`hint_h`),
@@ -1184,10 +1376,10 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             HeaderRecording::from_target_probe(app_id, readback)
         });
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let bluetooth = HeaderBluetooth::from_probe(
-        bp.sys_status.bluetooth_active(),
-        bp.sys_status.health.bluetooth.connected_count() != 0,
-    );
+    let bluetooth = {
+        let (powered,connected)=bp.sys_status.header_bluetooth_readback();
+        HeaderBluetooth::from_probe(powered,connected)
+    };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let bluetooth = HeaderBluetooth::Hidden;
     let battery_percent = bp.sys_status.battery_percent;
@@ -1220,6 +1412,11 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         settings: settings_alert, support, bell: unread>0, chat:dm_sender.is_some(),
         recording: recording.is_visible(), party, bluetooth: bluetooth.is_visible(),
         battery:battery_percent.is_some(), avatar:signed_in};
+    let mut shell_label=(!f.app.demo).then(||steam_connection_label(&f.app.state)).flatten().map(str::to_owned);
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    if shell_label.is_none()&&!f.app.demo {
+        shell_label=bp.sys_status.header_radio_notice();
+    }
     let frame_ctx = ui.ctx().clone();
     let frame_time = f.now;
     let frame_layout = |page: &Page, group| {
@@ -1227,6 +1424,14 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             screen, chrome_s, re5_left(page, group, signed_in, false, None),
             Re5Indicators {download:flags.download && *page!=Page::Tab(Tab::Downloads),..flags}, battery_text);
         re5_enter_rail(&frame_ctx,&mut l,page,frame_time);
+        // Reserve space for real transport status before measuring any hit
+        // region; never overlay the W13-18 capsule or other status cells.
+        if let Some(label)=shell_label.as_deref()
+            && matches!(l.live.map(|c|c.left),Some(Re5Left::Expanded|Re5Left::Title|Re5Left::Browser)) {
+            let s=l.status_unit;
+            let need=frame_ctx.fonts_mut(|fonts|fonts.layout_no_wrap(label.to_owned(),w::font(18.0*s),SpPalette::HIGH_EMPHASIS).size().x)+20.0*s;
+            if l.search_rect.width()>need+38.0*s { l.search_rect.max.x-=need; }
+        }
         l
     };
     let layout = frame_layout(&route_page,initial_group);
@@ -1431,10 +1636,10 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     // A Steam login (including Ethernet) tells us nothing about the radio.
     // Unknown stays unknown on pages and platforms without a measurement.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let wifi_strength = measured_wifi_strength(
-        bp.sys_status.health.wifi_details.signal,
-        bp.sys_status.wifi_known_disconnected(),
-    );
+    let wifi_strength = {
+        let (signal,disconnected)=bp.sys_status.header_wifi_readback();
+        measured_wifi_strength(signal,disconnected)
+    };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let wifi_strength = None;
 
@@ -1457,6 +1662,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         UserPresence::Offline
     };
 
+    let presence = connected_presence(f.app.state.link, presence);
     let session_clock = (!bp.in_game() && !high_contrast && steam_skin)
         .then(|| bp.settings.gap2_session_clock())
         .flatten();
@@ -1542,6 +1748,11 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     }
 
     paint_top_bar_with_home_marks(&p, &paint_layout, &state, appearance, None);
+    if !f.app.demo && !suppressed {
+        if let Some(label) = shell_label.as_deref() {
+            paint_steam_connection(&p, &paint_layout, label);
+        }
+    }
     if let Some(rect) = status_focus.or(voice_focused).filter(|_| !suppressed && page == route_page) {
         let inset = (paint_layout.status_unit * 2.0).min(rect.width().min(rect.height()) * 0.15);
         p.with_clip_rect(rect).rect_stroke(
@@ -1677,6 +1888,8 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
         let hit = Rect::from_min_max(pos2(x(l),bar.top()),pos2(x(r),bar.bottom()))
             .intersect(ui.clip_rect());
         if !hit.is_positive() { continue; }
+        let label_rect=Align2::LEFT_CENTER.anchor_size(pos2(x(tx),cy),p.layout_no_wrap(label.to_owned(),font.clone(),Color32::WHITE).size());
+        if !hit.expand(0.01).contains_rect(key_rect) || !hit.expand(0.01).contains_rect(label_rect) { continue; }
         let resp = ui.interact(hit, Id::unique(("w195-gap6-footer",&scope,cap)), Sense::click());
         let active = resp.is_pointer_button_down_on() || (press.is_some() && last==press);
         let ink = Color32::from_rgb(35,38,46);
@@ -1686,8 +1899,8 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
             cap, font.clone(), ink);
         p.with_clip_rect(hit).text(pos2(x(tx),cy), Align2::LEFT_CENTER, label,
             font.clone(), Color32::WHITE);
-        if !footer_cover_owns_input(bp, ui.ctx()) && resp.clicked() && bp.pointer_hint.is_none() {
-            if let Some(press) = press { bp.pointer_hint = Some(press); }
+        if !footer_cover_owns_input(bp, ui.ctx()) && footer_fresh_click(ui,&resp,&scope,press,hit) && bp.pointer_hint.is_none() {
+            if let Some(press) = press { queue_footer_press(bp,ui.ctx(),&scope,press); }
             else if let Some(id) = card { bp.open_game_gear_menu(id, f.now); }
             ui.ctx().request_repaint();
         }
@@ -1917,7 +2130,7 @@ pub(crate) fn draw_footer_items(
         };
         let hit = Rect::from_center_size(
             item_rect.center(),
-            vec2(item_rect.width().max(min_target), item_rect.height().max(min_target)),
+            vec2(item_rect.width(), item_rect.height().max(min_target)),
         )
         .intersect(bar_rect);
         // The paint slots are ordered left-to-right; expanded touch targets
@@ -1934,13 +2147,9 @@ pub(crate) fn draw_footer_items(
             Id::unique(("bp-steam-footer", &owner, hint_index, label)),
             Sense::click(),
         );
-        if resp.clicked() && bp.pointer_hint.is_none() {
-            bp.pointer_hint = Some(if bp.in_game() && *press == Press::Guide {
-                Press::Start
-            } else {
-                *press
-            });
-            ui.ctx().request_repaint();
+        if footer_fresh_click(ui,&resp,&owner,Some(*press),hit) && bp.pointer_hint.is_none() {
+            let edge=if bp.in_game() && *press == Press::Guide { Press::Start } else { *press };
+            queue_footer_press(bp,ui.ctx(),&owner,edge);
         }
     }
 }
@@ -4362,4 +4571,66 @@ fn w11_top_bar_hidden_and_partial_targets_never_register() {
     assert_eq!(visible_header_target(cell, bar, bar), Some(cell));
     assert_eq!(visible_header_target(cell, bar, clip), None);
     assert_eq!(visible_header_target(Rect::NOTHING, bar, bar), None);
+}
+
+#[cfg(test)]
+mod w14_shell_footer_tests {
+    use super::*;
+    #[test]
+    fn w14_footer_scope_retires_same_route_and_subfocus() {
+        let mut bp=BigPicture::default();
+        let a=footer_action_scope(&bp);
+        bp.page_focus_epoch=bp.page_focus_epoch.wrapping_add(1);
+        let b=footer_action_scope(&bp);
+        assert_ne!(a,b);
+        bp.focus.current=Some(Id::unique("new-field"));
+        assert_ne!(b,footer_action_scope(&bp));
+    }
+    #[test]
+    fn w14_same_label_release_after_visit_change_is_not_dispatched() {
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture::default();
+        bp.skin.set_skin(super::super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,720.0));
+        let hints=[(Press::A,t!("Select").to_owned())];
+        let run=|bp:&mut BigPicture,events|{
+            let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),events,..Default::default()},
+                |ui|draw_footer_items(bp,ui,1.0,screen,true,1.0,&hints));
+            out.textures_delta.clear();
+        };
+        run(&mut bp,vec![]);
+        let scope=footer_action_scope(&bp);
+        let id=Id::unique(("bp-steam-footer",&scope,0usize,&hints[0].1));
+        let pos=ctx.read_response(id).expect("visible Select").rect.center();
+        let edge=|pressed|vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
+            pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}];
+        run(&mut bp,edge(true));
+        bp.page_focus_epoch=bp.page_focus_epoch.wrapping_add(1);
+        run(&mut bp,edge(false));
+        assert_eq!(bp.pointer_hint,None);
+    }
+    #[test]
+    fn w14_pad_inventory_replacement_does_not_inherit_low_battery() {
+        use client::pads::{ConnectionKind,ControllerFamily,DetectedController,DetectionSnapshot};
+        let make=|id:&str,connection,pct| DetectionSnapshot {backend:"mock",note:None,
+            controllers:vec![DetectedController{id:id.into(),name:String::new(),family:ControllerFamily::Generic,
+                vendor_id:0,product_id:0,connection,slot:None,battery_percent:pct,backend:"mock",
+                has_rumble:false,has_gyro:false,live:Default::default()}]};
+        let mut cache=PadAlertCache::default();
+        let now=std::time::Instant::now();
+        assert!(cache.observe(&make("a",ConnectionKind::Wireless,Some(5)),now));
+        assert!(!cache.observe(&make("b",ConnectionKind::Wireless,None),now));
+        assert!(!cache.observe(&make("b",ConnectionKind::Wired,Some(5)),now));
+        assert!(cache.observe(&make("b",ConnectionKind::Wireless,Some(5)),now));
+        assert!(!cache.observe(&DetectionSnapshot::default(),now));
+        assert!(!cache.observe(&make("c",ConnectionKind::Wireless,Some(50)),now));
+        assert!(!cache.observe(&make("c",ConnectionKind::Wireless,Some(5)),now));
+        assert!(cache.observe(&make("c",ConnectionKind::Wireless,Some(5)),now+std::time::Duration::from_secs(30)));
+    }
+    #[test]
+    fn w14_steam_link_does_not_inherit_cached_presence() {
+        assert_eq!(connected_presence(client::Link::Offline,UserPresence::InGame),UserPresence::Offline);
+        assert_eq!(connected_presence(client::Link::Reconnecting{attempt:1,retry_in:0},UserPresence::Online),UserPresence::Offline);
+        assert_eq!(connected_presence(client::Link::Online,UserPresence::Offline),UserPresence::Offline);
+    }
 }

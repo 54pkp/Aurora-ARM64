@@ -1083,7 +1083,8 @@ pub(super) fn paint_qam_slider_row_at_scale(
     knob_scale: f32,
 ) -> Rect {
     let s = sanitize_scale(scale);
-    let frac = if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 };
+    let measured = fraction.is_finite();
+    let frac = if measured { fraction.clamp(0.0, 1.0) } else { 0.0 };
     let clip = row_rect.intersect(p.clip_rect());
     if focused && clip.is_positive() {
         p.with_clip_rect(clip).rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
@@ -1108,6 +1109,11 @@ pub(super) fn paint_qam_slider_row_at_scale(
     );
     let r = corner_radius(track_h * 0.5);
     p.rect_filled(track, r, QamPalette::SURFACE_15);
+    if !measured {
+        // A retained rail explains geometry only; it certifies no zero value or knob.
+        if show_separator { paint_row_separator(p, content_span_x, row_rect.bottom(), s); }
+        return track;
+    }
 
     let thumb_r = (SLIDER_HANDLE_DIAMETER_CSS * 0.5) * s;
     let travel_min = (track.left() + thumb_r).min(track.center().x);
@@ -1257,6 +1263,17 @@ pub fn paint_qam_toggle_row(
     show_separator: bool,
     scale: f32,
 ) {
+    paint_qam_toggle_row_sampled(p, row_rect, content_span_x, icon, label, on, focused, show_separator, scale, None);
+}
+
+/// The common ToggleMotion owner supplies an already-sampled thumb/rail pair.
+/// None preserves steady-state rendering for headless/disabled or unbound callers.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_qam_toggle_row_sampled(
+    p: &Painter, row_rect: Rect, content_span_x: Rangef, icon: QamRowIcon,
+    label: &str, on: bool, focused: bool, show_separator: bool, scale: f32,
+    sample: Option<(f32, f32)>,
+) {
     paint_qam_toggle_row_with_icon_slot(
         p,
         row_rect,
@@ -1269,6 +1286,7 @@ pub fn paint_qam_toggle_row(
         focused,
         show_separator,
         scale,
+        sample,
     );
 }
 
@@ -1285,6 +1303,7 @@ fn paint_qam_toggle_row_with_icon_slot(
     focused: bool,
     show_separator: bool,
     scale: f32,
+    sample: Option<(f32, f32)>,
 ) {
     let s = sanitize_scale(scale);
     let clip = row_rect.intersect(p.clip_rect());
@@ -1354,24 +1373,25 @@ fn paint_qam_toggle_row_with_icon_slot(
         sp.rect_filled(halo, corner_radius(halo_h * 0.5), QamPalette::RAIL_ICON_IDLE);
     }
 
-    let track_fill = if on {
-        QamPalette::ACCENT_BLUE
-    } else if focused {
-        QamPalette::BUTTON_FOCUSED_INK
-    } else {
-        QamPalette::SURFACE_15
+    let endpoint = f32::from(u8::from(on));
+    let (thumb, rail) = sample.filter(|(thumb, rail)| thumb.is_finite() && rail.is_finite())
+        .map_or((endpoint, endpoint), |(thumb, rail)| (thumb.clamp(-0.25, 1.25), rail.clamp(0.0, 1.0)));
+    let off = if focused { QamPalette::BUTTON_FOCUSED_INK } else { QamPalette::SURFACE_15 };
+    let target = QamPalette::ACCENT_BLUE;
+    let track_fill = if rail == 0.0 { off } else if rail == 1.0 { target } else {
+        let lerp = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * rail).round() as u8;
+        Color32::from_rgba_premultiplied(lerp(off.r(), target.r()), lerp(off.g(), target.g()),
+            lerp(off.b(), target.b()), lerp(off.a(), target.a()))
     };
     sp.rect_filled(toggle_rect, corner_radius(toggle_h * 0.5), track_fill);
     let thumb_r = toggle_h * 0.5;
-    let thumb_x = if on {
-        toggle_rect.right() - thumb_r
-    } else {
-        toggle_rect.left() + thumb_r
-    };
+    let thumb_x = if thumb == 0.0 { toggle_rect.left() + thumb_r }
+        else if thumb == 1.0 { toggle_rect.right() - thumb_r }
+        else { toggle_rect.left() + thumb_r + thumb * (toggle_rect.width() - 2.0 * thumb_r) };
     if focused {
         // Focused toggle thumb expands to `25×26 CSS` with `1.41 CSS` `#67707b` border (`/zoo/toggles`).
         let focus_r = thumb_r + 1.5 * s;
-        let focus_x = if on { thumb_x - 0.5 * s } else { thumb_x + 0.5 * s };
+        let focus_x = thumb_x + (0.5 - rail) * s;
         sp.circle_filled(pos2(focus_x, cy), focus_r + 0.8 * s, QamPalette::HANDLE_SHADOW);
         sp.circle_filled(pos2(focus_x, cy), focus_r, QamPalette::WHITE);
         sp.circle_stroke(
@@ -1381,7 +1401,7 @@ fn paint_qam_toggle_row_with_icon_slot(
         );
     } else {
         // Subtle inner drop shadow clipped inside track (zero outer halo or heavy band).
-        let shadow_dx = if on { -0.4 * s } else { 0.3 * s };
+        let shadow_dx = if rail == 1.0 { -0.4 * s } else if rail == 0.0 { 0.3 * s } else { (0.3 - 0.7 * rail) * s };
         sp.with_clip_rect(toggle_rect.intersect(clip)).circle_filled(
             pos2(thumb_x + shadow_dx, cy),
             thumb_r,
@@ -2860,6 +2880,7 @@ fn paint_performance_body(
                         false,
                         true,
                         s,
+                        None,
                     );
                     *visible_rows += 1;
                 }

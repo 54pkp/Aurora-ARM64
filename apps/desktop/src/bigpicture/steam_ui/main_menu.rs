@@ -360,17 +360,29 @@ fn paint_menu_row(
     s: f32,
     active: bool,
     icon_uri: Option<&str>,
+    owner_game: Option<AppId>,
 ) -> bool {
     let clip = if active { body_clip } else { Rect::NOTHING };
     let (focused, glow, picked) = if let Some(focus) = focus {
         let hit = focus.item(ui, row.id, rect, clip, Place::Page);
-        if active && hit.focused {
-            focus.hide_ring();
+        if active && hit.focused { focus.hide_ring(); }
+        let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
+        let primary = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        let down = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
+        let visible = active && primitives::selection_row_visible(rect, clip.intersect(ui.clip_rect()));
+        let pointer_id = ui.id().with((row.id, owner_game));
+        let (pointer_ok, _) = primitives::visible_selection_pointer(ui, pointer_id, rect,
+            clip.intersect(ui.clip_rect()), visible, primary, down);
+        // Generic item still registers invisible rows so D-pad can navigate there;
+        // the menu alone refuses selection while revealing or coalescing direction+A.
+        let picked = hit.activated && visible && focus.last_dir.is_none()
+            && (!clicked || pointer_ok);
+        if !clicked && hit.activated && hit.focused && !picked {
+            focus.moved = true;
+            ui.ctx().request_repaint();
         }
-        if let Some(response) = hit.response {
-            response.on_hover_cursor(egui::CursorIcon::PointingHand);
-        }
-        (active && hit.focused, if active { hit.glow } else { 0.0 }, active && hit.activated)
+        if let Some(response) = hit.response { response.on_hover_cursor(egui::CursorIcon::PointingHand); }
+        (active && hit.focused, if active { hit.glow } else { 0.0 }, picked)
     } else {
         (false, 0.0, false)
     };
@@ -556,7 +568,7 @@ pub(crate) fn draw(
         let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
         if paint_menu_row(
             &body_ui, (!running_panel).then_some(&mut *focus), &entry, MenuPane::Root,
-            rect, body_clip, s, active, running.icon_uri.as_deref(),
+            rect, body_clip, s, active, running.icon_uri.as_deref(), Some(running.app_id),
         ) {
             activated = Some(entry.target);
         }
@@ -570,6 +582,7 @@ pub(crate) fn draw(
         let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
         if paint_menu_row(
             &body_ui, (!running_panel).then_some(&mut *focus), row, MenuPane::Root, rect, body_clip, s, active, None,
+            model.running_game.as_ref().map(|game| game.app_id),
         ) {
             activated = Some(row.target);
         }
@@ -593,7 +606,8 @@ pub(crate) fn draw(
         let mut y = anchor - scroll_pos;
         for row in &rows {
             let rect = Rect::from_min_size(pos2(right.left(), y), vec2(right.width(), row_h));
-            if paint_menu_row(&right_ui, Some(&mut *focus), row, MenuPane::RunningControls, rect, clip, s, active, None) {
+            if paint_menu_row(&right_ui, Some(&mut *focus), row, MenuPane::RunningControls, rect, clip, s, active, None,
+                model.running_game.as_ref().map(|game| game.app_id)) {
                 activated = Some(row.target);
             }
             y += row_h + row_gap;
@@ -891,7 +905,7 @@ mod tests {
                 let mut focus = Focus::default();
                 focus.current = Some(row.id);
                 focus.begin(ui, None, false);
-                paint_menu_row(ui, Some(&mut focus), row, MenuPane::Root, rect, rect, 1.0, true, None);
+                paint_menu_row(ui, Some(&mut focus), row, MenuPane::Root, rect, rect, 1.0, true, None, None);
                 let id = focus.current.unwrap();
                 assert_eq!(id, row.id);
                 assert_eq!(paint::qa_menu_label(id, rect).as_deref(), Some(row.label.as_str()));
@@ -901,7 +915,7 @@ mod tests {
             private_row.label = "nickname or custom path".into();
             private_row.target = MainMenuTarget::OpenRunningGame(42);
             paint::qa_begin_frame(true);
-            paint_menu_row(ui, None, &private_row, MenuPane::Root, rect, rect, 1.0, true, None);
+            paint_menu_row(ui, None, &private_row, MenuPane::Root, rect, rect, 1.0, true, None, None);
             assert_eq!(paint::qa_menu_label(private_row.id, rect).as_deref(), Some(t!("Running game")));
             paint::qa_begin_frame(false);
         });
@@ -919,7 +933,7 @@ mod tests {
         for s in [1.0, 1.5] {
             let rect = Rect::from_min_size(pos2(12.0, 28.0), vec2(240.0, 46.0) * s);
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                paint_menu_row(ui, None, &entry, MenuPane::Root, rect, rect, s, false, None);
+                paint_menu_row(ui, None, &entry, MenuPane::Root, rect, rect, s, false, None, None);
             });
             out.textures_delta.clear();
             let mut title_right = None;

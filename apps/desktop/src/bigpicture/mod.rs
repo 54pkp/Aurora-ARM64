@@ -434,6 +434,7 @@ pub struct BigPicture {
     pub(crate) power: system::PowerMonitor,
     pub(crate) sys_status: system::SystemStatus,
     level_hud: level_hud::LevelHud,
+    recording_fresh_a: bool,
     /// Cold-boot wall-clock vs monotonic jump detector (`> 60s` wakes Steam CM reconnect).
     clock_jump: system::clock_recovery::ClockJumpDetector,
     clock_jump_origin: Option<std::time::Instant>,
@@ -1511,12 +1512,17 @@ impl BigPicture {
     }
 
     pub(crate) fn keyboard_inset(&self, ctx: &egui::Context, screen: Rect, scale: f32) -> f32 {
-        osk::overlay_height(screen, self.compute_scale(ctx, screen, scale), &self.osk)
+        let user_scale = self.settings.cached_view_scale_preference(scale)
+            .map_or(scale, |p| p.effective_multiplier());
+        let actual = self.launcher_page_scale(self.compute_scale(ctx, screen, user_scale));
+        osk::overlay_height_for_ctx(ctx, screen, actual, &self.osk)
     }
 
     /// Compute `(toast_scale, bottom_inset)` for Big Picture toasts so they
     /// scale legibly with DPI and clear the bottom hint bar.
     pub(crate) fn toast_metrics(&self, ctx: &egui::Context, screen: Rect, user_scale: f32) -> (f32, f32) {
+        let user_scale = self.settings.cached_view_scale_preference(user_scale)
+            .map_or(user_scale, |p| p.effective_multiplier());
         let s = self.launcher_page_scale(self.compute_scale(ctx, screen, user_scale));
         let steam = self.is_steam_skin();
         // Publish a viewport-local hint rather than changing the saved corner.
@@ -2829,7 +2835,181 @@ pub(crate) fn property_recording_review_state(app: &mut SteamApp, app_id: u32, v
     Some(review.audio)
 }
 
+/// Legacy drawing paths have no proof of the actual painted bounds or
+/// input edge. Preserve harmless cancellation; never turn a mere policy-ready
+/// boolean, off-screen hit or stale confirmation into capture permission.
 pub(crate) fn property_recording_action(app: &mut SteamApp, app_id: u32, visit: u64,
+    frame: u64, action: PropertyRecordingAction) -> Result<(), &'static str> {
+    if action != PropertyRecordingAction::Cancel {
+        return Err("Reveal the recording action and confirm again");
+    }
+    property_recording_action_inner(app, app_id, visit, frame, action)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RecordingContact {
+    Mouse,
+    Touch(egui::TouchDeviceId, egui::TouchId),
+}
+#[derive(Clone, Copy)]
+struct RecordingContactDown {
+    contact: RecordingContact,
+    at: egui::Pos2,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RecordingRevealKey {
+    identity: RecordingIdentity,
+    login_epoch: u64,
+    visit: u64,
+    action: PropertyRecordingAction,
+    id: Id,
+    rect: Rect,
+    clip: Rect,
+}
+#[derive(Clone, Copy)]
+struct RecordingRevealHistory {
+    key: RecordingRevealKey,
+    frame: u64,
+    down: Option<RecordingContactDown>,
+}
+impl RecordingRevealHistory {
+    fn continues(self, key: RecordingRevealKey, frame: u64) -> bool {
+        self.key == key && self.frame.checked_add(1) == Some(frame)
+    }
+}
+
+/// Opaque same-pass evidence. Only the production pre-draw observer can
+/// construct it; the corresponding post-draw consumer also checks the actual
+/// response. None means the original action is not completely revealed.
+pub(crate) struct PropertyRecordingReveal {
+    key: Option<RecordingRevealKey>,
+    cache: Id,
+    frame: u64,
+    pass: u64,
+    down: Option<RecordingContactDown>,
+    controller: bool,
+    contact_release: bool,
+}
+
+fn recording_full_rect(rect: Rect, clip: Rect) -> bool {
+    [rect.min.x, rect.min.y, rect.max.x, rect.max.y, clip.min.x, clip.min.y,
+        clip.max.x, clip.max.y].iter().all(|x| x.is_finite())
+        && rect.is_positive() && clip.is_positive() && clip.contains_rect(rect)
+}
+
+fn recording_contact_edges(events: &[egui::Event], rect: Rect, prior: Option<RecordingContactDown>,
+    visible_before: bool) -> (Option<RecordingContactDown>, bool) {
+    use egui::{Event, PointerButton, TouchPhase};
+    if !visible_before { return (None, false); }
+    let has_touch = events.iter().any(|e| matches!(e, Event::Touch { .. }))
+        || prior.is_some_and(|p| matches!(p.contact, RecordingContact::Touch(..)));
+    let mut down = prior;
+    let mut released = false;
+    let mut bad = false;
+    let begin = |contact, at| RecordingContactDown { contact, at };
+    for e in events {
+        match *e {
+            Event::WindowFocused(false) => bad = true,
+            Event::Touch { device_id, id, phase, pos, .. } => {
+                let contact = RecordingContact::Touch(device_id, id);
+                match phase {
+                    TouchPhase::Start if down.is_none() && rect.contains(pos) && !released => down = Some(begin(contact, pos)),
+                    TouchPhase::Move if down.is_some_and(|p| p.contact == contact && rect.contains(pos)
+                        && p.at.distance(pos) <= 12.0) => (),
+                    TouchPhase::End if down.is_some_and(|p| p.contact == contact && rect.contains(pos)
+                        && p.at.distance(pos) <= 12.0) && !released => { released = true; down = None; },
+                    _ => bad = true,
+                }
+            }
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } if !has_touch => {
+                if pressed && down.is_none() && rect.contains(pos) && !released {
+                    down = Some(begin(RecordingContact::Mouse, pos));
+                } else if !pressed && down.is_some_and(|p| p.contact == RecordingContact::Mouse
+                    && rect.contains(pos) && p.at.distance(pos) <= 12.0) && !released {
+                    released = true; down = None;
+                } else { bad = true; }
+            }
+            Event::PointerMoved(pos) if !has_touch && down.is_some_and(|p|
+                !rect.contains(pos) || p.at.distance(pos) > 12.0) => bad = true,
+            Event::PointerGone if !has_touch && down.is_some() => bad = true,
+            _ => (),
+        }
+    }
+    if bad { (None, false) } else { (down, released) }
+}
+
+/// Painter contract: call immediately BEFORE the actual Focus::item/row
+/// rendering, with the actual row rect and scroll/body clip. It captures the
+/// pending one-shot controller edge while the painter has not consumed it.
+pub(crate) fn begin_property_recording_reveal(bp: &BigPicture, app: &SteamApp, ui: &Ui,
+    app_id: u32, visit: u64, action: PropertyRecordingAction, id: Id, rect: Rect, clip: Rect)
+    -> PropertyRecordingReveal
+{
+    let frame = ui.ctx().cumulative_frame_nr();
+    let cache = Id::unique(("property-recording-reveal", id));
+    let clip = clip.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    let identity = recording_identity(app).filter(|(_, current, _)| *current == app_id);
+    let clear = bp.active && bp.page() == Page::GameManage(app_id) && bp.page_since.to_bits() == visit
+        && bp.manage.property_tab == steam_ui::game_menus::GamePropertiesTab::GameRecording
+        && ui.is_enabled() && handoff::focused(ui.ctx())
+        && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
+        && bp.library_filter_drawer.is_none() && !bp.osk_open() && !bp.pin_modal_open()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && !bp.launch_dialog && !bp.is_lock_screen_active() && bp.manage.launch.is_none();
+    let key = identity.filter(|_| clear && !ui.ctx().will_discard() && app.state.launch_epoch != 0 && recording_full_rect(rect, clip))
+        .map(|identity| RecordingRevealKey { identity, login_epoch: app.state.launch_epoch, visit, action, id, rect, clip });
+    let previous = ui.ctx().data(|d| d.get_temp::<RecordingRevealHistory>(cache));
+    let continuous = key.zip(previous).is_some_and(|(key, last)| last.continues(key, frame));
+    let (controller, down, contact_release) = ui.input(|input| {
+        let repeated_enter = input.events.iter().any(|e| matches!(e,
+            egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: true, .. }));
+        let pointer_edge = input.pointer.primary_down() || input.pointer.primary_released()
+            || input.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+        let controller = continuous && bp.recording_fresh_a && !pointer_edge && !repeated_enter
+            && bp.focus.controller_press_on(id) && bp.focus.last_dir.is_none() && !bp.focus.moved;
+        let (down, release) = recording_contact_edges(&input.events, rect,
+            previous.filter(|_| continuous).and_then(|p| p.down), continuous);
+        (controller, down, release)
+    });
+    PropertyRecordingReveal { key, cache, frame, pass: ui.ctx().cumulative_pass_nr(), down, controller, contact_release }
+}
+
+/// Painter contract: call immediately AFTER that same row renderer on every
+/// frame, even when not activated. No actual response means no reveal credit.
+/// Consumes evidence at most once and authorizes against the original scope.
+pub(crate) fn finish_property_recording_reveal(app: &mut SteamApp, ui: &Ui,
+    witness: PropertyRecordingReveal, activated: bool) -> Result<bool, &'static str>
+{
+    let visible = witness.key.filter(|key| {
+        witness.frame == ui.ctx().cumulative_frame_nr() && witness.pass == ui.ctx().cumulative_pass_nr()
+            && !ui.ctx().will_discard() && app.state.launch_epoch == key.login_epoch
+            && recording_identity(app) == Some(key.identity)
+            && ui.is_enabled() && handoff::focused(ui.ctx())
+            && recording_full_rect(key.rect, key.clip.intersect(ui.clip_rect()))
+            && ui.ctx().read_response(key.id).is_some_and(|r| r.enabled()
+                && r.rect == key.rect && r.interact_rect == key.rect)
+    });
+    // Do not allow two row activations (or a duplicated render) to consume
+    // the same event in one frame.
+    let duplicate = ui.ctx().data(|d| d.get_temp::<RecordingRevealHistory>(witness.cache))
+        .is_some_and(|h| h.frame >= witness.frame);
+    ui.ctx().data_mut(|d| {
+        if let Some(key) = visible {
+            d.insert_temp(witness.cache, RecordingRevealHistory { key, frame: witness.frame, down: witness.down });
+        } else { d.remove::<RecordingRevealHistory>(witness.cache); }
+    });
+    if !activated { return Ok(false); }
+    let Some(key) = visible.filter(|_| !duplicate) else {
+        return Err("Reveal the recording action and confirm again");
+    };
+    let pointer = witness.contact_release && ui.ctx().read_response(key.id)
+        .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    if !witness.controller && !pointer { return Err("Reveal the recording action and confirm again"); }
+    property_recording_action_inner(app, key.identity.1, key.visit, witness.frame, key.action)?;
+    Ok(true)
+}
+
+fn property_recording_action_inner(app: &mut SteamApp, app_id: u32, visit: u64,
     frame: u64, action: PropertyRecordingAction) -> Result<(), &'static str> {
     if action == PropertyRecordingAction::Cancel {
         clear_property_recording_review();
@@ -3338,6 +3518,33 @@ fn trigger_save_clip_after_cover_check(app: &mut SteamApp, now: f64, live: bool)
 
 #[cfg(test)]
 mod w12_recording_publication_tests {
+    #[test]
+    fn w14_recording_reveal_requires_full_stable_bounds_and_same_contact() {
+        use egui::{Event, PointerButton, Modifiers, Rect, pos2};
+        let rect = Rect::from_min_max(pos2(5.0, 5.0), pos2(90.0, 40.0));
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0));
+        assert!(super::recording_full_rect(rect, clip));
+        assert!(!super::recording_full_rect(rect, Rect::from_min_max(pos2(0.0, 12.0), clip.max)));
+        let key = super::RecordingRevealKey { identity: (1,2,3), login_epoch: 4, visit: 4,
+            action: super::PropertyRecordingAction::Confirm, id: egui::Id::new("row"), rect, clip };
+        let history = super::RecordingRevealHistory { key, frame: 8, down: None };
+        assert!(history.continues(key, 9));
+        assert!(!history.continues(key, 8));
+        assert!(!history.continues(key, 10));
+        assert!(!history.continues(super::RecordingRevealKey { visit: 5, ..key }, 9));
+        assert!(!history.continues(super::RecordingRevealKey { login_epoch: 5, ..key }, 9));
+        assert!(!history.continues(super::RecordingRevealKey { identity: (1,2,4), ..key }, 9));
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let press = button(pos2(20.0,20.0),true);
+        let release = button(pos2(20.0,20.0),false);
+        assert!(!super::recording_contact_edges(&[press.clone(), release.clone()],rect,None,false).1);
+        let (down, fired) = super::recording_contact_edges(&[press], rect, None, true);
+        assert!(down.is_some() && !fired);
+        assert!(super::recording_contact_edges(&[release.clone()], rect, down, true).1);
+        assert!(!super::recording_contact_edges(&[release.clone()], rect, None, true).1);
+        assert!(!super::recording_contact_edges(&[Event::WindowFocused(false),release],rect,down,true).1);
+    }
+
     #[test]
     fn w13_recording_policy_is_preference_only_and_global_off_is_master() {
         use super::{GameRecordingPolicy as P, RecordingMode as M};
@@ -3978,7 +4185,7 @@ impl BigPicture {
     /// The right stick remains a native wheel; the family D-pad belongs exclusively to egui.
     fn embedded_wheel(page: &str, dir: &mut Option<Dir>, stick: &mut f32, scale: f32) -> f32 {
         let mut delta = -std::mem::take(stick);
-        if page != "inventory" && page != "bp-family-management" && page != "bp-shortcut-detail"
+        if !matches!(page, "inventory" | "bp-family-management" | "bp-shortcut-detail" | "bp-native-hub-reader")
             && let Some(d @ (Dir::Up | Dir::Down)) = *dir
         {
             delta += if d == Dir::Up { 120.0 } else { -120.0 } * scale;
@@ -3987,7 +4194,7 @@ impl BigPicture {
         delta
     }
 
-    fn apply_level_press(&mut self, key: Press, ctx: &egui::Context, now: f64, suppress: bool) -> bool {
+    fn apply_level_press(&mut self, key: Press, ctx: &egui::Context, now: f64, _suppress: bool) -> bool {
         use level_hud::Kind;
         if !matches!(key, Press::VolumeStep(_) | Press::VolumeMute | Press::BrightnessStep(_)) { return false; }
         // Refresh before every edge. The backend coalesces against its own current device and
@@ -4017,26 +4224,34 @@ impl BigPicture {
             }
             Press::BrightnessStep(d) if status.can_set_brightness => {
                 if let Some(cur) = status.brightness_percent {
-                    let next = (i16::from(cur) + i16::from(d) * 5).clamp(5, 100) as u8;
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if let Some(light) = &status.controls.light { self.system.set_light(light, next, ctx); }
+                    if let Some(light) = &status.controls.light
+                        && let Some(next) = light.step_level_target(Some(cur), d)
+                    {
+                        // Existing set_light CAS rechecks the actual target
+                        // and displayed snapshot at enqueue; QAM absolute
+                        // touch calls set_light separately with its own target.
+                        self.system.set_light(light, next, ctx);
+                    }
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    self.system.set_brightness(next, Some(ctx.clone()));
+                    {
+                        let next = (i16::from(cur) + i16::from(d) * 5).clamp(5, 100) as u8;
+                        self.system.set_brightness(next, Some(ctx.clone()));
+                    }
                 }
             }
             _ => {}
         }
         self.sys_status = self.system.snapshot(true, Some(ctx));
-        if suppress { self.level_hud.clear(); }
-        else {
-            self.level_hud.show(if matches!(key, Press::BrightnessStep(_)) { Kind::brightness(&self.sys_status) }
+        self.level_hud.show_for(&self.sys_status,
+            if matches!(key, Press::BrightnessStep(_)) { Kind::brightness(&self.sys_status) }
                 else { Kind::volume(&self.sys_status) }, now);
-        }
         ctx.request_repaint();
         true
     }
 
     fn frame(&mut self, app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+        self.recording_fresh_a = false;
         self.bind_chat_account_with_notice(app.state.steam_id, actions);
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
@@ -4064,7 +4279,10 @@ impl BigPicture {
         let pin_open = self.pin_modal.is_some();
         let t = steam_skin_switch::resolved_frame_theme(&app.prefs.theme, self.skin.active_skin());
         let screen = ui.max_rect();
-        let picture_scale = self.compute_scale(&ctx, screen, app.prefs.bigpicture_scale);
+        // 12 cb31c833: load the actual persisted view preference before
+        // the DPI/viewport calculation. Auto's 1.0 is neutral INPUT only.
+        let view_multiplier = self.settings.loaded_view_scale_multiplier(app.prefs.bigpicture_scale);
+        let picture_scale = self.compute_scale(&ctx, screen, view_multiplier);
         let s = self.launcher_page_scale(picture_scale);
         self.sys_status = self.system.snapshot(self.quick_access.is_some() || self.level_hud.needs_audio_refresh(now), Some(&ctx));
         self.level_hud.observe(&self.sys_status, now, self.quick_access.is_some());
@@ -4220,6 +4438,14 @@ impl BigPicture {
                 },
             )
         };
+        // Capture provenance before drain_presses appends synthesized footer
+        // pointer_hint. An aged/held Enter, footer click, multi-edge batch
+        // or newly navigated row cannot become a fresh controller consent.
+        let raw_a_count = self.queued.iter().filter(|p| **p == Press::A).count()
+            + ctx.input(|i| i.events.iter().filter(|e| matches!(e, egui::Event::Key {
+                key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: false, .. })).count());
+        let raw_recording_a = raw_a_count == 1 && self.pointer_hint.is_none()
+            && !typing && !embedded_typing && !family_owns_input;
         let mut presses = if family_owns_input || embedded_typing || self.launch_dialog {
             self.drain_presses(Vec::new(), now)
         } else {
@@ -4722,6 +4948,9 @@ impl BigPicture {
         let mut overlay_blocks_bg = drawer_open || osk_active || conflict_open || activate_open || pin_open
             || settings_dropdown_frame.blocks_background;
         let before = self.focus.current;
+        self.recording_fresh_a = raw_recording_a && press && dir.is_none()
+            && !overlay_blocks_bg && !top_input.pointer && self.page_focus_epoch == input_page_epoch
+            && self.page() == page;
         if overlay_blocks_bg || top_input.pointer {
             self.focus.pause_frame();
         } else {
@@ -4840,7 +5069,7 @@ impl BigPicture {
         };
         let mut page_view = view.translate(vec2(dx, 0.0));
         if osk_active && (page.library_field() || matches!(page, Page::GameManage(_) | Page::Profile(_) | Page::ProfileGames(_) | Page::ProfileEdit)) {
-            let visible_bottom = screen.bottom() - osk::overlay_height(screen, s, &self.osk);
+            let visible_bottom = screen.bottom() - osk::overlay_height_for_ctx(&ctx, screen, s, &self.osk);
             page_view.max.y = page_view.bottom().min(visible_bottom).max(page_view.top());
         }
         content.set_clip_rect(Rect::from_min_max(
@@ -5242,13 +5471,29 @@ impl BigPicture {
                 ctx.request_repaint();
                 self.osk.queue_function_key(action);
                 if let Some(outcome) = apply_field_overlay_action(self, &page, action, &ctx, f.app.state.steam_id, &f.app.client, visible_h) {
-                    if outcome.submitted && let Page::GameManage(id) = page {
-                        self.osk.reset_focus();
-                        if let Some(draft) = self.manage.launch.take()
-                            && self.page() == page
-                            && let Some(text) = draft.submitted(f.app.state.steam_id, id)
-                        {
-                            screens::with_library(f.app, f.actions, |lib, _| lib.set_game_launch_options(id, text));
+                    if outcome.submitted && let Page::GameManage(id) = page && self.page() == page {
+                        let owner = f.app.state.steam_id;
+                        // A missing Library is a failed read, not an empty
+                        // original. Do not take the draft before acquisition;
+                        // keep the editor open on a failed memory readback.
+                        if owner != 0 {
+                            let submitted = screens::with_library(f.app, f.actions, |lib, _| {
+                                let before = lib.game_launch_options(id).to_owned();
+                                let Some(draft) = self.manage.launch.take() else { return true; };
+                                let Some(text) = draft.submitted(owner, id) else { return true; };
+                                lib.set_game_launch_options(id, text.clone());
+                                if lib.game_launch_options(id) == text.as_str() { return true; }
+                                let mut retained = manage::LaunchEdit::new(id, owner, before);
+                                retained.text = text;
+                                self.manage.launch = Some(retained);
+                                false
+                            });
+                            if submitted == Some(true) {
+                                self.osk.reset_focus();
+                            } else {
+                                f.actions.push(Action::Toast(t!("Launch options could not be saved; try again.").to_owned()));
+                                ctx.request_repaint();
+                            }
                         }
                     }
                     if outcome.submitted && let Page::Game(id) = page
@@ -5331,11 +5576,19 @@ impl BigPicture {
         }
         let intro_reduced_motion=paint::is_reduced_motion_ctx(ui.ctx());
         self.intro(ui, &t, screen, s, now, f.app.demo, intro_reduced_motion);
+        if qa_state::ui_enabled(&ctx) && !ctx.will_discard() {
+            let view = self.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
+            let text = self.settings.ensure_accessibility_loaded().ui_text_scale_pct;
+            qa_state::record_render_readback(&ctx, text, view, picture_scale, s);
+        }
 
-        if self.quick_access.is_some() { self.level_hud.clear(); }
         if !self.in_game() {
+            let suppressed = self.level_hud.same_target_slider_visible(&ctx,
+                self.quick_access.as_ref(), &self.sys_status);
             self.level_hud.paint(&ctx, &t, self.level_hud.presentation_time(now), paint::is_reduced_motion_ctx(&ctx),
-                self.quick_access.is_some(), self.is_steam_skin());
+                suppressed, self.is_steam_skin());
+        } else {
+            self.level_hud.publish_exclusion(&ctx, now, true, self.is_steam_skin());
         }
 
         quick_access::perf_profile::paint_root_launcher_hud(
@@ -9230,12 +9483,14 @@ mod qa_state {
     }
     fn update_running(latest: &mut Option<Snapshot>, running_game: Option<Game>) {
         // Before the first paint, no UI is known. In particular, do not fabricate focus or a page.
-        let s = latest.get_or_insert_with(|| Snapshot { osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: "Unknown", tab: None, focused_id: None,
+        let s = latest.get_or_insert_with(|| Snapshot { render_readback: None, osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: "Unknown", tab: None, focused_id: None,
             focused_label: None, modal: None, online: false, osk_language: None, osk_preedit_len: None,
             decky_plugin: None, running_game: None,
             #[cfg(target_os = "linux")]
             decky_management: None });
         s.running_game = running_game;
+        // A game-only update is not a freshly rendered scale receipt.
+        s.render_readback = None;
     }
     pub(super) fn sync_game(state: &client::State, ctx: &egui::Context) {
         // Disabled => no queue, snapshot, title lookup, allocation, disk access or repaint.
@@ -9778,7 +10033,7 @@ mod qa_state {
         }
 
         fn snapshot(report: Option<DownloadsReport>) -> Snapshot {
-            Snapshot { downloads_state: report, osk_trigger: None, cover_paint: None,
+            Snapshot { render_readback: None, downloads_state: report, osk_trigger: None, cover_paint: None,
                 search: SearchReport::default(), screen: "Tab", tab: Some("Downloads".into()),
                 focused_id: None, focused_label: None, modal: None, online: false,
                 osk_language: None, osk_preedit_len: None, decky_plugin: None, running_game: None,
@@ -9883,8 +10138,50 @@ mod qa_state {
         }
     }
 
+    #[derive(Clone, Copy, Debug, Serialize)]
+    struct RenderReadback {
+        text_scale_pct: u8,
+        view_auto: bool,
+        view_manual_restore: f32,
+        actual_picture_scale: f32,
+        actual_page_scale: f32,
+        physical_page_scale: f32,
+        root_policy_validated: bool,
+    }
+
+    /// Called only in the paint pass that really consumed the effective
+    /// preference. Numbers and a validation flag only: absolutely no path,
+    /// account/app identity, preview text or credentials.
+    pub(super) fn record_render_readback(ctx: &egui::Context, text: u8,
+        view: Option<super::system::display_ergonomics::ViewScalePreference>,
+        picture: f32, page: f32) {
+        let key = egui::Id::unique("aurora-qa-root-render-readback");
+        let Some(view) = view.filter(|_| ui_enabled(ctx) && !ctx.will_discard()
+            && picture.is_finite() && picture > 0.0 && page.is_finite() && page > 0.0
+            && ctx.pixels_per_point().is_finite() && ctx.pixels_per_point() > 0.0
+            && TARGET.get().is_some_and(Option::is_some))
+        else { return; };
+        let actual_physical = page * ctx.pixels_per_point();
+        if !actual_physical.is_finite() { return; }
+        let sample = RenderReadback { text_scale_pct: text,
+            view_auto: view.is_auto(), view_manual_restore: view.manual_restore_value(),
+            actual_picture_scale: picture, actual_page_scale: page,
+            physical_page_scale: actual_physical, root_policy_validated: true };
+        ctx.data_mut(|d| d.insert_temp(key, (ctx.cumulative_pass_nr(), ctx.viewport_id(), sample)));
+    }
+
+    fn render_readback(ctx: &egui::Context) -> Option<RenderReadback> {
+        if ctx.will_discard() || !TARGET.get().is_some_and(Option::is_some) { return None; }
+        ctx.data(|d| d.get_temp::<(u64, egui::ViewportId, RenderReadback)>(
+            egui::Id::unique("aurora-qa-root-render-readback")))
+            .filter(|(pass, viewport, _)| *pass == ctx.cumulative_pass_nr() && *viewport == ctx.viewport_id())
+            .map(|(_, _, sample)| sample)
+    }
+
     #[derive(Clone, Serialize)]
     struct Snapshot {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        render_readback: Option<RenderReadback>,
         #[serde(skip_serializing_if = "Option::is_none")]
         downloads_state: Option<DownloadsReport>,
         #[serde(flatten)]
@@ -9968,7 +10265,7 @@ mod qa_state {
         ).is_none());
     }
     pub(super) fn login(ctx:&egui::Context) {
-        if ui_enabled(ctx) {submit(Snapshot {osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen:"Login",tab:None,focused_id:None,focused_label:None,
+        if ui_enabled(ctx) {submit(Snapshot { render_readback: None,osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen:"Login",tab:None,focused_id:None,focused_label:None,
             modal:None,online:false,osk_language:None,osk_preedit_len:None,decky_plugin:None,running_game:None,
             #[cfg(target_os = "linux")]
             decky_management:None},None,ctx);}
@@ -10146,7 +10443,7 @@ mod qa_state {
         let (tab, focused_id, focused_label, decky_plugin) = fields
             .map(|f| (Some(f.tab), f.id.map(|id| format!("0x{:016x}", id.value())), f.label, f.plugin))
             .unwrap_or_default();
-        Some(LayerFrame { epoch: LayerEpoch::of(state), snapshot: Snapshot {
+        Some(LayerFrame { epoch: LayerEpoch::of(state), snapshot: Snapshot { render_readback: None,
             osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: "InGameQam", tab, focused_id, focused_label, modal: Some("quick_access"),
             online: state.online(), osk_language: None, osk_preedit_len: None,
             decky_plugin, running_game: game(state),
@@ -10262,8 +10559,12 @@ mod qa_state {
             return None;
         }
         let private = bp.is_lock_screen_active() || bp.pin_modal_open() || bp.activate_product.is_open();
-        let snapshot = match view {
-            DrawerView::Qam => return layer_frame(bp, state),
+        let mut snapshot = match view {
+            DrawerView::Qam => {
+                let mut frame = layer_frame(bp, state)?;
+                if !private && layer_metadata_allowed(bp) { frame.snapshot.render_readback = render_readback(ctx); }
+                return Some(frame);
+            },
             DrawerView::Pages if bp.surface == PictureSurface::Pages => {
                 let page = bp.page();
                 let modal = modal(bp, &page);
@@ -10301,13 +10602,14 @@ mod qa_state {
                 let (focused_id, focused_label) = focused.map(|(id, label)|
                     (Some(format!("0x{:016x}", id.value())), Some(label))).unwrap_or_default();
                 Snapshot {
-                    osk_trigger, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen, tab: None, focused_id, focused_label,
+                    render_readback: None, osk_trigger, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen, tab: None, focused_id, focused_label,
                     modal: Some(modal), online: state.online(), osk_language: osk.map(|x| x.0),
                     osk_preedit_len: osk.map(|x| x.1), decky_plugin: None, running_game: game(state),
                     #[cfg(target_os = "linux")] decky_management: None,
                 }
             }
         };
+        if !private { snapshot.render_readback = render_readback(ctx); }
         Some(LayerFrame {epoch: LayerEpoch::of(state), snapshot})
     }
 
@@ -10444,7 +10746,7 @@ mod qa_state {
         let focused_label = paint::qa_lookup_label(response.rect).filter(|s| s == label)
             .unwrap_or_else(|| label.to_owned());
         paint::qa_begin_frame(false);
-        submit(Snapshot {
+        submit(Snapshot { render_readback: None,
             osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: screen(page), tab: Some(format!("{:?}", bp.tab)),
             focused_id: Some(format!("0x{:016x}", response.id.value())), focused_label: Some(focused_label),
             modal: Some("launch_failure"), online: app.state.online(), osk_language: None,
@@ -10542,7 +10844,7 @@ mod qa_state {
             Some((code, action)) => (Some(code.to_owned()), Some(action.to_owned())),
             None => (focused_id, label),
         };
-        Snapshot {osk_trigger: None, cover_paint: None, search: search_report(bp, page, modal), downloads_state: None, screen:screen(page),tab,focused_id,
+        Snapshot { render_readback: capture.then(|| render_readback(_ctx)).flatten(),osk_trigger: None, cover_paint: None, search: search_report(bp, page, modal), downloads_state: None, screen:screen(page),tab,focused_id,
             focused_label:label,modal,online:state.online(),osk_language:osk_language(bp,modal),
             osk_preedit_len:osk_preedit_len(bp,modal),decky_plugin,running_game,
             #[cfg(target_os = "linux")]
@@ -10629,7 +10931,7 @@ mod qa_state {
 
         #[test]
         fn event_updates_only_game_even_without_a_subsequent_frame() {
-            let mut latest = Some(Snapshot { osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: "GameManage", tab: Some("Installed Files".into()),
+            let mut latest = Some(Snapshot { render_readback: None, osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: "GameManage", tab: Some("Installed Files".into()),
                 focused_id: Some("0x27".into()), focused_label: Some("Verify".into()), modal: None, online: false,
                 osk_language: None, osk_preedit_len: None,
                 decky_plugin: None, running_game: None,
@@ -10654,7 +10956,7 @@ mod qa_state {
         const REPLACEMENT: LayerEpoch = LayerEpoch(1, true, 5);
 
         fn candidate(label: &str, plugin: Option<&str>) -> LayerFrame {
-            LayerFrame { epoch: PLAYING, snapshot: Snapshot {
+            LayerFrame { epoch: PLAYING, snapshot: Snapshot { render_readback: None,
                 osk_trigger: None, cover_paint: None, search: SearchReport::default(), downloads_state: None, screen: "InGameQam",
                 tab: Some(if plugin.is_some() { "Decky" } else { "System" }.to_owned()),
                 focused_id: Some("0xaa".to_owned()),

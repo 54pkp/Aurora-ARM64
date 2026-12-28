@@ -72,9 +72,31 @@ impl Entry {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LevelTarget {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Volume(super::system::controls::Output),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Brightness(super::system::controls::Backlight),
+}
+fn level_target(s: &SystemStatus, kind: Kind) -> Option<LevelTarget> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        match kind {
+            Kind::Volume { .. } => s.controls.current.clone().map(LevelTarget::Volume),
+            Kind::Brightness { .. } => s.controls.light.clone().map(LevelTarget::Brightness),
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (s, kind); None }
+}
+
 #[derive(Default)]
 pub(super) struct LevelHud {
     entry: Option<Entry>,
+    target: Option<LevelTarget>,
+    volume_target: Option<LevelTarget>,
+    light_target: Option<LevelTarget>,
     volume: Option<(u8, bool)>,
     light: Option<u8>,
     shown_light: Option<u8>,
@@ -135,7 +157,36 @@ impl LevelHud {
         if !self.alive(now) { self.clear(); }
     }
 
-    pub(super) fn clear(&mut self) { self.entry = None; }
+    pub(super) fn clear(&mut self) { self.entry = None; self.target = None; }
+
+    pub(super) fn show_for(&mut self, s: &SystemStatus, kind: Kind, now: f64) {
+        let target = level_target(s, kind);
+        if self.target != target { self.clear(); self.shown_light = None; }
+        self.show(kind, now);
+        self.target = target;
+    }
+
+    /// A generic QAM presence is not a slider readback. Only an actual fully
+    /// rendered same-pass row with the matching native output/brightness
+    /// identity may replace the passive HUD. Missing evidence keeps it.
+    pub(super) fn same_target_slider_visible(&self, ctx: &Context,
+        qam: Option<&super::quick_access::QuickAccess>, s: &SystemStatus) -> bool {
+        let Some(entry) = self.entry else { return false; };
+        let Some(target) = self.target.as_ref() else { return false; };
+        if level_target(s, entry.kind).as_ref() != Some(target) { return false; }
+        let key = match entry.kind {
+            Kind::Volume { available: true, .. } => "volume",
+            Kind::Brightness { available: true, .. } => "brightness",
+            _ => return false,
+        };
+        let Some(qam) = qam else { return false; };
+        let (section, focused, complete_rect, _) = qam.qa_snapshot();
+        if section != super::quick_access::Section::System { return false; }
+        let id = Id::unique(("bp-qa", key));
+        focused == Some(id) && complete_rect.is_some_and(|rect| rect.is_finite() && rect.is_positive()
+            && ctx.content_rect().contains_rect(rect) && ctx.read_response(id).is_some_and(|response|
+                response.enabled() && response.rect == rect && response.interact_rect == rect))
+    }
 
     pub(super) fn show(&mut self, kind: Kind, now: f64) {
         // Hardware-key handlers can present the queued value before the
@@ -160,11 +211,28 @@ impl LevelHud {
     }
 
     /// The first sample only establishes a baseline; backend write projections are not readback.
-    pub(super) fn observe(&mut self, s: &SystemStatus, now: f64, qam: bool) {
+    pub(super) fn observe(&mut self, s: &SystemStatus, now: f64, _qam: bool) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (audio_pending, light_pending) = (s.controls.pending_audio, s.controls.pending_light);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let (audio_pending, light_pending) = (false, false);
+        let next_volume = level_target(s, Kind::volume(s));
+        let next_light = level_target(s, Kind::brightness(s));
+        if self.volume_target != next_volume {
+            self.volume = None;
+            if self.entry.is_some_and(|e| matches!(e.kind, Kind::Volume { .. })) && self.target != next_volume {
+                self.clear();
+            }
+        }
+        if self.light_target != next_light {
+            self.light = None;
+            self.shown_light = None;
+            if self.entry.is_some_and(|e| matches!(e.kind, Kind::Brightness { .. })) && self.target != next_light {
+                self.clear();
+            }
+        }
+        self.volume_target = next_volume;
+        self.light_target = next_light;
         let mut change = None;
         let mut correction = false;
         if !light_pending {
@@ -189,7 +257,12 @@ impl LevelHud {
             self.volume = value;
         }
         self.retire_expired(now);
-        if qam { self.clear(); } else if let Some(kind) = change { self.publish(kind, now); }
+        if let Some(kind) = change {
+            let target = level_target(s, kind);
+            if self.target != target { self.clear(); }
+            self.publish(kind, now);
+            self.target = target;
+        }
     }
 
     fn alpha(&self, now: f64, reduced: bool, qam: bool) -> Option<f32> {
@@ -211,26 +284,36 @@ impl LevelHud {
         if !qam && let Some(wait) = self.next_frame(now, reduced, steam) { ctx.request_repaint_after(wait); }
     }
 
+    /// Publish the exact passive occupation for this viewport and pass before
+    /// a consumer places notices. The ink uses this same rectangle.
+    pub(super) fn publish_exclusion(&self, ctx: &Context, now: f64, suppressed: bool, steam: bool) -> Option<Rect> {
+        let bounds = self.entry.filter(|_| !suppressed && self.alive(now)).and_then(|_| {
+            let corner = super::system::notif_rules::live_policy().corner;
+            let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
+            let mut screen = ctx.content_rect();
+            let text_factor = if steam { crate::shell::steam_notice_text_factor(ctx) } else { 1.0 };
+            if steam && let Some(footer) = crate::shell::steam_footer_safe_rect(ctx) {
+                screen.max.y = screen.bottom().min(footer.top());
+            }
+            level_rect_scaled(screen, anchor, text_factor)
+        });
+        crate::shell::set_level_hud_exclusion(ctx, bounds);
+        bounds
+    }
+
     /// Layer-Shell owns its monotonic wake; don't also start an egui repaint loop.
     pub(super) fn paint_frame(&self, ctx: &Context, theme: &ui::Theme, now: f64, reduced: bool, qam: bool, steam: bool) {
-        let Some(e) = self.entry.filter(|_| !qam && self.alive(now)) else {
-            crate::shell::set_level_hud_exclusion(ctx, None);
-            return;
-        };
+        let Some(bounds) = self.publish_exclusion(ctx, now, qam, steam) else { return; };
+        let Some(e) = self.entry.filter(|_| !qam && self.alive(now)) else { return; };
         let slide = e.slides(steam);
         let alpha = if slide { 1.0 } else { self.alpha(now, reduced, qam).unwrap() };
         let (label, value, percent) = e.kind.display();
-        let corner = super::system::notif_rules::live_policy().corner;
-        let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
         let mut screen = ctx.content_rect();
         let text_factor = if steam { crate::shell::steam_notice_text_factor(ctx) } else { 1.0 };
         if steam && let Some(footer) = crate::shell::steam_footer_safe_rect(ctx) {
             screen.max.y = screen.bottom().min(footer.top());
         }
-        let bounds = if text_factor == 1.0 { self.occupied_rect(screen, anchor, now) }
-            else { level_rect_scaled(screen, anchor, text_factor) };
-        crate::shell::set_level_hud_exclusion(ctx, bounds);
-        let Some(bounds) = bounds else { return };
+
         // The portrait fallback parks at the opposite edge of a top toast stack.
         let toward_edge = if bounds.center().y <= screen.center().y { -1.0 } else { 1.0 };
         let dy = if slide && !reduced { toward_edge * VOLUME_TRAVEL * e.volume_hidden(now) } else { 0.0 };
@@ -466,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn external_changes_seed_then_notify_and_qam_consumes_the_receipt() {
+    fn external_changes_seed_then_notify_and_qam_presence_is_not_a_receipt() {
         let mut h = LevelHud::default();
         let mut s = SystemStatus { volume_percent: Some(0), brightness_percent: Some(40),
             can_set_brightness: true, can_set_volume: true, ..Default::default() };
@@ -479,9 +562,11 @@ mod tests {
         assert_eq!(h.entry.unwrap().kind, Kind::volume(&s));
         s.brightness_percent = Some(45);
         h.observe(&s, 0.4, true);
-        assert!(!h.alive(0.4));
+        // QAM presence by itself cannot suppress a physical readback.
+        assert!(h.alive(0.4));
+        assert!(!h.same_target_slider_visible(&Context::default(), None, &s));
         h.observe(&s, 0.5, false);
-        assert!(!h.alive(0.5));
+        assert!(h.alive(0.5));
         s.brightness_percent = Some(50);
         h.observe(&s, 1.0, false);
         assert_eq!(h.entry.unwrap().kind, Kind::brightness(&s));

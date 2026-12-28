@@ -65,19 +65,51 @@ fn details_for(
     ]
 }
 
+/// The actual Odin updater boundary, shared by diagnostic labels and the
+/// native System settings reader. This is an access description, NOT proof
+/// that the external OS has no updater. No source is authenticated here:
+/// OS policy is owned externally and Aurora distributes manual archives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManagedChannelOwner { Os, Aurora }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManagedReadAccess {
+    ExternalOsNoAdapter,
+    ManualArchiveNoVerifier,
+}
+
+impl ManagedReadAccess {
+    fn manual_label(self) -> &'static str {
+        match self {
+            Self::ExternalOsNoAdapter => t!("Managed separately by the OS; Aurora never installs or reboots"),
+            Self::ManualArchiveNoVerifier => t!("None (manual replacement only)"),
+        }
+    }
+}
+
+/// Typed inspection of the existing updater implementation. Read-only,
+/// no execution, no cache, no service activation and no network. Build
+/// identities and hashes validated by the local comparison are not a
+/// publisher verifier; never promote a cache to this channel read port.
+pub(crate) const fn managed_channel_read_access(owner: ManagedChannelOwner) -> ManagedReadAccess {
+    match owner {
+        ManagedChannelOwner::Os => ManagedReadAccess::ExternalOsNoAdapter,
+        ManagedChannelOwner::Aurora => ManagedReadAccess::ManualArchiveNoVerifier,
+    }
+}
 fn client_manual_rows() -> [(&'static str, &'static str); 4] {
     [
         ("GitHub Actions", REPOSITORY),
         ("Linux ARM64", BRANCH),
         (t!("Base client archive"), ARCHIVE),
-        (t!("Pending client update"), t!("None (manual replacement only)")),
+        (t!("Pending client update"), managed_channel_read_access(ManagedChannelOwner::Aurora).manual_label()),
     ]
 }
 
 fn system_driver_row() -> (&'static str, &'static str) {
     (
         t!("System and driver updates"),
-        t!("Managed separately by the OS; Aurora never installs or reboots"),
+        managed_channel_read_access(ManagedChannelOwner::Os).manual_label(),
     )
 }
 

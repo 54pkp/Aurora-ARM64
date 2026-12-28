@@ -281,12 +281,24 @@ pub(super) fn settings_wide_slider_index(x: f32, fraction: f32, track: Rect, ste
         return None;
     }
     let last = (steps - 1) as f32;
-    let current = (fraction.clamp(0.0, 1.0) * last).round() as usize;
+    let current = fraction.clamp(0.0, 1.0) * last;
     let desired = (((x - track.left()) / track.width()).clamp(0.0, 1.0) * last).round() as usize;
-    (desired != current).then_some(desired)
+    // A saved off-grid value (for example 125% text) is not already the
+    // adjacent rung just because rounding it happens to pick that rung.
+    ((desired as f32 - current).abs() > 0.000_1).then_some(desired)
 }
 
 pub(super) const TEXT_SCALE_STEPS: [u8; 6] = [100, 110, 120, 130, 140, 150];
+
+#[cfg(test)]
+#[test]
+fn w14_text_scale_pointer_may_select_both_neighbors_of_125() {
+    let track = Rect::from_min_size(pos2(10.0, 20.0), vec2(100.0, 10.0));
+    assert_eq!(settings_wide_slider_index(50.0, 0.5, track, 6), Some(2));
+    assert_eq!(settings_wide_slider_index(70.0, 0.5, track, 6), Some(3));
+    assert_eq!(settings_wide_slider_index(70.0, 0.6, track, 6), None);
+    assert_eq!(settings_wide_slider_index(90.0, 0.6, track, 6), Some(4));
+}
 
 pub(super) fn settings_wide_slider_height(kind: WideSliderKind, scale: f32) -> f32 {
     let logical = match kind {
@@ -385,16 +397,20 @@ fn paint_settings_wide_slider_with_focus(
         steam_skin_settings::COLOR_TEXT_SECONDARY
     };
     let status = if !note.is_empty() { note } else if focused { value } else { "" };
+    let text_factor = if steam_launcher && slider.kind == WideSliderKind::TextScale {
+        let pct = crate::bigpicture::steam_ui::settings_paint::settings_text_scale_pct(p.ctx());
+        crate::bigpicture::steam_ui::settings_paint::text_scale_factor(pct)
+    } else { 1.0 };
     let compact = matches!(slider.kind, WideSliderKind::ColorVibrance | WideSliderKind::ColorTemperature | WideSliderKind::NightWarmth);
     let status_width = if status.is_empty() || compact { 0.0 } else { inner * 0.40 };
     paint::line(
-        &p, pos2(left, pos_y), Align2::LEFT_TOP, label, w::font(16.0 * s),
+        &p, pos2(left, pos_y), Align2::LEFT_TOP, label, w::font(16.0 * s * text_factor),
         label_color, if compact { (track.left() - left - 8.0*s).max(0.0) }
             else { (inner - status_width - if status_width > 0.0 { 8.0 * s } else { 0.0 }).max(0.0) },
     );
     if status_width > 0.0 {
         paint::line(
-            &p, pos2(right, pos_y), Align2::RIGHT_TOP, status, w::font(12.0 * s),
+            &p, pos2(right, pos_y), Align2::RIGHT_TOP, status, w::font(12.0 * s * text_factor),
             steam_skin_settings::COLOR_TEXT_PRIMARY, status_width,
         );
     }

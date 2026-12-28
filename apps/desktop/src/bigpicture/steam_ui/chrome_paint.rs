@@ -1961,7 +1961,12 @@ fn paint_footer_chrome_with_text(
             }
             visual
         };
-        hit_rects.push((item.hint_index, visual.intersect(slot)));
+        // Keep the visual legend (including a constrained glyph), but a
+        // partially clipped caption is not an actionable touch target.
+        let complete = natural <= slot.width()+0.01
+            && cell.clip_rect().expand(0.01).contains_rect(visual)
+            && galley.as_ref().is_none_or(|g|g.size().y <= slot.height());
+        if complete { hit_rects.push((item.hint_index, visual.intersect(slot))); }
     }
 
     hit_rects

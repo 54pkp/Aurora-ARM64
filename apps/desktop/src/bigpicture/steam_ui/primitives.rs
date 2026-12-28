@@ -2088,6 +2088,25 @@ impl ToggleMotion {
     }
 }
 
+/// Sample the one existing motion state without creating another focus or hit target.
+/// A hidden/reopened owner must begin at its actual endpoint, not resume retired motion.
+pub(crate) fn toggle_motion_sample(ctx: &egui::Context, id: Id, enabled: bool, moving: bool) -> (f32, f32) {
+    let now = ctx.input(|i| i.time);
+    let frame = ctx.cumulative_frame_nr();
+    let moving = moving && !paint::is_reduced_motion_ctx(ctx) && super::super::handoff::focused(ctx);
+    let (position, animating) = ctx.data_mut(|data| {
+        let key = id.with("sp-toggle-css-owned");
+        let mut motion = data.get_temp::<(u64, ToggleMotion)>(key)
+            .filter(|(last, _)| frame >= *last && frame.saturating_sub(*last) <= 1)
+            .map(|(_, state)| state).unwrap_or_else(|| ToggleMotion::settled(enabled, now));
+        let sample = motion.advance(enabled, now, moving);
+        data.insert_temp(key, (frame, motion));
+        sample
+    });
+    if animating { ctx.request_repaint_after(std::time::Duration::from_millis(16)); }
+    (position.thumb, position.rail)
+}
+
 /// Flat `Field.Classic` toggle row pairing left `title`/`subtitle` with right `38×22px` [`sp_toggle`].
 /// Live callers: `steam_ui::library::draw_filter_drawer`, `steam_ui::game_menus::draw_properties`.
 #[allow(clippy::too_many_arguments)]
@@ -2151,23 +2170,10 @@ pub(crate) fn sp_row_toggle(
         pos2((rect.right() - pad_x).max(rect.left() + pad_x), rect.bottom()),
     );
     let toggle_rect = toggle_track_rect(inner, s);
-    let now = ui.input(|i| i.time);
-    let moving = !paint::is_reduced_motion_ctx(ui.ctx())
-        && ui.is_enabled() && ui.opacity() >= 0.99
-        && toggle_rect.intersect(clip).intersect(ui.clip_rect()).is_positive()
-        && super::super::handoff::focused(ui.ctx());
-    let (position, animating) = ui.ctx().data_mut(|data| {
-        let key = id.with("sp-toggle-css");
-        let mut motion = data.get_temp::<ToggleMotion>(key)
-            .unwrap_or_else(|| ToggleMotion::settled(enabled, now));
-        let sample = motion.advance(enabled, now, moving);
-        data.insert_temp(key, motion);
-        sample
-    });
-    if animating {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
-    }
-    paint_toggle_at_fraction(p, toggle_rect, enabled, hit.focused, position, s);
+    let moving = ui.is_enabled() && ui.opacity() >= 0.99
+        && toggle_rect.intersect(clip).intersect(ui.clip_rect()).is_positive();
+    let (thumb, rail) = toggle_motion_sample(ui.ctx(), id, enabled, moving);
+    paint_toggle_at_fraction(p, toggle_rect, enabled, hit.focused, TogglePosition { thumb, rail }, s);
 
     let title_color = if hit.focused {
         SpPalette::HIGH_EMPHASIS
@@ -2551,11 +2557,87 @@ const SP_DROPDOWN_ENTER_SECS: f64 = 0.16;
 const SP_DROPDOWN_EXIT_SECS: f64 = 0.13;
 const SP_DROPDOWN_FOCUS_SECS: f64 = 0.12;
 
+/// Permit the complete selectable row, or the maximum visible slice of a
+/// genuinely taller row in a short viewport. Never treat a sliver as a selection.
+pub(crate) fn selection_row_visible(rect: Rect, clip: Rect) -> bool {
+    if !rect_is_finite(rect) || !rect_is_finite(clip) || !rect.is_positive() || !clip.is_positive() {
+        return false;
+    }
+    let visible = rect.intersect(clip);
+    let tall = rect.height() > clip.height() + 0.5;
+    visible.is_positive() && visible.width() + 0.5 >= rect.width()
+        && (visible.height() + 0.5 >= rect.height()
+            || (tall && visible.height() + 0.5 >= clip.height() && clip.contains(rect.center())))
+}
+
+#[derive(Clone, Copy)]
+struct VisibleSelectionPress { frame: u64, rect: Rect }
+
+/// One press/release on the same fully visible, unchanged row. Moving away,
+/// changing the row's geometry/owner, clipping, or disappearing revokes it.
+pub(crate) fn visible_selection_pointer(
+    ui: &Ui, owner: Id, rect: Rect, clip: Rect, active: bool, clicked: bool, down_on: bool,
+) -> (bool, bool) {
+    use egui::{Event, PointerButton};
+    let key = owner.with("visible-selection-press");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (pressed, released, down, pos, origin, bad, mixed) = ui.input(|i| {
+        let mut origin = i.pointer.press_origin();
+        let mut saw_down = false;
+        let mut saw_up = false;
+        let mut release_pos = None;
+        let mut mixed = false;
+        let mut bad = false;
+        for event in &i.raw.events {
+            match *event {
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } => {
+                    mixed |= saw_up || saw_down;
+                    saw_down = true;
+                    origin = Some(pos);
+                }
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
+                    mixed |= saw_up;
+                    saw_up = true;
+                    release_pos = Some(pos);
+                }
+                Event::PointerMoved(pos) if !saw_up && (!i.pointer.primary_pressed() || saw_down)
+                    && !rect.contains(pos) => bad = true,
+                Event::PointerGone if !saw_up => bad = true,
+                Event::WindowFocused(false) => bad = true,
+                _ => {}
+            }
+        }
+        (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.primary_down(),
+            release_pos.or_else(|| i.pointer.interact_pos()), origin, bad, mixed)
+    });
+    let visible = active && selection_row_visible(rect, clip);
+    ui.ctx().data_mut(|data| {
+        let mut capture = data.get_temp::<VisibleSelectionPress>(key)
+            .filter(|old| frame >= old.frame && frame.saturating_sub(old.frame) <= 1 && old.rect == rect);
+        data.remove::<VisibleSelectionPress>(key);
+        if !visible || bad || mixed { return (false, false); }
+        if pressed {
+            capture = origin.filter(|p| rect.contains(*p) && clip.contains(*p))
+                .filter(|_| clicked || down_on).map(|_| VisibleSelectionPress { frame, rect });
+        }
+        let inside = pos.is_some_and(|p| rect.contains(p) && clip.contains(p));
+        if released {
+            return (capture.is_some() && clicked && inside, false);
+        }
+        if capture.is_some() && down && down_on && inside {
+            data.insert_temp(key, VisibleSelectionPress { frame, rect });
+            return (false, true);
+        }
+        (false, false)
+    })
+}
+
 #[derive(Clone, Copy)]
 struct SpDropdownPress {
     origin: Pos2,
     scroll_origin: f32,
     dragged: bool,
+    option: Option<(usize, Rect)>,
 }
 
 #[derive(Clone)]
@@ -2799,36 +2881,63 @@ fn dropdown_overlay(
     }
     state.scroll = state.scroll.clamp(0.0, max_scroll);
 
-    let (pressed, released, down, pointer, escape) = ui.input(|input| {
+    let (pressed, released, down, pointer, origin, escape, mixed) = ui.input(|input| {
+        let mut origin = input.pointer.press_origin();
+        let mut release = None;
+        let mut saw_down = false;
+        let mut mixed = false;
+        for e in &input.raw.events {
+            match *e {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
+                    mixed |= saw_down || release.is_some();
+                    saw_down = true;
+                    origin = Some(pos);
+                }
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
+                    mixed |= release.is_some();
+                    release = Some(pos);
+                }
+                egui::Event::WindowFocused(false) => mixed = true,
+                egui::Event::PointerGone if release.is_none() => mixed = true,
+                _ => {}
+            }
+        }
         (
             input.pointer.primary_pressed(),
             input.pointer.primary_released(),
             input.pointer.primary_down(),
-            input.pointer.interact_pos(),
-            input.key_pressed(egui::Key::Escape),
+            release.or_else(|| input.pointer.interact_pos()), origin,
+            input.key_pressed(egui::Key::Escape), mixed,
         )
     });
-    if !down && !pressed && !released {
+    if mixed || (!down && !pressed && !released) {
         state.pointer = None;
     }
     if state.exit.is_none()
-        && pressed
-        && let Some(origin) = pointer.filter(|p| screen.contains(*p))
+        && pressed && !mixed
+        && let Some(origin) = origin.filter(|p| screen.contains(*p))
     {
+        let option = (0..options.len()).find_map(|idx| {
+            let r = Rect::from_min_size(pos2(list_rect.left(), list_rect.top() + idx as f32 * row_h - state.scroll),
+                vec2(list_rect.width(), row_h));
+            (list_rect.contains(origin) && r.contains(origin) && selection_row_visible(r, list_rect.intersect(ui.clip_rect())))
+                .then_some((idx, r))
+        });
         state.pointer = Some(SpDropdownPress {
             origin,
             scroll_origin: state.scroll,
             dragged: false,
+            option,
         });
     }
     if state.exit.is_none()
         && let Some(press) = state.pointer.as_mut()
         && let Some(pointer) = pointer
         && list_rect.contains(press.origin)
-        && max_scroll > 0.0
     {
         let dy = pointer.y - press.origin.y;
-        if press.dragged || dy.abs() > 6.0 * s {
+        let dx = pointer.x - press.origin.x;
+        if press.dragged || dy.abs().max(dx.abs()) > 6.0 * s {
             press.dragged = true;
             state.scroll = (press.scroll_origin - dy).clamp(0.0, max_scroll);
         }
@@ -2859,12 +2968,24 @@ fn dropdown_overlay(
             state.scroll = (state.scroll - wheel).clamp(0.0, max_scroll);
         }
     }
+    if let Some(press) = state.pointer.as_mut()
+        && let Some((idx, initial)) = press.option
+    {
+        let live = Rect::from_min_size(pos2(list_rect.left(), list_rect.top() + idx as f32 * row_h - state.scroll),
+            vec2(list_rect.width(), row_h));
+        if live != initial || !selection_row_visible(live, list_rect.intersect(ui.clip_rect()))
+            || !pointer.is_some_and(|pos| live.contains(pos) && list_rect.contains(pos))
+        {
+            press.option = None;
+        }
+    }
     let dragged = state.pointer.is_some_and(|press| press.dragged);
     let owns_pointer_release = released && state.pointer.is_some() && !dragged;
     let outside = state.exit.is_none()
         && sp_modal_outside_clicked(ui, screen, card_rect, |i| instance.with(("outside", i)));
     let wants_cancel =
-        escape || owner.is_some_and(|scope| scope.back) || (outside && owns_pointer_release);
+        escape || owner.is_some_and(|scope| scope.back) || (outside && owns_pointer_release
+            && state.pointer.is_some_and(|press| !card_rect.contains(press.origin)));
     if wants_cancel && state.exit.is_none() {
         if owner.is_none() || reduced_motion {
             return finish(state, focus, SpDropdownOutcome::Cancelled);
@@ -2881,12 +3002,13 @@ fn dropdown_overlay(
     }
     let offset = vec2(0.0, (opacity - 1.0) * 8.0 * s);
     let focused_top = focused_idx as f32 * row_h;
-    if owner.is_some()
-        && state.exit.is_none()
-        && (focused_top + row_h <= state.scroll || focused_top >= state.scroll + list_rect.height())
+    let focused_rect = Rect::from_min_size(pos2(list_rect.left(), list_rect.top() + focused_top - state.scroll),
+        vec2(list_rect.width(), row_h));
+    if state.exit.is_none()
+        && (focus.last_dir.is_some() || !selection_row_visible(focused_rect, list_rect.intersect(ui.clip_rect())))
         && focus.take_press()
     {
-        // A first reveals the logical gamepad target if a pointer scrolled it off-screen.
+        // Direction+A and any hidden/partly clipped row reveal first; a fresh A selects.
         state.scroll = (focused_top + (row_h - list_rect.height()) * 0.5).clamp(0.0, max_scroll);
     }
     let scroll_y = state.scroll;
@@ -2906,7 +3028,9 @@ fn dropdown_overlay(
         }
         let clip = if dragged { Rect::NOTHING } else { list_rect };
         for idx in 0..options.len() {
-            let hit = focus.item(ui, opt_id(idx), row_rect(idx), clip, Place::Page);
+            let rect = row_rect(idx);
+            let visible = selection_row_visible(rect, clip.intersect(ui.clip_rect()));
+            let hit = focus.item(ui, opt_id(idx), rect, clip, Place::Page);
             let clicked = hit
                 .response
                 .as_ref()
@@ -2914,7 +3038,10 @@ fn dropdown_overlay(
             if let Some(response) = hit.response {
                 response.on_hover_cursor(egui::CursorIcon::PointingHand);
             }
-            if hit.activated && (!clicked || owns_pointer_release) {
+            let pointer_matches = owns_pointer_release
+                && state.pointer.is_some_and(|press| press.option == Some((idx, rect)))
+                && pointer.is_some_and(|pos| rect.contains(pos) && clip.contains(pos));
+            if visible && hit.activated && if clicked { pointer_matches } else { focus.last_dir.is_none() } {
                 picked = Some(idx);
             }
         }
@@ -3463,6 +3590,38 @@ mod tests {
         assert_eq!(motion.advance(false, 1.36, true), (TogglePosition::endpoint(false), false));
         assert_eq!(motion.advance(true, 1.4, false), (TogglePosition::endpoint(true), false));
         assert_eq!(motion.advance(true, 1.5, true), (TogglePosition::endpoint(true), false));
+    }
+
+    #[test]
+    fn w14_toggle_sample_reverses_at_80ms_and_finishes_200ms_after_retarget() {
+        let ctx = egui::Context::default();
+        let a = Id::new("w14-a");
+        let b = Id::new("w14-b");
+        let mut sample = |time, id, enabled, moving| {
+            let mut out = (f32::NAN, f32::NAN);
+            ctx.run_ui(egui::RawInput { time: Some(time), focused: true, ..Default::default() }, |ui| {
+                out = toggle_motion_sample(ui.ctx(), id, enabled, moving);
+            }).textures_delta.clear();
+            out
+        };
+        assert_eq!(sample(1.0, a, false, true), (0.0, 0.0));
+        assert_eq!(sample(1.01, a, true, true), (0.0, 0.0));
+        let before = sample(1.09, a, true, true);
+        let reversed = sample(1.09, a, false, true);
+        assert!((before.0 - reversed.0).abs() < 0.0001 && (before.1 - reversed.1).abs() < 0.0001);
+        assert_eq!(sample(1.291, a, false, true), (0.0, 0.0));
+        assert_eq!(sample(1.30, b, true, true), (1.0, 1.0));
+        assert_eq!(sample(1.31, a, true, true), (1.0, 1.0)); // absence reentry
+        assert_eq!(sample(1.32, a, false, false), (0.0, 0.0)); // reduced/inactive
+    }
+
+    #[test]
+    fn w14_selection_rejects_clipped_row_except_full_short_viewport() {
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(140.0, 100.0));
+        assert!(selection_row_visible(Rect::from_min_size(pos2(0.0,20.0), vec2(140.0,45.0)),clip));
+        assert!(!selection_row_visible(Rect::from_min_size(pos2(0.0,80.0), vec2(140.0,45.0)),clip));
+        assert!(!selection_row_visible(Rect::from_min_size(pos2(0.0,-20.0), vec2(140.0,45.0)),clip));
+        assert!(selection_row_visible(Rect::from_min_size(pos2(0.0,-20.0), vec2(140.0,140.0)),clip));
     }
 
     #[test]

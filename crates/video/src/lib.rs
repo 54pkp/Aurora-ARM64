@@ -18,6 +18,10 @@ pub mod live;
 pub mod mp4;
 pub mod widget;
 mod yuv;
+mod native_file;
+pub mod local_playback;
+pub mod local_codec;
+pub use native_file::{LocalFile, LocalPlayback, LocalDecodedFrame, LOCAL_MAX_BYTES, local_decode_available};
 
 mod engine;
 #[cfg(not(windows))]
@@ -237,6 +241,7 @@ pub(crate) struct Shared {
     pub stop: AtomicBool,
     pub epoch: AtomicU64,
     pub ctx: egui::Context,
+    pub local: Option<Arc<native_file::LocalControl>>,
 }
 
 impl Shared {
@@ -244,7 +249,7 @@ impl Shared {
         self.m.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.stop.load(Ordering::Relaxed) || self.local.as_ref().is_some_and(|local| !local.live())
     }
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
@@ -275,9 +280,11 @@ impl Shared {
     }
     pub fn fail(&self, msg: impl Into<String>) {
         let msg = msg.into();
-        tracing::warn!("video: {msg}");
+        if self.local.is_some() { tracing::warn!("managed local video decode failed"); }
+        else { tracing::warn!("video: {msg}"); }
         self.lock().error.get_or_insert(msg);
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(local) = &self.local { local.signal_cancel(); }
         self.notify();
         self.repaint();
     }
@@ -300,6 +307,7 @@ pub struct Player {
     /// Generation of the frame in `tex`.
     shown_epoch: u64,
     shown_pts: f64,
+    local_sequence: u64,
     pos: f64,
     status: Status,
     ended_flag: bool,
@@ -309,7 +317,7 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(rt: &tokio::runtime::Handle, ctx: &egui::Context, source: Source, opts: Options) -> Self {
+    fn new_shared(ctx: &egui::Context, opts: Options, local: Option<Arc<native_file::LocalControl>>) -> Arc<Shared> {
         let now = Instant::now();
         let st = St {
             epoch: 0,
@@ -340,26 +348,66 @@ impl Player {
             looping: opts.looping,
             error: None,
         };
-        let sh = Arc::new(Shared { m: Mutex::new(st), cv: Condvar::new(), stop: AtomicBool::new(false), epoch: AtomicU64::new(0), ctx: ctx.clone() });
+        Arc::new(Shared { m: Mutex::new(st), cv: Condvar::new(), stop: AtomicBool::new(false),
+            epoch: AtomicU64::new(0), ctx: ctx.clone(), local })
+    }
+
+    fn from_shared(sh: Arc<Shared>, download: Option<CancelOnDrop<()>>) -> Self {
+        Self { sh, download, tex: None, shown_epoch: u64::MAX, shown_pts: 0.0,
+            local_sequence: 0, pos: 0.0, status: Status::Loading, ended_flag: false,
+            fullscreen: false, ui: Default::default() }
+    }
+
+    fn start_workers(sh: &Arc<Shared>) -> bool {
+        // Never feed a local recording through the URL/trailer workers while
+        // the protected decoder boundary is unconnected.
+        if sh.local.is_some() { return false; }
+        let a = sh.clone();
+        let guard = sh.local.as_ref().map(|control| control.worker());
+        if std::thread::Builder::new().name("video-decode".into()).spawn(move || {
+            let _guard = guard;
+            engine::video_thread(a)
+        }).is_err() {
+            return false;
+        }
+        // Local source parsing determines whether an audio track actually
+        // exists. The remote trailer path still starts both as before.
+        if sh.local.is_some() && sh.lock().audio_plan.is_none() { return true; }
+        let b = sh.clone();
+        let guard = sh.local.as_ref().map(|control| control.worker());
+        std::thread::Builder::new().name("video-audio".into()).spawn(move || {
+            let _guard = guard;
+            engine::audio_thread(b)
+        }).is_ok()
+    }
+
+    pub fn new(rt: &tokio::runtime::Handle, ctx: &egui::Context, source: Source, opts: Options) -> Self {
+        let sh = Self::new_shared(ctx, opts, None);
         let mut download_task = None;
         if !supported() {
             sh.fail(i18n::t!("Trailers need FFmpeg. Install the ffmpeg package, then restart Aurora."));
         } else {
-            let (a, b) = (sh.clone(), sh.clone());
-            let ok = std::thread::Builder::new().name("video-decode".into()).spawn(move || engine::video_thread(a)).is_ok()
-                && std::thread::Builder::new().name("video-audio".into()).spawn(move || engine::audio_thread(b)).is_ok();
-            if !ok {
+            if !Self::start_workers(&sh) {
                 sh.fail("could not start decoder threads");
             } else if !sh.stopped() {
                 download_task = Some(CancelOnDrop(rt.spawn(download(sh.clone(), source))));
             }
         }
-        Self { sh, download: download_task, tex: None, shown_epoch: u64::MAX, shown_pts: 0.0, pos: 0.0, status: Status::Loading, ended_flag: false, fullscreen: false, ui: Default::default() }
+        Self::from_shared(sh, download_task)
     }
 
     /// Advance playback to now: picks the frame for the clock, uploads it and
     /// schedules the next repaint. Call once per frame while visible.
     pub fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(control) = &self.sh.local {
+            if ctx.viewport_id() != egui::ViewportId::ROOT || self.sh.stopped() {
+                control.signal_cancel();
+                self.status = Status::Failed;
+                self.tex = None;
+                self.ended_flag = false;
+                return;
+            }
+        }
         let now = Instant::now();
         let mut st = self.sh.lock();
         // Never restart a looping preview that produced no frame from the beginning.
@@ -462,6 +510,13 @@ impl Player {
         if let Some(f) = pick {
             self.shown_epoch = epoch;
             self.shown_pts = f.pts;
+            if self.sh.local.is_some() {
+                let Some(sequence) = self.local_sequence.checked_add(1) else {
+                    self.sh.fail("Local decoded frame sequence exhausted");
+                    return;
+                };
+                self.local_sequence = sequence;
+            }
             match &mut self.tex {
                 Some(t) if t.size() == f.image.size => t.set_partial([0, 0], f.image, egui::TextureOptions::LINEAR),
                 Some(t) => t.set(f.image, egui::TextureOptions::LINEAR),
@@ -483,6 +538,11 @@ impl Player {
 
     /// The current picture and its size in pixels.
     pub fn texture(&self) -> Option<(egui::TextureId, egui::Vec2)> {
+        // A local seek, cancellation or revocation must never expose a texture
+        // minted under the previous authorization/decode epoch.
+        if self.sh.local.is_some() && (self.sh.stopped() || self.shown_epoch != self.sh.epoch()) {
+            return None;
+        }
         self.tex.as_ref().map(|t| (t.id(), t.size_vec2()))
     }
 
@@ -533,6 +593,11 @@ impl Player {
         self.sh.lock().paused
     }
     pub fn play(&mut self) {
+        // Local playback starts with a decoded frame from this epoch. A
+        // backend's availability or a successful open alone is not playback.
+        if self.sh.local.is_some() && self.local_decoded_frame().is_none() {
+            return;
+        }
         tracing::debug!("video: play ({:?})", self.status);
         let mut st = self.sh.lock();
         if self.status == Status::Ended {
@@ -605,6 +670,7 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.sh.stop.store(true, Ordering::Relaxed);
+        if let Some(control) = &self.sh.local { control.signal_cancel(); }
         self.sh.notify();
     }
 }
@@ -1273,6 +1339,7 @@ mod tests {
             stop: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
             ctx: egui::Context::default(),
+            local: None,
         })
     }
 
@@ -1280,7 +1347,7 @@ mod tests {
     fn empty_decode_cannot_loop_or_report_success() {
         let sh = test_shared();
         let mut player = Player {
-            sh: sh.clone(), download: None, tex: None, shown_epoch: u64::MAX, shown_pts: 0.0, pos: 0.0,
+            sh: sh.clone(), download: None, tex: None, shown_epoch: u64::MAX, shown_pts: 0.0, local_sequence: 0, pos: 0.0,
             status: Status::Loading, ended_flag: false, fullscreen: false, ui: Default::default(),
         };
         {

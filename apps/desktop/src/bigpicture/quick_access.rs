@@ -3236,6 +3236,10 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                         &mut drawer.controls,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         &mut drawer.steam_recording,
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        &palette,
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        &mut drawer.recording_notice,
                     )
                 } else {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4407,7 +4411,30 @@ fn qa_steam_perf_notches(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PerfUnavailableReason { Unknown, ReadOnly, Busy, MissingBackend, Restricted }
+
+impl PerfUnavailableReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => t!("Readback unavailable"),
+            Self::ReadOnly => t!("Read-only"),
+            Self::Busy => t!("Busy"),
+            Self::MissingBackend => t!("Not implemented"),
+            Self::Restricted => t!("Permission denied"),
+        }
+    }
+}
+
 fn qa_disabled_perf_slider(rows: &mut DrawerRows<'_>, label: &str, ticks: &[&str]) {
+    // Existing unimplemented native scaling mode is distinct from absent GPU readback.
+    let reason = if label == t!("Scaling mode") { PerfUnavailableReason::MissingBackend }
+        else { PerfUnavailableReason::Unknown };
+    qa_disabled_perf_slider_with_reason(rows, label, ticks, reason);
+}
+
+fn qa_disabled_perf_slider_with_reason(rows: &mut DrawerRows<'_>, label: &str, ticks: &[&str],
+    unavailable: PerfUnavailableReason) {
     let rect = steam_qam_field_rect(rows, 76.0);
     let s = rows.s;
     let palette = SteamSkinPalette::steam_deck_dark();
@@ -4422,7 +4449,7 @@ fn qa_disabled_perf_slider(rows: &mut DrawerRows<'_>, label: &str, ticks: &[&str
     );
     let pad = (16.0 * s).min(rect.width() * 0.16);
     let width = (rect.width() - 2.0 * pad).max(1.0);
-    let reason = steam_perf_unavailable_reason();
+    let reason = unavailable.label();
     let font = w::font_medium(11.0 * s);
     let reason_width = paint::text_width(painter, reason, font.clone()).min(width * 0.60);
     let gap = 6.0 * s;
@@ -4440,15 +4467,24 @@ fn qa_disabled_perf_slider(rows: &mut DrawerRows<'_>, label: &str, ticks: &[&str
 }
 
 fn steam_perf_unavailable_reason() -> &'static str {
-    t!("Not supported on this device")
+    PerfUnavailableReason::Unknown.label()
 }
 
 fn qa_disabled_perf_toggle(rows: &mut DrawerRows<'_>, item: Id, icon: &str, label: &str) {
+    // These two callers are explicitly Unwired; do not claim the hardware itself lacks support.
+    let reason = if item == qa_id("perf-profile-half-rate-shading") || item == qa_id("perf-tdp-limit") {
+        PerfUnavailableReason::MissingBackend
+    } else { PerfUnavailableReason::Unknown };
+    qa_disabled_perf_toggle_with_reason(rows, item, icon, label, reason);
+}
+
+fn qa_disabled_perf_toggle_with_reason(rows: &mut DrawerRows<'_>, item: Id, icon: &str, label: &str,
+    reason: PerfUnavailableReason) {
     let rect = steam_qam_field_rect(rows, 48.0);
     paint_steam_sp_toggle_row_with_reason(
         &rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect().intersect(rows.clip)),
         rect, item, icon, label, false, false, rows.s, &SteamSkinPalette::steam_deck_dark(),
-        Some(steam_perf_unavailable_reason()), rows.ui.opacity(),
+        Some(reason.label()), rows.ui.opacity(),
     );
 }
 
@@ -4877,7 +4913,10 @@ fn w06_cap_unsupported_perf_widgets_are_painted_without_hover_or_focus_targets()
     assert!(captions.contains(&"TDP"));
     assert!(captions.contains(&"Scaling mode"));
     assert!(captions.contains(&"Profile"));
-    assert_eq!(captions.iter().filter(|&&s| s == steam_perf_unavailable_reason()).count(), 3);
+    assert_eq!(captions.iter().filter(|&&s| s == PerfUnavailableReason::MissingBackend.label()).count(), 2);
+    assert_eq!(captions.iter().filter(|&&s| s == steam_perf_unavailable_reason()).count(), 1);
+    assert_ne!(PerfUnavailableReason::Busy.label(), PerfUnavailableReason::ReadOnly.label());
+    assert_ne!(PerfUnavailableReason::Restricted.label(), PerfUnavailableReason::Unknown.label());
 }
 
 #[test]
@@ -5857,13 +5896,25 @@ fn steam_quick_settings_rows(
     mic_level_pct: &mut Option<u8>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] controls: &mut host_controls::Panel,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] recording: &mut SteamQamRecording,
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))] palette: &SteamSkinPalette,
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))] recording_notice: &mut Option<String>,
 ) -> bool {
-    use quick_settings::{QuickSettingsSectionIntent, QuickSettingsSectionsModel};
+    use quick_settings::{QuickSettingsAvailability, QuickSettingsSectionIntent, QuickSettingsSectionsModel};
 
     let ctx = rows.ui.ctx().clone();
     let _ = bp.settings.ensure_accessibility_loaded();
+    let accepts_quick_writes = rows.active && !f.app.demo && !f.app.exiting && super::handoff::focused(&ctx);
+    #[cfg(target_os = "linux")]
     let view_scale = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
-    let auto_scale_disabled = (f.app.demo || f.app.exiting || view_scale.is_none()).then(|| t!("Unavailable"));
+    #[cfg(target_os = "linux")]
+    let auto_scale_disabled = if view_scale.is_none() { Some(t!("Readback unavailable")) }
+        else if !accepts_quick_writes || bp.in_game() || !super::system::dock_profile::live_dock_session() {
+            Some(t!("Read-only"))
+        } else { None };
+    #[cfg(not(target_os = "linux"))]
+    let (view_scale, auto_scale_disabled) = (
+        None::<super::system::display_ergonomics::ViewScalePreference>, Some(t!("Unavailable")),
+    );
     let sys = &bp.sys_status;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (
@@ -5874,72 +5925,102 @@ fn steam_quick_settings_rows(
         can_set_volume,
         can_set_mic,
     ) = (
-        sys.airplane_mode_is_on().unwrap_or(false),
-        sys.controls.radios.wifi == super::system::RadioState::On,
-        sys.controls.mic_volume_pct,
-        !f.app.demo && !sys.controls.unavailable && sys.can_set_brightness && sys.controls.light.is_some(),
-        !f.app.demo && !sys.controls.unavailable && sys.can_set_volume && sys.controls.current.is_some(),
-        !f.app.demo && !sys.controls.unavailable && !sys.controls.loading && !sys.controls.switching
-            && sys.controls.mic_source_id.is_some() && sys.can_set_mic,
+        if !sys.controls.unavailable { sys.airplane_mode_is_on() } else { None },
+        match sys.controls.radios.wifi {
+            super::system::RadioState::On if !sys.controls.unavailable => Some(true),
+            super::system::RadioState::Off if !sys.controls.unavailable => Some(false),
+            _ => None,
+        },
+        if f.app.demo || sys.controls.unavailable || sys.controls.loading || sys.controls.switching
+            || sys.controls.pending_mixer || sys.controls.mic_source_id.is_none()
+        { None } else { sys.controls.mic_volume_pct },
+        accepts_quick_writes && !sys.controls.unavailable && !sys.controls.pending_light
+            && sys.can_set_brightness && sys.controls.light.is_some() && sys.brightness_percent.is_some(),
+        accepts_quick_writes && !sys.controls.unavailable && !sys.controls.loading && !sys.controls.switching
+            && sys.can_set_volume && sys.controls.current.is_some() && sys.controls.raw_volume.is_some(),
+        accepts_quick_writes && !sys.controls.unavailable && !sys.controls.loading && !sys.controls.switching
+            && !sys.controls.pending_mixer && sys.controls.mic_source_id.is_some() && sys.can_set_mic,
     );
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let (
-        airplane_mode,
-        wifi_enabled,
-        mic_live_pct,
-        can_set_brightness,
-        can_set_volume,
-        can_set_mic,
-    ) = (
-        false,
-        false,
+    let (airplane_mode, wifi_enabled, mic_live_pct, can_set_brightness, can_set_volume, can_set_mic) = (
+        None,
+        None,
         sys.mic_volume_percent,
-        sys.can_set_brightness && sys.brightness_percent.is_some(),
-        sys.can_set_volume && sys.volume_percent.is_some(),
-        sys.can_set_mic && sys.mic_volume_percent.is_some(),
+        accepts_quick_writes && sys.can_set_brightness && sys.brightness_percent.is_some(),
+        accepts_quick_writes && sys.can_set_volume && sys.volume_percent.is_some(),
+        accepts_quick_writes && sys.can_set_mic && sys.mic_volume_percent.is_some(),
+    );
+    let microphone_pct = resolve_microphone_pct(mic_level_pct, mic_live_pct, can_set_mic);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (brightness_pct, volume_pct, volume_muted, bluetooth_enabled) = {
+        let c = &sys.controls;
+        let readable = !f.app.demo && !c.unavailable;
+        (
+            if readable && !c.pending_light && c.light.is_some() && c.light_raw.is_some() {
+                sys.brightness_percent.map(|v| v.min(100))
+            } else { None },
+            if readable && !c.loading && !c.switching && c.current.is_some() {
+                c.raw_volume.map(|v| v.min(100) as u8)
+            } else { None },
+            readable && !c.pending_audio && sys.volume_muted,
+            if readable { sys.bluetooth_toggle_target().map(|next| !next) } else { None },
+        )
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (brightness_pct, volume_pct, volume_muted, bluetooth_enabled) = (
+        sys.brightness_percent.map(|v| v.min(100)),
+        sys.volume_percent.map(|v| v.min(100)),
+        sys.volume_muted,
+        None,
     );
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let availability = {
-        let controls = &sys.controls;
-        let busy = controls.pending_radio || controls.wifi_busy || controls.loading;
-        let denied = |unknown, remote_block| {
-            if f.app.demo || f.app.exiting || controls.unavailable {
-                Some(t!("Unavailable"))
-            } else if remote_block {
-                Some(t!("Wi-Fi changes blocked while SSH is active"))
-            } else if busy {
-                Some(t!("Wi-Fi operation pending"))
-            } else if unknown {
-                Some(t!("Unknown"))
-            } else {
-                None
-            }
+    let brightness_disabled = if sys.controls.pending_light { Some(t!("Busy")) }
+        else if brightness_pct.is_none() { Some(t!("Backlight unavailable")) }
+        else if !can_set_brightness { Some(t!("Read-only")) } else { None };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let brightness_disabled = if brightness_pct.is_none() { Some(t!("Backlight unavailable")) }
+        else if !can_set_brightness { Some(t!("Read-only")) } else { None };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (airplane_disabled, wifi_disabled, bluetooth_disabled) = {
+        use super::system::RadioState;
+        let c = &sys.controls;
+        let denied = |unknown, busy, ssh_block| {
+            if f.app.demo || f.app.exiting || c.unavailable { Some(t!("Unavailable")) }
+            else if ssh_block { Some(t!("Wi-Fi changes blocked while SSH is active")) }
+            else if busy { Some(t!("Wi-Fi operation pending")) }
+            else if unknown { Some(t!("Unknown")) }
+            else if !accepts_quick_writes { Some(t!("Read-only")) } else { None }
         };
-        quick_settings::QuickSettingsAvailability {
-            airplane_disabled: denied(sys.airplane_mode_is_on().is_none(), !airplane_mode && controls.radios.ssh_active),
-            wifi_disabled: denied(controls.wifi_toggle_target().is_none(), wifi_enabled && controls.radios.ssh_active),
-            auto_scale_disabled,
-        }
+        let busy = c.pending_radio || c.wifi_busy || c.loading;
+        let restricted = f.app.demo || f.app.exiting || c.unavailable;
+        (
+            denied(airplane_mode.is_none() || !matches!(c.radios.airplane_mode, RadioState::On | RadioState::Off),
+                busy, airplane_mode == Some(false) && c.radios.ssh_active),
+            denied(c.wifi_toggle_target().is_none(), busy, wifi_enabled == Some(true) && c.radios.ssh_active),
+            if restricted || c.radios.bluetooth == RadioState::Unavailable { Some(t!("Unavailable")) }
+            else if c.pending_radio || c.loading { Some(t!("Busy")) }
+            else if bluetooth_enabled.is_none() || !matches!(c.radios.bluetooth, RadioState::On | RadioState::Off) { Some(t!("Unknown")) }
+            else if !accepts_quick_writes { Some(t!("Read-only")) } else { None },
+        )
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let availability = quick_settings::QuickSettingsAvailability {
-        airplane_disabled: Some(t!("Unavailable")),
-        wifi_disabled: Some(t!("Unavailable")),
-        auto_scale_disabled,
+    let (airplane_disabled, wifi_disabled, bluetooth_disabled) =
+        (Some(t!("Unavailable")), Some(t!("Unavailable")), Some(t!("Unavailable")));
+    let availability = QuickSettingsAvailability {
+        airplane_disabled, wifi_disabled, bluetooth_disabled, brightness_disabled, auto_scale_disabled,
     };
-    let microphone_pct = resolve_microphone_pct(mic_level_pct, mic_live_pct, can_set_mic);
     let model = QuickSettingsSectionsModel {
-        brightness_pct: sys.brightness_percent.unwrap_or(50).min(100),
+        brightness_pct,
         can_set_brightness,
-        volume_pct: sys.volume_percent.unwrap_or(0).min(100),
-        volume_muted: sys.volume_muted,
+        volume_pct,
+        volume_muted,
         can_set_volume,
         microphone_pct,
         airplane_mode,
         wifi_enabled,
-        bluetooth_enabled: sys.bluetooth_active(),
+        bluetooth_enabled,
         night_mode: night_mode.enabled,
-        auto_scale_ui: view_scale.is_some_and(super::system::display_ergonomics::ViewScalePreference::is_auto),
+        auto_scale_ui: view_scale.as_ref().map(|value| value.is_auto()),
     };
     let (end_y, action) = quick_settings::draw_quick_settings_sections_with_availability(
         rows.ui,
@@ -5967,23 +6048,32 @@ fn steam_quick_settings_rows(
         draw_offline_switch(rows, bp, f, free);
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    draw_offline_switch(rows, bp, f, action.is_none());
+    {
+        draw_offline_switch(rows, bp, f, action.is_none());
+        if action.is_none() && recording_rows(rows, bp, f, palette, true, recording_notice) {
+            return true;
+        }
+    }
     let Some(action) = action else {
         return false;
     };
     match action {
         QuickSettingsSectionIntent::SetBrightness(pct) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if let Some(key) = bp.sys_status.controls.light.clone() {
-                let current = bp.sys_status.brightness_percent.map(|v| v.min(100));
+            if can_set_brightness && accepts_quick_writes && !bp.sys_status.controls.pending_light
+                && let Some(key) = bp.sys_status.controls.light.clone()
+            {
+                let current = brightness_pct;
                 let pointer_active = ctx.input(|i| i.pointer.primary_clicked() || i.pointer.primary_down());
-                if let Some(target) = key.level_target(current, pct, pointer_active) {
+                if let Some(target) = key.level_target(current, pct, pointer_active).filter(|target| Some(*target) != current) {
                     play_sound(bp, f, Cue::FocusMove);
                     bp.system.set_light(&key, target.clamp(5, 100), &ctx);
                     ctx.request_repaint();
                 }
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            if can_set_brightness && accepts_quick_writes
+                && bp.sys_status.brightness_percent.is_some_and(|current| current != pct)
             {
                 play_sound(bp, f, Cue::FocusMove);
                 bp.system.set_brightness(pct.clamp(5, 100), Some(ctx.clone()));
@@ -5992,13 +6082,15 @@ fn steam_quick_settings_rows(
         }
         QuickSettingsSectionIntent::SetVolume(pct) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if let Some(output) = bp.sys_status.controls.current.clone() {
+            if can_set_volume && accepts_quick_writes
+                && let Some(output) = bp.sys_status.controls.current.clone()
+            {
                 play_sound(bp, f, Cue::FocusMove);
                 bp.system.set_levels(&output, Some(pct.min(100)), false, &ctx);
                 ctx.request_repaint();
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            {
+            if can_set_volume && accepts_quick_writes {
                 play_sound(bp, f, Cue::FocusMove);
                 bp.system.set_volume(pct.min(100), Some(ctx.clone()));
                 ctx.request_repaint();
@@ -6040,9 +6132,8 @@ fn steam_quick_settings_rows(
                     && !controls.pending_radio
                     && !controls.wifi_busy
                     && !controls.loading
-                    && !f.app.exiting
-                    && rows.active
-                    && super::handoff::focused(&ctx)
+                    && accepts_quick_writes
+                    && availability.airplane_disabled.is_none()
                     && bp.sys_status.airplane_mode_is_on() == Some(!desired)
                 {
                     play_sound(bp, f, Cue::Confirm);
@@ -6077,14 +6168,13 @@ fn steam_quick_settings_rows(
         QuickSettingsSectionIntent::ToggleBluetooth(desired) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
-                let _ = desired;
-                if !f.app.demo
-                    && !bp.sys_status.controls.unavailable
-                    && !bp.sys_status.controls.pending_radio
-                    && let Some(enable) = bp.sys_status.bluetooth_toggle_target()
+                let controls = &bp.sys_status.controls;
+                if accepts_quick_writes && !controls.unavailable && !controls.pending_radio && !controls.loading
+                    && availability.bluetooth_disabled.is_none()
+                    && bp.sys_status.bluetooth_toggle_target() == Some(desired)
                 {
                     play_sound(bp, f, Cue::Confirm);
-                    bp.system.set_bluetooth(enable, &ctx);
+                    bp.system.set_bluetooth(desired, &ctx);
                     ctx.request_repaint();
                 }
             }
@@ -6106,7 +6196,10 @@ fn steam_quick_settings_rows(
             ctx.request_repaint();
         }
         QuickSettingsSectionIntent::ToggleAutoScaleUi => {
-            if rows.active && let Some(expected) = view_scale
+            #[cfg(target_os = "linux")]
+            if accepts_quick_writes && auto_scale_disabled.is_none()
+                && !bp.in_game() && super::system::dock_profile::live_dock_session()
+                && let Some(expected) = view_scale
                 && let Some(next) = expected.request_auto(!expected.is_auto())
                 && apply_view_scale_preference(bp, f, &ctx, expected, next)
             {
@@ -10007,17 +10100,17 @@ fn w92_steam_quick_settings_matches_official_4_sections_without_unofficial_clutt
     let launcher = Rect::from_min_max(full.min, pos2(full.right(), 1080.0 - 41.5 * 1.42));
     let (layout, s) = rail::compute_calibrated_qam_layout(launcher, 1.495, 1.0, 100, false, 1.0, false);
     let model = QuickSettingsSectionsModel {
-        brightness_pct: 47,
+        brightness_pct: Some(47),
         can_set_brightness: true,
-        volume_pct: 10,
+        volume_pct: Some(10),
         volume_muted: false,
         can_set_volume: true,
         microphone_pct: Some(77),
-        airplane_mode: false,
-        wifi_enabled: true,
-        bluetooth_enabled: true,
+        airplane_mode: Some(false),
+        wifi_enabled: Some(true),
+        bluetooth_enabled: Some(true),
         night_mode: false,
-        auto_scale_ui: true,
+        auto_scale_ui: Some(true),
     };
 
     let ctx = egui::Context::default();
@@ -10587,17 +10680,17 @@ fn w105_qam_mic_level_never_fabricates_77_and_tracks_live_provider_state() {
     let launcher = Rect::from_min_max(full.min, pos2(full.right(), 1080.0 - 41.5 * 1.42));
     let (layout, s) = rail::compute_calibrated_qam_layout(launcher, 1.495, 1.0, 100, false, 1.0, false);
     let model = QuickSettingsSectionsModel {
-        brightness_pct: 50,
+        brightness_pct: Some(50),
         can_set_brightness: true,
-        volume_pct: 35,
+        volume_pct: Some(35),
         volume_muted: false,
         can_set_volume: true,
         microphone_pct: None,
-        airplane_mode: false,
-        wifi_enabled: true,
-        bluetooth_enabled: false,
+        airplane_mode: Some(false),
+        wifi_enabled: Some(true),
+        bluetooth_enabled: Some(false),
         night_mode: false,
-        auto_scale_ui: true,
+        auto_scale_ui: Some(true),
     };
     let ctx = egui::Context::default();
     ui::install_fonts(&ctx);

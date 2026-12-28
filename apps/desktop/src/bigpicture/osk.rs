@@ -2015,6 +2015,26 @@ enum KeyOp {
     ToggleUtilityPage,
 }
 
+fn steam_arrow_pair(left: bool, shift: bool) -> (steam_osk::SteamOskUtilityIcon, OverlayAction, Option<OverlayAction>) {
+    use steam_osk::SteamOskUtilityIcon as Icon;
+    let (icon, horizontal, vertical) = if left {
+        (Icon::ArrowsUpLeft { shift_only: shift }, OverlayAction::CaretLeft, OverlayAction::PageUp)
+    } else {
+        (Icon::ArrowsDownRight { shift_only: shift }, OverlayAction::CaretRight, OverlayAction::PageDown)
+    };
+    if shift { (icon, vertical, None) } else { (icon, horizontal, Some(vertical)) }
+}
+
+#[test]
+fn w14_steam_arrow_pair_primary_secondary_shift() {
+    let (_, primary, secondary) = steam_arrow_pair(true, false);
+    assert_eq!((primary, secondary), (OverlayAction::CaretLeft, Some(OverlayAction::PageUp)));
+    let (_, primary, secondary) = steam_arrow_pair(false, false);
+    assert_eq!((primary, secondary), (OverlayAction::CaretRight, Some(OverlayAction::PageDown)));
+    assert_eq!((steam_arrow_pair(true, true).1, steam_arrow_pair(true, true).2), (OverlayAction::PageUp, None));
+    assert_eq!((steam_arrow_pair(false, true).1, steam_arrow_pair(false, true).2), (OverlayAction::PageDown, None));
+}
+
 impl KeyOp {
     fn confirms_word(self) -> bool {
         use OverlayAction::{Char, Submit};
@@ -3651,18 +3671,13 @@ fn draw_panel(
         }
         push_cap(Id::unique(("bp-osk-k", 4usize, 2usize)), columns[space_idx], "", None, Some("Y"),
             CapStyle::Char, KeyOp::Action(OverlayAction::Char(' ')), None, None);
-        for (column, id, top_icon, bottom_icon, up, horizontal) in [
-            (space_idx+1, 3usize, Icon::ArrowUp, Icon::ArrowLeft, OverlayAction::PageUp, OverlayAction::CaretLeft),
-            (space_idx+2, 4usize, Icon::ArrowDown, Icon::ArrowRight, OverlayAction::PageDown, OverlayAction::CaretRight),
-        ] {
-            let cell = columns[column];
-            let seam = gap_x.min(cell.height() * 0.25);
-            let top = Rect::from_min_max(cell.min, pos2(cell.right(), cell.center().y - seam * 0.5));
-            let bottom = Rect::from_min_max(pos2(cell.left(), cell.center().y + seam * 0.5), cell.max);
-            push_cap(Id::unique(("bp-osk-vertical", id)), top, "", None, None,
-                CapStyle::UtilityIcon(top_icon), KeyOp::Action(up), None, None);
-            push_cap(Id::unique(("bp-osk-k", 4usize, id)), bottom, "", None, None,
-                CapStyle::UtilityIcon(bottom_icon), KeyOp::Action(horizontal), None, None);
+        for (column, id, left) in [(space_idx+1, 3usize, true), (space_idx+2, 4usize, false)] {
+            let (icon, primary, secondary) = steam_arrow_pair(left, shift);
+            // One real cap per column: tap horizontal, long-press secondary vertical,
+            // and Shift selects the vertical operation outright. No four tiny hitboxes.
+            push_cap(Id::unique(("bp-osk-k", 4usize, id)), columns[column], "", None, None,
+                CapStyle::UtilityIcon(icon), KeyOp::Action(primary), secondary.map(KeyOp::Action),
+                secondary.map(|_| if left { "\u{2191}" } else { "\u{2193}" }));
         }
         push_cap(Id::unique(("bp-osk-k", 4usize, 5usize)), columns[space_idx+3], &steam_paste, None, None,
             CapStyle::Modifier, KeyOp::Action(OverlayAction::Paste), None, None);
@@ -3873,13 +3888,31 @@ fn draw_panel(
         i.pointer.primary_down(),
         i.pointer.button_released(egui::PointerButton::Primary),
     ));
+    let pointer_scrolled = osk_pointer_scrolled(&panel_ui);
+    if pointer_scrolled {
+        let retiring = pressed || down || released || state.pointer_hold.is_some()
+            || state.emoji_pointer_nav.is_some();
+        state.pointer_hold = None;
+        state.emoji_pointer_nav = None;
+        pointer_down_cap = None;
+        if retiring {
+            state.ignore_pointer_release = true;
+            if shortcut == Some(OverlayAction::Submit) { shortcut = None; }
+        }
+        if let Some((id, _)) = op_triggered
+            && ui.ctx().read_response(id).is_some_and(|r| r.clicked())
+        {
+            op_triggered = None;
+        }
+    }
     // A retired touch can no longer click its old cap, but a simultaneous
     // RT must not confirm a replacement draft under that same stale gesture.
     // egui may batch an old release and fresh press into one UI frame.
     // A new press alone clears the fence; a mixed frame does not prove
     // the old release belongs to the new owner. Retire both conservatively.
     let game_layer = state.game_layer_back_cancels();
-    let stale_pointer = state.ignore_pointer_release && (!pressed || ((game_layer || in_steam_extra) && released));
+    let stale_pointer = (pointer_scrolled && (pressed || down || released))
+        || (state.ignore_pointer_release && (!pressed || ((game_layer || in_steam_extra) && released)));
     let retired_game_touch = game_layer && stale_pointer && (down || released);
     let retired_extra_touch = in_steam_extra && stale_pointer && (down || released);
     let retired_popup_touch = state.extended_release_fence && (down || released)
@@ -3909,7 +3942,7 @@ fn draw_panel(
         hits.next().is_none().then_some((cap.id, cap.rect, cap.op))
     };
     if !in_steam_extra || !panel_ui.is_enabled() || stale_pointer || popup_at_start
-        || modifier_transition || (pressed && released)
+        || modifier_transition || pointer_scrolled || (pressed && released)
     {
         state.emoji_pointer_nav = None;
     } else if pressed {
@@ -3933,7 +3966,7 @@ fn draw_panel(
         state.emoji_pointer_nav = None;
     }
     // Mixed/retired pointer edges cannot activate even a retained nav response.
-    if released && (stale_pointer || popup_at_start || modifier_transition || pressed)
+    if released && (stale_pointer || popup_at_start || modifier_transition || pointer_scrolled || pressed)
         && op_triggered.is_some_and(|(_, op)| matches!(op, KeyOp::EmojiCategory(_) | KeyOp::EmojiPage(_)))
     {
         op_triggered = None;
@@ -4671,9 +4704,23 @@ impl CapScope {
     }
 
     fn pointer_down(self, ui: &Ui, id: Id, rect: Rect) -> bool {
-        self.live(rect) && ui.is_visible() && ui.is_enabled()
+        self.live(rect) && ui.is_visible() && ui.is_enabled() && !osk_pointer_scrolled(ui)
             && ui.ctx().read_response(id).is_some_and(|r| r.is_pointer_button_down_on())
     }
+
+    fn pointer_gesture(self, ui: &Ui, id: Id, rect: Rect, hit: &super::focus::Hit, owner_armed: bool) -> (bool, bool) {
+        let primary = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        let down_on = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
+        let active = owner_armed && self.live(rect) && ui.is_enabled() && ui.is_visible()
+            && !osk_pointer_scrolled(ui);
+        super::steam_ui::primitives::visible_selection_pointer(
+            ui, ui.id().with(id), rect, self.clip, active, primary, down_on)
+    }
+}
+
+fn osk_pointer_scrolled(ui: &Ui) -> bool {
+    ui.input(|i| i.smooth_scroll_delta.length_sq() > 0.01 || i.raw.events.iter().any(
+        |event| matches!(event, egui::Event::MouseWheel { delta, .. } if *delta != egui::Vec2::ZERO)))
 }
 
 fn complete_cap(rect: Rect, clip: Rect) -> bool {
@@ -4681,6 +4728,44 @@ fn complete_cap(rect: Rect, clip: Rect) -> bool {
         && rect.min.x.is_finite() && rect.min.y.is_finite()
         && rect.max.x.is_finite() && rect.max.y.is_finite()
         && clip.expand(0.01).contains_rect(rect)
+}
+
+#[test]
+fn w14_osk_scroll_and_clip_retire_real_pointer_capture() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 200.0));
+    let cap = Rect::from_min_size(pos2(50.0, 50.0), vec2(80.0, 48.0));
+    let pos = cap.center();
+    let id = Id::unique("w14-real-osk-pointer-scroll");
+    let mut focus = Focus::default();
+    let mut time = 0.0;
+    let mut run = |events: Vec<egui::Event>, clip: Rect| {
+        let mut gesture = (false, false);
+        time += 1.0 / 60.0;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, time: Some(time), ..Default::default() }, |ui| {
+            let scope = CapScope { eligible: true, clip, surface_clip: screen, passive_offset: None };
+            focus.begin(ui, None, false);
+            let hit = scope.focus(&mut focus, ui, id, cap);
+            gesture = scope.pointer_gesture(ui, id, cap, &hit, true);
+        });
+        out.textures_delta.clear();
+        gesture
+    };
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    run(vec![egui::Event::PointerMoved(pos)], screen);
+    assert_eq!(run(vec![button(true)], screen), (false, true));
+    assert_eq!(run(vec![button(false)], screen), (true, false));
+    assert_eq!(run(vec![button(true)], screen), (false, true));
+    assert_eq!(run(vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 12.0), modifiers: egui::Modifiers::NONE,
+    }], screen), (false, false));
+    assert_eq!(run(vec![button(false)], screen), (false, false));
+    for _ in 0..60 { run(vec![], screen); }
+    assert_eq!(run(vec![button(true)], screen), (false, true));
+    assert_eq!(run(vec![button(false)], screen), (true, false));
+    assert_eq!(run(vec![button(true)], screen), (false, true));
+    let clipped = Rect::from_min_max(screen.min, pos2(cap.center().x, screen.max.y));
+    assert_eq!(run(vec![button(false)], clipped), (false, false));
 }
 
 fn find_key_at(caps: &[RenderedCap], pos: Pos2) -> Option<&RenderedCap> {
@@ -4766,11 +4851,21 @@ fn paint_key_cap_with_face(
     now: f64,
 ) -> (bool, bool) {
     let steam_skin = is_steam_skin(ui.ctx());
+    // Keep the current owner and passive sizing prediction. Pointer activation
+    // additionally needs the actual child clip and one uninterrupted gesture.
+    let cap_scope = CapScope { clip: cap_scope.clip.intersect(ui.clip_rect()), ..cap_scope };
     let key_clip = cap_scope.clip;
     let visible_and_armed = cap_scope.live(hit_rect);
     let hit = cap_scope.focus(&mut state.focus, ui, id, hit_rect);
-    let activated = hit.activated;
-    let ptr_down = cap_scope.pointer_down(ui, id, hit_rect);
+    let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
+    let fresh_pointer = ui.input(|i| i.pointer.primary_pressed() && !i.pointer.primary_released());
+    let owner_armed = (!state.ignore_pointer_release && !state.extended_release_fence)
+        || fresh_pointer;
+    let (click_ok, ptr_down) = cap_scope.pointer_gesture(ui, id, hit_rect, &hit, owner_armed);
+    let secondary_already_fired = state.pointer_hold.as_ref()
+        .is_some_and(|hold| hold.id == id && hold.long_fired);
+    let activated = visible_and_armed && hit.activated
+        && if clicked { click_ok && !secondary_already_fired } else { state.focus.last_dir.is_none() };
     let reduced_motion = is_reduced_motion(ui.ctx(), state);
     if activated {
         super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
@@ -4791,10 +4886,9 @@ fn paint_key_cap_with_face(
     let visible_motion = !reduced_motion && visible_and_armed && ui.is_visible()
         && rect.intersect(key_clip).is_positive();
     if default_shine && visible_motion && state.extended_popup.is_none() {
-        let pointer_clicked = hit.response.as_ref()
-            .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-        let pointer_press = (ptr_down || pointer_clicked) && ui.input(|i| i.pointer.primary_pressed());
-        let controller_press = activated && !hit.response.as_ref().is_some_and(|r| r.clicked());
+        let pointer_press = (ptr_down || (click_ok && !secondary_already_fired))
+            && ui.input(|i| i.pointer.primary_pressed());
+        let controller_press = activated && !clicked;
         if pointer_press || controller_press {
             state.launcher_key_shine = Some((id, now));
         }

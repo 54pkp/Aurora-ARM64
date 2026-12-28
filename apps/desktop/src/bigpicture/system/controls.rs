@@ -109,6 +109,14 @@ impl Backlight {
 
     // A 5% pad step can round straight back to the same hardware level.
     // Show the reachable level immediately so repeats can build on it.
+    pub(crate) fn step_level_target(&self, shown: Option<u8>, delta: i8) -> Option<u8> {
+        let current = shown?;
+        if delta == 0 { return None; }
+        let requested = (i16::from(current) + 5 * i16::from(delta.signum())).clamp(5, 100) as u8;
+        if current == requested || (delta < 0 && current <= 5) { return None; }
+        self.level_target(Some(current), requested, false)
+    }
+
     pub(crate) fn level_target(&self, shown: Option<u8>, requested: u8, absolute: bool) -> Option<u8> {
         let shown = shown?;
         if self.max == 0 {
@@ -3563,4 +3571,25 @@ fn qam_missing_light_reads_immediately_without_polling_on_each_repaint() {
     assert!(!state.queued.read_sysfs);
     state.queue_sysfs_snapshot(true, now + Duration::from_secs(4));
     assert!(state.queued.read_sysfs);
+}
+
+#[test]
+fn w14_combo_uses_reachable_raw_step_without_reinterpreting_absolute_touch() {
+    let light = |max| Backlight { path: PathBuf::from("fixture-backlight"), max };
+    let low = light(7);
+    let shown = super::scale_brightness_percent(4, 7);
+    assert_eq!(low.raw_target(low.step_level_target(Some(shown), -1).unwrap()), 3);
+    assert_eq!(low.raw_target(low.step_level_target(Some(shown), 1).unwrap()), 5);
+    for max in [10, 20, 64, 4085] {
+        let light = light(max);
+        let shown = light.quantized_percent(50);
+        let up = light.step_level_target(Some(shown), 1).unwrap();
+        let down = light.step_level_target(Some(shown), -1).unwrap();
+        assert!(light.raw_target(up) > light.raw_target(shown));
+        assert!(light.raw_target(down) < light.raw_target(shown));
+        assert_eq!(light.level_target(Some(shown), 32, true), Some(32));
+        assert_eq!(light.step_level_target(None, 1), None);
+        assert_eq!(light.step_level_target(Some(100), 1), None);
+    }
+    assert_eq!(light(0).step_level_target(Some(50), 1), None);
 }

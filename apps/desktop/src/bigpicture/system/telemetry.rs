@@ -307,11 +307,44 @@ impl SystemStatus {
         }
     }
 
+    pub(crate) fn header_wifi_readback(&self)->(Option<u8>,bool) {
+        if self.controls.loading || self.controls.wifi_busy || self.controls.pending_radio {
+            return (None,false);
+        }
+        (self.health.wifi_details.signal.filter(|_|self.health.wifi==Wifi::Connected),
+            self.wifi_known_disconnected())
+    }
+    pub(crate) fn header_bluetooth_readback(&self)->(bool,bool) {
+        if self.controls.loading || self.controls.pending_radio { return (false,false); }
+        let powered=self.bluetooth_active();
+        (powered,powered && self.health.bluetooth.connected_count()!=0)
+    }
+
+    /// Short, non-identifying radio status for native chrome. Unknown query
+    /// results are not proof of disconnected/disabled hardware.
+    pub(crate) fn header_radio_notice(&self) -> Option<String> {
+        use super::controls::RadioError;
+        if self.controls.loading {
+            Some(t!("Loading…").into())
+        } else if self.controls.wifi_busy {
+            Some(t!("Wi-Fi operation pending").into())
+        } else if self.controls.pending_radio {
+            Some(t!("Operation pending").into())
+        } else if self.controls.radio_error!=RadioError::None {
+            Some(format!("{} · {}",t!("Radio"),t!("Unavailable")))
+        } else if self.health.wifi==Wifi::Connecting {
+            Some(format!("{} · {}",t!("Wi-Fi"),t!("Connecting…")))
+        } else if self.health.wifi==Wifi::Unknown {
+            Some(format!("{} · {}",t!("Wi-Fi"),t!("Unknown")))
+        } else if self.effective_bluetooth_power()==BluetoothPower::Unknown {
+            Some(format!("{} · {}",t!("Bluetooth"),t!("Unknown")))
+        } else { None }
+    }
+
     pub(crate) fn wifi_detail(&self) -> String {
         // A cached association is not proof that the user's current change
         // succeeded. Suppress stale SSID and signal until a new sample arrives.
-        let pending = (self.controls.wifi_busy || self.controls.pending_radio)
-            && self.health.wifi == Wifi::Connected;
+        let pending = self.controls.wifi_busy || self.controls.pending_radio;
         let label = if pending {
             t!("Wi-Fi operation pending").to_string()
         } else { match self.health.wifi {
@@ -319,7 +352,7 @@ impl SystemStatus {
                 (Some(ssid), Some(signal)) => format!("{} · {ssid} ({signal}%)", t!("Connected")),
                 (Some(ssid), None) => format!("{} · {ssid}", t!("Connected")),
                 (None, Some(signal)) => format!("{} ({signal}%)", t!("Connected")),
-                (None, None) => t!("Connected").into(),
+                (None, None) => format!("{} · {}",t!("Connected"),t!("Unknown")),
             },
             Wifi::Disconnected => t!("Disconnected").into(),
             Wifi::Connecting => t!("Connecting…").into(),
@@ -340,6 +373,9 @@ impl SystemStatus {
     }
 
     pub(crate) fn bluetooth_detail(&self) -> String {
+        if self.controls.pending_radio || self.controls.loading {
+            return t!("Operation pending").into();
+        }
         match self.effective_bluetooth_power() {
             BluetoothPower::On => {
                 let devices = &self.health.bluetooth.connected_devices;

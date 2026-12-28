@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use hardware_info::UpdateChannel as Channel;
+mod managed;
+use managed::{Lookup, NativePort, Readbacks};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const CACHE_MAX_AGE: Duration = Duration::from_secs(300);
@@ -77,7 +79,9 @@ impl<T> Observation<T> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ManagedStatus {
     origin: Origin,
+    peer: managed::Peer,
     revision: u64,
+    expires: Instant,
     current: Observation<Option<Channel>>,
     allowed: Observation<Vec<Channel>>,
     candidate: Observation<Option<String>>,
@@ -85,25 +89,44 @@ struct ManagedStatus {
 
 impl ManagedStatus {
     fn belongs_to(&self, target: Target) -> bool {
-        self.origin == target.origin() && self.revision != 0
+        self.origin == target.origin() && self.peer.valid_for(target) && self.revision != 0
+    }
+
+    fn live(&self, now: Instant) -> bool { now < self.expires }
+
+    fn valid_receipt(&self, target: Target, peer: &managed::Peer, issued: Instant, now: Instant) -> bool {
+        self.belongs_to(target) && &self.peer == peer && now >= issued
+            && self.live(now) && issued.checked_add(CACHE_MAX_AGE).is_some_and(|limit| self.expires <= limit)
+            && [self.current.seen, self.allowed.seen, self.candidate.seen].into_iter().all(|at| now >= at)
+            && self.allowed.value.len() <= 16
+            && self.candidate.value.as_deref().is_none_or(valid_version)
+    }
+
+    fn same_facts(&self, previous: &Self) -> bool {
+        self.current.value == previous.current.value && self.allowed.value == previous.allowed.value
+            && self.candidate.value == previous.candidate.value
     }
 
     fn current(&self, now: Instant) -> Option<Channel> {
+        if !self.live(now) { return None; }
         self.current.read(now).copied().flatten().filter(|value| *value != Channel::Unknown)
     }
 
     fn candidate(&self, now: Instant) -> Option<&str> {
+        if !self.live(now) { return None; }
         self.candidate.read(now).and_then(Option::as_deref).filter(|value| valid_version(value))
     }
 
     fn next_expiry(&self, now: Instant) -> Option<Duration> {
         [self.current.seen, self.allowed.seen, self.candidate.seen].into_iter()
             .filter_map(|seen| CACHE_MAX_AGE.checked_sub(now.checked_duration_since(seen)?))
+            .chain(self.expires.checked_duration_since(now))
             .filter(|left| !left.is_zero()).min()
     }
 
     fn allowed_choices(&self, now: Instant) -> Vec<Channel> {
         let mut choices = Vec::new();
+        if !self.live(now) { return choices; }
         let Some(allowed) = self.allowed.read(now) else { return choices };
         for value in allowed {
             if *value != Channel::Unknown && !choices.contains(value) {
@@ -178,9 +201,10 @@ struct CacheRequest {
 
 #[derive(Default)]
 struct UpdateState {
-    // No suitable channel authority is present in the Odin build today. Each
-    // slot has its own origin check; absence is not an empty supported list.
-    managed: [Option<ManagedStatus>; 2],
+    // Consume actual native read-port observations. No cache or build label
+    // can populate this independently source-bound managed state.
+    managed: Readbacks,
+    native: NativePort,
     preview: Option<Preview>,
     next_request: u64,
     resolution: Option<Resolution>,
@@ -192,7 +216,19 @@ struct UpdateState {
 
 impl UpdateState {
     fn status(&self, target: Target) -> Option<&ManagedStatus> {
-        self.managed[target.index()].as_ref().filter(|s| s.belongs_to(target))
+        self.managed.status(target)
+    }
+
+    fn refresh_managed(&mut self, now: Instant) {
+        self.managed.drive_native(&mut self.native, now);
+        self.poll(now); // revoke superseded reviews before drawing or accepting actions
+    }
+
+    fn suspend_managed(&mut self) { self.managed.suspend_native(&self.native); }
+
+    fn retry_managed(&mut self, target: Target, now: Instant) {
+        self.managed.retry_native(&mut self.native, target, now);
+        self.poll(now);
     }
 
     fn preview(&mut self, target: Target, reviewed: &ManagedStatus, proposed: Operation, now: Instant) {
@@ -305,33 +341,56 @@ fn channel_label(channel: Channel) -> &'static str {
     channel.label(hardware_info::DisplayLocale::current())
 }
 
-fn unavailable(target: Target) -> &'static str {
-    match target {
-        Target::Os => steam_system_text(
-            "No trusted system update service", "Aucun service de mise à jour système fiable",
-            "No hay servicio de actualización del sistema de confianza",
-            "Нет доверенной службы обновления системы", "没有可信的系统更新服务",
+fn lookup_note(lookup: Lookup) -> &'static str {
+    match lookup {
+        Lookup::NoOsAdapter => steam_system_text(
+            "No authenticated OS update reader connected", "Aucun lecteur de mise à jour du système authentifié",
+            "No hay lector autenticado de actualizaciones del sistema", "Нет подключенного доверенного системного обновления",
+            "尚未接通受信的系统更新读取端",
         ),
-        Target::Client => steam_system_text(
-            "No verified Aurora release feed", "Aucun flux de versions Aurora vérifié",
-            "No hay fuente verificada de versiones de Aurora",
-            "Нет проверенного источника выпусков Aurora", "没有经验证的 Aurora 发布源",
+        Lookup::ManualArchive => steam_system_text(
+            "Manual archive only; no verified release feed", "Archive manuelle uniquement ; aucun flux vérifié",
+            "Solo archivo manual; no hay fuente verificada", "Только ручной архив; нет проверенного источника выпусков",
+            "仅手动归档；未接通经验证的发布源",
         ),
+        Lookup::Platform | Lookup::Paused => t!("Unavailable"),
+        Lookup::Checking => steam_system_text(
+            "Checking managed status…", "Lecture de l’état géré…", "Consultando el estado gestionado…",
+            "Проверка управляемого состояния…", "正在查询受管状态…",
+        ),
+        Lookup::Refused => steam_system_text(
+            "Managed read refused; retry", "Lecture gérée refusée ; réessayer", "Lectura gestionada rechazada; reintentar",
+            "Отказ в чтении; повторите попытку", "受管读取被拒绝；可重试",
+        ),
+        Lookup::TimedOut => steam_system_text(
+            "Managed read timed out; retry", "Délai de lecture dépassé ; réessayer", "Tiempo de consulta agotado; reintentar",
+            "Истекло время чтения; повторите", "受管读取超时；可重试",
+        ),
+        Lookup::Invalid => steam_system_text(
+            "Managed source or response invalid", "Source ou réponse gérée invalide", "Fuente o respuesta gestionada no válida",
+            "Недействительный источник или ответ", "受管来源或回执无效",
+        ),
+        Lookup::Expired => steam_system_text(
+            "Managed status expired", "État géré expiré", "Estado gestionado caducado",
+            "Управляемые сведения устарели", "受管状态已过期",
+        ),
+        Lookup::Ready => "",
     }
 }
 
-fn channel_row(shared: &Shared, target: Target, status: Option<ManagedStatus>, now: Instant) -> Row {
+fn channel_row(shared: &Shared, target: Target, status: Option<ManagedStatus>, lookup: Lookup, now: Instant) -> Row {
     let current = status.as_ref().and_then(|s| s.current(now)).unwrap_or_default();
     let choices = status.as_ref().map(|s| s.allowed_choices(now)).unwrap_or_default();
     let selected = choices.iter().position(|value| *value == current);
     let locked = current == Channel::Unknown || choices.is_empty();
     let note = match &status {
-        None => unavailable(target),
+        None => lookup_note(lookup),
         Some(_) if locked => steam_system_text(
             "Channel status or choices unavailable", "État ou choix du canal indisponibles",
             "Estado u opciones del canal no disponibles", "Канал или список недоступен",
             "当前通道或选项不可用",
         ),
+        Some(_) if lookup == Lookup::Checking => lookup_note(lookup),
         Some(_) => "",
     };
     let value = channel_label(current).to_owned();
@@ -347,7 +406,10 @@ fn channel_row(shared: &Shared, target: Target, status: Option<ManagedStatus>, n
             if let (ChoiceChange::Pick(i), Some(reviewed)) = (change, status)
                 && let Some(channel) = choices.get(i).copied()
             {
-                lock(&state).preview(target, &reviewed, Operation::Switch(channel), Instant::now());
+                let mut model = lock(&state);
+                let now = Instant::now();
+                model.refresh_managed(now);
+                model.preview(target, &reviewed, Operation::Switch(channel), now);
                 ctx.request_repaint();
             }
         })
@@ -442,7 +504,10 @@ fn preview_rows(rows: &mut Vec<Row>, state: &Shared, preview: Preview) {
             if !can_act(bp, f, ctx) { return; }
             // No production write port: actual switch/apply is only exercised
             // through an isolated fixture, never through a service command.
-            lock(&confirm).confirm(request, Instant::now(), |_| Resolution::Refused);
+            let mut model = lock(&confirm);
+            let now = Instant::now();
+            model.refresh_managed(now);
+            model.confirm(request, now, |_| Resolution::Refused);
             ctx.request_repaint();
         })));
     let cancel = state.clone();
@@ -466,20 +531,30 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
         })
     });
     let now = Instant::now();
-    let (os, client, cache, running, seen_request, preview, resolution) = {
+    let (os, client, os_lookup, client_lookup, retry_os, retry_client, managed_wake, cache, running, seen_request, preview, resolution) = {
         let mut value = lock(&state);
         let frame = ctx.cumulative_frame_nr();
-        if value.last_frame.is_some_and(|previous| frame.saturating_sub(previous) > 1)
-            || !crate::bigpicture::handoff::focused(ctx)
-        {
+        let focused = crate::bigpicture::handoff::focused(ctx);
+        if value.last_frame.is_some_and(|previous| frame.saturating_sub(previous) > 1) || !focused {
             value.preview = None;
             value.pending = None;
+            value.managed.clear_visit();
         }
         value.last_frame = Some(frame);
-        value.poll(now);
+        if focused {
+            value.refresh_managed(now);
+        } else {
+            value.suspend_managed();
+            value.poll(now);
+        }
         (
             value.status(Target::Os).cloned(),
             value.status(Target::Client).cloned(),
+            value.managed.lookup(Target::Os),
+            value.managed.lookup(Target::Client),
+            value.managed.can_retry(Target::Os),
+            value.managed.can_retry(Target::Client),
+            value.managed.next_wake(now),
             cache_value(&value, now),
             value.pending.as_ref().map(|pending| pending.id),
             value.last_cache_request,
@@ -487,6 +562,7 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
             value.resolution,
         )
     };
+    if let Some(wake) = managed_wake { ctx.request_repaint_after(wake); }
     if running.is_some() || preview.is_some() {
         ctx.request_repaint_after(Duration::from_millis(200));
     } else {
@@ -504,9 +580,23 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
     }
     let mut out = vec![
         info(t!("Software Updates"), t!("Managed separately by the OS; Aurora never installs or reboots")),
-        channel_row(&state, Target::Os, os.clone(), now),
-        channel_row(&state, Target::Client, client.clone(), now),
+        channel_row(&state, Target::Os, os.clone(), os_lookup, now),
+        channel_row(&state, Target::Client, client.clone(), client_lookup, now),
     ];
+    for (target, retry) in [(Target::Os, retry_os), (Target::Client, retry_client)] {
+        if !retry { continue; }
+        let key = match target { Target::Os => "sys-os-update-read-retry", Target::Client => "sys-client-update-read-retry" };
+        let state = state.clone();
+        let label = format!("{} · {}", target.label(), t!("Retry"));
+        out.push(action_row(key, icons::REFRESH, &label, act(move |bp, f, ctx| {
+            if !can_act(bp, f, ctx) { return; }
+            let mut model = lock(&state);
+            let now = Instant::now();
+            model.refresh_managed(now);
+            model.retry_managed(target, now);
+            ctx.request_repaint();
+        })));
+    }
     for (target, snapshot) in [(Target::Os, os), (Target::Client, client)] {
         if let Some(reviewed) = snapshot
             && let Some(version) = reviewed.candidate(now).map(str::to_owned)
@@ -521,7 +611,10 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
             out.push(action_row(key, icons::REFRESH, t!("Preview|update channel"),
                 act(move |bp, f, ctx| {
                     if !can_act(bp, f, ctx) { return; }
-                    lock(&preview).preview(target, &reviewed, Operation::Apply(version), Instant::now());
+                    let mut model = lock(&preview);
+                    let now = Instant::now();
+                    model.refresh_managed(now);
+                    model.preview(target, &reviewed, Operation::Apply(version), now);
                     ctx.request_repaint();
                 })));
         }
@@ -552,7 +645,8 @@ mod tests {
 
     fn status(target: Target, now: Instant) -> ManagedStatus {
         ManagedStatus {
-            origin: target.origin(), revision: 1,
+            origin: target.origin(), peer: managed::fake_peer(target, 1), revision: 1,
+            expires: now + CACHE_MAX_AGE,
             current: Observation { seen: now, value: Some(Channel::Beta) },
             allowed: Observation { seen: now, value: vec![Channel::Beta, Channel::Preview, Channel::Preview, Channel::Unknown] },
             candidate: Observation { seen: now, value: Some("0.8.1-rc1".into()) },
@@ -564,7 +658,7 @@ mod tests {
         assert_eq!(Channel::default(), Channel::Unknown);
         let now = Instant::now();
         let mut model = UpdateState::default();
-        model.managed[Target::Os.index()] = Some(status(Target::Client, now));
+        model.managed.seed_fixture(Target::Os, status(Target::Client, now));
         assert!(model.status(Target::Os).is_none());
         assert!(model.status(Target::Client).is_none());
         let candidates = status(Target::Os, now);
@@ -584,13 +678,13 @@ mod tests {
         assert_eq!(changed.current(later), Some(Channel::Beta));
         assert_eq!(changed.candidate(later), Some("0.8.1-rc1"));
         assert!(changed.allowed_choices(later).is_empty());
-        model.managed[0] = Some(changed.clone());
+        model.managed.seed_fixture(Target::Os, changed.clone());
         model.preview(Target::Os, &changed, Operation::Switch(Channel::Preview), later);
         assert!(model.preview.is_none());
-        model.managed[0] = Some(reviewed.clone());
+        model.managed.seed_fixture(Target::Os, reviewed.clone());
         model.preview(Target::Os, &reviewed, Operation::Switch(Channel::Preview), now);
         let request = model.preview.as_ref().unwrap().request;
-        model.managed[0].as_mut().unwrap().revision += 1;
+        model.managed.fixture_mut(Target::Os).unwrap().revision += 1;
         model.confirm(request, now, |_| panic!("stale request dispatched"));
         assert_eq!(model.resolution, Some(Resolution::Invalidated));
         assert!(model.preview.is_none());
@@ -602,7 +696,8 @@ mod tests {
         let mut model = UpdateState::default();
         let os = status(Target::Os, now);
         let client = status(Target::Client, now);
-        model.managed = [Some(os.clone()), Some(client.clone())];
+        model.managed.seed_fixture(Target::Os, os.clone());
+        model.managed.seed_fixture(Target::Client, client.clone());
         let mut observed = Channel::Beta;
         let mut attempts = 0;
         model.preview(Target::Os, &os, Operation::Switch(Channel::Preview), now);
@@ -618,7 +713,7 @@ mod tests {
         model.confirm(request, now, |_| panic!("replayed"));
         assert_eq!((observed, attempts), (Channel::Preview, 1));
         assert_eq!(model.resolution, Some(Resolution::ReadBack));
-        assert_eq!(model.managed[1].as_ref().unwrap().current.value, Some(Channel::Beta));
+        assert_eq!(model.status(Target::Client).unwrap().current.value, Some(Channel::Beta));
 
         model.preview(Target::Client, &client, Operation::Apply("0.8.1-rc1".into()), now);
         let request = model.preview.as_ref().unwrap().request;
@@ -629,7 +724,7 @@ mod tests {
         });
         assert_eq!(model.resolution, Some(Resolution::Refused));
         assert!(model.preview.is_none());
-        assert_eq!(model.managed[1].as_ref().unwrap(), &client);
+        assert_eq!(model.status(Target::Client).unwrap(), &client);
     }
 
     #[test]
@@ -637,7 +732,7 @@ mod tests {
         let now = Instant::now();
         let mut model = UpdateState::default();
         let review = status(Target::Os, now);
-        model.managed[0] = Some(review.clone());
+        model.managed.seed_fixture(Target::Os, review.clone());
         model.preview(Target::Os, &review, Operation::Switch(Channel::Preview), now);
         let first = model.preview.as_ref().unwrap().request;
         model.cancel(first);
@@ -668,10 +763,10 @@ mod tests {
     #[test]
     fn w13_update_channels_unavailable_control_keeps_shape_row_without_fake_entries() {
         let shared = Shared::default();
-        let row = channel_row(&shared, Target::Os, None, Instant::now());
+        let row = channel_row(&shared, Target::Os, None, Lookup::NoOsAdapter, Instant::now());
         assert!(matches!(row, Row::Choice { key, at_start: true, at_end: true, step, .. }
             if key == OS_ROW && step.menu.is_none()));
-        let row = channel_row(&shared, Target::Client, None, Instant::now());
+        let row = channel_row(&shared, Target::Client, None, Lookup::ManualArchive, Instant::now());
         assert!(matches!(row, Row::Choice { key, at_start: true, at_end: true, step, .. }
             if key == CLIENT_ROW && step.menu.is_none()));
     }

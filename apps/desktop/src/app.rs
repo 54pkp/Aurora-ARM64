@@ -1712,6 +1712,8 @@ pub struct SteamApp {
     download_queue_restore_pending: bool,
     window_mode: Option<WindowMode>,
     pub(crate) bigpicture: crate::bigpicture::BigPicture,
+    // Native read-only pad observer; no per-paint SDL poll.
+    header_controller_observer: Option<crate::bigpicture::steam_ui::chrome::HeaderControllerObserver>,
     pub(crate) recording_ui: client_lifecycle::RecordingUiLifecycle,
     #[cfg(target_os = "linux")]
     pub(crate) recording_trim: crate::bigpicture::RecordingTrimJobs,
@@ -2208,6 +2210,7 @@ impl SteamApp {
             download_queue_restore_pending: false,
             window_mode: None,
             bigpicture,
+            header_controller_observer: None,
             recording_ui: Default::default(),
             #[cfg(target_os = "linux")]
             recording_trim: Default::default(),
@@ -5652,6 +5655,21 @@ impl eframe::App for SteamApp {
         }
         let mut actions = Vec::new();
         self.drain_events(ctx, &mut actions);
+        {
+            use crate::bigpicture::steam_ui::chrome;
+            let (login, game)=self.qam_identity_epochs();
+            chrome::sync_footer_session(ctx,&mut self.bigpicture,(self.state.steam_id,login,game));
+            let observing=self.bigpicture.active && !self.demo && !self.hidden && !self.exiting;
+            if observing && self.header_controller_observer.is_none() {
+                self.header_controller_observer=Some(chrome::observe_header_controller_alert(ctx));
+            } else if !observing {
+                let old=self.header_controller_observer.take();
+                if old.is_some() {
+                    drop(old);
+                    chrome::clear_header_controller_alert(ctx);
+                }
+            }
+        }
         self.handle_tray(ctx, frame, &mut actions);
         // A minimized Wayland window may receive no further paints. A
         // temporary focus change alone says nothing about visibility.

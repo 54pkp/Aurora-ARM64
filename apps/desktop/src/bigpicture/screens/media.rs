@@ -1,6 +1,7 @@
 //! Local per-game screenshot gallery. Legacy shared pictures require an explicit
 //! source toggle and remain read-only.
 use super::*;
+mod player;
 #[cfg(test)]
 use crate::bigpicture::steam_skin_switch::ActiveSkin;
 use crate::bigpicture::steam_skin_views::{
@@ -778,6 +779,7 @@ fn extract_or_load_clip_thumbnail(
     Screenshots::decode_file(thumb_file, Some((640, 360))).ok()
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ClipPlayer {
     Mpv(PathBuf),
@@ -785,34 +787,7 @@ enum ClipPlayer {
     Ffplay(PathBuf),
 }
 
-fn find_executable(binary: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut candidates = Vec::new();
-    if let Some(path_var) = std::env::var_os("PATH") {
-        candidates.extend(std::env::split_paths(&path_var));
-    }
-    for fallback in ["/usr/bin", "/usr/local/bin"] {
-        let p = PathBuf::from(fallback);
-        if !candidates.iter().any(|existing| existing == &p) {
-            candidates.push(p);
-        }
-    }
-    for dir in candidates {
-        let full = dir.join(binary);
-        if let Ok(meta) = std::fs::metadata(&full)
-            && meta.is_file()
-            && (meta.permissions().mode() & 0o111) != 0
-        {
-            return Some(full);
-        }
-    }
-    None
-}
-
-fn find_clip_player() -> Option<ClipPlayer> {
-    find_clip_player_with(find_executable)
-}
-
+#[cfg(test)]
 fn find_clip_player_with(mut find: impl FnMut(&str) -> Option<PathBuf>) -> Option<ClipPlayer> {
     find("mpv")
         .map(ClipPlayer::Mpv)
@@ -820,6 +795,7 @@ fn find_clip_player_with(mut find: impl FnMut(&str) -> Option<PathBuf>) -> Optio
         .or_else(|| find("ffplay").map(ClipPlayer::Ffplay))
 }
 
+#[cfg(test)]
 fn build_clip_player_command(player: &ClipPlayer, clip_path: &Path) -> std::process::Command {
     match player {
         ClipPlayer::Mpv(bin) => {
@@ -841,10 +817,7 @@ fn build_clip_player_command(player: &ClipPlayer, clip_path: &Path) -> std::proc
     }
 }
 
-fn missing_clip_player_message() -> &'static str {
-    t!("No local video player found (install mpv, gst-play-1.0, or ffplay)")
-}
-
+#[cfg(test)]
 fn ffplay_reported_error(mut stderr: impl std::io::Read) -> std::io::Result<bool> {
     let mut buf = [0; 1024];
     let mut error = false;
@@ -926,10 +899,12 @@ impl Drop for ClipChild {
     }
 }
 
+#[cfg(test)]
 fn wait_clip_player(child: &mut ClipChild, cancel: &AtomicBool) -> std::io::Result<Option<std::process::ExitStatus>> {
     wait_for_owned_player(child, cancel, ClipChild::exited, ClipChild::finish)
 }
 
+#[cfg(test)]
 fn wait_for_owned_player<C, T>(child: &mut C, cancel: &AtomicBool,
     mut exited: impl FnMut(&mut C) -> std::io::Result<bool>,
     mut finish: impl FnMut(&mut C) -> std::io::Result<T>) -> std::io::Result<Option<T>> {
@@ -949,7 +924,6 @@ fn wait_for_owned_player<C, T>(child: &mut C, cancel: &AtomicBool,
 
 // The worker, not the page, holds the process-wide slot. Dropping/replacing one
 // gallery cannot release it under a still-running player or stderr drainer.
-static PLAYER_BUSY: AtomicBool = AtomicBool::new(false);
 struct PlayerLease<'a>(&'a AtomicBool);
 impl<'a> PlayerLease<'a> {
     fn take(busy: &'a AtomicBool) -> Option<Self> {
@@ -962,6 +936,7 @@ impl Drop for PlayerLease<'_> {
     fn drop(&mut self) { self.0.store(false, Ordering::Release); }
 }
 
+#[cfg(test)]
 fn run_clip_player(mut cmd: std::process::Command, check_stderr: bool, cancel: &AtomicBool) -> PlaybackResult {
     if cancel.load(Ordering::Acquire) { return Ok(()); }
     let failed = t!("This video can't be played");
@@ -988,6 +963,7 @@ fn run_clip_player(mut cmd: std::process::Command, check_stderr: bool, cancel: &
 }
 
 /// One read-only tap on the existing launcher reader, scoped to the external player.
+#[cfg(test)]
 fn playback_back_edge<'a>(armed: &mut std::collections::HashSet<String>, pads: impl Iterator<Item = (&'a str, u16)> + Clone, swap: bool) -> bool {
     let bit = if swap { 0x1000 } else { 0x2000 }; // logical Back uses physical A in swapped mode
     armed.retain(|id| pads.clone().any(|(present, _)| present == id.as_str()));
@@ -1000,25 +976,6 @@ fn playback_back_edge<'a>(armed: &mut std::collections::HashSet<String>, pads: i
         }
     }
     pressed
-}
-
-fn launch_clip_playback_blocking(clip_path: &Path, cancel: Arc<AtomicBool>) -> PlaybackResult {
-    if cancel.load(Ordering::Acquire) { return Ok(()); }
-    let validated = recording::validate_clip_source_no_symlinks(clip_path)
-        .map_err(|_| t!("This video can't be played"))?;
-    let player = find_clip_player().ok_or_else(missing_clip_player_message)?;
-    // A fullscreen external player owns keyboard focus, so normal unfocused launcher B
-    // events are deliberately discarded. Read just the Back edge for the playback session;
-    // never grab another input device or replace the primary launcher subscription.
-    let stop = Arc::clone(&cancel);
-    let armed = std::sync::Mutex::new(std::collections::HashSet::new());
-    let _pad_owner = client::DetectionSnapshot::inspect_inputs(move |pads| {
-        let buttons = pads.controllers.iter().map(|p| (p.id.as_str(), p.live.raw_buttons));
-        if playback_back_edge(&mut armed.lock().unwrap_or_else(|e| e.into_inner()), buttons, super::super::input::swapped_ab()) {
-            stop.store(true, Ordering::Release);
-        }
-    });
-    run_clip_player(build_clip_player_command(&player, &validated), matches!(player, ClipPlayer::Ffplay(_)), &cancel)
 }
 
 /// Gallery replacement (navigation, sign-out, leaving Big Picture) drops this guard even
@@ -2527,6 +2484,7 @@ pub(in crate::bigpicture) struct Gallery {
     focus_after_delete: bool,
     pending_trim_stamp: Option<recording::TrimSourceStamp>,
     pending_playback: Option<PendingPlayback>,
+    local_player: Option<player::Session>,
     cloud_asked: Option<String>,
     cloud_fullscreen: Option<CloudShot>,
     pub(in crate::bigpicture) step: i8,
@@ -2922,6 +2880,7 @@ impl Gallery {
             || self.filter_dropdown_open
             || self.steam_overlay.is_some()
             || self.pending_playback.is_some()
+            || self.local_player.is_some()
     }
 
     fn selection_ready(&self, same_scope: bool) -> bool {
@@ -3119,20 +3078,10 @@ impl Gallery {
         self.pending_focus_clip = Some(path);
     }
 
-    fn start_playback(&mut self, origin: Id, source: PathBuf, f: &Frame, ctx: &egui::Context) {
-        if self.pending_playback.is_some() { return; }
-        let Some(lease) = PlayerLease::take(&PLAYER_BUSY) else { return; };
-        let (tx, result) = oneshot::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let tile_source = Some(source.clone());
-        self.pending_playback = Some(PendingPlayback { origin, tile_source, cancel: Arc::clone(&cancel), result });
-        let wake = ctx.clone();
-        f.app._rt.spawn_blocking(move || {
-            let result = launch_clip_playback_blocking(&source, cancel);
-            drop(lease); // only after child and private helpers have been stopped/reaped
-            let _ = tx.send(result);
-            wake.request_repaint();
-        });
+    fn start_playback(&mut self, origin: Id, source: PathBuf, f: &mut Frame, ctx: &egui::Context, view_epoch:u64) {
+        if self.local_player.is_some() {return;}
+        self.local_player=player::Session::open(self,f.app,ctx,source,origin,view_epoch);
+        if self.local_player.is_none(){f.app.toast(f.now,player::disabled_reason(),"");}
         ctx.request_repaint();
     }
 
@@ -3164,6 +3113,7 @@ impl Gallery {
     }
 
     fn cancel_playback(&mut self) -> bool {
+        if let Some(play)=&mut self.local_player {play.close(); return true;}
         let Some(play) = &self.pending_playback else { return false; };
         // Keep the receiver until the child has really stopped; a second A cannot overlap it.
         play.cancel.store(true, Ordering::Release);
@@ -3199,6 +3149,9 @@ impl Gallery {
         self.recording_receipts_seeded = false;
         // Dropping the playback guard cancels the old scope without focusing its stale row.
         self.pending_playback = None;
+        // Keep a cancelled local session until its real workers have joined,
+        // including when the login/game changes. Never restore the old focus.
+        if let Some(player) = &mut self.local_player { player.close(); }
         self.select_index = None;
         if was_modal
             || focus.current.is_some_and(|id| {
@@ -3487,6 +3440,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         ui.ctx().request_repaint();
     }
 
+    // Both skins use a single owner-bound player inside the existing root.
+    if player::page(bp,ui,f,area) {return f.view.height();}
     // Confirmation modal (Delete / Share): Cancel is always first and default-focused.
     if bp.media.confirm.is_some() {
         bp.media.step = 0;
@@ -3932,6 +3887,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let (show_shared, show_share) = frame_controls(same, bp.media.shared, has_inspected);
     let show_play = has_inspected
         && bp.media.album.as_ref().is_some_and(|a| a.current_kind() == Some(MediaKind::Clip));
+    let can_play = show_play && player::can_offer(bp.media.album.as_ref(), bp.media.shared);
     let show_trim = show_play && bp.media.album.as_ref().is_some_and(|a|
         a.sources.get(a.at) == Some(&EntrySource::Recordings) && a.durations.get(a.at).copied().flatten().is_some());
     let show_delete = has_entry
@@ -3981,7 +3937,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     };
     let mut play_origin = clip_play_action_id();
     let mut play_req = show_play && {
-        let pressed = control(bp, slot, 8, Some(icons::PLAY), t!("Play video"), Kind::Primary);
+        let pressed = if can_play {
+            control(bp, slot, 8, Some(icons::PLAY), t!("Play video"), Kind::Primary)
+        } else {
+            let pos = pos2(stage_area.left(), stage_area.bottom() + row_pitch * slot as f32 + pill_gap * 0.5);
+            let rect = Rect::from_min_size(pos, vec2(stage_area.width(), pill_h));
+            let unavailable = shelf_hit(false, || unreachable!());
+            let label = format!("{} · {}", t!("Play video"), player::disabled_reason());
+            paint::pill(ui, &f.t, rect, Some(icons::PLAY), &label, Kind::Secondary, &unavailable, scale, None);
+            false
+        };
         slot += 1;
         pressed
     };
@@ -4013,7 +3978,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             } else if pos.x > stage_area.right() - stage_area.width() * 0.25 {
                 bp.media.step = 1;
             } else if show_play {
-                play_req = true;
+                play_req = can_play;
             } else if has_decoded {
                 bp.media.open_fullscreen(&mut bp.focus, shot_id);
                 ui.ctx().request_repaint();
@@ -4021,7 +3986,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             }
         } else if show_play {
             play_origin = shot_id;
-            play_req = true;
+            play_req = can_play;
         } else if has_decoded {
             bp.media.open_fullscreen(&mut bp.focus, shot_id);
             ui.ctx().request_repaint();
@@ -4031,7 +3996,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         }
     }
 
-    if play_req
+    if play_req && can_play
         && bp.media.selection_ready(same)
         && !toggle
         && !cycle_sort
@@ -4040,7 +4005,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         && bp.media.page_step == 0
         && let Some(source_path) = bp.media.album.as_ref().and_then(Album::current_local_path)
     {
-        bp.media.start_playback(play_origin, source_path, f, ui.ctx());
+        bp.media.start_playback(play_origin, source_path, f, ui.ctx(), bp.page_focus_epoch);
     }
 
     if trim_req && bp.media.selection_ready(same) && !toggle && !cycle_sort
@@ -4254,7 +4219,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let base_ready = same
         && bp.media.pending.is_none()
         && !bp.media.has_open_confirm()
-        && bp.media.pending_playback.is_none();
+        && bp.media.pending_playback.is_none()
+        && bp.media.local_player.is_none();
     let has_inspected = base_ready
         && bp.media.album.as_ref().is_some_and(|a| a.inspected.is_some() && a.at < a.names.len());
     let has_decoded = bp.media.texture.is_some() && has_inspected;
@@ -4262,6 +4228,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let (show_shared, show_share) = frame_controls(same, bp.media.shared, has_inspected);
     let show_play = has_inspected
         && bp.media.album.as_ref().is_some_and(|a| a.current_kind() == Some(MediaKind::Clip));
+    let can_play = show_play && player::can_offer(bp.media.album.as_ref(), bp.media.shared);
     let show_trim = show_play
         && bp.media.album.as_ref().is_some_and(|a| {
             a.sources.get(a.at) == Some(&EntrySource::Recordings)
@@ -4570,7 +4537,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         }
                         if !bp.media.selection_ready(same) { continue; }
                         if abs_idx == active_idx && show_play {
-                            tile_play_origin = Some(tile_id);
+                            if can_play { tile_play_origin = Some(tile_id); }
                         } else if abs_idx == active_idx && has_decoded {
                             bp.media.open_fullscreen(&mut bp.focus, tile_id);
                             ui.ctx().request_repaint();
@@ -4653,7 +4620,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                                 }
                                 if !bp.media.selection_ready(same) { continue; }
                                 if abs_idx == active_idx && show_play {
-                                    tile_play_origin = Some(tile_id);
+                                    if can_play { tile_play_origin = Some(tile_id); }
                                 } else if abs_idx == active_idx && has_decoded {
                                     bp.media.open_fullscreen(&mut bp.focus, tile_id);
                                     ui.ctx().request_repaint();
@@ -4906,9 +4873,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             SteamMediaOverlay::Options => {
                 if show_play {
                     rows.push(MediaD01Row {
-                        label: t!("Play video").to_owned(),
+                        label: if can_play { t!("Play video").to_owned() } else {
+                            format!("{} · {}", t!("Play video"), player::disabled_reason())
+                        },
                         divider_after: false,
-                        enabled: true,
+                        enabled: can_play,
                         action: MediaD01Action::PlayVideo,
                     });
                 } else if has_decoded {
@@ -5129,9 +5098,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     bp.media.open_steam_overlay(&mut bp.focus, SteamMediaOverlay::Options);
                 }
                 MediaD01Action::PlayVideo => {
-                    bp.media.close_steam_overlay(&mut bp.focus);
-                    play_req = true;
-                    tile_play_origin = Some(steam_tile_id(active_idx));
+                    if can_play {
+                        bp.media.close_steam_overlay(&mut bp.focus);
+                        play_req = true;
+                        tile_play_origin = Some(steam_tile_id(active_idx));
+                    }
                 }
                 MediaD01Action::OpenFullscreen => {
                     bp.media.close_steam_overlay(&mut bp.focus);
@@ -5200,7 +5171,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         ui.ctx().request_repaint();
     }
 
-    if play_req
+    if play_req && can_play
         && bp.media.selection_ready(same)
         && !toggle
         && !cycle_sort
@@ -5210,7 +5181,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         && let Some(source_path) = bp.media.album.as_ref().and_then(Album::current_local_path)
     {
         let return_focus = tile_play_origin.unwrap_or_else(|| steam_tile_id(active_idx));
-        bp.media.start_playback(return_focus, source_path, f, ui.ctx());
+        bp.media.start_playback(return_focus, source_path, f, ui.ctx(), bp.page_focus_epoch);
     }
 
     if trim_req
@@ -7296,9 +7267,10 @@ mod tests {
     }
 
     #[test]
-    fn no_player_reports_install_hint_not_corrupt_file_error() {
-        assert_eq!(missing_clip_player_message(), t!("No local video player found (install mpv, gst-play-1.0, or ffplay)"));
-        assert_ne!(missing_clip_player_message(), t!("This video can't be played"));
+    fn no_provider_reports_unavailable_not_corrupt_file_error() {
+        assert!(!player::can_offer(None, false));
+        assert_eq!(player::disabled_reason(), t!("Unavailable"));
+        assert_ne!(player::disabled_reason(), t!("This video can't be played"));
     }
 
     #[test]

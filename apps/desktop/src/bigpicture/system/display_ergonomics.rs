@@ -1395,6 +1395,11 @@ impl ViewScalePreference {
         match self { Self::Manual(value) => value, Self::Auto { .. } => 1.0 }
     }
 
+    /// The saved manual value, including the exact legacy value under Auto.
+    pub(crate) fn manual_restore_value(self) -> f32 {
+        match self { Self::Manual(value) | Self::Auto { restore: value } => value }
+    }
+
     pub(crate) fn request_auto(self, enable: bool) -> Option<Self> {
         match (self, enable) {
             (Self::Manual(value), true) if Self::from_manual(value).is_some() =>
@@ -1450,8 +1455,12 @@ pub(crate) fn view_scale_preference(
     }
 }
 
+pub(crate) fn read_scale_preferences() -> std::io::Result<AccessibilityConfig> {
+    read_accessibility_preferences_at(&accessibility_preferences_path(), true)
+}
+
 pub(crate) fn read_view_scale_preference(legacy_manual: f32) -> std::io::Result<ViewScalePreference> {
-    view_scale_preference(&read_accessibility_preferences_at(&accessibility_preferences_path(), true)?, legacy_manual)
+    view_scale_preference(&read_scale_preferences()?, legacy_manual)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid view scale preference"))
 }
 
@@ -1505,6 +1514,28 @@ pub(crate) fn commit_accessibility_appearance(
 #[cfg(test)]
 mod w11_view_scale_tests {
     use super::*;
+
+    #[test]
+    fn w14_scale_cas_rechecks_file_before_any_write_and_preserves_legacy_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accessibility.json");
+        let mut initial = AccessibilityConfig::default();
+        initial.set_ui_text_scale_pct(125);
+        assert_eq!(write_accessibility_confirmed(&path, &initial).unwrap(), initial);
+        let manual = ViewScalePreference::Manual(1.15);
+        let auto = manual.request_auto(true).unwrap();
+        assert_eq!(auto.manual_restore_value(), 1.15);
+        assert_eq!(commit_view_scale_at(&path, 1.15, manual, auto).unwrap().ui_text_scale_pct, 125);
+        let mut stale = initial.clone();
+        stale.set_ui_text_scale_pct(140);
+        assert_eq!(commit_accessibility_appearance(&path, &initial, &stale).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock);
+        let read = read_accessibility_preferences_at(&path, false).unwrap();
+        assert_eq!(read.ui_text_scale_pct, 125);
+        assert_eq!(read.ui_view_scale, Some(auto));
+        assert_eq!(commit_view_scale_at(&path, 1.0, auto, auto.request_auto(false).unwrap()).unwrap().ui_view_scale,
+            Some(manual));
+    }
     #[test]
     fn w11_view_auto_round_trip_and_text_independence() {
         let dir = tempfile::tempdir().unwrap();

@@ -80,6 +80,30 @@ fn paint_value(p: &Painter, pos: Pos2, value: &str, size: f32, width: f32, color
     height
 }
 
+/// Exact kernel frequency formatting. Do not round a sparse/nonintegral
+/// OPP to a managed integer-MHz target or display a provider target as cur_freq.
+pub(crate) fn gpu_hz_label(hz: u64) -> String {
+    let whole = hz / 1_000_000;
+    let fraction = hz % 1_000_000;
+    if fraction == 0 { format!("{whole} MHz") }
+    else {
+        let decimal = format!("{fraction:06}");
+        format!("{whole}.{} MHz", decimal.trim_end_matches('0'))
+    }
+}
+
+/// Only an exact legal value has a notch. A saved candidate which is not in
+/// the newly observed set remains a candidate, never an automatically rounded write.
+pub(crate) fn gpu_exact_notch(legal_mhz: &[u16], candidate: u16) -> Option<usize> {
+    if legal_mhz.is_empty() || legal_mhz.iter().any(|&mhz| mhz == 0)
+        || legal_mhz.windows(2).any(|pair| pair[0] >= pair[1]) { return None; }
+    legal_mhz.binary_search(&candidate).ok()
+}
+pub(crate) fn gpu_notch_target(legal_mhz: &[u16], index: usize) -> Option<u16> {
+    let value = *legal_mhz.get(index)?;
+    (gpu_exact_notch(legal_mhz, value) == Some(index)).then_some(value)
+}
+
 /// Values already resolved by the host telemetry panel. No sampling here.
 pub(crate) struct BatteryHero {
     pub percent: Option<u8>,
@@ -721,5 +745,24 @@ mod tests {
                 output.textures_delta.clear();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod w14_gpu_discrete_paint_contract {
+    use super::*;
+    #[test]
+    fn exact_sparse_notches_never_round_and_physical_hz_preserves_units() {
+        let legal = [259,345,515,645,724,796,900,975,1075,1150];
+        assert_eq!(gpu_exact_notch(&legal, 724), Some(4));
+        assert_eq!(gpu_exact_notch(&legal, 725), None);
+        assert_eq!(gpu_exact_notch(&legal, 1100), None);
+        assert_eq!(gpu_notch_target(&legal, 9), Some(1150));
+        assert_eq!(gpu_notch_target(&legal, 10), None);
+        assert_eq!(gpu_notch_target(&[515], 1), None);
+        assert_eq!(gpu_notch_target(&[515,515], 0), None);
+        assert_eq!(gpu_hz_label(368_640_000), "368.64 MHz");
+        assert_eq!(gpu_hz_label(0), "0 MHz");
+        assert_eq!(gpu_hz_label(1_150_000_000), "1150 MHz");
     }
 }

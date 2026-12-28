@@ -837,6 +837,22 @@ impl FailureFocus {
     }
 }
 
+fn merge_failure_actions(first:Option<FailureAction>,second:Option<FailureAction>)->Option<FailureAction>{
+    if first==Some(FailureAction::Close) || second==Some(FailureAction::Close) {
+        Some(FailureAction::Close)
+    } else { first.or(second) }
+}
+
+#[cfg(test)]
+#[test]
+fn w14_failure_close_outranks_simultaneous_retry() {
+    use FailureAction::{Close,Retry};
+    assert_eq!(merge_failure_actions(Some(Retry),Some(Close)),Some(Close));
+    assert_eq!(merge_failure_actions(Some(Close),Some(Retry)),Some(Close));
+    assert_eq!(merge_failure_actions(None,Some(Retry)),Some(Retry));
+    assert_eq!(merge_failure_actions(None,None),None);
+}
+
 fn retry_context_clear(app_id: AppId, playing: Option<AppId>, launching: Option<AppId>) -> bool {
     app_id != 0 && playing.is_none() && launching.is_none()
 }
@@ -1032,14 +1048,10 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             );
             // A transient direction+A batch is not a deliberate confirmation
             // of the newly selected button. Don't retain any blocked edge.
-            if action.is_none() && ready {
-                if outside {
-                    action = Some(FailureAction::Close);
-                } else if direction == 0 && buttons.selected_visible && (pad.1 || key_fresh) {
-                    action = Some(selected);
-                } else if let Some(clicked) = buttons.clicked {
-                    action = Some(clicked);
-                }
+            if ready {
+                let keyboard = (direction == 0 && buttons.selected_visible && (pad.1 || key_fresh)).then_some(selected);
+                action = merge_failure_actions(action, merge_failure_actions(
+                    outside.then_some(FailureAction::Close), merge_failure_actions(keyboard, buttons.clicked)));
             }
         } else {
             failure.geometry = None;
@@ -1062,8 +1074,8 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         });
         if focused && modal.should_close() {
             action = Some(FailureAction::Close);
-        } else if action.is_none() {
-            action = modal.inner.clicked;
+        } else {
+            action = merge_failure_actions(action, modal.inner.clicked);
         }
     }
     app.launch_popup.as_mut().expect("checked failure popup").failure_focus = failure;

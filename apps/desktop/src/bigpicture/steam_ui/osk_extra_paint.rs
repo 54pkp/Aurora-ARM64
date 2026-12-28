@@ -137,8 +137,8 @@ pub(crate) fn paint_steam_osk_utility_icon(
     }
     let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 };
     use SteamOskUtilityIcon::*;
-    // The composite forms remain for the existing Emoji panel; the standard
-    // bottom row registers each direction as a separate cap.
+    // Two composite arrow faces; the owner registers exactly one cap per pair.
+    // Shift-only uses the same cap geometry/identity, displaying just vertical.
     let pair = match icon {
         ArrowsUpLeft { shift_only } => Some((ArrowUp, ArrowLeft, shift_only)),
         ArrowsDownRight { shift_only } => Some((ArrowDown, ArrowRight, shift_only)),

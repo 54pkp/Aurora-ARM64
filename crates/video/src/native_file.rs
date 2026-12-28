@@ -1,0 +1,304 @@
+//! An owner-authorized, pinned file. Verify the exact bytes before demuxing
+//! and pass only bounded memory packets to the private in-process worker.
+use crate::{mp4, Options, Player, Shared, MAX_MEDIA_BYTES};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, AtomicU64, Ordering}};
+use std::time::{Duration, Instant};
+
+pub const LOCAL_MAX_BYTES: u64 = MAX_MEDIA_BYTES as u64;
+
+const VISIBILITY_LEASE: Duration = Duration::from_millis(900);
+// A dropped view may outlive its UI owner on a worker thread. Retain its
+// actual OS joins here until they are finished, so a new lease cannot race
+// the tail of a detached worker (or claim a timed-out worker released).
+struct Admission {
+    busy: bool,
+    retired: Vec<std::thread::JoinHandle<()>>,
+}
+static ADMISSION: Mutex<Admission> = Mutex::new(Admission { busy: false, retired: Vec::new() });
+
+/// Caller provides the exact open regular file and a content verification
+/// closure that checks the owner-authorized publication digest. The source
+/// cannot ask the decoder to open another path, URL or reference.
+pub struct LocalFile {
+    file: File,
+    len: u64,
+    ticket: u64,
+    verify: Box<dyn FnOnce(&[u8]) -> bool + Send>,
+}
+
+impl LocalFile {
+    pub fn new(file: File, len: u64, ticket: u64, verify: impl FnOnce(&[u8]) -> bool + Send + 'static)
+        -> Result<Self, &'static str>
+    {
+        if ticket == 0 || len == 0 || len > LOCAL_MAX_BYTES {
+            return Err("Unsupported local clip size");
+        }
+        let md = file.metadata().map_err(|_| "Unavailable recording source")?;
+        if !md.is_file() || md.len() != len { return Err("Recording source changed"); }
+        Ok(Self { file, len, ticket, verify: Box::new(verify) })
+    }
+}
+
+/// One visible local session. Cancellation only revokes this session's lease.
+/// No child process is part of the authorized local decoder boundary.
+/// The unique lease is retained through the
+/// actual worker lifetimes, even after the UI page has been dropped.
+pub(crate) struct LocalControl {
+    ticket: u64,
+    revoked: AtomicBool,
+    seen: Mutex<Instant>,
+    workers: AtomicUsize,
+    painted: AtomicU64, // epoch + 1; zero means no frame submitted to this viewport
+    joins: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl LocalControl {
+    pub(crate) fn acquire(ticket: u64) -> Option<Arc<Self>> {
+        let mut gate = ADMISSION.lock().unwrap_or_else(|p| p.into_inner());
+        if gate.busy || gate.retired.iter().any(|h| !h.is_finished()) { return None; }
+        for handle in gate.retired.drain(..) { let _ = handle.join(); }
+        gate.busy = true;
+        drop(gate);
+        Some(Arc::new(Self {
+            ticket, revoked: AtomicBool::new(false), seen: Mutex::new(Instant::now()),
+            workers: AtomicUsize::new(0), painted: AtomicU64::new(0),
+            joins: Mutex::new(Vec::with_capacity(2)),
+        }))
+    }
+
+    pub(crate) fn live(&self) -> bool {
+        if self.revoked.load(Ordering::Acquire) { return false; }
+        let last = *self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if last.elapsed() >= VISIBILITY_LEASE {
+            self.signal_cancel();
+            return false;
+        }
+        !self.revoked.load(Ordering::Acquire)
+    }
+
+    fn renew(&self) -> bool {
+        if !self.live() { return false; }
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        !self.revoked.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn signal_cancel(&self) { self.revoked.store(true, Ordering::Release); }
+
+    fn revoke(&self) { self.signal_cancel(); }
+
+    pub(crate) fn worker(self: &Arc<Self>) -> Worker {
+        self.workers.fetch_add(1, Ordering::AcqRel);
+        Worker(self.clone())
+    }
+
+    pub(crate) fn ticket(&self) -> u64 { self.ticket }
+
+    pub(crate) fn painted(&self, epoch: u64) -> bool {
+        epoch.checked_add(1) == Some(self.painted.load(Ordering::Acquire))
+    }
+    fn retain_join(&self, join: std::thread::JoinHandle<()>) {
+        self.joins.lock().unwrap_or_else(|p|p.into_inner()).push(join);
+    }
+    fn joined(&self) -> bool {
+        let mut jobs = self.joins.lock().unwrap_or_else(|p|p.into_inner());
+        if self.workers.load(Ordering::Acquire) != 0 || jobs.iter().any(|h| !h.is_finished()) {
+            return false;
+        }
+        for handle in jobs.drain(..) { let _ = handle.join(); }
+        true
+    }
+}
+
+impl Drop for LocalControl {
+    fn drop(&mut self) {
+        self.revoke();
+        let mut gate = ADMISSION.lock().unwrap_or_else(|p| p.into_inner());
+        let jobs = self.joins.get_mut().unwrap_or_else(|p| p.into_inner());
+        gate.retired.append(jobs);
+        gate.busy = false;
+    }
+}
+
+pub(crate) struct Worker(Arc<LocalControl>);
+impl Drop for Worker {
+    fn drop(&mut self) { self.0.workers.fetch_sub(1, Ordering::AcqRel); }
+}
+
+/// Used by the owning media viewport only after its account/view ticket
+/// has been revalidated. Dropping Player still revokes the session.
+#[derive(Clone)]
+pub struct LocalPlayback(Arc<LocalControl>);
+
+impl LocalPlayback {
+    pub fn ticket(&self) -> u64 { self.0.ticket() }
+    pub fn renew_visible(&self) -> bool { self.0.renew() }
+    pub fn cancel(&self) { self.0.signal_cancel(); }
+    /// Only true after both top-level OS threads have actually returned and
+    /// joined. The reader owns and joins the scoped audio worker as well.
+    pub fn is_quiescent(&self) -> bool { self.0.joined() }
+    /// Same-root paint submission, not a claim of physical scanout. The
+    /// audio sink must not start on a mere open, decoder init or queued frame.
+    pub fn mark_view_frame(&self, frame: &LocalDecodedFrame) -> bool {
+        let Some(next) = frame.decode_epoch.checked_add(1) else { return false; };
+        if frame.sequence == 0 || frame.ticket != self.ticket() || !self.0.live() { return false; }
+        self.0.painted.store(next, Ordering::Release);
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalDecodedFrame {
+    pub ticket: u64,
+    pub sequence: u64,
+    pub decode_epoch: u64,
+    pub pts_seconds: f64,
+    pub texture: egui::TextureId,
+    pub size: egui::Vec2,
+}
+
+/// An independent availability check is only a capability hint. A real frame
+/// from the decoder and its consumption in the owning viewport establish
+/// readiness (not the presence of an executable).
+pub fn local_decode_available() -> bool {
+    crate::local_codec::supported()
+}
+
+
+impl Player {
+    /// Read a single pinned file. The decoder and scoped audio sink run
+    /// only from its verified memory; no streaming plan/worker is created.
+    pub fn new_local(ctx: &egui::Context, source: LocalFile, mut opts: Options)
+        -> Result<(Self, LocalPlayback), &'static str>
+    {
+        if !local_decode_available() { return Err("Managed local decoder unavailable"); }
+        if ctx.viewport_id() != egui::ViewportId::ROOT { return Err("Managed media viewport unavailable"); }
+        let control = LocalControl::acquire(source.ticket).ok_or("Local player is still stopping")?;
+        opts.autoplay = false;
+        opts.looping = false;
+        let sh = Self::new_shared(ctx, opts, Some(control.clone()));
+        // Watchdog revokes only this local session even when the UI stops
+        // polling. Workers must observe cancellation before publishing.
+        let watch = control.clone();
+        let guard = watch.worker();
+        let watch_sh = Arc::downgrade(&sh);
+        let watch_job = std::thread::Builder::new().name("local-media-lease".into()).spawn(move || {
+            let _guard = guard;
+            while watch.live() {
+                if watch_sh.strong_count() == 0 { watch.revoke(); break; }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            watch.revoke();
+            if let Some(shared) = watch_sh.upgrade() {
+                shared.stop.store(true, Ordering::Release);
+                let mut state = shared.lock();
+                state.frames.clear();
+                state.free_px.clear();
+                state.cache.clear();
+                state.ready = false;
+                state.running = false;
+                drop(state);
+                shared.notify();
+                shared.repaint();
+            }
+        }).map_err(|_| "Could not start local playback guard")?;
+        control.retain_join(watch_job);
+
+        let worker = control.worker();
+        let load_sh = sh.clone();
+        let load_job = std::thread::Builder::new().name("verified-local-media".into()).spawn(move || {
+            let _worker = worker;
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_file(&load_sh, source)));
+            match run {
+                Ok(Ok(())) => {}
+                Ok(Err(message)) if !load_sh.stopped() => load_sh.fail(message),
+                Err(_) if !load_sh.stopped() => load_sh.fail("Local decoder worker stopped unexpectedly"),
+                _ => {}
+            }
+        }).map_err(|_| {control.revoke(); "Could not start local playback reader"})?;
+        control.retain_join(load_job);
+        Ok((Self::from_shared(sh, None), LocalPlayback(control)))
+    }
+
+    /// This is the actual frame uploaded by Player::poll for the current
+    /// local decode epoch. It is not a physical presentation or window proof.
+    /// The media owner must independently verify the correct visible root.
+    pub fn local_decoded_frame(&self) -> Option<LocalDecodedFrame> {
+        let control = self.sh.local.as_ref()?;
+        if self.local_sequence == 0 || self.sh.stopped()
+            || self.shown_epoch != self.sh.epoch() || !self.shown_pts.is_finite()
+        {
+            return None;
+        }
+        let (texture, size) = self.texture()?;
+        (size.x > 0.0 && size.y > 0.0).then_some(LocalDecodedFrame {
+            ticket: control.ticket(), sequence: self.local_sequence,
+            decode_epoch: self.shown_epoch, pts_seconds: self.shown_pts, texture, size,
+        })
+    }
+}
+
+/// Read only a finite exact regular handle. Authorization is over the actual
+/// bytes, not a successful open, format guess, or file name. Parsing/demux
+/// is limited to the existing bounded local MP4 formats.
+fn read_verified(mut source: LocalFile, live: impl Fn() -> bool) -> Result<Vec<u8>, String> {
+    source.file.seek(SeekFrom::Start(0)).map_err(|_| "Cannot read recording source")?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(source.len as usize).map_err(|_| "Local clip allocation failed")?;
+    let mut scratch = [0u8; 64 * 1024];
+    while bytes.len() < source.len as usize {
+        if !live() { return Err("Local clip authorization expired".into()); }
+        let room = scratch.len().min(source.len as usize - bytes.len());
+        let n = source.file.read(&mut scratch[..room]).map_err(|_| "Cannot read recording source")?;
+        if n == 0 { return Err("Recording source truncated".into()); }
+        bytes.extend_from_slice(&scratch[..n]);
+    }
+    let mut extra = [0u8; 1];
+    if source.file.read(&mut extra).map_err(|_| "Cannot check recording length")? != 0
+        || source.file.metadata().ok().is_none_or(|m| !m.is_file() || m.len() != source.len)
+        || !live() || !(source.verify)(&bytes) || !live()
+    {
+        return Err("Recording source authorization changed".into());
+    }
+    Ok(bytes)
+}
+
+fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
+    let control = sh.local.as_ref().ok_or("Missing local playback authorization")?;
+    if source.ticket != control.ticket() { return Err("Wrong local playback authorization".into()); }
+    let bytes = read_verified(source, || !sh.stopped())?;
+    let movie = mp4::parse_movie(&bytes).map_err(|_| "Unsupported local clip format")?;
+    let track = movie.video().filter(|t|
+        !t.samples.is_empty() && t.duration > 0 && t.timescale > 0
+        && t.width > 0 && t.height > 0 && t.width <= mp4::MAX_DIM && t.height <= mp4::MAX_DIM
+    ).ok_or("No supported H.264 video in local file")?;
+    if movie.tracks.iter().any(|t| {
+        (!t.is_video() && !t.is_audio())
+            || t.samples.is_empty() || t.timescale == 0 || t.duration == 0
+            || t.samples.iter().any(|s| s.size == 0 || s.offset.checked_add(s.size).is_none_or(|end| end > bytes.len())
+                || s.dts.checked_add(s.cts).and_then(|pts| pts.checked_sub(t.delay)).is_none())
+    }) || movie.tracks.iter().filter(|t| t.is_video()).count() != 1
+        || movie.tracks.iter().filter(|t| t.is_audio()).count() > 1
+    {
+        return Err("Unsupported local clip tracks".into());
+    }
+    if !crate::local_playback::validate_access_units(track, &bytes, || !sh.stopped()) {
+        return Err("Malformed or revoked H.264 access units".into());
+    }
+    let duration = track.duration as f64 / track.timescale as f64;
+    if !duration.is_finite() || duration <= 0.0 || sh.stopped() {
+        return Err("Invalid or revoked local clip".into());
+    }
+    {
+        let mut state = sh.lock();
+        if sh.stopped() {return Err("Local clip authorization expired".into());}
+        state.duration = duration;
+        state.audio = if movie.audio().is_some() { crate::Audio::Pending } else { crate::Audio::Off };
+        state.ready = true;
+    }
+    sh.notify();
+    sh.repaint();
+    crate::local_playback::play_verified(sh, &movie, &bytes)?;
+    Ok(())
+}
