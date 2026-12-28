@@ -185,7 +185,17 @@ fn select_stream(
         app_name: stream.app_name.clone(),
         binary_name: stream.binary_name.clone(),
     };
-    binding.verified_stream(latest)?;
+    // The receipt identifies a track, but does not certify either editable
+    // value. The game shortcut is gain-only; the full mixer can also admit
+    // a mute-only row, never one where both observations are unknown.
+    // Read capabilities from the verified *current* row, not the argument
+    // that was used to construct the selection.
+    let observed = binding.verified_stream(latest)?;
+    let gain = observed.observed_pulse_volume().is_some();
+    let mute = observed.observed_pulse_mute().is_some();
+    if !gain && (playing.is_some() || !mute) {
+        return None;
+    }
     Some(binding)
 }
 
@@ -609,6 +619,7 @@ impl Gate {
         } else {
             step
         };
+        let gain_enabled = current.is_some() && binding.is_some();
         let proposed = level(
             rows,
             level_step,
@@ -617,9 +628,12 @@ impl Gate {
             name,
             current,
             0,
-            binding.is_some(),
+            gain_enabled,
         );
-        let gain_visible = ctx.read_response(qa_id(&key))
+        // A retained egui response from a previously actionable slider
+        // is not a current gain observation. Retire the gain lease even
+        // if an independently observed mute keeps this track selected.
+        let gain_visible = gain_enabled && ctx.read_response(qa_id(&key))
             .is_some_and(|response| fully_visible(rows, response.rect));
         let mute = stream.observed_pulse_mute().filter(|_| backend.is_pulse());
         let mute_id = qa_id(&format!("{key}:mute"));
@@ -638,7 +652,7 @@ impl Gate {
             }
             false
         };
-        let mute_response = show_mute.then(|| ctx.read_response(mute_id)).flatten();
+        let mute_response = (show_mute && mute_enabled).then(|| ctx.read_response(mute_id)).flatten();
         let mute_visible = mute_response.as_ref().is_some_and(|response| fully_visible(rows, response.rect));
         let consecutive = self.last_frame.and_then(|old| old.checked_add(1)) == Some(frame)
             && self.displayed.as_ref() == binding.as_ref();
@@ -1534,6 +1548,87 @@ mod tests {
         Intent { binding: select_stream(None, latest, &streams[0]).unwrap(),
             visit: Arc::new(AtomicBool::new(true)), owner_lease: None,
             visible_lease: None, change }
+    }
+
+    #[test]
+    fn m6_observations_gate_gain_and_mute_independently_without_weakening_identity() {
+        // Fully observed exact track identity; its two controls independently
+        // require their actual value. A mute-only mixer row is useful, but
+        // never an enabled game-volume slider or gain write.
+        let mute_only = w15_stream(41, 74, 19, None, "no");
+        let gain_only = w15_stream(41, 74, 19, Some(38), "unknown");
+        let neither = w15_stream(41, 74, 19, None, "unknown");
+        let both = w15_stream(41, 74, 19, Some(0), "no");
+        for (raw, gain, mute) in [
+            (&mute_only, None, Some(false)),
+            (&gain_only, Some(38), None),
+            (&neither, None, None),
+            (&both, Some(0), Some(false)),
+        ] {
+            let streams = observe_pulse_tracks(&mut |tool,args| match (tool,args) {
+                ("pactl", ["info"]) => Some(W15_INFO.into()),
+                ("pactl", ["list", "sink-inputs"]) => Some(raw.as_str().to_owned()),
+                ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+                ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+                _ => None,
+            }, None).unwrap();
+            let latest = Publication { owner: Some(w15_owner()), streams: &streams,
+                backend: StreamBackend::ObservedPulseSinkInput };
+            assert_eq!(active_tracks(latest).len(), 1, "unknown remains readable inventory");
+            assert_eq!(streams[0].observed_pulse_volume(), gain);
+            assert_eq!(streams[0].observed_pulse_mute(), mute);
+            assert_eq!(select(Some(42), latest).is_some(), gain.is_some());
+            let chosen = select_stream(None, latest, &streams[0]);
+            assert_eq!(chosen.is_some(), gain.is_some() || mute.is_some());
+            if gain.is_none() && mute.is_none() {
+                // Same exact identity with stale, previously observed values
+                // cannot make the current completely unobserved row actionable.
+                let mut old = parse_observed_pulse_streams(&both);
+                old[0].pulse_receipt.as_mut().unwrap().track_owner =
+                    streams[0].pulse_receipt.unwrap().track_owner;
+                assert_eq!(old[0].observed_pulse_volume(), Some(0));
+                assert!(select_stream(None, latest, &old[0]).is_none());
+            }
+            if let Some(binding) = chosen {
+                let intent = |change| Intent { binding: binding.clone(),
+                    visit: Arc::new(AtomicBool::new(true)), owner_lease: None,
+                    visible_lease: None, change };
+                assert_eq!(intent(TrackChange::Volume(45)).authorize(latest).is_some(), gain.is_some());
+                assert_eq!(intent(TrackChange::Mute { was: false, set: true }).authorize(latest).is_some(), mute == Some(false));
+                let changed_owner = AudioScope { playing_revision: 9, ..w15_owner() };
+                assert!(intent(TrackChange::Volume(45)).authorize(Publication {
+                    owner: Some(changed_owner), ..latest
+                }).is_none());
+            }
+        }
+
+        // Real fake-worker path: the same mute-only identity cannot write a
+        // gain. An explicitly observed mute can be changed once, with no
+        // invented gain. This exercises the existing exact daemon/PID/sink
+        // readback and command gates, not just a disabled label.
+        let mut current = mute_only.clone();
+        let gain_intent = w15_intent(&current, TrackChange::Volume(72));
+        let mute_intent = w15_intent(&current, TrackChange::Mute { was: false, set: true });
+        let mut writes = 0;
+        let mut command = |tool: &str, args: &[&str]| match (tool,args) {
+            ("pactl", ["info"]) => Some(W15_INFO.into()),
+            ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+            ("pactl", ["list", "sink-inputs"]) => Some(current.clone()),
+            ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+            ("pactl", ["set-sink-input-mute", "41", "1"]) => {
+                writes += 1;
+                current = w15_stream(41, 74, 19, None, "yes");
+                Some(String::new())
+            }
+            _ => panic!("unexpected fake write {tool} {args:?}"),
+        };
+        assert!(!execute_pulse(&gain_intent, 80, || true, &mut command));
+        assert!(execute_pulse(&mute_intent, 80, || true, &mut command));
+        drop(command);
+        assert_eq!(writes, 1);
+        let readback = parse_observed_pulse_streams(&current);
+        assert_eq!(readback[0].observed_pulse_volume(), None);
+        assert_eq!(readback[0].observed_pulse_mute(), Some(true));
     }
 
     #[test]

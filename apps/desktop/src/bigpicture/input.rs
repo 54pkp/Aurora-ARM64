@@ -3285,7 +3285,7 @@ fn m4_root_voice_batch_uses_held_and_actual_modifier_events() {
     assert!(!voice_modifiers_in_batch(Modifiers::NONE, &[released]));
 
     let ctx = egui::Context::default();
-    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let ctx = ui.ctx();
         let mut raw = egui::RawInput::default();
         raw.events.push(key(Modifiers::NONE));
@@ -3299,6 +3299,9 @@ fn m4_root_voice_batch_uses_held_and_actual_modifier_events() {
         raw.viewport_id = egui::ViewportId::from_hash_of("other-modifier-window");
         assert!(voice_raw_batch_has_modifiers(ctx, &raw));
     });
+    // Input-only headless fixture: there is no painter. Explicitly consume
+    // the frame's texture deltas, as the other synthetic input frame does.
+    out.textures_delta.clear();
 }
 
 #[cfg(test)]

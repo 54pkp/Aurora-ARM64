@@ -2030,8 +2030,20 @@ fn w15_keyboard_regions_are_pass_local_and_reserve_either_dock() {
     let band = Rect::from_min_max(pos2(40.0, 165.0), pos2(900.0, 220.0));
     let bottom = Rect::from_min_max(pos2(40.0, 370.0), view.max);
     let run = |time, mut f: Option<&mut dyn FnMut(&egui::Context)>| {
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(view), time: Some(time), ..Default::default() },
-            |ui| if let Some(f) = f.as_deref_mut() { f(ui.ctx()); });
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(view),
+                time: Some(time),
+                ..Default::default()
+            },
+            |ui| {
+                if let Some(f) = f.as_deref_mut() {
+                    f(ui.ctx());
+                }
+            },
+        );
+        // Headless geometry fixture: no GPU consumes this frame's texture atlas.
+        out.textures_delta.clear();
     };
     run(1.0, Some(&mut |ctx| {
         reserve_keyboard_rect(ctx, top);

@@ -106,7 +106,7 @@ fn scalar_offset(text: &str, mut units: usize) -> Option<usize> {
 }
 
 impl Draft {
-    fn from_request(focus: u64, msg: &Value) -> Option<Self> {
+    fn from_request(focus: u64, msg: &Value, ui_language: i18n::Lang) -> Option<Self> {
         if msg.get("type")?.as_str()? != "keyboard" {
             return None;
         }
@@ -175,7 +175,7 @@ impl Draft {
         }
         // The DOM owns the original value; like a game field, cancellation is final.
         let mut osk = OskState::game_draft();
-        osk.configure_private_field_pinyin(!secret, i18n::language() == i18n::Lang::SimplifiedChinese);
+        osk.configure_private_field_pinyin(!secret, ui_language == i18n::Lang::SimplifiedChinese);
         osk.sync_target(Id::unique(("web-input", focus)), value);
         osk.caret = last;
         Some(Self {
@@ -362,6 +362,11 @@ impl WebInput {
     /// keyboard events from a user-activated, writable view. A page request id
     /// correlates replies; it never selects the Rust target or another view.
     pub(crate) fn message(&mut self, msg: &Value) -> Option<Value> {
+        self.message_with_ui_language(msg, i18n::language())
+    }
+
+    // Locale is a trusted caller snapshot, never a field supplied by web JSON.
+    fn message_with_ui_language(&mut self, msg: &Value, ui_language: i18n::Lang) -> Option<Value> {
         if msg.get("type")?.as_str()? != "keyboard" {
             return None;
         }
@@ -399,7 +404,7 @@ impl WebInput {
             self.cancel();
             return Some(serde_json::json!({"id": id, "cancel": true}));
         }
-        if !self.open(self.generation.checked_add(1)?, msg) {
+        if !self.open_with_ui_language(self.generation.checked_add(1)?, msg, ui_language) {
             return Some(serde_json::json!({"id": id, "cancel": true}));
         }
         let draft = self.draft.as_deref_mut()?;
@@ -458,12 +463,16 @@ impl WebInput {
     /// Only the trusted host assigns this increasing id. Never take the
     /// generation from plugin data. A rejected new field also revokes the old.
     pub(crate) fn open(&mut self, focus: u64, msg: &Value) -> bool {
+        self.open_with_ui_language(focus, msg, i18n::language())
+    }
+
+    fn open_with_ui_language(&mut self, focus: u64, msg: &Value, ui_language: i18n::Lang) -> bool {
         if focus <= self.generation {
             return false; // A delayed open/replay cannot retire its successor.
         }
         self.cancel();
         self.generation = focus;
-        self.draft = Draft::from_request(focus, msg).map(Box::new);
+        self.draft = Draft::from_request(focus, msg, ui_language).map(Box::new);
         self.is_open()
     }
 
@@ -813,6 +822,8 @@ mod tests {
     use super::*;
     use OverlayAction::*;
     use serde_json::json;
+    const ZH: i18n::Lang = i18n::Lang::SimplifiedChinese;
+    const EN: i18n::Lang = i18n::Lang::English;
 
     fn request() -> Value {
         json!({"type":"keyboard","secret":false,"value":"A😀中","selectionStart":1,"selectionEnd":3})
@@ -895,16 +906,16 @@ mod tests {
         let mut pad = Pad::default();
         let mut msg = request();
         msg["id"] = json!(11);
-        assert!(pad.editor.message(&msg).is_none());
-        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        assert!(pad.editor.message_with_ui_language(&msg, ZH).is_none());
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
         pad.press(Press::Rt);
         pad.type_letters("shi");
         pad.press(Press::Rb);
         assert_eq!(pad.editor.draft.as_ref().unwrap().osk.demo_composition(), Some(("shi", 2)));
 
         let next = json!({"type":"keyboard","id":12,"secret":false,"value":"新"});
-        assert!(pad.editor.message(&next).is_none());
-        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        assert!(pad.editor.message_with_ui_language(&next, ZH).is_none());
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
         pad.press(Press::Rt);
         assert_eq!(pad.editor.draft.as_ref().unwrap().osk.demo_composition(), Some(("", 0)));
         assert!(pad.editor.message(&json!({"type":"keyboard","id":11,"cancel":true})).is_none());
@@ -1150,10 +1161,68 @@ mod tests {
     }
 
     #[test]
+    fn w15_web_input_locale_selects_initial_layout_without_redefining_permission() {
+        use crate::bigpicture::osk_prefs::{OskInputLanguage, OskPreferences};
+
+        // Synthetic per-context menu, not the process-global UI locale or saved settings.
+        let mut pad = Pad::default();
+        pad.ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_osk_prefs"), OskPreferences {
+            enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+            ..Default::default()
+        }));
+        let mut msg = json!({"type":"keyboard","id":1,"secret":false,"inputType":"search","value":"","language":"zh-CN"});
+        assert!(pad.editor.message_with_ui_language(&msg, EN).is_none());
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.qa_language(), "EnUsQwerty");
+        assert!(pad.frame(&[], true).is_none());
+        pad.type_letters("shi");
+        assert_eq!(pad.editor.draft.as_ref().unwrap().value, "shi");
+        assert!(!pad.editor.draft.as_ref().unwrap().osk.composing());
+        pad.press(Press::B);
+
+        // A normal English field still offers Pinyin as a real language cap.
+        msg["id"] = json!(2);
+        assert!(pad.editor.message_with_ui_language(&msg, EN).is_none());
+        assert!(pad.frame(&[], true).is_none());
+        pad.choose(Id::unique(("bp-osk-k", 4usize, 1usize)));
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
+        pad.type_letters("shi");
+        let draft = pad.editor.draft.as_ref().unwrap();
+        assert_eq!(draft.osk.demo_composition(), Some(("shi", 1)));
+        assert_eq!(draft.value, "");
+        pad.press(Press::B);
+
+        // A new Chinese-UI draft starts in Pinyin, but an EN-only menu or
+        // sensitive field stays literal; no stale preedit crosses targets.
+        msg["id"] = json!(3);
+        assert!(pad.editor.message_with_ui_language(&msg, ZH).is_none());
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.demo_composition(), Some(("", 0)));
+        pad.ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_osk_prefs"), OskPreferences {
+            enabled_languages: vec![OskInputLanguage::EnUsQwerty],
+            ..Default::default()
+        }));
+        assert!(pad.frame(&[], true).is_none());
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.qa_language(), "EnUsQwerty");
+        pad.press(Press::B);
+
+        let secret = json!({"type":"keyboard","id":4,"secret":true,"inputType":"password","value":""});
+        pad.ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_osk_prefs"), OskPreferences {
+            enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+            ..Default::default()
+        }));
+        assert!(pad.editor.message_with_ui_language(&secret, ZH).is_none());
+        assert!(pad.frame(&[], true).is_none());
+        let draft = pad.editor.draft.as_ref().unwrap();
+        assert!(draft.secret);
+        assert_eq!(draft.osk.qa_language(), "EnUsQwerty");
+        assert!(!draft.osk.composing());
+        pad.press(Press::B);
+    }
+
+    #[test]
     fn candidate_paging_wins_over_a_trigger_and_a_chooses_the_highlighted_word() {
         let mut pad = Pad::default();
-        assert!(pad.editor.open(1, &request()));
-        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        assert!(pad.editor.open_with_ui_language(1, &request(), ZH));
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
         pad.press(Press::A);
         pad.type_letters("shi");
         assert!(pad.frame(&[Press::Rt, Press::Rb], true).is_none());
@@ -1192,8 +1261,8 @@ mod tests {
         let mut pad = Pad::default();
         let mut msg = request();
         msg["id"] = json!(1);
-        assert!(pad.editor.message(&msg).is_none());
-        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        assert!(pad.editor.message_with_ui_language(&msg, ZH).is_none());
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
         pad.press(Press::A);
         pad.type_letters("shi");
         assert!(pad.frame(&[Press::Rt, Press::B, Press::L3], true).is_none());
@@ -1232,8 +1301,8 @@ mod tests {
         msg["maxLength"] = json!(3);
         msg["value"] = json!("A旧中");
         msg["selectionEnd"] = json!(2);
-        assert!(pad.editor.open(1, &msg));
-        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        assert!(pad.editor.open_with_ui_language(1, &msg, ZH));
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
         pad.press(Press::A);
         pad.type_letters("fa");
         pad.press(Press::Rb);
@@ -1250,8 +1319,8 @@ mod tests {
     #[test]
     fn shorter_candidate_page_keeps_the_controller_on_a_word() {
         let mut pad = Pad::default();
-        assert!(pad.editor.open(1, &request()));
-        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        assert!(pad.editor.open_with_ui_language(1, &request(), ZH));
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
         pad.press(Press::A);
         pad.type_letters("fa");
         pad.press(Press::Rb);
@@ -1268,8 +1337,8 @@ mod tests {
     #[test]
     fn controller_pages_commits_a_word_switches_to_english_then_confirms() {
         let mut pad = Pad::default();
-        assert!(pad.editor.open(1, &request()));
-        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        assert!(pad.editor.open_with_ui_language(1, &request(), ZH));
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
         pad.press(Press::Rt); // stale on open
         pad.type_letters("shi");
         pad.press(Press::Rb);
@@ -1293,8 +1362,8 @@ mod tests {
     #[test]
     fn cancel_discards_the_draft_and_lost_focus_swallows_submit() {
         let mut pad = Pad::default();
-        assert!(pad.editor.open(1, &request()));
-        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        assert!(pad.editor.open_with_ui_language(1, &request(), ZH));
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
         pad.press(Press::A);
         pad.type_letters("ni");
         pad.press(Press::B);
@@ -1328,8 +1397,8 @@ mod tests {
     #[test]
     fn physical_enter_ignores_opening_and_repeat_and_picks_a_word_before_submit() {
         let mut pad = Pad::default();
-        assert!(pad.editor.open(1, &request()));
-        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        assert!(pad.editor.open_with_ui_language(1, &request(), ZH));
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
         let enter = |pressed, repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None,
             pressed, repeat, modifiers: egui::Modifiers::NONE };
         assert!(pad.frame_with_events(&[], true, vec![enter(true, false)]).is_none());
@@ -1358,8 +1427,8 @@ mod tests {
     fn qa102_physical_search_only_submits_the_later_enter() {
         let mut pad = Pad::default();
         let msg = json!({"type":"keyboard","secret":false,"inputType":"search","value":""});
-        assert!(pad.editor.open(9, &msg));
-        pad.editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        assert!(pad.editor.open_with_ui_language(9, &msg, ZH));
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
         assert!(pad.frame_with_events(&[], true, vec![egui::Event::Text("old owner".into()), enter_edge(), enter_up()]).is_none());
         assert_eq!(pad.editor.draft.as_ref().unwrap().value, "");
         pad.type_letters("ni"); // An old OSK preedit must not change literal physical text.
@@ -1506,7 +1575,8 @@ mod tests {
 
         // 1. Armada Store search input: physical typing + physical Backspace correction + Enter submit.
         let search = json!({"type":"keyboard","id":41,"secret":false,"inputType":"search","value":"","selectionStart":0,"selectionEnd":0});
-        assert!(editor.message(&search).is_none() && editor.is_open());
+        assert!(editor.message_with_ui_language(&search, EN).is_none() && editor.is_open());
+        assert_eq!(editor.draft.as_ref().unwrap().osk.qa_language(), "EnUsQwerty");
         assert_eq!(run(&mut editor, &[], vec![enter_edge(), enter_up()]), None); // opening frame ignores Enter
         assert_eq!(run(&mut editor, &[], vec![egui::Event::Text("firefoxx".into()), enter_edge(), enter_up()]), None);
         assert_eq!(editor.draft.as_ref().unwrap().value, "firefoxx");
@@ -1521,8 +1591,8 @@ mod tests {
 
         // 2. Chinese Pinyin (`ceshi` -> 测试) + Done/RT submit without premature submission.
         let zh_search = json!({"type":"keyboard","id":42,"secret":false,"inputType":"search","value":"","selectionStart":0,"selectionEnd":0,"domAckVersion":1});
-        assert!(editor.message(&zh_search).is_none() && editor.is_open());
-        editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        assert!(editor.message_with_ui_language(&zh_search, ZH).is_none() && editor.is_open());
+        assert_eq!(editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
         assert_eq!(run(&mut editor, &[], vec![]), None);
         for (row, col) in [(3usize, 3usize), (1, 3), (2, 2), (2, 6), (1, 8)] {
             editor.draft.as_mut().unwrap().osk.focus.current = Some(Id::unique(("bp-osk-k", row, col)));
@@ -1547,8 +1617,8 @@ mod tests {
 
         // 3. B cancels immediately even during uncommitted Pinyin preedit.
         let cancel_search = json!({"type":"keyboard","id":43,"secret":false,"inputType":"search","value":"firefox","selectionStart":7,"selectionEnd":7});
-        assert!(editor.message(&cancel_search).is_none() && editor.is_open());
-        editor.draft.as_mut().unwrap().osk.allow_pinyin(true);
+        assert!(editor.message_with_ui_language(&cancel_search, ZH).is_none() && editor.is_open());
+        assert_eq!(editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
         assert_eq!(run(&mut editor, &[], vec![]), None);
         editor.draft.as_mut().unwrap().osk.focus.current = Some(Id::unique(("bp-osk-k", 3usize, 3usize)));
         assert_eq!(run(&mut editor, &[Press::A], vec![]), None);
