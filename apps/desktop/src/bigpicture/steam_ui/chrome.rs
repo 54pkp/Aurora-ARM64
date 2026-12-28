@@ -859,6 +859,10 @@ fn footer_action_scope(bp: &BigPicture, ctx: &egui::Context) -> FooterScope {
         let target = qam.footer_scope(ctx);
         qam_scope = Some(target);
         (target.row, String::new())
+    } else if matches!(bp.page(), Page::Tab(Tab::Library)) {
+        let collection = bp.steam_library_collection.as_ref().map(|(key, _)| key);
+        let grid = Id::new((bp.steam_library_tab, collection, &bp.library_query));
+        (bp.focus.current, format!("library:{grid:?}"))
     } else {
         (bp.focus.current,String::new())
     };
@@ -1993,17 +1997,19 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     let bar_h = reserved_footer_height(bp, ui, screen, f.s);
     let text_factor = if sort { 1.0 } else { launcher_footer_text_factor(bp) };
     let font = w::font(29.0 * u * text_factor);
-    let mut card = None;
+    let library_footer = if library && !overlay {
+        if bp.library_search_open || !super::super::handoff::focused(ui.ctx()) { return false; }
+        let Some(footer) = super::library::gap6_library_footer(ui, bp.steam_library_tab, bp.focus.current)
+        else { return false; };
+        Some(footer)
+    } else { None };
     let options = if overlay { false } else if home {
         match bp.steam_home_navigation.footer(&bp.focus) {
             HomeFooter::Carousel { options } => options,
             HomeFooter::LowerTabs => return false,
         }
     } else if library {
-        if bp.library_search_open || bp.steam_library_tab != super::library::LibraryTab::AllGames { return false; }
-        let Some(painted) = super::library::gap6_footer_card(ui, bp.focus.current) else { return false; };
-        card = painted;
-        card.is_some()
+        library_footer.and_then(super::library::Gap6LibraryFooter::options).is_some()
     } else { true };
     let bar = launcher_footer_rect(screen, bar_h);
     let p = ui.painter().with_clip_rect(bar);
@@ -2015,7 +2021,8 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
             Key::Select => ("Enter", t!("Select"), Some(Press::A)),
             Key::Back => ("Esc", t!("Back"), Some(Press::B)),
         };
-    let Some(slots) = footer_flow::fitted_slots(library && !overlay, options, bar.width() / u, |key| {
+    let Some(slots) = footer_flow::fitted_slots(
+        library_footer.is_some_and(|footer| footer.filter_sort), options, bar.width() / u, |key| {
         let (cap,label,_) = command(key);
         let width = |v: &str| p.layout_no_wrap(v.to_owned(), font.clone(), Color32::WHITE).size().x / u;
         (width(cap),width(label))
@@ -2027,7 +2034,11 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
         // Measured bottom strip is near-neutral charcoal, not solid black.
         p.rect_filled(bar, CornerRadius::ZERO, Color32::from_gray(6));
     } else {
-        paint_footer_chrome_for_home(&p, bar, &[], GlyphFamily::Keyboard, f.s, overlay, home && !overlay, if overlay { None } else { odin });
+        let material = (library_footer.is_some()
+            && bp.steam_library_tab == super::library::LibraryTab::Installed)
+            .then_some(super::library_backplate_paint::paint_live_library_footer_glass as fn(&Painter, Rect));
+        paint_footer_chrome_with_material(&p, bar, &[], GlyphFamily::Keyboard, f.s, overlay, home && !overlay,
+            if overlay { None } else { odin }, material);
     }
     let cy = bar.center().y;
     let x = |v| screen.left() + v * u;
@@ -2041,7 +2052,10 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
         if !hit.is_positive() { continue; }
         let label_rect=Align2::LEFT_CENTER.anchor_size(pos2(x(tx),cy),p.layout_no_wrap(label.to_owned(),font.clone(),Color32::WHITE).size());
         if !hit.expand(0.01).contains_rect(key_rect) || !hit.expand(0.01).contains_rect(label_rect) { continue; }
-        let resp = ui.interact(hit, Id::unique(("w195-gap6-footer",&scope,cap)), Sense::click());
+        // A touch beginning on this cap does not authorize a different tab,
+        // game or newly exposed card at release, even if the label is unchanged.
+        let target = library_footer.map(|footer| footer.interaction_id(key == Key::Options));
+        let resp = ui.interact(hit, Id::unique(("w195-gap6-footer",&scope,cap,target)), Sense::click());
         let active = resp.is_pointer_button_down_on() || (press.is_some() && last==press);
         let ink = Color32::from_rgb(35,38,46);
         p.rect_filled(key_rect, primitives::corner_radius(5.0*u),
@@ -2052,7 +2066,13 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
             font.clone(), Color32::WHITE);
         if !footer_cover_owns_input(bp, ui.ctx()) && footer_fresh_click(ui,&resp,&scope,press,hit) && bp.pointer_hint.is_none() {
             if let Some(press) = press { queue_footer_press(bp,ui.ctx(),&scope,press); }
-            else if let Some(id) = card { bp.open_game_gear_menu(id, f.now); }
+            else if super::super::handoff::focused(ui.ctx())
+                && let Some(footer) = super::library::gap6_library_footer(ui, bp.steam_library_tab, bp.focus.current)
+                && Some(footer) == library_footer
+                && let Some(id) = footer.options()
+            {
+                bp.open_game_gear_menu(id, f.now);
+            }
             ui.ctx().request_repaint();
         }
     }
@@ -4797,6 +4817,26 @@ mod w14_shell_footer_tests {
         run(&mut bp,edge(false));
         assert_eq!(bp.pointer_hint,None);
     }
+    #[test]
+    fn w28_library_keyboard_footer_queue_drops_cross_tab_edge_with_the_same_focus() {
+        use super::super::library::LibraryTab;
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::Tab(Tab::Library));
+        bp.steam_library_tab = LibraryTab::Installed;
+        bp.focus.current = Some(Id::new("same-game"));
+        let token = (7, 1, 1);
+        sync_footer_session(&ctx, &mut bp, token);
+        let old = footer_action_scope(&bp, &ctx);
+        queue_footer_press(&mut bp, &ctx, &old, Press::Y);
+        assert_eq!(bp.pointer_hint, Some(Press::Y));
+        // The same card may appear in a different section with a different sort.
+        bp.steam_library_tab = LibraryTab::Favorites;
+        sync_footer_session(&ctx, &mut bp, token);
+        assert_eq!(bp.pointer_hint, None);
+        assert_ne!(footer_action_scope(&bp, &ctx), old);
+    }
+
     #[test]
     fn w27_qam_footer_select_sticks_to_its_painted_row_and_is_consumed_once() {
         use super::super::super::focus_arbitrator::FocusEvent;

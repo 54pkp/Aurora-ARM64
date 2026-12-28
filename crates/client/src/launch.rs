@@ -1842,7 +1842,28 @@ impl LaunchArgs {
     pub fn start_non_steam_with_wrappers(
         &self, exe: &str, steam_app_id: Option<u32>, start_dir: &str,
     ) -> Result<Option<Child>, String> {
-        spawn_non_steam_inner(exe, &self.user, steam_app_id, start_dir, &self.plugin_wrappers)
+        spawn_non_steam_inner(exe, &self.user, steam_app_id, start_dir, None, &self.plugin_wrappers)
+    }
+
+    /// Start the exact user-approved shortcut projection. None is an explicit
+    /// automatic selection, not permission to re-read another shortcut's app-ID pin.
+    pub fn start_scoped_non_steam(
+        &self, exe: &str, steam_app_id: Option<u32>, start_dir: &str, compat_tool: Option<&str>,
+    ) -> Result<Option<Child>, String> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { spawn_non_steam_inner(exe, &self.user, steam_app_id, start_dir, Some(compat_tool), &self.plugin_wrappers) }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { spawn_non_steam_inner(exe, &self.user, steam_app_id, start_dir, Some(compat_tool)) }
+    }
+
+    /// Validate local draft text without opening any file or starting a process.
+    pub fn validate_shortcut_properties(exe: &str, start_dir: &str, args: &str) -> Result<(), String> {
+        if exe.contains('\0') || start_dir.contains('\0') {
+            return Err("Invalid shortcut path".into());
+        }
+        if shortcut_path_text(exe)?.trim().is_empty() { return Err("Invalid shortcut executable".into()); }
+        shortcut_path_text(start_dir)?;
+        validate_shortcut_args(args)
     }
 
     /// For the Wine picker only: the per-game Launch Options actually insert an
@@ -2730,9 +2751,9 @@ pub fn spawn_with_steamclient(
 /// which gives no process to wait for (`None`).
 pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_dir: &str) -> Result<Option<Child>, String> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    { spawn_non_steam_inner(exe, args, steam_app_id, start_dir, &GamePluginWrappers::default()) }
+    { spawn_non_steam_inner(exe, args, steam_app_id, start_dir, None, &GamePluginWrappers::default()) }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    { spawn_non_steam_inner(exe, args, steam_app_id, start_dir) }
+    { spawn_non_steam_inner(exe, args, steam_app_id, start_dir, None) }
 }
 
 // A .vdf shortcut may surround a path containing spaces with one pair of
@@ -2855,6 +2876,24 @@ fn build_compat_tool_command(
     cmd
 }
 
+// Some(None) means an explicitly approved automatic choice.
+fn shortcut_compat_choice(scoped: Option<Option<&str>>, legacy: impl FnOnce() -> Option<String>) -> Option<String> {
+    match scoped {
+        Some(pin) => pin.map(str::to_owned),
+        None => legacy(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w28_scoped_shortcut_does_not_read_legacy_numeric_pin() {
+    assert_eq!(shortcut_compat_choice(Some(None), || panic!("legacy pin read")), None);
+    assert_eq!(shortcut_compat_choice(Some(Some("lepton_armada")), || panic!("legacy pin read")).as_deref(), Some("lepton_armada"));
+    assert_eq!(shortcut_compat_choice(None, || Some("legacy".into())).as_deref(), Some("legacy"));
+    assert!(LaunchArgs::validate_shortcut_properties("/synthetic/game.exe", "", "--name \"fixture\"").is_ok());
+    assert!(LaunchArgs::validate_shortcut_properties("/synthetic/game.exe", "", "\"unclosed").is_err());
+}
+
 fn validate_shortcut_args(raw: &str) -> Result<(), String> {
     if raw.contains('\0') || shell_words_with_quote(raw).1.is_some() {
         return Err("非 Steam 启动参数包含空字符或引号未闭合。请用成对引号括住含空格的参数；中文无需转义（launch options）。".into());
@@ -2875,6 +2914,7 @@ fn refuse_private_external_launch(private_play: bool) -> Result<(), String> {
 
 fn spawn_non_steam_inner(
     exe: &str, args: &str, steam_app_id: Option<u32>, start_dir: &str,
+    scoped_pin: Option<Option<&str>>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] wrappers: &GamePluginWrappers,
 ) -> Result<Option<Child>, String> {
     refuse_private_external_launch(crate::store::qa_play_active())?;
@@ -2907,7 +2947,7 @@ fn spawn_non_steam_inner(
     let opts = UserOptions::parse(args);
     #[cfg(not(windows))]
     {
-        let (mut cmd, _lepton_wayland_alias) = linux::non_steam(&exe, &opts.args, args, steam_app_id)?;
+        let (mut cmd, _lepton_wayland_alias) = linux::non_steam(&exe, &opts.args, args, steam_app_id, scoped_pin)?;
         if STANDALONE_ARM {
             cmd.env_remove("AURORA_ODIN_SESSION");
         }
@@ -2966,6 +3006,12 @@ fn spawn_non_steam_inner(
     #[cfg(windows)]
     {
         let ext = exe.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if scoped_pin.is_some() && ext != "exe" {
+            return Err("This shortcut requires a direct executable; shell launch is not approved.".into());
+        }
+        if scoped_pin.flatten().is_some_and(|pin| pin != NATIVE) {
+            return Err("This compatibility choice is unavailable on Windows.".into());
+        }
         if ext == "exe" {
             let mut cmd = Command::new(&exe);
             cmd.args(&opts.args).current_dir(&cwd);
@@ -2978,7 +3024,7 @@ fn spawn_non_steam_inner(
             match cmd.spawn() {
                 Ok(child) => return Ok(Some(child)),
                 // ERROR_ELEVATION_REQUIRED: the shell asks for admin rights.
-                Err(e) if e.raw_os_error() == Some(740) => {
+                Err(e) if e.raw_os_error() == Some(740) && scoped_pin.is_none() => {
                     if let Some(id) = steam_app_id.filter(|&id| id != 0) {
                         device_emulation::clear_after_exit(id);
                     }
@@ -7425,13 +7471,14 @@ mod linux {
 
     /// The command for a non-Steam game and whether its verified explicit
     /// Android tool selection needs the post-WSI Lepton display alias.
-    pub fn non_steam(exe: &Path, args: &[String], raw_args: &str, steam_app_id: Option<u32>) -> Result<(Command, bool), String> {
+    pub fn non_steam(exe: &Path, args: &[String], raw_args: &str, steam_app_id: Option<u32>,
+        scoped_pin: Option<Option<&str>>) -> Result<(Command, bool), String> {
         if crate::store::qa_play_active() { return Err(odin_launch::PRIVATE_PLAY.into()); }
         use std::os::unix::process::CommandExt;
         let is_windows = is_windows_program(exe);
         // Use a shortcut's saved pin only when the caller supplied that
         // shortcut's id, never one guessed from an executable or a path hash.
-        let saved = steam_app_id.filter(|id| *id != 0).and_then(super::app_proton);
+        let saved = super::shortcut_compat_choice(scoped_pin, || steam_app_id.filter(|id| *id != 0).and_then(super::app_proton));
         let compat_pin = super::non_steam_shortcut_compat_pin(is_windows, saved.as_deref())?;
         let mut lepton_wayland_alias = false;
         let mut cmd = if let Some(pinned) = compat_pin {
@@ -7447,8 +7494,11 @@ mod linux {
                 if super::STANDALONE_ARM { None } else { local::shortcuts::app_id_for_exe(&root, None, exe) }
             });
             let (id, data) = resolve_non_steam_compat(exe, &root, &aurora_data, resolved_id);
-            let global = super::proton_override();
-            let tool = odin_launch::tool(pinned, global.as_deref(), |name| compat::named_tool(&root, name), || compat::tool_for(&root, id))?;
+            let global = scoped_pin.is_none().then(super::proton_override).flatten();
+            // A scoped automatic choice must not inherit a numeric shortcut
+            // mapping; ordinary compatibility defaults remain available.
+            let lookup_id = if scoped_pin.is_some() { 0 } else { id };
+            let tool = odin_launch::tool(pinned, global.as_deref(), |name| compat::named_tool(&root, name), || compat::tool_for(&root, lookup_id))?;
             lepton_wayland_alias = super::lepton_apk_needs_wayland_alias(pinned, &tool, exe);
             let runtime = runtime_for(&tool, &root)?;
             if is_windows {
