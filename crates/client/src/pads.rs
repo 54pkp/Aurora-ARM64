@@ -1670,11 +1670,18 @@ impl GyroOutputState {
         else {self.endpoint=None;self.clear();}
     }
     fn readback(&self, epoch: u64, now: std::time::Instant) -> GyroOutputReadback {
-        if self.target.as_ref().is_some_and(|target| target.epoch == epoch && target.expires > now) {
+        let current_endpoint = self.target.as_ref().is_some_and(|target| {
+            target.epoch == epoch && target.expires > now
+                && self.endpoint.as_ref().is_some_and(|(endpoint, sampled)| {
+                    endpoint.app == target.app && endpoint.device_generation == target.device
+                        && endpoint.id == target.id
+                        && now.checked_duration_since(*sampled).is_some_and(|age|
+                            age < std::time::Duration::from_millis(100))
+                })
+        });
+        if current_endpoint {
             GyroOutputReadback { current: self.receipt, last_write: self.last_write }
-        } else {
-            GyroOutputReadback::default()
-        }
+        } else { GyroOutputReadback::default() }
     }
 
     fn record_write(&mut self, kind: GyroWriteKind, at: std::time::Instant) {
@@ -1847,6 +1854,11 @@ impl GyroForegroundLease {
     }
     pub fn readback(&self) -> GyroOutputReadback {
         let state = gyro_output_state().lock().unwrap_or_else(|e| e.into_inner());
+        if state.target.as_ref().is_none_or(|target| target.app != crate::input_config::active_game_app_id()) {
+            return GyroOutputReadback::default();
+        }
+        // No new observation or permission; only the exact existing lease's
+        // sampled endpoint and output ACK may be read by its current owner.
         state.readback(self.epoch, std::time::Instant::now())
     }
 
@@ -3566,7 +3578,9 @@ mod w17_inventory_receipt_tests {
     #[test]
     fn w17_success_then_neutral_preserves_history_not_current_readiness() {
         let now = Instant::now();
-        let mut state = GyroOutputState { target: Some(target(now, 1)), ..Default::default() };
+        let endpoint = GyroInputEndpoint { app:42, device_generation:7, id:"synthetic-instance".into() };
+        let mut state = GyroOutputState { target: Some(target(now, 1)),
+            endpoint:Some((endpoint,now)), ..Default::default() };
         state.ack_virtual();
         let first = state.readback(1, now).last_write.unwrap();
         assert_eq!(first.kind, GyroWriteKind::VirtualPadWritten);
@@ -3580,6 +3594,34 @@ mod w17_inventory_receipt_tests {
         state.target = Some(target(now, 2));
         assert_eq!(state.readback(1, now).last_write, None);
         assert_eq!(state.readback(2, now).last_write, None);
+    }
+
+    #[test]
+    fn w50_gyro_readback_needs_current_matching_sample_even_before_lease_expiry() {
+        let now=Instant::now();
+        let endpoint=GyroInputEndpoint{app:42,device_generation:7,id:"synthetic-instance".into()};
+        let mut lease=target(now,1);
+        lease.expires=now+Duration::from_secs(1);
+        let mut state=GyroOutputState{target:Some(lease),endpoint:Some((endpoint.clone(),now)),
+            receipt:GyroOutputReceipt::TargetRelativeWritten,..Default::default()};
+        state.record_write(GyroWriteKind::TargetRelativeEnqueued,now);
+        let verified=state.readback(1,now);
+        assert_eq!(verified.current,GyroOutputReceipt::TargetRelativeWritten);
+        assert_eq!(verified.last_write.unwrap().kind,GyroWriteKind::TargetRelativeEnqueued);
+        assert_eq!(state.readback(2,now),GyroOutputReadback::default());
+        assert_eq!(state.readback(1,now+Duration::from_millis(100)),GyroOutputReadback::default());
+        for changed in [
+            GyroInputEndpoint{app:43,..endpoint.clone()},
+            GyroInputEndpoint{device_generation:8,..endpoint.clone()},
+            GyroInputEndpoint{id:"other-instance".into(),..endpoint.clone()},
+        ] {
+            state.endpoint=Some((changed,now));
+            assert_eq!(state.readback(1,now),GyroOutputReadback::default());
+        }
+        state.endpoint=Some((endpoint,now+Duration::from_millis(1)));
+        assert_eq!(state.readback(1,now),GyroOutputReadback::default());
+        state.endpoint=None;
+        assert_eq!(state.readback(1,now),GyroOutputReadback::default());
     }
 
     #[test]
