@@ -19782,15 +19782,32 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         return f.view.height();
     }
     let me = f.app.state.steam_id;
+    let private_invite = f.app.prefs.hide_chat_previews;
+    let invite_active = chat_interactive && connected && !private_invite
+        && !bp.chat_keys && !bp.chat_emoticon_picker && bp.chat_visible(target, ui.ctx())
+        && super::handoff::focused(ui.ctx()) && ui.opacity() >= 0.99;
+    let mut group_invite_ui = chat_invites::GroupInviteUi::begin(bp, ui, f, target, invite_active);
+    let project_message = |index, from, time, ordinal, raw: &str, game: Option<&model::GameInvite>,
+        group: Option<&model::GroupInviteRef>, valid_origin: bool| {
+        let ticket = if valid_origin { group_invite_ui.ticket(target, from, time, ordinal, index, raw, group) } else { None };
+        let mut text = chat_invites::group_body(&f.app.state, raw, game, group, private_invite);
+        let phase = if !private_invite && let Some(ticket) = &ticket {
+            let (phase, label) = group_invite_ui.presentation(&f.app.state, ticket, invite_active);
+            text.push('\n');
+            text.push_str(&label);
+            phase
+        } else { 0 };
+        (from, time, text, game.is_some() || group.is_some(), ticket, phase, index, group.is_some())
+    };
     let messages: Vec<_> = match target {
-        ChatTarget::Friend(id) => f.app.state.chats.get(&id).into_iter().flatten()
-            .map(|m| (m.from, m.time, chat_invites::body(&f.app.state, &m.text, m.invite.as_ref()), m.invite.is_some())).collect(),
+        ChatTarget::Friend(id) => f.app.state.chats.get(&id).into_iter().flatten().enumerate()
+            .map(|(index, m)| project_message(index, m.from, m.time, 0, &m.text, m.invite.as_ref(),
+                m.group_invite.as_ref(), m.friend == id)).collect(),
         ChatTarget::Group(group, room) => f.app.state.group_messages.get(&(group, room)).into_iter().flatten()
-            .filter(|m| chat_invites::visible(m))
-            .map(|m| {
-                let text = chat_invites::body(&f.app.state, &m.text, m.invite.as_ref());
-                (m.from, m.time, text, m.invite.is_some())
-            }).collect(),
+            .enumerate().filter(|(_, m)| chat_invites::visible(m))
+            .map(|(index, m)| project_message(index, m.from, m.time, m.ordinal, &m.text, m.invite.as_ref(),
+                m.group_invite.as_ref(), m.group_id == group && m.chat_id == room && m.server_msg.is_none()))
+            .collect(),
     };
     let hist = shelf_hit(chat_interactive, || {
         bp.focus.item(ui, chat_history_id(), area, ui.clip_rect(), Place::Page)
@@ -19842,10 +19859,13 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (me, steam_skin, bubble_fg.to_array(), chat_layout_stamp(now, tz, lang, s, wrap, ui.ctx().pixels_per_point())).hash(&mut h);
         messages.len().hash(&mut h);
-        for (from, time, text, _) in &messages {
+        for (from, time, text, _, ticket, phase, index, structured) in &messages {
             from.hash(&mut h);
             time.hash(&mut h);
             text.hash(&mut h);
+            index.hash(&mut h);
+            structured.hash(&mut h);
+            ticket.as_ref().map(|t| t.widget_id(*phase)).hash(&mut h);
         }
         h.finish()
     };
@@ -19870,7 +19890,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         let body = w::font(22.0 * s);
         let mut laid = Vec::with_capacity(messages.len());
         let mut total = pad;
-        for ((from, time, text, _), (meta, separator)) in messages.iter().zip(rows.iter()) {
+        for ((from, time, text, _, _, _, _, _), (meta, separator)) in messages.iter().zip(rows.iter()) {
             let (day_h, sender_h, footer_h) = chat_row_gaps(is_group, *meta, separator.is_some(), s);
             total += day_h + sender_h;
             let job = chat_history::transcript_layout_job(text, body.clone(), bubble_fg, wrap);
@@ -19928,10 +19948,25 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     // The scroll target may reach the bottom before the animated viewport does.
     let visible = connected && !f.app.demo && ui.opacity() >= 0.99 && edges.1 && bp.chat_visible(target, ui.ctx())
         && f.app.state.phase == client::state::Phase::LoggedIn;
-    let tail = messages.last().map(|(_, time, _, _)| *time);
+    let tail = messages.last().map(|(_, time, _, _, _, _, _, _)| *time);
+    // Match the exact laid tail (not another same-second row or merely the
+    // scroll target). A private hidden invite is not evidence of its body read.
+    let tail_row_visible = bp.chat_layout_cache.as_ref().and_then(|cache| cache.laid.last())
+        .is_some_and(|(at, size, mine, _, time)| {
+            let top = area.top() + *at - pos;
+            let x = if *mine { area.right() - pad - size.x } else { area.left() + pad };
+            let row = Rect::from_min_size(pos2(x, top), *size);
+            let clip = area.intersect(ui.clip_rect());
+            tail == Some(*time) && row.intersect(clip).is_positive()
+                && row.bottom() <= clip.bottom() + 1.0
+        });
+    let tail_readable = messages.last().is_some_and(|m| !m.7 || !private_invite);
     match target {
         ChatTarget::Friend(id) => {
             if f.app.state.unread.get(&id).is_some_and(|n| *n > 0)
+                && f.app.state.chats.get(&id).is_some_and(|v| messages.last().is_some_and(|m|
+                    m.6.checked_add(1) == Some(v.len()) && v.last().is_some_and(|last| last.time == m.1 && last.from == m.0)))
+                && tail_readable && tail_row_visible
                 && super::chat_drafts::caught_up(visible, max - pos, tail, 0)
             {
                 f.actions.push(Action::MarkRead(id));
@@ -19943,6 +19978,10 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 && let Some(last) = f.app.state.group_messages.get(&(group_id, chat_id)).and_then(|v| v.last())
                 && (last.group_id, last.chat_id) == (group_id, chat_id)
                 && chat_invites::visible(last)
+                && f.app.state.group_messages.get(&(group_id, chat_id)).is_some_and(|v|
+                    messages.last().is_some_and(|m| m.6.checked_add(1) == Some(v.len())
+                        && m.0 == last.from && m.1 == last.time))
+                && tail_readable && tail_row_visible
                 && chat_history::group_history_current(
                     Some((last.time, last.from)), channel.time_last_message, channel.accountid_last_message,
                 )
@@ -19983,7 +20022,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     // Borrow cache temporarily without cloning the entire layout vector.
     let cache = bp.chat_layout_cache.take();
     if let Some(cache) = cache {
-        for (((at, size, mine, g, time), (from, _, text, invited)), (meta, separator)) in
+        for (((at, size, mine, g, time), (from, _, text, invited, group_ticket, phase, _, group_structured)), (meta, separator)) in
             cache.laid.iter().zip(&messages).zip(rows.iter())
         {
             let (at, size, mine, time) = (*at, *size, *mine, *time);
@@ -20019,7 +20058,20 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             };
             let message_id = Id::unique(("bp-message", target, time, at.to_bits()));
             let mut steam_bubble_focused = false;
-            let response = if let Some(link) = link {
+            let response = if let Some(ticket) = group_ticket.as_ref().filter(|_| *phase != 0 && invite_active) {
+                let widget = ticket.widget_id(*phase);
+                let fully_visible = bubble.intersect(area).intersect(ui.clip_rect()) == bubble;
+                let hit = shelf_hit(fully_visible, || bp.focus.item(ui, widget, bubble, area, Place::Page));
+                if hit.focused {
+                    if steam_skin { bp.focus.hide_ring(); steam_bubble_focused = true; }
+                    else { bp.focus.ring_around(bubble, 16.0 * s); }
+                }
+                group_invite_ui.activate(bp, ui, f, ticket, *phase, widget, hit.focused, hit.activated,
+                    fully_visible && invite_active);
+                // The invitation never follows generic links or copies the
+                // underlying invite code through the bubble context menu.
+                None
+            } else if let Some(link) = link {
                 let hit = shelf_hit(chat_interactive, || {
                     bp.focus.item(ui, message_id, bubble.intersect(area), area, Place::Page)
                 });
@@ -20080,7 +20132,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                     egui::StrokeKind::Inside,
                 );
             }
-            if ui::steam_text::has_rich_content(&pieces) {
+            if !*group_structured && ui::steam_text::has_rich_content(&pieces) {
                 let inner = bubble.shrink2(vec2(18.0 * s, 12.0 * s));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
                 child.set_clip_rect(child.clip_rect().intersect(area.shrink(2.0)));
@@ -20106,6 +20158,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         }
         bp.chat_layout_cache = Some(cache);
     }
+    group_invite_ui.store(bp, ui);
 
     // Centered SteamOS `D01` external-URL confirmation modal (Cancel strictly first & default-focused).
     if steam_skin

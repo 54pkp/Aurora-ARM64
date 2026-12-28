@@ -1215,10 +1215,47 @@ pub(super) fn edit_physical_segment(
     copy_allowed: bool,
     split_tabs: bool,
 ) -> (bool, i8) {
+    edit_physical_with_policy(state, text, ctx, arrows_navigate, split_tabs, PhysicalFieldPolicy {
+        guard_code,
+        copy_allowed,
+        composition_allowed: !guard_code && copy_allowed,
+    })
+}
+
+/// The controller template filter is a visit-local draft, not a protected
+/// field. Let it compose without granting any system copy or cut operation.
+pub(super) fn edit_template_search_physical(
+    state: &mut OskState,
+    text: &mut String,
+    ctx: &egui::Context,
+    chinese_ui: bool,
+) {
+    state.configure_private_field_pinyin(true, chinese_ui);
+    edit_physical_with_policy(state, text, ctx, false, false, PhysicalFieldPolicy {
+        guard_code: false,
+        copy_allowed: false,
+        composition_allowed: true,
+    });
+}
+
+struct PhysicalFieldPolicy {
+    guard_code: bool,
+    copy_allowed: bool,
+    composition_allowed: bool,
+}
+
+fn edit_physical_with_policy(
+    state: &mut OskState,
+    text: &mut String,
+    ctx: &egui::Context,
+    arrows_navigate: bool,
+    split_tabs: bool,
+    PhysicalFieldPolicy { guard_code, copy_allowed, composition_allowed }: PhysicalFieldPolicy,
+) -> (bool, i8) {
     use egui::{Event, Key};
     // Retire the previous field's candidate page and held touch/controller actions
     // even when a blur means this frame will not process keyboard events.
-    if guard_code || !copy_allowed {
+    if !composition_allowed {
         state.allow_pinyin(false);
     }
     if !state.accepts_input(ctx) {
@@ -1228,7 +1265,7 @@ pub(super) fn edit_physical_segment(
     let mut tab = 0;
     let mut navigating = false;
     let mut pairs = Vec::new();
-    if !guard_code && copy_allowed && state.pinyin_enabled && state.composing() {
+    if composition_allowed && state.pinyin_enabled && state.composing() {
         ctx.input(|input| {
             for (at, pair) in input.events.windows(2).enumerate() {
                 if split_tabs && matches!(pair[0], Event::Key { key: Key::Tab, pressed: true, .. }) {
@@ -1271,6 +1308,8 @@ pub(super) fn edit_physical_segment(
                 return false;
             }
             Event::Text(text) | Event::Paste(text) => PhysicalEdit::Insert(text.clone()),
+            // A refused clipboard shortcut is not an edit to the local preedit.
+            Event::Copy | Event::Cut if composition_allowed && !copy_allowed => return false,
             Event::Copy => PhysicalEdit::Action(OverlayAction::Copy),
             Event::Cut => PhysicalEdit::Action(OverlayAction::Cut),
             Event::Key { key, pressed: true, modifiers, .. } => {
@@ -1317,7 +1356,8 @@ pub(super) fn edit_physical_segment(
     // old preedit must not submit the draft after Backspace or paste.
     // Secret/guard owners deliberately do not enter the composition path.
     // Keep their physical Enter for the owning form's existing navigation.
-    if copy_allowed && !guard_code && (!edits.is_empty() || tab != 0) {
+    // For the template draft this only owns a frame with active preedit.
+    if composition_allowed && (copy_allowed || composing) && (!edits.is_empty() || tab != 0) {
         state.preedit_edit_frame = Some(ctx.cumulative_frame_nr());
         ctx.input_mut(|input| input.events.retain(|e|
             !matches!(e, Event::Key { key: Key::Enter, .. })));
@@ -6043,6 +6083,70 @@ mod tests {
         assert_eq!(text, "mask");
         assert!(!state.pinyin_enabled && !state.chinese_layout);
         assert_no_pending_input(&state);
+    }
+
+    #[test]
+    fn w33_template_search_keeps_pinyin_but_never_copies_or_cuts() {
+        use egui::{Event, Key, Modifiers};
+
+        let ctx = egui::Context::default();
+        let mut state = OskState::game_draft();
+        state.apply_preferences(OskPreferences {
+            enabled_languages: vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin],
+            ..Default::default()
+        });
+        let mut text = String::from("pad");
+        state.sync_target(Id::unique("template-filter"), &text);
+
+        let edit = |state: &mut OskState, text: &mut String, events| {
+            let frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                edit_template_search_physical(state, text, ui.ctx(), true);
+                assert!(ui.ctx().input(|i| i.events.is_empty()));
+            });
+            assert!(!frame.platform_output.commands.iter().any(|c| {
+                matches!(c, egui::OutputCommand::CopyText(_))
+            }));
+        };
+
+        edit(&mut state, &mut text, vec![]);
+        assert_eq!(state.current_language(), OskInputLanguage::ZhCnPinyin);
+        state.caret = text.chars().count();
+        let mut actions = Vec::new();
+        for letter in ['d', 'a'] {
+            compose(&mut state, OverlayAction::Char(letter), &mut actions);
+        }
+        assert!(actions.is_empty());
+        assert_eq!(state.pinyin.preedit(), "da");
+        let word = state.pinyin.candidates().first().expect("da candidate").to_string();
+
+        edit(&mut state, &mut text, vec![]);
+        edit(&mut state, &mut text, vec![Event::Copy, Event::Cut]);
+        assert_eq!(state.pinyin.preedit(), "da");
+        assert_eq!(state.pinyin.candidates().first().copied(), Some(word.as_str()));
+        assert_eq!(text, "pad");
+
+        let press = |key| Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        };
+        edit(&mut state, &mut text, vec![
+            press(Key::Space), Event::Text(" ".into()), press(Key::Enter),
+        ]);
+        assert!(!state.composing());
+        assert_eq!(text, format!("pad{word}"));
+
+        state.selected_all = true;
+        edit(&mut state, &mut text, vec![Event::Copy, Event::Cut]);
+        assert_eq!(text, format!("pad{word}"));
+        assert!(state.selected_all);
+
+        for letter in ['d', 'a'] {
+            compose(&mut state, OverlayAction::Char(letter), &mut actions);
+        }
+        assert!(state.composing());
+        compose(&mut state, OverlayAction::Hide, &mut actions);
+        assert!(matches!(actions.as_slice(), [OverlayAction::Hide]));
+        assert!(!state.composing());
+        assert_eq!(text, format!("pad{word}"));
     }
 
     #[test]

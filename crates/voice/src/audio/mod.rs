@@ -60,7 +60,7 @@ pub type OnFrame = Box<dyn FnMut(&[f32]) + Send>;
 /// Fills the next 20 ms for the speakers. Must return promptly.
 pub type Pull = Box<dyn FnMut(&mut [f32]) + Send>;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 pub(crate) fn output_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
     if cancelled.load(Ordering::Acquire) {
@@ -68,6 +68,17 @@ pub(crate) fn output_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+/// Cloneable, exact-stream output retirement. The callback must be
+/// nonblocking, idempotent, and close that stream's future write admission
+/// synchronously. It must not join, reopen, flush, or inspect devices. Already
+/// admitted I/O/hardware-buffered bytes are not promised erased.
+#[derive(Clone)]
+pub struct OutputRetirement(Arc<dyn Fn() + Send + Sync>);
+impl OutputRetirement {
+    pub fn new(retire:impl Fn()+Send+Sync+'static)->Self{Self(Arc::new(retire))}
+    pub fn retire(&self){(self.0)();}
 }
 
 /// A running playback/capture stream; dropping it stops it.
@@ -86,6 +97,10 @@ pub trait Stream: Send {
     /// Nonblocking invalidation of an old playback callback before publication
     /// of its replacement. Drop still owns the actual teardown/reap.
     fn retire_output(&self) {}
+    /// Playback must supply a handle for the same running stream before it
+    /// can become the Engine's active output. Capture and legacy stand-ins
+    /// need not implement it. Drop continues to own teardown and reap.
+    fn output_retirement(&self)->Option<OutputRetirement>{None}
     /// Report a terminal backend failure. No capture is automatically reopened.
     /// Consumers should drop the stream and reacquire current consent before
     /// opening a fresh microphone after a routing change or session revocation.

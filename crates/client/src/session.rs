@@ -1693,8 +1693,157 @@ fn community_target(command: &Command) -> Option<CommunityTarget> {
             Some(CommunityTarget::Profile(*steam_id)),
         Command::ClearAliases | Command::ResolveProfileUrl { .. }
         | Command::LoadFriendsGameplayInfo { .. } | Command::LoadAppUserNews { .. }
-        | Command::PostStatusToFriends { .. } => Some(CommunityTarget::Viewer),
+        | Command::PostStatusToFriends { .. } | Command::PostStatusScoped(_)
+        | Command::ResolveGroupInvite { .. } | Command::JoinChatGroup { .. } => Some(CommunityTarget::Viewer),
         _ => None,
+    }
+}
+
+// Every scoped write is owned by this signed-in actor's exact transport.
+// At most one live submission, no resend, no new login inheriting the old
+// request. StatusPostControl independently handles UI-draft revocation.
+#[derive(Default)]
+struct StatusPostWindow {
+    active: Option<crate::StatusPostControl>,
+    last_attempt: u64,
+}
+
+impl StatusPostWindow {
+    fn retire(&mut self) {
+        if let Some(active) = self.active.take() { active.revoke(); }
+    }
+
+    fn admit(&mut self, request: &crate::StatusPostRequest, owner: SteamId, launch_epoch: u64, live: bool) -> bool {
+        let ticket = &request.ticket;
+        if self.active.as_ref().is_some_and(|active| active.same(&request.control)) {
+            // The same cloned command cannot reject its own live receipt or send again.
+            return false;
+        }
+        if !live || owner == 0 || ticket.owner != owner || launch_epoch == 0
+            || ticket.launch_epoch != launch_epoch || ticket.app_id == Some(0)
+            || ticket.attempt == 0 || ticket.attempt <= self.last_attempt {
+            request.control.revoke();
+            return false;
+        }
+        self.last_attempt = ticket.attempt;
+        if self.active.as_ref().is_some_and(|active| active.remaining().is_zero()) {
+            self.retire();
+        }
+        if self.active.as_ref().is_some_and(crate::StatusPostControl::pending) {
+            request.control.reject("Another status submission is pending. Wait for its receipt.");
+            return false;
+        }
+        let text = request.status_text.trim();
+        if text.is_empty() || text.chars().count() > 1000 {
+            request.control.reject("Status is empty or too long.");
+            return false;
+        }
+        if !request.control.begin() {
+            request.control.reject("The status request is no longer available.");
+            return false;
+        }
+        self.active = Some(request.control.clone());
+        true
+    }
+
+    fn submit(&mut self, request: crate::StatusPostRequest, st: &Online) {
+        if !self.admit(&request, st.me, st.launch_epoch, st.live_social()) { return; }
+        let conn = st.conn.clone();
+        let refresh = st.refresh_token.clone();
+        let web = st.web.clone();
+        tokio::spawn(async move {
+            use crate::feed::StatusPostReceipt as R;
+            let crate::StatusPostRequest { ticket, status_text, control } = request;
+            let owner = ticket.owner;
+            let authority = || control.live() && conn.steam_id() == owner
+                && conn.is_logged_on() && !conn.is_closed();
+            let receipt = tokio::time::timeout(control.remaining(), async {
+                if !authority() { return R::session_changed(); }
+                match ticket.app_id {
+                    Some(app) => crate::detail_social::post_status_receipt_with(
+                        &conn, owner, app, &status_text, &refresh, &web, &authority).await,
+                    None => {
+                        // Home has no game. Acquire Web for the SAME current
+                        // authenticated owner, never reuse another profile or app id.
+                        match crate::market::web(&conn, owner, &refresh, &web).await {
+                            Ok(session) if authority() && session.me == owner =>
+                                crate::feed::post_status_receipt_with(&session, owner, &status_text, 0, &authority).await,
+                            _ => R::session_changed(),
+                        }
+                    }
+                }
+            }).await.unwrap_or_else(|_| R::unknown());
+            // No legacy broadcast: the caller owns this exact receipt and may
+            // refresh its own news/feed only on Confirmed.
+            control.finish(if authority() { receipt } else { R::unknown() });
+        });
+    }
+}
+
+impl Drop for StatusPostWindow {
+    fn drop(&mut self) { self.retire(); }
+}
+
+#[cfg(test)]
+mod scoped_status_window_tests {
+    use super::*;
+    use crate::{StatusPostTicket, StatusPostRequest, feed::StatusPostReceipt as R};
+
+    fn request(owner: SteamId, epoch: u64, app: Option<AppId>, attempt: u64)
+        -> (StatusPostRequest, crate::StatusPostPending) {
+        StatusPostRequest::new(StatusPostTicket { owner, launch_epoch: epoch,
+            app_id: app, language: "english".into(), attempt }, "synthetic".into(), || {})
+    }
+
+    #[test]
+    fn w31_actor_rejects_old_owner_epoch_and_parallel_or_replayed_status() {
+        let mut gate = StatusPostWindow::default();
+        let (old, mut old_reply) = request(6, 13, Some(42), 99);
+        assert!(!gate.admit(&old, 7, 13, true));
+        assert!(matches!(old_reply.try_recv().unwrap().receipt, R::Rejected { .. }));
+        let (old_epoch, mut old_epoch_reply) = request(7, 12, None, 99);
+        assert!(!gate.admit(&old_epoch, 7, 13, true));
+        assert!(matches!(old_epoch_reply.try_recv().unwrap().receipt, R::Rejected { .. }));
+
+        let (home, mut home_reply) = request(7, 13, None, 1);
+        assert!(gate.admit(&home, 7, 13, true));
+        assert!(!gate.admit(&home.clone(), 7, 13, true));
+        assert!(home_reply.try_recv().is_none());
+        let (game, mut game_reply) = request(7, 13, Some(42), 2);
+        assert!(!gate.admit(&game, 7, 13, true));
+        assert!(matches!(game_reply.try_recv().unwrap().receipt, R::Rejected { .. }));
+        home.control.finish(R::Confirmed);
+        assert_eq!(home_reply.try_recv().unwrap().ticket.app_id, None);
+        let (duplicate, mut duplicate_reply) = request(7, 13, Some(42), 2);
+        assert!(!gate.admit(&duplicate, 7, 13, true));
+        assert!(matches!(duplicate_reply.try_recv().unwrap().receipt, R::Rejected { .. }));
+
+        let (new_game, mut new_reply) = request(7, 13, Some(42), 3);
+        assert!(gate.admit(&new_game, 7, 13, true));
+        gate.retire();
+        assert_eq!(new_reply.try_recv().unwrap().ticket.app_id, Some(42));
+        assert!(!new_game.control.live()); // fake late delivery cannot revive
+        new_game.control.finish(R::Confirmed);
+        assert!(new_reply.try_recv().is_none());
+        let (offline, mut offline_reply) = request(7, 14, None, 4);
+        assert!(!gate.admit(&offline, 7, 14, false));
+        assert!(matches!(offline_reply.try_recv().unwrap().receipt, R::Rejected { .. }));
+    }
+
+    #[test]
+    fn w31_invite_commands_get_a_transport_floor_without_reading_codes() {
+        let join = Command::JoinChatGroup { group_id: None, chat_id: None, invite_code: Some("fixture".into()) };
+        let resolve = Command::ResolveGroupInvite { invite: crate::GroupInviteRef::Link { code: "fixture".into() } };
+        let old = community_order();
+        let floor = community_order();
+        let current = community_order();
+        for cmd in [join, resolve] {
+            let target = community_target(&cmd);
+            assert!(matches!(target, Some(CommunityTarget::Viewer)));
+            assert!(!current_community_request(old, floor, true, target));
+            assert!(!current_community_request(current, floor, false, target));
+            assert!(current_community_request(current, floor, true, target));
+        }
     }
 }
 
@@ -2075,6 +2224,10 @@ impl Cmds {
                         }
                         Command::GoOnlineScoped(request) => {
                             request.finish(crate::GoOnlineResult::Replaced);
+                            continue;
+                        }
+                        Command::PostStatusScoped(request) => {
+                            request.control.revoke();
                             continue;
                         }
                         _ => {
@@ -3041,6 +3194,10 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             }
             Command::GoOnlineScoped(request) => {
                 request.finish(crate::GoOnlineResult::Replaced);
+                continue;
+            }
+            Command::PostStatusScoped(request) => {
+                request.control.revoke();
                 continue;
             }
             Command::VerifyGameScoped { request } => {
@@ -7435,6 +7592,7 @@ async fn online(
     let chat_sink = &generation_events.chat;
     let mut chat_window = crate::chat_delivery::Window::new();
     let mut community_floor = community_order();
+    let mut status_posts = StatusPostWindow::default();
     launch::repair_registry();
     let (ipc_server, mut ipc_rx) = crate::ipc::Server::start();
     // Put Valve's steamclient back in the registry however this session ends.
@@ -7710,6 +7868,7 @@ async fn online(
     macro_rules! lost {
         ($why:expr) => {{
             tracing::warn!("lost the connection to Steam: {}", $why);
+            status_posts.retire();
             chat_window.disconnect(chat_sink);
             chat_window = crate::chat_delivery::Window::new();
             let now = tokio::time::Instant::now();
@@ -8253,6 +8412,10 @@ async fn online(
                 // Untagged text links, attachments and invitations also belong
                 // to the transport on which they were queued.
                 Some(_) if social_order.is_some_and(|order| !chat_window.current(order, st.live_social())) => continue,
+                Some(Command::PostStatusScoped(request)) if !community_stamp.is_some_and(|order|
+                    current_community_request(order, community_floor, st.live_social(), Some(CommunityTarget::Viewer))) => {
+                    request.control.revoke();
+                }
                 Some(ref cmd) if community_stamp.is_some_and(|order|
                     !current_community_request(order, community_floor, st.live_social(), community_target(cmd))) => continue,
                 // A success may already have crossed the login boundary
@@ -8260,6 +8423,7 @@ async fn online(
                 Some(c @ (Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
                     | Command::LoginPassword { .. } | Command::StartOffline { .. })) => {
                     finish_scoped_reconnect(&mut scoped_reconnect, st.me, st.launch_epoch, st.generation, crate::GoOnlineResult::Replaced);
+                    status_posts.retire();
                     st.voice.retire();
                     st.active_groups.retire();
                     if !matches!(c, Command::LogOut | Command::CancelLogin) {
@@ -8309,6 +8473,7 @@ async fn online(
                 }
                 Some(Command::GoOffline) => {
                     finish_scoped_reconnect(&mut scoped_reconnect, st.me, st.launch_epoch, st.generation, crate::GoOnlineResult::Replaced);
+                    status_posts.retire();
                     st.voice.retire();
                     st.active_groups.retire();
                     reconnecting = None;
@@ -9270,7 +9435,11 @@ async fn online(
                         crate::chat_groups::invite_friend(st.conn.clone(), group_id, chat_id, friend, chat_sink.clone());
                     }
                 }
-                Some(Command::JoinChatGroup { group_id, chat_id, invite_code }) => crate::chat_groups::join_group(st.conn.clone(), st.me, st.active_groups.clone(), group_id, chat_id, invite_code, chat_sink.clone()),
+                Some(Command::JoinChatGroup { group_id, chat_id, invite_code }) => {
+                    if community_stamp.is_some_and(|order| current_community_request(order, community_floor, st.live_social(), Some(CommunityTarget::Viewer))) {
+                        crate::chat_groups::join_group(st.conn.clone(), st.me, st.active_groups.clone(), group_id, chat_id, invite_code, chat_sink.clone());
+                    }
+                }
                 Some(Command::LeaveChatGroup { group_id }) => crate::chat_groups::leave_group(st.conn.clone(), st.active_groups.clone(), group_id, chat_sink.clone()),
                 Some(Command::SaveChatGroup { group_id, name }) => crate::chat_groups::save_group(st.conn.clone(), st.me, st.active_groups.clone(), group_id, name, chat_sink.clone()),
                 Some(Command::RenameChatGroup { group_id, name }) => crate::chat_groups::rename_group(st.conn.clone(), st.me, st.active_groups.clone(), group_id, name, chat_sink.clone()),
@@ -9281,7 +9450,11 @@ async fn online(
                 Some(Command::CreateGroupInviteLink { group_id, chat_id, seconds_valid }) => crate::chat_groups::create_invite_link(st.conn.clone(), group_id, chat_id, seconds_valid, chat_sink.clone()),
                 Some(Command::LoadGroupInviteLinks { group_id }) => crate::chat_groups::load_invite_links(st.conn.clone(), group_id, chat_sink.clone()),
                 Some(Command::DeleteGroupInviteLink { group_id, code }) => crate::chat_groups::delete_invite_link(st.conn.clone(), group_id, code, chat_sink.clone()),
-                Some(Command::ResolveGroupInvite { invite }) => crate::chat_groups::resolve_invite(st.conn.clone(), st.me, invite, chat_sink.clone()),
+                Some(Command::ResolveGroupInvite { invite }) => {
+                    if community_stamp.is_some_and(|order| current_community_request(order, community_floor, st.live_social(), Some(CommunityTarget::Viewer))) {
+                        crate::chat_groups::resolve_invite(st.conn.clone(), st.me, invite, chat_sink.clone());
+                    }
+                }
                 Some(Command::KickGroupMember { group_id, steam_id, expiration_secs }) => crate::chat_groups::kick_member(st.conn.clone(), group_id, steam_id, expiration_secs, chat_sink.clone()),
                 Some(Command::BanGroupMember { group_id, steam_id, ban }) => crate::chat_groups::ban_member(st.conn.clone(), group_id, steam_id, ban, chat_sink.clone()),
                 Some(Command::LoadGroupBanList { group_id }) => crate::chat_groups::load_ban_list(st.conn.clone(), group_id, chat_sink.clone()),
@@ -10142,6 +10315,7 @@ async fn online(
                 Some(Command::LoadAppUserNews { app_id,language }) => {
                     if st.live_social() { tokio::spawn(crate::detail_social::load_news(conn.clone(),st.me,app_id,language,chat_sink.clone())); }
                 }
+                Some(Command::PostStatusScoped(request)) => status_posts.submit(request, &st),
                 Some(Command::PostStatusToFriends { app_id,status_text,language }) => {
                     if st.live_social() { tokio::spawn(crate::detail_social::post_status(conn.clone(),st.me,app_id,status_text,language,st.refresh_token.clone(),st.web.clone(),chat_sink.clone())); }
                 }
@@ -11015,6 +11189,7 @@ async fn online(
                         hb = tokio::time::interval(Duration::from_secs(info.heartbeat.clamp(5, 60) as u64));
                         hb.tick().await;
                         chat_window = crate::chat_delivery::Window::new();
+                        status_posts.retire();
                         community_floor = community_order();
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         { join_login = odin_stop::order(); }

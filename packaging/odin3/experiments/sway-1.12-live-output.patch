@@ -1,0 +1,280 @@
+--- a/include/sway/output.h
++++ b/include/sway/output.h
+@@ -10,6 +10,7 @@
+ #include "sway/tree/node.h"
+ #include "sway/tree/view.h"
+ #include "sway/odin-present.h"
++#include "sway/odin-live-output.h"
+ 
+ struct sway_server;
+ struct sway_container;
+@@ -60,6 +61,7 @@
+ 	struct wl_listener layout_destroy;
+ 	struct wl_listener destroy;
+ 	struct wl_listener present;
++	struct wl_listener live_commit;
+ 	struct wl_listener frame;
+ 	struct wl_listener request_state;
+ 
+@@ -68,6 +70,10 @@
+ 
+ 	struct odin_present odin;
+ 	struct sway_layer_surface *odin_menu;
++	struct odin_live_output odin_live;
++	uint64_t live_submit_ns;
++	uint32_t live_submit_seq;
++	struct wlr_buffer *live_submit_buffer;
+ 	struct timespec last_presentation;
+ 	uint32_t refresh_nsec;
+ 	int max_render_time; // In milliseconds
+@@ -115,6 +121,8 @@
+ 
+ void output_sort_workspaces(struct sway_output *output);
+ 
++void output_live_reset(struct sway_output *output);
++
+ void output_enable(struct sway_output *output);
+ 
+ void output_disable(struct sway_output *output);
+--- a/sway/desktop/output.c
++++ b/sway/desktop/output.c
+@@ -270,6 +270,61 @@
+ 	return false;
+ }
+ 
++// This clock is also used by the pinned wlroots DRM presentation feedback.
++static uint64_t live_output_ns(struct timespec t) {
++	if (t.tv_sec < 0 || t.tv_nsec < 0 || t.tv_nsec >= 1000000000L ||
++			(uint64_t)t.tv_sec > (UINT64_MAX - (uint64_t)t.tv_nsec) / 1000000000ull) {
++		return 0;
++	}
++	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
++}
++
++static uint64_t live_output_now(void) {
++	struct timespec now;
++	return clock_gettime(CLOCK_MONOTONIC, &now) == 0 ? live_output_ns(now) : 0;
++}
++
++void output_live_reset(struct sway_output *output) {
++	// Global, not per connector: a destroyed/recreated output cannot reuse
++	// a previous activation within this compositor. Monotonic clock also
++	// distinguishes normal compositor restarts during the same boot.
++	static uint64_t last_activation;
++	last_activation = odin_live_next_activation(last_activation, live_output_now());
++	odin_live_reset(&output->odin_live, last_activation);
++}
++
++static void handle_live_commit(struct wl_listener *listener, void *data) {
++	struct sway_output *output = wl_container_of(listener, output, live_commit);
++	const struct wlr_output_event_commit *event = data;
++	const struct wlr_output_state *state = event->state;
++	const uint32_t reconfigure = WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE |
++		WLR_OUTPUT_STATE_SCALE | WLR_OUTPUT_STATE_TRANSFORM |
++		WLR_OUTPUT_STATE_RENDER_FORMAT | WLR_OUTPUT_STATE_COLOR_TRANSFORM |
++		WLR_OUTPUT_STATE_IMAGE_DESCRIPTION;
++	if (state->committed & reconfigure) {
++		output_live_reset(output);
++		return; // Do not classify an implicit modeset buffer as scene output.
++	}
++	if (state->committed & (WLR_OUTPUT_STATE_BUFFER | WLR_OUTPUT_STATE_LAYERS)) {
++		bool physical = false;
++#if WLR_HAS_DRM_BACKEND
++		physical = wlr_output_is_drm(event->output);
++#endif
++		// Only the exact successful scene-buffer commit may be classified.
++		// A buffer supplied by another path has unknown composition.
++		if (!physical || !output->enabled || !event->output->enabled ||
++				!output->scene_output || !output->live_submit_ns ||
++				!(state->committed & WLR_OUTPUT_STATE_BUFFER) ||
++				!state->buffer || state->buffer != output->live_submit_buffer ||
++				event->output->commit_seq != output->live_submit_seq) {
++			odin_live_forget(&output->odin_live);
++			return;
++		}
++		odin_live_queue(&output->odin_live, event->output->commit_seq,
++			output->live_submit_ns, output->scene_output->WLR_PRIVATE.prev_scanout);
++	}
++}
++
+ static int output_repaint_timer_handler(void *data) {
+ 	struct sway_output *output = data;
+ 
+@@ -308,6 +363,11 @@
+ 		}
+ 	}
+ 
++	// Identify the upcoming commit without touching the render/DRM state.
++	output->live_submit_ns = (pending.committed & WLR_OUTPUT_STATE_BUFFER) ?
++		live_output_now() : 0;
++	output->live_submit_seq = output->wlr_output->commit_seq + 1;
++	output->live_submit_buffer = pending.buffer;
+ 	if (!wlr_output_commit_state(output->wlr_output, &pending)) {
+ 		odin_scaling_commit(output, false);
+ 		sway_log(SWAY_ERROR, "Page-flip failed on output %s", output->wlr_output->name);
+@@ -318,6 +378,8 @@
+ 			scene_output->WLR_PRIVATE.prev_scanout);
+ 		odin_scaling_commit(output, true);
+ 	}
++	output->live_submit_ns = 0;
++	output->live_submit_buffer = NULL;
+ 	wlr_output_state_finish(&pending);
+ 	return 0;
+ }
+@@ -448,6 +510,8 @@
+ 	wl_list_remove(&output->layout_destroy.link);
+ 	wl_list_remove(&output->destroy.link);
+ 	wl_list_remove(&output->present.link);
++	wl_list_remove(&output->live_commit.link);
++	output_live_reset(output);
+ 	wl_list_remove(&output->frame.link);
+ 	wl_list_remove(&output->request_state.link);
+ 
+@@ -490,6 +554,13 @@
+ 	physical = wlr_output_is_drm(output->wlr_output);
+ #endif
+ 	const uint32_t flags = WLR_OUTPUT_PRESENT_HW_CLOCK | WLR_OUTPUT_PRESENT_HW_COMPLETION;
++	if (output->wlr_output->commit_seq == output_event->commit_seq) {
++		odin_live_complete(&output->odin_live, output_event->commit_seq,
++			live_output_ns(output_event->when),
++			output->enabled && output->wlr_output->enabled && output_event->presented,
++			physical && (output_event->flags & flags) == flags,
++			(output_event->flags & WLR_OUTPUT_PRESENT_ZERO_COPY) != 0);
++	}
+ 	odin_complete(&output->odin, output_event->commit_seq,
+ 		(uint64_t)output_event->when.tv_sec * 1000000000ull + output_event->when.tv_nsec,
+ 		output->enabled && output_event->presented,
+@@ -610,6 +681,8 @@
+ 	output->destroy.notify = handle_destroy;
+ 	wl_signal_add(&wlr_output->events.present, &output->present);
+ 	output->present.notify = handle_present;
++	output->live_commit.notify = handle_live_commit;
++	wl_signal_add(&wlr_output->events.commit, &output->live_commit);
+ 	wl_signal_add(&wlr_output->events.frame, &output->frame);
+ 	output->frame.notify = handle_frame;
+ 	wl_signal_add(&wlr_output->events.request_state, &output->request_state);
+--- a/sway/tree/output.c
++++ b/sway/tree/output.c
+@@ -107,6 +107,7 @@
+ struct sway_output *output_create(struct wlr_output *wlr_output) {
+ 	struct sway_output *output = calloc(1, sizeof(struct sway_output));
+ 	node_init(&output->node, N_OUTPUT, output);
++	output_live_reset(output);
+ 
+ 	bool failed = false;
+ 	output->layers.shell_background = alloc_scene_tree(root->staging, &failed);
+@@ -155,6 +156,7 @@
+ 	}
+ 	struct wlr_output *wlr_output = output->wlr_output;
+ 	output->enabled = true;
++	output_live_reset(output);
+ 	list_add(root->outputs, output);
+ 
+ 	sway_ext_workspace_output_enable(output);
+@@ -295,6 +297,7 @@
+ 	// output destroyed.
+ 	list_del(root->outputs, index);
+ 	output->enabled = false;
++	output_live_reset(output);
+ 
+ 	destroy_layers(output);
+ 	output_evacuate(output);
+--- a/sway/ipc-json.c
++++ b/sway/ipc-json.c
+@@ -331,6 +331,19 @@
+ static void ipc_json_describe_output(struct sway_output *output,
+ 		json_object *object) {
+ 	ipc_json_describe_wlr_output(output->wlr_output, object);
++	// Independent of the frozen aurora_before_menu history. Include the
++	// current activation even if no exact physical feedback is available.
++	const struct odin_live_output *live = &output->odin_live;
++	bool valid = output->enabled && output->wlr_output->enabled &&
++		live->direct != ODIN_LIVE_UNKNOWN;
++	json_object *evidence = json_object_new_object();
++	json_object_object_add(evidence, "version", json_object_new_int(1));
++	json_object_object_add(evidence, "activation", json_object_new_uint64(live->activation));
++	json_object_object_add(evidence, "commit_seq", json_object_new_uint64(valid ? live->commit_seq : 0));
++	json_object_object_add(evidence, "present_ns", json_object_new_uint64(valid ? live->present_ns : 0));
++	json_object_object_add(evidence, "direct", valid ?
++		json_object_new_boolean(live->direct == ODIN_LIVE_DIRECT) : NULL);
++	json_object_object_add(object, "aurora_live_output", evidence);
+ }
+ 
+ static void ipc_json_describe_enabled_output(struct sway_output *output,
+diff --git a/include/sway/odin-live-output.h b/include/sway/odin-live-output.h
+new file mode 100644
+--- /dev/null
++++ b/include/sway/odin-live-output.h
+@@ -0,0 +1,72 @@
++/* Current output feedback only; never freeze or consume menu history. */
++#ifndef AURORA_ODIN_LIVE_OUTPUT_H
++#define AURORA_ODIN_LIVE_OUTPUT_H
++#include <stdbool.h>
++#include <stdint.h>
++
++enum odin_live_direct {
++	ODIN_LIVE_UNKNOWN,
++	ODIN_LIVE_COMPOSED,
++	ODIN_LIVE_DIRECT,
++};
++
++struct odin_live_output {
++	uint64_t activation, pending_ns, present_ns;
++	uint32_t pending_seq, commit_seq;
++	bool pending, pending_direct;
++	enum odin_live_direct direct;
++};
++
++static inline uint64_t odin_live_next_activation(uint64_t last, uint64_t now) {
++	return now > last ? now : last + 1;
++}
++
++static inline void odin_live_reset(struct odin_live_output *live, uint64_t activation) {
++	*live = (struct odin_live_output){ .activation = activation };
++}
++
++static inline void odin_live_forget(struct odin_live_output *live) {
++	odin_live_reset(live, live->activation);
++}
++
++static inline void odin_live_queue(struct odin_live_output *live,
++		uint32_t seq, uint64_t submit_ns, bool direct) {
++	// A second buffer before the first ACK is ambiguous; forget the old
++	// presentation, then track the new exact commit independently.
++	if (live->pending || !submit_ns) {
++		odin_live_forget(live);
++	}
++	if (!submit_ns) {
++		return;
++	}
++	live->pending = true;
++	live->pending_seq = seq;
++	live->pending_ns = submit_ns;
++	live->pending_direct = direct;
++}
++
++static inline void odin_live_complete(struct odin_live_output *live,
++		uint32_t seq, uint64_t ns, bool presented, bool hardware, bool zero_copy) {
++	if (!live->pending || seq != live->pending_seq) {
++		// No attribution for a new presentation without its scene commit.
++		// The caller only supplies events for the current output commit.
++		if (ns > live->present_ns && (!live->pending || ns >= live->pending_ns)) {
++			odin_live_forget(live);
++		}
++		return;
++	}
++	// Reject a delayed event from an earlier activation or wrapping seq.
++	// A missing time is not proof either.
++	if (ns && ns < live->pending_ns) {
++		return;
++	}
++	bool direct = live->pending_direct;
++	odin_live_forget(live);
++	if (!ns || !presented || !hardware || (direct && !zero_copy)) {
++		return;
++	}
++	live->commit_seq = seq;
++	live->present_ns = ns;
++	live->direct = direct ? ODIN_LIVE_DIRECT : ODIN_LIVE_COMPOSED;
++}
++#endif

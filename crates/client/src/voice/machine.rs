@@ -18,7 +18,7 @@ use model::voice::{
     VoiceSettings, VoiceState,
 };
 use model::{SteamId, account_to_steam_id, steam_id_to_account};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use voice::engine::{EngineEvent, ME, ReceiveMember, Roster};
 
 /// Where the audio connection runs (Steam wants this back).
@@ -292,6 +292,12 @@ impl Machine {
     fn reset_microphone(&mut self) {
         self.muted = true;
         self.microphone_grant = None;
+        // A revoked local capture cannot leave its talk indicator latched.
+        // The remote receive indicators and policy are independent.
+        let me = self.me;
+        if let Some(local) = self.active.as_mut().and_then(|a| a.people.get_mut(&me)) {
+            local.talking = false;
+        }
     }
 
     /// Resolve a displayed member ticket against the same live call and
@@ -596,6 +602,16 @@ impl Machine {
 
     fn engine(&mut self, e: EngineEvent, out: &mut Vec<Action>) {
         let me = self.me;
+        let scoped_call = self.call_scope().is_some();
+        let local_may_talk = scoped_call && self.microphone_authorized() && !self.muted();
+        // Use the same authoritative receive-members projection that supplies
+        // the engine: the whole roster (including inactive members) is evidence
+        // for this sample, not a lookup of bare SSRCs through a newer map.
+        let expected: BTreeSet<(u64, u64, u32)> = if matches!(&e, EngineEvent::TalkingScoped { .. }) {
+            self.receive_members().into_iter().map(|m| (m.who, m.revision, m.ssrc)).collect()
+        } else {
+            BTreeSet::new()
+        };
         let Some(a) = &mut self.active else { return };
         match e {
             EngineEvent::Connected => {
@@ -607,14 +623,40 @@ impl Machine {
                 // after MediaLost; do not mislabel it as an unavailable device.
                 if !a.media_lost {
                     a.no_mic = Some(why);
+                    if let Some(local) = a.people.get_mut(&me) { local.talking = false; }
                     self.send_status(out);
                 }
             }
             EngineEvent::NoSpeakers(why) => a.no_speakers = Some(why),
             EngineEvent::Talking(list) => {
+                // Legacy reducer fixtures have no authenticated call context.
+                // Production must never attribute an old unbound SSRC sample.
+                if self.highest_epoch != 0 || a.media_lost { return; }
                 let talking: Vec<SteamId> = list.iter().filter_map(|s| if *s == ME { Some(me) } else { a.roster.account(*s).map(person) }).collect();
                 for p in a.people.values_mut() {
                     p.talking = talking.contains(&p.steam_id);
+                }
+            }
+            EngineEvent::TalkingScoped { roster, active, me: local } => {
+                if !scoped_call || !a.joined || !a.engine_up || a.media_lost || a.phase != CallPhase::InCall {
+                    return;
+                }
+                let roster_set: BTreeSet<_> = roster.iter().copied().collect();
+                let active_set: BTreeSet<_> = active.iter().copied().collect();
+                // Whole-snapshot validation: even an old empty active list
+                // must not clear a later speaker. Duplicates/malformed subsets
+                // are rejected as a unit, without changing any current mark.
+                if roster_set.len() != roster.len() || roster_set != expected
+                    || active_set.len() != active.len() || !active_set.is_subset(&roster_set) {
+                    return;
+                }
+                let local_talking = local && local_may_talk && a.no_mic.is_none();
+                for p in a.people.values_mut() {
+                    p.talking = if p.steam_id == me { local_talking } else {
+                        a.streams.get(&p.steam_id).is_some_and(|&(ssrc, revision)| {
+                            p.stream_revision == revision && active_set.contains(&(p.steam_id, revision, ssrc))
+                        })
+                    };
                 }
             }
             EngineEvent::MediaLost => {
@@ -790,6 +832,16 @@ impl Machine {
                     next_streams.insert(who, (ssrc, bound));
                     a.people.entry(who).or_insert(Participant { steam_id: who, ..Default::default() })
                         .stream_revision = bound;
+                }
+                // Clear a changed/retired participant synchronously with its
+                // binding update; wait for a complete current-roster event
+                // before the replacement may appear to speak.
+                let local_me = self.me;
+                for p in a.people.values_mut().filter(|p| p.steam_id != local_me) {
+                    if next_streams.get(&p.steam_id).is_none()
+                        || a.streams.get(&p.steam_id) != next_streams.get(&p.steam_id) {
+                        p.talking = false;
+                    }
                 }
                 a.streams = next_streams;
                 let routed: Vec<_> = pairs.into_iter().filter(|(ssrc, acct)|
@@ -1295,6 +1347,118 @@ mod tests {
         m.handle(Input::Engine(EngineEvent::Talking(vec![500])));
         let c = m.state().call.unwrap();
         assert!(!c.people.iter().find(|p| p.steam_id == ME_ID).unwrap().talking);
+    }
+
+    fn marked(m: &Machine, who: SteamId) -> bool {
+        m.state().call.unwrap().people.iter().any(|person| person.steam_id == who && person.talking)
+    }
+
+    fn scoped_talking(m: &mut Machine, call: VoiceCallScope, roster: Vec<(u64,u64,u32)>,
+        active: Vec<(u64,u64,u32)>, me: bool) {
+        m.handle_call(call, Input::Engine(EngineEvent::TalkingScoped { roster, active, me }));
+    }
+
+    fn speaking_roster(m: &Machine) -> Vec<(u64,u64,u32)> {
+        m.receive_members().into_iter().map(|r| (r.who,r.revision,r.ssrc)).collect()
+    }
+
+    #[test]
+    fn w31_same_ssrc_replacement_rejects_stale_talk_and_stale_empty_snapshot() {
+        let mut m = scoped_machine();
+        in_room(&mut m);
+        let call = m.call_scope().unwrap();
+        let remote = |version, streams| Notice::Remote { kind: "answer".into(), version, streams };
+        notice(&mut m, remote(1, vec![(500, 2)]));
+        let old = speaking_roster(&m);
+        assert_eq!(old, vec![(FRIEND,1,500)]);
+        scoped_talking(&mut m, call, old.clone(), old.clone(), false);
+        assert!(marked(&m, FRIEND));
+
+        notice(&mut m, remote(2, vec![(500, 3)]));
+        assert!(!marked(&m, FRIEND));
+        assert!(!marked(&m, OTHER), "replacement must wait for its own sample");
+        let fresh = speaking_roster(&m);
+        assert_eq!(fresh, vec![(OTHER,2,500)]);
+        scoped_talking(&mut m, call, old.clone(), old.clone(), false);
+        assert!(!marked(&m, OTHER));
+        scoped_talking(&mut m, call, fresh.clone(), fresh.clone(), false);
+        assert!(marked(&m, OTHER), "first sample with same SSRC but new identity must take effect");
+        scoped_talking(&mut m, call, old, vec![], false);
+        assert!(marked(&m, OTHER), "old empty sample cannot clear replacement");
+        scoped_talking(&mut m, call, fresh, vec![], false);
+        assert!(!marked(&m, OTHER), "current-roster empty sample does clear it");
+    }
+
+    #[test]
+    fn w31_full_roster_subset_and_incarnation_are_validated_before_any_marks_change() {
+        let mut m = scoped_machine();
+        in_room(&mut m);
+        let call = m.call_scope().unwrap();
+        let remote = |version, streams| Notice::Remote { kind: "answer".into(), version, streams };
+        notice(&mut m, remote(1, vec![(500, 2), (600, 3)]));
+        let first = speaking_roster(&m);
+        let friend = *first.iter().find(|r| r.0 == FRIEND).unwrap();
+        let other = *first.iter().find(|r| r.0 == OTHER).unwrap();
+        scoped_talking(&mut m, call, vec![other, friend], vec![friend], false);
+        assert!(marked(&m, FRIEND));
+        scoped_talking(&mut m, call, vec![friend], vec![], false);
+        scoped_talking(&mut m, call, first.clone(), vec![(OTHER,999,600)], true);
+        scoped_talking(&mut m, call, vec![friend, friend, other], vec![], false);
+        assert!(marked(&m, FRIEND) && !marked(&m, OTHER) && !marked(&m, ME_ID));
+
+        // Existing unchanged binding retains evidence; the departed
+        // incarnation is replaced by a new revision even if SSRC is identical.
+        notice(&mut m, remote(2, vec![(500,2),(601,3)]));
+        assert!(marked(&m, FRIEND));
+        notice(&mut m, Notice::UserLeft { voice_chat: 77, user: FRIEND });
+        notice(&mut m, remote(3, vec![(500,2),(601,3)]));
+        assert!(!marked(&m, FRIEND));
+        let current = speaking_roster(&m);
+        assert_ne!(current.iter().find(|r| r.0 == FRIEND).unwrap().1, friend.1);
+        scoped_talking(&mut m, call, first, vec![friend], false);
+        assert!(!marked(&m, FRIEND));
+        m.handle_call(call, Input::Engine(EngineEvent::Talking(vec![500, ME])));
+        assert!(!marked(&m, FRIEND) && !marked(&m, ME_ID));
+    }
+
+    #[test]
+    fn w31_talk_is_call_scoped_media_live_and_local_grant_only() {
+        let mut m = scoped_machine();
+        in_room(&mut m);
+        let call = m.call_scope().unwrap();
+        notice(&mut m, Notice::Remote { kind: "answer".into(), version: 1, streams: vec![(500,2)] });
+        let roster = speaking_roster(&m);
+        scoped_talking(&mut m, call, roster.clone(), roster.clone(), true);
+        assert!(marked(&m, FRIEND) && !marked(&m, ME_ID), "receive does not grant transmit");
+        m.grant_microphone(call);
+        scoped_talking(&mut m, call, roster.clone(), roster.clone(), true);
+        assert!(marked(&m, ME_ID));
+        op(&mut m, VoiceOp::SetMuted(true));
+        assert!(!marked(&m, ME_ID) && marked(&m, FRIEND));
+        scoped_talking(&mut m, call, roster.clone(), roster.clone(), true);
+        assert!(!marked(&m, ME_ID) && marked(&m, FRIEND));
+        m.handle_call(call, Input::Engine(EngineEvent::MediaLost));
+        assert!(!marked(&m, FRIEND));
+        scoped_talking(&mut m, call, roster.clone(), roster.clone(), true);
+        assert!(!marked(&m, FRIEND) && !marked(&m, ME_ID));
+        m.handle_call(call, Input::Engine(EngineEvent::MediaBack));
+        scoped_talking(&mut m, call, roster.clone(), roster.clone(), true);
+        assert!(marked(&m, FRIEND) && !marked(&m, ME_ID));
+        op(&mut m, VoiceOp::Leave);
+        in_room(&mut m);
+        let next = m.call_scope().unwrap();
+        notice(&mut m, Notice::Remote { kind: "answer".into(), version: 1, streams: vec![(500,2)] });
+        assert_eq!(speaking_roster(&m),roster);
+        scoped_talking(&mut m, call, roster.clone(), roster.clone(), true);
+        assert!(!marked(&m, FRIEND) && !marked(&m, ME_ID));
+        scoped_talking(&mut m, next, roster.clone(), roster.clone(), false);
+        assert!(marked(&m, FRIEND));
+        m.revoke_session(next.session);
+        assert!(m.state().call.is_none());
+        assert!(m.handle_call(next, Input::Engine(EngineEvent::TalkingScoped {
+            roster: roster.clone(), active: roster, me: true,
+        })).is_empty());
+        assert!(m.state().call.is_none());
     }
 
     #[test]
