@@ -11,7 +11,7 @@ use crate::bigpicture::steam_skin_views::{
 use crate::bigpicture::steam_skin_views::MediaGalleryLayout;
 use crate::bigpicture::steam_ui::modals::zoo;
 use crate::bigpicture::system::recording::{
-    self, ClipTrimRange, RecordingManager,
+    self, ClipTrimRangeMs, RecordingManager,
 };
 use crate::builtin::screenshots::Screenshots;
 use local::media_manager::{
@@ -660,7 +660,7 @@ struct MediaEntry {
     modified: SystemTime,
     name: std::ffi::OsString,
     size_bytes: u64,
-    duration_secs: Option<u32>,
+    duration_ms: Option<u64>,
     source: EntrySource,
 }
 
@@ -740,7 +740,7 @@ struct Album {
     thumb_stamps: Vec<Option<FileStamp>>,
     modified: Vec<SystemTime>,
     sizes: Vec<u64>,
-    durations: Vec<Option<u32>>,
+    durations: Vec<Option<u64>>,
     sources: Vec<EntrySource>,
     at: usize,
     label: String,
@@ -1024,7 +1024,7 @@ fn scan_filtered_impl(
                     files.push(MediaEntry {
                         thumb_stamp: Some(thumb_stamp),
                         modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                        name, size_bytes: meta.len(), duration_secs: None,
+                        name, size_bytes: meta.len(), duration_ms: None,
                         source: EntrySource::GameShots(game_shots.len()),
                     });
                 }
@@ -1046,7 +1046,7 @@ fn scan_filtered_impl(
             if meta.is_file() {
                 let name = entry.file_name();
                 let thumb_stamp = entry_stamp(&name, &meta);
-                let duration_secs = if is_clip_file(Path::new(&name)) {
+                let duration_ms = if is_clip_file(Path::new(&name)) {
                     let Some(expected) = thumb_stamp else { continue; };
                     let Ok(mut file) = OpenOptions::new().read(true)
                         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -1055,7 +1055,7 @@ fn scan_filtered_impl(
                         || !local::media_manager::clip_has_media_payload(&mut file) {
                         continue;
                     }
-                    let duration = local::media_manager::clip_trim_limit_secs(&mut file);
+                    let duration = local::media_manager::clip_trim_limit_ms(&mut file);
                     if std::fs::symlink_metadata(fd(dir).join(&name)).ok()
                         .and_then(|m| entry_stamp(&name, &m)) != Some(expected) {
                         continue;
@@ -1064,7 +1064,7 @@ fn scan_filtered_impl(
                 } else { None };
                 files.push(MediaEntry {
                     thumb_stamp, name, modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                    size_bytes: meta.len(), duration_secs, source: EntrySource::Primary,
+                    size_bytes: meta.len(), duration_ms, source: EntrySource::Primary,
                 });
             }
         }
@@ -1125,7 +1125,7 @@ fn scan_filtered_impl(
                     modified,
                     name,
                     size_bytes: meta.len(),
-                    duration_secs: local::media_manager::clip_trim_limit_secs(&mut file),
+                    duration_ms: local::media_manager::clip_trim_limit_ms(&mut file),
                     source: EntrySource::Recordings,
                 });
             }
@@ -1142,7 +1142,7 @@ fn scan_filtered_impl(
     let modified = files.iter().map(|entry| entry.modified).collect();
     let thumb_stamps = files.iter().map(|entry| entry.thumb_stamp).collect();
     let sizes = files.iter().map(|entry| entry.size_bytes).collect();
-    let durations = files.iter().map(|entry| entry.duration_secs).collect();
+    let durations = files.iter().map(|entry| entry.duration_ms).collect();
     let sources = files.iter().map(|entry| entry.source).collect();
     let names = files.into_iter().map(|entry| entry.name).collect();
     Ok(Some(Album {
@@ -1541,7 +1541,7 @@ fn resolve_validated_clip_path(
     Some(validated)
 }
 
-type DecodedEntry = (Option<egui::ColorImage>, FileStamp, Option<u32>);
+type DecodedEntry = (Option<egui::ColorImage>, FileStamp, Option<u64>);
 
 fn decode_entry(
     dir: &File,
@@ -1572,7 +1572,7 @@ fn decode_entry(
         };
         // Keep preview, measured duration and size tied to the one selected inode.
         // The directory scan might have run before a trim was published or replaced.
-        let duration = local::media_manager::clip_trim_limit_secs(&mut file);
+        let duration = local::media_manager::clip_trim_limit_ms(&mut file);
         let thumb = thumbnail(&validated, clip_stamp);
         if std::fs::symlink_metadata(&path).ok().and_then(|m| entry_stamp(name, &m)) != Some(clip_stamp)
             || resolve_validated_clip_path(dir_path, name, &meta).is_none()
@@ -1634,7 +1634,7 @@ impl Album {
         let meta = file.metadata().ok()?;
         if resolve_validated_clip_path(root, name, &meta)?.as_path() != path
             || !local::media_manager::clip_has_media_payload(&mut file) { return None; }
-        let duration = Some(local::media_manager::clip_trim_limit_secs(&mut file).filter(|secs|*secs>0)?);
+        let duration = Some(local::media_manager::clip_trim_limit_ms(&mut file).filter(|ms|*ms>0)?);
         let modified = match ts {
             Some(ts) => SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(ts))?,
             None => meta.modified().ok()?,
@@ -2141,7 +2141,7 @@ fn build_steam_media_items(
             let app_id = album_entry_app_id(album, index, scope_id);
             let recording_duration = is_clip_file(&path).then(|| {
                 album.durations.get(index).copied().flatten()
-                    .map(recording::format_duration_secs)
+                    .map(format_clip_ms)
                     .unwrap_or_default()
             });
             let timestamp = match recording_duration.as_deref() {
@@ -2568,11 +2568,11 @@ struct TrimModalState {
     source_stamp: Option<recording::TrimSourceStamp>,
     label: String,
     size_bytes: u64,
-    total_duration_secs: u32,
-    range: ClipTrimRange,
+    total_duration_ms: u64,
+    range: ClipTrimRangeMs,
     return_focus: Id,
     reviewed: bool,
-    cursor_secs: u32,
+    cursor_ms: u64,
     selected_recheck: Option<u64>,
     rail_pointer: TimelinePointer<TrimRailView>,
     review_frame: Option<u64>,
@@ -2581,32 +2581,28 @@ struct TrimModalState {
 }
 
 impl TrimModalState {
-    const STEP_SECS: i32 = 5;
+    const STEP_MS: i64 = 5_000;
 
     fn open(
         source_path: PathBuf,
         label: String,
         size_bytes: u64,
-        total_duration_secs: u32,
+        total_duration_ms: u64,
         return_focus: Id,
     ) -> Option<Self> {
-        if !is_clip_file(&source_path) || total_duration_secs == 0 {
-            return None;
-        }
-        let max_end = total_duration_secs.max(1);
+        if !is_clip_file(&source_path) { return None; }
+        // The real measured bound is authoritative even below one second.
+        let range=checked_trim_range_ms(0,total_duration_ms,total_duration_ms)?;
         Some(Self {
             source_path,
             source_stamp: None,
             label,
             size_bytes,
-            total_duration_secs: max_end,
-            range: ClipTrimRange {
-                start_secs: 0,
-                end_secs: max_end,
-            },
+            total_duration_ms,
+            range,
             return_focus,
             reviewed: false,
-            cursor_secs: 0,
+            cursor_ms: 0,
             selected_recheck: None,
             rail_pointer: TimelinePointer::default(),
             review_frame: None,
@@ -2615,10 +2611,10 @@ impl TrimModalState {
         })
     }
 
-    fn open_bound(source_path:PathBuf,label:String,size_bytes:u64,total_duration_secs:u32,
+    fn open_bound(source_path:PathBuf,label:String,size_bytes:u64,total_duration_ms:u64,
         return_focus:Id,expected_visible:FileStamp)->Option<Self>
     {
-        let mut state=Self::open(source_path,label,size_bytes,total_duration_secs,return_focus)?;
+        let mut state=Self::open(source_path,label,size_bytes,total_duration_ms,return_focus)?;
         let visible=||std::fs::symlink_metadata(&state.source_path).ok()
             .and_then(|meta|entry_stamp(state.source_path.file_name()?,&meta));
         if visible()!=Some(expected_visible){return None;}
@@ -2633,43 +2629,46 @@ impl TrimModalState {
     fn review_key(&self)->Option<TrimReviewKey> {
         if !self.can_export(){return None;}
         Some(TrimReviewKey{source:self.source_path.clone(),stamp:self.source_stamp?,
-            range:self.range,total:self.total_duration_secs})
+            range:self.range,total:self.total_duration_ms})
     }
 
-    fn step_start(&mut self, delta_secs: i32) {
-        let max_start = self.range.end_secs.saturating_sub(1);
-        let next = if delta_secs < 0 {
-            self.range.start_secs.saturating_sub(delta_secs.unsigned_abs())
+    fn step_start(&mut self, delta_ms: i64) {
+        let max_start = self.range.end_ms.saturating_sub(1);
+        let next = if delta_ms < 0 {
+            self.range.start_ms.saturating_sub(delta_ms.unsigned_abs())
         } else {
-            self.range.start_secs.saturating_add(delta_secs as u32)
+            self.range.start_ms.saturating_add(delta_ms as u64)
         };
         let next=next.min(max_start);
-        if next!=self.range.start_secs {self.range.start_secs=next;self.reviewed=false;}
+        if next!=self.range.start_ms {self.range.start_ms=next;self.reviewed=false;}
     }
 
-    fn step_end(&mut self, delta_secs: i32) {
-        let min_end = self.range.start_secs.saturating_add(1);
-        let max_end = self.total_duration_secs.max(min_end);
-        let next = if delta_secs < 0 {
-            self.range.end_secs.saturating_sub(delta_secs.unsigned_abs())
+    fn step_end(&mut self, delta_ms: i64) {
+        let min_end = self.range.start_ms.saturating_add(1);
+        let max_end = self.total_duration_ms;
+        if min_end > max_end { return; }
+        let next = if delta_ms < 0 {
+            self.range.end_ms.saturating_sub(delta_ms.unsigned_abs())
         } else {
-            self.range.end_secs.saturating_add(delta_secs as u32)
+            self.range.end_ms.saturating_add(delta_ms as u64)
         };
         let next=next.clamp(min_end,max_end);
-        if next!=self.range.end_secs {self.range.end_secs=next;self.reviewed=false;}
+        if next!=self.range.end_ms {self.range.end_ms=next;self.reviewed=false;}
     }
 
-    fn place_cursor(&mut self, secs: u32) {
-        self.cursor_secs = secs.min(self.total_duration_secs);
+    fn place_cursor(&mut self, ms: u64) -> bool {
+        if ms > self.total_duration_ms { return false; }
+        self.cursor_ms=ms;
+        true
     }
 
     fn set_cursor_endpoint(&mut self, start: bool) -> bool {
         let (a, b) = if start {
-            (self.cursor_secs, self.range.end_secs)
+            (self.cursor_ms, self.range.end_ms)
         } else {
-            (self.range.start_secs, self.cursor_secs)
+            (self.range.start_ms, self.cursor_ms)
         };
-        let Some(next) = ClipTrimRange::checked(i64::from(a), i64::from(b), self.total_duration_secs)
+        let Some(next) = checked_trim_range_ms(a,b,self.total_duration_ms)
         else { return false; };
         if next == self.range { return false; }
         self.range = next;
@@ -2709,9 +2708,34 @@ impl TrimModalState {
     }
 
     fn can_export(&self) -> bool {
-        ClipTrimRange::checked(i64::from(self.range.start_secs), i64::from(self.range.end_secs),
-            self.total_duration_secs).is_some()
+        checked_trim_range_ms(self.range.start_ms,self.range.end_ms,self.total_duration_ms).is_some()
     }
+}
+
+fn checked_trim_range_ms(start: u64, end: u64, total: u64) -> Option<ClipTrimRangeMs> {
+    // Bound both ends before the signed backend constructor. No truncation.
+    i64::try_from(total).ok()?;
+    ClipTrimRangeMs::checked(i64::try_from(start).ok()?,i64::try_from(end).ok()?,total)
+}
+
+fn trim_coarse_step_ms(total: u64) -> i64 {
+    if total < 100 { 1 } else if total < 1_000 { 100 }
+    else if total < 5_000 { 500 } else { TrimModalState::STEP_MS }
+}
+
+fn format_trim_ms(ms: u64) -> String {
+    let whole=ms/1000;
+    let hours=whole/3600;
+    if hours>0 { format!("{hours:02}:{:02}:{:02}.{:03}",whole/60%60,whole%60,ms%1000) }
+    else { format!("{:02}:{:02}.{:03}",whole/60,whole%60,ms%1000) }
+}
+
+fn format_clip_ms(ms: u64) -> String {
+    // Preserve old whole-second gallery text; a fractional or subsecond clip
+    // displays the actual duration instead of a misleading 0:00.
+    if ms%1000==0 && ms/1000<=u64::from(u32::MAX) {
+        recording::format_duration_secs((ms/1000) as u32)
+    } else { format_trim_ms(ms) }
 }
 
 /// Identity of the visible hit rectangle and the axis actually being painted.
@@ -2737,11 +2761,13 @@ impl TimelineGeometry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TrimRailView {
     geometry: TimelineGeometry,
+    owner: u64,
     login_epoch: u64,
     visit: u64,
+    source_stamp: recording::TrimSourceStamp,
     scope: Id,
-    range: ClipTrimRange,
-    total: u32,
+    range: ClipTrimRangeMs,
+    total: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2832,6 +2858,16 @@ impl<K> Default for TimelinePointer<K> {
 }
 
 impl<K: Copy + Eq> TimelinePointer<K> {
+    // B cancels the preview, not its stored cursor. Drain the same captured
+    // press until neutral so the later touch release cannot commit.
+    fn cancel_held(&mut self) -> bool {
+        if self.held.take().is_none() && !self.draining { return false; }
+        self.shown=None;
+        self.draining=true;
+        self.blocked_this_frame=true;
+        true
+    }
+
     fn observe(&mut self, frame: u64, view: Option<K>, sample: TimelinePointerSample) -> TimelinePointerUpdate {
         if self.frame == Some(frame) {
             return TimelinePointerUpdate { blocking: self.blocked_this_frame,
@@ -2868,25 +2904,22 @@ fn timeline_fraction(axis: Rect, x: f32) -> Option<f64> {
 }
 
 /// Pixel positions use the visible full track, not the card, viewport or hit slop.
-fn trim_track_second(track: Rect, x: f32, total: u32) -> Option<u32> {
-    (total != 0).then_some(())?;
-    Some((timeline_fraction(track, x)? * f64::from(total)).round() as u32)
+fn trim_track_ms(track: Rect, x: f32, total: u64) -> Option<u64> {
+    (total != 0 && i64::try_from(total).is_ok()).then_some(())?;
+    let fraction=timeline_fraction(track,x)?;
+    if fraction==0.0 { return Some(0); }
+    if fraction==1.0 { return Some(total); }
+    Some(((fraction*total as f64).round() as u64).min(total))
 }
 
-fn trim_offer(album: Option<&Album>) -> Option<u32> {
+fn trim_offer(album: Option<&Album>) -> Option<u64> {
     let album = album?;
     if album.sources.get(album.at) != Some(&EntrySource::Recordings) {
         return None;
     }
+    // A positive measured fractional duration is a real editable timeline.
     album.durations.get(album.at).copied().flatten()
-}
-
-fn trim_offer_label(seconds: u32) -> String {
-    if seconds == 0 {
-        format!("{} · {}", t!("Trim clip"), t!("Clip is shorter than one second"))
-    } else {
-        t!("Trim clip").to_owned()
-    }
+        .filter(|&ms|checked_trim_range_ms(0,ms,ms).is_some())
 }
 
 fn trim_review_presented(
@@ -2903,18 +2936,17 @@ fn trim_review_presented(
 struct TrimReviewKey {
     source: PathBuf,
     stamp: recording::TrimSourceStamp,
-    range: ClipTrimRange,
-    total: u32,
+    range: ClipTrimRangeMs,
+    total: u64,
 }
 impl TrimReviewKey {
     fn current(&self) -> bool {
         recording::TrimSourceStamp::read(&self.source).ok() == Some(self.stamp)
-            && ClipTrimRange::checked(i64::from(self.range.start_secs),
-                i64::from(self.range.end_secs), self.total).is_some()
+            && checked_trim_range_ms(self.range.start_ms,self.range.end_ms,self.total).is_some()
     }
     #[cfg(test)]
     fn bounds_ms(&self) -> (u64,u64) {
-        (u64::from(self.range.start_secs)*1000,u64::from(self.range.end_secs)*1000)
+        (self.range.start_ms,self.range.end_ms)
     }
 }
 
@@ -2955,7 +2987,7 @@ fn seek_trim_frame(key:&TrimReviewKey, ffmpeg:&Path, frame:usize, cancel:&Atomic
     use std::io::{Seek,SeekFrom};
     if cancel.load(Ordering::Acquire) { return Err(t!("This video can't be played")); }
     let mut source=pinned_trim_source(key)?;
-    if local::media_manager::clip_trim_limit_secs(&mut source)!=Some(key.total)
+    if local::media_manager::clip_trim_limit_ms(&mut source)!=Some(key.total)
         || source.seek(SeekFrom::Start(0)).is_err()
     {return Err(t!("Clip source changed before export"));}
     let mut output=tempfile::tempfile().map_err(|_|t!("This video can't be played"))?;
@@ -3034,7 +3066,7 @@ impl TrimCompletion {
         let mut file=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK)
             .open(&path).map_err(|_|t!("This video can't be played"))?;
         if !local::media_manager::clip_has_media_payload(&mut file)
-            || local::media_manager::clip_trim_limit_secs(&mut file).is_none_or(|secs|secs==0)
+            || local::media_manager::clip_trim_limit_ms(&mut file).is_none_or(|ms|ms==0)
             || recording::TrimSourceStamp::read(&path)?!=self.published
         {return Err(t!("This video can't be played"));}
         // The checked exporter has already decoded a true video frame from
@@ -3249,7 +3281,8 @@ fn source_trim_receipt(job: &TrimJob, owner: u64, view_game: AppId, cancelled: &
     permit: &recording::PublicationPermit) -> Option<recording::RecordingAssetReceipt>
 {
     let asset = recording::trim_source_receipt(&job.root, owner, &job.key.source, job.key.stamp, cancelled, permit)?;
-    (asset.scope.account == owner && (view_game == 0 || asset.scope.app_id == view_game)).then_some(asset)
+    (asset.scope.account == owner && (view_game == 0 || asset.scope.app_id == view_game)
+        && job.key.range.end_ms<=asset.duration_ms).then_some(asset)
 }
 
 fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppId, page_epoch: u64,
@@ -3386,7 +3419,7 @@ fn take_trim_recheck_draft(mut draft: TrimModalState, job: &TrimJob) -> Option<T
     if visible.source != job.key.source || visible.stamp != job.key.stamp
         || visible.total != job.key.total || !job.key.current() { return None; }
     draft.range = job.key.range;
-    draft.cursor_secs = job.key.range.start_secs;
+    draft.cursor_ms = job.key.range.start_ms;
     draft.record_presentation(0, false);
     draft.reset_input();
     draft.selected_recheck = None;
@@ -4215,6 +4248,9 @@ impl Gallery {
         if self.filter_dropdown_open {
             self.filter_dropdown_open = false;
             self.pending_focus = Some(control_id(0));
+            return true;
+        }
+        if self.trim.as_mut().is_some_and(|trim|trim.rail_pointer.cancel_held()) {
             return true;
         }
         if let Some(trim) = self.trim.take() {
@@ -5103,8 +5139,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let frame = ui.ctx().cumulative_frame_nr();
             let (label, size, total, range, reviewed, cursor, selected_job) = {
                 let t = bp.media.trim.as_ref().unwrap();
-                (t.label.clone(), t.size_bytes, t.total_duration_secs, t.range, t.previously_presented(frame),
-                    t.cursor_secs, t.selected_recheck)
+                (t.label.clone(), t.size_bytes, t.total_duration_ms, t.range, t.previously_presented(frame),
+                    t.cursor_ms, t.selected_recheck)
             };
             let matching = draft_key.as_ref().is_some_and(|k|
                 exact_review_ready(bp.media.trim_review.as_ref(), k));
@@ -5138,8 +5174,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             // separate verified time/size line.
             paint::line(&p,pos2(inner.left(),y),Align2::LEFT_TOP,&label,w::font(16.0*s),dim_col,inner.width());
             y+=22.0*s;
-            let caption = format!("{} / {} · {}", recording::format_duration_secs(range.duration_secs()),
-                recording::format_duration_secs(total), recording::format_size_bytes(size));
+            let caption = format!("{} / {} · {}", format_trim_ms(range.duration_ms()),
+                format_trim_ms(total), recording::format_size_bytes(size));
             paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, &caption, w::font(16.0 * s), dim_col, inner.width());
             y += 27.0 * s;
             let gap = (8.0*s).min(inner.width().max(0.0)*0.05);
@@ -5228,8 +5264,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 if id==trim_cancel_id() { return h.activated && !bp.focus.moved; }
                 let Some(trim)=bp.media.trim.as_mut() else { return false; };
                 let geometry = media_d01_identity(draft_instance,id,r,limit);
-                let semantic = Id::new((visit_identity, geometry, txt, trim.range.start_secs,
-                    trim.range.end_secs, trim.total_duration_secs, trim.cursor_secs, trim.selected_recheck));
+                let semantic = Id::new((visit_identity, geometry, txt, trim.range.start_ms,
+                    trim.range.end_ms, trim.total_duration_ms, trim.cursor_ms, trim.selected_recheck));
                 let eligible = pointer_live && source_current && !bp.focus.moved && h.response.is_some();
                 let view=eligible.then_some(semantic);
                 let clicked=h.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
@@ -5246,7 +5282,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 pointer_ok || atomic
             };
 
-            // Controller +/- one-second buttons and touch drag change the same
+            // Controller +/- one-millisecond fine buttons and touch drag change the same
             // cursor on the same axis; only the explicit endpoint buttons apply it.
             let small = (inner.width() * 0.136).clamp(44.0, 82.0)
                 .min((inner.width()-2.0*gap).max(0.0)/3.0);
@@ -5258,26 +5294,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let rail_id = trim_control_id("rail").with(draft_instance);
             let view = (source_current && !dismissed && rail_visible && pointer_live)
                 .then(|| TimelineGeometry::new(rail, rail, ui.ctx().pixels_per_point(), s)).flatten()
-                .map(|geometry| TrimRailView {
-                    geometry, login_epoch: f.app.state.launch_epoch, visit: bp.page_focus_epoch,
-                    scope: Id::new((visit_identity, media_d01_identity(draft_instance, rail_id, rail, controls_clip))),
-                    range, total,
+                .zip(draft_key.as_ref()).map(|(geometry,key)| TrimRailView {
+                    geometry,owner:f.app.state.steam_id,login_epoch:f.app.state.launch_epoch,
+                    visit:bp.page_focus_epoch,source_stamp:key.stamp,range,total,
+                    scope: Id::new((visit_identity, media_d01_identity(draft_instance,rail_id,rail,controls_clip)))
                 });
             let rail_resp = view.map(|_| ui.interact(rail, rail_id, egui::Sense::click_and_drag()));
             let sample = TimelinePointerSample::read(ui, rail, controls_clip, rail_resp.as_ref());
             let drag = bp.media.trim.as_mut().unwrap().rail_pointer.observe(frame, view, sample);
-            let point_prev = button(bp, trim_control_id("point-dec"), prev, "-1s",
+            let point_prev = button(bp, trim_control_id("point-dec"), prev, "-1ms",
                 source_current && !drag.blocking && rail_visible && cursor > 0, false, controls_clip);
-            let point_next = button(bp, trim_control_id("point-inc"), next, "+1s",
+            let point_next = button(bp, trim_control_id("point-inc"), next, "+1ms",
                 source_current && !drag.blocking && rail_visible && cursor < total, false, controls_clip);
             let committed = if drag.blocking {
-                drag.committed_x.and_then(|x| trim_track_second(rail, x, total))
+                drag.committed_x.and_then(|x| trim_track_ms(rail, x, total))
             } else if point_prev { Some(cursor.saturating_sub(1)) }
             else if point_next { Some(cursor.saturating_add(1).min(total)) }
             else { None };
             // Drag previews do not overwrite the stored cursor. Reflow,
             // cancellation and source replacement leave both endpoints intact.
-            let point = drag.preview_x.and_then(|x| trim_track_second(rail, x, total))
+            let point = drag.preview_x.and_then(|x| trim_track_ms(rail, x, total))
                 .or(committed).unwrap_or(cursor);
             let moving = drag.blocking || point_prev || point_next;
             if let Some(committed) = committed.filter(|point| *point != cursor) {
@@ -5285,33 +5321,37 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 ui.ctx().request_repaint();
             }
             if rail_visible {
-                let mark = |secs: u32| {
+                let mark = |ms: u64| {
                     let left = f64::from(rail.left());
-                    (left + (f64::from(rail.right()) - left) * f64::from(secs) / f64::from(total)) as f32
+                    (left + (f64::from(rail.right()) - left)*(ms as f64)/(total as f64)) as f32
                 };
                 let axis_y = rail.top() + btn_h * 0.64;
                 let axis = |secs| pos2(mark(secs), axis_y);
                 p.line_segment([axis(0), axis(total)], egui::Stroke::new(4.0, dim_col.gamma_multiply(0.6)));
-                p.line_segment([axis(range.start_secs), axis(range.end_secs)], egui::Stroke::new(4.0, accent));
+                p.line_segment([axis(range.start_ms), axis(range.end_ms)], egui::Stroke::new(4.0, accent));
                 p.circle_filled(axis(point), 5.0 * s.max(0.8), title_col);
                 paint::line(&p, pos2(rail.center().x, rail.top() + btn_h * 0.25), Align2::CENTER_CENTER,
-                    &recording::format_duration_secs(point), w::font(14.0 * s), title_col, rail.width());
+                    &format_trim_ms(point), w::font(14.0 * s), title_col, rail.width());
             }
             y += stride;
             let from = edge(inner.left(), y, tile_w);
             let to = edge(from.right() + gap, y, tile_w);
-            let point_text = recording::format_duration_secs(point);
+            let point_text = format_trim_ms(point);
             let set_start = button(bp, trim_control_id("set-start"), from, &format!("{} · {point_text}", t!("Trim start")),
-                source_current && !moving && rail_visible && point < range.end_secs && point != range.start_secs,
+                source_current && !moving && rail_visible && point < range.end_ms && point != range.start_ms,
                 false, controls_clip);
             let set_end = button(bp, trim_control_id("set-end"), to, &format!("{} · {point_text}", t!("Trim end")),
-                source_current && !moving && rail_visible && point > range.start_secs && point != range.end_secs,
+                source_current && !moving && rail_visible && point > range.start_ms && point != range.end_ms,
                 false, controls_clip);
             y += stride;
 
             let (label_w,step_w,value_w,step_gap)=trim_step_widths(inner.width(),gap);
-            let step_row = |bp: &mut BigPicture, row_y: f32, name: &str, secs: u32,
-                            dec_id: Id, inc_id: Id, dec: bool, inc: bool| -> i32 {
+            let coarse=trim_coarse_step_ms(total);
+            let step_label=if coarse%1000==0 {format!("{}s",coarse/1000)} else {format!("{coarse}ms")};
+            let dec_label=format!("-{step_label}");
+            let inc_label=format!("+{step_label}");
+            let step_row = |bp: &mut BigPicture, row_y: f32, name: &str, ms: u64,
+                            dec_id: Id, inc_id: Id, dec: bool, inc: bool| -> i64 {
                 let left = inner.left();
                 paint::line(&p, pos2(left, row_y + btn_h * 0.5), Align2::LEFT_CENTER, name,
                     w::font(16.0 * s), title_col, label_w);
@@ -5319,18 +5359,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 let value=edge(r1.right()+step_gap,row_y,value_w);
                 let r2=edge(value.right()+step_gap,row_y,step_w);
                 paint::line(&p.with_clip_rect(value.intersect(controls_clip)),value.center(),
-                    Align2::CENTER_CENTER,&recording::format_duration_secs(secs),
+                    Align2::CENTER_CENTER,&format_trim_ms(ms),
                     w::font_bold(17.0*s),dim_col,value_w);
-                let less = button(bp, dec_id, r1, "-5s", dec, false, controls_clip);
-                let more = button(bp, inc_id, r2, "+5s", inc, false, controls_clip);
-                if less { -TrimModalState::STEP_SECS } else if more { TrimModalState::STEP_SECS } else { 0 }
+                let less = button(bp,dec_id,r1,&dec_label,dec,false,controls_clip);
+                let more = button(bp,inc_id,r2,&inc_label,inc,false,controls_clip);
+                if less { -coarse } else if more { coarse } else { 0 }
             };
             let step_enabled = source_current && !moving && !set_start && !set_end;
-            let start_delta = step_row(bp, y, t!("Trim start"), range.start_secs, trim_start_dec_id(), trim_start_inc_id(),
-                step_enabled && range.start_secs > 0, step_enabled && range.start_secs + 1 < range.end_secs);
+            let start_delta = step_row(bp, y, t!("Trim start"), range.start_ms, trim_start_dec_id(), trim_start_inc_id(),
+                step_enabled && range.start_ms > 0, step_enabled && range.start_ms.saturating_add(1) < range.end_ms);
             y += stride;
-            let end_delta = step_row(bp, y, t!("Trim end"), range.end_secs, trim_end_dec_id(), trim_end_inc_id(),
-                step_enabled && range.end_secs > range.start_secs + 1, step_enabled && range.end_secs < total);
+            let end_delta = step_row(bp, y, t!("Trim end"), range.end_ms, trim_end_dec_id(), trim_end_inc_id(),
+                step_enabled && range.end_ms > range.start_ms.saturating_add(1), step_enabled && range.end_ms < total);
             y += stride;
             let adjusted = set_start || set_end || start_delta != 0 || end_delta != 0;
             let mutating = moving || adjusted;
@@ -5361,7 +5401,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 let idx = selected_job.and_then(|id| jobs.iter().position(|(job, _)| *job == id)).unwrap_or(0);
                 let (job_id, old_range) = jobs[idx];
                 let original = format!("{}–{} · #{job_id} ({}/{})",
-                    recording::format_duration_secs(old_range.start_secs), recording::format_duration_secs(old_range.end_secs),
+                    format_trim_ms(old_range.start_ms), format_trim_ms(old_range.end_ms),
                     idx + 1, jobs.len());
                 paint::line(&p, pos2(inner.center().x, y), Align2::CENTER_TOP, &original,
                     w::font(14.0 * s), title_col, inner.width());
@@ -5622,20 +5662,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         slot += 1;
         pressed
     };
-    let trim_req = if let Some(seconds) = trim_limit {
-        let label = trim_offer_label(seconds);
-        let pressed = if seconds > 0 {
-            control(bp, slot, 5, Some(icons::SLIDERS), &label, Kind::Secondary)
-        } else {
-            let pos = pos2(stage_area.left(), stage_area.bottom() + row_pitch * slot as f32 + pill_gap * 0.5);
-            let rect = Rect::from_min_size(pos, vec2(stage_area.width(), pill_h));
-            let unavailable = shelf_hit(false, || unreachable!());
-            paint::pill(ui, &f.t, rect, Some(icons::SLIDERS), &label, Kind::Secondary, &unavailable, scale, None);
-            false
-        };
-        slot += 1;
+    let trim_req = if trim_limit.is_some() {
+        let pressed=control(bp,slot,5,Some(icons::SLIDERS),t!("Trim clip"),Kind::Secondary);
+        slot+=1;
         pressed
-    } else { false };
+    }else{false};
     let delete_req = show_delete && {
         control(bp, slot, 3, Some(icons::TRASH), t!("Delete screenshot"), Kind::Danger)
     };
@@ -5691,7 +5722,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
 
     if trim_req && bp.media.selection_ready(same) && !toggle && !cycle_sort
         && next_tab.is_none() && bp.media.step == 0 && bp.media.page_step == 0
-        && let Some(duration) = trim_limit.filter(|seconds| *seconds > 0)
+        && let Some(duration) = trim_limit
     {
         let pending_trim = bp.media.album.as_ref().and_then(|album| {
             let source_path = album.current_local_path()?;
@@ -5811,7 +5842,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             .filter(|&sz| sz > 0)
             .map(|sz| {
                 let duration = album.and_then(|a| a.durations.get(a.at).copied().flatten())
-                    .map(recording::format_duration_secs).unwrap_or_else(|| t!("Duration unknown").into());
+                    .map(format_clip_ms).unwrap_or_else(|| t!("Duration unknown").into());
                 format!(
                     " · {} · {}",
                     duration,
@@ -6274,7 +6305,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         && bp.media.album.as_ref().is_some_and(|a| a.current_kind() == Some(MediaKind::Clip));
     let can_play = show_play && player::can_offer(bp.media.album.as_ref(), bp.media.shared);
     let trim_limit = show_play.then(|| trim_offer(bp.media.album.as_ref())).flatten();
-    let can_trim = trim_limit.is_some_and(|seconds| seconds > 0);
+    let can_trim = trim_limit.is_some();
     let show_delete = has_entry
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
@@ -6951,9 +6982,9 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         action: MediaD01Action::OpenFullscreen,
                     });
                 }
-                if let Some(seconds) = trim_limit {
+                if trim_limit.is_some() {
                     rows.push(MediaD01Row {
-                        label: trim_offer_label(seconds),
+                        label: t!("Trim clip").to_owned(),
                         divider_after: false,
                         enabled: can_trim,
                         action: MediaD01Action::TrimClip,
@@ -7400,7 +7431,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         && next_tab.is_none()
         && bp.media.step == 0
         && bp.media.page_step == 0
-        && let Some(duration) = trim_limit.filter(|seconds| *seconds > 0)
+        && let Some(duration) = trim_limit
     {
         let pending_trim = bp.media.album.as_ref().and_then(|album| {
             let source_path = album.current_local_path()?;
@@ -8416,7 +8447,7 @@ mod tests {
             modified: secs,
             name: name.into(),
             size_bytes: 0,
-            duration_secs: None,
+            duration_ms: None,
             source: EntrySource::Primary,
         };
         let mut forward = vec![
@@ -8544,16 +8575,16 @@ mod tests {
 
     #[test]
     fn w27_motion_preview_does_not_change_draft_or_credit_trim_export() {
-        let mut draft = TrimModalState::open("/fixture/a.mp4".into(), "clip".into(), 100, 12, control_id(1)).unwrap();
-        draft.range = ClipTrimRange { start_secs: 2, end_secs: 10 };
-        draft.cursor_secs = 5;
+        let mut draft = TrimModalState::open("/fixture/a.mp4".into(), "clip".into(), 100, 12_000, control_id(1)).unwrap();
+        draft.range = ClipTrimRangeMs { start_ms: 2_000, end_ms: 10_000 };
+        draft.cursor_ms = 5_000;
         draft.selected_recheck = Some(77);
         assert!(draft.record_presentation(10, true));
         assert!(draft.previously_presented(11));
         let original = draft.clone();
         draft.prepare_motion_preview();
         assert_eq!(draft.range, original.range);
-        assert_eq!(draft.cursor_secs, original.cursor_secs);
+        assert_eq!(draft.cursor_ms, original.cursor_ms);
         assert_eq!(draft.source_path, original.source_path);
         assert_eq!(draft.selected_recheck, original.selected_recheck);
         assert_eq!(draft.return_focus, original.return_focus);
@@ -9103,10 +9134,10 @@ mod tests {
         let source=dir.path().join("aurora_clip_42_100.mp4");
         std::fs::write(&source,synthetic_movie(20)).unwrap();
         let visible=entry_stamp(source.file_name().unwrap(),&std::fs::symlink_metadata(&source).unwrap()).unwrap();
-        let mut trim=TrimModalState::open_bound(source.clone(),"Synthetic".into(),1024,20,clip_trim_action_id(),visible).unwrap();
+        let mut trim=TrimModalState::open_bound(source.clone(),"Synthetic".into(),1024,20_000,clip_trim_action_id(),visible).unwrap();
         let first=trim.review_key().unwrap();
         assert!(first.current());assert_eq!(first.bounds_ms(),(0,20000));
-        trim.reviewed=true;trim.step_start(5);
+        trim.reviewed=true;trim.step_start(5_000);
         assert!(!trim.reviewed);assert_ne!(first,trim.review_key().unwrap());
         let current=trim.review_key().unwrap();
         assert_eq!(current.bounds_ms(),(5000,20000));
@@ -9115,7 +9146,7 @@ mod tests {
         std::fs::write(&source,synthetic_movie(10)).unwrap();
         assert!(!current.current());
         assert!(pinned_trim_source(&current).is_err());
-        assert!(TrimModalState::open_bound(source,"Synthetic".into(),1024,20,clip_trim_action_id(),visible).is_none());
+        assert!(TrimModalState::open_bound(source,"Synthetic".into(),1024,20_000,clip_trim_action_id(),visible).is_none());
     }
 
     #[test]
@@ -9147,7 +9178,7 @@ mod tests {
             .stderr(std::process::Stdio::null()).status().unwrap();
         assert!(ok.success());
         let key=TrimReviewKey{source:source.clone(),stamp:recording::TrimSourceStamp::read(&source).unwrap(),
-            range:ClipTrimRange{start_secs:0,end_secs:4},total:4};
+            range:ClipTrimRangeMs{start_ms:0,end_ms:4_000},total:4_000};
         let cancel=AtomicBool::new(false);
         let [(a,start),(b,end)]=recording::trim_preview_endpoints(&pinned_trim_source(&key).unwrap(),
             key.range,&||true).expect("decoded presentation bounds");
@@ -9204,10 +9235,10 @@ mod tests {
         let source = dir.join("aurora_clip_42_100.mp4");
         std::fs::write(&source, synthetic_movie(9)).unwrap();
         let stamp = recording::TrimSourceStamp::read(&source).unwrap();
-        let mut draft = TrimModalState::open(source, "Synthetic recording".into(), 100, 20, steam_tile_id(5)).unwrap();
+        let mut draft = TrimModalState::open(source, "Synthetic recording".into(), 100, 20_000, steam_tile_id(5)).unwrap();
         draft.source_stamp = Some(stamp);
-        draft.step_start(5);
-        draft.step_end(-5);
+        draft.step_start(5_000);
+        draft.step_end(-5_000);
         draft.reviewed = true;
         let job = TrimJob { key: draft.review_key().unwrap(), root: dir.to_owned(), job_id: 1, trace: Arc::default() };
         let (tx, rx) = oneshot::channel();
@@ -9258,8 +9289,8 @@ mod tests {
 
         let TrimTerminal::Failed(message) = outcome else { panic!("expected a recoverable failure"); };
         let draft = trim_draft_for_retry(pending.draft, key).unwrap();
-        assert_eq!(draft.total_duration_secs, 20);
-        assert_eq!((draft.range.start_secs, draft.range.end_secs), (5, 15));
+        assert_eq!(draft.total_duration_ms, 20_000);
+        assert_eq!((draft.range.start_ms, draft.range.end_ms), (5_000, 15_000));
         assert!(!draft.reviewed);
         let mut gallery = Gallery::default();
         let mut focus = Default::default();
@@ -9320,7 +9351,7 @@ mod tests {
         assert_eq!(root.unconfirmed_for(7, key).unwrap().job.job_id, pending.job.job_id);
         assert!(root.unconfirmed_for(8, key).is_none());
         let mut other = key.clone();
-        other.range.end_secs += 1;
+        other.range.end_ms += 1;
         assert!(root.unconfirmed_for(7, &other).is_none());
 
         // The exact terminal recheck never treats a guessed output filename as
@@ -9335,14 +9366,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("aurora_clip_42_100.mp4");
         std::fs::write(&source, synthetic_movie(20)).unwrap();
-        let total = local::media_manager::clip_trim_limit_secs(&mut File::open(&source).unwrap()).unwrap();
-        assert_eq!(total, 20);
+        let total = local::media_manager::clip_trim_limit_ms(&mut File::open(&source).unwrap()).unwrap();
+        assert_eq!(total, 20_000);
         let stamp = recording::TrimSourceStamp::read(&source).unwrap();
         let visible = entry_stamp(source.file_name().unwrap(), &std::fs::symlink_metadata(&source).unwrap()).unwrap();
         let reopened = TrimModalState::open_bound(source.clone(), "Synthetic".into(), 120, total,
             clip_trim_action_id(), visible).unwrap();
         let key = reopened.review_key().unwrap();
-        assert_eq!(key.range, ClipTrimRange::checked(0, 20, 20).unwrap());
+        assert_eq!(key.range, ClipTrimRangeMs::checked(0, 20_000, 20_000).unwrap());
         let prior = TrimVisit { owner: 7, login_epoch: 35, uid: recording_trim_uid(),
             steam_root: dir.path().to_owned(), view_game: 42, page_epoch: 1 };
         let fresh = TrimVisit { page_epoch: 2, ..prior.clone() };
@@ -9351,10 +9382,10 @@ mod tests {
         assert!(!fresh.shows_source(&Page::Media(42), 2, None, &key));
         assert!(!fresh.shows_source(&Page::Shots(42, 0), 2, Some(&source), &key));
         let mut jobs = RecordingTrimJobs::default();
-        for (job_id, a, b) in [(51, 5, 15), (52, 2, 10)] {
+        for (job_id, a, b) in [(51, 5_000, 15_000), (52, 2_000, 10_000)] {
             let mut job = TrimJob { key: key.clone(), root: dir.path().to_owned(),
                 job_id, trace: Arc::default() };
-            job.key.range = ClipTrimRange::checked(a, b, total).unwrap();
+            job.key.range = ClipTrimRangeMs::checked(a, b, total).unwrap();
             job.trace.scope.set(recording::RecordingScope { account: 7, app_id: 42, session: 1,
                 output: "synthetic".into() }).unwrap();
             let (tx, rx) = oneshot::channel();
@@ -9371,8 +9402,8 @@ mod tests {
         let original = jobs.recheckable(&fresh, &key, dir.path()).find(|e| e.job.job_id == 51).unwrap();
         let recovered = take_trim_recheck_draft(reopened.clone(), &original.job).unwrap();
         assert_eq!(original.job.job_id, 51);
-        assert_eq!(recovered.range, ClipTrimRange::checked(5, 15, total).unwrap());
-        assert!(!recovered.reviewed && recovered.cursor_secs == 5);
+        assert_eq!(recovered.range, ClipTrimRangeMs::checked(5_000, 15_000, total).unwrap());
+        assert!(!recovered.reviewed && recovered.cursor_ms == 5_000);
         for revoked in [
             TrimVisit { owner: 8, ..fresh.clone() }, TrimVisit { login_epoch: 36, ..fresh.clone() },
             TrimVisit { uid: fresh.uid.wrapping_add(1), ..fresh.clone() },
@@ -9465,9 +9496,13 @@ mod tests {
     fn w41_merged_trim_scope_and_controller_witness_retire_old_activation() {
         let rect = Rect::from_min_max(pos2(10.0, 5.0), pos2(274.0, 30.0));
         let geometry = TimelineGeometry::new(rect, rect, 1.0, 1.0).unwrap();
-        let range = ClipTrimRange { start_secs: 0, end_secs: 10 };
-        let view = |scope| Some(TrimRailView { geometry, login_epoch: 7, visit: 8,
-            scope: Id::new(scope), range, total: 10 });
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("trim-gesture-fixture.mkv");
+        std::fs::write(&source, b"synthetic stamp only").unwrap();
+        let source_stamp = recording::TrimSourceStamp::read(&source).unwrap();
+        let range = ClipTrimRangeMs { start_ms: 0, end_ms: 10_000 };
+        let view = |scope| Some(TrimRailView { geometry, owner: 6, login_epoch: 7, visit: 8,
+            source_stamp, scope: Id::new(scope), range, total: 10_000 });
         let idle = TimelinePointerSample { live: true, ..Default::default() };
         let mut pointer = TimelinePointer::default();
         assert!(!pointer.observe(1, view(11), idle).continuous);
@@ -9487,13 +9522,14 @@ mod tests {
     #[test]
     fn w40_c51_trim_long_duration_keeps_exact_endpoints_and_real_media_identity() {
         let axis = Rect::from_min_max(pos2(8.0, 4.0), pos2(1032.0, 44.0));
-        assert_eq!(trim_track_second(axis, axis.left(), u32::MAX), Some(0));
-        assert_eq!(trim_track_second(axis, axis.center().x, u32::MAX), Some(2_147_483_648));
-        assert_eq!(trim_track_second(axis, axis.right(), u32::MAX), Some(u32::MAX));
-        assert_eq!(trim_track_second(axis, axis.right(), 0), None);
-        assert!(ClipTrimRange::checked(0, 1, 0).is_none());
-        assert!(ClipTrimRange::checked(8, 9, 9).is_some());
-        assert!(ClipTrimRange::checked(9, 10, 9).is_none());
+        let total=u64::from(u32::MAX)*1000;
+        assert_eq!(trim_track_ms(axis, axis.left(), total), Some(0));
+        assert_eq!(trim_track_ms(axis, axis.center().x, total), Some(2_147_483_647_500));
+        assert_eq!(trim_track_ms(axis, axis.right(), total), Some(total));
+        assert_eq!(trim_track_ms(axis, axis.right(), 0), None);
+        assert!(ClipTrimRangeMs::checked(0, 1, 0).is_none());
+        assert!(ClipTrimRangeMs::checked(8_000, 9_000, 9_000).is_some());
+        assert!(ClipTrimRangeMs::checked(9_000, 10_000, 9_000).is_none());
         let a = PathBuf::from("synthetic/a/replay.mp4");
         let b = PathBuf::from("synthetic/b/replay.mp4");
         let original = FileStamp(1, 2, 8, 4, 5);
@@ -9507,6 +9543,65 @@ mod tests {
         assert_eq!(media_asset_return_index(&a, original, 1, [
             (1, a.clone(), replaced)
         ]), None);
+    }
+
+    #[test]
+    fn w41_millisecond_trim_exact_short_fractional_tail_and_b_drain() {
+        let tmp=tempfile::tempdir().unwrap();
+        for (total,start,end,invalid) in [(500u64,100u64,400u64,501u64),(9400,9000,9400,9401)] {
+            let rec=tmp.path().join(format!("recordings-{total}"));
+            std::fs::create_dir(&rec).unwrap();
+            let source=rec.join(format!("aurora_clip_42_{total}.mp4"));
+            std::fs::write(&source,synthetic_movie_ms(total as u32)).unwrap();
+            let stamp=entry_stamp(source.file_name().unwrap(),&std::fs::symlink_metadata(&source).unwrap()).unwrap();
+            let measured=local::media_manager::clip_trim_limit_ms(&mut File::open(&source).unwrap()).unwrap();
+            assert_eq!(measured,total);
+            // This isolated scanner helper consumes only synthetic metadata.
+            let album=scan_filtered_with_recordings(&tmp.path().join("steam"),7,42,false,
+                SortOrder::Name,MediaTab::Clips,Some(&rec)).unwrap().unwrap();
+            assert_eq!(album.durations,vec![Some(total)]);
+            assert_eq!(trim_offer(Some(&album)),Some(total),"short real duration remains editable");
+            let mut draft=TrimModalState::open_bound(source,"fixture".into(),100,measured,clip_trim_action_id(),stamp).unwrap();
+            assert_eq!(draft.range,checked_trim_range_ms(0,total,total).unwrap());
+            assert!(draft.place_cursor(start));
+            assert!(draft.set_cursor_endpoint(true));
+            assert!(draft.place_cursor(end));
+            if end!=total { assert!(draft.set_cursor_endpoint(false)); }
+            assert_eq!(draft.review_key().unwrap().bounds_ms(),(start,end));
+            assert_eq!(draft.range.duration_ms(),end-start);
+            assert!(!draft.place_cursor(invalid));
+            assert_eq!(draft.cursor_ms,end);
+            assert!(checked_trim_range_ms(start,invalid,total).is_none());
+            assert!(checked_trim_range_ms(end,end,total).is_none());
+            let axis=Rect::from_min_max(pos2(0.,0.),pos2(total as f32,20.));
+            assert_eq!(trim_track_ms(axis,start as f32,total),Some(start));
+            assert_eq!(trim_track_ms(axis,end as f32,total),Some(end));
+            let view=TrimRailView {geometry:TimelineGeometry::new(axis,axis,1.,1.).unwrap(),
+                owner:7,login_epoch:2,visit:3,source_stamp:draft.source_stamp.unwrap(),
+                scope:Id::new(draft.input_instance),range:draft.range,total};
+            let idle=TimelinePointerSample{live:true,..Default::default()};
+            draft.rail_pointer.observe(1,Some(view),idle);
+            let drag=draft.rail_pointer.observe(2,Some(view),w40_c51_press(start as f32));
+            assert!(drag.started&&drag.blocking);
+            assert_eq!(drag.preview_x,Some(start as f32));
+            let mut gallery=Gallery::default();
+            let mut focus=Default::default();
+            gallery.begin_trim(&mut focus,draft);
+            // B cancels the current drag, not the original committed endpoint.
+            assert!(gallery.dismiss_active_dialog_or_fullscreen());
+            let draft=gallery.trim.as_mut().expect("B during drag returns stored cursor");
+            assert_eq!(draft.cursor_ms,end);
+            assert_eq!(draft.range,checked_trim_range_ms(start,end,total).unwrap());
+            assert_eq!(draft.rail_pointer.observe(3,Some(view),w40_c51_release(start as f32)).committed_x,None);
+            draft.rail_pointer.observe(4,Some(view),idle);
+            assert!(draft.rail_pointer.observe(5,Some(view),w40_c51_press(start as f32)).started);
+            assert_eq!(draft.rail_pointer.observe(6,Some(view),w40_c51_release(start as f32)).committed_x,Some(start as f32));
+            gallery.cancel_trim(&mut focus);
+            assert_eq!(focus.current,Some(clip_trim_action_id()));
+        }
+        assert_eq!(format_trim_ms(500),"00:00.500");
+        assert_eq!(format_trim_ms(9400),"00:09.400");
+        assert_eq!(trim_coarse_step_ms(500),100);
     }
 
     #[test]
@@ -9534,25 +9629,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("aurora_clip_42_100.mp4");
         std::fs::write(&source, synthetic_movie(20)).unwrap();
-        let len = local::media_manager::clip_trim_limit_secs(&mut File::open(&source).unwrap()).unwrap();
+        let len = local::media_manager::clip_trim_limit_ms(&mut File::open(&source).unwrap()).unwrap();
         let visible = entry_stamp(source.file_name().unwrap(), &std::fs::symlink_metadata(&source).unwrap()).unwrap();
         let mut draft = TrimModalState::open_bound(source, "Synthetic".into(), 120, len, clip_trim_action_id(), visible).unwrap();
-        assert_eq!(len, 20);
+        assert_eq!(len, 20_000);
         let rail = Rect::from_min_max(pos2(120.0, 200.0), pos2(320.0, 244.0));
-        assert_eq!(trim_track_second(rail, 95.0, len), Some(0));
-        assert_eq!(trim_track_second(rail, 460.0, len), Some(20));
-        assert_eq!(trim_track_second(rail, f32::NAN, len), None);
-        assert_eq!(trim_track_second(Rect::from_min_size(rail.min, vec2(0.0, 44.0)), 150.0, len), None);
+        assert_eq!(trim_track_ms(rail, 95.0, len), Some(0));
+        assert_eq!(trim_track_ms(rail, 460.0, len), Some(20_000));
+        assert_eq!(trim_track_ms(rail, f32::NAN, len), None);
+        assert_eq!(trim_track_ms(Rect::from_min_size(rail.min, vec2(0.0, 44.0)), 150.0, len), None);
         assert!(draft.record_presentation(12, true));
         assert!(!draft.previously_presented(12), "same egui frame cannot export");
         assert!(draft.previously_presented(13));
-        draft.place_cursor(trim_track_second(rail, 190.0, len).unwrap());
+        draft.place_cursor(trim_track_ms(rail, 190.0, len).unwrap());
         assert!(draft.set_cursor_endpoint(true));
         assert!(!draft.previously_presented(13));
-        draft.place_cursor(trim_track_second(rail, 260.0, len).unwrap());
+        draft.place_cursor(trim_track_ms(rail, 260.0, len).unwrap());
         assert!(draft.set_cursor_endpoint(false));
-        assert_eq!(draft.range, ClipTrimRange::checked(7, 14, 20).unwrap());
-        assert_eq!(draft.range.duration_secs(), 7);
+        assert_eq!(draft.range, ClipTrimRangeMs::checked(7_000, 14_000, 20_000).unwrap());
+        assert_eq!(draft.range.duration_ms(), 7_000);
         assert_eq!(draft.review_key().unwrap().bounds_ms(), (7000, 14000));
         assert!(!trim_review_presented(true, true, true, true), "drag+A has no export frame");
         assert!(!trim_review_presented(true, false, true, false), "clipped preview has no export frame");
@@ -9562,12 +9657,12 @@ mod tests {
         assert!(draft.previously_presented(14));
         draft.record_presentation(14, false);
         assert!(!draft.previously_presented(15), "short-screen reflow must review full frames anew");
-        draft.place_cursor(14);
+        draft.place_cursor(14_000);
         assert!(!draft.set_cursor_endpoint(true), "start cannot land on exclusive end");
-        draft.place_cursor(7);
+        draft.place_cursor(7_000);
         assert!(!draft.set_cursor_endpoint(false), "end cannot land on start");
-        draft.step_end(5);
-        assert_eq!(draft.range.end_secs, 19, "old five-second controls preserved");
+        draft.step_end(5_000);
+        assert_eq!(draft.range.end_ms, 19_000, "old five-second controls preserved");
         let mut gallery = Gallery::default();
         let mut focus = Default::default();
         gallery.begin_trim(&mut focus, draft);
@@ -9596,7 +9691,7 @@ mod tests {
             PathBuf::from("/tmp/shot.png"),
             "shot.png".into(),
             1024,
-            30,
+            30_000,
             clip_trim_action_id(),
         )
         .is_none());
@@ -9605,31 +9700,31 @@ mod tests {
             PathBuf::from("/tmp/clip_01.mp4"),
             "clip_01.mp4".into(),
             8 * 1024 * 1024,
-            20,
+            20_000,
             clip_trim_action_id(),
         )
         .unwrap();
-        assert_eq!(trim.range, ClipTrimRange { start_secs: 0, end_secs: 20 });
+        assert_eq!(trim.range, ClipTrimRangeMs { start_ms: 0, end_ms: 20_000 });
         assert!(trim.can_export());
 
         // Stepping start cannot cross or equal end (start < end invariant).
-        trim.step_start(15);
-        assert_eq!(trim.range, ClipTrimRange { start_secs: 15, end_secs: 20 });
-        trim.step_start(100);
-        assert_eq!(trim.range, ClipTrimRange { start_secs: 19, end_secs: 20 });
-        assert!(trim.range.start_secs < trim.range.end_secs);
+        trim.step_start(15_000);
+        assert_eq!(trim.range, ClipTrimRangeMs { start_ms: 15_000, end_ms: 20_000 });
+        trim.step_start(100_000);
+        assert_eq!(trim.range, ClipTrimRangeMs { start_ms: 19_999, end_ms: 20_000 });
+        assert!(trim.range.start_ms < trim.range.end_ms);
         assert!(trim.can_export());
 
         // Stepping end cannot cross or equal start, nor exceed total duration.
-        trim.step_end(-50);
-        assert_eq!(trim.range, ClipTrimRange { start_secs: 19, end_secs: 20 });
-        trim.step_start(-10);
-        assert_eq!(trim.range, ClipTrimRange { start_secs: 9, end_secs: 20 });
-        trim.step_end(-5);
-        assert_eq!(trim.range, ClipTrimRange { start_secs: 9, end_secs: 15 });
-        trim.step_end(100);
-        assert_eq!(trim.range, ClipTrimRange { start_secs: 9, end_secs: 20 });
-        assert!(trim.range.start_secs < trim.range.end_secs);
+        trim.step_end(-50_000);
+        assert_eq!(trim.range, ClipTrimRangeMs { start_ms: 19_999, end_ms: 20_000 });
+        trim.step_start(-10_000);
+        assert_eq!(trim.range, ClipTrimRangeMs { start_ms: 9_999, end_ms: 20_000 });
+        trim.step_end(-5_000);
+        assert_eq!(trim.range, ClipTrimRangeMs { start_ms: 9_999, end_ms: 15_000 });
+        trim.step_end(100_000);
+        assert_eq!(trim.range, ClipTrimRangeMs { start_ms: 9_999, end_ms: 20_000 });
+        assert!(trim.range.start_ms < trim.range.end_ms);
 
         // Begin trim modal defaults focus to Cancel, guards carousel, and restores focus on dismiss.
         let mut bp = BigPicture::default();
@@ -9712,6 +9807,10 @@ mod tests {
 
     // An indexed sample structure for list/identity tests, not an encoded video.
     fn synthetic_movie(seconds: u32) -> Vec<u8> {
+        synthetic_movie_ms(seconds.checked_mul(1000).unwrap())
+    }
+
+    fn synthetic_movie_ms(ms: u32) -> Vec<u8> {
         fn boxed(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
             let mut out = Vec::from(((body.len() + 8) as u32).to_be_bytes());
             out.extend_from_slice(tag);
@@ -9724,12 +9823,12 @@ mod tests {
         }
         let mut mvhd = vec![0; 100];
         mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
-        mvhd[16..20].copy_from_slice(&(seconds * 1000).to_be_bytes());
+        mvhd[16..20].copy_from_slice(&ms.to_be_bytes());
         let mut tkhd = vec![0; 84];
         tkhd[12..16].copy_from_slice(&1u32.to_be_bytes());
         let mut mdhd = vec![0; 24];
         mdhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
-        mdhd[16..20].copy_from_slice(&(seconds * 1000).to_be_bytes());
+        mdhd[16..20].copy_from_slice(&ms.to_be_bytes());
         let mut hdlr = vec![0; 24];
         hdlr[8..12].copy_from_slice(b"vide");
         let mut entry = vec![0; 78];
@@ -9737,7 +9836,7 @@ mod tests {
         let stsd = boxed(b"stsd", &[vec![0,0,0,0,0,0,0,1],boxed(b"avc1", &entry)].concat());
         let dref = boxed(b"dref", &[vec![0,0,0,0,0,0,0,1],words(b"url ", &[1])].concat());
         let stbl = boxed(b"stbl", &[
-            stsd, words(b"stts", &[0,1,1,seconds * 1000]), words(b"stsc", &[0,1,1,1,1]),
+            stsd, words(b"stts", &[0,1,1,ms]), words(b"stsc", &[0,1,1,1,1]),
             words(b"stsz", &[0,4,1]), words(b"stco", &[0,1,0]),
         ].concat());
         let minf = boxed(b"minf", &[words(b"vmhd", &[1,0,0]),boxed(b"dinf", &dref),stbl].concat());
@@ -9776,7 +9875,7 @@ mod tests {
             tmp.path(), 7, 42, false, SortOrder::Name, MediaTab::Clips, None,
         ).unwrap().unwrap();
         assert_eq!(album.names, vec![std::ffi::OsString::from("whole.mp4")]);
-        assert_eq!(album.durations, vec![Some(3)]);
+        assert_eq!(album.durations, vec![Some(3_000)]);
         let dir_fd = album.dir.unwrap();
         let (_, result) = decode_entry(&dir_fd, &dir, std::ffi::OsStr::new("renamed-fragment.mp4"),
             &mut |_, _| panic!("unverified payload must not reach thumbnail"));
@@ -10067,7 +10166,7 @@ mod tests {
         album.at = take_clip_focus_index(&mut want, (0..album.names.len()).map(|i| album.entry_path(i))).unwrap();
         assert_ne!(album.entry_path(0).unwrap(), output);
         assert_eq!(album.entry_path(album.at).as_ref(), Some(&output));
-        album.durations[album.at] = Some(99); // stale scan must not win at preview delivery
+        album.durations[album.at] = Some(99_000); // stale scan must not win at preview delivery
         let mut keyed = None;
         let image = album.load_current_with(|path, stamp| {
             assert_eq!(path, output);
@@ -10075,8 +10174,8 @@ mod tests {
             Some(egui::ColorImage::filled([2, 1], Color32::RED))
         }).unwrap().unwrap().unwrap();
         assert_eq!(image.pixels, vec![Color32::RED; 2]);
-        assert_eq!(album.durations[album.at], Some(2));
-        assert_eq!(album.durations[0], Some(4));
+        assert_eq!(album.durations[album.at], Some(2_000));
+        assert_eq!(album.durations[0], Some(4_000));
         assert_eq!(album.current_local_path(), Some(output));
         assert_eq!(keyed, album.inspected.map(clip_thumbnail_cache_key));
         assert_ne!(keyed, entry_stamp(source.file_name().unwrap(), &source.metadata().unwrap()).map(clip_thumbnail_cache_key));
