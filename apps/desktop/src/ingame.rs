@@ -175,6 +175,7 @@ struct Offer {
     connection: u64,
     chain: u64,
     available: [bool; 2],
+    tearing: bool,
     at: Instant,
 }
 #[derive(Clone, Copy)]
@@ -193,6 +194,9 @@ struct RenderHost {
     scope: Option<Scope>,
     requests: [Option<Request>; 2],
     ready: [Option<(u64, u64, u64)>; 2],
+    tearing: Option<Request>,
+    tear_ready: Option<(u64,u64,u64)>,
+    tear_sequence: Option<(u64,u64,u64)>, // connection + chain, also across On/Off tickets
     next: u64,
 }
 impl RenderHost {
@@ -203,6 +207,7 @@ impl RenderHost {
                 chain,
                 half_rate,
                 pacing,
+                tearing,
             } if Some(c) == connection && c != 0 && chain != 0 => {
                 if self
                     .offer
@@ -214,12 +219,16 @@ impl RenderHost {
                     connection: c,
                     chain,
                     available: [half_rate, pacing],
+                    tearing,
                     at: now,
                 });
             }
             FromGame::RenderReply(t, reply) if Some(t.connection_generation) == connection => {
                 let (lane, sequence) = match reply {
-                    Reply::Admission(l, _) if l != Lane::PresentIntervals => (l, 0),
+                    Reply::Admission(Lane::WaylandTearing,_) | Reply::TearingHintSent{..} => {
+                        self.receive_tearing(t,reply,now);return;
+                    }
+                    Reply::Admission(l @ (Lane::HalfRate | Lane::FramePacing), _) => (l,0),
                     Reply::Shaded {
                         submit_sequence,
                         fragment_width,
@@ -302,11 +311,92 @@ impl RenderHost {
             _ => {}
         }
     }
+    fn receive_tearing(&mut self,t:Ticket,reply:Reply,now:Instant) {
+        let Some(o)=self.offer else {return;};
+        let Some(r)=self.tearing.as_mut() else {return;};
+        if r.t!=t || (o.connection,o.chain)!=(t.connection_generation,t.chain_generation)
+            || now.checked_duration_since(o.at).is_none_or(|age|age>=PROBE_TTL)
+            || now.checked_duration_since(r.at).is_none_or(|age|age>=Duration::from_millis(2500)
+                && !(r.phase==Phase::Observed && matches!(reply,Reply::Admission(Lane::WaylandTearing,Admission::Rejected))))
+            || !self.scope.is_some_and(|s| (s.playing_revision,s.output_generation)
+                ==(t.launch_generation,t.output_generation)){return;}
+        match reply {
+            Reply::Admission(Lane::WaylandTearing,Admission::Rejected)
+                if matches!(r.phase,Phase::Requested | Phase::Armed | Phase::Observed) => {
+                r.phase=Phase::Rejected;r.proof=None;r.sequence=0;
+            }
+            Reply::Admission(Lane::WaylandTearing,Admission::Armed) if r.phase==Phase::Requested
+                && (r.target==0 || o.tearing) => r.phase=Phase::Armed,
+            Reply::TearingHintSent{submit_sequence,allow} if r.phase==Phase::Armed
+                && submit_sequence>r.sequence && u32::from(allow)==r.target
+                && !self.tear_sequence.is_some_and(|(c,k,n)| (c,k)==(o.connection,o.chain) && submit_sequence<=n)
+                && (!allow || o.tearing) => {
+                self.tear_sequence=Some((o.connection,o.chain,submit_sequence));
+                r.sequence=submit_sequence;r.proof=Some(reply);
+                // "Observed" here records sending an owned surface hint, not scanout.
+                r.phase=if allow {Phase::Observed} else {Phase::Released};
+            }
+            _=>return,
+        }
+        r.at=now;
+    }
+    fn withdraw_tearing(&mut self,send:&mut impl FnMut(ToGame)->bool){
+        if let Some(r)=self.tearing.take() && r.target!=0 && let Some(id)=self.next_request(){
+            send(ToGame::RenderRequest{ticket:Ticket{request_id:id,..r.t},
+                lane:Lane::WaylandTearing,target:0});
+        }
+        self.tear_ready=None;
+    }
+    fn drive_tearing(&mut self,wanted:Option<(Scope,bool)>,connection:Option<u64>,now:Instant,
+                     mut send:impl FnMut(ToGame)->bool)->Option<LaneStatus>{
+        let offer=self.offer.filter(|o|Some(o.connection)==connection && connection.is_some()
+            && now.checked_duration_since(o.at).is_some_and(|age|age<PROBE_TTL));
+        let Some(((scope,allow),o))=wanted.filter(|(s,_)|Some(*s)==self.scope).zip(offer) else{
+            self.withdraw_tearing(&mut send);return None;
+        };
+        if self.tearing.is_some_and(|r| (r.t.connection_generation,r.t.chain_generation,
+               r.t.launch_generation,r.t.output_generation)!=(o.connection,o.chain,scope.playing_revision,scope.output_generation)){
+            self.withdraw_tearing(&mut send);
+        }
+        let target=u32::from(o.tearing && allow);
+        let old=self.tearing;
+        if old.map_or(target!=0,|r| r.target!=target){
+            let t=Ticket{connection_generation:o.connection,launch_generation:scope.playing_revision,
+                output_generation:scope.output_generation,chain_generation:o.chain,request_id:self.next_request()?};
+            let ok=send(ToGame::RenderRequest{ticket:t,lane:Lane::WaylandTearing,target});
+            self.tearing=Some(Request{t,target,phase:if ok {Phase::Requested}else{Phase::Rejected},
+                sequence:0,proof:None,at:now,sent:now});
+        } else if let Some(mut r)=old {
+            if matches!(r.phase,Phase::Requested | Phase::Armed)
+                && now.checked_duration_since(r.at).is_none_or(|age|age>=Duration::from_millis(2500)){
+                self.withdraw_tearing(&mut send);
+                r.phase=Phase::TimedOut;r.proof=None;r.sequence=0;
+            } else if matches!(r.phase,Phase::Requested | Phase::Armed | Phase::Observed)
+                && now.checked_duration_since(r.sent).is_some_and(|age|age>=Duration::from_millis(450)){
+                // Heartbeats refresh the lease, never the evidence timestamp.
+                if !send(ToGame::RenderRequest{ticket:r.t,lane:Lane::WaylandTearing,target:r.target}){
+                    r.phase=Phase::Rejected;r.proof=None;r.sequence=0;
+                }
+                r.sent=now;
+            }
+            self.tearing=Some(r);
+        }
+        if let Some(r)=self.tearing{
+            return Some(LaneStatus{connection_generation:o.connection,resource_generation:o.chain,
+                request_id:r.t.request_id,target:r.target,phase:r.phase,sequence:r.sequence,evidence:r.proof});
+        }
+        if self.tear_ready.is_none_or(|(c,k,_)|(c,k)!=(o.connection,o.chain)){
+            let id=self.next_request()?;self.tear_ready=Some((o.connection,o.chain,id));
+        }
+        Some(LaneStatus{connection_generation:o.connection,resource_generation:o.chain,
+            request_id:self.tear_ready?.2,phase:if o.tearing{Phase::Ready}else{Phase::Unavailable},..Default::default()})
+    }
     fn next_request(&mut self) -> Option<u64> {
         self.next = self.next.checked_add(1)?;
         Some(self.next)
     }
     fn withdraw(&mut self, mut send: impl FnMut(ToGame) -> bool) {
+        self.withdraw_tearing(&mut send);
         for (i, lane) in [(0, Lane::HalfRate), (1, Lane::FramePacing)] {
             if let Some(r) = self.requests[i].take()
                 && r.target != 0
@@ -611,6 +701,17 @@ impl Session {
         self.present.drive(scope, now, self.present_interest.swap(false, Ordering::Relaxed),
             |m| conn.send(&m));
         result
+    }
+
+    /// Only the foreground native session owner may supply the same-launch
+    /// profile's preference here. None withdraws; a positive receipt only
+    /// confirms a scoped hint was sent on a native submission.
+    pub(crate) fn sync_wayland_tearing(&mut self,wanted:Option<(Scope,bool)>)->Option<LaneStatus>{
+        let live=wanted.filter(|(s,_)|self.is_alive() && self.render.scope==Some(*s)
+            && s.app_id==self.conn.app_id);
+        let c=live.and_then(|(s,_)|self.conn.managed_game_peer(s.peer_pid,s.peer_start_ticks));
+        let conn=&self.conn;
+        self.render.drive_tearing(live,c,Instant::now(),|m|conn.send(&m))
     }
 
     /// Call only for the active detailed game HUD. A request is registered on
@@ -1281,6 +1382,63 @@ mod managed_wire_tests {
     use super::*;
 
     #[test]
+    fn uiw35_tearing_is_separate_and_only_exact_sent_or_restored_is_evidence() {
+        let now=Instant::now();let (mut h,i,_,_)=setup(now);
+        let st=h.drive_tearing(Some((i.scope,true)),Some(7),now,|_|panic!("no capability")).unwrap();
+        assert_eq!(st.phase,Phase::Unavailable);
+        h.receive(FromGame::RenderOffer{connection:7,chain:8,half_rate:true,pacing:true,tearing:true},Some(7),now);
+        let issue=|h:&mut RenderHost,on:bool| {
+            let mut sent=None;
+            let st=h.drive_tearing(Some((i.scope,on)),Some(7),now,|m|{sent=Some(m);true}).unwrap();
+            assert_eq!(st.phase,Phase::Requested);
+            let Some(ToGame::RenderRequest{ticket,lane:Lane::WaylandTearing,target})=sent else {panic!()};
+            assert_eq!(target,u32::from(on));ticket
+        };
+        let t=issue(&mut h,true);
+        let success=Reply::TearingHintSent{submit_sequence:11,allow:true};
+        let armed=Reply::Admission(Lane::WaylandTearing,Admission::Armed);
+        let receive=|h:&mut RenderHost,t,m|h.receive(FromGame::RenderReply(t,m),Some(7),now);
+        receive(&mut h,t,success); // no acceptance yet
+        assert_eq!(h.tearing.unwrap().phase,Phase::Requested);
+        receive(&mut h,t,armed);
+        for wrong in [Ticket{connection_generation:8,..t},Ticket{chain_generation:3,..t},
+            Ticket{launch_generation:4,..t},Ticket{output_generation:5,..t},Ticket{request_id:99,..t}] {
+            receive(&mut h,wrong,success);
+        }
+        receive(&mut h,t,Reply::TearingHintSent{submit_sequence:12,allow:false});
+        receive(&mut h,t,Reply::Admission(Lane::WaylandTearing,Admission::Released));
+        receive(&mut h,t,Reply::PresentIntervals{last_sequence:2,count:1,intervals_us:[100;wire::PRESENT_CAP]});
+        assert_eq!(h.tearing.unwrap().phase,Phase::Armed);
+        receive(&mut h,t,success);
+        receive(&mut h,t,Reply::TearingHintSent{submit_sequence:50,allow:true});
+        assert_eq!((h.tearing.unwrap().sequence,h.tearing.unwrap().proof),(11,Some(success)));
+        assert_eq!(h.requests[0].unwrap().phase,Phase::Requested);
+        assert_eq!(h.requests[1].unwrap().phase,Phase::Requested);
+        let off=issue(&mut h,false);
+        receive(&mut h,off,armed);
+        receive(&mut h,t,success);receive(&mut h,off,success); // old permit and wrong target
+        receive(&mut h,off,Reply::TearingHintSent{submit_sequence:11,allow:false}); // same submission as On
+        assert_eq!(h.tearing.unwrap().phase,Phase::Armed);
+        receive(&mut h,off,Reply::TearingHintSent{submit_sequence:15,allow:false});
+        assert_eq!(h.tearing.unwrap().phase,Phase::Released);
+        assert!(h.drive_tearing(Some((i.scope,true)),None,now,|_|panic!("released")).is_none());
+        assert!(h.tearing.is_none());
+    }
+
+    #[test]
+    fn uiw35_tearing_withdraws_on_owner_change_or_stale_offer() {
+        let now=Instant::now();let (mut h,i,_,_)=setup(now);
+        h.receive(FromGame::RenderOffer{connection:7,chain:8,half_rate:true,pacing:true,tearing:true},Some(7),now);
+        h.drive_tearing(Some((i.scope,true)),Some(7),now,|_|true).unwrap();let t=h.tearing.unwrap().t;
+        let another=Scope{owner:i.scope.owner+1,..i.scope};
+        let mut sent=Vec::new();
+        assert!(h.drive_tearing(Some((another,true)),Some(7),now,|m|{sent.push(m);true}).is_none());
+        assert!(matches!(sent.as_slice(),[ToGame::RenderRequest{ticket,lane:Lane::WaylandTearing,target:0}]
+            if ticket.request_id>t.request_id && ticket.chain_generation==t.chain_generation));
+        assert!(h.drive_tearing(Some((i.scope,true)),Some(7),now+PROBE_TTL,|_|panic!("expired")).is_none());
+    }
+
+    #[test]
     fn uiw35_present_tickets_scope_order_ttl_and_disconnect() {
         let t = Instant::now();
         let (_, i, _, _) = setup(t);
@@ -1336,6 +1494,7 @@ mod managed_wire_tests {
                 chain: 8,
                 half_rate: true,
                 pacing: true,
+                tearing: false,
             },
             Some(7),
             now,
@@ -1459,6 +1618,7 @@ mod managed_wire_tests {
                 chain: 8,
                 half_rate: true,
                 pacing: true,
+                tearing: false,
             },
             Some(7),
             late,
@@ -1491,6 +1651,7 @@ mod managed_wire_tests {
                 chain: 12,
                 half_rate: true,
                 pacing: true,
+                tearing: false,
             },
             Some(10),
             late,
