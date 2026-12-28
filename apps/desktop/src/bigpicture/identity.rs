@@ -3,6 +3,7 @@ use client::family::{self, AppFamilyStatus, Availability, CopySource, LenderConf
 use client::{Link, State};
 use i18n::t;
 use model::{AppId, SteamId};
+use std::time::{Duration, Instant};
 
 pub(super) fn viewer(state: &State) -> Option<SteamId> {
     family::viewer(state)
@@ -64,24 +65,46 @@ impl FamilyProjection {
     }
 }
 
-fn display_remaining(state: &State, app: AppId) -> Option<std::time::Duration> {
+fn display_remaining(state: &State, app: AppId) -> Option<Duration> {
     connected_family(state)?;
     family::copy_occupancy_with_lifetime(state, app).map(|(_, remaining)| remaining)
 }
 
-fn projection(state: &State, app: AppId) -> FamilyProjection {
-    FamilyProjection {
+pub(super) fn family_display_deadline(state: &State, app: AppId) -> Option<Instant> {
+    let observed_at = Instant::now();
+    observed_at.checked_add(display_remaining(state, app)?)
+}
+
+fn display_projection(state: &State, app: AppId) -> (FamilyProjection, Option<Instant>) {
+    let deadline = family_display_deadline(state, app);
+    (FamilyProjection {
         status: family::inspect(state, app),
         scope: connected_family(state),
-        display_fresh: display_remaining(state, app).is_some(),
+        display_fresh: deadline.is_some(),
+    }, deadline)
+}
+
+fn projection(state: &State, app: AppId) -> FamilyProjection {
+    display_projection(state, app).0
+}
+
+fn family_display_delay(deadline: Option<Instant>, now: Instant) -> Option<Duration> {
+    deadline.map(|until| until.saturating_duration_since(now))
+}
+
+// Use the original observation's remaining lifetime, not a new timeout on
+// each draw. egui keeps the earliest requested repaint. If this draw crossed
+// its own deadline, one immediate draw redacts it; an expired next read
+// carries no deadline to arm again.
+pub(super) fn request_family_display_at(ctx: &egui::Context, deadline: Option<Instant>) {
+    if let Some(delay) = family_display_delay(deadline, Instant::now()) {
+        ctx.request_repaint_after(delay);
     }
 }
 
-// Schedule the visible header even while the Properties panel is collapsed.
+// The Aurora Properties header is a signed consumer without a shared geometry.
 pub(super) fn request_family_display_repaint(ctx: &egui::Context, state: &State, app: AppId) {
-    if let Some(remaining) = display_remaining(state, app) {
-        ctx.request_repaint_after(remaining);
-    }
+    request_family_display_at(ctx, family_display_deadline(state, app));
 }
 
 pub(super) fn copy_access_scope(state: &State, app: AppId) -> Option<family::FamilyGuardScope> {
@@ -290,8 +313,17 @@ fn keep_personal_primary_with_unknown(state: &State, app: AppId, view: &FamilyPr
                 matches!(outcome, client::LaunchOutcome::Failed(_) | client::LaunchOutcome::CloudFailed(_))))
 }
 
+pub(super) fn family_detail_with_display_deadline(
+    state: &State, app: AppId, recheck: &mut FamilyRecheck,
+) -> (Option<FamilyDetail>, Option<Instant>) {
+    let (view, deadline) = display_projection(state, app);
+    let detail = project_family_detail(state, app, recheck, &view);
+    (detail, deadline.filter(|_| view.current_report()))
+}
+
+#[cfg(test)]
 pub(super) fn family_detail(state: &State, app: AppId, recheck: &mut FamilyRecheck) -> Option<FamilyDetail> {
-    project_family_detail(state, app, recheck, &projection(state, app))
+    family_detail_with_display_deadline(state, app, recheck).0
 }
 
 fn project_family_detail(
@@ -490,6 +522,32 @@ mod tests {
         let detail = project_family_detail(&s, 10, &mut FamilyRecheck::default(), &occupied).unwrap();
         assert_eq!(detail.remedy, Some(FamilyRemedy::ReviewCopies));
         assert_eq!(family_launch_block(&s, 10), Some(FamilyLaunchBlock::PreferredLenderBusy));
+    }
+
+    #[test]
+    fn w49_family_display_timer_uses_live_report_and_does_not_rearm_absent_scope() {
+        let mut s = view(|_| {});
+        let mut recheck = FamilyRecheck::default();
+        assert!(family_detail_with_display_deadline(&s, 10, &mut recheck).1.is_none());
+
+        report(&mut s, vec![FamilyPlayingMember { member: 8, owner: 8 }]);
+        let (busy, deadline) = family_detail_with_display_deadline(&s, 10, &mut recheck);
+        assert!(busy.unwrap().source.contains("#8"));
+        let deadline = deadline.expect("live observation contributes a wake");
+        assert_eq!(family_display_delay(Some(deadline), deadline - Duration::from_millis(3)),
+            Some(Duration::from_millis(3)));
+        assert_eq!(family_display_delay(Some(deadline), deadline), Some(Duration::ZERO));
+        assert_eq!(family_display_delay(None, deadline), None);
+
+        report(&mut s, vec![]);
+        let (available, replacement) = family_detail_with_display_deadline(&s, 10, &mut recheck);
+        assert!(available.unwrap().remedy.is_none());
+        assert!(replacement.is_some(), "a current replacement carries its own expiry");
+
+        s.apply(&login(9));
+        let (switched, delayed) = family_detail_with_display_deadline(&s, 10, &mut recheck);
+        assert!(delayed.is_none(), "new login cannot reuse the previous deadline");
+        assert!(switched.is_none_or(|detail| !detail.source.contains("#8")));
     }
 
     #[test]

@@ -74,14 +74,18 @@ impl Catalog {
     }
 
     fn refresh_occupancy(&mut self, state: &State) -> bool {
+        let live = family::copy_occupancy(state, self.key.1);
+        self.replace_occupancy(live.as_ref())
+    }
+
+    fn replace_occupancy(&mut self, live: Option<&CopyOccupancy>) -> bool {
         let mut owners: Vec<_> = self.copies.iter().map(|copy| copy.owner).collect();
         owners.sort_unstable();
-        let live = family::copy_occupancy(state, self.key.1)
-            .filter(|pool| pool.matches_owners(&owners));
-        if self.occupancy == live {
+        let live = live.filter(|pool| pool.matches_owners(&owners));
+        if self.occupancy.as_ref() == live {
             return false;
         }
-        self.occupancy = live;
+        self.occupancy = live.cloned();
         true
     }
 
@@ -347,8 +351,8 @@ impl Panel {
 
     // Refresh in place for a reused card. If an armed review showed a
     // different report, retire it, refocus its row and require a new selection.
-    fn refresh_occupancy(&mut self, state: &State) -> bool {
-        if !self.catalog.as_mut().is_some_and(|book| book.refresh_occupancy(state)) {
+    fn replace_occupancy(&mut self, live: Option<&CopyOccupancy>) -> bool {
+        if !self.catalog.as_mut().is_some_and(|book| book.replace_occupancy(live)) {
             return false;
         }
         if let Some(previous) = self.review.take() {
@@ -357,6 +361,12 @@ impl Panel {
             return true;
         }
         false
+    }
+
+    #[cfg(test)]
+    fn refresh_occupancy(&mut self, state: &State) -> bool {
+        let live = self.catalog.as_ref().and_then(|book| family::copy_occupancy(state, book.key.1));
+        self.replace_occupancy(live.as_ref())
     }
 
     fn select(&mut self, lender: SteamId, frame: u64, wake: Option<InputStamp>) {
@@ -601,7 +611,8 @@ fn copy_use_detail(state: &State, book: &Catalog, owner: SteamId) -> String {
 }
 
 struct VisibleCopyReport {
-    repaint_after: Duration,
+    pool: CopyOccupancy,
+    deadline: Instant,
     wait_for_sole_borrowed_copy: bool,
 }
 
@@ -613,12 +624,14 @@ fn visible_copy_report(state: &State, key: Key) -> Option<VisibleCopyReport> {
     }
     family::family_guard_scope(state)
         .filter(family::FamilyGuardScope::has_connection_identity)?;
-    let (pool, repaint_after) = family::copy_occupancy_with_lifetime(state, key.1)?;
+    let observed_at = Instant::now();
+    let (pool, remaining) = family::copy_occupancy_with_lifetime(state, key.1)?;
+    let deadline = observed_at.checked_add(remaining)?;
     let status = family::inspect(state, key.1);
     let wait_for_sole_borrowed_copy = matches!(status.source, family::CopySource::Sole(lender)
         if lender != key.0 && status.is_borrowed() && pool.matches_owners(&[lender])
             && pool.copy_use(lender) == CopyUse::InUse);
-    Some(VisibleCopyReport { repaint_after, wait_for_sole_borrowed_copy })
+    Some(VisibleCopyReport { pool, deadline, wait_for_sole_borrowed_copy })
 }
 
 fn wait_for_copy_note() -> &'static str {
@@ -651,17 +664,29 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
 
     let scope = identity::copy_access_scope(&f.app.state, key.1);
     let visible_report = visible_copy_report(&f.app.state, key);
-    if let Some(report) = &visible_report {
-        ui.ctx().request_repaint_after(report.repaint_after);
-    }
+    let display_clip = ui.clip_rect().intersect(f.view);
+    let arm_display_expiry = |top, bottom| {
+        let extent = Rect::from_min_max(pos2(left, top), pos2(left + width, bottom));
+        if let Some(report) = &visible_report
+            && extent.intersect(display_clip).is_positive()
+        {
+            identity::request_family_display_at(ui.ctx(), Some(report.deadline));
+        }
+    };
     let panel = &mut bp.manage.family_copy;
     let mut review_retired = panel.revisit(enabled && scope.is_some(), frame, wake);
     if panel.catalog.as_ref().is_some_and(|book| book.key != key || book.scope != scope) {
         review_retired |= panel.review.is_some();
         panel.clear_view();
-    } else if enabled && (panel.refresh_roster(&f.app.state) || panel.refresh_occupancy(&f.app.state)) {
-        review_retired = true;
-        ui.ctx().request_repaint();
+    } else if enabled {
+        let roster_changed = panel.refresh_roster(&f.app.state);
+        // Refresh the displayed contents and schedule their repaint from the
+        // same per-app report. Expiry is unknown, not a newly free copy.
+        let occupancy_changed = panel.replace_occupancy(visible_report.as_ref().map(|report| &report.pool));
+        if roster_changed || occupancy_changed {
+            review_retired = true;
+            ui.ctx().request_repaint();
+        }
     }
     if panel.accepted.as_ref().is_some_and(|entry| entry.0.key == key) {
         let live = Catalog::read(&f.app.state, key);
@@ -715,8 +740,10 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         panel.catalog = Catalog::read(&f.app.state, key);
     }
     let Some(book) = panel.catalog.take() else {
-        if visible_report.is_some_and(|report| report.wait_for_sole_borrowed_copy) {
+        if visible_report.as_ref().is_some_and(|report| report.wait_for_sole_borrowed_copy) {
+            let top = *y;
             note(ui, f, y, left, width, wait_for_copy_note());
+            arm_display_expiry(top, *y);
         }
         return;
     };
@@ -729,6 +756,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     } else {
         note(ui, f, y, left, width, t!("Some DLC details are unavailable."));
     }
+    let occupancy_top = *y;
     if let Some(pool) = &book.occupancy {
         note(ui, f, y, left, width, &t!(
             "{used} of {total} copies in use by other family members",
@@ -742,8 +770,11 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         };
         note(ui, f, y, left, width, hint);
     }
+    arm_display_expiry(occupancy_top, *y);
     let cancel_id = Id::unique(("family-cancel", key));
     if let Some(review) = panel.review {
+        let review_top = *y;
+        let has_live_use = book.occupancy.is_some();
         let label = identity::label(&f.app.state, review.lender);
         let question = t!("Set the copy from {member} as your preferred copy for this game on Steam?", member = label);
         note(ui, f, y, left, width, &question);
@@ -790,6 +821,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary)),
         );
         *y += step;
+        if has_live_use { arm_display_expiry(review_top, *y); }
         if cancel {
             bp.cancel_family_review();
             ui.ctx().request_repaint();
@@ -854,7 +886,9 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         )
         .activated;
         *y += step;
+        let usage_top = *y;
         note(ui, f, y, left, width, &copy_use_detail(&f.app.state, &book, copy.owner));
+        if book.occupancy.is_some() { arm_display_expiry(usage_top, *y); }
         if !copy.extras.is_empty() {
             let pages = copy.page_count();
             let mut page = bp.manage.family_copy.dlc_pages.get(&copy.owner).copied().unwrap_or(0).min(pages - 1);
@@ -1386,6 +1420,20 @@ mod tests {
         assert!(occupied_card.refresh_occupancy(&state));
         assert!(occupied_card.review.is_none());
         assert_eq!(occupied_card.catalog.unwrap().copy_use(8), CopyUse::NotInUseByOther);
+
+        // Drive the actual repaint consumer through its expired/no-report input
+        // without sleeping or backdating the actor's authoritative clock.
+        let mut expired = arm(&busy);
+        assert!(copy_use_detail(&state, &busy, 8).contains("#8"));
+        assert!(expired.replace_occupancy(None));
+        assert!(expired.review.is_none());
+        assert_eq!(expired.return_focus, Some(8));
+        let stale = expired.catalog.as_ref().unwrap().clone();
+        assert_eq!(stale.copy_use(8), CopyUse::Unknown);
+        assert_eq!(copy_use_detail(&state, &stale, 8), t!("Copy use not verified"));
+        assert!(stale.occupancy_remedy().is_none());
+        assert!(!expired.replace_occupancy(None), "an expired idle frame cannot retire again");
+        assert!(expired.confirm(Some(&stale), 11, None).is_none());
     }
 
     #[test]
