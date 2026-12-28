@@ -4314,6 +4314,13 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     if !focused || !bp.active || bp.in_game() {
         bp.guide_chord_sheet = false;
     }
+    if !focused || !bp.active || !signed_in || !bp.is_steam_skin() || !bp.osk_open() {
+        bp.osk.set_launcher_osk_x_down(false);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if unbridged || released_unbridged {
+        bp.osk.set_launcher_osk_x_down(false);
+    }
     let Some(rx) = bp.pad.take() else { return false };
     let mut show_window = false;
     let mut save_clip_requested = false;
@@ -4324,6 +4331,12 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if released_unbridged || native_back { bp.odin.cancel_native_pad(); }
     for event in events {
+        // Restore the exact original X press before any existing owner makes
+        // a routing decision. Only the ordinary launcher branch may use its hold.
+        let (event, physical_osk_x) = match event {
+            PadEvent::OskHeldXPress => (PadEvent::Press(Press::X), true),
+            event => (event, false),
+        };
         if pad_event_counts_as_user_activity(&event) {
             had_pad_activity = true;
         }
@@ -4402,6 +4415,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 bp.osk.update_touchpads(pads, focused && bp.active && open);
             }
             PadEvent::CancelTouchpads => bp.osk.update_touchpads(Default::default(), false),
+            PadEvent::CancelOskXHold => bp.osk.set_launcher_osk_x_down(false),
             PadEvent::ConfirmDown(down, tap, _) => {
                 if !down && let Some(menu) = &mut bp.menu
                     && menu.release_pad(tap.map(|start| start.elapsed())) && focused && bp.active
@@ -4441,9 +4455,12 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 if focused && bp.active && bp.menu.as_mut().is_some_and(|m| m.capture_pad(press)) {
                     continue;
                 }
+                if physical_osk_x && focused && bp.active && signed_in && bp.is_steam_skin() && bp.osk_open() {
+                    bp.osk.set_launcher_osk_x_down(true);
+                }
                 show_window |= bp.handle_pad_press(ctx, press, focused, playing);
             }
-            PadEvent::Press(_) => {}
+            PadEvent::Press(_) | PadEvent::OskHeldXPress => {}
         }
     }
     bp.pad = Some(rx);
@@ -4482,7 +4499,8 @@ fn background_drawer_press(playing: bool, focused: bool, drawer_owns_input: bool
 
 fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
     match event {
-        PadEvent::Press(_) | PadEvent::ForceQuitWitness(input::ForceQuitEvent::Prompt(_)) => true,
+        PadEvent::Press(_) | PadEvent::OskHeldXPress
+        | PadEvent::ForceQuitWitness(input::ForceQuitEvent::Prompt(_)) => true,
         PadEvent::ConfirmDown(true, _, _) => true,
         PadEvent::GuideChordSheet(true) => true,
         PadEvent::Touchpads(pads) => pads.iter().any(|t| t.down || t.click),
@@ -4490,7 +4508,8 @@ fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
         | PadEvent::GuideChordSheet(false)
         | PadEvent::Connected(_)
         | PadEvent::ForceQuitWitness(_)
-        | PadEvent::CancelTouchpads => false,
+        | PadEvent::CancelTouchpads
+        | PadEvent::CancelOskXHold => false,
     }
 }
 
