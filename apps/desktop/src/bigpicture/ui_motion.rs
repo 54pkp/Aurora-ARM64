@@ -137,6 +137,18 @@ pub(crate) fn cubic_bezier_steam_toggle(t: f32) -> f32 {
     eval_cubic_bezier_unclamped(0.1, 0.12, 0.53, 1.72, t)
 }
 
+/// The horizontal content rail uses distinct CSS timing functions for
+/// outgoing and incoming ink. Keep one bounded evaluator for both ordinary
+/// and redirected segments; changing the segment origin never changes its curve.
+#[inline]
+pub(super) fn css_tab_transition(t: f32, entering: bool) -> f32 {
+    if entering {
+        eval_cubic_bezier(0.0, 0.0, 0.1, 1.0, t)
+    } else {
+        eval_cubic_bezier(0.6, 0.0, 1.0, 1.0, t)
+    }
+}
+
 /// Standard CSS ease-out for bounded control translation/scale.
 #[inline]
 pub(super) fn css_ease_out(t: f32) -> f32 {
@@ -611,6 +623,23 @@ mod tests {
     fn preset_durations_match_steamos_spec() {
         assert!((MotionPreset::FocusGlide.duration_secs() - 0.14).abs() < 1e-6);
         assert_eq!(CARD_SCALE_FOCUSED, 1.04);
+    }
+
+    #[test]
+    fn content_tab_css_curves_keep_bounds_and_distinct_directional_timing() {
+        for entering in [false, true] {
+            assert_eq!(css_tab_transition(0.0, entering), 0.0);
+            assert_eq!(css_tab_transition(1.0, entering), 1.0);
+            assert_eq!(css_tab_transition(f32::NAN, entering), 0.0);
+            let mut prev = 0.0;
+            for i in 1..=120 {
+                let next = css_tab_transition(i as f32 / 120.0, entering);
+                assert!(next >= prev && next <= 1.0, "sample {i}: {prev} -> {next}");
+                prev = next;
+            }
+        }
+        assert!(css_tab_transition(0.5, true) > 0.5);
+        assert!(css_tab_transition(0.5, false) < 0.5);
     }
 
     #[test]

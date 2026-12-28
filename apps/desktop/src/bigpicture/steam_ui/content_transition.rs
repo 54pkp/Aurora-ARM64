@@ -7,6 +7,7 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 const EXIT: f64 = 0.080;
 const ENTER: f64 = 0.320;
+#[cfg(test)]
 const TOTAL: f64 = EXIT + ENTER;
 const LIMIT: usize = 2048;
 
@@ -17,38 +18,73 @@ enum Phase {
     Done,
 }
 
-// Invert CSS bezier x(t); both curves have y1=0, y2=1.
-fn curve(t: f32, x1: f32, x2: f32) -> f32 {
-    if t <= 0.0 {
-        return 0.0;
-    }
-    if t >= 1.0 {
-        return 1.0;
-    }
-    let (mut lo, mut hi) = (0.0, 1.0);
-    for _ in 0..18 {
-        let u = (lo + hi) * 0.5;
-        let v = 1.0 - u;
-        if 3.0 * v * v * u * x1 + 3.0 * v * u * u * x2 + u * u * u < t {
-            lo = u;
-        } else {
-            hi = u;
-        }
-    }
-    let u = (lo + hi) * 0.5;
-    u * u * (3.0 - 2.0 * u)
+use super::super::ui_motion::{css_tab_transition, lerp};
+
+// Store segment origins and the absolute monotonic deadline, not a frame
+// counter. A new logical tab can redirect the still-visible outgoing ink.
+#[derive(Clone, Copy, Debug)]
+struct Timeline {
+    start: f64,
+    exit_secs: f64,
+    enter_secs: f64,
+    exit_from: (f32, f32),
+    exit_to: f32,
+    enter_from: (f32, f32),
 }
 
-fn phase(t: f64, dir: f32) -> Phase {
-    if !t.is_finite() || t < 0.0 || t >= TOTAL {
-        Phase::Done
-    } else if t < EXIT {
-        let k = curve((t / EXIT) as f32, 0.6, 1.0);
-        Phase::Exit(-dir * 0.1 * k, 1.0 - k)
-    } else {
-        let k = curve(((t - EXIT) / ENTER) as f32, 0.0, 0.1);
-        Phase::Enter(dir * 0.1 * (1.0 - k), k)
+impl Timeline {
+    fn new(start: f64, dir: f32, origin: (f32, f32)) -> Self {
+        Self {
+            start,
+            exit_secs: EXIT,
+            enter_secs: ENTER,
+            exit_from: origin,
+            exit_to: -dir * 0.1,
+            enter_from: (dir * 0.1, 0.0),
+        }
     }
+
+    fn reverse(start: f64, off: f32, alpha: f32) -> Self {
+        // Return only over the distance already travelled. Keep a t=0
+        // sample even for an instantaneous A->B->A on the first frame.
+        let distance = (off.abs() / 0.1).max(1.0 - alpha).clamp(0.0, 1.0);
+        Self {
+            start,
+            exit_secs: 0.0,
+            enter_secs: (ENTER * f64::from(distance)).max(0.001),
+            exit_from: (off, alpha),
+            exit_to: off,
+            enter_from: (off, alpha),
+        }
+    }
+
+    fn sample(self, now: f64) -> Phase {
+        let elapsed = now - self.start;
+        if !elapsed.is_finite() || elapsed < 0.0 || now >= self.start + (self.exit_secs + self.enter_secs) {
+            Phase::Done
+        } else if now < self.start + self.exit_secs {
+            let k = css_tab_transition((elapsed / self.exit_secs) as f32, false);
+            Phase::Exit(lerp(self.exit_from.0, self.exit_to, k), lerp(self.exit_from.1, 0.0, k))
+        } else {
+            let k = css_tab_transition(((elapsed - self.exit_secs) / self.enter_secs) as f32, true);
+            Phase::Enter(lerp(self.enter_from.0, 0.0, k), lerp(self.enter_from.1, 1.0, k))
+        }
+    }
+
+    fn next_delay(self, now: f64) -> Option<Duration> {
+        if self.sample(now) == Phase::Done {
+            return None;
+        }
+        let exit_end = self.start + self.exit_secs;
+        let end = self.start + (self.exit_secs + self.enter_secs);
+        let left = if now < exit_end { exit_end - now } else { end - now };
+        (left > 0.0).then(|| Duration::from_secs_f64(left.min(0.016)))
+    }
+}
+
+#[cfg(test)]
+fn phase(t: f64, dir: f32) -> Phase {
+    Timeline::new(0.0, dir, (0.0, 1.0)).sample(t)
 }
 
 pub(in crate::bigpicture) fn direction(
@@ -89,12 +125,14 @@ struct Pending {
     scope: Id,
     // Real hidden-set proof, not a per-frame Arc address or revision alone.
     hidden: Option<Arc<BTreeSet<u32>>>,
+    from: u32,
     to: u32,
     view: Rect,
+    body: Rect,
     ppp: f32,
-    start: f64,
+    timeline: Timeline,
+    sampled_at: f64,
     frame: u64,
-    dir: f32,
     old: Vec<ClippedShape>,
 }
 
@@ -106,7 +144,12 @@ pub(in crate::bigpicture) struct BodyPaint {
     frame: u64,
     body: Rect,
     pending: Pending,
-    start: bool,
+    // On a new capture Search must still render the actual outgoing tab.
+    capture: bool,
+    retain_snapshot: bool,
+    // A reversed exit paints the already-authorized outgoing snapshot on
+    // this pass only; the next pass must use the live restored target.
+    reverse_snapshot: bool,
 }
 
 impl BodyPaint {
@@ -134,9 +177,20 @@ impl BodyPaint {
         // hit box on that very frame. The rail and controller remain owned
         // by their existing input paths; no second event consumption.
         let frame = ctx.cumulative_frame_nr();
-        let block_pointer = old.as_ref().is_some_and(|p| {
-            p.to == current && frame >= p.frame && frame.saturating_sub(p.frame) <= 1
-        }) && ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        let ppp = ctx.pixels_per_point();
+        let old = old.filter(|p| {
+            Some(p.scope) == scope
+                && p.hidden.as_deref() == hidden.map(Arc::as_ref)
+                && p.to == current
+                && p.view == view && p.body == body && p.ppp == ppp
+                && frame >= p.frame && frame.saturating_sub(p.frame) <= 1
+                && now.is_finite() && now >= p.sampled_at
+        });
+        // Scope retirement wins before pointer fencing. A modal, account
+        // change, reduced motion or reflow cannot inherit another page's
+        // one-frame input fence. A genuine release against the previous
+        // shifted/old ink still snaps and fences even at the terminal tick.
+        let block_pointer = old.is_some() && ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
         let transition = (|| {
             let scope = scope?;
             if !now.is_finite()
@@ -144,41 +198,47 @@ impl BodyPaint {
                 || !body.is_finite()
                 || !view.is_positive()
                 || !body.is_positive()
+                || !ppp.is_finite() || ppp <= 0.0
             {
                 return None;
             }
-            let ppp = ctx.pixels_per_point();
-            let (pending, start) = if let Some((to, dir)) = switch.filter(|(to, _)| *to != current)
+            let make_pending = |to, dir, origin| Pending {
+                scope, hidden: hidden.cloned(), from: current, to, view, body, ppp,
+                timeline: Timeline::new(now, dir, origin), sampled_at: now, frame, old: Vec::new(),
+            };
+            let (pending, capture, reverse_snapshot) = if let Some((to, dir)) =
+                switch.filter(|(to, dir)| *to != current && dir.is_finite() && dir.abs() == 1.0)
             {
-                (
-                    Pending {
-                        scope,
-                        hidden: hidden.cloned(),
-                        to,
-                        view,
-                        ppp,
-                        start: now,
-                        frame,
-                        dir,
-                        old: Vec::new(),
+                match old {
+                    Some(mut p) => match p.timeline.sample(now) {
+                        Phase::Exit(off, alpha) if to == p.from => {
+                            // A->B->A while A is still exiting. Reverse from
+                            // the visible sample, not the invisible B layout.
+                            p.timeline = Timeline::reverse(now, off, if p.old.is_empty() { 0.0 } else { alpha });
+                            p.from = current;
+                            p.to = to;
+                            (p, false, true)
+                        }
+                        Phase::Exit(_, _) => {
+                            // A->B->C: A is still exiting; retain its clock
+                            // and paint. Only the destination's entry changes.
+                            p.to = to;
+                            p.timeline.enter_from = (dir * 0.1, 0.0);
+                            (p, false, false)
+                        }
+                        Phase::Enter(off, alpha) => {
+                            (make_pending(to, dir, (off, alpha)), true, false)
+                        }
+                        Phase::Done => (make_pending(to, dir, (0.0, 1.0)), true, false),
                     },
-                    true,
-                )
+                    None => (make_pending(to, dir, (0.0, 1.0)), true, false),
+                }
             } else {
                 let p = old?;
-                if interrupted
-                    || p.scope != scope
-                    || p.hidden.as_deref() != hidden.map(Arc::as_ref)
-                    || p.to != current
-                    || p.view != view
-                    || p.ppp != ppp
-                    || frame < p.frame
-                    || frame.saturating_sub(p.frame) > 1
-                    || phase(now - p.start, p.dir) == Phase::Done
-                {
+                if interrupted || block_pointer || p.timeline.sample(now) == Phase::Done {
                     return None;
                 }
-                (p, false)
+                (p, false, false)
             };
             let layer = ui.layer_id();
             let first = ctx.graphics(|g| g.get(layer).map_or(ShapeIdx(0), |l| l.next_idx()));
@@ -190,14 +250,24 @@ impl BodyPaint {
                 frame,
                 body,
                 pending,
-                start,
+                capture,
+                retain_snapshot: true,
+                reverse_snapshot,
             })
         })();
         (transition, block_pointer)
     }
 
     pub(in crate::bigpicture) fn is_start(&self) -> bool {
-        self.start
+        self.capture
+    }
+
+    /// Home's body can contain viewer-scoped ink even outside Friends.
+    /// Transform the actual live range on the switch pass but never store
+    /// or replay its shapes. No provider or widget is rerun for animation.
+    pub(in crate::bigpicture) fn forbid_retaining_snapshot(&mut self) {
+        self.retain_snapshot = false;
+        self.pending.old.clear();
     }
 
     /// Paint only the range owned by the existing body. Input/actual action
@@ -208,28 +278,54 @@ impl BodyPaint {
         }
         let ctx = ui.ctx();
         let end = ctx.graphics(|g| g.get(self.layer).map_or(self.first, |l| l.next_idx()));
-        if self.start {
-            let snapshot = ctx.graphics(|g| {
-                let list = g.get(self.layer)?;
-                let n = end.0.checked_sub(self.first.0)?;
-                if n > LIMIT {
-                    return None;
+        if self.capture {
+            if self.retain_snapshot {
+                let snapshot = ctx.graphics(|g| {
+                    let list = g.get(self.layer)?;
+                    let n = end.0.checked_sub(self.first.0)?;
+                    if n > LIMIT {
+                        return None;
+                    }
+                    Some(
+                        list.all_entries()
+                            .skip(self.first.0)
+                            .take(n)
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                    )
+                });
+                let Some(snapshot) = snapshot else {
+                    return;
+                };
+                if !replayable(ctx, &snapshot) {
+                    return;
                 }
-                Some(
+                self.pending.old = snapshot;
+            } else if !ctx.graphics(|g| {
+                g.get(self.layer).is_none_or(|list| {
                     list.all_entries()
                         .skip(self.first.0)
-                        .take(n)
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                )
-            });
-            let Some(snapshot) = snapshot else {
-                return;
-            };
-            if !replayable(ctx, &snapshot) {
+                        .take(end.0.saturating_sub(self.first.0))
+                        .all(|c| transformable(&c.shape))
+                })
+            }) {
                 return;
             }
-            self.pending.old = snapshot;
+            // Retargeting from an in-progress entrance must preserve the
+            // current visible offset and alpha on this very switch frame.
+            // Home transforms the existing paint without retaining it.
+            if let Phase::Exit(off, alpha) = self.pending.timeline.sample(self.now) {
+                if off != 0.0 || alpha != 1.0 {
+                    ctx.graphics_mut(|g| {
+                        let list = g.entry(self.layer);
+                        for i in self.first.0..end.0 {
+                            list.mutate_shape(ShapeIdx(i), |c| {
+                                translate_fade(c, self.body, self.pending.view.width() * off, alpha)
+                            });
+                        }
+                    });
+                }
+            }
         } else {
             let supported = ctx.graphics(|g| {
                 g.get(self.layer).is_none_or(|list| {
@@ -242,8 +338,9 @@ impl BodyPaint {
             if !supported {
                 return;
             }
-            match phase(self.now - self.pending.start, self.pending.dir) {
-                Phase::Exit(off, alpha) => {
+            let sample = self.pending.timeline.sample(self.now);
+            match sample {
+                Phase::Exit(off, alpha) | Phase::Enter(off, alpha) if self.reverse_snapshot || matches!(sample, Phase::Exit(..)) => {
                     if !replayable(ctx, &self.pending.old) {
                         return;
                     }
@@ -277,18 +374,16 @@ impl BodyPaint {
                     });
                 }
                 Phase::Done => return,
+                // The guarded arm consumes every Exit; retain a total match
+                // without making an impossible state paint or schedule work.
+                Phase::Exit(..) => return,
             }
         }
         self.pending.frame = self.frame;
-        let elapsed = self.now - self.pending.start;
-        let left = if elapsed < EXIT {
-            EXIT - elapsed
-        } else {
-            TOTAL - elapsed
-        };
-        if left > 0.0 {
+        self.pending.sampled_at = self.now;
+        if let Some(delay) = self.pending.timeline.next_delay(self.now) {
             ctx.data_mut(|d| d.insert_temp(self.key, Some(self.pending)));
-            ctx.request_repaint_after(Duration::from_secs_f64(left.min(0.016)));
+            ctx.request_repaint_after(delay);
         }
     }
 }
@@ -352,6 +447,232 @@ mod tests {
         };
         assert!(off < 0. && off > -0.1 && alpha > 0. && alpha < 1.);
     }
+    // Drive the actual begin/draw/finish handoff with synthetic ink only.
+    // The first pass represents a real tab edge, and the next pass the
+    // committed current tab. Discard the unsubmitted test texture delta.
+    fn motion_frame(
+        ctx: &Context, key: Id, scope: Option<Id>, now: f64,
+        current: u32, switch: Option<(u32, f32)>, color: egui::Color32,
+        events: Vec<egui::Event>,
+    ) -> (bool, bool, Option<(Rect, egui::Color32)>) {
+        motion_frame_with_retention(ctx, key, scope, now, current, switch, color, events, true)
+    }
+
+    fn motion_frame_with_retention(
+        ctx: &Context, key: Id, scope: Option<Id>, now: f64,
+        current: u32, switch: Option<(u32, f32)>, color: egui::Color32,
+        events: Vec<egui::Event>, retain: bool,
+    ) -> (bool, bool, Option<(Rect, egui::Color32)>) {
+        let view = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let ink = Rect::from_min_size(egui::pos2(100.0, 200.0), egui::vec2(40.0, 40.0));
+        let mut active = false;
+        let mut blocked = false;
+        let mut first = true;
+        let mut frame = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(view), time: Some(now), events, ..Default::default()
+        }, |ui| {
+            if !std::mem::take(&mut first) { return; }
+            let interrupt = pointer_or_key(ctx);
+            let (motion, fence) = BodyPaint::begin(
+                ui, key, scope, None, view, view, now, current, switch, interrupt,
+            );
+            active = motion.is_some();
+            blocked = fence;
+            ui.painter().rect_filled(ink, 0.0, color);
+            if let Some(mut motion) = motion {
+                if !retain { motion.forbid_retaining_snapshot(); }
+                motion.finish(ui, false);
+            }
+        });
+        let ink = frame.shapes.iter().find_map(|c| match &c.shape {
+            Shape::Rect(r) if (r.rect.top() - ink.top()).abs() < 0.01 && (r.rect.width() - ink.width()).abs() < 0.01 => {
+                Some((r.rect, r.fill))
+            }
+            _ => None,
+        });
+        frame.textures_delta.clear();
+        assert!(!first);
+        (active, blocked, ink)
+    }
+
+    fn assert_sampled_ink(
+        ink: Option<(Rect, egui::Color32)>, off: f32, alpha: f32, color: egui::Color32,
+    ) {
+        let (rect, actual) = ink.expect("one visible synthetic body");
+        assert!((rect.left() - (100.0 + 800.0 * off)).abs() < 0.01);
+        assert_eq!(actual, color.gamma_multiply(alpha));
+    }
+
+    #[test]
+    fn mt14_onward_switch_keeps_original_exit_and_restarts_from_live_enter_sample() {
+        let ctx = Context::default();
+        let key = Id::new("mt14-continuous");
+        let scope = Some(Id::new("owner-visit"));
+        let red = egui::Color32::RED;
+        let green = egui::Color32::GREEN;
+        let blue = egui::Color32::BLUE;
+        let first = motion_frame(&ctx, key, scope, 0.0, 0, Some((1, 1.0)), red, vec![]);
+        assert!(first.0 && !first.1);
+        assert_sampled_ink(first.2, 0.0, 1.0, red);
+
+        let onward = motion_frame(&ctx, key, scope, 0.04, 1, Some((2, 1.0)), green, vec![]);
+        let Phase::Exit(off, alpha) = phase(0.04, 1.0) else { panic!() };
+        assert_sampled_ink(onward.2, off, alpha, red);
+        let p = ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().unwrap());
+        assert_eq!((p.from, p.to, p.timeline.start), (0, 2, 0.0));
+
+        let enter = motion_frame(&ctx, key, scope, 0.12, 2, None, blue, vec![]);
+        let Phase::Enter(off, alpha) = phase(0.12, 1.0) else { panic!() };
+        assert_sampled_ink(enter.2, off, alpha, blue);
+        let reroute = motion_frame(&ctx, key, scope, 0.14, 2, Some((1, -1.0)), blue, vec![]);
+        let Phase::Enter(off, alpha) = phase(0.14, 1.0) else { panic!() };
+        assert_sampled_ink(reroute.2, off, alpha, blue);
+        let p = ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().unwrap());
+        assert_eq!(p.timeline.sample(0.14), Phase::Exit(off, alpha));
+        assert_eq!((p.from, p.to), (2, 1));
+
+        // A delayed low-rate frame will settle by the absolute deadline,
+        // rather than advancing a fixed number of frames or resurrecting ink.
+        let final_frame = motion_frame(&ctx, key, scope, 0.55, 1, None, green, vec![]);
+        assert!(!final_frame.0 && !final_frame.1);
+        assert_sampled_ink(final_frame.2, 0.0, 1.0, green);
+        assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+    }
+
+    #[test]
+    fn mt14_reverse_exit_is_continuous_and_never_restarts_from_transparent() {
+        let ctx = Context::default();
+        let key = Id::new("mt14-reverse");
+        let scope = Some(Id::new("owner-visit"));
+        let red = egui::Color32::RED;
+        let green = egui::Color32::GREEN;
+        motion_frame(&ctx, key, scope, 0.0, 0, Some((1, 1.0)), red, vec![]);
+        let reverse = motion_frame(&ctx, key, scope, 0.04, 1, Some((0, -1.0)), green, vec![]);
+        let Phase::Exit(off, alpha) = phase(0.04, 1.0) else { panic!() };
+        assert_sampled_ink(reverse.2, off, alpha, red);
+        let p = ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().unwrap());
+        assert_eq!(p.timeline.sample(0.04), Phase::Enter(off, alpha));
+        let tick = 0.04 + 1.0 / 120.0;
+        let Phase::Enter(next_off, next_alpha) = p.timeline.sample(tick) else { panic!() };
+        assert!(next_off > off && next_off <= 0.0 && next_alpha > alpha);
+        let restored = motion_frame(&ctx, key, scope, tick, 0, None, red, vec![]);
+        assert_sampled_ink(restored.2, next_off, next_alpha, red);
+        assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().unwrap().old.is_empty()));
+        let t = 0.04 + p.timeline.enter_secs + 0.001;
+        let final_frame = motion_frame(&ctx, key, scope, t, 0, None, red, vec![]);
+        assert!(!final_frame.0);
+        assert_sampled_ink(final_frame.2, 0.0, 1.0, red);
+    }
+
+    #[test]
+    fn mt14_home_live_redirect_never_retains_viewer_ink() {
+        let ctx = Context::default();
+        let key = Id::new("mt14-home-private");
+        let scope = Some(Id::new("owner-visit"));
+        let red = egui::Color32::RED;
+        let green = egui::Color32::GREEN;
+        let run = |now, current, switch, color| {
+            let frame = motion_frame_with_retention(
+                &ctx, key, scope, now, current, switch, color, vec![], false,
+            );
+            assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none_or(|p| p.old.is_empty())));
+            frame
+        };
+        assert_sampled_ink(run(0.0, 0, Some((1, 1.0)), red).2, 0.0, 1.0, red);
+        assert!(run(0.04, 1, None, green).2.is_none());
+        let Phase::Enter(off, alpha) = phase(0.12, 1.0) else { panic!() };
+        assert_sampled_ink(run(0.12, 1, None, green).2, off, alpha, green);
+        let Phase::Enter(off, alpha) = phase(0.14, 1.0) else { panic!() };
+        assert_sampled_ink(run(0.14, 1, Some((0, -1.0)), green).2, off, alpha, green);
+        // A reversal can only replay an authorized retained body. For Home
+        // the outgoing range stays empty until the restored live tab draws.
+        assert!(run(0.16, 0, Some((1, 1.0)), red).2.is_none());
+        let restored = run(0.17, 1, None, green);
+        assert!(restored.0);
+        assert!(restored.2.is_some());
+    }
+
+    #[test]
+    fn mt14_modal_reduced_or_revoked_scope_discards_old_pointer_fence() {
+        for new_scope in [None, Some(Id::new("new-account-or-visit"))] {
+            let ctx = Context::default();
+            let key = Id::new("mt14-retirement");
+            let scope = Some(Id::new("old-owner-visit"));
+            motion_frame(&ctx, key, scope, 0.0, 0, Some((1, 1.0)), egui::Color32::RED, vec![]);
+            let click = egui::Event::PointerButton {
+                pos: egui::pos2(120.0, 220.0), button: egui::PointerButton::Primary,
+                pressed: true, modifiers: egui::Modifiers::NONE,
+            };
+            let retired = motion_frame(&ctx, key, new_scope, 0.04, 1, None, egui::Color32::GREEN, vec![click]);
+            assert!(!retired.0 && !retired.1);
+            assert_sampled_ink(retired.2, 0.0, 1.0, egui::Color32::GREEN);
+            assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+            let live = motion_frame(&ctx, key, scope, 0.06, 1, None, egui::Color32::GREEN, vec![]);
+            assert!(!live.0 && !live.1);
+        }
+    }
+
+    #[test]
+    fn mt14_terminal_pointer_snap_fences_once_and_does_not_consume_events() {
+        let ctx = Context::default();
+        let key = Id::new("mt14-terminal-fence");
+        let scope = Some(Id::new("owner-visit"));
+        motion_frame(&ctx, key, scope, 0.0, 0, Some((1, 1.0)), egui::Color32::RED, vec![]);
+        motion_frame(&ctx, key, scope, 0.39, 1, None, egui::Color32::GREEN, vec![]);
+        // The current press is based on the preceding shifted paint even
+        // though now is past the deadline. Fence until settled, not forever.
+        let event = egui::Event::PointerButton {
+            pos: egui::pos2(120.0, 220.0), button: egui::PointerButton::Primary,
+            pressed: true, modifiers: egui::Modifiers::NONE,
+        };
+        let terminal = motion_frame(&ctx, key, scope, 0.41, 1, None, egui::Color32::GREEN, vec![event]);
+        assert!(!terminal.0 && terminal.1);
+        assert_sampled_ink(terminal.2, 0.0, 1.0, egui::Color32::GREEN);
+        assert!(ctx.input(|i| i.pointer.any_down()));
+        let next = motion_frame(&ctx, key, scope, 0.42, 1, None, egui::Color32::GREEN, vec![]);
+        assert!(!next.0 && !next.1);
+        assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+    }
+
+    #[test]
+    fn mt14_exit_interruption_never_consumes_the_current_key_edge() {
+        let ctx = Context::default();
+        let key = Id::new("mt14-key-edge");
+        let scope = Some(Id::new("owner-visit"));
+        motion_frame(&ctx, key, scope, 0.0, 0, Some((1, 1.0)), egui::Color32::RED, vec![]);
+        let key_event = egui::Event::Key {
+            key: egui::Key::F2, physical_key: Some(egui::Key::F2),
+            pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        let stopped = motion_frame(&ctx, key, scope, 0.04, 1, None, egui::Color32::GREEN, vec![key_event]);
+        assert!(!stopped.0 && !stopped.1);
+        assert_sampled_ink(stopped.2, 0.0, 1.0, egui::Color32::GREEN);
+        assert!(ctx.input(|i| i.key_pressed(egui::Key::F2)));
+        assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+    }
+
+    #[test]
+    fn mt14_repaint_deadline_is_absolute_under_120hz_and_low_rate_sampling() {
+        let clock = Timeline::new(1.0, 1.0, (0.0, 1.0));
+        for hz in [12.0, 120.0] {
+            let mut n = 0;
+            loop {
+                let now = 1.0 + f64::from(n) / hz;
+                let Some(delay) = clock.next_delay(now) else {
+                    assert!(now >= 1.0 + EXIT + ENTER - 1e-12);
+                    break;
+                };
+                assert!(delay.as_secs_f64() <= 0.016 && now <= 1.0 + EXIT + ENTER);
+                n += 1;
+                assert!(n <= 50);
+            }
+        }
+        assert!(clock.next_delay(1.0 + TOTAL).is_none());
+        assert!(clock.next_delay(1.0 + TOTAL + 1e-9).is_none());
+        assert!(clock.next_delay(f64::NAN).is_none());
+        assert!(clock.next_delay(0.99).is_none());
+    }
+
     #[test]
     fn mt14_wrapping_and_pointer() {
         assert_eq!(direction(4, 0, 5, false, true), 1.);
