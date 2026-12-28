@@ -13,6 +13,35 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// STUN servers for our public address (Valve's first, like Steam).
 const STUN_SERVERS: [&str; 3] = ["stun.steampowered.com:3478", "stun.l.google.com:19302", "stun.cloudflare.com:3478"];
 
+/// High-level direct admission, not a transport or handshake permission.
+/// Bind each existing route and queued outbound signal to its authorized
+/// managed app/account/session generation. Every effect checks this again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectRoute {
+    scope: (u32,u64,u64),
+    peer: u64,
+}
+impl DirectRoute {
+    pub(crate) fn admit(me:u64,peer:u64)->Option<Self> {
+        let scope=crate::state::direct_peer_scope(me,peer)?;
+        Self::from_scope(me,peer,scope)
+    }
+    fn from_scope(me:u64,peer:u64,scope:(u32,u64,u64))->Option<Self> {
+        (scope.0!=0 && scope.1==me && me!=0 && scope.2!=0
+            && peer!=0 && peer!=me).then_some(Self{scope,peer})
+    }
+    pub(crate) fn belongs_to(self,me:u64,peer:u64)->bool {
+        self.scope.1==me && self.peer==peer
+    }
+    fn matches_scope(self,observed:Option<(u32,u64,u64)>)->bool {
+        observed==Some(self.scope)
+    }
+    pub(crate) fn permitted(self)->bool {
+        self.matches_scope(crate::state::direct_peer_scope(self.scope.1,self.peer))
+    }
+}
+pub(crate) type PendingSignal=(DirectRoute,Vec<u8>);
+
 pub struct Engine {
     pub sock: Option<Arc<UdpSocket>>,
     host: Vec<SocketAddr>,
@@ -98,8 +127,8 @@ impl Engine {
         true
     }
 
-    pub fn io<'a>(&'a self, out: &'a mut Vec<(u64, Vec<u8>)>) -> EngineIo<'a> {
-        EngineIo { e: self, signals: out }
+    pub(crate) fn io<'a>(&'a self, route:DirectRoute, out: &'a mut Vec<PendingSignal>) -> EngineIo<'a> {
+        EngineIo { e: self, route, signals: out }
     }
 }
 
@@ -107,20 +136,23 @@ impl Engine {
 /// datagrams go out right away, signals are collected and sent afterwards.
 pub struct EngineIo<'a> {
     e: &'a Engine,
-    signals: &'a mut Vec<(u64, Vec<u8>)>,
+    route: DirectRoute,
+    signals: &'a mut Vec<PendingSignal>,
 }
 
 impl Io for EngineIo<'_> {
     fn udp(&mut self, to: SocketAddr, data: &[u8]) {
-        if let Some(s) = &self.e.sock {
+        if self.route.permitted() && let Some(s) = &self.e.sock {
             let _ = s.send_to(data, to);
         }
     }
     fn signal(&mut self, peer: u64, data: Vec<u8>) {
-        self.signals.push((peer, data));
+        if peer==self.route.peer && self.route.permitted() {
+            self.signals.push((self.route,data));
+        }
     }
     fn candidates(&self) -> Vec<Candidate> {
-        self.e.candidates()
+        if self.route.permitted() {self.e.candidates()} else {Vec::new()}
     }
     fn unix_time(&self) -> u64 {
         SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -141,25 +173,50 @@ fn local_ips() -> Vec<std::net::Ipv4Addr> {
 
 // ------------------------------------------------------------- signals
 
-static SIGNALS: OnceLock<Mutex<Sender<(u64, Vec<u8>)>>> = OnceLock::new();
+static SIGNALS: OnceLock<Mutex<Sender<PendingSignal>>> = OnceLock::new();
 
 /// Send rendezvous signals through Aurora, in order, off the caller's thread.
-pub fn send_signals(list: Vec<(u64, Vec<u8>)>) {
+pub(crate) fn send_signals(list: Vec<PendingSignal>) {
     if list.is_empty() {
         return;
     }
     let tx = SIGNALS.get_or_init(|| {
-        let (tx, rx) = channel::<(u64, Vec<u8>)>();
+        let (tx, rx) = channel::<PendingSignal>();
         std::thread::spawn(move || {
-            while let Ok((to, data)) = rx.recv() {
-                let _ = crate::ipc::request(crate::protocol::Request::Rendezvous { to, data });
+            while let Ok((route, data)) = rx.recv() {
+                // The old signal may have waited behind a previous IPC
+                // request. Never disclose its candidates in a new session.
+                if route.permitted() {
+                    let _ = crate::ipc::request(crate::protocol::Request::Rendezvous { to:route.peer, data });
+                }
             }
         });
         Mutex::new(tx)
     });
     let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
     for s in list {
-        let _ = tx.send(s);
+        if s.0.permitted() { let _ = tx.send(s); }
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    #[test]
+    fn w50_direct_route_stamp_requires_exact_owner_peer_and_generation() {
+        let route=DirectRoute::from_scope(11,22,(480,11,9)).unwrap();
+        assert!(route.belongs_to(11,22));
+        assert!(!route.belongs_to(11,23));
+        assert!(!route.belongs_to(12,22));
+        assert!(route.matches_scope(Some((480,11,9))));
+        for stale in [None,Some((481,11,9)),Some((480,12,9)),Some((480,11,10))] {
+            assert!(!route.matches_scope(stale));
+        }
+        for invalid in [(0,11,9),(480,12,9),(480,11,0)] {
+            assert!(DirectRoute::from_scope(11,22,invalid).is_none());
+        }
+        assert!(DirectRoute::from_scope(11,11,(480,11,9)).is_none());
+        assert!(DirectRoute::from_scope(11,0,(480,11,9)).is_none());
     }
 }
 

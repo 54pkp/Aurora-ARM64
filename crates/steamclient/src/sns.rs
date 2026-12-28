@@ -15,7 +15,7 @@
 
 use crate::gns::conn::{Conn as Proto, Io, State as PState, VPORT_MESSAGES};
 use crate::gns::crypto::LocalCert;
-use crate::gns::engine::{self, Engine};
+use crate::gns::engine::{self, DirectRoute, Engine, PendingSignal};
 use crate::gns::msg::Rendezvous;
 use crate::ifaces::{This, copy_out, put, slice};
 use crate::state::Bytes;
@@ -48,6 +48,7 @@ const PROBLEM: i32 = 5;
 // ESteamNetConnectionEnd
 const END_APP: i32 = 1000;
 const END_MISC_GENERIC: i32 = 5001;
+const DIRECT_DENIED: &str = "direct peer connection not permitted; no safe relay route available";
 
 // EResult
 const OK: i32 = 1;
@@ -102,6 +103,8 @@ struct Conn {
     inbox: crate::recv_queue::Queue<Received>,
     sent: i64,
     received: i64,
+    /// Immutable admission of this actual remote direct route.
+    route: Option<DirectRoute>,
     /// Valve's protocol, for a connection to another player.
     proto: Option<Box<Proto>>,
 }
@@ -119,6 +122,7 @@ struct Session {
     received: i64,
     /// Messages per local channel; held back until the session is accepted.
     inbox: HashMap<i32, crate::recv_queue::Queue<Received>>,
+    route: Option<DirectRoute>,
     proto: Option<Box<Proto>>,
 }
 
@@ -145,7 +149,15 @@ pub struct Net {
     pub events: Vec<(i32, Vec<u8>, usize)>,
     engine: Option<Engine>,
     /// Rendezvous signals to send once the lock is released.
-    signals: Vec<(u64, Vec<u8>)>,
+    signals: Vec<PendingSignal>,
+}
+
+/// Bind the policy-selected outer sender to the identity the existing
+/// incoming parser would use. Later known-route signals may omit it.
+fn rendezvous_claim_matches(from:u64,m:&Rendezvous)->bool {
+    let claimed=m.from_identity.as_deref().map(crate::gns::crypto::parse_identity);
+    !claimed.is_some_and(|identity|identity!=Some(from))
+        && (m.connect_request.is_none() || claimed==Some(Some(from)))
 }
 
 fn reliable(flags: i32) -> bool {
@@ -222,6 +234,23 @@ fn session_info(peer: u64, state: i32, reason: i32, debug: &str, p: Option<&Prot
     b.0
 }
 
+impl Conn {
+    fn direct_current(&self)->bool {
+        self.route.is_some_and(DirectRoute::permitted)
+    }
+    fn denied_remote(&self)->bool {
+        self.proto.is_some() && !self.direct_current()
+    }
+    fn reported_state(&self)->i32 {
+        if self.denied_remote() {PROBLEM} else {self.state}
+    }
+}
+impl Session {
+    fn direct_current(&self)->bool {
+        self.route.is_some_and(DirectRoute::permitted)
+    }
+}
+
 impl Net {
     pub fn new(me: u64, with_network: bool) -> Self {
         Net {
@@ -252,18 +281,21 @@ impl Net {
         if let Some(c) = self.conns.get(&h) {
             b.put_bytes(0, &identity(c.peer));
             b.u64(136, c.user_data as u64).u32(144, c.listen);
-            b.i32(176, c.state).i32(180, c.end_reason).str(184, 128, &c.end_debug);
+            let denied=c.denied_remote();
+            let proto=c.proto.as_ref().filter(|_|!denied);
+            let (reason,debug)=if denied {(END_MISC_GENERIC,DIRECT_DENIED)} else {(c.end_reason,c.end_debug.as_str())};
+            b.i32(176, if denied {PROBLEM} else {c.state}).i32(180, reason).str(184, 128, debug);
             let desc = if !c.name.is_empty() {
                 c.name.clone()
-            } else if let Some(p) = &c.proto {
+            } else if let Some(p) = proto {
                 format!("#{} P2P steamid:{} vport {}", p.local_id, c.peer, c.vport)
             } else {
                 format!("#{h} P2P steamid:{} vport {}", c.peer, c.vport)
             };
             b.str(312, 128, &desc);
-            put_addr(&mut b, c.proto.as_ref().and_then(|p| p.remote_addr()));
+            put_addr(&mut b, proto.and_then(|p|p.remote_addr()));
             // Flags: 2 = unauthenticated (peer's cert isn't Valve's), 4 = unencrypted.
-            let flags = match &c.proto {
+            let flags = match proto {
                 Some(p) if p.remote_trusted => 0,
                 Some(_) => 2,
                 None => 2 | 4,
@@ -350,22 +382,29 @@ impl Net {
     }
 
     /// Run a protocol step on connection `h` with the network at hand.
-    fn on_proto(&mut self, h: u32, f: impl FnOnce(&mut Proto, &mut dyn Io)) {
-        let Net { conns, engine, signals, .. } = self;
-        let (Some(c), Some(e)) = (conns.get_mut(&h), engine.as_ref()) else { return };
-        if let Some(p) = c.proto.as_mut() {
-            f(p, &mut e.io(signals));
-        }
+    fn on_proto(&mut self, h: u32, f: impl FnOnce(&mut Proto, &mut dyn Io)) -> bool {
+        let Net { me, conns, engine, signals, .. } = self;
+        let (Some(c), Some(e)) = (conns.get_mut(&h), engine.as_ref()) else { return false };
+        let Some(route)=c.route.filter(|r|r.belongs_to(*me,c.peer)&&r.permitted()) else {return false;};
+        let Some(p)=c.proto.as_mut().filter(|p|p.me==*me&&p.peer==c.peer) else {return false;};
+        f(p, &mut e.io(route,signals));
         self.sync(h);
+        true
     }
 
-    fn on_session(&mut self, peer: u64, f: impl FnOnce(&mut Proto, &mut dyn Io)) {
-        let Net { sessions, engine, signals, .. } = self;
-        let (Some(s), Some(e)) = (sessions.get_mut(&peer), engine.as_ref()) else { return };
-        if let Some(p) = s.proto.as_mut() {
-            f(p, &mut e.io(signals));
-        }
+    fn on_session(&mut self, peer: u64, f: impl FnOnce(&mut Proto, &mut dyn Io)) -> bool {
+        let Net { me, sessions, engine, signals, .. } = self;
+        let (Some(s), Some(e)) = (sessions.get_mut(&peer), engine.as_ref()) else { return false };
+        let Some(route)=s.route.filter(|r|r.belongs_to(*me,peer)&&r.permitted()) else {return false;};
+        let Some(p)=s.proto.as_mut().filter(|p|p.me==*me&&p.peer==peer) else {return false;};
+        f(p, &mut e.io(route,signals));
         self.sync_session(peer);
+        true
+    }
+
+    fn active_direct(&self)->bool {
+        self.conns.values().any(|c|c.proto.as_ref().is_some_and(|p|p.state.active())&&c.direct_current())
+            || self.sessions.values().any(|s|s.proto.as_ref().is_some_and(|p|p.state.active())&&s.direct_current())
     }
 
     // ------------------------------------------------------------ sockets
@@ -377,14 +416,26 @@ impl Net {
     }
 
     pub fn connect(&mut self, peer: u64, vport: i32, callback: usize, cert: Option<Arc<LocalCert>>) -> u32 {
+        self.connect_scoped(peer,vport,callback,cert,DirectRoute::admit(self.me,peer))
+    }
+
+    fn connect_scoped(&mut self, peer:u64,vport:i32,callback:usize,
+        cert:Option<Arc<LocalCert>>,admission:Option<DirectRoute>)->u32 {
         let h = self.handle();
-        if peer == self.me {
+        if peer != 0 && peer == self.me {
             return self.connect_self(h, vport, callback);
         }
+        let Some(route)=admission.filter(|r|r.belongs_to(self.me,peer)&&r.permitted()) else {
+            self.conns.insert(h,Conn{peer,vport,callback,..Default::default()});
+            self.set_state(h,CONNECTING,0,"");
+            self.set_state(h,PROBLEM,END_MISC_GENERIC,DIRECT_DENIED);
+            return h;
+        };
         let now = Instant::now();
-        let proto = cert.map(|c| Box::new(Proto::connect(self.me, peer, vport, vport, c, now)));
+        let proto = cert.filter(|_|self.engine.is_some())
+            .map(|c| Box::new(Proto::connect(self.me, peer, vport, vport, c, now)));
         let has = proto.is_some();
-        self.conns.insert(h, Conn { peer, vport, callback, proto, ..Default::default() });
+        self.conns.insert(h, Conn { peer, vport, callback, proto, route:Some(route), ..Default::default() });
         self.set_state(h, CONNECTING, 0, "");
         if !has || self.engine.is_none() {
             self.set_state(h, PROBLEM, END_MISC_GENERIC, "networking isn't available");
@@ -431,15 +482,16 @@ impl Net {
             self.set_state(other, CONNECTED, 0, "");
             return OK;
         }
+        if !c.direct_current() {return NO_CONNECTION;}
         let now = Instant::now();
         let mut r = OK;
-        self.on_proto(h, |p, io| {
+        if !self.on_proto(h, |p, io| {
             if let Err(e) = p.accept(now) {
                 crate::log!("sns: accept failed: {e}");
                 r = FAIL;
             }
             p.poll(now, io);
-        });
+        }) {return NO_CONNECTION;}
         r
     }
 
@@ -451,8 +503,11 @@ impl Net {
             if let Some(o) = self.conns.get_mut(&c.local) {
                 o.local = 0;
             }
-        } else if let (Some(p), Some(e)) = (c.proto.as_mut(), self.engine.as_ref()) {
-            p.close(reason as u32, debug, &mut e.io(&mut self.signals));
+        } else if let (Some(p), Some(e), Some(route)) =
+            (c.proto.as_mut(), self.engine.as_ref(), c.route.filter(|r|r.belongs_to(self.me,c.peer)&&r.permitted())) {
+            if p.me==self.me && p.peer==c.peer {
+                p.close(reason as u32, debug, &mut e.io(route,&mut self.signals));
+            }
         }
         true
     }
@@ -496,6 +551,7 @@ impl Net {
             self.deliver(to, data.to_vec());
             return (OK, n);
         }
+        if !c.direct_current() {return (NO_CONNECTION,0);}
         let Some(p) = c.proto.as_mut() else { return (INVALID_STATE, 0) };
         match p.send(data, reliable(flags)) {
             Ok(n) => {
@@ -520,6 +576,7 @@ impl Net {
 
     pub fn receive(&mut self, h: u32, max: usize) -> Option<Vec<Received>> {
         let c = self.conns.get_mut(&h)?;
+        if c.denied_remote() {return Some(Vec::new());}
         let n = c.inbox.len().min(max);
         Some(c.inbox.drain(..n).collect())
     }
@@ -528,9 +585,11 @@ impl Net {
         self.groups.get(&g)?;
         let mut out = Vec::new();
         while out.len() < max {
-            let next = self.conns.iter().filter(|(_, c)| c.poll_group == g).filter_map(|(h, c)| c.inbox.front().map(|m| (m.arrival, *h))).min();
+            let next = self.conns.iter().filter(|(_, c)| c.poll_group == g && !c.denied_remote()).filter_map(|(h, c)| c.inbox.front().map(|m| (m.arrival, *h))).min();
             let Some((_, h)) = next else { break };
-            out.extend(self.conns.get_mut(&h).and_then(|c| c.inbox.pop_front()));
+            let Some(c)=self.conns.get_mut(&h) else {break;};
+            if c.denied_remote() {break;}
+            out.extend(c.inbox.pop_front());
         }
         Some(out)
     }
@@ -558,6 +617,11 @@ impl Net {
     // ----------------------------------------------------------- messages
 
     pub fn send_to_user(&mut self, peer: u64, data: &[u8], flags: i32, channel: i32, cert: Option<Arc<LocalCert>>) -> i32 {
+        self.send_to_user_scoped(peer,data,flags,channel,cert,DirectRoute::admit(self.me,peer))
+    }
+
+    fn send_to_user_scoped(&mut self,peer:u64,data:&[u8],flags:i32,channel:i32,
+        cert:Option<Arc<LocalCert>>,admission:Option<DirectRoute>)->i32 {
         if peer == 0 {
             return INVALID_PARAM;
         }
@@ -576,9 +640,19 @@ impl Net {
             if !s.inbox.entry(channel).or_default().push(peer, m.data.capacity(), m) { return LIMIT_EXCEEDED; }
             return OK;
         }
+        let Some(route)=admission.filter(|r|r.belongs_to(self.me,peer)&&r.permitted()) else {
+            return NO_CONNECTION;
+        };
+        if self.engine.is_none() {return NO_CONNECTION;}
         let now = Instant::now();
         let me = self.me;
+        // A new explicit send can establish a new current-scope session,
+        // never replay pending data or inherited acceptance from an old one.
+        if self.sessions.get(&peer).is_some_and(|s|s.route!=Some(route)) {
+            self.sessions.remove(&peer);
+        }
         let s = self.sessions.entry(peer).or_default();
+        s.route=Some(route);
         let alive = s.proto.as_ref().is_some_and(|p| p.state.active());
         if !alive {
             if s.failed && flags & SEND_AUTO_RESTART == 0 {
@@ -606,24 +680,35 @@ impl Net {
 
     pub fn accept_session(&mut self, peer: u64) -> bool {
         let Some(s) = self.sessions.get_mut(&peer) else { return false };
+        if peer != self.me && !s.direct_current() {return false;}
+        let previous=s.accepted;
         s.accepted = true;
         let now = Instant::now();
         let pending = s.proto.as_ref().is_some_and(|p| !p.client && p.state == PState::Connecting);
         if pending {
-            self.on_session(peer, |p, io| {
-                if let Err(e) = p.accept(now) {
-                    crate::log!("sns: accept session failed: {e}");
+            let mut accepted=false;
+            let ran=self.on_session(peer, |p, io| {
+                match p.accept(now) {
+                    Ok(())=>accepted=true,
+                    Err(e)=>crate::log!("sns: accept session failed: {e}"),
                 }
-                p.poll(now, io);
+                if accepted {p.poll(now, io);}
             });
+            if !ran || !accepted {
+                if let Some(s)=self.sessions.get_mut(&peer) {s.accepted=previous;}
+                return false;
+            }
         }
         true
     }
 
     pub fn close_session(&mut self, peer: u64) -> bool {
         let Some(mut s) = self.sessions.remove(&peer) else { return false };
-        if let (Some(p), Some(e)) = (s.proto.as_mut(), self.engine.as_ref()) {
-            p.close(END_APP as u32, "session closed", &mut e.io(&mut self.signals));
+        if let (Some(p), Some(e), Some(route)) =
+            (s.proto.as_mut(), self.engine.as_ref(), s.route.filter(|r|r.belongs_to(self.me,peer)&&r.permitted())) {
+            if p.me==self.me && p.peer==peer {
+                p.close(END_APP as u32, "session closed", &mut e.io(route,&mut self.signals));
+            }
         }
         true
     }
@@ -635,10 +720,12 @@ impl Net {
     pub fn receive_channel(&mut self, channel: i32, max: usize) -> Vec<Received> {
         let mut out = Vec::new();
         while out.len() < max {
-            let next = self.sessions.iter().filter(|(_, s)| s.accepted)
+            let next = self.sessions.iter().filter(|(peer, s)| s.accepted && (**peer==self.me || s.direct_current()))
                 .filter_map(|(&peer, s)| Some((s.inbox.get(&channel)?.front()?.arrival, peer))).min();
             let Some((_, peer)) = next else { break };
-            let inbox = &mut self.sessions.get_mut(&peer).unwrap().inbox;
+            let s=self.sessions.get_mut(&peer).unwrap();
+            if peer!=self.me && !s.direct_current() {break;}
+            let inbox=&mut s.inbox;
             let queue = inbox.get_mut(&channel).unwrap();
             out.push(queue.pop_front().unwrap());
             if queue.is_empty() { inbox.remove(&channel); }
@@ -652,6 +739,7 @@ impl Net {
             None => NONE,
             Some(s) if s.failed => PROBLEM,
             Some(_) if peer == self.me => CONNECTED,
+            Some(s) if !s.direct_current()=>PROBLEM,
             Some(s) => s.proto.as_ref().map(|p| app_state(p.state)).unwrap_or(NONE),
         }
     }
@@ -659,7 +747,9 @@ impl Net {
     // ------------------------------------------------------------ network
 
     /// A rendezvous signal from another player.
-    pub fn on_signal(&mut self, from: u64, m: &Rendezvous, cert: Option<Arc<LocalCert>>) {
+    fn on_signal(&mut self, from:u64,m:&Rendezvous,cert:Option<Arc<LocalCert>>,route:DirectRoute) {
+        if !route.belongs_to(self.me,from) || !route.permitted() {return;}
+        if !rendezvous_claim_matches(from,m) {return;}
         let now = Instant::now();
         let id_to = m.to_connection_id();
         let id_from = m.from_connection_id();
@@ -684,7 +774,12 @@ impl Net {
         let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let vport = m.connect_request.as_ref().and_then(|r| r.to_virtual_port).map(|v| v as i32).unwrap_or(-1);
         if vport == VPORT_MESSAGES {
+            // No old-generation acceptance, proto or inbox can be reused.
+            if self.sessions.get(&from).is_some_and(|s|s.route!=Some(route)) {
+                self.sessions.remove(&from);
+            }
             let s = self.sessions.entry(from).or_default();
+            s.route=Some(route);
             if let Some(p) = s.proto.as_mut().filter(|p| p.state.active()) {
                 // Both sides started a session at once: one becomes the server.
                 if p.client && p.state == PState::Connecting && p.symmetric_should_accept(m) {
@@ -723,7 +818,7 @@ impl Net {
         match Proto::incoming(self.me, m, cert, now, unix) {
             Ok(p) => {
                 let h = self.handle();
-                self.conns.insert(h, Conn { peer: from, vport, listen: lh, callback: lcb, proto: Some(Box::new(p)), ..Default::default() });
+                self.conns.insert(h, Conn { peer: from, vport, listen: lh, callback: lcb, proto: Some(Box::new(p)), route:Some(route), ..Default::default() });
                 self.set_state(h, CONNECTING, 0, "");
                 self.on_proto(h, |p, io| p.on_signal(m, now, io));
             }
@@ -733,6 +828,7 @@ impl Net {
 
     /// A UDP datagram on our ICE socket.
     pub fn on_udp(&mut self, d: &[u8], from: SocketAddr) {
+        if !self.active_direct() {return;}
         let now = Instant::now();
         if let Some(m) = crate::gns::ice::Stun::parse(d) {
             if self.engine.as_mut().is_some_and(|e| e.on_stun(&m)) {
@@ -762,7 +858,9 @@ impl Net {
     /// Timers for every connection.
     pub fn tick(&mut self) {
         let now = Instant::now();
-        if let Some(e) = self.engine.as_mut() {
+        // Candidate discovery is unnecessary when every direct route is
+        // disallowed or still unproved. No safe SDR backend exists here.
+        if self.active_direct() && let Some(e) = self.engine.as_mut() {
             e.poll_stun(now);
         }
         let hs: Vec<u32> = self.conns.iter().filter(|(_, c)| c.proto.is_some()).map(|(h, _)| *h).collect();
@@ -805,11 +903,11 @@ impl Net {
     }
 
     fn ping(&self, h: u32) -> i32 {
-        self.conns.get(&h).and_then(|c| c.proto.as_ref()).map(|p| p.ping_ms()).unwrap_or(0)
+        self.conns.get(&h).filter(|c|c.direct_current()).and_then(|c| c.proto.as_ref()).map(|p| p.ping_ms()).unwrap_or(0)
     }
 
     fn pending(&self, h: u32) -> usize {
-        self.conns.get(&h).and_then(|c| c.proto.as_ref()).map(|p| p.snp.pending_bytes).unwrap_or(0)
+        self.conns.get(&h).filter(|c|c.direct_current()).and_then(|c| c.proto.as_ref()).map(|p| p.snp.pending_bytes).unwrap_or(0)
     }
 }
 
@@ -921,12 +1019,15 @@ fn my_cert() -> Arc<LocalCert> {
 
 /// A SteamNetworkingSockets rendezvous from another player (through Steam).
 pub fn rendezvous(from: u64, data: &[u8]) {
+    // Reject before parsing an unpermitted peer's direct-address data.
+    let me=net().me;
+    let Some(route)=DirectRoute::admit(me,from) else {return;};
     let Some(m) = crate::gns::msg::decode::<Rendezvous>(data) else {
         crate::log!("sns: unreadable rendezvous from {from}");
         return;
     };
-    let cert = if m.connect_request.is_some() && m.to_connection_id.is_none() { Some(my_cert()) } else { None };
-    with(|n| n.on_signal(from, &m, cert));
+    let cert = if m.connect_request.is_some() && m.to_connection_id.is_none() && route.permitted() { Some(my_cert()) } else { None };
+    with(|n| n.on_signal(from, &m, cert, route));
 }
 
 thread_local! {
@@ -1138,12 +1239,13 @@ extern "C" fn s_listen_p2p(_t: This, vport: i32, n: i32, options: *const u8) -> 
 
 extern "C" fn s_connect_p2p(_t: This, who: *const u8, vport: i32, n: i32, options: *const u8) -> u32 {
     let peer = steam_id_of(who);
-    crate::log!("sns: connect to {peer} port {vport}");
     if peer == 0 {
         return with(|net| net.connect_unsupported(option_callback(n, options), "only Steam ID identities are supported"));
     }
-    let cert = my_cert();
-    with(|net| net.connect(peer, vport, option_callback(n, options), Some(cert)))
+    let me=net().me;
+    let route=DirectRoute::admit(me,peer);
+    let cert=route.filter(|r|r.permitted()).map(|_|my_cert());
+    with(|net| net.connect_scoped(peer,vport,option_callback(n,options),cert,route))
 }
 
 extern "C" fn s_accept(_t: This, h: u32) -> i32 {
@@ -1205,7 +1307,11 @@ extern "C" fn s_send_messages(_t: This, count: i32, msgs: *const *mut Message, r
 }
 
 extern "C" fn s_flush(_t: This, h: u32) -> i32 {
-    if net().conns.contains_key(&h) { OK } else { INVALID_PARAM }
+    match net().conns.get(&h) {
+        Some(c) if c.denied_remote() || c.end_debug==DIRECT_DENIED=>NO_CONNECTION,
+        Some(_)=>OK,
+        None=>INVALID_PARAM,
+    }
 }
 
 extern "C" fn s_receive(_t: This, h: u32, out: *mut *mut Message, max: i32) -> i32 {
@@ -1246,7 +1352,7 @@ extern "C" fn s_status(_t: This, h: u32, out: *mut u8) -> i32 {
     // 0 for a bad handle: false for GetQuickConnectionStatus, not OK for
     // GetConnectionRealTimeStatus.
     let Some(c) = n.conns.get(&h) else { return 0 };
-    let status = realtime(c.state, n.ping(h), n.pending(h));
+    let status = realtime(c.reported_state(), n.ping(h), n.pending(h));
     if !out.is_null() {
         unsafe { std::ptr::copy_nonoverlapping(status.as_ptr(), out, REALTIME_STATUS) };
     }
@@ -1258,9 +1364,9 @@ extern "C" fn s_status(_t: This, h: u32, out: *mut u8) -> i32 {
 extern "C" fn s_detailed(_t: This, h: u32, buf: *mut c_char, len: i32) -> i32 {
     let n = net();
     let Some(c) = n.conns.get(&h) else { return -1 };
-    let route = c.proto.as_ref().and_then(|p| p.remote_addr()).map(|a| a.to_string()).unwrap_or_else(|| "none".into());
+    let route = c.proto.as_ref().filter(|_|c.direct_current()).and_then(|p| p.remote_addr()).map(|a| a.to_string()).unwrap_or_else(|| "none".into());
     let text = format!("Aurora P2P to {} (state {}, ping {} ms, route {route})
-", c.peer, c.state, n.ping(h));
+", c.peer, c.reported_state(), n.ping(h));
     if buf.is_null() || (len as usize) < text.len() + 1 {
         return text.len() as i32 + 1;
     }
@@ -1338,9 +1444,14 @@ extern "C" fn s_run_callbacks(_t: This) {
 
 extern "C" fn m_send(_t: This, who: *const u8, data: *const u8, len: u32, flags: i32, channel: i32) -> i32 {
     let peer = steam_id_of(who);
-    let data = slice(data, len as usize).to_vec();
-    let cert = (peer != 0).then(my_cert);
-    with(|n| n.send_to_user(peer, &data, flags, channel, cert))
+    if peer==0 {return INVALID_PARAM;}
+    if len as usize>MAX_MESSAGE {return LIMIT_EXCEEDED;}
+    let me=net().me;
+    let route=DirectRoute::admit(me,peer);
+    if peer!=me && route.is_none() {return NO_CONNECTION;}
+    let cert=route.filter(|r|r.permitted()).map(|_|my_cert());
+    let data=slice(data,len as usize).to_vec();
+    with(|n|n.send_to_user_scoped(peer,&data,flags,channel,cert,route))
 }
 
 extern "C" fn m_receive(_t: This, channel: i32, out: *mut *mut Message, max: i32) -> i32 {
@@ -1352,11 +1463,11 @@ extern "C" fn m_receive(_t: This, channel: i32, out: *mut *mut Message, max: i32
 }
 
 extern "C" fn m_accept(_t: This, who: *const u8) -> bool {
-    net().accept_session(steam_id_of(who))
+    with(|n|n.accept_session(steam_id_of(who)))
 }
 
 extern "C" fn m_close(_t: This, who: *const u8) -> bool {
-    net().close_session(steam_id_of(who))
+    with(|n|n.close_session(steam_id_of(who)))
 }
 
 extern "C" fn m_close_channel(_t: This, who: *const u8, channel: i32) -> bool {
@@ -1367,7 +1478,7 @@ extern "C" fn m_info(_t: This, who: *const u8, info: *mut u8, status: *mut u8) -
     let peer = steam_id_of(who);
     let n = net();
     let state = n.session_state(peer);
-    let p = n.sessions.get(&peer).and_then(|s| s.proto.as_deref());
+    let p = n.sessions.get(&peer).filter(|s|state!=PROBLEM&&s.direct_current()).and_then(|s| s.proto.as_deref());
     if !info.is_null() {
         let (r, d) = p.map(|p| (p.end_reason as i32, p.end_debug.clone())).unwrap_or_default();
         let b = session_info(peer, state, r, &d, p);
@@ -1496,6 +1607,40 @@ mod tests {
         let r = n.connect(5, 1, 0, Some(Arc::new(LocalCert::unsigned(LocalCert::new_key(), me, 480))));
         assert_eq!(states(&mut n).last().unwrap().1, PROBLEM);
         assert!(n.conns.contains_key(&r));
+    }
+
+    #[test]
+    fn w50_rendezvous_privacy_scope_cannot_switch_claimed_peer() {
+        let mut m=Rendezvous::default();
+        // No transport, address, certificate or real session in this fixture.
+        assert!(rendezvous_claim_matches(22,&m));
+        m.connect_request=Some(crate::gns::msg::ConnectRequest::default());
+        assert!(!rendezvous_claim_matches(22,&m));
+        m.from_identity=Some(crate::gns::crypto::identity_string(22));
+        assert!(rendezvous_claim_matches(22,&m));
+        m.from_identity=Some(crate::gns::crypto::identity_string(23));
+        assert!(!rendezvous_claim_matches(22,&m));
+        m.connect_request=None;
+        assert!(!rendezvous_claim_matches(22,&m));
+    }
+
+    #[test]
+    fn w50_direct_denied_keeps_local_pair_and_rejects_remote_without_protocol() {
+        // An unmanaged synthetic owner can never obtain direct admission.
+        // No socket, certificate, peer address or global fixture mutation.
+        let mut n=Net::new(0,false);
+        let peer=22;
+        let h=n.connect(peer,7,0,None);
+        assert_eq!(n.conns[&h].state,PROBLEM);
+        assert_eq!(n.conns[&h].end_debug,DIRECT_DENIED);
+        assert!(n.conns[&h].proto.is_none()&&n.conns[&h].route.is_none());
+        assert_eq!(n.send(h,b"no direct",0),(NO_CONNECTION,0));
+        assert_eq!(n.send_to_user(peer,b"no direct",0,1,None),NO_CONNECTION);
+        assert!(!n.accept_session(peer));
+        assert!(n.signals.is_empty());
+        let (a,b)=n.pair();
+        assert_eq!(n.send(a,b"local",0).0,OK);
+        assert_eq!(n.receive(b,1).unwrap()[0].data,b"local");
     }
 
     #[test]
