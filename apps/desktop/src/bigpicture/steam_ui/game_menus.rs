@@ -8578,6 +8578,11 @@ mod tests {
         app.prefs.cloud = true;
         app.state.phase = client::state::Phase::LoggedIn;
         app.state.steam_id = 42;
+        if cloud_only {
+            // The native Properties path requires a live login epoch to bind
+            // cloud actions to the real fixture copy.
+            app.state.launch_epoch = 1;
+        }
         app.state.account = "properties-fixture".into();
         app.state.link = client::Link::Online;
         app.local.steam_root = profile.path().to_owned();
@@ -8979,8 +8984,21 @@ mod tests {
             let overlay = Id::unique(("bp-manage-overlay", id));
             let language = Id::unique(("bp-manage-language", id));
             let cloud = Id::unique(("bp-manage-cloud-toggle", id));
-            let refresh = Id::unique(("bp-manage-cloud-check", id));
-            let sync = Id::unique(("bp-manage-cloud-sync", id));
+            let legacy_refresh = Id::unique(("bp-manage-cloud-check", id));
+            let legacy_sync = Id::unique(("bp-manage-cloud-sync", id));
+            let selection = &self.bp.manage.cloud_selection;
+            if client::STANDALONE_ARM {
+                let source = selection.source().expect("native fixture must bind its installed copy");
+                assert_eq!(source.app_id(), id);
+                assert_eq!(source.install_dir(), self.app.local.games[0].install_dir.as_path());
+            }
+            let scope = selection.touch_scope(client::STANDALONE_ARM, None);
+            let refresh = manage::cloud_properties_row_id("bp-manage-cloud-check", id, scope);
+            let sync = manage::cloud_properties_row_id("bp-manage-cloud-sync", id, scope);
+            if client::STANDALONE_ARM {
+                assert_ne!(refresh, legacy_refresh);
+                assert_ne!(sync, legacy_sync);
+            }
             self.w105_assert_row(overlay, t!("Enable the Steam Overlay while in-game"));
             // Real picker is available even before expanding; the native cloud actions are not.
             assert!(self.bp.focus.exists(language), "compact General must register its language selector");
@@ -8999,6 +9017,10 @@ mod tests {
                 let compact = self.frame(Some(Dir::Down), false, 0);
                 if row == refresh || row == sync {
                     assert!(!compact, "Down from Cloud must reveal the real expanded form");
+                    if client::STANDALONE_ARM {
+                        assert!(!self.bp.focus.exists(legacy_refresh));
+                        assert!(!self.bp.focus.exists(legacy_sync));
+                    }
                     self.w105_assert_row(row, label);
                     if row == refresh {
                         assert!(!self.frame(None, false, 0));
