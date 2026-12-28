@@ -175,7 +175,13 @@ fn project_readback<'a>(
             (!ip.is_unspecified()).then_some(text)
         }).take(8).collect();
     RootWifiReadout {
-        link: if link == Wifi::Connected && unsettled { Wifi::Unknown } else { link },
+        // A BUSY or temporarily unavailable producer cannot affirm that an
+        // earlier disconnected sample still describes the current interface.
+        link: if unsettled && matches!(link, Wifi::Connected | Wifi::Disconnected) {
+            Wifi::Unknown
+        } else {
+            link
+        },
         ssid,
         ipv4: details.and_then(|data| ipv4(&data.ip4_address, true)),
         gateway: details.and_then(|data| ipv4(&data.gateway, false)),
@@ -290,6 +296,25 @@ mod tests {
         assert_eq!(projected.link, Wifi::Connected);
         let unknown = i18n::t!("Unknown");
         assert_eq!(projected.detail_value(), format!("Guest Air · IP {unknown} · GW {unknown} · DNS {unknown}"));
+    }
+
+    #[test]
+    fn w38_unsettled_projection_does_not_publish_previous_disconnection_or_route() {
+        let receipt = WifiNetworkDetails {
+            detail: worker(),
+            proxy: HttpProxyState::Automatic,
+        };
+        for link in [Wifi::Connected, Wifi::Disconnected, Wifi::Unavailable] {
+            let projection = project_scoped(link, Some("Old broadcast"), true, Some(&receipt));
+            let expected = if link == Wifi::Unavailable { link } else { Wifi::Unknown };
+            assert_eq!(projection.link, expected);
+            assert_eq!((projection.ssid, projection.ipv4, projection.gateway), (None, None, None));
+            assert!(projection.dns.is_empty());
+            assert_eq!(projection.proxy_mode, Some(HttpProxyState::Unknown));
+        }
+        let projection = project_scoped(Wifi::Disconnected, None, false, Some(&receipt));
+        assert_eq!(projection.link, Wifi::Disconnected);
+        assert!(projection.dns.is_empty());
     }
 
     #[test]

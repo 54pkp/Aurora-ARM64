@@ -120,7 +120,7 @@ fn evict_sized_entries(
             _ => None,
         })
         .collect();
-    oldest_ready.sort_unstable_by_key(|(at, _, _)| *at);
+    oldest_ready.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
     for (_, bytes, k) in oldest_ready {
         if ready_bytes <= target_bytes && ready_count <= target_entries {
             break;
@@ -315,7 +315,43 @@ enum DecodeOutcome {
     Retry,
     Retired,
 }
-fn decode_request(request: &DecodeRequest, resizer: &mut fast_image_resize::Resizer) -> DecodeOutcome {
+fn live_decode_demand(
+    entries: &mut HashMap<String, Entry>,
+    uri: &str,
+    request: &Arc<DecodeRequest>,
+    now: Instant,
+) -> Option<Instant> {
+    let Entry::Pending { job: active, last_demand, .. } = entries.get(uri)? else {
+        return None;
+    };
+    if !Arc::ptr_eq(active, request) {
+        return None; // An older queued job must never remove a replacement.
+    }
+    let last_demand = *last_demand;
+    if now.saturating_duration_since(last_demand) >= IDLE_PENDING {
+        entries.remove(uri);
+        return None;
+    }
+    Some(last_demand)
+}
+
+fn decoded_entry(
+    result: Result<ColorImage, String>, last_demand: Instant, now: Instant,
+) -> Entry {
+    match result {
+        Ok(image) if rgba_ready_bytes(&image) <= MAX_READY_BYTES
+            && image.size.iter().all(|&side| side <= MAX_READY_SIDE as usize) =>
+            Entry::Ready(Arc::new(image), last_demand),
+        Ok(_) => Entry::Failed("image exceeds Ready budget".into(), now),
+        Err(e) => Entry::Failed(e, now),
+    }
+}
+
+fn decode_request(
+    request: &DecodeRequest,
+    resizer: &mut fast_image_resize::Resizer,
+    still_wanted: impl FnOnce() -> bool,
+) -> DecodeOutcome {
     if !crate::local_art::is_registered_uri(&request.source) {
         return DecodeOutcome::Retired;
     }
@@ -326,6 +362,11 @@ fn decode_request(request: &DecodeRequest, resizer: &mut fast_image_resize::Resi
             result.err().unwrap_or_else(|| "image exceeds decode budget".into()),
         )),
     };
+    // A demand can retire even while parsing the header. Do not grow the
+    // reserve or start the full decoder for that abandoned generation.
+    if !still_wanted() {
+        return DecodeOutcome::Retired;
+    }
     if !request.reservation.lock().unwrap().grow_to(cost) {
         return DecodeOutcome::Retry;
     }
@@ -346,23 +387,23 @@ fn worker(rx: &Mutex<Receiver<Job>>, entries: &Mutex<HashMap<String, Entry>>, so
     loop {
         let Ok(job) = rx.lock().unwrap().recv() else { return };
         let Some(request) = job.request.upgrade() else { continue };
-        if !matches!(entries.lock().unwrap().get(&job.uri),
-            Some(Entry::Pending { job: active, .. }) if Arc::ptr_eq(active, &request)) { continue; }
-        let result = decode_request(&request, &mut resizer);
-        let is_anim = is_animated_image(&request.bytes);
+        let live = || live_decode_demand(
+            &mut entries.lock().unwrap(), &job.uri, &request, Instant::now(),
+        ).is_some();
+        if !live() {
+            continue;
+        }
+        let result = decode_request(&request, &mut resizer, live);
         let mut map = entries.lock().unwrap();
-        // Check both the sized demand and the registered source after decoding.
-        let Some(Entry::Pending { job: active, waiters, last_demand }) = map.get_mut(&job.uri) else { continue };
-        if !Arc::ptr_eq(active, &request) {
+        let now = Instant::now();
+        // Check the same demand again before publishing. A running decoder
+        // still owns its reservation until its allocations are dropped.
+        let Some(last_demand) = live_decode_demand(&mut map, &job.uri, &request, now) else {
             continue;
-        }
-        if last_demand.elapsed() >= IDLE_PENDING {
-            map.remove(&job.uri);
-            continue;
-        }
+        };
+        let Some(Entry::Pending { waiters, .. }) = map.get_mut(&job.uri) else { continue };
         let mut waiters = std::mem::take(waiters);
         waiters.retain(|wake| !wake.same(&job.origin));
-        let now = Instant::now();
         if !crate::local_art::is_registered_uri(&request.source) || matches!(&result, DecodeOutcome::Retired) {
             map.remove(&job.uri);
             drop(map);
@@ -387,19 +428,17 @@ fn worker(rx: &Mutex<Receiver<Job>>, entries: &Mutex<HashMap<String, Entry>>, so
             }
             DecodeOutcome::Retired => unreachable!("retired sizes were removed above"),
         };
-        let keep = job.uri.clone();
-        map.insert(job.uri, match result {
-            Ok(image) if rgba_ready_bytes(&image) <= MAX_READY_BYTES
-                && image.size.iter().all(|&side| side <= MAX_READY_SIDE as usize) =>
-                Entry::Ready(Arc::new(image), now),
-            Ok(_) => Entry::Failed("image exceeds Ready budget".into(), now),
-            Err(e) => Entry::Failed(e, now),
-        });
-        evict_sized_entries(&mut map, Some(&keep), now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
+        let entry = decoded_entry(result, last_demand, now);
+        // Ready priority comes from demand, not from whichever decoder
+        // happened to finish last. Do not exempt the just-finished bitmap:
+        // it may be from the previous scale or the card the user left.
+        let keep = matches!(&entry, Entry::Failed(..)).then(|| job.uri.clone());
+        map.insert(job.uri, entry);
+        evict_sized_entries(&mut map, keep.as_deref(), now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
         drop(map);
         // Leave intentional animated-image fallback intact. Never turn a disk
         // miss, expired registration, or capacity retry into a full-size decode.
-        if !is_anim {
+        if !is_animated_image(&request.bytes) {
             for loader in job.origin.ctx.loaders().bytes.lock().iter() {
                 loader.forget(&request.source);
             }
@@ -826,6 +865,54 @@ mod tests {
     }
 
     #[test]
+    fn w40_expired_decode_does_not_charge_or_retire_the_replacement() {
+        let at = Instant::now();
+        let meter = Arc::new(Mutex::new(LimitsUsed::default()));
+        let make_request = || Arc::new(DecodeRequest {
+            reservation: Mutex::new(Reservation::acquire(&meter, 16).unwrap()),
+            source: String::new(), bytes: egui::load::Bytes::Static(&[]),
+            cover: false, blur: Blur::None, w: 1, h: 1,
+        });
+        let stale = make_request();
+        let replacement = make_request();
+        let mut entries = HashMap::from([("A@1.5".into(), Entry::Pending {
+            job: Arc::clone(&stale), waiters: Vec::new(), last_demand: at,
+        })]);
+        let now = at + IDLE_PENDING;
+        assert_eq!(live_decode_demand(&mut entries, "A@1.5", &stale, now), None);
+        assert!(entries.is_empty());
+        drop(stale);
+        assert_eq!(meter.lock().unwrap().bytes, 16);
+        entries.insert("A@1.5".into(), Entry::Pending {
+            job: Arc::clone(&replacement), waiters: Vec::new(), last_demand: now,
+        });
+        let obsolete = make_request();
+        assert_eq!(live_decode_demand(&mut entries, "A@1.5", &obsolete, now), None);
+        assert_eq!(live_decode_demand(&mut entries, "A@1.5", &replacement, now), Some(now));
+        drop(obsolete);
+        entries.clear();
+        drop(replacement);
+        let used = meter.lock().unwrap();
+        assert_eq!((used.jobs, used.bytes), (0, 0));
+    }
+
+    #[test]
+    fn w40_late_thumb_at_previous_scale_loses_to_reversed_current_demand() {
+        let start = Instant::now();
+        let back = start + Duration::from_millis(50);
+        let late = back + Duration::from_millis(10);
+        let pixels = || Ok(ColorImage::filled([1, 1], egui::Color32::WHITE));
+        let mut map = HashMap::from([
+            ("A@1.5".into(), decoded_entry(pixels(), back, back)),
+            ("B@1.0".into(), decoded_entry(pixels(), start, late)),
+            ("A@1.0".into(), decoded_entry(pixels(), start, start)),
+        ]);
+        evict_sized_entries(&mut map, None, late, 1024, 2, MAX_FAILED_ENTRIES);
+        assert!(map.contains_key("A@1.5"));
+        assert!(!map.contains_key("B@1.0"));
+    }
+
+    #[test]
     fn ui_w14_retry_same_source_gate_with_120hz_polls() {
         let now = Instant::now();
         let mut retry = SourceRetry::default();
@@ -847,9 +934,9 @@ mod tests {
             source: "fixture".into(), bytes: body, cover: false, blur: Blur::None, w: 16, h: 24,
         };
         let mut resizer = fast_image_resize::Resizer::new();
-        assert!(matches!(decode_request(&work, &mut resizer), DecodeOutcome::Retry));
+        assert!(matches!(decode_request(&work, &mut resizer, || true), DecodeOutcome::Retry));
         drop(hold);
-        assert!(matches!(decode_request(&work, &mut resizer),
+        assert!(matches!(decode_request(&work, &mut resizer, || true),
             DecodeOutcome::Image(Ok(image)) if image.size == [16, 24]));
     }
 
@@ -862,7 +949,7 @@ mod tests {
             bytes: egui::load::Bytes::Static(b"not an image"), cover: false, blur: Blur::None, w: 16, h: 24,
         };
         let mut resizer = fast_image_resize::Resizer::new();
-        assert!(matches!(decode_request(&work, &mut resizer), DecodeOutcome::Retired));
+        assert!(matches!(decode_request(&work, &mut resizer, || true), DecodeOutcome::Retired));
         assert_eq!(meter.lock().unwrap().bytes, 0);
     }
 
