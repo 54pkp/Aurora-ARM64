@@ -4877,7 +4877,7 @@ fn w40_native_news_preserves_long_tail_styled_runs_and_visible_actions() {
         let end = start + url.len();
         let mut covered = 0;
         for section in &para.sections {
-            let range = &section.byte_range;
+            let range = section.byte_range.start.0..section.byte_range.end.0;
             if range.start < end && start < range.end {
                 assert!(range.start >= start && range.end <= end);
                 assert_eq!(section.format.font_id, w::font_semibold(21.0 * scale));
