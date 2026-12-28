@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime};
 
-use client::family::{FamilyGuardScope, copy_occupancy, family_guard_scope, status_matches_viewer, viewer};
+use client::family::{FamilyGuardScope, copy_occupancy_with_lifetime, family_guard_scope, status_matches_viewer, viewer};
 use client::{Event, State};
 use model::{AppId, Family, FamilyRole, FamilyStatus, PersonaState, SharedApp, SteamId};
 
@@ -44,7 +44,7 @@ enum Snapshot {
     Family {
         id: u64,
         name: String,
-        roles: Vec<(SteamId, FamilyRole)>,
+        roles: Vec<(SteamId, FamilyRole, u64)>,
         // Names/presence are presentation evidence, never membership authority.
         // Limit storage to this verified roster and this fresh receipt.
         personas: BTreeMap<SteamId, MemberPresentation>,
@@ -158,7 +158,7 @@ impl FamilyReadout {
             if self.current(state, now).is_some()
                 && let Some(Receipt { snapshot: Snapshot::Family { roles, personas, .. }, .. }) = &mut self.receipt
             {
-                for persona in list.iter().filter(|p| roles.iter().any(|(id, _)| *id == p.steam_id)) {
+                for persona in list.iter().filter(|p| roles.iter().any(|(id, _, _)| *id == p.steam_id)) {
                     personas.insert(persona.steam_id, MemberPresentation::observed(persona, now));
                 }
             }
@@ -182,7 +182,7 @@ impl FamilyReadout {
     pub(super) fn rows(&mut self, ctx: &egui::Context, state: &State, now: FamilyReceiptStamp) -> Vec<Row> {
         let occupancy_state = self.receipt.as_ref().and_then(|receipt| receipt.occupancy_scope.as_ref())
             .filter(|scope| family_guard_scope(state).as_ref() == Some(*scope))
-            .map(|_| state);
+            .map(|_| (state, ctx));
         if let Some((snapshot, until_stale)) = self.current(state, now) {
             ctx.request_repaint_after(until_stale);
             return snapshot.rows_at(now, occupancy_state);
@@ -250,9 +250,9 @@ impl Snapshot {
         let Some(group) = &status.family else { return Some(Self::NoFamily { incoming }); };
         let seen: BTreeSet<_> = group.members.iter().map(|m| m.steam_id).collect();
         // Keep IDs only inside this account-scoped receipt to reject same-group
-        // membership/role changes. Never use them in public row labels or keys.
-        let mut roles: Vec<_> = group.members.iter().map(|m| (m.steam_id, m.role)).collect();
-        roles.sort_by_key(|&(member, _)| member != me);
+        // membership/role/rejoin changes. Never use them in public row labels or keys.
+        let mut roles: Vec<_> = group.members.iter().map(|m| (m.steam_id, m.role, m.joined)).collect();
+        roles.sort_by_key(|&(member, _, _)| member != me);
         Some(Self::Family {
             id: group.id,
             name: caption(&group.name),
@@ -271,17 +271,17 @@ impl Snapshot {
     }
 
     // A same-group reply can revoke a member or change the viewer's role.
-    // Compare actual member IDs/roles, not names, counts, or the group ID alone.
+    // Compare the actual membership incarnation too, not names, counts, or group ID alone.
     fn matches_roster(&self, me: SteamId, live: &FamilyStatus) -> bool {
         match (self, &live.family) {
             (Self::NoFamily { .. }, None) => live.role == FamilyRole::Unknown,
             (Self::Family { id, roles, .. }, Some(group)) => {
                 *id == group.id
                     && roles.len() == group.members.len()
-                    && roles.iter().all(|(member, role)| group.members.iter().any(|m| {
-                        m.steam_id == *member && m.role == *role
+                    && roles.iter().all(|(member, role, joined)| group.members.iter().any(|m| {
+                        m.steam_id == *member && m.role == *role && m.joined == *joined
                     }))
-                    && roles.iter().any(|(member, role)| *member == me && *role == live.role)
+                    && roles.iter().any(|(member, role, _)| *member == me && *role == live.role)
             }
             _ => false,
         }
@@ -292,7 +292,7 @@ impl Snapshot {
         self.rows_at(FamilyReceiptStamp::now(), None)
     }
 
-    fn rows_at(&self, now: FamilyReceiptStamp, occupancy_state: Option<&State>) -> Vec<Row> {
+    fn rows_at(&self, now: FamilyReceiptStamp, occupancy_state: Option<(&State, &egui::Context)>) -> Vec<Row> {
         let (name, roles, personas, shared, incoming, outgoing) = match self {
             Self::Family { name, roles, personas, shared, incoming, outgoing, .. } => (name, roles, personas, shared, incoming, outgoing),
             Self::NoFamily { incoming } => return vec![
@@ -305,11 +305,11 @@ impl Snapshot {
             rows.push(info(t!("Steam Family"), name.as_str()));
         }
         rows.push(info(t!("Family members"), roles.len().to_string()));
-        rows.push(info(t!("Adult members"), roles.iter().filter(|(_, r)| *r == FamilyRole::Adult).count().to_string()));
-        rows.push(info(t!("Child members"), roles.iter().filter(|(_, r)| *r == FamilyRole::Child).count().to_string()));
+        rows.push(info(t!("Adult members"), roles.iter().filter(|(_, r, _)| *r == FamilyRole::Adult).count().to_string()));
+        rows.push(info(t!("Child members"), roles.iter().filter(|(_, r, _)| *r == FamilyRole::Child).count().to_string()));
         rows.push(info(t!("Incoming invitations"), incoming.to_string()));
         rows.push(info(t!("Outgoing invitations"), outgoing.map_or_else(|| t!("Unavailable").to_owned(), |n| n.to_string())));
-        for (i, &(member, role)) in roles.iter().enumerate() {
+        for (i, &(member, role, _)) in roles.iter().enumerate() {
             let label = if i == 0 {
                 t!("You").to_owned()
             } else {
@@ -378,7 +378,7 @@ impl Catalog {
         Self { verified, incomplete, titles }
     }
 
-    fn append_rows(&self, rows: &mut Vec<Row>, label: &str, occupancy_state: Option<&State>) {
+    fn append_rows(&self, rows: &mut Vec<Row>, label: &str, occupancy_state: Option<(&State, &egui::Context)>) {
         let status = match (self.verified, self.incomplete) {
             (0, false) => t!("No shared games").to_owned(),
             (0, true) => t!("Could not verify games").to_owned(),
@@ -391,10 +391,12 @@ impl Catalog {
             let mut value = format!("{n} {suffix}");
             // Ratings, family size and persona activity never imply occupancy.
             // Keep the verified ownership count if the app report is absent,
-            // invalid, or does not fit the exact displayed set of copies.
-            if let Some(pool) = occupancy_state.and_then(|state| copy_occupancy(state, title.app_id))
-                .filter(|pool| pool.matches_owners(&title.owners))
+            // invalid, expired, or does not fit the exact displayed set of copies.
+            if let Some((state, ctx)) = occupancy_state
+                && let Some((pool, until_stale)) = copy_occupancy_with_lifetime(state, title.app_id)
+                && pool.matches_owners(&title.owners)
             {
+                ctx.request_repaint_after(until_stale);
                 let used = t!("{used} in use by other family members", used = pool.in_use_by_others());
                 value.push_str(" · ");
                 value.push_str(&used);
@@ -526,6 +528,29 @@ mod tests {
         assert!(read(&mut page, &state).contains(&none));
         apply(&mut page, &mut state, Event::Link(Link::Offline), None, now);
         assert!(!read(&mut page, &state).iter().any(|(label, _)| label == "Shared fixture"));
+    }
+
+    #[test]
+    fn w45_family_readout_retires_the_unrestamped_same_member_rejoin() {
+        let ctx = egui::Context::default();
+        let now = FamilyReceiptStamp::now();
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        let mut status = fixture("Shared fixture", 7);
+        apply(&mut page, &mut state, login(7), None, now);
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, now);
+        apply(&mut page, &mut state, Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }, None, now);
+        apply(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(status.clone()) }, Some(now), now);
+        assert!(page.current(&state, now).is_some());
+
+        let other = status.family.as_mut().unwrap().members.iter_mut().find(|m| m.steam_id != 7).unwrap();
+        other.joined += 10;
+        let rejoin = Event::Family { steam_id: 7, result: Ok(status) };
+        state.apply(&rejoin);
+        let rows = english(|| page.rows(&ctx, &state, now));
+        assert!(!rows.iter().any(|(label, _)| label == "Shared fixture"));
+        apply(&mut page, &mut state, rejoin, Some(now), now);
+        assert!(page.current(&state, now).is_some());
     }
 
     #[test]
