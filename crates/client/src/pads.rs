@@ -1772,11 +1772,11 @@ fn companion_relative_route(
 
 fn gyro_relative_samples<'a>(
     events: &'a [(u32, gyro::TimedRate, bool)], sdl_selected: bool, instance: u32,
-    evdev: Option<gyro::TimedRate>, clock: Option<gyro::MotionClock>,
+    evdev: &'a [gyro::TimedRate], clock: Option<gyro::MotionClock>,
 ) -> impl Iterator<Item = gyro::TimedRate> + 'a {
     events.iter().filter_map(move |(id, sample, accepted)| {
         (sdl_selected && *id == instance && *accepted && Some(sample.clock) == clock).then_some(*sample)
-    }).chain(evdev.filter(move |sample| !sdl_selected && Some(sample.clock) == clock))
+    }).chain(evdev.iter().copied().filter(move |sample| !sdl_selected && Some(sample.clock) == clock))
 }
 
 fn gyro_output_state()-> &'static Mutex<GyroOutputState> {
@@ -5244,11 +5244,10 @@ mod platform {
                 .map(|(p, _)| p.display().to_string()))
     }
 
-    #[derive(Clone, Copy)]
     struct OdinMotionSample {
         accel: [f32; 3],
         rate_deg_s: [f32; 3],
-        fresh: Option<super::gyro::TimedRate>,
+        fresh: Vec<super::gyro::TimedRate>,
         report: Option<super::GyroReportStamp>,
         generation: u32,
     }
@@ -5256,11 +5255,9 @@ mod platform {
     struct OdinMotion {
         kernel: PathBuf,
         file: File,
-        last_report: Option<Instant>,
-        last_device_ns: Option<u64>,
-        last_motion: Option<([f32; 3], [f32; 3])>,
+        reports: super::gyro::EvdevReports,
+        latest: Option<(super::gyro::EvdevFrame, Instant)>,
         clock: Option<super::gyro::MotionClock>,
-        lost_report: bool,
         read_failed: bool,
         generation: u32,
     }
@@ -5285,94 +5282,91 @@ mod platform {
             found
         }
         fn discard_report(&mut self) {
-            self.last_report = None;
-            self.last_motion = None;
-            self.lost_report = true;
+            self.reports.discard();
+            self.latest = None;
+        }
+
+        fn kernel_ns() -> Option<u64> {
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 { return None; }
+            u64::try_from(ts.tv_sec).ok()?.checked_mul(1_000_000_000)?
+                .checked_add(u64::try_from(ts.tv_nsec).ok()?)
+        }
+
+        fn seed_after_drain(&mut self) {
+            let axes: [(i32, i32); 6] = std::array::from_fn(|i| {
+                let mut abs = [0_i32; 6]; // input_absinfo: value, min, max, fuzz, flat, resolution
+                let req = ((2u32 << 30) | (24u32 << 16) | ((b'E' as u32) << 8) | (0x40 + i as u32)) as libc::Ioctl;
+                if unsafe { libc::ioctl(self.file.as_raw_fd(), req, abs.as_mut_ptr()) } < 0 {
+                    (0, 0)
+                } else {
+                    (abs[0], abs[5])
+                }
+            });
+            if Self::kernel_ns().is_some_and(|fence| self.reports.seed(axes, fence)) {
+                // Loss/reopen cannot share the previous integration, bias-capture or grant identity.
+                self.generation = next_sdl_connection();
+                self.clock = Some(super::gyro::MotionClock::Evdev(u64::from(self.generation)));
+            }
         }
 
         fn sample(&mut self) -> Option<OdinMotionSample> {
-            if self.last_report.is_some_and(|t| t.elapsed() >= Duration::from_millis(150)) {
+            if self.read_failed { return None; }
+            let clock = self.clock?; // clocks that cannot be compared to CLOCK_MONOTONIC are not input
+            if self.latest.is_some_and(|(_, t)| t.elapsed() >= super::GYRO_REPORT_MAX_AGE) {
                 self.discard_report();
             }
-            let mut fresh_ns = None;
+            let mut fresh = Vec::new();
             let mut drained = false;
             let size = std::mem::size_of::<InputEvent>();
             let mut buf = [0u8; std::mem::size_of::<InputEvent>() * 32];
             for _ in 0..8 {
-                let Ok(n) = input_batch(&mut self.file, &mut buf, size) else {
-                    self.discard_report();
-                    self.read_failed = true;
-                    return None;
+                use std::io::ErrorKind;
+                let n = match self.file.read(&mut buf) {
+                    Ok(n) if n != 0 && n % size == 0 => n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => { drained = true; break; }
+                    _ => {
+                        self.discard_report();
+                        self.read_failed = true;
+                        return None;
+                    }
                 };
-                if n == 0 {
-                    drained = true;
-                    break;
-                }
+                let Some(now_ns) = Self::kernel_ns() else { self.discard_report(); return None; };
+                let now = Instant::now();
                 for b in buf[..n].chunks_exact(size) {
                     let e = unsafe { std::ptr::read_unaligned(b.as_ptr().cast::<InputEvent>()) };
-                    if e.kind != 0 { continue; }
-                    if e.code == 3 { // SYN_DROPPED: skip through the next SYN_REPORT.
-                        self.discard_report();
-                        fresh_ns = None;
-                    } else if e.code == 0 {
-                        let (sec, usec) = (u64::try_from(e.time.tv_sec).ok(), u64::try_from(e.time.tv_usec).ok());
-                        let stamp = sec.zip(usec).filter(|(_, us)| *us < 1_000_000)
-                            .and_then(|(s, us)| s.checked_mul(1_000_000_000)?.checked_add(us * 1000));
-                        let Some(stamp) = stamp.filter(|ns| *ns > self.last_device_ns.unwrap_or(0)) else {
-                            // Repeated or out-of-order kernel stamp never renews the lease.
-                            continue;
-                        };
-                        self.last_device_ns = Some(stamp);
-                        if self.lost_report {
-                            // The report closing an overrun is a synchronization boundary,
-                            // not a sample. No calibration/integration crosses it.
-                            self.generation = next_sdl_connection();
-                            self.clock = self.clock.map(|_| super::gyro::MotionClock::Evdev(u64::from(self.generation)));
-                            self.lost_report = false;
-                            continue;
+                    let stamp = u64::try_from(e.time.tv_sec).ok().zip(u64::try_from(e.time.tv_usec).ok())
+                        .filter(|(_, us)| *us < 1_000_000)
+                        .and_then(|(s, us)| s.checked_mul(1_000_000_000)?.checked_add(us * 1000));
+                    match self.reports.event(e.kind, e.code, e.value, stamp, now_ns) {
+                        Ok(Some(frame)) => {
+                            let age = Duration::from_nanos(now_ns - frame.ns);
+                            let Some(received) = now.checked_sub(age) else {
+                                self.discard_report(); fresh.clear(); continue;
+                            };
+                            self.latest = Some((frame, received));
+                            fresh.push(super::gyro::TimedRate { clock, ns: frame.ns, degrees_per_second: frame.rate });
                         }
-                        self.last_report = Some(Instant::now());
-                        fresh_ns = Some(stamp);
+                        Ok(None) => {}
+                        Err(()) => { self.latest = None; fresh.clear(); }
                     }
                 }
             }
-            if !drained {
-                // Pairing an old queued timestamp with current EVIOCGABS is not
-                // a sample; suppress motion until another synchronization point.
+            if !drained { self.discard_report(); return None; }
+            if self.reports.needs_seed() { self.seed_after_drain(); return None; }
+            let (frame, received_at) = self.latest?;
+            if received_at.elapsed() >= super::GYRO_REPORT_MAX_AGE
+                || fresh.first().is_some_and(|first| Self::kernel_ns().and_then(|now| now.checked_sub(first.ns))
+                    .is_none_or(|age| Duration::from_nanos(age) >= super::GYRO_REPORT_MAX_AGE))
+            {
                 self.discard_report();
                 return None;
             }
-            if self.last_report.is_some_and(|t| t.elapsed() >= Duration::from_millis(150)) {
-                self.discard_report();
-            }
-            // A poll with no new sample after a SYN_DROPPED boundary is
-            // not another loss. Otherwise a 1-report-per-poll device
-            // could never leave resynchronization.
-            let received_at = self.last_report?;
-            if fresh_ns.is_some() {
-                let axis = |code: u32| -> Option<f32> {
-                    let mut abs = [0_i32; 6]; // input_absinfo: value, min, max, fuzz, flat, resolution
-                    let req = ((2u32 << 30) | (24u32 << 16) | ((b'E' as u32) << 8) | (0x40 + code)) as libc::Ioctl;
-                    if unsafe { libc::ioctl(self.file.as_raw_fd(), req, abs.as_mut_ptr()) } < 0 { return None; }
-                    super::gyro::evdev_rate(abs[0], abs[5])
-                };
-                let (Some(x), Some(y), Some(z)) = (axis(3), axis(4), axis(5)) else {
-                    self.discard_report();
-                    return None;
-                };
-                let accel = match (axis(0), axis(1), axis(2)) {
-                    (Some(x), Some(y), Some(z)) => [x, y, z].map(|v| v * 9.80665),
-                    _ => [0.; 3],
-                };
-                self.last_motion = Some((accel, [x, y, z]));
-            }
-            let (accel, rate) = self.last_motion?;
-            let stamped_rate = |(clock, ns)| super::gyro::TimedRate { clock, ns, degrees_per_second: rate };
+            let rate = super::gyro::TimedRate { clock, ns: frame.ns, degrees_per_second: frame.rate };
             Some(OdinMotionSample {
-                accel, rate_deg_s: rate, generation: self.generation,
-                fresh: self.clock.zip(fresh_ns).map(stamped_rate),
-                report: self.clock.zip(self.last_device_ns).map(|stamp|
-                    super::GyroReportStamp::from_rate(stamped_rate(stamp), u64::from(self.generation), received_at)),
+                accel: frame.accel, rate_deg_s: frame.rate, generation: self.generation, fresh,
+                report: Some(super::GyroReportStamp::from_rate(rate, u64::from(self.generation), received_at)),
             })
         }
     }
@@ -5408,8 +5402,8 @@ mod platform {
                     let generation = next_sdl_connection();
                     let clock = (unsafe { libc::ioctl(file.as_raw_fd(), request, &clock_id) } >= 0)
                         .then(|| super::gyro::MotionClock::Evdev(u64::from(generation)));
-                    Some(OdinMotion { kernel, file, last_report: None, last_device_ns: None,
-                        last_motion: None, clock, lost_report: false, read_failed: false, generation })
+                    Some(OdinMotion { kernel, file, reports: Default::default(), latest: None,
+                        clock, read_failed: false, generation })
                 });
             }
             self.motor = endpoint("qcom-hv-haptics").filter(|(_, kernel)| advertises_ff_rumble(Some(kernel)));
@@ -6542,7 +6536,7 @@ mod platform {
                     && cfg.families.is_enabled(o.family)
                     && !(pair.verified && pair.is_primary(o.kernel_input.as_deref()))
                     && (virtual_include_xbox || o.family != ControllerFamily::Xbox);
-                let bound_imu = imu_frame.filter(|_| pair.bound_primary(o.kernel_input.as_deref()));
+                let bound_imu = imu_frame.as_ref().filter(|_| pair.bound_primary(o.kernel_input.as_deref()));
                 let report_now = Instant::now();
                 // A proof-required UHID handle is never permitted to fall through to another source.
                 // On lease change/loss or expired proof the same handle has no admitted report.
@@ -6666,7 +6660,7 @@ mod platform {
                 } else {
                     let bound = bound_imu.filter(|_| !flush_neutral && imu_clock.is_some() && report.is_some());
                     (bound.map(|m| m.rate_deg_s), bound.and(imu_clock),
-                        bound.is_some_and(|m| m.fresh.is_some()))
+                        bound.is_some_and(|m| !m.fresh.is_empty()))
                 };
                 let rate = rate.filter(|xyz| report.is_some() && xyz.iter().all(|v| v.is_finite()));
                 if previous_clock.is_some_and(|old| Some(old) != clock)
@@ -6846,7 +6840,7 @@ mod platform {
                                 scope_guard.ack_virtual();
                             }
                             let samples = super::gyro_relative_samples(&gyro_events, sdl_gyro_selected,
-                                o.id, bound_imu.and_then(|m| m.fresh), clock);
+                                o.id, bound_imu.map_or(&[][..], |m| m.fresh.as_slice()), clock);
                             // The pad write may have taken time; recheck the
                             // exact scoped mode again at relative enqueue.
                             let relative_current=!gyro_revoked && scoped_gyro.as_ref().is_none_or(|r|r.still_current())
@@ -6979,7 +6973,7 @@ mod platform {
                             gyro_endpoint_id.as_ref(), ready, clock, fresh, gyro_config, trigger,
                         );
                         let samples = super::gyro_relative_samples(&gyro_events, sdl_gyro_selected,
-                            o.id, bound_imu.and_then(|m| m.fresh), clock);
+                            o.id, bound_imu.map_or(&[][..], |m| m.fresh.as_slice()), clock);
                         let gyro_revoked=scoped_gyro.as_ref().is_some_and(|r|!r.still_current()
                             || !unsafe{(sdl.connected)(o.gp)} || super::inspection::active());
                         if gyro_revoked{
@@ -7929,7 +7923,7 @@ mod platform {
                     ).with_glyph_family(super::LauncherGlyphFamily::from_device(pad.family, pad.vendor_id, &pad.name)));
                 }
                 let owns_imu = pair.bound_primary(pad.kernel_path.as_deref()) && !matches!(node, OpenNode::MetadataOnly);
-                let motion = imu_frame.filter(|_| owns_imu);
+                let motion = imu_frame.as_ref().filter(|_| owns_imu);
                 let report = motion.and_then(|imu| imu.report)
                     .filter(|stamp| !flush_neutral && stamp.is_fresh_at(Instant::now()));
                 let (aim, gyro_endpoint) = native_aim.entry(pad.launcher_id).or_default();
@@ -8212,14 +8206,14 @@ mod tests {
             (10, rate(MotionClock::Sdl, 3), true),
             (9, rate(MotionClock::SdlDevice, 4), true),
             (9, rate(MotionClock::Sdl, 5), true)];
-        let evdev = Some(rate(MotionClock::Evdev(7), 6));
+        let evdev = &[rate(MotionClock::Evdev(7), 6), rate(MotionClock::Evdev(7), 7)];
         let selected = gyro_relative_samples(&events, true, 9, evdev, Some(MotionClock::Sdl))
             .map(|s| s.ns).collect::<Vec<_>>();
         assert_eq!(selected, vec![1, 5]);
         assert_eq!(gyro_relative_samples(&events, true, 9, evdev, Some(MotionClock::Evdev(7))).count(), 0);
         let native = gyro_relative_samples(&events, false, 9, evdev, Some(MotionClock::Evdev(7)))
             .map(|s| s.ns).collect::<Vec<_>>();
-        assert_eq!(native, vec![6]);
+        assert_eq!(native, vec![6, 7]);
         assert_eq!(gyro_relative_samples(&events, false, 9, evdev, Some(MotionClock::Evdev(8))).count(), 0);
     }
 

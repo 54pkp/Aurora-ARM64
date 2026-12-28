@@ -9,7 +9,7 @@
 use std::fmt;
 
 /// Linux INPUT_PROP_ACCELEROMETER rotation resolution is units per degree/second.
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 pub(super) fn evdev_rate(value: i32, resolution: i32) -> Option<f32> {
     (resolution > 0).then(|| value as f32 / resolution as f32)
 }
@@ -855,6 +855,94 @@ pub(super) struct TimedRate {
     pub degrees_per_second: [f32; 3],
 }
 
+/// Per-fd evdev frame assembler. EV_ABS only transmits changed axes; a SYN_REPORT
+/// commits the working set, never an ioctl value sampled after that report.
+#[cfg(any(not(windows), test))]
+#[derive(Default)]
+pub(super) struct EvdevReports {
+    axes: Option<[(i32, i32); 6]>, // (value, resolution), accelerometer then gyro
+    through_syn: bool,
+    seed_ns: u64,
+    last_ns: Option<u64>,
+}
+
+#[cfg(any(not(windows), test))]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EvdevFrame {
+    pub ns: u64,
+    pub accel: [f32; 3],
+    pub rate: [f32; 3],
+}
+
+#[cfg(any(not(windows), test))]
+impl EvdevReports {
+    pub fn discard(&mut self) {
+        self.axes = None;
+        self.last_ns = None;
+        // SYN_DROPPED must still be followed by the next SYN_REPORT.
+    }
+
+    pub fn needs_seed(&self) -> bool {
+        self.axes.is_none() && !self.through_syn
+    }
+
+    /// Called only after the old queue is drained. The fence is sampled AFTER
+    /// all six ioctls; changes queued during the reads are replayed, but cannot
+    /// produce motion for an older timestamp.
+    pub fn seed(&mut self, axes: [(i32, i32); 6], fence: u64) -> bool {
+        if !self.needs_seed() || fence == 0 || axes[3..].iter().any(|&(_, res)| res <= 0) {
+            return false;
+        }
+        self.axes = Some(axes);
+        self.seed_ns = fence;
+        self.last_ns = None;
+        true
+    }
+
+    /// Err invalidates earlier samples in this delivery as well as held output.
+    /// A partial packet at the end of a read stays here until its own SYN.
+    pub fn event(
+        &mut self, kind: u16, code: u16, value: i32, stamp: Option<u64>, now_ns: u64,
+    ) -> Result<Option<EvdevFrame>, ()> {
+        if (kind, code) == (0, 3) {
+            self.discard();
+            self.through_syn = true;
+            return Err(());
+        }
+        if self.through_syn {
+            if (kind, code) == (0, 0) { self.through_syn = false; }
+            return Ok(None);
+        }
+        let Some(axes) = self.axes.as_mut() else { return Ok(None); };
+        if kind == 3 {
+            if let Some(axis) = axes.get_mut(usize::from(code)) { axis.0 = value; }
+            return Ok(None);
+        }
+        if (kind, code) != (0, 0) { return Ok(None); }
+        if self.last_ns.is_none() && stamp.is_some_and(|ns| ns != 0 && ns <= self.seed_ns) {
+            return Ok(None);
+        }
+        let limit = super::GYRO_REPORT_MAX_AGE;
+        let valid = stamp.filter(|ns| *ns != 0 && now_ns.checked_sub(*ns)
+            .is_some_and(|age| std::time::Duration::from_nanos(age) < limit)
+            && self.last_ns.is_none_or(|last| ns.checked_sub(last)
+                .is_some_and(|dt| dt > 0 && std::time::Duration::from_nanos(dt) < limit)));
+        let Some(ns) = valid else {
+            self.discard();
+            return Err(());
+        };
+        self.last_ns = Some(ns);
+        let axis = |i: usize| evdev_rate(axes[i].0, axes[i].1);
+        let accel = match [axis(0), axis(1), axis(2)] {
+            [Some(x), Some(y), Some(z)] => [x, y, z].map(|v| v * 9.80665),
+            _ => [0.0; 3],
+        };
+        // seed() requires a positive resolution on all three gyro axes.
+        let rate = [3, 4, 5].map(|i| axes[i].0 as f32 / axes[i].1 as f32);
+        Ok(Some(EvdevFrame { ns, accel, rate }))
+    }
+}
+
 /// Timed SDL observations for one reader instance. The held absolute value
 /// expires by reader time, while the per-clock high water mark survives a loss
 /// so a replayed report cannot renew that value or reopen a calibration grant.
@@ -1072,6 +1160,130 @@ fn sanitize_or_default(v: f32, default: f32, min: f32, max: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    fn w35_seeded_evdev() -> EvdevReports {
+        let mut reports = EvdevReports::default();
+        assert!(reports.seed([(0, 0), (0, 0), (0, 0), (10, 10), (20, 10), (30, 10)], 1));
+        reports
+    }
+
+    #[test]
+    fn w35_evdev_batch_reversal_split_and_unchanged_axes_match_both_outputs() {
+        let events = [
+            (0, 0, 0, 10), (3, 4, -980, 59), (0, 0, 0, 60),
+            (3, 4, 1020, 109), (0, 0, 0, 110),
+        ];
+        let collect = |chunk| {
+            let mut decoder = w35_seeded_evdev();
+            let mut frames = Vec::new();
+            for read in events.chunks(chunk) {
+                for &(kind, code, value, ms) in read {
+                    let ns = ms * 1_000_000;
+                    if let Some(frame) = decoder.event(kind, code, value, Some(ns), 111_000_000).unwrap() {
+                        frames.push((frame.ns, frame.rate));
+                    }
+                }
+            }
+            frames
+        };
+        let frames = collect(events.len());
+        assert_eq!(frames, vec![(10_000_000, [1., 2., 3.]), (60_000_000, [1., -98., 3.]),
+            (110_000_000, [1., 102., 3.])]);
+        for size in 1..events.len() { assert_eq!(collect(size), frames); }
+
+        let bias = GyroBias { offset_deg_s: [1., 2., 3.], calibrated: true };
+        let cfg = GyroConfig { behavior: GyroBehavior::AsMouse, activation: GyroActivation::ButtonHold,
+            activation_button_mask: 0x1000, mouse_counts_per_deg: 1., stick_full_scale_deg_s: 200.,
+            sensitivity: 1., deadzone_deg_s: 0., ..Default::default() };
+        let held = GyroTriggerState { button_hold: true, ..Default::default() };
+        let mut mouse = AimStream::default();
+        let mut stick = AimStream::default();
+        mouse.configure(42, Some(cfg), bias);
+        stick.configure(42, Some(GyroConfig { behavior: GyroBehavior::AsRightStick, ..cfg }), bias);
+        let mut deltas = Vec::new();
+        let mut sticks = Vec::new();
+        for (ns, rate) in frames {
+            let s = motion(ns, MotionClock::Evdev(7), rate);
+            assert!(mouse.gamepad(Some(rate), held).is_none());
+            let delta = mouse.relative(s, held);
+            deltas.push((delta.dx, delta.dy));
+            assert!(stick.relative(s, held).is_empty());
+            sticks.push(stick.gamepad(Some(rate), held).unwrap());
+        }
+        assert_eq!(deltas, vec![(0, 0), (5, 0), (-5, 0)]);
+        assert_eq!(sticks, vec![GyroOutput::RightStick { x: 0., y: 0. },
+            GyroOutput::RightStick { x: 0.5, y: 0. }, GyroOutput::RightStick { x: -0.5, y: 0. }]);
+        assert!(!mouse.begin_relative(true, GyroTriggerState::default()));
+        assert_eq!(stick.gamepad(Some([1., 102., 3.]), GyroTriggerState::default()), Some(GyroOutput::Inactive));
+    }
+
+    #[test]
+    fn w35_evdev_dropped_report_requires_boundary_seed_and_new_kernel_stamp() {
+        let mut d = w35_seeded_evdev();
+        assert!(d.event(3, 4, 900, None, 10).unwrap().is_none());
+        assert!(d.event(0, 3, 0, None, 10).is_err());
+        assert!(!d.seed([(0, 10); 6], 15)); // overflow still waiting for SYN_REPORT
+        assert!(d.event(3, 4, 100, None, 19).unwrap().is_none());
+        assert!(d.event(0, 0, 0, Some(20), 20).unwrap().is_none()); // boundary is not input
+        assert!(d.needs_seed());
+        assert!(!d.seed([(0, 0); 6], 21)); // missing gyro resolution is not a zero reading
+        assert!(d.seed([(0, 10); 6], 30));
+        assert!(d.event(3, 3, 200, None, 32).unwrap().is_none());
+        assert!(d.event(0, 0, 0, Some(29), 32).unwrap().is_none()); // never emit history across ioctl
+        let new = d.event(0, 0, 0, Some(33), 34).unwrap().unwrap();
+        assert_eq!((new.ns, new.rate), (33, [20., 0., 0.]));
+        for (stamp, now) in [(Some(32), 35), (Some(33), 35), (None, 35), (Some(36), 35),
+            (Some(34), 150_000_034), (Some(150_000_033), 150_000_033)] {
+            let mut d = w35_seeded_evdev();
+            assert!(d.event(0, 0, 0, Some(33), 34).unwrap().is_some());
+            assert!(d.event(0, 0, 0, stamp, now).is_err());
+            assert!(d.needs_seed());
+            assert!(d.event(0, 0, 0, Some(now + 1), now + 1).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn w35_evdev_timeout_exit_and_replug_cannot_replay_reports_or_fraction() {
+        let mut d = w35_seeded_evdev();
+        let mut aim = AimStream::default();
+        let held = GyroTriggerState::default();
+        aim.configure(42, Some(GyroConfig { mouse_counts_per_deg: 1., sensitivity: 1.,
+            activation: GyroActivation::AlwaysOn, ..mouse_cfg() }), GyroBias::default());
+        d.event(3, 4, -80, None, 10_000_000).unwrap();
+        for ns in [10_000_000, 60_000_000] {
+            let frame = d.event(0, 0, 0, Some(ns), ns).unwrap().unwrap();
+            assert!(aim.relative(motion(ns, MotionClock::Evdev(7), frame.rate), held).is_empty());
+        }
+        assert!(d.event(0, 0, 0, Some(300_000_000), 300_000_000).is_err()); // no gap integration
+        assert!(!aim.begin_relative(false, held)); // revoke the owning foreground endpoint
+        d.discard();
+        for ns in [310_000_000, 320_000_000] {
+            assert!(d.event(3, 4, -5000, None, ns).unwrap().is_none());
+            assert!(d.event(0, 0, 0, Some(ns), ns).unwrap().is_none());
+        }
+        let mut next = EvdevReports::default(); // reopened fd, new generation
+        let axes = [(0, 0), (0, 0), (0, 0), (0, 10), (-80, 10), (0, 10)];
+        assert!(next.seed(axes, 320_000_001));
+        for ns in [330_000_000, 380_000_000] {
+            let frame = next.event(0, 0, 0, Some(ns), ns).unwrap().unwrap();
+            assert!(aim.relative(motion(frame.ns, MotionClock::Evdev(8), frame.rate), held).is_empty());
+        }
+    }
+
+    #[test]
+    fn w35_evdev_partial_packet_is_not_visible_until_its_syn() {
+        let mut d = EvdevReports::default();
+        assert!(d.seed([(0, 10); 6], 1));
+        for (kind, code, value) in [(3, 0, 10), (3, 3, 25), (0, 2, 0), (3, 4, -15)] {
+            assert!(d.event(kind, code, value, None, 8).unwrap().is_none());
+        }
+        assert!(d.event(3, 5, 5, None, 10).unwrap().is_none());
+        let frame = d.event(0, 0, 0, Some(10), 11).unwrap().unwrap();
+        assert_eq!((frame.ns, frame.accel, frame.rate), (10, [9.80665, 0., 0.], [2.5, -1.5, 0.5]));
+        // No changed ABS codes is a legitimate distinct report with its own time.
+        let held = d.event(0, 0, 0, Some(12), 13).unwrap().unwrap();
+        assert_eq!((held.ns, held.accel, held.rate), (12, frame.accel, frame.rate));
+    }
+
     #[test]
     fn w13_relative_fraction_yields_counts_once_and_resets_on_lost_scope(){
         let mut aim=AimStream::default();

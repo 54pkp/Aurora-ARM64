@@ -1325,7 +1325,7 @@ pub struct Overlay {
     pending: Vec<Action>,
     /// Live FPS reported by the in-game hook.
     fps: Option<u32>,
-    /// Rolling frametime history (ms) feeding the native 5-level SteamOS Perf HUD.
+    /// Verified per-frame intervals only. The legacy hook FPS window cannot populate this.
     frametime_history: crate::bigpicture::perf_hud_layout::FrametimeRing,
     standalone_sample: crate::bigpicture::quick_access::framegen_status::StandaloneHudSampler,
     managed_game_hud: ManagedGameHud,
@@ -2258,12 +2258,18 @@ impl Overlay {
     ) -> bool {
         use crate::bigpicture::{perf_hud_layout, quick_access::framegen_status};
         let Some(level) = self.managed_game_hud_layer(key) else { return false };
-        let scope = standalone_scope(level, true, Some((key.app_id, key.launch_revision)), Some(key.app_id));
-        let measured = self.standalone_sample.sample_for_output(scope, key.output_generation, rt, ctx);
+        let title = self.game.map(|(id, _)| id);
+        let launch = (key.app_id, key.launch_revision);
+        let measured = if let Some(report) = basic_standalone_report_scope(level, true, key, title) {
+            self.standalone_sample.sample_report_for_output(report, key.output_generation, rt, ctx)
+        } else {
+            let scope = standalone_scope(level, true, Some(launch), title);
+            self.standalone_sample.sample_for_output(scope, key.output_generation, rt, ctx)
+        };
         let snapshot = perf_hud_snapshot_for_overlay(None, &Default::default(), battery_percent, false, measured);
         framegen_status::with_standalone_snapshot(ctx, || {
-            perf_hud_layout::paint_perf_hud_current_locale(
-                ctx, level, &snapshot, perf_hud_layout::HudCorner::TopLeft,
+            perf_hud_layout::paint_perf_hud_for_managed_game(
+                ctx, level, &snapshot, perf_hud_layout::HudCorner::TopLeft, launch,
             ).is_some()
         })
     }
@@ -2998,7 +3004,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             && app.overlay.managed_game_hud.level.is_some_and(PerfOverlayLevel::is_visible));
         if let Some(key) = key.filter(|_| fps > 0) {
             app.overlay.managed_game_hud.hook_sample = Some((key, Instant::now(), fps));
-            app.overlay.frametime_history.push(1000.0_f32 / fps as f32);
+            // FromGame::Fps is a windowed count, not a per-frame duration.
             s.wake_now();
         }
         app.overlay.fps = Some(fps);
@@ -6184,25 +6190,22 @@ fn perf_hud_snapshot_for_overlay(
     ingame: bool,
     metrics: crate::bigpicture::quick_access::framegen_status::StandaloneMetrics,
 ) -> crate::bigpicture::perf_hud_layout::PerfHudSnapshot {
-    let mut snap = crate::bigpicture::perf_hud_layout::PerfHudSnapshot {
-        native_fps: fps.filter(|n| *n > 0).map(|n| n as f32),
+    let fps = fps.filter(|n| *n > 0);
+    crate::bigpicture::perf_hud_layout::PerfHudSnapshot {
+        native_fps: fps.map(|n| n as f32),
         framegen_output_fps: metrics.output_fps,
         generated_frames: metrics.generated,
         direct_scanout: metrics.direct,
-        frametime_ms: fps.filter(|n| *n > 0).map(|n| 1000.0_f32 / n as f32),
+        // A rate can inform the painter's approximate interval, not this
+        // measured field or the per-frame history used by the L4 statistics.
+        frametime_ms: fps.and_then(|_| history.latest()),
         frametime_history: if fps.is_some() { history.clone() } else { Default::default() },
         battery_percent,
         scanout_mode: if ingame { Some("In-Game Hook".to_owned()) } else {
             metrics.direct.map(|direct| if direct { "Direct Scanout" } else { "Composited" }.to_owned())
         },
         ..Default::default()
-    };
-    if snap.frametime_history.is_empty()
-        && let Some(ms) = snap.frametime_ms
-    {
-        snap.frametime_history.push(ms);
     }
-    snap
 }
 
 fn standalone_scope(
@@ -6212,6 +6215,17 @@ fn standalone_scope(
     use crate::bigpicture::perf_hud_layout::PerfOverlayLevel as Level;
     if !visible || !matches!(level, Level::DetailVertical | Level::FullVertical) { return None; }
     playing.filter(|(app, _)| *app != 0 && Some(*app) == rendered)
+}
+
+fn basic_standalone_report_scope(
+    level: PerfOverlayLevel, visible: bool, key: ManagedGameHudKey, title: Option<AppId>,
+) -> Option<(AppId, u64)> {
+    // This permission concerns only existing producer output. It is not
+    // standalone_scope and never authorizes independent hardware sampling.
+    (visible && matches!(level, PerfOverlayLevel::FpsOnly | PerfOverlayLevel::HorizontalBar)
+        && key.app_id != 0 && title == Some(key.app_id)
+        && key.launch_revision != 0 && key.output_generation != 0)
+        .then_some((key.app_id, key.launch_revision))
 }
 
 fn fps_hud(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<AppId>) {
@@ -6246,8 +6260,9 @@ fn fps_hud(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<A
             measured,
         );
         crate::bigpicture::quick_access::framegen_status::with_standalone_snapshot(ctx, || {
-            let _ = perf_hud_layout::paint_perf_hud_current_locale(
+            let _ = perf_hud_layout::paint_perf_hud_for_managed_game(
                 ctx, level, &snapshot, HudCorner::from_fps_corner(corner).unwrap_or(HudCorner::TopLeft),
+                (key.app_id, key.launch_revision),
             );
         });
         return;
@@ -6953,6 +6968,25 @@ mod overlay_page_tests {
     }
 
     #[test]
+    fn w35_native_hud_basic_levels_only_admit_same_title_report_reads() {
+        let key = ManagedGameHudKey { app_id: 7, launch_revision: 9, output_generation: 2 };
+        for level in PerfOverlayLevel::ALL {
+            let basic = matches!(level, PerfOverlayLevel::FpsOnly | PerfOverlayLevel::HorizontalBar);
+            assert_eq!(basic_standalone_report_scope(level, true, key, Some(7)), basic.then_some((7, 9)));
+            assert_eq!(basic_standalone_report_scope(level, false, key, Some(7)), None);
+            assert_eq!(basic_standalone_report_scope(level, true, key, Some(8)), None);
+            assert_eq!(basic_standalone_report_scope(level, true, key, None), None);
+            for invalid in [ManagedGameHudKey { launch_revision: 0, ..key },
+                ManagedGameHudKey { output_generation: 0, ..key }] {
+                assert_eq!(basic_standalone_report_scope(level, true, invalid, Some(7)), None);
+            }
+            if basic {
+                assert_eq!(standalone_scope(level, true, Some((7, 9)), Some(7)), None);
+            }
+        }
+    }
+
+    #[test]
     fn perf_hud_snapshot_populates_frametime_and_renders_all_levels() {
         use crate::bigpicture::perf_hud_layout::{
             FrametimeRing, HudCorner, PerfOverlayLevel, paint_perf_hud_current_locale,
@@ -6967,7 +7001,7 @@ mod overlay_page_tests {
         assert_eq!((snap.framegen_output_fps, snap.generated_frames, snap.direct_scanout),
             (Some(105.0), Some(5), Some(false)));
         assert_eq!(snap.native_fps, Some(60.0));
-        assert!(snap.frametime_ms.is_some_and(|ms| (ms - 16.666_666).abs() < 0.01));
+        assert_eq!(snap.frametime_ms, Some(16.5)); // The latest true interval, not 1000/FPS.
         assert_eq!(snap.frametime_history.len(), 2);
         assert_eq!(snap.battery_percent, Some(82.0));
 
@@ -6979,6 +7013,22 @@ mod overlay_page_tests {
                 assert_eq!(res.is_some(), level.is_visible());
             }
         }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w35_hook_fps_window_does_not_create_l4_frame_statistics() {
+        use crate::bigpicture::perf_hud_layout::{compute_perf_hud_layout, HudCorner, HudLocale};
+        let avg = perf_hud_snapshot_for_overlay(Some(60), &Default::default(), None, true, Default::default());
+        assert_eq!(avg.native_fps, Some(60.0));
+        assert_eq!(avg.sanitized_frametime_ms(), None);
+        assert!(avg.frametime_history.stats().is_none());
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let full = compute_perf_hud_layout(
+            PerfOverlayLevel::FullVertical, &avg, viewport, HudCorner::TopLeft, HudLocale::En,
+        ).unwrap();
+        assert!(full.sparkline_rect.is_some());
+        assert!(full.rows.iter().flat_map(|row| &row.segments)
+            .any(|segment| segment.label == "FT Range" && segment.value == "--"));
     }
 
     #[test]
