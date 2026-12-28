@@ -366,7 +366,7 @@ fn cloud_usage_and_remaining(
     pending: bool,
 ) -> (Option<u64>, Option<u64>) {
     let Some(r) = state.cloud.get(&app) else { return (None, None) };
-    if !live || syncing || pending || !r.errors.is_empty() || r.uploaded != 0
+    if r.app_id != app || !live || syncing || pending || !r.errors.is_empty() || r.uploaded != 0
         || r.review_changed || (!r.conflicts.is_empty() && r.review.is_none())
     {
         return (None, None);
@@ -378,6 +378,54 @@ fn cloud_usage_and_remaining(
 }
 
 impl Library {
+    pub(crate) fn cloud_reports_match(a:&model::CloudReport,b:&model::CloudReport)->bool {
+        super::cloud_browser::same_report(a,b)
+    }
+
+    /// Current applied app/owner/login report only. A cached map entry is
+    /// not a successful check or a file-list authorization.
+    pub(crate) fn current_cloud_property_report<'a>(state:&client::State,app:AppId,
+        report:Option<&'a model::CloudReport>)->Option<&'a model::CloudReport> {
+        let report=report?;
+        if app==0 || report.app_id!=app || !crate::offline_ui::cloud_live(state)
+            || !state.cloud.get(&app).is_some_and(|applied| Self::cloud_reports_match(applied,report)) { return None; }
+        if state.account!="demo" && !state.cloud_readout_stamp(app).is_some_and(|stamp|
+            stamp.app_id==app && stamp.owner==state.steam_id && stamp.epoch!=0 && stamp.epoch==state.launch_epoch)
+        { return None; }
+        Some(report)
+    }
+
+    pub(crate) fn cloud_time_is_known(stamp:u64,now:u64)->bool { stamp != 0 && stamp <= now }
+
+    pub(crate) fn cloud_property_notice(live:bool,syncing:bool,pending:bool,
+        report:Option<&model::CloudReport>,now:u64)->Option<String> {
+        // Keep failure/pending/conflict priority. Unknown or future clocks
+        // cannot justify the narrower "cloud timestamps are newer" sentence.
+        if live && !syncing && let Some(r)=report
+            && r.errors.is_empty() && !r.review_changed && !r.conflicts.is_empty()
+            && r.review.is_some() && crate::offline_ui::can_restore_cloud(r)
+            && !r.conflicts.iter().all(|c| Self::cloud_time_is_known(c.local_time,now)
+                && Self::cloud_time_is_known(c.cloud_time,now) && c.cloud_time>c.local_time)
+        {
+            return Some(t!("Review {n} saves before syncing.", n=r.conflicts.len()));
+        }
+        crate::offline_ui::cloud_notice(live,syncing,pending,report)
+    }
+
+    pub(crate) fn cloud_property_summary(r:&model::CloudReport,now:u64)->String {
+        if r.uploaded>0 || r.downloaded>0 {
+            if Self::cloud_time_is_known(r.finished,now) {
+                t!("Synced {when}: {up} up, {down} down", when=ui::ago(r.finished),up=r.uploaded,down=r.downloaded)
+            } else {
+                t!("Files transferred").to_string()
+            }
+        } else if Self::cloud_time_is_known(r.finished,now) {
+            t!("{n} files in the cloud · checked {when}",n=r.cloud_files,when=ui::ago(r.finished))
+        } else {
+            t!("{n} files in the cloud",n=r.cloud_files)
+        }
+    }
+
     pub(super) fn properties_window(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx) {
         let Some(app_id) = self.props.as_ref().map(|p| p.app) else { return };
         let name = ctx.state.app_name(app_id).map(String::from).or_else(|| ctx.local.games.iter().find(|g| g.app_id == app_id).map(|g| g.name.clone())).unwrap_or_default();
@@ -472,11 +520,14 @@ impl Library {
             if let Some(p) = &mut self.props { p.browser = Default::default(); }
             return;
         }
-        let report = ctx.state.cloud.get(&app).cloned();
+        if owned.is_some_and(|a| a.app_id != app) || !self.props.as_ref().is_some_and(|p| p.app == app) {
+            return;
+        }
+        let report = Self::current_cloud_property_report(ctx.state, app, ctx.state.cloud.get(&app)).cloned();
         let syncing = ctx.state.cloud_syncing.contains(&app);
         let live = crate::offline_ui::cloud_live(ctx.state);
         let pending = ctx.state.cloud_pending.contains(&app);
-        let notice = crate::offline_ui::cloud_notice(live, syncing, pending, report.as_ref());
+        let notice = Self::cloud_property_notice(live, syncing, pending, report.as_ref(), now_unix_secs());
         let ready = live && !syncing && !self.is_app_busy(ctx, app)
             && ctx.state.launching != Some(app) && ctx.state.restoring.is_none()
             && !self.cloud_hold.as_ref().is_some_and(|h| h.app == app);
@@ -505,7 +556,12 @@ impl Library {
             });
         });
         let (used, remaining) = cloud_usage_and_remaining(ctx.state, app, live, syncing, pending);
-        let size_label = |size: Option<u64>| size.map(ui::bytes).unwrap_or_else(|| "…".into());
+        // The compatibility helper retains configured quota for its existing
+        // callers/tests. A Properties readout may label only measured limits
+        // as available, never a PICS fallback or a missing field.
+        let remaining = (ctx.state.cloud_capacity(app).limit_source == client::cloud::CloudCapacitySource::Measured)
+            .then_some(remaining).flatten();
+        let size_label = |size: Option<u64>| size.map(ui::bytes).unwrap_or_else(|| "—".into());
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(w::text_semibold(t!("Available: {size}", size = size_label(remaining)), 12.5, t.accent));
@@ -528,7 +584,7 @@ impl Library {
                 local::open_folder(&backups);
             }
             if let Some(receipt) = client::cloud::latest_backup(app, ctx.state.steam_id)
-                && ready
+                && installed.is_some() && ready
                 && w::button(ui, t, Some(icons::REFRESH), t!("Restore last rollback backup"), w::Kind::Ghost, w::Size::Sm).clicked()
             {
                 match client::cloud::restore_from_backup(&receipt) {
@@ -539,12 +595,13 @@ impl Library {
             if let Some(summary) = notice {
                 ui.label(w::text(summary, 12.5, t.away));
             } else if let Some(r) = &report {
-                let text = if r.uploaded > 0 || r.downloaded > 0 {
-                    t!("Synced {when}: {up} up, {down} down", when = ui::ago(r.finished), up = r.uploaded, down = r.downloaded)
-                } else {
-                    t!("{n} files in the cloud · checked {when}", n = r.cloud_files, when = ui::ago(r.finished))
-                };
+                let text = Self::cloud_property_summary(r, now_unix_secs());
                 ui.label(w::text(text, 12.5, if r.conflicts.is_empty() && !r.review_changed { t.text_faint } else { t.away }));
+            } else {
+                ui.label(w::text(t!("Not verified"), 12.5, t.text_dim));
+            }
+            if installed.is_none() {
+                ui.label(w::text(t!("Not installed"), 12.5, t.text_dim));
             }
         });
         if let (Some(r), Some(g)) = (&report, installed) {
@@ -576,7 +633,7 @@ impl Library {
     fn cloud_file_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, dir: &std::path::Path) {
         use super::cloud_browser::{Selection, file_size_label};
         let state = ctx.state;
-        let report = state.cloud.get(&app);
+        let report = Self::current_cloud_property_report(state, app, state.cloud.get(&app));
         let live = crate::offline_ui::cloud_live(state);
         let busy = self.is_app_busy(ctx, app) || state.launching == Some(app) || state.restoring.is_some()
             || self.cloud_hold.as_ref().is_some_and(|h| h.app == app);
@@ -594,7 +651,7 @@ impl Library {
         }
         let frame = ui.ctx().cumulative_frame_nr();
         let focused = ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused));
-        browser.bind(state.steam_id, app, dir, frame, focused);
+        browser.bind_current(state, app, dir, frame, focused);
         let now = std::time::Instant::now();
         if let Some(wait) = browser.waiting(now) {
             ui.ctx().request_repaint_after(wait);
@@ -625,8 +682,9 @@ impl Library {
             ui.label(w::text(t!("Could not check cloud files. Refresh to try again."), 12.5, t.away));
             return;
         }
-        let Some(r) = report.filter(|r| browser.listed(r)) else {
+        let Some(r) = report.filter(|r| browser.listed_current(state,r)) else {
             browser.selection = None;
+            ui.label(w::text(t!("Not verified"), 12.5, t.text_dim));
             return;
         };
         if r.files.is_empty() {
@@ -661,7 +719,7 @@ impl Library {
                 for f in &r.files {
                     ui.horizontal(|ui| {
                         ui.label(w::text(icons::NOTE, 13.0, t.text_faint));
-                        let when = if f.time > 0 { ui::ago(f.time) } else { String::new() };
+                        let when = if Self::cloud_time_is_known(f.time, now_unix_secs()) { ui::ago(f.time) } else { "—".into() };
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add_enabled_ui(can_delete, |ui| {
                                 if w::icon_button_sized(ui, t, icons::TRASH, &t!("Delete from Steam Cloud"), false, 0, 22.0).clicked() {
@@ -1756,6 +1814,31 @@ mod cloud_quota_tests {
 
     fn usage(state: &State) -> (Option<u64>, Option<u64>) {
         cloud_usage_and_remaining(state, APP, true, false, false)
+    }
+
+    #[test]
+    fn w48_properties_report_current_app_clock_and_notice() {
+        use super::Library;
+        let mut state=fixture(500);
+        let mut r=report(100,80);
+        r.finished=0;
+        state.cloud.insert(APP,r.clone());
+        assert!(Library::current_cloud_property_report(&state,APP,Some(&r)).is_none());
+        admit(&mut state,&r);
+        assert!(Library::current_cloud_property_report(&state,APP,Some(&r)).is_some());
+        let mut late=r.clone(); late.cloud_bytes=88;
+        assert!(Library::current_cloud_property_report(&state,APP,Some(&late)).is_none());
+        assert!(Library::current_cloud_property_report(&state,APP+1,Some(&r)).is_none());
+        assert!(!Library::cloud_time_is_known(0,100) && !Library::cloud_time_is_known(101,100));
+        assert!(Library::cloud_time_is_known(100,100));
+        assert_eq!(Library::cloud_property_summary(&r,100),t!("{n} files in the cloud",n=0));
+        r.finished=101; r.uploaded=2;
+        assert_eq!(Library::cloud_property_summary(&r,100),t!("Files transferred"));
+        assert_eq!(Library::cloud_property_notice(false,false,false,Some(&r),100).as_deref(),
+            Some(t!("Cloud files are unavailable offline.")));
+        assert_eq!(Library::cloud_property_notice(true,true,true,Some(&r),100).as_deref(),Some(t!("Syncing…")));
+        state.apply(&Event::Link(Link::Offline));
+        assert!(Library::current_cloud_property_report(&state,APP,state.cloud.get(&APP)).is_none());
     }
 
     #[test]
