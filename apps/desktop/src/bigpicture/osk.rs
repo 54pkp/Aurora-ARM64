@@ -6493,7 +6493,16 @@ mod tests {
         );
         clipped.textures_delta.clear();
 
-        state.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 1usize)));
+        let key_a = Id::unique(("bp-osk-k", 2usize, 1usize));
+        state.focus.current = Some(key_a);
+        // Disabled and clipped passes retired the previous Focus registration.
+        // The first returned visible frame is reveal-only; a new edge may
+        // edit only after that actual cap has been drawn.
+        for at in [1.36, 1.38] {
+            assert!(m5_run_real_overlay(&ctx, &mut state, at, OskInput::default(), true).is_empty());
+        }
+        assert_eq!(state.focus.current, Some(key_a));
+        assert!(state.last_caps.iter().any(|&(id, rect)| id == key_a && screen.contains_rect(rect)));
         let chars = m5_run_real_overlay(&ctx, &mut state, 1.40, OskInput { confirm: true, ..Default::default() }, true);
         assert_eq!(chars, [OverlayAction::Char('a')]);
         for action in chars {
@@ -6735,9 +6744,16 @@ mod tests {
             output
         };
         assert!(draw(&mut state, OskInput::default(), 1.0).is_empty());
+        // Opening can pause Focus. The first settled frame only restores
+        // registration, and the next visibly presents the actual target.
+        // Do not let an unpainted restoration swallow the chord under test.
+        assert!(draw(&mut state, OskInput::default(), 1.34).is_empty());
         state.focus.current = Some(id);
-        let actions = draw(&mut state, OskInput { confirm: true, ..input }, 1.3);
-        assert!(draw(&mut state, OskInput::default(), 1.4).is_empty());
+        assert!(draw(&mut state, OskInput::default(), 1.36).is_empty());
+        assert_eq!(state.focus.current, Some(id));
+        assert!(state.last_caps.iter().any(|&(key, rect)| key == id && screen.contains_rect(rect)));
+        let actions = draw(&mut state, OskInput { confirm: true, ..input }, 1.4);
+        assert!(draw(&mut state, OskInput::default(), 1.5).is_empty());
         (actions, state)
     }
 
@@ -6975,7 +6991,26 @@ mod tests {
         let touch = |pressed| vec![Event::PointerMoved(pos), Event::PointerButton {
             pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
         }];
-        state.focus.current = Some(Id::unique(("bp-osk-k", 1usize, 8usize))); // i
+        let letter_i = Id::unique(("bp-osk-k", 1usize, 8usize));
+        let hit_rect = state.last_caps.iter().find(|&&(id, _)| id == letter_i).unwrap().1;
+        // A physical pointer press now owns Focus against a simultaneous
+        // controller A. A separate actual trackpad edge still edits the
+        // spelling, independently of that pointer capture. Drive the real
+        // normalized controller projection rather than forcing an operation.
+        let g = SteamOskGeometry::measure(effective_steam_osk_scale(&ctx, screen, 0.72, &state), &state);
+        let panel = g.panel(screen, dock_at_top(&state, screen));
+        let left = panel.left() + g.scale;
+        let grid = Rect::from_min_max(pos2(left, panel.top() + g.top),
+            pos2(left + (panel.width() - 4.0 * g.scale).max(0.0), panel.bottom() - g.bottom));
+        let u = (hit_rect.center().x - grid.left()) / grid.width();
+        let v = (hit_rect.center().y - grid.top()) / grid.height();
+        let gain = state.prefs.trackpad_sensitivity_factor();
+        let x = 0.5 + ((u - 0.45) / 0.55 - 0.5) / gain;
+        let y = 0.5 + (v - 0.5) / gain;
+        assert!((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y));
+        assert!(hit_rect.contains(project_trackpad_pos_with_sensitivity(grid, 1, x, y, gain)));
+        state.focus.current = Some(letter_i);
+        w112_pad_tap(&mut state, 1, x, y);
         let (down, hit) = draw(&mut state, 1.5, touch(true), true);
         assert_eq!(hit, Some((true, false)));
         assert!(down.is_empty() && state.ignore_pointer_release);
@@ -8846,11 +8881,19 @@ mod tests {
         let mut state = OskState::default();
         let key_a = Id::unique(("bp-osk-k", 2usize, 1usize)); // 'a'
 
-        // Prime layout geometry and focus 'a'.
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            let _ = draw_overlay(&mut state, ui, &theme, 0.85, screen, 1.0, "Search", OskInput::default());
-        }).textures_delta.clear();
+        // Prime the real opening, restored Focus registration, and a visible
+        // settled 'a'. Keep the original press time and 420 ms threshold.
+        for now in [0.80, 1.12] {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+                assert!(draw_overlay(&mut state, ui, &theme, 0.85, screen, now, "Search", OskInput::default()).is_empty());
+            }).textures_delta.clear();
+        }
         state.focus.current = Some(key_a);
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.17), ..Default::default() }, |ui| {
+            assert!(draw_overlay(&mut state, ui, &theme, 0.85, screen, 1.17, "Search", OskInput::default()).is_empty());
+        }).textures_delta.clear();
+        assert_eq!(state.focus.current, Some(key_a));
+        assert!(state.last_caps.iter().any(|&(id, rect)| id == key_a && screen.contains_rect(rect)));
 
         // Press and hold A on 'a' at t=1.2.
         state.set_confirm_down(true);
@@ -11598,7 +11641,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let mut input = Some(input);
         let mut actions = Vec::new();
-        let out = ctx.run_ui(
+        let mut out = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() },
             |ui| {
                 if let Some(input) = input.take() {
@@ -11606,6 +11649,9 @@ mod tests {
                 }
             },
         );
+        // These windowless fixtures inspect the real painted shapes but own
+        // no renderer. Explicitly retire its texture uploads/frees.
+        out.textures_delta.clear();
         (actions, out.shapes)
     }
 
