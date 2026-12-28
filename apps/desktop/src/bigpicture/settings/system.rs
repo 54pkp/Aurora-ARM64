@@ -2035,6 +2035,14 @@ fn bt_device_visible(dev: &bluez_manager::BluetoothDeviceInfo, show_all: bool) -
     show_all || dev.paired || dev.connected
 }
 
+fn bt_radio_blocked(snap: &BluetoothProbeSnapshot) -> bool {
+    let blocked = snap.adapter.hard_blocked || bluez_manager::find_bluetooth_rfkill(&snap.rfkill)
+        .is_some_and(|entry| entry.hard_blocked || entry.soft_blocked);
+    #[cfg(any(target_os = "linux", test))]
+    let blocked = blocked || snap.adapter.soft_blocked;
+    blocked
+}
+
 // The displayed collection and its empty reason have the same predicate.
 // Unpaired-but-connected is still a real Disconnect row. A missing or stale
 // publication is never proof of an empty available device list.
@@ -2043,16 +2051,17 @@ fn bluetooth_list_state(snapshot: Option<&BluetoothProbeSnapshot>, show_all: boo
     use bluez_manager::DiscoveryStatus;
     use BluetoothListState::*;
     let Some(snap) = snapshot else { return Unknown; };
-    if snap.adapter.hard_blocked || bluez_manager::find_bluetooth_rfkill(&snap.rfkill)
-        .is_some_and(|r| r.hard_blocked || r.soft_blocked) { return Blocked; }
+    if bt_radio_blocked(snap) { return Blocked; }
     if !snap.available { return AdapterUnavailable; }
     if !snap.adapter.powered { return Off; }
     if snap.devices.iter().any(|dev| bt_device_visible(dev, show_all)) { return Visible; }
-    if !snap.devices.is_empty() { return Filtered; }
     match scan {
         Some(DiscoveryStatus::Starting) => Starting,
         Some(DiscoveryStatus::Started { .. }) => Scanning,
         Some(DiscoveryStatus::Stopping) => Stopping,
+        // Discovered rows hidden by the saved-only filter are not proof that
+        // discovery has stopped. Show that filter hint only when idle.
+        _ if !snap.devices.is_empty() => Filtered,
         _ if show_all => EmptyAll,
         _ => EmptyPaired,
     }
@@ -2130,6 +2139,25 @@ mod w28_bluetooth_list_tests {
         assert_ne!(bt_origin(&paired.mac), bt_origin(&temporary.mac));
         assert_ne!(bt_origin(&discovered.mac), bt_origin(&temporary.mac));
         assert_eq!(mixed.devices.iter().filter(|dev| bt_device_visible(dev, true)).count(), 3);
+    }
+
+    #[test]
+    fn w48_saved_filter_does_not_hide_active_discovery_or_soft_block() {
+        let discovered = device("02:00:00:00:00:01", false, false);
+        let mut snap = snapshot(vec![discovered]);
+        let at = Instant::now();
+        assert_eq!(bluetooth_list_state(Some(&snap), false, None), Filtered);
+        for (scan, expected) in [
+            (DiscoveryStatus::Starting, Starting),
+            (DiscoveryStatus::Started { at, deadline: at + Duration::from_secs(15) }, Scanning),
+            (DiscoveryStatus::Stopping, Stopping),
+        ] {
+            assert_eq!(bluetooth_list_state(Some(&snap), false, Some(scan)), expected);
+            assert_eq!(bluetooth_list_state(Some(&snap), true, Some(scan)), Visible);
+        }
+        snap.adapter.soft_blocked = true;
+        assert!(bt_radio_blocked(&snap));
+        assert_eq!(bluetooth_list_state(Some(&snap), true, Some(DiscoveryStatus::Starting)), Blocked);
     }
 
     #[test]
@@ -2368,7 +2396,7 @@ fn bt_controller(rfkill: &[bluez_manager::RfkillEntry]) -> Option<Option<(u32, S
 
 impl BtRowTicket {
     fn capture(snap: &BluetoothProbeSnapshot, mac: &str, at: Instant) -> Option<Self> {
-        if !snap.available || !snap.adapter.powered || snap.adapter.hard_blocked
+        if !snap.available || !snap.adapter.powered || bt_radio_blocked(snap)
             || snap.sampled_at != Some(at) { return None; }
         let mac = bluez_manager::normalize_mac(mac).ok()?;
         let mut devices = snap.devices.iter().filter(|d| d.mac.eq_ignore_ascii_case(&mac));
@@ -2456,6 +2484,9 @@ mod w34_bt_row_ticket_tests {
         let original = sample(at);
         let mac = &original.devices[0].mac;
         let connect = BtRowTicket::capture(&original, mac, at).unwrap();
+        let mut blocked = original.clone();
+        blocked.adapter.soft_blocked = true;
+        assert!(BtRowTicket::capture(&blocked, mac, at).is_none());
         assert_eq!(connect.mode, BtRowAction::Connect);
         assert!(connect.matches(Some(&(at, original.clone())), at, BT_FORGET_TTL));
         assert!(!connect.fresh(at + BT_FORGET_TTL + Duration::from_millis(1), BT_FORGET_TTL));
@@ -3047,8 +3078,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     let scope = RadioSettingsVisit::current(bp, f, ctx);
     let scan_handle = bp.settings.bt_scan.as_ref().map(|session| session.worker());
     let scan_key = if scan_handle.is_some() { BT_SCAN_STOP_KEY } else { BT_SCAN_KEY };
-    let can_scan = known_snapshot && snap.available && adapter.powered && !adapter.hard_blocked
-        && !observed_radio.is_some_and(|entry| entry.hard_blocked || entry.soft_blocked);
+    let can_scan = known_snapshot && snap.available && adapter.powered && !bt_radio_blocked(&snap);
     let mut visit = BtPresentedVisit { scope, rows: Vec::new() };
     let mut out = vec![
         toggle_enabled(
@@ -3117,7 +3147,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     ];
     if steam_launcher {
         out.insert(1, toggle_enabled("bt-show-all", t!("Show all devices"), "", show_all,
-            snap.available && adapter.powered && !adapter.hard_blocked, act(move |_, _, ctx| {
+            snap.available && adapter.powered && !bt_radio_blocked(&snap), act(move |_, _, ctx| {
                 let current = ctx.data(|d| d.get_temp::<bool>(show_devices)).unwrap_or(false);
                 if current == show_all {
                     ctx.data_mut(|d| d.insert_temp(show_devices, !show_all));
