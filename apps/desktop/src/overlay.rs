@@ -2633,6 +2633,7 @@ impl Overlay {
     pub(crate) fn paint_managed_game_hud_layer(
         &mut self, key: ManagedGameHudKey, ctx: &egui::Context,
         rt: &tokio::runtime::Runtime, battery_percent: Option<f32>,
+        cached_temperatures: impl FnOnce(Instant, bool) -> (Option<f32>, Option<f32>),
     ) -> bool {
         use crate::bigpicture::{perf_hud_layout, quick_access::framegen_status};
         let Some(level) = self.managed_game_hud_layer(key) else { return false };
@@ -2645,6 +2646,8 @@ impl Overlay {
             self.standalone_sample.sample_for_output(scope, key.output_generation, rt, ctx)
         };
         let snapshot = perf_hud_snapshot_for_overlay(None, &Default::default(), battery_percent, false, measured);
+        let snapshot = with_visible_host_temperatures(snapshot,
+            level.is_visible() && title == Some(key.app_id), cached_temperatures);
         framegen_status::with_standalone_snapshot(ctx, || {
             perf_hud_layout::paint_perf_hud_for_managed_game(
                 ctx, level, &snapshot, perf_hud_layout::HudCorner::TopLeft, launch,
@@ -2697,14 +2700,16 @@ impl Overlay {
         self.managed_shortcut_hud.selection(key, Instant::now())
     }
     pub(crate) fn paint_managed_shortcut_hud_layer(&mut self, key: ManagedShortcutHudKey,
-        ctx: &egui::Context, battery_percent: Option<f32>) -> bool {
+        ctx: &egui::Context, battery_percent: Option<f32>,
+        cached_temperatures: impl FnOnce(Instant, bool) -> (Option<f32>, Option<f32>)) -> bool {
         use crate::bigpicture::{perf_hud_layout, quick_access::framegen_status};
         let Some(level) = self.managed_shortcut_hud_layer(key) else { return false; };
         // No per-game telemetry is inferred from this window or profile. The
-        // stock HUD keeps its honest unavailable fields, and the real battery
-        // value remains device-wide. No Steam sample or capture API is used.
+        // stock HUD keeps its honest unavailable fields; battery and cached
+        // host temperatures are device-wide. No Steam sample or capture API is used.
         let snapshot = perf_hud_snapshot_for_overlay(None, &Default::default(), battery_percent,
             false, Default::default());
+        let snapshot = with_visible_host_temperatures(snapshot, level.is_visible(), cached_temperatures);
         framegen_status::with_standalone_snapshot(ctx, || {
             perf_hud_layout::paint_perf_hud_current_locale(ctx, level, &snapshot, perf_hud_layout::HudCorner::TopLeft).is_some()
         })
@@ -6615,6 +6620,40 @@ fn perf_hud_snapshot_for_overlay(
     }
 }
 
+// Read exactly the provider's current cache (never start a probe). Preserve
+// battery and other metrics; never retain one component from an earlier draw.
+fn with_visible_host_temperatures(
+    mut snapshot: crate::bigpicture::perf_hud_layout::PerfHudSnapshot, managed_visible: bool,
+    read: impl FnOnce(Instant, bool) -> (Option<f32>, Option<f32>),
+) -> crate::bigpicture::perf_hud_layout::PerfHudSnapshot {
+    let (cpu, gpu) = if managed_visible { read(Instant::now(), true) } else { (None, None) };
+    snapshot.cpu_temp_c = cpu.filter(|value| value.is_finite());
+    snapshot.gpu_temp_c = gpu.filter(|value| value.is_finite());
+    snapshot
+}
+
+#[cfg(test)]
+mod w36_hud_host_temperature_tests {
+    use super::*;
+
+    #[test]
+    fn inactive_skip_cache_and_missing_or_expired_sensor_does_not_reuse_a_previous_draw() {
+        let snapshot = perf_hud_snapshot_for_overlay(Some(60), &Default::default(),
+            Some(81.0), true, Default::default());
+        let warm = with_visible_host_temperatures(snapshot, true, |_, visible| {
+            assert!(visible); (Some(52.0), Some(48.0))
+        });
+        assert_eq!((warm.cpu_temp_c, warm.gpu_temp_c), (Some(52.0), Some(48.0)));
+        let partial = with_visible_host_temperatures(warm, true, |_, _| (None, Some(49.0)));
+        assert_eq!((partial.cpu_temp_c, partial.gpu_temp_c), (None, Some(49.0)));
+        let invalid = with_visible_host_temperatures(partial, true, |_, _| (Some(f32::NAN), None));
+        assert_eq!((invalid.cpu_temp_c, invalid.gpu_temp_c), (None, None));
+        let off = with_visible_host_temperatures(invalid, false, |_, _| panic!("inactive HUD must not read cache"));
+        assert_eq!((off.cpu_temp_c, off.gpu_temp_c), (None, None));
+        assert_eq!((off.battery_percent, off.native_fps), (Some(81.0), Some(60.0)));
+    }
+}
+
 fn standalone_scope(
     level: crate::bigpicture::perf_hud_layout::PerfOverlayLevel, visible: bool,
     playing: Option<(AppId, u64)>, rendered: Option<AppId>,
@@ -6666,6 +6705,8 @@ fn fps_hud(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<A
             true,
             measured,
         );
+        let snapshot = with_visible_host_temperatures(snapshot, level.is_visible(),
+            |now, visible| app.bigpicture.sys_status.cached_host_temperatures(now, visible));
         crate::bigpicture::quick_access::framegen_status::with_standalone_snapshot(ctx, || {
             let _ = perf_hud_layout::paint_perf_hud_for_managed_game(
                 ctx, level, &snapshot, HudCorner::from_fps_corner(corner).unwrap_or(HudCorner::TopLeft),
