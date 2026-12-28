@@ -108,6 +108,22 @@ impl GyroActivation {
     }
 }
 
+/// The single standard buttons observable in the unremapped physical sample.
+/// Guide, synthetic rear buttons, combos and reserved bits are deliberately absent.
+pub fn activation_buttons() -> &'static [(&'static str, u16)] {
+    &[
+        ("A", 0x1000), ("B", 0x2000), ("X", 0x4000), ("Y", 0x8000),
+        ("L1", 0x0100), ("R1", 0x0200), ("L3", 0x0040), ("R3", 0x0080),
+        ("View", 0x0020), ("Menu", 0x0010),
+        ("D-Pad Up", 0x0001), ("D-Pad Down", 0x0002),
+        ("D-Pad Left", 0x0004), ("D-Pad Right", 0x0008),
+    ]
+}
+
+fn valid_activation_button(mask: u16) -> bool {
+    activation_buttons().iter().any(|&(_, physical)| physical == mask)
+}
+
 /// Physical orientation frame mapping device IMU axes `[x, y, z]` (pitch, yaw,
 /// roll in `deg/s`, right-handed SDL3 convention) into 2D aim axes `(aim_x, aim_y)`
 /// where `+aim_x` is right and `+aim_y` is up.
@@ -165,6 +181,8 @@ impl AxisInversion {
 pub struct GyroConfig {
     pub behavior: GyroBehavior,
     pub activation: GyroActivation,
+    /// A single unremapped physical button bit; zero means unbound.
+    pub activation_button_mask: u16,
     pub orientation: GyroOrientation,
     pub inversion: AxisInversion,
     /// Sensitivity multiplier clamped to `0.1..=5.0`.
@@ -186,6 +204,7 @@ impl Default for GyroConfig {
         Self {
             behavior: GyroBehavior::Off,
             activation: GyroActivation::AlwaysOn,
+            activation_button_mask: 0,
             orientation: GyroOrientation::HandheldLandscape,
             inversion: AxisInversion::default(),
             sensitivity: DEFAULT_SENSITIVITY,
@@ -199,12 +218,20 @@ impl Default for GyroConfig {
 }
 
 impl GyroConfig {
+    pub(super) fn activation_active(self, trigger: GyroTriggerState) -> bool {
+        (self.activation != GyroActivation::ButtonHold || valid_activation_button(self.activation_button_mask))
+            && trigger.is_active(self.activation, self.trigger_threshold)
+    }
+
     /// Return a copy with all numeric fields sanitized against NaN/Inf and
     /// clamped into their documented valid ranges.
     pub fn clamped(self) -> Self {
         Self {
             behavior: self.behavior,
             activation: self.activation,
+            activation_button_mask: if valid_activation_button(self.activation_button_mask) {
+                self.activation_button_mask
+            } else { 0 },
             orientation: self.orientation,
             inversion: self.inversion,
             sensitivity: sanitize_or_default(
@@ -307,7 +334,8 @@ impl GyroTriggerState {
             right_trigger: sanitize_clamp(live.rt, 0.0, 1.0),
             stick_touch,
             back_paddle: live.paddles.iter().any(|&p| p),
-            button_hold: activation_button_mask != 0 && (live.buttons & activation_button_mask) != 0,
+            button_hold: valid_activation_button(activation_button_mask)
+                && (live.raw_buttons & activation_button_mask) == activation_button_mask,
         }
     }
 
@@ -765,7 +793,7 @@ impl GyroProcessor {
         if !self.config.behavior.is_enabled() {
             return GyroOutput::Inactive;
         }
-        if !trigger_state.is_active(self.config.activation, self.config.trigger_threshold) {
+        if !self.config.activation_active(trigger_state) {
             return GyroOutput::Inactive;
         }
 
@@ -935,7 +963,7 @@ impl AimStream {
         if owned && self.processor.as_ref().is_some_and(|processor| {
             let cfg = processor.config();
             cfg.behavior == GyroBehavior::AsMouse
-                && trigger.is_active(cfg.activation, cfg.trigger_threshold)
+                && cfg.activation_active(trigger)
         }) {
             true
         } else {
@@ -1454,7 +1482,7 @@ mod tests {
 
         // ButtonHold
         let p = GyroProcessor::new(
-            GyroConfig { activation: GyroActivation::ButtonHold, ..base },
+            GyroConfig { activation: GyroActivation::ButtonHold, activation_button_mask: 0x1000, ..base },
             true,
         );
         assert_eq!(p.step(sample, GyroTriggerState::default(), 0.016), GyroOutput::Inactive);
@@ -1690,6 +1718,52 @@ mod tests {
         assert_eq!(cal.start(), Err(GyroError::NoImuSensor));
         assert_eq!(cal.push_sample([0.0, 0.0, 0.0]), Err(GyroError::NoImuSensor));
         assert_eq!(cal.bias(), prior);
+    }
+
+    #[test]
+    fn w23_button_hold_is_one_unremapped_physical_bit_and_legacy_defaults_unbound() {
+        let old: GyroConfig = serde_json::from_str(r#"{"activation":"ButtonHold"}"#).unwrap();
+        assert_eq!(old.activation_button_mask, 0);
+        for &(label, mask) in activation_buttons() {
+            assert!(!label.is_empty());
+            assert_eq!(mask.count_ones(), 1);
+            let cfg = GyroConfig { activation: GyroActivation::ButtonHold,
+                activation_button_mask: mask, ..Default::default() };
+            assert_eq!(cfg.clamped().activation_button_mask, mask);
+            assert_eq!(serde_json::from_str::<GyroConfig>(&serde_json::to_string(&cfg).unwrap()).unwrap(), cfg);
+            let physical = super::super::LiveInput { raw_buttons: mask, buttons: 0, ..Default::default() };
+            let remapped = super::super::LiveInput { raw_buttons: 0, buttons: mask, ..Default::default() };
+            assert!(GyroTriggerState::from_live_input(&physical, false, mask).button_hold);
+            assert!(!GyroTriggerState::from_live_input(&remapped, false, mask).button_hold);
+        }
+        let live = super::super::LiveInput { raw_buttons: u16::MAX, ..Default::default() };
+        for mask in [0, 0x0400, 0x0800, 0x3000, 0x0003, u16::MAX] {
+            assert_eq!(GyroConfig { activation_button_mask: mask, ..Default::default() }.clamped().activation_button_mask, 0);
+            assert!(!GyroTriggerState::from_live_input(&live, false, mask).button_hold);
+        }
+    }
+
+    #[test]
+    fn w23_button_release_drops_relative_remainder_and_reanchors() {
+        let mut aim = AimStream::default();
+        let cfg = GyroConfig {
+            behavior: GyroBehavior::AsMouse, activation: GyroActivation::ButtonHold,
+            activation_button_mask: 0x1000, deadzone_deg_s: 0.0,
+            mouse_counts_per_deg: 1.0, ..Default::default()
+        };
+        aim.configure(42, Some(cfg), GyroBias::default());
+        let held = GyroTriggerState::from_live_input(&super::super::LiveInput {
+            raw_buttons: 0x1000, ..Default::default()
+        }, false, cfg.activation_button_mask);
+        let release = GyroTriggerState::default();
+        let sample = |ns| TimedRate { clock: MotionClock::Sdl, ns, degrees_per_second: [0.0, -8.0, 0.0] };
+        assert!(aim.relative(sample(10_000_000), held).is_empty());
+        assert!(aim.relative(sample(60_000_000), held).is_empty()); // 0.4 count held
+        assert!(!aim.begin_relative(true, release));
+        assert!(aim.relative(sample(110_000_000), held).is_empty()); // new anchor
+        assert!(aim.relative(sample(160_000_000), held).is_empty()); // no old leftover
+        assert!(!aim.begin_relative(false, held));
+        assert!(aim.relative(sample(200_000_000), held).is_empty());
     }
 
     #[test]
