@@ -716,6 +716,67 @@ struct AliasDraft {
 
 fn alias_draft_id() -> Id { Id::unique("bp-controller-alias-draft") }
 
+/// The inventory's existing observation is the only transport evidence. SDL
+/// publishes a coarse wired/wireless state, unlike the native evdev/js input
+/// path whose ConnectionKind comes from the reported Linux input bus type.
+/// Neither a marketing name, family, battery nor backend alone proves a bus
+/// or that the device is integrated. In particular, a QA virtual gamepad may
+/// report a bus/type without being a physical device.
+fn inventory_transport_label(pad: &client::DetectedController) -> &'static str {
+    use client::ConnectionKind::*;
+    match (pad.backend, pad.connection) {
+        ("evdev" | "js", Wired) => "USB",
+        ("evdev" | "js", Wireless) => t!("Bluetooth"),
+        (_, Wired) => t!("Wired"),
+        (_, Wireless) => t!("Wireless"),
+        (_, Unknown) => t!("Unknown"),
+    }
+}
+
+/// Resolve paint metadata by the very same qualified identity used by the
+/// actual card and its callback. No name matching, extra polling or stale
+/// separately cached transport survives a replacement/reconnect.
+pub(super) fn inventory_transport_for_key(
+    pads: &[client::DetectedController], key: &str,
+) -> Option<&'static str> {
+    let mut candidates = pad_details::inventory_devices(pads).filter(|pad| {
+        pad_details::ControllerInstance::current(pads, pad)
+            .is_some_and(|instance| instance.row_key() == key)
+            && pad_details::DetailEndpoint::select(pads, pad).is_some()
+    });
+    let pad = candidates.next()?;
+    if candidates.next().is_some() { return None; }
+    Some(inventory_transport_label(pad))
+}
+
+#[cfg(test)]
+#[test]
+fn w49_inventory_transport_uses_observed_bus_not_names_or_old_keys() {
+    use client::ConnectionKind::*;
+    let pad = |id: &str, backend: &'static str, connection| client::DetectedController {
+        id: id.into(), name: "Xbox 360 Controller".into(),
+        family: client::ControllerFamily::Generic, vendor_id: 0x045e, product_id: 0x028e,
+        connection, slot: None, battery_percent: None, backend, has_rumble: false,
+        has_gyro: false, live: client::pads::LiveInput::default(),
+    };
+    let usb = pad("synthetic-usb", "evdev", Wired);
+    let bt = pad("synthetic-bt", "js", Wireless);
+    let generic = pad("synthetic-sdl", "SDL3", Wired);
+    let wireless = pad("synthetic-wireless", "SDL3", Wireless);
+    let unknown = pad("synthetic-unknown", "SDL3", Unknown);
+    let pads = vec![usb.clone(), bt.clone(), generic.clone(), wireless.clone(), unknown.clone()];
+    for (device, expected) in [(&usb, "USB"), (&bt, t!("Bluetooth")),
+        (&generic, t!("Wired")), (&wireless,t!("Wireless")), (&unknown,t!("Unknown"))] {
+        assert_eq!(inventory_transport_label(device), expected);
+        let key = pad_details::ControllerInstance::current(&pads, device).expect("addressable synthetic pad").row_key();
+        assert_eq!(inventory_transport_for_key(&pads, &key), Some(expected));
+        assert_eq!(inventory_transport_for_key(&[], &key), None);
+    }
+    let old = pad_details::ControllerInstance::current(&pads, &usb).unwrap().row_key();
+    let replacement = pad("synthetic-usb", "evdev", Wireless);
+    assert_eq!(inventory_transport_for_key(&[replacement], &old), None);
+}
+
 fn personalized_inventory_card(ctx: &egui::Context, pad: &client::DetectedController, pads: &[client::DetectedController]) -> Row {
     let label = pad_details::personalized_label(ctx, pad, pads);
     let Some(endpoint) = pad_details::DetailEndpoint::select(pads, pad) else {
@@ -730,7 +791,7 @@ fn personalized_inventory_card(ctx: &egui::Context, pad: &client::DetectedContro
         if other.id == pad.id { ordinal = same_count; }
     }
     let label = if same_count > 1 { format!("#{ordinal} · {label}") } else { label };
-    panel_button(&instance.row_key(), "", &label, act(move |bp, f, ctx| {
+    panel_button(&instance.row_key(), icons::CONTROLLER, &label, act(move |bp, f, ctx| {
         open_device_detail(bp, ctx, &endpoint, preference_scope(f));
     }))
 }

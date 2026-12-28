@@ -632,6 +632,36 @@ mod tests {
         assert!(state.observe_controllers_with(1, &ctx, start + Duration::from_millis(4000), Default::default).1);
     }
 
+    #[test]
+    fn w49_inventory_same_count_transport_refreshes_on_steady_deadline() {
+        use client::ConnectionKind::{Wired, Wireless};
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        let mut state = SettingsState::default();
+        let snapshot = |connection| client::DetectionSnapshot {
+            backend: "SDL3",
+            controllers: vec![client::DetectedController {
+                id: "synthetic-same-count".into(), name: "Twin".into(),
+                family: client::ControllerFamily::Generic, vendor_id: 1, product_id: 2,
+                connection, slot: None, battery_percent: None, backend: "SDL3",
+                has_rumble: false, has_gyro: false, live: Default::default(),
+            }],
+            note: None,
+        };
+        for ms in [0, 160, 600, 1300] {
+            let (observed, _) = state.observe_controllers_with(1, &ctx,
+                start + Duration::from_millis(ms), || snapshot(Wired));
+            assert_eq!(observed.controllers[0].connection, Wired);
+        }
+        let (observed, _) = state.observe_controllers_with(1, &ctx,
+            start + Duration::from_millis(4300), || panic!("steady interval not yet elapsed"));
+        assert_eq!(observed.controllers[0].connection, Wired);
+        let (observed, settled) = state.observe_controllers_with(1, &ctx,
+            start + Duration::from_millis(4301), || snapshot(Wireless));
+        assert!(settled);
+        assert_eq!(observed.controllers[0].connection, Wireless);
+    }
+
     fn fixture() -> BigPicture {
         let ctx = egui::Context::default();
         let mut bp = BigPicture::default();
@@ -1010,6 +1040,12 @@ impl SettingsState {
         }
         if let Some(at) = self.next_controller_sample() {
             ctx.request_repaint_after(at.saturating_duration_since(now));
+        } else if let Some((at, _)) = self.controller_cache.as_ref() {
+            // Retain the existing bounded steady-state sample interval even
+            // if the UI otherwise sleeps and two devices swap transports
+            // without changing the launcher count.
+            let refresh = *at + Duration::from_millis(3001);
+            ctx.request_repaint_after(refresh.saturating_duration_since(now));
         }
         (&self.controller_cache.as_ref().expect("inspection cache populated").1,
             self.controller_follow_up.is_none())
@@ -1069,6 +1105,44 @@ pub(super) fn gap18_inventory_field(row: Rect, s: f32, unit: Option<f32>) -> Opt
         field.title.max.x = field.button.left() - w*(12.0/304.0);
     }
     Some(field)
+}
+
+/// Reserve the observed transport to the left of the existing Details button.
+/// Its own measured width is capped in compact layouts; title and transport
+/// wrap independently and neither can overlap the focus/activation target.
+pub(super) fn inventory_transport_field(
+    mut field: SettingsActionField, measured_width: f32, scale: f32,
+) -> (SettingsActionField, Rect) {
+    let s = primitives::sanitize_scale(scale);
+    let available = field.title.width().max(0.0);
+    let inset = (7.5 * s).min(available * 0.08);
+    let gap = (8.0 * s).min(available * 0.10);
+    let width = measured_width.max(0.0).min((available - inset - gap).max(0.0) * 0.42);
+    let connection = Rect::from_min_max(
+        pos2(field.title.right() - inset - width, field.title.top()),
+        pos2(field.title.right() - inset, field.title.bottom()),
+    );
+    field.title.max.x = (connection.left() - gap).max(field.title.left());
+    (field, connection)
+}
+
+#[cfg(test)]
+#[test]
+fn w49_inventory_transport_field_reserves_title_and_button_at_manual_scale() {
+    for scale in [1.0, 1.25, 1.5] {
+        for width in [400.0, 640.0, 1007.0, 1428.0] {
+            let row = Rect::from_min_size(pos2(17.0, 23.0), vec2(width, 96.0 * scale));
+            let Some(field) = gap18_inventory_field(row, scale, None) else { continue; };
+            let button = field.button;
+            let (field, transport) = inventory_transport_field(field, 180.0 * scale, scale);
+            assert_eq!(field.button, button);
+            assert!(field.title.is_positive());
+            assert!(transport.is_positive());
+            assert!(field.title.right() <= transport.left());
+            assert!(transport.right() < button.left());
+            assert!(row.contains_rect(field.title) && row.contains_rect(transport) && row.contains_rect(button));
+        }
+    }
 }
 
 // The launcher inventory has one heading above the detected devices, and a
