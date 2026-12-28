@@ -605,6 +605,7 @@ pub(crate) struct ReviewSession {
     pending_source: Option<ConflictAction>,
     manual_copy: Option<(client::CloudReportSource, u64, Option<u64>)>,
     manual_retry: Option<(u64, std::time::Instant)>,
+    manual_retry_unsent: bool,
 }
 
 impl ReviewSession {
@@ -637,6 +638,7 @@ impl ReviewSession {
             pending_source: None,
             manual_copy: None,
             manual_retry: None,
+            manual_retry_unsent: false,
         }
     }
 
@@ -692,6 +694,20 @@ impl ReviewSession {
         self.resolving = Some(ResolvingState { action, error: None });
         self.pending_source = None;
         self.reset_focus();
+    }
+
+    /// Only a successful channel send starts a new manual read. A refused
+    /// send is not a receipt and cannot clear an existing failure or choice gate.
+    fn record_manual_retry_enqueue(&mut self, request: Option<u64>, now: std::time::Instant, frame: u64) {
+        if let Some(request) = request {
+            self.manual_retry_unsent = false;
+            self.watch = None;
+            self.begin_resolving(ConflictAction::CheckAgain);
+            self.manual_retry = Some((request, now));
+        } else {
+            self.manual_retry_unsent = true;
+            self.reset_controls(frame);
+        }
     }
 
     fn presentation_identity(&self, page_visit: u64, live_owner: SteamId,
@@ -996,6 +1012,7 @@ impl ReviewModal {
             if s.manual_copy != copy {
                 s.manual_copy = copy;
                 s.manual_retry = None;
+                s.manual_retry_unsent = false;
                 s.reset_controls(frame);
             }
             s.login_epoch = state.launch_epoch;
@@ -1097,6 +1114,7 @@ impl ReviewModal {
                     // Concurrent external mutation (`review_changed`): refresh diff with Cancel focused.
                     session.report = rep.clone();
                     session.resolving = None;
+                    session.manual_retry_unsent = false;
                     session.reset_controls(frame);
                     return;
                 }
@@ -1149,6 +1167,15 @@ fn manual_copy_current(bp: &BigPicture, app: &SteamApp, s: &ReviewSession) -> bo
         && client::CloudReportSource::capture(app.state.steam_id, app.state.launch_epoch, s.app_id, dir)
             .as_ref() == Some(source)
         && DriveLocation::for_install(app, dir) == s.drive
+}
+
+/// Match the exact manual read, not an AppID-only or an older completion.
+fn current_manual_retry_report<'a>(
+    state: &'a client::State, source: &client::CloudReportSource, request: u64,
+) -> Option<(u64, &'a CloudReport)> {
+    let read = state.cloud_read_for_request(source, request)?;
+    let report = state.cloud_report_for(source, read)?;
+    source.still_current().then_some((read, report))
 }
 
 /// Resolve the install directory for a launch-held conflict while preserving
@@ -1258,7 +1285,10 @@ pub(crate) fn sync_state(
                     .map(|scope|(scope,session.report.clone()));
             }
             if let Some((report, read)) = replacement {
-                if let (Some(read), Some((_, current, _))) = (read, session.manual_copy.as_mut()) { *current = read; }
+                if let (Some(read), Some((_, current, _))) = (read, session.manual_copy.as_mut()) {
+                    *current = read;
+                    session.manual_retry_unsent = false;
+                }
                 session.report = report;
                 session.watch = None;
                 session.resolving = None;
@@ -1314,9 +1344,7 @@ pub(crate) fn sync_state(
         if let Some(s) = bp.cloud_conflict.session.as_mut()
             && let (Some((source, read, _)), Some((request, began))) = (s.manual_copy.as_mut(), s.manual_retry)
         {
-            if let Some(next) = app.state.cloud_read_for_request(source, request)
-                && let Some(report) = app.state.cloud_report_for(source, next)
-            {
+            if let Some((next, report)) = current_manual_retry_report(&app.state, source, request) {
                 s.manual_retry = None;
                 if report_ready(report) && verified_origin(&app.state, report) == Some(None) {
                     *read = next;
@@ -1597,6 +1625,10 @@ pub(crate) fn show(
                 t!("Cancellation has not been confirmed. The launch may still be pending.")
             } else { t!("Waiting for cancellation confirmation…") };
             (icons::REFRESH, std::borrow::Cow::Borrowed(msg), t.away)
+        } else if session.manual_retry_unsent {
+            (icons::WARNING, std::borrow::Cow::Borrowed(t!(
+                "The request could not be sent. Recheck the saves before submitting again."
+            )), t.away)
         } else if let Some(watch)=&session.watch{
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
             (icons::REFRESH,std::borrow::Cow::Borrowed(watch.note()),if watch.failed(){t.away}else{t.accent})
@@ -1964,6 +1996,7 @@ pub(crate) fn show(
                         // review with no armed overwrite and no resubmission.
                         session.watch = None;
                         session.resolving = None;
+                        session.manual_retry_unsent = false;
                         session.reset_controls(frame);
                     }
                     else if session.watch.as_ref().is_some_and(ChoiceWatch::rejected_before_admission)&&session.origin.is_some(){
@@ -2010,10 +2043,9 @@ pub(crate) fn show(
             ConflictAction::CheckAgain => {
                 if let Some(session) = bp.cloud_conflict.session.as_mut() {
                     if let Some((source, _, _)) = &session.manual_copy {
-                        if let Some(request) = f.app.client.try_check_cloud_copy(source.clone()) {
-                            session.watch = None;
-                            session.begin_resolving(ConflictAction::CheckAgain);
-                            session.manual_retry = Some((request, std::time::Instant::now()));
+                        let request = f.app.client.try_check_cloud_copy(source.clone());
+                        session.record_manual_retry_enqueue(request, std::time::Instant::now(), frame);
+                        if request.is_some() {
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                         }
                     } else if let Some(cmd) = f.app.state.cloud_recheck_command(session.app_id, session.install_dir.clone()) {
@@ -2204,6 +2236,83 @@ fn paint_meta_card(
 mod tests {
     use super::*;
     use model::{CloudConflict, CloudFile};
+
+    #[test]
+    fn w34_closed_manual_check_queue_requires_new_press_and_keeps_cancel() {
+        use ConflictAction::{Cancel, CheckAgain, KeepLocalUpload};
+        let mut session = ReviewSession::open(
+            7, 440, PathBuf::from("fixture/A"), sample_report(true),
+            None, DriveLocation::Internal, 10,
+        );
+        let old_report = session.report.clone();
+        session.begin_resolving(KeepLocalUpload);
+        session.resolving.as_mut().unwrap().error = Some("synthetic earlier failure".into());
+        let check = ReviewControl::Action(CheckAgain);
+        assert_eq!(session.click_control(check, 11), Some(CheckAgain));
+
+        let now = std::time::Instant::now();
+        // Inject the real API's closed-queue result without starting a client.
+        session.record_manual_retry_enqueue(None, now, 11);
+        assert!(session.manual_retry_unsent && session.manual_retry.is_none());
+        let prior = session.resolving.as_ref().unwrap();
+        assert_eq!(prior.action, KeepLocalUpload);
+        assert_eq!(prior.error.as_deref(), Some("synthetic earlier failure"));
+        assert!(session.same_receipt(7, 440, &old_report) && session.selected_source().is_none());
+        assert_eq!(session.actions(), [Cancel, CheckAgain]);
+        assert_eq!(session.focused, Cancel);
+        assert_eq!(session.click_control(check, 11), None, "no replay on the rejected frame");
+        assert_eq!(session.choose_presented_frame_press(
+            &[(Press::A, true)], 12, true, None, || {},
+        ), None, "held A cannot retry");
+        assert_eq!(session.handle_press(Press::B, 12), Some(Cancel));
+        assert_eq!(session.click_control(check, 13), Some(CheckAgain));
+        session.record_manual_retry_enqueue(Some(102), now, 13);
+        assert!(!session.manual_retry_unsent);
+        assert_eq!(session.manual_retry, Some((102, now)));
+        assert_eq!(session.resolving.as_ref().unwrap().action, CheckAgain);
+        assert_eq!(session.actions(), [Cancel], "one read pending, no implicit choice");
+    }
+
+    // ARM64 copy capture requires discovery of a real registered volume.
+    // This scope test uses only two private, empty directories off that target.
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn w34_manual_check_rejects_late_request_and_wrong_or_removed_copy() {
+        use client::{CloudReportSource, Event};
+        let tmp = tempfile::tempdir().unwrap();
+        let a_dir = tmp.path().join("copy-a");
+        let b_dir = tmp.path().join("copy-b");
+        std::fs::create_dir(&a_dir).unwrap();
+        std::fs::create_dir(&b_dir).unwrap();
+        let a = CloudReportSource::capture(7, 9, 440, &a_dir).unwrap();
+        let b = CloudReportSource::capture(7, 9, 440, &b_dir).unwrap();
+        let report = sample_report(true);
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "fixture".into();
+        state.launch_epoch = 9;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        let publish = |state: &mut client::State, source: &CloudReportSource, read, request| {
+            state.apply(&Event::CloudSyncing { app_id: 440 });
+            state.apply(&Event::CloudQuotaReadStarted { owner: 7, epoch: 9, app_id: 440, read });
+            state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+            state.apply(&Event::CloudSourceRead {
+                source: source.clone(), read, request: Some(request), report: report.clone(),
+            });
+        };
+        publish(&mut state, &a, 1, 100);
+        assert!(current_manual_retry_report(&state, &a, 101).is_none(), "old request");
+        publish(&mut state, &b, 2, 101);
+        assert!(current_manual_retry_report(&state, &a, 101).is_none(), "same AppID, other copy");
+        publish(&mut state, &a, 3, 101);
+        assert_eq!(current_manual_retry_report(&state, &a, 101).map(|(read, _)| read), Some(3));
+        // Remove the originally checked mount path from the fixture namespace,
+        // retaining its directory as a stand-in for a disconnected volume.
+        std::fs::rename(&a_dir, tmp.path().join("detached-copy")).unwrap();
+        assert_eq!(state.cloud_read_for_request(&a, 101), Some(3), "actor read is still cached");
+        assert!(current_manual_retry_report(&state, &a, 101).is_none(), "source was removed");
+    }
 
     #[test]
     fn w29_cloud_entrance_fences_positive_input_but_cancel_is_immediate() {
