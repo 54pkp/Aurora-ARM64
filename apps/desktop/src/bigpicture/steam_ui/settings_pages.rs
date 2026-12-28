@@ -2234,6 +2234,9 @@ mod row_renderer {
             let mut first_row = None;
             let mut reveal = None;
             let mut rendered_rows: Vec<(Id, f32, f32)> = Vec::new();
+            let storage_cards = if steam_skin && steam_launcher && section == STORAGE {
+                downloads::storage_copy_cards(bp, f, ui.ctx())
+            } else { Default::default() };
             // When Family's heading scrolls, it contributes to the same extent and
             // focus reveal coordinates as the real rows. No synthetic page offsets.
             let row_top = if header_scrolls { area.top() - pos } else { y };
@@ -2312,7 +2315,9 @@ mod row_renderer {
                 rendered_rows.push(bounds);
                 first_row.get_or_insert(bounds);
                 let hit = body_input.focus_item(&mut bp.focus, child, id, r, row_clip);
-                if steam_skin && !gap_group.is_some_and(|group| group.key() == key) {
+                if steam_skin && !gap_group.is_some_and(|group| group.key() == key)
+                    && (!storage_cards.contains_key(&id) || hit.focused)
+                {
                     steam_skin_settings::paint_settings_field_card(&q, r, hit.focused, row_scale);
                 }
                 if hit.focused {
@@ -3708,6 +3713,29 @@ mod row_renderer {
                                 peer.is_some(), None, act);
                             continue;
                         }
+                        let (r, id, hit, primary) = if steam_skin && steam_launcher && section == STORAGE
+                            && let Act::InspectStorageCopy(copy) = &act
+                            && let Some(card) = storage_cards.get(&copy.row_id()).filter(|card| &card.copy == copy)
+                        {
+                            let layout = storage_details::StorageCopyLayout::new(&q, width, control_scale,
+                                &card.title, &card.details, &card.total, field_label_font.clone(), field_note_font.clone());
+                            let r = column.next(&mut y, layout.height, row_gap);
+                            let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
+                                &mut first_row, &mut reveal, &key, r, &label);
+                            if shown.intersect(row_clip).is_positive() {
+                                let p = q.with_clip_rect(shown.intersect(row_clip));
+                                let art = layout.art_rect(shown);
+                                if art.intersect(row_clip).is_positive() {
+                                    // Public, exact AppID header through the same cached artwork
+                                    // pipeline as Library/Search; no fixture image or borrowed art.
+                                    p.rect_filled(art, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+                                    let uri = model::art::header_for_locale(copy.app_id, i18n::language().steam_name(), true);
+                                    w::paint_cover_state(&child, art, &uri, egui::CornerRadius::ZERO);
+                                }
+                                layout.paint_text(&p, shown, hit.focused);
+                            }
+                            (r, id, hit, None)
+                        } else {
                         let btn_s = row_scale;
                         let icon_slot = if steam_skin { 32.0 * btn_s } else { 48.0 * s };
                         let pad_est = if steam_skin {
@@ -3749,6 +3777,8 @@ mod row_renderer {
                             };
                             q.text(pos2(right - 14.0 * btn_s, shown.center().y), Align2::CENTER_CENTER, icons::CHECK, w::font(20.0 * btn_s), check_col);
                         }
+                            (r, id, hit, Some(primary))
+                        };
                         // Publish only the current fully visible exact copy. A
                         // later picked action, focus/mount/scroll change or
                         // another egui pass cannot borrow this proof.
@@ -3773,7 +3803,7 @@ mod row_renderer {
                         }
                         let storage_reveal = matches!(&act, Act::InspectStorageCopy(_) | Act::EnterStorageDetails(_))
                             || (section == STORAGE && key.contains("-storage-media-"));
-                        dispatch_body(&child, &mut picked, f.actions, id, &hit, r, Some(primary),
+                        dispatch_body(&child, &mut picked, f.actions, id, &hit, r, primary,
                             !storage_reveal || (!skin_overlay && child.is_enabled() && row_clip.contains_rect(r)),
                             None, act);
                     }
