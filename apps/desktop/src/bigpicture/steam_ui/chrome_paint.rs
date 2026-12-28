@@ -952,6 +952,14 @@ fn controller_title_text_cell(slot: Rect, s: f32) -> Option<Rect> {
     (cell.width() >= 1.0).then_some(cell)
 }
 
+/// A cell always retains its allocated owner; there is no ink or hit when
+/// its intersection with the actual painter/viewport clip is empty.
+fn header_clipped_cell(cell: Rect, clip: Rect) -> Option<Rect> {
+    if !primitives::rect_is_finite(cell) { return None; }
+    let visible = cell.intersect(clip);
+    primitives::rect_is_finite(visible).then_some(visible)
+}
+
 fn paint_top_bar_chrome(
     p: &Painter,
     layout: &TopBarLayout,
@@ -1018,7 +1026,8 @@ fn paint_top_bar_with_home_marks(
             }
             Re5Left::ControllerTitle => {
                 if let (Some(label), Some(cell)) =
-                    (title, controller_title_text_cell(layout.search_rect, s))
+                    (title, controller_title_text_cell(layout.search_rect, s)
+                        .and_then(|r| header_clipped_cell(r, p.clip_rect().intersect(layout.bar_rect))))
                 {
                     paint::line(&p.with_clip_rect(cell), cell.left_center(), Align2::LEFT_CENTER,
                         label, w::font_medium(16.0 * s), SpPalette::HIGH_EMPHASIS, cell.width());
@@ -1027,9 +1036,12 @@ fn paint_top_bar_with_home_marks(
             Re5Left::Title | Re5Left::Browser => {
                 let r = layout.search_rect;
                 let inset = (16.0 * s).min(r.width() * 0.25);
-                if let Some(label) = state.page_title.filter(|_| r.is_positive()) {
-                    paint::line(&p.with_clip_rect(r),r.left_center()+vec2(inset,0.0),Align2::LEFT_CENTER,
-                        label,w::font_medium(16.0*s),SpPalette::HIGH_EMPHASIS,r.width()-inset);
+                let text = Rect::from_min_max(r.min + vec2(inset, 0.0), r.max);
+                if let Some(label) = state.page_title
+                    && let Some(cell) = header_clipped_cell(text, p.clip_rect().intersect(layout.bar_rect))
+                {
+                    paint::line(&p.with_clip_rect(cell), cell.left_center(), Align2::LEFT_CENTER,
+                        label, w::font_medium(16.0 * s), SpPalette::HIGH_EMPHASIS, cell.width());
                 }
             }
             Re5Left::Hidden => {}
@@ -1394,9 +1406,10 @@ fn paint_complete_header_text(
     ink: Color32,
     leading: bool,
 ) {
-    if !cell.is_positive() || !primitives::rect_is_finite(cell) || text.is_empty() {
-        return;
-    }
+    let Some(cell) = header_clipped_cell(cell, p.clip_rect()) else { return; };
+    if text.is_empty() { return; }
+    // Fit into the visible ownership, not an unclipped slot whose crop could
+    // turn a true reading such as 100% into a different apparent value.
     for _ in 0..4 {
         if font.size < 1.0 || !font.size.is_finite() { return; }
         let galley = p.layout_no_wrap(text.to_owned(), font.clone(), ink);
