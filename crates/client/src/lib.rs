@@ -430,6 +430,213 @@ impl GoOnlineRequest {
     }
 }
 
+/// Identity of a single explicit status submission. The attempt id is
+/// allocated by Client, across all surfaces, never inferred from a cache event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusPostTicket {
+    pub owner: SteamId,
+    pub launch_epoch: u64,
+    pub app_id: Option<AppId>,
+    pub language: String,
+    pub attempt: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusPostCompletion {
+    pub ticket: StatusPostTicket,
+    pub receipt: feed::StatusPostReceipt,
+}
+
+enum StatusPostPhase {
+    Queued,
+    Started,
+    Terminal(Option<feed::StatusPostReceipt>),
+}
+
+const STATUS_POST_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+struct StatusPostControlInner {
+    phase: std::sync::Mutex<StatusPostPhase>,
+    // A revoked UI can already be Unknown while an actual worker is winding down.
+    // Do not admit a second status on the same transport during that interval.
+    worker_running: std::sync::atomic::AtomicBool,
+    deadline: std::time::Instant,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[derive(Clone)]
+pub(crate) struct StatusPostControl(Arc<StatusPostControlInner>);
+
+impl StatusPostControl {
+    fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(StatusPostControlInner {
+            phase: std::sync::Mutex::new(StatusPostPhase::Queued),
+            worker_running: std::sync::atomic::AtomicBool::new(false),
+            deadline: std::time::Instant::now() + STATUS_POST_BUDGET,
+            wake: Arc::new(wake),
+        }))
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+
+    pub(crate) fn remaining(&self) -> std::time::Duration {
+        self.0.deadline.saturating_duration_since(std::time::Instant::now())
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.0.worker_running.load(std::sync::atomic::Ordering::Acquire) ||
+            matches!(&*self.0.phase.lock().unwrap_or_else(|e| e.into_inner()), StatusPostPhase::Queued | StatusPostPhase::Started)
+    }
+
+    pub(crate) fn begin(&self) -> bool {
+        let mut phase = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if self.remaining().is_zero() || !matches!(&*phase, StatusPostPhase::Queued) { return false; }
+        *phase = StatusPostPhase::Started;
+        self.0.worker_running.store(true, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    pub(crate) fn live(&self) -> bool {
+        !self.remaining().is_zero() &&
+            matches!(&*self.0.phase.lock().unwrap_or_else(|e| e.into_inner()), StatusPostPhase::Started)
+    }
+
+    fn terminal(&self, result: impl FnOnce(&StatusPostPhase) -> feed::StatusPostReceipt) {
+        let changed = {
+            let mut phase = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(&*phase, StatusPostPhase::Terminal(_)) { false }
+            else {
+                *phase = StatusPostPhase::Terminal(Some(result(&phase)));
+                true
+            }
+        };
+        if changed { (self.0.wake)(); }
+    }
+
+    pub(crate) fn reject(&self, reason: &'static str) {
+        self.terminal(|phase| if matches!(phase, StatusPostPhase::Started) {
+            feed::StatusPostReceipt::unknown()
+        } else { feed::StatusPostReceipt::rejected(reason) });
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.reject("The status request is no longer current.");
+    }
+
+    pub(crate) fn finish(&self, receipt: feed::StatusPostReceipt) {
+        self.0.worker_running.store(false, std::sync::atomic::Ordering::Release);
+        self.terminal(|phase| if !matches!(phase, StatusPostPhase::Started) {
+            feed::StatusPostReceipt::session_changed()
+        } else if self.remaining().is_zero() {
+            feed::StatusPostReceipt::unknown()
+        } else { receipt });
+    }
+
+    fn take(&self) -> Option<feed::StatusPostReceipt> {
+        if self.remaining().is_zero() { self.reject("The status request expired before it was sent."); }
+        let mut phase = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if let StatusPostPhase::Terminal(result) = &mut *phase { result.take() } else { None }
+    }
+}
+
+/// UI-owned one-time handle. Dropping it prevents a queued post from being
+/// sent, and an already started operation becomes Unknown (never auto retry).
+pub struct StatusPostPending {
+    ticket: StatusPostTicket,
+    control: StatusPostControl,
+}
+
+impl StatusPostPending {
+    pub fn ticket(&self) -> &StatusPostTicket { &self.ticket }
+    pub fn try_recv(&mut self) -> Option<StatusPostCompletion> {
+        self.control.take().map(|receipt| StatusPostCompletion { ticket: self.ticket.clone(), receipt })
+    }
+    pub fn revoke(&self) { self.control.revoke(); }
+}
+
+impl Drop for StatusPostPending {
+    fn drop(&mut self) { self.revoke(); }
+}
+
+impl std::fmt::Debug for StatusPostPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatusPostPending").field("attempt", &self.ticket.attempt).finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+pub struct StatusPostRequest {
+    pub(crate) ticket: StatusPostTicket,
+    pub(crate) status_text: String,
+    pub(crate) control: StatusPostControl,
+}
+
+impl StatusPostRequest {
+    fn new(ticket: StatusPostTicket, status_text: String, wake: impl Fn() + Send + Sync + 'static)
+        -> (Self, StatusPostPending) {
+        let control = StatusPostControl::new(wake);
+        (Self { ticket: ticket.clone(), status_text, control: control.clone() },
+            StatusPostPending { ticket, control })
+    }
+}
+
+#[cfg(test)]
+mod scoped_status_ticket_tests {
+    use super::*;
+    use feed::StatusPostReceipt as R;
+
+    fn ticket(app_id: Option<AppId>) -> StatusPostTicket {
+        StatusPostTicket { owner: 7, launch_epoch: 13, app_id, language: "english".into(), attempt: 91 }
+    }
+
+    #[test]
+    fn w31_status_ticket_revocation_and_receipt_are_single_use() {
+        let (request, mut pending) = StatusPostRequest::new(ticket(None), "synthetic only".into(), || {});
+        assert_eq!(pending.ticket(), &ticket(None));
+        pending.revoke();
+        assert!(!request.control.begin());
+        assert!(matches!(pending.try_recv().unwrap().receipt, R::Rejected { .. }));
+        request.control.finish(R::Confirmed);
+        assert!(pending.try_recv().is_none());
+
+        let (request, mut pending) = StatusPostRequest::new(ticket(Some(42)), "synthetic".into(), || {});
+        assert!(request.control.begin());
+        pending.revoke();
+        assert!(request.control.pending()); // worker winding down, never a second actual send
+        assert!(matches!(pending.try_recv().unwrap().receipt, R::Unknown { .. }));
+        request.control.finish(R::Confirmed); // fake late response
+        assert!(!request.control.pending());
+        assert!(pending.try_recv().is_none());
+
+        let (request, mut pending) = StatusPostRequest::new(ticket(Some(42)), "fixture".into(), || {});
+        assert!(request.control.begin());
+        request.control.finish(R::Confirmed);
+        assert_eq!(pending.try_recv().unwrap(), StatusPostCompletion { ticket: ticket(Some(42)), receipt: R::Confirmed });
+        assert!(pending.try_recv().is_none());
+    }
+
+    #[test]
+    fn w31_expired_status_cannot_claim_late_confirmation_and_debug_is_redacted() {
+        let control = StatusPostControl(Arc::new(StatusPostControlInner {
+            phase: std::sync::Mutex::new(StatusPostPhase::Started),
+            worker_running: std::sync::atomic::AtomicBool::new(true),
+            deadline: std::time::Instant::now(),
+            wake: Arc::new(|| {}),
+        }));
+        assert!(!control.live());
+        control.finish(R::Confirmed);
+        assert!(matches!(control.take(), Some(R::Unknown { .. })));
+        assert!(control.take().is_none());
+
+        let secret = "synthetic PRIVATE DO NOT PRINT".to_owned();
+        let (request, _pending) = StatusPostRequest::new(ticket(None), secret.clone(), || {});
+        assert!(!format!("{:?}", Command::PostStatusScoped(request)).contains(&secret));
+        assert!(!format!("{:?}", Command::JoinChatGroup { group_id: None, chat_id: None, invite_code: Some(secret.clone()) }).contains(&secret));
+        assert!(!format!("{:?}", Command::ResolveGroupInvite { invite: GroupInviteRef::Link { code: secret.clone() } }).contains(&secret));
+        assert!(!format!("{:?}", Command::DeleteGroupInviteLink { group_id: 1, code: secret.clone() }).contains(&secret));
+    }
+}
+
 #[derive(Clone)]
 pub enum Command {
     /// Log in with account name and password.
@@ -803,6 +1010,8 @@ pub enum Command {
     CheckCloudCopy { source: CloudReportSource, request: u64 },
     LoadAppUserNews { app_id: AppId, language: String },
     PostStatusToFriends { app_id: AppId, status_text: String, language: String },
+    /// Explicit actual-login-scoped status post; receipt only via its handle.
+    PostStatusScoped(StatusPostRequest),
     Hub(hub::Request),
     /// Reply to a game's `ISteamUtils::ShowGamepadTextInput` or
     /// `ShowFloatingGamepadTextInput` request (`714` / `738`).
@@ -1016,7 +1225,7 @@ impl std::fmt::Debug for Command {
             Command::AckGroupMessage { group_id, chat_id, timestamp } => f.debug_struct("AckGroupMessage").field("group_id", group_id).field("chat_id", chat_id).field("timestamp", timestamp).finish(),
             Command::CreateChatGroup { name, invitees } => f.debug_struct("CreateChatGroup").field("name", name).field("invitees", invitees).finish(),
             Command::InviteToChatGroup { owner: _, group_id, chat_id, friend } => f.debug_struct("InviteToChatGroup").field("group_id", group_id).field("chat_id", chat_id).field("friend", friend).finish(),
-            Command::JoinChatGroup { group_id, chat_id, invite_code } => f.debug_struct("JoinChatGroup").field("group_id", group_id).field("chat_id", chat_id).field("invite_code", invite_code).finish(),
+            Command::JoinChatGroup { group_id, chat_id, invite_code } => f.debug_struct("JoinChatGroup").field("group_id", group_id).field("chat_id", chat_id).field("has_invite_code", &invite_code.is_some()).finish(),
             Command::LeaveChatGroup { group_id } => f.debug_struct("LeaveChatGroup").field("group_id", group_id).finish(),
             Command::SaveChatGroup { group_id, name } => f.debug_struct("SaveChatGroup").field("group_id", group_id).field("name", name).finish(),
             Command::RenameChatGroup { group_id, name } => f.debug_struct("RenameChatGroup").field("group_id", group_id).field("name", name).finish(),
@@ -1026,8 +1235,8 @@ impl std::fmt::Debug for Command {
             Command::DeleteChatChannel { group_id, chat_id } => f.debug_struct("DeleteChatChannel").field("group_id", group_id).field("chat_id", chat_id).finish(),
             Command::CreateGroupInviteLink { group_id, chat_id, seconds_valid } => f.debug_struct("CreateGroupInviteLink").field("group_id", group_id).field("chat_id", chat_id).field("seconds_valid", seconds_valid).finish(),
             Command::LoadGroupInviteLinks { group_id } => f.debug_struct("LoadGroupInviteLinks").field("group_id", group_id).finish(),
-            Command::DeleteGroupInviteLink { group_id, code } => f.debug_struct("DeleteGroupInviteLink").field("group_id", group_id).field("code", code).finish(),
-            Command::ResolveGroupInvite { invite } => f.debug_struct("ResolveGroupInvite").field("invite", invite).finish(),
+            Command::DeleteGroupInviteLink { group_id, .. } => f.debug_struct("DeleteGroupInviteLink").field("group_id", group_id).finish_non_exhaustive(),
+            Command::ResolveGroupInvite { .. } => f.debug_struct("ResolveGroupInvite").finish_non_exhaustive(),
             Command::KickGroupMember { group_id, steam_id, expiration_secs } => f.debug_struct("KickGroupMember").field("group_id", group_id).field("steam_id", steam_id).field("expiration_secs", expiration_secs).finish(),
             Command::BanGroupMember { group_id, steam_id, ban } => f.debug_struct("BanGroupMember").field("group_id", group_id).field("steam_id", steam_id).field("ban", ban).finish(),
             Command::LoadGroupBanList { group_id } => f.debug_struct("LoadGroupBanList").field("group_id", group_id).finish(),
@@ -1167,6 +1376,8 @@ impl std::fmt::Debug for Command {
             Command::LoadFriendsGameplayInfo { app_id } => f.debug_struct("LoadFriendsGameplayInfo").field("app_id",app_id).finish(),
             Command::LoadAppUserNews { app_id,language } => f.debug_struct("LoadAppUserNews").field("app_id",app_id).field("language",language).finish(),
             Command::PostStatusToFriends { app_id,.. } => f.debug_struct("PostStatusToFriends").field("app_id",app_id).finish_non_exhaustive(),
+            Command::PostStatusScoped(request) => f.debug_struct("PostStatusScoped")
+                .field("app_id", &request.ticket.app_id).field("attempt", &request.ticket.attempt).finish_non_exhaustive(),
             Command::Hub(hub::Request::PostStatus { app_id, .. }) => f.debug_struct("HubPostStatus").field("app_id", app_id).finish_non_exhaustive(),
             Command::Hub(req) => f.debug_tuple("Hub").field(req).finish(),
             // Do not log the voice target, device names or per-person volume map.
@@ -2263,6 +2474,23 @@ impl Client {
         Some(rx)
     }
 
+    /// Submit one scoped post from an explicit confirmation. Custom/demo clients
+    /// cannot manufacture admission; no legacy Event or blind retry is generated.
+    pub fn try_post_status(&self, owner: SteamId, launch_epoch: u64, app_id: Option<AppId>,
+        language: String, status_text: String, wake: impl Fn() + Send + Sync + 'static) -> Option<StatusPostPending> {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None };
+        if owner == 0 || launch_epoch == 0 || app_id == Some(0) { return None; }
+        let text = status_text.trim();
+        if text.is_empty() || text.chars().count() > 1000 { return None; }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let attempt = NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+        let ticket = StatusPostTicket { owner, launch_epoch, app_id, language, attempt };
+        let (request, pending) = StatusPostRequest::new(ticket, text.to_string(), wake);
+        tx.send(session::Queued::new(Command::PostStatusScoped(request), inbox)).ok()?;
+        Some(pending)
+    }
+
     /// Login recovery UI may restore its error view when the actual engine channel is closed.
     pub fn try_login_recovery(&self, command: Command) -> bool {
         if !matches!(&self.tx, ClientTx::Engine(..)) || !matches!(&command,
@@ -2487,6 +2715,7 @@ mod w13_explicit_admission_tests {
         let client = Client::from_sender(tx);
         assert!(client.try_check_app_beta(7, 11, 42, 3, "synthetic".into()).is_none());
         assert!(client.try_go_online(GoOnlineTicket { operation: 1, owner: 7, transport: 11 }, || {}).is_none());
+        assert!(client.try_post_status(7, 11, None, "english".into(), "fixture".into(), || {}).is_none());
         let scope = model::voice::VoiceSessionScope { account: 7, epoch: 11 };
         assert!(client.voice_room_ticket(scope, 2, 3).is_none());
         assert!(!client.try_join_voice_room(model::voice::VoiceRoomTicket {

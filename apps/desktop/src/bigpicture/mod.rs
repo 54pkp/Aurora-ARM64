@@ -1158,6 +1158,10 @@ pub struct BigPicture {
     submitted: String,
     pub(crate) search_osk_open: bool,
     pub(crate) detail_status: Option<steam_ui::detail::DetailStatusDraft>,
+    pub(crate) status_intent: Option<steam_ui::detail::StatusIntent>,
+    status_serial: u64,
+    status_retired_notice: Option<(SteamId,u64)>,
+    status_home_refresh: Option<(steam_ui::detail::StatusScope,Instant,Instant)>,
     pub(crate) osk: osk::OskState,
     /// Draft text belongs to one signed-in user and conversation.
     drafts: chat_drafts::Drafts,
@@ -1381,7 +1385,7 @@ impl BigPicture {
         self.chat_emoticon_picker = false;
         self.library_search_open = false;
         self.search_osk_open = false;
-        self.detail_status = None;
+        self.retire_status_draft();
         self.osk.reset_focus();
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
@@ -1947,7 +1951,7 @@ impl BigPicture {
         self.library_filter = None;
         self.submitted.clear();
         self.search_osk_open = false;
-        self.detail_status = None;
+        self.retire_status_draft();
         self.library_query.clear();
         self.library_search_open = false;
         self.library_cache = None;
@@ -2334,7 +2338,7 @@ impl BigPicture {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.local_groups.discard_editor();
         self.manage.launch = None;
-        self.detail_status = None;
+        self.retire_status_draft();
         self.manage.clear_uninstall_review();
         shortcuts::close_picker(self);
         self.settings.stop_input_test();
@@ -2400,13 +2404,224 @@ impl BigPicture {
         self.stack.last().cloned().unwrap_or(Page::Tab(self.tab))
     }
 
+    // Status posts have one local draft across the two native entry points.
+    // The view identity is recomputed against live state both at input and
+    // receipt; old page/account/locale witnesses are never reusable.
+    fn status_scope(&self, app: &SteamApp, app_id: Option<AppId>) -> Option<steam_ui::detail::StatusScope> {
+        use steam_ui::{detail::{StatusScope, DetailTab, status_language}, home::HomeTab};
+        let owner = crate::offline_ui::session_owner(&app.state)?;
+        if app.demo || app.exiting || app.state.launch_epoch == 0 || !self.is_steam_skin() || self.in_game() {
+            return None;
+        }
+        let surface = match app_id {
+            None => self.page() == Page::Tab(Tab::Home) && self.steam_home_tab == HomeTab::Friends,
+            Some(id) => id != 0 && self.page() == Page::Game(id) && self.steam_detail_tab == DetailTab::Activity
+                && app.state.apps.as_ref().and_then(|apps| apps.get(&id))
+                    .is_some_and(|game| game.app_id == id && !game.is_dlc()
+                        && game.kind != "music" && game.kind != "soundtrack"),
+        };
+        surface.then_some(StatusScope {owner, login:app.state.launch_epoch, app_id,
+            visit:self.page_focus_epoch, language:status_language(app_id)})
+    }
+
+    fn status_editing_for(&self, page: &Page) -> bool {
+        self.detail_status.as_ref().is_some_and(|d| d.editing && d.scope.visit == self.page_focus_epoch
+            && match d.scope.app_id {
+                Some(id) => *page == Page::Game(id) && self.steam_detail_tab == steam_ui::detail::DetailTab::Activity,
+                None => *page == Page::Tab(Tab::Home) && self.steam_home_tab == steam_ui::home::HomeTab::Friends,
+            })
+    }
+
+    fn restore_status_opener(&mut self, app_id: Option<AppId>) {
+        self.focus.current = Some(steam_ui::detail::status_scope_editor_id(app_id));
+        self.focus.by_pointer = false;
+        self.focus.moved = true;
+        self.osk.reset_focus();
+    }
+
+    fn retire_status_draft(&mut self) {
+        use steam_ui::detail::StatusFeedback;
+        if let Some(d) = self.detail_status.take() {
+            if matches!(d.feedback,StatusFeedback::Sending | StatusFeedback::Unknown) {
+                self.status_retired_notice = Some((d.scope.owner,d.scope.login));
+            }
+            // The handle's Drop revokes delivery; do not expose the old body.
+        }
+        self.status_intent = None;
+        self.status_home_refresh = None;
+    }
+
+    fn cancel_status_draft(&mut self) -> bool {
+        use steam_ui::detail::StatusFeedback;
+        let Some(d) = self.detail_status.as_mut() else { return false; };
+        let app_id = d.scope.app_id;
+        if d.feedback == StatusFeedback::Sending {
+            // Cancelling a local wait cannot prove an in-flight post was
+            // undone. Preserve the original text and mark the outcome unknown.
+            d.mark_unknown();
+        } else {
+            self.detail_status = None;
+        }
+        self.status_intent = None;
+        self.restore_status_opener(app_id);
+        true
+    }
+
+    fn apply_status_intent(&mut self, intent: steam_ui::detail::StatusIntent, app: &mut SteamApp, ctx: &egui::Context) {
+        use steam_ui::detail::{DetailStatusDraft, StatusAction, StatusFeedback};
+        if self.status_scope(app, intent.scope.app_id) != Some(intent.scope) || !app.state.online()
+            || !handoff::focused(ctx) || ctx.will_discard() || self.launch_dialog
+            || self.shortcut_picker.is_some() || self.guide_chord_sheet || self.menu.is_some()
+            || self.quick_access.is_some() || self.game_gear_menu.is_some() || self.pin_modal_open()
+            || self.cloud_conflict.is_open() || self.activate_product.is_open() {
+            return;
+        }
+        if intent.action == StatusAction::Open {
+            if intent.serial == 0 && self.detail_status.is_none() {
+                self.status_serial = self.status_serial.wrapping_add(1).max(1);
+                self.detail_status = Some(DetailStatusDraft::new(intent.scope, self.status_serial));
+                self.restore_status_opener(intent.scope.app_id);
+                ctx.request_repaint();
+            }
+            return;
+        }
+        if !self.detail_status.as_ref().is_some_and(|d| d.matches(intent)) { return; }
+        if intent.action == StatusAction::Discard {
+            self.cancel_status_draft();
+            ctx.request_repaint();
+            return;
+        }
+        let d = self.detail_status.as_mut().expect("same draft");
+        match intent.action {
+            StatusAction::Edit if !d.editing && d.pending.is_none()
+                && matches!(d.feedback, StatusFeedback::None | StatusFeedback::Rejected) => {
+                d.editing = true;
+                d.reviewed = false;
+                d.feedback = StatusFeedback::None;
+                d.reason = None;
+                d.revision = d.revision.wrapping_add(1);
+                self.restore_status_opener(intent.scope.app_id);
+            }
+            StatusAction::Confirm if d.can_confirm() => {
+                let text = d.text.trim().to_owned();
+                let wake = ctx.clone();
+                // One explicit second action after review, not OSK Enter,
+                // not an automatic retry and not the legacy fire-and-forget command.
+                d.reviewed = false;
+                d.revision = d.revision.wrapping_add(1);
+                if let Some(pending) = app.client.try_post_status(intent.scope.owner, intent.scope.login,
+                    intent.scope.app_id, intent.scope.language.to_owned(), text.clone(),
+                    move || wake.request_repaint()) {
+                    d.submitted = Some(d.text.clone());
+                    d.pending = Some(pending);
+                    d.feedback = StatusFeedback::Sending;
+                } else {
+                    // No accepted new ticket. Keep the original draft editable.
+                    d.feedback = StatusFeedback::Rejected;
+                    d.reason = Some(t!("The post could not be queued.").to_owned());
+                }
+            }
+            _ => {}
+        }
+        ctx.request_repaint();
+    }
+
+    fn poll_status_post(&mut self, app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        use steam_ui::detail::StatusFeedback;
+        use client::feed::StatusPostReceipt;
+        let Some(scope) = self.detail_status.as_ref().map(|d| d.scope) else { return; };
+        if self.status_scope(app, scope.app_id) != Some(scope) {
+            self.retire_status_draft();
+            self.osk.reset_focus();
+            return;
+        }
+        let d = self.detail_status.as_mut().expect("current status scope");
+        let completion = d.pending.as_mut().and_then(|pending| {
+            let ticket = pending.ticket().clone();
+            pending.try_recv().map(|result| (ticket,result))
+        });
+        if let Some((ticket, completion)) = completion {
+            let matches = d.receipt_matches(scope, &ticket, &completion.ticket);
+            d.pending = None;
+            d.submitted = None;
+            if !matches {
+                // Never clear a newer or changed text with an unmatched receipt.
+                d.mark_unknown();
+            } else {
+                match completion.receipt {
+                    StatusPostReceipt::Confirmed => {
+                        self.detail_status = None;
+                        self.restore_status_opener(scope.app_id);
+                        actions.push(Action::Toast(t!("Status posted").to_owned()));
+                        // The actor does not emit a legacy cache receipt. Only
+                        // this exact confirmed ticket refreshes its own surface.
+                        if app.state.online() {
+                            if let Some(app_id) = scope.app_id {
+                                let language = scope.language.to_owned();
+                                app.state.app_user_news.insert((app_id, language.clone()), None);
+                                app.client.send(client::Command::LoadAppUserNews {app_id,language});
+                            } else {
+                                // The existing single-flight hub can decline a
+                                // fresh read while an older one is pending or
+                                // within its 5s gap. Queue exactly one read
+                                // admission (not another post), scoped to this
+                                // live visit, and never bypass hub throttling.
+                                let now = Instant::now();
+                                self.status_home_refresh = Some((scope,now,now+std::time::Duration::from_secs(20)));
+                            }
+                        }
+                    }
+                    StatusPostReceipt::Rejected { reason } => {
+                        d.feedback = StatusFeedback::Rejected;
+                        d.reason = Some(reason);
+                        d.reviewed = false;
+                        d.revision = d.revision.wrapping_add(1);
+                    }
+                    StatusPostReceipt::Unknown { reason } => {d.mark_unknown(); d.reason = Some(reason);},
+                }
+            }
+            ctx.request_repaint();
+        } else if !app.state.online() {
+            // Preserve an account-bound draft offline, but retire the input and
+            // never resubmit an attempt whose delivery might be unknown.
+            if d.feedback == StatusFeedback::Sending { d.mark_unknown(); }
+            if d.editing { d.hide_keyboard(); self.osk.reset_focus(); }
+        }
+    }
+
+    fn poll_status_home_refresh(&mut self, app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some((scope,next,deadline)) = self.status_home_refresh else { return; };
+        if self.status_scope(app,None) != Some(scope) || !app.state.online() {
+            self.status_home_refresh = None;
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            self.status_home_refresh = None;
+            actions.push(Action::Toast(t!("Status posted. Activity refresh was unavailable; refresh manually.").to_owned()));
+            return;
+        }
+        if now < next { ctx.request_repaint_after(next.saturating_duration_since(now)); return; }
+        if let Some(request) = app.state.hub.begin_home_activity(scope.owner,scope.login,scope.language,true) {
+            self.status_home_refresh = None;
+            app.client.send(client::Command::Hub(request));
+            if let Some(wake) = app.state.hub.home_activity_wake(scope.owner,scope.language) {
+                ctx.request_repaint_after(wake);
+            }
+        } else {
+            let delay = std::time::Duration::from_millis(500);
+            self.status_home_refresh = Some((scope,now+delay,deadline));
+            ctx.request_repaint_after(delay);
+        }
+    }
+
     pub(crate) fn osk_open(&self) -> bool {
         if self.activate_product.is_open() {
             return self.activate_product.osk_open();
         }
         let page = self.page();
         matches!(page, Page::GameManage(id) if self.manage.launch.as_ref().is_some_and(|edit| edit.app == id))
-            || matches!(page, Page::Game(id) if self.detail_status.as_ref().is_some_and(|d| d.app_id == id))
+            || self.status_editing_for(&page)
             || (page == Page::Search && self.search_osk_open)
             || (matches!(page, Page::Chat(_)) && self.chat_keys)
             || (page.library_field() && self.library_search_open)
@@ -2460,7 +2675,10 @@ impl BigPicture {
                 true
             } else if matches!(page, Page::GameManage(_)) && self.manage.launch.take().is_some() {
                 true
-            } else if matches!(page, Page::Game(_)) && self.detail_status.take().is_some() {
+            } else if self.status_editing_for(&page) {
+                let app_id = self.detail_status.as_ref().expect("status editor").scope.app_id;
+                self.detail_status.as_mut().expect("status editor").hide_keyboard();
+                self.restore_status_opener(app_id);
                 true
             } else {
                 self.profile.close_osk(&page)
@@ -2807,7 +3025,7 @@ impl BigPicture {
         self.chat_nudge = 0.0;
         self.chat_edges = (false, false);
         self.manage.launch = None;
-        self.detail_status = None;
+        self.retire_status_draft();
         self.manage.clear_uninstall_review();
         self.select_page();
         shortcuts::close_picker(self);
@@ -6357,6 +6575,15 @@ impl BigPicture {
             || self.library_filter_drawer.is_some();
         let page = self.page();
         let input_page_epoch = self.page_focus_epoch;
+        self.poll_status_post(app, &ctx, actions);
+        self.poll_status_home_refresh(app, &ctx, actions);
+        if let Some((owner,login)) = self.status_retired_notice.take() {
+            if crate::offline_ui::session_owner(&app.state) == Some(owner) && app.state.launch_epoch == login {
+                actions.push(Action::Toast(t!("A status post may have been delivered. Check activity before trying again.").to_owned()));
+            }
+        }
+        self.status_intent = None;
+        let status_typing = self.status_editing_for(&page) && app.state.online();
         // Retire a previous account/login draft before it can be drawn or
         // receive an input edge. Same-account revision conflicts keep the draft.
         if self.manage.launch.as_ref().is_some_and(|edit| !matches!(page,
@@ -6403,11 +6630,11 @@ impl BigPicture {
             activate_typing && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         } else {
             (page == Page::Search || chat || lib_typing || prof_typing || self.manage.launch.is_some()
-                || matches!(page, Page::Game(id) if self.detail_status.as_ref().is_some_and(|d| d.app_id == id)))
+                || status_typing)
                 && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         };
         self.osk.configure_launcher_pinyin(
-            page == Page::Search && typing, activate_open || pin_open,
+            (page == Page::Search || status_typing) && typing, activate_open || pin_open,
             i18n::language() == i18n::Lang::SimplifiedChinese,
         );
         let osk_active = !private_beta_fenced && self.osk_open()
@@ -6469,7 +6696,7 @@ impl BigPicture {
             }
         };
         let owns_launch_edit = !activate_open && launch_edit_scope.is_some();
-        while typing && (!owns_launch_edit || handoff::focused(&ctx))
+        while typing && (!(owns_launch_edit || status_typing) || handoff::focused(&ctx))
             && (activate_open || !chat || self.drafts.accepts_editor_input(&app.state))
             && let Some(id) = typing_target_id(self, &page)
             && let Some((osk, field)) = split_osk_field(self, &page)
@@ -6479,7 +6706,7 @@ impl BigPicture {
                 osk, field, &ctx, osk_active || !field_focused, false, !activate_open, !activate_open && page == Page::ProfileEdit,
             );
             if edited {
-                if owns_launch_edit {
+                if owns_launch_edit || status_typing {
                     // The signed OSK helper fences the same-frame RT/Enter and
                     // stale overlay clicks; B can still cancel the editor.
                     osk.reserve_physical_draft_frame(&ctx);
@@ -6835,7 +7062,7 @@ impl BigPicture {
                             self.open_quick_access(&ctx, quick_access::Section::System, now);
                         }
                     }
-                    Press::Rt if owns_launch_edit && self.osk.physical_draft_frame(&ctx) => {}
+                    Press::Rt if (owns_launch_edit || status_typing) && self.osk.physical_draft_frame(&ctx) => {}
                     _ => osk_input.handle_press(p, from_keys),
                 }
             }
@@ -6879,6 +7106,15 @@ impl BigPicture {
                         } else {
                             nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
                         }
+                    }
+                    Press::B if self.detail_status.is_some() && handoff::focused(&ctx)
+                        && self.cancel_status_draft() => {
+                        press = false;
+                        dir = None;
+                        submit = false;
+                        nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
+                        ctx.request_repaint();
+                        break;
                     }
                     Press::B if !from_keys && !app.exiting && !app.demo
                         && self.cancel_voice_review_on_physical_back(&app.state, &ctx) => {
@@ -7318,7 +7554,7 @@ impl BigPicture {
             screen.top() + (top_h - 28.0 * s).max(0.0) * (1.0 - self.bar_hide)
         };
         let mut page_view = view.translate(vec2(dx, 0.0));
-        if osk_active && (page.library_field() || matches!(page, Page::GameManage(_) | Page::Profile(_) | Page::ProfileGames(_) | Page::ProfileEdit)) {
+        if osk_active && (status_typing || page.library_field() || matches!(page, Page::GameManage(_) | Page::Profile(_) | Page::ProfileGames(_) | Page::ProfileEdit)) {
             let visible_bottom = screen.bottom() - osk::overlay_height_for_ctx(&ctx, screen, s, &self.osk);
             page_view.max.y = page_view.bottom().min(visible_bottom).max(page_view.top());
         }
@@ -7415,6 +7651,14 @@ impl BigPicture {
         self.publish_running_achievement_frame(&ctx,f.app,!overlay_blocks_bg&&!top_block_body
             && content.is_enabled()&&content.is_visible()&&handoff::focused(&ctx));
         let height = screens::draw(self, &mut content, &mut f, pos);
+        if let Some(intent) = self.status_intent.take() {
+            if !overlay_blocks_bg && !top_block_body && content.is_enabled() && content.is_visible()
+                && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
+                && self.page_focus_epoch == input_page_epoch && self.page() == page
+                && !f.lb && !f.rb && !f.start {
+                self.apply_status_intent(intent, f.app, &ctx);
+            }
+        }
         if let Some(cue)=self.finish_running_achievement_frame(&ctx){
             nav_sound::play_with_policy(cue,nav_sounds);
         }
@@ -7804,8 +8048,11 @@ impl BigPicture {
         let private_beta_fenced = steam_ui::game_menus::private_beta_input_fenced(&ctx);
         if !private_beta_fenced && !drawer_open && !self.cloud_conflict.is_open()
             && !self.pin_modal_open() && !self.launch_dialog && self.osk_open() {
+            let status_keyboard = !self.activate_product.is_open() && self.status_editing_for(&self.page());
             let go_label = if self.activate_product.is_open() {
                 t!("Done")
+            } else if status_keyboard {
+                t!("Review")
             } else {
                 match self.page() {
                     Page::Search | Page::ProfileGames(_) => t!("Search"),
@@ -7816,6 +8063,23 @@ impl BigPicture {
                     _ => t!("Done"),
                 }
             };
+            if status_keyboard && let Some(draft) = self.detail_status.as_ref() {
+                // A real, scale-aware editor immediately above the OSK even
+                // when the Activity entry is below today's page scroll.
+                let keyboard_top = screen.bottom() - osk::overlay_height_for_ctx(&ctx, screen, s, &self.osk);
+                let width = (820.0*s).min(screen.width()-24.0*s).max(1.0);
+                let bottom = keyboard_top.max(screen.top()+1.0);
+                let rect = Rect::from_min_max(pos2(screen.center().x-width/2.0,(bottom-76.0*s).max(screen.top())),
+                    pos2(screen.center().x+width/2.0,bottom));
+                let p = ui.painter().with_clip_rect(rect);
+                p.rect_filled(rect, egui::CornerRadius::ZERO, Color32::from_rgb(27,31,40));
+                paint::line(&p,pos2(rect.left()+10.0*s,rect.top()+4.0*s),Align2::LEFT_TOP,
+                    t!("Status draft · Friends"), w::font(15.0*s),Color32::WHITE,(width-20.0*s).max(1.0));
+                let inner = Rect::from_min_max(pos2(rect.left()+10.0*s,(rect.top()+27.0*s).min(rect.bottom())),
+                    pos2((rect.right()-10.0*s).max(rect.left()+10.0*s),rect.bottom()));
+                osk::paint_single_line_field(&p,inner,&draft.text,t!("Write your status…"),w::font(18.0*s),
+                    &t,now,true,self.osk.caret,self.osk.selected_all);
+            }
             for action in osk::draw_overlay(&mut self.osk, ui, &t, s, screen, now, go_label, osk_input) {
                 ctx.request_repaint();
                 if matches!(page, Page::GameManage(_)) && !self.activate_product.is_open() {
@@ -7828,6 +8092,12 @@ impl BigPicture {
                     ) {
                         continue;
                     }
+                }
+                if status_keyboard && (!handoff::focused(&ctx) || self.page() != page
+                    || self.page_focus_epoch != input_page_epoch || !f.app.state.online()
+                    || self.detail_status.as_ref().is_none_or(|d| self.status_scope(f.app,d.scope.app_id) != Some(d.scope))
+                    || !launch_draft_overlay_action_allowed(action,true,self.osk.physical_draft_frame(&ctx))) {
+                    continue;
                 }
                 self.osk.queue_function_key(action);
                 if let Some(outcome) = apply_field_overlay_action(self, &page, action, &ctx, f.app.state.steam_id, &f.app.client, visible_h) {
@@ -7855,12 +8125,16 @@ impl BigPicture {
                             }
                         }
                     }
-                    if outcome.submitted && let Page::Game(id) = page
-                        && let Some(draft) = self.detail_status.as_ref().filter(|d| d.app_id == id)
+                    if outcome.submitted && status_keyboard
+                        && let Some(draft) = self.detail_status.as_ref()
                         && draft.submission_len() > steam_ui::detail::DetailStatusDraft::MAX_CHARS
                     {
                         f.actions.push(Action::Toast(format!("{}: {} / {}",
                             t!("Character limit"), draft.submission_len(), steam_ui::detail::DetailStatusDraft::MAX_CHARS)));
+                    }
+                    if outcome.submitted && status_keyboard
+                        && self.detail_status.as_ref().is_some_and(|draft|draft.submission_len()==0) {
+                        f.actions.push(Action::Toast(t!("Write a status first").to_owned()));
                     }
                     if outcome.changed && page == Page::Search {
                         self.query_changed = now;
@@ -9220,11 +9494,11 @@ fn typing_target_id(bp: &BigPicture, page: &Page) -> Option<Id> {
     if bp.activate_product.is_open() {
         return Some(activate_product::key_field_id());
     }
+    if bp.status_editing_for(page) {
+        return bp.detail_status.as_ref().map(|d| steam_ui::detail::status_scope_editor_id(d.scope.app_id));
+    }
     match page {
         Page::GameManage(id) if bp.manage.launch.is_some() => Some(Id::unique(("bp-launch-options", *id))),
-        Page::Game(id) if bp.detail_status.as_ref().is_some_and(|d| d.app_id == *id) => {
-            Some(steam_ui::detail::status_editor_id(*id))
-        }
         Page::Search => Some(Id::unique("bp-osk-search")),
         Page::Chat(target) => Some(Id::unique(("bp-osk-chat", target))),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -9247,8 +9521,8 @@ fn split_osk_field<'a>(bp: &'a mut BigPicture, page: &Page) -> Option<(&'a mut o
         let draft = bp.manage.launch.as_mut().filter(|edit| edit.app == *id)?;
         return Some((&mut bp.osk, &mut draft.text));
     }
-    if let Page::Game(id) = page {
-        let draft = bp.detail_status.as_mut().filter(|d| d.app_id == *id)?;
+    if bp.status_editing_for(page) {
+        let draft = bp.detail_status.as_mut()?;
         return Some((&mut bp.osk, &mut draft.text));
     }
     let BigPicture { osk, query, drafts, library_query, profile, library_search_open, .. } = bp;
@@ -9332,6 +9606,17 @@ fn apply_field_overlay_action(
             bp.scroller("page").target += outcome.scroll_page as f32 * view_h * 0.65;
         }
     }
+    if bp.status_editing_for(page) {
+        if outcome.submitted {
+            let app_id = bp.detail_status.as_ref()?.scope.app_id;
+            if bp.detail_status.as_mut()?.finish_edit() {
+                bp.restore_status_opener(app_id);
+            }
+        } else if outcome.hide {
+            bp.close_osk();
+        }
+        return Some(outcome);
+    }
     if outcome.submitted {
         match page {
             Page::Search => {
@@ -9340,13 +9625,6 @@ fn apply_field_overlay_action(
             }
             p if p.library_field() => bp.library_search_open = false,
             Page::Chat(target) => bp.drafts.request(*target),
-            Page::Game(id) => {
-                if let Some(cmd) = steam_ui::detail::DetailStatusDraft::take_submission(
-                    &mut bp.detail_status, my_id, *id,
-                ) {
-                    client.send(cmd);
-                }
-            }
             Page::Profile(raw_id) => {
                 let target = if *raw_id == 0 { my_id } else { *raw_id };
                 let trimmed = bp.profile.comment_draft.trim().to_string();
@@ -13088,7 +13366,7 @@ mod qa_state {
         if bp.pin_modal_open() {Some("pin_modal")}
         else if bp.activate_product.is_open() {Some("activate_product")}
         else if (matches!(page,Page::GameManage(id) if bp.manage.launch.as_ref().is_some_and(|v|v.app==*id))) ||
-            (matches!(page,Page::Game(id) if bp.detail_status.as_ref().is_some_and(|d|d.app_id==*id))) ||
+            bp.status_editing_for(page) ||
             (matches!(page,Page::Search) && bp.search_osk_open) || (matches!(page,Page::Chat(_)) && bp.chat_keys) ||
             (page.library_field() && bp.library_search_open) || bp.profile.active_text_open(page) {Some("osk")}
         else if bp.shortcut_picker.is_some(){Some("shortcut_picker")}

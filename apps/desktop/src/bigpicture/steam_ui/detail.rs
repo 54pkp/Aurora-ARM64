@@ -247,43 +247,213 @@ struct Re5Social {
 
     game_icon: Option<String>,
     software: bool,
-    post_feedback: Option<bool>,
 }
 
 fn detail_language() -> &'static str {
     client::ipc::preferred_steam_ui_language().unwrap_or_else(|| i18n::language().steam_name())
 }
 
-/// Owner and app binding are checked on every submit; a retired draft cannot
-/// publish on another account. This text is never used as a QA label.
-#[derive(Default)]
-pub(crate) struct DetailStatusDraft {
-    pub(crate) owner: model::SteamId,
-    pub(crate) app_id: AppId,
-    pub(crate) text: String,
-    pub(crate) language: String,
+/// A local draft and every UI intent are bound to the actual account, login,
+/// selected surface and page visit. Only the reviewed text reaches the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct StatusScope {
+    pub(crate) owner: SteamId,
+    pub(crate) login: u64,
+    pub(crate) app_id: Option<AppId>,
+    pub(crate) visit: u64,
+    pub(crate) language: &'static str,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatusAction { Open, Edit, Discard, Confirm }
+
+#[derive(Clone, Copy)]
+pub(crate) struct StatusIntent {
+    pub(crate) scope: StatusScope,
+    pub(crate) serial: u64,
+    pub(crate) revision: u64,
+    pub(crate) action: StatusAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatusFeedback { None, Sending, Rejected, Unknown }
+
+pub(crate) struct DetailStatusDraft {
+    pub(crate) scope: StatusScope,
+    pub(crate) serial: u64,
+    pub(crate) revision: u64,
+    pub(crate) text: String,
+    pub(crate) editing: bool,
+    pub(crate) reviewed: bool,
+    pub(crate) feedback: StatusFeedback,
+    pub(crate) pending: Option<client::StatusPostPending>,
+    pub(crate) submitted: Option<String>,
+    pub(crate) reason: Option<String>,
+}
+
 impl DetailStatusDraft {
     pub(crate) const MAX_CHARS: usize = 1000;
-
+    pub(crate) fn new(scope: StatusScope, serial: u64) -> Self {
+        Self { scope, serial, revision: 0, text: String::new(), editing: true, reviewed: false,
+            feedback: StatusFeedback::None, pending: None, submitted: None, reason: None }
+    }
     pub(crate) fn submission_len(&self) -> usize { self.text.trim().chars().count() }
-
-    pub(crate) fn take_submission(slot: &mut Option<Self>, owner: model::SteamId, app_id: AppId) -> Option<client::Command> {
-        let draft = slot.as_ref()?;
-        if owner == 0 || owner != draft.owner || app_id == 0 || app_id != draft.app_id {
-            *slot = None; // Never retain another account's or game's editor.
-            return None;
-        }
-        if !(1..=Self::MAX_CHARS).contains(&draft.submission_len()) {
-            return None; // Keep the entire editable draft, including an oversized paste.
-        }
-        let draft = slot.take()?;
-        Some(client::Command::PostStatusToFriends {
-            app_id, status_text: draft.text.trim().to_owned(), language: draft.language,
-        })
+    pub(crate) fn valid(&self) -> bool {
+        self.scope.owner != 0 && self.scope.login != 0 && self.scope.app_id != Some(0)
+            && (1..=Self::MAX_CHARS).contains(&self.submission_len())
+    }
+    pub(crate) fn finish_edit(&mut self) -> bool {
+        if !self.editing || !self.valid() { return false; }
+        self.editing = false;
+        self.reviewed = true;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+    pub(crate) fn hide_keyboard(&mut self) {
+        self.editing = false;
+        self.reviewed = false;
+        self.revision = self.revision.wrapping_add(1);
+    }
+    pub(crate) fn can_confirm(&self) -> bool {
+        self.valid() && !self.editing && self.reviewed
+            && self.pending.is_none() && self.feedback == StatusFeedback::None
+    }
+    pub(crate) fn matches(&self, intent: StatusIntent) -> bool {
+        self.scope == intent.scope && self.serial == intent.serial && self.revision == intent.revision
+    }
+    pub(crate) fn receipt_matches(&self, current: StatusScope, issued: &client::StatusPostTicket,
+        actual: &client::StatusPostTicket) -> bool {
+        self.scope == current && issued == actual && actual.owner == current.owner
+            && actual.launch_epoch == current.login && actual.app_id == current.app_id
+            && actual.language == current.language
+            && self.submitted.as_deref() == Some(self.text.as_str())
+            && self.feedback == StatusFeedback::Sending && !self.editing
+    }
+    pub(crate) fn mark_unknown(&mut self) {
+        if let Some(pending) = self.pending.take() { pending.revoke(); }
+        self.submitted = None;
+        self.feedback = StatusFeedback::Unknown;
+        self.reason = None;
+        self.reviewed = false;
+        self.revision = self.revision.wrapping_add(1);
     }
 }
+
 pub(crate) fn status_editor_id(app_id:AppId)->Id {Id::unique(("re5-detail-share",app_id))}
+pub(crate) fn status_scope_editor_id(app_id: Option<AppId>) -> Id {
+    app_id.map(status_editor_id).unwrap_or_else(|| Id::unique("steam-home-status-editor"))
+}
+
+pub(crate) fn status_language(app: Option<AppId>) -> &'static str {
+    if app.is_some() { detail_language() } else { i18n::language().steam_name() }
+}
+
+/// Both surfaces render the same native draft/preview. Post is a separate row
+/// below the full wrapped body, never the OSK submit key or the edit row.
+/// Prior visible geometry and the non-content scope/revision bind every press.
+pub(crate) fn draw_status_composer(
+    bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect, app_id: Option<AppId>,
+    scope: Option<StatusScope>, entry_label: &str, s: f32,
+) -> (f32, bool) {
+    let left = area.left();
+    let width = area.width();
+    let p = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
+    let mut y = area.top();
+    let opener = status_scope_editor_id(app_id);
+    let draft = bp.detail_status.as_ref().filter(|d| Some(d.scope) == scope && d.scope.app_id == app_id);
+    let state = draft.map(|d| (d.serial, d.revision, d.editing, d.reviewed, d.feedback, d.can_confirm(), d.submission_len()));
+    let (serial, revision) = state.map_or((0,0), |d| (d.0,d.1));
+    let mut next = None;
+    let mut button = |bp: &mut BigPicture, id: Id, label: &str, rect: Rect, action: StatusAction, enabled: bool| {
+        let enabled = enabled && scope.is_some();
+        let full = enabled && ui.is_enabled() && ui.is_visible()
+            && ui.opacity() >= 0.99 && super::super::handoff::focused(ui.ctx())
+            && !ui.ctx().will_discard() && clip.contains_rect(rect) && ui.clip_rect().contains_rect(rect);
+        let hit = bp.focus.item(ui, id, rect, if full { clip } else { Rect::NOTHING }, super::super::focus::Place::Page);
+        if rect.intersects(clip) {
+            p.rect_filled(rect, CornerRadius::ZERO, if hit.focused && enabled { SpPalette::GREYNEUTRAL_7 }
+                else { SpPalette::GREYNEUTRAL_6 });
+            paint::line(&p, rect.left_center()+vec2(12.0*s,0.0), Align2::LEFT_CENTER,
+                label, w::font(15.0*s), if enabled { Color32::WHITE } else { SpPalette::FIELD_LABEL },
+                (rect.width()-24.0*s).max(1.0));
+            if hit.focused && enabled { bp.focus.ring_around(rect, 0.0); }
+        }
+        let binding = scope.map(|scope| Id::new((scope, serial, revision, id,
+            rect.min.x.to_bits(), rect.min.y.to_bits(), rect.max.x.to_bits(), rect.max.y.to_bits(),
+            clip.min.x.to_bits(), clip.min.y.to_bits(), clip.max.x.to_bits(), clip.max.y.to_bits())));
+        // A newly revealed row, old pointer press, focus move, occlusion or
+        // previous draft generation can never authorize this action.
+        let accepted = observe_detail_gesture(ui, ("status-action", id), binding, rect, clip, &hit,
+            full, bp.recording_fresh_a && bp.focus.controller_press_on(id) && bp.focus.last_dir.is_none());
+        if accepted && next.is_none() {
+            next = scope.map(|scope| StatusIntent{scope, serial, revision, action});
+        }
+    };
+    let row = |y| Rect::from_min_size(pos2(left,y), vec2(width, 44.0*s));
+    let editable = state.is_none_or(|d| !d.2 && d.4 != StatusFeedback::Sending && d.4 != StatusFeedback::Unknown);
+    let label = if state.is_some() { t!("Edit draft") } else if scope.is_none() {
+        t!("Sign in or go online to post")
+    } else { entry_label };
+    button(bp, opener, label, row(y), if state.is_some() {StatusAction::Edit} else {StatusAction::Open}, editable);
+    y += 52.0*s;
+    if let Some((_,_,editing,reviewed,feedback,confirm,count)) = state {
+        let text = &bp.detail_status.as_ref().expect("current draft").text;
+        let body = if reviewed || count <= DetailStatusDraft::MAX_CHARS {
+            text.trim().chars().take(2000).collect::<String>()
+        } else { text.chars().take(2000).collect::<String>() };
+        let audience = if app_id.is_some() { t!("Audience: Friends · This game") } else { t!("Audience: Friends · No game") };
+        paint::line(&p, pos2(left+8.0*s,y), Align2::LEFT_TOP, audience, w::font(15.0*s),
+            Color32::WHITE, (width-16.0*s).max(1.0));
+        y += 24.0*s;
+        let shown = if body.is_empty() { t!("Write your status…").to_owned() } else { body };
+        let galley = p.layout(shown, w::font(17.0*s), Color32::WHITE, (width-24.0*s).max(1.0));
+        let body_height = galley.size().y.max(30.0*s)+20.0*s;
+        let body_rect = Rect::from_min_size(pos2(left,y),vec2(width,body_height));
+        p.rect_filled(body_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
+        p.galley(pos2(left+12.0*s,y+10.0*s),galley,Color32::WHITE);
+        y += body_height+8.0*s;
+        let count_label = format!("{} / {}", count, DetailStatusDraft::MAX_CHARS);
+        paint::line(&p, pos2(left+8.0*s,y), Align2::LEFT_TOP, &count_label, w::font(14.0*s),
+            if count > DetailStatusDraft::MAX_CHARS {Color32::LIGHT_RED} else {Color32::WHITE},
+            (width-16.0*s).max(1.0));
+        y += 24.0*s;
+        let message = match feedback {
+            StatusFeedback::Sending => Some(t!("Posting…")),
+            StatusFeedback::Rejected => Some(t!("Steam rejected this post. Edit the draft and try again.")),
+            StatusFeedback::Unknown => Some(t!("Steam did not confirm whether this was posted. Check your activity before trying again.")),
+            StatusFeedback::None if editing => Some(t!("Done opens review; it does not publish.")),
+            StatusFeedback::None if reviewed => Some(t!("Review the text and audience before posting.")),
+            _ => None,
+        };
+        if let Some(message) = message {
+            let galley = p.layout(message.to_owned(), w::font(15.0*s), Color32::WHITE, (width-16.0*s).max(1.0));
+            let h = galley.size().y;
+            p.galley(pos2(left+8.0*s,y),galley,Color32::WHITE);
+            y += h+12.0*s;
+        }
+        // C02 exposes only redacted, user-facing terminal reasons; never a
+        // raw transport response or the status text in debug metadata.
+        if let Some(reason) = bp.detail_status.as_ref().and_then(|d|d.reason.as_deref()).filter(|r|!r.is_empty()) {
+            let galley = p.layout(reason.to_owned(), w::font(14.0*s), Color32::WHITE, (width-16.0*s).max(1.0));
+            let h = galley.size().y;
+            p.galley(pos2(left+8.0*s,y),galley,Color32::WHITE);
+            y += h+12.0*s;
+        }
+        if !editing {
+            if feedback == StatusFeedback::None {
+                button(bp, Id::unique(("status-confirm",app_id)), t!("Post to friends"), row(y), StatusAction::Confirm, confirm);
+                y += 52.0*s;
+            }
+            button(bp, Id::unique(("status-discard",app_id)), if feedback == StatusFeedback::Sending {
+                t!("Cancel waiting")
+            } else {t!("Discard draft")}, row(y), StatusAction::Discard, true);
+            y += 52.0*s;
+        }
+    }
+    let opened = next.is_some_and(|i| i.action == StatusAction::Open);
+    if next.is_some() && bp.status_intent.is_none() { bp.status_intent = next; }
+    (y-area.top()+4.0*s, opened)
+}
 
 fn local_activity_time(unix:u64)->u64 {
     #[cfg(target_os="linux")]
@@ -443,7 +613,6 @@ fn re5_social(state: &client::State, app_id: AppId) -> Re5Social {
     let app=state.apps.as_ref().and_then(|a|a.get(&app_id));
     result.software=app.is_some_and(|a|matches!(a.kind.as_str(),"application"|"tool"));
     result.game_icon=app.and_then(|a|a.icon.as_deref()).filter(|h|valid_avatar_hash(h)).map(|h|art::icon(app_id,h));
-    result.post_feedback=state.detail_status_posted.get(&app_id).map(Result::is_ok);
     let game=state.app_name(app_id).filter(|n|!n.is_empty()).unwrap_or("");
     let now = activity_now();
     for (target, name, n) in detail_visible_activity(state, app_id) {
@@ -856,7 +1025,7 @@ pub(crate) fn draw(
         ui.ctx().data_mut(|d| d.remove::<FamilyRecheck>(family_key));
         None
     };
-    let can_share = personal && f.app.state.online() && f.app.state.steam_id != 0;
+    let can_share = activity_enabled && model.full_game.is_none();
     let mut open_share = false;
     let mut qa_detail = qa_tool_detail::begin(bp, ui, f, model);
     let primary_scope = super::super::screens::detail_primary_scope(bp, f, model.app_id);
@@ -906,16 +1075,9 @@ pub(crate) fn draw(
     if action.is_none() && !open_share && auxiliary.is_none() {
         if let Some(q) = qa_detail { q.finish(ui, bp); }
     }
-    if open_share && can_share {
-        bp.detail_status = Some(DetailStatusDraft {
-            owner: f.app.state.steam_id,
-            app_id: model.app_id,
-            text: String::new(),
-            language: detail_language().to_owned(),
-        });
-        bp.osk.reset_focus();
-        ui.ctx().request_repaint();
-    }
+    // The common renderer emits only a local intent; the frame host validates
+    // the current painted page, login and surface before creating the draft.
+    if open_share && can_share { ui.ctx().request_repaint(); }
     if action.is_none() && !open_share {
         match auxiliary {
             Some(DetailAuxiliary::ReviewFamilyCopies)
@@ -3725,31 +3887,16 @@ fn draw_activity_tab_observed(
     }
 
     if stock_friends_heading && let Some(share) = share {
-        let rect=Rect::from_min_size(pos2(left,y),vec2(width,44.0*s));
-        let hit=bp.focus.item(ui,status_editor_id(model.app_id),rect,clip,
-            super::super::focus::Place::Page);
-        if rect.intersects(clip) {
-            let p=ui.painter().with_clip_rect(clip.intersect(rect));
-            p.rect_filled(rect,0,Color32::from_rgba_unmultiplied(61,68,80,89));
-            let editing = bp.detail_status.as_ref().filter(|d| d.app_id == model.app_id);
-            let reserve = if let Some(draft) = editing {
-                let count = draft.submission_len();
-                let color = if count > DetailStatusDraft::MAX_CHARS { Color32::LIGHT_RED } else { SpPalette::HIGH_EMPHASIS };
-                paint::line(&p,pos2(rect.right()-12.0*s,rect.center().y),Align2::RIGHT_CENTER,
-                    &format!("{count} / {}", DetailStatusDraft::MAX_CHARS),w::font(14.0*s),color,116.0*s);
-                128.0*s
-            } else { 0.0 };
-            paint::line(&p,pos2(left+12.0*s,rect.center().y),Align2::LEFT_CENTER,
-                &i18n::steam_loc_or(if social.is_some_and(|s|s.software){"#AppActivity_StatusUpdate_Software_Post"}else{"#AppActivity_StatusUpdate_Post"},"Say something about this game to your friends..."),
-                w::font(14.0*s),Color32::from_rgb(139,146,154),(width-24.0*s-reserve).max(0.0));
-        }
-        if hit.activated && action.is_none() { *share=true; }
-        y+=56.0*s;
-        if let Some(posted)=social.and_then(|s|s.post_feedback){
-            let label=if posted{t!("Status posted")}else{t!("Posting status updates is unavailable right now")};
-            paint::line(ui.painter(),pos2(left,y+10.0*s),Align2::LEFT_CENTER,label,w::font(14.0*s),SpPalette::HIGH_EMPHASIS,width);
-            y+=24.0*s;
-        }
+        let scope = navigation.scope.filter(|scope| scope.tab == DetailTab::Activity)
+            .map(|scope| StatusScope { owner: scope.owner, login: scope.epoch,
+                app_id: Some(model.app_id), visit: scope.visit, language: detail_language() });
+        let label = i18n::steam_loc_or(if social.is_some_and(|s|s.software) {
+            "#AppActivity_StatusUpdate_Software_Post"
+        } else {"#AppActivity_StatusUpdate_Post"}, "Say something about this game to your friends...");
+        let (height, opened) = draw_status_composer(bp,ui,
+            Rect::from_min_size(pos2(left,y),vec2(width,1.0)),clip,Some(model.app_id),scope,&label,s);
+        *share = opened;
+        y += height;
     }
     // Register all model-provided posts in page coordinates, including those outside today's clip.
     // Focus::item clips pointer interaction only; Page scrolling then reveals the focused row.
@@ -5024,39 +5171,99 @@ mod tests {
         assert_eq!(state.request_detail_social(12,"schinese").len(),2);
     }
 
+    fn status_fixture(app_id: Option<AppId>) -> StatusScope {
+        StatusScope {owner:100,login:2,app_id,visit:3,language:"schinese"}
+    }
     #[test]
-    fn ui_w01_status_oversized_physical_paste_survives_submit_and_recovers() {
+    fn ui_w31_status_oversized_physical_paste_survives_review_and_recovers() {
         use crate::bigpicture::osk::{edit_physical, OskState};
-        let mut slot = Some(DetailStatusDraft { owner: 100, app_id: 12, ..Default::default() });
+        let mut draft = DetailStatusDraft::new(status_fixture(Some(12)), 1);
         let mut keyboard = OskState::default();
         let ctx = egui::Context::default();
         let paste = "界".repeat(1001);
-        let field = &mut slot.as_mut().unwrap().text;
-        keyboard.sync_target(status_editor_id(12), field);
+        keyboard.sync_target(status_editor_id(12), &draft.text);
         ctx.input_mut(|i| i.events = vec![egui::Event::Paste(paste.clone())]);
-        assert!(edit_physical(&mut keyboard, field, &ctx, false, false, true));
-        assert!(DetailStatusDraft::take_submission(&mut slot, 100, 12).is_none());
-        let retained = slot.as_mut().expect("invalid Submit must leave the editor open");
-        assert_eq!(retained.text, paste);
+        assert!(edit_physical(&mut keyboard, &mut draft.text, &ctx, false, false, true));
+        assert!(!draft.finish_edit() && draft.editing && draft.text == paste);
         ctx.input_mut(|i| i.events = vec![egui::Event::Key {
             key: egui::Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
         }]);
-        assert!(edit_physical(&mut keyboard, &mut retained.text, &ctx, false, false, true));
-        let cmd = DetailStatusDraft::take_submission(&mut slot, 100, 12);
-        assert!(matches!(cmd, Some(client::Command::PostStatusToFriends { status_text, .. }) if status_text.chars().count() == 1000));
-        assert!(DetailStatusDraft::take_submission(&mut slot, 100, 12).is_none());
+        assert!(edit_physical(&mut keyboard, &mut draft.text, &ctx, false, false, true));
+        assert!(draft.finish_edit() && draft.can_confirm() && draft.submission_len() == 1000);
     }
 
     #[test]
-    fn w103_status_draft_only_submits_nonempty_to_same_owner_and_app() {
-        let new=|owner,text:&str|Some(DetailStatusDraft{owner,app_id:12,text:text.into(),language:"schinese".into()});
-        let mut blank = new(100,"   ");
-        assert!(DetailStatusDraft::take_submission(&mut blank,100,12).is_none() && blank.is_some());
-        let mut wrong_owner = new(100,"synthetic text");
-        assert!(DetailStatusDraft::take_submission(&mut wrong_owner,101,12).is_none() && wrong_owner.is_none());
-        let mut wrong_app = new(100,"synthetic text");
-        assert!(DetailStatusDraft::take_submission(&mut wrong_app,100,13).is_none() && wrong_app.is_none());
-        assert!(matches!(DetailStatusDraft::take_submission(&mut new(100,"  synthetic text  "),100,12),Some(client::Command::PostStatusToFriends{app_id:12,status_text,language}) if status_text=="synthetic text" && language=="schinese"));
+    fn ui_w31_status_review_and_scope_exclude_old_ticket_new_edit_and_unknown() {
+        let scope = status_fixture(None);
+        let mut d = DetailStatusDraft::new(scope, 7);
+        assert!(!d.finish_edit());
+        d.text = "  fixture 界  ".into();
+        assert!(!d.can_confirm() && d.finish_edit() && d.can_confirm());
+        let old = StatusIntent {scope,serial:7,revision:0,action:StatusAction::Confirm};
+        assert!(!d.matches(old));
+        assert!(!d.matches(StatusIntent {scope:status_fixture(Some(12)),revision:d.revision,..old}));
+        let ticket = client::StatusPostTicket {owner:100,launch_epoch:2,app_id:None,language:"schinese".into(),attempt:91};
+        d.submitted = Some(d.text.clone());
+        d.feedback = StatusFeedback::Sending;
+        assert!(!d.can_confirm() && d.receipt_matches(scope,&ticket,&ticket));
+        assert!(!d.receipt_matches(StatusScope{login:4,..scope},&ticket,&ticket));
+        assert!(!d.receipt_matches(StatusScope{owner:101,..scope},&ticket,&ticket));
+        assert!(!d.receipt_matches(StatusScope{visit:4,..scope},&ticket,&ticket));
+        assert!(!d.receipt_matches(StatusScope{language:"english",..scope},&ticket,&ticket));
+        assert!(!d.receipt_matches(scope,&ticket,&client::StatusPostTicket{attempt:92,..ticket.clone()}));
+        d.text.push('x');
+        assert!(!d.receipt_matches(scope,&ticket,&ticket));
+        d.mark_unknown();
+        assert!(!d.can_confirm() && d.feedback == StatusFeedback::Unknown && d.text.ends_with('x'));
+        assert!(!DetailStatusDraft::new(status_fixture(Some(0)),8).valid());
+    }
+    #[test]
+    fn ui_w31_status_cancel_review_and_new_draft_never_reuse_confirm_gesture() {
+        let scope = status_fixture(Some(12));
+        let mut bp = BigPicture::default();
+        let mut d = DetailStatusDraft::new(scope,10);
+        d.text = "fixture".into();
+        assert!(d.finish_edit());
+        let old = StatusIntent{scope,serial:10,revision:d.revision,action:StatusAction::Confirm};
+        assert!(d.matches(old));
+        bp.detail_status = Some(d);
+        assert!(bp.cancel_status_draft());
+        assert!(bp.detail_status.is_none());
+        assert_eq!(bp.focus.current,Some(status_editor_id(12)));
+        let mut new = DetailStatusDraft::new(scope,11);
+        new.text = "fixture".into();
+        assert!(new.finish_edit() && !new.matches(old));
+        new.feedback = StatusFeedback::Sending;
+        bp.detail_status=Some(new);
+        assert!(bp.cancel_status_draft());
+        assert!(bp.detail_status.as_ref().is_some_and(|d|d.feedback==StatusFeedback::Unknown && !d.can_confirm()));
+    }
+
+    #[test]
+    fn ui_w31_status_preview_keeps_all_fitted_text_and_registers_separate_actions_at_scale() {
+        let scope=status_fixture(None);
+        for scale in [1.0_f32,1.42,1.5] {
+            let ctx=egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen=Rect::from_min_size(Pos2::ZERO,vec2(960.0,720.0));
+            let mut bp=BigPicture::default();
+            let mut d=DetailStatusDraft::new(scope,20);
+            d.text="界".repeat(1000);
+            assert!(d.finish_edit());
+            bp.detail_status=Some(d);
+            let mut height=0.0;
+            let _=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                bp.focus.begin(ui,None,false);
+                (height,_)=draw_status_composer(&mut bp,ui,
+                    Rect::from_min_size(pos2(16.0,20.0),vec2(480.0,1.0)),
+                    screen,None,Some(scope),"Fixture",scale);
+                assert!(bp.focus.exists(status_scope_editor_id(None)));
+                assert!(bp.focus.exists(Id::unique(("status-confirm",None::<AppId>))));
+                assert!(bp.focus.exists(Id::unique(("status-discard",None::<AppId>))));
+                assert!(bp.status_intent.is_none());
+            });
+            assert!(height>300.0 && bp.detail_status.as_ref().unwrap().submission_len()==1000);
+        }
     }
 
     #[test]

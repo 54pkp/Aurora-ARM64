@@ -518,6 +518,57 @@ pub(in crate::bigpicture) struct Visit {
     pub(in crate::bigpicture) opened: u64,
 }
 
+// A personal record is a saved snapshot, not a selected device mapping.
+// The only adoption path materializes an exact managed VDF, reparses it and
+// returns a real BindingChoice to the existing two-step Selection transaction.
+pub(in crate::bigpicture) fn personal_template_document(
+    scope: &client::pads::templates::PersonalScope,
+    record: &client::pads::templates::PersonalTemplate,
+    current: &client::LayoutDocument,
+) -> Option<client::LayoutDocument> {
+    if &record.scope != scope { return None; }
+    let doc = record.document()?;
+    let kind = current.mappings().str("controller_type")?;
+    (!kind.is_empty() && doc.mappings().str("controller_type") == Some(kind)).then_some(doc)
+}
+
+pub(in crate::bigpicture) fn materialize_personal_choice(
+    scope: &client::pads::templates::PersonalScope,
+    record: &client::pads::templates::PersonalTemplate,
+    current: &client::LayoutDocument,
+    expected: &BindingChoice,
+    revision: u64,
+    root: &Path,
+) -> Option<Item> {
+    use client::pads::templates::personal_templates;
+    if client::app_binding(scope.app) != *expected
+        || client::ActionSetSummary::selection_revision(scope.app) != revision
+        || !personal_templates(scope).ok()?.contains(record) { return None; }
+    let doc = personal_template_document(scope, record, current)?;
+    let account = model::account_id(scope.owner);
+    let choice = client::save_custom_layout(account, scope.app, &doc).ok()?;
+    if !matches!(&choice, BindingChoice::Custom(_))
+        || client::binding_document(&choice, root, account, scope.app).as_ref() != Some(&doc)
+        || client::app_binding(scope.app) != *expected
+        || client::ActionSetSummary::selection_revision(scope.app) != revision
+        || !personal_templates(scope).ok()?.contains(record) { return None; }
+    catalog(client::managed_options(root, account, scope.app)).into_iter()
+        .find(|item| item.choice == choice && item.matches_header(doc.title(), doc.mappings().str("controller_type")))
+}
+
+pub(in crate::bigpicture) fn personal_choice_still_verified(
+    scope: &client::pads::templates::PersonalScope,
+    record: &client::pads::templates::PersonalTemplate,
+    current: &client::LayoutDocument,
+    root: &Path,
+    choice: &BindingChoice,
+) -> bool {
+    matches!(choice, BindingChoice::Custom(_))
+        && client::pads::templates::personal_templates(scope).ok().is_some_and(|rows| rows.contains(record))
+        && personal_template_document(scope, record, current).is_some_and(|doc|
+            client::binding_document(choice, root, model::account_id(scope.owner), scope.app).as_ref() == Some(&doc))
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::bigpicture) struct Item {
     pub(in crate::bigpicture) choice: BindingChoice,
@@ -722,6 +773,28 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w31_personal_choice_projection_refuses_foreign_device_and_nonlossless_preview() {
+        use client::pads::templates::{PersonalScope, PersonalDevice, PersonalTemplate, PersonalOrigin, PersonalContent, ControllerTemplateId, GameControllerLayout};
+        let scope = PersonalScope { owner: 7, app: 42, device: PersonalDevice {
+            id: "fixture-a".into(), backend: "SDL3".into(), vendor: 1, product: 2 } };
+        let doc = client::LayoutDocument::automatic();
+        let raw = doc.write();
+        let mut record = PersonalTemplate { id: 1, revision: 1, scope: scope.clone(),
+            origin: PersonalOrigin { choice: BindingChoice::Auto, revision: 0, document: raw.clone() },
+            content: PersonalContent::Document(raw) };
+        assert_eq!(personal_template_document(&scope, &record, &doc), Some(doc.clone()));
+        let mut wrong = scope.clone(); wrong.device.id = "fixture-b".into();
+        assert!(personal_template_document(&wrong, &record, &doc).is_none());
+        wrong = scope.clone(); wrong.owner += 1;
+        assert!(personal_template_document(&wrong, &record, &doc).is_none());
+        let incompatible = client::LayoutDocument::parse(r#""controller_mappings" { "controller_type" "controller_ps4" }"#).unwrap();
+        assert!(personal_template_document(&scope, &record, &incompatible).is_none());
+        record.content = PersonalContent::Preview(GameControllerLayout::for_app(scope.app, ControllerTemplateId::WebBrowser));
+        assert!(personal_template_document(&scope, &record, &doc).is_none());
+    }
+
 
     #[test]
     fn shared_target_summary_distinguishes_native_controls_from_conditional_rumble() {

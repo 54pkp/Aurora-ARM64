@@ -1115,9 +1115,276 @@ pub fn save_store(store: &GameControllerLayoutStore) -> std::io::Result<()> {
     save_store_to_path(&default_store_path(), store)
 }
 
+
+// The legacy app-only template store above remains readable and untouched.
+// Personal snapshots are a separate document namespace, not live bindings.
+const PERSONAL_FILENAME: &str = "controller_personal_templates.json";
+const PERSONAL_MAX_BYTES: usize = 24 * 1024 * 1024;
+const PERSONAL_MAX_RECORDS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalDevice {
+    pub id: String,
+    pub backend: String,
+    pub vendor: u16,
+    pub product: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalScope {
+    pub owner: model::SteamId,
+    pub app: AppId,
+    pub device: PersonalDevice,
+}
+impl PersonalScope {
+    fn valid(&self) -> bool {
+        self.owner != 0 && model::account_id(self.owner) != 0 && self.app != 0
+            && !self.device.id.is_empty() && self.device.id.len() <= 512
+            && matches!(self.device.backend.as_str(), "SDL3" | "XInput" | "evdev" | "js")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalOrigin {
+    pub choice: crate::BindingChoice,
+    pub revision: u64,
+    // Complete canonical ordered VDF; never a legacy-map projection.
+    pub document: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PersonalContent {
+    Document(String),
+    // Seven descriptive layout previews do not claim a VDF BindingChoice mapping.
+    Preview(GameControllerLayout),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalTemplate {
+    pub id: u64,
+    pub revision: u64,
+    pub scope: PersonalScope,
+    pub origin: PersonalOrigin,
+    pub content: PersonalContent,
+}
+fn canonical_personal_document(raw: &str) -> Option<crate::LayoutDocument> {
+    let doc = crate::LayoutDocument::parse(raw).ok()?;
+    (doc.write() == raw && doc.mappings().str("controller_type")
+        .is_some_and(|kind| !kind.trim().is_empty())).then_some(doc)
+}
+impl PersonalTemplate {
+    pub fn document(&self) -> Option<crate::LayoutDocument> {
+        let PersonalContent::Document(raw) = &self.content else { return None };
+        let original = canonical_personal_document(&self.origin.document)?;
+        let candidate = canonical_personal_document(raw)?;
+        // Never infer a device adaptation or silently translate opaque actions,
+        // duplicate keys, chords, layers, or another controller's mapping.
+        (original.mappings().str("controller_type") == candidate.mappings().str("controller_type"))
+            .then_some(candidate)
+    }
+    fn valid(&self) -> bool {
+        self.id != 0 && self.revision != 0 && self.scope.valid()
+            && !matches!(&self.origin.choice, crate::BindingChoice::LocalFile(_) | crate::BindingChoice::Workshop(_))
+            && canonical_personal_document(&self.origin.document).is_some()
+            && match &self.content {
+                PersonalContent::Document(_) => self.document().is_some(),
+                PersonalContent::Preview(layout) => layout.app_id == self.scope.app && layout.validate().is_ok(),
+            }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersonalStore {
+    schema_version: u32,
+    next_id: u64,
+    records: Vec<PersonalTemplate>,
+}
+impl Default for PersonalStore {
+    fn default() -> Self { Self { schema_version: 1, next_id: 1, records: Vec::new() } }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersonalFailure { Invalid, Conflict, Unavailable }
+
+impl PersonalStore {
+    fn valid(&self) -> bool {
+        self.schema_version == 1 && self.next_id != 0 && self.records.len() <= PERSONAL_MAX_RECORDS
+            && self.records.iter().all(|r| r.id < self.next_id && r.valid())
+            && self.records.iter().map(|r| r.id).collect::<std::collections::BTreeSet<_>>().len() == self.records.len()
+    }
+    fn save(&mut self, scope: &PersonalScope, expected: Option<&PersonalTemplate>,
+        origin: PersonalOrigin, content: PersonalContent) -> Result<PersonalTemplate, PersonalFailure> {
+        if !scope.valid() { return Err(PersonalFailure::Invalid); }
+        let (id, revision, index) = if let Some(old) = expected {
+            let index = self.records.iter().position(|r| r == old && &r.scope == scope)
+                .ok_or(PersonalFailure::Conflict)?;
+            (old.id, old.revision.checked_add(1).ok_or(PersonalFailure::Conflict)?, Some(index))
+        } else {
+            if self.records.len() >= PERSONAL_MAX_RECORDS || self.next_id == u64::MAX {
+                return Err(PersonalFailure::Unavailable);
+            }
+            (self.next_id, 1, None)
+        };
+        let next = PersonalTemplate { id, revision, scope: scope.clone(), origin, content };
+        if !next.valid() { return Err(PersonalFailure::Invalid); }
+        if let Some(i) = index { self.records[i] = next.clone(); }
+        else { self.records.push(next.clone()); self.next_id += 1; }
+        Ok(next)
+    }
+    fn delete(&mut self, scope: &PersonalScope, expected: &PersonalTemplate) -> Result<(), PersonalFailure> {
+        let index = self.records.iter().position(|r| r == expected && &r.scope == scope)
+            .ok_or(PersonalFailure::Conflict)?;
+        self.records.remove(index);
+        Ok(())
+    }
+}
+
+fn personal_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+fn personal_path() -> PathBuf { crate::store::config_dir().join(PERSONAL_FILENAME) }
+fn personal_regular(meta: &std::fs::Metadata, dir: bool) -> bool {
+    if meta.file_type().is_symlink() || (if dir { !meta.is_dir() } else { !meta.is_file() }) { return false; }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return false; }
+    }
+    true
+}
+fn personal_parent_ok(path: &Path) -> Result<(), PersonalFailure> {
+    let parent = path.parent().ok_or(PersonalFailure::Unavailable)?;
+    for ancestor in parent.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if ancestor.as_os_str().is_empty() { continue; }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if personal_regular(&meta, true) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(PersonalFailure::Unavailable),
+        }
+    }
+    Ok(())
+}
+fn read_personal(path: &Path) -> Result<PersonalStore, PersonalFailure> {
+    personal_parent_ok(path)?;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PersonalStore::default()),
+        Ok(meta) if personal_regular(&meta, false) && meta.len() <= PERSONAL_MAX_BYTES as u64 => (),
+        _ => return Err(PersonalFailure::Unavailable),
+    }
+    let file = std::fs::File::open(path).map_err(|_| PersonalFailure::Unavailable)?;
+    let mut raw = Vec::new();
+    file.take(PERSONAL_MAX_BYTES as u64 + 1).read_to_end(&mut raw).map_err(|_| PersonalFailure::Unavailable)?;
+    if raw.len() > PERSONAL_MAX_BYTES { return Err(PersonalFailure::Unavailable); }
+    let store: PersonalStore = serde_json::from_slice(&raw).map_err(|_| PersonalFailure::Unavailable)?;
+    if !store.valid() { return Err(PersonalFailure::Unavailable); }
+    Ok(store)
+}
+fn write_personal(path: &Path, before: &PersonalStore, next: &PersonalStore) -> Result<(), PersonalFailure> {
+    if !next.valid() { return Err(PersonalFailure::Invalid); }
+    let payload = serde_json::to_vec(next).map_err(|_| PersonalFailure::Invalid)?;
+    if payload.len() > PERSONAL_MAX_BYTES { return Err(PersonalFailure::Unavailable); }
+    let parent = path.parent().ok_or(PersonalFailure::Unavailable)?;
+    personal_parent_ok(path)?;
+    std::fs::create_dir_all(parent).map_err(|_| PersonalFailure::Unavailable)?;
+    personal_parent_ok(path)?;
+    // Shared process lock surrounds the full read/modify/write/readback,
+    // including rechecking the previous document, not only a record number.
+    if read_personal(path)? != *before { return Err(PersonalFailure::Conflict); }
+    let (mut file, temp) = open_unique_temp(parent, PERSONAL_FILENAME).map_err(|_| PersonalFailure::Unavailable)?;
+    let wrote = file.write_all(&payload).and_then(|_| file.sync_all());
+    drop(file);
+    if wrote.is_err() { let _ = std::fs::remove_file(&temp); return Err(PersonalFailure::Unavailable); }
+    if read_personal(path).as_ref() != Ok(before) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(PersonalFailure::Conflict);
+    }
+    if std::fs::rename(&temp, path).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(PersonalFailure::Unavailable);
+    }
+    if read_personal(path)? != *next { return Err(PersonalFailure::Unavailable); }
+    Ok(())
+}
+pub fn personal_templates(scope: &PersonalScope) -> Result<Vec<PersonalTemplate>, PersonalFailure> {
+    if !scope.valid() { return Err(PersonalFailure::Invalid); }
+    let _lock = personal_lock().lock().map_err(|_| PersonalFailure::Unavailable)?;
+    Ok(read_personal(&personal_path())?.records.into_iter().filter(|r| &r.scope == scope).collect())
+}
+pub fn save_personal_template(scope: &PersonalScope, expected: Option<&PersonalTemplate>,
+    origin: PersonalOrigin, content: PersonalContent) -> Result<PersonalTemplate, PersonalFailure> {
+    let _lock = personal_lock().lock().map_err(|_| PersonalFailure::Unavailable)?;
+    let path = personal_path();
+    let before = read_personal(&path)?;
+    let mut next = before.clone();
+    let record = next.save(scope, expected, origin, content)?;
+    write_personal(&path, &before, &next)?;
+    Ok(record)
+}
+pub fn delete_personal_template(scope: &PersonalScope, expected: &PersonalTemplate) -> Result<(), PersonalFailure> {
+    let _lock = personal_lock().lock().map_err(|_| PersonalFailure::Unavailable)?;
+    let path = personal_path();
+    let before = read_personal(&path)?;
+    let mut next = before.clone();
+    next.delete(scope, expected)?;
+    write_personal(&path, &before, &next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w31_personal_template_cas_preserves_original_document_and_foreign_records() {
+        let scope = PersonalScope { owner: 7, app: 42,
+            device: PersonalDevice { id: "fixture-a".into(), backend: "SDL3".into(), vendor: 1, product: 2 } };
+        let mut foreign = scope.clone(); foreign.owner = 8;
+        let mut wrong_device = scope.clone(); wrong_device.device.id = "fixture-b".into();
+        let raw = crate::LayoutDocument::parse(r#""controller_mappings" {
+            "version" "3" "controller_type" "controller_xboxone" "opaque" "x" "opaque" "y"
+        }"#).unwrap().write();
+        let origin = PersonalOrigin { choice: crate::BindingChoice::Auto, revision: 13, document: raw.clone() };
+        let mut store = PersonalStore::default();
+        let first = store.save(&scope, None, origin.clone(), PersonalContent::Document(raw.clone())).unwrap();
+        let other = store.save(&foreign, None, origin.clone(), PersonalContent::Document(raw.clone())).unwrap();
+        assert_eq!(store.save(&wrong_device, Some(&first), origin.clone(), first.content.clone()), Err(PersonalFailure::Conflict));
+        assert_eq!(store.delete(&foreign, &first), Err(PersonalFailure::Conflict));
+        let mut edited = first.document().unwrap();
+        edited.set_binding(crate::Control::A, &crate::Output::Pad(crate::Control::B));
+        let edited_raw = edited.write();
+        let newer = store.save(&scope, Some(&first), origin.clone(), PersonalContent::Document(edited_raw.clone())).unwrap();
+        assert_eq!(newer.revision, first.revision + 1);
+        assert_eq!(store.delete(&scope, &first), Err(PersonalFailure::Conflict));
+        assert_eq!(newer.origin.document, raw);
+        assert_eq!(newer.document().unwrap().write(), edited_raw);
+        assert_eq!(newer.document().unwrap().mappings().iter().filter(|(k,_)| *k == "opaque").count(), 2);
+        let reopened: PersonalStore = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert!(reopened.valid());
+        assert_eq!(reopened.records, vec![newer.clone(), other.clone()]);
+        store.delete(&scope, &newer).unwrap();
+        assert_eq!(store.records, vec![other]);
+    }
+
+    #[test]
+    fn w31_personal_preview_or_changed_controller_type_never_invents_binding_choice() {
+        let scope = PersonalScope { owner: 7, app: 42,
+            device: PersonalDevice { id: "fixture-a".into(), backend: "SDL3".into(), vendor: 1, product: 2 } };
+        let doc = crate::LayoutDocument::automatic().write();
+        let origin = PersonalOrigin { choice: crate::BindingChoice::Auto, revision: 0, document: doc };
+        let mut store = PersonalStore::default();
+        let preview = store.save(&scope, None, origin.clone(),
+            PersonalContent::Preview(GameControllerLayout::for_app(scope.app, ControllerTemplateId::WebBrowser))).unwrap();
+        assert!(preview.document().is_none());
+        let different = crate::LayoutDocument::parse(r#""controller_mappings" { "controller_type" "controller_ps4" }"#).unwrap().write();
+        let before = store.clone();
+        assert_eq!(store.save(&scope, Some(&preview), origin, PersonalContent::Document(different)), Err(PersonalFailure::Invalid));
+        assert_eq!(store, before);
+    }
+
     use std::collections::BTreeSet;
 
     #[test]
