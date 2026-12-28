@@ -3192,7 +3192,6 @@ impl Panel {
                 let extension = qa_toggle(rows, step, qa_id("perf-profile-integer-filter"), icons::MONITOR,
                     t!("Integer scaling filter"), integer)
                     .map(|on| if on { ScalingFilter::Integer } else { ScalingFilter::Linear });
-                rows.note(t!("FSR is a launch filter; native sharpening is unavailable."));
                 extension.or(primary)
             } else {
                 let filters = ScalingFilter::ALL;
@@ -3200,23 +3199,29 @@ impl Panel {
                     t!("Scaling filter"), scaling_filter_label(profile.scaling_filter));
                 (delta != 0).then(|| stepped(&filters, profile.scaling_filter, delta))
             };
-            let mut launch_filter_edit = false;
-            // Existing next-launch settings do not borrow an active provider.
+            // These remain profile preferences, not active Sway scanout
+            // receipts. Non-FSR sharpness may be saved for later FSR use.
             if let Some(filter) = next_filter {
-                launch_filter_edit = self.store.update_active(active_app, |p| p.scaling_filter = filter);
-                changed |= launch_filter_edit;
+                changed |= self.store.update_active(active_app, |p| p.scaling_filter = filter);
             }
-
             let sharpness = clamp_sharpness(profile.sharpness);
             let sharpness_delta = sharpness_step(rows, step, sharpness);
             if sharpness_delta != 0 {
                 let next = stepped(&SHARPNESS_LEVELS, sharpness, sharpness_delta);
-                let edited = self.store.update_active(active_app, |p| p.sharpness = next);
-                launch_filter_edit |= edited;
-                changed |= edited;
+                changed |= self.store.update_active(active_app, |p| p.sharpness = next);
             }
-            if steam_skin && launch_filter_edit {
-                rows.note(t!("Applies the next time this game starts."));
+            let selected_filter = self.store.active_profile(active_app).scaling_filter;
+            // Use same-app cached options only; absence is not proof.
+            #[cfg(target_os = "linux")]
+            let saved_options = active_app.and_then(|app| rows.ui.ctx().data(|d|
+                d.get_temp::<(Option<AppId>, Option<String>)>(egui::Id::unique(ACTIVE_LAUNCH_OPTIONS_CTX_KEY))
+                    .and_then(|(id, value)| (id == Some(app)).then_some(value).flatten())));
+            #[cfg(not(target_os = "linux"))]
+            let saved_options: Option<String> = None;
+            let launch_options = saved_options.as_deref().or_else(|| active_app
+                .and_then(|app| f.app.local.steam_launch_options.get(&app).map(String::as_str)));
+            for note in scaling_launch_notes(selected_filter, launch_options) {
+                rows.note(&note);
             }
 
             if steam_skin {
@@ -3498,10 +3503,9 @@ impl Panel {
         }
         if !steam_skin || self.diagnostics_open() {
             if !env_overrides.is_empty() {
-                rows.note(&t!(
-                    "Applies on next game launch ({n} runtime overrides). Auto-HDR and NPU power settings stay untouched.",
-                    n = env_overrides.len()
-                ));
+                // This count includes Aurora intention markers and is
+                // not evidence that a native runtime actually uses them.
+                rows.note(&format!("{} ({})", t!("Launch options"), env_overrides.len()));
             } else {
                 rows.note(t!(
                     "Default profile active. Auto-HDR, frame generation, and NPU power settings stay untouched."
@@ -3513,6 +3517,28 @@ impl Panel {
             mark_steam_advanced_tail(rows);
         }
     }
+}
+
+fn scaling_launch_notes(filter: ScalingFilter, options: Option<&str>) -> Vec<String> {
+    use client::perf_profile::{ScalingLaunchRoute as Route, scaling_launch_route_for_options};
+    let route = scaling_launch_route_for_options(filter, options);
+    let mut notes = Vec::new();
+    match route {
+        Route::NearestUnavailable => notes.push(format!("{} · {}: {}",
+            t!("Scaling filter"), primary_filter_label(filter), t!("Unavailable"))),
+        Route::FrameGeneration => notes.push(t!("Game launch options request frame generation or upscaling; output FPS is not measured.").into()),
+        Route::ExternalScaler => notes.push(format!("{} · {}: {}",
+            t!("Launch options"), t!("Scaling filter"), t!("Unavailable"))),
+        Route::IntegerRequest => notes.push(format!("{} · {}", t!("Integer scaling filter"), t!("Launch options"))),
+        Route::FsrRequest => notes.push(t!("FSR is a launch filter; native sharpening is unavailable.").into()),
+        Route::Default => {}
+    }
+    if route != Route::FsrRequest {
+        // Sharpness remains editable/persistable; execution is unavailable
+        // unless the selected FSR route is actually admitted at launch.
+        notes.push(format!("{} (FSR) · {}", t!("Sharpness"), t!("Unavailable")));
+    }
+    notes
 }
 
 fn sharpness_step(rows: &mut DrawerRows<'_>, step: Step, sharpness: u8) -> i32 {
@@ -5590,7 +5616,9 @@ mod tests {
         let env_a = merge_runtime_env(&store.active_profile(Some(101)), &base);
         let env_b = merge_runtime_env(&store.active_profile(Some(202)), &base);
         assert_eq!(env_a.get("AURORA_PERF_FPS_LIMIT").map(String::as_str), Some("30"));
-        assert_eq!(env_a.get("WINE_FULLSCREEN_INTEGER_SCALING").map(String::as_str), Some("1"));
+        assert_eq!(env_a.get("AURORA_PERF_SCALING_FILTER").map(String::as_str), Some("nearest"));
+        assert!(!env_a.contains_key("WINE_FULLSCREEN_INTEGER_SCALING"));
+        assert!(!env_a.contains_key("WINE_FULLSCREEN_FSR"));
         assert_eq!(env_b, base);
     }
 
@@ -5758,6 +5786,27 @@ mod tests {
         let merged = merge_runtime_env(&profile, &baseline);
         for (k, v) in &baseline {
             assert_eq!(merged.get(k), Some(v), "NPU knob {k} must remain read-only");
+        }
+    }
+
+    #[test]
+    fn w24_scaling_notes_distinguish_pixel_integer_and_fsr_without_runtime_receipt() {
+        let pixel = scaling_launch_notes(ScalingFilter::Nearest, None);
+        assert!(pixel.iter().any(|s| s.contains(primary_filter_label(ScalingFilter::Nearest))
+            && s.contains(t!("Unavailable"))));
+        assert!(!pixel.iter().any(|s| s.contains(t!("Integer scaling filter"))));
+        let integer = scaling_launch_notes(ScalingFilter::Integer, None);
+        assert!(integer.iter().any(|s| s.contains(t!("Integer scaling filter"))));
+        for filter in [ScalingFilter::Linear, ScalingFilter::Nearest, ScalingFilter::Integer] {
+            assert!(scaling_launch_notes(filter, None).iter()
+                .any(|s| s.contains(t!("Sharpness")) && s.contains(t!("Unavailable"))));
+        }
+        let fsr = scaling_launch_notes(ScalingFilter::Fsr, None);
+        assert!(fsr.iter().any(|s| s == t!("FSR is a launch filter; native sharpening is unavailable.")));
+        for options in ["WINE_FULLSCREEN_FSR=0 %command%", "lsfg-vk %command%"] {
+            let deferred = scaling_launch_notes(ScalingFilter::Fsr, Some(options));
+            assert!(deferred.iter().any(|s| s.contains(t!("Sharpness")) && s.contains(t!("Unavailable"))));
+            assert!(!deferred.iter().any(|s| s == t!("Applies the next time this game starts.")));
         }
     }
 
