@@ -1591,6 +1591,35 @@ pub(super) fn build_perf_hud_snapshot(
     snap
 }
 
+// Only authenticated launch/renderer evidence may change this caption.
+// A saved preference, observed FPS and panel Hz are deliberately not inputs.
+pub(super) fn frame_limit_caption(
+    selected: client::perf_profile::FpsLimit,
+    source: Option<client::perf_profile::LaunchFrameLimitSource>,
+    pacing: client::perf_profile::NativePerfPhase,
+) -> String {
+    use client::perf_profile::{LaunchFrameLimitSource as Source, NativePerfPhase as Phase};
+    let note = match source {
+        Some(Source::AuroraStaticRequest { fps }) if fps != 0 => {
+            let launch = t!("Frame limit requested at launch: {fps} FPS", fps = fps);
+            return if selected.as_u32() == Some(fps) { launch } else {
+                format!("{launch} · {}", t!("Restart the game to change the launch frame limit"))
+            };
+        }
+        Some(Source::ExternalRequest) => super::perf_profile::native_phase_caption(Phase::Delegated),
+        Some(Source::NoKnownProcessRequest) => match pacing {
+            Phase::Restored if selected.as_u32().is_none() => t!("In-game frame pacing released"),
+            Phase::Applied { sequence } if sequence != 0 && selected.as_u32().is_some() =>
+                super::perf_profile::native_phase_caption(pacing),
+            Phase::Pending | Phase::Ready | Phase::NextLaunch | Phase::Selected | Phase::Rejected
+            | Phase::TimedOut | Phase::Delegated => super::perf_profile::native_phase_caption(pacing),
+            _ => t!("Readback unavailable"),
+        },
+        _ => t!("Readback unavailable"),
+    };
+    format!("{} · {note}", t!("FPS limit"))
+}
+
 pub(super) fn format_frame_pacing_summary(level: PerfOverlayLevel, telemetry: &TelemetrySnapshot) -> String {
     let hud_label = level.label(HudLocale::current());
     let mut parts: Vec<String> = vec![hud_label.to_owned()];
