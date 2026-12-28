@@ -8420,6 +8420,7 @@ mod tests {
             gesture_origin: None,
             last_web_close: None,
             pointer: None,
+            wheel: None,
             ctx: egui::Context::default(),
             loopback_view: None,
         };
