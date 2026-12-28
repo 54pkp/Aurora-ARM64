@@ -163,8 +163,306 @@ impl WakeGate {
     }
 }
 
+use crate::overlay::{
+    ManagedRenderIntent as Intent, ManagedRenderLane as LaneStatus, ManagedRenderPhase as Phase,
+    ManagedRenderScope as Scope, ManagedRenderStatus as Status,
+};
+use wire::{
+    RenderAdmission as Admission, RenderLane as Lane, RenderReply as Reply, RenderTicket as Ticket,
+};
+#[derive(Clone, Copy)]
+struct Offer {
+    connection: u64,
+    chain: u64,
+    available: [bool; 2],
+    at: Instant,
+}
+#[derive(Clone, Copy)]
+struct Request {
+    t: Ticket,
+    target: u32,
+    phase: Phase,
+    sequence: u64,
+    proof: Option<Reply>,
+    at: Instant,
+    sent: Instant,
+}
+#[derive(Default)]
+struct RenderHost {
+    offer: Option<Offer>,
+    scope: Option<Scope>,
+    requests: [Option<Request>; 2],
+    ready: [Option<(u64, u64, u64)>; 2],
+    next: u64,
+}
+impl RenderHost {
+    fn receive(&mut self, m: FromGame, connection: Option<u64>, now: Instant) {
+        match m {
+            FromGame::RenderOffer {
+                connection: c,
+                chain,
+                half_rate,
+                pacing,
+            } if Some(c) == connection && c != 0 && chain != 0 => {
+                if self
+                    .offer
+                    .is_some_and(|old| old.connection == c && (chain < old.chain || now < old.at))
+                {
+                    return;
+                }
+                self.offer = Some(Offer {
+                    connection: c,
+                    chain,
+                    available: [half_rate, pacing],
+                    at: now,
+                });
+            }
+            FromGame::RenderReply(t, reply) if Some(t.connection_generation) == connection => {
+                let (lane, sequence) = match reply {
+                    Reply::Admission(l, _) => (l, 0),
+                    Reply::Shaded {
+                        submit_sequence,
+                        fragment_width,
+                        fragment_height,
+                        covered_draws,
+                        ..
+                    } if submit_sequence != 0
+                        && covered_draws > 0
+                        && matches!((fragment_width, fragment_height), (2, 1) | (1, 2)) =>
+                    {
+                        (Lane::HalfRate, submit_sequence)
+                    }
+                    Reply::Paced {
+                        present_sequence,
+                        waited_ns,
+                        interval_ns,
+                        present_result,
+                        per_chain_result,
+                        ..
+                    } if present_sequence != 0
+                        && waited_ns != 0
+                        && interval_ns != 0
+                        && matches!(present_result, 0 | 1000001003)
+                        && per_chain_result.is_none_or(|r| matches!(r, 0 | 1000001003)) =>
+                    {
+                        (Lane::FramePacing, present_sequence)
+                    }
+                    _ => return,
+                };
+                let Some(r) = self.requests[lane as usize].as_mut() else {
+                    return;
+                };
+                if now.saturating_duration_since(r.at) >= Duration::from_millis(2500)
+                    || r.t != t
+                    || !matches!(r.phase, Phase::Requested | Phase::Armed | Phase::Observed)
+                {
+                    return;
+                }
+                if self.offer.is_none_or(|o| {
+                    o.chain != t.chain_generation
+                        || o.connection != t.connection_generation
+                        || now.saturating_duration_since(o.at) >= Duration::from_millis(1500)
+                }) {
+                    return;
+                }
+                match reply {
+                    Reply::Admission(_, a) => {
+                        let next = match a {
+                            Admission::Armed if r.target != 0 && r.phase == Phase::Requested => {
+                                Phase::Armed
+                            }
+                            Admission::Rejected => Phase::Rejected,
+                            Admission::NextLaunchRequired => Phase::NextLaunchRequired,
+                            Admission::Released if r.target == 0 => Phase::Released,
+                            _ => return,
+                        };
+                        r.phase = next;
+                        r.proof = None;
+                        r.sequence = 0;
+                    }
+                    _ => {
+                        if r.target == 0
+                            || !matches!(r.phase, Phase::Armed | Phase::Observed)
+                            || sequence <= r.sequence
+                        {
+                            return;
+                        }
+                        if let Reply::Paced { target_fps, .. } = reply
+                            && target_fps != r.target
+                        {
+                            return;
+                        }
+                        r.sequence = sequence;
+                        r.proof = Some(reply);
+                        r.phase = Phase::Observed;
+                    }
+                }
+                r.at = now;
+            }
+            _ => {}
+        }
+    }
+    fn next_request(&mut self) -> Option<u64> {
+        self.next = self.next.checked_add(1)?;
+        Some(self.next)
+    }
+    fn withdraw(&mut self, mut send: impl FnMut(ToGame) -> bool) {
+        for (i, lane) in [(0, Lane::HalfRate), (1, Lane::FramePacing)] {
+            if let Some(r) = self.requests[i].take()
+                && r.target != 0
+                && let Some(id) = self.next_request()
+            {
+                send(ToGame::RenderRequest {
+                    ticket: Ticket {
+                        request_id: id,
+                        ..r.t
+                    },
+                    lane,
+                    target: 0,
+                });
+            }
+        }
+        self.scope = None;
+        self.ready = [None; 2];
+    }
+    fn sync(
+        &mut self,
+        wanted: Option<Intent>,
+        connection: Option<u64>,
+        now: Instant,
+        mut send: impl FnMut(ToGame) -> bool,
+    ) -> Option<(Scope, Status)> {
+        let offer = self.offer.filter(|o| {
+            Some(o.connection) == connection
+                && now.saturating_duration_since(o.at) < Duration::from_millis(1500)
+        });
+        let Some((intent, o)) = wanted.zip(offer) else {
+            self.withdraw(&mut send);
+            return None;
+        };
+        if self.scope != Some(intent.scope)
+            || self.requests.iter().flatten().any(|r| {
+                r.t.chain_generation != o.chain || r.t.connection_generation != o.connection
+            })
+        {
+            self.withdraw(&mut send);
+        }
+        self.scope = Some(intent.scope);
+        let mut status = [LaneStatus::default(); 2];
+        for (i, lane) in [(0, Lane::HalfRate), (1, Lane::FramePacing)] {
+            let policy = intent.no_frame_generation && (i == 0 || intent.no_external_limiter);
+            let desired = if i == 0 {
+                u32::from(intent.half_rate)
+            } else {
+                intent.target_fps.unwrap_or(0)
+            };
+            let can = o.available[i] && policy && wire::supported_target(lane, desired);
+            let target = if can { desired } else { 0 };
+            let current = self.requests[i];
+            if current.is_some_and(|r| r.target != target) || (current.is_none() && target != 0) {
+                let id = self.next_request()?;
+                let t = Ticket {
+                    connection_generation: o.connection,
+                    launch_generation: intent.scope.playing_revision,
+                    output_generation: intent.scope.output_generation,
+                    chain_generation: o.chain,
+                    request_id: id,
+                };
+                let ok = send(ToGame::RenderRequest {
+                    ticket: t,
+                    lane,
+                    target,
+                });
+                self.requests[i] = Some(Request {
+                    t,
+                    target,
+                    phase: if ok {
+                        Phase::Requested
+                    } else {
+                        Phase::Rejected
+                    },
+                    sequence: 0,
+                    proof: None,
+                    at: now,
+                    sent: now,
+                });
+            } else if let Some(mut r) = current {
+                if matches!(r.phase, Phase::Requested | Phase::Armed | Phase::Observed) {
+                    if now.saturating_duration_since(r.at) >= Duration::from_millis(2500) {
+                        if r.target != 0
+                            && let Some(id) = self.next_request()
+                        {
+                            send(ToGame::RenderRequest {
+                                ticket: Ticket {
+                                    request_id: id,
+                                    ..r.t
+                                },
+                                lane,
+                                target: 0,
+                            });
+                        }
+                        r.phase = Phase::TimedOut;
+                        r.proof = None;
+                        r.sequence = 0;
+                    } else if r.target != 0
+                        && now.saturating_duration_since(r.sent) >= Duration::from_millis(450)
+                    {
+                        if !send(ToGame::RenderRequest {
+                            ticket: r.t,
+                            lane,
+                            target: r.target,
+                        }) {
+                            r.phase = Phase::Rejected;
+                            r.proof = None;
+                            r.sequence = 0;
+                        }
+                        r.sent = now;
+                    }
+                    self.requests[i] = Some(r);
+                }
+            }
+            if self.ready[i].is_none_or(|(c, k, _)| (c, k) != (o.connection, o.chain)) {
+                let ready_id = self.next_request()?;
+                self.ready[i] = Some((o.connection, o.chain, ready_id));
+            }
+            status[i] = if let Some(r) = self.requests[i] {
+                LaneStatus {
+                    connection_generation: o.connection,
+                    resource_generation: o.chain,
+                    request_id: r.t.request_id,
+                    phase: r.phase,
+                    target: r.target,
+                    sequence: r.sequence,
+                    evidence: r.proof,
+                }
+            } else {
+                LaneStatus {
+                    connection_generation: o.connection,
+                    resource_generation: o.chain,
+                    request_id: self.ready[i]?.2,
+                    target,
+                    phase: if can {
+                        Phase::Ready
+                    } else {
+                        Phase::Unavailable
+                    },
+                    ..Default::default()
+                }
+            };
+        }
+        Some((
+            intent.scope,
+            Status {
+                half_rate: status[0],
+                frame_pacing: status[1],
+            },
+        ))
+    }
+}
+
 pub struct Session {
     pub conn: Conn,
+    render: RenderHost,
     pub ctx: egui::Context,
     size: (u32, u32),
     input: CapturedInput,
@@ -201,6 +499,7 @@ impl Session {
         let size = (conn.size.0.max(1), conn.size.1.max(1));
         Self {
             conn,
+            render: RenderHost::default(),
             ctx,
             size,
             input: CapturedInput::default(),
@@ -216,7 +515,18 @@ impl Session {
         }
     }
 
+    pub(crate) fn sync_render(&mut self, intent: Option<Intent>) -> Option<(Scope, Status)> {
+        let live = intent.filter(|i| self.is_alive() && i.scope.app_id == self.conn.app_id);
+        let c = live.and_then(|i| {
+            self.conn
+                .managed_game_peer(i.scope.peer_pid, i.scope.peer_start_ticks)
+        });
+        let conn = &self.conn;
+        self.render.sync(live, c, Instant::now(), |m| conn.send(&m))
+    }
+
     fn mark_disconnected(&mut self) {
+        self.render = RenderHost::default();
         self.disconnected = true;
         self.wake_gate.deactivate();
         self.input.set_open(&self.ctx, false);
@@ -250,6 +560,12 @@ impl Session {
             self.mark_disconnected();
             res.alive = false;
             return res;
+        }
+        let generation = self.conn.managed_layer_generation(self.conn.pid);
+        for (at, m) in self.conn.take_render_packets() {
+            if at.elapsed() < Duration::from_millis(1500) {
+                self.render.receive(m, generation, at);
+            }
         }
         loop {
             match self.conn.from_game.try_recv() {
@@ -303,7 +619,8 @@ impl Session {
                         None => {}
                     }
                 }
-                Ok(FromGame::Hello { .. }) => {}
+                Ok(FromGame::RenderOffer { .. } | FromGame::RenderReply(..)) => {} // accepted only from timed, bound inbox
+                Ok(FromGame::Hello { .. } | FromGame::LayerHello { .. }) => {}
                 Err(std::sync::mpsc::TryRecvError::Empty) => return res,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.mark_disconnected();
@@ -476,6 +793,8 @@ impl CapturedInput {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        let conn = &self.conn;
+        self.render.withdraw(|m| conn.send(&m));
         self.wake_gate.deactivate();
         self.shot_buf.clear();
     }
@@ -846,4 +1165,211 @@ pub fn tick() -> egui::ViewportId {
 pub fn wake(main: &egui::Context, delay: Duration) {
     main.request_repaint_after_for(delay, tick());
     main.request_repaint_after_for(delay, egui::ViewportId::ROOT);
+}
+
+#[cfg(test)]
+mod managed_wire_tests {
+    use super::*;
+    fn setup(now: Instant) -> (RenderHost, Intent, Ticket, Ticket) {
+        let mut h = RenderHost::default();
+        let i = Intent {
+            scope: Scope {
+                owner: 1,
+                app_id: 11,
+                playing_revision: 3,
+                output_generation: 4,
+                peer_pid: 33,
+                peer_start_ticks: 38,
+            },
+            half_rate: true,
+            target_fps: Some(30),
+            no_frame_generation: true,
+            no_external_limiter: true,
+        };
+        h.receive(
+            FromGame::RenderOffer {
+                connection: 7,
+                chain: 8,
+                half_rate: true,
+                pacing: true,
+            },
+            Some(7),
+            now,
+        );
+        let mut ts = Vec::new();
+        let status = h
+            .sync(Some(i), Some(7), now, |m| {
+                if let ToGame::RenderRequest { ticket, target, .. } = m {
+                    assert_ne!(target, 0);
+                    ts.push(ticket);
+                }
+                true
+            })
+            .unwrap()
+            .1;
+        assert_eq!(status.half_rate.phase, Phase::Requested);
+        assert_eq!(status.frame_pacing.phase, Phase::Requested);
+        assert_ne!(ts[0].request_id, ts[1].request_id);
+        (h, i, ts[0], ts[1])
+    }
+    fn proof(t: Ticket, n: u64) -> FromGame {
+        FromGame::RenderReply(
+            t,
+            Reply::Shaded {
+                submit_sequence: n,
+                image_index: 0,
+                fragment_width: 1,
+                fragment_height: 2,
+                covered_draws: 1,
+            },
+        )
+    }
+    #[test]
+    fn vrs_needs_same_armed_draw_ticket_and_never_uses_hud_fps_or_pacing() {
+        let now = Instant::now();
+        let (mut h, i, t, f) = setup(now);
+        h.receive(FromGame::Fps(120), Some(7), now);
+        h.receive(proof(t, 2), Some(7), now); // even valid-looking draws before admission
+        assert_eq!(h.requests[0].unwrap().phase, Phase::Requested);
+        h.receive(
+            FromGame::RenderReply(t, Reply::Admission(Lane::HalfRate, Admission::Armed)),
+            Some(7),
+            now,
+        );
+        for other in [
+            Ticket {
+                request_id: f.request_id,
+                ..t
+            },
+            Ticket {
+                connection_generation: 9,
+                ..t
+            },
+            Ticket {
+                launch_generation: 9,
+                ..t
+            },
+            Ticket {
+                output_generation: 9,
+                ..t
+            },
+            Ticket {
+                chain_generation: 9,
+                ..t
+            },
+        ] {
+            h.receive(proof(other, 2), Some(7), now);
+        }
+        h.receive(proof(t, 2), Some(17), now);
+        assert_eq!(h.requests[0].unwrap().phase, Phase::Armed);
+        h.receive(proof(t, 8), Some(7), now);
+        h.receive(proof(t, 2), Some(7), now);
+        let st = h.sync(Some(i), Some(7), now, |_| true).unwrap().1;
+        assert_eq!(st.half_rate.phase, Phase::Observed);
+        assert_eq!(st.half_rate.sequence, 8);
+        assert_eq!(st.frame_pacing.phase, Phase::Requested);
+    }
+    #[test]
+    fn limiter_requires_own_target_wait_and_successful_present() {
+        let now = Instant::now();
+        let (mut h, _, _, t) = setup(now);
+        h.receive(
+            FromGame::RenderReply(t, Reply::Admission(Lane::FramePacing, Admission::Armed)),
+            Some(7),
+            now,
+        );
+        for (fps, wait, res, phase) in [
+            (45, 100, 0, Phase::Armed),
+            (30, 0, 0, Phase::Armed),
+            (30, 100, -4, Phase::Armed),
+            (30, 100, 0, Phase::Observed),
+        ] {
+            h.receive(
+                FromGame::RenderReply(
+                    t,
+                    Reply::Paced {
+                        present_sequence: 4,
+                        target_fps: fps,
+                        waited_ns: wait,
+                        interval_ns: 33_333_333,
+                        present_result: res,
+                        call_duration_ns: 9,
+                        per_chain_result: None,
+                    },
+                ),
+                Some(7),
+                now,
+            );
+            assert_eq!(h.requests[1].unwrap().phase, phase);
+        }
+        assert_eq!(h.requests[0].unwrap().phase, Phase::Requested);
+    }
+    #[test]
+    fn timeout_disconnect_replacement_and_external_policy_retire_independently() {
+        let now = Instant::now();
+        let (mut h, mut i, t, f) = setup(now);
+        let late = now + Duration::from_secs(3);
+        h.receive(
+            FromGame::RenderOffer {
+                connection: 7,
+                chain: 8,
+                half_rate: true,
+                pacing: true,
+            },
+            Some(7),
+            late,
+        );
+        h.receive(
+            FromGame::RenderReply(t, Reply::Admission(Lane::HalfRate, Admission::Armed)),
+            Some(7),
+            late,
+        );
+        let mut cmds = Vec::new();
+        let s = h
+            .sync(Some(i), Some(7), late, |m| {
+                cmds.push(m);
+                true
+            })
+            .unwrap()
+            .1;
+        assert_eq!(s.half_rate.phase, Phase::TimedOut);
+        assert_eq!(s.frame_pacing.phase, Phase::TimedOut);
+        assert_eq!(cmds.len(), 2);
+        assert!(
+            cmds.iter()
+                .all(|m| matches!(m, ToGame::RenderRequest { target: 0, .. }))
+        );
+        assert!(h.sync(Some(i), None, late, |_| false).is_none());
+        i.no_external_limiter = false;
+        h.receive(
+            FromGame::RenderOffer {
+                connection: 10,
+                chain: 12,
+                half_rate: true,
+                pacing: true,
+            },
+            Some(10),
+            late,
+        );
+        let s = h.sync(Some(i), Some(10), late, |_| true).unwrap().1;
+        assert_eq!(s.frame_pacing.phase, Phase::Unavailable);
+        assert_eq!(s.half_rate.phase, Phase::Requested);
+        assert_eq!(
+            (
+                s.half_rate.connection_generation,
+                s.half_rate.resource_generation
+            ),
+            (10, 12)
+        );
+        h.receive(proof(t, 300), Some(10), late);
+        h.receive(
+            FromGame::RenderReply(f, Reply::Admission(Lane::FramePacing, Admission::Armed)),
+            Some(10),
+            late,
+        );
+        assert_eq!(h.requests[0].unwrap().phase, Phase::Requested);
+        assert!(h.requests[1].is_none());
+        assert!(h.sync(None, None, late, |_| false).is_none());
+        assert!(h.scope.is_none());
+    }
 }
