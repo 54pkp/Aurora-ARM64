@@ -1,6 +1,6 @@
 //! Authenticated, metadata-only game capture observation and single-frame stream.
-//! No output capture fallback. Only the explicit RecordingManager grant caller
-//! may open the exact observed epoch.
+//! No output capture fallback. Only an explicit current recording or
+//! one-shot game screenshot grant caller may open the exact observed epoch.
 use super::recording_scope::{self, Key, ManagedPeer, VerifiedCandidate};
 use crate::bigpicture::system::{recording::RecordingScope, recording_audio::RecordingAudioReceipt};
 use std::{
@@ -208,6 +208,16 @@ impl Worker {
         Ok(RecordingAudioIntent { binding, expires: Instant::now() + AUDIO_INTENT_TTL, still_allowed })
     }
 
+    /// Only called with the observer mutex held, shared with open and
+    /// begin_audio_intent. An existing recording reservation wins; a rejected
+    /// screenshot must not cancel, redeem or change another consumer's stream.
+    pub(super) fn open_snapshot(&self, scope: &RecordingScope) -> io::Result<GameSnapshot> {
+        if self.audio_intended.load(Ordering::Acquire) {
+            return Err(invalid());
+        }
+        Ok(GameSnapshot { frames: self.open(scope)?, frame: None })
+    }
+
     pub(super) fn open(&self, scope: &RecordingScope) -> io::Result<GameFrames> {
         let binding = self.binding(scope)?;
         if self.claimed.swap(true, Ordering::AcqRel) { return Err(invalid()); }
@@ -238,6 +248,13 @@ enum Command {
 /// Eligibility alone performs no frame requests. No retargeting on failure.
 pub(crate) fn open_game_frames(scope: &RecordingScope) -> io::Result<GameFrames> {
     recording_scope::open(scope)
+}
+
+/// Exclusive one-buffer consumer, only after an explicit, current screenshot
+/// grant. Eligibility is not authorization. Never interrupts an existing claim
+/// or a reserved recording audio intent and cannot redeem audio.
+pub(crate) fn open_game_snapshot_frames(scope: &RecordingScope) -> io::Result<GameSnapshot> {
+    recording_scope::open_snapshot(scope)
 }
 
 /// Single consumer. An expired UI heartbeat, local cancel, compositor revoke,
@@ -303,6 +320,34 @@ impl GameFrames {
     }
 }
 impl Drop for GameFrames { fn drop(&mut self) { self.cancel(); } }
+
+/// A single held immutable frame. Cancel the lease BEFORE dropping the frame;
+/// a release acknowledgement would authorize the producer to acquire another.
+pub(crate) struct GameSnapshot {
+    frames: GameFrames,
+    frame: Option<GameFrame>,
+}
+impl GameSnapshot {
+    pub(crate) fn is_live(&self) -> bool { self.frames.is_live() }
+
+    pub(crate) fn wait_frame(&mut self, timeout: Duration) -> io::Result<bool> {
+        if self.frame.is_some() {
+            self.frames.cancel();
+            return Err(invalid());
+        }
+        self.frame = self.frames.next_frame(timeout)?;
+        Ok(self.frame.is_some())
+    }
+
+    pub(crate) fn frame(&self) -> Option<&GameFrame> {
+        self.frame.as_ref()
+    }
+}
+impl Drop for GameSnapshot {
+    fn drop(&mut self) {
+        self.frames.cancel();
+    }
+}
 
 /// Exactly one verified immutable game buffer. The consumer must check both
 /// its CaptureGrant and GameFrames::is_live before reading/encoding and drop
@@ -712,6 +757,50 @@ mod tests {
             }
             assert!(native.confirm_game_audio(intent, &frame).is_err(), "{failure}");
         }
+    }
+
+    #[test]
+    fn w50_snapshot_does_not_take_reserved_recording_or_existing_claim() {
+        let (mut worker, scope) = fixture_worker();
+        let (commands, incoming) = mpsc::channel();
+        worker.commands = commands;
+        let _intent = worker.begin_audio_intent(&scope, Arc::new(|| true)).unwrap();
+        assert!(worker.open_snapshot(&scope).is_err());
+        assert!(!worker.claimed.load(Ordering::Acquire));
+        assert!(worker.live());
+        assert!(incoming.try_recv().is_err());
+        let recorder = worker.open(&scope).unwrap();
+        assert!(matches!(incoming.try_recv(), Ok(Command::Start { .. })));
+        assert!(worker.open_snapshot(&scope).is_err());
+        assert!(recorder.is_live());
+        assert!(incoming.try_recv().is_err());
+    }
+
+    #[test]
+    fn w50_snapshot_holds_one_frame_and_retires_without_release() {
+        let (mut worker, scope) = fixture_worker();
+        let (commands, incoming) = mpsc::channel();
+        worker.commands = commands;
+        let mut snapshot = worker.open_snapshot(&scope).unwrap();
+        let Command::Start { frames, .. } = incoming.try_recv().unwrap() else {
+            panic!("expected one exclusive start");
+        };
+        assert!(worker.open_snapshot(&scope).is_err());
+        assert!(worker.open(&scope).is_err());
+        assert!(worker.begin_audio_intent(&scope, Arc::new(|| true)).is_err());
+        let mut frame = fixture_frame(&snapshot.frames.binding);
+        let bytes = frame_size(frame.width, frame.height, frame.stride, frame.format).unwrap();
+        let sealed = synthetic_file(bytes, true);
+        frame.file = snapshot_file(readonly(&sealed), bytes).unwrap();
+        frame.commands = worker.commands.clone();
+        frames.send(frame).unwrap();
+        assert!(snapshot.wait_frame(TICK).unwrap());
+        assert!(snapshot.frame().is_some());
+        assert!(snapshot.is_live());
+        drop(snapshot);
+        assert!(!worker.live());
+        assert!(incoming.try_recv().is_err()); // Never sends Release.
+        assert!(worker.open_snapshot(&scope).is_err());
     }
 
     #[test]

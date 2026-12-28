@@ -309,6 +309,13 @@ pub(super) fn open(scope: &RecordingScope) -> io::Result<game_capture::GameFrame
     state.worker.as_ref().ok_or_else(|| io::Error::other("recording unavailable"))?.open(scope)
 }
 
+/// Shares the exact observer lock with recording claims and audio reservations.
+/// The caller still needs a separately confirmed, revocable screenshot grant.
+pub(super) fn open_snapshot(scope: &RecordingScope) -> io::Result<game_capture::GameSnapshot> {
+    let state = observer().lock().map_err(|_| io::Error::other("game screenshot unavailable"))?;
+    state.worker.as_ref().ok_or_else(|| io::Error::other("game screenshot unavailable"))?.open_snapshot(scope)
+}
+
 /// Call at the user's explicit game-audio confirmation, while this exact
 /// observed recording scope is current. The host's gate is revocation-only,
 /// cheap and nonblocking; no PipeWire probe or capture is run here.
