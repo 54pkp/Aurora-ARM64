@@ -73,11 +73,17 @@ struct Graph {
     endpoints: Vec<Endpoint>,
     default_input: Option<String>,
     default_output: Option<String>,
+    ambiguous_default_input: bool,
+    ambiguous_default_output: bool,
     instance: Option<u64>,
     clients: Vec<(u64, u64)>,
     streams: Vec<GraphStream>,
     links: Vec<GraphLink>,
     failed_nodes: Vec<u64>,
+    // Link activation alone is not evidence that a stream node is running.
+    // Unknown/incomplete/idle/suspended nodes remain pending before opening;
+    // after a live link they retire this pipe rather than revive old PCM.
+    nonrunning_streams: Vec<u64>,
 }
 
 fn number(value: &Value) -> Option<u64> {
@@ -96,11 +102,25 @@ fn default_name(value: &Value) -> Option<String> {
     nonempty(&decoded["name"]).map(str::to_owned)
 }
 
+// A default can be reported by overlapping metadata authorities while the
+// graph is changing. Do not make selection depend on iteration order, and do
+// not let a later valid-looking value erase a conflicting removal/assignment.
+fn note_default(slot: &mut Option<String>, seen: &mut bool, ambiguous: &mut bool, value: Option<String>) {
+    if *seen {
+        if *slot != value { *ambiguous = true; }
+    } else {
+        *slot = value;
+        *seen = true;
+    }
+}
+
 impl Graph {
     fn parse(bytes: &[u8]) -> Result<Self, String> {
         let entries: Vec<Value> = serde_json::from_slice(bytes)
             .map_err(|e| format!("invalid PipeWire graph reply: {e}"))?;
         let mut graph = Self::default();
+        let mut input_seen = false;
+        let mut output_seen = false;
         for entry in &entries {
             match entry["type"].as_str() {
                 Some("PipeWire:Interface:Core") if number(&entry["id"]) == Some(0) => {
@@ -141,6 +161,12 @@ impl Graph {
                         _ => None,
                     };
                     if let Some(direction) = stream_direction {
+                        // The native stream's own state is an independent
+                        // witness. A paused node can temporarily retain active
+                        // links and buffered pipe bytes; do not grant on that.
+                        if entry["info"]["state"].as_str() != Some("running") {
+                            graph.nonrunning_streams.push(node);
+                        }
                         if let (Some(client), Some(serial)) = (number(&props["client.id"]),
                             number(&props["object.serial"]).filter(|serial| *serial != 0))
                         {
@@ -187,8 +213,10 @@ impl Graph {
                                 continue;
                             }
                             match item["key"].as_str() {
-                                Some("default.audio.source") => graph.default_input = default_name(&item["value"]),
-                                Some("default.audio.sink") => graph.default_output = default_name(&item["value"]),
+                                Some("default.audio.source") => note_default(&mut graph.default_input,
+                                    &mut input_seen, &mut graph.ambiguous_default_input, default_name(&item["value"])),
+                                Some("default.audio.sink") => note_default(&mut graph.default_output,
+                                    &mut output_seen, &mut graph.ambiguous_default_output, default_name(&item["value"])),
                                 _ => {}
                             }
                         }
@@ -200,7 +228,15 @@ impl Graph {
         Ok(graph)
     }
 
+    fn ambiguous_default(&self, direction: Direction) -> bool {
+        match direction {
+            Direction::Input => self.ambiguous_default_input,
+            Direction::Output => self.ambiguous_default_output,
+        }
+    }
+
     fn default_id(&self, direction: Direction) -> Option<&str> {
+        if self.ambiguous_default(direction) { return None; }
         match direction {
             Direction::Input => self.default_input.as_deref(),
             Direction::Output => self.default_output.as_deref(),
@@ -209,12 +245,18 @@ impl Graph {
 
     fn pick(&self, direction: Direction, requested: Option<&str>) -> Result<&Endpoint, String> {
         let _ = self.instance.ok_or("PipeWire core instance unavailable")?;
+        if requested.is_none() && self.ambiguous_default(direction) {
+            return Err(format!("ambiguous PipeWire default {}", direction.label()));
+        }
         let id = requested
             .or_else(|| self.default_id(direction))
             .ok_or_else(|| format!("no PipeWire default {}", direction.label()))?;
         let mut found = self.endpoints.iter().filter(|p| p.direction == direction && p.device.id == id);
         let endpoint = found.next().ok_or_else(|| format!("PipeWire {} is unavailable", direction.label()))?;
-        if found.next().is_some() || self.endpoints.iter().filter(|p| p.serial == endpoint.serial || p.node == endpoint.node).count() != 1 {
+        if found.next().is_some()
+            || self.endpoints.iter().filter(|p| p.serial == endpoint.serial || p.node == endpoint.node).count() != 1
+            || self.streams.iter().any(|p| p.serial == endpoint.serial || p.node == endpoint.node)
+        {
             return Err(format!("ambiguous PipeWire {} selection", direction.label()));
         }
         if self.failed_nodes.contains(&endpoint.node) {
@@ -266,7 +308,10 @@ impl Graph {
                 && self.clients.iter().filter(|&&(id, _)| id == stream.client).count() == 1
         });
         let Some(stream) = streams.next() else { return Ok(None); };
-        if streams.next().is_some() {
+        if streams.next().is_some()
+            || self.streams.iter().filter(|other| other.node == stream.node || other.serial == stream.serial).count() != 1
+            || self.endpoints.iter().any(|other| other.node == stream.node || other.serial == stream.serial)
+        {
             return Err("ambiguous PipeWire voice stream for the current client".into());
         }
         if self.failed_nodes.contains(&stream.node) {
@@ -287,7 +332,8 @@ impl Graph {
             has_link = true;
             all_active &= link.state == LinkState::Active;
         }
-        Ok((has_link && all_active).then_some((stream.node, stream.serial)))
+        Ok((has_link && all_active && !self.nonrunning_streams.contains(&stream.node))
+            .then_some((stream.node, stream.serial)))
     }
 
     fn check_input_link(&self, chosen: &Endpoint, route: &DeviceRoute, follows_default: bool, link: ActiveLink) -> Result<(), String> {
@@ -1070,11 +1116,199 @@ mod tests {
     }
 
     #[test]
+    fn w49_pipewire_conflicting_default_never_selects_by_dump_order_or_revives_after_removal() {
+        use serde_json::json;
+        let base = Graph::parse(GRAPH).unwrap();
+        let old = base.pick(Direction::Input, None).unwrap().clone();
+        let route = base.route(&old).unwrap();
+        for conflict in [json!({"name":"mic.builtin"}), Value::Null, json!({"name":""})] {
+            let mut entries: Vec<Value> = serde_json::from_slice(GRAPH).unwrap();
+            entries.push(json!({"id":70,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[
+                {"subject":0,"key":"default.audio.source","value":conflict},
+                {"subject":0,"key":"default.audio.source","value":{"name":"mic.usb"}},
+                {"subject":0,"key":"default.audio.sink","value":{"name":"sink.usb"}},
+                {"subject":99,"key":"default.audio.sink","value":{"name":"unrelated"}}
+            ]}));
+            for reverse in [false,true] {
+                if reverse { entries.reverse(); }
+                let graph = Graph::parse(&serde_json::to_vec(&entries).unwrap()).unwrap();
+                assert!(graph.pick(Direction::Input,None).unwrap_err().contains("ambiguous"));
+                assert!(graph.check_route(&old,&route,true).is_err());
+                assert!(graph.check_route(&old,&route,false).is_ok());
+                assert_eq!(graph.pick(Direction::Input,Some("mic.builtin")).unwrap().serial,21);
+                assert_eq!(graph.pick(Direction::Output,None).unwrap().serial,23);
+            }
+        }
+        let mut entries: Vec<Value> = serde_json::from_slice(GRAPH).unwrap();
+        entries.push(json!({"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[
+            {"subject":0,"key":"default.audio.source","value":{"name":"mic.usb"}},
+            {"subject":0,"key":"default.audio.sink","value":{"name":"sink.other"}}
+        ]}));
+        let graph=Graph::parse(&serde_json::to_vec(&entries).unwrap()).unwrap();
+        assert!(graph.pick(Direction::Output,None).is_err());
+        assert_eq!(graph.pick(Direction::Output,Some("sink.usb")).unwrap().serial,23);
+        assert_eq!(graph.pick(Direction::Input,None).unwrap().serial,22);
+    }
+
+    #[test]
+    fn w49_pipewire_nonrunning_stream_with_active_link_never_reuses_old_pcm_admission() {
+        use serde_json::json;
+        for direction in [Direction::Input, Direction::Output] {
+            let base=Graph::parse(GRAPH).unwrap();
+            let chosen=base.pick(direction,None).unwrap().clone();
+            let route=base.route(&chosen).unwrap();
+            let (from,to,class)=match direction {
+                Direction::Input => (chosen.node,32,"Stream/Input/Audio"),
+                Direction::Output => (32,chosen.node,"Stream/Output/Audio"),
+            };
+            let mut entries:Vec<Value>=serde_json::from_slice(GRAPH).unwrap();
+            let index=entries.len()+1;
+            entries.extend([
+                json!({"id":31,"type":"PipeWire:Interface:Client","info":{"props":{"pipewire.sec.pid":9001}}}),
+                json!({"id":32,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"media.class":class,"client.id":31,"object.serial":700}}}),
+                json!({"id":33,"type":"PipeWire:Interface:Link","info":{"output-node-id":from,"input-node-id":to,"state":"active"}}),
+            ]);
+            let inspect=|entries:&[Value], previous| {
+                let graph=Graph::parse(&serde_json::to_vec(entries).unwrap()).unwrap();
+                observe_link(direction,previous,graph.check_route(&chosen,&route,true)
+                    .and_then(|()|graph.stream_linked(&chosen,9001)))
+            };
+            let linked=inspect(&entries,None).unwrap();
+            assert_eq!(linked,Some((32,700)));
+            for state in [Value::from("idle"),Value::from("suspended"),Value::from("creating"),Value::Null,Value::from("unknown")] {
+                entries[index]["info"]["state"]=state;
+                assert_eq!(inspect(&entries,None).unwrap(),None);
+                let error=inspect(&entries,linked).unwrap_err();
+                assert!(error.contains("lost its active route"));
+                let signal=Signal::default();
+                assert!(signal.verify());
+                // This is the same actual terminal path as the supervisor.
+                signal.fail(error);
+                assert!(!signal.live() && signal.admit_callback().is_none());
+                let mut bytes=[0;FRAME_BYTES]; let mut frame=[0.0;FRAME];
+                let mut captured:OnFrame=Box::new(|_|panic!("old capture callback after graph pause"));
+                let mut pull:Pull=Box::new(|_|panic!("old playback callback after graph pause"));
+                let mut input=Cursor::new([0x63;FRAME_BYTES]);
+                let mut output=Vec::new();
+                assert!(!capture_one_frame(&mut input,&mut captured,&signal,&mut bytes,&mut frame,||false).unwrap());
+                assert!(!playback_one_frame(&mut output,&mut pull,&signal,&mut bytes,&mut frame,||false).unwrap());
+                assert_eq!(input.position(),0);
+                assert!(output.is_empty());
+                entries[index]["info"]["state"]=Value::from("running");
+                assert_eq!(inspect(&entries,linked).unwrap(),None); // native id may return
+                assert!(!signal.verify()); // but never this retired pipe
+            }
+            // A fresh graph with a new stream can establish a fresh signal;
+            // neither the old partial bytes nor old callback authority carry.
+            entries[index]["info"]["props"]["object.serial"]=Value::from(701);
+            assert_eq!(inspect(&entries,None).unwrap(),Some((32,701)));
+            assert!(inspect(&entries,linked).is_err());
+            let fresh=Signal::default();
+            assert!(fresh.verify());
+            assert!(fresh.admit_callback().is_some());
+        }
+    }
+
+    #[test]
+    fn w49_pipewire_graph_loss_during_odd_short_transfer_cannot_join_replacement_pcm() {
+        struct PausedCapture<'a> { signal: &'a Signal, prefix: usize, reads: usize }
+        impl Read for PausedCapture<'_> {
+            fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+                self.reads+=1;
+                match self.reads {
+                    1 => { into[..self.prefix].fill(0x21); Ok(self.prefix) }
+                    2 => {
+                        let fault=observe_link(Direction::Input,Some((32,700)),Ok(None)).unwrap_err();
+                        self.signal.fail(fault);
+                        into.fill(0x21);
+                        Ok(into.len())
+                    }
+                    _ => panic!("old input pipe read after route loss"),
+                }
+            }
+        }
+        struct PausedPlayback<'a> { signal: &'a Signal, prefix: usize, old: Vec<u8> }
+        impl Write for PausedPlayback<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert!(self.old.is_empty());
+                self.old.extend_from_slice(&bytes[..self.prefix]);
+                let fault=observe_link(Direction::Output,Some((32,700)),Ok(None)).unwrap_err();
+                self.signal.fail(fault);
+                Ok(self.prefix)
+            }
+            fn flush(&mut self) -> io::Result<()> { panic!("retired PCM must not flush") }
+        }
+        for prefix in [1,17,FRAME_BYTES/2-1] {
+            let old=Signal::default();
+            assert!(old.verify());
+            let mut read=PausedCapture{signal:&old,prefix,reads:0};
+            let mut old_callback:OnFrame=Box::new(|_|panic!("partial old capture was delivered"));
+            let mut bytes=[0;FRAME_BYTES];let mut frame=[0.0;FRAME];
+            assert!(!capture_one_frame(&mut read,&mut old_callback,&old,&mut bytes,&mut frame,||false).unwrap());
+            assert_eq!(read.reads,2);
+            assert!(!old.verify());
+            let fresh=Signal::default();
+            assert!(fresh.verify());
+            let frames=Arc::new(AtomicU64::new(0));
+            let delivered=frames.clone();
+            let mut callback:OnFrame=Box::new(move|pcm|{
+                assert_eq!(pcm.len(),FRAME);
+                assert!(pcm.iter().all(|v| *v==f32::from(0x4242_i16)/32768.0));
+                delivered.fetch_add(1,Ordering::Relaxed);
+            });
+            // Reuse scratch deliberately: the fresh pipe must overwrite
+            // every byte, never splice data from the old odd partial sample.
+            let mut input=Short(Cursor::new([0x42;FRAME_BYTES]));
+            assert!(capture_one_frame(&mut input,&mut callback,&fresh,&mut bytes,&mut frame,||false).unwrap());
+            assert_eq!(frames.load(Ordering::Relaxed),1);
+
+            let old=Signal::default();
+            assert!(old.verify());
+            let mut output=PausedPlayback{signal:&old,prefix,old:Vec::new()};
+            let mut pull:Pull=Box::new(|pcm|pcm.fill(0.75));
+            assert!(!playback_one_frame(&mut output,&mut pull,&old,&mut bytes,&mut frame,||false).unwrap());
+            assert_eq!(output.old.len(),prefix);
+            assert!(!old.verify());
+            let fresh=Signal::default();
+            assert!(fresh.verify());
+            let mut output=Vec::new();
+            let mut fresh_pull:Pull=Box::new(|pcm|pcm.fill(0.0));
+            assert!(playback_one_frame(&mut output,&mut fresh_pull,&fresh,&mut bytes,&mut frame,||false).unwrap());
+            assert_eq!(output.len(),FRAME_BYTES);
+            assert!(output.iter().all(|byte|*byte==0));
+        }
+    }
+
+    #[test]
+    fn w49_pipewire_cross_client_node_or_serial_alias_cannot_claim_live_link() {
+        use serde_json::json;
+        let mut entries:Vec<Value>=serde_json::from_slice(GRAPH).unwrap();
+        entries.extend([
+            json!({"id":31,"type":"PipeWire:Interface:Client","info":{"props":{"pipewire.sec.pid":9001}}}),
+            json!({"id":32,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"media.class":"Stream/Output/Audio","client.id":31,"object.serial":700}}}),
+            json!({"id":33,"type":"PipeWire:Interface:Link","info":{"output-node-id":32,"input-node-id":13,"state":"active"}}),
+            json!({"id":41,"type":"PipeWire:Interface:Client","info":{"props":{"pipewire.sec.pid":9002}}}),
+        ]);
+        for (node,serial) in [(32,701),(42,700)] {
+            let mut graph_entries=entries.clone();
+            graph_entries.push(json!({"id":node,"type":"PipeWire:Interface:Node","info":{"state":"running",
+                "props":{"media.class":"Stream/Input/Audio","client.id":41,"object.serial":serial}}}));
+            let graph=Graph::parse(&serde_json::to_vec(&graph_entries).unwrap()).unwrap();
+            let chosen=graph.pick(Direction::Output,None).unwrap();
+            assert!(graph.stream_linked(chosen,9001).unwrap_err().contains("ambiguous"));
+        }
+        entries.push(json!({"id":42,"type":"PipeWire:Interface:Node","info":{"state":"running",
+            "props":{"media.class":"Stream/Input/Audio","client.id":41,"object.serial":23}}}));
+        let graph=Graph::parse(&serde_json::to_vec(&entries).unwrap()).unwrap();
+        assert!(graph.pick(Direction::Output,None).is_err());
+    }
+
+    #[test]
     fn w15_pipewire_output_needs_server_peer_active_link_and_unique_target() {
         let mut entries: Vec<Value> = serde_json::from_slice(GRAPH).unwrap();
         entries.extend(serde_json::from_str::<Vec<Value>>(r#"[
             {"id":31,"type":"PipeWire:Interface:Client","info":{"props":{"pipewire.sec.pid":"9321"}}},
-            {"id":32,"type":"PipeWire:Interface:Node","info":{"props":{"media.class":"Stream/Output/Audio","client.id":31,"object.serial":700,"application.process.id":8321}}},
+            {"id":32,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"media.class":"Stream/Output/Audio","client.id":31,"object.serial":700,"application.process.id":8321}}},
             {"id":33,"type":"PipeWire:Interface:Link","info":{"output-node-id":32,"input-node-id":13,"state":"paused"}}
         ]"#).unwrap());
         let graph = Graph::parse(&serde_json::to_vec(&entries).unwrap()).unwrap();
