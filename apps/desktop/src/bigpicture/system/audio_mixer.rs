@@ -711,8 +711,13 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
     }
     let mut streams = Vec::new();
     let mut gains = std::collections::BTreeMap::new();
-    let mut seen_serials = std::collections::HashSet::new();
+    // Track every advertised identity, even from rows without usable levels.
+    // The row ordinal distinguishes repeated properties from competing rows.
+    let mut serial_rows = std::collections::HashMap::new();
     let mut duplicate_serials = std::collections::HashSet::new();
+    let mut seen_indices = std::collections::HashSet::new();
+    let mut duplicate_indices = std::collections::HashSet::new();
+    let input_index = |id: &str| id.parse::<u32>().ok().filter(|id| *id != u32::MAX);
 
     for block in split_pactl_blocks(raw, "Sink Input #") {
         let stream_id = block.header_id.trim();
@@ -720,6 +725,12 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
             continue;
         }
 
+        if let Some(index) = input_index(stream_id)
+            && !seen_indices.insert(index)
+        {
+            duplicate_indices.insert(index);
+        }
+        let row = streams.len();
         let mut muted = None;
         let mut client_pid = None;
         let mut secure_pid = None;
@@ -767,7 +778,15 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
                         "pipewire.sec.pid" => {
                             observe(&mut secure_pid, v.parse::<u32>().ok().filter(|id| *id > 0));
                         }
-                        "object.serial" => observe(&mut serial, v.parse::<u64>().ok().filter(|id| *id != 0)),
+                        "object.serial" => {
+                            let declared = v.parse::<u64>().ok().filter(|id| *id != 0);
+                            if let Some(id) = declared
+                                && *serial_rows.entry(id).or_insert(row) != row
+                            {
+                                duplicate_serials.insert(id);
+                            }
+                            observe(&mut serial, declared);
+                        }
                         "steam.app_id" | "SteamAppId" | "application.steam_app_id" => {
                             let game = v.trim().parse::<u32>().ok().filter(|id| *id != 0);
                             observe(&mut explicit_game, game);
@@ -834,13 +853,6 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
         }
 
         let resolved_name = first_non_empty(&[&app_name, &media_name, &binary_name, "Unknown App"]);
-        if let Some(serial) = serial.flatten()
-            && !seen_serials.insert(serial)
-        {
-            // Even a row whose gain was unreadable competes for this serial.
-            duplicate_serials.insert(serial);
-        }
-
         let trusted_pid = secure_pid.map(|pid| pid.unwrap_or(0));
         streams.push(AppAudioStream {
             stream_id: stream_id.to_string(),
@@ -867,8 +879,18 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
     }
 
     for stream in &mut streams {
-        if stream.pulse_receipt.is_some_and(|receipt| duplicate_serials.contains(&receipt.serial)) {
+        let id = stream.stream_id.as_str();
+        let ambiguous_index = input_index(id).is_none_or(|index| duplicate_indices.contains(&index))
+            || (id.len() > 1 && id.starts_with('0'));
+        if ambiguous_index
+            || stream
+                .pulse_receipt
+                .is_none_or(|receipt| duplicate_serials.contains(&receipt.serial))
+        {
+            // Keep display/PID/game hints as competitors, but never publish a
+            // native gain vector or readback receipt for an ambiguous target.
             stream.pulse_receipt = None;
+            gains.remove(id);
         }
     }
     PulseStreamSample { streams, gains }
@@ -2833,4 +2855,126 @@ fn w33_shortcut_security_pid_is_not_the_client_pid_and_survives_invalid_receipts
     assert_eq!(rows[2].secure_pid, Some(0));
     assert_eq!(rows[2].pulse_receipt.unwrap().secure_pid, None);
     assert_eq!(rows[2].pulse_receipt.unwrap().process_pid, None);
+}
+
+#[cfg(test)]
+mod w47_pulse_track_tests {
+    use super::*;
+
+    fn input(id: &str, game: u32, serials: &[&str], reversed: bool) -> String {
+        let (left, right) = if reversed {
+            ("49152 / 75%", "16384 / 25%")
+        } else {
+            ("16384 / 25%", "49152 / 75%")
+        };
+        let mute = if reversed { "yes" } else { "no" };
+        let mut row = format!(
+            "Sink Input #{id}\nSink: 9\nMute: {mute}\nChannel Map: front-left,front-right\n\
+             Volume: front-left: {left} / 0 dB, front-right: {right} / 0 dB\nProperties:\n\
+             \t\tsteam.app_id = \"{game}\"\n\t\tpipewire.sec.pid = \"19\"\n"
+        );
+        for serial in serials {
+            row.push_str(&format!("\t\tobject.serial = \"{serial}\"\n"));
+        }
+        row
+    }
+
+    #[test]
+    fn w47_conflicting_serials_revoke_all_claimants_but_not_other_tracks() {
+        let first = input("40", 100, &["74"], false);
+        let second = input("42", 102, &["75"], false);
+        // A repeated identical property on one row is not a second claimant.
+        let sibling = input("41", 101, &["76", "76"], true);
+        for torn in [
+            input("39", 99, &["74", "75"], false),
+            input("39", 99, &["74", "malformed", "75"], false),
+        ] {
+            for raw in [
+                format!("{first}{second}{torn}{sibling}"),
+                format!("{torn}{sibling}{first}{second}"),
+            ] {
+                let sample = parse_pulse_stream_sample(&raw);
+                assert_eq!(sample.streams.len(), 4);
+                for id in ["39", "40", "42"] {
+                    let row = sample.streams.iter().find(|row| row.stream_id == id).unwrap();
+                    assert!(row.pulse_receipt.is_none(), "{id}");
+                    assert_eq!(row.secure_pid, Some(19), "{id}");
+                    assert!(!sample.gains.contains_key(id), "{id}");
+                }
+                let other = sample.streams.iter().find(|row| row.stream_id == "41").unwrap();
+                assert_eq!(other.observed_pulse_volume(), Some(50));
+                assert_eq!(other.observed_pulse_mute(), Some(true));
+                let (cmd, _) = sample.gains["41"].command("41", 60, 100).unwrap();
+                assert_eq!(cmd.args, ["set-sink-input-volume", "41", "58983", "19661"]);
+
+                let legacy = parse_pactl_list_sink_inputs(&raw);
+                assert!(unique_game_playback_hint(&legacy, 100).is_none());
+                assert!(unique_game_playback_hint(&legacy, 102).is_none());
+                assert!(unique_game_playback_hint(&legacy, 101).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn w47_reused_input_indices_cannot_publish_gain_or_mute() {
+        let first = input("40", 100, &["74"], false);
+        let sibling = input("41", 102, &["76"], false);
+        for id in ["40", "040"] {
+            let second = input(id, 101, &["75"], true);
+            let overflow = input("4294967296", 103, &["77"], false);
+            let sentinel = input("4294967295", 104, &["78"], false);
+            let noncanonical = input("043", 105, &["79"], false);
+            for raw in [
+                format!("{first}{second}{sibling}{overflow}{sentinel}{noncanonical}"),
+                format!("{second}{first}{sibling}{noncanonical}{sentinel}{overflow}"),
+            ] {
+                let sample = parse_pulse_stream_sample(&raw);
+                assert_eq!(sample.streams.len(), 6);
+                assert_eq!(sample.gains.keys().map(String::as_str).collect::<Vec<_>>(), ["41"]);
+                for row in &sample.streams {
+                    let unaffected = row.stream_id == "41";
+                    assert_eq!(row.observed_pulse_volume(), unaffected.then_some(50));
+                    assert_eq!(row.observed_pulse_mute(), unaffected.then_some(false));
+                }
+                let legacy = parse_pactl_list_sink_inputs(&raw);
+                for game in [100, 101, 103, 104, 105] {
+                    assert!(unique_game_playback_hint(&legacy, game).is_none(), "{game}");
+                }
+                assert!(unique_game_playback_hint(&legacy, 102).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn w47_track_receipt_separates_same_pid_and_route_generations_from_levels() {
+        let raw = format!(
+            "{}{}",
+            input("40", 100, &["74"], false),
+            input("41", 100, &["75"], true)
+        );
+        let sample = parse_pulse_stream_sample(&raw);
+        assert_eq!(sample.gains.len(), 2);
+        let mut bound = sample.streams[0].pulse_receipt.unwrap();
+        let owner = PulseTrackOwner {
+            daemon_cookie: 11,
+            process_start: 53,
+            sink_serial: 90,
+        };
+        bound.track_owner = Some(owner);
+        let mut sibling = sample.streams[1].pulse_receipt.unwrap();
+        sibling.track_owner = Some(owner);
+        assert_eq!(bound.process_pid, sibling.process_pid);
+        assert!(!bound.same_track(sibling));
+
+        let levels = PulseStreamReceipt { observed_gain: false, observed_mute: Some(true), ..bound };
+        assert!(bound.same_track(levels));
+        assert!(!bound.same_track(PulseStreamReceipt { sink: 10, ..bound }));
+        for changed in [
+            PulseTrackOwner { daemon_cookie: 12, ..owner },
+            PulseTrackOwner { process_start: 54, ..owner },
+            PulseTrackOwner { sink_serial: 91, ..owner },
+        ] {
+            assert!(!bound.same_track(PulseStreamReceipt { track_owner: Some(changed), ..bound }));
+        }
+    }
 }
