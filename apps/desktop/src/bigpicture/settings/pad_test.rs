@@ -6,14 +6,14 @@ mod display;
 #[cfg(test)]
 mod tests;
 
-use super::{Act, BigPicture, CONTROLLER, Page, Row, current_controller_panel, choice, menu_step, step_act};
+use super::{Act, BigPicture, CONTROLLER, ChoiceChange, Page, Row, current_controller_panel, choice, keyed_menu_step, menu_step, step_act};
 use crate::bigpicture::{Playback, input::Press};
 use super::pad_details::{addressable, controller_label, is_sysfs};
 use client::pads::{apply_gyro_calibration, gyro_calibration_snapshot, GyroCalibrationScope};
 use client::pads::emulation::EmulatedDevice;
 use client::pads::gyro::{
     CalibrationSampleOutcome, CalibrationState, GyroActivation, GyroBias, GyroBehavior, GyroCalibrator, GyroConfig,
-    check_controller_imu,
+    activation_buttons, check_controller_imu,
 };
 use client::{DetectedController, DetectionSnapshot, LiveInput, PadCalibration};
 use egui::{Context, Id, Ui};
@@ -194,6 +194,10 @@ fn gyro_mapping_save_failed() -> &'static std::sync::atomic::AtomicBool {
 fn update_gyro_mapping(update: impl FnOnce(&mut GyroConfig)) {
     let mut config = client::pads::gyro_config();
     update(&mut config);
+    save_gyro_mapping(config);
+}
+
+fn save_gyro_mapping(config: GyroConfig) {
     let saved = client::pads::reload_gyro_config(config);
     gyro_mapping_save_failed().store(saved.is_err(), std::sync::atomic::Ordering::Relaxed);
     if let Err(err) = saved {
@@ -252,12 +256,13 @@ fn gyro_calibration_row(pad: &DetectedController, active_targets: Option<&[Strin
     )
 }
 
-const GYRO_ACTIVATIONS: [GyroActivation; 5] = [
+const GYRO_ACTIVATIONS: [GyroActivation; 6] = [
     GyroActivation::AlwaysOn,
     GyroActivation::LeftTriggerPull,
     GyroActivation::RightTriggerPull,
     GyroActivation::StickTouch,
     GyroActivation::BackPaddle,
+    GyroActivation::ButtonHold,
 ];
 
 fn gyro_activation_name(mode: GyroActivation) -> &'static str {
@@ -272,13 +277,90 @@ fn gyro_activation_name(mode: GyroActivation) -> &'static str {
     }
 }
 
+// Mask identities come exclusively from the same physical-input contract
+// as the gyro poller. No guessed button numbers or remapped actions.
+fn gyro_activation_button_choices() -> Vec<(u16, &'static str)> {
+    std::iter::once((0, t!("Unbound")))
+        .chain(activation_buttons().iter().map(|&(name, mask)| {
+            let label = match name {
+                "L1" => t!("LB"),
+                "R1" => t!("RB"),
+                _ => i18n::tr(name),
+            };
+            (mask, label)
+        }))
+        .collect()
+}
+
+fn gyro_activation_button_index(choices: &[(u16, &str)], mask: u16) -> usize {
+    choices.iter().position(|(value, _)| *value == mask).unwrap_or(0)
+}
+
+fn next_gyro_activation_button(config: GyroConfig, change: ChoiceChange) -> Option<u16> {
+    // A picker left open while the activation mode changes cannot bind a
+    // button for that obsolete mode. Dismissal does not dispatch a change.
+    if config.activation != GyroActivation::ButtonHold {
+        return None;
+    }
+    let choices = gyro_activation_button_choices();
+    let current = gyro_activation_button_index(&choices, config.activation_button_mask);
+    let index = match change {
+        ChoiceChange::Pick(index) => index,
+        ChoiceChange::Step(_) => change.index(choices.len(), current),
+    };
+    choices.get(index).map(|(mask, _)| *mask)
+}
+
+fn gyro_activation_button_row(config: GyroConfig, save_failed: bool) -> Row {
+    let choices = gyro_activation_button_choices();
+    let selected = gyro_activation_button_index(&choices, config.activation_button_mask);
+    let note = if save_failed {
+        t!("Gyro mapping could not be saved.")
+    } else if selected == 0 {
+        t!("No activation button is assigned.")
+    } else {
+        ""
+    };
+    choice(
+        "ctrl-gyro-activation-button", t!("Button Hold"), note,
+        choices[selected].1.to_owned(), selected == 0, selected + 1 == choices.len(),
+        keyed_menu_step(
+            choices.iter().map(|(mask, label)| (format!("{mask:04x}"), (*label).to_owned())),
+            Some(selected),
+            |_, _, ctx, change| {
+                let mut config = client::pads::gyro_config();
+                if let Some(mask) = next_gyro_activation_button(config, change) {
+                    // Read a fresh configuration at dispatch, and let the
+                    // existing reload/save path publish the actual readback.
+                    // A failed save remains visible, including a retry of
+                    // the same currently observed choice.
+                    if mask != config.activation_button_mask
+                        || gyro_mapping_save_failed().load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        config.activation_button_mask = mask;
+                        save_gyro_mapping(config);
+                    }
+                    ctx.request_repaint();
+                }
+            },
+        ),
+    )
+}
+
 fn nearest_gyro_setting<const N: usize>(value: f32, choices: &[(f32, &'static str); N]) -> usize {
     choices.iter().enumerate().min_by(|(_, a), (_, b)| {
         (a.0 - value).abs().total_cmp(&(b.0 - value).abs())
     }).map_or(0, |(i, _)| i)
 }
 
-fn gyro_mapping_rows() -> [Row; 3] {
+fn gyro_mapping_rows() -> Vec<Row> {
+    gyro_mapping_rows_for(
+        client::pads::gyro_config(),
+        gyro_mapping_save_failed().load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn gyro_mapping_rows_for(cfg: GyroConfig, save_failed: bool) -> Vec<Row> {
     const SENSITIVITY: [(f32, &str); 11] = [
         (0.1, "0.1×"), (0.25, "0.25×"), (0.5, "0.5×"), (0.75, "0.75×"),
         (1.0, "1.0×"), (1.25, "1.25×"), (1.5, "1.5×"), (2.0, "2.0×"),
@@ -289,20 +371,34 @@ fn gyro_mapping_rows() -> [Row; 3] {
         (3.0, "3 °/s"), (5.0, "5 °/s"), (8.0, "8 °/s"), (12.0, "12 °/s"),
         (20.0, "20 °/s"), (30.0, "30 °/s"), (45.0, "45 °/s"),
     ];
-    let cfg = client::pads::gyro_config().clamped();
+    // Do not display a desired value optimistically. Render the active
+    // configuration returned by gyro_config(), with the actual error state.
+    let cfg = cfg.clamped();
     let mode = GYRO_ACTIVATIONS.iter().position(|item| *item == cfg.activation);
-    let mode_note = if mode.is_none() { t!("No activation button is assigned.") } else { "" };
+    let mode_note = if save_failed {
+        t!("Gyro mapping could not be saved.")
+    } else if cfg.activation == GyroActivation::ButtonHold && cfg.activation_button_mask == 0 {
+        t!("No activation button is assigned.")
+    } else {
+        ""
+    };
     let sensitivity = SENSITIVITY.iter().position(|(value, _)| *value == cfg.sensitivity);
     let deadzone = DEADZONE.iter().position(|(value, _)| *value == cfg.deadzone_deg_s);
-    [
+    let mut rows = vec![
         choice("ctrl-gyro-activation", t!("Gyro activation"), mode_note,
             gyro_activation_name(cfg.activation).to_owned(), mode == Some(0), mode == Some(GYRO_ACTIVATIONS.len() - 1),
-            menu_step(GYRO_ACTIVATIONS.into_iter().map(gyro_activation_name), mode, |_, _, _, change| {
+            menu_step(GYRO_ACTIVATIONS.into_iter().map(gyro_activation_name), mode, |_, _, ctx, change| {
                 update_gyro_mapping(|config| {
                     let from = GYRO_ACTIVATIONS.iter().position(|item| *item == config.activation).unwrap_or(0);
                     config.activation = GYRO_ACTIVATIONS[change.index(GYRO_ACTIVATIONS.len(), from)];
                 });
+                ctx.request_repaint();
             })),
+    ];
+    if cfg.activation == GyroActivation::ButtonHold {
+        rows.push(gyro_activation_button_row(cfg, save_failed));
+    }
+    rows.extend([
         choice("ctrl-gyro-sensitivity", t!("Gyro sensitivity"), "", format!("{}×", cfg.sensitivity),
             sensitivity == Some(0), sensitivity == Some(SENSITIVITY.len() - 1),
             menu_step(SENSITIVITY.into_iter().map(|(_, label)| label), sensitivity, |_, _, _, change| {
@@ -319,7 +415,8 @@ fn gyro_mapping_rows() -> [Row; 3] {
                     config.deadzone_deg_s = DEADZONE[change.index(DEADZONE.len(), from)].0;
                 });
             })),
-    ]
+    ]);
+    rows
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2411,6 +2508,61 @@ mod selection_tests {
             classify_motion_reason(&sysfs_xb, Some(&alt)),
             MotionReason::HardwareUnavailable
         );
+    }
+
+    #[test]
+    fn w23_button_hold_uses_real_physical_menu_and_explicit_unbound() {
+        let config = GyroConfig::default();
+        let rows = gyro_mapping_rows_for(config, false);
+        assert_eq!(rows.len(), 3);
+        let Row::Choice { step, .. } = &rows[0] else { panic!("activation choice") };
+        let menu = step.menu.as_ref().unwrap();
+        assert!(menu.entries.iter().any(|(_, label)| label == t!("Button Hold")));
+        let options = gyro_activation_button_choices();
+        assert_eq!(options.len(), activation_buttons().len() + 1);
+        assert_eq!(options[0], (0, t!("Unbound")));
+        for ((mask, _), (_, physical_mask)) in options[1..].iter().zip(activation_buttons()) {
+            assert_eq!(mask, physical_mask);
+            assert!(mask.is_power_of_two());
+        }
+        let mut masks = std::collections::BTreeSet::new();
+        assert!(options.iter().all(|(mask, _)| masks.insert(*mask)));
+        let on = GyroConfig { activation: GyroActivation::ButtonHold, activation_button_mask: 0, ..config };
+        let rows = gyro_mapping_rows_for(on, false);
+        assert_eq!(rows.len(), 4);
+        let Row::Choice { key, value, note, step, at_start, .. } = &rows[1] else { panic!("button choice") };
+        assert_eq!(key, "ctrl-gyro-activation-button");
+        assert_eq!(value, t!("Unbound"));
+        assert_eq!(note, t!("No activation button is assigned."));
+        assert!(*at_start);
+        let menu = step.menu.as_ref().unwrap();
+        assert_eq!(menu.selected, Some(0));
+        assert_eq!(menu.entries, options.iter().map(|(mask, label)|
+            (format!("{mask:04x}"), (*label).to_owned())).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn w23_button_hold_changes_only_a_valid_current_mode_and_reads_back_failures() {
+        let options = gyro_activation_button_choices();
+        let first = options[1].0;
+        let second = options[2].0;
+        let mut cfg = GyroConfig { activation: GyroActivation::ButtonHold, activation_button_mask: first, ..GyroConfig::default() };
+        assert_eq!(next_gyro_activation_button(cfg, ChoiceChange::Pick(2)), Some(second));
+        assert_eq!(next_gyro_activation_button(cfg, ChoiceChange::Pick(0)), Some(0));
+        assert_eq!(next_gyro_activation_button(cfg, ChoiceChange::Step(-1)), Some(0));
+        assert_eq!(next_gyro_activation_button(cfg, ChoiceChange::Pick(options.len())), None);
+        cfg.activation = GyroActivation::AlwaysOn;
+        assert_eq!(next_gyro_activation_button(cfg, ChoiceChange::Pick(2)), None);
+        cfg.activation = GyroActivation::ButtonHold;
+        // A failed attempt to pick the second entry cannot replace the
+        // actual first-entry readback supplied by gyro_config().
+        let rows = gyro_mapping_rows_for(cfg, true);
+        let Row::Choice { note, .. } = &rows[0] else { panic!("activation choice") };
+        assert_eq!(note, t!("Gyro mapping could not be saved."));
+        let Row::Choice { value, note, step, .. } = &rows[1] else { panic!("button choice") };
+        assert_eq!(value, options[1].1);
+        assert_eq!(note, t!("Gyro mapping could not be saved."));
+        assert_eq!(step.menu.as_ref().unwrap().selected, Some(1));
     }
 
     #[test]

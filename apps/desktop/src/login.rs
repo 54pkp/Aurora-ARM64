@@ -254,6 +254,43 @@ impl LoginQr {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryNotice {
+    QueueRejected,
+    CacheUnavailable,
+    AccountChanged,
+}
+
+impl RecoveryNotice {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::QueueRejected => t!("Could not start sign-in. Try again."),
+            Self::CacheUnavailable => t!("Offline sign-in is no longer available."),
+            Self::AccountChanged => t!("The selected account has changed."),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryIntent {
+    Retry,
+    Offline,
+    OneTimeOffline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryPhase {
+    Queued,
+    Connecting,
+    OfflineLink,
+}
+
+fn next_recovery_visit() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Default)]
 pub struct LoginForm {
     pub account: String,
@@ -276,6 +313,13 @@ pub struct LoginForm {
     pub(crate) splash_offline_ready: bool,
     /// A saved login couldn't reach Steam ("Connection error").
     pub connection_error: Option<crate::offline_ui::ConnectionError>,
+    pub(crate) recovery_notice: Option<RecoveryNotice>,
+    // A new error with identical text is still a different visit. IDs also
+    // scope A/touch widgets, so an old press cannot land on the new card.
+    recovery_visit: u64,
+    splash_recovery_visit: u64,
+    recovery_phase: Option<RecoveryPhase>,
+    recovery_retired: bool,
     /// A manually selected retry must surface its next failure, not silently undo the choice.
     pub(crate) manual_connection_retry: bool,
     /// Which field receives desktop OSK / Big Picture login text input.
@@ -353,7 +397,7 @@ impl LoginForm {
         let clean_logout = !self.cancelling
             && matches!(self.offline_once, OfflineOnce::Normal | OfflineOnce::Active)
             && matches!(event, client::Event::LoggedOut { reason } if reason == "Logged out");
-        if !self.admit_event_core(event) {
+        if !self.admit_recovery_event(event) || !self.admit_event_core(event) {
             return false;
         }
         let action = self.remember_action_for(event);
@@ -393,6 +437,56 @@ impl LoginForm {
         #[cfg(test)]
         let _ = action;
         true
+    }
+
+    // The actor mailbox sends Connecting before a started command's output,
+    // then Link(Offline) before an offline LoggedIn. Cache/credential lookup
+    // can fail before Connecting. The actor's events carry no attempt nonce;
+    // this fence uses actual FIFO boundaries, not a fabricated receipt.
+    fn admit_recovery_event(&mut self, event: &client::Event) -> bool {
+        use client::Event;
+        if self.cancelling {
+            return true;
+        }
+        let Some(phase) = self.recovery_phase else {
+            if self.connection_error.is_some() || self.recovery_retired {
+                return !matches!(event, Event::Connecting | Event::LoggedIn { .. }
+                    | Event::LoggedOut { .. } | Event::LoginFailed(_) | Event::Link(_));
+            }
+            return true;
+        };
+        match event {
+            Event::Connecting if phase == RecoveryPhase::Queued => {
+                self.recovery_phase = Some(RecoveryPhase::Connecting);
+                true
+            }
+            Event::Connecting => false,
+            Event::Link(client::Link::Offline) if self.loading_offline && phase == RecoveryPhase::Connecting => {
+                self.recovery_phase = Some(RecoveryPhase::OfflineLink);
+                true
+            }
+            Event::Link(_) if phase == RecoveryPhase::Queued || self.loading_offline => false,
+            Event::LoggedIn { steam_id, account } => {
+                self.saved_focus == Some(*steam_id)
+                    && self.awaiting_saved(account)
+                    && if self.loading_offline {
+                        phase == RecoveryPhase::OfflineLink
+                    } else {
+                        phase == RecoveryPhase::Connecting
+                    }
+            }
+            Event::ConnectionError { account, .. } => phase == RecoveryPhase::Connecting
+                && !self.loading_offline && self.awaiting_saved(account),
+            Event::LoginFailed(msg) if phase == RecoveryPhase::Queued => {
+                let owner = msg.strip_prefix("No saved login for ").or_else(|| {
+                    msg.strip_prefix("The saved sign-in for ")
+                        .and_then(|s| s.strip_suffix(" isn't available. Sign in with your password."))
+                });
+                owner.is_some_and(|account| self.awaiting_saved(account))
+            }
+            Event::LoggedOut { .. } if phase == RecoveryPhase::Queued => false,
+            _ => true,
+        }
     }
 
     fn admit_event_core(&mut self, event: &client::Event) -> bool {
@@ -470,43 +564,76 @@ impl LoginForm {
             return;
         }
         self.bp_forget_confirm = None;
+        self.recovery_notice = None;
         self.offline_once = if self.offline_picker() { OfflineOnce::Normal } else { OfflineOnce::Picker };
     }
 
-    pub(crate) fn begin_saved(&mut self, account: String, owner: u64, previous: Option<&str>, wants_offline: bool) -> Option<Command> {
-        if self.cancelling || self.signing_in.is_some() || self.offline_once.protected() {
+    fn prepare_saved(&self, account: String, previous: Option<&str>, wants_offline: bool) -> Option<Command> {
+        if self.cancelling || self.signing_in.is_some() || self.offline_once.protected()
+            || self.connection_error.is_some()
+        {
             return None;
         }
+        if self.offline_picker() {
+            Some(Command::StartOffline { account })
+        } else {
+            Some(saved_login(account, previous, wants_offline))
+        }
+    }
+
+    fn commit_saved(&mut self, account: String, owner: u64, loading_offline: bool) {
         wipe_secret(&mut self.password);
         wipe_secret(&mut self.code);
         self.forget_after_login = false;
         self.manual_connection_retry = false;
+        self.recovery_retired = false;
+        self.recovery_notice = None;
         self.bp_forget_confirm = None;
-        self.signing_in = Some(account.clone());
+        self.signing_in = Some(account);
         self.submitted = true;
         self.saved_focus = Some(owner);
-        let command = if self.offline_picker() {
+        if self.offline_picker() {
             self.offline_link = false;
             self.offline_once = OfflineOnce::Starting;
-            Command::StartOffline { account }
-        } else {
-            saved_login(account, previous, wants_offline)
-        };
-        self.loading_offline = matches!(&command, Command::StartOffline { .. });
+        }
+        self.loading_offline = loading_offline;
         self.splash_offline_ready = false;
-        Some(command)
+        self.splash_recovery_visit = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_saved(&mut self, account: String, owner: u64, previous: Option<&str>, wants_offline: bool) -> Option<Command> {
+        let cmd = self.prepare_saved(account.clone(), previous, wants_offline)?;
+        self.commit_saved(account, owner, matches!(&cmd, Command::StartOffline { .. }));
+        Some(cmd)
+    }
+
+    fn accept_saved_pick(&mut self, account: String, owner: u64, previous: Option<&str>, wants_offline: bool,
+        cache_ready: impl FnOnce(u64, &str) -> bool, admit: impl FnOnce(Command) -> bool) -> bool {
+        let Some(cmd) = self.prepare_saved(account.clone(), previous, wants_offline) else { return false };
+        let offline = matches!(&cmd, Command::StartOffline { .. });
+        if offline && !cache_ready(owner, &account) {
+            self.recovery_notice = Some(RecoveryNotice::CacheUnavailable);
+            self.saved_focus = Some(owner);
+            return false;
+        }
+        if !admit(cmd) {
+            self.recovery_notice = Some(RecoveryNotice::QueueRejected);
+            self.saved_focus = Some(owner);
+            return false;
+        }
+        self.commit_saved(account, owner, offline);
+        self.recovery_phase = Some(RecoveryPhase::Queued);
+        true
     }
 
     /// Only the unattended, matching saved-account attempt may take this one-time shortcut.
-    /// begin_saved marks user-chosen accounts submitted; Retry is tagged independently.
-    pub(crate) fn boot_offline_command(&mut self, standalone: bool, account: &str,
-        preferred: Option<&str>, engine_ready: bool) -> Option<Command> {
-        if !standalone || !engine_ready || self.submitted || self.manual_connection_retry
-            || !self.awaiting_saved(account)
-            || !preferred.is_some_and(|p| p.eq_ignore_ascii_case(account)) {
-            return None;
-        }
-        self.start_offline_now()
+    pub(crate) fn can_boot_offline(&self, standalone: bool, account: &str,
+        preferred: Option<&str>, engine_ready: bool) -> bool {
+        standalone && engine_ready && !self.submitted && !self.manual_connection_retry
+            && self.awaiting_saved(account)
+            && preferred.is_some_and(|p| p.eq_ignore_ascii_case(account))
+            && self.can_start_offline_now()
     }
 
     pub(crate) fn can_start_offline_now(&self) -> bool {
@@ -518,22 +645,97 @@ impl LoginForm {
             && self.saved_focus.is_some_and(|id| id != 0)
     }
 
-    /// Switch an in-flight saved online sign-in (such as initial auto-connect
-    /// waiting on Wi-Fi/DNS) straight to a one-time offline session.
-    pub(crate) fn start_offline_now(&mut self) -> Option<Command> {
-        if !self.can_start_offline_now() {
-            return None;
+    pub(crate) fn connection_visit(&mut self) -> Option<u64> {
+        self.connection_error.as_ref()?;
+        if self.recovery_visit == 0 {
+            self.recovery_visit = next_recovery_visit();
         }
+        Some(self.recovery_visit)
+    }
+
+    pub(crate) fn splash_recovery_visit(&mut self) -> u64 {
+        if self.splash_recovery_visit == 0 {
+            self.splash_recovery_visit = next_recovery_visit();
+        }
+        self.splash_recovery_visit
+    }
+
+    pub(crate) fn owns_connection_visit(&self, visit: u64) -> bool {
+        visit != 0 && self.recovery_visit == visit && self.connection_error.is_some()
+    }
+
+    pub(crate) fn retire_recovery_card(&mut self) {
+        self.recovery_visit = 0;
+        self.splash_recovery_visit = 0;
+        self.connection_error = None;
+        self.recovery_notice = None;
+        self.recovery_phase = None;
+    }
+
+    pub(crate) fn finish_failed_recovery(&mut self, card: crate::offline_ui::ConnectionError) {
+        self.retire_recovery_card();
+        self.signing_in = None;
+        self.loading_offline = false;
+        self.splash_offline_ready = false;
+        self.offline_link = false;
+        self.connection_error = Some(card);
+    }
+
+    pub(crate) fn back_from_recovery(&mut self) {
+        self.retire_recovery_card();
+        self.recovery_retired = true;
+        self.submitted = false;
+        self.manual_connection_retry = false;
+        self.loading_offline = false;
+        self.splash_offline_ready = false;
+        self.password_error = None;
         wipe_secret(&mut self.password);
         wipe_secret(&mut self.code);
-        let account = self.signing_in.clone()?;
-        self.loading_offline = true;
-        self.splash_offline_ready = false;
-        self.submitted = true;
-        self.connection_error = None;
+    }
+
+    /// Commit the pending form only after the real mailbox accepted the command.
+    pub(crate) fn enqueue_recovery(&mut self, account: String, owner: u64, intent: RecoveryIntent,
+        admit: impl FnOnce(Command) -> bool) -> bool {
+        if self.cancelling || self.offline_once.protected() || owner == 0 || account.is_empty() {
+            return false;
+        }
+        let cmd = if intent == RecoveryIntent::Retry {
+            Command::LoginSaved { account: account.clone() }
+        } else {
+            Command::StartOffline { account: account.clone() }
+        };
+        if !admit(cmd) {
+            self.recovery_notice = Some(RecoveryNotice::QueueRejected);
+            return false;
+        }
+        self.retire_recovery_card();
+        self.recovery_retired = false;
+        self.recovery_phase = Some(RecoveryPhase::Queued);
+        self.saved_focus = Some(owner);
+        self.manual_connection_retry = intent == RecoveryIntent::Retry;
+        self.loading_offline = intent != RecoveryIntent::Retry;
+        if self.loading_offline {
+            self.splash_offline_ready = false;
+        }
         self.offline_link = false;
-        self.offline_once = OfflineOnce::Starting;
-        Some(Command::StartOffline { account })
+        if intent == RecoveryIntent::OneTimeOffline {
+            self.submitted = true;
+            self.offline_once = OfflineOnce::Starting;
+            wipe_secret(&mut self.password);
+            wipe_secret(&mut self.code);
+        }
+        self.signing_in = Some(account);
+        true
+    }
+
+    pub(crate) fn start_offline_now(&mut self, admit: impl FnOnce(Command) -> bool) -> bool {
+        if !self.can_start_offline_now() {
+            return false;
+        }
+        let (Some(account), Some(owner)) = (self.signing_in.clone(), self.saved_focus) else {
+            return false;
+        };
+        self.enqueue_recovery(account, owner, RecoveryIntent::OneTimeOffline, admit)
     }
 
     pub(crate) fn awaiting_saved(&self, account: &str) -> bool {
@@ -582,6 +784,8 @@ impl LoginForm {
             (LoginQr::Idle, Phase::LoggedOut, false)
             | (LoginQr::Failed(_), Phase::Qr(_) | Phase::LoggedOut, true)
             | (LoginQr::Unreadable, Phase::Qr(_) | Phase::LoggedOut, true) => {
+                self.recovery_retired = false;
+                self.recovery_notice = None;
                 self.qr = LoginQr::Waiting;
                 Some(Command::LoginQr)
             }
@@ -628,6 +832,7 @@ impl LoginForm {
             self.qr = LoginQr::Failed(qr_failure(Some(msg), has_saved));
         }
         self.submitted = false;
+        self.retire_recovery_card();
         self.signing_in = None;
         self.loading_offline = false;
         self.splash_offline_ready = false;
@@ -641,6 +846,7 @@ impl LoginForm {
         // on a newly opened form.
         *self = Self {
             adding: true,
+            recovery_retired: self.recovery_retired,
             osk_manual: self.osk_manual,
             osk_field: Some(LoginField::Account),
             ..Default::default()
@@ -651,6 +857,8 @@ impl LoginForm {
         if let Some(hash) = self.last_qr_hash.take() {
             self.retired_qr_hash = Some(hash);
         }
+        self.recovery_retired = false;
+        self.recovery_notice = None;
         self.qr = LoginQr::Idle;
         self.submitted = true;
         self.password_error = None;
@@ -670,6 +878,30 @@ pub(crate) fn saved_login(account: String, previous: Option<&str>, wants_offline
     } else {
         Command::LoginSaved { account }
     }
+}
+
+/// The saved-account picker can choose a different owner. Its current tile
+/// must still resolve to the same unique saved account, not a previous focus.
+pub(crate) fn queue_saved_pick(app: &mut SteamApp, account: String, owner: u64) -> bool {
+    if app.demo || app.state.phase == Phase::LoggedIn || owner == 0 {
+        return false;
+    }
+    let mut matching = app.saved.iter().filter(|a| a.account_name.eq_ignore_ascii_case(&account));
+    if !matching.next().is_some_and(|a| a.steam_id == owner) || matching.next().is_some() {
+        app.login.recovery_notice = Some(RecoveryNotice::AccountChanged);
+        return false;
+    }
+    let client = &app.client;
+    let ready = |owner, account: &str| client::offline::inspect_account_for(owner, account).is_ok();
+    if !app.login.accept_saved_pick(account.clone(), owner, app.prefs.auto_login.as_deref(),
+        app.prefs.wants_offline, ready, |cmd| client.try_login_recovery(cmd))
+    {
+        return false;
+    }
+    let offline_ready = !app.login.loading_offline && ready(owner, &account);
+    app.login.set_splash_offline_ready(offline_ready);
+    app.state.last_error = None;
+    true
 }
 
 /// Which window the sign-in needs: the small splash or the sign-in window.
@@ -735,8 +967,8 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui) {
         let handled = if matches!(phase, Phase::Guard(_)) {
             app.client.send(app.login.cancel_login());
             true
-        } else if let Some(err) = app.login.connection_error.clone() {
-            crate::offline_ui::choose_connection(app, &err, crate::offline_ui::ConnectionChoice::Back);
+        } else if app.login.connection_error.is_some() {
+            crate::offline_ui::dismiss_connection(app);
             true
         } else if wants_splash(app) {
             app.client.send(app.login.cancel_login());
@@ -883,13 +1115,18 @@ fn signing_in(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         ui.ctx().request_repaint();
         ui.add_space(12.0);
         if app.login.can_start_offline_now() {
-            if ui.link(w::text(t!("Start in offline mode"), 12.5, t.accent)).clicked() {
-                if let Some(cmd) = app.login.start_offline_now() {
-                    app.state.last_error = None;
-                    app.client.send(cmd);
-                }
+            let visit = app.login.splash_recovery_visit();
+            let pressed = ui.push_id(("splash-offline", visit), |ui| {
+                ui.link(w::text(t!("Start in offline mode"), 12.5, t.accent)).clicked()
+            }).inner;
+            if pressed {
+                crate::offline_ui::choose_splash_offline(app);
+                ui.ctx().request_repaint();
             }
             ui.add_space(4.0);
+        }
+        if let Some(notice) = app.login.recovery_notice {
+            ui.add(egui::Label::new(w::text(notice.label(), 12.5, t.text_dim)).wrap());
         }
         if ui.link(w::text(t!("Cancel"), 12.5, t.text_dim)).clicked() {
             app.client.send(app.login.cancel_login());
@@ -1016,8 +1253,10 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     }
     let restore = app.login.saved_focus.take();
     ui.add_space(8.0);
-    if let Some(e) = &app.state.last_error {
-        ui.vertical_centered(|ui| ui.label(w::text(format!("{}  {}", icons::WARNING, login_error_text(e)), 13.0, t.danger)));
+    let reason = app.login.recovery_notice.map(|n| n.label().to_owned())
+        .or_else(|| app.state.last_error.as_deref().map(login_error_text));
+    if let Some(reason) = reason {
+        ui.vertical_centered(|ui| ui.label(w::text(format!("{}  {reason}", icons::WARNING), 13.0, t.danger)));
         ui.add_space(8.0);
     }
     let tile = vec2(124.0, 150.0);
@@ -1090,13 +1329,8 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         .filter(|pick| pick.owns_row(app.saved.iter().map(|a| (a.account_name.as_str(), a.steam_id))));
     match pick {
         Some(SavedPick::Login(account, owner)) => {
-            if let Some(cmd) = app.login.begin_saved(account.clone(), owner, app.prefs.auto_login.as_deref(), app.prefs.wants_offline) {
-                let offline_ready = !app.login.loading_offline
-                    && client::offline::inspect_account_for(owner, &account).is_ok();
-                app.login.set_splash_offline_ready(offline_ready);
-                app.state.last_error = None;
-                app.client.send(cmd);
-            }
+            queue_saved_pick(app, account, owner);
+            ui.ctx().request_repaint();
         }
         Some(SavedPick::Forget(account, owner)) => {
             forget_saved_account(app, &account, owner);
@@ -1856,7 +2090,7 @@ mod tests {
     }
 
     #[test]
-    fn splash_offline_switch_is_immediate_single_use_and_drops_stale_connection_error() {
+    fn w32_login_recovery_splash_offline_switch_is_immediate_single_use_and_drops_stale_connection_error() {
         use client::{Event, Link};
         let mut form = LoginForm {
             signing_in: Some("Alice".into()),
@@ -1865,15 +2099,22 @@ mod tests {
             ..Default::default()
         };
         assert!(form.can_start_offline_now());
-        assert!(matches!(
-            form.start_offline_now(),
-            Some(Command::StartOffline { account }) if account == "Alice"
-        ));
+        assert!(!form.start_offline_now(|cmd| {
+            assert!(matches!(cmd, Command::StartOffline { account } if account == "Alice"));
+            false
+        }));
+        assert!(form.can_start_offline_now());
+        assert_eq!(form.offline_once, OfflineOnce::Normal);
+        assert_eq!(form.recovery_notice, Some(RecoveryNotice::QueueRejected));
+        assert!(form.start_offline_now(|cmd| {
+            assert!(matches!(cmd, Command::StartOffline { account } if account == "Alice"));
+            true
+        }));
         assert!(form.loading_offline);
         assert!(!form.splash_offline_ready);
         assert_eq!(form.offline_once, OfflineOnce::Starting);
         assert!(!form.can_start_offline_now());
-        assert!(form.start_offline_now().is_none());
+        assert!(!form.start_offline_now(|_| panic!("no admission expected")));
         // Stale online errors or late online LoggedIn before Link::Offline are rejected.
         assert!(!form.admit_event(&Event::ConnectionError {
             account: "Alice".into(),
@@ -1881,12 +2122,14 @@ mod tests {
             offline_ready: true,
         }));
         assert!(!form.admit_event(&Event::LoggedIn { steam_id: 42, account: "Alice".into() }));
+        assert!(!form.admit_event(&Event::Link(Link::Offline)));
+        assert!(form.admit_event(&Event::Connecting));
         assert!(form.admit_event(&Event::Link(Link::Offline)));
         assert!(form.admit_event(&Event::LoggedIn { steam_id: 42, account: "alice".into() }));
     }
 
     #[test]
-    fn splash_cancel_clears_offline_ready_and_returns_cancel_command() {
+    fn w32_login_recovery_splash_cancel_clears_offline_ready_and_returns_cancel_command() {
         let mut form = LoginForm {
             signing_in: Some("Alice".into()),
             saved_focus: Some(42),
@@ -1898,7 +2141,7 @@ mod tests {
         assert!(form.signing_in.is_none());
         assert!(!form.splash_offline_ready);
         assert!(!form.can_start_offline_now());
-        assert!(form.start_offline_now().is_none());
+        assert!(!form.start_offline_now(|_| panic!("no admission expected")));
     }
 
     #[test]
@@ -2227,7 +2470,7 @@ mod tests {
 
 #[cfg(test)]
 #[test]
-fn boot_offline_is_one_shot_and_never_steals_a_manual_or_different_account() {
+fn w32_login_recovery_boot_offline_is_one_shot_and_never_steals_a_manual_or_different_account() {
     let initial = || LoginForm { signing_in: Some("local".into()), saved_focus: Some(7),
         splash_offline_ready: true, ..Default::default() };
     for (standalone, account, preferred, ready) in [
@@ -2235,16 +2478,61 @@ fn boot_offline_is_one_shot_and_never_steals_a_manual_or_different_account() {
         (true, "local", Some("other"), true), (true, "local", None, true),
         (true, "local", Some("local"), false),
     ] {
-        assert!(initial().boot_offline_command(standalone, account, preferred, ready).is_none());
+        assert!(!initial().can_boot_offline(standalone, account, preferred, ready));
     }
     let mut login = initial();
     login.manual_connection_retry = true;
-    assert!(login.boot_offline_command(true, "local", Some("local"), true).is_none());
+    assert!(!login.can_boot_offline(true, "local", Some("local"), true));
     login.manual_connection_retry = false;
     login.submitted = true;
-    assert!(login.boot_offline_command(true, "local", Some("local"), true).is_none());
+    assert!(!login.can_boot_offline(true, "local", Some("local"), true));
     let mut login = initial();
-    assert!(matches!(login.boot_offline_command(true, "local", Some("LOCAL"), true),
-        Some(Command::StartOffline { account }) if account == "local"));
-    assert!(login.boot_offline_command(true, "local", Some("local"), true).is_none());
+    assert!(login.can_boot_offline(true, "local", Some("LOCAL"), true));
+    let failure = crate::offline_ui::ConnectionError {
+        account: "local".into(), message: "network".into(), offline_ready: true,
+    };
+    login.finish_failed_recovery(failure.clone());
+    let visit = login.connection_visit().unwrap();
+    assert!(!login.enqueue_recovery("local".into(), 7, RecoveryIntent::OneTimeOffline, |cmd| {
+        assert!(matches!(cmd, Command::StartOffline { account } if account == "local"));
+        false
+    }));
+    assert_eq!(login.connection_visit(), Some(visit));
+    assert_eq!(login.offline_once, OfflineOnce::Normal);
+    assert!(login.signing_in.is_none() && !login.loading_offline);
+    assert!(!login.admit_event(&client::Event::LoggedIn { steam_id: 7, account: "local".into() }));
+    assert!(login.enqueue_recovery("local".into(), 7, RecoveryIntent::OneTimeOffline,
+        |cmd| matches!(cmd, Command::StartOffline { account } if account == "local")));
+    assert!(login.connection_error.is_none());
+    assert!(!login.can_boot_offline(true, "local", Some("local"), true));
+}
+
+#[cfg(test)]
+#[test]
+fn w32_login_recovery_picker_and_fifo_do_not_publish_a_rejected_or_old_attempt() {
+    use client::{Event, Link};
+    let mut form = LoginForm::default();
+    form.toggle_offline();
+    assert!(!form.accept_saved_pick("first".into(), 7, None, false, |_, _| false,
+        |_| panic!("invalid cache must not send")));
+    assert!(form.offline_picker() && form.signing_in.is_none());
+    assert!(!form.accept_saved_pick("first".into(), 7, None, false, |_, _| true, |cmd| {
+        assert!(matches!(cmd, Command::StartOffline { account } if account == "first"));
+        false
+    }));
+    assert!(form.offline_picker() && form.signing_in.is_none());
+    assert_eq!(form.saved_focus, Some(7));
+    form.toggle_offline();
+    assert!(form.accept_saved_pick("second".into(), 8, Some("first"), true,
+        |_, _| panic!("different account must not inherit offline mode"),
+        |cmd| matches!(cmd, Command::LoginSaved { account } if account == "second")));
+    let current = Event::LoggedIn { steam_id: 8, account: "second".into() };
+    let old = Event::LoggedIn { steam_id: 7, account: "first".into() };
+    assert!(!form.admit_event(&old));
+    assert!(!form.admit_event(&current));
+    assert!(!form.admit_event(&Event::Link(Link::Offline)));
+    assert!(!form.admit_event(&Event::LoginFailed("No saved login for first".into())));
+    assert!(form.admit_event(&Event::Connecting));
+    assert!(!form.admit_event(&old));
+    assert!(form.admit_event(&current));
 }
