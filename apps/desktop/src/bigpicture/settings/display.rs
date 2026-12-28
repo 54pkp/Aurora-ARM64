@@ -1267,23 +1267,78 @@ mod w09_st04_scale_tests {
 
     #[test]
     fn text_save_reopen_does_not_rewrite_the_exact_host_preference() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(ACCESSIBILITY_FILENAME);
+        use ViewScalePreference::{Auto, Manual};
+
         let mut prefs = crate::app::Prefs::default();
         prefs.bigpicture_scale = 0.85;
-        let mut cfg = accessibility::AccessibilityConfig::default();
-        assert!(update_text_scale(&mut cfg, ChoiceChange::Pick(2), |desired| {
-            save_accessibility_to_path(&path, desired)?;
-            read_accessibility_from_path(&path)
-        }).unwrap());
-        let reopened = read_accessibility_from_path(&path).unwrap();
-        assert_eq!(reopened.ui_text_scale_pct, 120);
+        prefs.zoom = 1.35;
         let saved_host = serde_json::to_vec(&prefs).unwrap();
-        let mut host: crate::app::Prefs = serde_json::from_slice(&saved_host).unwrap();
-        assert_eq!(SIZES.iter().position(|v| *v == host.bigpicture_scale), Some(0));
-        host.bigpicture_scale = SIZES[4];
-        assert_eq!(host.bigpicture_scale, 1.5);
-        assert_eq!(read_accessibility_from_path(&path).unwrap(), reopened);
+
+        for (stored_view, effective_view) in [
+            (None, Manual(0.85)),
+            (Some(Manual(1.25)), Manual(1.25)),
+            (Some(Auto { restore: 1.42 }), Auto { restore: 1.42 }),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(ACCESSIBILITY_FILENAME);
+            let mut cfg = accessibility::AccessibilityConfig::default();
+            cfg.ui_view_scale = stored_view;
+            cfg.set_ui_text_scale_pct(125);
+            save_accessibility_to_path(&path, &cfg).unwrap();
+            cfg = read_accessibility_from_path(&path).unwrap();
+            assert_eq!(cfg.ui_text_scale_pct, 125);
+            assert_eq!(cfg.ui_view_scale, stored_view);
+
+            assert!(
+                update_text_scale(&mut cfg, ChoiceChange::Pick(2), |desired| {
+                    save_accessibility_to_path(&path, desired)?;
+                    read_accessibility_from_path(&path)
+                })
+                .unwrap()
+            );
+            let reopened = read_accessibility_from_path(&path).unwrap();
+            assert_eq!(reopened, cfg);
+            assert_eq!(reopened.ui_text_scale_pct, 120);
+            assert_eq!(reopened.ui_view_scale, stored_view);
+
+            assert_eq!(serde_json::to_vec(&prefs).unwrap(), saved_host);
+            let mut host: crate::app::Prefs = serde_json::from_slice(&saved_host).unwrap();
+            assert_eq!(host.bigpicture_scale, 0.85);
+            assert_eq!(host.zoom, 1.35);
+            assert_eq!(SIZES.iter().position(|v| *v == host.bigpicture_scale), Some(0));
+            assert_eq!(
+                display_ergonomics::view_scale_preference(&reopened, host.bigpicture_scale),
+                Some(effective_view),
+            );
+            if effective_view.is_auto() {
+                assert_eq!(effective_view.request_auto(false), Some(Manual(1.42)));
+            }
+
+            // Exercise the 150% interface detent by stepping, not by its array offset.
+            host.bigpicture_scale = step_bp_scale(1.3, 1);
+            assert_eq!(host.bigpicture_scale, 1.5);
+            assert_eq!(host.zoom, 1.35);
+            assert_eq!(read_accessibility_from_path(&path).unwrap(), reopened);
+        }
+    }
+
+    #[test]
+    fn text_scale_clamps_on_read_and_write_without_quantizing_view_restore() {
+        let view = ViewScalePreference::Auto { restore: 1.42 };
+        for (input, expected) in [(99_u8, 100), (100, 100), (125, 125), (150, 150), (151, 150), (255, 150)] {
+            let json = format!(r#"{{"ui_text_scale_pct":{input}}}"#);
+            let mut cfg = accessibility::AccessibilityConfig::from_json(&json).unwrap();
+            assert_eq!(cfg.ui_text_scale_pct, expected);
+
+            cfg.ui_view_scale = Some(view);
+            cfg.set_ui_text_scale_pct(input);
+            assert_eq!(cfg.ui_text_scale_pct, expected);
+            let reopened = accessibility::AccessibilityConfig::from_json(&cfg.to_json_pretty().unwrap())
+                .unwrap();
+            assert_eq!(reopened.ui_text_scale_pct, expected);
+            assert_eq!(reopened.ui_view_scale, Some(view));
+            assert_eq!(reopened.ui_view_scale.unwrap().manual_restore_value(), 1.42);
+        }
     }
 
     #[test]
