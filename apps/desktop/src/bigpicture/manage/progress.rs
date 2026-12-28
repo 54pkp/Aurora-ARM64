@@ -264,7 +264,8 @@ fn other_copy<'a>(
 
 // A worker can own the app after dequeue but before its first progress event.
 pub(super) fn worker_active(state: &client::State, id: model::AppId) -> bool {
-    crate::builtin::downloads::held_ui::worker_active(state, id)
+    Summary::storage(state, id).is_some()
+        || crate::builtin::downloads::held_ui::worker_active(state, id)
 }
 
 fn needs_storage(reason: Option<&Reason>, paused_on_drive: bool) -> bool {
@@ -767,4 +768,16 @@ fn progress_fraction_clamps_extreme_u64_and_paused_failure_hides_bar() {
     assert_eq!(Summary::PausedFailure.progress_fraction(), None);
     assert_eq!(Summary::PausedFailure.bytes(), None);
     assert!(Summary::PausedFailure.opens_downloads());
+}
+
+
+#[cfg(test)]
+#[test]
+fn installed_file_conflicts_follow_real_storage_work_not_download_history() {
+    let mut state = client::State::default();
+    state.apply(&client::Event::BackupProgress { app_id: 1, done_bytes: 0, total_bytes: 8 });
+    state.apply(&client::Event::RestoreProgress { app_id: 2, name: "Fixture".into(), done_bytes: 0, total_bytes: 8 });
+    assert!(worker_active(&state, 1));
+    assert!(worker_active(&state, 2));
+    assert!(!worker_active(&state, 3));
 }

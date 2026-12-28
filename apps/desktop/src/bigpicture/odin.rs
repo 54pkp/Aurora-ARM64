@@ -2286,6 +2286,13 @@ pub(crate) fn dismiss_game_keyboard_request(app: &mut SteamApp, key: &TextReques
 }
 
 pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
+    // These paths can exit before a drawer is painted or a new frame is
+    // observed. Cut the existing grant at the lifecycle edge, not on return.
+    if !app.demo && (app.exiting || app.bigpicture.odin.paused
+        || app.resume.as_ref().is_some_and(|m| m.has_pending()))
+    {
+        super::fence_recording_inactive(app);
+    }
     let bp = &mut app.bigpicture;
     if bp.odin.handoff_login.observe(&app.state) {
         // Drop input collected while the old login still owned the view.

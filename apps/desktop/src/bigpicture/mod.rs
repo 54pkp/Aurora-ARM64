@@ -2635,8 +2635,264 @@ fn signed_recording_owner(app: &SteamApp) -> Option<u64> {
         .then_some(app.state.steam_id)
 }
 
+/// Per-account, per-title preference only. It carries no capture, source,
+/// media, microphone or transport permission; global Off remains a hard stop.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum GameRecordingPolicy {
+    #[default]
+    Inherit,
+    Disabled,
+    RequestBackground,
+}
+
+impl GameRecordingPolicy {
+    pub(crate) const OPTIONS: [Self; 3] = [Self::Inherit, Self::Disabled, Self::RequestBackground];
+
+    fn resolve(self, global: RecordingMode) -> RecordingMode {
+        match (self, global) {
+            (_, RecordingMode::Off) | (Self::Disabled, _) => RecordingMode::Off,
+            (Self::Inherit, mode) => mode,
+            (Self::RequestBackground, _) => RecordingMode::Background,
+        }
+    }
+}
+
+type GameRecordingPolicies = std::collections::BTreeMap<u32, GameRecordingPolicy>;
+const GAME_RECORDING_POLICY_LIMIT: usize = 4096;
+fn game_recording_policy_cache() -> &'static std::sync::Mutex<std::collections::BTreeMap<u64, Result<GameRecordingPolicies, &'static str>>> {
+    static POLICIES: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<u64, Result<GameRecordingPolicies, &'static str>>>> = std::sync::OnceLock::new();
+    POLICIES.get_or_init(Default::default)
+}
+
+fn game_recording_policy_path(owner: u64) -> Result<std::path::PathBuf, &'static str> {
+    if owner == 0 { return Err("Recording account unavailable"); }
+    let config = system::recording::default_config_path().ok_or("Capture settings unavailable")?;
+    let parent = config.parent().ok_or("Capture settings unavailable")?;
+    // This is Aurora-owned local config, never Steam or Workshop storage.
+    // Refuse existing non-directory or symlink parents along the path.
+    for dir in parent.ancestors() {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => (),
+            Ok(_) => return Err("Capture settings unavailable"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err("Capture settings unavailable"),
+        }
+    }
+    Ok(parent.join(format!("recording-game-policy-{owner}.json")))
+}
+
+fn read_game_recording_policy(owner: u64) -> Result<GameRecordingPolicies, &'static str> {
+    let path = game_recording_policy_path(owner)?;
+    match std::fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= 256 * 1024 => (),
+        _ => return Err("Capture settings unavailable"),
+    }
+    let text = std::fs::read_to_string(path).map_err(|_| "Capture settings unavailable")?;
+    let rows: GameRecordingPolicies = serde_json::from_str(&text).map_err(|_| "Capture settings unavailable")?;
+    if rows.len() > GAME_RECORDING_POLICY_LIMIT || rows.contains_key(&0) {
+        return Err("Capture settings unavailable");
+    }
+    Ok(rows)
+}
+
+fn policy_for(owner: u64, app_id: u32) -> Result<GameRecordingPolicy, &'static str> {
+    if owner == 0 || app_id == 0 { return Err("Recording account unavailable"); }
+    let mut cache = game_recording_policy_cache().lock().unwrap_or_else(|e| e.into_inner());
+    match cache.entry(owner).or_insert_with(|| read_game_recording_policy(owner)) {
+        Ok(policies) => Ok(policies.get(&app_id).copied().unwrap_or_default()),
+        Err(reason) => Err(*reason),
+    }
+}
+
+pub(crate) fn game_recording_policy(app: &SteamApp, app_id: u32) -> Result<GameRecordingPolicy, &'static str> {
+    policy_for(signed_recording_owner(app).ok_or("Recording account unavailable")?, app_id)
+}
+
+fn effective_recording_mode(launch: Option<RecordingIdentity>, global: RecordingMode) -> RecordingMode {
+    launch.map_or(global, |(owner, app_id, _)| {
+        policy_for(owner, app_id).map_or(RecordingMode::Off, |policy| policy.resolve(global))
+    })
+}
+
+pub(crate) fn game_recording_mode(app: &SteamApp, app_id: u32, global: RecordingMode) -> RecordingMode {
+    game_recording_policy(app, app_id).map_or(RecordingMode::Off, |policy| policy.resolve(global))
+}
+
+pub(crate) fn set_game_recording_policy(app: &mut SteamApp, expected_owner: u64, app_id: u32,
+    expected: GameRecordingPolicy, next: GameRecordingPolicy) -> Result<(), &'static str> {
+    if signed_recording_owner(app) != Some(expected_owner) || app_id == 0 {
+        return Err("Recording account unavailable");
+    }
+    // Policy writes occur only after a deliberate dropdown choice, never on
+    // render, focus, startup, or observation.
+    let path = game_recording_policy_path(expected_owner)?;
+    if next != expected && app.state.playing == Some(app_id) {
+        // Stop first even if the preference subsequently fails to persist.
+        // A changed preference never continues/starts the old permission.
+        revoke_capture_for_mode_change(app);
+    }
+    {
+        let mut cache = game_recording_policy_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let policies = match cache.entry(expected_owner).or_insert_with(|| read_game_recording_policy(expected_owner)) {
+            Ok(policies) => policies,
+            Err(reason) => return Err(*reason),
+        };
+        if policies.get(&app_id).copied().unwrap_or_default() != expected {
+            return Err("Recording state changed");
+        }
+        if expected == next { return Ok(()); }
+        let mut updated = policies.clone();
+        if next == GameRecordingPolicy::Inherit { updated.remove(&app_id); }
+        else { updated.insert(app_id, next); }
+        if updated.len() > GAME_RECORDING_POLICY_LIMIT { return Err("Capture settings unavailable"); }
+        let json = serde_json::to_string(&updated).map_err(|_| "Capture settings unavailable")?;
+        system::display_ergonomics::save_json_atomic_private(&path, &json).map_err(|_| "Capture settings unavailable")?;
+        *policies = updated;
+    }
+    Ok(())
+}
+
+/// This process-wide UI token belongs only to the active owner/app/view.
+/// A separate drawer uses its own BigPicture; no state is lost when it is
+/// temporarily moved out of SteamApp for rendering.
+#[derive(Clone, Copy)]
+pub(crate) struct RecordingPolicyDropdown {
+    pub owner: u64,
+    pub app_id: u32,
+    pub visit: u64,
+    pub initial: GameRecordingPolicy,
+    pub frame: u64,
+}
+pub(crate) fn recording_policy_dropdown_key() -> Id { Id::unique("recording-policy-dropdown-visit") }
+
+fn dismiss_recording_policy_on_back(bp: &mut BigPicture, ctx: &egui::Context, owner: Option<u64>) -> bool {
+    let key = recording_policy_dropdown_key();
+    let previous = ctx.data(|d| d.get_temp::<RecordingPolicyDropdown>(key));
+    let Some(sheet) = previous else { return false; };
+    let valid = owner == Some(sheet.owner) && bp.page() == Page::GameManage(sheet.app_id)
+        && bp.page_since.to_bits() == sheet.visit && ctx.cumulative_frame_nr() <= sheet.frame.saturating_add(1);
+    ctx.data_mut(|d| d.remove::<RecordingPolicyDropdown>(key));
+    if !valid { return false; }
+    bp.focus.take_press();
+    bp.focus.set_first_page_entry(false);
+    bp.focus.current = Some(Id::unique(("bp-game-recording-policy", sheet.app_id)));
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+    ctx.request_repaint();
+    true
+}
+
+#[derive(Clone)]
+struct PropertyRecordingReview {
+    scope: RecordingScope,
+    mode: RecordingMode,
+    visit: u64,
+    frame: u64,
+    audio: bool,
+    action_frame: u64,
+    confirmed: bool,
+}
+fn property_recording_review() -> &'static std::sync::Mutex<Option<PropertyRecordingReview>> {
+    static REVIEW: std::sync::OnceLock<std::sync::Mutex<Option<PropertyRecordingReview>>> = std::sync::OnceLock::new();
+    REVIEW.get_or_init(Default::default)
+}
+fn clear_property_recording_review() {
+    *property_recording_review().lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PropertyRecordingAction { Review, Audio, Confirm, Cancel }
+
+pub(crate) fn property_recording_audio_available() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "aarch64"))
+}
+
+/// The properties review never inherits audio permission from a preference,
+/// another surface, another game, or a preceding recording.
+pub(crate) fn property_recording_review_state(app: &mut SteamApp, app_id: u32, visit: u64,
+    frame: u64, visible: bool) -> Option<bool> {
+    let launch = recording_identity(app);
+    let mut pending = property_recording_review().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(review) = pending.as_mut() else { return None; };
+    if review.confirmed { return None; } // one-shot return belongs to root
+    let valid = visible && review.scope.app_id == app_id && review.visit == visit
+        && frame >= review.frame && frame <= review.frame.saturating_add(1)
+        && Some(recording_scope_identity(&review.scope)) == launch
+        && app.recording_ui.is_reviewing(RecordingSurface::Settings);
+    if !valid {
+        app.recording_ui.cancel_unconfirmed();
+        *pending = None;
+        return None;
+    }
+    review.frame = frame;
+    Some(review.audio)
+}
+
+pub(crate) fn property_recording_action(app: &mut SteamApp, app_id: u32, visit: u64,
+    frame: u64, action: PropertyRecordingAction) -> Result<(), &'static str> {
+    if action == PropertyRecordingAction::Cancel {
+        clear_property_recording_review();
+        app.recording_ui.cancel();
+        return Ok(());
+    }
+    let launch = recording_identity(app).filter(|(_, id, _)| *id == app_id)
+        .ok_or("No authorized game recording session")?;
+    let scope = app.recording_ui.target(Some(launch)).cloned().ok_or("Recording scope changed or expired")?;
+    let mode = {
+        let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+        effective_recording_mode(Some(launch), manager.config().mode)
+    };
+    if mode == RecordingMode::Off { return Err("Recording is turned off"); }
+    let now = Instant::now();
+    let mut pending = property_recording_review().lock().unwrap_or_else(|e| e.into_inner());
+    match action {
+        PropertyRecordingAction::Review => {
+            if pending.is_some() || !app.recording_ui.review(Some(launch), mode, RecordingSurface::Settings, now) {
+                return Err("Recording state changed");
+            }
+            *pending = Some(PropertyRecordingReview { scope, mode, visit, frame, audio: false, action_frame: frame, confirmed: false });
+            Ok(())
+        }
+        PropertyRecordingAction::Audio | PropertyRecordingAction::Confirm => {
+            let Some(review) = pending.as_mut().filter(|r| !r.confirmed && r.scope == scope
+                && r.mode == mode && r.visit == visit && frame >= r.frame && frame > r.action_frame
+                && frame <= r.frame.saturating_add(1)
+                && app.recording_ui.is_reviewing(RecordingSurface::Settings))
+            else { return Err("Recording scope changed or expired"); };
+            if action == PropertyRecordingAction::Audio {
+                // This is a distinct deliberate activation, never a stored
+                // toggle or a side effect of selecting Background.
+                if !property_recording_audio_available() { return Err("Game audio authorization unavailable"); }
+                review.audio = !review.audio;
+                review.action_frame = frame;
+                review.frame = frame;
+                Ok(())
+            } else if app.recording_ui.confirm(Some(launch), mode, RecordingSurface::Settings, now) {
+                review.confirmed = true;
+                review.action_frame = frame;
+                Ok(())
+            } else { Err("Recording state changed") }
+        }
+        PropertyRecordingAction::Cancel => unreachable!(),
+    }
+}
+
+fn take_property_recording_audio(scope: &RecordingScope, mode: RecordingMode) -> Result<bool, &'static str> {
+    let pending = property_recording_review().lock().unwrap_or_else(|e| e.into_inner()).take();
+    match pending {
+        None => Ok(false), // ordinary existing Settings/QAM review is video-only
+        Some(p) if p.confirmed && &p.scope == scope && p.mode == mode => Ok(p.audio),
+        Some(_) => Err("Recording scope changed or expired"),
+    }
+}
+
 fn recording_identity(app: &SteamApp) -> Option<RecordingIdentity> {
     let account = signed_recording_owner(app)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if app.resume.as_ref().is_some_and(|m| m.has_pending()) {
+        return None;
+    }
     let app_id = app.state.playing.filter(|id| *id != 0)?;
     if !cfg!(all(target_os = "linux", target_arch = "aarch64"))
         || app.state.playing_revision == 0
@@ -2663,7 +2919,7 @@ fn recording_private_cover(app: &SteamApp) -> bool {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn recording_game_cover(app: &SteamApp, app_id: u32) -> bool {
     let bp = &app.bigpicture;
-    bp.playback == Playback::Steam(app_id)
+    bp.active && bp.playback == Playback::Steam(app_id)
         && !recording_private_cover(app)
         && (bp.in_game()
             || bp.menu.is_some()
@@ -2676,7 +2932,7 @@ fn recording_game_cover(app: &SteamApp, app_id: u32) -> bool {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn recording_uncovered(app: &SteamApp, app_id: u32, now: f64) -> bool {
     let bp = &app.bigpicture;
-    bp.playback == Playback::Steam(app_id)
+    bp.active && bp.playback == Playback::Steam(app_id)
         && bp.focus_arbitrator.active_game_for_focus_restore() == Some(app_id)
         && !recording_game_cover(app, app_id)
         && !recording_private_cover(app)
@@ -2688,9 +2944,40 @@ fn recording_uncovered(app: &SteamApp, app_id: u32, now: f64) -> bool {
         && !bp.queued.iter().any(|p| matches!(p, Press::ToggleOsk))
 }
 
+#[derive(Default)]
+struct RecordingBoundaryLatch {
+    seen: Option<(Option<u64>, Option<RecordingIdentity>, bool)>,
+}
+impl RecordingBoundaryLatch {
+    fn enter(&mut self, owner: Option<u64>, launch: Option<RecordingIdentity>, hard: bool) -> bool {
+        let key = (owner, launch, hard);
+        let edge = hard && self.seen != Some(key);
+        self.seen = Some(key);
+        edge
+    }
+}
+fn hard_recording_boundary(owner: Option<u64>, launch: Option<RecordingIdentity>, hard: bool) -> bool {
+    static LATCH: std::sync::OnceLock<std::sync::Mutex<RecordingBoundaryLatch>> = std::sync::OnceLock::new();
+    LATCH.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).enter(owner, launch, hard)
+}
+
+/// Odin can encounter a hard lifecycle boundary before the next root poll.
+/// The signed 13 clear operation ALSO revokes pending publication permits;
+/// only do that once per actual transition, not on normal repeated frames.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn fence_recording_inactive(app: &mut SteamApp) {
+    let edge = hard_recording_boundary(signed_recording_owner(app), recording_identity(app), true);
+    clear_property_recording_review();
+    app.recording_ui.revoke();
+    let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+    manager.observe_running_scope(None);
+    if edge { manager.clear_sealed_replay(); }
+}
+
 /// Process boundary: immediately revoke grants, not just presentation state.
 /// Called for suspend, logout/game changes and exit, including no-draw paths.
 pub(crate) fn revoke_recording_ui(app: &mut SteamApp) {
+    clear_property_recording_review();
     app.recording_ui.revoke();
     let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
     manager.observe_running_scope(None);
@@ -2698,6 +2985,7 @@ pub(crate) fn revoke_recording_ui(app: &mut SteamApp) {
 }
 
 pub(crate) fn revoke_capture_for_mode_change(app: &mut SteamApp) {
+    clear_property_recording_review();
     // A remembered output is only a review candidate. Preserve it when the
     // user changes the capture mode while the game is already covered.
     app.recording_ui.cancel();
@@ -2715,6 +3003,7 @@ pub(crate) fn fence_recording_cover(app: &mut SteamApp, ordinary_menu: bool) {
     if ordinary_menu && launch.is_some() {
         seal_recording_tail(&mut manager, &mut app.recording_ui, launch, Instant::now());
     } else {
+        clear_property_recording_review();
         app.recording_ui.revoke();
         manager.clear_sealed_replay();
     }
@@ -2727,7 +3016,7 @@ fn seal_recording_tail(
     launch: Option<RecordingIdentity>,
     now: Instant,
 ) {
-    if manager.config().mode == RecordingMode::Background
+    if effective_recording_mode(launch, manager.config().mode) == RecordingMode::Background
         && let Some(scope) = manager.active_scope().filter(|s| Some(recording_scope_identity(s)) == launch)
         && manager.seal_replay_for_cover(&scope).is_ok()
     {
@@ -2749,24 +3038,35 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) {
             app_id != 0 && recording_uncovered(app, app_id, now))
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let (covered, private) = (false, false);
+    let (covered, private, uncovered) = (false, false, false);
 
     let instant = Instant::now();
     let notices = {
         let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-        let mode = manager.config().mode;
+        let mode = effective_recording_mode(launch, manager.config().mode);
         let timed_out = app.recording_ui.expire(instant, mode);
+        let hard = boundary || private || launch.is_none() || mode == RecordingMode::Off || (!uncovered && !covered);
+        let revoke_publication = hard_recording_boundary(current_owner, launch, hard);
+        if timed_out || !app.recording_ui.has_review() || hard {
+            clear_property_recording_review();
+        }
         if boundary || private || launch.is_none() {
             app.recording_ui.revoke();
-            manager.clear_sealed_replay();
+            if revoke_publication { manager.clear_sealed_replay(); }
             manager.observe_running_scope(None);
         } else if mode == RecordingMode::Off {
             app.recording_ui.cancel();
             app.recording_ui.clear_seal();
-            manager.clear_sealed_replay();
+            if revoke_publication { manager.clear_sealed_replay(); }
             if manager.active_scope().is_some() {
                 manager.observe_running_scope(None);
             }
+        } else if !uncovered && !covered {
+            // A focus loss without an ordinary authorized menu is revocation,
+            // not a temporary pause which could re-arm an old review.
+            app.recording_ui.revoke();
+            if revoke_publication { manager.clear_sealed_replay(); }
+            manager.observe_running_scope(None);
         } else if covered {
             // Freeze only already-closed segments before retiring 02's worker.
             seal_recording_tail(&mut manager, &mut app.recording_ui, launch, instant);
@@ -2774,8 +3074,12 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let observed = {
             let (owner, id, revision) = launch.unwrap_or_default();
-            crate::odin_sway::recording_scope::poll(owner, id, revision, uncovered, &app._rt)
-                .filter(|scope| uncovered && Some(recording_scope_identity(scope)) == launch)
+            if mode == RecordingMode::Off || private || boundary || launch.is_none() {
+                None
+            } else {
+                crate::odin_sway::recording_scope::poll(owner, id, revision, uncovered, &app._rt)
+                    .filter(|scope| uncovered && Some(recording_scope_identity(scope)) == launch)
+            }
         };
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let observed: Option<RecordingScope> = None;
@@ -2786,7 +3090,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) {
             }
             app.recording_ui.observe(scope);
         }
-        manager.observe_running_scope(observed.clone().filter(|_| !private));
+        manager.observe_running_scope(observed.clone().filter(|_| !private && mode != RecordingMode::Off && uncovered));
         let mut notices = Vec::new();
         if timed_out && launch.is_some() {
             notices.push((t!("Recording"), t!("Recording authorization cancelled or expired").to_owned()));
@@ -2795,10 +3099,29 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) {
         if !covered && !private && let Some((scope, mode)) = app.recording_ui.consume_return(observed.as_ref(), instant) {
             // This is a one-shot, not a desired-state toggle. A failed grant or
             // early exit never resumes or retries capture without another review.
-            let result = match mode {
-                RecordingMode::Manual => manager.start_manual_scoped(&scope, system::recording::now_unix_secs()),
-                RecordingMode::Background => manager.start_background_capture_scoped(&scope),
-                RecordingMode::Off => Err("Recording is turned off"),
+            let audio = take_property_recording_audio(&scope, mode);
+            let result = match audio {
+                Err(reason) => Err(reason),
+                // Signed 13 b1a03036 uses 12 81090b4e: independently
+                // authorized game-only audio intent is minted INSIDE the
+                // scoped manager; first actual frame redeems it, never UI.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Ok(true) => match mode {
+                    RecordingMode::Manual => manager.start_manual_scoped_with_game_audio(
+                        &scope, system::recording::now_unix_secs(), mode),
+                    RecordingMode::Background => manager.start_background_capture_scoped_with_game_audio(&scope, mode),
+                    RecordingMode::Off => Err("Recording is turned off"),
+                },
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                Ok(true) => Err("Game audio authorization unavailable"),
+                // With no explicit separate audio approval, use only scoped
+                // video. Mode is temporary, never update the global config.
+                Ok(false) => match mode {
+                    RecordingMode::Manual => manager.start_manual_scoped_in_mode(
+                        &scope, system::recording::now_unix_secs(), mode),
+                    RecordingMode::Background => manager.start_background_capture_scoped_in_mode(&scope, mode),
+                    RecordingMode::Off => Err("Recording is turned off"),
+                },
             };
             if let Err(reason) = result {
                 notices.push((t!("Recording"), i18n::tr(reason).to_owned()));
@@ -2886,7 +3209,7 @@ pub(crate) struct RecordingControlSnapshot {
 pub(crate) fn recording_controls(app: &SteamApp, surface: RecordingSurface) -> RecordingControlSnapshot {
     let launch = recording_identity(app);
     let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-    let mode = manager.config().mode;
+    let mode = effective_recording_mode(launch, manager.config().mode);
     let active = manager.active_scope().filter(|scope| Some(recording_scope_identity(scope)) == launch);
     let sealed = app.recording_ui.sealed(launch, Instant::now());
     let reviewing = app.recording_ui.is_reviewing(surface);
@@ -2915,29 +3238,47 @@ pub(crate) fn recording_game_status(app: &SteamApp) -> (bool, u64) {
 pub(crate) fn request_recording_control(app: &mut SteamApp, surface: RecordingSurface,
     action: RecordingUiAction) -> Result<(), &'static str> {
     if action == RecordingUiAction::Cancel {
+        clear_property_recording_review();
         app.recording_ui.cancel();
         return Ok(());
+    }
+    let property_pending = property_recording_review().lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    if property_pending {
+        if action == RecordingUiAction::Confirm {
+            // Settings/QAM cannot approve the Properties consent or its audio.
+            return Err("Recording state changed");
+        }
+        if action == RecordingUiAction::Review {
+            clear_property_recording_review();
+            app.recording_ui.cancel(); // explicit fresh review, never migrate
+        }
     }
     let launch = recording_identity(app).ok_or("No authorized game recording session").map(Some)?;
     let instant = std::time::Instant::now();
     let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-    let mode = manager.config().mode;
+    let mode = effective_recording_mode(launch, manager.config().mode);
     match action {
         RecordingUiAction::Review if app.recording_ui.review(launch, mode, surface, instant) => Ok(()),
         RecordingUiAction::Confirm if app.recording_ui.confirm(launch, mode, surface, instant) => Ok(()),
         RecordingUiAction::Revoke => {
+            clear_property_recording_review();
             app.recording_ui.cancel();
             app.recording_ui.clear_seal();
             manager.clear_sealed_replay();
             if let Some(scope) = manager.active_scope().filter(|scope| Some(recording_scope_identity(scope)) == launch) {
-                let result = if mode == RecordingMode::Manual {
-                    manager.stop_and_save_scoped(&scope).map(|_| ())
+                if mode == RecordingMode::Manual {
+                    // Explicit stop-and-save already shuts off capture. Do not
+                    // immediately revoke the freshly admitted publication;
+                    // a later real focus/owner/scope edge still revokes it.
+                    match manager.stop_and_save_scoped(&scope) {
+                        Ok(_) => Ok(()),
+                        Err(reason) => { manager.observe_running_scope(None); Err(reason) }
+                    }
                 } else {
                     manager.stop_background_capture();
+                    manager.observe_running_scope(None);
                     Ok(())
-                };
-                manager.observe_running_scope(None);
-                result
+                }
             } else {
                 Ok(())
             }
@@ -2997,8 +3338,61 @@ fn trigger_save_clip_after_cover_check(app: &mut SteamApp, now: f64, live: bool)
 
 #[cfg(test)]
 mod w12_recording_publication_tests {
+    #[test]
+    fn w13_recording_policy_is_preference_only_and_global_off_is_master() {
+        use super::{GameRecordingPolicy as P, RecordingMode as M};
+        for policy in P::OPTIONS { assert_eq!(policy.resolve(M::Off), M::Off); }
+        assert_eq!(P::Disabled.resolve(M::Manual), M::Off);
+        assert_eq!(P::Disabled.resolve(M::Background), M::Off);
+        assert_eq!(P::Inherit.resolve(M::Manual), M::Manual);
+        assert_eq!(P::Inherit.resolve(M::Background), M::Background);
+        assert_eq!(P::RequestBackground.resolve(M::Manual), M::Background);
+        let mut ui = crate::app::client_lifecycle::RecordingUiLifecycle::default();
+        let scope = super::RecordingScope { account: 7, app_id: 42, session: 1, output: "synthetic".into() };
+        ui.bind(Some(7), Some((7,42,1)));
+        ui.observe(&scope);
+        let now = std::time::Instant::now();
+        assert!(ui.consume_return(Some(&scope), now).is_none());
+        assert!(ui.review(Some((7,42,1)), P::RequestBackground.resolve(M::Manual), super::RecordingSurface::Settings, now));
+        assert!(ui.consume_return(Some(&scope), now + std::time::Duration::from_millis(1)).is_none());
+        ui.cancel();
+        assert!(ui.consume_return(Some(&scope), now + std::time::Duration::from_millis(2)).is_none());
+    }
+
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn w13_recording_publication_revokes_only_at_hard_boundary_edge() {
+        let mut gate = super::RecordingBoundaryLatch::default();
+        let first = Some((7, 42, 9));
+        assert!(!gate.enter(Some(7), first, false));
+        assert!(gate.enter(Some(7), first, true));
+        assert!(!gate.enter(Some(7), first, true));
+        assert!(!gate.enter(Some(7), first, false));
+        assert!(gate.enter(Some(7), first, true));
+        assert!(gate.enter(Some(7), Some((7, 42, 10)), true));
+        assert!(gate.enter(Some(8), None, true));
+        assert!(!gate.enter(Some(8), None, true));
+    }
+
+    #[test]
+    fn w13_recording_review_must_be_fresh_and_separate_from_policy_choice() {
+        let mut ui = crate::app::client_lifecycle::RecordingUiLifecycle::default();
+        let first = super::RecordingScope { account: 11, app_id: 2, session: 3, output: "test".into() };
+        let launch = Some((11, 2, 3));
+        let now = std::time::Instant::now();
+        ui.bind(Some(11), launch);
+        ui.observe(&first);
+        assert!(ui.review(launch, super::RecordingMode::Background, super::RecordingSurface::Settings, now));
+        assert!(!ui.confirm(launch, super::RecordingMode::Background, super::RecordingSurface::QuickAccess,
+            now + std::time::Duration::from_millis(1)));
+        assert!(ui.confirm(launch, super::RecordingMode::Background, super::RecordingSurface::Settings,
+            now + std::time::Duration::from_millis(2)));
+        let departed = super::RecordingScope { session: 4, ..first.clone() };
+        assert!(ui.consume_return(Some(&departed), now + std::time::Duration::from_millis(3)).is_none());
+        assert!(ui.consume_return(Some(&first), now + std::time::Duration::from_millis(4)).is_none());
+    }
 
     #[test]
     fn w12_recording_validates_actual_mkv_not_provisional_mp4() {
@@ -4111,7 +4505,8 @@ impl BigPicture {
                         break;
                     }
                     Press::B => {
-                        if steam_ui::game_menus::dismiss_properties_dropdown_on_back(
+                        if dismiss_recording_policy_on_back(self, &ctx, signed_recording_owner(app))
+                            || steam_ui::game_menus::dismiss_properties_dropdown_on_back(
                             self, &ctx, (app.state.steam_id != 0).then_some(app.state.steam_id))
                             || self.consume_steam_home_back() || settings::consume_active_settings_back(self)
                             || screens::close_download_options_on_back(self, &ctx, app.state.steam_id) {

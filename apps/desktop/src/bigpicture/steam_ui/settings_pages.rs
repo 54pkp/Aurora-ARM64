@@ -767,6 +767,74 @@ mod row_renderer {
     }
     use super::{host::*, settings_paint::{self, RowColumn}};
     use crate::bigpicture::steam_skin::SpPalette;
+
+    #[derive(Clone)]
+    struct AudioPointerLease<T> {
+        id: Id,
+        state: T,
+        hitbox: Rect,
+        last_frame: u64,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn audio_pointer_release<T: Clone + PartialEq>(
+        slot: &mut Option<AudioPointerLease<T>>, id: Id, state: &T, hitbox: Rect,
+        frame: u64, visible: bool, in_track: bool, pressed: bool, down: bool, released: bool,
+    ) -> bool {
+        if pressed && visible && in_track {
+            *slot = Some(AudioPointerLease { id, state: state.clone(), hitbox, last_frame: frame });
+        }
+        let Some(lease) = slot.as_mut().filter(|lease| lease.id == id) else { return false; };
+        let valid = visible && in_track && lease.state == *state && lease.hitbox == hitbox
+            && frame.wrapping_sub(lease.last_frame) <= 1;
+        if !valid || released || !down {
+            *slot = None;
+            return valid && released;
+        }
+        lease.last_frame = frame;
+        false
+    }
+
+    #[test]
+    fn w13_audio_touch_only_commits_the_same_observed_track_on_visible_release() {
+        let id = Id::new("audio-test");
+        let r = Rect::from_min_size(pos2(10., 20.), vec2(130., 35.));
+        let mut slot = None;
+        let handle = |slot: &mut Option<AudioPointerLease<u32>>, state, frame, visible, inside, down, release|
+            audio_pointer_release(slot, id, &state, r, frame, visible, inside, down && frame == 1, down, release);
+        assert!(!handle(&mut slot, 81, 1, true, false, true, false));
+        assert!(!handle(&mut slot, 81, 2, true, true, false, true)); // initial press outside
+        assert!(!handle(&mut slot, 81, 1, true, true, true, false));
+        assert!(!handle(&mut slot, 81, 2, true, false, true, false)); // drag out cancels
+        assert!(!handle(&mut slot, 81, 3, true, true, false, true));
+        assert!(!handle(&mut slot, 81, 1, true, true, true, false));
+        assert!(!handle(&mut slot, 82, 2, true, true, false, true)); // hotplug/restart
+        assert!(!handle(&mut slot, 81, 1, true, true, true, false));
+        assert!(!handle(&mut slot, 81, 3, true, true, false, true)); // leave/reenter the page
+        assert!(!handle(&mut slot, 81, 1, true, true, true, false));
+        assert!(!handle(&mut slot, 81, 2, false, true, false, true)); // clipped or covered
+        assert!(!handle(&mut slot, 81, 1, true, true, true, false));
+        assert!(handle(&mut slot, 81, 2, true, true, false, true));
+        assert!(!handle(&mut slot, 81, 3, true, true, false, true)); // exact once
+    }
+
+    fn paint_audio_mic(p: &egui::Painter, c: egui::Pos2, u: f32, ink: Color32) {
+        let stroke = egui::Stroke::new(1.5 * u, ink);
+        p.rect_filled(Rect::from_center_size(c - vec2(0., 3.*u), vec2(6.*u, 12.*u)), paint::radius(3.*u), ink);
+        p.add(egui::Shape::line(vec![c + vec2(-6.*u, -2.*u), c + vec2(-6.*u, 2.*u), c + vec2(-3.5*u, 6.*u),
+            c + vec2(3.5*u, 6.*u), c + vec2(6.*u, 2.*u), c + vec2(6.*u, -2.*u)], stroke));
+        p.line_segment([c + vec2(0., 6.*u), c + vec2(0., 10.*u)], stroke);
+    }
+
+    fn paint_audio_speaker(p: &egui::Painter, c: egui::Pos2, u: f32, ink: Color32) {
+        p.add(egui::Shape::convex_polygon(vec![
+            c + vec2(-8.*u,-3.5*u), c + vec2(-4.*u,-3.5*u), c + vec2(1.*u,-8.*u),
+            c + vec2(1.*u,8.*u), c + vec2(-4.*u,3.5*u), c + vec2(-8.*u,3.5*u),
+        ], ink, egui::Stroke::NONE));
+        let stroke = egui::Stroke::new(1.5*u, ink);
+        p.add(egui::Shape::line(vec![c + vec2(4.*u,-4.*u), c + vec2(6.*u,0.), c + vec2(4.*u,4.*u)], stroke));
+        p.add(egui::Shape::line(vec![c + vec2(7.*u,-7.*u), c + vec2(10.*u,0.), c + vec2(7.*u,7.*u)], stroke));
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     use crate::bigpicture::system::net_diag::WifiSecurity;
 
@@ -901,6 +969,7 @@ mod row_renderer {
             let mut update_card_remaining: u8 = 0;
             let mut audio_voice_header_painted = false;
             let mut audio_general_header_painted = false;
+            let mut audio_advanced_header_painted = false;
             let paint_calibrated_subheader = |y: &mut f32, title: &str, first: bool| {
                 let r = settings_paint::section_subheader_rect(pos2(x, *y), width, control_scale, first);
                 settings_paint::paint_section_subheader(
@@ -988,7 +1057,7 @@ mod row_renderer {
                 }
                 if calibrated && section == AUDIO {
                     if index == 0 {
-                        paint_calibrated_subheader(&mut y, t!("Audio output"), true);
+                        paint_calibrated_subheader(&mut y, system::audio_output_heading(), true);
                     } else if !audio_voice_header_painted
                         && matches!(
                             &row,
@@ -1007,6 +1076,9 @@ mod row_renderer {
                     {
                         audio_general_header_painted = true;
                         paint_calibrated_subheader(&mut y, t!("General"), false);
+                    } else if !audio_advanced_header_painted && index >= 6 {
+                        audio_advanced_header_painted = true;
+                        paint_calibrated_subheader(&mut y, t!("Advanced Settings"), false);
                     }
                 }
                 match row {
@@ -1450,6 +1522,137 @@ mod row_renderer {
                         );
                     }
                     Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } => {
+
+                        if steam_skin && steam_launcher && section == AUDIO
+                            && let Some(audio) = system::audio_slider_view(child.ctx(), &key)
+                            && matches!(key.as_str(), "audio-master-volume" | "audio-mic-gain")
+                        {
+                            let u = control_scale;
+                            let card = Rect::from_min_size(pos2(x, y), vec2(width, (35.0*u).max(paint::MIN_HIT_TARGET_PX)));
+                            y = card.bottom() + row_gap;
+                            let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
+                                &mut first_row, &mut reveal, &key, card, paint::qa_choice_label(&label).unwrap_or(""));
+                            let p = q.with_clip_rect(shown.intersect(row_clip));
+                            let inset = (44.0*u).min(width * 0.40);
+                            let icon = pos2(shown.left() + inset * 0.50, shown.center().y);
+                            let ink = if audio.enabled { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
+                            if key == "audio-mic-gain" {
+                                paint_audio_mic(&p, icon, u, ink);
+                            } else {
+                                paint_audio_speaker(&p, icon, u, ink);
+                            }
+                            let track = Rect::from_min_max(pos2(shown.left() + inset, shown.top()),
+                                pos2(shown.right(), shown.bottom()));
+                            let visible = shown.intersect(row_clip);
+                            let touch = track.intersect(visible);
+                            let allowed = audio.enabled && !skin_overlay && child.is_enabled() && touch.is_positive()
+                                && !dropdowns::settings_dropdown_open(bp)
+                                && !dropdowns::settings_dropdown_closed_this_frame(bp, child.ctx());
+                            let fraction = audio.percent.map(|pct| f32::from(pct.min(audio.maximum)) / f32::from(audio.maximum.max(1)));
+                            let paint_track = |p: &egui::Painter, fraction| {
+                                primitives::paint_sp_slider_full_track(p, track, fraction, hit.focused && allowed, u)
+                            };
+                            let span = if let Some(fraction) = fraction {
+                                if audio.enabled { paint_track(&p, fraction) } else {
+                                    let mut faded = p.clone();
+                                    faded.multiply_opacity(0.45);
+                                    paint_track(&faded, fraction)
+                                }
+                            } else {
+                                let rail = Rect::from_center_size(track.center(), vec2(track.width(), 6.0*u));
+                                p.rect_filled(rail, paint::radius(3.0*u), SpPalette::SLIDER_TRACK_UNFILLED);
+                                track
+                            };
+                            if !audio.enabled && !note.is_empty() {
+                                let badge = layout_wrapped(&p, &note, field_note_font.clone(), ink,
+                                    (track.width()-20.0*u).max(1.), 1);
+                                let badge_r = Align2::RIGHT_CENTER.anchor_size(
+                                    pos2(track.right()-8.0*u, track.center().y), badge.size() + vec2(12.0*u, 2.0*u));
+                                p.rect_filled(badge_r, paint::radius(2.*u), Color32::from_rgb(36, 39, 46));
+                                p.galley(badge_r.min + vec2(6.*u, 1.*u), badge, ink);
+                            }
+                            let (pos, pressed, down, released) = child.input(|i| (
+                                i.pointer.interact_pos(), i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(),
+                            ));
+                            let response = touch.is_positive().then(|| child.interact(
+                                touch, id.with("w13-audio-track"), egui::Sense::click_and_drag(),
+                            ));
+                            let in_track = pos.is_some_and(|pos| touch.contains(pos))
+                                && (!pressed || response.as_ref().is_some_and(|r| r.contains_pointer()));
+                            if let Some(response) = response {
+                                response.on_hover_text(if audio.enabled { value } else { note });
+                            }
+                            let drag_id = Id::new("w13-settings-audio-pointer");
+                            let frame = child.ctx().cumulative_frame_nr();
+                            let commit = child.ctx().data_mut(|data| {
+                                let mut slot = data.get_temp::<AudioPointerLease<system::AudioSliderView>>(drag_id);
+                                let apply = audio_pointer_release(&mut slot, id, &audio, touch, frame,
+                                    allowed, in_track, pressed, down, released);
+                                if let Some(slot) = slot { data.insert_temp(drag_id, slot); }
+                                else { data.remove::<AudioPointerLease<system::AudioSliderView>>(drag_id); }
+                                apply
+                            });
+                            if allowed {
+                                bp.settings.choice_ids.insert(id);
+                                if !at_start { bp.settings.choice_can_step_left.insert(id); }
+                                if commit && let (Some(pos), Some(pct)) = (pos, audio.percent) && span.width() > 0.0 {
+                                    let desired = (((pos.x-span.left())/span.width()).clamp(0., 1.)
+                                        * f32::from(audio.maximum)).round() as u8;
+                                    if desired != pct { picked_step = Some((step, ChoiceChange::Pick(usize::from(desired)))); }
+                                } else if let Some((target, delta)) = bp.settings.pending_step
+                                    && target == id && hit.focused && !released && !down
+                                    && ((delta < 0 && !at_start) || (delta > 0 && !at_end)) {
+                                    picked_step = Some((step, ChoiceChange::Step(delta)));
+                                }
+                            }
+                            continue;
+                        }
+                        let disabled_update_selector = section == SYSTEM
+                            && matches!(key.as_str(), "sys-os-update-channel" | "sys-client-update-channel");
+                        if steam_skin && steam_launcher && step.menu.is_none() && at_start && at_end
+                            && (section == AUDIO && matches!(key.as_str(), "audio-output-device" | "audio-input-source")
+                                || disabled_update_selector)
+                        {
+                            // Same dropdown-shaped affordance with no hidden action.
+                            let u = control_scale;
+                            let h = field_height(16.0*u, if note.is_empty() { 0.0 } else { 12.0*u }, !note.is_empty());
+                            let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                            let (activated, shown) = if disabled_update_selector {
+                                // An unavailable managed update provider is not an actionable focus stop.
+                                q.rect_filled(r, paint::radius(2.*u), Color32::from_rgb(36,39,46));
+                                (false, r)
+                            } else {
+                                let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows,
+                                    &mut first_row, &mut reveal, &key, r, paint::qa_choice_label(&label).unwrap_or(""));
+                                (hit.activated, shown)
+                            };
+                            let p = q.with_clip_rect(shown.intersect(row_clip));
+                            let inset = steam_skin_settings::settings_field_inset(width, u);
+                            let box_w = (250.*u).min(width*0.44);
+                            let selector = Rect::from_center_size(pos2(shown.right()-inset-box_w/2., shown.center().y),
+                                vec2(box_w,(40.0*u).min(shown.height())));
+                            p.rect_filled(selector, paint::radius(2.*u), Color32::from_rgb(47,52,61));
+                            let ink = SpPalette::GREYNEUTRAL_12;
+                            let text = layout_wrapped(&p, &value, field_label_font.clone(), ink,
+                                (selector.width()-24.*u).max(1.), 1);
+                            p.galley(pos2(selector.left()+8.*u, selector.center().y-text.size().y/2.), text, ink);
+                            let tip = pos2(selector.right()-10.*u, selector.center().y);
+                            p.add(egui::Shape::line(vec![tip+vec2(-3.*u,-2.*u), tip+vec2(0.,1.*u), tip+vec2(3.*u,-2.*u)],
+                                egui::Stroke::new(1.4*u,ink)));
+                            let room = (selector.left() - (shown.left()+inset) - 12.*u).max(1.);
+                            let title = layout_wrapped(&p, &label, field_label_font.clone(), SpPalette::HIGH_EMPHASIS, room, 2);
+                            let why = layout_wrapped(&p, &note, field_note_font.clone(), ink, room, 2);
+                            let note_height = if note.is_empty() { 0. } else { why.size().y + 3.*u };
+                            let yy = shown.center().y - (title.size().y + note_height)/2.;
+                            let bottom = yy + title.size().y;
+                            p.galley(pos2(shown.left()+inset, yy), title, SpPalette::HIGH_EMPHASIS);
+                            if !note.is_empty() { p.galley(pos2(shown.left()+inset, bottom+3.*u), why, ink); }
+                            if activated && !skin_overlay && child.is_enabled() && shown.intersects(row_clip) && !note.is_empty() {
+                                f.actions.push(Action::Toast(note));
+                            }
+                            y = r.bottom()+row_gap;
+                            continue;
+                        }
                         let appearance = dropdowns::ChoicePresentation {
                             reference, gap_style, gap2_system, skin_overlay, steam_skin, steam_launcher,
                             section, x, width, control_scale, row_gap, row_clip, s, dir,
@@ -1497,6 +1700,35 @@ mod row_renderer {
                             q.galley(pos2(rect.left()+inset,rect.center().y-label_h/2.0),galley,
                                 if disabled {SpPalette::GREYNEUTRAL_11} else {SpPalette::HIGH_EMPHASIS});
                             y=rect.bottom()+row_gap;
+                            continue;
+                        }
+
+                        if steam_skin && steam_launcher && section == AUDIO && key == "audio-reset-settings" {
+                            let u = control_scale;
+                            let h = (58.0*u).max(paint::MIN_HIT_TARGET_PX);
+                            let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                            let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
+                            let pad = steam_skin_settings::settings_field_inset(width, u);
+                            let btn_w = (160.0*u).min(width*0.44);
+                            let button = Rect::from_center_size(pos2(r.right()-pad-btn_w/2.0, r.center().y),
+                                vec2(btn_w, (40.0*u).min(h)));
+                            let p = q.with_clip_rect(r.intersect(row_clip));
+                            paint::line(&p, pos2(r.left()+pad, r.center().y), Align2::LEFT_CENTER,
+                                system::audio_reset_caption(false), field_label_font.clone(), SpPalette::HIGH_EMPHASIS,
+                                (button.left()-r.left()-pad-10.0*u).max(1.0));
+                            let caption = if label == system::audio_reset_caption(true) { t!("Undo") } else { t!("Reset") };
+                            let ink = settings_paint::paint_action_button_face(&p, button, hit.focused, u);
+                            paint::line(&p, button.center(), Align2::CENTER_CENTER, caption,
+                                field_label_font.clone(), ink, (button.width()-12.0*u).max(1.0));
+                            let deliberate = child.input(|i| {
+                                if i.pointer.primary_pressed() || i.pointer.primary_down() || i.pointer.primary_released() {
+                                    i.pointer.primary_released() && i.pointer.interact_pos().is_some_and(|point| button.intersect(row_clip).contains(point))
+                                } else { true }
+                            });
+                            route_settings_action(&mut picked, f.actions, hit.activated && deliberate
+                                && !skin_overlay && child.is_enabled() && button.intersects(row_clip)
+                                && !dropdowns::settings_dropdown_open(bp), None, act);
+                            y = r.bottom()+row_gap;
                             continue;
                         }
                         if gap7_screen && let Some(style) = gap_style

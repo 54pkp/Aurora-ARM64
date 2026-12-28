@@ -568,272 +568,356 @@ fn volume_caption_does_not_replace_the_persisted_library_key() {
     assert_eq!(internal, hardware_info::StorageKind::InternalStorage.label(locale));
 }
 
+
+use std::sync::{Arc, Mutex, mpsc};
+
+const STORAGE_SCAN: &str = "bp-storage-scan";
+const STORAGE_MOUNTS: &str = "bp-storage-mounts";
+const STORAGE_VIEW: &str = "bp-storage-volume-view";
+const MOUNT_CHECK_INTERVAL: Duration = Duration::from_millis(750);
+const SCAN_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[derive(Clone, Eq, PartialEq)]
+struct ScanScope {
+    visit: u64,
+    owner: u64,
+    inventory_rev: u64,
+    libraries: Vec<(PathBuf, local::ContentSummary)>,
+    mounts: Option<Arc<str>>,
+}
+
+type ScanOutput = Result<(Vec<StorageEntry>, Option<u64>, Vec<local::LibraryCandidate>), ()>;
+
+enum ProbePhase {
+    Idle,
+    Scanning(mpsc::Receiver<ScanOutput>),
+    Failed,
+    Ready { cache_size: Option<u64> },
+}
+
+struct StorageProbe {
+    scope: ScanScope,
+    ticket: Instant,
+    phase: ProbePhase,
+}
+
+#[cfg(target_os = "linux")]
+fn read_storage_mounts() -> Option<Arc<str>> {
+    // Only a procfs table, not a synchronous traversal of a removable filesystem.
+    std::fs::read_to_string("/proc/self/mountinfo").ok().map(Arc::from)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_storage_mounts() -> Option<Arc<str>> {
+    Some(Arc::from(""))
+}
+
+fn storage_mounts(ctx: &egui::Context, now: Instant, refresh: bool) -> Option<Arc<str>> {
+    let key = Id::unique(STORAGE_MOUNTS);
+    if let Some((at, mounts)) = ctx.data(|d| d.get_temp::<(Instant, Option<Arc<str>>)>(key))
+        && !refresh && now.saturating_duration_since(at) < MOUNT_CHECK_INTERVAL
+    {
+        return mounts;
+    }
+    let mounts = read_storage_mounts();
+    ctx.data_mut(|d| d.insert_temp(key, (now, mounts.clone())));
+    mounts
+}
+
+fn storage_probe_state(ctx: &egui::Context) -> Option<Arc<Mutex<StorageProbe>>> {
+    ctx.data(|d| d.get_temp(Id::unique(STORAGE_SCAN)))
+}
+
+fn same_receipt_scope(a: &ScanScope, b: &ScanScope, expected: Instant, actual: Instant) -> bool {
+    expected == actual && a == b
+}
+
+fn reset_storage_probe(bp: &mut BigPicture, ctx: &egui::Context) {
+    bp.settings.storage_cache = None;
+    bp.settings.storage_rx = None;
+    ctx.data_mut(|d| {
+        d.remove::<Arc<Mutex<StorageProbe>>>(Id::unique(STORAGE_SCAN));
+        d.remove::<Arc<CandidateSnapshot>>(Id::unique(LIBRARY_CANDIDATES));
+    });
+    ctx.request_repaint();
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum RootStorageState {
+    Scanning,
+    Failed,
+    Empty,
+    Ready,
+}
+
+fn root_storage_state(phase: &ProbePhase, available: Option<&[StorageEntry]>) -> RootStorageState {
+    match (phase, available) {
+        (ProbePhase::Failed, _) => RootStorageState::Failed,
+        (ProbePhase::Ready { .. }, Some([])) => RootStorageState::Empty,
+        (ProbePhase::Ready { .. }, Some(_)) => RootStorageState::Ready,
+        _ => RootStorageState::Scanning,
+    }
+}
+
+fn update_storage_probe(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, now: Instant)
+    -> (RootStorageState, Option<u64>)
+{
+    if bp.settings.cache_clearing {
+        return (RootStorageState::Scanning, None);
+    }
+    let mut libraries = storage_summaries(f);
+    libraries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let scope = ScanScope {
+        visit: bp.page_since.to_bits(),
+        owner: f.app.state.steam_id,
+        inventory_rev: f.app.local_rev,
+        libraries,
+        mounts: storage_mounts(ctx, now, false),
+    };
+    let state = storage_probe_state(ctx).unwrap_or_else(|| {
+        let state = Arc::new(Mutex::new(StorageProbe {
+            scope: scope.clone(),
+            ticket: now,
+            phase: ProbePhase::Idle,
+        }));
+        ctx.data_mut(|d| d.insert_temp(Id::unique(STORAGE_SCAN), Arc::clone(&state)));
+        state
+    });
+    let mut scan = state.lock().unwrap_or_else(|e| e.into_inner());
+    let aged = matches!(&scan.phase, ProbePhase::Ready { .. })
+        && now.saturating_duration_since(scan.ticket) > STORAGE_DETAILS_MAX_AGE;
+    if scan.scope != scope || aged || (matches!(&scan.phase, ProbePhase::Ready { .. })
+        && bp.settings.storage_cache.is_none())
+    {
+        scan.phase = ProbePhase::Idle;
+        scan.scope = scope;
+        bp.settings.storage_cache = None;
+        ctx.data_mut(|d| d.remove::<Arc<CandidateSnapshot>>(Id::unique(LIBRARY_CANDIDATES)));
+    }
+    if matches!(&scan.phase, ProbePhase::Idle) && scan.scope.inventory_rev == 0 {
+        // LocalState starts at Default while its own async loader runs.
+        // Do not pass that provisional empty list to a disk worker.
+        if f.app.demo || now.saturating_duration_since(scan.ticket) > SCAN_TIMEOUT {
+            scan.phase = ProbePhase::Failed;
+        } else {
+            ctx.request_repaint_after(MOUNT_CHECK_INTERVAL);
+            return (RootStorageState::Scanning, None);
+        }
+    }
+    if matches!(&scan.phase, ProbePhase::Idle) {
+        let ticket = now.max(scan.ticket + Duration::from_nanos(1));
+        scan.ticket = ticket;
+        bp.settings.storage_cache = None;
+        scan.phase = if !f.app.demo && scan.scope.mounts.is_some()
+            && !scan.scope.libraries.windows(2).any(|pair| pair[0].0 == pair[1].0)
+        {
+            ProbePhase::Scanning(start_storage_probe(f, ctx.clone(), scan.scope.clone()))
+        } else {
+            ProbePhase::Failed
+        };
+    }
+    let result = match &scan.phase {
+        ProbePhase::Scanning(rx) => match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            Err(mpsc::TryRecvError::Empty) if now.saturating_duration_since(scan.ticket) > SCAN_TIMEOUT => Some(Err(())),
+            Err(mpsc::TryRecvError::Empty) => None,
+        },
+        _ => None,
+    };
+    if let Some(result) = result {
+        scan.phase = match result {
+            Ok((entries, cache_size, candidates)) => {
+                // The receiver belongs to this single generation and is dropped
+                // before accepting a replacement root list or mount table.
+                let receipt = Instant::now().max(scan.ticket + Duration::from_nanos(1));
+                let candidates = Arc::new(CandidateSnapshot {
+                    roots: f.app.local.libraries.clone(), receipt, candidates,
+                });
+                scan.ticket = receipt;
+                bp.settings.storage_cache = Some((receipt, entries, cache_size.unwrap_or(0)));
+                ctx.data_mut(|d| d.insert_temp(Id::unique(LIBRARY_CANDIDATES), Arc::clone(&candidates)));
+                ProbePhase::Ready { cache_size }
+            }
+            Err(()) => ProbePhase::Failed,
+        };
+    }
+    ctx.request_repaint_after(MOUNT_CHECK_INTERVAL);
+    let usable = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now()).map(|(_, entries)| entries);
+    let state = root_storage_state(&scan.phase, usable);
+    let cache_size = match &scan.phase {
+        ProbePhase::Ready { cache_size, .. } if usable.is_some() => *cache_size,
+        _ => None,
+    };
+    (state, cache_size)
+}
+
+fn storage_receipt_current(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context, receipt: Instant,
+    root: Option<&std::path::Path>, max_age: Duration,
+) -> bool {
+    if f.app.demo || bp.page() != Page::Settings || bp.settings.section != STORAGE
+        || bp.settings.cache_clearing
+    {
+        return false;
+    }
+    let now = Instant::now();
+    if now.saturating_duration_since(receipt) > max_age { return false; }
+    let Some(state) = storage_probe_state(ctx) else { return false };
+    let scan = state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut libraries = storage_summaries(f);
+    libraries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let current = ScanScope {
+        visit: bp.page_since.to_bits(), owner: f.app.state.steam_id, inventory_rev: f.app.local_rev, libraries,
+        mounts: storage_mounts(ctx, now, true),
+    };
+    matches!(&scan.phase, ProbePhase::Ready { .. })
+        && same_receipt_scope(&scan.scope, &current, receipt, scan.ticket)
+        && bp.settings.storage_cache.as_ref().is_some_and(|(at, entries, _)| *at == receipt
+            && root.is_none_or(|root| entries.iter().any(|entry|
+                entry.path == root && storage_details::entry_is_observed(entry))))
+}
+
+fn live_storage_receipt(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context, receipt: Instant, root: &std::path::Path,
+) -> bool {
+    storage_receipt_current(bp, f, ctx, receipt, Some(root), STORAGE_DETAILS_MAX_AGE)
+}
+
 pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     if !bp.settings.storage_prefs_loaded {
         bp.settings.storage_prefs_loaded = true;
-        bp.settings.storage_prefs = load_storage_prefs_from_disk();
-    }
-    if let Some(rx) = &bp.settings.storage_rx {
-        match rx.try_recv() {
-            Ok((entries, cache_size)) => {
-                bp.settings.storage_cache = Some((Instant::now(), entries, cache_size));
-                bp.settings.storage_rx = None;
-                bp.settings.cache_clearing = false;
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                bp.settings.storage_rx = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        if !f.app.demo {
+            bp.settings.storage_prefs = load_storage_prefs_from_disk();
         }
     }
-    let current = storage_summaries(f);
-    let need_refresh = bp.settings.storage_cache.as_ref().is_none_or(|(at, entries, _)| {
-        at.elapsed() > Duration::from_secs(15)
-            || entries.len() != current.len()
-            || entries
-                .iter()
-                .zip(&current)
-                .any(|(entry, (path, summary))| entry.path != *path || entry.summary != *summary)
-    });
-    if need_refresh && bp.settings.storage_rx.is_none() {
-        bp.settings.storage_rx = Some(start_storage_probe(f, ctx.clone(), current));
-    }
-    let (entries, cache_size) = bp
-        .settings
-        .storage_cache
-        .as_ref()
-        .map(|(_, e, c)| (e.clone(), *c))
-        .unwrap_or_default();
-
+    let now = Instant::now();
+    let (state, cache_size) = update_storage_probe(bp, f, ctx, now);
     let mut out = Vec::new();
-    if entries.is_empty() {
-        out.push(Row::Info {
-            label: t!("Library folders").into(),
-            value: t!("None found").into(),
-        });
-    } else {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let installed_games = &f.app.local.installations;
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let installed_games = &f.app.local.games;
-
-        let locale = hardware_info::DisplayLocale::current();
-        if entries.len() > 1 {
-            let mut options: Vec<_> = entries.iter().map(|e| drive_option(
-                &e.path, e.verified_removable_mount.as_deref(), e.mount_summary.kind, locale,
-            )).collect();
-            disambiguate_drive_labels(&mut options);
-            let lib_paths: Vec<_> = options.iter().map(|(path, _)| path.clone()).collect();
-            let cur_def = bp
-                .settings
-                .storage_prefs
-                .default_library_path
-                .as_deref()
-                .and_then(|p| lib_paths.iter().position(|x| x == p))
-                .unwrap_or(0);
-            let cur_label = options[cur_def].1.clone();
-            let count = lib_paths.len();
-            out.push(choice(
-                "storage-default-drive",
-                t!("Default install drive"),
-                t!("Preferred Aurora library folder for new game installations."),
-                cur_label,
-                cur_def == 0,
-                cur_def + 1 >= count,
-                keyed_menu_step(options, Some(cur_def), move |bp, f, _, change| {
-                    let next = change.index(lib_paths.len(), cur_def);
-                    bp.settings.storage_prefs.default_library_path =
-                        Some(lib_paths[next].clone());
-                    report_settings_save("storage", save_storage_prefs_to_disk(&bp.settings.storage_prefs),
-                        |action| f.actions.push(action));
-                }),
-            ));
+    let selected = match state {
+        RootStorageState::Ready => {
+            usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
+                .and_then(|(receipt, entries)| append_storage_volume(&mut out, bp, ctx, receipt, entries))
         }
-
-        let usable_cache = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now());
-        let details_receipt = if bp.is_steam_skin() {
-            usable_cache.map(|(receipt, _)| receipt)
-        } else { None };
-        for (drive_idx, entry) in entries.iter().enumerate() {
-            let bd = &entry.breakdown;
-            let drive_id = format!("drive-{drive_idx}");
-            let drive_label = entry.mount_summary.kind.label(locale);
-            let drive_games: Vec<local::storage_ops::GameStorageEntry> = installed_games
-                .iter()
-                .filter(|g| g.library == entry.path)
-                .map(|g| {
-                    let pg = entry.per_game.get(&g.app_id).copied().unwrap_or_default();
-                    local::storage_ops::GameStorageEntry {
-                        app_id: g.app_id,
-                        name: g.name.clone(),
-                        drive_id: drive_id.clone(),
-                        base_bytes: g.size_on_disk,
-                        shader_cache_bytes: pg.shader_cache_bytes,
-                        compatdata_bytes: pg.compatdata_bytes,
-                        workshop_bytes: pg.workshop_bytes,
-                        dlc_bytes: 0,
-                    }
-                })
-                .collect();
-            let drive_kind = match entry.mount_summary.kind {
-                hardware_info::StorageKind::InternalStorage => {
-                    local::storage_ops::StorageDriveKind::InternalUfsNvme
-                }
-                hardware_info::StorageKind::MicroSd => {
-                    local::storage_ops::StorageDriveKind::MicroSd
-                }
-                hardware_info::StorageKind::ExternalUsb => {
-                    local::storage_ops::StorageDriveKind::ExternalUsb
-                }
-            };
-            let drive_info = local::storage_ops::StorageDriveInfo {
-                id: drive_id.clone(),
-                label: entry.path.display().to_string(),
-                mount_point: entry.path.clone(),
-                kind: drive_kind,
-                total_bytes: entry.mount_summary.total_bytes.max(bd.total_accounted_bytes()),
-                available_bytes: entry.free_bytes.unwrap_or(0),
-                writable: true,
-                mounted: true,
-                filesystem: entry.mount_summary.filesystem.clone(),
-            };
-            let ops_summary = local::storage_ops::DriveStorageSummary::compute(&drive_info, &drive_games);
-            let usage_pct = (ops_summary.usage_fraction() * 100.0).round() as u32;
-            let segments = vec![
-                (bd.category_fraction(bd.games_bytes), Color32::from_rgb(0x1a, 0x9f, 0xff)),
-                (bd.category_fraction(bd.shader_cache_bytes), Color32::from_rgb(0xe5, 0xa9, 0x3c)),
-                (bd.category_fraction(bd.compat_prefixes_bytes), Color32::from_rgb(0x8c, 0x6c, 0xf0)),
-                (bd.category_fraction(bd.soundtracks_bytes), Color32::from_rgb(0x34, 0xc9, 0xa8)),
-            ];
-            let breakdown_detail = format!(
-                "{} · {} ({usage_pct}%) · {} {} / {} {} / {} {}",
-                format_storage_detail(entry.summary, entry.free_bytes),
-                t!("Storage breakdown"),
-                t!("Games"),
-                ui::bytes(bd.games_bytes),
-                t!("Shader cache"),
-                ui::bytes(bd.shader_cache_bytes),
-                t!("Compatdata"),
-                ui::bytes(bd.compat_prefixes_bytes),
-            );
-            out.push(Row::StorageBar {
-                label: entry.path.display().to_string(),
-                detail: breakdown_detail,
-                segments,
-            });
-            if let Some(receipt) = details_receipt {
-                out.push(storage_details_entry_row(receipt, entry, drive_label));
-            }
+        other => {
             out.push(Row::Info {
-                label: format!("{} · {drive_label}", t!("Shader cache")),
-                value: ui::bytes(bd.shader_cache_bytes),
+                label: t!("Library folders").into(),
+                value: match other {
+                    RootStorageState::Scanning => t!("Scanning…"),
+                    RootStorageState::Failed => t!("Could not scan storage. Try refreshing."),
+                    RootStorageState::Empty => t!("None found"),
+                    RootStorageState::Ready => unreachable!(),
+                }.into(),
             });
-            out.push(Row::Info {
-                label: format!("{} · {drive_label}", t!("Drive health")),
-                value: entry.mount_summary.format_drive_health_badge(locale),
-            });
-            if entry.orphaned.total_bytes() > 0 {
-                out.push(Row::Info {
-                    label: format!("{} · {drive_label}", t!("Orphaned shader & compatdata")),
-                    value: format!(
-                        "{} ({})",
-                        ui::bytes(entry.orphaned.total_bytes()),
-                        entry.orphaned.total_dirs(),
-                    ),
-                });
-            }
-            if drive_kind.is_removable()
-                && let Some(mount_point) = entry.verified_removable_mount.clone()
-            {
-                let eject_drive_id = drive_id.clone();
-                let eject_label = format!("{drive_label} ({})", mount_point.display());
-                out.push(Row::Button {
-                    key: format!("storage-eject-{drive_idx}"),
-                    icon: icons::DRIVES,
-                    label: format!("{} · {drive_label}", t!("Eject removable drive")),
-                    danger: true,
-                    checked: false,
-                    act: act(move |bp, _, _| {
-                        bp.settings.eject_confirm = Some(EjectConfirmState {
-                            drive_id: eject_drive_id.clone(),
-                            drive_label: eject_label.clone(),
-                            mount_point: mount_point.clone(),
-                            kind: drive_kind,
-                            focus_confirm: false,
-                            error: None,
-                        });
-                    }),
-                });
-            }
+            None
         }
+    };
 
-        // Use one published snapshot for the entire app-level rank.
-        // Never join newer live installations to an older drive measurement.
-        if let Some((_, observed_entries)) = usable_cache {
-            out.extend(if bp.is_steam_skin() {
-                ranked_storage_rows(observed_entries, true)
-            } else { storage_top_app_rows(observed_entries) });
-        } else {
-            out.push(Row::Info {
-                label: t!("Installed games by storage").into(),
-                value: t!("Waiting for current library totals").into(),
-            });
-        }
-    }
     out.push(Row::Info {
         label: t!("Picture cache").into(),
-        value: if bp.settings.cache_clearing {
-            t!("Clearing…").into()
-        } else {
-            ui::bytes(cache_size)
-        },
+        value: if bp.settings.cache_clearing { t!("Clearing…").into() }
+            else if state == RootStorageState::Scanning { t!("Scanning…").into() }
+            else { cache_size.map(ui::bytes).unwrap_or_else(|| t!("Unknown").into()) },
     });
-    out.push(Row::Button {
-        key: "storage-clear-cache".into(),
-        icon: icons::TRASH,
-        label: t!("Clear picture cache").into(),
-        danger: false,
-        checked: false,
-        act: act(|bp, f, ctx| {
-            // P-P1-4: Drop GPU image references on UI thread and clear disk cache off-thread.
-            ctx.forget_all_images();
-            bp.settings.cache_clearing = true;
-            bp.settings.storage_cache = None;
-            bp.settings.storage_rx = None;
-            let wake = ctx.clone();
-            f.app._rt.spawn_blocking(move || {
-                let d = crate::image_cache::dir();
-                let _ = std::fs::remove_dir_all(&d);
-                let _ = std::fs::create_dir_all(&d);
-                wake.request_repaint_of(egui::ViewportId::ROOT);
-            });
-            f.actions.push(Action::Toast(t!("Picture cache cleared").into()));
-        }),
-    });
-    out.push(Row::Button {
-        key: "storage-refresh".into(),
-        icon: icons::REFRESH,
-        label: t!("Refresh storage info").into(),
-        danger: false,
-        checked: false,
-        act: act(|bp, f, _| {
-            bp.settings.storage_cache = None;
+    if !bp.settings.cache_clearing && !f.app.demo {
+        out.push(action_row("storage-clear-cache", icons::TRASH, t!("Clear picture cache"),
+            act(|bp, f, ctx| start_picture_cache_clear(bp, f, ctx))));
+    }
+    if state != RootStorageState::Scanning && !f.app.demo {
+        out.push(action_row("storage-refresh", icons::REFRESH, t!("Refresh storage info"), act(|bp, f, ctx| {
+            reset_storage_probe(bp, ctx);
             f.actions.push(Action::ReloadLocal);
-        }),
-    });
-    append_add_library_rows(&mut out, ctx, &f.app.local.libraries);
-    out.push(Row::Button {
-        key: "storage-desktop".into(),
-        icon: icons::FOLDER,
-        label: t!("Add library folder or restore backup (desktop)").into(),
-        danger: false,
-        checked: false,
-        act: act(|bp, f, ctx| {
-            bp.leave(ctx);
-            f.actions.push(Action::Navigate { page: "settings".into(), arg: None });
-        }),
-    });
+        })));
+    }
+    if matches!(state, RootStorageState::Empty | RootStorageState::Ready) {
+        append_add_library_rows(&mut out, ctx, &f.app.local.libraries);
+    }
+    append_storage_restore_row(&mut out, bp, f, selected);
     out
+}
+
+fn append_storage_volume(
+    out: &mut Vec<Row>, bp: &BigPicture, ctx: &egui::Context, receipt: Instant,
+    entries: &[StorageEntry],
+) -> Option<(Instant, PathBuf)> {
+    let locale = hardware_info::DisplayLocale::current();
+    let mut options: Vec<_> = entries.iter().map(|entry| drive_option(
+        &entry.path, entry.verified_removable_mount.as_deref(), entry.mount_summary.kind, locale,
+    )).collect();
+    disambiguate_drive_labels(&mut options);
+    let paths: Vec<_> = entries.iter().map(|e| e.path.clone()).collect();
+    let view_key = Id::unique(STORAGE_VIEW);
+    let current = ctx.data(|d| d.get_temp::<PathBuf>(view_key));
+    let def = bp.settings.storage_prefs.default_library_path.as_deref();
+    let default = options.iter().position(|(path, _)| Some(path.as_str()) == def);
+    let index = current.as_ref().and_then(|root| paths.iter().position(|p| p == root))
+        .or(default).unwrap_or(0);
+    let entry = entries.get(index)?;
+    let title = options[index].1.clone();
+    if entries.len() > 1 {
+        let ids = paths.clone();
+        let previews = options.iter().zip(entries).map(|((_, label), volume)| (
+            storage_details::entry_key(&volume.path),
+            storage_details::volume_caption(label, volume),
+        )).collect::<Vec<_>>();
+        out.push(choice("storage-volume", t!("Storage volume"), "",
+            storage_details::volume_caption(&title, entry), index == 0, index + 1 == paths.len(),
+            keyed_menu_step(previews, Some(index), move |bp, f, ctx, change| {
+                let next = change.index(ids.len(), index);
+                // Selection is presentation only. Revalidate the actual publish
+                // generation before consuming any deferred/dropdown action.
+                let still_current = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
+                    .is_some_and(|(at, observed)| at == receipt && observed.iter().any(|e| e.path == ids[next]));
+                if still_current {
+                    ctx.data_mut(|d| d.insert_temp(view_key, ids[next].clone()));
+                    ctx.request_repaint();
+                }
+            })));
+    } else {
+        out.push(Row::Info { label: t!("Storage volume").into(),
+            value: storage_details::volume_caption(&title, entry) });
+    }
+    let selected = storage_details::ReadOnlyLibrarySelection::from_visible_row(receipt, &entry.path);
+    let snapshot = storage_details::VolumeSnapshot::Ready { receipt, entries };
+    let valid = storage_details::append_observed_rows(out, ctx, &selected, snapshot, |bp, f, ctx, at, root, id| {
+        if live_storage_receipt(bp, f, ctx, at, root) {
+            open_storage_top_app(bp, id, f.now);
+        }
+    });
+    if !valid {
+        return None;
+    }
+    let drive_label = entry.mount_summary.kind.label(locale);
+    out.push(storage_details_entry_row(receipt, entry, drive_label));
+    if entries.len() > 1 {
+        let path_labels = options.iter().map(|(_, label)| label.clone()).collect::<Vec<_>>();
+        let choices = options.into_iter().map(|(_, label)| label).collect::<Vec<_>>();
+        let current = default.unwrap_or(0);
+        out.push(choice("storage-default-drive", t!("Default install drive"),
+            t!("Preferred Aurora library folder for new game installations."),
+            path_labels[current].clone(), current == 0, current + 1 == paths.len(),
+            menu_step(choices, Some(current), move |bp, f, ctx, change| {
+                let next = change.index(paths.len(), current);
+                if Some(next) == default || !live_storage_receipt(bp, f, ctx, receipt, &paths[next]) { return; }
+                let prefs = StorageUiPrefs { default_library_path: Some(paths[next].display().to_string()) };
+                let result = save_storage_prefs_to_disk(&prefs);
+                if result.is_ok() { bp.settings.storage_prefs = prefs; }
+                report_settings_save("storage", result, |action| f.actions.push(action));
+            })));
+    }
+
+    if storage_job_active(ctx, EJECT_JOB) {
+        out.push(Row::Info { label: t!("Eject removable drive").into(), value: t!("Ejecting…").into() });
+    } else {
+        append_eject_row(out, receipt, entry, drive_label);
+    }
+    out.push(Row::Info { label: t!("Drive health").into(),
+        value: entry.mount_summary.format_drive_health_badge(locale) });
+    if entry.orphaned.total_bytes() > 0 {
+        out.push(Row::Info { label: t!("Orphaned shader & compatdata").into(),
+            value: format!("{} ({})", ui::bytes(entry.orphaned.total_bytes()), entry.orphaned.total_dirs()) });
+    }
+    Some((receipt, entry.path.clone()))
 }
 
 pub(super) fn with_downloads<R>(f: &mut Frame, g: impl FnOnce(&mut Downloads, &mut extensions::Ctx) -> R) -> Option<R> {
@@ -933,94 +1017,126 @@ pub(super) fn format_storage_detail(summary: local::ContentSummary, free_bytes: 
     format!("{installed} · {free_text}")
 }
 
-pub(super) fn start_storage_probe(
-    f: &Frame,
-    ctx: egui::Context,
-    summaries: Vec<(PathBuf, local::ContentSummary)>,
-) -> std::sync::mpsc::Receiver<(Vec<StorageEntry>, u64)> {
-    let (tx, rx) = std::sync::mpsc::channel();
+fn covering_mount<'a>(mounts: &'a str, path: &std::path::Path) -> Option<&'a str> {
+    let mut best = None;
+    for line in mounts.lines() {
+        let Some(point) = line.split_ascii_whitespace().nth(4) else { continue };
+        let point = PathBuf::from(point.replace("\\040", " ").replace("\\011", "\t")
+            .replace("\\012", "\n").replace("\\134", "\\"));
+        if !path.starts_with(&point) { continue; }
+        let length = point.components().count();
+        // Under /run/media the underlying system mount is not a substitute:
+        // removal can leave a folder at exactly the old path.
+        if path.starts_with("/run/media") && (!point.starts_with("/run/media") || length < 5) {
+            continue;
+        }
+        if best.is_none_or(|(size, _)| length > size) {
+            best = Some((length, line));
+        } else if best.is_some_and(|(size, _)| length == size) {
+            // Overmounts at the same observable path are ambiguous.
+            best = Some((length, ""));
+        }
+    }
+    best.map(|(_, line)| line).filter(|line| !line.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn storage_root_identity(path: &std::path::Path, mounts: &str) -> Option<(PathBuf, u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_dir() { return None; }
+    let canonical = path.canonicalize().ok()?;
+    covering_mount(mounts, &canonical)?;
+    Some((canonical, metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn storage_root_identity(path: &std::path::Path, _mounts: &str) -> Option<(PathBuf, u64, u64)> {
+    std::fs::symlink_metadata(path).ok()?.is_dir().then_some((path.canonicalize().ok()?, 0, 0))
+}
+
+fn measured_picture_cache() -> std::io::Result<u64> {
+    use std::io::ErrorKind;
+    let files = match std::fs::read_dir(crate::image_cache::dir()) {
+        Ok(files) => files,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    files.into_iter().try_fold(0u64, |total, entry| {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() { return Ok(total); }
+        Ok(total.saturating_add(entry.metadata()?.len()))
+    })
+}
+
+fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> mpsc::Receiver<ScanOutput> {
+    let (tx, rx) = mpsc::channel();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let installed = &f.app.local.installations;
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let installed = &f.app.local.games;
-    let installed_by_lib: Vec<_> = installed.iter().map(|g| {
-        (g.library.clone(), storage_details::CachedCopy {
-            app_id: g.app_id,
-            name: g.name.clone(),
-            base_bytes: g.size_on_disk,
-            install_dir: g.install_dir.clone(),
-        })
-    }).collect();
-
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let incomplete = f.app.local.incomplete_scans.clone();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let incomplete = Vec::<PathBuf>::new();
+    let mut installed_by_lib = std::collections::BTreeMap::<PathBuf, Vec<_>>::new();
+    for game in installed {
+        installed_by_lib.entry(game.library.clone()).or_default().push(storage_details::CachedCopy {
+            app_id: game.app_id,
+            name: game.name.clone(),
+            base_bytes: game.size_on_disk,
+            install_dir: game.install_dir.clone(),
+        });
+    }
     f.app._rt.spawn_blocking(move || {
-        #[cfg(target_os = "linux")]
-        let proc_mounts = std::fs::read_to_string("/proc/mounts").ok();
-        #[cfg(not(target_os = "linux"))]
-        let proc_mounts: Option<String> = None;
+        let result = (|| {
+            let mounts = scope.mounts.as_deref().ok_or(())?;
+            if read_storage_mounts().as_deref() != Some(mounts) { return Err(()); }
+            #[cfg(target_os = "linux")]
+            let proc_mounts = std::fs::read_to_string("/proc/mounts").ok();
+            #[cfg(not(target_os = "linux"))]
+            let proc_mounts: Option<String> = None;
 
-        // Keep mounted-volume enumeration and free-space queries out of the render loop.
-        let roots: Vec<_> = summaries.iter().map(|(path, _)| path.clone()).collect();
-        let candidates = local::discover_writable_library_candidates(&roots);
-        ctx.data_mut(|d| d.insert_temp(Id::unique(LIBRARY_CANDIDATES),
-            std::sync::Arc::new(CandidateSnapshot { roots, candidates })));
-
-        let entries = summaries
-            .into_iter()
-            .map(|(path, summary)| {
-                let cached_copies: Vec<_> = installed_by_lib.iter()
-                    .filter(|(lib, _)| *lib == path)
-                    .map(|(_, copy)| copy.clone())
-                    .collect();
-                let app_ids: Vec<_> = cached_copies.iter().map(|copy| copy.app_id).collect();
-                let detailed =
-                    local::storage_breakdown::library_detailed_storage(&path, &app_ids);
-                let breakdown = detailed.breakdown;
-                let free_bytes = breakdown
-                    .free_space_bytes
-                    .or_else(|| local::manage::available_space(&path));
-                let total_bytes = fs4::total_space(&path)
-                    .ok()
-                    .filter(|&b| b > 0)
-                    .unwrap_or_else(|| breakdown.total_accounted_bytes());
-                let kind = hardware_info::classify_storage_kind(&path);
-                let filesystem = proc_mounts
-                    .as_deref()
-                    .and_then(|mounts| hardware_info::parse_proc_mounts_fs(mounts, &path))
+            let roots: Vec<_> = scope.libraries.iter().map(|(path, _)| path.clone()).collect();
+            let candidates = local::discover_writable_library_candidates(&roots);
+            let mut entries = Vec::with_capacity(scope.libraries.len());
+            for (path, summary) in scope.libraries {
+                let id = (!incomplete.contains(&path)).then(|| storage_root_identity(&path, mounts)).flatten();
+                let cached_copies = installed_by_lib.remove(&path).unwrap_or_default();
+                let apps: Vec<_> = cached_copies.iter().map(|copy| copy.app_id).collect();
+                let mut detailed = id.as_ref().map(|_| local::storage_breakdown::library_detailed_storage(&path, &apps))
                     .unwrap_or_default();
-                let verified_removable_mount = proc_mounts
-                    .as_deref()
-                    .and_then(|mounts| {
-                        local::storage_ops::find_verified_removable_mount_in_proc_mounts(
-                            mounts, &path,
-                        )
-                    })
-                    .filter(|mp| {
-                        std::fs::symlink_metadata(mp)
-                            .is_ok_and(|m| !m.file_type().is_symlink())
-                    });
-                let mount_summary = hardware_info::StorageMountSummary {
-                    label: path.display().to_string(),
-                    mount_point: path.display().to_string(),
-                    kind,
-                    total_bytes,
-                    available_bytes: free_bytes.unwrap_or(0),
-                    filesystem,
-                };
-                StorageEntry {
-                    free_bytes,
-                    path,
-                    summary,
-                    breakdown,
-                    per_game: detailed.per_game,
-                    cached_copies,
-                    orphaned: detailed.orphaned,
-                    mount_summary,
-                    verified_removable_mount,
+                // A remove/recreate must not publish sizes taken from two
+                // different directories, even if it reused the path string.
+                let mut total_bytes = detailed.breakdown.free_space_bytes
+                    .and_then(|_| fs4::total_space(&path).ok()).unwrap_or(0);
+                if id.is_none() || id != storage_root_identity(&path, mounts) {
+                    detailed = Default::default();
+                    total_bytes = 0;
                 }
-            })
-            .collect();
-        let cache = crate::image_cache::size();
-        let _ = tx.send((entries, cache));
+                let breakdown = detailed.breakdown;
+                let free_bytes = breakdown.free_space_bytes;
+                let kind = hardware_info::classify_storage_kind(&path);
+                let filesystem = proc_mounts.as_deref()
+                    .and_then(|mounts| hardware_info::parse_proc_mounts_fs(mounts, &path)).unwrap_or_default();
+                let verified_removable_mount = free_bytes.and_then(|_| proc_mounts.as_deref())
+                    .and_then(|mounts| local::storage_ops::find_verified_removable_mount_in_proc_mounts(mounts, &path))
+                    .filter(|mp| std::fs::symlink_metadata(mp).is_ok_and(|m| m.is_dir()));
+                let mount_summary = hardware_info::StorageMountSummary {
+                    label: path.display().to_string(), mount_point: path.display().to_string(),
+                    kind, total_bytes, available_bytes: free_bytes.unwrap_or(0), filesystem,
+                };
+                entries.push(StorageEntry {
+                    path, free_bytes, summary, breakdown, per_game: detailed.per_game,
+                    cached_copies: if free_bytes.is_some() { cached_copies } else { Vec::new() },
+                    orphaned: detailed.orphaned, mount_summary, verified_removable_mount,
+                });
+            }
+            let cache = measured_picture_cache().ok();
+            if read_storage_mounts().as_deref() != Some(mounts) { return Err(()); }
+            Ok((entries, cache, candidates))
+        })();
+        let _ = tx.send(result);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
     rx
@@ -1035,20 +1151,25 @@ const ADD_LIBRARY: &str = "storage-add-aurora-library";
 struct LibraryReview {
     candidate: local::LibraryCandidate,
     visit: f64,
+    owner: u64,
+    receipt: Instant,
 }
 
 struct CandidateSnapshot {
     roots: Vec<PathBuf>,
+    receipt: Instant,
     candidates: Vec<local::LibraryCandidate>,
 }
 
 fn append_add_library_rows(out: &mut Vec<Row>, ctx: &egui::Context, roots: &[PathBuf]) {
     let cached = ctx.data(|d| d.get_temp::<std::sync::Arc<CandidateSnapshot>>(Id::unique(LIBRARY_CANDIDATES)));
-    let Some(snapshot) = cached.filter(|snapshot| snapshot.roots == roots) else {
+    let Some(snapshot) = cached.filter(|snapshot| snapshot.roots.len() == roots.len()
+        && roots.iter().all(|r| snapshot.roots.contains(r))) else {
         out.push(Row::Info { label: t!("Add Aurora game library").into(), value: t!("Checking available volumes...").into() });
         return;
     };
     let candidates = &snapshot.candidates;
+    let receipt = snapshot.receipt;
     if candidates.is_empty() {
         out.push(Row::Info { label: t!("Add Aurora game library").into(),
             value: t!("No new writable volume is available.").into() });
@@ -1067,8 +1188,11 @@ fn append_add_library_rows(out: &mut Vec<Row>, ctx: &egui::Context, roots: &[Pat
             let i = change.index(paths.len(), index);
             ctx.data_mut(|d| d.insert_temp(key, paths[i].clone()));
         })));
-    out.push(action_row(ADD_LIBRARY, icons::FOLDER, t!("Add Aurora game library"), act(move |bp, _, ctx| {
-        ctx.data_mut(|d| d.insert_temp(Id::unique(LIBRARY_REVIEW), LibraryReview { candidate: selected, visit: bp.page_since }));
+    out.push(action_row(ADD_LIBRARY, icons::FOLDER, t!("Add Aurora game library"), act(move |bp, f, ctx| {
+        if !storage_receipt_current(bp, f, ctx, receipt, None, STORAGE_DETAILS_MAX_AGE) { return; }
+        ctx.data_mut(|d| d.insert_temp(Id::unique(LIBRARY_REVIEW), LibraryReview {
+            candidate: selected, visit: bp.page_since, owner: f.app.state.steam_id, receipt,
+        }));
         focus_library_review_cancel(bp);
         ctx.request_repaint();
     })));
@@ -1116,11 +1240,12 @@ fn review_choice(cancel: bool, add: bool, submit: impl FnOnce() -> std::io::Resu
 fn show_add_library_review(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, steam_skin: bool) -> bool {
     let key = Id::unique(LIBRARY_REVIEW);
     let Some(review) = ui.ctx().data(|d| d.get_temp::<LibraryReview>(key)) else { return false };
-    if review.visit != bp.page_since || !library_review_owns_focus(bp) {
+    if review.visit != bp.page_since || review.owner != f.app.state.steam_id || !library_review_owns_focus(bp) {
         // Direct B already restored the original row, or the visit ended. Never replay this review.
         ui.ctx().data_mut(|d| d.remove::<LibraryReview>(key));
         return false;
     }
+    let current = storage_receipt_current(bp, f, ui.ctx(), review.receipt, None, REVIEW_MAX_AGE);
     let candidate = review.candidate;
     let cancel_id = review_cancel_id();
     let add_id = review_add_id();
@@ -1145,7 +1270,8 @@ fn show_add_library_review(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, stea
         (t!("Add Aurora game library"), w::font_bold(24.0 * s)),
         (candidate.path.to_str().unwrap_or(""), w::font(20.0 * s)),
         (free.as_str(), w::font(18.0 * s)),
-        (t!("Only Aurora's local library list will be updated. Steam files will not be changed."), w::font(18.0 * s)),
+        (if current { t!("Only Aurora's local library list will be updated. Steam files will not be changed.") }
+            else { t!("Storage changed. Open the review again.") }, w::font(18.0 * s)),
     ];
     let h = (50.0 * s).min(card.height() * 0.25);
     let y = card.bottom() - inset - h;
@@ -1158,7 +1284,7 @@ fn show_add_library_review(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, stea
         top += height + 4.0 * s;
     }
     // Do not let A commit an unreadable target on an unusually small viewport.
-    let can_confirm = top <= y;
+    let can_confirm = current && top <= y;
     let half = (text_width * 0.5 - 5.0 * s).max(1.0);
     let mut button = |id, x, label| {
         let rect = Rect::from_min_size(pos2(x, y), vec2(half, h));
@@ -1178,8 +1304,7 @@ fn show_add_library_review(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, stea
         ReviewResult::Waiting => return true,
         ReviewResult::Cancelled => {}
         ReviewResult::Submitted(Ok(())) => {
-            bp.settings.storage_cache = None;
-            ui.ctx().data_mut(|d| d.remove::<std::sync::Arc<CandidateSnapshot>>(Id::unique(LIBRARY_CANDIDATES)));
+            reset_storage_probe(bp, ui.ctx());
             f.actions.push(Action::ReloadLocal);
             f.actions.push(Action::Toast(t!("Aurora game library added.").into()));
         }
@@ -1226,11 +1351,354 @@ mod add_library_flow_tests {
     fn no_candidate_is_read_only_in_both_skins() {
         let ctx = egui::Context::default();
         ctx.data_mut(|d| d.insert_temp(Id::unique(LIBRARY_CANDIDATES),
-            std::sync::Arc::new(CandidateSnapshot { roots: Vec::new(), candidates: Vec::new() })));
+            std::sync::Arc::new(CandidateSnapshot { roots: Vec::new(), receipt: Instant::now(), candidates: Vec::new() })));
         let mut rows = Vec::new();
         append_add_library_rows(&mut rows, &ctx, &[]);
         assert!(matches!(&rows[..], [Row::Info { value, .. }] if value == t!("No new writable volume is available.")));
     }
+}
+
+const RESTORE_REVIEW: &str = "bp-storage-restore-review";
+const RESTORE_ROW: &str = "storage-restore-backup";
+const REVIEW_MAX_AGE: Duration = Duration::from_secs(120);
+
+#[derive(Clone)]
+struct StagedRestore {
+    folder: PathBuf,
+    info: local::manage::BackupInfo,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    target: local::odin_storage::LibraryId,
+}
+
+type RestoreReply = Result<Option<StagedRestore>, &'static str>;
+
+#[derive(Clone)]
+struct RestoreReview {
+    root: PathBuf,
+    receipt: Instant,
+    visit: u64,
+    owner: u64,
+    preview: Option<RestoreReply>,
+    pending: Option<Arc<Mutex<mpsc::Receiver<RestoreReply>>>>,
+}
+
+fn restore_row_id() -> Id { Id::unique(("bp-set-row", STORAGE, RESTORE_ROW)) }
+fn restore_control(name: &str) -> Id { Id::unique((RESTORE_REVIEW, name)) }
+
+fn restore_owns_focus(bp: &BigPicture) -> bool {
+    bp.page() == Page::Settings && bp.settings.section == STORAGE
+        && [bp.focus.current, bp.settings.last_focus].into_iter().flatten()
+            .any(|id| ["choose", "cancel", "confirm"].into_iter().any(|name| id == restore_control(name)))
+}
+
+fn dismiss_restore_review(bp: &mut BigPicture) -> bool {
+    if !restore_owns_focus(bp) { return false; }
+    let origin = restore_row_id();
+    bp.focus.redirect_direction(origin);
+    bp.settings.last_focus = Some(origin);
+    bp.settings.rows_paused = Some(origin);
+    bp.preferred = Some(origin);
+    true
+}
+
+fn append_storage_restore_row(
+    out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, target: Option<(Instant, PathBuf)>,
+) {
+    let label = t!("Restore game backup");
+    let not_ready = bp.settings.cache_clearing || f.app.demo;
+    if let Some((receipt, root)) = target.filter(|_| !not_ready && f.app.state.restoring.is_none()) {
+        out.push(action_row(RESTORE_ROW, icons::RESTORE, label, act(move |bp, f, ctx| {
+            if f.app.state.restoring.is_some() || !live_storage_receipt(bp, f, ctx, receipt, &root) { return; }
+            let review = RestoreReview { root, receipt, visit: bp.page_since.to_bits(),
+                owner: f.app.state.steam_id, preview: None, pending: None };
+            ctx.data_mut(|d| d.insert_temp(Id::unique(RESTORE_REVIEW), review));
+            let cancel = restore_control("cancel");
+            bp.focus.redirect_direction(cancel);
+            bp.preferred = Some(cancel);
+            bp.settings.last_focus = Some(cancel);
+            ctx.request_repaint();
+        })));
+    } else {
+        let value = if f.app.state.restoring.is_some() { t!("Restoring…") }
+            else { t!("Select an available drive") };
+        out.push(Row::Info { label: label.into(), value: value.into() });
+    }
+}
+
+fn prepare_restore(f: &Frame, ctx: &egui::Context, root: PathBuf) -> Arc<Mutex<mpsc::Receiver<RestoreReply>>> {
+    let (tx, rx) = mpsc::channel();
+    let wake = ctx.clone();
+    f.app._rt.spawn_blocking(move || {
+        let result = (|| {
+            // The platform folder picker returns to this same Settings review;
+            // opening it never registers a path or leaves Game Mode.
+            let Some(folder) = rfd::FileDialog::new().pick_folder() else { return Ok(None) };
+            let info = local::manage::inspect_backup(&folder).map_err(|_| t!("Could not read the backup folder"))?;
+            if info.app_id == 0 { return Err(t!("Could not read the backup folder")); }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let target = local::odin_storage::scanned_library(&root).map_err(|_| t!("Drive unavailable"))?;
+            let free = local::manage::available_space(&root).ok_or_else(|| t!("Drive unavailable"))?;
+            if free < info.total_bytes { return Err(t!("Not enough free space on this drive.")); }
+            Ok(Some(StagedRestore {
+                folder, info,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                target,
+            }))
+        })();
+        let _ = tx.send(result);
+        wake.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    Arc::new(Mutex::new(rx))
+}
+
+fn restore_conflict(f: &Frame, root: &std::path::Path, app: model::AppId) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let installed = &f.app.local.installations;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let installed = &f.app.local.games;
+    let s = &f.app.state;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if s.launching == Some(app) || s.download_held(app)
+        || s.held.worker().is_some_and(|(id, _)| id == app)
+        || s.cloud_syncing.contains(&app) {
+        return true;
+    }
+    s.restoring.is_some() || s.playing == Some(app) || s.download_queue.contains(&app)
+        || s.downloads.get(&app).is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+        || s.moving.contains_key(&app) || s.backing_up.contains_key(&app)
+        || installed.iter().any(|g| g.app_id == app && g.library == root)
+}
+
+fn show_restore_review(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, steam_skin: bool) -> bool {
+    let key = Id::unique(RESTORE_REVIEW);
+    let Some(mut review) = ui.ctx().data(|d| d.get_temp::<RestoreReview>(key)) else { return false };
+    if review.visit != bp.page_since.to_bits() || review.owner != f.app.state.steam_id
+        || !restore_owns_focus(bp)
+    {
+        ui.ctx().data_mut(|d| d.remove::<RestoreReview>(key));
+        return false;
+    }
+    let reply = review.pending.as_ref().and_then(|rx| match rx.lock().unwrap_or_else(|e| e.into_inner()).try_recv() {
+        Ok(result) => Some(result),
+        Err(mpsc::TryRecvError::Disconnected) => Some(Err(t!("Could not read the backup folder"))),
+        Err(mpsc::TryRecvError::Empty) => None,
+    });
+    if let Some(result) = reply {
+        review.pending = None;
+        review.preview = Some(result);
+        bp.focus.redirect_direction(restore_control("cancel"));
+    }
+    let matches_receipt = storage_receipt_current(bp, f, ui.ctx(), review.receipt, Some(&review.root), REVIEW_MAX_AGE);
+    let staged = review.preview.as_ref().and_then(|v| v.as_ref().ok()).and_then(Option::as_ref);
+    let collision = staged.is_some_and(|draft| restore_conflict(f, &review.root, draft.info.app_id));
+    let status = if !matches_receipt { t!("Storage changed. Open the review again.").to_owned() }
+        else if review.pending.is_some() { t!("Checking backup folder…").to_owned() }
+        else if collision { t!("This game is already installed in this library folder or is busy.").to_owned() }
+        else if let Some(stage) = staged {
+            format!("{} · {}\n{}", stage.info.name, ui::bytes(stage.info.total_bytes), stage.folder.display())
+        } else if let Some(Err(error)) = &review.preview { (*error).to_owned() }
+        else { t!("Choose an Aurora or Steam backup folder. No files are written until you confirm.").to_owned() };
+
+    let bounds = f.view.intersect(ui.clip_rect());
+    if !bounds.is_positive() { return true; }
+    let s = f.s;
+    let p = ui.painter().with_clip_rect(bounds);
+    let bg = if steam_skin { steam_skin_settings::COLOR_CONTENT_BG } else { f.t.surface };
+    let fg = if steam_skin { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
+    let card = Rect::from_center_size(bounds.center(), vec2(
+        (bounds.width() * 0.94).min(680.0 * s), (bounds.height() * 0.96).min(345.0 * s),
+    ));
+    let inset = (25.0 * s).min(card.height() * 0.09).min(card.width() * 0.0625);
+    let gap = 8.0 * s;
+    let h = (50.0 * s).min(card.height() * 0.24);
+    let y = card.bottom() - inset - h;
+    let width = (card.width() - 2.0 * inset).max(1.0);
+    let body = p.with_clip_rect(Rect::from_min_max(card.min, pos2(card.right(), y - gap)));
+    p.rect_filled(bounds, CornerRadius::ZERO, Color32::from_black_alpha(180));
+    p.rect_filled(card, paint::radius(6.0 * s), bg);
+    let mut top = card.top() + inset;
+    let target = format!("{}: {}", t!("Restore to library folder"), review.root.display());
+    for (line, font) in [(t!("Restore game backup"), w::font_bold(24.0 * s)),
+        (target.as_str(), w::font(19.0 * s)), (status.as_str(), w::font(18.0 * s))]
+    {
+        let shape = layout_wrapped(&body, line, font, fg, width, usize::MAX);
+        let height = shape.size().y;
+        body.galley(pos2(card.left() + inset, top), shape, fg);
+        top += height + gap;
+    }
+    let cancel_id = restore_control("cancel");
+    bp.preferred = Some(cancel_id);
+    let enabled = matches_receipt && review.pending.is_none() && ui.is_enabled();
+    let mut button = |index: f32, name, label, available: bool| {
+        let button_width = ((width - 2.0 * gap) / 3.0).max(1.0);
+        let rect = Rect::from_min_size(pos2(card.left() + inset + index * (button_width + gap), y), vec2(button_width, h));
+        let hit = available.then(|| bp.focus.item(ui, restore_control(name), rect, bounds, Place::Bar));
+        let focused = hit.as_ref().is_some_and(|h| h.focused);
+        p.rect_filled(rect, paint::radius(4.0 * s), if focused { f.t.accent } else { f.t.surface_hover });
+        paint::line(&p, rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(17.0 * s),
+            if !available { f.t.text_dim } else if focused { f.t.on_accent } else { fg }, rect.width());
+        hit.is_some_and(|h| h.activated)
+    };
+    let choose = button(0.0, "choose", t!("Choose folder…"), enabled);
+    let cancel = button(1.0, "cancel", t!("Cancel"), ui.is_enabled());
+    let confirm = button(2.0, "confirm", t!("Restore"), enabled && staged.is_some() && !collision && top <= y);
+    bp.settings.last_focus = bp.focus.current;
+    match review_choice(cancel || ui.input(|i| i.key_pressed(egui::Key::Escape)), confirm, || {
+        let Some(staged) = staged else {
+            return Err(std::io::Error::other("missing restore review"));
+        };
+        // Command is enqueue-only; worker owns verification and terminal result.
+        f.app.client.send(client::Command::RestoreGame {
+            backup_dir: staged.folder.clone(), dest_library: review.root.clone(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            selection: (staged.target.clone(), staged.info.clone()),
+        });
+        Ok(())
+    }) {
+        ReviewResult::Waiting => {
+            if choose {
+                review.preview = None;
+                review.pending = Some(prepare_restore(f, ui.ctx(), review.root.clone()));
+                bp.focus.redirect_direction(cancel_id);
+                bp.settings.last_focus = Some(cancel_id);
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(key, review));
+            return true;
+        }
+        ReviewResult::Submitted(Ok(())) => reset_storage_probe(bp, ui.ctx()),
+        ReviewResult::Submitted(Err(_)) | ReviewResult::Cancelled => {}
+    }
+    dismiss_restore_review(bp);
+    ui.ctx().data_mut(|d| d.remove::<RestoreReview>(key));
+    true
+}
+
+const CACHE_JOB: &str = "bp-storage-cache-job";
+const EJECT_JOB: &str = "bp-storage-eject-job";
+const EJECT_TICKET: &str = "bp-storage-eject-ticket";
+
+#[derive(Clone)]
+struct StorageJob {
+    owner: u64,
+    visit: u64,
+    reply: Arc<Mutex<mpsc::Receiver<std::io::Result<()>>>>,
+}
+
+impl StorageJob {
+    fn belongs_to(&self, owner: u64, visit: u64) -> bool {
+        self.owner == owner && self.visit == visit
+    }
+}
+
+fn storage_job_active(ctx: &egui::Context, name: &str) -> bool {
+    ctx.data(|d| d.get_temp::<StorageJob>(Id::unique(name)).is_some())
+}
+
+fn start_storage_job(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context, key: &str,
+    run: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) {
+    let (tx, rx) = mpsc::channel();
+    ctx.data_mut(|d| d.insert_temp(Id::unique(key), StorageJob {
+        owner: f.app.state.steam_id, visit: bp.page_since.to_bits(),
+        reply: Arc::new(Mutex::new(rx)),
+    }));
+    let wake = ctx.clone();
+    f.app._rt.spawn_blocking(move || {
+        let _ = tx.send(run());
+        wake.request_repaint_of(egui::ViewportId::ROOT);
+    });
+}
+
+fn poll_storage_jobs(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) {
+    for (name, success, failure) in [
+        (CACHE_JOB, t!("Picture cache cleared"), t!("Could not clear picture cache")),
+        (EJECT_JOB, t!("Removable drive ejected"), t!("Could not confirm that the drive was ejected")),
+    ] {
+        let key = Id::unique(name);
+        let Some(job) = ctx.data(|d| d.get_temp::<StorageJob>(key)) else { continue };
+        let result = match job.reply.lock().unwrap_or_else(|e| e.into_inner()).try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(MOUNT_CHECK_INTERVAL);
+                continue;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err(std::io::Error::other("storage worker ended")),
+        };
+        ctx.data_mut(|d| d.remove::<StorageJob>(key));
+        if name == CACHE_JOB {
+            bp.settings.cache_clearing = false;
+            reset_storage_probe(bp, ctx);
+        }
+        // Never advertise an old worker's result as the current user's/visit's.
+        if !job.belongs_to(f.app.state.steam_id, bp.page_since.to_bits()) {
+            continue;
+        }
+        if name == EJECT_JOB {
+            reset_storage_probe(bp, ctx);
+            if result.is_ok() {
+                f.actions.push(Action::ReloadLocal);
+            }
+        }
+        f.actions.push(Action::Toast(if result.is_ok() { success } else { failure }.into()));
+    }
+}
+
+fn start_picture_cache_clear(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) {
+    if f.app.demo || bp.settings.cache_clearing || storage_job_active(ctx, CACHE_JOB) {
+        return;
+    }
+    ctx.forget_all_images();
+    bp.settings.cache_clearing = true;
+    reset_storage_probe(bp, ctx);
+    start_storage_job(bp, f, ctx, CACHE_JOB, || {
+        // Preserve the existing picture-cache target; never accept a caller
+        // path or let a directory link stand in for the application's cache.
+        let path = crate::image_cache::dir();
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path)?,
+            Ok(_) => return Err(std::io::Error::other("invalid picture cache directory")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        std::fs::create_dir_all(&path)
+    });
+}
+
+#[derive(Clone)]
+struct EjectReview {
+    receipt: Instant,
+    root: PathBuf,
+    mount: PathBuf,
+    identity: String,
+}
+
+fn append_eject_row(out: &mut Vec<Row>, receipt: Instant, entry: &StorageEntry, drive_label: &str) {
+    let Some(mount) = entry.verified_removable_mount.clone() else { return };
+    let kind = match entry.mount_summary.kind {
+        hardware_info::StorageKind::InternalStorage => return,
+        hardware_info::StorageKind::MicroSd => local::storage_ops::StorageDriveKind::MicroSd,
+        hardware_info::StorageKind::ExternalUsb => local::storage_ops::StorageDriveKind::ExternalUsb,
+    };
+    let root = entry.path.clone();
+    let key = storage_details::entry_key(&root) + "-eject";
+    let label = format!("{drive_label} ({})", mount.display());
+    out.push(Row::Button {
+        key, icon: icons::DRIVES, label: format!("{} · {drive_label}", t!("Eject removable drive")),
+        danger: true, checked: false,
+        act: act(move |bp, f, ctx| {
+            if storage_job_active(ctx, EJECT_JOB) || !live_storage_receipt(bp, f, ctx, receipt, &root) { return; }
+            let Some(table) = read_storage_mounts() else { return };
+            let Some(identity) = covering_mount(&table, &mount) else { return };
+            ctx.data_mut(|d| d.insert_temp(Id::unique(EJECT_TICKET), EjectReview {
+                receipt, root: root.clone(), mount: mount.clone(), identity: identity.to_owned(),
+            }));
+            bp.settings.eject_confirm = Some(EjectConfirmState {
+                drive_id: storage_details::entry_key(&root), drive_label: label, mount_point: mount,
+                kind, focus_confirm: false, error: None,
+            });
+        }),
+    });
 }
 
 pub(super) fn show_eject_confirm_modal(
@@ -1239,7 +1707,9 @@ pub(super) fn show_eject_confirm_modal(
     f: &mut Frame,
     steam_skin: bool,
 ) -> bool {
+    poll_storage_jobs(bp, f, ui.ctx());
     if show_add_library_review(bp, ui, f, steam_skin) { return true; }
+    if show_restore_review(bp, ui, f, steam_skin) { return true; }
     let Some(mut modal) = bp.settings.eject_confirm.take() else {
         return false;
     };
@@ -1317,10 +1787,21 @@ pub(super) fn show_eject_confirm_modal(
     );
 
     let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let ticket_key = Id::unique(EJECT_TICKET);
     if esc || cancel_hit.activated {
+        ui.ctx().data_mut(|d| d.remove::<EjectReview>(ticket_key));
         return true;
     }
     if confirm_hit.activated {
+        let ticket = ui.ctx().data(|d| d.get_temp::<EjectReview>(ticket_key));
+        ui.ctx().data_mut(|d| d.remove::<EjectReview>(ticket_key));
+        let Some(ticket) = ticket.filter(|ticket| ticket.mount == modal.mount_point
+            && live_storage_receipt(bp, f, ui.ctx(), ticket.receipt, &ticket.root)
+            && read_storage_mounts().as_deref().and_then(|table| covering_mount(table, &ticket.mount))
+                .is_some_and(|identity| identity == ticket.identity)) else {
+            f.actions.push(Action::Toast(t!("Storage changed").into()));
+            return true;
+        };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let installed_games = &f.app.local.installations;
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -1367,23 +1848,35 @@ pub(super) fn show_eject_confirm_modal(
             Ok(plan) => {
                 #[cfg(target_os = "linux")]
                 {
-                    let ctx_wake = ui.ctx().clone();
                     let argv = plan.argv;
-                    f.app._rt.spawn_blocking(move || {
-                        if let Some((prog, args)) = argv.split_first() {
-                            let _ = std::process::Command::new(prog).args(args).status();
+                    let mount = ticket.mount;
+                    let identity = ticket.identity;
+                    reset_storage_probe(bp, ui.ctx());
+                    start_storage_job(bp, f, ui.ctx(), EJECT_JOB, move || {
+                        let current = read_storage_mounts().ok_or_else(|| std::io::Error::other("mount table unavailable"))?;
+                        if covering_mount(&current, &mount) != Some(identity.as_str()) {
+                            return Err(std::io::Error::other("mount changed"));
                         }
-                        ctx_wake.request_repaint_of(egui::ViewportId::ROOT);
+                        let (program, args) = argv.split_first().ok_or_else(|| std::io::Error::other("no eject command"))?;
+                        if !std::process::Command::new(program).args(args).status()?.success() {
+                            return Err(std::io::Error::other("eject failed"));
+                        }
+                        let current = read_storage_mounts().ok_or_else(|| std::io::Error::other("mount table unavailable"))?;
+                        if covering_mount(&current, &mount).is_some() {
+                            return Err(std::io::Error::other("target remains mounted or was replaced"));
+                        }
+                        Ok(())
                     });
                 }
                 #[cfg(not(target_os = "linux"))]
-                let _ = plan;
-                bp.settings.storage_cache = None;
-                f.actions.push(Action::ReloadLocal);
-                f.actions.push(Action::Toast(t!("Removable drive ejected").into()));
+                {
+                    let _ = (plan, ticket);
+                    f.actions.push(Action::Toast(t!("Unavailable").into()));
+                }
                 return true;
             }
             Err(err) => {
+                ui.ctx().data_mut(|d| d.insert_temp(ticket_key, ticket));
                 modal.error = Some(err.to_string());
                 modal.focus_confirm = false;
                 bp.focus.current = Some(cancel_id);
@@ -1536,7 +2029,7 @@ pub(super) fn enter_storage_details(
 
 pub(super) fn close_storage_details(bp: &mut BigPicture) -> bool {
     // This is the shared storage Back hook, before the launcher's page pop (both skins).
-    if dismiss_library_review(bp) { return true; }
+    if dismiss_library_review(bp) || dismiss_restore_review(bp) { return true; }
     if !storage_details_open(bp) {
         return false;
     }
@@ -1657,6 +2150,93 @@ mod volume_snapshot_tests {
         }
     }
 
+
+    #[test]
+    fn w13_probe_does_not_claim_no_volumes_or_cache_bytes_without_a_receipt() {
+        let idle = ProbePhase::Idle;
+        let ready = ProbePhase::Ready { cache_size: None };
+        assert_eq!(root_storage_state(&idle, None), RootStorageState::Scanning);
+        assert_eq!(root_storage_state(&ProbePhase::Failed, Some(&[])), RootStorageState::Failed);
+        assert_eq!(root_storage_state(&ready, None), RootStorageState::Scanning);
+        assert_eq!(root_storage_state(&ready, Some(&[])), RootStorageState::Empty);
+        assert_eq!(root_storage_state(&ready, Some(&[entry(std::path::Path::new("/fixture/internal"))])), RootStorageState::Ready);
+    }
+
+    #[test]
+    fn w13_scan_ticket_rejects_unplug_remount_and_replaced_worker_before_accepting_retries() {
+        let internal = PathBuf::from("/fixture/internal");
+        let card = PathBuf::from("/run/media/fixture/card/SteamLibrary");
+        let root = "1 0 0:1 / / rw - ext4 /dev/root rw";
+        let removable = String::from(root) + "\n20 1 8:1 / /run/media/fixture/card rw - ext4 /dev/card rw";
+        let remounted = String::from(root) + "\n21 1 8:1 / /run/media/fixture/card rw - ext4 /dev/card rw";
+        assert!(covering_mount(&removable, &card).unwrap().starts_with("20 "));
+        assert_eq!(covering_mount(root, &card), None, "leftover folder is not the removed drive");
+        assert!(covering_mount(&remounted, &card).unwrap().starts_with("21 "));
+        let wrong_prefix = PathBuf::from("/run/media/fixture/card2/SteamLibrary");
+        assert_eq!(covering_mount(&removable, &wrong_prefix), None);
+        let layered = removable.clone() + "\n" + remounted.lines().last().unwrap();
+        assert_eq!(covering_mount(&layered, &card), None, "ambiguous overmount");
+        let scope = ScanScope { visit: 11, owner: 7, inventory_rev: 1, libraries: vec![
+            (internal, Default::default()), (card.clone(), Default::default()),
+        ], mounts: Some(Arc::from(removable)) };
+        let mut detached = scope.clone();
+        detached.mounts = Some(Arc::from(root));
+        let mut returned = scope.clone();
+        returned.mounts = Some(Arc::from(remounted));
+
+        let old = Instant::now();
+        let next = old + Duration::from_millis(10);
+        assert!(same_receipt_scope(&scope, &scope, old, old));
+        assert!(!same_receipt_scope(&scope, &detached, old, old));
+        assert!(!same_receipt_scope(&scope, &returned, old, old));
+        let mut inventory_replaced = scope.clone();
+        inventory_replaced.inventory_rev += 1;
+        assert!(!same_receipt_scope(&scope, &inventory_replaced, old, old));
+        assert!(!same_receipt_scope(&returned, &returned, old, next));
+        let (stale_tx, stale_rx) = mpsc::channel::<ScanOutput>();
+        let (fresh_tx, fresh_rx) = mpsc::channel::<ScanOutput>();
+        let mut probe = StorageProbe { scope, ticket: old, phase: ProbePhase::Scanning(stale_rx) };
+        let prior = std::mem::replace(&mut probe.phase, ProbePhase::Failed);
+        let ProbePhase::Scanning(old_worker) = prior else { panic!("initial mock worker"); };
+        assert!(stale_tx.send(Err(())).is_ok());
+        assert!(old_worker.try_recv().unwrap().is_err());
+        drop(old_worker);
+        assert_eq!(root_storage_state(&probe.phase, None), RootStorageState::Failed);
+
+        probe.phase = ProbePhase::Scanning(fresh_rx);
+        probe.ticket = next;
+        probe.scope = returned;
+        assert!(stale_tx.send(Ok((vec![], Some(0), vec![]))).is_err());
+        assert!(fresh_tx.send(Ok((vec![entry(&card)], Some(7), vec![]))).is_ok());
+        let ProbePhase::Scanning(rx) = probe.phase else { panic!("retry mock worker"); };
+        let (entries, size, _) = rx.try_recv().unwrap().unwrap();
+        assert_eq!(entries[0].path, card);
+        assert_eq!(size, Some(7));
+    }
+
+    #[test]
+    fn w13_restore_cancel_reclaims_focus_without_submitting_and_old_completion_drops() {
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::Settings);
+        bp.settings.open_at(STORAGE);
+        let cancel = restore_control("cancel");
+        bp.focus.current = Some(cancel);
+        bp.settings.last_focus = Some(cancel);
+        assert!(consume_active_settings_back(&mut bp));
+        assert_eq!(bp.focus.current, Some(restore_row_id()));
+        assert!(!restore_owns_focus(&bp));
+        let mut writes = 0;
+        let result = review_choice(true, true, || { writes += 1; Ok(()) });
+        assert!(matches!(result, ReviewResult::Cancelled));
+        assert_eq!(writes, 0);
+
+        let (_tx, rx) = mpsc::channel();
+        let job = StorageJob { owner: 7, visit: 23, reply: Arc::new(Mutex::new(rx)) };
+        assert!(job.belongs_to(7, 23));
+        assert!(!job.belongs_to(7, 24));
+        assert!(!job.belongs_to(8, 23));
+    }
+
     #[test]
     fn w12_root_details_expose_only_its_received_slice_and_never_retarget() {
         let mut bp = BigPicture::default();
@@ -1719,7 +2299,21 @@ pub(super) fn draw_cached_storage_details(
     bp.preferred = Some(storage_details::back_id());
     let pos = bp.scroller("storage-details").pos;
     let origin = body.top() - pos;
-    let snapshot = storage_volume_snapshot(&bp.settings, current_roots, now, &selection);
+    let mut snapshot = storage_volume_snapshot(&bp.settings, current_roots, now, &selection);
+    if let Some(state) = storage_probe_state(ui.ctx()) {
+        let scan = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let storage_details::VolumeSnapshot::Ready { entries, .. } = &snapshot {
+            if scan.scope.visit != bp.page_since.to_bits()
+                || scan.scope.mounts != storage_mounts(ui.ctx(), now, false)
+                || !matches!(&scan.phase, ProbePhase::Ready { .. })
+            {
+                snapshot = storage_details::VolumeSnapshot::Expired;
+            } else if !entries.iter().all(storage_details::entry_is_observed) {
+                snapshot = storage_details::VolumeSnapshot::Unavailable;
+            }
+        }
+        ui.ctx().request_repaint_after(MOUNT_CHECK_INTERVAL);
+    }
     if let storage_details::VolumeSnapshot::Ready { receipt, .. } = &snapshot {
         let next = STORAGE_DETAILS_MAX_AGE.saturating_sub(now.saturating_duration_since(*receipt));
         ui.ctx().request_repaint_after(next.max(Duration::from_millis(5)));

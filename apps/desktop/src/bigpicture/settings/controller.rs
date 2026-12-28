@@ -67,11 +67,9 @@ fn reorder_unavailable() -> Row {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn odin_diagnostic_rows(bp: &BigPicture, devices: &client::DetectionSnapshot, ctx: &egui::Context) -> Vec<Row> {
     use crate::bigpicture::odin::controller_target::{ArmadaControllerTarget as Target, diagnostics};
-    use client::pads::haptics::PulseFeedback;
     if std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1") || std::env::var_os("WAYLAND_DISPLAY").is_none() {
         return Vec::new();
     }
-    pad_test::ProbeAddress::reconcile(ctx, &devices.controllers);
     let status = diagnostics::status(ctx);
     let info = |label: &str, value: String| Row::Info { label: label.into(), value };
     let unknown = t!("Not verified");
@@ -115,21 +113,7 @@ fn odin_diagnostic_rows(bp: &BigPicture, devices: &client::DetectionSnapshot, ct
         rows.push(info(t!("Gyro sample (deg/s)"), if pad.has_gyro && pad.live.has_motion {
             let [x, y, z] = pad.live.raw_gyro; format!("X {x:+.2} / Y {y:+.2} / Z {z:+.2}")
         } else { t!("No live gyro sample").into() }));
-        if pad.has_rumble && client::controller_settings().calibration.rumble_enabled {
-            let address = pad_test::ProbeAddress::from(pad);
-            let label = address.annotate(ctx, t!("Test a short vibration pulse").into());
-            rows.push(panel_button("odin-bounded-pulse", icons::CONTROLLER, &label,
-                act(move |_, _, ctx| { address.request(ctx); })));
-            if let Some(result) = client::pads::diagnostic_pulse_feedback(&pad.id) {
-                rows.push(info(t!("Vibration test"), match result {
-                    PulseFeedback::Requested => t!("Pulse requested"),
-                    PulseFeedback::DriverAccepted => t!("Driver accepted the pulse; confirm vibration by touch."),
-                    PulseFeedback::NotDelivered => t!("Pulse not delivered"),
-                }.into()));
-            }
-        } else if !pad.has_rumble {
-            rows.push(info(t!("Vibration test"), pad_test::ProbeReceipt::NoEndpoint.label().into()));
-        }
+
     }
     rows
 }
@@ -250,8 +234,11 @@ fn device_detail_rows(bp: &mut BigPicture, ctx: &egui::Context, mut visit: Devic
 }
 
 pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool) -> Vec<Row> {
-    if steam_skin && let Some(h) = &bp.settings.controller_hub {
-        return hub_rows(h.profile, h.pane, h.template, &client::controller_settings());
+    if steam_skin && let Some(hub) = &bp.settings.controller_hub {
+        if hub.pane == HubPane::Details {
+            return device_detail_rows(bp, ctx);
+        }
+        return hub_rows(hub.profile, hub.pane, hub.template, &client::controller_settings());
     }
     let panel = current_controller_panel(bp);
     if steam_skin && let Some(visit) = device_detail_visit(ctx) {
@@ -289,7 +276,11 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
     let mut out = vec![
         Row::Info {
             label: t!("Controllers connected").to_string(),
-            value: bp.pads.max(devices.controllers.len()).to_string(),
+            value: if steam_skin {
+                pad_details::inventory_devices(&devices.controllers).count()
+            } else {
+                bp.pads.max(devices.controllers.len())
+            }.to_string(),
         },
         controller_refresh_row(),
         choice(
@@ -355,11 +346,13 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
         out.insert(2, pad_details::shortcuts(ctx, swap));
     }
     pad_test::ProbeAddress::reconcile(ctx, &devices.controllers);
-    let mut tests = pad_test::rows(bp, devices);
-    pad_test::annotate_test_rows(ctx, &mut tests);
-    out.splice(2..2, tests);
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    out.splice(2..2, odin_diagnostic_rows(bp, devices, ctx));
+    if !steam_skin {
+        // Keep the legacy skin's real input tools. Steam uses the selected
+        // controller's single calibration/test route instead of a second list.
+        let mut tests = pad_test::rows(bp, devices);
+        pad_test::annotate_test_rows(ctx, &mut tests);
+        out.splice(2..2, tests);
+    }
 
     if cal.gyro_enabled {
         let g_step = (cal.gyro_sensitivity * 4.0).round().clamp(1.0, 16.0) as usize;
@@ -441,6 +434,11 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
     }
     let slots = pad_details::reconcile_controller_slots(&devices.controllers);
     if take_qam_reorder_focus(ctx) {
+        if steam_skin {
+            // QAM targets the retained reorder control, now in the native
+            // Advanced page rather than turning it into an inventory device.
+            gap18_inventory::enter(bp);
+        }
         let key = pad_details::first_reorder_row_key(&devices.controllers);
         // A read-only explanation is not a selectable control. Keep the real
         // refresh control reachable beside it when there is nothing to reorder.
@@ -454,16 +452,18 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
         .filter_map(|index| pad_details::controller_order_row(&slots, index))
         .collect::<Vec<_>>();
     if order_rows.is_empty() { order_rows.push(reorder_unavailable()); }
-    if steam_skin {
-        // The Steam inventory projects only rows before Refresh. Keep the real
-        // choices with its detected devices, not on a hidden Advanced page.
-        let at = out.iter().position(|row| matches!(row, Row::Choice { .. }))
-            .unwrap_or(out.len());
-        out.splice(at..at, order_rows);
-    } else if slots.len() < 2 {
+    if !steam_skin && slots.len() < 2 {
         out.splice(2..2, order_rows);
     } else {
         out.extend(order_rows);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !steam_skin || bp.settings.gap18_advanced_parent.is_some() {
+        let diagnostics = odin_diagnostic_rows(bp, devices, ctx);
+        if !diagnostics.is_empty() {
+            out.push(Row::Info { label: t!("Controller diagnostics").into(), value: String::new() });
+            out.extend(diagnostics);
+        }
     }
     out.extend(pad_details::back_paddle_rows());
     out.extend([
@@ -475,20 +475,17 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
             checked: false,
             act: controller_change(|c| c.calibration = client::PadCalibration::default()),
         },
-        Row::Button {
-            key: "ctrl-advanced".into(),
-            icon: icons::GEAR,
-            label: t!("Advanced controller settings (desktop)").into(),
-            danger: false,
-            checked: false,
-            act: act(|bp, f, ctx| {
-                bp.leave(ctx);
-                f.actions.push(Action::Navigate { page: "settings".into(), arg: Some("controller".into()) });
-            }),
-        },
     ]);
     // A detected controller belongs to the connected inventory, not below the
     // global reset/desktop rows. Preserve the original capability-bound action.
+    if steam_skin {
+        let cards = pad_details::inventory_devices(&devices.controllers)
+            .map(|pad| pad_details::inventory_card(pad, &devices.controllers))
+            .chain(gap18_inventory::root_actions());
+        out.splice(2..2, cards);
+        return out;
+    }
+
     let mut device_cards = Vec::new();
     for (index, pad) in devices.controllers.iter().enumerate() {
         if steam_skin && controller_calibration_scope(bp) {
@@ -520,12 +517,132 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
             });
         }
     }
-    if steam_skin {
-        out.splice(2..2, device_cards);
-    } else {
-        out.extend(device_cards);
-    }
+    out.extend(device_cards);
     out
+}
+
+const DEVICE_BACK: &str = "ctrl-w13-device-back";
+const DEVICE_CALIBRATION: &str = "ctrl-w13-device-calibration";
+
+fn begin_device_details(
+    bp: &mut BigPicture,
+    instance: pad_details::ControllerInstance,
+    snapshot: &client::DetectionSnapshot,
+) -> bool {
+    if !controller_calibration_scope(bp) || bp.settings.controller_hub.is_some()
+        || bp.settings.controller_calibration_parent.is_some()
+        || bp.settings.gap18_advanced_parent.is_some() || bp.settings.input_test.is_some()
+        || instance.index(&snapshot.controllers).is_none()
+    {
+        return false;
+    }
+    let root = hub_bookmark(bp);
+    bp.settings.controller_hub = Some(ControllerHub {
+        profile: HubProfile::default(), pane: HubPane::Details, template: Default::default(),
+        root, overview: None, device: Some(instance),
+    });
+    hub_focus(bp, DEVICE_BACK, None);
+    true
+}
+
+pub(super) fn open_device_details(bp: &mut BigPicture, ctx: &egui::Context, instance: pad_details::ControllerInstance) {
+    if !controller_calibration_scope(bp) || bp.settings.controller_hub.is_some()
+        || bp.settings.controller_calibration_parent.is_some()
+        || bp.settings.gap18_advanced_parent.is_some() || bp.settings.input_test.is_some()
+    {
+        return;
+    }
+    let snapshot = client::poll_controllers();
+    if !begin_device_details(bp, instance, &snapshot) {
+        bp.settings.controller_cache = None;
+        hub_focus(bp, gap18_inventory::ADD, None);
+    }
+    ctx.request_repaint();
+}
+
+fn open_device_calibration(bp: &mut BigPicture) -> bool {
+    let Some(hub) = bp.settings.controller_hub.as_ref() else { return false; };
+    let present = hub.device.as_ref().is_some_and(|device| {
+        bp.settings.controller_cache.as_ref().is_some_and(|(_, snapshot)| {
+            device.index(&snapshot.controllers).is_some()
+        })
+    });
+    if hub.pane != HubPane::Details || !present { return false; }
+    let Some(hub) = bp.settings.controller_hub.take() else { return false; };
+    if open_controller_panel(bp, ControllerPanel::Tests) {
+        bp.settings.controller_calibration_parent.as_mut().unwrap().return_hub = Some(hub);
+        true
+    } else {
+        bp.settings.controller_hub = Some(hub);
+        false
+    }
+}
+
+fn restore_device_card(bp: &mut BigPicture, hub: ControllerHub) {
+    let key = hub.device.as_ref().and_then(|device| {
+        let (_, snapshot) = bp.settings.controller_cache.as_ref()?;
+        device.index(&snapshot.controllers)?;
+        Some(device.row_key())
+    });
+    if let Some(key) = key {
+        // Snapshot order may change without changing the selected device. The
+        // exact controller row ID, not the old index, owns focus restoration.
+        hub_focus(bp, &key, Some(HubBookmark { row_index: None, ..hub.root }));
+    } else {
+        hub_focus(bp, gap18_inventory::ADD, None);
+    }
+}
+
+fn device_detail_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row> {
+    let snapshot = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
+    let mut rows = vec![panel_button(DEVICE_BACK, icons::CARET_LEFT, t!("Back to Controller"),
+        act(|bp, _, _| { back_hub(bp); }))];
+    let Some(index) = bp.settings.controller_hub.as_mut()
+        .and_then(|hub| hub.device.as_mut())
+        .and_then(|device| device.observe(&snapshot.controllers))
+    else {
+        rows.push(Row::Info {
+            label: t!("Controller").into(), value: t!("Input unavailable").into(),
+        });
+        if bp.focus.current != Some(controller_calibration_row_id(DEVICE_BACK)) {
+            hub_focus(bp, DEVICE_BACK, None);
+        }
+        return rows;
+    };
+    pad_test::ProbeAddress::reconcile(ctx, &snapshot.controllers);
+    let pad = &snapshot.controllers[index];
+    let cfg = client::controller_settings();
+    rows.extend(pad_details::steam_device_summary(pad, &cfg.families));
+    if pad.has_rumble && cfg.calibration.rumble_enabled {
+        let address = pad_test::ProbeAddress::from(pad);
+        let label = address.annotate(ctx, t!("Test a short vibration pulse").into());
+        rows.push(panel_button("ctrl-w13-device-pulse", icons::CONTROLLER, &label,
+            act(move |_, _, ctx| { address.request(ctx); })));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(result) = client::pads::diagnostic_pulse_feedback(&pad.id) {
+            use client::pads::haptics::PulseFeedback;
+            rows.push(Row::Info {
+                label: t!("Vibration test").into(),
+                value: match result {
+                    PulseFeedback::Requested => t!("Pulse requested"),
+                    PulseFeedback::DriverAccepted => t!("Driver accepted the pulse; confirm vibration by touch."),
+                    PulseFeedback::NotDelivered => t!("Pulse not delivered"),
+                }.into(),
+            });
+        }
+    } else {
+        rows.push(Row::Info {
+            label: t!("Vibration test").into(),
+            value: if pad.has_rumble { t!("Game rumble is disabled") }
+                else { pad_test::ProbeReceipt::NoEndpoint.label() }.into(),
+        });
+    }
+    rows.push(controller_toggle("ctrl-rumble", t!("Game rumble"), cfg.calibration.rumble_enabled,
+        |c| &mut c.calibration.rumble_enabled));
+    rows.push(pad_details::rumble_intensity_row());
+    rows.push(panel_button(DEVICE_CALIBRATION, icons::CONTROLLER, controller_calibration_title(),
+        act(|bp, _, _| { open_device_calibration(bp); })));
+    rows
 }
 
 pub(super) fn controller_change(change: impl FnOnce(&mut client::ControllerSettings) + 'static) -> Act {
@@ -586,14 +703,11 @@ pub(super) fn steam_controller_inventory_first(mut rows: Vec<Row>, calibration: 
             matches!(r, Row::Choice { key, .. } if key == "ctrl-shortcuts" || key == "ctrl-hints"))
     {
         let refresh = rows.remove(1);
-        // gap18 keeps rows before Refresh on the actual inventory; append the
-        // four mappings after device rows without replacing either curve row.
+        // Before Refresh are inventory devices and its native entry actions.
+        // Functional tuning (including paddle mappings) belongs behind Advanced.
         let tail = rows.split_off(first_global - 1);
-        let (paddles, rest): (Vec<_>, Vec<_>) = tail.into_iter().partition(|r|
-            matches!(r, Row::Choice { key, .. } if key.starts_with("ctrl-paddle-")));
-        rows.extend(paddles);
         rows.extend([refresh, calibration]);
-        rows.extend(rest);
+        rows.extend(tail);
     } else {
         rows.insert(0, calibration);
     }
@@ -654,15 +768,18 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
     let mut out = Vec::new();
     match panel {
         ControllerPanel::Tests => {
-            let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
-            let rows = controller_calibration_rows(bp, &devices);
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let rows = {
-                let mut rows = rows;
-                rows.extend(odin_diagnostic_rows(bp, &devices, ctx));
-                rows
-            };
-            return rows;
+            let mut devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
+            let selected = bp.settings.controller_calibration_parent.as_mut()
+                .and_then(|parent| parent.return_hub.as_mut())
+                .and_then(|hub| hub.device.as_mut());
+            if let Some(device) = selected {
+                let index = device.observe(&devices.controllers);
+                // Keep the snapshot's real selected instance; the existing
+                // TestRequest revalidates its full live address at activation.
+                devices.controllers = index.map(|i| vec![devices.controllers[i].clone()])
+                    .unwrap_or_default();
+            }
+            return controller_calibration_rows(bp, &devices);
         }
         ControllerPanel::Guide(page) => {
             let card = page.card();
@@ -769,6 +886,10 @@ pub(super) fn close_controller_calibration(bp: &mut BigPicture) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     crate::bigpicture::odin::controller_target::diagnostics::finish(bp);
     let row = if let Some(hub) = parent.return_hub {
+        if hub.pane == HubPane::Details {
+            restore_device_card(bp, hub);
+            return true;
+        }
         bp.settings.controller_hub = Some(hub);
         controller_calibration_row_id(gap3::HUB_GUIDE)
     } else {
@@ -813,6 +934,7 @@ pub(super) fn hub_title(pane: HubPane) -> &'static str {
         HubPane::Layout => t!("Button layout"),
         HubPane::Quick => t!("Quick settings"),
         HubPane::Help => t!("Layout help"),
+        HubPane::Details => t!("Controller details"),
     }
 }
 
@@ -845,13 +967,13 @@ pub(super) fn open_hub(bp: &mut BigPicture) {
     }
     let root = hub_bookmark(bp);
     bp.settings.controller_hub = Some(ControllerHub { profile: HubProfile::default(),
-        pane: HubPane::Overview, template: Default::default(), root, overview: None });
+        pane: HubPane::Overview, template: Default::default(), root, overview: None, device: None });
     hub_focus(bp, HUB_BACK, None);
 }
 
 pub(super) fn enter_hub_pane(bp: &mut BigPicture, pane: HubPane) {
     if !matches!(bp.settings.controller_hub.as_ref().map(|h| h.pane), Some(HubPane::Overview))
-        || pane == HubPane::Overview { return; }
+        || matches!(pane, HubPane::Overview | HubPane::Details) { return; }
     let parent = hub_bookmark(bp);
     let hub = bp.settings.controller_hub.as_mut().expect("open overview");
     hub.overview = Some(parent);
@@ -863,7 +985,9 @@ pub(super) fn back_hub(bp: &mut BigPicture) -> bool {
     if !controller_calibration_scope(bp) || bp.settings.input_test.is_some() { return false; }
     let Some(mut hub) = bp.settings.controller_hub.take() else { return false };
     let pane = hub.pane;
-    if pane == HubPane::Overview {
+    if pane == HubPane::Details {
+        restore_device_card(bp, hub);
+    } else if pane == HubPane::Overview {
         hub_focus(bp, HUB_ENTRY, Some(hub.root));
     } else {
         let parent = hub.overview.take();
@@ -894,6 +1018,7 @@ pub(super) fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads
         } else { t!("Back to controller settings") };
     let mut rows = vec![hub_button(HUB_BACK, back_label, act(|bp, _, _| { back_hub(bp); }))];
     match pane {
+        HubPane::Details => unreachable!("device details use their live inventory renderer"),
         HubPane::Overview => {
             let profiles = [HubProfile::SteamOs, HubProfile::Xbox];
             let i = usize::from(profile == HubProfile::Xbox);
@@ -1019,6 +1144,63 @@ pub(super) fn controller_calibration_rows(bp: &BigPicture, snapshot: &client::De
 mod ui_w06_settings_controller {
     use super::*;
 
+    fn fixture_pad(id: &str) -> client::DetectedController {
+        client::DetectedController {
+            id: id.into(), name: "Twin".into(), backend: "SDL3",
+            family: client::ControllerFamily::Xbox, vendor_id: 0, product_id: 0,
+            connection: client::ConnectionKind::Wired, slot: None, battery_percent: None,
+            has_rumble: false, has_gyro: false, live: Default::default(),
+        }
+    }
+
+    fn fixture_page() -> BigPicture {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(CONTROLLER, 0.0);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        bp
+    }
+
+    #[test]
+    fn ui_w13_details_calibration_back_targets_instance_not_same_name_or_old_index() {
+        let mut bp = fixture_page();
+        let mut snapshot = client::DetectionSnapshot::default();
+        snapshot.controllers = vec![fixture_pad("twin-a"), fixture_pad("twin-b")];
+        let instance = pad_details::ControllerInstance::current(&snapshot.controllers, &snapshot.controllers[1]).unwrap();
+        let target = controller_calibration_row_id(&instance.row_key());
+        bp.settings.last_row_index = Some(1);
+        bp.settings.controller_cache = Some((Instant::now(), snapshot.clone()));
+        assert!(begin_device_details(&mut bp, instance, &snapshot));
+        apply_controller_calibration_transition(&mut bp);
+        assert_eq!(bp.focus.current, Some(controller_calibration_row_id(DEVICE_BACK)));
+        assert!(open_device_calibration(&mut bp));
+        assert_eq!(current_controller_panel(&bp), Some(ControllerPanel::Tests));
+        snapshot.controllers.swap(0, 1);
+        bp.settings.controller_cache = Some((Instant::now(), snapshot));
+        assert!(consume_active_settings_back(&mut bp));
+        apply_controller_calibration_transition(&mut bp);
+        assert!(bp.settings.controller_hub.is_none());
+        assert_eq!(current_controller_panel(&bp), None);
+        assert_eq!(bp.focus.current, Some(target));
+        assert_eq!(bp.settings.last_row_index, None);
+    }
+
+    #[test]
+    fn ui_w13_disappearing_controller_never_returns_focus_to_the_remaining_twin() {
+        let mut bp = fixture_page();
+        let mut snapshot = client::DetectionSnapshot::default();
+        snapshot.controllers = vec![fixture_pad("twin-a"), fixture_pad("twin-b")];
+        let instance = pad_details::ControllerInstance::current(&snapshot.controllers, &snapshot.controllers[1]).unwrap();
+        assert!(begin_device_details(&mut bp, instance, &snapshot));
+        snapshot.controllers.pop();
+        bp.settings.controller_cache = Some((Instant::now(), snapshot));
+        assert!(!open_device_calibration(&mut bp));
+        assert!(consume_active_settings_back(&mut bp));
+        apply_controller_calibration_transition(&mut bp);
+        assert_eq!(bp.focus.current, Some(controller_calibration_row_id(gap18_inventory::ADD)));
+    }
+
     #[test]
     fn connected_device_choice_does_not_start_advanced_settings() {
         let picker = |key| choice(key, "Selector", "", "1".into(), true, false,
@@ -1114,18 +1296,22 @@ mod qam_reorder_tests {
     use super::*;
 
     #[test]
-    fn reorder_choice_stays_in_the_steam_device_inventory() {
+    fn reorder_choice_is_retained_in_steam_advanced_not_the_device_inventory() {
         let picker = |key| choice(key, "P1", "", "P1".into(), true, false,
             menu_step(["P1", "P2"], Some(0), |_, _, _, _| {}));
-        let rows = vec![
-            Row::Info { label: "Controllers".into(), value: "2".into() },
-            controller_refresh_row(), picker("ctrl-order-pad-a"), picker("ctrl-shortcuts"), picker("ctrl-hints"),
-        ];
-        let ordered = steam_controller_inventory_first(rows,
-            hub_button("fixture-calibration", "", act(|_, _, _| {})));
-        let inventory = gap18_inventory::project(ordered, false);
-        assert!(inventory.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == "ctrl-order-pad-a")));
-        assert!(!inventory.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == "ctrl-hints")));
+        let grouped = |advanced| {
+            let rows = vec![
+                Row::Info { label: "Controllers".into(), value: "2".into() },
+                controller_refresh_row(), picker("ctrl-order-pad-a"), picker("ctrl-shortcuts"), picker("ctrl-hints"),
+            ];
+            gap18_inventory::project(steam_controller_inventory_first(rows,
+                hub_button("fixture-calibration", "", act(|_, _, _| {}))), advanced)
+        };
+        let has_order = |rows: &[Row]| rows.iter().any(|r|
+            matches!(r, Row::Choice { key, .. } if key == "ctrl-order-pad-a"));
+        assert!(!has_order(&grouped(false)));
+        assert!(has_order(&grouped(true)));
+        assert!(!grouped(false).iter().any(|r| matches!(r, Row::Choice { key, .. } if key == "ctrl-hints")));
     }
 
     #[test]
@@ -1168,7 +1354,7 @@ mod qam_reorder_tests {
                 pos("ctrl-paddle-1"), pos("ctrl-paddle-4"), pos("ctrl-reset"));
             assert!(curve < first && trigger < first && first + 3 == last && last < reset);
             let rows = settings_rows_for_skin(&bp, rows, steam);
-            let rows = if steam { gap18_inventory::project(rows, false) } else { rows };
+            let rows = if steam { gap18_inventory::project(rows, true) } else { rows };
             let keys: Vec<_> = rows.iter().filter_map(|r| match r {
                 Row::Choice { key, step, .. } if key.starts_with("ctrl-paddle-") => {
                     assert_eq!(step.menu.as_ref().unwrap().entries.len(), PaddleAction::ALL.len());

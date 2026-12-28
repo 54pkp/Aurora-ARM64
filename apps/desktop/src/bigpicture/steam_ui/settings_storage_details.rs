@@ -191,6 +191,109 @@ fn observed_detail(
     }, VolumeUsage::from_entry(entry, omitted)))
 }
 
+pub(super) fn entry_is_observed(entry: &StorageEntry) -> bool {
+    entry.breakdown.library == entry.path && entry.breakdown.free_space_bytes.is_some()
+}
+
+pub(super) fn volume_caption(label: &str, entry: &StorageEntry) -> String {
+    if !entry_is_observed(entry) {
+        return format!("{label} · {}", t!("Drive unavailable"));
+    }
+    let free = entry.breakdown.free_space_bytes.map(ui::bytes).unwrap_or_default();
+    let total = (entry.mount_summary.total_bytes > 0)
+        .then(|| ui::bytes(entry.mount_summary.total_bytes));
+    let free = t!("{free} free", free = free);
+    total.map_or_else(|| format!("{label} · {free}"), |total| format!("{label} · {free} / {total}"))
+}
+
+const USAGE_COLORS: [egui::Color32; 6] = [
+    egui::Color32::from_rgb(0x1a, 0x9f, 0xff),
+    egui::Color32::from_rgb(0xae, 0x6c, 0xc5),
+    egui::Color32::from_rgb(0x5b, 0x4c, 0xaa),
+    egui::Color32::from_rgb(0x3b, 0x8b, 0x61),
+    egui::Color32::from_rgb(0xff, 0xc9, 0x2f),
+    egui::Color32::from_rgb(0x3e, 0x46, 0x51),
+];
+
+fn usage_labels() -> [&'static str; 6] {
+    [t!("Games"), t!("Shader cache"), t!("Compatdata"), t!("Workshop"),
+        t!("Other"), t!("Free space")]
+}
+
+fn volume_segments(values: [Option<u64>; 6], total: u64) -> Vec<(f32, egui::Color32)> {
+    let sum = values.into_iter().flatten().try_fold(0, u64::checked_add);
+    if total == 0 || sum.is_none_or(|sum| sum > total) {
+        // No renormalization to a guessed denominator or arbitrary full bar.
+        return Vec::new();
+    }
+    // Use the actual volume total; missing categories are undrawn, not zero.
+    values.into_iter().zip(USAGE_COLORS).filter_map(|(bytes, tint)| {
+        Some(((bytes? as f64 / total as f64) as f32, tint))
+    }).collect()
+}
+
+pub(super) fn append_observed_rows(
+    out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
+    snapshot: VolumeSnapshot<'_>,
+    manage: fn(&mut super::BigPicture, &mut super::Frame, &egui::Context, Instant, &Path, model::AppId),
+) -> bool {
+    use super::{Row, act, choice, menu_step};
+    use storage_top_apps::RootOrder;
+
+    let path = selected.root();
+    let Some(entry) = (match &snapshot {
+        VolumeSnapshot::Ready { receipt, entries } => selected.resolve(Some(*receipt), entries, |e| e.path.as_path()).ok(),
+        _ => None,
+    }).filter(|entry| entry_is_observed(entry)) else {
+        out.push(Row::Info { label: path.display().to_string(), value: t!("Drive unavailable").into() });
+        return false;
+    };
+    let Ok((view, usage)) = observed_detail(selected, snapshot, |_| String::new()) else {
+        return false;
+    };
+    let description = usage_labels().into_iter().zip(usage.observed).map(|(label, size)| {
+        let size = size.map(ui::bytes).unwrap_or_else(|| t!("Unknown").into());
+        format!("{label} {size}")
+    }).collect::<Vec<_>>().join(" · ");
+    out.push(Row::StorageBar {
+        label: view.library, detail: description,
+        segments: volume_segments(usage.observed, entry.mount_summary.total_bytes),
+    });
+
+    let key = sort_id(path).with("root-order");
+    let order = ctx.data(|d| d.get_temp::<RootOrder>(key)).unwrap_or_default();
+    let count = view.games.len();
+    let title = format!("{} {count}", t!("Items"));
+    if count > 1 {
+        out.push(choice(entry_key(path) + "-sort", t!("Sort"), &title, order.label().into(),
+            order.index() == 0, order.index() + 1 == RootOrder::ALL.len(),
+            menu_step(RootOrder::ALL.map(RootOrder::label), Some(order.index()), move |_, _, ctx, change| {
+                let index = change.index(RootOrder::ALL.len(), order.index());
+                ctx.data_mut(|d| d.insert_temp(key, RootOrder::ALL[index]));
+                ctx.request_repaint();
+            })));
+    } else {
+        let value = if count > 0 { String::new() }
+            else if usage.omitted_copies > 0 { t!("Duplicate or unknown entries").into() }
+            else { t!("None found").into() };
+        out.push(Row::Info { label: title, value });
+    }
+    let mut games = view.games;
+    storage_top_apps::sort_volume_games(&mut games, order);
+    for game in games {
+        let root = path.to_owned();
+        let receipt = selected.receipt;
+        let id = game.app_id;
+        out.push(Row::Button {
+            key: format!("{}-game-{id}", entry_key(path)), icon: icons::DRIVES,
+            label: format!("{} · {}", game.name, ui::bytes(game.bytes)),
+            danger: false, checked: false,
+            act: act(move |bp, f, ctx| manage(bp, f, ctx, receipt, &root, id)),
+        });
+    }
+    true
+}
+
 fn storage_issue_label(issue: VolumeIssue) -> &'static str {
     match issue {
         VolumeIssue::Scanning => t!("Scanning…"),
@@ -328,10 +431,7 @@ fn draw_detail(
         paint::wrapped(&painter, pos2(left, header.top() + 16.0 * s + path_h), &view.summary,
             meta, SpPalette::FIELD_LABEL, width, 2);
         if let Some(usage) = usage {
-            for (label, bytes) in [
-                t!("Games"), t!("Shader cache"), t!("Compatdata"), t!("Workshop"),
-                t!("Other"), t!("Free space"),
-            ].into_iter().zip(usage.observed) {
+            for (label, bytes) in usage_labels().into_iter().zip(usage.observed) {
                 let rect = row(y, 43.0);
                 let value = bytes.map(|n| ui::bytes(n).to_string())
                     .unwrap_or_else(|| t!("Unknown").to_owned());
@@ -584,6 +684,18 @@ mod tests {
             selected.resolve(Some(receipt), &[removable.clone(), removable.clone()], root),
             Err(Unavailable::DuplicateRoot)
         );
+    }
+
+    #[test]
+    fn w13_segments_respect_actual_denominator_and_do_not_guess_unknown_space() {
+        let v = [Some(10), Some(4), None, Some(1), None, Some(20)];
+        let segments = volume_segments(v, 100);
+        assert_eq!(segments.len(), 4);
+        assert_eq!(segments[0], (0.1, USAGE_COLORS[0]));
+        assert_eq!(segments[3], (0.2, USAGE_COLORS[5]));
+        assert!((segments.iter().map(|(fraction, _)| fraction).sum::<f32>() - 0.35).abs() < 1e-5);
+        assert!(volume_segments(v, 20).is_empty());
+        assert!(volume_segments(v, 0).is_empty());
     }
 
     #[test]

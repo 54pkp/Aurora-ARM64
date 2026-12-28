@@ -1895,3 +1895,343 @@ Card #52
         assert!(set_card_profile("bluez_card.1", "a2dp;rm").is_err());
     }
 }
+/// Settings-only observations. Keep the QAM and scoped recording contracts
+/// separate: this path never starts a capture stream or consults recording grants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::bigpicture) struct SettingsAudioServer {
+    pub(in crate::bigpicture) cookie: u32,
+    pub(in crate::bigpicture) socket_device: u64,
+    pub(in crate::bigpicture) socket_inode: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::bigpicture) enum SettingsAudioKind {
+    Output,
+    Input,
+    Stream,
+    Card,
+}
+
+impl SettingsAudioKind {
+    pub(in crate::bigpicture) const fn inventory(self) -> &'static str {
+        match self {
+            Self::Output => "sinks",
+            Self::Input => "sources",
+            Self::Stream => "sink-inputs",
+            Self::Card => "cards",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::bigpicture) struct SettingsAudioTarget {
+    pub(in crate::bigpicture) server: SettingsAudioServer,
+    pub(in crate::bigpicture) kind: SettingsAudioKind,
+    pub(in crate::bigpicture) index: u32,
+    pub(in crate::bigpicture) serial: u64,
+    pub(in crate::bigpicture) name: String,
+}
+
+impl SettingsAudioTarget {
+    pub(in crate::bigpicture) fn menu_key(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut opaque = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut opaque);
+        format!("{:016x}", opaque.finish())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::bigpicture) struct SettingsAudioNode {
+    pub(in crate::bigpicture) target: SettingsAudioTarget,
+    pub(in crate::bigpicture) label: String,
+    pub(in crate::bigpicture) volume: Option<u8>,
+    pub(in crate::bigpicture) mute: Option<bool>,
+    pub(in crate::bigpicture) is_default: bool,
+    pub(in crate::bigpicture) active_profile: Option<String>,
+    pub(in crate::bigpicture) profiles: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::bigpicture) struct SettingsAudioSnapshot {
+    pub(in crate::bigpicture) server: SettingsAudioServer,
+    pub(in crate::bigpicture) nodes: Vec<SettingsAudioNode>,
+    // None is unobserved, not "there are no captures".
+    pub(in crate::bigpicture) captures_idle: Option<bool>,
+}
+
+impl SettingsAudioSnapshot {
+    pub(in crate::bigpicture) fn current(&self, kind: SettingsAudioKind) -> Option<&SettingsAudioNode> {
+        let mut rows = self.nodes.iter().filter(|row| row.target.kind == kind && row.is_default);
+        let first = rows.next()?;
+        rows.next().is_none().then_some(first)
+    }
+
+    fn matching(&self, target: &SettingsAudioTarget) -> Option<&SettingsAudioNode> {
+        if self.server != target.server {
+            return None;
+        }
+        let mut rows = self.nodes.iter().filter(|row| row.target.kind == target.kind
+            && (row.target.index == target.index || row.target.serial == target.serial));
+        let first = rows.next()?;
+        (&first.target == target && rows.next().is_none()).then_some(first)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(in crate::bigpicture) fn settings_audio_server_info(raw: &str) -> Option<(u32, Option<&str>, Option<&str>)> {
+    let unique = |label: &str| {
+        let mut values = raw.lines().filter_map(|line| line.strip_prefix(label)).map(str::trim);
+        let result = values.next().filter(|s| !s.is_empty())?;
+        values.next().is_none().then_some(result)
+    };
+    if !unique("Server Name:")?.contains("PipeWire") {
+        return None;
+    }
+    let cookie = unique("Cookie:")?.replace(':', "");
+    let cookie = u32::from_str_radix(&cookie, 16).ok().filter(|value| *value != 0)?;
+    Some((cookie, unique("Default Sink:"), unique("Default Source:")))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn settings_audio_serial(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok()).filter(|v| *v > 0)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(in crate::bigpicture) fn settings_audio_nodes(
+    raw: &str,
+    kind: SettingsAudioKind,
+    server: SettingsAudioServer,
+    default: Option<&str>,
+) -> Option<Vec<SettingsAudioNode>> {
+    let raw_limit = 4 * 1024 * 1024;
+    if raw.len() > raw_limit {
+        return None;
+    }
+    let values = serde_json::from_str::<Vec<serde_json::Value>>(raw).ok()?;
+    let mut result = Vec::new();
+    for row in values {
+        let props = row.get("properties").unwrap_or(&serde_json::Value::Null);
+        let name = row["name"].as_str().unwrap_or("");
+        let prop = |key: &str| props.get(key).and_then(serde_json::Value::as_str);
+        if kind == SettingsAudioKind::Input && (name.ends_with(".monitor")
+            || prop("device.class") == Some("monitor")
+            || prop("media.class") == Some("Audio/Sink")) {
+            continue;
+        }
+        let Some(index) = row["index"].as_u64().and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n != u32::MAX) else { continue; };
+        // Retain unknown rows for presentation. Serial zero will never authorize
+        // a write, including when the server exposes an app's name but no volume.
+        let serial = props.get("object.serial").and_then(settings_audio_serial).unwrap_or(0);
+        let label = [row["description"].as_str(), prop("application.name"), prop("media.name"),
+            prop("device.description"), row["name"].as_str()].into_iter().flatten()
+            .find(|text| !text.trim().is_empty()).unwrap_or("").chars()
+            .filter(|c| !c.is_control()).take(120).collect();
+        let volume = row["volume"].as_object().filter(|channels| !channels.is_empty())
+            .and_then(|channels| {
+                let values = channels.values().map(|entry| {
+                    entry["value_percent"].as_str()?.strip_suffix('%')?.trim().parse::<u16>().ok()
+                }).collect::<Option<Vec<_>>>()?;
+                values.into_iter().max().and_then(|value| u8::try_from(value).ok())
+            });
+        let mut profiles = Vec::new();
+        let profile_available = |v: &serde_json::Value| {
+            matches!(v["available"].as_str(), Some("yes" | "unknown"))
+                || v["available"].as_bool() == Some(true)
+        };
+        if let Some(entries) = row["profiles"].as_object() {
+            profiles.extend(entries.iter().filter(|(_, v)| profile_available(v))
+                .map(|(key, _)| key.clone()));
+        } else if let Some(entries) = row["profiles"].as_array() {
+            profiles.extend(entries.iter().filter(|v| profile_available(v))
+                .filter_map(|v| v["name"].as_str().map(str::to_owned)));
+        }
+        let active_profile = row["active_profile"].as_str()
+            .or_else(|| row["active_profile"]["name"].as_str()).map(str::to_owned);
+        result.push(SettingsAudioNode {
+            target: SettingsAudioTarget { server, kind, index, serial, name: name.to_owned() },
+            label, volume, mute: row["mute"].as_bool(),
+            is_default: !name.is_empty() && default == Some(name), active_profile, profiles,
+        });
+    }
+    Some(result)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum SettingsAudioEdit {
+    Gain { was: u8, to: u8, muted: bool },
+    // An already-muted input cannot be unmuted by this Settings surface.
+    Mute { was: bool, to: bool },
+    Route { previous: Option<SettingsAudioTarget> },
+    Profile { was: String, to: String },
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::bigpicture) struct SettingsAudioRequest {
+    pub(in crate::bigpicture) target: SettingsAudioTarget,
+    pub(in crate::bigpicture) edit: SettingsAudioEdit,
+}
+
+impl SettingsAudioRequest {
+    #[cfg(any(target_os = "linux", test))]
+    pub(in crate::bigpicture) fn command_if_fresh(&self, snapshot: &SettingsAudioSnapshot) -> Option<Vec<String>> {
+        use SettingsAudioEdit::*;
+        use SettingsAudioKind::*;
+        let row = snapshot.matching(&self.target)?;
+        if row.target.serial == 0 {
+            return None;
+        }
+        let index = row.target.index.to_string();
+        let checked_default = |kind| snapshot.current(kind).is_some_and(|current| current.target == self.target);
+        let args = match (&self.edit, self.target.kind) {
+            (Gain { was, to, muted }, kind @ (Output | Input | Stream))
+                if was != to && *to <= MAX_VOLUME_PCT && row.volume == Some(*was)
+                    && row.mute == Some(*muted) && (kind == Stream || checked_default(kind)) =>
+            {
+                let verb = match kind {
+                    Output => "set-sink-volume",
+                    Input => "set-source-volume",
+                    Stream => "set-sink-input-volume",
+                    Card => return None,
+                };
+                vec![verb.to_owned(), index, format!("{to}%")]
+            }
+            (Mute { was, to }, kind @ (Input | Stream))
+                if was != to && row.mute == Some(*was)
+                    && (kind == Stream || *to && checked_default(Input)) =>
+            {
+                let verb = if kind == Input { "set-source-mute" } else { "set-sink-input-mute" };
+                vec![verb.to_owned(), index, if *to { "1" } else { "0" }.to_owned()]
+            }
+            (Route { previous }, kind @ (Output | Input))
+                if previous.as_ref() == snapshot.current(kind).map(|row| &row.target)
+                    && !row.is_default && !row.target.name.is_empty()
+                    && (kind == Output || snapshot.captures_idle == Some(true)
+                        && (row.mute == Some(true) || (row.mute == Some(false)
+                            && snapshot.current(Input).and_then(|previous| previous.mute) == Some(false)))) =>
+            {
+                let verb = if kind == Input { "set-default-source" } else { "set-default-sink" };
+                // pactl's default-device commands accept an internal name, not an index.
+                // Verify that this peer supplied exactly one such name before using it.
+                if snapshot.nodes.iter().filter(|node| node.target.kind == kind
+                    && node.target.name == row.target.name).count() != 1
+                    || row.target.name.starts_with(['-', '@']) {
+                    return None;
+                }
+                vec![verb.to_owned(), row.target.name.clone()]
+            }
+            (Profile { was, to }, Card)
+                if was != to && row.active_profile.as_ref() == Some(was)
+                    && snapshot.captures_idle == Some(true)
+                    && row.profiles.contains(to) && !to.starts_with(['-', '@']) =>
+                vec!["set-card-profile".into(), index, to.clone()],
+            _ => return None,
+        };
+        Some(args)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(in crate::bigpicture) fn confirmed(&self, snapshot: &SettingsAudioSnapshot) -> bool {
+        let Some(row) = snapshot.matching(&self.target) else { return false; };
+        match &self.edit {
+            SettingsAudioEdit::Gain { to, muted, .. } => row.volume == Some(*to) && row.mute == Some(*muted)
+                && (self.target.kind == SettingsAudioKind::Stream || row.is_default),
+            SettingsAudioEdit::Mute { to, .. } => row.mute == Some(*to)
+                && (self.target.kind == SettingsAudioKind::Stream || row.is_default),
+            SettingsAudioEdit::Route { .. } => row.is_default
+                && snapshot.current(self.target.kind).is_some_and(|node| node.target == self.target),
+            SettingsAudioEdit::Profile { to, .. } => row.active_profile.as_ref() == Some(to),
+        }
+    }
+}
+
+#[cfg(test)]
+mod w13_settings_audio_receipts {
+    use super::*;
+
+    fn server(cookie: u32) -> SettingsAudioServer {
+        SettingsAudioServer { cookie, socket_device: 1, socket_inode: 34 }
+    }
+
+    fn capture(cookie: u32, serial: u64, volume: &str) -> SettingsAudioSnapshot {
+        let raw = format!(r#"[{{"index":44,"name":"same_input","description":"Same mic",
+            "mute":true,"volume":{{"mono":{{"value_percent":"{volume}"}}}},
+            "properties":{{"object.serial":"{serial}"}}}}]"#);
+        SettingsAudioSnapshot { server: server(cookie), nodes: settings_audio_nodes(
+            &raw, SettingsAudioKind::Input, server(cookie), Some("same_input"),
+        ).unwrap(), captures_idle: Some(true) }
+    }
+
+    #[test]
+    fn w13_audio_gain_rejects_recycled_index_and_server_or_mute_change() {
+        let start = capture(1, 83, "30%");
+        let target = start.nodes[0].target.clone();
+        let request = SettingsAudioRequest { target, edit: SettingsAudioEdit::Gain { was: 30, to: 55, muted: true } };
+        assert_eq!(request.command_if_fresh(&start).unwrap(), ["set-source-volume", "44", "55%"]);
+        assert!(request.command_if_fresh(&capture(2, 83, "30%")).is_none());
+        assert!(request.command_if_fresh(&capture(1, 84, "30%")).is_none());
+        assert!(request.command_if_fresh(&capture(1, 83, "unknown")).is_none());
+        assert!(!request.confirmed(&start));
+        let mut after = capture(1, 83, "55%");
+        assert!(request.confirmed(&after));
+        after.nodes[0].mute = Some(false);
+        assert!(!request.confirmed(&after));
+        assert!(request.command_if_fresh(&after).is_none());
+    }
+
+    #[test]
+    fn w13_audio_streams_keep_unknown_values_and_do_not_limit_inventory() {
+        let raw = (0..7).map(|n| format!(r#"{{"index":{n},"properties":{{"object.serial":"{}",
+            "application.name":"Same app"}},"mute":false}}"#, n + 50)).collect::<Vec<_>>().join(",");
+        let nodes = settings_audio_nodes(&format!("[{raw}]"), SettingsAudioKind::Stream, server(1), None).unwrap();
+        assert_eq!(nodes.len(), 7);
+        assert!(nodes.iter().all(|row| row.volume.is_none()));
+        assert_ne!(nodes[0].target.menu_key(), nodes[6].target.menu_key());
+    }
+
+    #[test]
+    fn w13_audio_input_routes_do_not_import_monitor_or_open_a_live_capture() {
+        let listed = r#"[
+          {"index":17,"name":"left","mute":true,"properties":{"object.serial":"91"}},
+          {"index":18,"name":"right","mute":true,"properties":{"object.serial":"92"}},
+          {"index":19,"name":"system.monitor","mute":false,"properties":{"object.serial":"93"}}
+        ]"#;
+        let peer = server(1);
+        let mut snap = SettingsAudioSnapshot {
+            server: peer, nodes: settings_audio_nodes(listed, SettingsAudioKind::Input, peer, Some("left")).unwrap(),
+            captures_idle: Some(true),
+        };
+        assert_eq!(snap.nodes.len(), 2);
+        let request = SettingsAudioRequest {
+            target: snap.nodes[1].target.clone(),
+            edit: SettingsAudioEdit::Route { previous: Some(snap.nodes[0].target.clone()) },
+        };
+        assert_eq!(request.command_if_fresh(&snap).unwrap(), ["set-default-source", "right"]);
+        snap.captures_idle = Some(false);
+        assert!(request.command_if_fresh(&snap).is_none());
+        snap.captures_idle = Some(true);
+        snap.nodes[1].mute = Some(false);
+        assert!(request.command_if_fresh(&snap).is_none());
+        let unmute = SettingsAudioRequest {
+            target: snap.nodes[0].target.clone(), edit: SettingsAudioEdit::Mute { was: true, to: false },
+        };
+        assert!(unmute.command_if_fresh(&snap).is_none());
+    }
+
+    #[test]
+    fn w13_audio_requires_real_pipewire_instance_and_unique_target() {
+        assert_eq!(settings_audio_server_info("Server Name: PulseAudio (on PipeWire 1.4.5)\nCookie: 0034:ab25\nDefault Sink: a"),
+            Some((0x0034ab25, Some("a"), None)));
+        assert!(settings_audio_server_info("Server Name: PulseAudio\nCookie: 0034:ab25").is_none());
+        assert!(settings_audio_server_info("Server Name: PipeWire\nCookie: 0034:ab25\nCookie: 1111:2222").is_none());
+        let mut snap = capture(1, 83, "30%");
+        let mut duplicate = snap.nodes[0].clone();
+        duplicate.target.serial = 84;
+        snap.nodes.push(duplicate);
+        let request = SettingsAudioRequest { target: snap.nodes[0].target.clone(),
+            edit: SettingsAudioEdit::Gain { was: 30, to: 31, muted: true } };
+        assert!(request.command_if_fresh(&snap).is_none());
+    }
+}

@@ -1946,6 +1946,10 @@ impl PropertiesDropdownKind {
         }
     }
 
+    fn requires_idle(self) -> bool {
+        !matches!(self, Self::Language)
+    }
+
     fn origin(self, app: AppId) -> Id {
         match self {
             Self::Language => Id::unique(("bp-manage-language", app)),
@@ -2539,10 +2543,72 @@ fn compat_picker_block(eligible: bool, busy: bool) -> Option<&'static str> {
     else if busy { Some(t!("Busy")) } else { None }
 }
 
+// The Steam-shaped sheet ends in the shared Cancel action, with three
+// policy entries ordered independently of the backend's persisted byte.
+const STEAM_INPUT_CHOICE_ORDER: [u8; 3] = [2, 0, 1];
+
+fn steam_input_choice_index(value: u8) -> Option<usize> {
+    STEAM_INPUT_CHOICE_ORDER.iter().position(|&choice| choice == value)
+}
+
+fn steam_input_choice_value(index: usize) -> Option<u8> {
+    STEAM_INPUT_CHOICE_ORDER.get(index).copied()
+}
+
+#[test]
+fn w13_properties_steam_input_sheet_has_real_policy_indices_and_cancel_never_writes() {
+    assert_eq!((0..3).map(steam_input_choice_value).collect::<Vec<_>>(), [Some(2), Some(0), Some(1)]);
+    for value in [0, 1, 2] {
+        assert_eq!(steam_input_choice_index(value).and_then(steam_input_choice_value), Some(value));
+    }
+    assert_eq!(steam_input_choice_value(3), None);
+    assert_eq!(steam_input_choice_index(255), None);
+}
+
 fn resolution_choices(current: Option<&str>) -> Vec<&str> {
     let mut choices = vec!["Default", "Native", "640x360", "800x450", "800x600", "960x540", "1024x576", "1280x720", "1280x800", "1600x900", "1920x1080", "2560x1440", "3840x2160"];
     if let Some(mode) = current && !choices.contains(&mode) { choices.push(mode); }
     choices
+}
+
+fn property_global_background_downloads(f: &mut Frame<'_>) -> Option<bool> {
+    let app = &mut *f.app;
+    let env = extensions::Env {
+        state: &app.state,
+        local: &app.local,
+        theme: &app.prefs.theme,
+        zoom: app.prefs.zoom,
+        client: &app.client,
+        actions: &mut *f.actions,
+    };
+    app.registry.with_ext::<crate::builtin::downloads::Downloads, _>("downloads", env, |d, _| {
+        d.tv_settings().while_playing
+    })
+}
+
+fn property_update_policy_label(
+    mode: u8, global: Option<bool>, enabled: &'static str, disabled: &'static str,
+    explicit: impl FnOnce(u8) -> &'static str,
+) -> (&'static str, Option<&'static str>) {
+    if mode != 0 {
+        return (explicit(mode), None);
+    }
+    let source = Some(t!("From the global Downloads settings"));
+    match global {
+        Some(true) => (enabled, source),
+        Some(false) => (disabled, source),
+        None => (t!("Use the global setting"), Some(t!("Global setting unavailable"))),
+    }
+}
+
+#[test]
+fn w13_properties_inherited_update_policy_reports_real_global_or_unknown() {
+    for (global, expected) in [(Some(true), "allow"), (Some(false), "pause")] {
+        assert_eq!(property_update_policy_label(0, global, "allow", "pause", |_| "override").0, expected);
+    }
+    assert_eq!(property_update_policy_label(0, None, "allow", "pause", |_| "override").0,
+        t!("Use the global setting"));
+    assert_eq!(property_update_policy_label(2, Some(true), "allow", "pause", |_| "override"), ("override", None));
 }
 
 /// Keep the selector checkmark and its displayed label consistent for old/corrupt records.
@@ -2596,6 +2662,67 @@ fn w11_odin_resolution_never_uses_launcher_mode_as_game_readback() {
         assert_eq!(resolution_hint(mode, true), Some(t!("Saved, not applied. Adjust in-game.")));
     }
     assert_eq!(resolution_hint("1280x720", false), Some(t!("Requires Gamescope at launch")));
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn property_resolution_readout(mode: &str, physical_mode: Option<(u32, u32)>) -> String {
+    match (mode, physical_mode) {
+        ("Default", Some((width, height))) if width > 0 && height > 0 => {
+            t!("Use global display setting ({width}×{height})", width = width, height = height)
+        }
+        _ => resolution_label(mode).to_owned(),
+    }
+}
+
+/// Probe only the verified live native output. A per-visit cache cannot claim
+/// this is a title render-buffer size, a saved cap, or a prior visit's mode.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn property_current_output_mode(
+    ctx: &egui::Context,
+    f: &Frame<'_>,
+    visit: Id,
+) -> Option<(u32, u32)> {
+    use std::time::{Duration, Instant};
+    type Measured = (Instant, (u32, u32));
+    type Sample = (Instant, Option<Measured>);
+    const REFRESH: Duration = Duration::from_secs(3);
+    const EXPIRES: Duration = Duration::from_secs(4);
+    let request = crate::odin_sway::feedback::Request::detect(f.app.demo)?;
+    let key = visit.with("current-output-mode");
+    let now = Instant::now();
+    let (start, value) = ctx.data_mut(|data| {
+        let previous = data.get_temp::<Sample>(key);
+        let visible = previous.and_then(|(_, sample)| sample)
+            .filter(|(measured, _)| now.saturating_duration_since(*measured) < EXPIRES);
+        if previous.is_some_and(|(requested, _)| now.saturating_duration_since(requested) < REFRESH) {
+            return (false, visible.map(|(_, mode)| mode));
+        }
+        data.insert_temp::<Sample>(key, (now, visible));
+        (true, visible.map(|(_, mode)| mode))
+    });
+    if start {
+        let ctx = ctx.clone();
+        let _ = f.app._rt.spawn(async move {
+            let mode = request.read_current_mode().await.map(|mode| (mode.width_px, mode.height_px));
+            ctx.data_mut(|data| {
+                if data.get_temp::<Sample>(key).is_some_and(|(at, _)| at == now) {
+                    data.insert_temp::<Sample>(key, (now, mode.map(|mode| (Instant::now(), mode))));
+                }
+            });
+            ctx.request_repaint();
+        });
+    }
+    ctx.request_repaint_after(REFRESH);
+    value
+}
+
+#[test]
+fn w13_properties_global_resolution_never_guesses_a_title_buffer_or_missing_output() {
+    assert_eq!(property_resolution_readout("Default", None), resolution_label("Default"));
+    assert_eq!(property_resolution_readout("Default", Some((0, 800))), resolution_label("Default"));
+    assert!(property_resolution_readout("Default", Some((1280, 800))).contains("1280×800"));
+    assert_eq!(property_resolution_readout("Native", Some((1280, 800))), resolution_label("Native"));
+    assert_eq!(property_resolution_readout("640x360", Some((1280, 800))), "640x360");
 }
 
 fn resolution_label(mode: &str) -> &str {
@@ -2938,7 +3065,7 @@ fn wide_version_row(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
 
 #[allow(clippy::too_many_arguments)]
 fn wide_update_selector(ui: &Ui, focus: &mut Focus, id: Id, clip: Rect, x: f32, y: f32, width: f32,
-    label: &str, help: Option<&str>, value: &str, form: WideBody) -> (bool, f32) {
+    label: &str, help: Option<&str>, value: &str, source: Option<&str>, form: WideBody) -> (bool, f32) {
     let s = form.unit;
     let (well_y, well_h, bottom) = form.selector(y, help.is_some());
     let card = Rect::from_min_max(pos2(x, y), pos2(x + width, bottom));
@@ -2966,8 +3093,14 @@ fn wide_update_selector(ui: &Ui, focus: &mut Focus, id: Id, clip: Rect, x: f32, 
     if hit.focused {
         focus.hide_ring();
     }
-    paint::line(&p, pos2(well.left() + 16.0 * s, well.center().y), Align2::LEFT_CENTER,
+    let (value_y, source_y) = form.selector_value_centers(well.center().y, source.is_some());
+    paint::line(&p, pos2(well.left() + 16.0 * s, value_y), Align2::LEFT_CENTER,
         value, w::font(SpTypography::FIELD_LABEL * s), well_ink, well.width() - 52.0 * s);
+    if let (Some(source), Some(source_y)) = (source, source_y) {
+        paint::line(&p, pos2(well.left() + 16.0 * s, source_y), Align2::LEFT_CENTER,
+            source, w::font(SpTypography::FIELD_DESC * s),
+            if hit.focused { well_ink } else { SpPalette::GREYNEUTRAL_11 }, well.width() - 52.0 * s);
+    }
     let tip = pos2(well.right() - 20.0 * s, well.center().y);
     p.add(egui::Shape::convex_polygon(vec![tip + vec2(-6.0*s,-3.0*s), tip + vec2(6.0*s,-3.0*s),
         tip + vec2(0.0,4.0*s)], well_ink, Stroke::NONE));
@@ -4161,6 +4294,7 @@ fn properties_column_move(
     match (focus.last_dir, focus.direction_source_id()) {
         (Some(Dir::Right), Some(id)) if tabs.iter().any(|tab| tab.id() == id) => {
             focus.redirect_direction(id);
+            focus.take_press();
             true
         }
         (Some(dir @ (Dir::Up | Dir::Down)), Some(id)) => {
@@ -4189,9 +4323,58 @@ fn properties_column_move(
             // key; do not let nearest() silently change the selected category.
             let target = if focus.direction_source_steppable(id) { id } else { active.id() };
             focus.redirect_direction(target);
+            if target == active.id() {
+                // Do not let a simultaneous A activate the returned rail or the
+                // outgoing field. A local stepper keeps its own row semantics.
+                focus.take_press();
+            }
             false
         }
         _ => false,
+    }
+}
+
+#[test]
+fn w13_properties_seven_tabs_enter_and_return_without_replaying_a() {
+    let tabs = visible_property_tabs(false, false);
+    let required = [
+        GamePropertiesTab::General, GamePropertiesTab::Compatibility, GamePropertiesTab::Updates,
+        GamePropertiesTab::InstalledFiles, GamePropertiesTab::Betas, GamePropertiesTab::Controller,
+        GamePropertiesTab::GameRecording,
+    ];
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+    let rail = Rect::from_min_size(pos2(15.0, 160.0), vec2(250.0, 60.0));
+    let body = Rect::from_min_size(pos2(350.0, 160.0), vec2(720.0, 60.0));
+    for tab in required {
+        assert!(tabs.contains(&tab));
+        let field = Id::new(("w13-actual-first-field", tab.id()));
+        let mut focus = Focus::default();
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let register = |ui: &Ui, focus: &mut Focus| {
+            let rail = focus.item(ui, tab.id(), rail, screen, Place::Bar);
+            let body = focus.item(ui, field, body, screen, Place::Page);
+            assert!(!rail.activated && !body.activated);
+        };
+        let _ = ctx.run_ui(input(), |ui| {
+            focus.begin(ui, None, false);
+            focus.current = Some(tab.id());
+            register(ui, &mut focus);
+        });
+        let _ = ctx.run_ui(input(), |ui| {
+            focus.begin(ui, Some(Dir::Right), true);
+            let enter = properties_column_move(&mut focus, tab, tabs, false);
+            assert!(enter);
+            focus.set_first_page_entry(enter);
+            register(ui, &mut focus);
+            assert_eq!(focus.current, Some(field));
+        });
+        let _ = ctx.run_ui(input(), |ui| {
+            focus.begin(ui, Some(Dir::Left), true);
+            assert!(!properties_column_move(&mut focus, tab, tabs, false));
+            register(ui, &mut focus);
+            assert_eq!(focus.current, Some(tab.id()));
+        });
     }
 }
 
@@ -4728,8 +4911,7 @@ fn draw_properties_inner(
     // A Properties chooser survives only its exact visible owner/app/visit/tab.
     let live_scope = live_properties_dropdown_scope(bp, ui, id, dropdown_owner, has_inline_confirm);
     if dropdown_session.is_some_and(|sheet| !sheet.current(live_scope, frame)
-        || (matches!(sheet.kind, PropertiesDropdownKind::Resolution | PropertiesDropdownKind::SteamInput)
-            && !language_write_ready))
+        || (sheet.kind.requires_idle() && (!language_write_ready || !has_manage_snapshot)))
     {
         retire_properties_dropdown(ui.ctx());
         dropdown_session = None;
@@ -4792,7 +4974,7 @@ fn draw_properties_inner(
             PropertiesDropdownKind::AutoUpdate => (
                 t!("Automatic updates"),
                 vec![
-                    manage::auto_update_label(0),
+                    t!("Use the global setting"),
                     manage::auto_update_label(1),
                     manage::auto_update_label(2),
                 ],
@@ -4805,16 +4987,16 @@ fn draw_properties_inner(
                     manage::background_dl_label(1),
                     manage::background_dl_label(2),
                 ],
-                usize::from(snap.background.min(2)),
+                usize::from(normalize_update_policy(snap.background)),
             ),
             PropertiesDropdownKind::SteamInput => (
                 t!("Steam Input"),
                 vec![
+                    t!("Disable Steam Input"),
                     t!("Use the default settings"),
                     t!("Enable Steam Input"),
-                    t!("Disable Steam Input"),
                 ],
-                usize::from(client::app_controller(id).min(2)),
+                steam_input_choice_index(client::app_controller(id)).unwrap_or(usize::MAX),
             ),
         };
         // Option IDs in the shared painter derive from title/index; bind
@@ -4911,15 +5093,33 @@ fn draw_properties_inner(
                         }
                     }
                     PropertiesDropdownKind::AutoUpdate => {
-                        with_library(f.app, f.actions, |lib, _| lib.set_game_auto_update(id, mode));
+                        if mode != snap.auto_update {
+                            with_library(f.app, f.actions, |lib, _| lib.set_game_auto_update(id, mode));
+                        }
                     }
                     PropertiesDropdownKind::BackgroundDownloads => {
-                        with_library(f.app, f.actions, |lib, _| {
-                            lib.set_game_background_downloads(id, mode)
-                        });
+                        if mode != snap.background {
+                            with_library(f.app, f.actions, |lib, _| {
+                                lib.set_game_background_downloads(id, mode)
+                            });
+                        }
                     }
                     PropertiesDropdownKind::SteamInput => {
-                        with_library(f.app, f.actions, |lib, _| lib.set_game_controller(id, mode));
+                        if let (Some(expected), Some(choice)) =
+                            (steam_input_choice_value(selected), steam_input_choice_value(idx))
+                            && !super::super::settings::game_input::commit_property_steam_input(
+                                expected, client::app_controller(id), choice, |value| {
+                                    with_library(f.app, f.actions, |lib, _| {
+                                        lib.set_game_controller(id, value);
+                                        (client::app_controller(id),
+                                         client::controller_settings().app_overrides.get(&id).copied().unwrap_or(0))
+                                    })
+                                },
+                            )
+                        {
+                            f.actions.push(extensions::Action::Toast(
+                                t!("Could not save controller settings.").to_owned()));
+                        }
                     }
                 }
                 dismiss = true;
@@ -4988,6 +5188,9 @@ fn draw_properties_inner(
 
     // Shoulder / trigger tab stepping when no inline confirmation or OSK launch edit is open.
     if !controller_handoff && !has_inline_confirm && bp.manage.launch.is_none() {
+        if f.lb || f.lt || f.rb || f.rt {
+            bp.focus.take_press();
+        }
         if f.lb || f.lt {
             bp.manage.property_tab = bp.manage.property_tab.step(&tabs, -1);
             bp.focus.current = Some(bp.manage.property_tab.id());
@@ -5232,9 +5435,18 @@ fn draw_properties_inner(
             if !f.app.demo && id != 0 {
                 let cfg = client::runtime_config::get(id);
                 let mode = cfg.resolution_override.as_deref().unwrap_or("Default");
-                let value = resolution_label(mode);
                 let direct = client::odin_sway_direct_resolution();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let physical_mode = (direct && steam_launcher && !f.app.demo && mode == "Default")
+                    .then(|| property_current_output_mode(
+                        ui.ctx(), f, Id::new((id, bp.page_focus_epoch, bp.page_since.to_bits())),
+                    ))
+                    .flatten();
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let physical_mode = None;
+                let value = property_resolution_readout(mode, physical_mode);
                 let hint = resolution_hint(mode, direct)
+                    .or_else(|| (direct && steam_launcher).then(|| t!("Press Y or F4 to learn more")))
                     .or_else(|| direct.then(|| t!("Adjust resolution in-game.")));
                 let resolution_id = Id::unique(("bp-manage-resolution", id));
                 if !compact && odin_body {
@@ -5250,23 +5462,35 @@ fn draw_properties_inner(
                 if compact {
                     form.text(ui, clip, Band::ResolutionTitle, t!("Maximum game resolution"), false, false);
                 }
+                let resolution_help = direct && steam_launcher
+                    && property_view_clear(bp, ui, id, has_inline_confirm)
+                    && resolution_block.is_none() && clip.intersects(resolution_rect)
+                    && bp.focus.current == Some(resolution_id) && !bp.focus.moved
+                    && bp.focus.last_dir.is_none() && !f.lb && !f.lt && !f.rb && !f.rt
+                    && (f.y || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F4)));
+                if resolution_help {
+                    bp.focus.take_press();
+                    f.actions.push(extensions::Action::Toast(t!(
+                        "Global display resolution describes the active physical output. To change the game's render resolution, use the game's own options."
+                    ).to_owned()));
+                }
                 let resolution_hit = if let Some(reason) = resolution_block {
                     let readback = format!("{value} · {reason}");
                     paint_locked_property(ui, &mut bp.focus, resolution_id, resolution_rect, clip,
                         t!("Maximum game resolution"), &readback, odin_body && !compact, s);
                     false
                 } else if compact {
-                    general_fold::resolution(ui, &mut bp.focus, resolution_id, resolution_rect, clip, (value, hint), unit)
+                    general_fold::resolution(ui, &mut bp.focus, resolution_id, resolution_rect, clip, (&value, hint), unit)
                 } else if odin_body {
                     paint_properties_card_dropdown(ui, &mut bp.focus, resolution_id,
-                        resolution_rect, clip, t!("Maximum game resolution"), hint, value, s)
+                        resolution_rect, clip, t!("Maximum game resolution"), hint, &value, s)
                 } else { primitives::sp_row_action(ui, &mut bp.focus, resolution_id,
-                    resolution_rect, clip, t!("Maximum game resolution"), hint, Some(value), false, s).activated };
+                    resolution_rect, clip, t!("Maximum game resolution"), hint, Some(&value), false, s).activated };
                 if resolution_block.is_none() {
                     record_qa_focus_label(resolution_id, resolution_rect, clip, bp.focus.current == Some(resolution_id),
                         t!("Maximum game resolution"));
                 }
-                if resolution_hit {
+                if resolution_hit && !resolution_help {
                     active_dropdown = Some(PropertiesDropdownKind::Resolution);
                     ui.ctx().request_repaint();
                 }
@@ -5287,8 +5511,12 @@ fn draw_properties_inner(
                 if internal_act {
                     // The setter updates only the saved panel preference. Never materialize
                     // a resolution override (or claim hardware changed) for global/default.
-                    match client::runtime_config::set_apply_resolution_to_internal(id, !cfg.apply_resolution_to_internal) {
+                    let wanted = !cfg.apply_resolution_to_internal;
+                    match client::runtime_config::set_apply_resolution_to_internal(id, wanted) {
                         Err(err) => f.actions.push(extensions::Action::Toast(t!("Display preference could not be saved: {err}", err = err.to_string()))),
+                        Ok(_) if client::runtime_config::get(id).apply_resolution_to_internal != wanted => {
+                            f.actions.push(extensions::Action::Toast(t!("Could not confirm the display preference.").to_owned()));
+                        }
                         Ok(_) if matches!(cfg.resolution_override.as_deref(), None | Some("Default")) => f.actions.push(extensions::Action::Toast(
                             t!("Display preference saved. The global resolution is unchanged.").to_owned())),
                         Ok(_) => {}
@@ -6037,17 +6265,56 @@ fn draw_properties_inner(
             }
         }
         GamePropertiesTab::Updates => {
+            let auto_mode = normalize_update_policy(snap.auto_update);
+            let background_mode = normalize_update_policy(snap.background);
+            let global_auto = if auto_mode == 0 && has_manage_snapshot {
+                let flags = f.app.shared_flags();
+                let enabled = flags.lock().unwrap_or_else(|e| e.into_inner()).auto_updates;
+                Some(enabled)
+            } else {
+                None
+            };
+            let global_background = if background_mode == 0 && has_manage_snapshot {
+                property_global_background_downloads(f)
+            } else {
+                None
+            };
+            let (auto_label, auto_source) = property_update_policy_label(
+                auto_mode, global_auto, t!("Automatic updates"), t!("Only update when I launch it"), manage::auto_update_label,
+            );
+            let (background_label, background_source) = property_update_policy_label(
+                background_mode, global_background, t!("Allow downloads while playing"),
+                t!("Pause background downloads while playing"), manage::background_dl_label,
+            );
             let auto_id = Id::unique(("bp-manage-auto-upd", id));
             let background_id = Id::unique(("bp-manage-bg-dl", id));
+            let policy_block = if !has_manage_snapshot || dropdown_owner.is_none() {
+                Some(t!("Unavailable"))
+            } else if !language_write_ready {
+                Some(t!("Busy"))
+            } else {
+                None
+            };
             bp.preferred = Some(auto_id);
-            if let Some(fields) = wide_fields {
+            if let Some(reason) = policy_block {
+                let height = if odin_body { card_detail_h } else { row_h };
+                for (target, title, actual) in [
+                    (auto_id, t!("Automatic updates"), auto_label),
+                    (background_id, t!("Background downloads"), background_label),
+                ] {
+                    let value = if has_manage_snapshot { format!("{actual} · {reason}") } else { reason.to_owned() };
+                    let r = Rect::from_min_size(pos2(left, y), vec2(width, height));
+                    paint_locked_property(ui, &mut bp.focus, target, r, clip, title, &value, odin_body, s);
+                    y += height + if odin_body { card_gap } else { 0.0 };
+                }
+                y += 12.0 * s;
+            } else if let Some(fields) = wide_fields {
                 let (auto, bottom) = wide_update_selector(ui, &mut bp.focus, auto_id, clip, left,
-                    fields.first(), width, t!("Automatic updates"), None,
-                    manage::auto_update_label(normalize_update_policy(snap.auto_update)), fields);
+                    fields.first(), width, t!("Automatic updates"), None, auto_label, auto_source, fields);
                 let help = t!("Download other updates while {name} is running?", name = &name);
                 let (bg, bottom) = wide_update_selector(ui, &mut bp.focus, background_id, clip, left,
                     bottom + 28.0 * fields.unit, width, t!("Background downloads"), Some(&help),
-                    manage::background_dl_label(snap.background), fields);
+                    background_label, background_source, fields);
                 if auto || bg {
                     active_dropdown = Some(if auto { PropertiesDropdownKind::AutoUpdate } else { PropertiesDropdownKind::BackgroundDownloads });
                     ui.ctx().request_repaint();
@@ -6057,8 +6324,7 @@ fn draw_properties_inner(
                 let auto_r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                 if paint_properties_card_dropdown(
                     ui, &mut bp.focus, auto_id, auto_r, clip,
-                    t!("Automatic updates"), None,
-                    manage::auto_update_label(normalize_update_policy(snap.auto_update)), s,
+                    t!("Automatic updates"), auto_source, auto_label, s,
                 ) {
                     active_dropdown = Some(PropertiesDropdownKind::AutoUpdate);
                     ui.ctx().request_repaint();
@@ -6068,8 +6334,7 @@ fn draw_properties_inner(
                 let bg_r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                 if paint_properties_card_dropdown(
                     ui, &mut bp.focus, background_id, bg_r, clip,
-                    t!("Background downloads"), None,
-                    manage::background_dl_label(snap.background), s,
+                    t!("Background downloads"), background_source, background_label, s,
                 ) {
                     active_dropdown = Some(PropertiesDropdownKind::BackgroundDownloads);
                     ui.ctx().request_repaint();
@@ -6087,8 +6352,8 @@ fn draw_properties_inner(
                     Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
                     clip,
                     t!("Automatic updates"),
-                    None,
-                    Some(manage::auto_update_label(normalize_update_policy(snap.auto_update))),
+                    auto_source,
+                    Some(auto_label),
                     false,
                     s,
                 )
@@ -6106,8 +6371,8 @@ fn draw_properties_inner(
                     Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
                     clip,
                     t!("Background downloads"),
-                    None,
-                    Some(manage::background_dl_label(snap.background)),
+                    background_source,
+                    Some(background_label),
                     false,
                     s,
                 )
@@ -6119,987 +6384,45 @@ fn draw_properties_inner(
                 y += row_h;
             }
 
-            let build_summary = if bp.manage.installed_build.0 != 0 {
-                format!(
-                    "{} · {} #{}",
-                    bp.manage.installed_build.1,
-                    t!("build"),
-                    bp.manage.installed_build.0
-                )
-            } else {
-                t!("Not installed").to_owned()
-            };
-            if odin_body {
-                // Official tb1d2.properties.updates.layout.json Nodes 62-64:
-                // quiet 14px #b8bcbf metadata lines below the two selector cards.
-                let meta_p = ui.painter().with_clip_rect(clip);
-                let meta_font = w::font(SpTypography::ACTIVITY_META * s);
-                let line_h = 24.0 * s;
-                paint::line(
-                    &meta_p, pos2(left, y + line_h * 0.5), Align2::LEFT_CENTER,
-                    &format!("App ID: {id}"), meta_font.clone(), SpPalette::GREYNEUTRAL_12, width,
-                );
-                y += line_h;
-                paint::line(
-                    &meta_p, pos2(left, y + line_h * 0.5), Align2::LEFT_CENTER,
-                    &format!("{}: {build_summary}", t!("Current installation")),
-                    meta_font, SpPalette::GREYNEUTRAL_12, width,
-                );
-                y += line_h;
-            } else {
-                primitives::sp_row_info(
-                    ui.painter(),
-                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                    t!("Current installation"),
-                    &build_summary,
-                    s,
-                );
-                y += row_h;
-            }
-        }
-        GamePropertiesTab::InstalledFiles => {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if manage::progress_show(bp, ui, f, id, &mut y, width) {
-                f.view = orig_view;
-                f.pad = orig_pad;
-                f.s = orig_s;
-                return (y - top).max(orig_view.height());
-            }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if manage::retry_show(
-                bp,
-                ui,
-                f,
-                id,
-                snap.verify_report.is_some_and(|(_, _, healthy)| !healthy),
-                op_busy,
-                &mut y,
-                width,
-            ) {
-                f.view = orig_view;
-                f.pad = orig_pad;
-                f.s = orig_s;
-                return (y - top).max(orig_view.height());
-            }
-
-            if let Some(g) = installed.as_ref() {
-                let loc = g.install_dir.display().to_string();
-                let size_str = ui::bytes(g.size_on_disk);
+            // Both fields correspond to the exact selected install, not the
+            // public branch catalog, another copy or the wall-clock now.
+            let build_id = installed.as_ref().and_then(|_| {
+                (bp.manage.app_id == Some(id) && bp.manage.installed_build.0 > 0)
+                    .then_some(bp.manage.installed_build.0)
+            });
+            let last_update = installed.as_ref().and_then(|g| g.last_updated).filter(|&time| time > 0);
+            let install_missing = if installed.is_some() { t!("Unavailable") } else { t!("Not installed") };
+            let app_id = id.to_string();
+            let build = build_id.map(|build| build.to_string());
+            let updated = last_update.map(|time| format!("{} UTC", ui::date_time(time)));
+            let rows = [
+                (t!("App ID"), app_id.as_str()),
+                (t!("Build ID"), build.as_deref().unwrap_or(install_missing)),
+                (t!("Installed content updated"), updated.as_deref().unwrap_or(install_missing)),
+            ];
+            for (label, value) in rows {
                 if odin_body {
-                    // Official tb1d2.properties.localfiles.layout.json Nodes 48-49:
-                    // inline 14px #8b929a size label + #1a9fff blue size value above 64px cards.
-                    let info_p = ui.painter().with_clip_rect(clip);
-                    let lbl = format!("{}: ", t!("Size on disk"));
-                    let lbl_font = w::font(SpTypography::ACTIVITY_META * s);
-                    let lbl_w = paint::text_width(&info_p, &lbl, lbl_font.clone());
-                    let summary_h = 22.0 * s;
-                    paint::line(&info_p, pos2(left, y + summary_h * 0.5), Align2::LEFT_CENTER,
-                        &lbl, lbl_font, SpPalette::GREYNEUTRAL_11, width * 0.5);
-                    paint::line(&info_p, pos2(left + lbl_w + 4.0 * s, y + summary_h * 0.5), Align2::LEFT_CENTER,
-                        &size_str, w::font_medium(SpTypography::ACTIVITY_META * s), SpPalette::BLUE_8,
-                        (width - lbl_w - 4.0 * s).max(1.0));
-                    y += summary_h + 2.0 * s;
-                    paint::line(&info_p, pos2(left, y + 18.0 * s * 0.5), Align2::LEFT_CENTER,
-                        &loc, w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_11, width);
-                    y += 18.0 * s + 12.0 * s;
+                    let meta_p = ui.painter().with_clip_rect(clip);
+                    let form = wide_fields.unwrap_or(odin_metrics);
+                    let line_h = form.update_metadata_pitch();
+                    paint::line(
+                        &meta_p, pos2(left, y + line_h * 0.5), Align2::LEFT_CENTER,
+                        &format!("{label}: {value}"), w::font(SpTypography::ACTIVITY_META * form.unit),
+                        SpPalette::GREYNEUTRAL_12, width,
+                    );
+                    y += line_h;
                 } else {
                     primitives::sp_row_info(
-                        ui.painter(),
-                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                        t!("Size on disk"),
-                        &size_str,
-                        s,
+                        ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                        label, value, s,
                     );
                     y += row_h;
-
-                    primitives::sp_row_info(
-                        ui.painter(),
-                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                        t!("Location"),
-                        &loc,
-                        s,
-                    );
-                    y += row_h;
-                }
-
-                if let Some((ok, total, _healthy)) = snap.verify_report {
-                    let msg = t!("Last check: {ok} of {total} files OK", ok = ok, total = total);
-                    let checked_row = Rect::from_min_size(pos2(left, y), vec2(width, if odin_body { card_single_h } else { row_h }));
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    let check_ink = snap.qa_verify_seq.and_then(|seq| qa_tool_properties::Cursor::start(ui, id, true).map(|cursor| (seq, cursor)));
-                    if odin_body {
-                        paint_properties_card_info(
-                            ui, checked_row, clip, t!("Verify integrity of game files"), &msg, s,
-                        );
-                        y += card_single_h + card_gap;
-                    } else {
-                        primitives::sp_row_info(
-                            ui.painter(),
-                            checked_row,
-                            t!("Verify integrity of game files"),
-                            &msg,
-                            s,
-                        );
-                        y += row_h;
-                    }
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if let Some((seq,cursor)) = check_ink {
-                        cursor.last_check(ui, (bp.page_focus_epoch, bp.page_since.to_bits()), seq, checked_row, clip, &msg);
-                    }
-                }
-
-                let browse_id = Id::unique(("bp-manage-browse", id));
-                bp.preferred = Some(browse_id);
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let tool_ink = qa_tool_properties::Cursor::start(ui, id, bp.focus.current == Some(browse_id));
-                let browse_act = if odin_body {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                    y += card_detail_h + card_gap;
-                    paint_properties_card_action(
-                        ui, &mut bp.focus, browse_id, r, clip,
-                        t!("Browse local files"), None, Some(t!("Browse")), false, s,
-                    )
-                } else {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                    y += row_h;
-                    primitives::sp_row_action(
-                        ui, &mut bp.focus, browse_id, r, clip,
-                        t!("Browse local files"), None, None, false, s,
-                    ).activated
-                };
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if let Some(start) = tool_ink && !browse_act && bp.focus.current == Some(browse_id)
-                    && let Some((rect, Place::Page)) = bp.focus.focused() {
-                    start.finish(ui, browse_id, rect, clip, qa_tool_properties::Action::Browse);
-                }
-                if browse_act {
-                    local::open_folder(&g.install_dir);
-                }
-
-                let verify_id = Id::unique(("bp-manage-verify", id));
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let tool_ink = qa_tool_properties::Cursor::start(ui, id, bp.focus.current == Some(verify_id));
-                let verify_locked = !has_manage_snapshot || !language_write_ready;
-                let verify_act = if verify_locked {
-                    let h = if odin_body { card_detail_h } else { row_h };
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
-                    y += h + if odin_body { card_gap } else { 0.0 };
-                    let reason = if !has_manage_snapshot { t!("Unavailable") } else { t!("Busy") };
-                    paint_locked_property(ui, &mut bp.focus, verify_id, r, clip,
-                        t!("Verify integrity of game files"), reason, odin_body, s);
-                    false
-                } else if odin_body {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                    y += card_detail_h + card_gap;
-                    paint_properties_card_action(
-                        ui, &mut bp.focus, verify_id, r, clip,
-                        t!("Verify integrity of game files"), None,
-                        Some(if op_busy { t!("Busy") } else { t!("Verify integrity of game files") }), false, s,
-                    )
-                } else {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                    y += row_h;
-                    primitives::sp_row_action(
-                        ui, &mut bp.focus, verify_id, r, clip,
-                        t!("Verify integrity of game files"), None,
-                        if op_busy { Some(t!("Busy")) } else { None }, false, s,
-                    ).activated
-                };
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if let Some(start) = tool_ink && !verify_act && bp.focus.current == Some(verify_id)
-                    && let Some((rect, Place::Page)) = bp.focus.focused() {
-                    start.finish(ui, verify_id, rect, clip, qa_tool_properties::Action::Verify);
-                }
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if has_manage_snapshot && g.app_id == id {
-                    drawn.verify = Some((clip, verify_locked, verify_act));
-                }
-                if verify_act {
-                    if op_busy {
-                        manage::notify_locked(bp, f, manage::busy_message());
-                    } else {
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        {
-                            let pass = (qa_tool_properties::enabled(id) && properties_owner.is_some()
-                                && has_manage_snapshot && active_tab == GamePropertiesTab::InstalledFiles
-                                && qa_tool_properties::clear(bp, ui) && property_view_clear(bp, ui, id, has_inline_confirm)
-                                && bp.focus.current == Some(verify_id) && !f.app.exiting && !f.app.demo
-                                && qa_tool_properties::selected(id,g,&f.app.local).is_some())
-                                .then(|| ui.ctx().cumulative_pass_nr());
-                            with_library(f.app, f.actions, |lib, cx| lib.verify_game_properties(cx, g, pass));
-                        }
-                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        with_library(f.app, f.actions, |lib, cx| lib.verify_game_quiet(cx, g));
-                    }
-                }
-
-                // Move install folder.
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if !secondary {
-                    manage::move_ui_show(bp, ui, f, g, op_busy, &mut y, left, width);
-                }
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                if !secondary && !bp.manage.move_targets.is_empty() {
-                    let targets = bp.manage.move_targets.clone();
-                    let labels = manage::move_drive_labels(targets.iter().map(|(path, _)| path.as_path()));
-                    let (move_h, move_gap) = manage::move_row_metrics(true, s);
-                    for ((dest, free), caption) in targets.into_iter().zip(labels) {
-                        let free_str = free
-                            .map(|b| t!("{free} free", free = ui::bytes(b)))
-                            .unwrap_or_else(|| "—".into());
-                        let label = t!("Move to {path}", path = caption);
-                        let status = if op_busy {
-                            t!("Busy").to_string()
-                        } else {
-                            free_str
-                        };
-                        let move_act = if odin_body {
-                            let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                            y += card_detail_h + card_gap;
-                            paint_properties_card_action(
-                                ui, &mut bp.focus, Id::unique(("bp-manage-move", id, &dest)),
-                                r, clip, &label, None, Some(&status), false, s,
-                            )
-                        } else {
-                            let r = Rect::from_min_size(pos2(left, y), vec2(width, move_h));
-                            y += move_h + move_gap;
-                            primitives::sp_row_action(
-                                ui, &mut bp.focus, Id::unique(("bp-manage-move", id, &dest)),
-                                r, clip, &label, None, Some(&status), false, s,
-                            ).activated
-                        };
-                        if move_act {
-                            if op_busy {
-                                manage::notify_locked(bp, f, manage::busy_message());
-                            } else {
-                                let running_apps: Vec<AppId> = f
-                                    .app
-                                    .state
-                                    .playing
-                                    .into_iter()
-                                    .chain(f.app.state.launching)
-                                    .collect();
-                                match local::storage_breakdown::preflight_move_game(
-                                    g,
-                                    &dest,
-                                    &running_apps,
-                                    None,
-                                ) {
-                                    Ok(_) => {
-                                        f.app.client.send(Command::MoveGame {
-                                            game: g.clone(),
-                                            dest_library: dest,
-                                        });
-                                        f.actions.push(extensions::Action::Toast(
-                                            t!("Moving game…").into(),
-                                        ));
-                                    }
-                                    Err(reason) => {
-                                        f.actions.push(extensions::Action::Toast(t!(
-                                            "Move preflight check failed: {reason}",
-                                            reason = reason
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Scoped cache & compatibility prefix cleanup (Cancel focused by default).
-                if !secondary {
-                    let cleanup_locked =
-                        op_busy || running || f.app.state.launching == Some(id);
-                    let shader_id = Id::unique(("bp-manage-clean-shader", id));
-                    let compat_id = Id::unique(("bp-manage-clean-compat", id));
-                    manage::apply_uninstall_focus(
-                        &mut pending_focus,
-                        shader_id,
-                        &mut bp.preferred,
-                        &mut bp.focus.current,
-                    );
-                    let shader_act = if odin_body {
-                        let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                        y += card_detail_h + card_gap;
-                        paint_properties_card_action(
-                            ui, &mut bp.focus, shader_id, r, clip,
-                            t!("Clear shader cache (this game only)"), None,
-                            Some(if cleanup_locked { t!("Busy") } else { t!("Clear") }), false, s,
-                        )
-                    } else {
-                        let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                        y += row_h;
-                        primitives::sp_row_action(
-                            ui, &mut bp.focus, shader_id, r, clip,
-                            t!("Clear shader cache (this game only)"), None,
-                            if cleanup_locked { Some(t!("Busy")) } else { None }, false, s,
-                        ).activated
-                    };
-                    if shader_act
-                    {
-                        if cleanup_locked {
-                            manage::notify_locked(
-                                bp,
-                                f,
-                                if running {
-                                    t!("Close the game first.")
-                                } else {
-                                    manage::busy_message()
-                                },
-                            );
-                        } else {
-                            match local::manage::plan_cleanup(
-                                g,
-                                local::manage::CleanupScope::ShaderCache,
-                            ) {
-                                Ok(plan) => {
-                                    bp.manage.cleanup_plan = Some(plan);
-                                    pending_focus =
-                                        Some(Id::unique(("bp-manage-clean-cancel", id)));
-                                    ui.ctx().request_repaint();
-                                }
-                                Err(e) => f.actions.push(extensions::Action::Toast(e)),
-                            }
-                        }
-                    }
-
-                    manage::apply_uninstall_focus(
-                        &mut pending_focus,
-                        compat_id,
-                        &mut bp.preferred,
-                        &mut bp.focus.current,
-                    );
-                    let compat_clean_act = if odin_body {
-                        let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                        y += card_detail_h + card_gap;
-                        paint_properties_card_action(
-                            ui, &mut bp.focus, compat_id, r, clip,
-                            t!("Clean compatibility prefix (preserves saves)"), None,
-                            Some(if cleanup_locked { t!("Busy") } else { t!("Clear") }), false, s,
-                        )
-                    } else {
-                        let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                        y += row_h;
-                        primitives::sp_row_action(
-                            ui, &mut bp.focus, compat_id, r, clip,
-                            t!("Clean compatibility prefix (preserves saves)"), None,
-                            if cleanup_locked { Some(t!("Busy")) } else { None }, false, s,
-                        ).activated
-                    };
-                    if compat_clean_act
-                    {
-                        if cleanup_locked {
-                            manage::notify_locked(
-                                bp,
-                                f,
-                                if running {
-                                    t!("Close the game first.")
-                                } else {
-                                    manage::busy_message()
-                                },
-                            );
-                        } else {
-                            match local::manage::plan_cleanup(
-                                g,
-                                local::manage::CleanupScope::CompatPrefix,
-                            ) {
-                                Ok(plan) => {
-                                    bp.manage.cleanup_plan = Some(plan);
-                                    pending_focus =
-                                        Some(Id::unique(("bp-manage-clean-cancel", id)));
-                                    ui.ctx().request_repaint();
-                                }
-                                Err(e) => f.actions.push(extensions::Action::Toast(e)),
-                            }
-                        }
-                    }
-
-                    if let Some(plan) =
-                        bp.manage.cleanup_plan.clone().filter(|p| p.app_id == id)
-                    {
-                        y += 10.0 * s;
-                        let title = match plan.scope {
-                            local::manage::CleanupScope::ShaderCache => {
-                                t!("Confirm shader cache cleanup")
-                            }
-                            local::manage::CleanupScope::CompatPrefix => {
-                                t!("Confirm compatibility prefix cleanup")
-                            }
-                        };
-                        let detail = if plan.targets.is_empty() {
-                            format!(
-                                "{title} · {}",
-                                t!("No cleanable files found in this scope.")
-                            )
-                        } else {
-                            format!(
-                                "{title} · {}: {} ({} {}) · {}",
-                                t!("Will free"),
-                                ui::bytes(plan.total_bytes),
-                                plan.total_files,
-                                t!("files"),
-                                t!("Cancel touches zero files. Never touches saves, shared runtimes, or other games.")
-                            )
-                        };
-                        let callout = Rect::from_min_size(pos2(left, y), vec2(width, 68.0 * s));
-                        primitives::sp_warning_callout(ui.painter(), callout, &detail, true, s);
-                        y = callout.bottom() + 10.0 * s;
-
-                        let cancel_id = Id::unique(("bp-manage-clean-cancel", id));
-                        bp.preferred = Some(cancel_id);
-                        manage::apply_uninstall_focus(
-                            &mut pending_focus,
-                            cancel_id,
-                            &mut bp.preferred,
-                            &mut bp.focus.current,
-                        );
-                        let btn_w = ((width - 12.0 * s) * 0.5).min(240.0 * s);
-                        let btn_h = paint::row_height(48.0, s);
-                        let cancel_rect = Rect::from_min_size(pos2(left, y), vec2(btn_w, btn_h));
-                        let confirm_rect = Rect::from_min_size(
-                            pos2(cancel_rect.right() + 12.0 * s, y),
-                            vec2(btn_w, btn_h),
-                        );
-                        let cancel_hit = primitives::sp_button(
-                            ui,
-                            &mut bp.focus,
-                            cancel_id,
-                            cancel_rect,
-                            clip,
-                            Some(icons::X),
-                            t!("Cancel"),
-                            SpButtonKind::Neutral,
-                            None,
-                            s,
-                        );
-                        let confirm_hit = primitives::sp_button(
-                            ui,
-                            &mut bp.focus,
-                            Id::unique(("bp-manage-clean-confirm", id)),
-                            confirm_rect,
-                            clip,
-                            Some(icons::TRASH),
-                            t!("Confirm cleanup"),
-                            if cleanup_locked || plan.targets.is_empty() {
-                                SpButtonKind::Neutral
-                            } else {
-                                SpButtonKind::Danger
-                            },
-                            None,
-                            s,
-                        );
-                        if cancel_hit.activated {
-                            bp.manage.cancel_inline_confirm(&mut bp.focus);
-                            pending_focus = Some(shader_id);
-                            ui.ctx().request_repaint();
-                        } else if confirm_hit.activated {
-                            if cleanup_locked {
-                                manage::notify_locked(
-                                    bp,
-                                    f,
-                                    if running {
-                                        t!("Close the game first.")
-                                    } else {
-                                        manage::busy_message()
-                                    },
-                                );
-                            } else if plan.targets.is_empty() {
-                                manage::notify_locked(
-                                    bp,
-                                    f,
-                                    t!("No cleanable files found in this scope."),
-                                );
-                            } else {
-                                match local::manage::execute_cleanup(&plan, true) {
-                                    Ok(report) => {
-                                        f.actions.push(extensions::Action::Toast(format!(
-                                            "{}: {}",
-                                            t!("Cleanup complete, freed"),
-                                            ui::bytes(report.freed_bytes)
-                                        )));
-                                    }
-                                    Err(e) => f.actions.push(extensions::Action::Toast(e)),
-                                }
-                                bp.manage.cleanup_plan = None;
-                                pending_focus = Some(shader_id);
-                            }
-                        }
-                        y = confirm_rect.bottom() + 14.0 * s;
-                    }
-
-                    // The launch row only opens the standard modal on the next draw.
-                    y += 10.0 * s;
-                    let cancel_id = Id::unique(("bp-manage-uninst-cancel", id));
-                    let uninst_id = Id::unique(("bp-manage-uninst", id));
-                    let uninstall_locked = op_busy || running || snap.uninstalling;
-                    manage::apply_uninstall_focus(
-                        &mut pending_focus,
-                        uninst_id,
-                        &mut bp.preferred,
-                        &mut bp.focus.current,
-                    );
-                    let label = if running {
-                        t!("Close the game first.")
-                    } else if snap.uninstalling {
-                        t!("Uninstalling…")
-                    } else {
-                        t!("Uninstall")
-                    };
-                    let uninst_act = if odin_body {
-                        let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                        y += card_detail_h + card_gap;
-                        paint_properties_card_action(
-                            ui, &mut bp.focus, uninst_id, r, clip,
-                            label, None, Some(label), true, s,
-                        )
-                    } else {
-                        let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                        y += row_h;
-                        primitives::sp_row_action(
-                            ui, &mut bp.focus, uninst_id, r, clip,
-                            label, None, None, true, s,
-                        ).activated
-                    };
-                    if uninst_act
-                    {
-                        if uninstall_locked {
-                            let msg = if running {
-                                t!("Close the game first.")
-                            } else if snap.uninstalling {
-                                t!("Uninstalling…")
-                            } else {
-                                manage::busy_message()
-                            };
-                            manage::notify_locked(bp, f, msg);
-                        } else {
-                            manage::remember_review_row(bp, f.app.state.steam_id, id, uninst_id);
-                            bp.manage.confirm_uninstall = true;
-                            pending_focus = Some(cancel_id);
-                            ui.ctx().request_repaint();
-                        }
-                    }
-                }
-            } else {
-                if odin_body {
-                    paint_properties_card_info(
-                        ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
-                        clip, t!("Installed Files"), t!("Not installed"), s,
-                    );
-                    y += card_single_h + 8.0 * s;
-                } else {
-                    primitives::sp_row_info(
-                        ui.painter(),
-                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                        t!("Installed Files"),
-                        t!("Not installed"),
-                        s,
-                    );
-                    y += row_h + 8.0 * s;
-                }
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if !op_busy && !launch_pending && manage::install_entry(bp, ui, f, id, &mut y, width) {
-                    f.view = orig_view;
-                    f.pad = orig_pad;
-                    f.s = orig_s;
-                    return (y - top).max(orig_view.height());
                 }
             }
         }
-        GamePropertiesTab::Betas => {
-            if wide_fields.is_none() && !odin_body {
-                let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
-                primitives::sp_section_header(ui.painter(), hdr, t!("Game Versions & Betas"), s);
-                y = hdr.bottom() + 4.0 * s;
-            }
-
-            if let Some(o) = &owned {
-                let installed_branch =
-                    crate::builtin::library::display_branch("", &bp.manage.installed_build.1);
-                let chosen =
-                    crate::builtin::library::display_branch(&snap.branch, installed_branch);
-                let mut public_branches = manage::version_rows(&o.branches, installed_branch, chosen);
-                sort_public_versions(&mut public_branches);
-                if public_branches.is_empty() {
-                    if odin_body {
-                        paint_properties_card_info(
-                            ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
-                            clip, t!("Versions & betas"), t!("None (default version)"), s,
-                        );
-                        y += card_single_h + card_gap;
-                    } else {
-                        primitives::sp_row_info(
-                            ui.painter(),
-                            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                            t!("Versions & betas"),
-                            t!("None (default version)"),
-                            s,
-                        );
-                        y += row_h;
-                    }
-                } else {
-                    let switch = (chosen != installed_branch)
-                        .then(|| {
-                            manage::switch_id(id, &bp.manage.installed_build, chosen, &public_branches)
-                        })
-                        .flatten();
-                    let installed_branch = installed_branch.to_owned();
-                    let chosen = chosen.to_owned();
-                    let mut picked = false;
-                    if let Some(fields) = wide_fields {
-                        wide_version_header(ui, clip, left, width, fields);
-                        y = fields.versions_start();
-                    }
-                    for (index, &branch) in public_branches.iter().enumerate() {
-                        let label = if branch.name == "public" {
-                            t!("None (default version)").to_string()
-                        } else if !branch.description.is_empty() {
-                            format!("{} · {}", branch.name, branch.description)
-                        } else {
-                            branch.name.clone()
-                        };
-                        let selected = chosen == branch.name;
-                        let status = if installed.is_some()
-                            && bp.manage.installed_build.0 != 0
-                            && branch.name == installed_branch
-                        {
-                            Some(t!("Installed"))
-                        } else if selected {
-                            Some(t!("Selected"))
-                        } else {
-                            None
-                        };
-                        let branch_id = Id::unique(("bp-manage-beta", id, &branch.name));
-                        let height = wide_fields.map_or(if odin_body { card_detail_h } else { row_h }, |fields| fields.version_height(index, hit_floor));
-                        let rect = Rect::from_min_size(pos2(left, y), vec2(width, height));
-                        let activated = if let Some(fields) = wide_fields {
-                            wide_version_row(ui, &mut bp.focus, branch_id, rect, clip, branch,
-                                status, selected, index, fields.unit)
-                        } else if odin_body {
-                            paint_properties_card_action(ui, &mut bp.focus, branch_id, rect,
-                                clip, &label, None, status, false, s)
-                        } else {
-                            primitives::sp_row_action(ui, &mut bp.focus, branch_id, rect,
-                                clip, &label, None, status, false, s).activated
-                        };
-                        if activated
-                            && !picked
-                            && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog))
-                        {
-                            picked = true;
-                            let target = branch.name.clone();
-                            with_library(f.app, f.actions, |lib, _| lib.set_game_branch(id, target));
-                        }
-                        y += height + if wide_fields.is_none() && odin_body { card_gap } else { 0.0 };
-                    }
-
-                    if let (Some(g), Some(switch)) = (&installed, switch) {
-                        let switch_btn_id = switch.with((&g.library, &g.install_dir));
-                        let preview_active = bp.manage.beta_preview.as_ref().is_some_and(|p| {
-                            p.app_id == id
-                                && p.to_branch == chosen
-                                && p.target_path == g.install_dir
-                        });
-                        let beta_label = if defer_copy {
-                            t!("Busy")
-                        } else if offline_apply {
-                            t!("Go online to apply changes")
-                        } else {
-                            t!("Switch now")
-                        };
-
-                        y += 10.0 * s;
-                        if preview_active {
-                            let preview = bp.manage.beta_preview.clone().unwrap();
-                            let detail = format!(
-                                "{} · {} (#{}) → {} (#{}) · {}: {} · {}",
-                                t!("Confirm branch switch (preview)"),
-                                preview.from_branch,
-                                preview.from_build,
-                                preview.to_branch,
-                                preview.to_build,
-                                t!("Target path"),
-                                preview.target_path.display(),
-                                t!("Cancel touches zero files. Switching branches never touches saves, shared runtimes, or other games.")
-                            );
-                            let callout = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
-                            primitives::sp_warning_callout(ui.painter(), callout, &detail, false, s);
-                            y = callout.bottom() + 10.0 * s;
-
-                            let cancel_id = Id::unique(("bp-manage-beta-cancel", id));
-                            bp.preferred = Some(cancel_id);
-                            manage::apply_uninstall_focus(
-                                &mut pending_focus,
-                                cancel_id,
-                                &mut bp.preferred,
-                                &mut bp.focus.current,
-                            );
-                            let btn_w = ((width - 12.0 * s) * 0.5).min(240.0 * s);
-                            let btn_h = paint::row_height(48.0, s);
-                            let cancel_rect = Rect::from_min_size(pos2(left, y), vec2(btn_w, btn_h));
-                            let confirm_rect = Rect::from_min_size(
-                                pos2(cancel_rect.right() + 12.0 * s, y),
-                                vec2(btn_w, btn_h),
-                            );
-                            let cancel_hit = primitives::sp_button(
-                                ui,
-                                &mut bp.focus,
-                                cancel_id,
-                                cancel_rect,
-                                clip,
-                                Some(icons::X),
-                                t!("Cancel"),
-                                SpButtonKind::Neutral,
-                                None,
-                                s,
-                            );
-                            let confirm_hit = primitives::sp_button(
-                                ui,
-                                &mut bp.focus,
-                                switch.with((&g.library, &g.install_dir, "confirm")),
-                                confirm_rect,
-                                clip,
-                                Some(icons::DOWNLOAD),
-                                beta_label,
-                                if defer_copy || offline_apply {
-                                    SpButtonKind::Neutral
-                                } else {
-                                    SpButtonKind::InstallBlue
-                                },
-                                None,
-                                s,
-                            );
-                            if cancel_hit.activated {
-                                bp.manage.cancel_inline_confirm(&mut bp.focus);
-                                pending_focus = Some(switch_btn_id);
-                                ui.ctx().request_repaint();
-                            } else if confirm_hit.activated {
-                                if defer_copy {
-                                    manage::notify_locked(bp, f, manage::busy_message());
-                                } else if offline_apply {
-                                    manage::notify_locked(bp, f, t!("Go online to apply changes"));
-                                } else if !picked
-                                    && (!client::STANDALONE_ARM
-                                        || (!bp.focus.moved && !bp.launch_dialog))
-                                {
-                                    bp.manage.beta_preview = None;
-                                    let lib_path = g.library.clone();
-                                    with_library(f.app, f.actions, |lib, cx| {
-                                        lib.apply_game_changes(cx, id, lib_path)
-                                    });
-                                }
-                            }
-                            y = confirm_rect.bottom() + 14.0 * s;
-                        } else {
-                            manage::apply_uninstall_focus(
-                                &mut pending_focus,
-                                switch_btn_id,
-                                &mut bp.preferred,
-                                &mut bp.focus.current,
-                            );
-                            let btn_rect = Rect::from_min_size(
-                                pos2(left, y),
-                                vec2(width.min(280.0 * s), paint::row_height(48.0, s)),
-                            );
-                            if primitives::sp_button(
-                                ui,
-                                &mut bp.focus,
-                                switch_btn_id,
-                                btn_rect,
-                                clip,
-                                Some(icons::DOWNLOAD),
-                                beta_label,
-                                if defer_copy || offline_apply {
-                                    SpButtonKind::Neutral
-                                } else {
-                                    SpButtonKind::InstallBlue
-                                },
-                                None,
-                                s,
-                            )
-                            .activated
-                            {
-                                if defer_copy {
-                                    manage::notify_locked(bp, f, manage::busy_message());
-                                } else if offline_apply {
-                                    manage::notify_locked(bp, f, t!("Go online to apply changes"));
-                                } else if !picked
-                                    && (!client::STANDALONE_ARM
-                                        || (!bp.focus.moved && !bp.launch_dialog))
-                                {
-                                    bp.manage.beta_preview = manage::build_beta_switch_preview(
-                                        id,
-                                        o,
-                                        &installed_branch,
-                                        bp.manage.installed_build.0,
-                                        &chosen,
-                                        g,
-                                        &bp.manage.installed_depots,
-                                    );
-                                    if bp.manage.beta_preview.is_some() {
-                                        pending_focus =
-                                            Some(Id::unique(("bp-manage-beta-cancel", id)));
-                                        ui.ctx().request_repaint();
-                                    }
-                                }
-                            }
-                            y = btn_rect.bottom() + 14.0 * s;
-                        }
-                    }
-                }
-            } else if odin_body {
-                paint_properties_card_info(
-                    ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
-                    clip, t!("Versions & betas"), t!("None (default version)"), s,
-                );
-                y += card_single_h + card_gap;
-            } else {
-                primitives::sp_row_info(
-                    ui.painter(),
-                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                    t!("Versions & betas"),
-                    t!("None (default version)"),
-                    s,
-                );
-                y += row_h;
-            }
-        }
-        GamePropertiesTab::Controller => {
-            if !odin_body {
-                let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
-                primitives::sp_section_header(ui.painter(), hdr, t!("Controller"), s);
-                y = hdr.bottom() + 4.0 * s;
-            }
-
-            let ctrl_label = match client::app_controller(id) {
-                1 => t!("Enable Steam Input"),
-                2 => t!("Disable Steam Input"),
-                _ => t!("Use the default settings"),
-            };
-            let steam_input_id = Id::unique(("bp-props-steam-input", id));
-            bp.preferred = Some(steam_input_id);
-            let controller_locked = !language_write_ready;
-            let steam_input_act = if controller_locked || dropdown_owner.is_none() {
-                let h = if odin_body { card_detail_h } else { row_h };
-                let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
-                y += h + if odin_body { card_gap } else { 0.0 };
-                let reason = if dropdown_owner.is_none() { t!("Unavailable") } else { t!("Busy") };
-                paint_locked_property(ui, &mut bp.focus, steam_input_id, r, clip, t!("Steam Input"), reason, odin_body, s);
-                false
-            } else if odin_body {
-                let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                y += card_detail_h + card_gap;
-                paint_properties_card_dropdown(
-                    ui, &mut bp.focus, steam_input_id, r, clip,
-                    t!("Steam Input"), None, ctrl_label, s,
-                )
-            } else {
-                let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                y += row_h;
-                primitives::sp_row_action(
-                    ui, &mut bp.focus, steam_input_id, r, clip,
-                    t!("Steam Input"), None, Some(ctrl_label), false, s,
-                ).activated
-            };
-            if steam_input_act {
-                active_dropdown = Some(PropertiesDropdownKind::SteamInput);
-                ui.ctx().request_repaint();
-            }
-
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !f.app.demo && id != 0 && f.app.state.steam_id != 0 && owned.as_ref().is_some_and(|a| !a.is_dlc()) {
-                use crate::bigpicture::settings::game_input;
-                use client::pads::emulation::FaceButtonLayout;
-                let busy = op_busy || running || launch_pending || f.app.state.launching == Some(id);
-                let target = game_input::virtual_target(id);
-                let target_value = game_input::virtual_target_row_value(id);
-                let gyro = game_input::target_capability_hint(target);
-                let target_act = if busy {
-                    let h = if odin_body { card_detail_h } else { row_h };
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
-                    y += h + if odin_body { card_gap } else { 0.0 };
-                    paint_locked_property(ui, &mut bp.focus, Id::unique(("properties-controller-target", id)),
-                        r, clip, t!("Virtual controller target"), t!("Busy"), odin_body, s);
-                    false
-                } else if odin_body {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                    y += card_detail_h + card_gap;
-                    paint_properties_card_dropdown(
-                        ui, &mut bp.focus, Id::unique(("properties-controller-target", id)), r, clip,
-                        t!("Virtual controller target"), Some(gyro), &target_value, s,
-                    )
-                } else {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                    y += row_h;
-                    primitives::sp_row_action(ui, &mut bp.focus, Id::unique(("properties-controller-target", id)),
-                        r, clip, t!("Virtual controller target"),
-                        Some(gyro), Some(&target_value), false, s).activated
-                };
-                if target_act && !busy {
-                    let before = game_input::per_game_virtual_target_override(id);
-                    if game_input::cycle_virtual_target_with_global(id,1) == before {
-                        f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));
-                    }
-                    ui.ctx().request_repaint();
-                }
-                let face = game_input::virtual_face_layout(id);
-                let override_face = client::device_emulation::effective_policy(id).face_layout.is_some();
-                let face_act = if busy {
-                    let h = if odin_body { card_detail_h } else { row_h };
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
-                    y += h + if odin_body { card_gap } else { 0.0 };
-                    paint_locked_property(ui, &mut bp.focus, Id::unique(("properties-controller-face", id)),
-                        r, clip, t!("Controller button labels"), t!("Busy"), odin_body, s);
-                    false
-                } else if odin_body {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                    y += card_detail_h + card_gap;
-                    paint_properties_card_dropdown(
-                        ui, &mut bp.focus, Id::unique(("properties-controller-face", id)), r, clip,
-                        t!("Controller button labels"),
-                        override_face.then(|| t!("Overridden in Compatibility")),
-                        game_input::effective_game_face_label(id), s,
-                    )
-                } else {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                    y += row_h;
-                    primitives::sp_row_action(ui, &mut bp.focus, Id::unique(("properties-controller-face", id)),
-                        r, clip, t!("Controller button labels"),
-                        override_face.then(|| t!("Overridden in Compatibility")), Some(game_input::effective_game_face_label(id)), false, s).activated
-                };
-                if face_act && !busy {
-                    if override_face {
-                        bp.manage.property_tab = GamePropertiesTab::Compatibility;
-                        ui.ctx().request_repaint();
-                    } else {
-                        let next = match face { FaceButtonLayout::XboxABXY => FaceButtonLayout::NintendoABXY,
-                            FaceButtonLayout::NintendoABXY => FaceButtonLayout::XboxABXY };
-                        if !game_input::set_virtual_face_layout(id,next) {
-                            f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));
-                        }
-                        ui.ctx().request_repaint();
-                    }
-                }
-            }
-
-            let ctrl_settings_act = if odin_body {
-                let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                y += card_detail_h + card_gap;
-                paint_properties_card_action(
-                    ui, &mut bp.focus, Id::unique(("bp-manage-controller", id)), r, clip,
-                    t!("Controller settings"), None, Some(t!("Open")), false, s,
-                )
-            } else {
-                let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                y += row_h;
-                primitives::sp_row_action(
-                    ui, &mut bp.focus, Id::unique(("bp-manage-controller", id)), r, clip,
-                    t!("Controller settings"), None, None, false, s,
-                ).activated
-            };
-            if ctrl_settings_act {
-                bp.open(Page::Controller(id), f.now);
-            }
-        }
+        GamePropertiesTab::InstalledFiles => include!("properties_installed.rs"),
+        GamePropertiesTab::Betas => include!("properties_betas.rs"),
+        GamePropertiesTab::Controller => include!("properties_controller.rs"),
         GamePropertiesTab::Dlc => {
             let dlcs = f
                 .app
@@ -7411,91 +6734,7 @@ fn draw_properties_inner(
                 );
             }
         }
-        GamePropertiesTab::GameRecording => {
-            use super::super::system::recording::{RecordingManager, RecordingMode};
-            let (mode, state) = {
-                let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-                (manager.config().mode, manager.state())
-            };
-            // Configuration is global. A recording of another (or unknown)
-            // game is not evidence that this app is being captured.
-            let mode_label = match mode {
-                RecordingMode::Off => t!("Off"),
-                RecordingMode::Manual => t!("Manual"),
-                RecordingMode::Background => t!("Background"),
-            };
-            if !odin_body {
-                let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
-                primitives::sp_section_header(ui.painter(), hdr, t!("Game Recording"), s);
-                y = hdr.bottom() + 4.0 * s;
-            }
-            if let Some(status) = recording_status_for_app(&state, id) {
-                if odin_body {
-                    paint_properties_card_info(
-                        ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
-                        clip, t!("Game Recording"), status, s,
-                    );
-                    y += card_single_h + card_gap;
-                } else {
-                    primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                        t!("Game Recording"), status, s);
-                    y += row_h;
-                }
-            }
-            let settings_id = Id::unique(("bp-game-recording-settings", id));
-            bp.preferred = Some(settings_id);
-            let rec_act = if odin_body {
-                let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                y += card_detail_h + card_gap;
-                paint_properties_card_action(
-                    ui, &mut bp.focus, settings_id, r, clip,
-                    t!("Game Recording settings"), Some(t!("Global settings")), Some(mode_label), false, s,
-                )
-            } else {
-                let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                y += row_h;
-                primitives::sp_row_action(
-                    ui, &mut bp.focus, settings_id, r, clip,
-                    t!("Game Recording settings"), Some(t!("Global settings")), Some(mode_label), false, s,
-                ).activated
-            };
-            if rec_act {
-                bp.open_settings_at(super::super::settings::GAME_RECORDING, f.now);
-            }
-            if odin_body {
-                paint_properties_card_info(
-                    ui, Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h)),
-                    clip, t!("Capture settings"),
-                    t!("Aurora on this device, not Steam cloud settings"), s,
-                );
-                y += card_detail_h + card_gap;
-            } else {
-                primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                    t!("Capture settings"),
-                    t!("Aurora on this device, not Steam cloud settings"), s);
-                y += row_h;
-            }
-            #[cfg(target_os = "linux")]
-            if property_link_policy::available(f.app.demo, f.app.state.steam_id, id, f.app.state.online()).0 {
-                let media_act = if odin_body {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                    y += card_detail_h + card_gap;
-                    paint_properties_card_action(
-                        ui, &mut bp.focus, Id::unique(("bp-game-recording-media", id)), r, clip,
-                        t!("Screenshots and game clips"), None, Some(t!("Open")), false, s,
-                    )
-                } else {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                    y += row_h;
-                    primitives::sp_row_action(ui, &mut bp.focus, Id::unique(("bp-game-recording-media", id)),
-                        r, clip, t!("Screenshots and game clips"), None, None, false, s,
-                    ).activated
-                };
-                if media_act {
-                    bp.open(Page::Media(id), f.now);
-                }
-            }
-        }
+        GamePropertiesTab::GameRecording => include!("properties_recording.rs"),
         GamePropertiesTab::Customization => {
             use crate::builtin::library::{
                 choose_custom_art, clear_custom_art, custom_art, game_art_capsule, game_art_hero, game_art_logo,
@@ -7697,6 +6936,9 @@ fn draw_properties_inner(
 
     let live_scope = live_properties_dropdown_scope(bp, ui, id, dropdown_owner, has_inline_confirm);
     let new_sheet = active_dropdown.and_then(|kind| {
+        if kind.requires_idle() && (!language_write_ready || !has_manage_snapshot) {
+            return None;
+        }
         PropertiesDropdownSession::new(live_scope?, kind, frame)
     });
     #[cfg(target_os = "linux")]
@@ -11057,7 +10299,7 @@ mod tests {
             focus.begin(ui, None, false);
             let _ = wide_update_selector(
                 ui, &mut focus, upd_id, screen, 438.0, form.first(), 1428.0,
-                "Background downloads", Some("Allow downloads while running?"), "Pause", form,
+                "Background downloads", Some("Allow downloads while running?"), "Pause", None, form,
             );
         });
         out.textures_delta.clear();

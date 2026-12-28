@@ -147,6 +147,7 @@ pub(crate) fn fill_telemetry_template(template: &str, args: &[(&str, String)]) -
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum UpdateChannel {
     #[default]
+    Unknown,
     Stable,
     Beta,
     Preview,
@@ -166,6 +167,7 @@ impl UpdateChannel {
     /// Catalog label for the explicitly requested UI language.
     pub(crate) const fn label(self, locale: DisplayLocale) -> &'static str {
         match self {
+            Self::Unknown => const_label!(locale.lang(), t!("Unknown")),
             Self::Stable => const_label!(locale.lang(), t!("Stable")),
             Self::Beta => const_label!(locale.lang(), t!("Beta")),
             Self::Preview => const_label!(locale.lang(), t!("Preview|update channel")),

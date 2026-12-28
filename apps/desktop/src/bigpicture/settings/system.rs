@@ -1,9 +1,17 @@
 //! System, network, Bluetooth, audio and recording settings.
 use super::*;
+use audio_mixer::{
+    SettingsAudioEdit, SettingsAudioKind, SettingsAudioNode, SettingsAudioRequest,
+    SettingsAudioSnapshot, SettingsAudioTarget,
+};
+#[cfg(target_os = "linux")]
+use audio_mixer::SettingsAudioServer;
+
+mod update_channels;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct AudioProbeSnapshot {
-    wpctl: audio_mixer::WpctlStatusSnapshot,
+    verified: Option<SettingsAudioSnapshot>,
     bt_cards: Vec<audio_mixer::BluetoothAudioCardInfo>,
 }
 
@@ -744,148 +752,15 @@ fn steam_persisted_timezone_row(pref: SteamClockPreference, available: bool) -> 
             }))
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum SteamClientUpdateResult {
-    Unchecked,
-    Checking,
-    Candidate(String),
-    NoNewerCachedCandidate,
-    Invalid,
-    Unavailable,
-    Cancelled,
-}
-
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-struct SteamClientUpdateProbe {
-    result: SteamClientUpdateResult,
-    pending: Option<(Instant, std::sync::mpsc::Receiver<SteamClientUpdateResult>)>,
-}
-
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-impl Default for SteamClientUpdateProbe {
-    fn default() -> Self { Self { result: SteamClientUpdateResult::Unchecked, pending: None } }
-}
-
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-impl SteamClientUpdateProbe {
-    fn begin(&mut self, now: Instant, rx: std::sync::mpsc::Receiver<SteamClientUpdateResult>) {
-        self.result = SteamClientUpdateResult::Checking;
-        self.pending = Some((now, rx));
-    }
-
-    fn cancel(&mut self) {
-        self.pending = None;
-        self.result = SteamClientUpdateResult::Cancelled;
-    }
-
-    fn poll(&mut self, now: Instant) {
-        let Some((started, rx)) = &self.pending else { return; };
-        let settled = if now.saturating_duration_since(*started) >= Duration::from_secs(5) {
-            Some(SteamClientUpdateResult::Unavailable)
-        } else {
-            match rx.try_recv() {
-                Ok(result) => Some(result),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(SteamClientUpdateResult::Unavailable),
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            }
-        };
-        if let Some(result) = settled {
-            self.pending = None;
-            self.result = result;
-        }
-    }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn check_steam_client_cache() -> SteamClientUpdateResult {
-    use crate::updater::UpdateCheckStatus;
-    let Some(path) = steam_system_config_path("release_manifest.json") else { return SteamClientUpdateResult::Unavailable; };
-    let Ok(raw) = steam_read_small_regular(&path, 65536) else { return SteamClientUpdateResult::Unavailable; };
-    match crate::updater::parse_and_compare_release_manifest(env!("CARGO_PKG_VERSION"), option_env!("GITHUB_SHA"), &raw) {
-        UpdateCheckStatus::InvalidManifest => SteamClientUpdateResult::Invalid,
-        // This is solely a cached comparison, never a claim that an online
-        // check succeeded, a release is signed, or the running build is latest.
-        UpdateCheckStatus::UpToDate => SteamClientUpdateResult::NoNewerCachedCandidate,
-        UpdateCheckStatus::UpdateAvailable { latest_version, commit_short } => {
-            if latest_version.len() > 64 || !latest_version.bytes().all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c)) {
-                return SteamClientUpdateResult::Invalid;
-            }
-            let label = match commit_short {
-                Some(sha) => format!("{latest_version} ({sha})"),
-                None => latest_version,
-            };
-            SteamClientUpdateResult::Candidate(label)
-        }
-    }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn steam_client_update_rows(ctx: &egui::Context) -> Vec<Row> {
-    type Probe = std::sync::Arc<std::sync::Mutex<SteamClientUpdateProbe>>;
-    let id = egui::Id::new("sys-w07-client-update-cache");
-    let probe = ctx.data_mut(|d| {
-        d.get_temp::<Probe>(id).unwrap_or_else(|| {
-            let p = Probe::default();
-            d.insert_temp(id, p.clone());
-            p
-        })
-    });
-    let (result, running) = {
-        let mut state = probe.lock().unwrap_or_else(|e| e.into_inner());
-        state.poll(Instant::now());
-        (state.result.clone(), state.pending.is_some())
-    };
-    if running { ctx.request_repaint_after(Duration::from_millis(200)); }
-    let label = steam_system_text("Check cached Aurora client release", "Vérifier la version Aurora en cache", "Comprobar versión de Aurora en caché", "Проверить кэш выпуска Aurora", "检查 Aurora 客户端缓存版本");
-    let value = match result {
-        SteamClientUpdateResult::Unchecked => steam_system_text("Not checked", "Non vérifié", "Sin comprobar", "Не проверено", "尚未检查").into(),
-        SteamClientUpdateResult::Checking => steam_system_text("Checking local cache…", "Vérification du cache local…", "Comprobando caché local…", "Проверка локального кэша…", "正在检查本地缓存…").into(),
-        SteamClientUpdateResult::Candidate(v) => v,
-        SteamClientUpdateResult::NoNewerCachedCandidate => steam_system_text("No newer cached candidate detected; online status unknown", "Aucun candidat plus récent détecté en cache ; état en ligne inconnu", "Sin candidato más reciente en caché; estado en línea desconocido", "Новый кандидат в кэше не найден; сетевой статус неизвестен", "缓存未发现较新候选；在线状态未知").into(),
-        SteamClientUpdateResult::Invalid => steam_system_text("Invalid cached manifest", "Manifeste en cache invalide", "Manifiesto en caché no válido", "Недопустимый манифест в кэше", "缓存清单无效").into(),
-        SteamClientUpdateResult::Unavailable => steam_system_text("Local cache unavailable", "Cache local indisponible", "Caché local no disponible", "Локальный кэш недоступен", "本地缓存不可用").into(),
-        SteamClientUpdateResult::Cancelled => t!("Cancel").into(),
-    };
-    // Single stable action: pending becomes Cancel, and cancellation drops the
-    // receiver so a late completion cannot publish to a subsequent request.
-    vec![
-        Row::Button { key: "sys-client-update-cache".into(), icon: icons::REFRESH,
-            label: if running { t!("Cancel").into() } else { label.into() },
-            danger: false, checked: false,
-            act: act(move |bp, f, ctx| {
-                if f.app.demo || bp.in_game() || bp.page() != Page::Settings || bp.settings.section != SYSTEM { return; }
-                let mut state = probe.lock().unwrap_or_else(|e| e.into_inner());
-                if running {
-                    if state.pending.is_some() { state.cancel(); }
-                } else if state.pending.is_none() {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    let repaint = ctx.clone();
-                    if std::thread::Builder::new().name("steam-client-cache-check".into()).spawn(move || {
-                        let _ = tx.send(check_steam_client_cache());
-                        repaint.request_repaint();
-                    }).is_ok() { state.begin(Instant::now(), rx); }
-                    else { state.result = SteamClientUpdateResult::Unavailable; }
-                }
-                ctx.request_repaint();
-            }),
-        },
-        Row::Info { label: label.into(), value },
-    ]
-}
-
-// Steam launcher projection: real language action, read-only update owner, then clock
 // and observed device facts. Package/build diagnostics remain available in the other skin.
-fn steam_system_controls(pref: SteamClockPreference, clock_available: bool, hw: Option<&HardwareProbeSnapshot>) -> Vec<Row> {
+fn steam_system_controls(
+    pref: SteamClockPreference, clock_available: bool, hw: Option<&HardwareProbeSnapshot>, updates: Vec<Row>,
+) -> Vec<Row> {
     let info = |label: &str, value: &str| Row::Info { label: label.into(), value: value.into() };
     let mut rows = vec![interface_language_row(true)];
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     rows.push(Row::SystemGroupHeading { group: SystemGroup::Updates });
-    rows.push(info(t!("Software Updates"), t!("Managed separately by the OS; Aurora never installs or reboots")));
-    rows.push(info(t!("System update channel"), t!("Unavailable")));
-    let channel = option_env!("AURORA_UPDATE_CHANNEL").and_then(hardware_info::UpdateChannel::parse);
-    rows.push(info(t!("Aurora client update channel"),
-        channel.map(|c| c.label(hardware_info::DisplayLocale::current())).unwrap_or(t!("Unavailable"))));
+    rows.extend(updates);
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     rows.push(Row::SystemGroupHeading { group: SystemGroup::Clock });
     rows.push(toggle_enabled("sys-clock-24h", t!("24-hour clock"), steam_clock_note(clock_available),
@@ -929,21 +804,8 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     }
     if steam_skin && !bp.in_game() {
         let (pref, available) = steam_clock_for_settings();
-        let rows = steam_system_controls(pref, available && !f.app.demo, bp.settings.hw_probe.as_ref().map(|(_, h)| h));
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let rows = {
-            let mut rows = rows;
-            if !f.app.demo {
-                // Official order: Software Updates, available release, then
-                // independent OS/client channels, then clock settings.
-                if let Some(updates) = rows.iter().position(|r| matches!(r, Row::SystemGroupHeading { group: SystemGroup::Updates })) {
-                    let after_owner = (updates + 2).min(rows.len());
-                    rows.splice(after_owner..after_owner, steam_client_update_rows(ctx));
-                }
-            }
-            rows
-        };
-        return rows;
+        return steam_system_controls(pref, available && !f.app.demo,
+            bp.settings.hw_probe.as_ref().map(|(_, h)| h), update_channels::rows(ctx));
     }
     poll_clock_diag(bp, f, ctx);
 
@@ -1061,479 +923,483 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     out
 }
 
-const AUDIO_OUTPUT_KINDS: [audio_mixer::AudioDeviceKind; 5] = [
-    audio_mixer::AudioDeviceKind::BuiltInSpeakers,
-    audio_mixer::AudioDeviceKind::WiredHeadphones,
-    audio_mixer::AudioDeviceKind::HdmiDisplayPort,
-    audio_mixer::AudioDeviceKind::BluetoothA2dp,
-    audio_mixer::AudioDeviceKind::UsbAudio,
-];
-const AUDIO_GAIN_STEPS_PCT: [u8; 16] = [
-    0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
-];
+
 const SAFE_VOLUME_STEPS_PCT: [u8; 11] = [50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150];
+const AUDIO_OUT_SLIDER: &str = "audio-master-volume";
+const AUDIO_IN_SLIDER: &str = "audio-mic-gain";
+const AUDIO_PREF_UNDO: &str = "w13-audio-pref-undo";
+static SETTINGS_AUDIO_CONFIRMED: std::sync::Mutex<Option<SettingsAudioSnapshot>> = std::sync::Mutex::new(None);
 
-fn audio_output_label(kind: audio_mixer::AudioDeviceKind) -> &'static str {
-    use audio_mixer::AudioDeviceKind::*;
-    match kind {
-        BuiltInSpeakers => t!("Built-in Speakers"),
-        WiredHeadphones => t!("Wired Headphones"),
-        HdmiDisplayPort => t!("HDMI / DisplayPort"),
-        BluetoothA2dp => t!("Bluetooth Audio (A2DP)"),
-        BluetoothHandsfree => t!("Bluetooth Headset (HFP/HSP)"),
-        UsbAudio => t!("USB Audio"),
+pub(super) fn audio_reset_caption(undo: bool) -> &'static str {
+    if undo {
+        steam_system_text("Undo audio reset", "Annuler la réinitialisation audio", "Deshacer el reinicio de audio",
+            "Отменить сброс звука", "撤销音频重置")
+    } else {
+        steam_system_text("Reset audio settings", "Réinitialiser les paramètres audio", "Restablecer configuración de audio",
+            "Сбросить настройки звука", "重置音频设置")
     }
 }
 
-// The backend classifies raw BlueZ profile names. Use its stable English key,
-// never the user's locale, to choose the catalog entry.
-fn audio_profile_label(key: &'static str) -> &'static str {
-    match key {
-        "High Fidelity (A2DP)" => t!("High Fidelity (A2DP)"),
-        "Handsfree (HFP/HSP)" => t!("Handsfree (HFP/HSP)"),
-        "Off" => t!("Off"),
-        "Default" => t!("Default"),
-        other => i18n::tr(other),
-    }
+pub(super) fn audio_output_heading() -> &'static str {
+    steam_system_text("Output", "Sortie", "Salida", "Вывод", "输出")
 }
 
-fn steam_audio_priority(row: &Row) -> u8 {
-    match row {
-        Row::Choice { key, .. } if key == "audio-master-volume" => 0,
-        Row::Choice { key, .. } if key == "audio-output-device" => 1,
-        Row::Info { label, .. } if label == t!("Audio output") => 1,
-        Row::Choice { key, .. } if key == "audio-mic-gain" => 2,
-        Row::Choice { key, .. } if key == "audio-input-source" => 3,
-        Row::Info { label, .. } if label == t!("Microphone input") => 3,
-        Row::Toggle { key, .. } if key == "audio-ui-sounds" => 4,
-        _ => 5,
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AudioSliderView {
+    pub(super) target: Option<SettingsAudioTarget>,
+    pub(super) percent: Option<u8>,
+    pub(super) maximum: u8,
+    pub(super) enabled: bool,
 }
 
-fn steam_master_volume(bp: &BigPicture, ceiling: u8) -> Option<Row> {
-    let pct = bp.sys_status.volume_percent?;
-    if !bp.sys_status.can_set_volume { return None; }
+pub(super) fn audio_slider_view(ctx: &egui::Context, key: &str) -> Option<AudioSliderView> {
+    ctx.data(|data| data.get_temp(Id::new(("w13-audio-slider", key))))
+}
+
+fn settings_master_volume_available(
+    managed_available: bool,
+    managed_volume: Option<u8>,
+    output: Option<&SettingsAudioNode>,
+) -> bool {
+    managed_available && managed_volume.is_some()
+        && output.is_some_and(|node| node.target.kind == SettingsAudioKind::Output
+            && node.is_default && node.target.serial > 0 && node.volume.is_some() && node.mute.is_some())
+}
+
+fn settings_managed_audio_busy(bp: &BigPicture) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let output = bp.sys_status.controls.current.clone()?;
-    let max = ceiling.min(100);
-    Some(slider_choice("audio-master-volume", t!("Volume"), "", format!("{pct}%"), pct == 0, pct >= max,
-        f32::from(pct.min(100)) / 100., step_act(move |bp, _, ctx, delta| {
-            if !bp.sys_status.can_set_volume { return; }
-            let Some(now) = bp.sys_status.volume_percent else { return; };
-            let max = bp.settings.audio_prefs.sanitized().max_safe_volume_pct.min(100);
-            let next = (i32::from(now) + delta.signum() * 5).clamp(0, i32::from(max)) as u8;
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if bp.sys_status.controls.current.as_ref().is_some_and(|live| live.target == output.target) {
-                bp.system.set_levels(&output, Some(next), false, ctx);
+    {
+        let state = &bp.sys_status.controls;
+        state.pending_mixer || state.pending_audio || state.switching
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let _ = bp;
+        false
+    }
+}
+
+fn verified_settings_bt_card<'a>(snapshot: &'a SettingsAudioSnapshot, name: &str) -> Option<&'a SettingsAudioNode> {
+    let mut matches = snapshot.nodes.iter().filter(|node|
+        node.target.kind == SettingsAudioKind::Card && node.target.name == name);
+    let first = matches.next()?;
+    (first.target.serial > 0 && matches.next().is_none()).then_some(first)
+}
+
+fn audio_gain_row(
+    key: &'static str, title: &str, node: Option<&SettingsAudioNode>, max: u8,
+    ready: bool, why: &str, ctx: &egui::Context,
+) -> Row {
+    let pct = node.and_then(|r| r.volume);
+    let target = node.map(|r| r.target.clone());
+    let mute = node.and_then(|r| r.mute);
+    let enabled = ready && target.as_ref().is_some_and(|id| id.serial > 0) && pct.is_some() && mute.is_some();
+    if matches!(key, AUDIO_OUT_SLIDER | AUDIO_IN_SLIDER) {
+        let visual = AudioSliderView { target: target.clone(), percent: pct, maximum: max, enabled };
+        ctx.data_mut(|data| data.insert_temp(Id::new(("w13-audio-slider", key)), visual));
+    }
+    let value = match (pct, mute) {
+        (Some(p), Some(true)) => format!("{p}% · {}", t!("Muted")),
+        (Some(p), _) => format!("{p}%"),
+        _ => t!("Unknown").to_owned(),
+    };
+    let note = if enabled { "" } else if !why.is_empty() { why } else { t!("Audio level unavailable") };
+    choice(key, title, note, value, !enabled || pct == Some(0), !enabled || pct.is_some_and(|p| p >= max),
+        StepAct { menu: None, run: Box::new(move |bp, f, ctx, change| {
+            let (Some(target), Some(was), Some(muted)) = (target, pct, mute) else { return; };
+            if !enabled { return; }
+            let ceiling = match target.kind {
+                SettingsAudioKind::Output => bp.settings.audio_prefs.sanitized().max_safe_volume_pct.min(100),
+                SettingsAudioKind::Stream => bp.settings.audio_prefs.sanitized().max_safe_volume_pct,
+                SettingsAudioKind::Input => audio_mixer::MAX_VOLUME_PCT,
+                SettingsAudioKind::Card => return,
+            };
+            if max != ceiling { return; }
+            let to = match change {
+                ChoiceChange::Step(delta) if delta < 0 && was > max => max,
+                ChoiceChange::Step(delta) => (i32::from(was) + 5 * delta.signum()).clamp(0, i32::from(max)) as u8,
+                ChoiceChange::Pick(index) if index <= usize::from(max) => index as u8,
+                ChoiceChange::Pick(_) => return,
+            };
+            if was != to { submit_settings_audio(bp, f, ctx, SettingsAudioRequest {
+                target, edit: SettingsAudioEdit::Gain { was, to, muted },
+            }); }
+        }) },
+    )
+}
+
+fn audio_device_row(
+    key: &'static str, label: &str, kind: SettingsAudioKind,
+    snapshot: Option<&SettingsAudioSnapshot>, ready: bool, why: &str,
+) -> Row {
+    let current = snapshot.and_then(|s| s.current(kind));
+    let current_target = current.map(|row| row.target.clone());
+    let current_mute = current.and_then(|row| row.mute);
+    let choices = snapshot.into_iter().flat_map(|snap| snap.nodes.iter())
+        .filter(|r| r.target.kind == kind && r.target.serial > 0 && !r.target.name.is_empty())
+        .map(|r| (r.target.clone(), r.label.clone(), r.mute)).collect::<Vec<_>>();
+    let selected = choices.iter().position(|entry| Some(&entry.0) == current_target.as_ref());
+    let can_route = ready && snapshot.is_some() && !choices.is_empty()
+        && (kind == SettingsAudioKind::Output || snapshot.and_then(|s| s.captures_idle) == Some(true));
+    let menu = can_route.then(|| choices.iter().map(|(id, label, _)| {
+        (id.menu_key(), if label.is_empty() { t!("Unknown").into() } else { label.clone() })
+    }).collect::<Vec<_>>()).unwrap_or_default();
+    let value = current.map(|r| r.label.clone()).filter(|name| !name.is_empty())
+        .unwrap_or_else(|| t!("Unavailable").to_string());
+    let note = if can_route { "" } else if !why.is_empty() { why } else if kind == SettingsAudioKind::Input
+        && snapshot.is_some_and(|s| s.captures_idle != Some(true)) { t!("Input selection is unavailable while capture is active or unverified.") }
+        else { t!("No verified audio device") };
+    choice(key, label, note, value, true, true,
+        keyed_menu_step(menu, selected, move |bp, f, ctx, change| {
+            // Left/right only navigates the dropdown. No direct device changes.
+            let ChoiceChange::Pick(index) = change else { return; };
+            let Some((target, _, observed_mute)) = choices.get(index) else { return; };
+            if !can_route || Some(target) == current_target.as_ref() { return; }
+            if kind == SettingsAudioKind::Input && *observed_mute != Some(true)
+                && current_mute != Some(false) {
+                f.actions.push(Action::Toast(t!("The selected input is not muted.").into()));
+                return;
             }
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            bp.system.set_volume(next, Some(ctx.clone()));
-        })))
+            submit_settings_audio(bp, f, ctx, SettingsAudioRequest {
+                target: target.clone(), edit: SettingsAudioEdit::Route { previous: current_target },
+            });
+        }),
+    )
+}
+
+fn audio_mute_row(node: &SettingsAudioNode, microphone: bool, ready: bool) -> Row {
+    let observed = node.mute;
+    let enabled = ready && node.target.serial > 0 && observed.is_some() && (!microphone || observed == Some(false));
+    let target = node.target.clone();
+    let title = if microphone { t!("Microphone mute").to_owned() }
+        else { format!("{} · {}", t!("Mute"), node.label) };
+    let key = if microphone { "audio-mic-mute".to_owned() } else { format!("audio-stream-mute-{}", target.menu_key()) };
+    let why = if observed.is_none() { t!("Mute status unavailable") }
+        else if microphone { t!("Muting the microphone does not start capture.") }
+        else { "" };
+    toggle_enabled(key, &title, why, observed == Some(true), enabled,
+        act(move |bp, f, ctx| {
+            if enabled && let Some(was) = observed {
+                submit_settings_audio(bp, f, ctx, SettingsAudioRequest {
+                    target, edit: SettingsAudioEdit::Mute { was, to: !was },
+                });
+            }
+        }))
+}
+
+fn current_settings_audio_prefs(bp: &BigPicture, ui_sounds: bool) -> audio_mixer::AudioUiPrefs {
+    audio_mixer::AudioUiPrefs { ui_sounds_enabled: ui_sounds, ..bp.settings.audio_prefs.sanitized() }
+}
+
+fn save_settings_audio_prefs(
+    bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, prefs: audio_mixer::AudioUiPrefs,
+) -> bool {
+    if f.app.demo || bp.page() != Page::Settings || bp.settings.section != AUDIO {
+        return false;
+    }
+    let prefs = prefs.sanitized();
+    if AUDIO_SETTINGS_PENDING.load(std::sync::atomic::Ordering::Acquire)
+        && bp.settings.audio_prefs.sanitized().max_safe_volume_pct != prefs.max_safe_volume_pct {
+        f.actions.push(Action::Toast(t!("Another audio change is pending").into()));
+        return false;
+    }
+    // Persist before painting the new value; the existing controller cache
+    // observes the atomic file replacement. Reset never writes a live gain,
+    // mute, source, profile or capture command.
+    if save_audio_prefs_to_disk(&prefs).is_err() {
+        f.actions.push(Action::Toast(t!("Could not save audio settings. Nothing changed.").into()));
+        return false;
+    }
+    bp.settings.audio_prefs = prefs;
+    f.app.prefs.ui_nav_sounds = prefs.ui_sounds_enabled;
+    ctx.request_repaint();
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AudioPrefUndo {
+    previous: audio_mixer::AudioUiPrefs,
+    applied: audio_mixer::AudioUiPrefs,
+    until: Instant,
+}
+
+fn audio_reset_choice(
+    undo: Option<AudioPrefUndo>, current: audio_mixer::AudioUiPrefs, now: Instant,
+) -> (audio_mixer::AudioUiPrefs, bool) {
+    match undo.filter(|ticket| ticket.until > now && ticket.applied == current) {
+        Some(ticket) => (ticket.previous, true),
+        None => (audio_mixer::AudioUiPrefs::default(), false),
+    }
+}
+
+fn audio_reset_row(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Row {
+    let id = Id::new(AUDIO_PREF_UNDO);
+    let current = current_settings_audio_prefs(bp, f.app.prefs.ui_nav_sounds);
+    let undo = ctx.data(|data| data.get_temp::<AudioPrefUndo>(id));
+    let preview = audio_reset_choice(undo, current, Instant::now());
+    let label = audio_reset_caption(preview.1);
+    Row::Button {
+        key: "audio-reset-settings".into(), icon: icons::REFRESH, label: label.into(),
+        danger: false, checked: false,
+        act: act(move |bp, f, ctx| {
+            let live = current_settings_audio_prefs(bp, f.app.prefs.ui_nav_sounds);
+            let now = Instant::now();
+            let latest = ctx.data(|data| data.get_temp::<AudioPrefUndo>(id));
+            let selected = audio_reset_choice(latest, live, now);
+            if live != current || selected != preview || f.app.demo { return; }
+            if selected.0 == live {
+                f.actions.push(Action::Toast(t!("Audio settings are already at their defaults.").into()));
+                return;
+            }
+            if save_settings_audio_prefs(bp, f, ctx, selected.0) {
+                ctx.data_mut(|data| {
+                    data.remove::<AudioPrefUndo>(id);
+                    if !selected.1 {
+                        data.insert_temp(id, AudioPrefUndo { previous: live, applied: selected.0,
+                            until: now + Duration::from_secs(20) });
+                    }
+                });
+                if !selected.1 { ctx.request_repaint_after(Duration::from_secs(20)); }
+            }
+        }),
+    }
+}
+
+#[test]
+fn w13_audio_reset_is_only_undoable_for_the_exact_applied_preferences() {
+    let now = Instant::now();
+    let defaults = audio_mixer::AudioUiPrefs::default();
+    let prior = audio_mixer::AudioUiPrefs { ui_sounds_enabled: !defaults.ui_sounds_enabled, ..defaults };
+    let ticket = AudioPrefUndo { previous: prior, applied: defaults, until: now + Duration::from_secs(2) };
+    assert_eq!(audio_reset_choice(Some(ticket), defaults, now), (prior, true));
+    assert_eq!(audio_reset_choice(Some(ticket), prior, now), (defaults, false));
+    assert_eq!(audio_reset_choice(Some(ticket), defaults, ticket.until), (defaults, false));
 }
 
 pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !f.app.demo { bp.system.request_settings_mixer(ctx); }
-    if drain_receipts(f, &AUDIO_RECEIPTS) {
+    let refresh = drain_receipts(f, &AUDIO_RECEIPTS);
+    if refresh {
         bp.settings.audio_rx = None;
-        bp.settings.audio_snapshot = None;
-        if let Some(id) = VERIFIED_SINK.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(verified) = SETTINGS_AUDIO_CONFIRMED.lock().unwrap_or_else(|err| err.into_inner()).take() {
+            let bt_cards = bp.settings.audio_snapshot.as_ref()
+                .filter(|(at, _)| at.elapsed() < Duration::from_secs(6))
+                .and_then(|(_, old)| old.verified.as_ref().map(|graph| (&old.bt_cards, graph)))
+                .filter(|(_, graph)| graph.server == verified.server)
+                .map(|(cards, graph)| cards.iter().filter(|card| {
+                    let before = verified_settings_bt_card(graph, &card.card_name);
+                    let after = verified_settings_bt_card(&verified, &card.card_name);
+                    before.zip(after).is_some_and(|(before, after)| before.target == after.target
+                        && before.active_profile == after.active_profile
+                        && after.active_profile.as_deref() == Some(card.active_profile.as_str()))
+                }).cloned().collect()).unwrap_or_default();
+            bp.settings.audio_snapshot = Some((Instant::now(), AudioProbeSnapshot { verified: Some(verified), bt_cards }));
+        }
+        if let Some(name) = VERIFIED_SINK.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let dock = bp.settings.dock_machine.get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
-            dock.set_preferred_audio_sink(id);
-            if let Err(e) = dock.save_to_disk() { f.actions.push(Action::Toast(e.to_string())); }
+            dock.set_preferred_audio_sink(name);
+            if let Err(err) = dock.save_to_disk() {
+                report_settings_save("audio-route", Err(err), |action| f.actions.push(action));
+            }
         }
     }
     ctx.request_repaint_after(Duration::from_secs(1));
-    if !bp.settings.audio_prefs_loaded {
+    if !bp.settings.audio_prefs_loaded && !f.app.demo {
         bp.settings.audio_prefs_loaded = true;
         bp.settings.audio_prefs = load_audio_prefs_from_disk();
     }
     if let Some(rx) = &bp.settings.audio_rx {
         match rx.try_recv() {
-            Ok(snap) => {
-                if let Some(def_src) = snap.wpctl.sources.iter().find(|s| s.is_default) {
-                    bp.settings.audio_input_muted = def_src.muted;
-                    if let Some(vol) = def_src.volume_pct {
-                        bp.settings.audio_input_gain_pct = Some(vol);
-                    }
-                }
-                bp.settings.audio_snapshot = Some((Instant::now(), snap));
-                bp.settings.audio_rx = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                bp.settings.audio_rx = None;
-            }
+            Ok(snap) => { bp.settings.audio_snapshot = Some((Instant::now(), snap)); bp.settings.audio_rx = None; }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => { bp.settings.audio_rx = None; }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
     }
-    if bp.settings.audio_rx.is_none()
-        && bp.settings.audio_snapshot.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(2))
-    {
+    let pending = AUDIO_SETTINGS_PENDING.load(std::sync::atomic::Ordering::Acquire);
+    if !pending && !f.app.demo && bp.settings.audio_rx.is_none() && (refresh
+        || bp.settings.audio_snapshot.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(2))) {
         bp.settings.audio_rx = Some(start_audio_probe(f, ctx.clone()));
     }
-    let probe_snap = bp
-        .settings
-        .audio_snapshot
-        .as_ref()
-        .map(|(_, s)| s.clone())
-        .unwrap_or_default();
-    let live_snap = probe_snap.wpctl;
-    // A successful empty as well as an unavailable current probe supersedes
-    // the other worker's older Bluetooth card inventory.
-    let bt_cards = probe_snap.bt_cards;
-    let safe_ceil = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
-    let safe_ceil_idx = SAFE_VOLUME_STEPS_PCT
-        .iter()
-        .enumerate()
-        .min_by_key(|&(_, &v)| v.abs_diff(safe_ceil))
-        .map(|(i, _)| i)
-        .unwrap_or(5);
+    let fresh_probe = (!f.app.demo).then(|| bp.settings.audio_snapshot.as_ref()).flatten()
+        .filter(|(at, _)| at.elapsed() < Duration::from_secs(6)).map(|(_, snap)| snap);
+    let live = fresh_probe.and_then(|snap| snap.verified.as_ref());
+    let busy = pending || settings_managed_audio_busy(bp);
+    let busy_or_unavailable = if busy { t!("Applying audio change…") } else if live.is_none() {
+        if bp.settings.audio_rx.is_some() { t!("Checking audio devices…") } else { t!("Audio backend unavailable") }
+    } else { "" };
+    let ready = !busy && live.is_some() && !f.app.demo;
+    let output = live.and_then(|s| s.current(SettingsAudioKind::Output));
+    let input = live.and_then(|s| s.current(SettingsAudioKind::Input));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let observed_mic_gain = bp.sys_status.controls.mic_volume_pct;
+    let output_ready = ready && settings_master_volume_available(
+        bp.sys_status.can_set_volume, bp.sys_status.volume_percent, output,
+    );
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let observed_mic_gain = bp.settings.audio_input_gain_pct;
-    let mic_gain = observed_mic_gain.unwrap_or(100).min(audio_mixer::MAX_VOLUME_PCT);
-    let mic_gain_idx = AUDIO_GAIN_STEPS_PCT
-        .iter()
-        .enumerate()
-        .min_by_key(|&(_, &g)| g.abs_diff(mic_gain))
-        .map(|(i, _)| i)
-        .unwrap_or(10);
-
-    let mut out = Vec::new();
-    if !live_snap.sinks.is_empty() {
-        let sinks = live_snap.sinks.clone();
-        let cur_idx = sinks
-            .iter()
-            .position(|s| s.is_default)
-            .unwrap_or_else(|| bp.settings.audio_output_idx.min(sinks.len() - 1));
-        let cur_sink = &sinks[cur_idx];
-        let out_label = match cur_sink.volume_pct {
-            Some(pct) if cur_sink.muted => {
-                format!("{} ({} · {pct}%)", cur_sink.friendly_name, t!("Muted"))
-            }
-            Some(pct) => format!("{} ({pct}%)", cur_sink.friendly_name),
-            None => cur_sink.friendly_name.clone(),
-        };
-        out.push(choice(
-            "audio-output-device",
-            t!("Audio output"),
-            t!("Live PipeWire output sink (switched via wpctl/pactl)."),
-            out_label,
-            cur_idx == 0,
-            cur_idx + 1 >= sinks.len(),
-            keyed_menu_step(sinks.iter().map(|sink| (sink.id.clone(), sink.friendly_name.clone())).collect::<Vec<_>>(), Some(cur_idx), move |bp, f, _, change| {
-                let next_idx = change.index(sinks.len(), cur_idx);
-                let target_id = sinks[next_idx].id.clone();
-                audio_action(f, audio_mixer::set_default_sink(&target_id),
-                    Some(vec!["set-default".into(), target_id]), Some(sinks[next_idx].friendly_name.clone()));
-                bp.settings.audio_snapshot = None;
-            }),
-        ));
-    } else {
-        let supported = AUDIO_OUTPUT_KINDS.iter().copied().map(audio_output_label).collect::<Vec<_>>().join(", ");
-        out.push(Row::Info { label: t!("Audio output").into(), value: format!("{} ({supported})", t!("Audio backend unavailable")) });
-    }
-
+    let output_ready = ready && settings_master_volume_available(true, output.and_then(|n| n.volume), output);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if bp.sys_status.controls.outputs.len() > 1 {
-        out.push(Row::Button {
-            key: "audio-fallback-output".into(),
-            icon: icons::REFRESH,
-            label: t!("Switch to fallback audio output").into(),
-            danger: false,
-            checked: false,
-            act: act(|bp, f, ctx| {
-                if bp.system.select_fallback_output(ctx) {
-                    bp.settings.audio_snapshot = None;
-                } else {
-                    f.actions.push(Action::Toast(t!("No fallback audio output available").into()));
-                }
-            }),
-        });
-    }
-
-    for (card_idx, card) in bt_cards.iter().enumerate() {
-        out.push(Row::Info {
-            label: format!("{} · {}", t!("Bluetooth audio codec"), card.device_name),
-            value: format!(
-                "{} · {}",
-                card.active_codec.label(),
-                audio_profile_label(card.active_mode_label(false)),
-            ),
-        });
-        if card.profiles.len() > 1 {
-            let profiles = card.profiles.clone();
-            let Some(cur_prof_idx) = unique_bt_active_profile(&profiles, &card.active_profile, |p| p.name.as_str()) else {
-                out.push(Row::Info {
-                    label: format!("{} · {}", t!("Bluetooth audio profile"), card.device_name),
-                    value: t!("Unknown").into(),
-                });
-                continue;
-            };
-            let cur_prof = &profiles[cur_prof_idx];
-            let card_name = card.card_name.clone();
-            let val_label = if cur_prof.description.is_empty() {
-                cur_prof.name.clone()
-            } else {
-                cur_prof.description.clone()
-            };
-            out.push(choice(
-                format!("audio-bt-profile-{card_idx}"),
-                &format!("{} · {}", t!("Bluetooth audio profile"), card.device_name),
-                t!("Switch between High Fidelity (A2DP) and Handsfree (HFP/HSP) modes."),
-                val_label,
-                cur_prof_idx == 0,
-                cur_prof_idx + 1 >= profiles.len(),
-                keyed_menu_step(profiles.iter().map(|profile| {
-                    let label = if profile.description.is_empty() { profile.name.clone() } else { profile.description.clone() };
-                    (format!("{card_name}:{}", profile.name), label)
-                }).collect::<Vec<_>>(), Some(cur_prof_idx), move |bp, f, ctx, change| {
-                    let next_idx = change.index(profiles.len(), cur_prof_idx);
-                    let next = &profiles[next_idx];
-                    if f.app.demo || !next.available { return; }
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    bp.system.set_bt_audio_profile(&card_name, &next.name, ctx);
-                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    spawn_wpctl_or_pactl(f, audio_mixer::set_card_profile(&card_name, &next.name), None);
-                    bp.settings.audio_snapshot = None;
-                }),
-            ));
-        }
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let default_source_id = {
-        let controls = &bp.sys_status.controls;
-        (bp.sys_status.can_set_mic && controls.mic_muted.is_some() && observed_mic_gain.is_some())
-            .then(|| controls.mic_source_id.clone()).flatten()
-    };
+    let input_ready = ready && bp.sys_status.can_set_mic
+        && bp.sys_status.controls.mic_source_id.is_some()
+        && bp.sys_status.controls.mic_muted.is_some()
+        && bp.sys_status.controls.mic_volume_pct.is_some();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let default_source_id = live_snap.sources.iter().find(|s| s.is_default).map(|s| s.id.clone());
-    if !live_snap.sources.is_empty() {
-        let sources = live_snap.sources.clone();
-        let cur_src_idx = sources
-            .iter()
-            .position(|s| s.is_default)
-            .unwrap_or_else(|| bp.settings.audio_input_idx.min(sources.len() - 1));
-        let cur_src = &sources[cur_src_idx];
-        out.push(choice(
-            "audio-input-source",
-            t!("Microphone input"),
-            t!("Select active PipeWire microphone capture source."),
-            cur_src.friendly_name.clone(),
-            cur_src_idx == 0,
-            cur_src_idx + 1 >= sources.len(),
-            keyed_menu_step(sources.iter().map(|source| (source.id.clone(), source.friendly_name.clone())).collect::<Vec<_>>(), Some(cur_src_idx), move |bp, f, ctx, change| {
-                if f.app.demo { return; }
-                let next_idx = change.index(sources.len(), cur_src_idx);
-                let target_id = sources[next_idx].id.clone();
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                bp.system.set_default_source(&target_id, ctx);
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                audio_action(f, audio_mixer::set_default_source(&target_id),
-                    Some(vec!["set-default".into(), target_id]), Some(sources[next_idx].friendly_name.clone()));
-                bp.settings.audio_snapshot = None;
-            }),
-        ));
-    }
-    if let Some(default_source_id) = default_source_id {
-    let mute_src_id = default_source_id.clone();
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let shown_mute = bp.sys_status.controls.mic_muted.unwrap_or(true);
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let shown_mute = bp.settings.audio_input_muted;
-    out.push(toggle(
-        "audio-mic-mute",
-        t!("Microphone mute"),
-        t!("Mute the default capture microphone across games and voice chat."),
-        shown_mute,
-        act(move |bp, f, ctx| {
-            if f.app.demo { return; }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            {
-                let controls = &bp.sys_status.controls;
-                if !controls.pending_mixer
-                    && controls.mic_source_id.as_deref() == Some(mute_src_id.as_str())
-                    && controls.mic_muted == Some(shown_mute)
-                {
-                    bp.system.set_mic_mute(&mute_src_id, !shown_mute, ctx);
-                }
-            }
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            {
-                let muted = !shown_mute;
-                spawn_wpctl_or_pactl(f, audio_mixer::set_source_mute(&mute_src_id, muted),
-                    Some(vec!["set-mute".into(), mute_src_id, if muted { "1" } else { "0" }.into()]));
-            }
-        }),
-    ));
-    let gain_src_id = default_source_id;
-    out.push(choice(
-        "audio-mic-gain",
-        t!("Audio input"),
-        t!("Adjust input capture gain (0% to 150%)."),
-        format!("{mic_gain}%"),
-        mic_gain_idx == 0,
-        mic_gain_idx + 1 >= AUDIO_GAIN_STEPS_PCT.len(),
-        step_act(move |bp, f, ctx, delta| {
-            if f.app.demo { return; }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let cur = {
-                let controls = &bp.sys_status.controls;
-                if controls.mic_source_id.as_deref() != Some(gain_src_id.as_str()) { return; }
-                let Some(cur) = controls.mic_volume_pct else { return };
-                cur
-            };
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            let cur = bp.settings.audio_input_gain_pct.unwrap_or(100);
-            let idx = AUDIO_GAIN_STEPS_PCT
-                .iter()
-                .enumerate()
-                .min_by_key(|&(_, &g)| g.abs_diff(cur))
-                .map(|(i, _)| i)
-                .unwrap_or(10);
-            let next = AUDIO_GAIN_STEPS_PCT
-                [step_index(AUDIO_GAIN_STEPS_PCT.len(), idx, delta, delta > 1)];
-            let clamped = next.min(audio_mixer::MAX_VOLUME_PCT);
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            bp.system.set_mic_gain(&gain_src_id, clamped, ctx);
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            spawn_wpctl_or_pactl(
-                f,
-                audio_mixer::set_source_gain_clamped(&gain_src_id, u16::from(clamped)),
-                Some(vec!["set-volume".into(), gain_src_id, format!("{clamped}%")]),
-            );
-        }),
-    ));
-    } else {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let source_note = if bp.sys_status.controls.mic_source_id.is_some() {
-            t!("Audio backend unavailable")
-        } else { t!("No active microphone") };
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let source_note = t!("No active microphone");
-        out.push(Row::Info { label: t!("Microphone input").into(), value: source_note.into() });
-    }
-    for stream in live_snap.streams.iter().take(4) {
-        let stream_id = stream.id.clone();
-        let cur_vol = stream.volume_pct.unwrap_or(100).min(safe_ceil);
-        let step_idx = AUDIO_GAIN_STEPS_PCT
-            .iter()
-            .enumerate()
-            .min_by_key(|&(_, &v)| v.abs_diff(cur_vol))
-            .map(|(i, _)| i)
-            .unwrap_or(10);
-        out.push(choice(
-            format!("audio-stream-{stream_id}"),
-            &format!("{} · {}", t!("Per-app volume"), stream.friendly_name),
-            if stream.muted { t!("Muted") } else { "" },
-            format!("{cur_vol}%"),
-            step_idx == 0,
-            cur_vol >= safe_ceil,
-            step_act(move |bp, f, _, delta| {
-                let ceil = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
-                let next_idx = step_index(AUDIO_GAIN_STEPS_PCT.len(), step_idx, delta, delta > 1);
-                let next_vol = AUDIO_GAIN_STEPS_PCT[next_idx].min(ceil);
-                spawn_wpctl_or_pactl(
-                    f,
-                    audio_mixer::set_stream_volume_clamped(&stream_id, u16::from(next_vol), ceil),
-                    Some(vec!["set-volume".into(), stream_id, format!("{next_vol}%")]),
-                );
-                bp.settings.audio_snapshot = None;
-            }),
-        ));
-        let mute_stream_id = stream.id.clone();
-        let stream_muted = stream.muted;
-        out.push(toggle(
-            format!("audio-stream-mute-{mute_stream_id}"),
-            &format!("{} · {}", t!("Mute"), stream.friendly_name),
-            t!("Mute or unmute this application audio stream."),
-            stream_muted,
-            act(move |bp, f, _| {
-                let next_muted = !stream_muted;
-                spawn_wpctl_or_pactl(
-                    f,
-                    audio_mixer::set_stream_mute(&mute_stream_id, next_muted),
-                    Some(vec![
-                        "set-mute".into(),
-                        mute_stream_id,
-                        if next_muted { "1" } else { "0" }.into(),
-                    ]),
-                );
-                bp.settings.audio_snapshot = None;
-            }),
-        ));
-    }
-    out.extend([
-        toggle(
-            "audio-unplug-mute",
-            t!("Auto-mute on unplug"),
-            t!("Automatically mute built-in speakers when wired or Bluetooth headphones disconnect."),
-            bp.settings.audio_prefs.auto_mute_on_unplug,
+    let input_ready = ready;
+    let prefs = current_settings_audio_prefs(bp, f.app.prefs.ui_nav_sounds);
+    let ceiling = prefs.max_safe_volume_pct;
+    let mut out = vec![
+        audio_gain_row(AUDIO_OUT_SLIDER, t!("Volume"), output, ceiling.min(100), output_ready, busy_or_unavailable, ctx),
+        audio_device_row("audio-output-device", steam_system_text("Output device", "Périphérique de sortie",
+            "Dispositivo de salida", "Устройство вывода", "输出设备"), SettingsAudioKind::Output, live, ready, busy_or_unavailable),
+        audio_gain_row(AUDIO_IN_SLIDER, t!("Microphone volume"), input,
+            audio_mixer::MAX_VOLUME_PCT, input_ready, busy_or_unavailable, ctx),
+        audio_device_row("audio-input-source", steam_system_text("Input device", "Périphérique d'entrée",
+            "Dispositivo de entrada", "Устройство ввода", "输入设备"), SettingsAudioKind::Input, live, ready, busy_or_unavailable),
+        toggle_enabled("audio-ui-sounds", steam_system_text("Enable UI sounds", "Activer les sons de l’interface",
+            "Activar sonidos de interfaz", "Включить звуки интерфейса", "启用 UI 音效"), "", prefs.ui_sounds_enabled, !f.app.demo,
             act(|bp, f, ctx| {
-                bp.settings.audio_prefs.auto_mute_on_unplug =
-                    !bp.settings.audio_prefs.auto_mute_on_unplug;
-                report_settings_save("audio", save_audio_prefs_to_disk(&bp.settings.audio_prefs),
-                    |action| f.actions.push(action));
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                bp.system.set_audio_prefs(bp.settings.audio_prefs, ctx);
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                let _ = ctx;
-            }),
-        ),
-        choice(
-            "audio-safe-ceiling",
-            t!("Max safe volume"),
-            t!("Limit maximum output volume (50%–150%)."),
-            format!("{safe_ceil}%"),
-            safe_ceil_idx == 0,
-            safe_ceil_idx + 1 >= SAFE_VOLUME_STEPS_PCT.len(),
-            step_act(|bp, f, ctx, delta| {
-                let cur = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
-                let idx = SAFE_VOLUME_STEPS_PCT
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|&(_, &v)| v.abs_diff(cur))
-                    .map(|(i, _)| i)
-                    .unwrap_or(5);
-                let next = SAFE_VOLUME_STEPS_PCT
-                    [step_index(SAFE_VOLUME_STEPS_PCT.len(), idx, delta, delta > 1)];
-                bp.settings.audio_prefs.max_safe_volume_pct = next;
-                bp.settings.audio_prefs = bp.settings.audio_prefs.sanitized();
-                report_settings_save("audio", save_audio_prefs_to_disk(&bp.settings.audio_prefs),
-                    |action| f.actions.push(action));
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                bp.system.set_audio_prefs(bp.settings.audio_prefs, ctx);
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                let _ = ctx;
-            }),
-        ),
-        toggle(
-            "audio-ui-sounds",
-            t!("UI navigation sounds"),
-            t!("Play subtle audio cues when moving focus, confirming, going back, or switching tabs."),
-            f.app.prefs.ui_nav_sounds,
-            act(|bp, f, _| {
-                f.app.prefs.ui_nav_sounds = !f.app.prefs.ui_nav_sounds;
-                bp.settings.audio_prefs.ui_sounds_enabled = f.app.prefs.ui_nav_sounds;
-                report_settings_save("audio", save_audio_prefs_to_disk(&bp.settings.audio_prefs),
-                    |action| f.actions.push(action));
-            }),
-        ),
-    ]);
-    if bp.is_steam_skin() && !bp.in_game() {
-        if let Some(master) = steam_master_volume(bp, safe_ceil) { out.push(master); }
-        for row in &mut out {
-            if let Row::Choice { key, note, slider_fraction, .. } = row {
-                if key == "audio-output-device" || key == "audio-input-source" { note.clear(); }
-                if key == "audio-mic-gain" {
-                    *slider_fraction = observed_mic_gain.map(|v| f32::from(v.min(150)) / 150.);
+                let mut next = current_settings_audio_prefs(bp, f.app.prefs.ui_nav_sounds);
+                next.ui_sounds_enabled = !next.ui_sounds_enabled;
+                if save_settings_audio_prefs(bp, f, ctx, next) {
+                    ctx.data_mut(|data| data.remove::<AudioPrefUndo>(Id::new(AUDIO_PREF_UNDO)));
                 }
+            })),
+        audio_reset_row(bp, f, ctx),
+    ];
+    if let Some(snap) = live {
+        if let Some(input) = input {
+            out.push(audio_mute_row(input, true, input_ready));
+        }
+        for stream in snap.nodes.iter().filter(|r| r.target.kind == SettingsAudioKind::Stream) {
+            let id = stream.target.menu_key();
+            let title = format!("{} · {}", t!("Per-app volume"), stream.label);
+            let mut row = audio_gain_row("audio-app-volume", &title, Some(stream), ceiling, ready, busy_or_unavailable, ctx);
+            if let Row::Choice {key, ..} = &mut row { *key = format!("audio-stream-{id}"); }
+            out.push(row);
+            out.push(audio_mute_row(stream, false, ready));
+        }
+        // The Odin control worker gives an internal-speaker fallback its
+        // own target-bound safety sequence; a generic Route does not do that.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(current) = bp.sys_status.controls.current.as_ref()
+            && bp.sys_status.controls.outputs.iter().any(|sink| sink.target != current.target)
+            && let Some(output) = output {
+            let native_target = current.target.clone();
+            let verified_target = output.target.clone();
+            out.push(Row::Button { key: "audio-fallback-output".into(), icon: icons::REFRESH,
+                label: t!("Switch to fallback audio output").into(), danger: false, checked: false,
+                act: act(move |bp, f, ctx| {
+                    if f.app.demo || bp.page() != Page::Settings || bp.settings.section != AUDIO
+                        || !ready || verified_target.serial == 0 || settings_managed_audio_busy(bp)
+                        || AUDIO_SETTINGS_PENDING.load(std::sync::atomic::Ordering::Acquire)
+                        || !bp.sys_status.can_set_volume
+                        || !bp.sys_status.controls.current.as_ref().is_some_and(|current| current.target == native_target)
+                        || !bp.settings.audio_snapshot.as_ref().is_some_and(|(at, probe)|
+                            at.elapsed() < Duration::from_secs(6) && probe.verified.as_ref()
+                                .and_then(|graph| graph.current(SettingsAudioKind::Output))
+                                .is_some_and(|current| current.target == verified_target)) {
+                        return;
+                    }
+                    if bp.system.select_fallback_output(ctx) {
+                        bp.settings.audio_snapshot = None;
+                        bp.settings.audio_rx = None;
+                    } else {
+                        f.actions.push(Action::Toast(t!("No fallback audio output available").into()));
+                    }
+                }),
+            });
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        if let Some(previous) = snap.current(SettingsAudioKind::Output)
+            && let Some(fallback) = snap.nodes.iter().find(|node| node.target.kind == SettingsAudioKind::Output
+                && node.target.serial > 0 && !node.is_default && !node.target.name.is_empty()) {
+            let previous = previous.target.clone();
+            let target = fallback.target.clone();
+            out.push(Row::Button { key: "audio-fallback-output".into(), icon: icons::REFRESH,
+                label: t!("Switch to fallback audio output").into(), danger: false, checked: false,
+                act: act(move |bp, f, ctx| {
+                    if ready { submit_settings_audio(bp, f, ctx, SettingsAudioRequest { target,
+                        edit: SettingsAudioEdit::Route { previous: Some(previous) } }); }
+                }),
+            });
+        }
+        if let Some(probe) = fresh_probe {
+            for card in &probe.bt_cards {
+                let node = verified_settings_bt_card(snap, &card.card_name);
+                let confirmed_active = node.and_then(|node| node.active_profile.as_deref());
+                let codec_known = !card.active_profile.is_empty()
+                    && confirmed_active == Some(card.active_profile.as_str());
+                out.push(Row::Info { label: format!("{} · {}", t!("Bluetooth audio codec"), card.device_name),
+                    value: if codec_known { format!("{} · {}", card.active_codec.label(), card.active_mode_label(false)) }
+                        else { t!("Unknown").into() } });
+                if card.profiles.len() <= 1 { continue; }
+                let label = format!("{} · {}", t!("Bluetooth audio profile"), card.device_name);
+                let Some(node) = node else {
+                    out.push(Row::Info { label, value: t!("Unknown").into() });
+                    continue;
+                };
+                let Some(active) = confirmed_active else {
+                    out.push(Row::Info { label, value: t!("Unknown").into() });
+                    continue;
+                };
+                let Some(current_idx) = unique_bt_active_profile(&card.profiles, active, |p| p.name.as_str()) else {
+                    out.push(Row::Info { label, value: t!("Unknown").into() });
+                    continue;
+                };
+                let current = &card.profiles[current_idx];
+                let value = if current.description.is_empty() { current.name.clone() }
+                    else { current.description.clone() };
+                let active = active.to_owned();
+                let profiles = card.profiles.iter().filter(|option| option.available && node.profiles.contains(&option.name)
+                    && unique_bt_active_profile(&card.profiles, &option.name, |p| p.name.as_str()).is_some())
+                    .map(|option| (option.name.clone(), if option.description.is_empty() { option.name.clone() }
+                        else { option.description.clone() })).collect::<Vec<_>>();
+                let selected = unique_bt_active_profile(&profiles, &active, |(key, _)| key.as_str());
+                let editable = ready && snap.captures_idle == Some(true)
+                    && profiles.iter().any(|(name, _)| name != &active);
+                let menu = if editable { profiles.clone() } else { Vec::new() };
+                let target = node.target.clone();
+                let why = if editable { "" } else if !busy_or_unavailable.is_empty() { busy_or_unavailable }
+                    else if snap.captures_idle != Some(true) { t!("Input selection is unavailable while capture is active or unverified.") }
+                    else { t!("Audio backend unavailable") };
+                out.push(choice(format!("audio-bt-profile-{}", target.menu_key()), &label, why, value, true, true,
+                    keyed_menu_step(menu, selected, move |bp, f, ctx, change| {
+                        if editable && let ChoiceChange::Pick(index) = change
+                            && let Some((picked, _)) = profiles.get(index) && picked != &active {
+                            submit_settings_audio(bp, f, ctx, SettingsAudioRequest { target,
+                                edit: SettingsAudioEdit::Profile { was: active, to: picked.clone() } });
+                        }
+                    })));
             }
         }
-        out.sort_by_key(steam_audio_priority);
     }
+    out.push(toggle_enabled("audio-unplug-mute", t!("Auto-mute on unplug"),
+        t!("Automatically mute built-in speakers when headphones disconnect."), prefs.auto_mute_on_unplug, !f.app.demo,
+        act(|bp, f, ctx| {
+            let mut next = current_settings_audio_prefs(bp, f.app.prefs.ui_nav_sounds);
+            next.auto_mute_on_unplug = !next.auto_mute_on_unplug;
+            if save_settings_audio_prefs(bp, f, ctx, next) {
+                ctx.data_mut(|data| data.remove::<AudioPrefUndo>(Id::new(AUDIO_PREF_UNDO)));
+            }
+        })));
+    out.push(choice("audio-safe-ceiling", t!("Max safe volume"), t!("Limit maximum output volume (50%–150%)."),
+        format!("{ceiling}%"), f.app.demo || ceiling <= 50, f.app.demo || ceiling >= 150,
+        step_act(|bp, f, ctx, delta| {
+            let mut next = current_settings_audio_prefs(bp, f.app.prefs.ui_nav_sounds);
+            let previous = next.max_safe_volume_pct;
+            next.max_safe_volume_pct = step_nearest_u8(&SAFE_VOLUME_STEPS_PCT, previous, delta);
+            if next.max_safe_volume_pct == previous { return; }
+            if save_settings_audio_prefs(bp, f, ctx, next) {
+                // Preserve the explicitly edited safety ceiling's managed clamp.
+                // Reset / undo and unrelated preference toggles never take this path.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if !settings_managed_audio_busy(bp) {
+                    bp.system.set_audio_prefs(next, ctx);
+                    bp.settings.audio_snapshot = None;
+                    bp.settings.audio_rx = None;
+                }
+                ctx.data_mut(|data| data.remove::<AudioPrefUndo>(Id::new(AUDIO_PREF_UNDO)));
+            }
+        })));
     out
 }
 
@@ -2303,91 +2169,163 @@ pub(super) fn recording_quality_label(quality: recording::RecordingQuality) -> &
     }
 }
 
-pub(super) fn start_audio_probe(
-    f: &Frame,
-    ctx: egui::Context,
-) -> std::sync::mpsc::Receiver<AudioProbeSnapshot> {
 
+static AUDIO_SETTINGS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+struct AudioSettingsPending;
+
+#[cfg(target_os = "linux")]
+impl Drop for AudioSettingsPending {
+    fn drop(&mut self) {
+        AUDIO_SETTINGS_PENDING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn settings_audio_peer() -> Option<(String, u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let runtime = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    if !runtime.is_absolute() { return None; }
+    let root = std::fs::symlink_metadata(&runtime).ok()?;
+    let socket = runtime.join("pulse").join("native");
+    let meta = std::fs::symlink_metadata(&socket).ok()?;
+    if !root.is_dir() || !meta.file_type().is_socket() || meta.uid() != root.uid() { return None; }
+    // Do not honor inherited remote PULSE_SERVER/PULSE_CLIENTCONFIG routing.
+    let address = format!("unix:{}", socket.to_str()?);
+    Some((address, meta.dev(), meta.ino()))
+}
+
+#[cfg(target_os = "linux")]
+async fn settings_audio_pactl(peer: &str, args: &[&str]) -> Option<String> {
+    let owned = [String::from("--server"), peer.to_owned()].into_iter()
+        .chain(args.iter().map(|word| (*word).to_owned())).collect::<Vec<_>>();
+    // Audio commands are a fixed argv path, never a shell. Suppress raw process
+    // stderr and graph details from UI receipts.
+    host_output("pactl", &owned).await.ok()
+}
+
+#[cfg(target_os = "linux")]
+async fn settings_audio_sample() -> Option<SettingsAudioSnapshot> {
+    use SettingsAudioKind::*;
+    let (peer, dev, ino) = settings_audio_peer()?;
+    let first = settings_audio_pactl(&peer, &["info"]).await?;
+    let info = audio_mixer::settings_audio_server_info(&first)?;
+    let server = SettingsAudioServer { cookie: info.0, socket_device: dev, socket_inode: ino };
+    let (outputs, inputs, streams, cards, captures) = tokio::join!(
+        settings_audio_pactl(&peer, &["--format=json", "list", "sinks"]),
+        settings_audio_pactl(&peer, &["--format=json", "list", "sources"]),
+        settings_audio_pactl(&peer, &["--format=json", "list", "sink-inputs"]),
+        settings_audio_pactl(&peer, &["--format=json", "list", "cards"]),
+        settings_audio_pactl(&peer, &["--format=json", "list", "source-outputs"]),
+    );
+    let second = settings_audio_pactl(&peer, &["info"]).await?;
+    if info != audio_mixer::settings_audio_server_info(&second)?
+        || settings_audio_peer().as_ref() != Some(&(peer, dev, ino)) {
+        return None;
+    }
+    let mut nodes = audio_mixer::settings_audio_nodes(outputs.as_deref()?, Output, server, info.1)?;
+    nodes.extend(audio_mixer::settings_audio_nodes(inputs.as_deref()?, Input, server, info.2)?);
+    nodes.extend(audio_mixer::settings_audio_nodes(streams.as_deref()?, Stream, server, None)?);
+    if let Some(cards) = cards.as_deref().and_then(|raw| audio_mixer::settings_audio_nodes(raw, Card, server, None)) {
+        nodes.extend(cards);
+    }
+    let captures_idle = captures.and_then(|raw| {
+        if raw.len() > 4 * 1024 * 1024 { return None; }
+        serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok().map(|rows| rows.is_empty())
+    });
+    Some(SettingsAudioSnapshot { server, nodes, captures_idle })
+}
+
+#[cfg(target_os = "linux")]
+async fn settings_audio_execute(request: &SettingsAudioRequest) -> Result<SettingsAudioSnapshot, ()> {
+    let _writer = AUDIO_JOB.try_lock().map_err(|_| ())?;
+    let before = settings_audio_sample().await.ok_or(())?;
+    let args = request.command_if_fresh(&before).ok_or(())?;
+    let (peer, dev, ino) = settings_audio_peer().ok_or(())?;
+    if (dev, ino) != (before.server.socket_device, before.server.socket_inode) { return Err(()); }
+    let last_info = settings_audio_pactl(&peer, &["info"]).await.ok_or(())?;
+    let (cookie, sink, source) = audio_mixer::settings_audio_server_info(&last_info).ok_or(())?;
+    let default_name = |kind| before.current(kind).map(|row| row.target.name.as_str());
+    let default_changed = match request.target.kind {
+        SettingsAudioKind::Output => sink != default_name(SettingsAudioKind::Output),
+        SettingsAudioKind::Input => source != default_name(SettingsAudioKind::Input),
+        _ => false,
+    };
+    if cookie != before.server.cookie || default_changed
+        || settings_audio_peer().as_ref() != Some(&(peer.clone(), dev, ino)) {
+        return Err(());
+    }
+    // One write, no fallback to another namespace, no replay on timeout. A
+    // separate CLI connection cannot make the preceding check an atomic CAS;
+    // the successful receipt always requires matching server/object readback.
+    let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+    settings_audio_pactl(&peer, &refs).await.ok_or(())?;
+    for attempt in 0..5 {
+        let after = settings_audio_sample().await.ok_or(())?;
+        if after.server != before.server { return Err(()); }
+        if request.confirmed(&after) { return Ok(after); }
+        if attempt != 4 { tokio::time::sleep(Duration::from_millis(120)).await; }
+    }
+    Err(())
+}
+
+fn submit_settings_audio(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, request: SettingsAudioRequest) {
+    if bp.page() != Page::Settings || bp.settings.section != AUDIO || f.app.demo || settings_managed_audio_busy(bp) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::atomic::Ordering;
+        if AUDIO_SETTINGS_PENDING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return;
+        }
+        // Invalidate any probe that started before the edit; it cannot become
+        // a later positive receipt. The visible percentage is never optimistic.
+        bp.settings.audio_rx = None;
+        let pending = AudioSettingsPending;
+        ctx.request_repaint();
+        let ctx = ctx.clone();
+        f.app._rt.spawn(async move {
+            let outcome = settings_audio_execute(&request).await;
+            let done = outcome.is_ok();
+            if let Ok(verified) = outcome {
+                *SETTINGS_AUDIO_CONFIRMED.lock().unwrap_or_else(|e| e.into_inner()) = Some(verified);
+            }
+            if done && request.target.kind == SettingsAudioKind::Output && matches!(request.edit, SettingsAudioEdit::Route { .. }) {
+                *VERIFIED_SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(request.target.name);
+            }
+            receipt(&AUDIO_RECEIPTS, if done { Ok(t!("Audio settings updated").into()) }
+                else { Err(t!("Audio changed or did not confirm the action. Check the current device and retry.").into()) });
+            drop(pending);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = (ctx, request); }
+}
+
+pub(super) fn start_audio_probe(
+    f: &Frame, ctx: egui::Context,
+) -> std::sync::mpsc::Receiver<AudioProbeSnapshot> {
     let (tx, rx) = std::sync::mpsc::channel();
     #[cfg(target_os = "linux")]
     f.app._rt.spawn(async move {
-        let status_args = ["status".into()];
-        let cards_args = ["list".into(), "cards".into()];
-        let (status, cards) = tokio::join!(
-            host_output("wpctl", &status_args),
-            host_output("pactl", &cards_args)
-        );
-        let wpctl = status.ok().map(|raw| audio_mixer::parse_wpctl_status(&raw)).unwrap_or_default();
-        let bt_cards = cards.ok().map(|raw| audio_mixer::parse_pactl_list_cards_bluetooth(&raw)).unwrap_or_default();
-        let _ = tx.send(AudioProbeSnapshot { wpctl, bt_cards });
+        let verified = settings_audio_sample().await;
+        let bt_cards = match (verified.as_ref(), settings_audio_peer()) {
+            (Some(snapshot), Some((peer, dev, ino)))
+                if (dev, ino) == (snapshot.server.socket_device, snapshot.server.socket_inode) => {
+                    settings_audio_pactl(&peer, &["list", "cards"]).await
+                        .as_deref().map(audio_mixer::parse_pactl_list_cards_bluetooth).unwrap_or_default()
+                }
+            _ => Vec::new(),
+        };
+        let _ = tx.send(AudioProbeSnapshot { verified, bt_cards });
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
     #[cfg(not(target_os = "linux"))]
     { let _ = f; let _ = tx.send(AudioProbeSnapshot::default()); ctx.request_repaint(); }
     rx
-}
-
-pub(super) fn spawn_wpctl_or_pactl(f: &Frame, cmd: Result<audio_mixer::ArgvCommand, audio_mixer::AudioCommandError>, wpctl_args: Option<Vec<String>>) {
-
-    audio_action(f, cmd, wpctl_args, None);
-}
-
-fn audio_action(f: &Frame, cmd: Result<audio_mixer::ArgvCommand, audio_mixer::AudioCommandError>,
-    wpctl_args: Option<Vec<String>>, observed: Option<String>) {
-    #[cfg(target_os = "linux")]
-    f.app._rt.spawn(async move {
-        let result: Result<String,String> = async {
-            let _writer = AUDIO_JOB.try_lock().map_err(|_| t!("Another audio change is pending").to_string())?;
-            let argv = cmd.map_err(|e| e.to_string())?;
-            let verb = argv.args.first().ok_or("Missing audio action")?.as_str();
-            let verify_route = matches!(verb, "set-default-sink" | "set-default-source");
-            let source = verb == "set-default-source";
-            if verify_route {
-                let id = argv.args.get(1).ok_or("Missing audio node")?;
-                let name = observed.as_deref().ok_or("Missing selected audio route")?;
-                let raw = host_output("wpctl", &["status".into()]).await?;
-                if !audio_mixer::parse_wpctl_status(&raw).matches_route(source, id, name, false) {
-                    return Err(t!("Audio device changed; select it again.").into());
-                }
-            } else if verb == "set-card-profile" {
-                let raw = host_output("pactl", &["list".into(), "cards".into()]).await?;
-                if !audio_mixer::parse_pactl_list_cards_bluetooth(&raw).iter().any(|c|
-                    c.card_name == argv.args[1] && c.profiles.iter().any(|p| p.available && p.name == argv.args[2])) {
-                    return Err(t!("Audio device changed; select it again.").into());
-                }
-            }
-            // These node ids are in WirePlumber's namespace, not Pulse indexes.
-            // Never repeat a failed/timed-out write using the same number in another backend.
-            if let Some(args) = wpctl_args {
-                host_output("wpctl", &args).await?;
-            } else { host_output(&argv.program, &argv.args).await?; }
-            if verify_route || verb == "set-card-profile" {
-                for attempt in 0..5 {
-                    let matches = if verify_route {
-                        let raw = host_output("wpctl", &["status".into()]).await?;
-                        audio_mixer::parse_wpctl_status(&raw).matches_route(source, &argv.args[1],
-                            observed.as_deref().unwrap_or(""), true)
-                    } else {
-                        let raw = host_output("pactl", &["list".into(), "cards".into()]).await?;
-                        audio_mixer::parse_pactl_list_cards_bluetooth(&raw).iter().any(|c|
-                            c.card_name == argv.args[1] && c.active_profile == argv.args[2])
-                    };
-                    if matches {
-                        if verify_route && !source {
-                            *VERIFIED_SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(argv.args[1].clone());
-                        }
-                        return Ok(t!("Audio route updated").into());
-                    }
-                    if attempt != 4 { tokio::time::sleep(Duration::from_millis(150)).await; }
-                }
-                return Err(t!("Audio backend did not confirm the selected route.").into());
-            }
-            Ok(t!("Audio command accepted").into())
-        }.await;
-        receipt(&AUDIO_RECEIPTS, result);
-    });
-    #[cfg(not(target_os = "linux"))]
-    { let _ = (f, cmd, wpctl_args, observed); receipt(&AUDIO_RECEIPTS, Err(t!("Audio backend unavailable").into())); }
 }
 
 /// Strictly read-only hardware/battery/NPU telemetry probe (NEVER writes to `/run/vela-npu/power/`).
@@ -2401,7 +2339,7 @@ pub(super) fn start_hardware_probe(
         snap.system.aurora_build = env!("CARGO_PKG_VERSION").to_owned();
         snap.system.update_channel = option_env!("AURORA_UPDATE_CHANNEL")
             .and_then(hardware_info::UpdateChannel::parse)
-            .unwrap_or(hardware_info::UpdateChannel::Stable);
+            .unwrap_or(hardware_info::UpdateChannel::Unknown);
         #[cfg(target_os = "linux")]
         {
             if let Ok(os_rel) = std::fs::read_to_string("/etc/os-release") {
@@ -4232,7 +4170,7 @@ mod uiw06_system_controls {
 
     #[test]
     fn system_language_clock_zone_and_device_order_survives_gap_layout() {
-        let mut rows = steam_system_controls(SteamClockPreference { zone: 4, ..SteamClockPreference::default() }, true, None);
+        let mut rows = steam_system_controls(SteamClockPreference { zone: 4, ..SteamClockPreference::default() }, true, None, Vec::new());
         assert!(matches!(&rows[0], Row::Choice { key, step, .. } if key == "gen-lang" && step.menu.is_some()));
         let pos = |key: &str| rows.iter().position(|r| match r {
             Row::Choice { key: k, .. } | Row::Toggle { key: k, .. } => k == key, _ => false,
@@ -4284,30 +4222,16 @@ mod uiw06_system_controls {
     }
 
     #[test]
-    fn client_cache_check_drops_cancelled_receiver_and_rejects_timeout() {
-        let now = Instant::now();
-        let mut probe = SteamClientUpdateProbe::default();
-        let (old_tx, old_rx) = std::sync::mpsc::channel();
-        probe.begin(now, old_rx);
-        probe.cancel();
-        assert!(old_tx.send(SteamClientUpdateResult::Candidate("old".into())).is_err());
-        let (tx, rx) = std::sync::mpsc::channel();
-        probe.begin(now, rx);
-        probe.poll(now);
-        assert_eq!(probe.result, SteamClientUpdateResult::Checking);
-        tx.send(SteamClientUpdateResult::Candidate("new".into())).unwrap();
-        probe.poll(now);
-        assert_eq!(probe.result, SteamClientUpdateResult::Candidate("new".into()));
-        let (tx, rx) = std::sync::mpsc::channel();
-        probe.begin(now, rx);
-        probe.poll(now + Duration::from_secs(5));
-        assert_eq!(probe.result, SteamClientUpdateResult::Unavailable);
-        assert!(tx.send(SteamClientUpdateResult::Invalid).is_err());
-        let (tx, rx) = std::sync::mpsc::channel();
-        probe.begin(now, rx);
-        drop(tx);
-        probe.poll(now);
-        assert_eq!(probe.result, SteamClientUpdateResult::Unavailable);
+    fn w13_settings_uses_each_signed_update_channel_once_before_clock() {
+        let ctx = egui::Context::default();
+        let rows = steam_system_controls(SteamClockPreference::default(), false, None, update_channels::rows(&ctx));
+        let clock = rows.iter().position(|r| matches!(r, Row::Toggle {key, ..} if key == "sys-clock-24h")).unwrap();
+        for label in ["sys-os-update-channel", "sys-client-update-channel"] {
+            let hits = rows.iter().enumerate().filter(|(_, r)| matches!(r, Row::Choice {key, ..} if key == label))
+                .map(|(index, _)| index).collect::<Vec<_>>();
+            assert_eq!(hits.len(), 1);
+            assert!(hits[0] > 0 && hits[0] < clock);
+        }
     }
 
     #[test]
@@ -4323,12 +4247,34 @@ mod uiw06_system_controls {
     #[test]
     fn audio_master_has_no_action_without_attested_volume_capability() {
         let mut bp = BigPicture::default();
+        let mut output = SettingsAudioNode {
+            target: SettingsAudioTarget {
+                server: audio_mixer::SettingsAudioServer { cookie: 1, socket_device: 2, socket_inode: 3 },
+                kind: SettingsAudioKind::Output, index: 10, serial: 7, name: "synthetic-output".into(),
+            },
+            label: "Synthetic output".into(), volume: Some(45), mute: Some(false), is_default: true,
+            active_profile: None, profiles: Vec::new(),
+        };
+        let available = |bp: &BigPicture, node: Option<&SettingsAudioNode>| settings_master_volume_available(
+            bp.sys_status.can_set_volume, bp.sys_status.volume_percent, node,
+        );
         bp.sys_status.can_set_volume = true;
         bp.sys_status.volume_percent = None;
-        assert!(steam_master_volume(&bp, 100).is_none());
+        assert!(!available(&bp, Some(&output)));
         bp.sys_status.volume_percent = Some(45);
         bp.sys_status.can_set_volume = false;
-        assert!(steam_master_volume(&bp, 100).is_none());
+        assert!(!available(&bp, Some(&output)));
+        bp.sys_status.can_set_volume = true;
+        assert!(available(&bp, Some(&output)));
+        assert!(!available(&bp, None));
+        output.is_default = false;
+        assert!(!available(&bp, Some(&output)));
+        output.is_default = true;
+        output.target.serial = 0;
+        assert!(!available(&bp, Some(&output)));
+        output.target.serial = 7;
+        output.mute = None;
+        assert!(!available(&bp, Some(&output)));
     }
 }
 

@@ -795,7 +795,7 @@ pub(super) mod inventory {
     use super::*;
     pub(in crate::bigpicture::settings) const ADVANCED: &str = "ctrl-gap18-advanced";
     const BACK: &str = "ctrl-gap18-back";
-    const ADD: &str = "ctrl-gap18-add";
+    pub(in crate::bigpicture::settings) const ADD: &str = "ctrl-gap18-add";
 
     pub(in crate::bigpicture::settings) fn title() -> &'static str { t!("Advanced settings") }
 
@@ -804,7 +804,7 @@ pub(super) mod inventory {
             && !controller_calibration_active(bp) && bp.settings.input_test.is_none()
     }
 
-    fn enter(bp: &mut BigPicture) {
+    pub(in crate::bigpicture::settings) fn enter(bp: &mut BigPicture) {
         if !inventory_root(bp) || bp.settings.gap18_advanced_parent.is_some() { return; }
         let parent = hub_bookmark(bp);
         bp.settings.gap18_advanced_parent = Some(parent);
@@ -814,6 +814,8 @@ pub(super) mod inventory {
     pub(in crate::bigpicture::settings) fn back(bp: &mut BigPicture) -> bool {
         if !inventory_root(bp) { return false; }
         let Some(parent) = bp.settings.gap18_advanced_parent.take() else { return false };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        crate::bigpicture::odin::controller_target::diagnostics::finish(bp);
         hub_focus(bp, ADVANCED, Some(parent));
         true
     }
@@ -821,6 +823,8 @@ pub(super) mod inventory {
     // A density/accessibility change must not strand focus on a reference-only ID.
     pub(in crate::bigpicture::settings) fn restore_flat(bp: &mut BigPicture) {
         if inventory_root(bp) && let Some(parent) = bp.settings.gap18_advanced_parent.take() {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            crate::bigpicture::odin::controller_target::diagnostics::finish(bp);
             hub_focus(bp, "ctrl-refresh", Some(parent));
         }
     }
@@ -837,40 +841,40 @@ pub(super) mod inventory {
         scroll.target = 0.;
     }
 
+    pub(in crate::bigpicture::settings) fn root_actions() -> [Row; 2] {
+        [
+            action_row(ADD, "", t!("Add a controller"), act(|bp, _, _| open_add(bp))),
+            action_row(ADVANCED, "", title(), act(|bp, _, _| enter(bp))),
+        ]
+    }
+
     pub(in crate::bigpicture::settings) fn project(rows: Vec<Row>, advanced: bool) -> Vec<Row> {
-        // The existing projection puts all detected devices (including Info
-        // rows for unavailable inputs) before refresh. Do not relocate those
-        // notices to advanced settings or invent a card for an unseen pad.
         let Some(end_inventory) = rows.iter().position(|r| matches!(r, Row::Button { key, .. } if key == "ctrl-refresh"))
         else { return rows };
         if !matches!(rows.first(), Some(Row::Info { .. })) { return rows; }
         let mut visible = Vec::new();
-        let mut root_tools = Vec::new();
         if advanced {
             visible.push(action_row(BACK, icons::CARET_LEFT, t!("Back to Controller"),
                 act(|bp, _, _| { back(bp); })));
         }
         for (index, row) in rows.into_iter().enumerate() {
-            let device = index < end_inventory;
-            let tool = matches!(&row, Row::Button { key, .. } if key == "ctrl-refresh" || key == HUB_ENTRY);
-            if tool {
-                if !advanced { root_tools.push(row); }
-            } else if device != advanced {
+            let device = index < end_inventory && (matches!(&row, Row::Info { .. })
+                || matches!(&row, Row::Button { key, .. } if key.starts_with("ctrl-w13-device-")));
+            let entry = matches!(&row, Row::Button { key, .. } if key == ADD || key == ADVANCED);
+            if !entry && device != advanced {
                 visible.push(row);
             }
         }
         if !advanced {
-            visible.push(action_row(ADD, "", t!("Add a controller"), act(|bp, _, _| open_add(bp))));
-            visible.push(action_row(ADVANCED, "", title(), act(|bp, _, _| enter(bp))));
-            // Keep real rescan and the existing explicit W198 layout-hub entry.
-            visible.extend(root_tools);
+            visible.extend(root_actions());
         }
         visible
     }
 
     pub(in crate::bigpicture::settings) fn action<'a>(key: &str, label: &'a str) -> Option<(&'a str, &'static str)> {
         match key {
-            ADD => Some((label, t!("Bluetooth settings"))),
+            ADD => Some((label, t!("Add a controller"))),
+            key if key.starts_with("ctrl-w13-device-") => Some((label, t!("Details"))),
             ADVANCED => Some((label, t!("Show advanced settings"))),
             _ => None,
         }
@@ -902,13 +906,30 @@ pub(super) mod inventory {
                 action_row(CONTROLLER_CALIBRATION_ENTRY, "", "Calibration", act(|_,_,_| {})),
             ];
             let inventory = project(rows(), false);
-            assert_eq!(keys(&inventory), ["#info", ADD, ADVANCED, "ctrl-refresh", HUB_ENTRY]);
+            assert_eq!(keys(&inventory), ["#info", ADD, ADVANCED]);
             assert!(matches!(&inventory[0], Row::Info { value, .. } if value == "0"));
-            assert_eq!(keys(&project(rows(), true)), [BACK, CONTROLLER_CALIBRATION_ENTRY]);
+            assert_eq!(keys(&project(rows(), true)), [BACK, "ctrl-refresh", HUB_ENTRY, CONTROLLER_CALIBRATION_ENTRY]);
             let mut limited = rows();
             limited.insert(1, Row::Info { label: "Detected pad".into(), value: "Input unavailable".into() });
-            assert_eq!(keys(&project(limited, false)), ["#info", "#info", ADD, ADVANCED, "ctrl-refresh", HUB_ENTRY]);
+            assert_eq!(keys(&project(limited, false)), ["#info", "#info", ADD, ADVANCED]);
         }
+        #[test]
+        fn ui_w13_inventory_projection_removes_root_diagnostics_duplicate_tests_and_tuning() {
+            let fixture = || vec![
+                Row::Info { label: "Controllers".into(), value: "2".into() },
+                action_row("ctrl-w13-device-a", "", "Twin", act(|_, _, _| {})),
+                action_row("ctrl-w13-device-b", "", "Twin", act(|_, _, _| {})),
+                controller_refresh_row(),
+                Row::Info { label: "diagnostics".into(), value: "fixture".into() },
+                action_row("ctrl-order-fixture", "", "Order", act(|_, _, _| {})),
+                action_row(CONTROLLER_CALIBRATION_ENTRY, "", "Calibration", act(|_, _, _| {})),
+            ];
+            assert_eq!(keys(&project(fixture(), false)),
+                ["#info", "ctrl-w13-device-a", "ctrl-w13-device-b", ADD, ADVANCED]);
+            assert_eq!(keys(&project(fixture(), true)),
+                [BACK, "ctrl-refresh", "#info", "ctrl-order-fixture", CONTROLLER_CALIBRATION_ENTRY]);
+        }
+
         #[test]
         fn w201_gap18_back_restores_inventory_focus_and_scroll_before_page_pop() {
             let mut bp = root();
@@ -998,7 +1019,7 @@ impl SettingsState {
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) enum HubProfile { #[default] SteamOs, Xbox }
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub(super) enum HubPane { #[default] Overview, Layout, Quick, Help }
+pub(super) enum HubPane { #[default] Overview, Layout, Quick, Help, Details }
 
 // A hub focus bookmark has no wizard page; only the wizard parent owns a panel.
 pub(super) struct HubBookmark {
@@ -1013,6 +1034,7 @@ pub(super) struct ControllerHub {
     pub(super) template: client::pads::templates::ControllerTemplateId,
     pub(super) root: HubBookmark,
     pub(super) overview: Option<HubBookmark>,
+    pub(super) device: Option<pad_details::ControllerInstance>,
 }
 
 pub(super) const HUB_ENTRY: &str = "ctrl-layout-hub";

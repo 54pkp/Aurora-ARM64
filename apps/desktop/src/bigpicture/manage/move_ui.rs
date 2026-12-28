@@ -405,26 +405,53 @@ fn review_step(cancelled: bool, expected: Option<u64>, probe: Option<&SpaceResul
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ReviewedCopy {
+    app: AppId,
+    source: PathBuf,
+    folder: PathBuf,
+    updated: Option<u64>,
+    bytes: u64,
+    state: model::InstallState,
+}
+
+impl ReviewedCopy {
+    fn new(g: &model::InstalledGame) -> Self {
+        Self { app: g.app_id, source: g.library.clone(), folder: g.install_dir.clone(),
+            updated: g.last_updated, bytes: g.size_on_disk, state: g.state }
+    }
+
+    fn still_current(&self, g: &model::InstalledGame) -> bool {
+        (self.app, &self.source, &self.folder, self.updated, self.bytes, self.state)
+            == (g.app_id, &g.library, &g.install_dir, g.last_updated, g.size_on_disk, g.state)
+    }
+}
+
 pub(super) struct Review {
     visit: Visit,
-    game: PathBuf,
-    updated: Option<u64>,
+    copy: ReviewedCopy,
     destination: PathBuf,
     selection: Selection,
     same_mount: bool,
     space: SpaceProbe,
     shader_cache: ShaderSlot,
     confirming: Option<u64>,
-    size: u64,
-    state: model::InstallState,
 }
 
 impl BigPicture {
+    // The native review hides Properties while it is active; re-open only
+    // the same picker, not any consent, so Back can reveal its exact row.
+    pub(in crate::bigpicture) fn installed_move_picker_return_pending(&self, id: AppId) -> bool {
+        self.page() == Page::GameManage(id)
+            && self.manage.app_id == Some(id)
+            && self.manage.next_focus.is_some()
+    }
+
     // Shared by the Cancel row and the controller Back handler.
     pub(in crate::bigpicture) fn cancel_move_review(&mut self) -> bool {
         let Page::GameManage(id) = self.page() else { return false };
         let Some(review) = self.manage.review.take() else { return false };
-        if self.manage.app_id != Some(id) || self.page_since != review.visit.page
+        if self.manage.app_id != Some(id) || review.copy.app != id || self.page_since != review.visit.page
             || self.page_focus_epoch != review.visit.epoch {
             return false;
         }
@@ -1145,6 +1172,8 @@ pub(super) fn show_modal(
         && !bp.manage.confirm_uninstall
         && bp.menu.is_none()
         && bp.quick_access.is_none()
+        && bp.game_gear_menu.is_none()
+        && !bp.osk_open()
         && !bp.launch_dialog
         && super::super::handoff::focused(ui.ctx());
     let enabled = !busy && interactable && authenticated_move(f);
@@ -1185,10 +1214,7 @@ pub(super) fn show_modal(
                 Some(r.selection.destination()),
             )
             && visit.follows(r.visit)
-            && r.game == g.install_dir
-            && r.updated == g.last_updated
-            && r.size == g.size_on_disk
-            && r.state == g.state
+            && r.copy.still_current(&g)
             && f.app.local.libraries.contains(&r.destination)
             && !contains_copy(&f.app.local.installations, id, &r.destination, r.selection.destination())
             && !folder_claimed(&f.app.local.installations, &g, &r.destination, r.selection.destination())
@@ -1253,6 +1279,8 @@ pub(super) fn show(
         && !bp.manage.confirm_uninstall
         && bp.menu.is_none()
         && bp.quick_access.is_none()
+        && bp.game_gear_menu.is_none()
+        && !bp.osk_open()
         && !bp.launch_dialog
         && super::super::handoff::focused(ui.ctx());
     let enabled = !busy && interactable && authenticated_move(f);
@@ -1285,10 +1313,7 @@ pub(super) fn show(
                 Some(r.selection.destination()),
             )
             && visit.follows(r.visit)
-            && r.game == g.install_dir
-            && r.updated == g.last_updated
-            && r.size == g.size_on_disk
-            && r.state == g.state
+            && r.copy.still_current(g)
             && f.app.local.libraries.contains(&r.destination)
             && !contains_copy(&f.app.local.installations, id, &r.destination, r.selection.destination())
             && !folder_claimed(&f.app.local.installations, g, &r.destination, r.selection.destination())
@@ -1626,11 +1651,8 @@ pub(super) fn show(
                     space,
                     shader_cache,
                     confirming: None,
-                    size: g.size_on_disk,
-                    state: g.state,
                     visit,
-                    game: g.install_dir.clone(),
-                    updated: g.last_updated,
+                    copy: ReviewedCopy::new(g),
                     destination: dest,
                     selection,
                     same_mount,
@@ -2304,4 +2326,22 @@ fn re3_move_confirm_d01_modal_layout_centers_card_and_places_side_by_side_button
             assert!(cancel.right() < confirm.left());
         }
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn properties_move_cannot_adopt_a_same_named_or_stale_copy() {
+    let game = model::InstalledGame {
+        app_id: 21, name: "Fixture".into(), library: "/primary/steam".into(),
+        install_dir: "/primary/steam/steamapps/common/Fixture".into(), size_on_disk: 9,
+        last_updated: Some(3), last_update_bytes: None, last_played: None,
+        playtime_minutes: None, state: model::InstallState::Installed,
+    };
+    let stamp = ReviewedCopy::new(&game);
+    assert!(stamp.still_current(&game));
+    assert!(!stamp.still_current(&model::InstalledGame { library: "/other/steam".into(),
+        install_dir: "/other/steam/steamapps/common/Fixture".into(), ..game.clone() }));
+    assert!(!stamp.still_current(&model::InstalledGame { last_updated: Some(4), ..game.clone() }));
+    assert!(!stamp.still_current(&model::InstalledGame { state: model::InstallState::Downloading, ..game }));
 }

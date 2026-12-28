@@ -96,6 +96,41 @@ pub(super) fn detail_games(entry: &StorageEntry) -> (Vec<super::storage_details:
     (games, omitted)
 }
 
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum RootOrder {
+    #[default]
+    Largest,
+    Smallest,
+    Name,
+}
+
+impl RootOrder {
+    pub(super) const ALL: [Self; 3] = [Self::Largest, Self::Smallest, Self::Name];
+
+    pub(super) fn index(self) -> usize {
+        match self { Self::Largest => 0, Self::Smallest => 1, Self::Name => 2 }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Largest => i18n::t!("By size on disk"),
+            Self::Smallest => i18n::t!("Smallest first"),
+            Self::Name => i18n::t!("By name"),
+        }
+    }
+}
+
+pub(super) fn sort_volume_games(games: &mut [super::storage_details::GameLine], order: RootOrder) {
+    match order {
+        RootOrder::Name => games.sort_by_cached_key(|g| (g.name.to_lowercase(), g.app_id)),
+        _ => games.sort_by(|a, b| {
+            let bytes = if order == RootOrder::Largest { b.bytes.cmp(&a.bytes) } else { a.bytes.cmp(&b.bytes) };
+            bytes.then(a.app_id.cmp(&b.app_id))
+        }),
+    }
+}
+
 /// Aggregate the already-received storage snapshot, not an unrelated latest
 /// installed-list join. Physical bytes are recorded best-known totals, not a
 /// claim about unreadable directories, allocation, or shared hardlinks.
@@ -198,6 +233,24 @@ mod tests {
             mount_summary: Default::default(),
             verified_removable_mount: None,
         }
+    }
+
+    #[test]
+    fn w13_root_sort_does_not_change_per_volume_bytes_or_copy_identity() {
+        let volume = entry("/fixture/selected", vec![
+            copy(11, 500, "Beta"), copy(12, 20, "Alpha"), copy(13, 500, "Gamma"),
+        ], [(12, aux(12, 1, 2, 3))]);
+        let (mut games, omitted) = detail_games(&volume);
+        assert_eq!(omitted, 0);
+        let ids = |xs: &[super::super::storage_details::GameLine]| xs.iter().map(|g| g.app_id).collect::<Vec<_>>();
+        sort_volume_games(&mut games, RootOrder::Largest);
+        assert_eq!(ids(&games), [11, 13, 12]);
+        sort_volume_games(&mut games, RootOrder::Smallest);
+        assert_eq!(ids(&games), [12, 11, 13]);
+        sort_volume_games(&mut games, RootOrder::Name);
+        assert_eq!(ids(&games), [12, 11, 13]);
+        assert_eq!(games[0].bytes, 26);
+        assert_eq!(volume.cached_copies[1].base_bytes, 20);
     }
 
     #[test]

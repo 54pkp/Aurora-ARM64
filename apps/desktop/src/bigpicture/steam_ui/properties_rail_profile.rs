@@ -84,6 +84,20 @@ impl WideBody {
         let well_h = (56.0 * self.unit).max(44.0);
         (well_y, well_h, well_y + well_h + 12.0 * self.unit)
     }
+    /// Metadata readouts (App ID, build and installed-content update time)
+    /// share the same baseline pitch as the reference page.
+    pub fn update_metadata_pitch(self) -> f32 { 24.0 * self.unit }
+
+    /// Leave the selector geometry unchanged for the inherited setting's
+    /// second line. Explicit overrides stay vertically centered.
+    pub fn selector_value_centers(self, center: f32, inherited: bool) -> (f32, Option<f32>) {
+        if inherited {
+            (center - 8.0 * self.unit, Some(center + 10.0 * self.unit))
+        } else {
+            (center, None)
+        }
+    }
+
     /// Standard inter-card gap across `tb1d2.properties.*` (`6.0 CSS px`).
     pub fn card_gap(self) -> f32 { 6.0 * self.unit }
     /// Single-line toggle card height (`46.0 CSS px` in `tb1d2.properties.{general,compatibility}`).
@@ -146,6 +160,18 @@ mod tests {
             let (y1, h1, bottom1) = a.selector(next, true);
             assert!(h0 >= 44.0 && h1 == h0 && y0 + h0 < bottom0 && bottom0 < next);
             assert!(y1 - next > y0 - a.first() && y1 + h1 < bottom1);
+        }
+    }
+
+    #[test]
+    fn w13_update_metadata_and_inherited_source_keep_reference_spacing() {
+        for unit in [0.75, 1.0, 1.42, 1.9] {
+            let form = super::WideBody { top: 0.0, unit };
+            let (_, height, _) = form.selector(20.0, true);
+            let (value, source) = form.selector_value_centers(height * 0.5, true);
+            assert!(value > 0.0 && value < source.unwrap() && source.unwrap() < height);
+            assert_eq!(form.selector_value_centers(height * 0.5, false), (height * 0.5, None));
+            assert_eq!(form.update_metadata_pitch(), 24.0 * unit);
         }
     }
 

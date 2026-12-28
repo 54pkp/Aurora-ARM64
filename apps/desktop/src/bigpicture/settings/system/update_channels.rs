@@ -1,0 +1,678 @@
+//! Source-bound projection for the two independently managed update channels.
+//! Odin's present updater exposes manual build labels and an unverified local
+//! comparison, not channel management or an authenticated release feed.
+//! Do not infer either channel from a build branch or run an updater here.
+use super::*;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use hardware_info::UpdateChannel as Channel;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+const CACHE_MAX_AGE: Duration = Duration::from_secs(300);
+const PREVIEW_MAX_AGE: Duration = Duration::from_secs(30);
+const OS_ROW: &str = "sys-os-update-channel";
+const CLIENT_ROW: &str = "sys-client-update-channel";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Os,
+    Client,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    ManagedOsService,
+    VerifiedAuroraRelease,
+}
+
+impl Target {
+    fn origin(self) -> Origin {
+        match self {
+            Self::Os => Origin::ManagedOsService,
+            Self::Client => Origin::VerifiedAuroraRelease,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Os => 0,
+            Self::Client => 1,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Os => t!("System update channel"),
+            Self::Client => t!("Aurora client update channel"),
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Os => OS_ROW,
+            Self::Client => CLIENT_ROW,
+        }
+    }
+}
+
+fn fresh(now: Instant, seen: Instant, limit: Duration) -> bool {
+    now.checked_duration_since(seen).is_some_and(|age| age < limit)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Observation<T> {
+    seen: Instant,
+    value: T,
+}
+
+impl<T> Observation<T> {
+    fn read(&self, now: Instant) -> Option<&T> {
+        fresh(now, self.seen, CACHE_MAX_AGE).then_some(&self.value)
+    }
+}
+
+// This is an already-authenticated provider readback, not a wire format. Do
+// not deserialize it from the candidate cache or instantiate it from env!().
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ManagedStatus {
+    origin: Origin,
+    revision: u64,
+    current: Observation<Option<Channel>>,
+    allowed: Observation<Vec<Channel>>,
+    candidate: Observation<Option<String>>,
+}
+
+impl ManagedStatus {
+    fn belongs_to(&self, target: Target) -> bool {
+        self.origin == target.origin() && self.revision != 0
+    }
+
+    fn current(&self, now: Instant) -> Option<Channel> {
+        self.current.read(now).copied().flatten().filter(|value| *value != Channel::Unknown)
+    }
+
+    fn candidate(&self, now: Instant) -> Option<&str> {
+        self.candidate.read(now).and_then(Option::as_deref).filter(|value| valid_version(value))
+    }
+
+    fn next_expiry(&self, now: Instant) -> Option<Duration> {
+        [self.current.seen, self.allowed.seen, self.candidate.seen].into_iter()
+            .filter_map(|seen| CACHE_MAX_AGE.checked_sub(now.checked_duration_since(seen)?))
+            .filter(|left| !left.is_zero()).min()
+    }
+
+    fn allowed_choices(&self, now: Instant) -> Vec<Channel> {
+        let mut choices = Vec::new();
+        let Some(allowed) = self.allowed.read(now) else { return choices };
+        for value in allowed {
+            if *value != Channel::Unknown && !choices.contains(value) {
+                choices.push(*value);
+            }
+        }
+        choices
+    }
+
+    fn permits(&self, operation: &Operation, now: Instant) -> bool {
+        let Some(current) = self.current(now) else { return false };
+        match operation {
+            Operation::Switch(channel) => current != *channel && self.allowed_choices(now).contains(channel),
+            Operation::Apply(version) => self.candidate(now) == Some(version.as_str()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Operation {
+    Switch(Channel),
+    Apply(String),
+}
+
+#[derive(Clone)]
+struct Preview {
+    request: u64,
+    target: Target,
+    snapshot: ManagedStatus,
+    proposed: Operation,
+    opened: Instant,
+}
+
+impl Preview {
+    fn still_valid(&self, current: Option<&ManagedStatus>, now: Instant) -> bool {
+        fresh(now, self.opened, PREVIEW_MAX_AGE)
+            && current.is_some_and(|value| {
+                value == &self.snapshot && value.belongs_to(self.target)
+                    && value.permits(&self.proposed, now)
+            })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CachedComparison {
+    NoNewer,
+    Candidate(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckFailure {
+    Missing,
+    Invalid,
+    TimedOut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Resolution {
+    Refused,
+    Invalidated,
+    #[cfg(test)]
+    ReadBack,
+}
+
+type CacheResult = Result<CachedComparison, CheckFailure>;
+
+struct CacheRequest {
+    id: u64,
+    started: Instant,
+    rx: mpsc::Receiver<CacheResult>,
+}
+
+#[derive(Default)]
+struct UpdateState {
+    // No suitable channel authority is present in the Odin build today. Each
+    // slot has its own origin check; absence is not an empty supported list.
+    managed: [Option<ManagedStatus>; 2],
+    preview: Option<Preview>,
+    next_request: u64,
+    resolution: Option<Resolution>,
+    cache: Option<(Instant, CacheResult)>,
+    pending: Option<CacheRequest>,
+    last_cache_request: u64,
+    last_frame: Option<u64>,
+}
+
+impl UpdateState {
+    fn status(&self, target: Target) -> Option<&ManagedStatus> {
+        self.managed[target.index()].as_ref().filter(|s| s.belongs_to(target))
+    }
+
+    fn preview(&mut self, target: Target, reviewed: &ManagedStatus, proposed: Operation, now: Instant) {
+        if self.preview.is_some()
+            || self.status(target) != Some(reviewed) || !reviewed.permits(&proposed, now)
+        {
+            return;
+        }
+        let Some(request) = self.next_request.checked_add(1) else { return };
+        self.next_request = request;
+        self.resolution = None;
+        self.preview = Some(Preview { request, target, snapshot: reviewed.clone(), proposed, opened: now });
+    }
+
+    fn poll(&mut self, now: Instant) {
+        if self.preview.as_ref().is_some_and(|p| !p.still_valid(self.status(p.target), now)) {
+            self.preview = None;
+            self.resolution = Some(Resolution::Invalidated);
+        }
+        let Some(pending) = &self.pending else { return };
+        let result = if !fresh(now, pending.started, TIMEOUT) {
+            Some(Err(CheckFailure::TimedOut))
+        } else {
+            match pending.rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(CheckFailure::Missing)),
+                Err(mpsc::TryRecvError::Empty) => None,
+            }
+        };
+        if let Some(result) = result {
+            self.cache = Some((now, result));
+            self.pending = None;
+        }
+    }
+
+    fn confirm(
+        &mut self,
+        request: u64,
+        now: Instant,
+        submit: impl FnOnce(&Preview) -> Resolution,
+    ) {
+        if self.preview.as_ref().is_none_or(|p| p.request != request) { return; }
+        let Some(preview) = self.preview.take() else { return };
+        // Consume first; only the review's same owner, revision and facts can
+        // proceed. Only the provider's real readback could mark success.
+        self.resolution = Some(if preview.still_valid(self.status(preview.target), now) {
+            submit(&preview)
+        } else {
+            Resolution::Invalidated
+        });
+    }
+
+    fn cancel(&mut self, request: u64) {
+        if self.preview.as_ref().is_some_and(|p| p.request == request) {
+            self.preview = None;
+        }
+    }
+}
+
+fn valid_version(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn read_cached_comparison() -> CacheResult {
+    use crate::updater::UpdateCheckStatus;
+    let path = steam_system_config_path("release_manifest.json").ok_or(CheckFailure::Missing)?;
+    let contents = steam_read_small_regular(&path, 65_536).map_err(|error| {
+        if matches!(error.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput) {
+            CheckFailure::Invalid
+        } else {
+            CheckFailure::Missing
+        }
+    })?;
+    match crate::updater::parse_and_compare_release_manifest(
+        env!("CARGO_PKG_VERSION"), option_env!("GITHUB_SHA"), &contents,
+    ) {
+        UpdateCheckStatus::InvalidManifest => Err(CheckFailure::Invalid),
+        UpdateCheckStatus::UpToDate => Ok(CachedComparison::NoNewer),
+        UpdateCheckStatus::UpdateAvailable { latest_version, commit_short } if valid_version(&latest_version) => {
+            // The comparator also flags different same-version commits. Neither
+            // that nor a cached hash proves age ordering or release authenticity.
+            let display = match commit_short {
+                Some(sha) => format!("{latest_version} ({sha})"),
+                None => latest_version,
+            };
+            Ok(CachedComparison::Candidate(display))
+        }
+        UpdateCheckStatus::UpdateAvailable { .. } => Err(CheckFailure::Invalid),
+    }
+}
+
+type Shared = Arc<Mutex<UpdateState>>;
+
+fn lock(state: &Shared) -> std::sync::MutexGuard<'_, UpdateState> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn can_act(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+    !f.app.demo && !bp.in_game() && bp.settings.section == SYSTEM
+        && listed_dropdown_root(bp) && crate::bigpicture::handoff::focused(ctx)
+}
+
+fn info(label: &str, value: impl Into<String>) -> Row {
+    Row::Info { label: label.into(), value: value.into() }
+}
+
+fn channel_label(channel: Channel) -> &'static str {
+    channel.label(hardware_info::DisplayLocale::current())
+}
+
+fn unavailable(target: Target) -> &'static str {
+    match target {
+        Target::Os => steam_system_text(
+            "No trusted system update service", "Aucun service de mise à jour système fiable",
+            "No hay servicio de actualización del sistema de confianza",
+            "Нет доверенной службы обновления системы", "没有可信的系统更新服务",
+        ),
+        Target::Client => steam_system_text(
+            "No verified Aurora release feed", "Aucun flux de versions Aurora vérifié",
+            "No hay fuente verificada de versiones de Aurora",
+            "Нет проверенного источника выпусков Aurora", "没有经验证的 Aurora 发布源",
+        ),
+    }
+}
+
+fn channel_row(shared: &Shared, target: Target, status: Option<ManagedStatus>, now: Instant) -> Row {
+    let current = status.as_ref().and_then(|s| s.current(now)).unwrap_or_default();
+    let choices = status.as_ref().map(|s| s.allowed_choices(now)).unwrap_or_default();
+    let selected = choices.iter().position(|value| *value == current);
+    let locked = current == Channel::Unknown || choices.is_empty();
+    let note = match &status {
+        None => unavailable(target),
+        Some(_) if locked => steam_system_text(
+            "Channel status or choices unavailable", "État ou choix du canal indisponibles",
+            "Estado u opciones del canal no disponibles", "Канал или список недоступен",
+            "当前通道或选项不可用",
+        ),
+        Some(_) => "",
+    };
+    let value = channel_label(current).to_owned();
+    let step = if locked {
+        // No empty modal and no synthetic options. The settings renderer's
+        // shared disabled combobox presentation is a separate owner boundary.
+        step_act(|_, _, _, _| {})
+    } else {
+        let entries = choices.iter().map(|channel| (format!("{channel:?}"), channel_label(*channel).to_owned())).collect::<Vec<_>>();
+        let state = shared.clone();
+        keyed_menu_step(entries, selected, move |bp, f, ctx, change| {
+            if !can_act(bp, f, ctx) { return; }
+            if let (ChoiceChange::Pick(i), Some(reviewed)) = (change, status)
+                && let Some(channel) = choices.get(i).copied()
+            {
+                lock(&state).preview(target, &reviewed, Operation::Switch(channel), Instant::now());
+                ctx.request_repaint();
+            }
+        })
+    };
+    choice(target.key(), target.label(), note, value, locked, locked, step)
+}
+
+fn cache_value(state: &UpdateState, now: Instant) -> String {
+    if state.pending.is_some() {
+        return steam_system_text(
+            "Checking the local cache…", "Vérification du cache local…", "Comprobando caché local…",
+            "Проверка локального кэша…", "正在检查本地缓存…",
+        ).into();
+    }
+    let Some((at, result)) = &state.cache else { return t!("Unknown").into() };
+    if !fresh(now, *at, CACHE_MAX_AGE) {
+        return steam_system_text(
+            "Cached check expired", "Vérification du cache expirée", "La consulta de caché ha caducado",
+            "Результат проверки кэша устарел", "缓存检查结果已过期",
+        ).into();
+    }
+    match result {
+        Ok(CachedComparison::NoNewer) => steam_system_text(
+            "No newer candidate found in cache; online status unknown",
+            "Aucun candidat plus récent en cache ; état en ligne inconnu",
+            "Sin candidato más reciente en caché; estado en línea desconocido",
+            "Новый кандидат в кэше не найден; сетевой статус неизвестен",
+            "缓存未发现较新候选；在线状态未知",
+        ).into(),
+        Ok(CachedComparison::Candidate(version)) => format!("{}: {version}", steam_system_text(
+            "Unverified cached candidate", "Candidat en cache non vérifié", "Candidato en caché no verificado",
+            "Непроверенный кандидат из кэша", "未经验证的缓存候选",
+        )),
+        Err(CheckFailure::Invalid) => steam_system_text(
+            "Invalid cached manifest", "Manifeste en cache non valide", "Manifiesto en caché no válido",
+            "Некорректный манифест в кэше", "缓存清单无效",
+        ).into(),
+        Err(CheckFailure::TimedOut) => steam_system_text(
+            "Cache check timed out", "Délai de vérification du cache dépassé", "La consulta de caché agotó el tiempo",
+            "Истекло время проверки кэша", "缓存检查超时",
+        ).into(),
+        Err(CheckFailure::Missing) => t!("Unavailable").into(),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn cache_action(state: Shared, running: Option<u64>, seen_request: u64) -> Row {
+    let check = steam_system_text(
+        "Check cached Aurora client release", "Vérifier la version Aurora en cache",
+        "Comprobar versión de Aurora en caché", "Проверить кэш выпуска Aurora",
+        "检查 Aurora 客户端缓存版本",
+    );
+    action_row("sys-update-cache-check", icons::REFRESH, if running.is_some() { t!("Cancel") } else { check },
+        act(move |bp, f, ctx| {
+            if !can_act(bp, f, ctx) { return; }
+            let mut value = lock(&state);
+            if let Some(request) = running {
+                if value.pending.as_ref().is_some_and(|pending| pending.id == request) {
+                    value.pending = None;
+                }
+            } else if value.pending.is_none() && value.last_cache_request == seen_request {
+                let Some(id) = seen_request.checked_add(1) else { return };
+                value.last_cache_request = id;
+                let (tx, rx) = mpsc::channel();
+                let repaint = ctx.clone();
+                value.cache = None;
+                if std::thread::Builder::new().name("aurora-release-cache-read".into())
+                    .spawn(move || {
+                        let _ = tx.send(read_cached_comparison());
+                        repaint.request_repaint();
+                    }).is_ok()
+                {
+                    value.pending = Some(CacheRequest { id, started: Instant::now(), rx });
+                } else {
+                    value.cache = Some((Instant::now(), Err(CheckFailure::Missing)));
+                }
+            }
+            ctx.request_repaint();
+        }))
+}
+
+fn preview_rows(rows: &mut Vec<Row>, state: &Shared, preview: Preview) {
+    let request = preview.request;
+    let proposed = match preview.proposed {
+        Operation::Switch(channel) => format!("{} → {}", channel_label(preview.snapshot.current.value.unwrap_or_default()), channel_label(channel)),
+        Operation::Apply(version) => version,
+    };
+    rows.push(info(preview.target.label(), proposed));
+    let confirm = state.clone();
+    rows.push(action_row("sys-update-preview-confirm", icons::REFRESH, t!("Confirm"),
+        act(move |bp, f, ctx| {
+            if !can_act(bp, f, ctx) { return; }
+            // No production write port: actual switch/apply is only exercised
+            // through an isolated fixture, never through a service command.
+            lock(&confirm).confirm(request, Instant::now(), |_| Resolution::Refused);
+            ctx.request_repaint();
+        })));
+    let cancel = state.clone();
+    rows.push(action_row("sys-update-preview-cancel", icons::REFRESH, t!("Cancel"),
+        act(move |bp, f, ctx| {
+            if !can_act(bp, f, ctx) { return; }
+            lock(&cancel).cancel(request);
+            ctx.request_repaint();
+        })));
+}
+
+/// W13 Coder-02 replaces the old owner + two channel rows and cache splice
+/// with one call inside Software Updates; keep the adjacent clock/device rows.
+pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
+    let state = ctx.data_mut(|data| {
+        let key = egui::Id::new("sys-managed-update-channels");
+        data.get_temp::<Shared>(key).unwrap_or_else(|| {
+            let state = Shared::default();
+            data.insert_temp(key, state.clone());
+            state
+        })
+    });
+    let now = Instant::now();
+    let (os, client, cache, running, seen_request, preview, resolution) = {
+        let mut value = lock(&state);
+        let frame = ctx.cumulative_frame_nr();
+        if value.last_frame.is_some_and(|previous| frame.saturating_sub(previous) > 1)
+            || !crate::bigpicture::handoff::focused(ctx)
+        {
+            value.preview = None;
+            value.pending = None;
+        }
+        value.last_frame = Some(frame);
+        value.poll(now);
+        (
+            value.status(Target::Os).cloned(),
+            value.status(Target::Client).cloned(),
+            cache_value(&value, now),
+            value.pending.as_ref().map(|pending| pending.id),
+            value.last_cache_request,
+            value.preview.clone(),
+            value.resolution,
+        )
+    };
+    if running.is_some() || preview.is_some() {
+        ctx.request_repaint_after(Duration::from_millis(200));
+    } else {
+        let cache_expiry = {
+            let value = lock(&state);
+            value.cache.as_ref().and_then(|(at, _)| CACHE_MAX_AGE.checked_sub(now.checked_duration_since(*at)?))
+                .filter(|left| !left.is_zero())
+        };
+        if let Some(left) = cache_expiry.into_iter()
+            .chain([os.as_ref(), client.as_ref()].into_iter().flatten().filter_map(|s| s.next_expiry(now)))
+            .min()
+        {
+            ctx.request_repaint_after(left);
+        }
+    }
+    let mut out = vec![
+        info(t!("Software Updates"), t!("Managed separately by the OS; Aurora never installs or reboots")),
+        channel_row(&state, Target::Os, os.clone(), now),
+        channel_row(&state, Target::Client, client.clone(), now),
+    ];
+    for (target, snapshot) in [(Target::Os, os), (Target::Client, client)] {
+        if let Some(reviewed) = snapshot
+            && let Some(version) = reviewed.candidate(now).map(str::to_owned)
+        {
+            let candidate = steam_system_text(
+                "Verified candidate", "Candidat vérifié", "Candidato verificado",
+                "Проверенный кандидат", "已验证候选版本",
+            );
+            out.push(info(&format!("{} · {candidate}", target.label()), version.clone()));
+            let preview = state.clone();
+            let key = match target { Target::Os => "sys-os-review-release", Target::Client => "sys-client-review-release" };
+            out.push(action_row(key, icons::REFRESH, t!("Preview|update channel"),
+                act(move |bp, f, ctx| {
+                    if !can_act(bp, f, ctx) { return; }
+                    lock(&preview).preview(target, &reviewed, Operation::Apply(version), Instant::now());
+                    ctx.request_repaint();
+                })));
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    out.push(cache_action(state.clone(), running, seen_request));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = seen_request;
+    out.push(info(steam_system_text(
+        "Aurora release metadata", "Métadonnées de version Aurora", "Metadatos de la versión de Aurora",
+        "Метаданные выпуска Aurora", "Aurora 发布元数据",
+    ), cache));
+    if let Some(preview) = preview {
+        preview_rows(&mut out, &state, preview);
+    }
+    if matches!(resolution, Some(Resolution::Invalidated | Resolution::Refused)) {
+        out.push(info(t!("Software Updates"), steam_system_text(
+            "Update not applied", "Mise à jour non appliquée", "Actualización no aplicada",
+            "Обновление не применено", "未应用更新",
+        )));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(target: Target, now: Instant) -> ManagedStatus {
+        ManagedStatus {
+            origin: target.origin(), revision: 1,
+            current: Observation { seen: now, value: Some(Channel::Beta) },
+            allowed: Observation { seen: now, value: vec![Channel::Beta, Channel::Preview, Channel::Preview, Channel::Unknown] },
+            candidate: Observation { seen: now, value: Some("0.8.1-rc1".into()) },
+        }
+    }
+
+    #[test]
+    fn w13_update_channels_absent_or_wrong_source_is_not_stable_or_an_option() {
+        assert_eq!(Channel::default(), Channel::Unknown);
+        let now = Instant::now();
+        let mut model = UpdateState::default();
+        model.managed[Target::Os.index()] = Some(status(Target::Client, now));
+        assert!(model.status(Target::Os).is_none());
+        assert!(model.status(Target::Client).is_none());
+        let candidates = status(Target::Os, now);
+        assert_eq!(candidates.allowed_choices(now), vec![Channel::Beta, Channel::Preview]);
+        assert!(!candidates.permits(&Operation::Switch(Channel::Stable), now));
+        assert!(!candidates.permits(&Operation::Switch(Channel::Beta), now));
+    }
+
+    #[test]
+    fn w13_update_channels_expired_list_or_changed_revision_never_submit() {
+        let now = Instant::now();
+        let mut model = UpdateState::default();
+        let reviewed = status(Target::Os, now);
+        let later = now + CACHE_MAX_AGE;
+        let mut changed = status(Target::Os, later);
+        changed.allowed.seen = now;
+        assert_eq!(changed.current(later), Some(Channel::Beta));
+        assert_eq!(changed.candidate(later), Some("0.8.1-rc1"));
+        assert!(changed.allowed_choices(later).is_empty());
+        model.managed[0] = Some(changed.clone());
+        model.preview(Target::Os, &changed, Operation::Switch(Channel::Preview), later);
+        assert!(model.preview.is_none());
+        model.managed[0] = Some(reviewed.clone());
+        model.preview(Target::Os, &reviewed, Operation::Switch(Channel::Preview), now);
+        let request = model.preview.as_ref().unwrap().request;
+        model.managed[0].as_mut().unwrap().revision += 1;
+        model.confirm(request, now, |_| panic!("stale request dispatched"));
+        assert_eq!(model.resolution, Some(Resolution::Invalidated));
+        assert!(model.preview.is_none());
+    }
+
+    #[test]
+    fn w13_update_channels_fake_service_switch_and_apply_are_explicit_and_single_use() {
+        let now = Instant::now();
+        let mut model = UpdateState::default();
+        let os = status(Target::Os, now);
+        let client = status(Target::Client, now);
+        model.managed = [Some(os.clone()), Some(client.clone())];
+        let mut observed = Channel::Beta;
+        let mut attempts = 0;
+        model.preview(Target::Os, &os, Operation::Switch(Channel::Preview), now);
+        let request = model.preview.as_ref().unwrap().request;
+        assert_eq!(observed, Channel::Beta);
+        model.confirm(request, now, |preview| {
+            assert_eq!(preview.target, Target::Os);
+            let Operation::Switch(channel) = &preview.proposed else { panic!("wrong operation") };
+            attempts += 1;
+            observed = *channel;
+            Resolution::ReadBack
+        });
+        model.confirm(request, now, |_| panic!("replayed"));
+        assert_eq!((observed, attempts), (Channel::Preview, 1));
+        assert_eq!(model.resolution, Some(Resolution::ReadBack));
+        assert_eq!(model.managed[1].as_ref().unwrap().current.value, Some(Channel::Beta));
+
+        model.preview(Target::Client, &client, Operation::Apply("0.8.1-rc1".into()), now);
+        let request = model.preview.as_ref().unwrap().request;
+        model.confirm(request, now, |preview| {
+            assert_eq!(preview.target, Target::Client);
+            assert_eq!(preview.proposed, Operation::Apply("0.8.1-rc1".into()));
+            Resolution::Refused
+        });
+        assert_eq!(model.resolution, Some(Resolution::Refused));
+        assert!(model.preview.is_none());
+        assert_eq!(model.managed[1].as_ref().unwrap(), &client);
+    }
+
+    #[test]
+    fn w13_update_channels_replaced_or_cancelled_preview_cannot_submit() {
+        let now = Instant::now();
+        let mut model = UpdateState::default();
+        let review = status(Target::Os, now);
+        model.managed[0] = Some(review.clone());
+        model.preview(Target::Os, &review, Operation::Switch(Channel::Preview), now);
+        let first = model.preview.as_ref().unwrap().request;
+        model.cancel(first);
+        assert!(model.preview.is_none());
+        model.preview(Target::Os, &review, Operation::Switch(Channel::Preview), now);
+        let second = model.preview.as_ref().unwrap().request;
+        assert_ne!(first, second);
+        model.confirm(first, now, |_| panic!("superseded confirmation dispatched"));
+        assert_eq!(model.preview.as_ref().unwrap().request, second);
+        model.confirm(second, now + PREVIEW_MAX_AGE, |_| panic!("expired review dispatched"));
+        assert_eq!(model.resolution, Some(Resolution::Invalidated));
+    }
+
+    #[test]
+    fn w13_update_channels_cache_is_never_a_release_provider_and_late_response_is_discarded() {
+        let now = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let mut model = UpdateState::default();
+        model.pending = Some(CacheRequest { id: 1, started: now, rx });
+        model.poll(now + TIMEOUT);
+        assert!(tx.send(Ok(CachedComparison::Candidate("0.9.1".into()))).is_err());
+        assert!(matches!(model.cache, Some((_, Err(CheckFailure::TimedOut)))));
+        model.cache = Some((now, Ok(CachedComparison::Candidate("0.9.1".into()))));
+        assert!(model.status(Target::Client).is_none());
+        assert!(!cache_value(&model, now + CACHE_MAX_AGE).contains("0.9.1"));
+    }
+
+    #[test]
+    fn w13_update_channels_unavailable_control_keeps_shape_row_without_fake_entries() {
+        let shared = Shared::default();
+        let row = channel_row(&shared, Target::Os, None, Instant::now());
+        assert!(matches!(row, Row::Choice { key, at_start: true, at_end: true, step, .. }
+            if key == OS_ROW && step.menu.is_none()));
+        let row = channel_row(&shared, Target::Client, None, Instant::now());
+        assert!(matches!(row, Row::Choice { key, at_start: true, at_end: true, step, .. }
+            if key == CLIENT_ROW && step.menu.is_none()));
+    }
+}

@@ -1,6 +1,6 @@
 //! Controller detail pages, editable back paddles, ergonomics and slot ordering
 //! inside the existing controller settings list.
-use super::{Action, ChoiceChange, Row, choice, keyed_menu_step, menu_step, step_act, step_index};
+use super::{Action, ChoiceChange, Row, act, choice, keyed_menu_step, menu_step, panel_button, step_act, step_index};
 use super::system::report_settings_save;
 use client::pads::haptics::{
     ControllerErgonomicsProfile, HapticUiStrength, StickResponseCurve, TriggerResponseMode,
@@ -185,8 +185,19 @@ pub(super) fn reconcile_controller_slots(pads: &[DetectedController]) -> Vec<Slo
 /// Reorder the live slots only. The settings row persists this change and reports
 /// its receipt separately, so a failed write cannot undo the session order.
 pub(super) fn reorder_controller_slot(from_slot: usize, to_slot: usize) -> bool {
+    reorder_controller_slot_checked(from_slot, to_slot, None)
+}
+
+fn slot_order_matches(slots: &[SlotAssignment], expected: &[PhysicalDeviceKey]) -> bool {
+    slots.iter().map(|slot| &slot.physical_key).eq(expected.iter())
+}
+
+fn reorder_controller_slot_checked(from_slot: usize, to_slot: usize, expected: Option<&[PhysicalDeviceKey]>) -> bool {
     let (moved, order) = {
         let mut st = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
+        if expected.is_some_and(|expected| !slot_order_matches(st.mgr.slots(), expected)) {
+            return false;
+        }
         let moved = st.mgr.reorder(from_slot, to_slot);
         let order = moved.then(|| st.mgr.preferred_order().to_vec());
         (moved, order)
@@ -368,6 +379,7 @@ pub(super) fn controller_order_row(slots: &[SlotAssignment], slot_index: usize) 
     let total = slots.len();
     let label = slot_name(slot.slot, &slot.name);
     let note = t!("Left/Right reorders controller slot (P1–P4).");
+    let expected: Vec<_> = slots.iter().map(|entry| entry.physical_key.clone()).collect();
     Some(choice(
         reorder_row_key(slot),
         &label,
@@ -377,12 +389,21 @@ pub(super) fn controller_order_row(slots: &[SlotAssignment], slot_index: usize) 
         slot.slot + 1 >= total,
         keyed_menu_step(slots.iter().map(|entry| (
             entry.physical_key.as_str().to_owned(), slot_name(entry.slot, &entry.name)
-        )), Some(slot_index), move |_, f, _, change| {
+        )), Some(slot_index), move |bp, f, ctx, change| {
             let target = match change {
                 ChoiceChange::Step(delta) => step_index(total, slot_index, delta, false),
                 ChoiceChange::Pick(i) => i,
             };
-            let moved = reorder_controller_slot(slot_index, target);
+            // Cached menu indices are not identities. Refresh the observation
+            // and reject a stale menu instead of moving a different same-name pad.
+            let snapshot = client::poll_controllers();
+            let live = reconcile_controller_slots(&snapshot.controllers);
+            if !slot_order_matches(&live, &expected) {
+                bp.settings.controller_cache = None;
+                ctx.request_repaint();
+                return;
+            }
+            let moved = reorder_controller_slot_checked(slot_index, target, Some(&expected));
             persist_controller_order_after_move(moved, client::pads::save_slot_order,
                 |action| f.actions.push(action));
         }),
@@ -398,6 +419,107 @@ pub(super) fn addressable(pads: &[DetectedController], pad: &DetectedController)
     let id = pad.id.trim();
     !is_sysfs(pad.backend) && !pad.backend.trim().is_empty() && !id.is_empty()
         && pads.iter().filter(|other| !is_sysfs(other.backend) && other.id.trim() == id).count() == 1
+}
+
+/// An ephemeral, observed input instance, never a controller display name or
+/// a source node. Once a view observes removal it cannot bind to a replacement.
+#[derive(Clone)]
+pub(super) struct ControllerInstance {
+    id: String,
+    backend: &'static str,
+    vendor_id: u16,
+    product_id: u16,
+    connection: ConnectionKind,
+    disconnected: bool,
+}
+
+impl ControllerInstance {
+    pub(super) fn current(pads: &[DetectedController], pad: &DetectedController) -> Option<Self> {
+        addressable(pads, pad).then(|| Self {
+            id: pad.id.clone(),
+            backend: pad.backend,
+            vendor_id: pad.vendor_id,
+            product_id: pad.product_id,
+            connection: pad.connection,
+            disconnected: false,
+        })
+    }
+
+    pub(super) fn index(&self, pads: &[DetectedController]) -> Option<usize> {
+        if self.disconnected { return None; }
+        pads.iter().position(|pad| {
+            pad.id == self.id && pad.backend == self.backend && pad.vendor_id == self.vendor_id
+                && pad.product_id == self.product_id && pad.connection == self.connection
+                && addressable(pads, pad)
+        })
+    }
+
+    pub(super) fn observe(&mut self, pads: &[DetectedController]) -> Option<usize> {
+        let index = self.index(pads);
+        if index.is_none() { self.disconnected = true; }
+        index
+    }
+
+    pub(super) fn row_key(&self) -> String {
+        format!("ctrl-w13-device-{}", self.id.trim())
+    }
+}
+
+// Sysfs records enumerate possible physical nodes, not connected input
+// streams. Unknown or ambiguous identity remains non-interactive.
+pub(super) fn inventory_devices(pads: &[DetectedController]) -> impl Iterator<Item = &DetectedController> {
+    pads.iter().filter(|pad| !is_sysfs(pad.backend) && !pad.backend.trim().is_empty())
+}
+
+pub(super) fn inventory_label(pad: &DetectedController) -> String {
+    let label = controller_label(pad);
+    if label.starts_with("/dev/") || label.starts_with("/sys/")
+        || label.starts_with(r"\\?\") || label == pad.id.trim()
+    {
+        if pad.family == ControllerFamily::Generic { t!("Controller").into() }
+        else { family_label(pad).into() }
+    } else {
+        label
+    }
+}
+
+pub(super) fn inventory_card(pad: &DetectedController, pads: &[DetectedController]) -> Row {
+    let label = inventory_label(pad);
+    let Some(instance) = ControllerInstance::current(pads, pad) else {
+        return Row::Info { label, value: t!("Input unavailable").into() };
+    };
+    // Same display names are valid. Disambiguate the visible names without
+    // exposing node paths or pretending the inventory position is game order.
+    let (mut ordinal, mut same_count) = (1, 0);
+    for other in inventory_devices(pads).filter(|other| inventory_label(other) == label) {
+        same_count += 1;
+        if other.id == pad.id { ordinal = same_count; }
+    }
+    let label = if same_count > 1 { format!("#{ordinal} · {label}") } else { label };
+    panel_button(&instance.row_key(), "", &label, act(move |bp, _, ctx| {
+        super::controller::open_device_details(bp, ctx, instance);
+    }))
+}
+
+pub(super) fn steam_device_summary(pad: &DetectedController, families: &FamilyToggles) -> [Row; 2] {
+    let connection = match pad.connection {
+        ConnectionKind::Wired => t!("Wired"),
+        ConnectionKind::Wireless => t!("Wireless"),
+        ConnectionKind::Unknown => t!("Unknown"),
+    };
+    let connection = match pad.battery_percent {
+        Some(percent @ 0..=100) => format!("{connection} · {percent}%"),
+        _ => connection.into(),
+    };
+    let state = if families.is_enabled(pad.family) {
+        t!("Steam Input allowed for this type")
+    } else {
+        t!("Steam Input off for this type")
+    };
+    [
+        Row::Info { label: inventory_label(pad), value: connection },
+        Row::Info { label: family_label(pad).into(), value: state.into() },
+    ]
 }
 
 fn family_label(pad: &DetectedController) -> &'static str {
@@ -808,6 +930,52 @@ mod tests {
         let Row::Choice { key, label, .. } = device(&ctx, 0, &pads, &cfg) else { panic!() };
         assert_eq!(key, b);
         assert_eq!(label, "#1 · Twin");
+    }
+
+    #[test]
+    fn ui_w13_inventory_uses_input_instances_not_nodes_or_display_names() {
+        let mut node = pad("debug");
+        node.backend = "sysfs";
+        node.name = "/dev/input/event47".into();
+        let mut first = pad("same-name-a");
+        first.name = "/dev/input/event19".into();
+        let second = pad("same-name-b");
+        let mut pads = vec![node, first, second];
+        assert_eq!(inventory_devices(&pads).count(), 2);
+        assert!(!inventory_label(&pads[1]).contains("/dev/"));
+        let a = ControllerInstance::current(&pads, &pads[1]).unwrap();
+        let mut b = ControllerInstance::current(&pads, &pads[2]).unwrap();
+        assert_ne!(a.row_key(), b.row_key());
+        pads.swap(1, 2);
+        assert_eq!((a.index(&pads), b.observe(&pads)), (Some(2), Some(1)));
+        let lost = pads.remove(1);
+        assert_eq!((a.index(&pads), b.observe(&pads)), (Some(1), None));
+        pads.push(lost);
+        assert!(b.index(&pads).is_none(), "view must not rebind after loss");
+        pads.push(pad("same-name-a"));
+        assert!(a.index(&pads).is_none(), "ambiguous endpoint must be unaddressable");
+        assert!(matches!(inventory_card(&pads[1], &pads), Row::Info { .. }));
+        assert!(inventory_devices(&[]).next().is_none());
+    }
+
+    #[test]
+    fn ui_w13_stale_reorder_menu_never_moves_the_other_identically_named_pad() {
+        let pads = [pad("pad-a"), pad("pad-b")];
+        let mut manager = ControllerSlotManager::default();
+        let slots = manager.reconcile(&detected_to_discovered(&pads)).slots;
+        assert_eq!(slots.len(), 2);
+        let expected: Vec<_> = slots.iter().map(|s| s.physical_key.clone()).collect();
+        assert!(slot_order_matches(&slots, &expected));
+        let remaining = manager.reconcile(&detected_to_discovered(&pads[..1])).slots;
+        assert!(!slot_order_matches(&remaining, &expected));
+    }
+
+    #[test]
+    fn ui_w13_transport_changes_do_not_retarget_an_open_card() {
+        let mut current = [pad("usb-id")];
+        let address = ControllerInstance::current(&current, &current[0]).unwrap();
+        current[0].connection = ConnectionKind::Wired;
+        assert!(address.index(&current).is_none());
     }
 
     #[test]
