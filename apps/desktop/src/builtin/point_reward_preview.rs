@@ -1,6 +1,6 @@
 //! Read-only public Points Shop reward detail. No purchase/redeem commands.
 use super::{fmt_points, kind_name, shop_url};
-use egui::{Align, CornerRadius, Ui, vec2};
+use egui::{Align, CornerRadius, Rect, Ui, vec2};
 use i18n::t;
 use store::points::{RewardItem,RewardKey,class};
 use ui::{Theme,icons,widgets as w};
@@ -11,11 +11,12 @@ pub(super) struct Preview {
     pub(super) armed: bool,
     pub(super) external_focused: bool,
     needs_reveal: bool,
+    last_paint: Option<(u64,Option<Rect>,Option<Rect>)>,
 }
 impl Preview {
     pub(super) fn new(item: &RewardItem,generation:u64)->Option<Self>{
         item.key()?;
-        Some(Self{item:item.clone(),generation,armed:false,external_focused:false,needs_reveal:true})
+        Some(Self{item:item.clone(),generation,armed:false,external_focused:false,needs_reveal:true,last_paint:None})
     }
     pub(super) fn key(&self)->RewardKey {self.item.key().expect("validated definition")}
     pub(super) fn current(&self,generation:u64,items:&[&RewardItem])->bool{
@@ -32,12 +33,14 @@ pub(super) fn price(item:&RewardItem)->String {
 pub(super) fn show(ui:&mut Ui,t:&Theme,preview:&mut Preview,back:bool,confirm:bool,
     horizontal:Option<i8>,active:bool,neutral:bool)->Choice
 {
-    if back {return Choice::Back;}
-    // Opening a reward may be the end of a press or touch. Do not replay
-    // that edge on a new detail's button; a real neutral frame arms it.
-    let armed=preview.armed && active;
-    if active && neutral {preview.armed=true;}
-    if !active {preview.armed=false;}
+    if back&&active {return Choice::Back;}
+    // Opening a reward may be the end of a press or touch. A neutral actual
+    // paint arms a *later* action; duplicate/discarded passes do not erase
+    // the last real witness or certify a hidden/relocated control.
+    let frame=ui.ctx().cumulative_frame_nr();
+    let prior=preview.last_paint.filter(|(old,..)|old.checked_add(1)==Some(frame));
+    let armed=preview.armed && active && prior.is_some();
+    if active{preview.armed=armed||neutral;}
     if armed && horizontal.is_some(){preview.external_focused=horizontal==Some(1);}
     let item=&preview.item;
     let key=preview.key();
@@ -46,22 +49,28 @@ pub(super) fn show(ui:&mut Ui,t:&Theme,preview:&mut Preview,back:bool,confirm:bo
         ui.horizontal_wrapped(|ui|{
             ui.add_enabled_ui(armed,|ui|{
                 let back=w::button(ui,t,Some(icons::BACK),t!("Back"),w::Kind::Secondary,w::Size::Md);
-                if preview.needs_reveal{
+                if preview.needs_reveal&&active{
                     back.scroll_to_me(Some(Align::Min));
                     preview.needs_reveal=false;
                 }
-                if back.has_focus() && horizontal.is_none(){preview.external_focused=false;}
-                if back.clicked() || (armed&&confirm&&!preview.external_focused&&horizontal.is_none()){
-                    choice=Choice::Back;
+                let open=w::button(ui,t,Some(icons::EXTERNAL),t!("Open the Points Shop"),w::Kind::Secondary,w::Size::Md);
+                if horizontal.is_none(){
+                    if back.has_focus(){preview.external_focused=false;}
+                    if open.has_focus(){preview.external_focused=true;}
                 }
-                let open=w::button(ui,t,Some(icons::EXTERNAL),t!("Open on Steam"),w::Kind::Secondary,w::Size::Md)
-                    .on_hover_text(t!("Points Shop"));
-                if open.has_focus() && horizontal.is_none(){preview.external_focused=true;}
-                if matches!(choice,Choice::Stay) && armed && (open.clicked()
-                    || (confirm&&preview.external_focused&&horizontal.is_none())){
-                    // Known catalog/category/game page, not an invented
+                let stable_back=armed&&ui.clip_rect().contains_rect(back.rect)
+                    &&prior.is_some_and(|(_,old,_)|old==Some(back.rect));
+                let stable_open=armed&&ui.clip_rect().contains_rect(open.rect)
+                    &&prior.is_some_and(|(_,_,old)|old==Some(open.rect));
+                if stable_back&&(back.clicked()||(confirm&&!preview.external_focused&&horizontal.is_none())){
+                    choice=Choice::Back;
+                }else if stable_open&&(open.clicked()||(confirm&&preview.external_focused&&horizontal.is_none())){
+                    // Known catalog/category/game page, never an invented
                     // single-definition URL or a purchase operation.
                     choice=Choice::OpenShop(shop_url(item));
+                }
+                if active{
+                    preview.last_paint=Some((frame,ui.clip_rect().contains_rect(back.rect).then_some(back.rect),ui.clip_rect().contains_rect(open.rect).then_some(open.rect)));
                 }
                 if preview.external_focused && horizontal.is_some(){open.request_focus();}
                 if !preview.external_focused && horizontal.is_some(){back.request_focus();}

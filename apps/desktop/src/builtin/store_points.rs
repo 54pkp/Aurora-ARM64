@@ -341,6 +341,10 @@ impl Store {
         let confirm=active&&!back_edge&&dir.is_none()&&presses.iter().any(|(p,_)|*p==Press::A);
         if active{
             presses.retain(|(p,_)|!matches!(p,Press::Move(_)|Press::A)&&!(back&&*p==Press::B));
+        }else if restricted&&!covered{
+            // Restricted exact Points surface is passive. Keep B/Guide for
+            // the existing launcher/PIN owner, not old activation/navigation.
+            presses.retain(|(p,_)|!matches!(p,Press::Move(_)|Press::A));
         }
         ctx.data_mut(|d|d.insert_temp(native_input_key(),NativeFrame{scope,frame,active,restricted,dir,confirm,back}));
     }
@@ -385,6 +389,10 @@ impl Store {
         let empty=matches!(key.shelf,Shelf::Game(0))||key.shelf==Shelf::YourGames&&key.apps.is_empty();
         if self.points.reconcile(key)&&!empty{self.points_more(None);}
         let pointer=Pointer::read(ui);
+        let manual_scroll=ui.input(|i|i.smooth_scroll_delta.y!=0.0 ||
+            i.pointer.primary_down()&&i.pointer.press_origin().zip(i.pointer.interact_pos())
+                .is_some_and(|(from,to)|from.distance(to)>6.0));
+        if manual_scroll{self.points.restore=None;self.points.contact=None;}
         let raw_confirm=ui.input(|i|i.raw.events.iter().any(|e|matches!(e,
             egui::Event::Key{key:egui::Key::Enter|egui::Key::Space,pressed:true,repeat:false,modifiers,..}
                 if modifiers.is_none())));
@@ -460,13 +468,19 @@ impl Store {
             self.points.focus=None;self.points.restore=None;self.points.contact=None;self.points.painted=None;
         }
         let footer=page_footer(&pages);
-        let more=matches!(footer,Footer::More(_)|Footer::Retry(_));
+        let first_failed=matches!(pages.first(),Some(Some(Err(_))));
+        let more=first_failed||matches!(footer,Footer::More(_)|Footer::Retry(_));
+        if self.points.focus==Some(Target::More) && !more && footer!=Footer::Loading {
+            self.points.restore=keys.last().copied().map(Target::Item);
+            self.points.focus=self.points.restore;
+        }
         let sidebar=210.0_f32.min((ui.available_width()*0.35).max(1.0));
         let column_gap=18.0_f32.min((ui.available_width()*0.04).max(0.0));
         let width=(ui.available_width()-sidebar-column_gap).max(1.0);
         let per=(((width+14.0)/224.0).floor() as usize).max(1);
         if self.points.focus.is_none()&&native.is_some(){
-            self.points.restore=keys.first().copied().map(Target::Item).or(Some(Target::Shelf(self.points.shelf)));
+            self.points.restore=keys.first().copied().map(Target::Item)
+                .or_else(||more.then_some(Target::More)).or(Some(Target::Shelf(self.points.shelf)));
             self.points.focus=self.points.restore;
         }
         if let Some(focus)=self.points.focus && let Some(dir)=dir
@@ -474,7 +488,7 @@ impl Store {
             self.points.focus=Some(target);self.points.restore=Some(target);self.points.contact=None;
         }
         let generation=self.points.generation;
-        let mut turn=Turn{active,confirm,dir,pointer,old:self.points.painted.clone(),
+        let mut turn=Turn{active:active&&!manual_scroll,confirm,dir,pointer,old:self.points.painted.clone(),
             next:Painted{frame,generation,cells:Vec::new()},spent:false};
         if !active||(!pointer.held&&!pointer.released&&pointer.pressed.is_none()){self.points.contact=None;}
         let mut shelf_pick=None;let mut detail_pick=None;let mut footer_pick=None;let mut retry_first=false;
@@ -501,7 +515,9 @@ impl Store {
                 if empty{w::empty(ui,t,icons::GIFT,t!("No games found"),t!("Sign in to browse Points Shop items from games you own."));return;}
                 if let Some(Some(Err(e)))=pages.first(){
                     w::empty(ui,t,icons::WARNING,t!("The Points Shop didn't load"),e);
-                    if w::button(ui,t,Some(icons::REFRESH),t!("Try again"),w::Kind::Secondary,w::Size::Md).clicked(){retry_first=true;}
+                    let response=list_row(ui,t,t!("Try again"),self.points.focus==Some(Target::More),
+                        target_id(ui,generation,Target::More));
+                    retry_first=turn.visit(ui,&response,Target::More,None,&mut self.points.focus,&mut self.points.restore,&mut self.points.contact,generation);
                     return;
                 }
                 if items.is_empty()&&footer==Footer::Done{
@@ -622,6 +638,39 @@ mod tests {
 
     fn page(next: &str) -> Page {
         Some(Ok(std::sync::Arc::new(RewardPage { next: Some(next.into()), ..Default::default() })))
+    }
+
+    #[test]
+    fn w49_native_points_child_back_and_family_scope_do_not_replay() {
+        let ctx=egui::Context::default();
+        let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,480.0));
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let ctx=ui.ctx();let mut p=vec![(Press::A,false)];
+            Store::route_native_points_input(ctx,7,9,11,true,false,&mut p);
+            assert!(p.is_empty());
+            let n=native_frame(ctx).unwrap();assert!(n.confirm&&!n.back);
+            ctx.data_mut(|d|d.insert_temp(native_preview_key(),NativePreviewPaint{scope:n.scope,frame:n.frame,detail:true}));
+        });out.textures_delta.clear();
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let ctx=ui.ctx();let mut p=vec![(Press::B,false),(Press::A,false),(Press::Move(Dir::Right),false)];
+            Store::route_native_points_input(ctx,7,9,11,true,false,&mut p);
+            let n=native_frame(ctx).unwrap();assert!(n.back&&!n.confirm&&n.dir.is_none());assert!(p.is_empty());
+            ctx.data_mut(|d|d.insert_temp(native_preview_key(),NativePreviewPaint{scope:n.scope,frame:n.frame,detail:false}));
+        });out.textures_delta.clear();
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let ctx=ui.ctx();let mut p=vec![(Press::B,false)];
+            Store::route_native_points_input(ctx,7,9,11,true,false,&mut p);
+            assert_eq!(p,[(Press::B,false)]);assert!(!native_frame(ctx).unwrap().back);
+            let n=native_frame(ctx).unwrap();
+            ctx.data_mut(|d|d.insert_temp(native_preview_key(),NativePreviewPaint{scope:n.scope,frame:n.frame,detail:true}));
+        });out.textures_delta.clear();
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let ctx=ui.ctx();let mut p=vec![(Press::B,false),(Press::A,false)];
+            Store::route_native_points_input(ctx,7,10,11,true,true,&mut p);
+            assert_eq!(p,[(Press::B,false)]);
+            assert!(Store::native_points_restricted(ctx)&&!Store::native_points_allowed(ctx));
+            assert!(!native_frame(ctx).unwrap().back);
+        });out.textures_delta.clear();
     }
 
     #[test]
