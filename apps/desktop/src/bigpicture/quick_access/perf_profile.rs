@@ -64,7 +64,6 @@ const FPS_TOGGLE_ICON: &str = icons::CHART_BAR;
 const TEARING_ICON: &str = icons::SWAP;
 const HALF_RATE_ICON: &str = icons::GRID;
 const GPU_CLOCK_ICON: &str = icons::CLOCK;
-const TDP_ICON: &str = icons::FIRE;
 
 fn telemetry_quantity(value: impl std::fmt::Display, unit: &str) -> String {
     format!("{value}\u{00A0}{unit}")
@@ -1697,13 +1696,13 @@ fn unread_steam_profile(rows: &mut DrawerRows<'_>, has_app: bool, basic: bool,
         (FPS_TOGGLE_ICON, t!("Disable Frame Limit")),
         (TEARING_ICON, t!("Allow tearing")),
         (HALF_RATE_ICON, t!("Half-rate shading")),
-        (GPU_CLOCK_ICON, t!("Manual GPU clock")),
     ] {
         disabled_native_toggle(rows, icon, label, None, reason.label());
     }
     if native_system_power {
-        disabled_native_toggle(rows, TDP_ICON, "TDP", None, reason.label());
+        rows.note(native_tdp_note(false));
     }
+    disabled_native_toggle(rows, GPU_CLOCK_ICON, t!("Manual GPU clock"), None, reason.label());
     qa_disabled_perf_choice(rows, icons::MONITOR, t!("Refresh rate"), reason);
     let modes = [ScalingMode::Auto, ScalingMode::Integer, ScalingMode::Fit,
         ScalingMode::Stretch, ScalingMode::Fill].map(scaling_mode_label);
@@ -3675,6 +3674,12 @@ impl Panel {
                     && self.armada.apply.is_none()
                     && !self.armada.apply_busy.load(Ordering::Acquire)
                     && sample.and_then(ArmadaSample::preset).is_some();
+                if native_system_power {
+                    // Steam's conditional power-limit group belongs here,
+                    // before Manual GPU. Odin does not attest a limit provider,
+                    // so keep the native extension's status but no fake switch.
+                    rows.note(native_tdp_note(profile_available));
+                }
                 let observed_gpu = gpu_sample(sample.map(|sample| &sample.telemetry));
                 let capability = sample.and_then(|sample| sample.telemetry.gpu_capability.clone());
                 // A live read-only capability is still useful, but is not a
@@ -3866,11 +3871,6 @@ impl Panel {
                         Some(GpuPolicyState::AuthorizationUnknown) => t!("GPU write access unavailable"),
                         _ => t!("GPU target not confirmed"),
                     });
-                }
-                // Keep the stock switch sequence contiguous; TDP is a
-                // separate native system extension, not a GPU option.
-                if native_system_power {
-                    disabled_native_toggle(rows, TDP_ICON, "TDP", None, native_tdp_note(profile_available));
                 }
             }
 
@@ -7468,17 +7468,18 @@ mod tests {
                 assert!(y(caption).is_some(), "{caption} not painted");
             }
             let mut controls = vec![t!("Disable Frame Limit"), t!("Allow tearing"),
-                t!("Half-rate shading"), t!("Manual GPU clock")];
-            if native_power { controls.push("TDP"); }
-            controls.push(t!("Refresh rate"));
+                t!("Half-rate shading")];
+            if native_power { controls.push(native_tdp_note(false)); }
+            controls.extend([t!("Manual GPU clock"), t!("Refresh rate")]);
             for pair in controls.windows(2) {
                 assert!(y(pair[0]).expect(pair[0]) < y(pair[1]).expect(pair[1]), "reordered: {pair:?}");
             }
-            assert_eq!(y("TDP").is_some(), native_power);
-            let glyphs = [FPS_TOGGLE_ICON, TEARING_ICON, HALF_RATE_ICON, GPU_CLOCK_ICON, TDP_ICON];
+            assert_eq!(y(native_tdp_note(false)).is_some(), native_power);
+            assert!(y("TDP").is_none(), "a missing power-limit provider never paints a disabled switch");
+            let glyphs = [FPS_TOGGLE_ICON, TEARING_ICON, HALF_RATE_ICON, GPU_CLOCK_ICON];
             for (i, glyph) in glyphs.iter().enumerate() {
                 assert!(!glyphs[..i].contains(glyph), "repeated performance glyph");
-                assert_eq!(y(glyph).is_some(), i < 4 || native_power);
+                assert!(y(glyph).is_some(), "performance glyph not painted");
             }
         }
     }
