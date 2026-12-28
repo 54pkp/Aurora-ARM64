@@ -1396,6 +1396,8 @@ mod tests {
     fn dummy_frame() -> Frame {
         Frame {
             navigation: None,
+            input_epoch: 0,
+            managed_hud: None,
             layout_size: [1920, 1080],
             floating_placement: None,
             ppp: 1.5,
@@ -1537,7 +1539,10 @@ mod tests {
     fn parked_work_drops_renders_and_suppresses_spurious_show_hide_bursts() {
         let initial = ParkedOutcome::StayParked { ack_hidden: false };
         // Stale Work::Render and Work::Commit while parked never recreate a surface.
-        let after_render = fold_parked_work(initial, Some(&Work::Render(dummy_frame())));
+        let frame = dummy_frame();
+        assert_eq!(frame.input_epoch, 0);
+        assert!(frame.managed_hud.is_none());
+        let after_render = fold_parked_work(initial, Some(&Work::Render(frame)));
         assert_eq!(after_render, ParkedOutcome::StayParked { ack_hidden: false });
         let after_commit = fold_parked_work(after_render, Some(&Work::Commit("abc".into())));
         assert_eq!(after_commit, ParkedOutcome::StayParked { ack_hidden: false });

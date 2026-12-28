@@ -253,7 +253,18 @@ mod tests {
     }
 
     fn stamp(epoch:u64,turn:u64,finished:bool)->client::state::CloudReadoutStamp{
-        client::state::CloudReadoutStamp{owner:1,epoch,app_id:10,turn,finished,issue:None}
+        // Completing a file list does not prove that a quota read ran.
+        client::state::CloudReadoutStamp {
+            owner: 1,
+            epoch,
+            app_id: 10,
+            turn,
+            finished,
+            issue: None,
+            quota_read: 0,
+            quota_finished: false,
+            quota_limit: None,
+        }
     }
     fn selected() -> Browser {
         let mut b = Browser::default();
@@ -286,6 +297,66 @@ mod tests {
         b.request(now);b.start_with_stamp(stamp(3,10,false),now);
         assert!(b.scope.is_none());assert!(!b.listed(&sample()));
     }
+    #[test]
+    fn w33_m416_cloud_listing_does_not_forge_quota_evidence() {
+        use client::{Event, Link, cloud::CloudCapacitySource};
+
+        let app_id = 10;
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 1;
+        state.launch_epoch = 2;
+        state.link = Link::Online;
+        state.apps = Some(std::collections::BTreeMap::from([(
+            app_id,
+            model::OwnedApp {
+                app_id,
+                cloud: Some(model::CloudConfig {
+                    quota: 0,
+                    max_files: 5,
+                    save_files: vec![],
+                    root_overrides: vec![],
+                }),
+                ..Default::default()
+            },
+        )]));
+        let report = sample();
+        let completion = Event::CloudReport { report: report.clone(), held_launch: None };
+
+        for (read, limit) in [(8, Some(1024)), (9, Some(0)), (0, None)] {
+            let mut browser = Browser::default();
+            let now = Instant::now();
+            browser.bind(1, app_id, Path::new("/a"), 4, true);
+            browser.request(now);
+            state.apply(&Event::CloudSyncing { app_id });
+            if read != 0 {
+                state.apply(&Event::CloudQuotaReadStarted { owner: 1, epoch: 2, app_id, read });
+            }
+            browser.started_scoped(&state, app_id, now);
+            state.apply(&completion);
+            browser.finished_scoped(&state, &report);
+            assert!(browser.listed(&report));
+            let pending = state.cloud_capacity(app_id);
+            assert_eq!(pending.used, Some(0));
+            assert_eq!((pending.limit, pending.limit_source), (None, CloudCapacitySource::Unknown));
+
+            // A stale or unpaired quota finish must not become a real zero.
+            state.apply(&Event::CloudQuotaReadFinished {
+                owner: 1, epoch: 2, app_id, read: 7, limit: Some(0),
+            });
+            assert!(!state.cloud_readout_stamp(app_id).unwrap().quota_finished);
+            if read != 0 {
+                state.apply(&Event::CloudQuotaReadFinished { owner: 1, epoch: 2, app_id, read, limit });
+            }
+            let capacity = state.cloud_capacity(app_id);
+            assert_eq!(capacity.limit, limit);
+            assert_eq!(
+                capacity.limit_source,
+                if limit.is_some() { CloudCapacitySource::Measured } else { CloudCapacitySource::Unknown },
+            );
+        }
+    }
+
     #[test]
     fn missing_install_clears_a_previous_destructive_selection() {
         let mut b = selected();

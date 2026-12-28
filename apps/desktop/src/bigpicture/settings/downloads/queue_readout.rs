@@ -513,6 +513,51 @@ mod tests {
         client::State { phase: client::state::Phase::LoggedIn, steam_id: 5, ..Default::default() }
     }
 
+    // The production readout requires both State and the Downloads extension
+    // to observe the actor's publication. State::apply alone deliberately
+    // cannot attest a current queue in the extension's owner/login scope.
+    fn fixture_event(downloads: &mut Downloads, state: &mut client::State, event: client::Event) {
+        state.apply(&event);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use extensions::Extension;
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            // No runtime, actor, network, or actual download: commands can
+            // only enter this test's discarded in-memory channel.
+            let client = client::Client::from_sender(tx);
+            let local = local::LocalState::default();
+            let theme = ui::Theme::default();
+            let mut registry = extensions::Registry::default();
+            let mut actions = Vec::new();
+            let mut ctx = extensions::Ctx::new(
+                state, &local, &theme, 1.0, &client, &mut registry, &mut actions,
+            );
+            downloads.on_event(&event, &mut ctx);
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = downloads;
+    }
+
+    fn fixture_login(downloads: &mut Downloads, state: &mut client::State, owner: u64, epoch: u64) {
+        fixture_event(downloads, state, client::Event::LoggedIn {
+            steam_id: owner, account: "fixture".into(),
+        });
+        fixture_event(downloads, state, client::Event::LaunchEpoch { owner, epoch });
+        assert_eq!((state.steam_id, state.launch_epoch), (owner, epoch));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn fixture_held(downloads: &mut Downloads, state: &mut client::State,
+        catalog_ready: bool, unreadable: bool, unsaved: bool,
+    ) {
+        let mut held = state.held.clone();
+        held.catalog_ready = catalog_ready;
+        held.unreadable = unreadable;
+        held.unsaved = unsaved;
+        let owner = state.steam_id;
+        fixture_event(downloads, state, client::Event::HeldDownloads { owner, state: held });
+    }
+
     fn read(rows: &[Row]) -> Vec<(&str, &str)> {
         rows.iter().map(|row| match row {
             Row::Info { label, value } => (label.as_str(), value.as_str()),
@@ -660,12 +705,21 @@ mod tests {
 
     #[test]
     fn production_adapter_uses_event_state_and_never_claims_an_absent_provider() {
-        let downloads = Downloads::new(Default::default());
-        let mut state = session();
+        let mut downloads = Downloads::new(Default::default());
+        let mut state = client::State::default();
         let rows = unavailable();
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unavailable"))]);
-        state.apply(&client::Event::Link(client::Link::Offline));
-        state.apply(&client::Event::DownloadQueue(vec![71, 72]));
+        fixture_login(&mut downloads, &mut state, 5, 7);
+        fixture_event(&mut downloads, &mut state, client::Event::Link(client::Link::Offline));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            // No owner-scoped held publication yet: even a logged-in offline
+            // state must not claim a queue.
+            assert_eq!(read(&super::read(&downloads, &state, false)),
+                vec![(t!("Downloads"), t!("Unknown"))]);
+            fixture_held(&mut downloads, &mut state, false, false, false);
+        }
+        fixture_event(&mut downloads, &mut state, client::Event::DownloadQueue(vec![71, 72]));
         let rows = super::read(&downloads, &state, false);
         if client::STANDALONE_ARM {
             assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Offline")),
@@ -824,15 +878,15 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn production_warning_is_owner_scoped_and_does_not_erase_live_rows() {
-        let downloads = Downloads::new(Default::default());
-        let mut state = session();
-        state.held.catalog_ready = true;
-        state.held.unreadable = true;
-        state.apply(&client::Event::DownloadQueue(vec![71]));
+        let mut downloads = Downloads::new(Default::default());
+        let mut state = client::State::default();
+        fixture_login(&mut downloads, &mut state, 5, 7);
+        fixture_held(&mut downloads, &mut state, true, true, false);
+        fixture_event(&mut downloads, &mut state, client::Event::DownloadQueue(vec![71]));
         let warning = crate::builtin::downloads::held_ui::warning(&state.held).unwrap();
         let rows = super::read(&downloads, &state, false);
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unknown")), (t!("Status"), warning), ("#71", t!("Queued"))]);
-        state.apply(&client::Event::Link(client::Link::Offline));
+        fixture_event(&mut downloads, &mut state, client::Event::Link(client::Link::Offline));
         let rows = super::read(&downloads, &state, false);
         let status = uncertain_status(false);
         assert_eq!(read(&rows), vec![(t!("Downloads"), status.as_str()), (t!("Status"), warning), ("#71", t!("Queued"))]);
@@ -968,25 +1022,42 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn production_catalog_refresh_reconnect_and_account_gate_are_distinct() {
-        let downloads = Downloads::new(Default::default());
-        let mut state = session();
-        state.apply(&client::Event::DownloadQueue(vec![71]));
-        state.held.catalog_ready = true;
+        let mut downloads = Downloads::new(Default::default());
+        let mut state = client::State::default();
+        fixture_login(&mut downloads, &mut state, 5, 7);
+        fixture_held(&mut downloads, &mut state, true, false, false);
+        fixture_event(&mut downloads, &mut state, client::Event::DownloadQueue(vec![71]));
         let online = super::read(&downloads, &state, false);
         assert_eq!(read(&online), vec![(t!("Downloads"), t!("Read-only")), ("#71", t!("Queued"))]);
         // This is the catalog_ready=false publication before a new Apps event.
-        state.held.catalog_ready = false;
-        state.held.unsaved = true;
+        fixture_held(&mut downloads, &mut state, false, false, true);
         let warning = crate::builtin::downloads::held_ui::warning(&state.held).unwrap();
         let rows = super::read(&downloads, &state, false);
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Loading…")), (t!("Status"), warning), ("#71", t!("Queued"))]);
-        state.apply(&client::Event::Link(client::Link::Reconnecting { attempt: 1, retry_in: 1 }));
+        fixture_event(&mut downloads, &mut state, client::Event::Link(client::Link::Reconnecting {
+            attempt: 1, retry_in: 1,
+        }));
         let rows = super::read(&downloads, &state, false);
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Reconnecting…")), (t!("Status"), warning)]);
-        state.apply(&client::Event::LoggedIn { steam_id: 6, account: "other".into() });
-        state.apply(&client::Event::Link(client::Link::Online));
+        fixture_login(&mut downloads, &mut state, 6, 8);
+        fixture_event(&mut downloads, &mut state, client::Event::Link(client::Link::Online));
+        // A new login without a publication has no native frame.
+        assert_eq!(read(&super::read(&downloads, &state, false)),
+            vec![(t!("Downloads"), t!("Unknown"))]);
+        fixture_held(&mut downloads, &mut state, false, false, false);
         let rows = super::read(&downloads, &state, false);
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Loading…"))]);
+        // Even the same account on a new login cannot reuse the old frame.
+        fixture_event(&mut downloads, &mut state, client::Event::DownloadQueue(vec![72]));
+        fixture_login(&mut downloads, &mut state, 6, 9);
+        assert_eq!(read(&super::read(&downloads, &state, false)),
+            vec![(t!("Downloads"), t!("Unknown"))]);
+        fixture_held(&mut downloads, &mut state, true, false, false);
+        assert_eq!(read(&super::read(&downloads, &state, false)),
+            vec![(t!("Downloads"), t!("Loading…"))]);
+        fixture_event(&mut downloads, &mut state, client::Event::DownloadQueue(vec![73]));
+        assert_eq!(read(&super::read(&downloads, &state, false)),
+            vec![(t!("Downloads"), t!("Read-only")), ("#73", t!("Queued"))]);
     }
 
 

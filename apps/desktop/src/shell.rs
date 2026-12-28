@@ -2022,6 +2022,8 @@ fn keyboard_notice_bounds(viewport: Rect, keyboard: Option<Rect>) -> (f32, f32) 
 
 #[test]
 fn w15_keyboard_regions_are_pass_local_and_reserve_either_dock() {
+    use egui::pos2;
+
     let ctx = egui::Context::default();
     let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
     let top = Rect::from_min_max(pos2(40.0, -5.0), pos2(900.0, 165.0));

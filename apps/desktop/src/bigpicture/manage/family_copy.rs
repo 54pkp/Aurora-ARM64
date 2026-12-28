@@ -993,23 +993,44 @@ mod tests {
             steam_id, role: model::FamilyRole::Adult, ..Default::default()
         }).to_vec();
         let mut state = State::default();
-        state.phase = client::state::Phase::LoggedIn;
-        state.steam_id = 7;
-        state.link = client::Link::Online;
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
         let read = |state: &mut State, family: &Family| {
-            state.family = Some(Ok(model::FamilyStatus {
-                family: Some(family.clone()), role: model::FamilyRole::Adult, ..Default::default()
-            }));
+            state.apply(&Event::Family {
+                steam_id: 7,
+                result: Ok(model::FamilyStatus {
+                    family: Some(family.clone()), role: model::FamilyRole::Adult, ..Default::default()
+                }),
+            });
             Catalog::read(state, (7, 91))
         };
-        assert!(read(&mut state, &family).is_some());
+        // A numeric login and roster alone must not authorize a copy review.
+        // Publish the same connection identity the live reducer receives.
+        assert!(read(&mut state, &family).is_none());
+        let connection = std::sync::Arc::new(());
+        state.apply(&Event::InventoryAccess { owner: 7, key: connection.clone() });
+        let before = read(&mut state, &family).expect("verified connected members and copy catalog");
+        assert!(before.scope.as_ref().is_some_and(|scope| scope.has_connection_identity()));
+        let arm = |catalog: &Catalog| {
+            let mut panel = Panel { fresh_for: Some(7), catalog: Some(catalog.clone()), ..Default::default() };
+            panel.select(8, 10, None);
+            assert!(panel.review.is_some());
+            panel
+        };
+        // Positive control: same scope, same complete catalog, later confirmation.
+        assert!(arm(&before).confirm(Some(&before), 11, None).is_some());
         family.shared_dlc[0].app_id = 94;
-        assert!(ready().confirm(read(&mut state, &family).as_ref(), 11, None).is_none());
+        let changed = read(&mut state, &family).expect("changed common DLC still is a legitimate family read");
+        assert_eq!(before.scope, changed.scope);
+        assert_eq!(before.common.len(), changed.common.len());
+        assert_ne!(before.common, changed.common);
+        // Refuse because the DLC identity changed, not because the new read lacked authorization.
+        assert!(arm(&before).confirm(Some(&changed), 11, None).is_none());
         family.shared_dlc[0].app_id = 92;
+        assert!(read(&mut state, &family).as_ref() == Some(&before));
         family.members.retain(|m| m.steam_id != 8);
         // The shared row still names owner 8. The member list no longer does.
         assert!(read(&mut state, &family).is_none());
-        assert!(ready().confirm(read(&mut state, &family).as_ref(), 11, None).is_none());
+        assert!(arm(&before).confirm(read(&mut state, &family).as_ref(), 11, None).is_none());
     }
 
     #[test]

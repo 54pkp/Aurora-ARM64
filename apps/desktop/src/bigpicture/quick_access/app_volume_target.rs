@@ -1011,7 +1011,7 @@ mod tests {
         let pad = slider(&ctx, &mut focus, key, chosen.volume_pct, 1, vec![]).0;
         assert_eq!(
             pad.map(|pct| (chosen.stream_id.as_str(), pct)),
-            Some(("88", TrackChange::Volume(52)))
+            Some(("88", 52))
         );
 
         let ctx = egui::Context::default();

@@ -1264,12 +1264,22 @@ mod tests {
                 sink: 99,
                 serial: 110,
                 game: Some(7),
+                process_pid: None,
+                observed_gain: true,
+                observed_mute: None,
+                track_owner: None,
             }),
             volume_pct: 100,
             muted: false,
         };
         let hint = unique_game_playback_hint(std::slice::from_ref(&stream), 7).unwrap();
         assert_eq!((hint.stream, hint.sink, hint.serial), (91, 99, 110));
+        let mut unobserved_gain = stream.clone();
+        unobserved_gain.pulse_receipt.as_mut().unwrap().observed_gain = false;
+        assert!(unique_game_playback_hint(&[unobserved_gain], 7).is_none());
+        let mut zero_serial = stream.clone();
+        zero_serial.pulse_receipt.as_mut().unwrap().serial = 0;
+        assert!(unique_game_playback_hint(&[zero_serial], 7).is_none());
         let mut contender = stream.clone();
         contender.pulse_receipt = None;
         contender.stream_id = "92".into();
