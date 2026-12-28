@@ -2830,6 +2830,7 @@ mod tests {
                         open_style: true,
                     },
                     rect,
+                    None,
                 );
             })
             .textures_delta
@@ -2840,6 +2841,70 @@ mod tests {
                 assert_eq!(v["data"]["kind"], kind);
             }
             assert!(input.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn w48_host_forwards_wheel_only_on_the_uncovered_page() {
+        use crate::bigpicture::focus::{Focus, Place};
+        use egui::{Event, MouseWheelSource, MouseWheelUnit, RawInput, TouchPhase};
+
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(400., 320.));
+        let pos = pos2(100., 90.);
+        let notice = Rect::from_center_size(pos, vec2(60., 30.));
+        for (cover, forwarded) in [(None, true), (Some(notice), false)] {
+            let (mut h, _events, mut input) = harness();
+            let ctx = egui::Context::default();
+            let raw = RawInput {
+                focused: true,
+                screen_rect: Some(rect),
+                events: vec![
+                    Event::PointerMoved(pos),
+                    Event::MouseWheel {
+                        unit: MouseWheelUnit::Point,
+                        delta: vec2(0., 14.),
+                        phase: TouchPhase::Move,
+                        source: MouseWheelSource::Trackpad,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                // Pin the synthetic smooth delta so this tests routing, not egui's timing.
+                ui.ctx().input_mut(|i| i.smooth_scroll_delta = vec2(0., 14.));
+                h.point(
+                    &DrawerRows {
+                        ui,
+                        theme: &Theme::default(),
+                        focus: &mut Focus::default(),
+                        clip: rect,
+                        span: rect.x_range(),
+                        y: 0.,
+                        s: 1.,
+                        active: true,
+                        place: Place::Page,
+                        open_style: true,
+                    },
+                    rect,
+                    cover,
+                );
+            })
+            .textures_delta
+            .clear();
+
+            if forwarded {
+                let Ok(Action::Page(v)) = input.try_recv() else {
+                    panic!("the uncovered wheel sample must reach the page");
+                };
+                assert_eq!(v["action"], "pointer");
+                assert_eq!(v["data"]["kind"], "wheel");
+                assert_eq!(v["data"]["x"], 100);
+                assert_eq!(v["data"]["y"], 90);
+                assert_eq!(v["data"]["delta"].as_f64(), Some(-14.));
+            }
+            assert_eq!(h.wheel.is_some(), forwarded);
+            assert!(h.gesture.is_none() && input.try_recv().is_err());
         }
     }
 
