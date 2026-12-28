@@ -376,7 +376,7 @@ struct ActionRuntime {
     native: HashMap<u32, RuntimeActionReceipt>,
     legacy: HashMap<u32, RuntimeActionReceipt>,
     virtual_write: Option<VirtualActionWrite>,
-    native_write:Option<NativeWriteReceipt>,
+    native_write:HashMap<String,NativeWriteReceipt>,
 }
 static ACTION_RUNTIME: OnceLock<Mutex<ActionRuntime>> = OnceLock::new();
 static ACTIVE_ACTIVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -458,6 +458,14 @@ fn independently_scoped_identity(proof: &ActionProof, device: &serde_json::Value
         "set": set.name, "index": index,
     }))
 }
+fn identity_for_current(current:&CurrentAction,device:&serde_json::Value,index:usize)->Option<serde_json::Value>{
+    let old=independently_scoped_identity(&current.proof,device,index)?;
+    if !valid_native_endpoint(device){return Some(old);}
+    let mut base=scoped_native_base(current.launch.key.owner,current.launch.key.login_epoch,current.proof.app,
+        &current.proof.choice,&current.proof.digest,&current.proof.install_dir,device)?;
+    base["set"]=old["set"].clone();base["index"]=old["index"].clone();
+    Some(base)
+}
 fn saved_identity_well_formed(app:AppId,identity:&serde_json::Value,index:usize)->bool{
     app!=0 && identity.get("game").and_then(serde_json::Value::as_u64)==Some(app as u64)
         && identity.get("index").and_then(serde_json::Value::as_u64)==Some(index as u64)
@@ -499,7 +507,7 @@ impl ActionSetSummary {
         let now=Instant::now();
         let runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
         if let Some(current)=foreground_current(&runtime,app,now)
-            && identity.get("device").and_then(|device|independently_scoped_identity(&current.proof,device,index)).as_ref()==Some(identity)
+            && identity.get("device").and_then(|device|identity_for_current(&current,device,index)).as_ref()==Some(identity)
             && runtime.foreground.as_ref().and_then(|fg|fg.sdl_ready.as_ref())
                 .is_some_and(|receipt|receipt.identity==*identity && fresh(receipt.at,now,SDL_READY_MAX_AGE)){
             return ActionSetRuntimeStatus::SdlR5Ready;
@@ -1787,6 +1795,7 @@ impl NativeBindingGroup {
                 && s.get("account").and_then(|v|v.as_u64()).is_some_and(|a|a>0 && a<=u64::from(u32::MAX))
                 && s.get("layout_sha256").and_then(|v|v.as_str()).is_some_and(|h|h.len()==64 && h.bytes().all(|b|b.is_ascii_hexdigit()))
                 && s.get("choice").is_some_and(|v|serde_json::from_value::<BindingChoice>(v.clone()).is_ok())
+                && (s.get("scope_version").is_none() || scoped_native_v2(app,s))
                 && s.get("device").is_none_or(|d| d.get("id").and_then(|v|v.as_str()).is_some_and(|id|!id.is_empty())
                     && matches!(d.get("backend").and_then(|v|v.as_str()),Some("SDL3"|"XInput"|"evdev"|"js")))
                 && match (s.get("set"),s.get("index")) { (None,None)=>true, (Some(name),Some(index))=>
@@ -1818,6 +1827,85 @@ impl NativeBindingGroup {
     fn from_entry(app:AppId,entry:&serde_json::Value)->Option<Vec<Self>>{
         let groups=match entry.get("native_bindings"){Some(v)=>serde_json::from_value(v.clone()).ok()?,None=>vec![]};
         Self::validate(app,&groups).then_some(groups)
+    }
+}
+
+/// Device identity is generated from the native producer, never from a saved slot.
+pub(crate) fn scoped_native_base(owner:u64,login_epoch:u64,app:AppId,choice:&BindingChoice,
+    digest:&str,install:&Path,device:&serde_json::Value)->Option<serde_json::Value>{
+    let account=model::account_id(owner);
+    if owner==0 || account==0 || login_epoch==0 || app==0 || install.as_os_str().is_empty()
+        || digest.len()!=64 || !digest.bytes().all(|b|b.is_ascii_hexdigit()) || !valid_native_endpoint(device){return None;}
+    Some(serde_json::json!({"scope_version":2,"owner":owner,"login_epoch":login_epoch,
+        "account":account,"game":app,"choice":choice,"layout_sha256":digest,
+        "copy_sha256":sha256_hex(install.to_str()?.as_bytes()),"device":device}))
+}
+fn valid_native_endpoint(device:&serde_json::Value)->bool{
+    device.get("backend").and_then(|v|v.as_str())==Some("SDL3")
+        && device.get("id").and_then(|v|v.as_str()).is_some_and(|s|!s.is_empty())
+        && device.get("generation").and_then(|v|v.as_u64()).is_some_and(|g|g>0 && g<=u64::from(u32::MAX))
+        && device.get("epoch").and_then(|v|v.as_str()).is_some_and(|v|!v.is_empty())
+        && ["vendor","product"].iter().all(|k|device.get(*k).and_then(|v|v.as_u64()).is_some_and(|v|v<=u64::from(u16::MAX)))
+        && device.get("slot").is_none()
+}
+fn scoped_native_v2(app:AppId,s:&serde_json::Value)->bool{
+    s.get("scope_version").and_then(|v|v.as_u64())==Some(2)
+        && s.get("game").and_then(|v|v.as_u64())==Some(u64::from(app)) && app!=0
+        && s.get("owner").and_then(|v|v.as_u64()).is_some_and(|owner|owner!=0 &&
+            s.get("account").and_then(|v|v.as_u64())==Some(u64::from(model::account_id(owner))) && model::account_id(owner)!=0)
+        && s.get("login_epoch").and_then(|v|v.as_u64()).is_some_and(|v|v!=0)
+        && ["layout_sha256","copy_sha256"].iter().all(|k|s.get(*k).and_then(|v|v.as_str()).is_some_and(|v|v.len()==64 && v.bytes().all(|b|b.is_ascii_hexdigit())))
+        && s.get("choice").is_some_and(|v|serde_json::from_value::<BindingChoice>(v.clone()).is_ok())
+        && s.get("device").is_some_and(valid_native_endpoint)
+        && match (s.get("set"),s.get("index")) {(None,None)=>true,(Some(n),Some(i))=>n.as_str().is_some_and(|s|!s.is_empty()) && i.as_u64().is_some(),_=>false}
+}
+
+/// Desired gain/inversion, independent for the real right stick and right pad.
+/// Values are percent after ordinary calibration; this is not a device ACK.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+pub struct ScopedAxisTuning{
+    pub right_stick_gain_pct:u16,pub right_pad_gain_pct:u16,
+    pub right_stick_invert_y:bool,pub right_pad_invert_y:bool,
+}
+impl Default for ScopedAxisTuning{
+    fn default()->Self{Self{right_stick_gain_pct:100,right_pad_gain_pct:100,right_stick_invert_y:false,right_pad_invert_y:false}}
+}
+impl ScopedAxisTuning{
+    pub fn valid(self)->bool{(25..=200).contains(&self.right_stick_gain_pct) && (25..=200).contains(&self.right_pad_gain_pct)}
+}
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+pub struct NativeAxisGroup{pub scope:serde_json::Value,pub tuning:ScopedAxisTuning}
+impl NativeAxisGroup{
+    pub fn validate(app:AppId,groups:&[Self])->bool{
+        groups.len()<=128 && groups.iter().enumerate().all(|(i,g)|scoped_native_v2(app,&g.scope)
+            && g.tuning.valid() && !groups[..i].iter().any(|other|other.scope==g.scope))
+    }
+    pub fn desired(app:AppId,groups:&[Self],scope:&serde_json::Value)->Option<ScopedAxisTuning>{
+        if !scoped_native_v2(app,scope) || !Self::validate(app,groups){return None;}
+        Some(groups.iter().find(|g|&g.scope==scope).map_or_else(ScopedAxisTuning::default,|g|g.tuning))
+    }
+    pub fn set(app:AppId,groups:&mut Vec<Self>,scope:&serde_json::Value,expected:ScopedAxisTuning,next:ScopedAxisTuning)->bool{
+        if !next.valid() || Self::desired(app,groups,scope)!=Some(expected){return false;}
+        let mut candidate=groups.clone();
+        if let Some(pos)=candidate.iter().position(|g|&g.scope==scope){
+            if next==ScopedAxisTuning::default(){candidate.remove(pos);}else{candidate[pos].tuning=next;}
+        }else if next!=ScopedAxisTuning::default(){candidate.push(Self{scope:scope.clone(),tuning:next});}
+        if !Self::validate(app,&candidate){return false;}*groups=candidate;true
+    }
+    fn from_entry(app:AppId,entry:&serde_json::Value)->Option<Vec<Self>>{
+        let groups=match entry.get("native_axes"){Some(v)=>serde_json::from_value(v.clone()).ok()?,None=>vec![]};
+        Self::validate(app,&groups).then_some(groups)
+    }
+    pub fn readback(path:&Path,app:AppId,expected:&[Self])->bool{
+        let Ok(raw)=storage::read_file(path) else{return false;};
+        let Ok(doc)=serde_json::from_str::<serde_json::Value>(&raw) else{return false;};
+        if doc.get("schema_version").and_then(|v|v.as_u64())!=Some(u64::from(GAME_CONTROLLER_CONFIG_SCHEMA_VERSION)){return false;}
+        let Some(entry)=doc.get("games").and_then(|g|g.get(app.to_string()))else{return false;};
+        let equal=Self::from_entry(app,entry).as_deref()==Some(expected);
+        if equal && let Some(cache)=GAME_CONTROLLER_CONFIG_CACHE.get() && let Ok(mut guard)=cache.lock(){
+            guard.path=None;guard.last_checked=None;guard.readback_generation=guard.readback_generation.wrapping_add(1);
+        }
+        equal
     }
 }
 
@@ -1933,6 +2021,7 @@ struct CachedGameControllerConfigs {
     action_only_games: std::collections::BTreeSet<AppId>,
     identities: BTreeMap<AppId, Vec<serde_json::Value>>,
     native_groups: BTreeMap<AppId,Vec<NativeBindingGroup>>,
+    native_axes: BTreeMap<AppId,Vec<NativeAxisGroup>>,
     readback_generation: u64,
     paddle_poll: Option<(AppId, u64, Instant)>,
 }
@@ -1986,6 +2075,9 @@ impl CachedGameControllerConfigs {
         self.native_groups=parsed.as_ref().filter(|doc|doc.get("schema_version").and_then(|v|v.as_u64())==Some(u64::from(GAME_CONTROLLER_CONFIG_SCHEMA_VERSION))).and_then(|doc|doc.get("games")?.as_object())
             .map(|games|games.iter().filter_map(|(key,v)|{let app=key.parse().ok()?;
                 let groups=NativeBindingGroup::from_entry(app,v)?;(!groups.is_empty()).then_some((app,groups))}).collect()).unwrap_or_default();
+        self.native_axes=parsed.as_ref().filter(|doc|doc.get("schema_version").and_then(|v|v.as_u64())==Some(u64::from(GAME_CONTROLLER_CONFIG_SCHEMA_VERSION))).and_then(|doc|doc.get("games")?.as_object())
+            .map(|games|games.iter().filter_map(|(key,v)|{let app=key.parse().ok()?;
+                let groups=NativeAxisGroup::from_entry(app,v)?;(!groups.is_empty()).then_some((app,groups))}).collect()).unwrap_or_default();
         self.store = parsed.and_then(|doc| serde_json::from_value::<GameControllerRuntimeStore>(doc).ok())
             .filter(|s| s.schema_version == GAME_CONTROLLER_CONFIG_SCHEMA_VERSION)
             .map(|mut s| { s.games.remove(&0); s }).unwrap_or_default();
@@ -2120,7 +2212,7 @@ pub fn paddle_binding_readback(app: u32, slot: usize) -> Option<(u16, u16, bool,
 /// provide the independently established identity, not the value read from disk.
 fn active_game_controller_config_scoped(current:&CurrentAction,identity: &serde_json::Value, index: usize) -> Option<GameControllerRuntimeConfig> {
     let app_id = active_game_app_id();
-    if identity.get("device").and_then(|device|independently_scoped_identity(&current.proof,device,index)).as_ref()!=Some(identity)
+    if identity.get("device").and_then(|device|identity_for_current(current,device,index)).as_ref()!=Some(identity)
         || current_action_publication(app_id).is_none_or(|next|!same_publication(current,&next)){return None;}
     if app_id == 0 || identity.get("game").and_then(serde_json::Value::as_u64) != Some(app_id as u64)
         || identity.get("device").is_none() || identity.get("index").and_then(serde_json::Value::as_u64) != Some(index as u64) {
@@ -2142,6 +2234,7 @@ pub(crate) struct NativeRoute {
     current:CurrentAction,scope:serde_json::Value,
     pub generation:(u64,u64,u64,u64),
     pub entries:BTreeMap<NativeSource,NativeTarget>,
+    pub tuning:Option<ScopedAxisTuning>,
 }
 struct NativeWriteReceipt {
     scope:serde_json::Value, sources:u32, generation:(u64,u64,u64,u64), at:Instant,
@@ -2159,7 +2252,9 @@ impl NativeRoute {
         if sources==0{return;}
         let mut runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
         if self.same_foreground(&runtime) {
-            runtime.native_write=Some(NativeWriteReceipt{scope:self.scope.clone(),sources,generation:self.generation,at:Instant::now()});
+            let Some(id)=self.scope.get("device").and_then(|d|d.get("id")).and_then(|v|v.as_str()) else{return;};
+            runtime.native_write.retain(|_,w|fresh(w.at,Instant::now(),SDL_READY_MAX_AGE));
+            runtime.native_write.insert(id.to_owned(),NativeWriteReceipt{scope:self.scope.clone(),sources,generation:self.generation,at:Instant::now()});
         }
     }
 }
@@ -2169,7 +2264,10 @@ pub fn native_binding_written(app:AppId,scope:&serde_json::Value,source:NativeSo
     if app==0 || active_game_app_id()!=app{return false;}
     let Some(generation)=GAME_CONTROLLER_CONFIG_CACHE.get().and_then(|m|m.try_lock().ok()).map(|g|g.readback_generation) else{return false;};
     let Some(runtime)=ACTION_RUNTIME.get().and_then(|m|m.try_lock().ok()) else{return false;};
-    let Some(w)=runtime.native_write.as_ref() else{return false;};
+    let Some(id)=scope.get("device").and_then(|d|d.get("id")).and_then(|v|v.as_str()) else{return false;};
+    if let Some(g)=scope.get("device").and_then(|d|d.get("generation")).and_then(|v|v.as_u64())
+        && crate::pads::action_input_device_generation(id).map(u64::from)!=Some(g){return false;}
+    let Some(w)=runtime.native_write.get(id) else{return false;};
     let Some(current)=foreground_current(&runtime,app,Instant::now()) else{return false;};
     w.scope==*scope && (w.sources & source.bit())!=0 && fresh(w.at,Instant::now(),SDL_READY_MAX_AGE) &&
         w.generation==(current.active_epoch,current.launch.key.instance,current.proof.revision,generation)
@@ -2190,8 +2288,56 @@ pub(crate) fn native_route(app:AppId,device:Option<&serde_json::Value>,selection
     let guard=game_config_cache().lock().ok()?;
     let group=guard.native_groups.get(&app)?.iter().find(|g|g.scope==scope)?;
     Some(NativeRoute{generation:(current.active_epoch,current.launch.key.instance,current.proof.revision,guard.readback_generation),
-        entries:group.entries.clone(),scope,current})
+        entries:group.entries.clone(),tuning:None,scope,current})
 }
+
+/// V2 route applies only to the independently enumerated current native
+/// endpoint. It can coexist with other device routes; no global R5/gyro or
+/// legacy gate is relaxed. Ambiguous action-set identities are fail-closed.
+pub(crate) fn scoped_native_route(app:AppId,device:&serde_json::Value)->Option<NativeRoute>{
+    let current=current_action_publication(app)?;
+    let mut scope=scoped_native_base(current.launch.key.owner,current.launch.key.login_epoch,app,
+        &current.proof.choice,&current.proof.digest,&current.proof.install_dir,device)?;
+    let guard=game_config_cache().lock().ok()?;
+    let selected={
+        let mut candidates=current.proof.sets.iter().enumerate().filter_map(|(index,_)|{
+            let legacy=independently_scoped_identity(&current.proof,device,index)?;
+            let mut candidate=scope.clone();
+            candidate["set"]=legacy["set"].clone();candidate["index"]=legacy["index"].clone();
+            guard.identities.get(&app).is_some_and(|ids|ids.contains(&candidate)).then_some(candidate)
+        });
+        let selected=candidates.next();
+        if candidates.next().is_some(){return None;}
+        selected
+    };
+    if let Some(candidate)=selected{scope=candidate;}
+    let entries=guard.native_groups.get(&app).and_then(|groups|groups.iter().find(|g|g.scope==scope)).map(|g|g.entries.clone()).unwrap_or_default();
+    let tuning=guard.native_axes.get(&app).and_then(|groups|groups.iter().find(|g|g.scope==scope)).map(|g|g.tuning);
+    if entries.is_empty() && tuning.is_none(){return None;}
+    Some(NativeRoute{generation:(current.active_epoch,current.launch.key.instance,current.proof.revision,guard.readback_generation),
+        entries,tuning,scope,current})
+}
+#[test]
+fn w26_scoped_axes_cas_and_binding_identity_isolate_identical_devices(){
+    let device=|id:&str,generation:u32|serde_json::json!({"id":id,"backend":"SDL3","vendor":1,"product":2,"generation":generation,"epoch":"fixture"});
+    let owner=76561197960265729u64;
+    let make=|login,copy:&str,id:&str,generation|scoped_native_base(owner,login,42,&BindingChoice::Auto,&"a".repeat(64),Path::new(copy),&device(id,generation)).unwrap();
+    let a=make(7,"copy-a","sdl-3-7",7);let b=make(7,"copy-a","sdl-4-8",8);
+    let replaced=make(7,"copy-a","sdl-3-9",9);let other_copy=make(7,"copy-b","sdl-3-7",7);let other_login=make(8,"copy-a","sdl-3-7",7);
+    let mut groups=vec![];let default=ScopedAxisTuning::default();
+    let tuned=ScopedAxisTuning{right_stick_gain_pct:175,right_pad_invert_y:true,..default};
+    assert!(NativeAxisGroup::set(42,&mut groups,&a,default,tuned));
+    let mut restarted=a.clone();restarted["device"]["epoch"]="next-reader".into();
+    for scope in [&b,&replaced,&other_copy,&other_login,&restarted]{assert_eq!(NativeAxisGroup::desired(42,&groups,scope),Some(default));}
+    assert!(!NativeAxisGroup::set(42,&mut groups,&a,default,default));
+    assert_eq!(NativeAxisGroup::desired(42,&groups,&a),Some(tuned));
+    assert!(NativeAxisGroup::set(42,&mut groups,&a,tuned,default));assert!(groups.is_empty());
+    let mut bindings=vec![];assert!(NativeBindingGroup::set(42,&mut bindings,&a,NativeSource::RightPadUp,Some(NativeTarget::A)));
+    assert!(bindings.iter().all(|g|g.scope!=b && g.scope!=replaced));
+    let mut malformed=a.clone();malformed["device"]["generation"]=0.into();
+    assert!(!NativeBindingGroup::set(42,&mut bindings,&malformed,NativeSource::RightPadUp,Some(NativeTarget::B)));
+}
+
 
 pub(crate) enum ScopedActionSet {
     Legacy,
@@ -2241,7 +2387,7 @@ fn valid_sdl_device(device:&serde_json::Value)->bool{
         // produced connection instance + sole slot are the identity proof.
         && device.get("transport").and_then(serde_json::Value::as_str).is_some_and(|t|!t.is_empty())
 }
-pub(crate) fn runtime_action_set_for_device(app: AppId, device: Option<&serde_json::Value>) -> ScopedActionSet {
+pub(crate) fn runtime_action_set_for_device(app: AppId, device: Option<&serde_json::Value>,native_device:Option<&serde_json::Value>) -> ScopedActionSet {
     if app == 0 { return ScopedActionSet::Legacy; }
     let identities = {
         let path = game_controller_config_path();
@@ -2252,13 +2398,22 @@ pub(crate) fn runtime_action_set_for_device(app: AppId, device: Option<&serde_js
     let Some(identities)=identities else{clear_sdl_receipt(app);return ScopedActionSet::Legacy;};
     let result=(||{
         let current=current_action_publication(app)?;
-        let device=device.filter(|d|valid_sdl_device(d))?;
-        let mut matches=current.proof.sets.iter().enumerate().filter_map(|(index,_)|{
-            let identity=independently_scoped_identity(&current.proof,device,index)?;
-            identities.contains(&identity).then_some((index,identity))
-        });
-        let (index,identity)=matches.next()?;
-        if matches.next().is_some(){return None;}
+        // The caller supplies both only for the original sole R5 path.
+        // Prefer an exact newly selected V2 identity; old sole-only history
+        // remains readable but can never authorize a multi-device route.
+        let choose=|device:&serde_json::Value|{
+            let mut matches=current.proof.sets.iter().enumerate().filter_map(|(index,_)|{
+                let identity=identity_for_current(&current,device,index)?;
+                identities.contains(&identity).then_some((index,identity))
+            });
+            let selected=matches.next();
+            if matches.next().is_some(){return None;}
+            Some(selected)
+        };
+        let exact=native_device.filter(|d|valid_native_endpoint(d)).map(&choose).unwrap_or(Some(None))?;
+        let (index,identity)=match exact{
+            Some(value)=>value,None=>choose(device.filter(|d|valid_sdl_device(d))?)??,
+        };
         let config=active_game_controller_config_scoped(&current,&identity,index)?;
         // The sole SDL3 caller hands this to r5_sample immediately. This
         // records that scoped handoff *only*, not a generated event or a

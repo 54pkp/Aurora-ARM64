@@ -81,6 +81,8 @@ enum Msg {
     ForCall(VoiceCallScope, Input),
     // Room RPCs outlive the local call; only their originating scope may
     // settle the room fence, never the currently displayed call.
+    FriendOpened(VoiceCallScope, FriendOpen, FriendResult),
+    FriendEnded(VoiceCallScope, bool),
     RoomJoinSettled(VoiceCallScope, RoomJoinResult),
     RoomLeaveSettled(VoiceCallScope, bool),
     ExpireInvite(VoiceInviteTicket),
@@ -933,6 +935,130 @@ impl RoomWire {
     }
 }
 
+// EndOneOnOneChat addresses only a peer. Reserve its authenticated transport
+// before spawning Request/Answer. Only a service receipt (not local hangup,
+// a generation bump or a timer) may release it for a new explicit dial.
+type FriendKey = (SteamId, u64, SteamId);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FriendOpen { Request, Answer(u64) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FriendResult { Opened(u64), NotSent, Rejected, Unknown }
+
+impl FriendResult {
+    fn classify(reply: net::Result<u64>) -> Self {
+        match reply {
+            Ok(id) if id != 0 => Self::Opened(id),
+            Err(net::Error::EResult(code, _)) if code == net::eresult::ACCESS_DENIED => Self::Rejected,
+            _ => Self::Unknown, // includes a malformed success, timeout or lost response
+        }
+    }
+
+    fn value(self) -> Result<u64, String> {
+        match self {
+            Self::Opened(id) => Ok(id),
+            Self::NotSent => Err("The voice request was not sent.".into()),
+            Self::Rejected => Err("Steam denied the voice request.".into()),
+            Self::Unknown => Err("Steam did not confirm the voice request. Reconnect before calling this friend again.".into()),
+        }
+    }
+}
+
+// Both deadlines are transport-facing: an expired future means unknown,
+// never that the server rejected, applied or rolled back the operation.
+async fn bounded_friend_open(
+    deadline: Duration, service: impl std::future::Future<Output = net::Result<u64>>,
+) -> FriendResult {
+    tokio::time::timeout(deadline, service).await
+        .map_or(FriendResult::Unknown, FriendResult::classify)
+}
+
+async fn bounded_friend_end<T>(
+    deadline: Duration, service: impl std::future::Future<Output = net::Result<T>>,
+) -> bool {
+    matches!(tokio::time::timeout(deadline, service).await, Ok(Ok(_)))
+}
+
+impl FriendOpen {
+    fn reply(self, value: Result<u64, String>) -> Reply {
+        match self {
+            Self::Request => Reply::Requested(value),
+            Self::Answer(_) => Reply::Answered(value.map(|_| ())),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FriendPhase { Opening { retired: bool }, Open, Ending, Unknown }
+
+#[derive(Default)]
+struct FriendWire(BTreeMap<FriendKey, (VoiceCallScope, FriendPhase)>);
+
+impl FriendWire {
+    fn key(call: VoiceCallScope) -> Option<FriendKey> {
+        let CallTarget::Friend(peer) = call.target else { return None };
+        Some((call.session.account, call.session.epoch, peer))
+    }
+
+    fn blocks(&self, session: VoiceSessionScope, peer: SteamId) -> bool {
+        self.0.contains_key(&(session.account, session.epoch, peer))
+    }
+
+    fn begin(&mut self, call: VoiceCallScope) -> bool {
+        let Some(key) = Self::key(call) else { return false };
+        let std::collections::btree_map::Entry::Vacant(slot) = self.0.entry(key) else { return false };
+        slot.insert((call, FriendPhase::Opening { retired: false }));
+        true
+    }
+
+    fn phase_mut(&mut self, call: VoiceCallScope) -> Option<&mut FriendPhase> {
+        let (owner, phase) = self.0.get_mut(&Self::key(call)?)?;
+        (*owner == call).then_some(phase)
+    }
+
+    // A true return is the sole permission to issue one actual peer-only End.
+    fn retire(&mut self, call: VoiceCallScope) -> bool {
+        match self.phase_mut(call) {
+            Some(FriendPhase::Opening { retired }) => { *retired = true; false }
+            Some(phase @ FriendPhase::Open) => { *phase = FriendPhase::Ending; true }
+            _ => false,
+        }
+    }
+
+    // None: duplicate/stale receipt. Some(true): release one delayed End;
+    // never replay a dial. The machine may already have stopped local media.
+    fn opened(&mut self, call: VoiceCallScope, result: FriendResult) -> Option<bool> {
+        let key = Self::key(call)?;
+        let phase = self.phase_mut(call)?;
+        let FriendPhase::Opening { retired } = *phase else { return None };
+        match result {
+            FriendResult::Opened(_) if retired => { *phase = FriendPhase::Ending; Some(true) }
+            FriendResult::Opened(_) => { *phase = FriendPhase::Open; Some(false) }
+            FriendResult::NotSent | FriendResult::Rejected => { self.0.remove(&key); Some(false) }
+            FriendResult::Unknown => { *phase = FriendPhase::Unknown; Some(false) }
+        }
+    }
+
+    fn ended(&mut self, call: VoiceCallScope, confirmed: bool) -> bool {
+        let Some(key) = Self::key(call) else { return false };
+        let Some(phase @ FriendPhase::Ending) = self.phase_mut(call) else { return false };
+        if confirmed { self.0.remove(&key); } else { *phase = FriendPhase::Unknown; }
+        true
+    }
+
+    fn remote_end(&mut self, call: VoiceCallScope) {
+        let Some(key) = Self::key(call) else { return };
+        // Machine matched the exact chat ID. A notice still cannot overtake an
+        // in-flight Request/Answer/End or release its unconfirmed service job.
+        match self.phase_mut(call) {
+            Some(FriendPhase::Open) => { self.0.remove(&key); }
+            Some(FriendPhase::Opening { retired }) => { *retired = true; }
+            _ => {}
+        }
+    }
+}
+
 struct Runner {
     conn: Option<Connection>,
     epoch: Arc<AtomicU64>,
@@ -944,6 +1070,7 @@ struct Runner {
     groups: Option<ActiveGroups>,
     room_lease: Option<(u64, u64, u64)>,
     room_wire: RoomWire,
+    friend_wire: FriendWire,
     visits: RoomVisits,
     watcher: Option<tokio::task::JoinHandle<()>>,
     link: Option<Link>,
@@ -999,6 +1126,97 @@ impl Runner {
                 .map_err(|e| e.to_string());
             let _ = tx.send(Msg::ForCall(scope, Input::Reply(done(result))));
         });
+    }
+
+    // The returned CM job result is independent of ForCall: the old local
+    // generation may be gone while the remote peer is still ringing.
+    fn start_friend_open(&mut self, call: VoiceCallScope, op: FriendOpen) {
+        let Some((account, origin, peer)) = FriendWire::key(call) else { return };
+        let tx = self.tx.clone();
+        if !self.friend_wire.begin(call) {
+            let _ = tx.send(Msg::ForCall(call, Input::Reply(op.reply(Err(
+                "The previous voice operation for this friend is not confirmed.".into(),
+            )))));
+            return;
+        }
+        let Some(conn) = self.conn.clone() else {
+            let _ = tx.send(Msg::FriendOpened(call, op, FriendResult::NotSent));
+            return;
+        };
+        let epoch = self.epoch.clone();
+        let generation = self.generation.clone();
+        tokio::spawn(async move {
+            let result = if epoch.load(Ordering::Acquire) != origin
+                || generation.load(Ordering::Acquire) != call.generation
+                || !conn.is_logged_on() || conn.steam_id() != account
+            {
+                // Definitively not submitted, so no peer-addressed cleanup.
+                FriendResult::NotSent
+            } else {
+                let service = async {
+                    match op {
+                        FriendOpen::Request => conn.call::<_, CVoiceChatRequestOneOnOneChatResponse>(
+                            "VoiceChat.RequestOneOnOneChat#1",
+                            &CVoiceChatRequestOneOnOneChatRequest { steamid_partner: Some(peer) },
+                        ).await.map(|reply| reply.voice_chatid()),
+                        FriendOpen::Answer(id) => conn.call::<_, CVoiceChatAnswerOneOnOneChatResponse>(
+                            "VoiceChat.AnswerOneOnOneChat#1", &CVoiceChatAnswerOneOnOneChatRequest {
+                                voice_chatid: Some(id), steamid_partner: Some(peer), accepted_request: Some(true),
+                            },
+                        ).await.map(|_| id),
+                    }
+                };
+                 bounded_friend_open(SETUP_TIMEOUT, service).await
+            };
+            let _ = tx.send(Msg::FriendOpened(call, op, result));
+        });
+    }
+
+    fn start_friend_end(&self, original: VoiceCallScope) {
+        let Some((account, origin, peer)) = FriendWire::key(original) else { return };
+        let tx = self.tx.clone();
+        let Some(conn) = self.conn.clone() else {
+            let _ = tx.send(Msg::FriendEnded(original, false));
+            return;
+        };
+        let epoch = self.epoch.clone();
+        tokio::spawn(async move {
+            // Cleanup may run after another peer starts; pin the originating
+            // transport, never compare against the currently displayed call.
+            let confirmed = epoch.load(Ordering::Acquire) == origin
+                && conn.is_logged_on() && conn.steam_id() == account
+                && bounded_friend_end(SETUP_TIMEOUT,
+                    conn.call::<_, CVoiceChatEndOneOnOneChatResponse>(
+                        "VoiceChat.EndOneOnOneChat#1",
+                        &CVoiceChatEndOneOnOneChatRequest { steamid_partner: Some(peer) },
+                    ),
+                ).await;
+            let _ = tx.send(Msg::FriendEnded(original, confirmed));
+        });
+    }
+
+    fn friend_opened(&mut self, machine: &mut Machine, call: VoiceCallScope, op: FriendOpen, result: FriendResult) {
+        let Some(needs_end) = self.friend_wire.opened(call, result) else { return };
+        if needs_end { self.start_friend_end(call); }
+        if machine.call_scope() == Some(call) {
+            self.deliver(machine, call, Input::Reply(op.reply(result.value())));
+        } else {
+            match result {
+                FriendResult::Opened(id) => self.remember_retired(id),
+                FriendResult::Unknown => (self.sink)(Event::VoiceRejected(
+                    "The previous voice request was not confirmed. Reconnect before calling that friend again.".into(),
+                )),
+                _ => {}
+            }
+        }
+    }
+
+    fn friend_conflict(&self, session: VoiceSessionScope, peer: SteamId) -> bool {
+        if !self.friend_wire.blocks(session, peer) { return false; }
+        (self.sink)(Event::VoiceRejected(
+            "The previous voice operation for this friend is not confirmed. Try again after it settles, or reconnect.".into(),
+        ));
+        true
     }
 
     fn start_room_join(&mut self, call: VoiceCallScope) {
@@ -1392,59 +1610,34 @@ impl Runner {
                     self.room_wire.remote_end(original);
                 }
                 Action::RequestCall(friend) => {
-                    let Some(call) = call else { continue };
-                    let req = CVoiceChatRequestOneOnOneChatRequest {
-                        steamid_partner: Some(friend),
-                    };
-                    self.ask(
-                        call,
-                        "VoiceChat.RequestOneOnOneChat#1",
-                        req,
-                        |r: Result<CVoiceChatRequestOneOnOneChatResponse, String>| {
-                            Reply::Requested(assigned_chat(r.map(|r| r.voice_chatid())))
-                        },
-                    );
-                }
-                Action::AnswerCall {
-                    friend,
-                    voice_chat,
-                    accept,
-                } => {
-                    let req = CVoiceChatAnswerOneOnOneChatRequest {
-                        voice_chatid: Some(voice_chat),
-                        steamid_partner: Some(friend),
-                        accepted_request: Some(accept),
-                    };
-                    if accept {
-                        if let Some(call) = call {
-                            self.ask(
-                                call,
-                                "VoiceChat.AnswerOneOnOneChat#1",
-                                req,
-                                |r: Result<CVoiceChatAnswerOneOnOneChatResponse, String>| {
-                                    Reply::Answered(r.map(|_| ()))
-                                },
-                            );
-                        }
-                    } else if let Some(session) = session {
-                        self.tell::<_, CVoiceChatAnswerOneOnOneChatResponse>(
-                            session,
-                            "VoiceChat.AnswerOneOnOneChat#1",
-                            req,
-                        );
+                    if let Some(call) = call.filter(|c| c.target == CallTarget::Friend(friend)
+                        && self.is_current(machine, c.session)) {
+                        self.start_friend_open(call, FriendOpen::Request);
                     }
                 }
-                Action::EndCall(friend) => {
-                    if let Some(session) = session {
-                        self.tell::<_, CVoiceChatEndOneOnOneChatResponse>(
-                            session,
-                            "VoiceChat.EndOneOnOneChat#1",
-                            CVoiceChatEndOneOnOneChatRequest {
-                                steamid_partner: Some(friend),
+                Action::AnswerCall { friend, voice_chat, accept } => {
+                    if accept {
+                        if let Some(call) = call.filter(|c| c.target == CallTarget::Friend(friend)
+                            && self.is_current(machine, c.session)) {
+                            self.start_friend_open(call, FriendOpen::Answer(voice_chat));
+                        }
+                    } else if let Some(session) = session {
+                        // Decline addresses a single invitation ID, not a peer-wide End.
+                        self.tell::<_, CVoiceChatAnswerOneOnOneChatResponse>(
+                            session, "VoiceChat.AnswerOneOnOneChat#1",
+                            CVoiceChatAnswerOneOnOneChatRequest {
+                                voice_chatid: Some(voice_chat), steamid_partner: Some(friend),
+                                accepted_request: Some(false),
                             },
                         );
                     }
                 }
+                Action::EndCall(original) => {
+                    if self.is_current(machine, original.session) && self.friend_wire.retire(original) {
+                        self.start_friend_end(original);
+                    }
+                }
+                Action::FriendEndedRemotely(original) => self.friend_wire.remote_end(original),
                 Action::Report {
                     voice_chat,
                     session,
@@ -1588,16 +1781,6 @@ impl Runner {
             save_settings(scope.account, &machine.settings);
         }
     }
-}
-
-fn assigned_chat(value: Result<u64, String>) -> Result<u64, String> {
-    value.and_then(|id| {
-        if id != 0 {
-            Ok(id)
-        } else {
-            Err("Steam didn't assign a voice chat".into())
-        }
-    })
 }
 
 impl Runner {
@@ -1843,6 +2026,7 @@ impl Runner {
                 if busy
                     || friend == 0
                     || friend == session.account
+                    || self.friend_conflict(session, friend)
                     || self.pending.contains_key(&friend)
                 {
                     return;
@@ -1866,7 +2050,8 @@ impl Runner {
                 VoiceOp::JoinRoom { group, room }
             }
             VoiceOp::Accept(ticket) => {
-                if busy || !self.current_invite(machine, session, ticket) {
+                if busy || !self.current_invite(machine, session, ticket)
+                    || self.friend_conflict(session, ticket.peer) {
                     return;
                 }
                 // Only the original live invitation can authorize removal of
@@ -2101,6 +2286,7 @@ impl Runner {
         self.pending.clear();
         self.retired.clear();
         self.room_wire = RoomWire::default();
+        self.friend_wire = FriendWire::default();
         self.clear_groups();
         machine.settings = VoiceSettings::default();
         self.edits = SettingsEdits::default();
@@ -2152,6 +2338,7 @@ async fn run(
         groups: None,
         room_lease: None,
         room_wire: RoomWire::default(),
+        friend_wire: FriendWire::default(),
         visits: RoomVisits::default(),
         watcher: None,
         link: None,
@@ -2278,6 +2465,16 @@ async fn run(
                 runner.end_unauthorized_room(&mut machine);
                 runner.deliver(&mut machine, call, input);
             }
+            Msg::FriendOpened(call, op, result) if runner.is_current(&machine, call.session) => {
+                runner.friend_opened(&mut machine, call, op, result);
+            }
+            Msg::FriendEnded(call, confirmed) if runner.is_current(&machine, call.session) => {
+                if runner.friend_wire.ended(call, confirmed) && !confirmed {
+                    (runner.sink)(Event::VoiceRejected(
+                        "Steam did not confirm the previous hangup. Reconnect before calling that friend again.".into(),
+                    ));
+                }
+            }
             Msg::RoomJoinSettled(call, result) if runner.is_current(&machine, call.session) => {
                 runner.room_join_settled(&mut machine, call, result);
             }
@@ -2390,6 +2587,124 @@ mod tests {
         fn release_leave(&mut self, call: VoiceCallScope, confirmed: bool) {
             self.wire.left(call, confirmed);
         }
+    }
+
+    fn friend_call(epoch: u64, peer: SteamId, generation: u64) -> VoiceCallScope {
+        VoiceCallScope { session: VoiceSessionScope { account: 1, epoch }, generation,
+            target: CallTarget::Friend(peer) }
+    }
+
+    // Synthetic service: opening and hangup receipts are released manually.
+    // Only the production fence's dispatch permissions can append an RPC.
+    #[derive(Default)]
+    struct HeldFriendService {
+        wire: FriendWire,
+        sent: Vec<(&'static str, VoiceCallScope)>,
+    }
+
+    impl HeldFriendService {
+        fn dial(&mut self, call: VoiceCallScope) -> bool {
+            let CallTarget::Friend(peer) = call.target else { return false };
+            if self.wire.blocks(call.session, peer) || !self.wire.begin(call) { return false; }
+            self.sent.push(("Request", call));
+            true
+        }
+
+        fn hangup(&mut self, call: VoiceCallScope) {
+            if self.wire.retire(call) { self.sent.push(("End", call)); }
+        }
+
+        fn release_open(&mut self, call: VoiceCallScope, result: FriendResult) {
+            if self.wire.opened(call, result) == Some(true) { self.sent.push(("End", call)); }
+        }
+    }
+
+    #[test]
+    fn w26_friend_service_held_request_then_end_then_explicit_redial() {
+        let mut svc = HeldFriendService::default();
+        let (old, new, other) = (friend_call(1, 10, 1), friend_call(1, 10, 3), friend_call(1, 20, 4));
+        assert!(svc.dial(old));
+        svc.hangup(old);
+        svc.hangup(old);
+        assert!(!svc.dial(new));
+        assert!(svc.dial(other), "unrelated peer is not behind the old peer");
+        assert!(!svc.wire.ended(old, true), "a premature End receipt is not an ordering proof");
+        assert_eq!(svc.sent, [("Request", old), ("Request", other)]);
+        svc.release_open(old, FriendResult::Opened(45));
+        svc.release_open(old, FriendResult::Opened(45));
+        assert_eq!(svc.sent, [("Request", old), ("Request", other), ("End", old)]);
+        svc.wire.remote_end(old); // notification cannot release an in-flight peer-only End
+        assert!(!svc.dial(new));
+        assert!(svc.wire.ended(old, true));
+        assert_eq!(svc.sent.len(), 3, "neither confirmed receipt nor button spam queues a redial");
+        assert!(svc.dial(new));
+        assert!(!svc.wire.ended(old, true));
+        assert!(svc.wire.opened(old, FriendResult::Rejected).is_none());
+        svc.hangup(old);
+        svc.wire.remote_end(old);
+        assert!(svc.wire.blocks(new.session, 10));
+        assert_eq!(svc.sent.last(), Some(&("Request", new)));
+    }
+
+    #[test]
+    fn w26_friend_explicit_denial_or_provably_not_sent_needs_no_end_or_replay() {
+        assert_eq!(FriendResult::classify(Err(net::Error::EResult(
+            net::eresult::ACCESS_DENIED, String::new()))), FriendResult::Rejected);
+        for result in [FriendResult::Rejected, FriendResult::NotSent] {
+            let mut svc = HeldFriendService::default();
+            let (a, b) = (friend_call(3, 21, 1), friend_call(3, 21, 2));
+            assert!(svc.dial(a));
+            svc.hangup(a);
+            svc.release_open(a, result);
+            assert!(result.value().is_err());
+            assert_eq!(svc.sent, [("Request", a)]);
+            assert!(svc.dial(b));
+        }
+    }
+
+    #[tokio::test]
+    async fn w26_friend_unknown_or_elapsed_rpc_quarantines_only_original_session_peer() {
+        use std::future::{pending, ready};
+        let old = friend_call(4, 12, 1);
+        let next = friend_call(5, 12, 1); // deliberately reuse the generation after reconnect
+        let tiny = Duration::from_millis(1);
+        let unknown = bounded_friend_open(tiny, pending()).await;
+        assert_eq!(unknown, FriendResult::Unknown);
+        assert_eq!(FriendResult::classify(Ok(0)), unknown);
+        let mut svc = HeldFriendService::default();
+        assert!(svc.dial(old));
+        svc.hangup(old);
+        svc.release_open(old, unknown);
+        assert!(!svc.dial(friend_call(4, 12, 3)));
+        assert!(svc.dial(next));
+        assert!(svc.wire.opened(old, FriendResult::Opened(15)).is_none());
+        assert_eq!(bounded_friend_open(tiny, ready(Ok(77))).await, FriendResult::Opened(77));
+        svc.release_open(next, FriendResult::Opened(77));
+        svc.hangup(next);
+        let confirmed = bounded_friend_end(tiny, pending::<net::Result<()>>()).await;
+        assert!(!confirmed);
+        assert!(svc.wire.ended(next, confirmed));
+        assert!(!svc.wire.ended(next, true), "duplicate cannot clear an uncertain End");
+        assert!(!svc.dial(friend_call(5, 12, 4)));
+        let unrelated = friend_call(5, 30, 5);
+        assert!(svc.dial(unrelated));
+        assert_eq!(svc.sent, [("Request", old), ("Request", next), ("End", next), ("Request", unrelated)]);
+    }
+
+    #[test]
+    fn w26_friend_remote_end_after_confirmed_open_or_explicit_incoming_answer() {
+        let mut wire = FriendWire::default();
+        let call = friend_call(1, 12, 1);
+        assert!(wire.begin(call));
+        assert_eq!(wire.opened(call, FriendResult::Opened(25)), Some(false));
+        wire.remote_end(call);
+        assert!(!wire.blocks(call.session, 12));
+        let incoming = friend_call(1, 12, 2);
+        assert!(wire.begin(incoming));
+        assert!(!wire.retire(incoming)); // don't send peer-wide End before Answer arrives
+        assert_eq!(FriendOpen::Answer(26).reply(Ok(26)), Reply::Answered(Ok(())));
+        assert_eq!(wire.opened(incoming, FriendResult::Opened(26)), Some(true));
+        assert!(wire.ended(incoming, true));
     }
 
     fn room_call(generation: u64) -> VoiceCallScope {
@@ -2736,7 +3051,7 @@ mod tests {
         assert!(!eligible_invite(1, true, &pending, &retired, 3, 55));
         assert!(!eligible_invite(1, false, &pending, &retired, 3, 88));
         assert!(eligible_invite(1, false, &pending, &retired, 3, 55));
-        assert!(assigned_chat(Ok(0)).is_err());
+        assert!(FriendResult::classify(Ok(0)).value().is_err());
     }
 
     #[test]

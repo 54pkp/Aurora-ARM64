@@ -531,8 +531,12 @@ fn family_label(pad: &DetectedController) -> &'static str {
 }
 
 pub(super) fn controller_label(pad: &DetectedController) -> String {
-    let raw = &pad.name;
-    let clean: String = raw
+    let clean = clean_device_text(&pad.name);
+    if clean.is_empty() { family_label(pad).to_owned() } else { clean }
+}
+
+fn clean_device_text(raw: &str) -> String {
+    raw
         .chars()
         .filter(|c| !matches!(
             c,
@@ -547,8 +551,7 @@ pub(super) fn controller_label(pad: &DetectedController) -> String {
         .take(80)
         .collect::<String>()
         .trim_end()
-        .to_owned();
-    if clean.is_empty() { family_label(pad).to_owned() } else { clean }
+        .to_owned()
 }
 
 fn safe_transport(pad: &DetectedController) -> String {
@@ -641,12 +644,224 @@ impl DetailEndpoint {
     }
 
     pub(super) fn card_key(&self) -> String {
-        format!("ctrl-device-detail-{}", self.id.trim())
+        format!("ctrl-w13-device-{}", self.id.trim())
     }
 
     pub(super) fn input_key(&self) -> String {
         format!("ctrl-test-{}", self.id.trim())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DevicePreferenceScope {
+    pub owner: model::SteamId,
+    pub epoch: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct DevicePreference {
+    pub alias: String,
+    pub allow_identify: bool,
+}
+impl Default for DevicePreference {
+    fn default() -> Self { Self { alias: String::new(), allow_identify: true } }
+}
+impl DevicePreference {
+    pub(super) fn set_alias(&mut self, raw: &str) { self.alias = clean_device_text(raw); }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DevicePreferenceTarget {
+    Durable(String),
+    Connection(DetailEndpoint),
+}
+
+fn hardware_token(pad: &DetectedController) -> Option<String> {
+    if indexed_detail_backend(pad) || is_sysfs(pad.backend) || pad.backend.trim().is_empty() { return None; }
+    // These are exact producer-owned connection markers, not a name
+    // containing "Odin". The generation-bearing UHID source is still physical Odin.
+    if pad.id.split('#').skip(1).any(|part| {
+        part == "ip=odin-0" || part.strip_prefix("ip=odin-uhid-").is_some_and(|g| {
+            !g.is_empty() && g.parse::<u64>().is_ok_and(|n| n != 0)
+        })
+    }) {
+        return Some("odin-integrated".into());
+    }
+    let mut tokens = pad.id.split('#').skip(1).filter_map(|part| part.strip_prefix("hw="));
+    let token = tokens.next()?;
+    if tokens.next().is_some() || token.is_empty() || token.len() > 512
+        || token.len() % 2 != 0 || !token.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let bytes: Option<Vec<u8>> = (0..token.len()).step_by(2)
+        .map(|i| u8::from_str_radix(&token[i..i+2], 16).ok()).collect();
+    let decoded = String::from_utf8(bytes?).ok()?;
+    // Producer encodes kernel uniq or phys, or raw SDL serial. Phys denotes a
+    // replaceable USB position, not a controller. Reject obvious placeholders.
+    if decoded.starts_with("phys:") { return None; }
+    let value = decoded.strip_prefix("uniq:").unwrap_or(&decoded).trim();
+    if value.chars().count() < 4 || value.chars().any(char::is_control)
+        || matches!(value.to_ascii_lowercase().as_str(), "unknown" | "none" | "null" | "default" | "n/a" | "not set"
+            | "123456" | "12345678" | "0123456789" | "1234567890")
+        || value.chars().filter(|c| c.is_ascii_alphanumeric()).all(|c| c == '0' || c == 'f' || c == 'F')
+        || value.chars().all(|c| Some(c) == value.chars().next()) { return None; }
+    if pad.vendor_id == 0 || pad.product_id == 0 { return None; }
+    Some(format!("{:04x}:{:04x}:{}", pad.vendor_id, pad.product_id, token.to_ascii_lowercase()))
+}
+
+pub(super) fn preference_target(pad: &DetectedController, pads: &[DetectedController]) -> Option<DevicePreferenceTarget> {
+    let endpoint = DetailEndpoint::select(pads, pad)?;
+    if let Some(key) = hardware_token(pad) {
+        if pads.iter().filter(|other| hardware_token(other).as_ref() == Some(&key)).count() == 1 {
+            return Some(DevicePreferenceTarget::Durable(key));
+        }
+    }
+    // Exact backend connection generations, not a reusable player index.
+    // Unknown identity is deliberately held only while this endpoint resolves.
+    Some(DevicePreferenceTarget::Connection(endpoint))
+}
+
+type DurablePreferences = std::collections::BTreeMap<String, DevicePreference>;
+
+fn device_preferences_path(owner: model::SteamId) -> PathBuf {
+    client::store::config_dir().join(format!("controller-device-preferences-{owner}.json"))
+}
+
+fn load_device_preferences(path: &Path) -> std::io::Result<DurablePreferences> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() || metadata.len() > 256 * 1024 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid controller preferences"));
+    }
+    let map: DurablePreferences = serde_json::from_slice(&std::fs::read(path)?)
+        .map_err(std::io::Error::other)?;
+    if map.len() > 256 || map.values().any(|p| clean_device_text(&p.alias) != p.alias) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid controller preference values"));
+    }
+    Ok(map)
+}
+
+fn write_device_preferences(path: &Path, map: &DurablePreferences) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().ok_or_else(|| std::io::Error::other("Missing device preferences directory"))?;
+    let json = serde_json::to_vec(map).map_err(std::io::Error::other)?;
+    if map.len() > 256 || json.len() > 256 * 1024 { return Err(std::io::Error::other("Too many device preferences")); }
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&json)?;
+    tmp.as_file().sync_all()?;
+    if &load_device_preferences(tmp.path())? != map { return Err(std::io::Error::other("Device preferences staging mismatch")); }
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn persist_device_preferences(path: &Path, before: &DurablePreferences, after: &DurablePreferences) -> std::io::Result<()> {
+    // Do not overwrite an externally changed/invalid file; publish in memory
+    // only after the atomic replacement has been independently read back.
+    if &load_device_preferences(path)? != before { return Err(std::io::Error::other("Device preferences changed")); }
+    write_device_preferences(path, after)?;
+    match load_device_preferences(path) {
+        Ok(saved) if &saved == after => Ok(()),
+        _ => {
+            write_device_preferences(path, before)?;
+            Err(std::io::Error::other("Device preferences did not read back; previous values restored"))
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct DevicePreferenceMemory {
+    scope: Option<DevicePreferenceScope>,
+    durable: Option<DurablePreferences>,
+    connections: Vec<(DetailEndpoint, DevicePreference)>,
+    // Once simultaneous endpoints expose the same token, it cannot identify
+    // any one of them even after one disappears. Never promote that token
+    // again in this settings context on a later account visit.
+    conflicted: std::collections::BTreeSet<String>,
+}
+impl DevicePreferenceMemory {
+    fn reconcile(&mut self, scope: Option<DevicePreferenceScope>, pads: &[DetectedController], load: impl FnOnce(model::SteamId) -> std::io::Result<DurablePreferences>) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.connections.clear();
+            self.durable = scope.and_then(|s| load(s.owner).ok());
+        }
+        self.connections.retain(|(endpoint, _)| endpoint.resolve(pads).is_some());
+        let mut seen = std::collections::BTreeSet::new();
+        for key in pads.iter().filter_map(hardware_token) {
+            if !seen.insert(key.clone()) { self.conflicted.insert(key); }
+        }
+    }
+
+    fn target(&self, pad: &DetectedController, pads: &[DetectedController]) -> Option<DevicePreferenceTarget> {
+        let target = preference_target(pad, pads)?;
+        if matches!(&target, DevicePreferenceTarget::Durable(key) if self.conflicted.contains(key)) {
+            DetailEndpoint::select(pads, pad).map(DevicePreferenceTarget::Connection)
+        } else { Some(target) }
+    }
+
+    fn preference(&self, target: &DevicePreferenceTarget) -> DevicePreference {
+        match target {
+            DevicePreferenceTarget::Durable(key) => self.durable.as_ref().and_then(|map| map.get(key)),
+            DevicePreferenceTarget::Connection(endpoint) => self.connections.iter().find(|(e, _)| e == endpoint).map(|(_, p)| p),
+        }.cloned().unwrap_or_default()
+    }
+
+    fn apply(&mut self, scope: DevicePreferenceScope, target: &DevicePreferenceTarget, preference: DevicePreference,
+        persist: impl FnOnce(&DurablePreferences, &DurablePreferences) -> std::io::Result<()>) -> std::io::Result<()> {
+        if self.scope != Some(scope) || scope.owner == 0 || scope.epoch == 0 {
+            return Err(std::io::Error::other("Controller account or connection changed"));
+        }
+        match target {
+            DevicePreferenceTarget::Durable(key) => {
+                let before = self.durable.as_ref().ok_or_else(|| std::io::Error::other("Previous device preferences unavailable"))?;
+                let mut after = (*before).clone();
+                if preference == DevicePreference::default() { after.remove(key); }
+                else { after.insert(key.clone(), preference); }
+                if after != *before { persist(before, &after)?; self.durable = Some(after); }
+            }
+            DevicePreferenceTarget::Connection(endpoint) => {
+                self.connections.retain(|(e, _)| e != endpoint);
+                if preference != DevicePreference::default() { self.connections.push((endpoint.clone(), preference)); }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn preferences_id() -> Id { Id::unique("bp-device-personalization") }
+
+pub(super) fn reconcile_device_preferences(ctx: &Context, scope: Option<DevicePreferenceScope>, pads: &[DetectedController]) {
+    let mut memory: DevicePreferenceMemory = ctx.data(|data| data.get_temp(preferences_id())).unwrap_or_default();
+    memory.reconcile(scope, pads, |owner| load_device_preferences(&device_preferences_path(owner)));
+    ctx.data_mut(|data| data.insert_temp(preferences_id(), memory));
+}
+
+pub(super) fn scoped_preference_target(ctx: &Context, pad: &DetectedController, pads: &[DetectedController]) -> Option<DevicePreferenceTarget> {
+    ctx.data(|data| data.get_temp::<DevicePreferenceMemory>(preferences_id()))
+        .unwrap_or_default().target(pad, pads)
+}
+
+pub(super) fn device_preference(ctx: &Context, target: &DevicePreferenceTarget) -> DevicePreference {
+    ctx.data(|data| data.get_temp::<DevicePreferenceMemory>(preferences_id()))
+        .map_or_else(DevicePreference::default, |memory| memory.preference(target))
+}
+
+pub(super) fn update_device_preference(ctx: &Context, scope: DevicePreferenceScope, target: &DevicePreferenceTarget,
+    change: impl FnOnce(&mut DevicePreference)) -> std::io::Result<()> {
+    let mut memory: DevicePreferenceMemory = ctx.data(|data| data.get_temp(preferences_id())).unwrap_or_default();
+    let mut value = memory.preference(target);
+    change(&mut value);
+    memory.apply(scope, target, value, |before, after| persist_device_preferences(&device_preferences_path(scope.owner), before, after))?;
+    ctx.data_mut(|data| data.insert_temp(preferences_id(), memory));
+    ctx.request_repaint();
+    Ok(())
+}
+
+pub(super) fn personalized_label(ctx: &Context, pad: &DetectedController, pads: &[DetectedController]) -> String {
+    let alias = scoped_preference_target(ctx, pad, pads).map(|target| device_preference(ctx, &target).alias).unwrap_or_default();
+    if alias.is_empty() { inventory_label(pad) } else { alias }
 }
 
 pub(super) fn detail_readout(pad: &DetectedController) -> Vec<Row> {
@@ -1244,6 +1459,74 @@ mod tests {
         upper_sysfs.backend = " SYSFS ";
         assert!(!addressable(&[upper_sysfs.clone()], &upper_sysfs));
         assert_eq!(safe_transport(&upper_sysfs), t!("Input unavailable"));
+    }
+
+    #[test]
+    fn w26_device_preferences_do_not_merge_twins_or_reusable_topology() {
+        let mut a = pad("sdl-1-2#hw=756e69713a414243313233"); // uniq:ABC123
+        a.vendor_id = 0x054c; a.product_id = 0x0ce6;
+        let mut b = a.clone();
+        b.id = "sdl-2-3#hw=756e69713a444546343536".into(); // uniq:DEF456
+        let list = [a.clone(), b.clone()];
+        let a_key = preference_target(&a, &list).unwrap();
+        let b_key = preference_target(&b, &list).unwrap();
+        assert!(matches!(&a_key, DevicePreferenceTarget::Durable(_)));
+        assert_ne!(a_key, b_key);
+        let mut same_token = b.clone(); same_token.id = "sdl-3-4#hw=756e69713a414243313233".into();
+        assert!(matches!(preference_target(&a, &[a.clone(), same_token.clone()]), Some(DevicePreferenceTarget::Connection(_))));
+        let mut memory = DevicePreferenceMemory::default();
+        let scope = DevicePreferenceScope { owner: 7, epoch: 1 };
+        memory.reconcile(Some(scope), &[a.clone(), same_token], |_| Ok(Default::default()));
+        memory.reconcile(Some(scope), std::slice::from_ref(&a), |_| unreachable!());
+        assert!(matches!(memory.target(&a, std::slice::from_ref(&a)), Some(DevicePreferenceTarget::Connection(_))));
+        let mut topology = b.clone(); topology.id = "sdl-4-5#hw=706879733a7573622d313233".into(); // phys:usb-123
+        assert!(matches!(preference_target(&topology, std::slice::from_ref(&topology)), Some(DevicePreferenceTarget::Connection(_))));
+        let mut reconnected = a.clone(); reconnected.id = "sdl-8-6#hw=756e69713a414243313233".into();
+        assert_eq!(preference_target(&reconnected, std::slice::from_ref(&reconnected)), Some(a_key));
+    }
+
+    #[test]
+    fn w26_device_preference_atomic_roundtrip_reads_back_and_refuses_stale_overwrite() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("synthetic-preferences.json");
+        let before = DurablePreferences::new();
+        let mut after = before.clone();
+        after.insert("054c:0ce6:756e69713a414243313233".into(),
+            DevicePreference { alias: "Synthetic left".into(), allow_identify: false });
+        persist_device_preferences(&path, &before, &after).unwrap();
+        assert_eq!(load_device_preferences(&path).unwrap(), after);
+        assert!(persist_device_preferences(&path, &before, &before).is_err());
+        assert_eq!(load_device_preferences(&path).unwrap(), after);
+        persist_device_preferences(&path, &after, &before).unwrap();
+        assert!(load_device_preferences(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn w26_device_preferences_isolate_accounts_and_only_publish_after_verified_save() {
+        let mut a = pad("sdl-1-2#hw=756e69713a414243313233");
+        a.vendor_id = 0x054c; a.product_id = 0x0ce6;
+        let mut b = a.clone(); b.id = "sdl-2-3#hw=756e69713a444546343536".into();
+        let mut unkeyed = a.clone(); unkeyed.id = "sdl-4-5".into();
+        let list = [a.clone(), b.clone(), unkeyed.clone()];
+        let a_key = preference_target(&a, &list).unwrap();
+        let b_key = preference_target(&b, &list).unwrap();
+        let connection = preference_target(&unkeyed, &list).unwrap();
+        let owner = DevicePreferenceScope { owner: 7, epoch: 1 };
+        let mut memory = DevicePreferenceMemory::default();
+        memory.reconcile(Some(owner), &list, |_| Ok(Default::default()));
+        let custom = DevicePreference { alias: "Left pad".into(), allow_identify: false };
+        assert!(memory.apply(owner, &a_key, custom.clone(), |_, _| Err(std::io::Error::other("read-only"))).is_err());
+        assert_eq!(memory.preference(&a_key), DevicePreference::default());
+        memory.apply(owner, &a_key, custom.clone(), |_, next| { assert_eq!(next.len(), 1); Ok(()) }).unwrap();
+        assert_eq!(memory.preference(&a_key), custom);
+        assert_eq!(memory.preference(&b_key), DevicePreference::default());
+        memory.apply(owner, &connection, custom.clone(), |_, _| panic!("ephemeral must not persist")).unwrap();
+        memory.reconcile(Some(owner), &[a.clone(), b.clone()], |_| unreachable!());
+        assert_eq!(memory.preference(&connection), DevicePreference::default());
+        let next_owner = DevicePreferenceScope { owner: 8, epoch: 2 };
+        memory.reconcile(Some(next_owner), &list, |owner| { assert_eq!(owner, 8); Ok(Default::default()) });
+        assert_eq!(memory.preference(&a_key), DevicePreference::default());
+        assert!(memory.apply(owner, &a_key, custom, |_, _| panic!("stale owner")).is_err());
     }
 
     #[test]
