@@ -1423,7 +1423,7 @@ pub(super) mod native_drawer {
                     (Side::Qam, strip(1260.0, 1920.0)),
                 ] {
                     let ctx = Context::default();
-                    let output = ctx.run_ui(
+                    let mut output = ctx.run_ui(
                         egui::RawInput {
                             screen_rect: Some(screen),
                             ..Default::default()
@@ -1491,6 +1491,7 @@ pub(super) mod native_drawer {
                         &output.shapes.last().unwrap().shape,
                         egui::Shape::Rect(r) if r.rect == footer && r.fill == mask
                     ));
+                    output.textures_delta.clear();
                 }
                 assert_eq!(colors[0], colors[1]);
             }
@@ -1526,7 +1527,7 @@ pub(super) mod native_drawer {
         fn w46_native_drawer_needs_same_pass_and_no_opaque_callback_guess() {
             let ctx = Context::default();
             let screen = band();
-            let output = ctx.run_ui(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()
@@ -1555,6 +1556,7 @@ pub(super) mod native_drawer {
                     .iter()
                     .all(|s| !matches!(s.shape, egui::Shape::Mesh(_)))
             );
+            output.textures_delta.clear();
         }
 
         #[test]
