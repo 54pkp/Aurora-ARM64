@@ -420,6 +420,202 @@ fn emit_verify_finished(sink: &Sink, app_id: AppId, result: Result<local::manage
     });
 }
 
+// Independent read-only verification uses the original pinned worker and
+// byte counters but not its legacy Download row. All scoped receipts are
+// emitted by the current actor, never directly by the worker's timer.
+struct IntegrityVerifyWork {
+    ticket: crate::IntegrityVerifyTicket,
+    progress: std::sync::Arc<local::manage::Progress>,
+    last: crate::IntegrityVerifyProgress,
+    cancel_reported: bool,
+}
+
+impl IntegrityVerifyWork {
+    fn new(request: crate::IntegrityVerifyRequest, progress: std::sync::Arc<local::manage::Progress>) -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let worker = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+        Some(Self { ticket: crate::IntegrityVerifyTicket { request, worker }, progress,
+            last: Default::default(), cancel_reported: false })
+    }
+
+    fn sample(&mut self) -> crate::IntegrityVerifyProgress {
+        use std::sync::atomic::Ordering;
+        let done = self.progress.done_bytes.load(Ordering::Acquire);
+        let total = self.progress.total_bytes.load(Ordering::Acquire);
+        let observed = (total != 0 && total >= done).then_some(total);
+        // The worker publishes total after manifest enumeration. A zero
+        // before that point must not become a fictitious percentage.
+        // Ignore a torn/inconsistent counter read, not a fabricated clamp.
+        if done >= self.last.done_bytes && self.last.total_bytes.is_none_or(|old|
+            observed == Some(old) && done <= old)
+        {
+            self.last = crate::IntegrityVerifyProgress { done_bytes: done, total_bytes: observed };
+        }
+        self.last
+    }
+
+    fn snapshot(&mut self, phase: crate::IntegrityVerifyPhase) -> crate::IntegrityVerifySnapshot {
+        crate::IntegrityVerifySnapshot { ticket: self.ticket.clone(), progress: self.sample(), phase }
+    }
+
+    fn progress_event(&mut self) -> Option<crate::IntegrityVerifySnapshot> {
+        use std::sync::atomic::Ordering;
+        let previous = self.last;
+        let cancelled = self.progress.cancel.load(Ordering::Acquire);
+        let changed = cancelled != self.cancel_reported;
+        self.cancel_reported = cancelled;
+        let phase = if cancelled { crate::IntegrityVerifyPhase::CancelRequested } else { crate::IntegrityVerifyPhase::Running };
+        let snapshot = self.snapshot(phase);
+        (changed || snapshot.progress != previous).then_some(snapshot)
+    }
+
+    fn cancel(&self) {
+        self.progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn finish(&mut self, report: local::manage::VerifyReport, copy_current: bool) -> crate::IntegrityVerifySnapshot {
+        use crate::{IntegrityVerifyOutcome as O, IntegrityVerifyPhase as P};
+        use local::odin_verify::Outcome;
+        use std::sync::atomic::Ordering;
+        let done = self.progress.done_bytes.load(Ordering::Acquire);
+        let total = self.progress.total_bytes.load(Ordering::Acquire);
+        let result = if report.cancelled || self.progress.cancel.load(Ordering::Acquire) {
+            O::Cancelled
+        } else if !copy_current {
+            O::Failed { reason: "The selected installation changed or became busy during verification.".into() }
+        } else if done != total {
+            O::Failed { reason: "Verification did not finish checking the selected installation.".into() }
+        } else {
+            match local::odin_verify::classify(&report) {
+                Outcome::Passed => O::Passed { report },
+                Outcome::NeedsReview(_) => O::NeedsReview { report },
+                Outcome::Cancelled => O::Cancelled,
+                Outcome::Incomplete => O::Failed { reason: "Verification was incomplete or its manifest was unavailable. No files were repaired.".into() },
+            }
+        };
+        let complete = matches!(result, O::Passed { .. } | O::NeedsReview { .. });
+        let mut snapshot = self.snapshot(P::Terminal(result));
+        if complete {
+            // Completeness and an actual matching terminal report can prove
+            // a real zero-byte installation; while running, zero is unknown.
+            snapshot.progress = crate::IntegrityVerifyProgress { done_bytes: done, total_bytes: Some(total) };
+        }
+        snapshot
+    }
+}
+
+impl Drop for IntegrityVerifyWork {
+    fn drop(&mut self) { self.cancel(); }
+}
+
+fn integrity_verify_cancel_waiting(cmds: &mut Cmds, ticket: &crate::IntegrityVerifyTicket) -> bool {
+    // Same priority as the old verify cancellation path, but only an exact
+    // accepted worker may win over this queued terminal. Do not consume or
+    // reorder pending commands, and never interpret a bare AppID as a ticket.
+    for _ in 0..cmds.rx.len() {
+        let Ok(item) = cmds.rx.try_recv() else { break; };
+        cmds.deferred.push_back(item);
+    }
+    cmds.deferred.iter().any(|item| matches!(&item.command,
+        Command::CancelVerifyScoped { ticket: queued } if queued == ticket))
+}
+
+fn reject_integrity_verify(sink: &Sink, request: crate::IntegrityVerifyRequest, reason: impl Into<String>) {
+    sink(Event::IntegrityVerify(crate::IntegrityVerifyEvent::Rejected { request, reason: reason.into() }));
+}
+
+#[cfg(test)]
+mod w28_integrity_worker_tests {
+    use super::*;
+    use crate::{IntegrityVerifyOutcome as O, IntegrityVerifyPhase as P};
+    use std::sync::{Arc, atomic::Ordering};
+
+    fn work() -> IntegrityVerifyWork {
+        let ticket = crate::w28_integrity_fixture(7, 10, 42, 1, 1);
+        IntegrityVerifyWork::new(ticket.request, Arc::new(local::manage::Progress::default())).unwrap()
+    }
+    fn report(ok: usize) -> local::manage::VerifyReport {
+        let mut report = local::manage::VerifyReport::default();
+        report.files = 1;
+        report.ok = ok;
+        report
+    }
+    fn counts(work: &IntegrityVerifyWork, done: u64, total: u64) {
+        work.progress.total_bytes.store(total, Ordering::Release);
+        work.progress.done_bytes.store(done, Ordering::Release);
+    }
+
+    #[test]
+    fn w28_verify_unknown_total_monotonic_progress_and_cancel_wins() {
+        let mut w = work();
+        let start = w.snapshot(P::Running);
+        assert_eq!(start.progress.total_bytes, None);
+        assert!(w.progress_event().is_none());
+        counts(&w, 20, 100);
+        let progress = w.progress_event().unwrap();
+        assert_eq!((progress.progress.done_bytes, progress.progress.total_bytes), (20, Some(100)));
+        assert!(w.progress_event().is_none());
+        counts(&w, 5, 100);
+        assert!(w.progress_event().is_none());
+        counts(&w, 21, 0);
+        assert!(w.progress_event().is_none());
+        w.cancel();
+        assert!(matches!(w.progress_event().unwrap().phase, P::CancelRequested));
+        assert!(w.progress_event().is_none());
+        counts(&w, 100, 100);
+        assert!(matches!(w.finish(report(1), true).phase, P::Terminal(O::Cancelled)));
+    }
+
+    #[test]
+    fn w28_verify_terminal_requires_complete_current_copy_not_counter_or_repair() {
+        let mut w = work();
+        counts(&w, 100, 100);
+        assert!(matches!(w.finish(report(1), true).phase, P::Terminal(O::Passed { .. })));
+        let mut missing = report(0);
+        missing.missing.push("file.txt".into());
+        assert!(matches!(w.finish(missing, true).phase, P::Terminal(O::NeedsReview { .. })));
+        let mut incomplete = report(1);
+        incomplete.unchecked_depots.push(1);
+        assert!(matches!(w.finish(incomplete, true).phase, P::Terminal(O::Failed { .. })));
+        assert!(matches!(w.finish(report(1), false).phase, P::Terminal(O::Failed { .. })));
+        counts(&w, 99, 100);
+        assert!(matches!(w.finish(report(1), true).phase, P::Terminal(O::Failed { .. })));
+        let mut zero = work();
+        assert_eq!(zero.snapshot(P::Running).progress.total_bytes, None);
+        let terminal = zero.finish(report(1), true);
+        assert_eq!(terminal.progress.total_bytes, Some(0));
+        assert!(matches!(terminal.phase, P::Terminal(O::Passed { .. })));
+    }
+
+    #[test]
+    fn w28_verify_waiting_cancel_matches_exact_worker_and_preserves_other_commands() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let inbox = CloudInbox::default();
+        let mut cmds = Cmds { rx, cloud: CloudInbox::default(), voice_rooms: Default::default(),
+            auto_downloads: true, remember_login: true, deferred: Default::default() };
+        let old = crate::w28_integrity_fixture(7, 10, 42, 1, 1);
+        let active = crate::w28_integrity_fixture(7, 10, 42, 2, 2);
+        let other = crate::w28_integrity_fixture(7, 10, 43, 3, 3);
+        let wrong_epoch = crate::w28_integrity_fixture(7, 9, 42, 2, 2);
+        for command in [Command::CancelVerify { app_id: 42 },
+            Command::CancelVerifyScoped { ticket: old.clone() },
+            Command::CancelVerifyScoped { ticket: other.clone() },
+            Command::CancelVerifyScoped { ticket: wrong_epoch.clone() }] {
+            assert!(tx.send(Queued::new(command, &inbox)).is_ok());
+        }
+        assert!(!integrity_verify_cancel_waiting(&mut cmds, &active));
+        assert!(tx.send(Queued::new(Command::CancelVerifyScoped { ticket: active.clone() }, &inbox)).is_ok());
+        assert!(integrity_verify_cancel_waiting(&mut cmds, &active));
+        assert_eq!(cmds.deferred.len(), 5);
+        assert!(matches!(&cmds.deferred[0].command, Command::CancelVerify { app_id: 42 }));
+        for (index, expected) in [(1, old), (2, other), (3, wrong_epoch), (4, active)] {
+            assert!(matches!(&cmds.deferred[index].command,
+                Command::CancelVerifyScoped { ticket } if ticket == &expected));
+        }
+    }
+}
+
 const PROTOCOL_VERSION: u32 = 65580;
 const OS_TYPE_WIN11: u32 = 20;
 /// Status | PlayerName | Presence | LastSeen | GameExtraInfo | RichPresence
@@ -1072,6 +1268,7 @@ fn download_action(command: &Command) -> bool {
         | Command::PauseDownload { .. } | Command::ResumeDownload { .. }
         | Command::CancelDownload { .. } | Command::CancelReviewedDownload { .. } | Command::ReorderDownloads(_)
         | Command::CancelMove { .. } | Command::CancelMoveScoped { .. } | Command::CancelVerify { .. }
+        | Command::VerifyGameScoped { .. } | Command::CancelVerifyScoped { .. }
         | Command::RetryQueueSave | Command::MoveGame { .. } | Command::VerifyGame { .. }
         | Command::BackupGame { .. } | Command::CancelBackup { .. }
         | Command::RestoreGame { .. } | Command::CancelRestore)
@@ -2586,6 +2783,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(c) if matches!(c.command, Command::MoveGame { .. } | Command::CancelMove { .. } | Command::CancelMoveScoped { .. }
                     | Command::VerifyGame { .. } | Command::CancelVerify { .. }
+                    | Command::VerifyGameScoped { .. } | Command::CancelVerifyScoped { .. }
                     | Command::BackupGame { .. } | Command::CancelBackup { .. }
                     | Command::RestoreGame { .. } | Command::CancelRestore) && c.issued <= storage_floor => continue,
                 Some(c) => (c.command, c.auto_connect),
@@ -2639,6 +2837,10 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..) | Command::VoiceRoomJoinScoped(_) => continue,
             Command::CheckAppBeta(request) => {
                 request.reject(crate::AppBetaResult::SessionChanged);
+                continue;
+            }
+            Command::VerifyGameScoped { request } => {
+                reject_integrity_verify(&sink, request, "The originating verification login has ended.");
                 continue;
             }
             _ => continue,
@@ -4578,6 +4780,10 @@ struct Online {
     apps_fresh: bool,
     /// Games whose files are being verified, with the check's progress.
     verifying: HashMap<AppId, std::sync::Arc<local::manage::Progress>>,
+    integrity_verifies: HashMap<AppId, IntegrityVerifyWork>,
+    integrity_verify_seen: HashMap<AppId, u64>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    legacy_verify_issued: HashMap<AppId, u64>,
     limit_kbps: u64,
     concurrency: u32,
     refresh_token: String,
@@ -6883,6 +7089,10 @@ async fn online(
         downloads_restored: false,
         apps_fresh: false,
         verifying: HashMap::new(),
+        integrity_verifies: HashMap::new(),
+        integrity_verify_seen: HashMap::new(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        legacy_verify_issued: HashMap::new(),
         active: None,
         limit_kbps: 0,
         concurrency: 16,
@@ -7009,6 +7219,8 @@ async fn online(
     // Session serializes policy changes with pause/resume, disconnect and storage checks.
     let mut throttle_tick = tokio::time::interval(Duration::from_millis(500));
     throttle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut integrity_tick = tokio::time::interval(Duration::from_millis(500));
+    integrity_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Polled only while an approved batch has pending capabilities (never a new sweep).
     let mut catalog_tick = tokio::time::interval(Duration::from_secs(60));
     catalog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -7750,6 +7962,8 @@ async fn online(
                         let progress = std::sync::Arc::new(local::manage::Progress::default());
                         st.verifying.insert(app_id, progress.clone());
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        st.legacy_verify_issued.insert(app_id, issued);
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         {
                             qa_verify::accepted(app_id, qa_request, qa_login.as_ref());
                             odin_verify::start(game, steam_root, selection, progress, files, sink.clone(), qa_request, vf_tx.clone());
@@ -7785,7 +7999,95 @@ async fn online(
                         }
                     }
                 }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                Some(Command::VerifyGameScoped { request }) => {
+                    // This new scoped route is specifically the native
+                    // verified-volume/CopyUse backend. Keep old compatibility
+                    // VerifyGame on other platforms, never claim a new exact
+                    // copy receipt without that platform identity.
+                    reject_integrity_verify(sink, request, "Independent verified-copy integrity checking is unavailable on this platform.");
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::VerifyGameScoped { request }) => {
+                    let app_id = request.app_id();
+                    if !request.matches_context(st.me, st.launch_epoch) {
+                        reject_integrity_verify(sink, request, "The originating verification login has ended.");
+                        continue;
+                    }
+                    if request.attempt() == 0 || st.integrity_verify_seen.get(&app_id).is_some_and(|seen| request.attempt() <= *seen) {
+                        // A duplicate activation cannot terminate an existing
+                        // same-request worker or reacquire its selected copy.
+                        continue;
+                    }
+                    st.integrity_verify_seen.insert(app_id, request.attempt());
+                    if st.running.contains_key(&app_id) || st.playing == Some(app_id)
+                        || st.pending_play.contains(&app_id) || st.prefix_setups.running(app_id)
+                    {
+                        reject_integrity_verify(sink, request, "Close the game before verifying its files.");
+                        continue;
+                    }
+                    if st.verifying.contains_key(&app_id) || st.shaders_busy(app_id)
+                        || st.active.as_ref().is_some_and(|(a, _)| *a == app_id)
+                        || storage_busy(storage, app_id)
+                    {
+                        reject_integrity_verify(sink, request, "This game is already being updated, verified, or moved.");
+                        continue;
+                    }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let (files, volume) = {
+                        let Some(volume) = request.volume.clone().filter(|id| id.root() == request.game.library.as_path()) else {
+                            reject_integrity_verify(sink, request, "The selected storage identity is unavailable.");
+                            continue;
+                        };
+                        if st.queued_copy_conflicts(app_id, &request.game.install_dir)
+                            || st.cloud_target_busy(app_id, &request.game.install_dir)
+                        {
+                            reject_integrity_verify(sink, request, cloud_policy::COPY_BUSY);
+                            continue;
+                        }
+                        let Some(files) = st.claim_copy(app_id, &request.game.install_dir) else {
+                            reject_integrity_verify(sink, request, cloud_policy::COPY_BUSY);
+                            continue;
+                        };
+                        (files, volume)
+                    };
+                    let progress = std::sync::Arc::new(local::manage::Progress::default());
+                    let Some(mut work) = IntegrityVerifyWork::new(request.clone(), progress.clone()) else {
+                        reject_integrity_verify(sink, request, "Verification worker identity is exhausted.");
+                        continue;
+                    };
+                    let accepted = work.snapshot(crate::IntegrityVerifyPhase::Running);
+                    st.verifying.insert(app_id, progress.clone());
+                    st.integrity_verifies.insert(app_id, work);
+                    sink(Event::IntegrityVerify(crate::IntegrityVerifyEvent::Accepted(accepted)));
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        st.verify_copies.insert(app_id, files.clone());
+                        // Same strict inode/ACF/volume and copy reservation as
+                        // the legacy worker. Its Download-shaped progress is
+                        // not published; the scoped actor samples actual atomics.
+                        let silent: Sink = std::sync::Arc::new(|_| {});
+                        odin_verify::start(request.game, request.steam_root, Ok(volume), progress,
+                            files, silent, None, vf_tx.clone());
+                    }
+                }
+                Some(Command::CancelVerifyScoped { ticket }) => {
+                    if ticket.matches_context(st.me, st.launch_epoch)
+                        && let Some(work) = st.integrity_verifies.get_mut(&ticket.app_id())
+                        && work.ticket == ticket
+                    {
+                        work.cancel();
+                        if let Some(snapshot) = work.progress_event() {
+                            sink(Event::IntegrityVerify(crate::IntegrityVerifyEvent::Progress(snapshot)));
+                        }
+                    }
+                }
                 Some(Command::CancelVerify { app_id }) => {
+                    // Compatibility with the legacy Downloads row only.
+                    // A naked AppID must never cancel an independent worker.
+                    if st.integrity_verifies.contains_key(&app_id) { continue; }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if st.legacy_verify_issued.get(&app_id).is_none_or(|start| issued <= *start) { continue; }
                     if let Some(p) = st.verifying.get(&app_id) {
                         p.cancel.store(true, std::sync::atomic::Ordering::Release);
                     }
@@ -9508,6 +9810,15 @@ async fn online(
                     if st.held.has_reconnect_wake() { st.publish_held(sink); }
                 }
             }
+            _ = integrity_tick.tick(), if !st.integrity_verifies.is_empty() => {
+                for work in st.integrity_verifies.values_mut() {
+                    if work.ticket.matches_context(st.me, st.launch_epoch)
+                        && let Some(snapshot) = work.progress_event()
+                    {
+                        sink(Event::IntegrityVerify(crate::IntegrityVerifyEvent::Progress(snapshot)));
+                    }
+                }
+            },
             _ = throttle_tick.tick(), if st.active.is_some() => {
                 if st.frozen_dlc_active.as_ref().is_some_and(|r|
                     r.receipt.is_none() && std::time::Instant::now() >= r.expires) {
@@ -9784,10 +10095,41 @@ async fn online(
             }
             Some((app_id, worker, report, qa_request)) = vf_rx.recv() => {
                 if !st.verifying.get(&app_id).is_some_and(|live| std::sync::Arc::ptr_eq(live, &worker)) { continue; }
+                if let Some(mut work) = st.integrity_verifies.remove(&app_id) {
+                    if !std::sync::Arc::ptr_eq(&work.progress, &worker) {
+                        st.integrity_verifies.insert(app_id, work);
+                        continue;
+                    }
+                    if integrity_verify_cancel_waiting(cmds, &work.ticket) { work.cancel(); }
+                    st.verifying.remove(&app_id);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let (report, copy_current) = {
+                        let files = st.verify_copies.remove(&app_id);
+                        let current = files.as_ref().is_some_and(|files| {
+                            files.matches(&work.ticket.request.game.install_dir)
+                                && !st.active_copy.as_ref().is_some_and(|live| live.key().overlaps(files.key()))
+                                && !st.queued_key_conflicts(app_id, files.key())
+                        });
+                        (odin_verify::finish(&worker, report, !current), current)
+                    };
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let copy_current = false; // no native verified-copy reservation
+                    // Even after account/epoch renewal, retire the old actual
+                    // worker/reservation. Never publish it as a new login's row.
+                    if work.ticket.matches_context(st.me, st.launch_epoch) {
+                        let snapshot = work.finish(report, copy_current);
+                        sink(Event::IntegrityVerify(crate::IntegrityVerifyEvent::Terminal(snapshot)));
+                    }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    { st.pump(sink, &dl_tx); st.flush_cloud(sink); }
+                    continue;
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let legacy_issued = st.legacy_verify_issued.remove(&app_id).unwrap_or(0);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let report = {
                     let Some(progress) = st.verifying.remove(&app_id) else { continue };
-                    if odin_verify::cancel_waiting(cmds, download_login, app_id) {
+                    if odin_verify::cancel_waiting(cmds, download_login.max(legacy_issued), app_id) {
                         progress.cancel.store(true, std::sync::atomic::Ordering::Release);
                     }
                     let Some(files) = st.verify_copies.remove(&app_id) else { continue; };
@@ -13908,6 +14250,7 @@ impl Online {
         self.move_scope.retire();
         sink(Event::LoggedIn { steam_id: self.me, account: self.account.clone() });
         self.inspection_epoch.retire();
+        for work in self.integrity_verifies.values() { work.cancel(); }
         self.launch_epoch = next_launch_epoch();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.move_scope.bind(self.me, self.launch_epoch);
@@ -14008,6 +14351,7 @@ impl Online {
         self.move_scope.retire();
         sink(Event::LoggedIn { steam_id: self.me, account: self.account.clone() });
         self.inspection_epoch.retire();
+        for work in self.integrity_verifies.values() { work.cancel(); }
         self.launch_epoch = next_launch_epoch();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.move_scope.bind(self.me, self.launch_epoch);

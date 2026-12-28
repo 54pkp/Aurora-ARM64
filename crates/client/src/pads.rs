@@ -17,7 +17,7 @@ mod shm;
 
 pub use crate::input_config::active_game_app_id;
 pub use crate::input_config::paddle_binding_readback;
-pub use crate::input_config::{NativeBindingGroup,NativeSource,NativeTarget,native_binding_written,NativeAxisGroup,ScopedAxisTuning};
+pub use crate::input_config::{NativeBindingGroup,NativeSource,NativeTarget,native_binding_written,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode};
 /// Exact single connection, supplied by the native SDL producer. A slot/name
 /// alone is not an address; a new hot-plug generation must be selected again.
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -1894,7 +1894,7 @@ fn w26_native_endpoint_selection_not_slot_or_model_and_axis_neutral(){
     assert!(unique_native_endpoint(&[endpoint("sdl-a",3),b.clone()],a.id(),Some(1)).is_none());
     assert!(unique_native_endpoint(&[a.clone(),endpoint("other",1)],a.id(),Some(1)).is_none());
     let mut gate=NativeAxisGate::default();
-    let tuning=ScopedAxisTuning{right_stick_gain_pct:150,right_pad_gain_pct:50,right_stick_invert_y:true,right_pad_invert_y:true};
+    let tuning=ScopedAxisTuning{right_stick_gain_pct:150,right_pad_gain_pct:50,right_stick_invert_y:true,right_pad_invert_y:true,..Default::default()};
     let lease=((1,2,3,4),tuning);
     let mut state=crate::vpad::VirtualPadState{lx:4000,rx:10000,ry:5000,..Default::default()};
     let mut pads=[TouchpadFinger::default();2];
@@ -1909,6 +1909,98 @@ fn w26_native_endpoint_selection_not_slot_or_model_and_axis_neutral(){
     assert_eq!((pads[0].x,pads[0].y,pads[1].x,pads[1].y),(1.0,0.0,0.75,0.25));
     gate.project(None,&mut state,&mut pads);
     assert_eq!((state.rx,state.ry),(0,0));assert!(!pads[1].down && pads[0].down);
+}
+
+/// Physical SDL direction bits before calibration, legacy/reorder mapping,
+/// native synthetic actions or gyro. Never filter the outputs of those mappings.
+const NATIVE_DPAD_MASK:u16=0x000f;
+fn nonopposing_dpad(raw:u16)->u16 {
+    let mut d=raw & NATIVE_DPAD_MASK;
+    if d&0x0003==0x0003{d &= !0x0003;}
+    if d&0x000c==0x000c{d &= !0x000c;}
+    d
+}
+#[derive(Default)]
+struct NativeDpadGate {
+    lease:Option<((u64,u64,u64,u64),NativeDpadMode)>,
+    awaiting_neutral:bool,
+    previous:u16,
+    selected:u16,
+}
+impl NativeDpadGate {
+    fn has_boundary(&self)->bool{self.lease.is_some() || self.awaiting_neutral}
+    fn revoke(&mut self){
+        self.awaiting_neutral=self.has_boundary();
+        self.lease=None;self.previous=0;self.selected=0;
+    }
+    fn project(&mut self,route:Option<((u64,u64,u64,u64),NativeDpadMode)>,physical:u16)->u16 {
+        let rest=physical & !NATIVE_DPAD_MASK;
+        let raw=physical & NATIVE_DPAD_MASK;
+        let Some(ticket)=route.filter(|(_,m)|*m!=NativeDpadMode::Unchanged) else{
+            if self.lease.is_some(){self.revoke();}
+            if self.awaiting_neutral{
+                if raw==0{self.awaiting_neutral=false;}
+                return rest;
+            }
+            return physical; // Missing/default old setting changes no historic behavior.
+        };
+        if self.lease!=Some(ticket){
+            self.lease=Some(ticket);self.awaiting_neutral=true;self.previous=0;self.selected=0;
+        }
+        if self.awaiting_neutral{
+            if raw==0{self.awaiting_neutral=false;}
+            return rest;
+        }
+        let directions=nonopposing_dpad(raw);
+        let result=if ticket.1==NativeDpadMode::Combined {directions}else{
+            // Most recent unopposed direction wins. A simultaneous tie uses
+            // fixed Up, Down, Left, Right order, not SDL enumeration order.
+            // Releasing the winner reveals another *still held* direction.
+            let pick=|d:u16|[1u16,2,4,8].into_iter().find(|b|d & *b!=0).unwrap_or(0);
+            let newly_pressed=directions & !self.previous;
+            if newly_pressed!=0{pick(newly_pressed)}
+            else if self.selected & directions!=0{self.selected}
+            else{pick(directions)}
+        };
+        self.previous=directions;self.selected=result;
+        rest | result
+    }
+}
+#[test]
+fn w28_native_dpad_same_frame_diagonals_release_opposites_and_generation(){
+    use NativeDpadMode::{Combined,FourWay,Unchanged};
+    let mut gate=NativeDpadGate::default();
+    let four=Some(((1,2,3,4),FourWay));
+    let combined=Some(((1,2,3,5),Combined));
+    assert_eq!(gate.project(None,0x100f),0x100f); // old absent field exact
+    assert_eq!(gate.project(four,0x1009),0x1000); // no held input after admission
+    assert_eq!(gate.project(four,0x1003),0x1000); // opposing is not raw neutral
+    assert_eq!(gate.project(four,0x1000),0x1000);
+    assert_eq!(gate.project(four,0x1009),0x1001); // simultaneous tie
+    assert_eq!(gate.project(four,0x1008),0x1008); // released up, still right
+    assert_eq!(gate.project(four,0x100a),0x1002); // new down wins
+    assert_eq!(gate.project(four,0x1008),0x1008);
+    assert_eq!(gate.project(four,0x100c),0x1000); // opposing horizontal canceled
+    assert_eq!(gate.project(four,0x1004),0x1004);
+    assert_eq!(gate.project(four,0x1000),0x1000);
+    assert_eq!(gate.project(combined,0x1009),0x1000); // config generation changed
+    assert_eq!(gate.project(combined,0),0);
+    assert_eq!(gate.project(combined,0x100a),0x100a);
+    assert_eq!(gate.project(combined,0x100b),0x1008); // opposed vertical canceled
+    assert_eq!(gate.project(combined,0x1000),0x1000);
+    assert_eq!(gate.project(combined,0x1009),0x1009);
+    gate.revoke();assert_eq!(gate.project(None,0x1009),0x1000);
+    assert_eq!(gate.project(None,0x1009),0x1000);
+    assert_eq!(gate.project(None,0x1000),0x1000);
+    assert_eq!(gate.project(Some(((1,2,3,6),Unchanged)),0x1009),0x1009);
+    assert_eq!(gate.project(four,0x1009),0x1000);
+    gate.revoke();assert_eq!(gate.project(four,0x1009),0x1000);
+    assert_eq!(gate.project(four,0),0);assert_eq!(gate.project(four,4),4);
+    let same_generation_mode_change=Some(((1,2,3,4),Combined));
+    assert_eq!(gate.project(same_generation_mode_change,5),0);
+    assert_eq!(gate.project(same_generation_mode_change,5),0);
+    assert_eq!(gate.project(same_generation_mode_change,0),0);
+    assert_eq!(gate.project(same_generation_mode_change,5),5);
 }
 
 #[derive(Default)]
@@ -5262,6 +5354,7 @@ mod platform {
         last_action_vpad_buttons: Option<u16>,
         native_source_gate: super::NativeSourceGate,
         native_axis_gate: super::NativeAxisGate,
+        native_dpad_gate: super::NativeDpadGate,
         gp: Gp,
         name: String,
         cal_key: String,
@@ -5901,6 +5994,7 @@ mod platform {
                         last_action_vpad_buttons: None,
                         native_source_gate: Default::default(),
                         native_axis_gate: Default::default(),
+                        native_dpad_gate: Default::default(),
                         gp,
                         name,
                         cal_key,
@@ -6032,6 +6126,7 @@ mod platform {
                     super::revoke_gyro_device(o.launcher_id);
                     o.native_source_gate=Default::default();
                     o.native_axis_gate=Default::default();
+                    o.native_dpad_gate.revoke();
                     return true; // Keep the verified output handle for rumble, not input.
                 }
                 let deck_generation = deck_uhid.proof.generation(o.id, o.launcher_id, Instant::now());
@@ -6052,7 +6147,7 @@ mod platform {
                 // Even a valid new lease cannot consume the already-drained
                 // event batch that predates its publication.
                 let deck_ready = deck_uhid_identity::sample_ready(deck_generation, deck_changed, flush_neutral);
-                if deck_changed {o.native_source_gate=Default::default();}
+                if deck_changed {o.native_source_gate=Default::default();o.native_dpad_gate.revoke();}
                 let pad_cal = cfg.calibration_for(&o.cal_key);
                 if let Some(stamp) = rumble_targets.remove(o.scoped_id(&pair).as_ref()) {
                     let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
@@ -6277,23 +6372,29 @@ mod platform {
                         let legacy=(allowed && sole_input && v2.as_ref().is_none_or(|r|r.entries.is_empty())).then(||
                             crate::input_config::native_route(game_id,device.as_ref(),&scoped)).flatten().filter(|r|r.still_current());
                         let mut native_route=v2.as_ref().filter(|r|!r.entries.is_empty()).or(legacy.as_ref());
-                        let tune_route=v2.as_ref().filter(|r|r.tuning.is_some());
+                        // A D-pad-only saved setting must not gate unrelated axes.
+                        let tune_route=v2.as_ref().filter(|r|r.tuning.is_some_and(|t|t.dpad_mode==super::NativeDpadMode::Unchanged || t.axis_adjusted()));
+                        let dpad_route=v2.as_ref().filter(|r|r.tuning.is_some_and(|t|t.dpad_mode!=super::NativeDpadMode::Unchanged));
                         // Only this independently matched vpad receives the
                         // new route. Legacy/paddle/gyro still use the old sole gate.
                         let mut native_pads=if native_route.is_some() || tune_route.is_some(){sdl_dyn::paired_native_touchpads(sdl,o.gp,touchpad,
                             o.vendor==0x28de && matches!(o.product,0x1205|0x12f0),touchpads)}else{[super::TouchpadFinger::default();2]};
                         let untuned_physical_base=build_virtual_pad_state(buttons,paddles,sticks,triggers,&pad_cal,&ergo,
                             game_cfg.as_ref(),paddle_mapping,None);
-                        let mut physical_base=untuned_physical_base;
+                        let physical_buttons=o.native_dpad_gate.project(dpad_route.and_then(|r|r.tuning.map(|t|(r.generation,t.dpad_mode))),buttons);
+                        let mut physical_base=if physical_buttons==buttons{untuned_physical_base}else{
+                            build_virtual_pad_state(physical_buttons,paddles,sticks,triggers,&pad_cal,&ergo,
+                                game_cfg.as_ref(),paddle_mapping,None)
+                        };
                         o.native_axis_gate.project(tune_route.and_then(|r|r.tuning.map(|t|(r.generation,t))),
                             &mut physical_base,&mut native_pads);
                         // SDL3 standard controls carry no independent stick-capacitive channels.
-                        let raw=native_route.as_ref().map_or(0,|_|super::native_source_sample(buttons,triggers,
+                        let raw=native_route.as_ref().map_or(0,|_|super::native_source_sample(physical_buttons,triggers,
                             [ergo.left_trigger.clamped(),ergo.right_trigger.clamped()].map(|t|(t.soft_pull_threshold,t.full_pull_threshold)),
                             pad_cal.trigger_threshold,native_pads,[None,None]));
                         let native=o.native_source_gate.project(native_route.as_ref().map(|r|(r.generation,&r.entries)),raw);
                         let mut base=if native.consumed_buttons!=0 {
-                            build_virtual_pad_state(buttons & !native.consumed_buttons,paddles,sticks,triggers,&pad_cal,&ergo,
+                            build_virtual_pad_state(physical_buttons & !native.consumed_buttons,paddles,sticks,triggers,&pad_cal,&ergo,
                                 game_cfg.as_ref(),paddle_mapping,None)
                         }else{physical_base};
                         base.rx=physical_base.rx;base.ry=physical_base.ry;
@@ -6318,12 +6419,17 @@ mod platform {
                         }
                         // Recheck at the actual write boundary; a revoked
                         // route cannot leak already projected synthetic input.
-                        let revoked=native_route.into_iter().chain(tune_route).any(|r|!r.still_current()
+                        let revoked=native_route.into_iter().chain(tune_route).chain(dpad_route).any(|r|!r.still_current()
                             || !unsafe{(sdl.connected)(o.gp)} || super::inspection::active());
                         if revoked{
                             let tuned=tune_route.is_some();
+                            let neutral_dpad=o.native_dpad_gate.has_boundary();
                             native_route=None;o.native_source_gate=Default::default();o.native_axis_gate=Default::default();
-                            vstate=if unsafe{(sdl.connected)(o.gp)}{untuned_physical_base}else{Default::default()};
+                            o.native_dpad_gate.revoke();
+                            vstate=if !unsafe{(sdl.connected)(o.gp)}{Default::default()}else if neutral_dpad{
+                                build_virtual_pad_state(buttons & !super::NATIVE_DPAD_MASK,paddles,sticks,triggers,&pad_cal,&ergo,
+                                    game_cfg.as_ref(),paddle_mapping,None)
+                            }else{untuned_physical_base};
                             if tuned{vstate.rx=0;vstate.ry=0;}
                         }
                         let projected = !revoked && vstate != base;
@@ -6352,9 +6458,13 @@ mod platform {
                                 tracing::warn!("controllers: virtual pad write failed for {} ({err}); recreating uinput device", o.name);
                             }
                             // A replacement has not earned the scoped lease.
-                            let mut replacement_base=untuned_physical_base;
+                            let mut replacement_base=if o.native_dpad_gate.has_boundary(){
+                                build_virtual_pad_state(buttons & !super::NATIVE_DPAD_MASK,paddles,sticks,triggers,&pad_cal,&ergo,
+                                    game_cfg.as_ref(),paddle_mapping,None)
+                            }else{untuned_physical_base};
                             if o.native_axis_gate.lease.is_some(){replacement_base.rx=0;replacement_base.ry=0;}
                             o.native_axis_gate=Default::default();
+                            o.native_dpad_gate.revoke();
                             match crate::vpad::VirtualXboxPad::create(&o.name) {
                                 Ok(mut fresh) => match fresh.update(replacement_base) {
                                     Ok(()) => *vp = fresh,
@@ -6402,6 +6512,7 @@ mod platform {
                     } else {
                         o.native_source_gate=Default::default();
                         o.native_axis_gate=Default::default();
+                        o.native_dpad_gate.revoke();
                         o.last_action_vpad_buttons = None;
                         super::revoke_gyro_device(o.launcher_id);
                         o.gyro_scope = None;
@@ -6410,6 +6521,7 @@ mod platform {
                 } else {
                     o.native_source_gate=Default::default();
                     o.native_axis_gate=Default::default();
+                    o.native_dpad_gate.revoke();
                     o.last_action_vpad_buttons = None;
                     if let Some(mut vp) = o.vpad.take() {
                         let _ = vp.flush_neutral();
