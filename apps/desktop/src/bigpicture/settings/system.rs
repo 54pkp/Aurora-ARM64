@@ -2212,21 +2212,26 @@ impl BtRowTicket {
     fn id(&self) -> Id { Id::unique(("bp-set-row", BLUETOOTH, self.key().as_str())) }
 }
 
-fn drain_bluetooth_probe(settings: &mut SettingsState, now: Instant) -> bool {
-    let Some(rx) = settings.bt_rx.as_ref() else { return false };
+fn drain_bluetooth_probe(
+    settings: &mut SettingsState, received_at: impl FnOnce() -> Instant,
+) -> Option<Instant> {
+    let rx = settings.bt_rx.as_ref()?;
     match rx.try_recv() {
         Ok(snap) => {
             settings.bt_rx = None;
+            // The worker can sample and publish after the frame took its clock.
+            // Validate against receipt time, but never age the cache from it.
+            let now = received_at();
             if let Some(at) = snap.sampled_at.filter(|at| *at <= now
                 && settings.bt_cache.as_ref().is_none_or(|(previous, _)| *at > *previous)) {
                 settings.bt_cache = Some((at, snap));
-                return true;
+                return Some(now);
             }
         }
         Err(std::sync::mpsc::TryRecvError::Disconnected) => { settings.bt_rx = None; }
         Err(std::sync::mpsc::TryRecvError::Empty) => {}
     }
-    false
+    None
 }
 
 #[cfg(test)]
@@ -2296,7 +2301,7 @@ mod w34_bt_row_ticket_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(sample(at)).unwrap();
         settings.bt_rx = Some(rx);
-        assert!(drain_bluetooth_probe(&mut settings, now));
+        assert_eq!(drain_bluetooth_probe(&mut settings, || now), Some(now));
         assert!(settings.bt_rx.is_none());
         assert_eq!(settings.bt_cache.as_ref().unwrap().0, at);
         let ticket = BtRowTicket::capture(&settings.bt_cache.as_ref().unwrap().1, "02:00:00:00:00:01", at).unwrap();
@@ -2304,9 +2309,56 @@ mod w34_bt_row_ticket_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(sample(at - Duration::from_secs(1))).unwrap();
         settings.bt_rx = Some(rx);
-        assert!(!drain_bluetooth_probe(&mut settings, now));
+        assert!(drain_bluetooth_probe(&mut settings, || now).is_none());
         assert_eq!(settings.bt_cache.as_ref().unwrap().0, at);
         assert!(settings.bt_rx.is_none());
+    }
+
+    #[test]
+    fn w35_bluetooth_overview_paints_late_probe_in_the_receiving_frame() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(BLUETOOTH, 0.0);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+
+        // The child inherits this ordinary read, not an active scan.
+        let (tx, rx) = std::sync::mpsc::channel();
+        bp.settings.bt_rx = Some(rx);
+        assert!(enter_bluetooth_overview(&mut bp));
+        apply_bluetooth_transition_focus(&mut bp);
+        assert!(bp.settings.bt_rx.is_some());
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(820.0, 680.0));
+        let mut sample_at = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                bp.focus.begin(ui, None, false);
+                let frame_at = if sample_at.is_none() {
+                    let observed_at = Instant::now();
+                    tx.send(sample(observed_at)).unwrap();
+                    sample_at = Some(observed_at);
+                    observed_at - Duration::from_millis(1)
+                } else {
+                    Instant::now()
+                };
+                assert!(show_bluetooth_overview(&mut bp, ui, screen, 20.0, 1.0, frame_at));
+            },
+        );
+        output.textures_delta.clear();
+
+        fn paints_count(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.job.text == "1",
+                egui::Shape::Vec(shapes) => shapes.iter().any(paints_count),
+                _ => false,
+            }
+        }
+        assert!(output.shapes.iter().any(|shape| paints_count(&shape.shape)));
+        assert_eq!(bp.settings.bt_cache.as_ref().map(|(at, _)| *at), sample_at);
+        assert!(bp.settings.bt_rx.is_none());
+        assert!(bp.settings.bt_scan.is_none());
     }
 }
 
@@ -2318,7 +2370,7 @@ fn drain_bluetooth_root_probe(bp: &mut BigPicture, now: Instant) {
         snap.devices.iter().filter_map(|d| BtRowTicket::capture(snap, &d.mac, *at))
             .find(|ticket| ticket.id() == id)
     });
-    if drain_bluetooth_probe(&mut bp.settings, now) {
+    if drain_bluetooth_probe(&mut bp.settings, || now.max(Instant::now())).is_some() {
         if let Some(old) = focused {
             let new = bp.settings.bt_cache.as_ref().and_then(|(at, snap)| BtRowTicket::capture(snap, &old.target.mac, *at));
             if let Some(new) = new.filter(|new| old.same_state(new)) {
@@ -5250,9 +5302,12 @@ pub(super) fn show_bluetooth_overview(
     if !bluetooth_overview_scope(bp) || bp.settings.bluetooth_overview_parent.is_none() {
         return false;
     }
-    if bp.settings.bt_scan.is_none() {
-        drain_bluetooth_probe(&mut bp.settings, now);
-    }
+    let now = if bp.settings.bt_scan.is_none() {
+        // Project and expire this receipt against the same clock that admitted it.
+        drain_bluetooth_probe(&mut bp.settings, || now.max(Instant::now())).unwrap_or(now)
+    } else {
+        now
+    };
     let cache = bluetooth_overview_cache(&bp.settings, now);
     let model = bluetooth_overview::project(cache, now);
     if let Some((sample_time, _)) = cache {
