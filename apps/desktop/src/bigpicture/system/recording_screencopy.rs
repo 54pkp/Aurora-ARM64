@@ -373,7 +373,15 @@ fn encode_probe(path: &Path, spec: Spec, quality: RecordingQuality, encoder: Vid
         gate.check()?;
         return Ok(false);
     }
-    children.finish(deadline, || gate.check())
+    let finished = children.finish(deadline, || gate.check());
+    finish_probe_attempt(gate, finished)
+}
+
+// A failed encoder/report belongs to this synthetic candidate; it does not
+// preclude trying a software candidate. A lost grant or shared deadline does.
+fn finish_probe_attempt(gate: &ProbeGate<'_>, settled: Result<bool>) -> Result<bool> {
+    gate.check()?;
+    Ok(settled.unwrap_or(false))
 }
 
 fn probe_pts_match(pts: &[i64]) -> bool {
@@ -625,7 +633,7 @@ fn ffmpeg_args(spec:Spec,encoder:VideoEncoder,quality:RecordingQuality,target:&T
     }
     let out = match target {
         Target::Manual(out) => {
-            args.extend(["-f", "matroska"].into_iter().map(std::ffi::OsString::from));
+            args.extend(MANUAL_MUX_ARGS.into_iter().map(std::ffi::OsString::from));
             out
         }
         Target::Ring(out,_) => { args.extend(ring_segment_args()); out }
@@ -635,7 +643,10 @@ fn ffmpeg_args(spec:Spec,encoder:VideoEncoder,quality:RecordingQuality,target:&T
 
 fn ring_segment_args() -> Vec<std::ffi::OsString> {
     let seconds = LIVE_SEGMENT_SECS.to_string();
-    ["-f", "segment", "-segment_time", seconds.as_str(),
+    ["-flush_packets", "1", "-abort_on", "empty_output+empty_output_stream",
+        "-avoid_negative_ts", "disabled", "-segment_format_options",
+        "mpegts_copyts=1:avoid_negative_ts=disabled",
+        "-f", "segment", "-segment_time", seconds.as_str(),
         "-segment_start_number", "0", "-segment_list", "pipe:1",
         "-segment_list_type", "csv", "-segment_list_size", "0",
         "-segment_format", "mpegts", "-reset_timestamps", "1"]
@@ -688,11 +699,14 @@ fn iris_demux_command(path: &Path, audio: bool) -> std::process::Command {
     cmd
 }
 
+const MANUAL_MUX_ARGS: [&str; 10] = ["-flush_packets", "1", "-abort_on",
+    "empty_output+empty_output_stream", "-stats_period", "0.05",
+    "-progress", "pipe:1", "-f", "matroska"];
+
 fn iris_mkv_command(path: &Path, output: &Path, audio: bool) -> std::process::Command {
     let mut cmd = iris_demux_command(path, audio);
-    cmd.args(["-c", "copy", "-avoid_negative_ts", "disabled", "-flush_packets", "1",
-        "-abort_on", "empty_output+empty_output_stream", "-stats_period", "0.05",
-        "-progress", "pipe:1", "-f", "matroska"]).arg(output);
+    cmd.args(["-c", "copy", "-avoid_negative_ts", "disabled"])
+        .args(MANUAL_MUX_ARGS).arg(output);
     cmd
 }
 
@@ -700,13 +714,9 @@ fn iris_ring_command(path: &Path, output: &Path, audio: bool) -> std::process::C
     let mut cmd = iris_demux_command(path, audio);
     // The TS demuxer reads real H.264 pictures. Never cut on non-keyframes
     // or synthesize K flags. Keep both consented tracks in one copy mux.
-    cmd.args(["-c", "copy", "-flush_packets", "1",
-        "-abort_on", "empty_output+empty_output_stream"]);
-    // The second mux and its segment children must also keep the source
-    // timeline; enabling audio is not permission to shift its origin.
-    cmd.args(["-avoid_negative_ts", "disabled", "-segment_format_options",
-        "mpegts_copyts=1:avoid_negative_ts=disabled"]);
-    cmd.args(ring_segment_args()).arg(output);
+    // Both direct software and the second Iris mux keep the source timeline;
+    // enabling audio is not permission to shift its origin.
+    cmd.args(["-c", "copy"]).args(ring_segment_args()).arg(output);
     cmd
 }
 
@@ -737,10 +747,17 @@ impl MuxProgress {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputEvidence {
+    ProbeFile,
+    Progress,
+    SegmentReceipts,
+}
+
 struct EncodeChildren {
     video: Child,
     remux: Option<Child>,
-    segment_receipts: bool,
+    evidence: OutputEvidence,
     report: MuxProgress,
     settled: bool,
 }
@@ -748,56 +765,60 @@ struct EncodeChildren {
 impl EncodeChildren {
     fn spawn(video: std::process::Command, path: &Path, iris: Option<(&Path, bool)>) -> Result<Self> {
         let mux = iris.map(|(output, audio)| iris_mkv_command(path, output, audio));
-        Self::spawn_managed(video, mux, false)
+        let evidence = if mux.is_some() { OutputEvidence::Progress } else { OutputEvidence::ProbeFile };
+        Self::spawn_managed(video, mux, evidence)
     }
 
     fn spawn_ring(video: std::process::Command, path: &Path, output: &Path, audio: bool) -> Result<Self> {
-        Self::spawn_managed(video, Some(iris_ring_command(path, output, audio)), true)
+        Self::spawn_managed(video, Some(iris_ring_command(path, output, audio)),
+            OutputEvidence::SegmentReceipts)
     }
 
     fn spawn_managed(mut video: std::process::Command, mux: Option<std::process::Command>,
-        segment_receipts: bool) -> Result<Self> {
-        if let Some(mut mux_cmd) = mux {
+        evidence: OutputEvidence) -> Result<Self> {
+        let (video, remux) = if let Some(mut mux_cmd) = mux {
             let (read, write) = pcm_pipe()?;
             // Start the consumer first; the kernel pipe supplies fixed-size
             // backpressure and carries the original TS bytes, not local TCP.
             let mut remux = mux_cmd.stdin(Stdio::from(read))
                 .stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
             drop(mux_cmd); // close the parent's read end before starting sender
-            let report = remux.stdout.as_ref().ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
-                .and_then(|out| if segment_receipts { Ok(()) } else { set_nonblock(out.as_raw_fd()) });
-            if let Err(e) = report {
-                super::terminate_and_reap(&mut remux);
-                return Err(e);
-            }
             video.stdout(Stdio::from(write));
             let spawned = video.spawn();
             drop(video); // no parent write end may keep the remux input alive
             match spawned {
-                Ok(video) => Ok(Self { video, remux: Some(remux), segment_receipts,
-                    report: MuxProgress::default(), settled: false }),
-                Err(e) => { super::terminate_and_reap(&mut remux); Err(e) }
+                Ok(video) => (video, Some(remux)),
+                Err(e) => { super::terminate_and_reap(&mut remux); return Err(e); }
             }
         } else {
-            let video = video.spawn()?;
-            Ok(Self { video, remux: None, segment_receipts: false,
-                report: MuxProgress::default(), settled: false })
+            if evidence != OutputEvidence::ProbeFile {
+                video.stdout(Stdio::piped());
+            }
+            (video.spawn()?, None)
+        };
+        let children = Self { video, remux, evidence, report: MuxProgress::default(), settled: false };
+        if evidence == OutputEvidence::Progress {
+            let source = children.remux.as_ref().unwrap_or(&children.video);
+            let out = source.stdout.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+            set_nonblock(out.as_raw_fd())?;
         }
+        Ok(children)
     }
 
-    // Transfer the sole owning CSV reader. For a managed Ring it is the
-    // second process, never its encoder and never the manual progress parser.
+    // Transfer the sole owning CSV reader. On Iris, only the second process
+    // owns output evidence. The manual progress parser never consumes CSV.
     fn take_receipt_pipe(&mut self) -> Result<std::process::ChildStdout> {
-        let source = if self.segment_receipts {
-            self.remux.as_mut().ok_or(io::ErrorKind::BrokenPipe)?
-        } else { &mut self.video };
+        if self.evidence != OutputEvidence::SegmentReceipts {
+            return Err(io::Error::other("encoder is not emitting segment close receipts"));
+        }
+        let source = self.remux.as_mut().unwrap_or(&mut self.video);
         source.stdout.take().ok_or_else(|| io::Error::other("missing segment close receipts"))
     }
 
     fn read_report(&mut self) -> Result<()> {
-        if self.segment_receipts { return Ok(()); }
-        let Some(mux) = self.remux.as_mut() else { return Ok(()) };
-        let out = mux.stdout.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+        if self.evidence != OutputEvidence::Progress { return Ok(()); }
+        let source = self.remux.as_mut().unwrap_or(&mut self.video);
+        let out = source.stdout.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
         let mut bytes = [0; 1024];
         // Drain even once READY, but never let progress I/O monopolize the
         // caller's capture/revocation/deadline checks.
@@ -828,11 +849,9 @@ impl EncodeChildren {
             if Self::status(mux)?.is_some() {
                 return Err(io::Error::other("Iris TS consumer stopped"));
             }
-            self.read_report()?;
-            Ok(!self.segment_receipts && self.report.video_written)
-        } else {
-            Ok(true)
         }
+        self.read_report()?;
+        Ok(self.report.video_written)
     }
 
     fn finish(&mut self, until: Instant, mut gate: impl FnMut() -> Result<()>) -> Result<bool> {
@@ -853,7 +872,7 @@ impl EncodeChildren {
                     self.read_report()?;
                     gate()?;
                     // Ring CSV is validated after the dedicated reader joins.
-                    return Ok(self.remux.is_none() || self.segment_receipts || self.report.video_written);
+                    return Ok(self.evidence != OutputEvidence::Progress || self.report.video_written);
                 }
                 thread::sleep(TICK.min(until.saturating_duration_since(Instant::now())));
             }
@@ -900,7 +919,7 @@ fn read_segment_receipts(mut input:impl Read,ledger:&ReplayLedger){
 
 // A process being alive is not a playable replay. Only the ledger can
 // establish closure, inode/size/time proof and matching accepted source PTS.
-fn iris_ring_ready(ledger: &ReplayLedger) -> Result<bool> {
+fn replay_ring_ready(ledger: &ReplayLedger) -> Result<bool> {
     let state = ledger.state.lock().map_err(|_| io::Error::other("Replay ledger unavailable"))?;
     if state.error.is_some() || state.ended {
         return Err(io::Error::other("replay close receipt timeline invalid"));
@@ -910,19 +929,18 @@ fn iris_ring_ready(ledger: &ReplayLedger) -> Result<bool> {
     // save waiting for seal; reject a stalled close stream even if frames flow.
     let last_closed = state.last_end.unwrap_or(0);
     if state.latest_ms.saturating_sub(last_closed) > (u64::from(LIVE_SEGMENT_SECS) + 4) * 1000 {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "Iris ring segment closure stalled"));
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "replay segment closure stalled"));
     }
     Ok(state.next_seq > 0 && last_closed > 0 && !state.closed.is_empty())
 }
 
 struct Encoder { children:EncodeChildren,finalized:Option<bool>,receipts:Option<JoinHandle<()>>,
-    iris_ring:Option<Arc<ReplayLedger>> }
+    replay:Option<Arc<ReplayLedger>> }
 impl Encoder {
     fn start(path:&Path,spec:Spec,e:VideoEncoder,quality:RecordingQuality,t:&Target,with_pcm:bool)
         ->Result<(Self,Option<File>)>{
         let mut cmd=media_command(path);
-        cmd.args(ffmpeg_args(spec,e,quality,t,with_pcm)?).stdin(Stdio::piped())
-            .stdout(if t.replay().is_some(){Stdio::piped()}else{Stdio::null()}).stderr(Stdio::null());
+        cmd.args(ffmpeg_args(spec,e,quality,t,with_pcm)?).stdin(Stdio::piped()).stderr(Stdio::null());
         let pcm=with_pcm.then(pcm_pipe).transpose()?;
         let mut pcm_out=None;
         if let Some((read,write))=pcm {
@@ -939,13 +957,14 @@ impl Encoder {
             // Keep the read FD alive in the parent until fork/spawn completes.
             pcm_out=Some((read,File::from(write)));
         }
-        let iris_ring = if e == VideoEncoder::V4l2 { t.replay().cloned() } else { None };
+        let replay = t.replay().cloned();
         let mut children = match t {
             Target::Ring(output,_) if e == VideoEncoder::V4l2 =>
                 EncodeChildren::spawn_ring(cmd, path, output, with_pcm)?,
             Target::Manual(output) if e == VideoEncoder::V4l2 =>
                 EncodeChildren::spawn(cmd,path,Some((output.as_path(),with_pcm)))?,
-            _ => EncodeChildren::spawn(cmd,path,None)?,
+            Target::Ring(..) => EncodeChildren::spawn_managed(cmd,None,OutputEvidence::SegmentReceipts)?,
+            Target::Manual(..) => EncodeChildren::spawn_managed(cmd,None,OutputEvidence::Progress)?,
         };
         let pcm_out=pcm_out.map(|(read,write)|{drop(read);write});
         children.video.stdin.as_ref().ok_or_else(||io::Error::other("missing video pipe"))
@@ -956,18 +975,18 @@ impl Encoder {
             Some(thread::Builder::new().name("aurora-rec-segment-receipts".into())
                 .spawn(move||read_segment_receipts(stdout,&ledger))?)
         } else {None};
-        Ok((Self{children,finalized:None,receipts,iris_ring},pcm_out))
+        Ok((Self{children,finalized:None,receipts,replay},pcm_out))
     }
     fn live_ready(&mut self)->Result<bool>{
         let ready=self.children.live_ready()?;
-        if let Some(ledger)=self.iris_ring.as_ref(){iris_ring_ready(ledger)}else{Ok(ready)}
+        if let Some(ledger)=self.replay.as_ref(){replay_ring_ready(ledger)}else{Ok(ready)}
     }
     fn finish(&mut self)->bool{
         *self.finalized.get_or_insert_with(||{
             let ok=self.children.finish(Instant::now()+TIMEOUT,||Ok(())).unwrap_or(false);
             let receipts=self.receipts.take().is_none_or(|h|h.join().is_ok());
-            let closed=self.iris_ring.as_ref().is_none_or(|ledger| ledger.state.lock().is_ok_and(|state|
-                state.error.is_none() && state.next_seq > 0 && state.last_end.is_some_and(|end| end > 0)));
+            let closed=self.replay.as_ref().is_none_or(|ledger| ledger.state.lock().is_ok_and(|state|
+                state.ended && state.error.is_none() && state.next_seq > 0 && state.last_end.is_some_and(|end| end > 0)));
             ok&&receipts&&closed
         })
     }
@@ -1545,7 +1564,7 @@ mod tests{
                         // after Ring's keyframe options or the output format.
                         assert_eq!(args.get(end), Some(&if target.replay().is_some() {
                             "-force_key_frames"
-                        } else { "-f" }));
+                        } else if iris { "-f" } else { "-flush_packets" }));
                     }
                 }
             }
@@ -1620,6 +1639,25 @@ mod tests{
     }
 
     #[test]
+    fn ui_w36_bad_preflight_mux_report_can_fallback_but_cancellation_cannot() {
+        let stop = AtomicBool::new(false);
+        let gate = ProbeGate { stop:&stop, allowed:&|| true, until:Instant::now()+TIMEOUT };
+        let mut attempted = Vec::new();
+        let choice = select_probe_codec([VideoEncoder::V4l2,VideoEncoder::X264],&gate,|codec|{
+            attempted.push(codec);
+            let mux = if codec == VideoEncoder::V4l2 {
+                MuxProgress::default().consume(b"frame=bad\n").map(|()|true)
+            } else { Ok(true) };
+            Ok(finish_probe_attempt(&gate,mux)?.then_some(VerifiedCodec{encode:codec,hardware_decode:false}))
+        }).unwrap();
+        assert_eq!(choice.encode,VideoEncoder::X264);
+        assert_eq!(attempted,[VideoEncoder::V4l2,VideoEncoder::X264]);
+        stop.store(true,Ordering::Release);
+        assert_eq!(finish_probe_attempt(&gate,Err(io::ErrorKind::InvalidData.into()))
+            .unwrap_err().kind(),io::ErrorKind::Interrupted);
+    }
+
+    #[test]
     fn ui_w22_iris_first_packet_policy() {
         let layout = spec(XR24);
         let nominal_30fps = b"\x23\xe3\x83\x01\x00\x00\x00\x00\x00\x00\x04\x01\xfc\xa0\x55";
@@ -1655,6 +1693,14 @@ mod tests{
                 &manual, audio).unwrap();
             let direct: Vec<_> = direct.iter().map(|s| s.to_str().unwrap()).collect();
             assert!(direct.ends_with(&["-f", "matroska", dst.to_str().unwrap()]));
+            assert!(direct.windows(2).any(|p| p == ["-progress", "pipe:1"]));
+            assert!(direct.windows(2).any(|p| p == ["-abort_on", "empty_output+empty_output_stream"]));
+            assert_eq!(direct.windows(2).any(|p| p == ["-map", "1:a:0"]), audio);
+            let software_ring = ffmpeg_args(layout, VideoEncoder::X264, RecordingQuality::Medium,
+                &ring, audio).unwrap();
+            let software_ring: Vec<_> = software_ring.iter().map(|s| s.to_str().unwrap()).collect();
+            assert!(software_ring.windows(2).any(|p| p == ["-segment_list", "pipe:1"]));
+            assert!(!software_ring.contains(&"-progress"));
             let ring_args = ffmpeg_args(layout, VideoEncoder::V4l2, RecordingQuality::Medium,
                 &ring, audio).unwrap();
             let ring_args: Vec<_> = ring_args.iter().map(|s| s.to_str().unwrap()).collect();
@@ -1707,7 +1753,7 @@ mod tests{
                     assert!(args.contains(&"-xerror") && args.contains(&"-copyts"));
                     let ring_target = target.replay().is_some();
                     assert_eq!(count(&args, ["-avoid_negative_ts", "disabled"]),
-                        (iris && (ring_target || !audio)) as usize);
+                        (ring_target || (iris && !audio)) as usize);
                     assert_eq!(count(&args, ["-avoid_negative_ts", "make_non_negative"]),
                         (iris && !ring_target && audio) as usize);
                     assert_eq!(count(&args, ["-map", "1:a:0"]), audio as usize);
@@ -1717,6 +1763,8 @@ mod tests{
                     if ring_target {
                         assert_eq!(count(&args, ["-segment_list", "pipe:1"]), (!iris) as usize);
                         assert_eq!(count(&args, ["-segment_list_type", "csv"]), (!iris) as usize);
+                        assert_eq!(count(&args, ["-segment_format_options",
+                            "mpegts_copyts=1:avoid_negative_ts=disabled"]), (!iris) as usize);
                         if iris {
                             let copy=iris_ring_command(Path::new("ffmpeg"), Path::new("ring_%06d.ts"), audio);
                             let copy:Vec<_>=copy.get_args().map(|s|s.to_str().unwrap()).collect();
@@ -1740,21 +1788,21 @@ mod tests{
     #[test]
     fn ui_w22_iris_ring_no_optimistic_ready_or_unbounded_missing_close() {
         let ledger=ReplayLedger::new(PathBuf::new(),"ring_".into());
-        assert!(!iris_ring_ready(&ledger).unwrap());
+        assert!(!replay_ring_ready(&ledger).unwrap());
         let origin=1_000_000_000u64;
         for frame in 0..=20 {
             ledger.note_source_frame(Instant::now(),origin+frame*100_000_000).unwrap();
         }
-        assert!(!iris_ring_ready(&ledger).unwrap()); // first GOP does not prove closure
+        assert!(!replay_ring_ready(&ledger).unwrap()); // first GOP does not prove closure
         for frame in 21..=61 {
             ledger.note_source_frame(Instant::now(),origin+frame*100_000_000).unwrap();
         }
-        assert_eq!(iris_ring_ready(&ledger).unwrap_err().kind(),io::ErrorKind::TimedOut);
+        assert_eq!(replay_ring_ready(&ledger).unwrap_err().kind(),io::ErrorKind::TimedOut);
         ledger.stop_source();
-        assert!(!iris_ring_ready(&ledger).unwrap());
+        assert!(!replay_ring_ready(&ledger).unwrap());
         let bad=ReplayLedger::new(PathBuf::new(),"ring_".into());
         read_segment_receipts(&b"malformed\n"[..],&bad);
-        assert!(iris_ring_ready(&bad).is_err());
+        assert!(replay_ring_ready(&bad).is_err());
     }
 
     #[test]
@@ -1901,7 +1949,7 @@ mod tests{
         video.args(["-c","exec sleep 30"]).stdin(Stdio::piped()).stderr(Stdio::null());
         let mut mux=media_command(sh);
         mux.args(["-c","exec sleep 30"]);
-        let mut children=EncodeChildren::spawn_managed(video,Some(mux),true)?;
+        let mut children=EncodeChildren::spawn_managed(video,Some(mux),OutputEvidence::SegmentReceipts)?;
         let stdout=children.take_receipt_pipe()?;
         assert!(children.take_receipt_pipe().is_err());
         assert!(!children.live_ready()?); // process status is not a close receipt
@@ -1938,8 +1986,8 @@ mod tests{
         assert!(children.take_receipt_pipe().is_err());
         let copy=ledger.clone();
         let receipt=thread::Builder::new().spawn(move||read_segment_receipts(stdout,&copy))?;
-        let mut encoder=Encoder{children,finalized:None,receipts:Some(receipt),iris_ring:Some(ledger.clone())};
-        assert!(!iris_ring_ready(&ledger)?);
+        let mut encoder=Encoder{children,finalized:None,receipts:Some(receipt),replay:Some(ledger.clone())};
+        assert!(!replay_ring_ready(&ledger)?);
         let stop=AtomicBool::new(false);
         let until=Instant::now()+STARTUP;
         let header=packet_header(Some(layout))?;
