@@ -1909,8 +1909,7 @@ impl Drawer {
                 }
                 Ok(Message::Redraw) => {
                     self.qa_qam.redraw(); // The worker did not present that candidate.
-                    self.slot = true;
-                    self.dirty = true;
+                    self.damage.retry_rejected(&mut self.slot, &mut self.dirty);
                 }
                 Ok(Message::Ready) => {
                     if self.trace { eprintln!("aurora-layer-step: ready"); }
@@ -2924,6 +2923,44 @@ fn next_layer_wake(armed: &mut Option<Instant>, now: Instant, delay: Option<Dura
     } else { None }
 }
 
+const PASSIVE_HUD_SAMPLE: Duration = Duration::from_millis(250);
+
+// Root ticks, buffer callbacks and the passive worker's timer all reach the
+// same painter. Only the sampled deadline, not every visit to draw(), can
+// turn otherwise unchanged managed HUD telemetry into redraw work.
+fn passive_hud_sample(next: &mut Option<Instant>, now: Instant, active: bool)
+    -> (bool, Option<Duration>)
+{
+    if !active {
+        *next = None;
+        return (false, None);
+    }
+    let due = next.is_none_or(|at| now >= at);
+    if due {
+        // Do not replay missed sample intervals when the layer was occluded.
+        *next = now.checked_add(PASSIVE_HUD_SAMPLE);
+    }
+    (due, next.map(|at| at.saturating_duration_since(now)))
+}
+
+#[test]
+fn w40_passive_hud_ready_wakes_do_not_drive_a_render_loop() {
+    let now = Instant::now();
+    let mut next = None;
+    assert_eq!(passive_hud_sample(&mut next, now, false), (false, None));
+    assert_eq!(passive_hud_sample(&mut next, now, true), (true, Some(PASSIVE_HUD_SAMPLE)));
+    for ms in [0, 3, 8, 16, 48, 120, 249] {
+        let elapsed = Duration::from_millis(ms);
+        assert_eq!(passive_hud_sample(&mut next, now + elapsed, true),
+            (false, Some(PASSIVE_HUD_SAMPLE - elapsed)));
+    }
+    let late = now + Duration::from_secs(2);
+    assert_eq!(passive_hud_sample(&mut next, late, true), (true, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(passive_hud_sample(&mut next, late, true), (false, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(passive_hud_sample(&mut next, late, false), (false, None));
+    assert_eq!(passive_hud_sample(&mut next, late, true), (true, Some(PASSIVE_HUD_SAMPLE)));
+}
+
 fn overlay_hud_theme(base: &ui::Theme, skin: super::steam_skin_switch::ActiveSkin) -> ui::Theme {
     super::steam_skin_switch::resolved_frame_theme(base, skin)
 }
@@ -2965,6 +3002,8 @@ struct ToastOverlay {
     dirty: bool,
     configure_deadline: Instant,
     next_wake: Option<Instant>,
+    next_managed_sample: Option<Instant>,
+    last_ppp: Option<u32>,
     last_signature: NativeToastSignature,
     last_critical: Option<u8>,
     managed_output: Option<u64>,
@@ -3248,6 +3287,8 @@ impl ToastOverlay {
             dirty: true,
             configure_deadline: opened + Duration::from_secs(4),
             next_wake: None,
+            next_managed_sample: None,
+            last_ppp: None,
             last_signature: Vec::new(),
             last_critical: None,
             managed_output: None,
@@ -3307,8 +3348,9 @@ impl ToastOverlay {
                     self.dirty = true;
                 }
                 Ok(Message::Redraw) => {
-                    self.slot = true;
-                    self.dirty = true;
+                    self.managed_ack = None;
+                    self.managed_pending_sequence = None;
+                    self.damage.retry_rejected(&mut self.slot, &mut self.dirty);
                 }
                 Ok(Message::Ready) => {
                     self.slot = true;
@@ -3378,7 +3420,13 @@ impl ToastOverlay {
             || managed_key.is_some_and(|key| self.managed_output != Some(key.output_generation()));
         if lost_binding || (self.managed_last.is_some() && managed_key.is_none()) {
             // An unrelated passive feedback worker must not revoke a Hook
-            // scope merely because its own surface/output changed.
+            // scope merely because its own surface/output changed. If the old
+            // managed layer painted beside a live toast or warning, remove
+            // those old HUD pixels even when the periodic sampler is inactive.
+            if self.managed_last.is_some() {
+                self.dirty = true;
+                self.damage.reset();
+            }
             self.retire_managed_hud(main, app, lost_binding && managed_key.is_some());
         }
         let managed = managed_key.filter(|key| self.managed_output == Some(key.output_generation()))
@@ -3428,8 +3476,11 @@ impl ToastOverlay {
         }
         // The launcher's ROOT can be occluded: let the already-active worker
         // wake logic at the next fade/expiry, without forcing a surface swap.
-        let managed_delay = (managed.is_some() || probing).then_some(Duration::from_millis(250));
-        self.dirty |= managed_delay.is_some();
+        let (sample_due, managed_delay) = passive_hud_sample(
+            &mut self.next_managed_sample, now_instant, managed.is_some() || probing);
+        // A transparent probe still wakes logic for its proof/deadline; only
+        // live HUD samples need new meshes. Configure/output/retry stay dirty.
+        self.dirty |= sample_due && managed.is_some();
         let delay = [
             native_notice_wait(&toasts, steam, reduced),
             hud_delay,
@@ -3450,11 +3501,13 @@ impl ToastOverlay {
             }
             return true;
         };
+        let target_ppp = layer_pixels_per_point(main);
+        self.dirty |= self.last_ppp != Some(target_ppp.to_bits());
         if !self.slot || !self.dirty {
             return true;
         }
         self.dirty = false;
-        let target_ppp = layer_pixels_per_point(main);
+        self.last_ppp = Some(target_ppp.to_bits());
         self.ctx.set_pixels_per_point(target_ppp);
         let screen = Rect::from_min_size(
             Pos2::ZERO,
@@ -4565,11 +4618,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 None
             }
         });
+    let mut wake_new_hud = false;
     if layer.replace_managed_hud_context(next_output.zip(hud_foreground)) {
         // Do not publish a new source until the next root sync (after
         // restoring BigPicture). But retire the prior scope immediately.
         clear_steam_hud_binding(&mut app.overlay, main);
+        wake_new_hud = next_output.is_some();
     }
+    let previous_shortcut = layer.managed_shortcut_context.as_ref().map(|(key, _, _)| *key);
     // The two contexts cannot substitute for one another. A new output
     // requires this visit's matching Shortcut proof after Receive(), just
     // as Steam requires the live authenticated foreground and worker birth.
@@ -4584,8 +4640,15 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             let (key, at) = visit.key(Some(output))?;
             shortcut_lease.as_ref().is_some_and(|lease| key.matches_lease(lease)).then(|| (key, visit.lease.clone(), at))
         });
-    if layer.managed_shortcut_context.is_none() {
+    if let Some((key, _, _)) = layer.managed_shortcut_context.as_ref() {
+        wake_new_hud |= previous_shortcut != Some(*key);
+    } else {
         app.overlay.sync_managed_shortcut_hud(main, None, None, false);
+    }
+    if wake_new_hud {
+        // A proof received on this pass needs a fresh root admission pass
+        // before its first paint, not a wait for the periodic sample clock.
+        crate::ingame::wake(main, Duration::ZERO);
     }
     release_idle_controller(target, &mut layer.controller, layer.drawer.as_mut());
     if target == Playback::Idle && layer.drawer.is_none() {
