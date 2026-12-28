@@ -78,7 +78,10 @@ pub enum Action {
     StartEngine { answer: String },
     StopEngine,
     JoinRoom { group: u64, room: u64 },
-    LeaveRoom { group: u64, room: u64 },
+    /// Retire this exact generation. The runner, not the local machine, knows
+    /// whether its group membership needs a remote Leave.
+    RetireRoom(VoiceCallScope),
+    RoomEndedWithoutReceipt(VoiceCallScope),
     RequestCall(SteamId),
     AnswerCall { friend: SteamId, voice_chat: u64, accept: bool },
     EndCall(SteamId),
@@ -530,6 +533,7 @@ impl Machine {
 
     /// End the call. `tell_steam` is false when it's already over there.
     fn finish(&mut self, why: CallEnd, tell_steam: bool, out: &mut Vec<Action>) {
+        let old_call = self.call_scope();
         let Some(a) = self.active.take() else { return };
         self.generation += 1;
         self.reset_microphone();
@@ -542,12 +546,17 @@ impl Machine {
                         out.push(Action::EndCall(friend));
                     }
                 }
-                CallTarget::Room { group, room } => {
-                    if a.join_started {
-                        out.push(Action::LeaveRoom { group, room });
+                CallTarget::Room { .. } => {
+                    if let Some(scope) = old_call {
+                        out.push(Action::RetireRoom(scope));
                     }
                 }
             }
+        }
+        if !tell_steam && matches!(&why, CallEnd::Finished)
+            && let Some(scope) = old_call.filter(|call| matches!(call.target, CallTarget::Room { .. }))
+        {
+            out.push(Action::RoomEndedWithoutReceipt(scope));
         }
         out.push(Action::Ended(why));
     }
@@ -1159,21 +1168,44 @@ mod tests {
     }
 
     #[test]
-    fn leaving_a_channel_tells_steam_and_stops_audio() {
-        let mut m = machine();
+    fn leaving_a_channel_stops_audio_and_retires_the_original_scope() {
+        let mut m = scoped_machine();
         in_room(&mut m);
+        let old = m.call_scope().unwrap();
         let a = op(&mut m, VoiceOp::Leave);
-        assert_eq!(a, [Action::Transmit(false), Action::StopEngine, Action::LeaveRoom { group: 10, room: 20 }, Action::Ended(CallEnd::Finished)]);
+        assert_eq!(a, [Action::Transmit(false), Action::StopEngine, Action::RetireRoom(old), Action::Ended(CallEnd::Finished)]);
         assert!(m.state().call.is_none());
+        assert!(!m.microphone_authorized());
+        assert!(op(&mut m, VoiceOp::Leave).is_empty());
     }
 
     #[test]
-    fn hanging_up_before_joining_tells_steam_nothing() {
-        let mut m = machine();
+    fn hanging_up_before_joining_stops_audio_and_only_makes_a_local_retire_intent() {
+        let mut m = scoped_machine();
         op(&mut m, VoiceOp::JoinRoom { group: 10, room: 20 });
+        let old = m.call_scope().unwrap();
         let a = op(&mut m, VoiceOp::Leave);
-        assert!(!a.iter().any(|x| matches!(x, Action::LeaveRoom { .. })));
-        assert!(a.contains(&Action::StopEngine));
+        assert_eq!(a, [Action::Transmit(false), Action::StopEngine, Action::RetireRoom(old), Action::Ended(CallEnd::Finished)]);
+        // The runner's room fence has no Join to settle in this case.
+    }
+
+    #[test]
+    fn w21_room_retire_captures_pending_join_scope_before_clearing_call() {
+        let mut m = scoped_machine();
+        op(&mut m, VoiceOp::JoinRoom { group: 10, room: 20 });
+        assert_eq!(link_up(&mut m), [Action::JoinRoom { group: 10, room: 20 }]);
+        let original = m.call_scope().unwrap();
+        let stop = op(&mut m, VoiceOp::Leave);
+        assert_eq!(stop, [
+            Action::Transmit(false), Action::StopEngine,
+            Action::RetireRoom(original), Action::Ended(CallEnd::Finished),
+        ]);
+        assert!(m.call_scope().is_none());
+        assert!(!m.microphone_authorized());
+        assert!(m.handle_call(original, Input::Reply(Reply::Joined(Ok(77)))).is_empty());
+        op(&mut m, VoiceOp::JoinRoom { group: 10, room: 20 });
+        assert_ne!(m.call_scope(), Some(original));
+        assert!(!m.microphone_authorized());
     }
 
     #[test]
@@ -1345,7 +1377,7 @@ mod tests {
         in_room(&mut m);
         notice(&mut m, Notice::CallRequested { voice_chat: 55, from: FRIEND });
         let a = m.handle(Input::Disconnected);
-        assert!(!a.iter().any(|x| matches!(x, Action::LeaveRoom { .. })), "can't reach Steam anyway");
+        assert!(!a.iter().any(|x| matches!(x, Action::RetireRoom(_))), "can't reach Steam anyway");
         assert!(a.iter().any(|x| matches!(x, Action::Ended(CallEnd::Failed(_)))));
         assert!(m.state().incoming.is_empty());
     }
