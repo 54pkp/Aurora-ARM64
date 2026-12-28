@@ -17,6 +17,7 @@ mod shm;
 
 pub use crate::input_config::active_game_app_id;
 pub use crate::input_config::paddle_binding_readback;
+pub use crate::input_config::{NativeBindingGroup,NativeSource,NativeTarget,native_binding_written};
 pub fn set_active_game_app_id(app:model::AppId){
     let mut state=gyro_output_state().lock().unwrap_or_else(|e|e.into_inner());
     if active_game_app_id()!=app { state.clear(); state.endpoint=None; }
@@ -1802,6 +1803,96 @@ fn gyro_trigger(
     }, touch, activation_button_mask)
 }
 
+#[derive(Default)]
+struct NativeSourceGate {
+    lease: Option<(u64,u64,u64,u64)>,
+    held_at_change:u32,
+    previous:Option<crate::vpad::VirtualPadState>,
+}
+#[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]
+struct NativeProjection {
+    consumed_buttons:u16, buttons:u16, full_lt:bool, full_rt:bool,
+}
+impl NativeProjection {
+    fn apply(self,output:&mut crate::vpad::VirtualPadState) {
+        output.buttons |= self.buttons;
+        if self.full_lt {output.lt=u8::MAX;}
+        if self.full_rt {output.rt=u8::MAX;}
+    }
+}
+impl NativeSourceGate {
+    /// Report only a new edge uniquely attributable to this binding, never a
+    /// physical/paddle/gyro collision or first sample on a replacement vpad.
+    fn introduced(&self,route:&crate::input_config::NativeRoute,raw:u32,unmapped:crate::vpad::VirtualPadState,
+        written:crate::vpad::VirtualPadState)->u32 {
+        let Some(previous)=self.previous else{return 0;};
+        let active=raw & !self.held_at_change;
+        let mut sources=0;
+        for (&source,&target) in &route.entries {
+            if active & source.bit()==0 || route.entries.iter().any(|(&other,&v)|other!=source && v==target && active & other.bit()!=0){continue;}
+            let edge=match target {
+                NativeTarget::Lt=>unmapped.lt<255 && previous.lt<255 && written.lt==255,
+                NativeTarget::Rt=>unmapped.rt<255 && previous.rt<255 && written.rt==255,
+                _=>target.mask() & !previous.buttons & !unmapped.buttons & written.buttons!=0
+            };
+            if edge{sources |= source.bit();}
+        }
+        sources
+    }
+    fn project(&mut self, route:Option<((u64,u64,u64,u64),&std::collections::BTreeMap<NativeSource,NativeTarget>)>, down:u32)->NativeProjection {
+        let Some((lease,entries))=route else{*self=Self::default();return Default::default();};
+        if self.lease!=Some(lease) {
+            self.previous=None;
+            self.lease=Some(lease);
+            // Already held before a lease/rebind must be released first.
+            self.held_at_change=down;
+        }
+        self.held_at_change &= down;
+        let active=down & !self.held_at_change;
+        let mut out=NativeProjection::default();
+        for (&source,&target) in entries {
+            // Remove only the original physical stick click. R5, rear paddles,
+            // and other mappings that independently produce that bit survive.
+            match source { NativeSource::LeftStickClick=>out.consumed_buttons|=0x0040,
+                NativeSource::RightStickClick=>out.consumed_buttons|=0x0080,_=>{} }
+            if active & source.bit()==0 {continue;}
+            match target { NativeTarget::Lt=>out.full_lt=true,NativeTarget::Rt=>out.full_rt=true,
+                _=>out.buttons |= target.mask() }
+        }
+        out
+    }
+}
+/// Real pre-curve SDL trigger travel; the inherited analog axes remain calibrated
+/// and continuous. Soft and full are separate thresholds, not one digital edge.
+fn native_source_sample(buttons:u16,triggers:[i16;2],thresholds:[(f32,f32);2],floor:f32,pads:[TouchpadFinger;2],stick_touch:[Option<bool>;2])->u32 {
+    let mut bits=0;
+    let mut add=|s:NativeSource,on:bool|if on{bits |= s.bit();};
+    for (axis,full,soft) in [(0,NativeSource::LtFull,NativeSource::LtSoft),(1,NativeSource::RtFull,NativeSource::RtSoft)] {
+        let value=f32::from(triggers[axis].max(0))/32767.0;
+        let (soft_threshold,full_threshold)=thresholds[axis];
+        let floor=floor.clamp(0.0,0.50);
+        add(full,value>floor && value>=full_threshold.max(floor+0.05));
+        add(soft,value>floor && value>=soft_threshold);
+    }
+    add(NativeSource::LeftStickClick,buttons&0x0040!=0);
+    add(NativeSource::RightStickClick,buttons&0x0080!=0);
+    add(NativeSource::LeftStickTouch,stick_touch[0]==Some(true));
+    add(NativeSource::RightStickTouch,stick_touch[1]==Some(true));
+    for (i,p) in pads.into_iter().enumerate() {
+        let b=8+6*i;
+        add(NativeSource::ROWS[b],p.click);
+        add(NativeSource::ROWS[b+1],p.down);
+        if p.down && p.x.is_finite() && p.y.is_finite() && (0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y) {
+            let (x,y)=(p.x-0.5,p.y-0.5);
+            if x.abs().max(y.abs())>=0.25 {
+                let dir=if y.abs()>=x.abs(){if y<0.0{2}else{3}}else if x<0.0{4}else{5};
+                add(NativeSource::ROWS[b+dir],true);
+            }
+        }
+    }
+    bits
+}
+
 /// Build a [`crate::vpad::VirtualPadState`] applying calibration, ergonomics stick curves,
 /// dual-stage triggers, and per-game back-paddle remapping.
 #[allow(clippy::too_many_arguments)]
@@ -2340,6 +2431,16 @@ mod sdl_dyn {
             out[1].click = right_btn || (touchpad_btn && out[1].down && !out[0].down);
         }
         out
+    }
+
+    /// Source bindings require two actual side-addressed pads. Never infer a
+    /// right click from a generic touchpad button plus current finger location.
+    pub fn paired_native_touchpads(sdl:&Sdl,gp:Gp,left_click:bool,deck_buttons:bool,mut pads:[super::TouchpadFinger;2])->[super::TouchpadFinger;2] {
+        if !deck_buttons || !sdl.num_touchpads.is_some_and(|n| unsafe {n(gp)}==2) ||
+            sdl.num_touchpad_fingers.is_none() || sdl.touchpad_finger.is_none(){return Default::default();}
+        pads[0].click=left_click;
+        pads[1].click=unsafe{(sdl.button)(gp,21)};
+        pads
     }
 
     pub fn enable_sensors(sdl: &Sdl, gp: Gp) -> bool {
@@ -5051,6 +5152,7 @@ mod platform {
         // SDL may recycle its ID after the subsystem is reinitialized.
         launcher_id: u32,
         last_action_vpad_buttons: Option<u16>,
+        native_source_gate: super::NativeSourceGate,
         gp: Gp,
         name: String,
         cal_key: String,
@@ -5688,6 +5790,7 @@ mod platform {
                         id,
                         launcher_id,
                         last_action_vpad_buttons: None,
+                        native_source_gate: Default::default(),
                         gp,
                         name,
                         cal_key,
@@ -5808,6 +5911,7 @@ mod platform {
                     o.gyro_route_clock = None;
                     o.gyro_scope = None;
                     super::revoke_gyro_device(o.launcher_id);
+                    o.native_source_gate=Default::default();
                     return true; // Keep the verified output handle for rumble, not input.
                 }
                 let deck_generation = deck_uhid.proof.generation(o.id, o.launcher_id, Instant::now());
@@ -5828,6 +5932,7 @@ mod platform {
                 // Even a valid new lease cannot consume the already-drained
                 // event batch that predates its publication.
                 let deck_ready = deck_uhid_identity::sample_ready(deck_generation, deck_changed, flush_neutral);
+                if deck_changed {o.native_source_gate=Default::default();}
                 let pad_cal = cfg.calibration_for(&o.cal_key);
                 if let Some(stamp) = rumble_targets.remove(o.scoped_id(&pair).as_ref()) {
                     let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
@@ -6040,10 +6145,25 @@ mod platform {
                     }
                     let mut recreate_failed = false;
                     if let Some(vp) = o.vpad.as_mut() {
-                        let mut base = build_virtual_pad_state(
+                        let native_route = (sole_input && !flush_neutral && !super::inspection::active()
+                            && (!o.deck_proof_required || deck_ready)).then(||
+                                crate::input_config::native_route(game_id,device.as_ref(),&scoped)).flatten();
+                        // SDL3 standard controls carry no independent stick-capacitive channels.
+                        let raw = native_route.as_ref().map_or(0, |_| super::native_source_sample(buttons,triggers,
+                            [ergo.left_trigger.clamped(),ergo.right_trigger.clamped()].map(|t|(t.soft_pull_threshold,t.full_pull_threshold)),
+                            pad_cal.trigger_threshold,sdl_dyn::paired_native_touchpads(sdl,o.gp,touchpad,
+                                o.vendor==0x28de && matches!(o.product,0x1205|0x12f0),touchpads),[None,None]));
+                        let native_route=native_route.filter(|route|route.still_current());
+                        let native=o.native_source_gate.project(native_route.as_ref().map(|r|(r.generation,&r.entries)),raw);
+                        let physical_base = build_virtual_pad_state(
                             buttons, paddles, sticks, triggers, &pad_cal, &ergo,
                             game_cfg.as_ref(), paddle_mapping, None,
                         );
+                        let mut base=if native.consumed_buttons!=0 {
+                            build_virtual_pad_state(buttons & !native.consumed_buttons,paddles,sticks,triggers,&pad_cal,&ergo,
+                                game_cfg.as_ref(),paddle_mapping,None)
+                        }else{physical_base};
+                        native.apply(&mut base);
                         let new_r5_buttons = r5_mask & !base.buttons;
                         base.buttons |= r5_mask;
                         let mut scope_guard = super::gyro_output_state()
@@ -6055,6 +6175,7 @@ mod platform {
                             &mut o.gyro_output_aim, &mut o.gyro_scope, game_id, o.launcher_id,
                             gyro_endpoint_id.as_ref(), ready, clock, fresh, gyro_config, trigger,
                         );
+                        let mut witness_base=physical_base; witness_base.buttons|=r5_mask;
                         let mut vstate = base;
                         if current_scope
                             && let Some(output) = o.gyro_output_aim.gamepad(rate, trigger)
@@ -6088,7 +6209,7 @@ mod platform {
                             }
                             // A replacement device receives only the physical base report.
                             match crate::vpad::VirtualXboxPad::create(&o.name) {
-                                Ok(mut fresh) => match fresh.update(base) {
+                                Ok(mut fresh) => match fresh.update(physical_base) {
                                     Ok(()) => *vp = fresh,
                                     Err(err) => {
                                         tracing::warn!("controllers: recreated virtual pad write failed for {}: {err}", o.name);
@@ -6102,6 +6223,14 @@ mod platform {
                             }
                         }
                         drop(scope_guard);
+                        if let Some(route)=native_route.as_ref() {
+                            if !projected && matches!(written,Ok(true)) {
+                                // A simultaneous gyro transition is not evidence for this binding.
+                                route.receipt(o.native_source_gate.introduced(route,raw,witness_base,vstate));
+                            }
+                            o.native_source_gate.previous=written.as_ref().ok().map(|_|vstate);
+                            if written.is_err(){o.native_source_gate=Default::default();}
+                        }
                         if introduced && matches!(written, Ok(true))
                             && let crate::input_config::ScopedActionSet::Ready(_, stamp) = &scoped {
                             stamp.record_kernel_write(o.launcher_id, &device_id);
@@ -6124,12 +6253,14 @@ mod platform {
                         vpad_idx += 1;
                         action_devices.push((o.launcher_id, device_id.clone(), None));
                     } else {
+                        o.native_source_gate=Default::default();
                         o.last_action_vpad_buttons = None;
                         super::revoke_gyro_device(o.launcher_id);
                         o.gyro_scope = None;
                         o.gyro_output_aim.reset_motion();
                     }
                 } else {
+                    o.native_source_gate=Default::default();
                     o.last_action_vpad_buttons = None;
                     if let Some(mut vp) = o.vpad.take() {
                         let _ = vp.flush_neutral();
@@ -7262,6 +7393,48 @@ mod platform {
                 }
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod w25_native_sample_tests {
+    use super::*;
+    #[test]
+    fn native_trigger_stick_and_each_pad_are_not_digital_proxies() {
+        use NativeSource as S;
+        let triggers=[(0.35,0.9);2];
+        let home=TouchpadFinger{down:true,click:true,x:0.5,y:0.5};
+        let bits=native_source_sample(0x0040,[13_000,31_000],triggers,0.1,[home,Default::default()],[None,None]);
+        assert_eq!(bits,S::LeftStickClick.bit()|S::LtSoft.bit()|S::RtFull.bit()|S::RtSoft.bit()|S::LeftPadClick.bit()|S::LeftPadTouch.bit());
+        for (idx,(x,y)) in [(0.5,0.0),(0.5,1.0),(0.0,0.5),(1.0,0.5)].into_iter().enumerate(){
+            for side in 0..2 {
+                let mut pads=[TouchpadFinger::default();2];
+                pads[side]=TouchpadFinger{down:true,click:false,x,y};
+                assert_eq!(native_source_sample(0,[0,0],triggers,0.1,pads,[None,None]),
+                    S::ROWS[8+side*6+1].bit()|S::ROWS[8+side*6+2+idx].bit());
+            }
+        }
+        assert_eq!(native_source_sample(0,[0,0],triggers,0.1,[Default::default();2],[Some(true),None]),S::LeftStickTouch.bit());
+        assert_eq!(native_source_sample(0,[3200,0],[(0.05,0.9);2],0.2,[Default::default();2],[None,None]),0);
+    }
+    #[test]
+    fn simulated_virtual_pad_releases_on_loss_rearms_on_generation_and_preserves_other_sources(){
+        use NativeSource as S;use NativeTarget as T;
+        let cfg=std::collections::BTreeMap::from([(S::LtSoft,T::A),(S::RightStickClick,T::A),(S::LeftPadClick,T::Rt)]);
+        let mut gate=NativeSourceGate::default();
+        let mut sample=|lease:Option<(u64,u64,u64,u64)>,down:u32| {
+            let projection=gate.project(lease.map(|x|(x,&cfg)),down);
+            let mut state=crate::vpad::VirtualPadState::default();state.buttons=0x0001;projection.apply(&mut state);state
+        };
+        let lease=Some((1,2,3,4));assert_eq!(sample(lease,S::LtSoft.bit()).buttons,1);
+        sample(lease,0);
+        let both=sample(lease,S::LtSoft.bit()|S::LeftPadClick.bit());assert_eq!((both.buttons,both.rt),(0x1001,255));
+        assert_eq!(sample(lease,S::RightStickClick.bit()).buttons,0x1001);
+        assert_eq!(sample(None,S::RightStickClick.bit()).buttons,1);
+        let next=Some((1,2,3,5));assert_eq!(sample(next,S::RightStickClick.bit()).buttons,1);
+        sample(next,0);assert_eq!(sample(next,S::RightStickClick.bit()).buttons,0x1001);
+        assert_eq!(sample(next,0).buttons,1);
     }
 }
 

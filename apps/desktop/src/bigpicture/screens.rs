@@ -4914,6 +4914,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         let local_copy = valid.or(e.installed);
         let game_installed = installed_game(valid.is_some(), soundtrack);
         let soundtrack_installed = soundtrack && valid.is_some();
+        let installed_local = game_installed || soundtrack_installed;
 
         if soundtrack {
             counts.soundtracks += 1;
@@ -4960,15 +4961,13 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         if !in_tab && !filtered_collection_root { continue; }
         if !steam_filter.allows_ready(ready_apps.contains(&e.app_id)) {continue;}
 
-        if !soundtrack
-            && !matches_steam_library_filter(
-                &steam_filter,
-                active_tab == LibraryTab::GreatOnDeck,
-                e.owned,
-                game_installed,
-                false,
-            )
-        {
+        if !matches_steam_library_filter(
+            &steam_filter,
+            active_tab == LibraryTab::GreatOnDeck,
+            e.owned,
+            installed_local,
+            false,
+        ) {
             continue;
         }
 
@@ -4988,7 +4987,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             local_copy.filter(|_| owns_history),
             account.copied(),
         );
-        if !soundtrack && !steam_filter.extra.history_matches(played.minutes, played.last, played.never) { continue; }
+        if !steam_filter.extra.history_matches(played.minutes, played.last, played.never) { continue; }
         if filtered_collection_root && game { eligible_collection_members.insert(e.app_id); }
         if !in_tab { continue; }
         let minutes = played.minutes.unwrap_or(0).min(u64::from(u32::MAX)) as u32;
@@ -5006,7 +5005,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                 app_id: e.app_id,
                 focus_id: Id::unique(("bp-lib", e.app_id)),
                 title,
-                installed: if soundtrack { soundtrack_installed } else { game_installed },
+                installed: installed_local,
                 update_pending,
                 running: f.app.state.playing == Some(e.app_id),
                 soundtrack,
@@ -6037,6 +6036,39 @@ mod library_tests {
         assert!(complete_manifest(Installed) && complete_manifest(UpdateRequired));
         assert!(!complete_manifest(Downloading) && !complete_manifest(Unknown));
         assert!(!runs_here(&model::OwnedApp::default()));
+    }
+
+    #[test]
+    fn w25_soundtracks_use_verified_install_and_compose_with_library_facets() {
+        use library_search::{LibraryFilterState, LibraryInstallScope};
+        let album = model::OwnedApp { kind: "music".into(), categories: vec![2], ..Default::default() };
+        let game = model::OwnedApp { kind: "game".into(), categories: vec![29], ..Default::default() };
+        let fixtures = [
+            (&album, true, Some(2)),  // Valid local soundtrack.
+            (&album, false, Some(2)), // Retained manifest with no valid path.
+            (&album, false, None),    // Only owned.
+            (&game, true, Some(5)),   // Ordinary installed game.
+        ];
+        let project = |filter: &LibraryFilterState| fixtures.map(|(app, valid, minutes)| {
+            let soundtrack = local::is_music_kind(&app.kind);
+            let installed = installed_game(valid, soundtrack) || (soundtrack && valid);
+            matches_steam_library_filter(filter, false, Some(app), installed, false)
+                && filter.extra.history_matches(minutes, None, false)
+        });
+        let mut filter = LibraryFilterState::default();
+        assert_eq!(project(&filter), [true; 4]);
+        filter.install_scope = LibraryInstallScope::InstalledLocal;
+        assert_eq!(project(&filter), [true, false, false, true]);
+        assert_eq!(filter.active_filter_count(), 1);
+        filter.extra.toggle_category(2);
+        filter.extra.played = Some(true);
+        assert_eq!(project(&filter), [true, false, false, false]);
+        assert_eq!(filter.active_filter_count(), 3);
+        filter.extra.played = Some(false);
+        assert_eq!(project(&filter), [false; 4], "missing history is not certified unplayed");
+        filter.clear_filters();
+        assert_eq!(filter.active_filter_count(), 0);
+        assert_eq!(project(&filter), [true; 4]);
     }
 
     #[test]
@@ -12392,6 +12424,46 @@ impl SearchX {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SearchFriendY {
+    pass: u64,
+    visit: u64,
+    query_epoch: u64,
+    focus: Id,
+}
+
+impl SearchFriendY {
+    fn current(bp: &BigPicture, ui: &Ui) -> Option<Self> {
+        if bp.page() != Page::Search || bp.search_osk_open || !ui.is_enabled() {
+            return None;
+        }
+        Some(Self {
+            pass: ui.ctx().cumulative_pass_nr(),
+            visit: bp.page_focus_epoch,
+            query_epoch: bp.query_changed.to_bits(),
+            focus: bp.focus.current?,
+        })
+    }
+}
+
+fn search_friend_y_key() -> Id {
+    Id::unique("bp-search-friend-y")
+}
+
+// Only the active, current friend row can publish. Its ready flag is the
+// same owner/query/relationship/visibility gate used to open private chat.
+pub(self) fn publish_search_friend_y(bp: &BigPicture, ui: &Ui, fid: Id, chat_ready: bool) {
+    if chat_ready && let Some(current) = SearchFriendY::current(bp, ui) && current.focus == fid {
+        ui.data_mut(|d| d.insert_temp(search_friend_y_key(), current));
+    }
+}
+
+pub(super) fn search_y_hint(bp: &BigPicture, ui: &Ui) -> Option<String> {
+    let current = SearchFriendY::current(bp, ui)?;
+    (ui.data(|d| d.get_temp::<SearchFriendY>(search_friend_y_key())) == Some(current))
+        .then(|| t!("Send a message").to_owned())
+}
+
 // Three stops sampled on the unobstructed Search margin, anchored to the
 // viewport rather than the scrolling results so the material stays put.
 fn search_background_mesh(rect: Rect) -> egui::Mesh {
@@ -12427,6 +12499,39 @@ mod w108_search_tests {
         }
     }
     #[test]
+    fn w25_search_friend_y_requires_live_focused_action_on_this_pass() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open(Page::Search, 1.0);
+        bp.search_osk_open = false;
+        let first = Id::unique("w25-search-visible-friend-fixture");
+        let other = Id::unique("w25-search-other-row-fixture");
+        bp.focus.current = Some(first);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            publish_search_friend_y(&bp, ui, first, false);
+            assert!(search_y_hint(&bp, ui).is_none());
+            publish_search_friend_y(&bp, ui, other, true);
+            assert!(search_y_hint(&bp, ui).is_none());
+            publish_search_friend_y(&bp, ui, first, true);
+            publish_search_friend_y(&bp, ui, other, false);
+            assert_eq!(search_y_hint(&bp, ui).as_deref(), Some(t!("Send a message")));
+            bp.focus.current = Some(other);
+            assert!(search_y_hint(&bp, ui).is_none());
+            bp.focus.current = Some(first);
+            bp.search_osk_open = true;
+            assert!(search_y_hint(&bp, ui).is_none());
+            bp.search_osk_open = false;
+            bp.query_changed += 2.0;
+            assert!(search_y_hint(&bp, ui).is_none());
+            publish_search_friend_y(&bp, ui, first, true);
+            assert!(search_y_hint(&bp, ui).is_some());
+        });
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(search_y_hint(&bp, ui).is_none(), "a previous egui pass cannot advertise Y");
+        });
+    }
+
+    #[test]
     fn search_x_uses_same_query_for_footer_and_action() {
         let mut bp = BigPicture::default();
         bp.query = " tunic ".into(); bp.submitted = "tunic".into();
@@ -12445,6 +12550,7 @@ mod w108_search_tests {
 }
 
 fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
+    ui.data_mut(|d| d.remove::<SearchFriendY>(search_friend_y_key()));
     let s = f.s;
     let mut y = top + 16.0 * s;
     let left = f.view.left() + f.pad;
@@ -13023,6 +13129,7 @@ pub(super) fn close_download_options_on_back(bp: &mut BigPicture, ctx: &egui::Co
     let Some(menu) = ctx.data_mut(|d| {
         let open = d.get_temp::<Re5DownloadMenu>(key);
         d.remove::<Re5DownloadMenu>(key);
+        d.remove::<Re5DownloadReview>(re5_download_review_key(false));
         open
     }).filter(|menu| frame.saturating_sub(menu.last_seen) <= 1) else { return false };
     bp.focus.current = Some(menu.target);
@@ -13504,6 +13611,74 @@ fn re5_download_menu_stays_open(action: Option<Re5DownloadAction>) -> bool {
     }
 }
 
+// One review is retained per rendered Downloads surface. Stable held row keys
+// include owner/visit; a reopen, ticket/action change, text change or reflow
+// starts at page 1 instead of inheriting a previous confirmation.
+#[derive(Clone)]
+struct Re5DownloadReview {
+    target: Id,
+    opened: u64,
+    text: String,
+    actions: Vec<Re5DownloadAction>,
+    layout: (f32, f32, f32, u64),
+    page: usize,
+    shown_frame: Option<u64>,
+    swipe: f32,
+}
+
+fn re5_download_review_key(in_game: bool) -> Id {
+    Id::unique(("bp-re5-download-review", in_game))
+}
+
+impl Re5DownloadReview {
+    fn current(
+        prior: Option<Self>, menu: Re5DownloadMenu, text: &str, row: &Re5DownloadRow,
+        layout: (f32, f32, f32, u64),
+    ) -> Self {
+        prior.filter(|p| {
+            p.target == menu.target && p.opened == menu.opened && p.text == text
+                && p.layout == layout
+                && p.actions.iter().copied().eq(row.options.iter().map(|(action, _)| *action))
+        }).unwrap_or_else(|| Self {
+            target: menu.target,
+            opened: menu.opened,
+            text: text.to_owned(),
+            actions: row.options.iter().map(|(action, _)| *action).collect(),
+            layout,
+            page: 0,
+            shown_frame: None,
+            swipe: 0.0,
+        })
+    }
+
+    fn change_page(&mut self, direction: isize, pages: usize) {
+        let next = self.page.saturating_add_signed(direction).min(pages.saturating_sub(1));
+        if next != self.page {
+            self.page = next;
+            self.shown_frame = None;
+        }
+    }
+
+    fn ready(&self, pages: usize, frame: u64) -> bool {
+        self.page + 1 == pages && self.shown_frame.is_some_and(|shown| shown < frame)
+    }
+}
+
+// Page offsets advance only at wrapped line boundaries. An impossibly small
+// viewport may still be dismissed, but cannot attest that a full line was read.
+fn re5_review_page_offsets(lines: impl IntoIterator<Item = (f32, f32)>, height: f32) -> Vec<f32> {
+    let mut pages = vec![0.0];
+    for (top, bottom) in lines {
+        if !height.is_finite() || bottom - top > height + 0.01 {
+            return Vec::new();
+        }
+        if bottom - pages[pages.len() - 1] > height + 0.01 {
+            pages.push(top);
+        }
+    }
+    pages
+}
+
 fn re5_download_menu_entries<'a>(
     row: &'a Re5DownloadRow,
     has_explicit_back: bool,
@@ -13551,7 +13726,7 @@ fn re5_download_menu_ui(
 ) -> (Re5DownloadMenuOutcome, Option<Re5DownloadAction>) {
     use super::steam_ui::modals::zoo;
     let items = re5_download_menu_entries(row, has_explicit_back);
-    let screen = ui.max_rect();
+    let screen = ui.max_rect().intersect(ui.clip_rect());
     let header_h = 40.0 * s;
     let h = (46.0 * s).max(paint::MIN_HIT_TARGET_PX);
     let room = (screen.height() - 20.0 * s - header_h - h * items.len() as f32).max(0.0);
@@ -13561,19 +13736,33 @@ fn re5_download_menu_ui(
         text.clone(), w::font(13.0 * s), detail_ink, (width - 28.0 * s).max(1.0),
     ));
     let detail_needed = detail.as_ref().map_or(0.0, |g| g.size().y + 8.0 * s);
-    let detail_h = detail_needed.min(room);
+    let nav_h = if detail_needed > room && room > h { h } else { 0.0 };
+    let detail_h = detail_needed.min((room - nav_h).max(0.0));
+    let text_height = (detail_h - 8.0 * s).max(0.0);
+    let pages = detail.as_ref().filter(|g| !g.elided && text_height > 0.0).map_or_else(
+        Vec::new,
+        |g| re5_review_page_offsets(g.rows.iter().map(|line| (line.rect().top(), line.rect().bottom())), text_height),
+    );
+    let layout_stamp = detail.as_ref().map_or(0, |g| {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        for line in &g.rows {
+            (line.rect().top().to_bits(), line.rect().bottom().to_bits(),
+                line.row.glyphs.len()).hash(&mut hash);
+        }
+        hash.finish()
+    });
     let card = Rect::from_center_size(screen.center(),
-        vec2(width, header_h + detail_h + h * items.len() as f32));
+        vec2(width, header_h + detail_h + nav_h + h * items.len() as f32));
     let shell = zoo::paint_d01_modal_shell(ui, screen, card, 1.0, s, ui.is_enabled());
     let clip = card.intersect(screen);
     let p = ui.painter().with_clip_rect(clip);
     paint::line(&p, pos2(card.left() + 14.0 * s, card.top() + header_h * 0.5), Align2::LEFT_CENTER,
         &row.title, w::font_bold(16.0 * s), Color32::WHITE, (card.width() - 28.0 * s).max(0.0));
-    if detail_h > 0.0 && let Some(detail) = detail {
-        let detail_rect = Rect::from_min_size(pos2(card.left(), card.top() + header_h), vec2(width, detail_h));
-        p.with_clip_rect(detail_rect.intersect(clip)).galley(detail_rect.left_top() + vec2(14.0 * s, 4.0 * s), detail, detail_ink);
-    }
-    let fresh = menu.opened == ui.ctx().cumulative_frame_nr();
+
+    let frame = ui.ctx().cumulative_frame_nr();
+    let input_pass = ui.ctx().current_pass_index() == 0;
+    let fresh = menu.opened == frame;
     let mut outcome = if !ui.is_enabled()
         || (!fresh && (menu_key || shell.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape))))
     {
@@ -13581,18 +13770,92 @@ fn re5_download_menu_ui(
     } else {
         Re5DownloadMenuOutcome::Open
     };
-    let mut choice = None;
+    let review_key = re5_download_review_key(bp.in_game());
+    let mut review = row.detail.as_deref().map(|text| Re5DownloadReview::current(
+        ui.data(|d| d.get_temp::<Re5DownloadReview>(review_key)), menu, text, row,
+        (width, text_height, s, layout_stamp),
+    ));
+    let mut page_step = 0;
+    let mut review_gesture = false;
+    let mut ready = review.is_none();
     let high_contrast = is_high_contrast(bp);
+    let controls_y = card.top() + header_h + detail_h;
+    if let (Some(review), Some(detail)) = (&mut review, detail) {
+        let origin = pos2(card.left() + 14.0 * s, card.top() + header_h + 4.0 * s);
+        let text_rect = Rect::from_min_size(origin, vec2((width - 28.0 * s).max(0.0), text_height));
+        let text_visible = text_rect.is_positive() && clip.contains_rect(text_rect)
+            && ui.is_visible() && ui.is_enabled();
+        if let Some(&top) = pages.get(review.page) {
+            // Do not display a partially clipped next line at the page break.
+            let visible_h = pages.get(review.page + 1).map_or(text_height, |next| (next - top).min(text_height));
+            let paint_rect = Rect::from_min_size(origin, vec2(text_rect.width(), visible_h));
+            p.with_clip_rect(paint_rect.intersect(clip)).galley(origin - vec2(0.0, top), detail, detail_ink);
+            ready = text_visible && review.ready(pages.len(), frame);
+            if text_visible && review.shown_frame.is_none() {
+                review.shown_frame = Some(frame);
+                if review.page + 1 == pages.len() { ui.ctx().request_repaint(); }
+            }
+        }
+        if pages.len() > 1 && text_visible && nav_h > 0.0 {
+            let body = Rect::from_min_max(pos2(card.left(), card.top() + header_h), pos2(card.right(), controls_y));
+            let drag = ui.interact(body.intersect(clip), row.key.with(("review-swipe", menu.opened)), egui::Sense::drag());
+            if drag.drag_started() { review.swipe = 0.0; }
+            if drag.dragged() || drag.drag_stopped() {
+                review.swipe += ui.input(|i| i.pointer.delta().y);
+                review_gesture = true;
+            }
+            if drag.drag_stopped() {
+                if review.swipe.abs() >= 16.0 * s {
+                    page_step = if review.swipe < 0.0 { 1 } else { -1 };
+                }
+                review.swipe = 0.0;
+            }
+            let wheel = if input_pass && ui.rect_contains_pointer(body) {
+                ui.input_mut(|i| {
+                    // This wheel turn belongs to the review, not the queue underneath.
+                    i.smooth_scroll_delta.y = 0.0;
+                    std::mem::take(&mut i.raw_scroll_delta.y)
+                })
+            } else { 0.0 };
+            if page_step == 0 && wheel != 0.0 {
+                page_step = if wheel < 0.0 { 1 } else { -1 };
+            }
+            review_gesture |= drag.is_pointer_button_down_on() || wheel != 0.0;
+
+            let side = 0.40 * width;
+            let progress = format!("{} / {}", review.page + 1, pages.len());
+            paint::line(&p, pos2(card.center().x, controls_y + nav_h * 0.5), Align2::CENTER_CENTER,
+                &progress, w::font(13.0 * s), detail_ink, 0.20 * width);
+            for (i, label, available) in [
+                (0usize, t!("Previous page"), review.page > 0),
+                (1usize, t!("Next page"), review.page + 1 < pages.len()),
+            ] {
+                let x = if i == 0 { card.left() } else { card.right() - side };
+                let r = Rect::from_min_size(pos2(x, controls_y), vec2(side, nav_h));
+                let id = row.key.with(("review-page", i, menu.opened));
+                let hit = downloads_focus_item(&mut bp.focus, ui, id, r, clip, label);
+                if hit.focused { bp.focus.hide_ring(); }
+                zoo::paint_context_menu_row(&p, r, label, hit.focused, available, high_contrast, s);
+                if available && page_step == 0 && hit.activated && !bp.focus.moved && !review_gesture {
+                    page_step = if i == 0 { -1 } else { 1 };
+                }
+            }
+        }
+    }
+
+    let mut choice = None;
     for (i, (action, label)) in items.iter().copied().enumerate() {
         let id = row.key.with(("options", i, menu.opened));
-        let r = Rect::from_min_size(pos2(card.left(), card.top() + header_h + detail_h + i as f32 * h), vec2(card.width(), h));
+        let r = Rect::from_min_size(pos2(card.left(), controls_y + nav_h + i as f32 * h), vec2(card.width(), h));
         let hit = downloads_focus_item(&mut bp.focus, ui, id, r, clip, label);
         if i == 0 { bp.preferred = Some(id); }
         if hit.focused { bp.focus.hide_ring(); }
-        // Fail closed if the full review location cannot fit this viewport.
-        let enabled = action.is_none() || is_back_action(action) || detail_needed <= room;
+        let back = action.is_none() || is_back_action(action);
+        let enabled = back || (ready && clip.contains_rect(r));
         zoo::paint_context_menu_row(&p, r, label, hit.focused, enabled, high_contrast, s);
-        if enabled && !fresh && outcome == Re5DownloadMenuOutcome::Open && hit.activated && !bp.focus.moved {
+        if enabled && !fresh && outcome == Re5DownloadMenuOutcome::Open && hit.activated && !bp.focus.moved
+            && (back || review.is_none() || (input_pass && !review_gesture && page_step == 0))
+        {
             choice = action;
             outcome = if stays_open(action) {
                 Re5DownloadMenuOutcome::Advance
@@ -13600,6 +13863,15 @@ fn re5_download_menu_ui(
                 Re5DownloadMenuOutcome::Close
             };
         }
+    }
+    if outcome == Re5DownloadMenuOutcome::Open && let Some(mut review) = review {
+        if input_pass && !fresh && page_step != 0 {
+            review.change_page(page_step, pages.len());
+            ui.ctx().request_repaint();
+        }
+        ui.data_mut(|d| d.insert_temp(review_key, review));
+    } else {
+        ui.data_mut(|d| d.remove::<Re5DownloadReview>(review_key));
     }
     (outcome, choice)
 }
@@ -14487,7 +14759,10 @@ fn steam_downloads(
     }
     ui.ctx().data_mut(|data| {
         if let Some(menu) = menu { data.insert_temp(menu_key, menu); }
-        else { data.remove::<Re5DownloadMenu>(menu_key); }
+        else {
+            data.remove::<Re5DownloadMenu>(menu_key);
+            data.remove::<Re5DownloadReview>(re5_download_review_key(bp.in_game()));
+        }
     });
     if !bp.in_game() {
         let ready = re5_download_commands_ready(bp, ui, f);
@@ -15545,6 +15820,115 @@ mod re5_download_tests {
             assert!(texts.contains(&"28%"));
             assert!(!texts.iter().any(|t| t.contains('⬇') || t.contains('ⓘ') || t.contains('▶')));
         });
+    }
+
+    #[test]
+    fn w25_download_review_paginates_whole_lines_and_resets_exact_review() {
+        let pages = re5_review_page_offsets((0..6).map(|line| (line as f32 * 19.0, line as f32 * 19.0 + 18.0)), 39.0);
+        assert_eq!(pages, [0.0, 38.0, 76.0]);
+        assert!(re5_review_page_offsets([(0.0, 18.0)], 17.0).is_empty());
+        let row_key = re5_held_row_key(12, 7, 1);
+        let mut row = Re5DownloadRow::new(row_key, Some(17), "Fixture".into(), String::new());
+        row.option(Re5DownloadAction::Manage(17), "Confirm and queue");
+        let menu = Re5DownloadMenu { target: row_key, opened: 100, last_seen: 100 };
+        let text = "Versions 1 to 2\n/fixture/library/long/subdirectory/";
+        let layout = (400.0, 39.0, 1.5, 0);
+        let mut review = Re5DownloadReview::current(None, menu, text, &row, layout);
+        for page in 1..pages.len() {
+            review.shown_frame = Some(104);
+            review.change_page(1, pages.len());
+            assert_eq!(review.page, page);
+            assert!(!review.ready(pages.len(), 104));
+        }
+        review.shown_frame = Some(105);
+        assert!(!review.ready(pages.len(), 105));
+        assert!(review.ready(pages.len(), 106));
+        assert!(Re5DownloadReview::current(Some(review.clone()), menu, text, &row, layout)
+            .ready(pages.len(), 106));
+
+        for reset in [
+            Re5DownloadReview::current(Some(review.clone()), menu, "new revision of the same ticket", &row, layout),
+            Re5DownloadReview::current(Some(review.clone()), Re5DownloadMenu { opened: 106, ..menu }, text, &row, layout),
+            Re5DownloadReview::current(Some(review.clone()), Re5DownloadMenu {
+                target: re5_held_row_key(12, 8, 1), ..menu
+            }, text, &row, layout),
+            Re5DownloadReview::current(Some(review.clone()), menu, text, &row, (375.0, 39.0, 1.5, 1)),
+        ] {
+            assert_eq!(reset.page, 0);
+            assert_eq!(reset.shown_frame, None);
+            assert!(!reset.ready(pages.len(), 106));
+        }
+        // A different available action (or native ticket) must not inherit the review.
+        row.options.clear();
+        row.option(Re5DownloadAction::Manage(18), "Confirm and queue");
+        let reset = Re5DownloadReview::current(Some(review), menu, text, &row, layout);
+        assert_eq!((reset.page, reset.shown_frame), (0, None));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w25_download_review_rejects_new_ticket_on_the_same_held_row() {
+        use client::download::held::Action;
+        let key = re5_held_row_key(12, 7, 1);
+        let mut row = Re5DownloadRow::new(key, Some(17), "Fixture".into(), String::new());
+        row.option(Re5DownloadAction::Held(30, Action::Confirm), "Confirm and queue");
+        let menu = Re5DownloadMenu { target: key, opened: 100, last_seen: 100 };
+        let layout = (400.0, 39.0, 1.5, 0);
+        let mut review = Re5DownloadReview::current(None, menu, "unchanged", &row, layout);
+        review.shown_frame = Some(101);
+        assert!(review.ready(1, 102));
+        row.options[0].0 = Re5DownloadAction::Held(31, Action::Confirm);
+        let updated = Re5DownloadReview::current(Some(review), menu, "unchanged", &row, layout);
+        assert!(!updated.ready(1, 102));
+        assert!(re5_held_menu_command(Some(&row), 30, Action::Confirm, 7, 7).is_none());
+        assert!(re5_held_menu_command(Some(&row), 31, Action::Confirm, 7, 8).is_none());
+        assert!(re5_held_menu_command(Some(&row), 31, Action::Confirm, 7, 7).is_some());
+    }
+
+    #[test]
+    fn w25_long_download_review_uses_fixed_actions_and_requires_new_a_after_last_page() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(660.0, 420.0));
+        let key = re5_held_row_key(12, 7, 1);
+        let mut row = Re5DownloadRow::new(key, Some(17), "Synthetic review".into(), String::new());
+        row.detail = Some((1..=12).map(|version| format!(
+            "Version {version}\n/fixture/library/{}", "long-folder-name/".repeat(13),
+        )).collect::<Vec<_>>().join("\n"));
+        let confirm = Re5DownloadAction::Manage(17);
+        row.option(confirm, "Confirm and queue");
+        let mut bp = BigPicture::default();
+        let mut opened = None;
+        let mut render = |control: (&'static str, usize), press| {
+            let mut result = None;
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                let at = *opened.get_or_insert(frame);
+                bp.focus.current = Some(key.with((control.0, control.1, at)));
+                bp.focus.begin(ui, None, press);
+                let menu = Re5DownloadMenu { target: key, opened: at, last_seen: frame };
+                let action = re5_download_menu_ui(&mut bp, ui, false, 1.5, &row, menu, false, |_| false, |_| false);
+                let state = ui.data(|d| d.get_temp::<Re5DownloadReview>(re5_download_review_key(false)));
+                result = Some((action, state.map(|r| r.page)));
+            });
+            result.unwrap()
+        };
+        let no_action = (Re5DownloadMenuOutcome::Open, None);
+        let next = ("review-page", 1);
+        let action = ("options", 1);
+        assert_eq!(render(action, true), (no_action, Some(0)));
+        let mut page = 0;
+        for _ in 0..64 {
+            let (actual, next_page) = render(next, true);
+            assert_eq!(actual, no_action, "a page turn cannot dispatch");
+            let next_page = next_page.unwrap();
+            if next_page == page { break; }
+            assert_eq!(next_page, page + 1);
+            assert_eq!(render(action, true), (no_action, Some(next_page)),
+                "an A in the first painted frame of any page cannot dispatch");
+            page = next_page;
+        }
+        assert!(page >= 2, "the long multi-version fixture must span several pages at 150%");
+        assert_eq!(render(action, true), ((Re5DownloadMenuOutcome::Close, Some(confirm)), None));
     }
 
     #[test]

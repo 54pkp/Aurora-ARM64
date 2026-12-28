@@ -523,8 +523,8 @@ pub enum Command {
     /// Whether downloads may resume by themselves on startup ("Automatic
     /// updates"). Sent at launch and whenever the setting changes.
     SetAutoDownloads(bool),
-    /// Measure every download region from this PC.
-    ProbeRegions,
+    /// Measure every download region from this PC, scoped to the originating login and request.
+    ProbeRegions { owner: SteamId, epoch: u64, request_id: u64 },
     /// Download from this Steam region (`None` = automatic), or prefer one
     /// content host (a partner CDN such as Akamai).
     DownloadRegion { cell_id: Option<u32>, host: Option<String> },
@@ -931,7 +931,7 @@ impl std::fmt::Debug for Command {
                 .field("app_id", app_id).field("expected", expected).finish(),
             Command::ReorderDownloads(ids) => f.debug_tuple("ReorderDownloads").field(ids).finish(),
             Command::SetAutoDownloads(on) => f.debug_tuple("SetAutoDownloads").field(on).finish(),
-            Command::ProbeRegions => f.write_str("ProbeRegions"),
+            Command::ProbeRegions { request_id, .. } => f.debug_struct("ProbeRegions").field("request_id", request_id).finish(),
             Command::DownloadRegion { cell_id, host } => f.debug_struct("DownloadRegion").field("cell_id", cell_id).field("host", host).finish(),
             Command::ApplyDownloadSettings { request_id, .. } => f.debug_struct("ApplyDownloadSettings").field("request_id", request_id).finish(),
             Command::DownloadLimits { limit_kbps, concurrency } => f.debug_struct("DownloadLimits").field("limit_kbps", limit_kbps).field("concurrency", concurrency).finish(),
@@ -1314,6 +1314,16 @@ pub enum NativeLauncherReason {
     Signal(i32),
 }
 
+/// The actual result of a region probe, retaining its original account,
+/// launch epoch and request identity even if the requesting view changes.
+#[derive(Debug, Clone)]
+pub struct RegionProbeReceipt {
+    pub owner: SteamId,
+    pub epoch: u64,
+    pub request_id: u64,
+    pub regions: Vec<model::DownloadRegion>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     LaunchEpoch { owner: SteamId, epoch: u64 },
@@ -1574,8 +1584,8 @@ pub enum Event {
     /// Result of [`Command::ActivateKey`]: `Ok(items)` or `Err(reason)`.
     KeyActivated(Result<Vec<String>, String>),
     Download(model::DownloadStatus),
-    /// Download regions, fastest first.
-    Regions(Vec<model::DownloadRegion>),
+    /// Download regions, fastest first, with the probe's original login/request scope.
+    Regions(RegionProbeReceipt),
     DownloadQueue(Vec<AppId>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     HeldDownloads { owner: SteamId, state: download::held::Queue },

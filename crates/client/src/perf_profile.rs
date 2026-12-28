@@ -569,8 +569,7 @@ impl ProfileStore {
         }
     }
 
-    /// Mutate whichever profile is currently active for `app_id` (per-game if enabled,
-    /// otherwise global). Never mutates any other game's entry.
+    /// The last finite cap is part of the active scope, even when its current cap is Off.
     pub fn remembered_fps(&self, app_id: Option<AppId>) -> Option<FpsLimit> {
         match self.active_scope(app_id) {
             ProfileScope::Global => self.last_global_fps,
@@ -578,7 +577,14 @@ impl ProfileStore {
         }.filter(|fps| fps.as_u32().is_some())
     }
 
-    /// Reports an in-memory edit only; a persisted receipt requires an explicit write/readback.
+    /// The reset action is meaningful even when only a remembered FPS cap remains.
+    pub fn active_can_reset(&self, app_id: Option<AppId>) -> bool {
+        self.active_profile(app_id) != PerformanceProfile::default()
+            || self.remembered_fps(app_id).is_some()
+    }
+
+    /// Mutate only the active scope. Reports an in-memory edit; an explicit
+    /// write/readback is required for a persistence receipt.
     pub fn update_active(&mut self, app_id: Option<AppId>, mutate: impl FnOnce(&mut PerformanceProfile)) -> bool {
         let scope = self.active_scope(app_id);
         let target = match scope {
@@ -2690,7 +2696,15 @@ fn w12_off_cap_round_trip_is_scope_local() {
     assert_eq!(s.remembered_fps(None), Some(FpsLimit::Fps60));
     assert_eq!(s.remembered_fps(Some(11)), Some(FpsLimit::Fps30));
     assert_eq!(s.remembered_fps(Some(22)), Some(FpsLimit::Fps90));
+    assert_eq!(s.active_profile(Some(11)), PerformanceProfile::default());
+    assert!(s.active_can_reset(Some(11)), "Off still has a resettable remembered cap");
+    let before = s.clone();
     assert!(s.reset_active(Some(11)));
-    assert_eq!(s.remembered_fps(Some(11)), None);
-    assert_eq!(s.remembered_fps(Some(22)), Some(FpsLimit::Fps90));
+    assert_eq!(before.changed_scopes(&s), vec![ProfileScope::PerGame(11)]);
+    let mut saved: ProfileStore = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    saved.sanitize();
+    assert!(!saved.active_can_reset(Some(11)));
+    assert_eq!(saved.remembered_fps(Some(11)), None);
+    assert_eq!(saved.remembered_fps(None), Some(FpsLimit::Fps60));
+    assert_eq!(saved.remembered_fps(Some(22)), Some(FpsLimit::Fps90));
 }
