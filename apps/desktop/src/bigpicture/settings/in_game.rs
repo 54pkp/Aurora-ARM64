@@ -1,9 +1,11 @@
-//! In-Game screenshot preference only. No capture, global key or device hook.
+//! In-Game local settings, no capture, network, global key or device hook.
 use super::host::*;
 use crate::app::{ScreenshotUiScope, ScreenshotUiView};
 
 #[path = "in_game/hotkeys.rs"]
 mod hotkeys;
+#[path = "in_game/network_privacy.rs"]
+mod network_privacy;
 
 pub(super) fn hotkey_card_value(app: &crate::app::SteamApp, key: &str) -> Option<(String,bool)> {
     hotkeys::card_value(app,key)
@@ -15,7 +17,7 @@ pub(super) fn hotkey_card_geometry(card: Rect,scale:f32)->Option<(Rect,Rect)> {
 const KEY: &str = "ov-screenshot-include-ui";
 
 pub(super) fn screenshot_heading(label: &str, value: &str) -> bool {
-    value.is_empty() && (label == t!("Screenshots") || label == t!("Hotkeys"))
+    value.is_empty() && (label == t!("Screenshots") || label == t!("Hotkeys") || label == t!("More"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -134,6 +136,7 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
             }
             ctx.request_repaint();
         })));
+    network_privacy::append_rows(bp, f, ctx, rows);
 }
 
 #[cfg(test)]
