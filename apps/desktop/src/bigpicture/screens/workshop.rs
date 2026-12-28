@@ -354,6 +354,11 @@ pub(crate) struct History {
     blocked: ReadCache<(AppId, u64), (), 96>,
     list_anchor: Option<ListAnchor>,
     catalog_return: Option<(WorkshopTab, u32, ListAnchor)>,
+    catalog_focus: Option<(WorkshopTab, u32, u64, ListAnchor)>,
+    browse_revision: u64,
+    sub_revision: u64,
+    history_focus_index: Option<usize>,
+    list_activation: ListActivation,
     local_page: u32,
     dependency: Option<DependencyLink>,
     dependency_path: Vec<u64>,
@@ -791,6 +796,9 @@ impl History {
         self.restore_on_list = false;
         self.subscription_activation = SubscriptionActivation::default();
         self.catalog_return = None;
+        self.catalog_focus = None;
+        self.history_focus_index = None;
+        self.list_activation = ListActivation::default();
         self.local_page = 1;
         self.search_text.clear();
         self.submitted_search.clear();
@@ -804,6 +812,10 @@ impl History {
 
     fn clear_catalog_pages(&mut self) {
         self.catalog_return = None;
+        self.catalog_focus = None;
+        self.browse_revision = 0;
+        self.sub_revision = 0;
+        self.list_activation = ListActivation::default();
         self.browse_page = 1;
         self.browse_total = 0;
         self.browse_items.clear();
@@ -812,6 +824,20 @@ impl History {
         self.sub_total = 0;
         self.sub_items.clear();
         self.sub_receipt = CatalogReceipt::default();
+    }
+
+    fn defer_catalog_focus(&mut self, tab: WorkshopTab, page: u32) {
+        if self.catalog_return.is_none() && let Some((saved, _, _, anchor)) = self.catalog_focus
+            && saved == tab && anchor.owner == self.owner && anchor.app == self.catalog_app
+        {
+            self.catalog_return = Some((tab, page, anchor));
+        }
+    }
+
+    fn forget_list_restore(&mut self) {
+        self.catalog_return = None;
+        self.catalog_focus = None;
+        self.list_activation = ListActivation::default();
     }
 
     /// List UI is labeled only by the term used by its scoped receipt. A
@@ -1257,6 +1283,14 @@ impl History {
                 row.change = Some(ticket.subscribe);
                 row.change_error = None;
                 if self.catalog_app == ticket.app_id {
+                    // A mutation may finish after Back. Retain the actual
+                    // currently focused identity through the subscribed requery.
+                    let displayed=self.sub_receipt.shown_page().unwrap_or(self.sub_page);
+                    self.defer_catalog_focus(WorkshopTab::Subscribed,displayed);
+                    if self.catalog_return.is_some_and(|(tab,page,_)|tab==WorkshopTab::Subscribed&&page==displayed){
+                        self.sub_page=displayed;
+                    }
+                    self.sub_revision = 0;
                     self.sub_receipt = CatalogReceipt::default();
                     self.sub_total = 0;
                     self.sub_items.clear();
@@ -1268,9 +1302,11 @@ impl History {
             }
             Event::WorkshopResults { request_id, total, items } if *request_id != 0 => {
                 if self.browse_receipt.finish(*request_id, true) {
+                    self.browse_revision = *request_id;
                     self.browse_total = *total;
                     let pages = catalog_page_count(*total);
                     if self.browse_receipt.shown_page().is_some_and(|page| page > pages) {
+                        self.defer_catalog_focus(WorkshopTab::Browse, pages);
                         self.browse_page = pages;
                         self.browse_receipt = CatalogReceipt::default();
                         self.browse_items.clear();
@@ -1278,14 +1314,17 @@ impl History {
                             self.catalog_return = Some((WorkshopTab::Browse, pages, anchor));
                         }
                     } else {
+                        let mut seen = BTreeSet::new();
                         self.browse_items = items.iter()
-                            .filter(|row| row.id != 0 && !self.blocked.contains_key(&(self.catalog_app, row.id)))
+                            .filter(|row| row.id != 0 && seen.insert(row.id) && !self.blocked.contains_key(&(self.catalog_app, row.id)))
                             .cloned().collect();
                     }
                 } else if self.sub_receipt.finish(*request_id, true) {
+                    self.sub_revision = *request_id;
                     self.sub_total = *total;
                     let pages = catalog_page_count(*total);
                     if self.sub_receipt.shown_page().is_some_and(|page| page > pages) {
+                        self.defer_catalog_focus(WorkshopTab::Subscribed, pages);
                         self.sub_page = pages;
                         self.sub_receipt = CatalogReceipt::default();
                         self.sub_items.clear();
@@ -1295,8 +1334,9 @@ impl History {
                             self.catalog_return = Some((WorkshopTab::Subscribed, pages, anchor));
                         }
                     } else {
+                        let mut seen = BTreeSet::new();
                         self.sub_items = items.iter()
-                            .filter(|row| row.id != 0 && !self.blocked.contains_key(&(self.catalog_app, row.id)))
+                            .filter(|row| row.id != 0 && seen.insert(row.id) && !self.blocked.contains_key(&(self.catalog_app, row.id)))
                             .cloned().collect();
                     }
                 }
@@ -1542,12 +1582,143 @@ fn ws_row(
     hit
 }
 
+// Measure title and secondary label before registering the actual item hit.
+// The hint reservation is its capped rendered width, never its unbounded
+// original width. Narrow 150% layouts stack the hint and grow the same row.
+struct WorkshopItemLayout {
+    height:f32, stacked:bool, title:Option<std::sync::Arc<egui::Galley>>,
+    hint:Option<std::sync::Arc<egui::Galley>>,
+}
+fn workshop_item_layout(p:&egui::Painter,width:f32,s:f32,label:&str,hint:&str,steam:bool)->WorkshopItemLayout {
+    let base=(64.0*s).max(44.0);
+    if !steam{return WorkshopItemLayout{height:base,stacked:false,title:None,hint:None};}
+    let available=(width-64.0*s).max(1.0);
+    let hint_font=w::font_semibold(15.0*s);
+    let hint_width=if hint.is_empty(){0.0}else{paint::text_width(p,hint,hint_font.clone()).min(available*0.35)};
+    let gap=if hint_width>0.0{16.0*s}else{0.0};
+    let stacked=hint_width>0.0&&available-hint_width-gap<128.0*s;
+    let layout=|text:&str,font,limit:f32,rows|{
+        let mut job=egui::text::LayoutJob::simple(text.to_owned(),font,egui::Color32::PLACEHOLDER,limit.max(1.0));
+        job.wrap.max_rows=rows;job.wrap.break_anywhere=true;job.wrap.overflow_character=Some('\u{2026}');
+        p.layout_job(job)
+    };
+    let title=layout(label,w::font_semibold(18.0*s),if stacked {available}else{available-hint_width-gap},3);
+    let hint=(!hint.is_empty()).then(||layout(hint,hint_font,if stacked{available}else{hint_width},if stacked{2}else{1}));
+    let secondary=hint.as_ref().map_or(0.0,|g|g.size().y);
+    let height=base.max(20.0*s+if stacked{title.size().y+secondary+6.0*s}else{title.size().y.max(secondary)});
+    WorkshopItemLayout{height,stacked,title:Some(title),hint}
+}
+fn workshop_item_row(bp:&mut BigPicture,ui:&mut Ui,f:&Frame,id:Id,rect:Rect,label:&str,hint:&str,layout:WorkshopItemLayout)->super::Hit{
+    let Some(title)=layout.title else{return ws_row(bp,ui,f,id,rect,icons::CUBE,label,hint,QaAction::Item)};
+    let hit=bp.focus.item(ui,id,rect,ui.clip_rect(),Place::Page);
+    qa_record(bp.workshop.qa_frame.as_mut(),ui,id,QaAction::Item,&hit);
+    if hit.focused{bp.focus.hide_ring();}
+    let s=f.s;let p=ui.painter();let cy=rect.center().y;
+    let (fill,ink,sub_ink,border)=if hit.focused {
+        (SpPalette::FOCUS_BG,SpPalette::FOCUS_INK,SpPalette::GREYNEUTRAL_6,SpPalette::FOCUS_BG)
+    }else{(SpPalette::GREYNEUTRAL_6,SpPalette::GREYNEUTRAL_12,SpPalette::GREYNEUTRAL_11,SpPalette::GREYNEUTRAL_8)};
+    let r=paint::radius(2.0*s);
+    p.rect_filled(rect,r,fill);p.rect_stroke(rect,r,Stroke::new(1.0,border),StrokeKind::Inside);
+    p.text(pos2(rect.left()+18.0*s,cy),Align2::LEFT_CENTER,icons::CUBE,w::font(19.0*s),
+        if hit.focused{ink}else{SpPalette::BLUE_8});
+    let tx=rect.left()+48.0*s;
+    if layout.stacked {
+        let h=layout.hint.as_ref().map_or(0.0,|g|g.size().y);
+        let y=cy-(title.size().y+h+6.0*s)/2.0;
+        let title_rect=paint::line_galley(p,pos2(tx,y),Align2::LEFT_TOP,label,title,ink);
+        if let Some(g)=layout.hint{
+            paint::line_galley(p,pos2(tx,title_rect.bottom()+6.0*s),Align2::LEFT_TOP,hint,g,sub_ink);
+        }
+    }else{
+        paint::line_galley(p,pos2(tx,cy),Align2::LEFT_CENTER,label,title,ink);
+        if let Some(g)=layout.hint{
+            paint::line_galley(p,pos2(rect.right()-16.0*s,cy),Align2::RIGHT_CENTER,hint,g,sub_ink);
+        }
+    }
+    hit
+}
+
 fn item_row_id(owner: SteamId, app: AppId, id: u64) -> Id {
     Id::unique(("ws-item", owner, app, id))
 }
 
 fn catalog_row_id(owner: SteamId, app: AppId, tab: WorkshopTab, id: u64) -> Id {
     Id::unique(("ws-cat", owner, app, tab as u8, id))
+}
+
+// A row is an exact entity and view, not an index or painted title. Retire
+// old contact/A proofs on receipt replacement, page/sort change, geometry
+// shift, missing frame, account/login change, or a higher input owner.
+#[derive(Clone, Copy, PartialEq)]
+struct ListRowScope {
+    owner: SteamId, app: AppId, tab: WorkshopTab, page: u32,
+    epoch: u64, page_epoch: u64, revision: u64, item: u64,
+    subscription: Option<bool>, bounds: Rect, clip: Rect,
+}
+#[derive(Clone, Copy)]
+struct ListObservation {
+    scope: ListRowScope,
+    contact: Option<super::super::RecordingContactDown>,
+}
+#[derive(Default)]
+struct ListActivation {
+    frame: Option<u64>,
+    previous: Vec<ListObservation>,
+    current: Vec<ListObservation>,
+    seen: BTreeSet<u64>,
+}
+impl ListActivation {
+    fn begin(&mut self, frame:u64, active:bool) {
+        if !active { *self=Self::default(); }
+        else if self.frame!=Some(frame) {
+            if self.frame.and_then(|f|f.checked_add(1))==Some(frame) {
+                std::mem::swap(&mut self.previous,&mut self.current);
+            } else { self.previous.clear(); }
+            self.current.clear(); self.seen.clear(); self.frame=Some(frame);
+        }
+    }
+    fn observe(&mut self, scope:ListRowScope, full:bool, activated:bool,
+        fresh_a:bool, primary_click:bool, events:&[egui::Event])->DependencyIntent {
+        if self.frame.is_none() || !self.seen.insert(scope.item) { return DependencyIntent::Ignore; }
+        if !full {
+            return if activated && (fresh_a||primary_click) { DependencyIntent::Reveal } else { DependencyIntent::Ignore };
+        }
+        let old=self.previous.iter().find(|r|r.scope==scope);
+        let stable=old.is_some();
+        let (contact,release)=super::super::recording_contact_edges(events,scope.bounds,old.and_then(|r|r.contact),stable);
+        self.current.push(ListObservation{scope,contact});
+        if activated && stable && ((primary_click&&release)||(fresh_a&&!primary_click)) {
+            DependencyIntent::Open
+        } else { DependencyIntent::Ignore }
+    }
+}
+fn list_full_response(scope:ListRowScope, hit:&super::Hit)->bool {
+    scope.bounds.is_finite() && scope.bounds.is_positive() && scope.clip.is_finite()
+        && scope.clip.is_positive() && scope.clip.contains_rect(scope.bounds)
+        && hit.response.as_ref().is_some_and(|r|r.enabled() && r.rect==scope.bounds && r.interact_rect==scope.bounds)
+}
+fn list_gesture(bp:&mut BigPicture,ui:&Ui,scope:ListRowScope,hit:&super::Hit,controller:bool)->DependencyIntent{
+    let primary=hit.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
+    let full=list_full_response(scope,hit);
+    ui.input(|input|{
+        let pointer=input.pointer.primary_down()||input.pointer.primary_released()
+            || input.events.iter().any(|e|matches!(e,egui::Event::Touch{..}));
+        bp.workshop.list_activation.observe(scope,full,hit.activated,controller&&!pointer,primary,&input.events)
+    })
+}
+fn recover_list_focus(bp:&mut BigPicture,id:Id){
+    bp.focus.take_press();
+    bp.focus.current=Some(id);
+    bp.focus.by_pointer=false;
+    bp.focus.moved=true;
+    bp.preferred=Some(id);
+}
+fn reveal_list_bounds(bp:&mut BigPicture, f:&Frame, top:f32, bounds:Rect, clip:Rect){
+    let offset=(clip.top()-f.view.top()).max(0.0);
+    bp.scroller("page").reveal(bounds.top()-top-offset,bounds.bottom()-top-offset,clip.height(),12.0*f.s);
+}
+fn history_page_for_index(index:usize)->u32 {
+    1+(index as u64/CATALOG_PAGE_SIZE).min(u64::from(u32::MAX-1)) as u32
 }
 
 fn open_catalog_detail(bp: &mut BigPicture, tab: WorkshopTab, page: u32, anchor: ListAnchor, now: f64) {
@@ -1831,6 +2002,7 @@ fn workshop_tab_id(owner: SteamId, app: AppId, tab: WorkshopTab) -> Id {
 }
 
 fn step_workshop_tab(bp: &mut BigPicture, owner: SteamId, app: AppId, forward: bool) {
+    bp.workshop.forget_list_restore();
     bp.workshop.active_tab = if forward { bp.workshop.active_tab.next() } else { bp.workshop.active_tab.prev() };
     let target = workshop_tab_id(owner, app, bp.workshop.active_tab);
     bp.focus.take_press();
@@ -2540,6 +2712,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             _ => WorkshopTab::History,
         };
         if bp.workshop.active_tab != next {
+            bp.workshop.forget_list_restore();
             bp.workshop.active_tab = next;
             bp.workshop.search_osk_open = false;
             ui.ctx().request_repaint();
@@ -2572,7 +2745,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     let chosen = WorkshopSort::ALL[sort_idx];
                     if bp.workshop.sort != chosen {
                         bp.workshop.sort = chosen;
-                        bp.workshop.catalog_return = None;
+                        bp.workshop.forget_list_restore();
+                        bp.workshop.browse_revision = 0;
                         bp.workshop.browse_receipt = CatalogReceipt::default();
                         bp.workshop.browse_items.clear();
                         bp.workshop.browse_total = 0;
@@ -2589,10 +2763,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 f.app.client.send(cmd);
             }
 
-            let (receipt, total, entries) = if tab == WorkshopTab::Browse {
-                (&bp.workshop.browse_receipt, bp.workshop.browse_total, bp.workshop.browse_items.clone())
+            let (receipt, total, entries, revision) = if tab == WorkshopTab::Browse {
+                (&bp.workshop.browse_receipt, bp.workshop.browse_total, bp.workshop.browse_items.clone(),bp.workshop.browse_revision)
             } else {
-                (&bp.workshop.sub_receipt, bp.workshop.sub_total, bp.workshop.sub_items.clone())
+                (&bp.workshop.sub_receipt, bp.workshop.sub_total, bp.workshop.sub_items.clone(),bp.workshop.sub_revision)
             };
             let (loading, failed, shown_page) = (receipt.loading(), receipt.failed(), receipt.shown_page());
             // Only a successful receipt owns visible rows, the pager and the return anchor.
@@ -2606,26 +2780,45 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 let hit = ws_row(bp, ui, f, key, rect(y), icons::CUBE, t!("Installed locally"), t!("History"), QaAction::LocalInventory);
                 y += row_h + (10.0 * s).max(6.0);
                 if hit.activated && active {
+                    bp.workshop.forget_list_restore();
                     bp.workshop.active_tab = WorkshopTab::History;
                     bp.workshop.local_page = 1;
                     ui.ctx().request_repaint();
                     return y - top + 24.0 * s;
                 }
             }
-            let mut reveal = None;
-            if !loading && shown_page.is_some()
-                && let Some((saved_tab, saved_page, anchor)) = bp.workshop.catalog_return
-                && (saved_tab, saved_page, anchor.owner, anchor.app) == (tab, page_num, owner, app)
+            let ids:Vec<_>=entries.iter().map(|row|row.id).collect();
+            let mut reveal=None;
+            let mut recovered=false;
+            if !loading && shown_page.is_some() {
+                let returned=bp.workshop.catalog_return.take().filter(|(saved_tab,saved_page,anchor)|
+                    (*saved_tab,*saved_page,anchor.owner,anchor.app)==(tab,page_num,owner,app)
+                    && (bp.focus.current.is_none() || bp.focus.current==Some(back_id)
+                        || bp.focus.current==Some(catalog_row_id(owner,app,tab,anchor.item))));
+                let refreshed=bp.workshop.catalog_focus.filter(|(saved_tab,saved_page,old_revision,anchor)|
+                    (*saved_tab,*saved_page,anchor.owner,anchor.app)==(tab,page_num,owner,app)
+                    && bp.focus.current==Some(catalog_row_id(owner,app,tab,anchor.item))
+                    && (*old_revision!=revision || !ids.contains(&anchor.item)));
+                if let Some(anchor)=returned.map(|(_,_,a)|a).or_else(||refreshed.map(|(_,_,_,a)|a)){
+                    reveal=catalog_return_target(anchor,&ids);
+                    recover_list_focus(bp,reveal.map_or(back_id,|id|catalog_row_id(owner,app,tab,id)));
+                    recovered=true;
+                }
+            } else if let Some((saved_tab,_,anchor))=bp.workshop.catalog_return
+                && (saved_tab!=tab || (bp.focus.current.is_some()
+                    && bp.focus.current!=Some(back_id)
+                    && bp.focus.current!=Some(catalog_row_id(owner,app,tab,anchor.item))))
             {
-                bp.workshop.catalog_return = None;
-                let ids: Vec<_> = entries.iter().map(|row| row.id).collect();
-                let target = catalog_return_target(anchor, &ids);
-                let focus = target.map_or(back_id, |id| catalog_row_id(owner, app, tab, id));
-                bp.focus.current = Some(focus);
-                bp.focus.by_pointer = false;
-                bp.preferred = Some(focus);
-                reveal = target;
+                bp.workshop.catalog_return=None; // an explicit new control now owns focus
             }
+            let list_active=active && !recovered && !bp.focus.moved && !loading && shown_page.is_some()
+                && !ui.ctx().will_discard() && !bp.osk_open() && !bp.workshop.search_osk_open
+                && !bp.pin_modal_open() && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
+                && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open() && !bp.is_lock_screen_active()
+                && bp.manage.launch.is_none() && bp.page()==Page::Workshop(owner,app,None);
+            bp.workshop.list_activation.begin(ui.ctx().cumulative_frame_nr(),list_active);
+            let clip=f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+            let mut focused_anchor=None;
             if failed {
                 caption(ui, f, &mut y, &format!("{} · {}", t!("Last Workshop check failed."), t!("Refresh")));
             } else if loading {
@@ -2666,16 +2859,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     } else {
                         size_str
                     };
-                    let row_id = catalog_row_id(owner, app, tab, entry.id);
-                    let bounds = rect(y);
-                    if reveal == Some(entry.id) && !f.view.contains_rect(bounds) {
-                        bp.scroller("page").reveal(y - top, y - top + bounds.height(), f.view.height(), 12.0 * s);
+                    let row_id=catalog_row_id(owner,app,tab,entry.id);
+                    let layout=workshop_item_layout(ui.painter(),rw,s,&label,&hint,f.is_steam_skin());
+                    let bounds=Rect::from_min_size(pos2(x,y),vec2(rw,layout.height));
+                    if reveal==Some(entry.id){reveal_list_bounds(bp,f,top,bounds,clip);}
+                    let scope=ListRowScope{owner,app,tab,page:page_num,epoch:f.app.state.launch_epoch,
+                        page_epoch:bp.page_focus_epoch,revision,item:entry.id,
+                        subscription:bp.workshop.is_subscribed_in_view(app,entry.id),bounds,clip};
+                    let controller=bp.recording_fresh_a&&bp.focus.controller_press_on(row_id)&&!bp.focus.moved;
+                    let hit=workshop_item_row(bp,ui,f,row_id,bounds,&label,&hint,layout);
+                    if hit.focused {
+                        focused_anchor=Some((tab,page_num,revision,ListAnchor{owner,app,item:entry.id,neighbor:adjacent_neighbor(&ids,entry.id)}));
                     }
-                    let hit = ws_row(bp, ui, f, row_id, bounds, icons::CUBE, &label, &hint, QaAction::Item);
-                    if hit.activated && active && !loading && !bp.workshop.search_osk_open {
-                        activated_id = Some(entry.id);
+                    if list_active {
+                        match list_gesture(bp,ui,scope,&hit,controller) {
+                            DependencyIntent::Open=>{activated_id.get_or_insert(entry.id);}
+                            DependencyIntent::Reveal=>{reveal_list_bounds(bp,f,top,bounds,clip);ui.ctx().request_repaint();}
+                            DependencyIntent::Ignore=>{}
+                        }
                     }
-                    y += row_h + (10.0 * s).max(6.0);
+                    y+=bounds.height()+(10.0*s).max(6.0);
                 }
                 // The renderer still clamps the outgoing list, so include the
                 // pager in its full height before navigating to a detail.
@@ -2702,7 +2905,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                             QaAction::NextPage,
                         ),
                     ];
-                    if let Some(dir) = draw_pill_row(bp, ui, f, x, rw, &mut y, &pager) && active && online && !loading && activated_id.is_none() {
+                    if let Some(dir) = draw_pill_row(bp, ui, f, x, rw, &mut y, &pager) && active && !recovered
+                        && !bp.focus.moved && online && !loading && activated_id.is_none() {
                         let next_page = if dir == 0 && page_num > 1 {
                             Some(page_num - 1)
                         } else if dir == 1 && page_num < pages {
@@ -2711,6 +2915,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                             None
                         };
                         if let Some(np) = next_page {
+                            bp.workshop.forget_list_restore();
+                            focused_anchor=None;
                             if tab == WorkshopTab::Browse {
                                 bp.workshop.browse_page = np;
                             } else {
@@ -2721,7 +2927,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                         }
                     }
                 }
-                if let Some(id) = activated_id {
+                if let Some(id) = activated_id.filter(|id|!ui.ctx().will_discard()&&bp.page()==Page::Workshop(owner,app,None)
+                    && entries.iter().any(|entry|entry.id==*id)&&!bp.workshop.blocked.contains_key(&(app,*id))) {
                     let ids: Vec<_> = entries.iter().map(|row| row.id).collect();
                     open_catalog_detail(bp, tab, page_num, ListAnchor {
                         owner, app, item: id, neighbor: adjacent_neighbor(&ids, id),
@@ -2729,6 +2936,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     ui.ctx().request_repaint();
                 }
             }
+            if !loading || focused_anchor.is_some() {bp.workshop.catalog_focus=focused_anchor;}
             y - top + 24.0 * s
         }
         WorkshopTab::History => {
@@ -2738,18 +2946,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             }
             let ids = bp.workshop.listed_ids(app);
             let returning = bp.workshop.restore_on_list || (bp.slide < 0.0 && bp.page_since == f.now);
-            let focused_vanished = bp.workshop.list_anchor.is_some_and(|a| {
-                a.owner == owner && a.app == app
-                    && bp.focus.current == Some(item_row_id(owner, app, a.item))
-                    && !ids.contains(&a.item)
-            });
-            let reveal_focus = returning || focused_vanished;
+            let focus_anchor=bp.workshop.list_anchor.filter(|a|a.owner==owner&&a.app==app
+                && bp.focus.current==Some(item_row_id(owner,app,a.item)));
+            let index=focus_anchor.and_then(|a|ids.iter().position(|id|*id==a.item));
+            let focused_changed=focus_anchor.is_some()&&(index.is_none()
+                || index.is_some_and(|i|history_page_for_index(i)!=bp.workshop.local_page)
+                || bp.workshop.history_focus_index.is_some_and(|old|Some(old)!=index));
+            let reveal_focus=returning||focused_changed;
             if reveal_focus {
                 bp.workshop.restore_on_list = false;
                 let target = resolve_list_target(owner, app, &ids, bp.workshop.list_anchor, back_id);
-                bp.focus.current = Some(target);
-                bp.focus.by_pointer = false;
-                bp.preferred = Some(target);
+                recover_list_focus(bp,target);
             }
             if ids.is_empty() {
                 caption(ui, f, &mut y, t!("No cached Workshop records."));
@@ -2760,7 +2967,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             let mut page = bp.workshop.local_page.clamp(1, pages);
             if reveal_focus && let Some(current) = bp.focus.current
                 && let Some(index) = ids.iter().position(|id| item_row_id(owner, app, *id) == current) {
-                page = 1 + (index as u64 / CATALOG_PAGE_SIZE) as u32;
+                page = history_page_for_index(index);
             }
             bp.workshop.local_page = page;
             if pages > 1 {
@@ -2771,18 +2978,27 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     (Id::unique(("ws-local-next", owner, app)), Some(icons::CARET_RIGHT), t!("Next"),
                         if page < pages { paint::Kind::Secondary } else { paint::Kind::Muted }, QaAction::NextPage),
                 ];
-                if let Some(dir) = draw_pill_row(bp, ui, f, x, rw, &mut y, &pager) && active {
+                if let Some(dir) = draw_pill_row(bp, ui, f, x, rw, &mut y, &pager) && active && !reveal_focus && !bp.focus.moved {
                     let next = match dir { 0 if page > 1 => page - 1, 1 if page < pages => page + 1, _ => page };
                     if next != page {
                         bp.workshop.local_page = next;
+                        bp.workshop.list_activation=ListActivation::default();
+                        bp.workshop.history_focus_index=None;
                         ui.ctx().request_repaint();
                         return y - top + 24.0 * s;
                     }
                 }
             }
-            let mut first_item = !reveal_focus;
-            let mut activated = None;
-            for &id in ids.iter().skip((page - 1) as usize * CATALOG_PAGE_SIZE as usize).take(CATALOG_PAGE_SIZE as usize) {
+            let list_active=active&&!reveal_focus&&!bp.focus.moved&&!ui.ctx().will_discard()&&!bp.osk_open()
+                && !bp.pin_modal_open() && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
+                && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open() && !bp.is_lock_screen_active()
+                && bp.manage.launch.is_none() && bp.page()==Page::Workshop(owner,app,None);
+            bp.workshop.list_activation.begin(ui.ctx().cumulative_frame_nr(),list_active);
+            let clip=f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+            let mut first_item=!reveal_focus;
+            let mut activated=None;
+            bp.workshop.history_focus_index=None;
+            for (index,&id) in ids.iter().enumerate().skip((page - 1) as usize * CATALOG_PAGE_SIZE as usize).take(CATALOG_PAGE_SIZE as usize) {
                 let (label, hint) = if let Some(item) = bp.workshop.detail(app, id) {
                     (format_item_label(id, &item.title), item.summary())
                 } else {
@@ -2793,26 +3009,30 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     bp.preferred = Some(item_key);
                     first_item = false;
                 }
-                let bounds = rect(y);
-                let hit = ws_row(bp, ui, f, item_key, bounds, icons::CUBE, &label, hint, QaAction::Item);
-                if hit.focused || (hit.activated && active) {
-                    let anchor = ListAnchor {
-                        owner,
-                        app,
-                        item: id,
-                        neighbor: adjacent_neighbor(&ids, id),
-                    };
-                    bp.workshop.list_anchor = Some(anchor);
-                    // The row may still be visible at pos while target would scroll it away.
-                    if reveal_focus {
-                        bp.scroller("page").reveal(y - top, y - top + bounds.height(), f.view.height(), 12.0 * s);
-                    }
-                    if hit.activated && active {
-                        activated = Some(anchor);
+                let layout=workshop_item_layout(ui.painter(),rw,s,&label,hint,f.is_steam_skin());
+                let bounds=Rect::from_min_size(pos2(x,y),vec2(rw,layout.height));
+                let scope=ListRowScope{owner,app,tab:WorkshopTab::History,page,epoch:f.app.state.launch_epoch,
+                    page_epoch:bp.page_focus_epoch,revision:0,item:id,
+                    subscription:bp.workshop.is_subscribed_in_view(app,id),bounds,clip};
+                let controller=bp.recording_fresh_a&&bp.focus.controller_press_on(item_key)&&!bp.focus.moved;
+                let hit=workshop_item_row(bp,ui,f,item_key,bounds,&label,hint,layout);
+                let anchor=ListAnchor{owner,app,item:id,neighbor:adjacent_neighbor(&ids,id)};
+                if hit.focused {
+                    bp.workshop.list_anchor=Some(anchor);
+                    bp.workshop.history_focus_index=Some(index);
+                    if reveal_focus {reveal_list_bounds(bp,f,top,bounds,clip);}
+                }
+                if list_active {
+                    match list_gesture(bp,ui,scope,&hit,controller){
+                        DependencyIntent::Open=>{activated.get_or_insert(anchor);}
+                        DependencyIntent::Reveal=>{reveal_list_bounds(bp,f,top,bounds,clip);ui.ctx().request_repaint();}
+                        DependencyIntent::Ignore=>{}
                     }
                 }
-                y += row_h + (10.0 * s).max(6.0);
+                y+=bounds.height()+(10.0*s).max(6.0);
             }
+            let activated=activated.filter(|anchor|!ui.ctx().will_discard()&&bp.page()==Page::Workshop(owner,app,None)
+                && ids.contains(&anchor.item)&&!bp.workshop.blocked.contains_key(&(app,anchor.item)));
             finish_list(bp, activated, f.now, y - top + 24.0 * s)
         }
     }
@@ -4124,6 +4344,82 @@ mod tests {
         assert_eq!(child.subscription(), Some(true));
         assert_eq!(child.display_title(h.dependency_context(11, 8).unwrap().1), "Updated");
         assert_eq!(h.related_rows(11, 7)[0].1, "Updated");
+    }
+
+    #[test]
+    fn w44_workshop_list_receipt_and_geometry_are_required_for_fresh_open() {
+        let bounds=Rect::from_min_size(pos2(20.0,30.0),vec2(300.0,96.0));
+        let scope=ListRowScope{owner:41,app:11,tab:WorkshopTab::Subscribed,page:2,
+            epoch:9,page_epoch:10,revision:51,item:74,subscription:Some(true),bounds,clip:bounds.expand(10.0)};
+        let mut a=ListActivation::default();
+        a.begin(1,true);
+        assert_eq!(a.observe(scope,true,true,true,false,&[]),DependencyIntent::Ignore);
+        a.begin(2,true);
+        assert_eq!(a.observe(scope,true,true,true,false,&[]),DependencyIntent::Open);
+        let changed=ListRowScope{revision:52,..scope};
+        a.begin(3,true);
+        assert_eq!(a.observe(changed,true,true,true,false,&[]),DependencyIntent::Ignore);
+        a.begin(4,true);
+        assert_eq!(a.observe(ListRowScope{bounds:bounds.translate(vec2(0.0,20.0)),..changed},true,true,true,false,&[]),DependencyIntent::Ignore);
+        a.begin(5,true);
+        assert_eq!(a.observe(changed,false,true,true,false,&[]),DependencyIntent::Reveal);
+        a.begin(6,false);
+        a.begin(7,true);
+        assert_eq!(a.observe(changed,true,true,true,false,&[]),DependencyIntent::Ignore);
+        a.begin(8,true);
+        assert_eq!(a.observe(ListRowScope{item:75,..changed},true,true,true,false,&[]),DependencyIntent::Ignore);
+        a.begin(9,true);
+        assert_eq!(a.observe(ListRowScope{owner:42,..changed},true,true,true,false,&[]),DependencyIntent::Ignore);
+        // Raw primary down on old receipt, then old release after replacement.
+        let edge=|pressed|egui::Event::PointerButton{pos:bounds.center(),button:egui::PointerButton::Primary,
+            pressed,modifiers:egui::Modifiers::NONE};
+        a.begin(10,true);
+        a.observe(scope,true,false,false,false,&[]);
+        a.begin(11,true);
+        a.observe(scope,true,false,false,false,&[edge(true)]);
+        a.begin(12,true);
+        assert_eq!(a.observe(changed,true,true,false,true,&[edge(false)]),DependencyIntent::Ignore);
+        a.begin(13,true);
+        a.observe(changed,true,false,false,false,&[edge(true)]);
+        a.begin(14,true);
+        assert_eq!(a.observe(changed,true,true,false,true,&[edge(false)]),DependencyIntent::Open);
+    }
+
+    #[test]
+    fn w44_workshop_reorder_and_refresh_keep_exact_entity_before_fallback() {
+        let anchor=ListAnchor{owner:41,app:11,item:74,neighbor:Some(75)};
+        let mut h=History{owner:41,catalog_app:11,catalog_focus:Some((WorkshopTab::Subscribed,3,51,anchor)),..Default::default()};
+        h.defer_catalog_focus(WorkshopTab::Subscribed,2);
+        assert_eq!(h.catalog_return,Some((WorkshopTab::Subscribed,2,anchor)));
+        assert_eq!(catalog_return_target(anchor,&[75,1,74]),Some(74));
+        assert_eq!(catalog_return_target(anchor,&[75,1]),Some(75));
+        assert_eq!(catalog_return_target(anchor,&[]),None);
+        let mut ids:Vec<_>=(1..=75).collect();
+        let old=ids.iter().position(|id|*id==74).unwrap();
+        ids.remove(old); ids.insert(0,74);
+        assert_eq!(history_page_for_index(old),3);
+        assert_eq!(history_page_for_index(ids.iter().position(|id|*id==74).unwrap()),1);
+        h.forget_list_restore();
+        assert!(h.catalog_return.is_none()&&h.catalog_focus.is_none());
+    }
+
+    #[test]
+    fn w44_workshop_long_title_has_measured_multiline_geometry_at_150_percent() {
+        let ctx=egui::Context::default();
+        let mut output=ctx.run_ui(egui::RawInput::default(),|ui|{
+            let label="#74  Long title with identical prefixes and distinct identity ".repeat(3);
+            let hint="Subscribed and installed locally with a deliberately long localized label";
+            let wide=workshop_item_layout(ui.painter(),900.0,1.5,&label,hint,true);
+            let narrow=workshop_item_layout(ui.painter(),340.0,1.5,&label,hint,true);
+            let title=narrow.title.as_ref().unwrap();
+            assert!(title.rows.len()>1&&title.rows.len()<=3);
+            assert!(narrow.stacked&&narrow.height>64.0*1.5);
+            assert!(title.size().x<=340.0-64.0*1.5+1.0);
+            assert!(narrow.hint.as_ref().unwrap().size().x<=340.0-64.0*1.5+1.0);
+            assert!(wide.title.as_ref().unwrap().rows.len()>1);
+            assert_ne!(catalog_row_id(41,11,WorkshopTab::Subscribed,74),catalog_row_id(41,11,WorkshopTab::Subscribed,75));
+        });
+        output.textures_delta.clear();
     }
 
     #[test]

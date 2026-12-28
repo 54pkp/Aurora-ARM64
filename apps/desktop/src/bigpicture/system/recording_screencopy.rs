@@ -21,6 +21,9 @@ const FRESH_NS: u64 = 150_000_000;
 const MAX_FRAME: usize = 128 * 1024 * 1024;
 const MAX_PCM_BYTES: usize = 48_000 * 4 / 10;
 const PCM_PRIME_NS:u64=20_000_000; // one real input block; only to start FFmpeg's second demuxer
+// One block awaiting the video watermark and one being transferred. This is
+// a bounded edge allowance, not a claim of hardware synchronization.
+const PCM_EDGE_NS:u64=2*PCM_PRIME_NS;
 type Result<T> = io::Result<T>;
 
 pub(super) enum Target { Manual(PathBuf), Ring(PathBuf, Arc<ReplayLedger>) }
@@ -1005,6 +1008,7 @@ struct PcmVideoClock {
     origin: AtomicU64,
     latest: AtomicU64,
     completed: AtomicU64,
+    pcm_start: AtomicU64,
     pcm_end: AtomicU64,
 }
 
@@ -1036,10 +1040,35 @@ impl PcmVideoClock {
         self.latest.store(pts,Ordering::Release);
         self.completed.store(pts,Ordering::Release);
     }
-    fn note_pcm(&self,end:u64) { self.pcm_end.store(end,Ordering::Release); }
+    fn validate_pcm_interval(&self, pts:u64, end:u64)->Result<()> {
+        let origin=self.origin();
+        let prior=self.pcm_end.load(Ordering::Acquire);
+        if origin==0 || pts<origin || end<=pts || end-pts>PCM_PRIME_NS
+            || (prior==0 && pts-origin>PCM_EDGE_NS)
+            || (prior!=0 && pts!=prior)
+        {
+            return Err(io::Error::other("unproven game PCM coverage"));
+        }
+        Ok(())
+    }
+    // Only the PCM worker calls this after the complete private packet write.
+    // Do not advance the watermark on a partial write, discarded block, or
+    // source replacement. The end release also publishes the first interval.
+    fn note_pcm(&self,pts:u64,end:u64)->Result<()> {
+        self.validate_pcm_interval(pts,end)?;
+        if self.pcm_end.load(Ordering::Relaxed)==0 {
+            self.pcm_start.store(pts,Ordering::Relaxed);
+        }
+        self.pcm_end.store(end,Ordering::Release);
+        Ok(())
+    }
     fn audio_tail_proven(&self)->bool {
         let end=self.pcm_end.load(Ordering::Acquire);
-        end!=0 && end<=self.completed()
+        let start=self.pcm_start.load(Ordering::Relaxed);
+        let origin=self.origin();
+        let video=self.completed();
+        origin!=0 && start>=origin && start-origin<=PCM_EDGE_NS && end>start
+            && end<=video && video-end<=PCM_EDGE_NS
     }
 
     fn pcm_placement(&self, pts:u64, end:u64, previous:Option<u64>, prime:bool)->Result<PcmPlacement> {
@@ -1109,6 +1138,7 @@ impl PcmFeed {
                         }
                     };
                     let PcmPlacement::Packet(ms)=placement else {continue;};
+                    clock.validate_pcm_interval(packet.pts_ns,end)?;
                     let prefix=packet_prefix(ms,packet.pcm.len());
                     let header=if sent_header{Vec::new()}else{packet_header(None)?};
                     let until=Instant::now()+Duration::from_nanos(FRESH_NS);
@@ -1136,7 +1166,7 @@ impl PcmFeed {
                         }
                     }
                     partial=false;sent_header=true;previous_ms=Some(ms);last_accepted=Instant::now();
-                    clock.note_pcm(end);
+                    clock.note_pcm(packet.pts_ns,end)?;
                     status.store(1,Ordering::Release);
                 }
                 Ok(())
@@ -1464,7 +1494,7 @@ mod tests{
         let start=9_000_000_000;
         clock.publish(start,start,||{});
         assert_eq!(clock.pcm_placement(start,start+20_000_000,None,true).unwrap(),PcmPlacement::Packet(0));
-        clock.note_pcm(start+20_000_000);
+        clock.note_pcm(start,start+20_000_000).unwrap();
         assert_eq!(clock.pcm_placement(start+20_000_000,start+40_000_000,Some(0),false).unwrap(),PcmPlacement::WaitForVideo);
         assert!(!clock.audio_tail_proven()); // no completed video, regardless of FFmpeg admission.
         clock.complete(start);
@@ -1474,8 +1504,42 @@ mod tests{
         assert_eq!(clock.pcm_placement(start+20_000_000,start+40_000_000,Some(0),false).unwrap(),PcmPlacement::WaitForVideo);
         clock.complete(start+112_000_000); // genuine VFR gap; no duplicate pts/count fill
         assert_eq!(clock.pcm_placement(start+20_000_000,start+40_000_000,Some(0),false).unwrap(),PcmPlacement::Packet(20));
-        clock.note_pcm(start+40_000_000);
-        assert!(clock.audio_tail_proven());
+        clock.note_pcm(start+20_000_000,start+40_000_000).unwrap();
+        assert!(!clock.audio_tail_proven()); // 72ms of completed video has no PCM coverage.
+        for offset in [40_000_000,60_000_000,80_000_000] {
+            clock.note_pcm(start+offset,start+offset+PCM_PRIME_NS).unwrap();
+        }
+        assert!(clock.audio_tail_proven()); // actual contiguous 100ms PCM, not a guessed tail.
+    }
+
+    #[test]
+    fn w43_pcm_edge_proof_tracks_fractional_and_high_rate_video_without_inventing_samples() {
+        let origin=9_000_000_000;
+        for (num,den) in [(30_000u64,1001u64),(60,1),(120,1)] {
+            let clock=PcmVideoClock::default();
+            clock.publish(origin,origin,||{});
+            let mut pcm=origin;
+            for frame in 0..num/den+1 {
+                let video=origin+frame*den*1_000_000_000/num;
+                clock.complete(video);
+                while pcm+PCM_PRIME_NS<=video {
+                    clock.validate_pcm_interval(pcm,pcm+PCM_PRIME_NS).unwrap();
+                    clock.note_pcm(pcm,pcm+PCM_PRIME_NS).unwrap();
+                    pcm+=PCM_PRIME_NS;
+                }
+            }
+            assert!(clock.audio_tail_proven());
+            assert!(clock.validate_pcm_interval(pcm+PCM_PRIME_NS,pcm+2*PCM_PRIME_NS).is_err()); // a dropped block
+            assert!(clock.validate_pcm_interval(pcm-1,pcm+PCM_PRIME_NS-1).is_err()); // overlap/clock reversal
+            clock.complete(pcm+PCM_EDGE_NS+1);
+            assert!(!clock.audio_tail_proven()); // no fabricated silence, even when video keeps flowing
+            assert_eq!(clock.pcm_end.load(Ordering::Acquire),pcm);
+        }
+        let late=PcmVideoClock::default();
+        late.publish(origin,origin,||{});
+        late.complete(origin+100_000_000);
+        assert!(late.validate_pcm_interval(origin+PCM_EDGE_NS+1,origin+PCM_EDGE_NS+1+PCM_PRIME_NS).is_err());
+        assert!(!late.audio_tail_proven());
     }
 
     #[test]

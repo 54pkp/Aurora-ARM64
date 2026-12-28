@@ -2,7 +2,8 @@
 //! or start a recurring monitoring job from the Performance page.
 use super::{DrawerRows, Frame, qa_button, qa_caption, qa_id};
 use crate::odin_sway::color::{self, Report};
-use crate::odin_sway::feedback::{self, OutputSummary, Request, View};
+use crate::bigpicture::color_pass::scoped_color_feedback_for_wake;
+use crate::odin_sway::feedback::{OutputSummary, Request, View};
 use i18n::t;
 use tokio::{sync::oneshot, task::JoinHandle};
 use ui::icons;
@@ -165,12 +166,7 @@ impl Panel {
         let wake = crate::odin_resume::recovery::global_wake_epoch();
         let _ = self.sync_wake_epoch(wake);
         if !frame.app.demo {
-            let sampled = feedback::live_display_feedback(wake).hdr;
-            let sampled = if crate::odin_resume::recovery::global_wake_epoch() == wake {
-                sampled
-            } else {
-                None
-            };
+            let sampled = scoped_color_feedback_for_wake(wake).and_then(|receipt| receipt.hdr);
             rows.note(&current_hdr_label(sampled));
         }
         if let Some((rx, _)) = self.pending.as_mut() {

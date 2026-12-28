@@ -416,23 +416,31 @@ fn paint_focused_card_shadow(p: &Painter, card: Rect, unit: f32) {
 pub(crate) fn paint_recent_card_art(
     p: &Painter, shown: Rect, texture: TextureId, [w, h]: [usize; 2], focused: bool,
 ) {
-    if focused && shown.is_finite() && shown.is_positive() {
+    // A newer focused paint supersedes the old receipt, even when the
+    // candidate is missing or fully clipped. Ordinary neighbor paints must
+    // not retire the focused card that already painted this pass.
+    let id = focused_art_backdrop_id(p);
+    if focused {
+        p.ctx().data_mut(|d| { d.remove::<FocusedArtBackdrop>(id); });
+    }
+    let sized = egui::load::SizedTexture::new(texture, vec2(w as f32, h as f32));
+    let Some(uv) = super::library_material_paint::portrait_uv(shown, sized.size) else { return; };
+    let Some(promoted) = super::library_material_paint::visible_portrait_raster(
+        p, shown, p.pixels_per_point(), focused,
+    ) else { return; };
+    if focused {
         // BasicUI `.Focusable:focus` elevation: `box-shadow: 0 16px 24px 0 rgba(0,0,0,.5)`
         // painted beneath the focused portrait and above its ambient glow.
-        let promoted = super::library_material_paint::focused_compositor_rect(shown, p.pixels_per_point());
         let unit = (promoted.width() / 181.0).clamp(0.25, 4.0);
         paint_focused_card_shadow(p, promoted, unit);
     }
-    let sized = egui::load::SizedTexture::new(texture, vec2(w as f32, h as f32));
     if super::library_material_paint::paint_portrait(p, shown, sized, p.pixels_per_point(), focused)
         && focused
         && p.opacity() >= 0.999
     {
-        let promoted = super::library_material_paint::focused_compositor_rect(shown, p.pixels_per_point());
         let pass = p.ctx().cumulative_pass_nr();
-        let id = focused_art_backdrop_id(p);
         p.ctx().data_mut(|d| {
-            d.insert_temp(id, FocusedArtBackdrop { pass, card: promoted, texture });
+            d.insert_temp(id, FocusedArtBackdrop { pass, card: promoted, clip: p.clip_rect(), texture, uv });
         });
     }
 }
@@ -441,7 +449,9 @@ pub(crate) fn paint_recent_card_art(
 struct FocusedArtBackdrop {
     pass: u64,
     card: Rect,
+    clip: Rect,
     texture: TextureId,
+    uv: Rect,
 }
 
 fn focused_art_backdrop_id(p: &Painter) -> egui::Id {
@@ -450,7 +460,7 @@ fn focused_art_backdrop_id(p: &Painter) -> egui::Id {
 
 /// Real CSS `backdrop-filter: blur(100px)` approximation for the focused badge
 /// pill using only the card's own painted artwork texture from the same pass.
-fn paint_pill_backdrop_blur(p: &Painter, shell: Rect, card: Rect, texture: TextureId) {
+fn paint_pill_backdrop_blur(p: &Painter, shell: Rect, card: Rect, texture: TextureId, crop: Rect) {
     let dpr = p.pixels_per_point();
     let shrink = if dpr.is_finite() && dpr > 0.0 { 0.35 / dpr } else { 0.0 };
     let pill = shell.shrink(shrink);
@@ -498,6 +508,9 @@ fn paint_pill_backdrop_blur(p: &Painter, shell: Rect, card: Rect, texture: Textu
     let n = ring.len() as u32;
     let center = pill.center();
     for (uv, w) in taps {
+        // CSS samples the painted portrait, not the source texture's cropped
+        // margins. Both art and blur use the same original UV rectangle.
+        let uv = pos2(crop.left() + uv.x * crop.width(), crop.top() + uv.y * crop.height());
         cum_w += w;
         let alpha = ((w / cum_w) * 255.0).round().clamp(1.0, 255.0) as u8;
         let pre = (236.0 * f32::from(alpha) / 255.0).round().clamp(0.0, f32::from(alpha)) as u8;
@@ -536,7 +549,10 @@ fn paint_recent_focus_rim(p: &Painter, shown: Rect, unit: f32, ring: SteamFocusR
     };
     let offset = snap_outline(2.0 * unit);
     let width = snap_outline(ring.outline_width_px * unit);
-    if dpr.is_finite() && (dpr - 1.0).abs() > 0.01 {
+    let fractional = dpr.is_finite() && dpr > 0.0 && (dpr - 1.0).abs() > 0.01;
+    let fringe = if fractional { 0.60 / dpr } else { 0.0 };
+    if !shown.expand(offset + width + fringe).intersect(p.clip_rect()).is_positive() { return; }
+    if fractional {
         // Direct float mesh avoids `rect_stroke`'s integer pixel-center snapping
         // at fractional DPR. Symmetric ±0.6px bilinear AA ramps centered on the
         // inner/outer edges conserve exact `width` integrated opacity with zero
@@ -1249,14 +1265,27 @@ pub(crate) fn paint_live_card_decorations(
         steam_os_compatible: decor.badges.steam_os_compatible || deck_status.is_some(),
         ..decor.badges
     };
-    if decor.focused && let Some((shell, controller, steam_os)) = layout.focused_layout(card, unit) {
+    // Consume the exact visible art once, regardless of whether this card
+    // has compatibility badges. Mere overlap with another scrolled card's
+    // shell must never authorize sampling that card's texture.
+    let backdrop = if decor.focused {
         let pass = p.ctx().cumulative_pass_nr();
-        let backdrop = p.ctx().data(|d| {
-            d.get_temp::<FocusedArtBackdrop>(focused_art_backdrop_id(p))
-                .filter(|b| b.pass == pass && b.card.expand(2.0).intersects(shell))
-        });
+        p.ctx().data_mut(|d| d.remove_temp::<FocusedArtBackdrop>(focused_art_backdrop_id(p)))
+            .filter(|b| b.pass == pass && b.card == card && b.clip == p.clip_rect() && p.opacity() >= 0.999)
+    } else { None };
+    let badge_clip = card.intersect(p.clip_rect());
+    let badge_painter = p.with_clip_rect(badge_clip);
+    let badge_unit = bounded_badge_unit(card, unit,
+        decor.focused && (layout.controller_full || layout.steam_os_compatible),
+        layout.group_count.is_some_and(|n| n >= 2));
+    if decor.focused && badge_clip.is_positive()
+        && let Some((shell, controller, steam_os)) = layout.focused_layout(card, badge_unit)
+        && shell.intersect(badge_clip).is_positive()
+    {
+        let p = &badge_painter;
+        let unit = badge_unit;
         if let Some(backdrop) = backdrop {
-            paint_pill_backdrop_blur(p, shell, backdrop.card, backdrop.texture);
+            paint_pill_backdrop_blur(p, shell, backdrop.card, backdrop.texture, backdrop.uv);
         }
         let dpr = p.pixels_per_point();
         let radius = (shell.height() / 2.).round() as u8;
@@ -1308,12 +1337,24 @@ pub(crate) fn paint_live_card_decorations(
             }
         }
     }
-    if let Some(count) = decor.badges.group_count.filter(|count| *count >= 2) {
-        paint_corner_count(p, card, unit, count);
+    if badge_clip.is_positive() && let Some(count) = decor.badges.group_count.filter(|count| *count >= 2) {
+        paint_corner_count(&badge_painter, card, badge_unit, count);
     }
     if decor.reserve_date_strip || decor.date.is_some() {
         paint_recent_date_strip(p, card, decor.focused, unit, decor.date);
     }
+}
+
+// Keep genuine status material on its own portrait, even in the compact
+// fallback gallery. Preserve measured CSS dimensions at ordinary sizes.
+fn bounded_badge_unit(card: Rect, unit: f32, compatibility: bool, group: bool) -> f32 {
+    let width = match (compatibility, group) {
+        (true, true) => 90.0,
+        (true, false) => 58.0,
+        (false, true) => 31.5,
+        (false, false) => return unit,
+    };
+    unit.min(card.width() / width).min(card.height() / 35.0)
 }
 
 fn paint_corner_count(
@@ -1726,6 +1767,64 @@ mod tests {
         for label in ["\u{517c}\u{5bb9} STEAMOS", "\u{6240}\u{6709}\u{6e38}\u{620f}", "\u{5df2}\u{5b89}\u{88c5}",
             "\u{6536}\u{85cf}", "\u{5408}\u{96c6}", "\u{975e} STEAM", "\u{539f}\u{58f0}\u{97f3}\u{8f68}"] {
             assert!(texts.iter().any(|(text,_)|text==label), "missing full label {label}");
+        }
+    }
+
+    #[test]
+    fn w45_compact_badges_stay_in_own_card_and_do_not_overlap_at_native_scales() {
+        let both = RecentBadgeState { controller_full: true, steam_os_compatible: true, group_count: Some(3) };
+        for unit in [1.0_f32, 1.25, 1.42, 1.5] {
+            for width in [181.0, 68.0, 48.0] {
+                let card = Rect::from_min_size(pos2(4.0, 8.0), vec2(width * unit, width * 1.5 * unit));
+                let s = bounded_badge_unit(card, unit, true, true);
+                let (shell, controller, steam_os) = both.focused_layout(card, s).unwrap();
+                assert!(card.expand(0.001).contains_rect(shell));
+                assert!(shell.expand(0.001).contains_rect(controller.unwrap()));
+                assert!(shell.expand(0.001).contains_rect(steam_os.unwrap()));
+                let group_right = card.left() + (4.0 + 2.0 * 11.75) * s;
+                assert!(group_right < shell.left());
+                if width == 181.0 { assert_eq!(s, unit); }
+            }
+        }
+    }
+
+    #[test]
+    fn w45_focus_badge_backdrop_is_exact_once_and_uses_painted_uv() {
+        use egui::Shape;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 460.0));
+        let card = Rect::from_min_size(pos2(40.0, 60.0), vec2(181.0, 271.5));
+        let texture = TextureId::User(452);
+        let decor = || RecentCardDecor { focused: true, rim: None,
+            badges: RecentBadgeState { controller_full: true, steam_os_compatible: true, group_count: None },
+            date: None, reserve_date_strip: false };
+        for dpr in [1.0_f32, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+            let mut out = ctx.run_ui(input, |ui| {
+                let p = ui.painter();
+                // Same-pass shell intersects the old card, but belongs to a different rect.
+                paint_recent_card_art(p, card, texture, [600, 450], true);
+                paint_recent_card_decorations(p, card.translate(vec2(-5.0, 0.0)), 1.0, decor());
+                assert!(p.ctx().data(|d| d.get_temp::<FocusedArtBackdrop>(focused_art_backdrop_id(p))).is_none());
+                // Valid exact same-card paint permits one blur, not another later reuse.
+                paint_recent_card_art(p, card, texture, [600, 450], true);
+                paint_recent_card_decorations(p, card, 1.0, decor());
+                paint_recent_card_decorations(p, card, 1.0, decor());
+                // Invalid next focused candidate retires any older receipt.
+                paint_recent_card_art(p, card, texture, [600, 450], true);
+                paint_recent_card_art(p, card, TextureId::User(453), [0, 450], true);
+                paint_recent_card_decorations(p, card, 1.0, decor());
+            });
+            out.textures_delta.clear();
+            let art: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                Shape::Mesh(m) if m.texture_id == texture => Some(m), _ => None,
+            }).collect();
+            assert_eq!(art.len(), 4, "three portraits plus exactly one admitted backdrop");
+            let crop = super::super::library_material_paint::portrait_uv(card, vec2(600.0, 450.0)).unwrap();
+            assert!(art[2].vertices.len() > art[1].vertices.len());
+            assert!(art[2].vertices.iter().all(|v| crop.expand(0.0001).contains(v.uv)));
+            assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Mesh(m) if m.texture_id == TextureId::User(453))));
         }
     }
 

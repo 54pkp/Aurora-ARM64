@@ -10,6 +10,7 @@ use model::{AppId, Family, FamilyPlayingMember, FamilyRole, FamilyRunningApp, Fa
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 // Local-only revision for exact AppID reports. It is not persisted or sent.
 static NEXT_RUNNING_REPORT: AtomicU64 = AtomicU64::new(1);
@@ -170,6 +171,35 @@ fn known_family_play_block(state: &State, app_id: AppId) -> Option<&'static str>
     unresolved.then_some("Game is unavailable")
 }
 
+// Like the Family settings catalogue, a displayed observation is bounded.
+// This clock is for presentation only. Expiry neither proves idle nor retires
+// the actor's negative launch evidence.
+const COPY_DISPLAY_AGE: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RunningReportStamp {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+impl RunningReportStamp {
+    fn now() -> Self {
+        Self { monotonic: Instant::now(), wall: SystemTime::now() }
+    }
+
+    fn display_remaining(self, now: Self) -> Option<Duration> {
+        let age = now.monotonic.checked_duration_since(self.monotonic)?
+            .max(now.wall.duration_since(self.wall).ok()?);
+        COPY_DISPLAY_AGE.checked_sub(age).filter(|left| !left.is_zero())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RunningReportWitness {
+    revision: u64,
+    received: RunningReportStamp,
+}
+
 /// Connection-scoped snapshot of currently running apps inside one Steam Family.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningSnapshot {
@@ -179,7 +209,7 @@ pub struct RunningSnapshot {
     connection: Generation,
     // Per-app identity distinguishes a fresh report from identical values
     // that return after a contradictory row or retired catalogue.
-    revisions: BTreeMap<AppId, u64>,
+    witnesses: BTreeMap<AppId, RunningReportWitness>,
 }
 
 impl RunningSnapshot {
@@ -556,7 +586,8 @@ impl IndexedCopy {
 pub struct TrustedCopyIndex {
     scope: FamilyGuardScope,
     revision: std::sync::Arc<()>,
-    members: BTreeMap<SteamId, FamilyRole>,
+    // A same-ID, same-role rejoin is a different membership incarnation.
+    members: BTreeMap<SteamId, (FamilyRole, u64)>,
     apps: BTreeMap<AppId, IndexedCopy>,
     // Negative-only provenance: a reported or retired app is not a never-seen row.
     missing_fenced: BTreeSet<AppId>,
@@ -566,7 +597,8 @@ impl TrustedCopyIndex {
     fn from_state(state: &State) -> Option<Self> {
         let (me, group) = verified_family(state)?;
         let scope = family_guard_scope(state)?;
-        let members: BTreeMap<_, _> = group.members.iter().map(|m| (m.steam_id, m.role)).collect();
+        let members: BTreeMap<_, _> = group.members.iter()
+            .map(|m| (m.steam_id, (m.role, m.joined))).collect();
         let mut preferred = BTreeMap::new();
         for &(id, lender) in &group.preferred {
             preferred.entry(id).and_modify(|v| *v = None).or_insert(Some(lender));
@@ -649,7 +681,7 @@ pub fn refresh_trusted_copies(state: &mut State) {
                                 prior == next || prior.same_personal_occupancy(next))
                         });
                         let apps = &running.apps;
-                        running.revisions.retain(|id, _| apps.contains_key(id));
+                        running.witnesses.retain(|id, _| apps.contains_key(id));
                     }
                 }
             } else {
@@ -679,7 +711,8 @@ fn current_index(state: &State) -> Option<&TrustedCopyIndex> {
     let (me, group) = verified_family(state)?;
     if me != index.scope.steam_id || group.id != index.scope.family_id
         || group.members.len() != index.members.len()
-        || !group.members.iter().all(|member| index.members.get(&member.steam_id) == Some(&member.role))
+        || !group.members.iter().all(|member|
+            index.members.get(&member.steam_id) == Some(&(member.role, member.joined)))
     {
         return None;
     }
@@ -698,6 +731,16 @@ fn authority_revision(state: &State) -> Option<Generation> {
 /// omitted app (including an entirely empty notification) never means idle.
 /// Inconsistent rows retire the affected app's observation only.
 pub fn apply_running_report(state: &mut State, steam_id: SteamId, family_id: u64, apps: &[FamilyRunningApp]) {
+    apply_running_report_at(state, steam_id, family_id, apps, RunningReportStamp::now());
+}
+
+fn apply_running_report_at(
+    state: &mut State,
+    steam_id: SteamId,
+    family_id: u64,
+    apps: &[FamilyRunningApp],
+    stamp: RunningReportStamp,
+) {
     if viewer(state) != Some(steam_id) || !state.online() || family_id == 0 {
         return;
     }
@@ -747,7 +790,7 @@ pub fn apply_running_report(state: &mut State, steam_id: SteamId, family_id: u64
             apps: BTreeMap::new(),
             steam_id,
             connection,
-            revisions: BTreeMap::new(),
+            witnesses: BTreeMap::new(),
         });
     }
     let Some(snapshot) = state.family_running.as_mut() else { return };
@@ -757,14 +800,22 @@ pub fn apply_running_report(state: &mut State, steam_id: SteamId, family_id: u64
         // must never make them look like an omitted AppID.
         index.missing_fenced.insert(id);
         match value {
-            Some(members) if snapshot.apps.get(&id) != Some(&members) => {
-                snapshot.revisions.insert(id, NEXT_RUNNING_REPORT.fetch_add(1, Ordering::Relaxed));
-                snapshot.apps.insert(id, members);
+            Some(members) => {
+                // An equivalent fresh row renews the readout without disturbing
+                // an armed review. If it went stale, an equal row is new evidence
+                // and may not resurrect the old review across that gap.
+                let revision = snapshot.witnesses.get(&id)
+                    .filter(|prior| snapshot.apps.get(&id) == Some(&members)
+                        && prior.received.display_remaining(stamp).is_some())
+                    .map_or_else(|| NEXT_RUNNING_REPORT.fetch_add(1, Ordering::Relaxed), |prior| prior.revision);
+                snapshot.witnesses.insert(id, RunningReportWitness { revision, received: stamp });
+                if snapshot.apps.get(&id) != Some(&members) {
+                    snapshot.apps.insert(id, members);
+                }
             }
-            Some(_) => {} // Repeated equivalent reports don't invalidate reviews.
             None => {
                 snapshot.apps.remove(&id);
-                snapshot.revisions.remove(&id);
+                snapshot.witnesses.remove(&id);
             }
         }
     }
@@ -844,11 +895,21 @@ impl CopyOccupancy {
         self.sessions.len()
     }
 
+    /// The other member bound to this exact copy by the current report.
+    /// A full pool can prove occupation without proving which member uses
+    /// each copy; unassigned (owner zero) rows never supply attribution.
+    pub fn reported_holder(&self, owner: SteamId) -> Option<SteamId> {
+        if self.owners.binary_search(&owner).is_err() {
+            return None;
+        }
+        self.sessions.iter().find(|session| session.owner == owner).map(|session| session.member)
+    }
+
     pub fn copy_use(&self, owner: SteamId) -> CopyUse {
         if self.owners.binary_search(&owner).is_err() {
             CopyUse::Unknown
         } else if self.sessions.len() == self.owners.len()
-            || self.sessions.iter().any(|session| session.owner == owner)
+            || self.reported_holder(owner).is_some()
         {
             CopyUse::InUse
         } else if self.sessions.iter().any(|session| session.owner == 0) {
@@ -864,21 +925,33 @@ fn app_running_report<'a>(
     state: &'a State,
     index: &TrustedCopyIndex,
     app_id: AppId,
-) -> Option<(&'a [FamilyPlayingMember], u64)> {
+) -> Option<(&'a [FamilyPlayingMember], &'a RunningReportWitness)> {
     let running = current_running(state, index)?;
-    Some((running.apps.get(&app_id)?.as_slice(), *running.revisions.get(&app_id)?))
+    Some((running.apps.get(&app_id)?.as_slice(), running.witnesses.get(&app_id)?))
 }
 
-/// Project read-only occupancy from the same live report as the launch blocker.
+/// Project a recent read-only observation, not permission to launch or borrow.
 pub fn copy_occupancy(state: &State, app_id: AppId) -> Option<CopyOccupancy> {
+    copy_occupancy_with_lifetime(state, app_id).map(|(report, _)| report)
+}
+
+/// A UI can repaint at expiry even if no more input or report arrives.
+pub fn copy_occupancy_with_lifetime(state: &State, app_id: AppId) -> Option<(CopyOccupancy, Duration)> {
+    copy_occupancy_at(state, app_id, RunningReportStamp::now())
+}
+
+fn copy_occupancy_at(
+    state: &State, app_id: AppId, now: RunningReportStamp,
+) -> Option<(CopyOccupancy, Duration)> {
     let index = current_index(state)?;
     let copy = index.apps.get(&app_id).filter(|copy| !copy.excluded)?;
-    let (sessions, revision) = app_running_report(state, index, app_id)?;
-    Some(CopyOccupancy {
-        revision,
+    let (sessions, witness) = app_running_report(state, index, app_id)?;
+    let remaining = witness.received.display_remaining(now)?;
+    Some((CopyOccupancy {
+        revision: witness.revision,
         owners: copy.owners.clone(),
         sessions: sessions.to_vec(),
-    })
+    }, remaining))
 }
 
 /// Inspect borrowed-library ownership and live copy availability for `app_id`.
@@ -1001,6 +1074,7 @@ pub fn state_fingerprint(state: &State) -> u64 {
         for member in &group.members {
             member.steam_id.hash(&mut h);
             std::mem::discriminant(&member.role).hash(&mut h);
+            member.joined.hash(&mut h);
         }
         for app in &group.shared {
             app.app_id.hash(&mut h);
@@ -1020,7 +1094,7 @@ pub fn state_fingerprint(state: &State) -> u64 {
             for (app_id, members) in &running.apps {
                 app_id.hash(&mut h);
                 members.hash(&mut h);
-                running.revisions.get(app_id).hash(&mut h);
+                running.witnesses.get(app_id).map(|witness| witness.revision).hash(&mut h);
             }
         } else {
             false.hash(&mut h);
@@ -1954,6 +2028,75 @@ mod tests {
         s.apply(&Event::LoggedIn { steam_id: 7, account: "same-owner, new session".into() });
         s.apply(&Event::Family { steam_id: 7, result: Ok(make(9)) });
         assert_eq!(inspect(&s, 800).availability, Availability::Unknown);
+    }
+
+    #[test]
+    fn w45_copy_display_expires_by_either_clock_without_releasing_launch_evidence() {
+        let app = 810;
+        let mut state = logged_in_state(7, make_family(42, &[7, 8, 9, 10, 11],
+            vec![SharedApp { app_id: app, owners: vec![8, 9, 10], ..Default::default() }],
+            vec![(app, 8)]));
+        let report = FamilyRunningApp { app_id: app, playing_members: vec![
+            FamilyPlayingMember { member: 11, owner: 8 },
+        ] };
+        let start = RunningReportStamp::now();
+        let advance = |at: RunningReportStamp, d: Duration| RunningReportStamp {
+            monotonic: at.monotonic + d, wall: at.wall + d,
+        };
+        apply_running_report_at(&mut state, 7, 42, std::slice::from_ref(&report), start);
+        let (first, left) = copy_occupancy_at(&state, app, start).unwrap();
+        assert_eq!(left, COPY_DISPLAY_AGE);
+        assert_eq!(first.reported_holder(8), Some(11));
+        assert_eq!(first.reported_holder(9), None);
+        assert_eq!(first.copy_use(9), CopyUse::NotInUseByOther);
+
+        let midway = advance(start, Duration::from_secs(60));
+        apply_running_report_at(&mut state, 7, 42, std::slice::from_ref(&report), midway);
+        assert_eq!(copy_occupancy_at(&state, app, midway), Some((first.clone(), COPY_DISPLAY_AGE)));
+        let expired = advance(midway, COPY_DISPLAY_AGE);
+        assert!(copy_occupancy_at(&state, app, expired).is_none());
+        assert!(copy_occupancy_at(&state, app, RunningReportStamp { monotonic: midway.monotonic, ..expired }).is_none());
+        assert!(copy_occupancy_at(&state, app, RunningReportStamp { wall: midway.wall, ..expired }).is_none());
+        assert!(copy_occupancy_at(&state, app, start).is_none(), "clock rewind is not fresh evidence");
+        assert_eq!(known_family_play_block(&state, app), Some("Preferred copy in use"));
+
+        // An omitted or cross-viewer reply cannot refresh this exact app.
+        apply_running_report_at(&mut state, 7, 42, &[], expired);
+        apply_running_report_at(&mut state, 8, 42, std::slice::from_ref(&report), expired);
+        assert!(copy_occupancy_at(&state, app, expired).is_none());
+
+        // Same values after an expiry start a different display witness, so a
+        // hidden review cannot become current without painting the new report.
+        apply_running_report_at(&mut state, 7, 42, &[report], expired);
+        assert_ne!(copy_occupancy_at(&state, app, expired).unwrap().0, first);
+    }
+
+    #[test]
+    fn w45_same_member_rejoin_retires_the_old_report_even_with_identical_owners() {
+        let app = 811;
+        let mut status = make_family(42, &[7, 8, 9], vec![
+            SharedApp { app_id: app, owners: vec![8, 9], ..Default::default() },
+        ], vec![(app, 8)]);
+        let mut state = logged_in_state(7, status.clone());
+        let report = FamilyRunningApp { app_id: app, playing_members: vec![
+            FamilyPlayingMember { member: 9, owner: 8 },
+        ] };
+        let now = RunningReportStamp::now();
+        apply_running_report_at(&mut state, 7, 42, std::slice::from_ref(&report), now);
+        assert_eq!(known_family_play_block(&state, app), Some("Preferred copy in use"));
+        let old = copy_occupancy_at(&state, app, now).unwrap().0;
+        let prior = ScopedValue::new(&state, "prior").unwrap();
+
+        // Same family, member IDs, roles, and copy owners. A changed join date
+        // still retires the old occupancy and the corresponding scope witness.
+        status.family.as_mut().unwrap().members[2].joined = 10;
+        state.apply(&Event::Family { steam_id: 7, result: Ok(status) });
+        assert!(prior.get(&state).is_none());
+        assert!(copy_occupancy_at(&state, app, now).is_none());
+        assert_eq!(inspect(&state, app).availability, Availability::Unknown);
+        assert_eq!(known_family_play_block(&state, app), Some("Game is unavailable"));
+        apply_running_report_at(&mut state, 7, 42, &[report], now);
+        assert_ne!(copy_occupancy_at(&state, app, now).unwrap().0, old);
     }
 
     #[test]

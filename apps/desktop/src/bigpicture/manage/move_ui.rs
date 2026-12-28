@@ -710,6 +710,7 @@ pub(super) fn open_stop_review(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppI
         opened_frame: visit.frame,
     }));
     super::enter_move_cancel(bp, keep);
+    bp.manage.review_text_offset = 0.0;
     ui.ctx().request_repaint();
     true
 }
@@ -773,32 +774,43 @@ fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, m
     }
     let gap = 8.0 * s;
     let text_h = rows.iter().map(|(galley, _)| galley.size().y).sum::<f32>() + gap;
-    let wanted = [paint::pill_width(ui, true, keep, s), paint::pill_width(ui, true, stop, s)];
+    let wanted = [
+        move_footer_label_width(ui, icons::X, keep, s),
+        move_footer_label_width(ui, icons::DRIVES, stop, s),
+    ];
     let (card, body, [keep_rect, stop_rect]) = move_confirm_modal_layout(viewport, s, wanted, text_h);
-    let chrome = zoo::paint_d01_modal_shell(ui, viewport, card, 1.0, s, !fresh);
-    let painter = ui.painter().with_clip_rect(body);
-    let mut y = body.top();
-    for (galley, color) in rows {
-        let h = galley.size().y;
-        painter.galley(pos2(body.left(), y), galley, color);
-        y += h + gap;
+    let stop_visible = move_footer_label_visible(ui, stop_rect, card, icons::DRIVES, stop, s);
+    let current = ctx.current_pass_index() == 0 && !ctx.will_discard();
+    if current && !stop_visible && bp.focus.current == Some(stop_id) {
+        super::enter_move_cancel(bp, keep_id);
     }
+    let chrome = zoo::paint_d01_modal_shell(ui, viewport, card, 1.0, s, !fresh && current);
+    let scrolling = paint_move_review_body(
+        ui, body, keep_id.with("body"), rows, text_h, gap, f.stick_scroll,
+        !fresh && current, fresh, &mut bp.manage.review_text_offset,
+    );
 
-    let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(viewport));
-    if fresh || ctx.current_pass_index() != 0 { buttons.disable(); }
-    let back = zoo::zoo_focus_button(
-        &buttons, &mut bp.focus, keep_id, keep_rect, viewport,
+    let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(card));
+    if fresh || !current || scrolling { buttons.disable(); }
+    let back = move_footer_target_visible(keep_rect, card).then(|| zoo::zoo_focus_button(
+        &buttons, &mut bp.focus, keep_id, keep_rect, card,
         Some(icons::X), keep, zoo::ZooButtonState::Idle, false, true, s,
-    );
-    let confirm = zoo::zoo_focus_button(
-        &buttons, &mut bp.focus, stop_id, stop_rect, viewport,
+    ));
+    let confirm = stop_visible.then(|| zoo::zoo_focus_button(
+        &buttons, &mut bp.focus, stop_id, stop_rect, card,
         Some(icons::DRIVES), stop, zoo::ZooButtonState::Idle, false, true, s,
-    );
-    if !fresh && ctx.current_pass_index() == 0 && (chrome.dismissed_outside || back.activated) {
+    ));
+    if !current || ctx.will_discard() {
+        review.visit = visit;
+        bp.manage.review = Some(Review::Stop(review));
+        return f.view.height();
+    }
+    if !fresh && !scrolling
+        && (chrome.dismissed_outside || back.is_some_and(|hit| hit.activated)) {
         close_stop_review(bp, &review.ticket);
         ctx.request_repaint();
-    } else if ctx.current_pass_index() == 0 && confirm.response.is_some()
-        && observed.is_some_and(|phase| stop_confirmed(confirm.activated, bp.focus.moved, visit.frame, review.opened_frame, review.phase, phase))
+    } else if !scrolling && confirm.is_some_and(|hit| hit.response.is_some()
+        && observed.is_some_and(|phase| stop_confirmed(hit.activated, bp.focus.moved, visit.frame, review.opened_frame, review.phase, phase)))
     {
         send_stop_once(&ctx, &review.ticket, review.phase, || {
             let send = || f.app.client.send(Command::CancelMoveScoped { ticket: review.ticket.clone() });
@@ -1263,10 +1275,78 @@ struct ReadyTarget<T> {
     contact: Option<super::super::RecordingContactDown>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TargetListStamp {
+    displayed: Vec<PathBuf>,
+    scanned: Vec<PathBuf>,
+}
 struct TargetReadiness<T = Selection> {
     copy: ReviewedCopy,
     visit: Visit,
+    list: TargetListStamp,
     ready: Vec<ReadyTarget<T>>,
+}
+fn readiness_for_list<'a, T>(old: Option<&'a TargetReadiness<T>>,
+    list: &TargetListStamp) -> Option<&'a TargetReadiness<T>> {
+    old.filter(|old| &old.list == list)
+}
+
+// Keep the original single-row style when it fits. A long, disambiguated
+// destination and its actual short reason need separate measured lines;
+// using a taller hit rectangle alone would still elide both in zoo_action_row.
+fn move_row_needs_stack(width: f32, s: f32, label_width: f32, status_width: f32) -> bool {
+    use super::super::steam_ui::modals::zoo;
+    let inner = (width - 2.0 * zoo::CONTEXT_MENU_PAD_CSS * s).max(1.0);
+    let gap = if status_width > 0.0 { 12.0*s } else { 0.0 };
+    status_width > inner * 0.42 || label_width + status_width + 28.0*s + gap > inner
+}
+fn move_row_galley(p: &egui::Painter, text: &str, font: egui::FontId,
+    width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font,
+        egui::Color32::PLACEHOLDER, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    p.layout_job(job)
+}
+#[allow(clippy::too_many_arguments)]
+fn draw_move_target_row(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, id: Id,
+    left: f32, y: f32, width: f32, min_h: f32, label: &str, status: &str)
+    -> (super::super::focus::Hit, Rect)
+{
+    use super::super::steam_skin::SpPalette;
+    use super::super::steam_ui::modals::zoo;
+    let s = f.s;
+    let label_font = w::font_medium(16.0*s);
+    let status_font = w::font(15.0*s);
+    let painter = ui.painter();
+    let label_width = painter.layout_no_wrap(label.to_owned(), label_font.clone(),
+        egui::Color32::PLACEHOLDER).size().x;
+    let status_width = painter.layout_no_wrap(status.to_owned(), status_font.clone(),
+        egui::Color32::PLACEHOLDER).size().x;
+    if !f.is_steam_skin() || !move_row_needs_stack(width, s, label_width, status_width) {
+        let rect = Rect::from_min_size(pos2(left,y),vec2(width,min_h));
+        return (super::steam_or_aurora_row(bp, ui, f, id, rect, icons::DRIVES,
+            label, status, false, false), rect);
+    }
+    let text_left = zoo::CONTEXT_MENU_PAD_CSS*s + 28.0*s;
+    let text_width = (width - text_left - zoo::CONTEXT_MENU_PAD_CSS*s).max(1.0);
+    let title = move_row_galley(painter, label, label_font, text_width);
+    let reason = move_row_galley(painter, status, status_font, text_width);
+    let pad_y = 8.0*s;
+    let gap = 4.0*s;
+    let content_h = title.size().y + gap + reason.size().y;
+    let rect = Rect::from_min_size(pos2(left,y),vec2(width,min_h.max(content_h+2.0*pad_y)));
+    // Same stable ID, original Steam card/icon/focus inversion, one hit
+    // covers the *whole* measured row, never a second overlapping control.
+    let hit = super::steam_or_aurora_row(bp, ui, f, id, rect, icons::DRIVES,
+        "", "", false, false);
+    let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(f.view).intersect(rect));
+    let ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
+    let sub = if hit.focused { SpPalette::FOCUS_INK } else { zoo::CONTEXT_MENU_IDLE_INK };
+    let top = rect.top() + (rect.height() - content_h)*0.5;
+    let reason_y = top + title.size().y + gap;
+    paint::line_galley(&p,pos2(rect.left()+text_left,top),egui::Align2::LEFT_TOP,label,title,ink);
+    paint::line_galley(&p,pos2(rect.left()+text_left,reason_y),egui::Align2::LEFT_TOP,status,reason,sub);
+    (hit, rect)
 }
 
 fn ready_key(ctx: &egui::Context) -> Id {
@@ -1396,10 +1476,9 @@ fn missing_source_row(
     let labels = move_drive_labels(paths.iter().map(PathBuf::as_path));
     let (h, gap) = move_row_metrics(f.is_steam_skin(), s);
     for (path, caption) in paths.iter().zip(labels) {
-        let rect = Rect::from_min_size(pos2(left, *y), vec2(width, h));
-        let _ = super::steam_or_aurora_row(bp, ui, f, Id::unique(("bp-manage-move", game, path)),
-            rect, icons::DRIVES, &t!("Move to {path}", path = caption),
-            t!("Original game library unavailable"), false, false);
+        let (_, rect) = draw_move_target_row(bp, ui, f, Id::unique(("bp-manage-move", game, path)),
+            left, *y, width, h, &t!("Move to {path}", path = caption),
+            t!("Original game library unavailable"));
         *y = rect.bottom() + gap;
     }
     // Readiness from before removal cannot authorize a row after remount.
@@ -1508,31 +1587,142 @@ fn move_confirm_modal_layout(view: Rect, s: f32, wanted: [f32; 2], text_h: f32) 
 
     let inset = (18.0 * s).min(view.width().min(view.height()) * 0.04);
     let room = view.shrink(inset);
-    let w = confirm_card_width(room, s).max(320.0 * s).min(room.width().max(1.0));
+    let w = confirm_card_width(room, s).max(320.0 * s).min(room.width());
     let pad = (24.0 * s).min(w * 0.08).min(room.height() * 0.08);
-    let inner_w = (w - 2.0 * pad).max(1.0);
+    let inner_w = w - 2.0 * pad;
     let gap = (12.0 * s).min(inner_w * 0.08).min(room.height() * 0.05);
-    let stack = wanted[0] + gap + wanted[1] > inner_w;
-    let btn_h = (zoo::BUTTON_HEIGHT_CSS * s)
-        .max(paint::MIN_HIT_TARGET_PX)
-        .min((room.height() * 0.24).max(paint::MIN_HIT_TARGET_PX.min(room.height().max(1.0))));
-    let actions_h = if stack { 2.0 * btn_h + gap } else { btn_h };
-    let card_h = (2.0 * pad + text_h + gap + actions_h).min(room.height().max(1.0));
+    let min = paint::MIN_HIT_TARGET_PX;
+    let half_w = (inner_w - gap) * 0.5;
+    // Each real equal-width button must fit, not just the sum of both labels.
+    let stack = half_w < min || wanted.iter().any(|width| *width > half_w);
+    let rows = if stack { 2.0 } else { 1.0 };
+    let between = if stack { gap } else { 0.0 };
+    let room_h = (room.height() - 2.0 * pad).max(0.0);
+    let body_min = text_h.min(24.0 * s);
+    let max_btn_h = (room_h - body_min - gap - between) / rows;
+    let pair = inner_w >= min && max_btn_h >= min;
+    let wrap_h = if stack && wanted.iter().any(|width| *width > inner_w) { 52.0 } else { zoo::BUTTON_HEIGHT_CSS };
+    let preferred = (wrap_h * s).max(min);
+    let cancel_only = !pair && inner_w >= min && room_h >= min;
+    let btn_h = if pair {
+        preferred.min(max_btn_h)
+    } else if cancel_only {
+        preferred.min(room_h)
+    } else {
+        0.0
+    };
+    let actions_h = if pair { rows * btn_h + between } else { btn_h };
+    let footer_gap = if actions_h > 0.0 { gap } else { 0.0 };
+    let card_h = (2.0 * pad + text_h + footer_gap + actions_h).min(room.height());
     let card = Rect::from_center_size(room.center(), vec2(w, card_h));
     let content = card.shrink(pad);
     let y = content.bottom() - actions_h;
-    let (cancel, confirm) = if stack {
-        let c = Rect::from_min_size(pos2(content.left(), y), vec2(inner_w, btn_h));
-        let ok = Rect::from_min_size(pos2(content.left(), c.bottom() + gap), vec2(inner_w, btn_h));
-        (c, ok)
-    } else {
-        let half_w = ((inner_w - gap) * 0.5).max(1.0);
+    let (cancel, confirm) = if pair && !stack {
         let c = Rect::from_min_size(pos2(content.left(), y), vec2(half_w, btn_h));
         let ok = Rect::from_min_size(pos2(c.right() + gap, y), vec2(half_w, btn_h));
         (c, ok)
+    } else if pair {
+        let c = Rect::from_min_size(pos2(content.left(), y), vec2(inner_w, btn_h));
+        let ok = Rect::from_min_size(pos2(content.left(), c.bottom() + gap), vec2(inner_w, btn_h));
+        (c, ok)
+    } else if cancel_only {
+        (Rect::from_min_size(pos2(content.left(), y), vec2(inner_w, btn_h)), Rect::NOTHING)
+    } else {
+        (Rect::NOTHING, Rect::NOTHING)
     };
-    let body = Rect::from_min_max(content.min, pos2(content.right(), (y - gap).max(content.top())));
+    let body = Rect::from_min_max(content.min, pos2(content.right(), (y - footer_gap).max(content.top())));
     (card, body, [cancel, confirm])
+}
+
+fn move_footer_target_visible(rect: Rect, clip: Rect) -> bool {
+    const EPS: f32 = 0.01;
+    let min = paint::MIN_HIT_TARGET_PX;
+    rect.width() + EPS >= min && rect.height() + EPS >= min && clip.contains_rect(rect)
+}
+
+fn move_footer_label_width(ui: &Ui, icon: &str, label: &str, s: f32) -> f32 {
+    use super::super::steam_ui::modals::zoo::BUTTON_PAD_X_CSS;
+    paint::text_width(ui.painter(), &format!("{icon}  {label}"), w::font(16.0 * s))
+        + 2.0 * BUTTON_PAD_X_CSS * s
+}
+
+fn move_footer_label_visible(ui: &Ui, rect: Rect, clip: Rect, icon: &str, label: &str, s: f32) -> bool {
+    use super::super::steam_ui::modals::zoo::{BUTTON_PAD_X_CSS, BUTTON_PAD_Y_CSS};
+
+    if !move_footer_target_visible(rect, clip) {
+        return false;
+    }
+    // Same text, font, padding and row cap as the shared Steam button painter.
+    let pad_x = (BUTTON_PAD_X_CSS * s).min(rect.width() * 0.25);
+    let pad_y = (BUTTON_PAD_Y_CSS * s).min(rect.height() * 0.25);
+    let line_h = 20.0 * s;
+    let text_w = (rect.width() - 2.0 * pad_x).max(1.0);
+    let mut job = egui::text::LayoutJob::default();
+    job.halign = egui::Align::Center;
+    job.append(&format!("{icon}  {label}"), 0.0, egui::TextFormat {
+        font_id: w::font(16.0 * s),
+        line_height: Some(line_h),
+        ..Default::default()
+    });
+    job.wrap.max_width = text_w;
+    job.wrap.overflow_character = Some('…');
+    job.wrap.max_rows = if rect.height() >= 52.0 * s {
+        ((rect.height() - 2.0 * pad_y) / line_h).floor().max(1.0) as usize
+    } else { 1 };
+    let galley = ui.painter().layout_job(job);
+    !galley.elided && galley.size().x <= text_w + 0.01 && galley.size().y <= rect.height()
+}
+
+fn move_review_offset(previous: f32, total_h: f32, visible_h: f32, delta: f32) -> f32 {
+    let previous = if previous.is_finite() { previous } else { 0.0 };
+    let delta = if delta.is_finite() { delta } else { 0.0 };
+    (previous + delta).clamp(0.0, (total_h - visible_h).max(0.0))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_move_review_body(
+    ui: &Ui,
+    body: Rect,
+    identity: Id,
+    rows: Vec<(std::sync::Arc<egui::Galley>, egui::Color32)>,
+    total_h: f32,
+    gap: f32,
+    pad_scroll: f32,
+    armed: bool,
+    fresh: bool,
+    offset: &mut f32,
+) -> bool {
+    let clip = body.intersect(ui.clip_rect());
+    if !clip.is_positive() { return false; }
+    let overflow = (total_h - body.height()).max(0.0);
+    let mut scrolling = false;
+    let mut delta = 0.0;
+    if overflow > 0.0 && armed {
+        let response = ui.interact(clip, identity, egui::Sense::drag());
+        let wheel = if response.hovered() {
+            ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
+        } else { 0.0 };
+        delta = pad_scroll - wheel - response.drag_delta().y;
+        scrolling = response.dragged() || response.drag_stopped() || delta.abs() > 0.01;
+    }
+    let position = move_review_offset(if fresh { 0.0 } else { *offset }, total_h, body.height(), delta);
+    if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+        *offset = position;
+    }
+    let p = ui.painter().with_clip_rect(clip);
+    let mut y = body.top() - position;
+    for (galley, ink) in rows {
+        let h = galley.size().y;
+        p.galley(pos2(body.left(), y), galley, ink);
+        y += h + gap;
+    }
+    if overflow > 0.0 {
+        let h = body.height() * body.height() / (body.height() + overflow);
+        let y = body.top() + position / overflow * (body.height() - h);
+        p.rect_filled(Rect::from_min_size(pos2(body.right() - 2.0, y), vec2(2.0, h)),
+            egui::CornerRadius::ZERO, super::super::steam_skin::SpPalette::GREYNEUTRAL_11);
+    }
+    scrolling
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1583,8 +1773,8 @@ fn render_d01_move_modal(
         t!("Confirm move")
     };
     let wanted = [
-        paint::pill_width(ui, true, t!("Cancel"), s),
-        paint::pill_width(ui, true, confirm_label, s),
+        move_footer_label_width(ui, icons::X, t!("Cancel"), s),
+        move_footer_label_width(ui, icons::DRIVES, confirm_label, s),
     ];
     let (_, measure, _) = move_confirm_modal_layout(view, s, wanted, view.height());
 
@@ -1623,68 +1813,60 @@ fn render_d01_move_modal(
     let (card, body, [cancel_rect, confirm_rect]) =
         move_confirm_modal_layout(view, s, wanted, total_h);
 
-    let chrome = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, !fresh);
-    let wheel = if ui.rect_contains_pointer(body) {
-        ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
-    } else {
-        0.0
-    };
-    let limit = (total_h - body.height()).max(0.0);
-    let offset = &mut bp.manage.review_text_offset;
-    let previous = if fresh { 0.0 } else { *offset };
-    *offset = (previous + f.stick_scroll - wheel).clamp(0.0, limit);
-    let p = ui.painter().with_clip_rect(body);
-    let mut by = body.top() - *offset;
-    for (galley, ink) in rows {
-        let h = galley.size().y;
-        p.galley(pos2(body.left(), by), galley, ink);
-        by += h + gap;
+    let current = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    let confirm_visible = move_footer_label_visible(ui, confirm_rect, card, icons::DRIVES, confirm_label, s);
+    if current && !confirm_visible && bp.focus.current == Some(confirm_id) {
+        super::enter_move_cancel(bp, cancel_id);
     }
+    let chrome = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, !fresh && current);
+    let scrolling = paint_move_review_body(
+        ui, body, cancel_id.with("body"), rows, total_h, gap, f.stick_scroll,
+        !fresh && current, fresh, &mut bp.manage.review_text_offset,
+    );
 
-    let mut buttons_ui = ui.new_child(egui::UiBuilder::new().max_rect(view));
-    if fresh {
-        buttons_ui.disable();
-    }
-    let cancel_hit = zoo::zoo_focus_button(
+    let mut buttons_ui = ui.new_child(egui::UiBuilder::new().max_rect(card));
+    if fresh || !current || scrolling { buttons_ui.disable(); }
+    let cancel_hit = move_footer_target_visible(cancel_rect, card).then(|| zoo::zoo_focus_button(
         &buttons_ui,
         &mut bp.focus,
         cancel_id,
         cancel_rect,
-        view,
+        card,
         Some(icons::X),
         t!("Cancel"),
         zoo::ZooButtonState::Idle,
         false,
         true,
         s,
-    );
+    ));
     let confirm_enabled = probe.is_some();
     let confirm_idle = if matches!(probe, Some(Ok(_))) {
         zoo::ZooButtonState::PrimaryBlue
     } else {
         zoo::ZooButtonState::Idle
     };
-    let confirm_hit = zoo::zoo_focus_button(
+    let confirm_hit = confirm_visible.then(|| zoo::zoo_focus_button(
         &buttons_ui,
         &mut bp.focus,
         confirm_id,
         confirm_rect,
-        view,
+        card,
         Some(icons::DRIVES),
         confirm_label,
         confirm_idle,
         false,
         confirm_enabled,
         s,
-    );
-    if ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard() {
+    ));
+    if !current || ui.ctx().will_discard() {
         bp.manage.review = Some(Review::Start(r));
         return;
     }
-    if !confirm_hit.focused || confirm_hit.response.is_none() {
+    if scrolling || !confirm_hit.as_ref().is_some_and(|hit| hit.focused && hit.response.is_some()) {
         r.confirming = None;
     }
-    let cancel = (!fresh && chrome.dismissed_outside) || (!fresh && !escaped && cancel_hit.activated);
+    let cancel = !fresh && !scrolling && (chrome.dismissed_outside
+        || (!escaped && cancel_hit.is_some_and(|hit| hit.activated)));
     let step = review_step(cancel, r.confirming, probe);
     let rejected = review_step_refusal(step);
     if step == ReviewStep::Cancel {
@@ -1701,8 +1883,9 @@ fn render_d01_move_modal(
         }
         if !fresh
             && !escaped
-            && confirm_hit.response.is_some() && ui.ctx().current_pass_index() == 0
-            && fresh_confirmation(confirm_hit.activated, bp.focus.moved, visit.frame, r.visit.frame)
+            && !scrolling
+            && confirm_hit.is_some_and(|hit| hit.response.is_some()
+                && fresh_confirmation(hit.activated, bp.focus.moved, visit.frame, r.visit.frame))
             && let Some(result) = probe
         {
             r.confirming = result.as_ref().ok().copied();
@@ -2085,8 +2268,19 @@ pub(super) fn show(
     let mut focused_note: Option<String> = None;
     let scope = TargetScope::new(bp, f, id, &g.library);
     let targets = move_targets(ui.ctx(), &scope, f, None);
+    let current_list = TargetListStamp { displayed: targets.clone(),
+        scanned: f.app.local.libraries.iter().cloned().collect() };
     let ready_id = ready_key(ui.ctx());
-    let old_ready = ui.ctx().data(|d| d.get_temp::<std::sync::Arc<TargetReadiness>>(ready_id));
+    let previous_ready = ui.ctx().data(|d| d.get_temp::<std::sync::Arc<TargetReadiness>>(ready_id));
+    // Keep retained/missing drive rows truthful, but no old contact or
+    // readiness survives a changed visible or actually scanned list.
+    let old_ready = readiness_for_list(previous_ready.as_deref(), &current_list);
+    let list_changed = previous_ready.is_some() && old_ready.is_none();
+    if list_changed {
+        bp.focus.take_press();
+        bp.focus.pause_frame();
+        ui.ctx().request_repaint();
+    }
     let failure_key = move_failure_key(ui.ctx());
     let failure = ui.ctx().data(|d| d.get_temp::<MoveFailure>(failure_key))
         .filter(|notice| notice.wake == visit.wake);
@@ -2163,20 +2357,9 @@ pub(super) fn show(
             bp.focus.by_pointer = false;
             bp.focus.pause_frame();
         }
-        let row_rect = Rect::from_min_size(pos2(left, *y), vec2(width, move_h));
-        let hit = super::steam_or_aurora_row(
-            bp,
-            ui,
-            f,
-            action_row,
-            row_rect,
-            icons::DRIVES,
-            &t!("Move to {path}", path = caption),
-            &status,
-            false,
-            false,
-        );
-        *y += move_h + move_gap;
+        let (hit, row_rect) = draw_move_target_row(bp, ui, f, action_row,
+            left, *y, width, move_h, &t!("Move to {path}", path = caption), &status);
+        *y = row_rect.bottom() + move_gap;
         if hit.focused {
             focused_note = library_content_note(&f.app.state, &f.app.local.installations, &dest, root);
         }
@@ -2195,8 +2378,11 @@ pub(super) fn show(
         }
         // A clipped row can hold controller focus for scroll reveal. It can't
         // open a review until this exact copy/mount has been fully shown.
-        let visible = hit.response.is_some() && ui.clip_rect().intersect(f.view).contains_rect(row_rect);
-        let input_allowed = !had_review && next.is_none() && bp.manage.review.is_none()
+        let row_clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
+        let visible = row_rect.is_finite() && row_rect.is_positive() && row_clip.is_finite()
+            && row_clip.contains_rect(row_rect) && hit.response.as_ref().is_some_and(|r|
+                r.enabled() && r.rect == row_rect && r.interact_rect == row_rect);
+        let input_allowed = !list_changed && !had_review && next.is_none() && bp.manage.review.is_none()
             && interactable && !ui.ctx().will_discard() && authenticated_move(f);
         let activated = target_interaction(hit.activated, visible, bp.focus.moved,
             ui.ctx().current_pass_index(), input_allowed);
@@ -2255,7 +2441,7 @@ pub(super) fn show(
     // volatile interaction evidence, not an authorization or worker receipt.
     if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
         ui.ctx().data_mut(|d| d.insert_temp(ready_id, std::sync::Arc::new(TargetReadiness {
-            copy, visit, ready,
+            copy, visit, list: current_list, ready,
         })));
     }
     if missing_destination {
@@ -2377,6 +2563,34 @@ fn ui_w09_move_missing_unselected_and_configured_paths_remain_stable() {
 
 #[cfg(test)]
 #[test]
+fn w44_move_long_destination_and_reason_measure_without_second_hit() {
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let p = ui.painter();
+        for scale in [1.0, 1.5] {
+            let width = 300.0;
+            let label = "Move to ExtremelyLongStorageVolumeNameWithoutWhitespace1234567890";
+            let status = "Not enough disk space on the destination";
+            let font = egui::FontId::proportional(16.0*scale);
+            let reason_font = egui::FontId::proportional(15.0*scale);
+            let label_w = p.layout_no_wrap(label.into(),font.clone(),egui::Color32::WHITE).size().x;
+            let status_w = p.layout_no_wrap(status.into(),reason_font.clone(),egui::Color32::WHITE).size().x;
+            assert!(move_row_needs_stack(width,scale,label_w,status_w));
+            assert!(!move_row_needs_stack(800.0,scale,90.0,80.0));
+            let text_width = width - (2.0*super::super::steam_ui::modals::zoo::CONTEXT_MENU_PAD_CSS+28.0)*scale;
+            let title = move_row_galley(p,label,font,text_width);
+            let reason = move_row_galley(p,status,reason_font,text_width);
+            assert!(title.rows.len() > 1);
+            assert!(title.size().x <= text_width+1.0 && reason.size().x <= text_width+1.0);
+            let content_h = title.size().y + 4.0*scale + reason.size().y + 16.0*scale;
+            let min_h = move_row_metrics(true,scale).0;
+            assert!(content_h > min_h);
+        }
+    });
+    out.textures_delta.clear();
+}
+#[cfg(test)]
+#[test]
 fn ui_w09_move_reconnected_target_requires_current_readiness_and_new_press() {
     let card = Path::new("card");
     let copy = w39_example_copy();
@@ -2389,11 +2603,21 @@ fn ui_w09_move_reconnected_target_requires_current_readiness_and_new_press() {
     };
     let (down, _) = super::super::recording_contact_edges(&[pointer(true)], rect, None, true);
     assert!(down.is_some());
-    let old = TargetReadiness { copy: copy.clone(), visit: before, ready: vec![
+    let list = TargetListStamp { displayed: vec![card.to_owned()], scanned: vec![card.to_owned()] };
+    let old = TargetReadiness { copy: copy.clone(), visit: before, list: list.clone(), ready: vec![
         ReadyTarget { destination: card.to_owned(), selection: 41u8, rect, fully_visible: true, contact: down },
     ] };
-    let same = continuous_target(Some(&old), &copy, after, card, &41);
+    let same = continuous_target(readiness_for_list(Some(&old), &list), &copy, after, card, &41);
     assert!(same.is_some());
+    let missing = TargetListStamp { scanned: vec![], ..list.clone() };
+    assert!(continuous_target(readiness_for_list(Some(&old), &missing), &copy, after, card, &41).is_none());
+    let added = TargetListStamp { displayed: vec![card.to_owned(), PathBuf::from("new")], ..list.clone() };
+    assert!(continuous_target(readiness_for_list(Some(&old), &added), &copy, after, card, &41).is_none());
+    let reordered = TargetListStamp { displayed: vec![PathBuf::from("new"), card.to_owned()], ..added.clone() };
+    let with_added = TargetReadiness { copy: copy.clone(), visit: before, list: added, ready: vec![
+        ReadyTarget { destination: card.to_owned(), selection: 41u8, rect, fully_visible: true, contact: down },
+    ] };
+    assert!(readiness_for_list(Some(&with_added), &reordered).is_none());
     let release = |prior: Option<&ReadyTarget<u8>>| super::super::recording_contact_edges(
         &[pointer(false)], rect, prior.and_then(|target| target.contact), prior.is_some()
     ).1;
@@ -3078,6 +3302,43 @@ fn re3_move_confirm_d01_modal_layout_centers_card_and_places_side_by_side_button
     }
 }
 
+
+#[cfg(test)]
+#[test]
+fn w45_move_modal_uses_each_measured_action_width_and_keeps_a_safe_exit() {
+    let rect = |width, height| Rect::from_min_size(pos2(20.0, 30.0), vec2(width, height));
+    for s in [1.0, 1.5] {
+        let view = rect(500.0 * s, 380.0 * s);
+        let (card, body, [back, confirm]) =
+            move_confirm_modal_layout(view, s, [92.0 * s, 235.0 * s], 440.0 * s);
+        // The sum fits, but the long action does not fit an equal half.
+        assert!(view.contains_rect(card));
+        assert!(body.is_positive());
+        assert!(body.bottom() < back.top() && back.bottom() < confirm.top());
+        assert!(move_footer_target_visible(back, card));
+        assert!(move_footer_target_visible(confirm, card));
+
+        let (card, _, [back, confirm]) =
+            move_confirm_modal_layout(rect(320.0, 96.0), s, [98.0, 190.0], 900.0);
+        assert!(move_footer_target_visible(back, card));
+        assert!(!confirm.is_positive());
+        let (card, _, [back, confirm]) =
+            move_confirm_modal_layout(rect(32.0, 65.0), s, [98.0, 190.0], 900.0);
+        assert!(!move_footer_target_visible(back, card));
+        assert!(!move_footer_target_visible(confirm, card));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w45_move_review_scroll_clamps_to_measured_body_without_carrying_stale_offset() {
+    assert_eq!(move_review_offset(0.0, 450.0, 125.0, 80.0), 80.0);
+    assert_eq!(move_review_offset(80.0, 450.0, 125.0, 500.0), 325.0);
+    assert_eq!(move_review_offset(250.0, 450.0, 220.0, 0.0), 230.0);
+    assert_eq!(move_review_offset(325.0, 450.0, 125.0, -500.0), 0.0);
+    assert_eq!(move_review_offset(325.0, 120.0, 125.0, 0.0), 0.0);
+    assert_eq!(move_review_offset(f32::NAN, 450.0, 125.0, f32::NAN), 0.0);
+}
 
 #[cfg(test)]
 #[test]

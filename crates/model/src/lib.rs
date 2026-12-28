@@ -244,6 +244,12 @@ pub struct CloudReport {
     pub errors: Vec<(String, String)>,
     pub cloud_files: u32,
     pub cloud_bytes: u64,
+    /// True when even one persisted entry in the provider listing lacked raw size.
+    #[serde(default)]
+    pub cloud_list_size_incomplete: bool,
+    /// Whether the independent quota RPC supplied cloud_bytes, including zero.
+    #[serde(default)]
+    pub cloud_usage_reported_by_quota: bool,
     pub quota_bytes: u64,
     /// Unix seconds.
     pub finished: u64,
@@ -259,9 +265,26 @@ pub struct CloudFile {
     pub raw: String,
     /// The same name, cleaned up for showing.
     pub name: String,
+    /// Numeric metadata kept for existing comparisons and file actions.
     pub size: u64,
+    /// Whether this exact remote object supplied a raw size, including zero.
+    /// Older reports lack this proof and must not claim a complete total.
+    #[serde(default)]
+    pub size_reported: bool,
     /// Unix seconds.
     pub time: u64,
+}
+
+impl CloudFile {
+    pub fn reported_size(&self) -> Option<u64> {
+        self.size_reported.then_some(self.size)
+    }
+
+    /// Retain a legacy positive row value; a legacy zero might mean missing.
+    /// Use reported_size() rather than this fallback to compute totals.
+    pub fn size_for_display(&self) -> Option<u64> {
+        (self.size_reported || self.size != 0).then_some(self.size)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
