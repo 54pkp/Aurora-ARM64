@@ -1356,7 +1356,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     let body=menu::clipped_child(ui,viewport,viewport);
     let paintp=body.painter().with_clip_rect(viewport);
     let first_pass = ui.ctx().current_pass_index() == 0;
-    let active = crate::bigpicture::collections::preview_ui_active(ui)
+    let active = ui.is_enabled() && crate::bigpicture::handoff::focused(ui.ctx())
         && ui.is_visible() && ui.opacity() >= 0.99;
     if first_pass {
         state.gap16.live_input.begin(ui.ctx().cumulative_frame_nr(), active, &selection);
