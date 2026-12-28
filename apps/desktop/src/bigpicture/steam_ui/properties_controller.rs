@@ -11,6 +11,10 @@
     });
     let policy = PropertyInputPolicy::from_raw(override_mode);
     let origin = Id::unique(("bp-manage-controller", id));
+    let live = crate::bigpicture::controller_property_account(&f.app.state)
+        .filter(|(owner, _)| properties_owner == Some(*owner) && !f.app.demo);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let mut restoring_outer = false;
     let mut configuration_activated = false;
     if odin_body {
         let body_ink = SpPalette::GREYNEUTRAL_12;
@@ -28,6 +32,8 @@
         let link_font = w::font(14.0 * s);
         let link_w = paint::text_width(ui.painter(), config_label, link_font.clone()) + 12.0 * s;
         let link = Rect::from_min_size(config_rect.min, vec2(link_w.min(width), config_rect.height()));
+        restoring_outer = bp.controller_property_link_geometry(live, id, origin, frame, link,
+            clip.intersect(ui.clip_rect()));
         let hit = bp.focus.item(ui, origin, link, clip, Place::Page);
         record_qa_focus_label(origin, link, clip, hit.focused, config_label);
         let link_clip = clip.intersect(link);
@@ -249,10 +255,15 @@
     if !odin_body {
         let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         y += row_h;
+        restoring_outer = bp.controller_property_link_geometry(live, id, origin, frame, r,
+            clip.intersect(ui.clip_rect()));
         configuration_activated = primitives::sp_row_action(ui, &mut bp.focus, origin, r, clip,
             t!("Controller settings"), None, None, false, s).activated;
     }
-    if configuration_activated {
-        bp.open(Page::Controller(id), f.now);
+    if restoring_outer {
+        bp.preferred = Some(origin);
+        bp.focus.take_press();
+    } else if configuration_activated && ui.is_enabled() && !ui.ctx().will_discard() {
+        bp.open_controller_from_properties(id, live.filter(|_| policy_access), origin, f.now);
     }
 }
