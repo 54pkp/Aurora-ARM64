@@ -11,6 +11,9 @@ use std::path::Path;
 pub(super) const MAX_METADATA: u64 = 128 * 1024;
 pub(super) const MAX_PLUGINS: usize = 256;
 pub(super) const MAX_SAVED_ORDER: usize = MAX_PLUGINS * 2;
+// Bound discovery even when a directory contains only ignored dot entries.
+// Do not publish a prefix as a complete set of manifest identities.
+const MAX_DISCOVERY_ENTRIES: usize = MAX_PLUGINS * 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Status {
@@ -217,6 +220,13 @@ impl Inventory {
 
     pub(super) fn scan_at(home: &Path) -> Self {
         let root = home.join("homebrew");
+        // The bundle reader only trusts ordinary local installation roots.
+        if !fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()) {
+            return Self {
+                unavailable: true,
+                ..Default::default()
+            };
+        }
         let version = metadata(&root.join("services/.loader.version"))
             .and_then(|b| String::from_utf8(b).ok())
             .map(|s| s.trim().to_owned())
@@ -228,14 +238,22 @@ impl Inventory {
             loader_installed,
             ..Default::default()
         };
-        let Ok(entries) = fs::read_dir(root.join("plugins")) else {
+        let plugins_root = root.join("plugins");
+        if !fs::symlink_metadata(&plugins_root).is_ok_and(|m| m.is_dir()) {
+            result.unavailable = true;
+            return result;
+        }
+        let Ok(entries) = fs::read_dir(plugins_root) else {
             result.unavailable = true;
             return result;
         };
-        // read_dir order is not stable across filesystems. Bound memory while
-        // retaining the same directory sample regardless of enumeration order.
-        let mut dirs = std::collections::BTreeSet::new();
-        for entry in entries {
+        let mut dirs = Vec::new();
+        for (i, entry) in entries.enumerate() {
+            if i >= MAX_DISCOVERY_ENTRIES {
+                result.truncated = true;
+                result.unavailable = true;
+                return result;
+            }
             let Ok(entry) = entry else {
                 result.unreadable += 1;
                 continue;
@@ -251,11 +269,7 @@ impl Inventory {
                 result.unreadable += usize::from(kind.is_symlink());
                 continue;
             }
-            dirs.insert(entry.path());
-            if dirs.len() > MAX_SAVED_ORDER {
-                dirs.pop_last();
-                result.truncated = true;
-            }
+            dirs.push(entry.path());
         }
         // Never pair one directory's credit with another's runtime identity.
         // Ambiguous names are hidden, not resolved by whichever entry won a race.
@@ -286,6 +300,20 @@ impl Inventory {
             result.plugins.push(plugin);
         }
         result
+    }
+
+    // This is the disk half of an opening receipt, not a Loaded status or
+    // permission. The Loader independently verifies enabled/name/version/API.
+    pub(super) fn selection_is_current(&self, selected: &Plugin) -> bool {
+        if self.unavailable || self.truncated || selected.version.is_none() {
+            return false;
+        }
+        let mut found = self.plugins.iter().filter(|p| p.name == selected.name);
+        found.next().is_some_and(|p| {
+            p.version == selected.version
+                && p.api_version == selected.api_version
+                && p.root == selected.root
+        }) && found.next().is_none()
     }
 
     // Decky identifies plugins by manifest name, never by the directory name.
@@ -334,6 +362,63 @@ mod tests {
         assert_eq!(inv.plugins[0].name, "Okay");
         assert_eq!(inv.unreadable, 3);
         assert!(!inv.authors.contains_key("Conflict"));
+    }
+
+    #[test]
+    fn duplicate_after_old_directory_prefix_does_not_look_unique() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins = tmp.path().join("homebrew/plugins");
+        for n in 0..MAX_SAVED_ORDER {
+            fs::create_dir_all(plugins.join(format!("middle-{n:04}"))).unwrap();
+        }
+        for (leaf, name) in [("a-first", "Duplicate"), ("z-last", "Duplicate"), ("z-other", "Other")] {
+            let dir = plugins.join(leaf);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("plugin.json"), format!(r#"{{"name":"{name}"}}"#)).unwrap();
+        }
+        let list = Inventory::scan_at(tmp.path());
+        assert!(!list.unavailable);
+        assert!(!list.truncated);
+        assert_eq!(list.plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Other"]);
+    }
+
+    #[test]
+    fn discovery_cap_returns_unavailable_not_a_partially_trusted_inventory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins = tmp.path().join("homebrew/plugins");
+        fs::create_dir_all(&plugins).unwrap();
+        for n in 0..=MAX_DISCOVERY_ENTRIES {
+            fs::create_dir(plugins.join(format!(".ignored-{n}"))).unwrap();
+        }
+        let list = Inventory::scan_at(tmp.path());
+        assert!(list.unavailable && list.truncated && list.plugins.is_empty());
+    }
+
+    #[test]
+    fn local_opening_identity_survives_reorder_but_not_replacement_or_removal() {
+        let mk = |name: &str, version: &str| {
+            Plugin::parse(
+                format!(r#"{{"name":"{name}","api_version":1}}"#).as_bytes(),
+                Some(format!(r#"{{"version":"{version}"}}"#).as_bytes()),
+            ).unwrap()
+        };
+        let target = mk("Wine Cellar", "0.1.7");
+        let mut list = Inventory {
+            plugins: vec![target.clone(), mk("Wine cellar", "0.1.7"), mk("Vela", "1.0")],
+            ..Default::default()
+        };
+        list.apply_order(&["Vela".into()]);
+        assert!(list.selection_is_current(&target));
+        list.plugins.push(target.clone());
+        assert!(!list.selection_is_current(&target));
+        list.plugins.pop();
+        let index = list.plugins.iter().position(|p| p.name == target.name).unwrap();
+        list.plugins[index].root = true;
+        assert!(!list.selection_is_current(&target));
+        list.plugins[index] = mk("Wine Cellar", "0.1.8");
+        assert!(!list.selection_is_current(&target));
+        list.plugins.remove(index);
+        assert!(!list.selection_is_current(&target));
     }
 
     #[test]
