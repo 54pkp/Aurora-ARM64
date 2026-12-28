@@ -2592,6 +2592,10 @@ fn w17_private_beta_read_does_not_close_and_relogin_scrubs_buffer() {
         assert_eq!(closed.load(Ordering::Relaxed), 0);
         assert!(!prepare_private_beta_input(&bp, ctx, Some(1), 3, true));
         assert_eq!(closed.load(Ordering::Relaxed), 1);
+        let key = private_beta_back_key(ctx);
+        assert!(ctx.data(|d| d.get_temp::<PrivateBetaBackReceipt>(key)).is_none());
+        assert!(!prepare_private_beta_input(&bp, ctx, Some(1), 3, true));
+        assert_eq!(closed.load(Ordering::Relaxed), 1);
         assert!(private_beta_input_fenced(ctx));
         assert!(!ctx.input(|i| i.events.iter().any(|e|
             matches!(e, egui::Event::Text(_) | egui::Event::Paste(_)))));
@@ -2671,7 +2675,12 @@ pub(crate) fn prepare_private_beta_input(
     }
     // Revoke a stale editor even when its old owner/page is no longer current.
     // The opaque callback closes only the original instance, never a successor.
-    if let Some(r) = ctx.data_mut(|d| d.remove_temp::<PrivateBetaBackReceipt>(key)) {
+    let receipt = ctx.data_mut(|d| {
+        let receipt = d.get_temp::<PrivateBetaBackReceipt>(key)?;
+        d.remove::<PrivateBetaBackReceipt>(key);
+        Some(receipt)
+    });
+    if let Some(r) = receipt {
         let _ = (r.close)(ctx.cumulative_frame_nr());
         fence_private_beta_input(ctx);
         discard_private_beta_events(ctx);

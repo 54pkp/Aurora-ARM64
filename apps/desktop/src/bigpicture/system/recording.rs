@@ -426,6 +426,14 @@ pub(crate) struct RecordingAssetReceipt {
     stamp: TrimSourceStamp,
 }
 
+#[cfg(any(target_os = "linux", test))]
+impl RecordingAssetReceipt {
+    /// Returns the file identity captured by this verified receipt.
+    pub(in crate::bigpicture) fn publication_stamp(&self) -> TrimSourceStamp {
+        self.stamp
+    }
+}
+
 /// Completion order, not submission order. Scope is captured at admission,
 /// never inferred from an app being browsed or the current login at completion.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5374,6 +5382,32 @@ mod ui_w12_publication_tests{
 #[cfg(test)]
 mod w16_recording_readback_fixtures {
     use super::*;
+
+    #[test]
+    fn publication_stamp_returns_the_recorded_identity() {
+        let stamp = TrimSourceStamp {
+            len: 257,
+            modified: UNIX_EPOCH + Duration::from_secs(13),
+            #[cfg(unix)]
+            unix: (1, 2, 3, 4),
+        };
+        let receipt = RecordingAssetReceipt {
+            scope: RecordingScope {
+                account: 7,
+                app_id: 42,
+                session: 3,
+                output: "synthetic-output".to_owned(),
+            },
+            job_id: 9,
+            path: PathBuf::from("synthetic-receipt.mp4"),
+            duration_ms: 1000,
+            container: RecordingAssetContainer::Mp4,
+            sha256: "a".repeat(64),
+            stamp,
+        };
+
+        assert_eq!(receipt.publication_stamp(), stamp);
+    }
 
     #[test]
     fn closed_tail_reports_zero_seven_thirty_and_does_not_bridge_a_gap() {

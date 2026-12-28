@@ -1,6 +1,6 @@
 use super::super::nav_sound::Cue;
 use super::super::steam_skin_panels::SteamSkinPalette;
-use super::super::system::{Backlight, Output, RadioError, SystemStatus, Target};
+use super::super::system::{Backlight, Output, RadioError, SystemStatus};
 use super::{
     BigPicture, DrawerRows, Frame, Step, icons, level, play_sound, qa_button, qa_caption, qa_id,
     qa_tile, qa_toggle, t,
@@ -404,6 +404,27 @@ impl FrontLevelRhythm {
     }
 }
 
+// The production system facade exports Output, but names Target only in tests.
+// Carry its exact endpoint inside Output without using the label as identity.
+type MicMuteObservation = (u64, Output, String, bool);
+
+fn observe_mic_mute(
+    last: &mut Option<MicMuteObservation>,
+    frame: u64,
+    endpoint: Output,
+    source: &str,
+    muted: bool,
+) -> bool {
+    let settled = last.as_ref().is_some_and(|(prior_frame, prior, id, was_muted)| {
+        prior_frame.checked_add(1) == Some(frame)
+            && prior.target == endpoint.target
+            && id == source
+            && *was_muted == muted
+    });
+    *last = Some((frame, endpoint, source.to_owned(), muted));
+    settled
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
@@ -416,7 +437,7 @@ pub(super) struct Panel {
     last_volume: Option<u8>,
     last_mute: Option<(bool, Option<u16>, bool)>,
     audio_visit: Option<Arc<AtomicBool>>,
-    last_mic_mute: Option<(u64, Target, String, bool)>,
+    last_mic_mute: Option<MicMuteObservation>,
     game_mixer_request: Option<u64>,
     per_app_mixer_request: Option<u64>,
     mic_mute_request: Option<u64>,
@@ -664,10 +685,13 @@ impl Panel {
             return false;
         };
         let frame = ctx.cumulative_frame_nr();
-        let settled = self.last_mic_mute.as_ref().is_some_and(|(last, endpoint, id, is_muted)| {
-            last.checked_add(1) == Some(frame) && endpoint == target && id == source && *is_muted == muted
-        });
-        self.last_mic_mute = Some((frame, target.clone(), source.to_owned(), muted));
+        let settled = observe_mic_mute(
+            &mut self.last_mic_mute,
+            frame,
+            Output { target: target.clone(), label: String::new() },
+            source,
+            muted,
+        );
         let key = format!("mic-mute:{source}:{muted}");
         if let Some(next) = qa_toggle(
             rows, step, qa_id(&key),
@@ -1127,10 +1151,13 @@ impl Panel {
             if let Some((target, source, _, Some(muted))) = controls.qam_microphone_readback()
                 .filter(|_| owner.is_some()) {
                 let frame = ctx.cumulative_frame_nr();
-                let settled = self.last_mic_mute.as_ref().is_some_and(|(last, endpoint, id, is_muted)| {
-                    last.checked_add(1) == Some(frame) && endpoint == target && id == source && *is_muted == muted
-                });
-                self.last_mic_mute = Some((frame, target.clone(), source.to_owned(), muted));
+                let settled = observe_mic_mute(
+                    &mut self.last_mic_mute,
+                    frame,
+                    Output { target: target.clone(), label: String::new() },
+                    source,
+                    muted,
+                );
                 let key = format!("mic-mute:{source}:{muted}");
                 if let Some(next) = qa_toggle(
                     rows, step, qa_id(&key),
@@ -1194,6 +1221,22 @@ mod tests {
     fn output(index: u32) -> Output {
         Output { target: Target::Pulse { name: format!("sink_{index}"), index }, label: "Headphones".into() }
     }
+    #[test]
+    fn w16_mic_mute_observation_retains_exact_endpoint_identity() {
+        let endpoint = |serial, label: &str| Output {
+            target: Target::Wire { id: 17, serial, name: "capture".into() },
+            label: label.into(),
+        };
+        let mut last = None;
+        assert!(!observe_mic_mute(&mut last, 1, endpoint(82, "before"), "source", false));
+        assert!(observe_mic_mute(&mut last, 2, endpoint(82, "after"), "source", false));
+        assert!(!observe_mic_mute(&mut last, 3, endpoint(83, "after"), "source", false));
+        assert!(!observe_mic_mute(&mut last, 4, endpoint(83, "after"), "other", false));
+        assert!(!observe_mic_mute(&mut last, 5, endpoint(83, "after"), "other", true));
+        assert!(!observe_mic_mute(&mut last, 7, endpoint(83, "after"), "other", true));
+        assert!(observe_mic_mute(&mut last, 8, endpoint(83, "after"), "other", true));
+    }
+
     struct W29AudioProbe {
         before: f32,
         volume: egui::Rect,

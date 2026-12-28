@@ -5384,7 +5384,7 @@ impl Library {
                                 use client::LaunchPreparationStage::*;
                                 if let Some(receipt) = ctx.state.launch_preparation_for(id, &g.install_dir) {
                                     match receipt.stage {
-                                        InstallPreparing => busy_bar(ui, t, t!("Running install script…"), 0.0),
+                                        InstallPreparing => busy_bar(ui, t, t!("Running install script…").to_string(), 0.0),
                                         ShaderCompiling { done, total } => {
                                             compile_bar(ui, t, done, total);
                                             if let Some(ticket) = receipt.skip.clone() {
@@ -5397,7 +5397,7 @@ impl Library {
                                             }
                                         }
                                         ShaderSkipRequested | ShaderReaping => {
-                                            busy_bar(ui, t, t!("Finishing…"), 0.0);
+                                            busy_bar(ui, t, t!("Finishing…").to_string(), 0.0);
                                         }
                                         ShaderReapFailed => {
                                             ui.label(t!("Could not stop the shader worker."));

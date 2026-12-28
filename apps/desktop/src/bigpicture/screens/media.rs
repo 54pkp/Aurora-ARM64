@@ -2223,7 +2223,7 @@ fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppI
             let output=RecordingManager::trim_clip_owned(&source,before,range,&asset,job_id,&permit,&cancelled)?;
             let published=recording::checked_trim_publication(&root,&asset.scope,job_id,&output,&cancelled)
                 .ok_or("Recording publication receipt changed")?;
-            let done=TrimCompletion { source,before,output,published:published.stamp };
+            let done=TrimCompletion { source,before,output,published:published.publication_stamp() };
             let path=done.verified_path()?;
             let tagged_app=path.file_name().and_then(|name|
                 local::media_manager::recording_in_scope(name,Some(view_game)))
