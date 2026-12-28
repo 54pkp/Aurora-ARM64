@@ -538,12 +538,14 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
         Some((next, center))
     });
     if stale_relative_step {
-        // Don't retain a held keyboard lease after discarding its old value.
+        // An external readback change retires either relative-input lease.
         let ctx = rows.ui.ctx();
         ctx.data_mut(|data| {
             let gate = data.get_temp_mut_or_default::<super::QamPerfEditGate>(super::qam_perf_edit_key());
             if let Some(frame) = &mut gate.current {
                 frame.fps_keys_owned = false;
+                frame.fps_pad_hold = None;
+                frame.fps_pad_scope = None;
             }
         });
         ctx.request_repaint();
@@ -7129,7 +7131,7 @@ mod tests {
                 focus.current = Some(item);
                 focus.begin(ui, None, false);
                 begin_qam_perf_edits(ui.ctx(), egui::Id::new("w40-gpu-pending"), screen,
-                    QamPerfEditInput { eligible: active, focus: Some(item), a: false, touch: false });
+                    QamPerfEditInput { eligible: active, focus: Some(item), a: false, touch: false, ..Default::default() });
                 qam_perf_edit_profile(ui.ctx(), ProfileScope::PerGame(42), false, false);
                 let mut rows = DrawerRows {
                     ui, theme: &theme, focus: &mut focus, clip: screen,
@@ -7169,7 +7171,7 @@ mod tests {
                 focus.begin(ui, None, confirm);
                 let clip = egui::Rect::from_min_max(screen.min, pos2(screen.right(), bottom));
                 begin_qam_perf_edits(ui.ctx(), egui::Id::new(("w26-test-owner", 553420)), clip,
-                    QamPerfEditInput { eligible: active, focus: Some(item), a: confirm, touch: true });
+                    QamPerfEditInput { eligible: active, focus: Some(item), a: confirm, touch: true, ..Default::default() });
                 qam_perf_edit_profile(ui.ctx(), scope, false, false);
                 let mut rows = DrawerRows {
                     ui, theme: &theme, focus: &mut focus, clip,
@@ -7908,7 +7910,7 @@ mod tests {
                     focus.current = Some(item);
                     focus.begin(ui, None, false);
                     qa::begin_qam_perf_edits(ui.ctx(), Id::new(("w37-fps", owner)), clip,
-                        qa::QamPerfEditInput { eligible, focus: Some(item), a: false, touch: delta == 0 });
+                        qa::QamPerfEditInput { eligible, focus: Some(item), a: false, touch: delta == 0, ..Default::default() });
                     qa::qam_perf_edit_profile(ui.ctx(), scope, false, false);
                     let mut rows = DrawerRows {
                         ui, theme: &theme, focus: &mut focus, clip,
@@ -7998,7 +8000,7 @@ mod tests {
                 focus.current = Some(item);
                 focus.begin(ui, None, false);
                 qa::begin_qam_perf_edits(ui.ctx(), Id::new(("w45-fps", owner)), screen,
-                    qa::QamPerfEditInput { eligible: true, focus: Some(item), a: false, touch: delta == 0 });
+                    qa::QamPerfEditInput { eligible: true, focus: Some(item), a: false, touch: delta == 0, ..Default::default() });
                 qa::qam_perf_edit_profile(ui.ctx(), scope, basic, false);
                 let mut rows = DrawerRows {
                     ui, theme: &theme, focus: &mut focus, clip: screen,
@@ -8043,6 +8045,81 @@ mod tests {
     }
 
     #[test]
+    fn w46_paired_fps_rejects_inherited_physical_holds_and_keeps_normal_same_rail_repeat() {
+        use crate::bigpicture::{focus::{Dir, Place}, input, quick_access as qa, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Id, Key, Modifiers, Rangef, RawInput, Rect};
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let mut pad = input::qam_fps_test_sender(&ctx);
+        let right = client::LauncherPadSample { id: 19, buttons: 0x0008, ..Default::default() };
+        let neutral = client::LauncherPadSample { buttons: 0, ..right };
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 440.0));
+        let item = qa_id("perf-profile-fps-limit");
+        let limits = finite_fps_limits();
+        let draw = |game: AppId, basic: bool, focused: bool, selected: FpsLimit, delta: i32, from_pad: bool, events: Vec<Event>| {
+            let theme = ui::Theme::daylight();
+            let mut focus = Focus::default();
+            let mut result = None;
+            let mut output = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+                focus.current = focused.then_some(item);
+                focus.begin(ui, None, false);
+                let pad_dir = (from_pad && delta != 0).then_some(if delta < 0 { Dir::Left } else { Dir::Right });
+                qa::begin_qam_perf_edits(ui.ctx(), Id::new("w46-fps"), bounds, qa::QamPerfEditInput {
+                    eligible: true, focus: focused.then_some(item), track_pad: true, pad_dir,
+                    touch: delta == 0, ..Default::default()
+                });
+                qa::qam_perf_edit_profile(ui.ctx(), ProfileScope::PerGame(game), basic, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: bounds,
+                    span: Rangef::new(100.0, 760.0), y: 50.0, s: 1.5,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                if !basic {
+                    result = paired_fps_slider(&mut rows, Step { item: Some(item), delta },
+                        &limits, selected, true, Some(119_880));
+                    if let Some(saved) = result { remember_fps_rail_edit(rows.ui.ctx(), saved); }
+                }
+                let _ = qa::end_qam_perf_edits(rows.ui.ctx());
+            });
+            output.textures_delta.clear();
+            result
+        };
+
+        let forty = FpsLimit::Fps40;
+        let forty_five = FpsLimit::Fps45;
+        pad(&right, true);
+        assert_eq!(draw(101, false, true, forty, 0, false, vec![]), None);
+        pad(&right, true);
+        assert_eq!(draw(101, false, true, forty, 1, true, vec![]), None);
+        pad(&neutral, false);
+        pad(&right, true);
+        assert_eq!(draw(101, false, true, forty, 1, true, vec![]), Some(forty_five));
+        pad(&right, true);
+        assert_eq!(draw(101, false, true, forty_five, 1, true, vec![]), Some(FpsLimit::Fps60));
+        pad(&right, true);
+        assert_eq!(draw(101, false, true, forty, 1, true, vec![]), None,
+            "a late external readback must retire the held gesture");
+        assert_eq!(draw(101, false, true, forty, 0, false, vec![]), None);
+        pad(&right, true);
+        assert_eq!(draw(101, false, true, forty, 1, true, vec![]), None);
+
+        assert_eq!(draw(202, true, false, forty, 0, false, vec![]), None);
+        assert_eq!(draw(202, false, true, forty, 0, false, vec![]), None);
+        pad(&right, true);
+        assert_eq!(draw(202, false, true, forty, 1, true, vec![]), None);
+        assert_eq!(draw(202, false, false, forty, 0, false, vec![]), None);
+        assert_eq!(draw(202, false, true, forty, 0, false, vec![]), None);
+        pad(&right, true);
+        assert_eq!(draw(202, false, true, forty, 1, true, vec![]), None);
+
+        let key = Event::Key { key: Key::ArrowRight, physical_key: None, pressed: true,
+            repeat: false, modifiers: Modifiers::NONE };
+        assert_eq!(draw(202, false, true, forty, 1, false, vec![key]), Some(forty_five));
+    }
+
+    #[test]
     fn w45_scope_and_disable_switches_require_a_new_direction_key_after_handoff() {
         use crate::bigpicture::{focus::Place, quick_access as qa, steam_skin_switch::ActiveSkin};
         use egui::{Event, Id, Key, Modifiers, Rangef, RawInput, Rect};
@@ -8061,7 +8138,7 @@ mod tests {
                     focus.current = Some(item);
                     focus.begin(ui, None, false);
                     qa::begin_qam_perf_edits(ui.ctx(), Id::new(("w45-toggle", owner)), screen,
-                        qa::QamPerfEditInput { eligible: true, focus: Some(item), a: false, touch: delta == 0 });
+                        qa::QamPerfEditInput { eligible: true, focus: Some(item), a: false, touch: delta == 0, ..Default::default() });
                     qa::qam_perf_edit_profile(ui.ctx(), scope, basic, false);
                     let mut rows = DrawerRows {
                         ui, theme: &theme, focus: &mut focus, clip: screen,

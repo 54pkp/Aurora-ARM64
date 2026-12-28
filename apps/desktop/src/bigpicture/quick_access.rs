@@ -1,7 +1,7 @@
 //! Quick Access's system controls, performance settings, and Steam activity.
 
 use super::focus::{Dir, Focus, Hit, Place, Scroller};
-use super::input::Press;
+use super::input::{self, Press, QamFpsPadHold, QamFpsPadTick};
 use super::menu::{
     DrawerRows, active_downloads, avatar, clipped_child, drawer_panel, drawer_position, friend_is_online, friend_unread,
     game_name, paint_vertical_scroll_fades, running_game, scroll_body, scroll_body_with_follow,
@@ -1549,6 +1549,8 @@ impl SectionState {
 #[derive(Default)]
 struct PendingInput {
     dir: Option<Dir>,
+    dir_from_pad: bool,
+    fps_navigation_boundary: bool,
     press: bool,
     block_activate: bool,
     // Back retired the preset, but its input drain and paint still belong to it.
@@ -1568,6 +1570,8 @@ impl PendingInput {
     fn suppress_body_actions(&mut self) {
         self.press = false;
         self.dir = None;
+        self.dir_from_pad = false;
+        self.fps_navigation_boundary = true;
         self.stick = 0.0;
         // enter_decky_body is a focus-only handoff, not a queued confirm.
     }
@@ -3002,7 +3006,10 @@ impl QuickAccess {
             }
             return;
         }
-        for (p, _) in presses {
+        for (p, keyboard) in presses {
+            if matches!(p, Press::Move(Dir::Up | Dir::Down) | Press::Scroll(_)) {
+                self.pending.fps_navigation_boundary = true;
+            }
             // A previous edge in this same drain may have switched tabs.
             if self.shield_unaligned_tab_press(*p, now) {
                 if self.closing.is_some() { return; }
@@ -3053,6 +3060,7 @@ impl QuickAccess {
                 Press::Move(d) => {
                     self.block_navigation_activation();
                     self.pending.dir = Some(*d);
+                    self.pending.dir_from_pad = !*keyboard;
                 }
                 Press::B if !self.help_active && self.section == Section::System
                     && steam_offline_switch::cancel_surface(steam_offline_switch::Surface::QuickAccess) =>
@@ -4044,13 +4052,19 @@ fn show_with_geometry(
     launcher: Option<LauncherQamFrame>,
 ) -> Option<NativeQamPaint> {
     quick_settings::clear_painted_levels(ui.ctx());
-    let mut drawer = bp.quick_access.take()?;
+    let Some(mut drawer) = bp.quick_access.take() else {
+        input::paint_qam_fps_pad(ui.ctx(), None);
+        return None;
+    };
     // Focus::item otherwise emits a pointer-click cue before QAM applies DND.
     // Drawer actions own their cues and must use the current input stamp.
     let _owned_cue = nav_sound::mute_generic_focus_cues(ui.ctx());
     let now = f.now;
     let steam_skin = is_steam_skin(ui.ctx());
     drawer.steam_mode = steam_skin;
+    if !steam_skin || drawer.section != Section::Performance || drawer.help_active || drawer.closing.is_some() {
+        input::paint_qam_fps_pad(ui.ctx(), None);
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let hud_scope = (steam_skin && bp.active).then(|| ManagedHudSession::current(f.app, bp.playback)).flatten();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4750,8 +4764,11 @@ fn show_with_geometry(
                     let repeated_a = rows.ui.input(|i| i.raw.events.iter().any(|e| matches!(e,
                         egui::Event::Key { key: egui::Key::Enter | egui::Key::Space,
                             pressed: true, repeat: true, .. })));
-                    begin_qam_perf_edits(rows.ui.ctx(), owner, viewport,
-                        QamPerfEditInput::from_pending(&input, settled, prev_focus, repeated_a));
+                    let mut edit_input = QamPerfEditInput::from_pending(&input, settled, prev_focus, repeated_a);
+                    // The independent Odin drawer has a different context
+                    // and bridge queue; it cannot borrow the ROOT SDL proof.
+                    edit_input.track_pad = !drawer_surface;
+                    begin_qam_perf_edits(rows.ui.ctx(), owner, viewport, edit_input);
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let defer_color_note = early_profile;
@@ -6040,12 +6057,15 @@ impl Step {
 
 // Kept local to Steam QAM Performance: Focus still handles ordinary
 // navigation, including selection/reveal of rows outside the body clip.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct QamPerfEditInput {
     eligible: bool,
     focus: Option<Id>,
     a: bool,
     touch: bool,
+    track_pad: bool,
+    pad_dir: Option<Dir>,
+    pad_boundary: bool,
 }
 
 impl QamPerfEditInput {
@@ -6058,6 +6078,9 @@ impl QamPerfEditInput {
             focus,
             a: input.press && !input.block_activate && input.dir.is_none() && !repeated_a,
             touch: !input.block_activate,
+            track_pad: false,
+            pad_dir: input.dir.filter(|d| input.dir_from_pad && matches!(d, Dir::Left | Dir::Right)),
+            pad_boundary: input.fps_navigation_boundary,
         }
     }
 }
@@ -6091,6 +6114,8 @@ struct QamPerfEditFrame {
     rows: Vec<(Id, Rect)>,
     fps: Option<QamPerfFpsPaint>,
     fps_keys_owned: bool,
+    fps_pad_scope: Option<Id>,
+    fps_pad_hold: Option<QamFpsPadHold>,
     color_revision: Option<u64>,
 }
 
@@ -6113,7 +6138,8 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
         gate.reveal = None;
         gate.current = Some(QamPerfEditFrame {
             number, owner, profile: None, viewport, input, rows: Vec::new(),
-            fps: None, fps_keys_owned: false, color_revision: None,
+            fps: None, fps_keys_owned: false, fps_pad_scope: None, fps_pad_hold: None,
+            color_revision: None,
         });
     });
 }
@@ -6134,6 +6160,8 @@ fn qam_perf_edit_profile(
                 frame.rows.clear();
                 frame.fps = None;
                 frame.fps_keys_owned = false;
+                frame.fps_pad_scope = None;
+                frame.fps_pad_hold = None;
                 frame.profile = profile;
             }
         }
@@ -6142,11 +6170,15 @@ fn qam_perf_edit_profile(
 
 fn end_qam_perf_edits(ctx: &egui::Context) -> Option<(Id, Rect)> {
     let discard = ctx.will_discard();
-    ctx.data_mut(|data| {
+    let (reveal, target, track_pad) = ctx.data_mut(|data| {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        let track_pad = gate.current.as_ref().is_some_and(|frame| frame.input.track_pad);
         gate.previous = gate.current.take().filter(|_| !discard);
-        gate.reveal.take().filter(|_| !discard)
-    })
+        let target = gate.previous.as_ref().and_then(|frame| Some((frame.fps_pad_scope?, frame.number)));
+        (gate.reveal.take().filter(|_| !discard), target, track_pad)
+    });
+    if track_pad { input::paint_qam_fps_pad(ctx, target); }
+    reveal
 }
 
 fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hit: &Hit) -> Option<i32> {
@@ -6213,6 +6245,16 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
     }))
 }
 
+fn qam_fps_pad_scope(frame: &QamPerfEditFrame, paint: QamPerfFpsPaint, viewport: egui::ViewportId) -> Id {
+    let rect = |r: Rect| [r.left().to_bits(), r.top().to_bits(), r.right().to_bits(), r.bottom().to_bits()];
+    frame.owner.with(("physical-fps", viewport, frame.profile, paint.item))
+        .with((rect(frame.viewport), rect(paint.bar), rect(paint.visible)))
+}
+
+fn qam_fps_pad_accept(tick: Option<QamFpsPadTick>, held: Option<QamFpsPadHold>) -> Option<QamFpsPadHold> {
+    tick.filter(|tick| tick.fresh || Some(tick.hold) == held).map(|tick| tick.hold)
+}
+
 // Bind the paired FPS rail to the same settled QAM frame as the regular
 // settings. Unlike a toggle, the editing surface is the visible rail band:
 // a candidate is accepted only when its *quantized* painted center is visible.
@@ -6243,7 +6285,8 @@ fn qam_perf_fps_edit<T>(
         }
         (i.pointer.primary_down(), i.pointer.primary_released(), release, held, fresh, repeated)
     });
-    let (number, eligible, stable, touch, delta) = ctx.data_mut(|data| {
+    let viewport = ctx.viewport_id();
+    let (number, eligible, stable, touch, delta, physical) = ctx.data_mut(|data| {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         let frame = gate.current.as_mut()?;
         paint.visible = paint.visible.intersect(frame.viewport);
@@ -6258,19 +6301,36 @@ fn qam_perf_fps_edit<T>(
         let stable = before.is_some();
         let focus_matches = focused && frame.input.focus == Some(paint.item);
         let delta = if focus_matches && !frame.input.a { step.for_item(paint.item, false) } else { 0 };
-        // Keep ordinary same-owner D-pad navigation/repeats. A raw keyboard
-        // repeat alone may not arm a new scope or a newly focused rail.
+        // Keyboard editing keeps its own existing raw-key lease. A pad
+        // step uses only a real SDL receipt, not a keyboard's held level.
         let owns_keys = before.is_some_and(|before| before.fps_keys_owned);
         let step_allowed = stable && !pointer_down && !pointer_up
             && (!repeated_key || fresh_key || owns_keys);
         frame.fps = eligible.then_some(paint);
         frame.fps_keys_owned = stable && focus_matches && horizontal_held
             && (owns_keys || (fresh_key && delta != 0 && step_allowed));
+        let ready_pad = frame.input.track_pad && eligible && focus_matches && !frame.input.pad_boundary
+            && !frame.input.a && !pointer_down && !pointer_up;
+        frame.fps_pad_scope = ready_pad.then(|| qam_fps_pad_scope(frame, paint, viewport));
+        let previous_pad = before.filter(|before| before.fps_pad_scope == frame.fps_pad_scope);
+        frame.fps_pad_hold = previous_pad.and_then(|before| before.fps_pad_hold).filter(|_| ready_pad);
+        let physical = frame.input.track_pad && frame.input.pad_dir.is_some() && delta != 0;
+        let physical = physical.then(|| {
+            frame.fps_pad_scope.zip(previous_pad).and_then(|(owner, before)| {
+                let dir = frame.input.pad_dir?;
+                (delta.signum() == if dir == Dir::Left { -1 } else { 1 })
+                    .then_some((owner, before.number, dir, frame.fps_pad_hold))
+            })
+        });
         let touch = frame.input.touch && !frame.input.a && delta == 0
             && before.and_then(|before| before.fps).is_some_and(|old| old.selected == paint.selected);
-        Some((frame.number, eligible, stable, touch, if step_allowed { delta } else { 0 }))
+        Some((frame.number, eligible, stable, touch, if step_allowed { delta } else { 0 }, physical))
     })?;
 
+    let pad_hold = physical.flatten().and_then(|(owner, before, dir, held)| {
+        qam_fps_pad_accept(input::take_qam_fps_pad(ctx, owner, before, dir), held)
+    });
+    let delta = if physical.is_some() && pad_hold.is_none() { 0 } else { delta };
     let grab = paint.bar.expand2(vec2(12.0 * rows.s, 15.0 * rows.s)).intersect(paint.visible);
     let over_rail = grab.is_positive() && rows.ui.rect_contains_pointer(grab);
     if eligible && !stable && (focused || over_rail) {
@@ -6297,6 +6357,9 @@ fn qam_perf_fps_edit<T>(
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         if gate.used_frame == Some(number) { return None; }
         gate.used_frame = Some(number);
+        if let Some(hold) = pad_hold && let Some(frame) = &mut gate.current {
+            frame.fps_pad_hold = Some(hold);
+        }
         Some((next, from_pointer))
     })
 }
@@ -7061,7 +7124,7 @@ fn w40_qam_color_rail_requires_current_press_and_unchanged_readback_revision() {
         let mut result = None;
         let _ = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
             begin_qam_perf_edits(ui.ctx(), Id::new("w40-color-rail-owner"), bounds,
-                QamPerfEditInput { eligible: true, focus: Some(item), a: false, touch: true });
+                QamPerfEditInput { eligible: true, focus: Some(item), a: false, touch: true, ..Default::default() });
             ui.ctx().data_mut(|data| {
                 data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key())
                     .current.as_mut().unwrap().color_revision = Some(revision);
