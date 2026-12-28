@@ -56,6 +56,8 @@ pub const VK_STRUCTURE_TYPE_SUBMIT_INFO: i32 = 4;
 pub const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: i32 = 5;
 pub const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: i32 = 8;
 pub const VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: i32 = 9;
+pub const VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO: i32 = 1_000_207_002;
+pub const VK_SEMAPHORE_TYPE_BINARY: i32 = 0;
 pub const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: i32 = 12;
 pub const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: i32 = 14;
 pub const VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO: i32 = 15;
@@ -903,6 +905,14 @@ pub struct VkRenderPassBeginInfo {
     pub renderArea: VkRect2D,
     pub clearValueCount: u32,
     pub pClearValues: *const c_void,
+}
+
+#[repr(C)]
+pub struct VkSemaphoreTypeCreateInfo {
+    pub sType: i32,
+    pub pNext: *const c_void,
+    pub semaphoreType: i32,
+    pub initialValue: u64,
 }
 
 #[repr(C)]
