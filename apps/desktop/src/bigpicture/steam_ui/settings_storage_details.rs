@@ -324,11 +324,10 @@ enum VolumeIssue {
     Duplicate,
 }
 
-fn observed_detail(
+fn observed_volume<'a>(
     selected: &ReadOnlyLibrarySelection,
-    snapshot: VolumeSnapshot<'_>,
-    summarize: impl FnOnce(&StorageEntry) -> String,
-) -> Result<(DetailView, VolumeUsage), VolumeIssue> {
+    snapshot: VolumeSnapshot<'a>,
+) -> Result<&'a StorageEntry, VolumeIssue> {
     let (receipt, entries) = match snapshot {
         VolumeSnapshot::Scanning => return Err(VolumeIssue::Scanning),
         VolumeSnapshot::Expired => return Err(VolumeIssue::Expired),
@@ -343,12 +342,42 @@ fn observed_detail(
         Unavailable::RootMissing => VolumeIssue::RootMissing,
         Unavailable::DuplicateRoot => VolumeIssue::Duplicate,
     })?;
+    // An exact root/receipt is necessary but not sufficient: failed or
+    // cross-wired capacity observations cannot authorize this inventory.
+    if !entry_is_observed(entry) {
+        return Err(VolumeIssue::Unavailable);
+    }
+    Ok(entry)
+}
+
+fn volume_detail(entry: &StorageEntry, summarize: impl FnOnce(&StorageEntry) -> String)
+    -> (DetailView, VolumeUsage)
+{
     let (games, omitted) = storage_top_apps::detail_games(entry);
-    Ok((DetailView {
+    (DetailView {
         library: entry.path.display().to_string(),
         summary: summarize(entry),
         games,
-    }, VolumeUsage::from_entry(entry, omitted)))
+    }, VolumeUsage::from_entry(entry, omitted))
+}
+
+#[cfg(test)]
+fn observed_detail(
+    selected: &ReadOnlyLibrarySelection,
+    snapshot: VolumeSnapshot<'_>,
+    summarize: impl FnOnce(&StorageEntry) -> String,
+) -> Result<(DetailView, VolumeUsage), VolumeIssue> {
+    observed_volume(selected, snapshot).map(|entry| volume_detail(entry, summarize))
+}
+
+fn observed_detail_copy(
+    selected: &ReadOnlyLibrarySelection,
+    entry: &StorageEntry,
+    copy: &StorageCopyRow,
+) -> bool {
+    &copy.volume == selected
+        && storage_top_apps::unambiguous_copy(entry, copy.app_id)
+            .is_some_and(|observed| observed.install_dir == copy.install_dir)
 }
 
 pub(super) fn entry_is_observed(entry: &StorageEntry) -> bool {
@@ -401,16 +430,17 @@ pub(super) fn append_observed_rows(
     use storage_top_apps::RootOrder;
 
     let path = selected.root();
-    let Some(entry) = (match &snapshot {
-        VolumeSnapshot::Ready { receipt, entries } => selected.resolve(Some(*receipt), entries, |e| e.path.as_path()).ok(),
-        _ => None,
-    }).filter(|entry| entry_is_observed(entry)) else {
-        out.push(Row::Info { label: path.display().to_string(), value: t!("Drive unavailable").into() });
-        return false;
+    let entry = match observed_volume(selected, snapshot) {
+        Ok(entry) => entry,
+        Err(issue) => {
+            out.push(Row::Info {
+                label: t!("Storage volume").into(),
+                value: storage_issue_label(issue).into(),
+            });
+            return false;
+        }
     };
-    let Ok((view, usage)) = observed_detail(selected, snapshot, |_| String::new()) else {
-        return false;
-    };
+    let (view, usage) = volume_detail(entry, |_| String::new());
     let description = usage_labels().into_iter().zip(usage.observed).map(|(label, size)| {
         let size = size.map(ui::bytes).unwrap_or_else(|| t!("Unknown").into());
         format!("{label} {size}")
@@ -481,21 +511,22 @@ pub(super) fn draw_observed(
     selected: &ReadOnlyLibrarySelection, snapshot: VolumeSnapshot<'_>,
     copy: Option<&StorageCopyRow>, can_manage: bool, media: &[StorageMediaRow], summarize: impl FnOnce(&StorageEntry) -> String,
 ) -> BodyResult {
-    let copy_valid = copy.is_none_or(|copy| match &snapshot {
-        VolumeSnapshot::Ready { receipt, entries } => selected.resolve(Some(*receipt), entries, |row| row.path.as_path()).ok()
-            .and_then(|entry| storage_top_apps::unambiguous_copy(entry, copy.app_id))
-            .is_some_and(|observed| observed.install_dir == copy.install_dir),
-        _ => false,
-    });
-    match observed_detail(selected, snapshot, summarize) {
-        Ok((mut view, use_)) if copy_valid => {
+    match observed_volume(selected, snapshot).and_then(|entry| {
+        if copy.is_none_or(|copy| observed_detail_copy(selected, entry, copy)) {
+            Ok(entry)
+        } else {
+            Err(VolumeIssue::Unavailable)
+        }
+    }) {
+        Ok(entry) => {
+            let (mut view, usage) = volume_detail(entry, summarize);
             if let Some(copy) = copy { view.games.retain(|game| game.app_id == copy.app_id); }
             draw_detail(ui, focus, clip, origin, s, text, active, selected.root(), Some(&view),
-                Some(use_), None, copy.filter(|_| can_manage),
-                if copy.is_none() { Some((selected, media)) } else { None })
+                Some(usage), None, copy.filter(|_| can_manage),
+                if copy.is_none() { Some((selected, media)) } else { None }, Some(selected.row_id()))
         }
-        Err(issue) => draw_detail(ui, focus, clip, origin, s, text, active, selected.root(), None, None, Some(issue), None, None),
-        _ => draw_detail(ui, focus, clip, origin, s, text, active, selected.root(), None, None, Some(VolumeIssue::Unavailable), None, None),
+        Err(issue) => draw_detail(ui, focus, clip, origin, s, text, active, selected.root(),
+            None, None, Some(issue), None, None, Some(selected.row_id())),
     }
 }
 
@@ -686,7 +717,7 @@ fn draw(
     active: bool, requested_root: &Path, view: Option<&DetailView>,
 ) -> BodyResult {
     let text = settings_paint::text_scale_factor(settings_paint::native_text_scale_pct(ui.ctx()));
-    draw_detail(ui, focus, clip, origin, s, text, active, requested_root, view, None, None, None, None)
+    draw_detail(ui, focus, clip, origin, s, text, active, requested_root, view, None, None, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -695,14 +726,19 @@ fn draw_detail(
     active: bool, requested_root: &Path, view: Option<&DetailView>,
     usage: Option<VolumeUsage>, issue: Option<VolumeIssue>, management: Option<&StorageCopyRow>,
     media: Option<(&ReadOnlyLibrarySelection, &[StorageMediaRow])>,
+    receipt_scope: Option<Id>,
 ) -> BodyResult {
-    let span = clip.x_range();
     let clip = clip.intersect(ui.clip_rect());
+    if !clip.is_positive() {
+        return BodyResult { next_y: origin, back: false, manage: false, media: None };
+    }
+    let span = clip.x_range();
     let painter = ui.painter().with_clip_rect(clip);
     let active = active && ui.is_enabled();
     let mut passive = Focus::default();
     let focus = if active { focus } else { &mut passive };
     let hit_clip = if active { clip } else { Rect::NOTHING };
+    let scope = |id: Id| receipt_scope.map_or(id, |key| id.with(key));
     let mut y = origin;
     let mut manage = false;
     let mut media_action = None;
@@ -710,8 +746,45 @@ fn draw_detail(
     let info = |layout: &StorageRowLayout, rect| layout.paint(&painter, rect, false, false, s);
     let layout = |label: &str, value: &str, icon| StorageRowLayout::new(&painter, span, s, text, label, value, icon);
     let crumb_layout = layout(t!("Storage"), "", Some(icons::CARET_LEFT));
-    let crumb = row(y, crumb_layout.height(52.0, s));
-    let back = crumb_layout.action(ui, focus, &painter, back_id(), crumb, hit_clip, s);
+    let crumb_height = crumb_layout.height(52.0, s);
+    if view.is_none() {
+        // A stale scroller could place the entire error and its only Back
+        // outside the clip. Paint recovery from the visible pane, but report
+        // its real height relative to the incoming origin to let the host
+        // clamp the previous offset. Never carry an old row's A into Back.
+        if active {
+            ui.ctx().data_mut(|d| { d.remove::<(u64, DetailOrder)>(scope(sort_id(requested_root)).with("order")); });
+            if focus.current != Some(back_id()) {
+                focus.take_press();
+                focus.redirect_direction(back_id());
+            }
+        }
+        let crumb = row(clip.top(), crumb_height);
+        let whole = active && clip.contains_rect(crumb);
+        let back = crumb_layout.action(ui, focus, &painter, back_id(), crumb,
+            if whole { hit_clip } else { Rect::NOTHING }, s);
+        let reason = issue.map_or(t!("Unavailable"), storage_issue_label);
+        let status = layout(t!("Library details"), reason, None);
+        let status_rect = row(crumb.bottom(), status.height(60.0, s));
+        info(&status, status_rect);
+        // Read-only guidance. Back returns to the real Storage screen, whose
+        // Refresh action owns the existing rescan/reload; no fake retry here.
+        let next_y = if matches!(issue, Some(VolumeIssue::Scanning)) {
+            status_rect.bottom()
+        } else {
+            let retry = layout(t!("Storage"), t!("Refresh storage info"), None);
+            let rect = row(status_rect.bottom(), retry.height(43.0, s));
+            info(&retry, rect);
+            rect.bottom()
+        };
+        return BodyResult {
+            next_y: origin + (next_y - clip.top()), back: whole && back, manage: false, media: None,
+        };
+    }
+    let crumb = row(y, crumb_height);
+    let whole = active && clip.contains_rect(crumb);
+    let back = crumb_layout.action(ui, focus, &painter, back_id(), crumb,
+        if whole { hit_clip } else { Rect::NOTHING }, s) && whole;
     y = crumb.bottom();
 
     let header_inset = (14.0 * s).min((span.max - span.min) * 0.18);
@@ -779,7 +852,7 @@ fn draw_detail(
             manage = complete && activated && !back;
             y = rect.bottom();
         }
-        let sort = sort_id(requested_root);
+        let sort = scope(sort_id(requested_root));
         let state = sort.with("order");
         let frame = ui.ctx().cumulative_frame_nr();
         let mut order = remembered_order(ui, state, frame);
@@ -805,8 +878,10 @@ fn draw_detail(
                 (count_field, count_rect, order_field, order_rect)
             };
             info(&count_field, count_rect);
-            let activated = order_field.action(ui, focus, &painter, sort, order_rect, hit_clip, s);
-            if active && !back && activated {
+            let whole = active && clip.contains_rect(order_rect);
+            let activated = order_field.action(ui, focus, &painter, sort, order_rect,
+                if whole { hit_clip } else { Rect::NOTHING }, s);
+            if whole && !back && activated {
                 order = order.next();
                 ui.ctx().request_repaint();
             }
@@ -823,7 +898,12 @@ fn draw_detail(
             ui.ctx().data_mut(|data| data.insert_temp(state, (frame, order)));
         }
         if view.games.is_empty() {
-            let field = layout(t!("Installed games"), t!("None found"), None);
+            let reason = if usage.is_some_and(|usage| usage.omitted_copies != 0) {
+                t!("Duplicate or unknown entries")
+            } else {
+                t!("None found")
+            };
+            let field = layout(t!("Installed games"), reason, None);
             let rect = row(y, field.height(56.0, s));
             info(&field, rect);
             y = rect.bottom();
@@ -835,7 +915,7 @@ fn draw_detail(
             y = rect.bottom();
             // Read-only keyboard/DPAD inspection stops for scrolling, not
             // clickable pseudo-buttons; the parent retains Manage actions.
-            let id = game_focus_id(requested_root, game, source_index);
+            let id = scope(game_focus_id(requested_root, game, source_index));
             let item = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
             if item.focused {
                 focus.hide_ring();
@@ -843,16 +923,8 @@ fn draw_detail(
             }
             info(&field, rect);
         }
-    } else {
-        let state = sort_id(requested_root).with("order");
-        if active { ui.ctx().data_mut(|data| { data.remove::<(u64, DetailOrder)>(state); }); }
-        let reason = issue.map_or(t!("Unavailable"), storage_issue_label);
-        let field = layout(t!("Library details"), reason, None);
-        let rect = row(y, field.height(60.0, s));
-        info(&field, rect);
-        y = rect.bottom();
     }
-    BodyResult { next_y: y, back: active && back, manage, media: media_action }
+    BodyResult { next_y: y, back, manage, media: media_action }
 }
 
 #[cfg(test)]
@@ -1006,7 +1078,7 @@ mod tests {
                         focus.begin(ui, None, press);
                         let text = settings_paint::text_scale_factor(settings_paint::native_text_scale_pct(ui.ctx()));
                         let result = draw_detail(ui, &mut focus, pane, origin, s, text, true, root,
-                            Some(&view), Some(usage), None, None, Some((&selected, &media)));
+                            Some(&view), Some(usage), None, None, Some((&selected, &media)), None);
                         extent = result.next_y - origin;
                         accepted = result.media;
                         assert_eq!(focus.current, Some(media_id));
@@ -1213,6 +1285,131 @@ mod tests {
             selected.resolve(Some(receipt), std::slice::from_ref(&internal), root),
             Ok(&internal)
         );
+    }
+
+
+    fn w37_observed_entry(path: &str, free: u64, app: u32) -> StorageEntry {
+        let path = PathBuf::from(path);
+        StorageEntry {
+            path: path.clone(),
+            free_bytes: Some(free),
+            summary: Default::default(),
+            breakdown: local::storage_breakdown::LibraryStorageBreakdown {
+                library: path.clone(),
+                free_space_bytes: Some(free),
+                ..Default::default()
+            },
+            per_game: Default::default(),
+            cached_copies: if app == 0 { vec![] } else { vec![CachedCopy {
+                app_id: app,
+                name: format!("Fixture application {app}"),
+                base_bytes: 13,
+                install_dir: path.join(format!("steamapps/common/{app}")),
+            }] },
+            orphaned: Default::default(),
+            mount_summary: Default::default(),
+            verified_removable_mount: None,
+        }
+    }
+
+    #[test]
+    fn w37_h54_selected_volume_never_borrows_late_capacity_or_copy() {
+        let old = Instant::now();
+        let receipt = old + Duration::from_millis(1);
+        let a = w37_observed_entry("/fixture/card-a", 40, 17);
+        let b = w37_observed_entry("/fixture/card-b", 0, 23);
+        let selected = ReadOnlyLibrarySelection::from_visible_row(receipt, &b.path);
+        let old_app = StorageCopyRow {
+            volume: ReadOnlyLibrarySelection::from_visible_row(old, &a.path),
+            app_id: 23, // deliberately the same app ID and path as card B's copy
+            install_dir: b.cached_copies[0].install_dir.clone(),
+        };
+        let mut current = old_app.clone();
+        current.volume = selected.clone();
+        let entries = [a, b.clone()];
+        let fresh = observed_volume(&selected, VolumeSnapshot::Ready { receipt, entries: &entries }).unwrap();
+        assert!(observed_detail_copy(&selected, fresh, &current));
+        assert!(!observed_detail_copy(&selected, fresh, &old_app));
+        current.volume = ReadOnlyLibrarySelection::from_visible_row(old, &b.path);
+        assert!(!observed_detail_copy(&selected, fresh, &current));
+        let (view, sizes) = volume_detail(fresh, |_| String::new());
+        assert_eq!(sizes.observed[5], Some(0)); // full drive, not unknown
+        assert_eq!(view.games.iter().map(|g| g.app_id).collect::<Vec<_>>(), [23]);
+
+        assert!(matches!(
+            observed_volume(&selected, VolumeSnapshot::Ready { receipt: old, entries: &entries }),
+            Err(VolumeIssue::Expired),
+        ));
+        assert!(matches!(
+            observed_volume(&selected, VolumeSnapshot::Scanning), Err(VolumeIssue::Scanning),
+        ));
+        assert!(matches!(
+            observed_volume(&selected, VolumeSnapshot::Ready { receipt, entries: &entries[..1] }),
+            Err(VolumeIssue::RootMissing),
+        ));
+        let mut unverified = b;
+        unverified.breakdown.library = entries[0].path.clone();
+        let mut rows = Vec::new();
+        assert!(!append_observed_rows(
+            &mut rows, &egui::Context::default(), &selected,
+            VolumeSnapshot::Ready { receipt, entries: std::slice::from_ref(&unverified) },
+            |_| panic!("unverified volume cannot create a copy action"),
+        ));
+        assert!(matches!(rows.as_slice(), [super::super::Row::Info { .. }]));
+    }
+
+    #[test]
+    fn w37_h54_empty_result_is_not_a_failed_scan() {
+        let root = w37_observed_entry("/fixture/empty", 1024, 0);
+        let receipt = Instant::now();
+        let selection = ReadOnlyLibrarySelection::from_visible_row(receipt, &root.path);
+        let mut failed = root.clone();
+        failed.breakdown.free_space_bytes = None;
+        let (_, sizes) = observed_detail(&selection, VolumeSnapshot::Ready {
+            receipt, entries: std::slice::from_ref(&root),
+        }, |_| String::new()).unwrap();
+        assert_eq!(sizes.observed[5], Some(1024));
+        assert_eq!(sizes.omitted_copies, 0);
+        assert!(matches!(
+            observed_detail(&selection, VolumeSnapshot::Ready {
+                receipt, entries: std::slice::from_ref(&failed),
+            }, |_| panic!("must not summarize an unread volume")),
+            Err(VolumeIssue::Unavailable),
+        ));
+    }
+
+    #[test]
+    fn w37_h54_recovery_is_visible_at_old_scroll_without_forwarding_old_confirm() {
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(950.0, 720.0));
+        let pane = Rect::from_min_size(pos2(180.0, 18.0), egui::vec2(300.0, 298.0));
+        let earlier = w37_observed_entry("/fixture/card-a", 100, 17);
+        let selected = ReadOnlyLibrarySelection::from_visible_row(Instant::now(), &earlier.path);
+        for factor in [1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            focus.current = Some(sort_id(selected.root()).with(selected.row_id()));
+            let scrolled = pane.top() - 720.0;
+            for already_on_back in [false, true] {
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, true);
+                    let result = draw_observed(ui, &mut focus, pane, scrolled, factor, factor, true,
+                        &selected, VolumeSnapshot::Expired, None, false, &[],
+                        |_| panic!("no stale title/capacity on recovery"));
+                    assert_eq!(result.back, already_on_back);
+                    assert_eq!(focus.current, Some(back_id()));
+                    assert!(pane.contains_rect(focus.focused().unwrap().0));
+                    assert!(result.next_y - scrolled <= pane.height());
+                    assert!(!result.manage && result.media.is_none());
+                });
+                output.textures_delta.clear();
+                assert!(output.shapes.iter().any(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => text.galley.job.text == t!("Refresh storage info"),
+                    _ => false,
+                }));
+            }
+        }
     }
 
     #[test]
