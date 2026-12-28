@@ -96,6 +96,8 @@ pub(crate) enum FocusEvent {
     OpenModal,
     OpenOsk,
     OpenInGameOverlay { app_id: u32 },
+    /// Close only the named game surface, even when another UI layer covers it.
+    CloseInGameOverlay { app_id: u32 },
     CloseTopOverlay,
     GameStarted { app_id: u32 },
     GameExited { app_id: u32 },
@@ -238,6 +240,17 @@ impl FocusArbitratorState {
         self.active_layer().is_overlay().then_some(app_id)
     }
 
+    /// A native game-window restore is safe only if removing the matching
+    /// overlay leaves that game itself in front, never a QAM, modal, or OSK.
+    pub(crate) fn should_restore_after_game_overlay_close(&self, app_id: u32) -> bool {
+        if app_id == 0 || self.active_game_app_id() != Some(app_id) {
+            return false;
+        }
+        self.stack.iter().rev()
+            .find(|&&layer| layer != (ForegroundLayer::InGameOverlay { app_id }))
+            .copied() == Some(ForegroundLayer::InGameActive { app_id })
+    }
+
     /// Returns the running game `app_id` when the game itself is topmost again
     /// after closing an overlay/QAM/Menu/OSK (Sway `con_id` focus restore target).
     pub(crate) fn active_game_for_focus_restore(&self) -> Option<u32> {
@@ -336,6 +349,13 @@ impl FocusArbitratorState {
                     crate::odin_session::game_focus_transition(false);
                     self.stack.retain(|layer| !matches!(layer, ForegroundLayer::InGameOverlay { .. }));
                     self.stack.push(ForegroundLayer::InGameOverlay { app_id });
+                }
+            }
+            FocusEvent::CloseInGameOverlay { app_id } => {
+                // Retire this one surface in place. A later OSK or drawer
+                // remains foreground and retains its routing and capture.
+                if app_id != 0 && self.active_game_app_id() == Some(app_id) {
+                    self.stack.retain(|layer| *layer != (ForegroundLayer::InGameOverlay { app_id }));
                 }
             }
             FocusEvent::CloseTopOverlay => {
@@ -854,6 +874,36 @@ mod tests {
         assert_eq!(game.routing_target, InputRoutingTarget::RunningGame);
         assert_eq!(game.intercept_desired, InterceptDesired::Passthrough0);
         assert_eq!(state.active_game_for_focus_restore(), Some(22));
+    }
+
+    #[test]
+    fn targeted_game_overlay_close_is_owner_bound_and_never_unwinds_other_layers() {
+        let mut state = FocusArbitratorState::new();
+        state.apply_event(FocusEvent::GameStarted { app_id: 22 });
+        state.apply_event(FocusEvent::OpenRightQam);
+        state.apply_event(FocusEvent::OpenInGameOverlay { app_id: 22 });
+        // Closing the top game overlay reveals QAM, not the game.
+        assert!(!state.should_restore_after_game_overlay_close(22));
+        let before = state.clone();
+        for app_id in [11, 0] {
+            let stale = state.apply_event(FocusEvent::CloseInGameOverlay { app_id });
+            assert!(!stale.layer_changed && !stale.routing_changed && !stale.intercept_changed);
+            assert_eq!(state, before);
+            assert!(!state.should_restore_after_game_overlay_close(app_id));
+        }
+        let close = state.apply_event(FocusEvent::CloseInGameOverlay { app_id: 22 });
+        assert_eq!(close.active_layer, ForegroundLayer::RightQam);
+        assert_eq!(close.intercept_desired, InterceptDesired::InterceptUi2);
+        let after = state.clone();
+        state.apply_event(FocusEvent::CloseInGameOverlay { app_id: 22 });
+        assert_eq!(state, after);
+        state.apply_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(state.active_game_for_focus_restore(), Some(22));
+        state.apply_event(FocusEvent::OpenInGameOverlay { app_id: 22 });
+        assert!(state.should_restore_after_game_overlay_close(22));
+        let close = state.apply_event(FocusEvent::CloseInGameOverlay { app_id: 22 });
+        assert_eq!(close.routing_target, InputRoutingTarget::RunningGame);
+        assert_eq!(close.intercept_desired, InterceptDesired::Passthrough0);
     }
 
     #[test]
