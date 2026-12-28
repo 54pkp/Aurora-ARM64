@@ -6941,3 +6941,11 @@
 "Shortcut already in use" = "Ce raccourci est déjà utilisé"
 "Unbind" = "Dissocier"
 "Virtual" = "Virtuel"
+
+# W50: managed Steam Networking privacy choices and future-session confirmation
+"Allow games to share my IP address using Steam Networking for faster connections." = "Autoriser les jeux à partager mon adresse IP via le réseau Steam pour accélérer la connexion."
+"Applies only to future managed game launches; existing privacy protections still apply." = "S’applique uniquement aux prochains lancements de jeux gérés ; les protections de confidentialité existantes restent en vigueur."
+"Confirm broader network address sharing" = "Confirmer l’élargissement de l’autorisation de partager l’adresse réseau"
+"Confirmed friends only" = "Amis confirmés uniquement"
+"More" = "Plus"
+"Steam Networking" = "Réseau Steam"

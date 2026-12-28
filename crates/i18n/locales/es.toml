@@ -6941,3 +6941,11 @@
 "Shortcut already in use" = "Este atajo ya está en uso"
 "Unbind" = "Desasignar"
 "Virtual" = "Virtual"
+
+# W50: managed Steam Networking privacy choices and future-session confirmation
+"Allow games to share my IP address using Steam Networking for faster connections." = "Permitir que los juegos compartan mi dirección IP mediante la red de Steam para acelerar la conexión."
+"Applies only to future managed game launches; existing privacy protections still apply." = "Solo se aplica a futuros inicios de juegos gestionados; las protecciones de privacidad existentes siguen vigentes."
+"Confirm broader network address sharing" = "Confirmar la ampliación del permiso para compartir la dirección de red"
+"Confirmed friends only" = "Solo amigos confirmados"
+"More" = "Más"
+"Steam Networking" = "Red de Steam"
