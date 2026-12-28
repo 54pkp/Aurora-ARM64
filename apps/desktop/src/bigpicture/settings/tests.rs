@@ -4648,9 +4648,19 @@ fn slim_rows_frame(
             view, pad: 24.0, now: 1.0, x: false, y: false, lt: false, rt: false,
             lb: false, rb: false, start: false, stick_scroll: 0.0 };
         bp.focus.begin(ui, None, false);
-        let out = slim_row_pass(area, steam).render(bp, ui, &mut f, rows());
+        // This fixture paints the Settings body directly in an idle, focused pass.
+        let body_input = super::dropdowns::W21BodyInput {
+            native: steam,
+            active: ui.is_enabled() && crate::bigpicture::handoff::focused(ui.ctx()),
+            scrolling: false,
+            direction: None,
+            clip: area.intersect(ui.clip_rect()),
+            reveal: std::cell::Cell::new(None),
+        };
+        let out = slim_row_pass(area, steam).render(bp, ui, &mut f, rows(), &body_input);
         check(ui, &out);
         assert!(out.picked.is_none() && out.picked_step.is_none() && actions.is_empty());
+        assert!(body_input.reveal.get().is_none(), "idle input must not request a reveal");
         bp.focus.end(&[], nav_id(bp.settings.section));
     });
     full.textures_delta.clear();
