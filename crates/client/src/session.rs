@@ -1792,7 +1792,7 @@ mod w44_held_entry_tests {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn download_action(command: &Command) -> bool {
     matches!(command, Command::Install(_) | Command::AutoInstall(_)
-        | Command::SubmitFrozenDlc(_) | Command::CancelFrozenDlc { .. }
+        | Command::SubmitLanguage(_) | Command::SubmitFrozenDlc(_) | Command::CancelFrozenDlc { .. }
         | Command::PauseDownload { .. } | Command::ResumeDownload { .. }
         | Command::CancelDownload { .. } | Command::CancelReviewedDownload { .. } | Command::ReorderDownloads(_)
         | Command::ReorderDownloadsChecked(_)
@@ -5605,6 +5605,7 @@ fn next_launch_epoch() -> u64 {
 
 /// Frozen job remains in this session only, never restored as an ordinary Install.
 struct ActiveFrozenDlc {
+    language: Option<crate::game_language::ContentRequest>,
     plan: std::sync::Arc<crate::download::FrozenDlcPlan>,
     live: std::sync::Arc<std::sync::atomic::AtomicBool>,
     expires: std::time::Instant,
@@ -5626,6 +5627,10 @@ impl ActiveFrozenDlc {
     fn report(&mut self, accepted: bool, sink: &Sink) {
         if self.receipt.is_some() { return; }
         self.receipt = Some(accepted);
+        if let Some(job)=&self.language {
+            use crate::game_language::ContentPhase::*;
+            job.report(if accepted {Accepted} else {Rejected}); return;
+        }
         sink(Event::DlcPlanReceipt { owner: self.plan.owner, login_epoch: self.plan.login_epoch,
             app_id: self.plan.app_id, ticket: self.plan.ticket, accepted });
     }
@@ -5738,6 +5743,7 @@ struct Online {
     /// Install folders of games we started (for the upload after they close).
     launched_dirs: HashMap<AppId, std::path::PathBuf>,
     queue: std::collections::VecDeque<crate::download::InstallRequest>,
+    language_licenses: Option<(u64,crate::CurrentCatalogLicense)>,
     frozen_dlc_seen: HashSet<(u64, u64)>,
     frozen_dlc_active: Option<ActiveFrozenDlc>,
     active: Option<(AppId, std::sync::Arc<depot::Progress>)>,
@@ -8195,6 +8201,7 @@ async fn online(
         cloud_report_read: 0,
         launched_dirs: HashMap::new(),
         queue: Default::default(),
+        language_licenses: None,
         frozen_dlc_seen: HashSet::new(),
         frozen_dlc_active: None,
         active_req: None,
@@ -10635,24 +10642,33 @@ async fn online(
                 }
                 Some(Command::CancelFrozenDlc { owner, login_epoch, app_id, ticket }) => {
                     let pending = st.frozen_dlc_active.as_ref().is_some_and(|r|
-                        r.receipt.is_none() && r.plan.owner == owner && r.plan.login_epoch == login_epoch
+                        r.language.is_none() && r.receipt.is_none() && r.plan.owner == owner && r.plan.login_epoch == login_epoch
                         && r.plan.app_id == app_id && r.plan.ticket == ticket
                         && owner == st.me && login_epoch == st.launch_epoch);
                     if pending { st.revoke_frozen_dlc(sink); }
                 }
-                Some(Command::SubmitFrozenDlc(plan)) => {
+                Some(cmd @ (Command::SubmitFrozenDlc(_) | Command::SubmitLanguage(_))) => {
+                    let (plan,language)=match cmd {
+                        Command::SubmitLanguage(job) => {
+                            if !job.claim() {continue;}
+                            (job.plan.clone(), Some(job))
+                        }
+                        Command::SubmitFrozenDlc(p)=>(p,None), _=>unreachable!(),
+                    };
                     let same_login = plan.owner != 0 && plan.owner == st.me
                         && plan.login_epoch != 0 && plan.login_epoch == st.launch_epoch && plan.ticket != 0;
-                    if same_login && !st.frozen_dlc_seen.insert((plan.login_epoch, plan.ticket)) { continue; }
+                    if language.is_none() && same_login && !st.frozen_dlc_seen.insert((plan.login_epoch, plan.ticket)) { continue; }
                     let current = same_login && plan.matches_scope(st.me, st.launch_epoch)
                         && st.link == Link::Online && st.conn.steam_id() == st.me
                         && st.conn.is_logged_on() && !st.conn.is_closed();
-                    let reject = |p: &crate::download::FrozenDlcPlan| sink(Event::DlcPlanReceipt {
-                        owner: p.owner, login_epoch: p.login_epoch, app_id: p.app_id,
-                        ticket: p.ticket, accepted: false });
+                    let reject = |p: &crate::download::FrozenDlcPlan| {
+                        if let Some(job)=&language {job.report(crate::game_language::ContentPhase::Rejected);}
+                        else {sink(Event::DlcPlanReceipt {owner:p.owner,login_epoch:p.login_epoch,app_id:p.app_id,ticket:p.ticket,accepted:false});}
+                    };
                     let id = plan.app_id;
                     // Reserve actual idle slot only. Never persist a frozen plan as a legacy queue row.
-                    if !current || !st.apps_fresh || store::qa_transfers_active()
+                    if !current || language.as_ref().is_some_and(|r|!st.language_authorized(r) || !crate::download::language_mount_current(r,false))
+                        || !st.apps_fresh || store::qa_transfers_active()
                         || st.active.is_some() || st.active_req.is_some() || !st.queue.is_empty()
                         || st.frozen_dlc_active.is_some() || st.cloud_files_busy(id)
                         || storage_busy(storage, id) || st.verifying.contains_key(&id) {
@@ -10682,9 +10698,9 @@ async fn online(
                         let plan = std::sync::Arc::new(plan);
                         let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
                         let expires = std::time::Instant::now() + std::time::Duration::from_secs(120);
-                        let worker = crate::download::FrozenDlcWorker { plan: plan.clone(), live: live.clone(),
+                        let worker = crate::download::FrozenDlcWorker { language:language.clone(), plan: plan.clone(), live: live.clone(),
                             expires, ready: dlc_ready_tx.clone() };
-                        st.frozen_dlc_active = Some(ActiveFrozenDlc { plan, live, expires, receipt: None });
+                        st.frozen_dlc_active = Some(ActiveFrozenDlc { language, plan, live, expires, receipt: None });
                         st.start_tracked_download(req, app, owned, sink, &dl_tx, Some(worker));
                     }
                 }
@@ -11086,10 +11102,13 @@ async fn online(
                 st.apps = apps.iter().map(|a| (a.app_id, a.clone())).collect();
                 st.free_tools.accept_owned(st.me, &st.apps.keys().copied().collect());
                 sink(Event::Apps(apps));
+                st.language_licenses=None;
                 if let Some(apps) = personal_license_apps {
-                    sink(Event::CurrentCatalogLicense(crate::CurrentCatalogLicense {
-                        owner: st.me, epoch: st.launch_epoch, turn: license_turn, apps: Some(apps),
-                    }));
+                    let license=crate::CurrentCatalogLicense {
+                        owner:st.me,epoch:st.launch_epoch,turn:license_turn,apps:Some(apps),
+                    };
+                    st.language_licenses=Some((st.generation,license.clone()));
+                    sink(Event::CurrentCatalogLicense(license));
                 }
                 // Installs queued while the saved library was showing go now.
                 if !st.apps_fresh {
@@ -11177,7 +11196,8 @@ async fn online(
             },
             _ = throttle_tick.tick(), if st.active.is_some() => {
                 if st.frozen_dlc_active.as_ref().is_some_and(|r|
-                    r.receipt.is_none() && std::time::Instant::now() >= r.expires) {
+                    (r.receipt.is_none() && std::time::Instant::now() >= r.expires)
+                    || r.language.as_ref().is_some_and(|job|!st.language_authorized(job))) {
                     st.revoke_frozen_dlc(sink);
                 }
                 st.refresh_active_throttle(sink);
@@ -11187,6 +11207,7 @@ async fn online(
                     r.can_accept(&proof, st.me, st.launch_epoch, st.active.as_ref(), std::time::Instant::now())
                     && st.link == Link::Online && st.conn.steam_id() == st.me
                     && st.conn.is_logged_on() && !st.conn.is_closed() && st.apps_fresh
+                    && r.language.as_ref().is_none_or(|job|st.language_authorized(job) && crate::download::language_mount_current(job,false))
                     && !storage_busy(storage, r.plan.app_id) && !st.verifying.contains_key(&r.plan.app_id)
                     && st.active_req.as_ref().is_some_and(|req| r.plan.same_worker_request(req)
                         && st.frozen_dlc_catalog_current(&r.plan, req)));
@@ -11210,6 +11231,14 @@ async fn online(
                 let frozen = st.frozen_dlc_active.take();
                 let was_frozen = frozen.is_some();
                 if let Some(mut reviewed) = frozen {
+                    if let Some(job)=&reviewed.language {
+                        use crate::game_language::ContentPhase::*;
+                        let proved=reviewed.receipt==Some(true) && result.is_ok() && st.language_authorized(job)
+                            && st.active_req.as_ref().is_some_and(|req|reviewed.plan.same_worker_request(req))
+                            && crate::download::language_mount_current(job,true);
+                        job.report(if proved {Mounted} else if reviewed.receipt!=Some(true) {Rejected}
+                            else {result.as_ref().err().map_or(Unverified,crate::download::content_failure)});
+                    }
                     reviewed.live.store(false, std::sync::atomic::Ordering::Release);
                     reviewed.report(false, sink); // rejected iff never admitted
                 }
@@ -12102,6 +12131,7 @@ impl Online {
                         // Retire only this presentation readout, even if an old
                         // catalog worker later completes. Keep original dispatch.
                         self.catalog_retry.personal_packages.clear();
+                        self.language_licenses=None;
                         if self.catalog_retry.personal_turn != 0 {
                             sink(Event::CurrentCatalogLicense(crate::CurrentCatalogLicense {
                                 owner: self.me, epoch: self.launch_epoch,
@@ -12714,6 +12744,17 @@ impl Online {
                 self.save_downloads(sink);
             }
         }
+    }
+
+    fn language_authorized(&self, r:&crate::game_language::ContentRequest) -> bool {
+        let p=&r.plan;
+        r.live() && self.link==Link::Online && self.me!=0 && self.me==p.owner && self.launch_epoch==p.login_epoch
+            && self.conn.steam_id()==self.me && self.conn.is_logged_on() && !self.conn.is_closed()
+            && self.apps_fresh && self.language_licenses.as_ref().is_some_and(|(generation,license)|
+                *generation==self.generation && license.owner==p.owner && license.epoch==p.login_epoch
+                && license.turn!=0 && license.turn==self.catalog_retry.personal_turn
+                && license.apps.as_ref().is_some_and(|apps|apps.contains(&p.app_id)))
+            && self.apps.get(&p.app_id).is_some_and(|app|r.catalog_matches(app))
     }
 
     fn frozen_dlc_catalog_current(&self, plan: &crate::download::FrozenDlcPlan,
@@ -17227,7 +17268,7 @@ mod w15_frozen_dlc_admission_tests {
         let progress = Arc::new(depot::Progress::default());
         let active = (42,progress.clone());
         let now=Instant::now();
-        let mut actor=ActiveFrozenDlc {plan:plan.clone(), live:Arc::new(AtomicBool::new(true)),
+        let mut actor=ActiveFrozenDlc {language:None,plan:plan.clone(), live:Arc::new(AtomicBool::new(true)),
             expires:now+Duration::from_secs(2),receipt:None};
         let proof = |p:Arc<FrozenDlcPlan>, progress:Arc<depot::Progress>, resolved| {
             let (advance,_reply)=tokio::sync::oneshot::channel();
