@@ -51,7 +51,7 @@ use super::detail_body_paint::{
     paint_detail_activity_friends, paint_detail_stock_friends_heading, DetailFriendCard,
     DetailFriendSectionText, STATS_GAP_PX, DETAIL_BODY_WASH_COLUMNS,
     DETAIL_BLUR_MAX_BYTES, DETAIL_BLUR_MAX_HEIGHT, DETAIL_BLUR_MAX_WIDTH,
-    detail_blur_dimensions_allowed,
+    detail_blur_dimensions_allowed, paint_detail_soundtrack_notice,
 };
 #[cfg(test)]
 use super::detail_body_paint::{DETAIL_PLAY_IDLE_FACE, detail_friend_card_rects, paint_detail_blur_reflection};
@@ -1146,6 +1146,17 @@ pub(crate) fn draw(
         interactive: notes_interact,
         cards: detail_has_cards(f, model, steam_launcher),
         dlc: detail_has_dlc(f, model, steam_launcher),
+        soundtrack: SoundtrackDetailNotice::for_model(
+            model,
+            cfg!(target_os = "linux")
+                && steam_launcher
+                && bp.page() == Page::Game(model.app_id)
+                && !f.app.demo
+                && !f.app.exiting
+                && crate::offline_ui::session_owner(&f.app.state).is_some()
+                && f.app.state.has_current_catalog_license(model.app_id),
+            pad_mode,
+        ),
     };
     let (height, mut action, auxiliary) = draw_inner_observed(
         bp,
@@ -1331,6 +1342,7 @@ struct DetailNavView {
     interactive: bool,
     cards: bool,
     dlc: bool,
+    soundtrack: Option<SoundtrackDetailNotice>,
 }
 
 fn detail_nav_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Option<DetailNavScope> {
@@ -3943,6 +3955,52 @@ fn inline_progress_columns(value_width: f32, column_width: f32, s: f32) -> Optio
 
 // ---------- Lower 4 Tab Content Renderers ----------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoundtrackDetailNotice {
+    DownloadInSteam,
+    PlaybackUnavailable,
+    SelectTrack { pad: bool },
+}
+
+impl SoundtrackDetailNotice {
+    fn for_model(model: &GameDetailModel, can_choose_track: bool, pad: bool) -> Option<Self> {
+        if !model.is_soundtrack {
+            return None;
+        }
+        Some(match &model.primary_cta {
+            PrimaryCtaKind::SoundtrackBrowse { downloaded: false } => Self::DownloadInSteam,
+            PrimaryCtaKind::SoundtrackBrowse { downloaded: true } if can_choose_track => {
+                Self::SelectTrack { pad }
+            }
+            _ => Self::PlaybackUnavailable,
+        })
+    }
+
+    fn caption(self) -> &'static str {
+        match self {
+            Self::DownloadInSteam => t!("Download this soundtrack in Steam."),
+            Self::PlaybackUnavailable => t!("Soundtrack playback is unavailable here."),
+            Self::SelectTrack { pad: true } => t!("Highlight an available track below and press Select."),
+            Self::SelectTrack { pad: false } => t!("Choose an available track below."),
+        }
+    }
+}
+
+fn draw_soundtrack_detail_notice(
+    ui: &Ui,
+    area: Rect,
+    clip: Rect,
+    model: &GameDetailModel,
+    navigation: DetailNavView,
+    s: f32,
+) -> Option<f32> {
+    let notice = navigation.soundtrack.or_else(|| SoundtrackDetailNotice::for_model(model, false, false))?;
+    // This caption is never an action. The scoped track rows in screens::game
+    // own both selection and backend readback, including loading and no tracks.
+    // In particular, an installed manifest is not a positive playback receipt.
+    Some(paint_detail_soundtrack_notice(ui.painter(), area, clip, notice.caption(), s) + 12.0 * s)
+}
+
 fn paint_notice_box(p: &Painter, left: f32, top: f32, width: f32, text: &str, s: f32) -> f32 {
     let h = 76.0 * s;
     let rect = Rect::from_min_size(pos2(left, top), vec2(width, h));
@@ -4284,16 +4342,8 @@ fn draw_activity_tab_observed(
     let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
     let sub_row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT + 16.0, s);
 
-    if model.is_soundtrack {
-        y += paint_notice_box(
-            ui.painter(),
-            left,
-            y,
-            width,
-            t!("Soundtracks are downloaded in Steam. Aurora only browses their files."),
-            s,
-        ) + 12.0 * s;
-        return (y - area.top(), None);
+    if let Some(height) = draw_soundtrack_detail_notice(ui, area, clip, model, navigation, s) {
+        return (height, None);
     }
 
     // The gap14 activity states came from a real demo's detail tab, not the community news reader.
@@ -4702,16 +4752,8 @@ fn draw_your_stuff_tab(
     let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
     let sub_row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT + 16.0, s);
 
-    if model.is_soundtrack {
-        y += paint_notice_box(
-            ui.painter(),
-            left,
-            y,
-            width,
-            t!("Soundtracks are downloaded in Steam. Aurora only browses their files."),
-            s,
-        ) + 12.0 * s;
-        return (y - area.top(), None, None);
+    if let Some(height) = draw_soundtrack_detail_notice(ui, area, clip, model, navigation, s) {
+        return (height, None, None);
     }
 
     // Achievements progress & shelf (tb1d1.detail.tabs.yourstuff: 18px medium white heading).
@@ -9460,6 +9502,63 @@ mod tests {
             assert_eq!(frame(0.0, false).0, None);
             assert_eq!(frame(0.0, true).0, Some(expected));
         }
+    }
+
+    #[test]
+    fn w45_soundtrack_detail_notice_fails_closed_without_current_selection_access() {
+        use SoundtrackDetailNotice as Notice;
+        for tab in [DetailTab::Activity, DetailTab::YourStuff] {
+            let mut model = sample_soundtrack_model(tab, false);
+            assert_eq!(Notice::for_model(&model, false, true), Some(Notice::DownloadInSteam));
+            assert_eq!(Notice::for_model(&model, true, false), Some(Notice::DownloadInSteam));
+            assert_eq!(resolve_primary_cta(&model).1, t!("Store Page").to_uppercase());
+            model.primary_cta = PrimaryCtaKind::SoundtrackBrowse { downloaded: true };
+            assert_eq!(resolve_primary_cta(&model).1, t!("Browse files").to_uppercase());
+            assert_eq!(Notice::for_model(&model, false, true), Some(Notice::PlaybackUnavailable));
+            assert_eq!(Notice::for_model(&model, true, true), Some(Notice::SelectTrack { pad: true }));
+            assert_eq!(Notice::for_model(&model, true, false), Some(Notice::SelectTrack { pad: false }));
+            model.primary_cta = PrimaryCtaKind::Play;
+            assert_eq!(Notice::for_model(&model, true, true), Some(Notice::PlaybackUnavailable));
+            model.is_soundtrack = false;
+            assert_eq!(Notice::for_model(&model, true, true), None);
+        }
+    }
+
+    #[test]
+    fn w45_soundtrack_detail_notice_wraps_at_zoom_and_remains_passive() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 700.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(view), ..Default::default() },
+            |ui| {
+                let text = "A synthetic local track can be highlighted in the list. ".repeat(12);
+                let main = Rect::from_min_size(pos2(20.0, 30.0), vec2(250.0, 520.0));
+                let narrow = Rect::from_min_size(main.min, vec2(132.0, main.height()));
+                let h_wide = paint_detail_soundtrack_notice(ui.painter(), main, view, &text, 1.5);
+                let h_narrow = paint_detail_soundtrack_notice(ui.painter(), narrow, view, &text, 1.5);
+                assert!(h_narrow > h_wide && h_wide > 76.0 * 1.5);
+
+                let mut bp = BigPicture::default();
+                let model = sample_soundtrack_model(DetailTab::Activity, true);
+                bp.focus.begin(ui, None, true);
+                let (h, action) = draw_activity_tab_observed(
+                    &mut bp, ui, main, view, &model, 1.5, false, false, None, None, true,
+                    DetailNavView { soundtrack: Some(SoundtrackDetailNotice::SelectTrack { pad: true }),
+                        ..Default::default() },
+                    &mut None,
+                );
+                assert!(h >= 88.0 * 1.5);
+                assert!(action.is_none(), "A on explanatory text cannot dispatch anything");
+                let (_, next, retry) = draw_your_stuff_tab(
+                    &mut bp, ui, main, view, &model, 1.5, false, None,
+                    DetailNavView { soundtrack: Some(SoundtrackDetailNotice::SelectTrack { pad: true }),
+                        ..Default::default() },
+                    &mut None,
+                );
+                assert!(next.is_none() && retry.is_none());
+            },
+        );
+        out.textures_delta.clear();
     }
 
     #[test]

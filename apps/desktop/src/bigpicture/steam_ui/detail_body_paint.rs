@@ -3,6 +3,43 @@
 use super::{SpMetrics, SpPalette, SpTypography, icons, paint, primitives, w};
 use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 
+/// Wrap the detail soundtrack advice without creating a click/focus target.
+/// The returned height also keeps the real track list below the text at zoom.
+pub(super) fn paint_detail_soundtrack_notice(
+    p: &Painter,
+    area: Rect,
+    clip: Rect,
+    text: &str,
+    scale: f32,
+) -> f32 {
+    if !primitives::rect_is_finite(area) || area.width() <= 0.0 {
+        return 0.0;
+    }
+    let s = primitives::sanitize_scale(scale);
+    let pad = (16.0 * s).min(area.width() * 0.24);
+    let ink = SpPalette::GREYNEUTRAL_11;
+    let galley = p.layout(
+        text.to_owned(),
+        w::font(SpTypography::ACTIVITY_META * s),
+        ink,
+        (area.width() - 2.0 * pad).max(1.0),
+    );
+    let h = (galley.size().y + 24.0 * s).max(76.0 * s);
+    let rect = Rect::from_min_size(area.min, vec2(area.width(), h));
+    let visible = rect.intersect(clip).intersect(p.clip_rect());
+    if visible.is_positive() {
+        let painter = p.with_clip_rect(visible);
+        let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+        painter.rect_filled(rect, cr, SpPalette::GREYNEUTRAL_6.gamma_multiply(0.55));
+        painter.rect_stroke(
+            rect, cr, Stroke::new(1.0, SpPalette::GREYNEUTRAL_8.gamma_multiply(0.45)),
+            StrokeKind::Inside,
+        );
+        painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
+    }
+    h
+}
+
 const HERO_MIN_HEIGHT_PX: f32 = 336.0;
 // The official landscape reference places the action row after a 536px hero
 // on a 1920px canvas. Cap the old zoom-scaled preference, not the UI scale.
