@@ -3892,6 +3892,53 @@ mod throttle_tests {
     }
 
     #[test]
+    fn w36_download_midnight_admission_and_live_kib_caps_are_independent() {
+        let window = ScheduleWindow::from_hours(23, 7);
+        let mut live = LiveThrottle::default();
+        let active = Arc::new(depot::Progress::default());
+        let paused = Arc::new(depot::Progress::default());
+        paused.paused.store(true, Ordering::Release);
+        live.attach(&active);
+        live.attach(&paused);
+        for kib in [256, 712, 100_000] {
+            let policy = ThrottlePolicy { auto_updates_enabled: true, allowed_window: Some(window),
+                limit_bandwidth: true, limit_kib_per_sec: kib, ..Default::default() };
+            // Both independently admitted live workers receive the same exact KiB/s cap.
+            live.publish(policy);
+            assert_eq!(active.limit_kbps.load(Ordering::Acquire), u64::from(kib));
+            assert_eq!(paused.limit_kbps.load(Ordering::Acquire), u64::from(kib));
+            assert_eq!(policy.cap_bytes_per_sec(), Some(u64::from(kib) * 1024));
+            assert!(!active.paused.load(Ordering::Acquire));
+            assert!(paused.paused.load(Ordering::Acquire));
+            for (hour, minute, allowed) in [(22,59,false), (23,0,true), (0,0,true), (6,59,true), (7,0,false)] {
+                let ctx = ThrottleContext { now: LocalClockTime::new(hour, minute),
+                    trigger: DownloadTriggerKind::AutoUpdate, ..Default::default() };
+                assert_eq!(evaluate_throttle(&policy, &ctx).is_allowed(), allowed);
+                for trigger in [DownloadTriggerKind::AdmittedBackground, DownloadTriggerKind::Manual] {
+                    let admitted = ThrottleContext { trigger, ..ctx };
+                    assert_eq!(evaluate_throttle(&policy, &admitted), ThrottleDecision::Allow {
+                        cap_bytes_per_sec: Some(u64::from(kib) * 1024), limit_kbps: u64::from(kib),
+                    });
+                }
+            }
+            // Native settings intentionally represent equal hours as closed for NEW updates
+            // (auto_updates_enabled=false and no window), rather than a full-day ScheduleWindow.
+            let closed = ThrottlePolicy { auto_updates_enabled: false, allowed_window: None, ..policy };
+            live.publish(closed);
+            let new = ThrottleContext { trigger: DownloadTriggerKind::AutoUpdate, ..Default::default() };
+            assert!(!evaluate_throttle(&closed, &new).is_allowed());
+            let admitted = ThrottleContext { trigger: DownloadTriggerKind::AdmittedBackground, ..new };
+            assert!(evaluate_throttle(&closed, &admitted).is_allowed());
+            assert_eq!(active.limit_kbps.load(Ordering::Acquire), u64::from(kib));
+            assert!(!active.paused.load(Ordering::Acquire) && paused.paused.load(Ordering::Acquire));
+        }
+        live.publish(ThrottlePolicy { limit_bandwidth: false, limit_kib_per_sec: 100_000, ..Default::default() });
+        assert_eq!(active.limit_kbps.load(Ordering::Acquire), 0);
+        assert_eq!(paused.limit_kbps.load(Ordering::Acquire), 0);
+        assert!(paused.paused.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn manual_downloads_bypass_schedule_and_gameplay_but_enforce_bandwidth_cap() {
         let policy = ThrottlePolicy {
             auto_updates_enabled: false,
