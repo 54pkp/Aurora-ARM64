@@ -2012,6 +2012,7 @@ mod row_renderer {
         assert_eq!(settings_text_rows(false, 2), 2);
         assert_eq!(settings_text_rows(false, 3), 3);
     }
+    use super::host::notification_provider;
     use super::{host::*, settings_paint::{self, RowColumn}};
     use crate::bigpicture::steam_skin::SpPalette;
 
@@ -4998,6 +4999,7 @@ mod readout {
 
 // Both skins share focus, title, activation and scroll orchestration after modal dispatch.
 mod columns {
+    use super::host::notification_provider;
     use super::host::*;
 
     fn settings_layout_from_view(

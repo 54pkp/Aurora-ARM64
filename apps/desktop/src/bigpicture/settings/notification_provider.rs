@@ -83,15 +83,15 @@ static CATEGORIES: [Category; 18] = [
 
 // The UI grid projects only these exact provider-owned keys. Its three
 // columns are delivery targets, never aliases of local Sound or email.
-pub(super) fn matrix_columns() -> [&'static str; 3] {
+pub(in crate::bigpicture::settings) fn matrix_columns() -> [&'static str; 3] {
     CHANNELS.map(channel_name)
 }
 
-pub(super) fn matrix_key(row: usize, column: usize) -> Option<String> {
+pub(in crate::bigpicture::settings) fn matrix_key(row: usize, column: usize) -> Option<String> {
     Some(format!("notif-account-{}-{}", CATEGORIES.get(row)?.kind, *CHANNELS.get(column)? as u32))
 }
 
-pub(super) fn matrix_position(key: &str) -> Option<(usize, usize)> {
+pub(in crate::bigpicture::settings) fn matrix_position(key: &str) -> Option<(usize, usize)> {
     let (kind, bit) = key.strip_prefix("notif-account-")?.split_once('-')?;
     let kind: i32 = kind.parse().ok()?;
     let bit: u32 = bit.parse().ok()?;
@@ -105,7 +105,7 @@ pub(super) fn matrix_labels(row: usize) -> Option<(&'static str, &'static str)> 
     Some(((c.label)(), c.group.label()))
 }
 
-pub(super) fn matrix_scope(bp: &BigPicture, f: &Frame, ctx: &egui::Context)
+pub(in crate::bigpicture::settings) fn matrix_scope(bp: &BigPicture, f: &Frame, ctx: &egui::Context)
     -> Option<(SteamId, u64, u64, egui::ViewportId)>
 {
     let scope = current_lease(bp, f, ctx)?.scope;

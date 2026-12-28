@@ -3,7 +3,7 @@
 use super::*;
 
 #[path = "notification_provider.rs"]
-mod notification_provider;
+pub(super) mod notification_provider;
 
 pub(super) const NOTIF_RULES_FILENAME: &str = "notif_rules.json";
 
