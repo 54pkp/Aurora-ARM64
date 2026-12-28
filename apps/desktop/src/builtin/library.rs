@@ -434,15 +434,8 @@ impl CustomGame {
         ))
     }
 
-    fn matches_shortcut(&self, s: &local::shortcuts::Shortcut) -> bool {
-        local::shortcuts::dedup_key(&self.exe, &self.start_dir, &self.args) == s.dedup_key()
-            && (s.app_id == 0 || self.steam_app_id.is_none_or(|id| id == s.app_id))
-    }
-
     fn already_imported(&self, s: &local::shortcuts::Shortcut) -> bool {
-        // A renamed or edited shortcut with the same Steam ID is still the
-        // user's existing entry. Never overwrite it or create a second copy.
-        (s.app_id != 0 && self.steam_app_id == Some(s.app_id)) || self.matches_shortcut(s)
+        already_imported_shortcut(self.steam_app_id, &self.exe, &self.start_dir, &self.args, s)
     }
 
     fn normalize(&mut self) {
@@ -458,6 +451,32 @@ impl CustomGame {
         self.exe = strip_balanced_quotes(&self.exe);
         self.start_dir = strip_balanced_quotes(&self.start_dir);
         self.name = self.name.trim().to_owned();
+    }
+}
+
+fn already_imported_shortcut(id: Option<u32>, exe: &str, start_dir: &str, args: &str,
+    s: &local::shortcuts::Shortcut) -> bool {
+    // A renamed/edited shortcut with the same Steam ID is still the user's
+    // existing entry. Share this exact predicate with the authoritative import.
+    (s.app_id != 0 && id == Some(s.app_id))
+        || (local::shortcuts::dedup_key(exe, start_dir, args) == s.dedup_key()
+            && (s.app_id == 0 || id.is_none_or(|id| id == s.app_id)))
+}
+
+// Immutable, account-only matching data for one background display discovery.
+// It carries no handles to Library/Ctx and cannot grant import authority.
+pub(crate) struct ShortcutDiscoveryMatches {
+    rows: Vec<(Option<u32>, String, String, String)>,
+}
+
+impl ShortcutDiscoveryMatches {
+    pub(crate) fn classify(self, shortcuts: Vec<local::shortcuts::Shortcut>)
+        -> Vec<(local::shortcuts::Shortcut, bool)> {
+        shortcuts.into_iter().map(|s| {
+            let new = !self.rows.iter().any(|(id, exe, start_dir, args)|
+                already_imported_shortcut(*id, exe, start_dir, args, &s));
+            (s, new)
+        }).collect()
     }
 }
 
@@ -3874,6 +3893,37 @@ impl Library {
 
     fn account_shortcuts(ctx: &Ctx) -> Vec<local::shortcuts::Shortcut> {
         Self::read_account_shortcuts(&ctx.local.steam_root, ctx.state.steam_id as u32)
+    }
+
+    /// The display cache must also change when same-sized custom rows are edited.
+    /// Keep the current owner and exact match inputs; names/covers are unrelated
+    /// to import identity. This method performs no disk reads.
+    pub(crate) fn bp_shortcut_discovery_revision(&self, ctx: &Ctx) -> Option<u64> {
+        if !self.can_import_shortcuts(ctx) || self.account != Some(ctx.state.steam_id) {
+            return None;
+        }
+        Some(self.shortcut_discovery_revision_for_owner(ctx.state.steam_id))
+    }
+
+    fn shortcut_discovery_revision_for_owner(&self, owner: SteamId) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        owner.hash(&mut h);
+        for c in self.custom.iter().filter(|c| self.shortcut_owned_by(c, Some(owner))) {
+            (c.steam_app_id, &c.exe, &c.start_dir, &c.args).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    pub(crate) fn bp_shortcut_discovery_matches(&self, ctx: &Ctx, revision: u64)
+        -> Option<ShortcutDiscoveryMatches> {
+        if self.bp_shortcut_discovery_revision(ctx) != Some(revision) {
+            return None;
+        }
+        Some(ShortcutDiscoveryMatches { rows: self.custom.iter()
+            .filter(|c| self.shortcut_belongs_to_active_account(c))
+            .map(|c| (c.steam_app_id, c.exe.clone(), c.start_dir.clone(), c.args.clone()))
+            .collect() })
     }
 
     pub(crate) fn steam_shortcuts(&self, ctx: &Ctx) -> Vec<(local::shortcuts::Shortcut, bool)> {
@@ -10146,6 +10196,59 @@ mod themed_library_tests {
         assert_eq!(lib.bp_shortcut_count_for(42), Some(0));
         assert_eq!(lib.bp_shortcut_count_for(43), None);
         assert_eq!(lib.bp_shortcut_count_for(0), None);
+    }
+
+    #[test]
+    fn w27_discovery_reader_distinguishes_scoped_absence_from_failed_refresh() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("userdata/42/config");
+        let b = root.path().join("userdata/43/config");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        // Never reads another account if the selected VDF is absent.
+        std::fs::write(b.join("shortcuts.vdf"), b"broken fixture").unwrap();
+        assert_eq!(local::shortcuts::load_account_discovery(root.path(), 42), Ok(Vec::new()));
+        assert!(local::shortcuts::load_account_discovery(root.path(), 43).is_err());
+        assert!(local::shortcuts::load_account_discovery(root.path(), 0).is_err());
+        std::fs::write(a.join("shortcuts.vdf"), b"\x00shortcuts\x00\x08\x08").unwrap();
+        assert_eq!(local::shortcuts::load_account_discovery(root.path(), 42), Ok(Vec::new()));
+        std::fs::write(a.join("shortcuts.vdf"), b"\x00shortcuts\x00\x01").unwrap();
+        assert!(local::shortcuts::load_account_discovery(root.path(), 42).is_err());
+    }
+
+    #[test]
+    fn w27_import_revision_tracks_same_count_edit_but_not_foreign_owner() {
+        let mut library = Library::default();
+        library.account = Some(42);
+        library.custom.push(CustomGame { owner_account_id: Some(42),
+            exe: "/fixture/a".into(), args: "--one".into(), ..Default::default() });
+        library.custom.push(CustomGame { owner_account_id: Some(43),
+            exe: "/fixture/b".into(), args: "--one".into(), ..Default::default() });
+        let before = library.shortcut_discovery_revision_for_owner(42);
+        library.custom[1].args = "--two".into();
+        assert_eq!(before, library.shortcut_discovery_revision_for_owner(42));
+        library.custom[0].args = "--two".into();
+        assert_ne!(before, library.shortcut_discovery_revision_for_owner(42));
+        let after = library.shortcut_discovery_revision_for_owner(42);
+        library.custom[0].name = "renamed".into();
+        assert_eq!(after, library.shortcut_discovery_revision_for_owner(42));
+    }
+
+    #[test]
+    fn w27_background_match_keeps_authoritative_id_and_launch_identity_rules() {
+        let game = CustomGame { steam_app_id: Some(99), exe: "/fixture/game".into(),
+            start_dir: "/fixture".into(), args: "--one".into(), ..Default::default() };
+        let same_id = local::shortcuts::Shortcut { app_id: 99, exe: "/fixture/renamed".into(), ..Default::default() };
+        let same_launch = local::shortcuts::Shortcut { app_id: 0, exe: game.exe.clone(),
+            start_dir: game.start_dir.clone(), launch_options: game.args.clone(), ..Default::default() };
+        let distinct_id = local::shortcuts::Shortcut { app_id: 100, ..same_launch.clone() };
+        let distinct_args = local::shortcuts::Shortcut { launch_options: "--two".into(), ..same_launch.clone() };
+        let rows = vec![same_id, same_launch, distinct_id, distinct_args];
+        let expected: Vec<_> = rows.iter().map(|s| !game.already_imported(s)).collect();
+        let classified = ShortcutDiscoveryMatches { rows: vec![(game.steam_app_id,
+            game.exe, game.start_dir, game.args)] }.classify(rows);
+        assert_eq!(classified.into_iter().map(|(_, new)| new).collect::<Vec<_>>(), expected);
+        assert_eq!(expected, vec![false, false, true, true]);
     }
 
     #[test]

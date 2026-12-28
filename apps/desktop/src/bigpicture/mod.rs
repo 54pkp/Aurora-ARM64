@@ -454,6 +454,222 @@ impl Page {
     }
 }
 
+// The Page::GameManage key is app-only, so a nested Steam Input properties
+// visit can overwrite its parent's ordinary focus/scroll memory. Keep the
+// outer link witness separately, keyed to the exact pushed Controller entry.
+#[derive(Clone, Copy, Debug)]
+struct ControllerPropertyReturn {
+    owner: SteamId,
+    launch_epoch: u64,
+    app: AppId,
+    parent_depth: usize,
+    parent_visit: u64,
+    child_visit: u64,
+    root_tab: Tab,
+    property_tab: steam_ui::game_menus::GamePropertiesTab,
+    link: Id,
+    scroll: (f32, f32),
+}
+
+impl ControllerPropertyReturn {
+    fn account_matches(self, live: Option<(SteamId, u64)>) -> bool {
+        live == Some((self.owner, self.launch_epoch)) && self.owner != 0 && self.launch_epoch != 0
+    }
+
+    fn edge_exists(self, stack: &[Page], tab: Tab) -> bool {
+        self.root_tab == tab && self.parent_depth > 0
+            && self.child_visit == self.parent_visit.wrapping_add(1)
+            && stack.get(self.parent_depth - 1) == Some(&Page::GameManage(self.app))
+            && stack.get(self.parent_depth) == Some(&Page::Controller(self.app))
+    }
+
+    fn parent_is_current(self, stack: &[Page], tab: Tab) -> bool {
+        self.root_tab == tab && stack.len() == self.parent_depth
+            && self.parent_depth > 0 && stack.last() == Some(&Page::GameManage(self.app))
+            && self.child_visit == self.parent_visit.wrapping_add(1)
+    }
+
+    fn next_in_scope(self, page: &Page) -> bool {
+        match *page {
+            Page::Controller(app) | Page::GameManage(app) | Page::GameLanguage(app) => app == self.app,
+            Page::ControllerCalibration(owner, app) => owner == self.owner && app == self.app,
+            #[cfg(target_os = "linux")]
+            Page::Compatibility(app) => app == self.app,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ControllerPropertyPending {
+    origin: ControllerPropertyReturn,
+    returned_visit: u64,
+    refresh_waited: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ControllerPropertyPaint {
+    pending: ControllerPropertyPending,
+    frame: u64,
+    link_seen: bool,
+}
+
+fn controller_property_account(state: &client::State) -> Option<(SteamId, u64)> {
+    (state.phase == client::state::Phase::LoggedIn && state.online()
+        && state.steam_id != 0 && state.launch_epoch != 0)
+        .then_some((state.steam_id, state.launch_epoch))
+}
+
+#[cfg(test)]
+mod w27_outer_controller_return_tests {
+    use super::*;
+    use steam_ui::game_menus::GamePropertiesTab;
+
+    const LIVE: Option<(SteamId, u64)> = Some((7, 11));
+    const APP: AppId = 42;
+
+    fn origin_id() -> Id { Id::unique(("bp-manage-controller", APP)) }
+
+    fn opened() -> BigPicture {
+        let mut bp = BigPicture::default();
+        bp.open(Page::GameManage(APP), 1.0);
+        bp.manage.app_id = Some(APP);
+        bp.manage.property_tab = GamePropertiesTab::Controller;
+        bp.focus.current = Some(origin_id());
+        let sc = bp.scroller("page");
+        sc.pos = 78.0;
+        sc.target = 93.0;
+        bp.open_controller_from_properties(APP, LIVE, origin_id(), 2.0);
+        assert_eq!(bp.page(), Page::Controller(APP));
+        assert_eq!(bp.controller_property_returns.len(), 1);
+        bp
+    }
+
+    #[test]
+    fn w27_outer_return_survives_nested_properties_without_consuming_ancestor() {
+        for tab in [GamePropertiesTab::Updates, GamePropertiesTab::Compatibility] {
+            let mut bp = opened();
+            bp.open(Page::GameManage(APP), 3.0);
+            bp.manage.app_id = Some(APP);
+            bp.manage.property_tab = tab;
+            bp.focus.current = Some(Id::unique("inner-properties-focus"));
+            bp.scroller("page").pos = 8.0;
+            bp.scroller("page").target = 12.0;
+            bp.back(4.0);
+            assert_eq!(bp.page(), Page::Controller(APP));
+            assert_eq!(bp.controller_property_returns.len(), 1);
+            assert!(bp.controller_property_pending.is_none());
+            bp.back(5.0);
+            assert_eq!(bp.page(), Page::GameManage(APP));
+            assert!(bp.controller_property_returns.is_empty());
+            assert_eq!(bp.controller_property_pending.unwrap().returned_visit, bp.page_focus_epoch);
+            assert!(bp.prepare_controller_property_return(LIVE, 10, false));
+            assert_eq!(bp.manage.property_tab, GamePropertiesTab::Controller);
+            assert_eq!(bp.focus.current, Some(origin_id()));
+            let sc = bp.scroller("page");
+            assert_eq!((sc.pos, sc.target), (78.0, 93.0));
+            assert!(bp.controller_property_link_restoring(LIVE, APP, origin_id(), 10));
+            assert!(bp.controller_property_link_geometry(LIVE, APP, origin_id(), 10,
+                Rect::from_min_size(pos2(4.0, 18.0), vec2(20.0, 12.0)),
+                Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0))));
+            assert!(!bp.focus.moved);
+            bp.finish_controller_property_return(false);
+            bp.focus.current = Some(Id::unique("moved-after-return"));
+            bp.scroller("page").pos = 123.0;
+            assert!(!bp.prepare_controller_property_return(LIVE, 11, false));
+            assert_eq!(bp.focus.current, Some(Id::unique("moved-after-return")));
+            assert_eq!(bp.scroller("page").pos, 123.0);
+        }
+    }
+
+    #[test]
+    fn w27_outer_return_mismatched_account_generation_app_reentry_retire() {
+        for bad in [None, Some((8, 11)), Some((7, 12))] {
+            let mut bp = opened();
+            bp.back(3.0);
+            assert!(!bp.prepare_controller_property_return(bad, 5, false));
+            assert!(bp.controller_property_pending.is_none());
+            assert!(!bp.prepare_controller_property_return(LIVE, 6, false));
+        }
+        let mut bp = opened();
+        bp.open(Page::GameManage(APP + 1), 3.0);
+        assert!(bp.controller_property_returns.is_empty());
+        bp.back(4.0);
+        bp.back(5.0);
+        assert!(!bp.prepare_controller_property_return(LIVE, 7, false));
+        let mut bp = opened();
+        bp.back(3.0);
+        bp.replace_top(Page::GameManage(APP), 4.0);
+        assert!(!bp.prepare_controller_property_return(LIVE, 8, false));
+        let mut bp = opened();
+        let depth = bp.stack.len();
+        bp.truncate_pages(depth - 1);
+        assert!(bp.controller_property_returns.is_empty());
+        assert!(!bp.prepare_controller_property_return(LIVE, 9, false));
+        let mut bp = opened();
+        bp.back(3.0);
+        assert!(bp.prepare_controller_property_return(LIVE, 5, false));
+        bp.finish_controller_property_return(true);
+        assert!(bp.controller_property_pending.is_some());
+        assert!(bp.prepare_controller_property_return(LIVE, 6, false));
+        bp.finish_controller_property_return(false); // no actual exact link painted
+        assert!(bp.controller_property_pending.is_none());
+        assert_ne!(bp.focus.current, Some(origin_id()));
+        let mut bp = opened();
+        bp.back(3.0);
+        bp.open(Page::Controller(APP), 4.0); // not the actual property link
+        bp.back(5.0);
+        assert!(!bp.prepare_controller_property_return(LIVE, 12, false));
+    }
+
+    #[test]
+    fn w27_outer_return_discard_refresh_and_exact_geometry_are_one_shot() {
+        for scale in [1.0, 1.42, 1.5] {
+            let mut bp = opened();
+            bp.back(3.0);
+            assert!(bp.prepare_controller_property_return(LIVE, 5, true));
+            assert!(bp.controller_property_pending.is_some());
+            assert!(!bp.controller_property_link_restoring(LIVE, APP, origin_id(), 5));
+            bp.manage.app_id = None;
+            assert!(bp.prepare_controller_property_return(LIVE, 6, false));
+            assert!(bp.controller_property_pending.is_some());
+            bp.manage.app_id = Some(APP);
+            assert!(bp.prepare_controller_property_return(LIVE, 7, false));
+            let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
+            let rect = Rect::from_min_size(pos2(10.0, 72.0 * scale), vec2(40.0, 20.0 * scale));
+            assert!(!bp.controller_property_link_geometry(LIVE, APP+1, origin_id(), 7, rect, clip));
+            assert!(!bp.controller_property_link_geometry(LIVE, APP, origin_id(), 6, rect, clip));
+            let ctx = egui::Context::default();
+            let at = rect.center();
+            let input = egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary,
+                        pressed: true, modifiers: egui::Modifiers::NONE },
+                    egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary,
+                        pressed: false, modifiers: egui::Modifiers::NONE },
+                ],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    // Same production order: begin with no old navigation/A,
+                    // suppress the old pointer contact, then the real link.
+                    bp.focus.begin(ui, None, false);
+                    bp.focus.suppress_drawer_pointer();
+                    assert!(bp.controller_property_link_geometry(LIVE, APP, origin_id(), 7, rect, clip));
+                    assert_eq!(bp.focus.moved, !clip.contains_rect(rect));
+                    let hit = bp.focus.item(ui, origin_id(), rect, clip, Place::Page);
+                    assert!(!hit.activated && hit.response.is_none());
+                });
+            });
+            bp.finish_controller_property_return(false);
+            assert!(bp.controller_property_pending.is_none());
+            assert!(!bp.prepare_controller_property_return(LIVE, 8, false));
+        }
+    }
+}
+
 // Keep the public Page::News ordinal as routing data only. This ticket and its
 // focus/scroll key belong to one actual stack entry, not to a Page value.
 struct NewsEntry {
@@ -669,6 +885,9 @@ pub struct BigPicture {
     tab: Tab,
     stack: Vec<Page>,
     news_entries: HashMap<usize, NewsEntry>,
+    controller_property_returns: HashMap<usize, ControllerPropertyReturn>,
+    controller_property_pending: Option<ControllerPropertyPending>,
+    controller_property_paint: Option<ControllerPropertyPaint>,
     // A short placeholder must not clamp a saved reader's scroll to zero.
     news_body_unavailable: bool,
     pub(crate) focus: Focus,
@@ -1451,6 +1670,11 @@ impl BigPicture {
 
     pub fn on_event(&mut self, event: &client::Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
         self.bind_chat_account_with_notice(my_id, actions);
+        if matches!(event, client::Event::Link(link) if !matches!(link, client::Link::Online))
+            || matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+                | client::Event::LoginFailed(_) | client::Event::LoginCancelled | client::Event::ConnectionError { .. }
+                | client::Event::GameStarted { .. })
+        { self.clear_controller_property_returns(); }
         if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
             | client::Event::LoginFailed(_) | client::Event::LoginCancelled | client::Event::ConnectionError { .. }
             | client::Event::GameStarted { .. })
@@ -1950,6 +2174,7 @@ impl BigPicture {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         crate::odin_sway::nested::invalidate(true);
         self.qam_return_section = None;
+        self.clear_controller_property_returns();
         self.gap6_keyboard_active = false;
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         {
@@ -2185,8 +2410,144 @@ impl BigPicture {
     }
 
     fn truncate_pages(&mut self, depth: usize) {
+        self.clear_controller_property_returns();
         self.retire_news_entries_from(depth);
         self.stack.truncate(depth);
+    }
+
+    fn clear_controller_property_returns(&mut self) {
+        self.controller_property_returns.clear();
+        self.controller_property_pending = None;
+        self.controller_property_paint = None;
+    }
+
+    fn sync_controller_property_returns(&mut self, live: Option<(SteamId, u64)>) {
+        let stack = &self.stack;
+        let tab = self.tab;
+        self.controller_property_returns.retain(|_, origin|
+            origin.account_matches(live) && origin.edge_exists(stack, tab));
+        if self.controller_property_pending.is_some_and(|p|
+            !p.origin.account_matches(live) || !p.origin.parent_is_current(stack, tab)
+                || p.returned_visit != self.page_focus_epoch)
+        {
+            self.controller_property_pending = None;
+        }
+        if self.controller_property_paint.is_some_and(|p|
+            !p.pending.origin.account_matches(live) || !p.pending.origin.parent_is_current(stack, tab)
+                || p.pending.returned_visit != self.page_focus_epoch)
+        {
+            self.controller_property_paint = None;
+        }
+    }
+
+    /// Only this actual link, not a generic open(Page::Controller), creates
+    /// an outer return ticket. A denied/no-op push cannot leave one behind.
+    fn open_controller_from_properties(&mut self, app: AppId, live: Option<(SteamId, u64)>,
+        link: Id, now: f64) {
+        use steam_ui::game_menus::GamePropertiesTab;
+        let depth = self.stack.len();
+        let visit = self.page_focus_epoch;
+        let (pos, target) = self.scroll.get(&format!("{}/page", self.page_state_key()))
+            .map_or((0.0, 0.0), |s| (s.pos, s.target));
+        let ticket = live.filter(|&(owner, epoch)| owner != 0 && epoch != 0)
+            .filter(|_| self.page() == Page::GameManage(app) && self.manage.app_id == Some(app)
+                && self.manage.property_tab == GamePropertiesTab::Controller
+                && depth > 0 && app != 0 && link == Id::unique(("bp-manage-controller", app))
+                && pos.is_finite() && target.is_finite() && pos >= 0.0 && target >= 0.0)
+            .map(|(owner, launch_epoch)| ControllerPropertyReturn {
+                owner, launch_epoch, app, parent_depth: depth, parent_visit: visit,
+                child_visit: visit.wrapping_add(1), root_tab: self.tab,
+                property_tab: self.manage.property_tab, link, scroll: (pos, target),
+            });
+        self.open(Page::Controller(app), now);
+        if let Some(origin) = ticket
+            && self.stack.len() == depth + 1 && self.page_focus_epoch == origin.child_visit
+            && origin.edge_exists(&self.stack, self.tab)
+        {
+            self.controller_property_returns.insert(depth, origin);
+        }
+    }
+
+    /// Before the parent renderer calculates page scroll and enrolls controls,
+    /// restore once, using only current account/stack/visit and the real
+    /// parent's loaded ManageState. If its mandatory refresh has not happened,
+    /// fence input and allow that refresh; don't force app_id to bypass it.
+    fn prepare_controller_property_return(&mut self, live: Option<(SteamId, u64)>,
+        frame: u64, discard: bool) -> bool {
+        self.controller_property_paint = None;
+        self.sync_controller_property_returns(live);
+        let Some(pending) = self.controller_property_pending else { return false; };
+        if discard { return true; }
+        if self.manage.app_id.is_none() {
+            if pending.refresh_waited {
+                self.controller_property_pending = None;
+                return false;
+            }
+            self.controller_property_pending = Some(ControllerPropertyPending { refresh_waited: true, ..pending });
+            return true;
+        }
+        let origin = pending.origin;
+        if self.manage.app_id != Some(origin.app) {
+            self.controller_property_pending = None;
+            return false;
+        }
+        self.manage.property_tab = origin.property_tab;
+        self.focus.current = Some(origin.link);
+        self.focus.by_pointer = false;
+        self.focus.moved = false;
+        self.focus.take_press();
+        self.focus.set_first_page_entry(false);
+        let sc = self.scroller("page");
+        // Restore the numeric scroll state only. Never carry a pointer
+        // contact/drag across the two independent views.
+        *sc = Scroller::default();
+        (sc.pos, sc.target) = origin.scroll;
+        self.controller_property_paint = Some(ControllerPropertyPaint { pending, frame, link_seen: false });
+        true
+    }
+
+    /// The actual original link confirms its return frame, even when scaling
+    /// has moved it outside the clip. Only the existing reveal path may
+    /// reposition it, and never replay the opener's input into the link.
+    fn controller_property_link_restoring(&self, live: Option<(SteamId, u64)>,
+        app: AppId, link: Id, frame: u64) -> bool {
+        self.controller_property_paint.is_some_and(|paint| {
+            let p = paint.pending;
+            paint.frame == frame && p.returned_visit == self.page_focus_epoch
+                && p.origin.account_matches(live) && p.origin.app == app && p.origin.link == link
+                && p.origin.parent_is_current(&self.stack, self.tab)
+                && self.manage.property_tab == p.origin.property_tab
+                && self.manage.app_id == Some(app)
+        })
+    }
+
+    fn controller_property_link_geometry(&mut self, live: Option<(SteamId, u64)>,
+        app: AppId, link: Id, frame: u64, rect: Rect, clip: Rect) -> bool {
+        if !self.controller_property_link_restoring(live, app, link, frame) { return false; }
+        if let Some(paint) = &mut self.controller_property_paint { paint.link_seen = true; }
+        self.focus.current = Some(link);
+        self.focus.by_pointer = false;
+        self.focus.take_press();
+        self.focus.set_first_page_entry(false);
+        // Focus's native reveal uses the current-scale geometry only when
+        // the stored position no longer makes this exact link fully visible.
+        self.focus.moved = !clip.contains_rect(rect);
+        self.preferred = Some(link);
+        self.memory.insert(self.page_state_key(), link);
+        true
+    }
+
+    fn finish_controller_property_return(&mut self, discard: bool) {
+        let Some(paint) = self.controller_property_paint.take() else { return; };
+        if !discard {
+            // Even a malformed/unavailable parent cannot retain authority or
+            // replay the restore on a later visit. No synthetic focus claim.
+            if !paint.link_seen && self.focus.current == Some(paint.pending.origin.link) {
+                self.focus.current = None;
+                self.preferred = None;
+            }
+            self.controller_property_pending = None;
+        }
     }
 
     fn sync_news_scope(&mut self, scope: Option<&screens::NewsScope>) {
@@ -2534,6 +2895,9 @@ impl BigPicture {
         }
         // A fresh visit starts at the top without clearing an equal parent entry.
         let depth = self.stack.len();
+        self.controller_property_pending = None;
+        self.controller_property_paint = None;
+        self.controller_property_returns.retain(|&index, origin| index < depth && origin.next_in_scope(&page));
         self.retire_news_entries_from(depth);
         if let Some(ticket) = news_ticket {
             let key = format!("news-visit/{depth}/{}", self.page_focus_epoch.wrapping_add(1));
@@ -2561,6 +2925,7 @@ impl BigPicture {
         if !self.try_chat_navigation(page.chat_target()) {
             return;
         }
+        self.clear_controller_property_returns();
         self.retire_news_entries_from(self.stack.len().saturating_sub(1));
         self.profile.on_open_page(&page);
         if matches!(page, Page::Settings) {
@@ -2679,7 +3044,17 @@ impl BigPicture {
             self.remember();
             self.retire_news_entries_from(self.stack.len() - 1);
             let popped = self.stack.pop();
+            // Only a real Controller pop can arm its own direct parent's
+            // ticket. Popping inner Properties has a different stack index.
+            let restore = self.controller_property_returns.remove(&self.stack.len()).filter(|origin| {
+                popped == Some(Page::Controller(origin.app)) && origin.parent_is_current(&self.stack, self.tab)
+            });
+            self.controller_property_paint = None;
+            self.controller_property_pending = None;
             self.arrive(now, -1.0);
+            self.controller_property_pending = restore.map(|origin| ControllerPropertyPending {
+                origin, returned_visit: self.page_focus_epoch, refresh_waited: false,
+            });
             if matches!(popped, Some(Page::Settings))
                 && !matches!(self.stack.last(), Some(Page::Settings))
                 && let Some(section) = self.qam_return_section.take()
@@ -5665,6 +6040,7 @@ impl BigPicture {
     fn frame(&mut self, app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         self.recording_fresh_a = false;
         self.bind_chat_account_with_notice(app.state.steam_id, actions);
+        self.sync_controller_property_returns(controller_property_account(&app.state).filter(|_| !app.demo));
         let ctx = ui.ctx().clone();
         self.sync_pin_session_scope(system::family_pin::PinSessionScope::new(
             crate::offline_ui::session_owner(&app.state), app.state.launch_epoch), pin_modal::current_unix_secs());
@@ -6328,7 +6704,8 @@ impl BigPicture {
                         let leaving_search = self.is_steam_skin() && self.page() == Page::Search;
                         self.back(now);
                         nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
-                        if self.is_steam_skin() && (leaving_search || self.page() == Page::Search) {
+                        if self.controller_property_pending.is_some()
+                            || (self.is_steam_skin() && (leaving_search || self.page() == Page::Search)) {
                             // The prior frame's input cannot target either
                             // the restored result list or the Search parent.
                             press = false;
@@ -6551,6 +6928,18 @@ impl BigPicture {
             self.shot_step = Some(if d == Dir::Left { -1 } else { 1 });
             dir = None;
         }
+        let restoring_controller_parent = self.prepare_controller_property_return(
+            controller_property_account(&app.state).filter(|_| !app.demo),
+            ctx.cumulative_frame_nr(), ctx.will_discard() || overlay_blocks_bg);
+        if restoring_controller_parent {
+            dir = None;
+            press = false;
+            (x, y, lt, rt, lb, rb, start) = (false, false, false, false, false, false, false);
+            stick_scroll = 0.0;
+            self.queued.clear();
+            self.handoff_tap = None;
+            ctx.request_repaint();
+        }
         let before = self.focus.current;
         self.recording_fresh_a = raw_recording_a && press && dir.is_none()
             && !overlay_blocks_bg && !top_input.pointer && self.page_focus_epoch == input_page_epoch
@@ -6577,6 +6966,7 @@ impl BigPicture {
             }
         }
 
+        if restoring_controller_parent { self.focus.suppress_drawer_pointer(); }
         // Input can navigate to a different page before this frame is painted.
         let s = self.launcher_page_scale(picture_scale);
         // ---- draw ----
@@ -6666,7 +7056,7 @@ impl BigPicture {
         let mut content=paint::faded(ui,screen,if steam_skin {1.0} else {e.max(0.0)});
         if overlay_blocks_bg {
             content.disable();
-        } else if top_block_body {
+        } else if top_block_body || restoring_controller_parent {
             disable_top_level_ui(&mut content);
         }
         let clip_top = if steam_skin {
@@ -6770,6 +7160,7 @@ impl BigPicture {
             let _ = w21_take_settings_body_confirm(&ctx);
         }
         let height = screens::draw(self, &mut content, &mut f, pos);
+        self.finish_controller_property_return(ctx.will_discard());
         if let Some(row) = restored_note_focus
             && !overlay_blocks_bg && !top_block_body && content.is_enabled()
             && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
@@ -6850,7 +7241,7 @@ impl BigPicture {
             && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
         {
             let page_has_own_scroll = matches!(self.page(), Page::Settings | Page::ProfileEdit);
-            let mut wheel = ui.input(|i| i.smooth_scroll_delta.y);
+            let mut wheel = if restoring_controller_parent { 0.0 } else { ui.input(|i| i.smooth_scroll_delta.y) };
             if native_reader && wheel != 0.0 && ui.rect_contains_pointer(view) && !page_has_own_scroll {
                 if reader_frame_marked(&ctx, "wheel") {
                     wheel = 0.0;
@@ -6912,7 +7303,7 @@ impl BigPicture {
             let mut bar_ui = paint::faded(ui, screen, (1.0 - self.bar_hide).clamp(0.0, 1.0));
             if overlay_blocks_bg {
                 bar_ui.disable();
-            } else if top_input.pointer || steam_ui::game_menus::private_beta_input_fenced(&ctx) {
+            } else if restoring_controller_parent || top_input.pointer || steam_ui::game_menus::private_beta_input_fenced(&ctx) {
                 // A held pointer can cross into the stationary chrome; do not
                 // turn its release into a fresh navigation action there.
                 disable_top_level_ui(&mut bar_ui);

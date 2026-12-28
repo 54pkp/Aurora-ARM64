@@ -2423,14 +2423,22 @@ pub(super) fn matching_rows(bp: &BigPicture, f: &mut Frame) -> (Vec<crate::built
 /// Steam AppId. The opaque visit token binds the actual owner + Library key.
 pub(super) const DETAIL_ROUTE: &str = "bp-shortcut-detail";
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct ShortcutVisit {
     owner: u64,
     key: Id,
     nonce: u64,
+    login: u64,
+    launch_epoch: u64,
 }
 
 impl ShortcutVisit {
+    fn current(&self, f: &Frame) -> bool {
+        !f.app.demo && super::identity::viewer(&f.app.state) == Some(self.owner)
+            && f.app.qam_identity_epochs().0 == self.login
+            && f.app.state.launch_epoch == self.launch_epoch
+    }
+
     fn route(&self, stage: &str) -> Page {
         Page::Embedded(DETAIL_ROUTE.into(), Some(format!("{}:{:?}:{}:{stage}", self.owner, self.key, self.nonce)))
     }
@@ -2441,6 +2449,250 @@ impl ShortcutVisit {
 }
 
 fn shortcut_visit_id() -> Id { Id::unique("bp-shortcut-detail-visit") }
+
+// A painted action is not authority on its own. Bind the previous full
+// registration to the exact visit, authenticated login, and resolved target,
+// rather than to a row index, cover position, or merely the control name.
+#[derive(Clone, PartialEq)]
+struct ShortcutActionStamp<T> {
+    visit: ShortcutVisit,
+    page_epoch: u64,
+    stage: &'static str,
+    action: &'static str,
+    control: Id,
+    online: bool,
+    target: T,
+    name: String,
+    cover: Option<String>,
+    rect: Rect,
+    clip: Rect,
+}
+
+#[derive(Clone)]
+struct ShortcutActionHistory<T> {
+    stamp: ShortcutActionStamp<T>,
+    frame: u64,
+    focused: bool,
+    down: Option<super::RecordingContactDown>,
+}
+
+impl<T: PartialEq> ShortcutActionHistory<T> {
+    fn continues(&self, stamp: &ShortcutActionStamp<T>, frame: u64) -> bool {
+        self.frame.checked_add(1) == Some(frame) && &self.stamp == stamp
+            && super::recording_full_rect(stamp.rect, stamp.clip)
+    }
+
+    fn permits(&self, stamp: &ShortcutActionStamp<T>, frame: u64, activated: bool,
+        fresh_a: bool, contact_release: bool, primary_click: bool) -> bool {
+        activated && self.continues(stamp, frame)
+            && ((!primary_click && fresh_a && self.focused)
+                || (!fresh_a && contact_release && primary_click))
+    }
+}
+
+#[cfg(test)]
+mod w27_shortcut_action_tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+    fn stamp(scale: f32, action: &'static str) -> ShortcutActionStamp<&'static str> {
+        let key = Id::new("fixture-shortcut");
+        ShortcutActionStamp {
+            visit: ShortcutVisit { owner: 7, key, nonce: 22, login: 3, launch_epoch: 4 },
+            page_epoch: 9, stage: if action == "clear" { "manage" } else { "detail" },
+            action, control: key.with(action), online: true, target: "synthetic-target",
+            name: "Synthetic".into(), cover: Some("fixture-cover".into()),
+            rect: shortcut_button_hit_rect(pos2(30.0, 40.0), 128.0 * scale, scale, true),
+            clip: Rect::from_min_max(pos2(0.0, 0.0), pos2(480.0, 400.0)),
+        }
+    }
+
+    #[test]
+    fn w27_shortcut_offscreen_a_reveals_then_only_stable_new_a_acts() {
+        for scale in [1.0, 1.15, 1.42, 1.5] {
+            for action in ["play", "clear"] {
+                let shown = stamp(scale, action);
+                let mut clipped = shown.clone();
+                clipped.clip.min.y = clipped.rect.top() + 1.0;
+                let hidden = ShortcutActionHistory { stamp: clipped.clone(), frame: 5, focused: true, down: None };
+                assert!(!hidden.permits(&clipped, 6, true, true, false, false));
+                // The generic Focus painter deliberately accepts an offscreen
+                // A. This history cannot authorize an offscreen or first-shown hit.
+                assert!(!hidden.permits(&shown, 6, true, true, false, false));
+                let visible = ShortcutActionHistory { stamp: shown.clone(), frame: 6, focused: true, down: None };
+                assert!(!visible.permits(&shown, 7, true, false, false, false), "held/repeated A");
+                assert!(visible.permits(&shown, 7, true, true, false, false));
+                let consumed = ShortcutActionHistory { frame: 7, ..visible.clone() };
+                assert!(!consumed.permits(&shown, 7, true, true, false, false), "same-frame duplicate");
+                assert!(!consumed.permits(&shown, 9, true, true, false, false), "missing frame");
+                let unfocused = ShortcutActionHistory { focused: false, ..visible.clone() };
+                assert!(!unfocused.permits(&shown, 7, true, true, false, false));
+                let mut moved = shown.clone();
+                moved.rect = moved.rect.translate(vec2(0.0, 20.0));
+                assert!(!visible.permits(&moved, 7, true, true, false, false), "scroll in progress");
+            }
+        }
+    }
+
+    #[test]
+    fn w27_shortcut_actual_focus_hit_cannot_turn_offscreen_a_into_action() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let original = stamp(1.42, "play");
+        bp.focus.current = Some(original.control);
+        let screen = original.clip;
+        let mut clipped = original.clone();
+        clipped.clip.min.y = clipped.rect.bottom() + 2.0;
+        // Exercise the actual Focus and production witness consumer, with no
+        // library, game, cover, or external side effect behind the callback.
+        for (current, press, fresh, settled, expected) in [
+            (clipped, true, true, false, false),
+            (original.clone(), true, false, true, false), // stale held key
+            (original.clone(), false, false, true, false),
+            (original.clone(), true, true, true, true),
+            (original.clone(), false, false, true, false),
+        ] {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.recording_fresh_a = fresh;
+                bp.focus.begin(ui, None, press);
+                let before = bp.focus.controller_press_on(current.control);
+                let hit = bp.focus.item(ui, current.control, current.rect, current.clip, super::super::focus::Place::Page);
+                if press { assert!(hit.activated, "Focus accepts the A edge even offscreen"); }
+                assert_eq!(visible_shortcut_action(&mut bp, ui, current.clone(), &hit, before, settled, true), expected);
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w27_shortcut_changed_visit_login_target_and_control_reject_old_evidence() {
+        let original = stamp(1.42, "clear");
+        let stable = ShortcutActionHistory { stamp: original.clone(), frame: 8, focused: true, down: None };
+        assert!(stable.permits(&original, 9, true, true, false, false));
+        let changes: [fn(&mut ShortcutActionStamp<&'static str>); 10] = [
+            |s| s.visit.owner += 1, |s| s.visit.key = Id::new("other-shortcut"),
+            |s| s.visit.nonce += 1, |s| s.visit.login += 1,
+            |s| s.visit.launch_epoch += 1, |s| s.page_epoch += 1,
+            |s| s.target = "replacement-target", |s| s.cover = Some("replacement-cover".into()),
+            |s| s.online = false, |s| s.control = Id::new("another-control"),
+        ];
+        for change in changes {
+            let mut other = original.clone();
+            change(&mut other);
+            assert!(!stable.permits(&other, 9, true, true, false, false));
+            assert!(!stable.permits(&other, 9, true, false, true, true));
+        }
+        assert!(!stable.permits(&stamp(1.42, "play"), 9, true, true, false, false));
+    }
+
+    #[test]
+    fn w27_shortcut_touch_same_contact_requires_full_stable_control_and_real_click() {
+        let original = stamp(1.42, "play");
+        let at = original.rect.center();
+        let touch = |id, phase, pos| Event::Touch {
+            device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None,
+        };
+        let start = touch(1, TouchPhase::Start, at);
+        let end = touch(1, TouchPhase::End, at);
+        let (down, first) = super::super::recording_contact_edges(&[start.clone()], original.rect, None, true);
+        assert!(down.is_some() && !first);
+        let history = ShortcutActionHistory { stamp: original.clone(), frame: 10, focused: false, down };
+        let (_, released) = super::super::recording_contact_edges(&[end.clone()], original.rect, history.down, true);
+        assert!(released && history.permits(&original, 11, true, false, released, true));
+        assert!(!history.permits(&original, 11, true, false, released, false), "no actual click");
+        assert!(!history.permits(&original, 11, true, true, released, true), "mixed pad+touch");
+        assert!(!super::super::recording_contact_edges(&[end.clone()], original.rect, None, true).1);
+        let alien = touch(2, TouchPhase::End, at);
+        assert!(!super::super::recording_contact_edges(&[alien], original.rect, history.down, true).1);
+        let outside = pos2(original.rect.right() + 20.0, at.y);
+        let drag = touch(1, TouchPhase::Move, outside);
+        assert!(!super::super::recording_contact_edges(&[drag, end.clone()], original.rect, history.down, true).1);
+        assert!(!super::super::recording_contact_edges(&[end], original.rect, history.down, false).1);
+        // A normal synthetic primary mouse down/up is also the same control.
+        let pointer = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        let (down, _) = super::super::recording_contact_edges(&[pointer(true)], original.rect, None, true);
+        assert!(super::super::recording_contact_edges(&[pointer(false)], original.rect, down, true).1);
+    }
+}
+
+type ShortcutLiveStamp = ShortcutActionStamp<crate::builtin::library::ResolvedShortcutLaunch>;
+
+// The per-action cache is temporary only, never authority for another visit.
+
+fn shortcut_action_cache(ui: &Ui, action: &'static str) -> Id {
+    Id::unique(("bp-shortcut-visible-action", ui.ctx().viewport_id(), action))
+}
+
+// Match screens::button's real registration, not its taller layout slot.
+// sp_button expands tiny hit targets around the centered Steam button.
+fn shortcut_button_hit_rect(at: egui::Pos2, width: f32, scale: f32, steam: bool) -> Rect {
+    let slot_h = 72.0 * scale;
+    if !steam {
+        return Rect::from_min_size(at, vec2(width, slot_h));
+    }
+    let min = paint::MIN_HIT_TARGET_PX;
+    let h = (50.0 * scale).max(min).min(slot_h);
+    let r = Rect::from_min_size(pos2(at.x, at.y + (slot_h - h) * 0.5), vec2(width, h));
+    Rect::from_center_size(r.center(), vec2(r.width().max(min), r.height().max(min)))
+}
+
+fn shortcut_action_scope_open(bp: &BigPicture, ui: &Ui, f: &Frame,
+    visit: &ShortcutVisit, stage: &str) -> bool {
+    detail_input_allowed(bp, ui, f) && visit.current(f) && bp.page() == visit.route(stage)
+        && bp.shortcut_picker.is_none() && bp.game_gear_menu.is_none()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && ui.is_visible() && ui.opacity() >= 0.99 && !ui.ctx().will_discard()
+}
+
+// Consume only an actual controller edge or the same real primary contact;
+// the generic Focus::item intentionally permits offscreen A for navigation.
+fn visible_shortcut_action<T: Clone + PartialEq + Send + Sync + 'static>(
+    bp: &mut BigPicture, ui: &Ui, stamp: ShortcutActionStamp<T>,
+    hit: &super::focus::Hit, controller_before: bool, settled: bool, live: bool) -> bool {
+    let cache = shortcut_action_cache(ui, stamp.action);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let shown = live && settled && super::recording_full_rect(stamp.rect, stamp.clip)
+        && hit.response.as_ref().is_some_and(|r| r.enabled()
+            && r.rect == stamp.rect && r.interact_rect == stamp.rect);
+    let previous = ui.ctx().data(|d| d.get_temp::<ShortcutActionHistory<T>>(cache));
+    let continuous = shown && previous.as_ref().is_some_and(|last| last.continues(&stamp, frame));
+    let (fresh_a, contact, released, pointer_busy, raw_a) = ui.input(|i| {
+        let pointer_busy = i.pointer.primary_down() || i.pointer.primary_pressed()
+            || i.pointer.primary_released() || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+        let repeat = i.events.iter().any(|e| matches!(e, egui::Event::Key {
+            key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. }));
+        let fresh = controller_before && bp.recording_fresh_a && !pointer_busy && !repeat
+            && !bp.focus.moved && bp.focus.last_dir.is_none() && hit.focused;
+        let (down, release) = super::recording_contact_edges(&i.events, stamp.rect,
+            previous.as_ref().filter(|_| continuous).and_then(|p| p.down), continuous);
+        (fresh, down, release, pointer_busy, bp.recording_fresh_a)
+    });
+    let primary_click = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let permitted = continuous && previous.as_ref().is_some_and(|last| last.permits(
+        &stamp, frame, hit.activated, fresh_a, released && !raw_a && !controller_before, primary_click));
+    // Retire partial, moving, covered or replaced targets. A press from the
+    // previous scope cannot reattach merely because a release arrives here.
+    ui.ctx().data_mut(|d| {
+        if shown {
+            d.insert_temp(cache, ShortcutActionHistory { stamp: stamp.clone(), frame,
+                focused: hit.focused, down: contact.filter(|_| !raw_a && !controller_before) });
+        } else {
+            d.remove::<ShortcutActionHistory<T>>(cache);
+        }
+    });
+    if hit.activated && !permitted && controller_before && !pointer_busy && live {
+        bp.focus.current = Some(stamp.control);
+        bp.focus.by_pointer = false;
+        bp.focus.moved = true;
+        let scroll = bp.scroller("page");
+        if stamp.clip.is_positive() && stamp.rect.is_positive() {
+            let y = stamp.rect.top() - stamp.clip.top() + scroll.pos;
+            scroll.reveal(y, y + stamp.rect.height(), stamp.clip.height(), 0.0);
+        }
+        ui.ctx().request_repaint();
+    }
+    permitted
+}
 
 fn unique_shortcut_row(
     rows: Vec<crate::builtin::library::ShortcutRow>,
@@ -2490,7 +2742,8 @@ fn detail_input_allowed(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
 
 pub(super) fn open_shortcut_detail(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, owner: u64, key: Id) -> bool {
     if !detail_input_allowed(bp, ui, f) || scoped_detail(f, owner, key).is_none() { return false; }
-    let visit = ShortcutVisit { owner, key, nonce: ui.ctx().cumulative_frame_nr() };
+    let visit = ShortcutVisit { owner, key, nonce: ui.ctx().cumulative_frame_nr(),
+        login: f.app.qam_identity_epochs().0, launch_epoch: f.app.state.launch_epoch };
     let page = visit.route("detail");
     ui.ctx().data_mut(|d| d.insert_temp(shortcut_visit_id(), visit));
     bp.focus.current = Some(key);
@@ -2506,6 +2759,7 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
     let visit = ui.ctx().data(|d| d.get_temp::<ShortcutVisit>(shortcut_visit_id()));
     let live = visit.as_ref().and_then(|visit| {
         let stage = visit.stage(arg)?;
+        if !visit.current(f) { return None; }
         let (row, target) = scoped_detail(f, visit.owner, visit.key)?;
         Some((visit.clone(), stage, row, target))
     });
@@ -2530,15 +2784,38 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
     let name = match stage { "manage" => t!("Manage"), "properties" => t!("Properties"), _ => t!("Non-Steam") };
     let r = paint::wrapped(&p, pos2(left, y), name, ui::widgets::font(18.0 * s), f.t.text_dim, width, 1);
     y = r.bottom() + 24.0 * s;
-    let button_id = |name: &str| Id::unique(("bp-shortcut-detail-control", visit.owner, visit.key, stage, name));
+    let button_id = |name: &str| Id::unique(("bp-shortcut-detail-control", visit.owner, visit.key,
+        visit.login, visit.nonce, stage, name));
+    let manual_scroll = f.stick_scroll != 0.0 || ui.input(|i|
+        i.smooth_scroll_delta != egui::Vec2::ZERO || i.raw_scroll_delta != egui::Vec2::ZERO);
+    let settled = {
+        let scroll = bp.scroller("page");
+        !manual_scroll && (scroll.pos - scroll.target).abs() < 0.5
+    };
     let mut x = left;
     let mut action = None;
     let mut add = |bp: &mut BigPicture, label: &str, icon: &str, name: &'static str, kind: Kind| {
         let wanted = paint::pill_width(ui, true, label, s);
         if x > left && x + wanted > left + width { x = left; y += 76.0 * s; }
-        let (rect, hit) = button(bp, ui, f, button_id(name), pos2(x, y), 0.0, Some(icon), label, kind, None);
+        let id = button_id(name);
+        let controller_before = bp.focus.controller_press_on(id);
+        let at = pos2(x, y);
+        let (rect, hit) = button(bp, ui, f, id, at, 0.0, Some(icon), label, kind, None);
         x = rect.right() + 12.0 * s;
-        if hit.activated && action.is_none() { action = Some(name); }
+        let activated = if matches!(name, "play" | "clear") {
+            let stamp = ShortcutLiveStamp {
+                visit: visit.clone(), page_epoch: bp.page_focus_epoch, stage, action: name, control: id,
+                online: f.app.state.online(), target: target.clone(), name: row.name.clone(),
+                cover: row.custom_cover.clone(),
+                rect: shortcut_button_hit_rect(at, wanted, s, paint::is_steam_skin_ctx(ui.ctx())),
+                clip: f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect()),
+            };
+            let live = shortcut_action_scope_open(bp, ui, f, &visit, stage);
+            visible_shortcut_action(bp, ui, stamp, &hit, controller_before, settled, live)
+        } else {
+            hit.activated
+        };
+        if activated && action.is_none() { action = Some(name); }
     };
     add(bp, t!("Back"), icons::CARET_LEFT, "back", Kind::Secondary);
     match stage {
@@ -2590,14 +2867,18 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
     }
     if action == Some("back") && accepts_input(bp, ui) {
         bp.back(f.now);
-    } else if let Some(action) = action && detail_input_allowed(bp, ui, f)
-        && let Some((fresh, _)) = scoped_detail(f, visit.owner, visit.key)
+    } else if let Some(action) = action && detail_input_allowed(bp, ui, f) && visit.current(f)
+        && bp.page() == visit.route(stage)
+        && let Some((fresh, fresh_target)) = scoped_detail(f, visit.owner, visit.key)
     {
+        let exact = !fresh.running && fresh.key == row.key && fresh.name == row.name
+            && fresh.custom_cover == row.custom_cover && fresh_target == target
+            && shortcut_action_scope_open(bp, ui, f, &visit, stage);
         match action {
-            "play" if !fresh.running => launch_shortcut(bp, ui, f, &fresh),
+            "play" if exact => launch_shortcut(bp, ui, f, &fresh),
             "manage" | "properties" => bp.open(visit.route(action), f.now),
             "cover" if !fresh.running => { open_cover_browser(bp, ui, f, &fresh); }
-            "clear" if !fresh.running && fresh.custom_cover.is_some() => clear_shortcut_cover(bp, ui, f, fresh.key),
+            "clear" if exact && fresh.custom_cover.is_some() => clear_shortcut_cover(bp, ui, f, fresh.key),
             _ => {}
         }
     }
