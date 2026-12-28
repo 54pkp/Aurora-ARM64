@@ -77,14 +77,20 @@ pub(super) fn paint_parent<'a>(
         } else {
             SpPalette::GREYNEUTRAL_12
         };
-        paint::line(
+        // Match the active Gear row's own padding and leave the submenu
+        // chevron its own gutter. This parent row stays strictly paint-only.
+        let end = if row.submenu { 36.0 } else { 14.0 };
+        let label_cell = Rect::from_min_max(
+            pos2(cell.left() + 14.0 * s, cell.top()),
+            pos2(cell.right() - end * s, cell.bottom()),
+        );
+        paint_bounded_label(
             &p,
-            pos2(cell.left() + 14.0 * s, cell.center().y),
+            label_cell,
             Align2::LEFT_CENTER,
             row.label,
             w::font(SpTypography::FIELD_LABEL * s),
             ink,
-            (cell.width() - 48.0 * s).max(1.0),
         );
         if row.submenu {
             paint_gear_context_chevron(&p, cell, s);
@@ -97,6 +103,61 @@ pub(super) fn paint_parent<'a>(
             top += gap;
         }
     }
+}
+
+// Prefer the full label at the existing font. The host's row heights, hit
+// rectangles and scroll extent must not change just because a label is long.
+fn paint_bounded_label(
+    p: &Painter,
+    cell: Rect,
+    align: Align2,
+    label: &str,
+    font: FontId,
+    ink: Color32,
+) {
+    let clip = cell.intersect(p.clip_rect());
+    if !clip.is_positive() || label.is_empty() {
+        return;
+    }
+
+    let layout = |size, rows| {
+        let mut font = font.clone();
+        font.size = size;
+        let mut job = egui::text::LayoutJob::simple(label.to_owned(), font, ink, cell.width());
+        job.wrap.max_rows = rows;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('\u{2026}');
+        p.layout_job(job)
+    };
+    let fits = |galley: &egui::Galley| !galley.elided && galley.size().y <= cell.height();
+    let mut galley = layout(font.size, 2);
+    if !fits(&galley) {
+        // Keep two lines legible, then ellipsize only if the bounded cell
+        // cannot hold the translation at a modestly smaller text size.
+        let (mut lo, mut hi) = (font.size * 0.8, font.size);
+        galley = layout(lo, 2);
+        if fits(&galley) {
+            for _ in 0..6 {
+                let mid = (lo + hi) * 0.5;
+                let candidate = layout(mid, 2);
+                if fits(&candidate) {
+                    lo = mid;
+                    galley = candidate;
+                } else {
+                    hi = mid;
+                }
+            }
+        } else if galley.size().y > cell.height() {
+            galley = layout(lo, 1);
+        }
+    }
+
+    let x = if align == Align2::RIGHT_CENTER {
+        cell.right()
+    } else {
+        cell.left()
+    };
+    paint::line_galley(&p.with_clip_rect(clip), pos2(x, cell.center().y), align, label, galley, ink);
 }
 
 /// Existing inline Local only label; return the width to reserve for its text.
@@ -119,15 +180,9 @@ pub(super) fn paint_private_scope(
     } else {
         SpPalette::GREYNEUTRAL_11
     };
-    paint::line(
-        p,
-        pos2(row.right() - 14.0 * s, row.center().y),
-        Align2::RIGHT_CENTER,
-        label,
-        font,
-        quiet_ink,
-        w.max(1.0),
-    );
+    let right = row.right() - 14.0 * s;
+    let cell = Rect::from_min_max(pos2(right - w, row.top()), pos2(right, row.bottom()));
+    paint_bounded_label(p, cell, Align2::RIGHT_CENTER, label, font, quiet_ink);
     w + 10.0 * s
 }
 
@@ -150,4 +205,50 @@ fn manage_side_aperture_uses_core_height_and_clamps_inside_modal() {
     let (_, low) = side_panels(bounds, center, metrics, 850.0, 146.0).unwrap();
     assert_eq!(low.bottom(), bounds.bottom() - metrics.margin);
     assert!(side_panels(bounds, center, metrics, 96.0, bounds.height()).is_none());
+}
+#[cfg(test)]
+#[test]
+fn manage_long_parent_labels_and_local_scope_stay_in_their_columns() {
+    const PARENT: &str = "Configure controller mappings for this installed game";
+    const SCOPE: &str = "Only on this device";
+    let ctx = egui::Context::default();
+    let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1365.0, 800.0));
+    let mut frame = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(bounds), ..Default::default() },
+        |ui| {
+            let p = ui.painter();
+            for (i, s) in [1.42, 1.42 * 1.25, 1.42 * 1.5].into_iter().enumerate() {
+                let top = 24.0 + 150.0 * i as f32;
+                let parent = Rect::from_min_size(pos2(20.0, top), vec2(280.0 * s, 48.0 * s));
+                let active = parent.translate(vec2(parent.width(), 0.0));
+                let parent_font = w::font(SpTypography::FIELD_LABEL * s);
+                let scope_font = w::font(12.0 * s);
+                assert!(p.layout_no_wrap(PARENT.to_owned(), parent_font, Color32::WHITE).size().x
+                    > parent.width() - 48.0 * s);
+                assert!(p.layout_no_wrap(SCOPE.to_owned(), scope_font.clone(), Color32::WHITE).size().x
+                    > active.width() * 0.28);
+                paint_parent(p, bounds, parent, 48.0 * s, 2.0 * s, s, [
+                    ParentRow { label: PARENT, manage: true, submenu: true, gap_after: false },
+                ]);
+                let reserved = paint_private_scope(p, active, s, SCOPE, scope_font, i == 0, Color32::WHITE);
+                assert!((reserved - (active.width() * 0.28 + 10.0 * s)).abs() < 1e-3);
+            }
+        },
+    );
+    for label in [PARENT, SCOPE] {
+        let mut seen = 0;
+        for item in &frame.shapes {
+            if let egui::Shape::Text(t) = &item.shape
+                && t.galley.text() == label
+            {
+                assert!(!t.galley.elided);
+                assert!((1..=2).contains(&t.galley.rows.len()));
+                let rect = t.galley.rect.translate(t.pos.to_vec2());
+                assert!(item.clip_rect.expand(1.0).contains_rect(rect));
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 3);
+    }
+    frame.textures_delta.clear();
 }

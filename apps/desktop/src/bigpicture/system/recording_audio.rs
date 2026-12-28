@@ -1732,6 +1732,24 @@ mod tests {
         assert!(c.packet(7,start+40_000_000,vec![0;CHUNK_BYTES]).is_err());
     }
 
+    #[test]
+    fn w43_pcm_clock_preserves_exact_sample_sum_through_bounded_pull_delay() {
+        let at=9_000_000_000;
+        let mut c=SampleClock::after_drain(7,at).unwrap();
+        let a=c.packet(7,at+20_000_000,vec![0;CHUNK_BYTES]).unwrap();
+        // A userspace scheduling delay is not a new hardware timestamp. Keep
+        // the real sample count, do not stretch a packet or inject samples.
+        let b=c.packet(7,at+60_000_000,vec![0;CHUNK_BYTES]).unwrap();
+        assert_eq!(a.end_ns(),Some(b.pts_ns));
+        assert_eq!(b.end_ns(),Some(at+40_000_000));
+        let expected=at+60_000_000;
+        assert!(c.packet(7,expected+MAX_CLOCK_DRIFT_NS+1,vec![0;CHUNK_BYTES]).is_err());
+        assert!(c.packet(7,expected,vec![0;CHUNK_BYTES]).is_err()); // no re-anchor after a jump
+        let mut replaced=SampleClock::after_drain(7,at).unwrap();
+        assert!(replaced.packet(7,at+20_000_000,vec![0;CHUNK_BYTES/2]).is_err());
+        assert!(replaced.packet(8,at+20_000_000,vec![0;CHUNK_BYTES]).is_err());
+    }
+
     fn fixture() -> Vec<Value> {
         fn node(id: u32, serial: u64, client: u32, media: &str, name: &str) -> Value {
             json!({"id":id,"type":"PipeWire:Interface:Node","info":{"props":{

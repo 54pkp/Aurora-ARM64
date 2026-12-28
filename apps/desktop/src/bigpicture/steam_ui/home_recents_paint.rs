@@ -505,20 +505,28 @@ fn paint_home_capsule_placeholder(p: &Painter, shown: Rect, title: &str, s: f32)
     if !clip.is_positive() {
         return;
     }
+    // The viewport only scissors the card. Keep title elision and glyph size
+    // relative to the full card so a scroll edge cannot reflow or shift them.
+    let p = p.with_clip_rect(clip);
     if title.is_empty() {
         // No cover AND no title: use a neutral game glyph, never invent a title.
-        p.with_clip_rect(clip).text(clip.center(), Align2::CENTER_CENTER, icons::CONTROLLER,
-            w::font((20.0*s).min(clip.width()).min(clip.height())), SpPalette::GREYNEUTRAL_11);
+        p.text(
+            bounds.center(),
+            Align2::CENTER_CENTER,
+            icons::CONTROLLER,
+            w::font((20.0 * s).min(bounds.width()).min(bounds.height())),
+            SpPalette::GREYNEUTRAL_11,
+        );
         return;
     }
     paint::line(
-        &p.with_clip_rect(clip),
-        clip.center(),
+        &p,
+        bounds.center(),
         Align2::CENTER_CENTER,
         title,
         w::font_semibold(16.0 * s),
         SpPalette::HIGH_EMPHASIS,
-        clip.width(),
+        bounds.width(),
     );
 }
 
@@ -575,6 +583,41 @@ fn paint_home_library_tail(p: &Painter, shown: Rect, focused: bool, s: f32, labe
 #[cfg(test)]
 mod home_recents_paint_tests {
     use super::*;
+
+    #[test]
+    fn home_missing_cover_fallback_keeps_its_layout_across_a_scroll_edge() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 240.0));
+        let card = Rect::from_min_size(pos2(40.0, 20.0), vec2(120.0, 180.0));
+        let partial = Rect::from_min_max(pos2(90.0, 0.0), screen.max);
+        for title in ["An intentionally long game title", ""] {
+            let frame = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    let painter = ui.painter().with_clip_rect(screen);
+                    paint_home_capsule_placeholder(&painter, card, title, 1.0);
+                    paint_home_capsule_placeholder(&painter.with_clip_rect(partial), card, title, 1.0);
+                },
+            );
+            let text: Vec<_> = frame.shapes.iter().filter_map(|clipped| {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    Some((clipped.clip_rect, text))
+                } else {
+                    None
+                }
+            }).collect();
+            assert_eq!(text.len(), 2);
+            let (full_clip, full) = text[0];
+            let (partial_clip, clipped) = text[1];
+            assert_eq!(full_clip, card.shrink(10.0));
+            assert_eq!(partial_clip, full_clip.intersect(partial));
+            assert_ne!(partial_clip, full_clip);
+            assert_eq!(full.pos, clipped.pos);
+            assert_eq!(full.galley.size(), clipped.galley.size());
+            assert_eq!(full.galley.job.text, clipped.galley.job.text);
+            assert_eq!(full.galley.rows.len(), 1);
+        }
+    }
 
     #[test]
     fn w91_home_shared_caption_and_tab_legend_enforce_steamos_tracking_and_bounds() {

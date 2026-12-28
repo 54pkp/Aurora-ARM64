@@ -2,6 +2,7 @@
 use super::{steam_skin::SpPalette, steam_skin_overlay::steam_popup_curve, system::SystemStatus};
 use egui::{Align2, Context, FontId, Id, Order, Rect, pos2, vec2};
 use i18n::t;
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 const LIFETIME: f64 = 1.8;
@@ -101,6 +102,9 @@ pub(super) struct LevelHud {
     light: Option<u8>,
     shown_light: Option<u8>,
     next_audio: f64,
+    // ROOT may stop supplying fresh egui time after the last game drawer
+    // closes. Keep the sampled monotonic clock even when there is no card.
+    sampled_clock: Cell<Option<(f64, Instant)>>,
 }
 
 /// Share the notice column's horizontal bounds rather than crossing it on
@@ -137,6 +141,11 @@ fn level_rect_scaled(screen: Rect, toast_anchor: Align2, text_factor: f32) -> Op
 
 impl LevelHud {
     pub(super) fn needs_audio_refresh(&mut self, now: f64) -> bool {
+        let now = self.sampled_floor(now);
+        if !now.is_finite() {
+            self.clear();
+            return false;
+        }
         self.retire_expired(now);
         if now >= self.next_audio || self.next_audio - now > 5.0 {
             self.next_audio = now + 4.0;
@@ -148,9 +157,36 @@ impl LevelHud {
         self.entry.is_some_and(|e| now >= e.start && now < e.last + LIFETIME)
     }
 
-    // ROOT's egui clock may be parked behind a fullscreen game.
+    // ROOT's egui clock may be parked behind a fullscreen game. A card's
+    // receipt is an additional anchor, never the sole clock: the empty HUD
+    // still has to reach the next readback deadline after retirement.
     pub(super) fn presentation_time(&self, now: f64) -> f64 {
-        self.entry.map_or(now, |e| now.max(e.last + e.last_mono.elapsed().as_secs_f64()))
+        self.presentation_time_at(now, Instant::now())
+    }
+
+    fn presentation_time_at(&self, now: f64, at: Instant) -> f64 {
+        let mut clock = if now.is_finite() { now } else { f64::NAN };
+        if let Some((sample, sampled_at)) = self.sampled_clock.get() {
+            clock = clock.max(sample + at.saturating_duration_since(sampled_at).as_secs_f64());
+        }
+        if let Some(e) = self.entry {
+            clock = clock.max(e.last + at.saturating_duration_since(e.last_mono).as_secs_f64());
+        }
+        if clock.is_finite() {
+            self.sampled_clock.set(Some((clock, at)));
+        }
+        clock
+    }
+
+    // Some ROOT callers still hold the raw egui sample from before the
+    // layer tick. A delayed snapshot or key must not undo the already
+    // sampled clock or cancel a card that was just started by that tick.
+    fn sampled_floor(&self, now: f64) -> f64 {
+        if now.is_finite() {
+            self.sampled_clock.get().map_or(now, |(sample, _)| now.max(sample))
+        } else {
+            now
+        }
     }
 
     fn retire_expired(&mut self, now: f64) {
@@ -160,6 +196,7 @@ impl LevelHud {
     pub(super) fn clear(&mut self) { self.entry = None; self.target = None; }
 
     pub(super) fn show_for(&mut self, s: &SystemStatus, kind: Kind, now: f64) {
+        let now = self.sampled_floor(now);
         let target = level_target(s, kind);
         if self.target != target { self.clear(); self.shown_light = None; }
         self.show(kind, now);
@@ -201,6 +238,10 @@ impl LevelHud {
     }
 
     fn publish(&mut self, kind: Kind, now: f64) {
+        self.publish_at(kind, now, Instant::now());
+    }
+
+    fn publish_at(&mut self, kind: Kind, now: f64, at: Instant) {
         if !now.is_finite() { self.clear(); return; }
         let previous = self.entry.filter(|e| self.alive(now)
             && now >= e.last && std::mem::discriminant(&e.kind) == std::mem::discriminant(&kind));
@@ -210,11 +251,12 @@ impl LevelHud {
                 (now, e.volume_hidden(now)) // Reverse an in-flight exit from its painted position.
             } else { e.pop_in } // Repeated volume keys refresh the value, not the entrance.
         });
-        self.entry = Some(Entry { kind, start, last: now, last_mono: Instant::now(), pop_in });
+        self.entry = Some(Entry { kind, start, last: now, last_mono: at, pop_in });
     }
 
     /// The first sample only establishes a baseline; backend write projections are not readback.
     pub(super) fn observe(&mut self, s: &SystemStatus, now: f64, _qam: bool) {
+        let now = self.sampled_floor(now);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (audio_pending, light_pending) = (s.controls.pending_audio, s.controls.pending_light);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -361,10 +403,14 @@ impl LevelHud {
         let (entered, leaving) = if e.slides(steam) {
             (e.pop_in.0 + VOLUME_SLIDE, end - VOLUME_SLIDE)
         } else { (e.start + FADE_IN, end - FADE_OUT) };
+        // Only changing ink uses the native presentation budget. A card
+        // at rest has exactly one wake at its exit boundary, and reduced
+        // motion sleeps until expiry. This is not a measured frame rate.
+        let frame = super::frame_pacer::NATIVE_120HZ_INTERVAL.as_secs_f64();
         let seconds = if reduced { end - now }
-            else if now < entered { (entered - now).min(0.016) }
+            else if now < entered { (entered - now).min(frame) }
             else if now < leaving { leaving - now }
-            else { (end - now).min(0.016) };
+            else { (end - now).min(frame) };
         Some(Duration::from_secs_f64(seconds).max(Duration::from_nanos(1)))
     }
 }
@@ -451,7 +497,7 @@ mod tests {
         let mut h = LevelHud::default();
         let mut timer = LayerHudTimer::default();
         h.show(volume(15), 0.0);
-        assert_eq!(timer.poll(&h, 0.0, true, false, true), (true, Some(Duration::from_millis(16))));
+        assert_eq!(timer.poll(&h, 0.0, true, false, true), (true, Some(super::super::frame_pacer::NATIVE_120HZ_INTERVAL)));
         assert!(!timer.poll(&h, 0.008, true, false, true).0);
         assert_eq!(h.next_frame(0.149, false, false), Some(Duration::from_millis(1)));
         assert_eq!(h.next_frame(0.15, false, false), Some(Duration::from_millis(1350)));
@@ -463,6 +509,63 @@ mod tests {
         assert_eq!(h.next_frame(1.799, false, true), Some(Duration::from_millis(1)));
         assert_eq!(timer.poll(&h, 1.8, true, false, true), (true, None));
         assert_eq!(timer.poll(&h, 2.0, true, false, true), (false, None));
+    }
+
+    #[test]
+    fn w45_parked_root_clock_survives_empty_hud_expiry_and_stale_root_tick() {
+        let mut h = LevelHud::default();
+        let at = Instant::now();
+        let sec = Duration::from_secs;
+        let root = 10.0;
+        assert_eq!(h.presentation_time_at(root, at), 10.0);
+        assert!(h.needs_audio_refresh(root));
+        assert_eq!(h.presentation_time_at(root, at + sec(4)), 14.0);
+        assert!(h.needs_audio_refresh(root)); // no card, stale ROOT sample
+        h.publish_at(volume(25), 14.0, at + sec(4));
+        let t = h.presentation_time_at(root, at + sec(5));
+        assert_eq!(t, 15.0);
+        assert!(h.alive(t));
+        assert!(h.needs_audio_refresh(root)); // stale ROOT cannot retire fresh card
+        assert!(h.entry.is_some());
+        let t = h.presentation_time_at(root, at + sec(6));
+        assert_eq!(t, 16.0);
+        assert!(!h.needs_audio_refresh(root));
+        assert!(h.entry.is_none());
+        assert_eq!(h.presentation_time_at(root, at + sec(8)), 18.0);
+        assert!(h.needs_audio_refresh(root)); // expiry did not reset 4s deadline
+        assert_eq!(h.presentation_time_at(20.0, at + sec(9)), 20.0);
+        assert_eq!(h.presentation_time_at(root, at + sec(10)), 21.0);
+        // Invalid raw samples cannot poison a valid running projection.
+        assert_eq!(h.presentation_time_at(f64::INFINITY, at + sec(11)), 22.0);
+        h.show_for(&SystemStatus::default(), volume(30), root);
+        assert_eq!(h.entry.unwrap().last, 22.0); // fresh key, stale ROOT
+        assert!(h.needs_audio_refresh(root));
+    }
+
+    #[test]
+    fn w45_active_level_layer_uses_native_budget_but_never_spins_at_rest() {
+        use super::super::frame_pacer::NATIVE_120HZ_INTERVAL as frame;
+        let mut h = LevelHud::default();
+        let mut timer = LayerHudTimer::default();
+        h.show(volume(40), 0.0);
+        assert_eq!(timer.poll(&h, 0.0, true, false, true), (true, Some(frame)));
+        assert!(!timer.poll(&h, 0.004, true, false, true).0);
+        assert!(timer.poll(&h, 1.0 / 120.0, true, false, true).0);
+        assert!(timer.poll(&h, 2.0 / 120.0, true, false, true).0);
+        assert!(timer.poll(&h, VOLUME_SLIDE, true, false, true).0);
+        // Resident indicator and root ticks must not cause high-rate copies.
+        for n in 1..=120 {
+            assert!(!timer.poll(&h, VOLUME_SLIDE + f64::from(n) / 120.0,
+                true, false, true).0);
+        }
+        assert_eq!(timer.poll(&h, 1.58, true, false, true), (true, Some(frame)));
+        assert_eq!(timer.poll(&h, 1.8, true, false, true), (true, None));
+        assert_eq!(timer.poll(&h, 2.0, true, false, true), (false, None));
+        h.show(Kind::Brightness { percent: Some(70), available: true }, 3.0);
+        assert_eq!(timer.poll(&h, 3.0, false, false, true), (false, None));
+        assert_eq!(timer.poll(&h, 3.0, true, false, true), (true, Some(frame)));
+        assert_eq!(timer.poll(&h, 3.1, true, true, true).1,
+            Some(Duration::from_millis(1700)));
     }
 
     #[test]

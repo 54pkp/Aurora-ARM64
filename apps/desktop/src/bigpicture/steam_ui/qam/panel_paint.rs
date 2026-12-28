@@ -1585,6 +1585,100 @@ fn paint_qam_action_button_sep(
     }
 }
 
+/// Pure soundtrack card geometry shared by the visible art and input host.
+#[derive(Clone, Copy)]
+pub struct SoundtrackCardLayout {
+    pub title: Rect,
+    pub controls: [Rect; 3],
+}
+
+impl SoundtrackCardLayout {
+    pub fn new(card: Rect, scale: f32) -> Option<Self> {
+        if !rect_is_finite(card) || !card.is_positive() {
+            return None;
+        }
+        let s = sanitize_scale(scale);
+        let inset = (10.0 * s).min(card.width() * 0.10);
+        let left = card.left() + inset;
+        let right = card.right() - inset;
+        let gap = (6.0 * s).min((right - left) * 0.12);
+        let width = (right - left - 2.0 * gap) / 3.0;
+        let top = card.top() + card.height() * 0.44;
+        let bottom = card.bottom() - (8.0 * s).min(card.height() * 0.12);
+        let title = Rect::from_min_max(pos2(left, card.top()), pos2(right, top));
+        let controls = std::array::from_fn(|i| {
+            let x = left + i as f32 * (width + gap);
+            let end = if i == 2 { right } else { x + width };
+            Rect::from_min_max(pos2(x, top), pos2(end, bottom))
+        });
+        Some(Self { title, controls })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SoundtrackControlVisual {
+    pub glyph: &'static str,
+    pub available: bool,
+    pub focused: bool,
+}
+
+/// No session, audio, input or app dependencies: the host supplies only the
+/// currently observed title and the affordances for that observation.
+pub fn paint_soundtrack_card(
+    painter: &Painter,
+    card: Rect,
+    layout: SoundtrackCardLayout,
+    title: &str,
+    controls: [SoundtrackControlVisual; 3],
+    scale: f32,
+) {
+    let clip = card.intersect(painter.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let p = painter.with_clip_rect(clip);
+    let s = sanitize_scale(scale);
+    p.rect_filled(card, corner_radius(2.0 * s), QamPalette::SURFACE_15);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = layout.title.width();
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    job.append(
+        title,
+        0.0,
+        egui::text::TextFormat {
+            font_id: font_regular(16.0 * s),
+            color: QamPalette::FIELD_LABEL_INK,
+            ..Default::default()
+        },
+    );
+    let text = p.layout_job(job);
+    let title_height = text.size().y;
+    p.with_clip_rect(clip.intersect(layout.title)).galley(
+        pos2(layout.title.left(), layout.title.center().y - title_height * 0.5),
+        text,
+        QamPalette::FIELD_LABEL_INK,
+    );
+    for (rect, control) in layout.controls.into_iter().zip(controls) {
+        let (bg, fg) = match (control.available, control.focused) {
+            (true, true) => (QamPalette::WHITE, QamPalette::BUTTON_FOCUSED_INK),
+            (true, false) => (QamPalette::SURFACE_15, QamPalette::FIELD_LABEL_INK),
+            (false, _) => (
+                QamPalette::SURFACE_15.gamma_multiply(0.55),
+                QamPalette::FIELD_LABEL_INK.gamma_multiply(0.45),
+            ),
+        };
+        let control_clip = clip.intersect(rect);
+        if control_clip.is_positive() {
+            let item = p.with_clip_rect(control_clip);
+            item.rect_filled(rect, corner_radius(2.0 * s), bg);
+            item.text(rect.center(), Align2::CENTER_CENTER, control.glyph, font_regular(18.0 * s), fg);
+        }
+    }
+}
+
+
 /// Paint a QAM dropdown/combobox row (`性能配置文件` -> `均衡 ▾`).
 pub fn paint_qam_dropdown_row(
     p: &Painter,

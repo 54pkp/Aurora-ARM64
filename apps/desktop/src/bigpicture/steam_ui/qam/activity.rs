@@ -122,6 +122,103 @@ fn qa_id(key: &str) -> Id {
     Id::unique(("bp-qa", key))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SoundtrackAction {
+    Previous,
+    Pause,
+    Resume,
+    Next,
+}
+
+pub(crate) fn soundtrack_controls(
+    paused: bool,
+    can_previous: bool,
+    can_next: bool,
+) -> [(SoundtrackAction, bool); 3] {
+    [
+        (SoundtrackAction::Previous, can_previous),
+        (if paused { SoundtrackAction::Resume } else { SoundtrackAction::Pause }, true),
+        (SoundtrackAction::Next, can_next),
+    ]
+}
+
+impl SoundtrackAction {
+    fn caption(self) -> &'static str {
+        match self {
+            Self::Previous => t!("Previous"),
+            Self::Pause => t!("Pause"),
+            Self::Resume => t!("Resume"),
+            Self::Next => t!("Next"),
+        }
+    }
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Previous => icons::CARET_LEFT,
+            Self::Pause => "\u{E39E}", // existing pause glyph in the bundled icon font
+            Self::Resume => icons::PLAY,
+            Self::Next => icons::CARET_RIGHT,
+        }
+    }
+}
+
+/// Register the card's real controls once. Clipped or unarmed items can be
+/// revealed using focus, but no pointer or confirm may dispatch from them.
+pub(crate) fn soundtrack_card(
+    rows: &mut super::super::super::menu::DrawerRows<'_>,
+    card: Rect,
+    layout: super::panel_paint::SoundtrackCardLayout,
+    title: &str,
+    identity: Id,
+    controls: [(SoundtrackAction, bool); 3],
+    armed: bool,
+) -> (Option<SoundtrackAction>, bool) {
+    let viewport = rows.clip.intersect(rows.ui.clip_rect());
+    let mut intent = None;
+    let mut pressed = false;
+    let visual = std::array::from_fn(|i| {
+        let (action, available) = controls[i];
+        let rect = layout.controls[i];
+        let complete = super::rail::complete_activity_row(rect, viewport).is_some();
+        let mut focused = false;
+        if available {
+            let live = armed && complete && rows.active;
+            let hit = rows.focus.item(
+                rows.ui,
+                identity.with(action),
+                rect,
+                if live { rect } else { Rect::NOTHING },
+                rows.place,
+            );
+            if let Some(response) = hit.response {
+                let label = action.caption();
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+                let _ = response.on_hover_text(label);
+            }
+            focused = hit.focused && complete;
+            if hit.focused {
+                rows.focus.hide_ring();
+            }
+            pressed |= hit.activated;
+            if live && hit.activated && intent.is_none() {
+                intent = Some(action);
+            }
+        }
+        super::panel_paint::SoundtrackControlVisual { glyph: action.glyph(), available, focused }
+    });
+    let painter = rows.ui.painter().with_clip_rect(viewport);
+    super::panel_paint::paint_soundtrack_card(&painter, card, layout, title, visual, rows.s);
+    (intent, pressed)
+}
+
+#[test]
+fn w44_soundtrack_actions_follow_only_the_displayed_readback() {
+    use SoundtrackAction::*;
+    assert_eq!(soundtrack_controls(false, false, true), [(Previous, false), (Pause, true), (Next, true)]);
+    assert_eq!(soundtrack_controls(true, true, false), [(Previous, true), (Resume, true), (Next, false)]);
+}
+
+
 fn record(slot: &mut Option<ActivityAction>, activated: bool, intent: ActivityAction) {
     if activated && slot.is_none() {
         *slot = Some(intent);

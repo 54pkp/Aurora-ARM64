@@ -1013,7 +1013,7 @@ fn w33_scoped_launch_dependency_long_copy_reserves_visible_footer() {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
             let layout = steam_failure_layout(
                 &ctx, screen, (540.0 * scale).min(size.x - 64.0 * scale),
-                scale, scale, true, false, t!("Close"), "Synthetic game", &long, None, &pal,
+                scale, scale, true, false, t!("Close"), "Synthetic game", &long, None, &pal, true,
             );
             let inner = layout.card.shrink(layout.pad);
             let footer_top = inner.bottom() - layout.footer_h;
@@ -1673,6 +1673,7 @@ fn format_launch_failure_for_stage(error: &str, preformatted: bool, zh_cn: bool)
     format_launch_failure_copy(error, zh_cn)
 }
 
+#[cfg(test)]
 fn steam_pill_button(
     ui: &mut egui::Ui,
     pal: &SteamModalPalette,
@@ -1683,12 +1684,19 @@ fn steam_pill_button(
     s: f32,
 ) -> egui::Response {
     let font = w::font_bold((15.0 * s).max(14.0));
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), pal.button_text);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
     let btn_h = (48.0 * s).max(48.0);
     let btn_w = (galley.size().x + 36.0 * s).max(112.0 * s).min(ui.available_width().max(80.0));
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(btn_w, btn_h), sense);
-    let p = ui.painter();
+    paint_steam_failure_pill(ui.painter(), rect, galley, pal, danger, focused, enabled, resp.hovered(), s);
+    resp
+}
+
+fn paint_steam_failure_pill(
+    p: &egui::Painter, rect: egui::Rect, label: std::sync::Arc<egui::Galley>,
+    pal: &SteamModalPalette, danger: bool, focused: bool, enabled: bool, hovered: bool, s: f32,
+) {
     // SteamOS RE-3/SH-5 focus grammar: sharp 2px corners, pure #FFFFFF fill + #0E141B dark ink
     // on focused buttons with zero accent-blue outer/inner ring.
     let radius = CornerRadius::same(2);
@@ -1698,14 +1706,14 @@ fn steam_pill_button(
         (Color32::WHITE, Color32::from_rgb(0x0e, 0x14, 0x1b), None)
     } else if danger {
         let base = pal.destructive_accent.gamma_multiply(0.88);
-        let f = if resp.hovered() {
+        let f = if hovered {
             w::mix(base, pal.destructive_accent, 0.24)
         } else {
             base
         };
         (f, pal.button_text, Some(pal.destructive_accent))
     } else {
-        let f = if resp.hovered() {
+        let f = if hovered {
             w::mix(pal.button_fill, pal.accent_blue, 0.16)
         } else {
             pal.button_fill
@@ -1721,11 +1729,10 @@ fn steam_pill_button(
             StrokeKind::Inside,
         );
     }
-    p.text(rect.center(), Align2::CENTER_CENTER, label, font, text_col);
-    resp
+    p.with_clip_rect(rect).galley(rect.center() - label.size() * 0.5, label, text_col);
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum FailureAction {
     Retry,
     Verify,
@@ -1776,9 +1783,21 @@ struct FailureFocus {
     pointer_held: bool,
     pointer_release_frame: Option<u64>,
     geometry: Option<FailureGeometry>,
+    reading: Option<(egui::Id, egui::Id)>,
 }
 
 impl FailureFocus {
+    fn steam_read_visit(&mut self, detail: egui::Id, frame: u64) -> egui::Id {
+        if self.reading.is_none_or(|(prior, _)| prior != detail) {
+            // Reflow alone is not a new story. A new failure or retry phase is,
+            // even if the popup instance stays open and later shows the same copy.
+            self.reading = Some((detail, detail.with(frame)));
+            self.selected = FailureAction::Close;
+            self.geometry = None;
+        }
+        self.reading.expect("failure reading visit assigned").1
+    }
+
     // Close is the safe initial action. The opener's Enter/A must be eaten
     // on the first painted frame, not delivered to either the card or tile.
     #[cfg(test)]
@@ -1840,6 +1859,59 @@ impl FailureFocus {
         presented && !self.confirm_key_held && !self.pointer_held
             && self.confirm_key_release_frame != Some(frame) && self.pointer_release_frame != Some(frame)
     }
+}
+
+#[derive(Default)]
+struct FailureKeys {
+    direction: i8,
+    accept: bool,
+    back: bool,
+    fresh: bool,
+    down: bool,
+    released: bool,
+    scroll: Option<(i8, bool)>,
+}
+
+fn failure_keys(ctx: &egui::Context, owned: bool, steam: bool, pad: (i8, bool), dismiss: bool) -> FailureKeys {
+    ctx.input_mut(|i| {
+        let mut out = FailureKeys {
+            down: i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space),
+            released: i.key_released(egui::Key::Enter) || i.key_released(egui::Key::Space),
+            ..FailureKeys::default()
+        };
+        if !owned { return out; }
+        out.fresh = i.events.iter().any(|event| matches!(event, egui::Event::Key {
+            key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: false, modifiers, ..
+        } if modifiers.matches_logically(egui::Modifiers::NONE)));
+        let left = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+        let right = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+        let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+        let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+        let esc_fresh = i.events.iter().any(|event| matches!(event, egui::Event::Key {
+            key: egui::Key::Escape, pressed: true, repeat: false, modifiers, ..
+        } if modifiers.matches_logically(egui::Modifiers::NONE)));
+        let esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        out.direction = if left { -1 } else if right { 1 } else { pad.0 };
+        out.accept = if steam { pad.1 || out.fresh } else { pad.1 || enter || space };
+        out.back = dismiss || if steam { esc_fresh } else { esc };
+        if steam {
+            let page_up = i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp);
+            let page_down = i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown);
+            let up = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+            let down = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+            let delta = match (page_up || up, page_down || down) {
+                (true, false) => -1,
+                (false, true) => 1,
+                _ => 0,
+            };
+            out.scroll = (delta != 0).then_some((delta, page_up || page_down));
+            if page_up || page_down || up || down {
+                // Reading and a queued confirmation may arrive in one batch.
+                out.accept = false;
+            }
+        }
+        out
+    })
 }
 
 fn merge_failure_actions(first:Option<FailureAction>,second:Option<FailureAction>)->Option<FailureAction>{
@@ -2308,100 +2380,49 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (verifyable, verify_generation) = (false, 0u64);
     let (pointer_down, pointer_released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
-    let (direction, accept, back, key_fresh, key_down, key_released) = ctx.input_mut(|i| {
-        let key_down = i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space);
-        let key_released = i.key_released(egui::Key::Enter) || i.key_released(egui::Key::Space);
-        if !focused {
-            return (0, false, false, false, key_down, key_released);
-        }
-        let fresh = i.events.iter().any(|event| matches!(event, egui::Event::Key {
-            key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: false, modifiers, ..
-        } if modifiers.matches_logically(egui::Modifiers::NONE)));
-        let left = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
-        let right = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
-        let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-        let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
-        let esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
-        (if left { -1 } else if right { 1 } else { pad.0 },
-            pad.1 || enter || space, dismiss || esc, fresh, key_down, key_released)
-    });
-    // Steam's positive action can only be decided after its gated card and
-    // actual visible buttons are painted. Back is still immediate.
     let mut failure = app.launch_popup.as_ref().expect("checked failure popup").failure_focus;
-    let previous = failure.selected;
     let frame = ctx.cumulative_frame_nr();
-    let mut action = failure.step_options(frame, retryable, verifyable, direction, !steam_skin && accept, back);
-    let selected = failure.selected;
-    if selected != previous {
-        nav_sound::play_with_policy(Cue::FocusMove, policy);
-    }
-    let buttons = |ui: &mut egui::Ui, pal: Option<&SteamModalPalette>, card: Option<egui::Rect>| {
-        let mut result = FailureButtons::default();
-        ui.horizontal_wrapped(|ui| {
-            for item in [FailureAction::Retry, FailureAction::Verify, FailureAction::Close] {
-                if item == FailureAction::Retry && !retryable && !prefix_blocked { continue; }
-                if item == FailureAction::Verify && !verifyable { continue; }
-                let enabled = item != FailureAction::Retry || retryable;
-                let label = if item == FailureAction::Close { close_label } else { item.label() };
-                let selected = enabled && selected == item;
-                let response = match pal {
-                    Some(p) => steam_pill_button(ui, p, label, false, selected, enabled, s),
-                    None => popup_pill_button(ui, &t, label, false, selected, enabled, s),
-                };
-                // Retain the disabled Retry shape, never an actual hit target.
-                if !enabled { continue; }
-                let visible = card.is_none_or(|card| {
-                    card.contains_rect(response.rect) && screen.contains_rect(response.rect)
-                        && ui.clip_rect().contains_rect(response.rect) && ui.is_visible() && ui.is_enabled()
-                });
-                if visible {
-                    match item {
-                        FailureAction::Retry => result.rects.retry = Some(response.rect),
-                        FailureAction::Verify => result.rects.verify = Some(response.rect),
-                        FailureAction::Close => result.rects.close = Some(response.rect),
-                    }
-                    if selected {
-                        result.selected_visible = true;
-                        // The legacy QA hook has only Retry/Close labels.
-                        // Do not report Verify as either of those.
-                        if item != FailureAction::Verify {
-                            crate::bigpicture::record_launch_failure_focus(app, ui, &response, item == FailureAction::Retry);
-                        }
-                    }
-                    if focused && if card.is_some() {
-                        response.clicked_by(egui::PointerButton::Primary)
-                    } else { response.clicked() } {
-                        result.clicked = Some(item);
-                    }
-                }
-            }
-        });
-        result
-    };
     let modal_id = egui::Id::unique(("bp-launch-failure", app_id, instance));
-    if steam_skin {
+    let action = if steam_skin {
         if screen.is_finite() && screen.is_positive() && s.is_finite() && s > 0.0 {
             let pal = SteamModalPalette::steam_deck();
             let css_s = chrome::steam_launcher_css_scale(screen, s, ctx.pixels_per_point());
             let layout = steam_failure_layout(
-                ctx, screen, card_w, css_s, s, retryable || prefix_blocked, verifyable, close_label, &name, &headline, guidance.as_deref(), &pal,
+                ctx, screen, card_w, css_s, s, retryable || prefix_blocked, verifyable, close_label,
+                &name, &headline, guidance.as_deref(), &pal, retryable,
             );
-            // A replacement popup, different localized copy or Retry
-            // availability, owner, DPI, or measured card must earn its own
-            // complete presentation. Don't accept a click at an old point.
+            let p = app.launch_popup.as_ref().expect("checked failure popup");
+            let turn = app.state.launch_scope.filter(|scope|
+                scope.app_id == app_id && scope.owner == app.state.steam_id
+                    && scope.login_epoch == app.state.launch_epoch).map(|scope| scope.turn);
+            let detail = modal_id.with((app.state.steam_id, app.state.launch_epoch, turn, p.since.to_bits(),
+                waiting, not_queued, &name, &headline, guidance.as_deref(), i18n::language().code()));
+            let visit = failure.steam_read_visit(detail, frame);
+            // A translated/reflowing or remapped footer must earn its own
+            // presentation, independent of the position of the reading pane.
             let rect_key = |r: egui::Rect| [
                 r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits(),
             ];
-            let identity = modal_id.with((
-                app.state.steam_id, &name, &headline, guidance.as_deref(), retryable,
-                (i18n::language().code(), t!("Retry"), close_label, prefix_blocked, verifyable, verify_generation),
+            let identity = visit.with((
+                retryable, close_label, prefix_blocked, verifyable, verify_generation,
                 rect_key(screen), rect_key(layout.card), s.to_bits(), css_s.to_bits(),
                 (layout.pad.to_bits(), layout.footer_h.to_bits(), layout.gap.to_bits()),
             ));
+            let offered_retry = layout.offers(FailureAction::Retry);
+            let offered_verify = layout.offers(FailureAction::Verify);
             let reduced = crate::bigpicture::is_reduced_motion_ctx(ctx)
                 || app.prefs.bigpicture_instant_menus;
-            let (buttons, outside, ready) = show_steam_d01_failure_modal(
-                ctx, modal_id, identity, screen, layout.card, css_s, focused, !reduced, |ui, shown, _ready| {
+            let ((buttons, keys, back, moved, owner), outside, ready, topmost) = show_steam_d01_failure_modal(
+                ctx, modal_id, identity, screen, layout.card, css_s, focused, !reduced,
+                |ui, shown, ready, owner| {
+                    // No keyboard/focus navigation is taken from another modal,
+                    // the hidden sizing pass, or a later pass of this frame.
+                    let keys = failure_keys(ctx, owner, true, pad, dismiss);
+                    let previous = failure.selected;
+                    let back = if owner {
+                        failure.step_options(frame, offered_retry, offered_verify, keys.direction, false, keys.back)
+                    } else { None };
+                    let selected = failure.selected;
                     let inner = shown.shrink(layout.pad);
                     let footer = egui::Rect::from_min_max(
                         pos2(inner.left(), (inner.bottom() - layout.footer_h).max(inner.top())),
@@ -2415,8 +2436,12 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                             .layout(Layout::top_down(Align::Min)));
                         body_ui.set_clip_rect(body.intersect(ui.clip_rect()));
                         body_ui.set_width(body.width());
-                        egui::ScrollArea::vertical().max_height(body.height())
+                        egui::ScrollArea::vertical().id_salt(visit).max_height(body.height())
                             .auto_shrink([false, false]).show(&mut body_ui, |ui| {
+                                if ready && owner && !keys.back && let Some((direction, page)) = keys.scroll {
+                                    let step = if page { body.height() * 0.85 } else { 42.0 * s };
+                                    ui.scroll_with_delta(vec2(0.0, -f32::from(direction) * step));
+                                }
                                 ui.add(egui::Label::new(w::text_bold(&name, (20.0 * s).max(18.0), pal.header_text)).wrap());
                                 ui.add_space(6.0 * s);
                                 if waiting {
@@ -2442,39 +2467,80 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                                 }
                             });
                     }
-                    if !footer.is_positive() {
-                        return FailureButtons::default();
+                    let mut buttons = FailureButtons::default();
+                    for button in &layout.buttons {
+                        let rect = button.local.translate(footer.min.to_vec2());
+                        // Only absorb numerical rounding at the edges; real
+                        // clipping never registers a surviving partial target.
+                        let viewport = footer.intersect(ui.clip_rect()).intersect(screen);
+                        if !rect.is_positive() || !viewport.expand(0.01).contains_rect(rect) || !ui.is_visible() {
+                            continue;
+                        }
+                        let rect = rect.intersect(viewport);
+                        let live = owner && ready && button.enabled && ui.is_enabled();
+                        let response = ui.interact(rect, identity.with(button.action),
+                            if live { Sense::click() } else { Sense::hover() });
+                        let focused_button = button.enabled && selected == button.action;
+                        paint_steam_failure_pill(ui.painter(), rect, button.label.clone(), &pal, false,
+                            focused_button, button.enabled, response.hovered(), s);
+                        if button.enabled && ui.is_enabled() {
+                            match button.action {
+                                FailureAction::Retry => buttons.rects.retry = Some(rect),
+                                FailureAction::Verify => buttons.rects.verify = Some(rect),
+                                FailureAction::Close => buttons.rects.close = Some(rect),
+                            }
+                            if focused_button {
+                                buttons.selected_visible = true;
+                                // The QA hook has Retry/Close labels only.
+                                if button.action != FailureAction::Verify && owner {
+                                    crate::bigpicture::record_launch_failure_focus(
+                                        app, ui, &response, button.action == FailureAction::Retry,
+                                    );
+                                }
+                            }
+                            if live && response.clicked_by(egui::PointerButton::Primary) {
+                                buttons.clicked = Some(button.action);
+                            }
+                        }
                     }
-                    let mut footer_ui = ui.new_child(egui::UiBuilder::new().max_rect(footer)
-                        .layout(Layout::top_down(Align::Min)));
-                    footer_ui.set_clip_rect(footer.intersect(ui.clip_rect()));
-                    footer_ui.set_width(footer.width());
-                    buttons(&mut footer_ui, Some(&pal), Some(shown))
+                    (buttons, keys, back, selected != previous, owner)
                 },
             );
             let stable = failure.steam_geometry_stable(
-                frame, identity, buttons.rects, retryable, verifyable, focused && !ctx.will_discard(),
+                frame, identity, buttons.rects, offered_retry, offered_verify,
+                focused && topmost && !ctx.will_discard(),
             );
-            if ready && !stable && buttons.rects.complete(retryable, verifyable) && !pointer_down && !key_down {
+            if ready && !stable && buttons.rects.complete(offered_retry, offered_verify) && !pointer_down && !keys.down {
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
             }
-            let ready = failure.steam_confirm_allowed(
-                frame, ready && stable && focused, key_down, key_released, pointer_down, pointer_released,
+            let armed = failure.steam_confirm_allowed(
+                frame, ready && stable && owner && topmost, keys.down, keys.released, pointer_down, pointer_released,
             );
-            // A transient direction+A batch is not a deliberate confirmation
-            // of the newly selected button. Don't retain any blocked edge.
-            if ready {
-                let keyboard = (direction == 0 && buttons.selected_visible && (pad.1 || key_fresh)).then_some(selected);
-                action = merge_failure_actions(action, merge_failure_actions(
-                    outside.then_some(FailureAction::Close), merge_failure_actions(keyboard, buttons.clicked)));
+            if moved && owner && topmost { nav_sound::play_with_policy(Cue::FocusMove, policy); }
+            if !owner || !topmost {
+                None
+            } else if armed {
+                let keyboard = (keys.direction == 0 && keys.scroll.is_none()
+                    && buttons.selected_visible && keys.accept).then_some(failure.selected);
+                merge_failure_actions(back, merge_failure_actions(
+                    outside.then_some(FailureAction::Close), merge_failure_actions(keyboard, buttons.clicked)))
+            } else {
+                back
             }
         } else {
             failure.geometry = None;
+            let keys = failure_keys(ctx, false, true, pad, dismiss);
             let _ = failure.steam_confirm_allowed(
-                frame, false, key_down, key_released, pointer_down, pointer_released,
+                frame, false, keys.down, keys.released, pointer_down, pointer_released,
             );
+            None
         }
     } else {
+        let keys = failure_keys(ctx, focused, false, pad, dismiss);
+        let previous = failure.selected;
+        let action = failure.step_options(frame, retryable, verifyable, keys.direction, keys.accept, keys.back);
+        let selected = failure.selected;
+        if selected != previous { nav_sound::play_with_policy(Cue::FocusMove, policy); }
         let modal = w::modal(ctx, modal_id).show(ctx, |ui| {
             ui.set_width(card_w);
             ui.label(w::text_bold(&name, (20.0 * s).max(18.0), t.text));
@@ -2492,14 +2558,26 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 ui.add(egui::Label::new(w::text(guide, (14.0 * s).max(13.0), t.text_dim)).wrap());
             }
             ui.add_space(14.0 * s);
-            buttons(ui, None, None)
+            let mut clicked = None;
+            ui.horizontal_wrapped(|ui| {
+                for item in [FailureAction::Retry, FailureAction::Verify, FailureAction::Close] {
+                    if item == FailureAction::Retry && !retryable && !prefix_blocked { continue; }
+                    if item == FailureAction::Verify && !verifyable { continue; }
+                    let enabled = item != FailureAction::Retry || retryable;
+                    let label = if item == FailureAction::Close { close_label } else { item.label() };
+                    let on = enabled && selected == item;
+                    let response = popup_pill_button(ui, &t, label, false, on, enabled, s);
+                    if on && item != FailureAction::Verify {
+                        crate::bigpicture::record_launch_failure_focus(app, ui, &response, item == FailureAction::Retry);
+                    }
+                    if enabled && focused && response.clicked() { clicked = Some(item); }
+                }
+            });
+            clicked
         });
-        if focused && modal.should_close() {
-            action = Some(FailureAction::Close);
-        } else {
-            action = merge_failure_actions(action, modal.inner.clicked);
-        }
-    }
+        if focused && modal.should_close() { Some(FailureAction::Close) }
+        else { merge_failure_actions(action, modal.inner) }
+    };
     app.launch_popup.as_mut().expect("checked failure popup").failure_focus = failure;
     let Some(action) = action else { return };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3023,8 +3101,8 @@ fn show_steam_d01_failure_modal<R>(
     css_s: f32,
     focused: bool,
     allow_motion: bool,
-    content: impl FnOnce(&mut egui::Ui, egui::Rect, bool) -> R,
-) -> (R, bool, bool) {
+    content: impl FnOnce(&mut egui::Ui, egui::Rect, bool, bool) -> R,
+) -> (R, bool, bool, bool) {
     let layer = egui::LayerId::new(egui::Order::Foreground, modal_id);
     let response = egui::Modal::new(modal_id)
         .area(
@@ -3046,7 +3124,7 @@ fn show_steam_d01_failure_modal<R>(
                 // A brand-new Area may do an invisible sizing pass. Do not
                 // give the shared entrance clock a static/settled visit for
                 // this non-presentation. The visible pass starts at t=0.
-                return (content(ui, card, false), false, false);
+                return (content(ui, card, false, false), false, false);
             }
             let (shown, chrome, entrance) = zoo::paint_d01_entrance_gated(
                 ui, screen, card, css_s, focused && topmost, identity, allow_motion, 1.0,
@@ -3054,29 +3132,74 @@ fn show_steam_d01_failure_modal<R>(
             let ready = entrance.confirmation_allowed()
                 && screen.contains_rect(shown) && ui.clip_rect().contains_rect(shown)
                 && !ctx.will_discard();
-            let outcome = content(ui, shown, ready);
+            let owner = focused && topmost && !ctx.will_discard() && ctx.current_pass_index() == 0;
+            let outcome = content(ui, shown, ready, owner);
             // The guard records the actual completed card/rows (not just
             // the outer shell); never give credit to a sizing/discarded pass.
             drop(entrance);
             (outcome, chrome.dismissed_outside, ready)
         });
     let (outcome, outside, ready) = response.inner;
-    (outcome, outside && response.is_top_modal, ready && response.is_top_modal)
+    (outcome, outside && response.is_top_modal, ready && response.is_top_modal, response.is_top_modal)
 }
 
 /// Exact visual size is derived from the real localized failure copy.
 /// A long message gets a scrollable body, not an offscreen affirmative row.
+struct SteamFailureButton {
+    action: FailureAction,
+    enabled: bool,
+    local: egui::Rect,
+    label: std::sync::Arc<egui::Galley>,
+}
+
 struct SteamFailureLayout {
     card: egui::Rect,
     pad: f32,
     footer_h: f32,
     gap: f32,
+    buttons: Vec<SteamFailureButton>,
+}
+
+impl SteamFailureLayout {
+    fn offers(&self, action: FailureAction) -> bool {
+        self.buttons.iter().any(|button| button.action == action && button.enabled)
+    }
+}
+
+fn steam_failure_footer_layout(
+    p: &egui::Painter, inner: f32, scale: f32, spacing: egui::Vec2,
+    labels: &[(FailureAction, &str, bool)],
+) -> (Vec<SteamFailureButton>, f32) {
+    let font = w::font_bold((15.0 * scale).max(14.0));
+    let pad_x = (18.0 * scale).min(inner * 0.25);
+    let mut buttons = Vec::with_capacity(labels.len());
+    let (mut x, mut y, mut row_h) = (0.0_f32, 0.0_f32, 0.0_f32);
+    for &(action, text, enabled) in labels {
+        let full = p.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER);
+        let width = (full.size().x + 2.0 * pad_x).max(112.0 * scale).min(inner);
+        let label_width = (width - 2.0 * pad_x).max(1.0);
+        let label = if full.size().x <= label_width { full } else {
+            p.layout(text.to_owned(), font.clone(), Color32::PLACEHOLDER, label_width)
+        };
+        let height = (48.0 * scale).max(48.0).max(label.size().y + 12.0 * scale);
+        let mut left = if x > 0.0 { x + spacing.x } else { 0.0 };
+        if left > 0.0 && left + width > inner {
+            y += row_h + spacing.y;
+            left = 0.0;
+            row_h = 0.0;
+        }
+        let local = egui::Rect::from_min_size(pos2(left, y), vec2(width, height));
+        buttons.push(SteamFailureButton { action, enabled, local, label });
+        x = left + width;
+        row_h = row_h.max(height);
+    }
+    (buttons, y + row_h)
 }
 
 fn steam_failure_layout(
     ctx: &egui::Context, screen: egui::Rect, inner_width: f32,
     css_s: f32, s: f32, retryable: bool, verifyable: bool, close_label: &str, name: &str, headline: &str, guidance: Option<&str>,
-    pal: &SteamModalPalette,
+    pal: &SteamModalPalette, retry_enabled: bool,
 ) -> SteamFailureLayout {
     let pad = (24.0 * css_s).clamp(16.0, 36.0);
     let width = (inner_width + 2.0 * pad).min((screen.width() - 16.0 * css_s).max(1.0));
@@ -3096,30 +3219,27 @@ fn steam_failure_layout(
             guide, (14.0 * s).max(13.0), false, pal.body_text, inner - 2.0 * guide_pad,
         ) + 4.0 * s;
     }
-    let font = w::font_bold((15.0 * s).max(14.0));
-    let button_width = |label: &str| {
-        (p.layout_no_wrap(label.to_owned(), font.clone(), pal.button_text).size().x + 36.0 * s)
-            .max(112.0 * s)
-    };
     let spacing = ctx.global_style().spacing.item_spacing;
-    let mut rows = 1usize;
-    let mut used = 0.0;
-    for label in [retryable.then_some(t!("Retry")), verifyable.then_some(t!("Verify integrity of game files")), Some(close_label)]
-        .into_iter().flatten() {
-        let width = button_width(label).min(inner);
-        if used > 0.0 && used + spacing.x + width > inner {
-            rows += 1;
-            used = width;
-        } else {
-            used += width + if used > 0.0 { spacing.x } else { 0.0 };
-        }
+    let mut labels = Vec::with_capacity(3);
+    if retryable { labels.push((FailureAction::Retry, t!("Retry"), retry_enabled)); }
+    if verifyable { labels.push((FailureAction::Verify, t!("Verify integrity of game files"), true)); }
+    labels.push((FailureAction::Close, close_label, true));
+    let max_h = (screen.height() - 16.0 * css_s).max(1.0);
+    let inner_max_h = (max_h - 2.0 * pad).max(0.0);
+    let mut gap = 14.0 * s;
+    let (mut buttons, mut footer_h) = steam_failure_footer_layout(&p, inner, s, spacing, &labels);
+    if footer_h + gap + (22.0 * s).min(inner_max_h * 0.25) > inner_max_h {
+        // No phantom focus/hit boxes when physically unable to fit the full
+        // footer. Keep the safe dismissal before sacrificing the whole card.
+        (buttons, footer_h) = steam_failure_footer_layout(&p, inner, s, spacing, &labels[labels.len()-1..]);
     }
-    let button_h = (48.0 * s).max(48.0);
-    let footer_h = button_h * rows as f32 + spacing.y * rows.saturating_sub(1) as f32;
-    let gap = 14.0 * s;
-    let height = (2.0 * pad + body + gap + footer_h)
-        .min((screen.height() - 16.0 * css_s).max(1.0));
-    SteamFailureLayout { card: egui::Rect::from_center_size(screen.center(), vec2(width, height)), pad, footer_h, gap }
+    if footer_h > inner_max_h {
+        buttons.clear();
+        footer_h = 0.0; // Back still dismisses this actual topmost card.
+    }
+    gap = gap.min((inner_max_h - footer_h).max(0.0));
+    let height = (2.0 * pad + body + gap + footer_h).min(max_h);
+    SteamFailureLayout { card: egui::Rect::from_center_size(screen.center(), vec2(width, height)), pad, footer_h, gap, buttons }
 }
 
 /// Official `MainPanelAppRunning` (`sp.js` `mod 23644`) input handler:
@@ -4855,6 +4975,78 @@ mod tests {
     }
 
     #[test]
+    fn w45_failure_footer_plans_complete_text_and_hits_at_100_and_150() {
+        let ctx = egui::Context::default();
+        let pal = SteamModalPalette::steam_deck();
+        let long = "Synthetic recovery guidance with no live game or account. ".repeat(32);
+        let label = "Return to the selected game's details and review recovery steps";
+        for (size, scale) in [(vec2(1280.0, 720.0), 1.0), (vec2(460.0, 500.0), 1.5)] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
+                let width = (screen.width() - 64.0 * scale).max(1.0).min(540.0 * scale);
+                let layout = steam_failure_layout(
+                    &ctx, screen, width, scale, scale, true, true, label, "Fixture", &long, Some(&long), &pal, true,
+                );
+                assert_eq!(layout.buttons.len(), 3);
+                let inner = layout.card.shrink(layout.pad);
+                let footer = egui::Rect::from_min_max(pos2(inner.left(), inner.bottom() - layout.footer_h), inner.max);
+                assert!(footer.top() > inner.top() + layout.gap && screen.contains_rect(layout.card));
+                for (index, button) in layout.buttons.iter().enumerate() {
+                    let painted = button.local.translate(footer.min.to_vec2());
+                    assert!(footer.expand(0.01).contains_rect(painted));
+                    assert!(button.local.width() >= button.label.size().x);
+                    assert!(button.local.height() > button.label.size().y);
+                    assert!(layout.buttons[..index].iter().all(|other| !other.local.intersect(button.local).is_positive()));
+                }
+                if scale > 1.0 { assert!(layout.buttons[2].label.rows.len() > 1); }
+            });
+        }
+        let tiny = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(340.0, 185.0));
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(tiny), ..Default::default() }, |_| {
+            let layout = steam_failure_layout(
+                &ctx, tiny, 240.0, 1.5, 1.5, true, true, "Close", "Fixture", &long, None, &pal, true,
+            );
+            assert!(layout.offers(FailureAction::Close));
+            assert!(!layout.offers(FailureAction::Retry));
+            assert!(!layout.offers(FailureAction::Verify));
+        });
+    }
+
+    #[test]
+    fn w45_failure_reading_reflow_keeps_visit_but_retry_and_new_epoch_retire() {
+        let mut focus = FailureFocus::default();
+        let id = egui::Id::new(("fixture", 42_u32, 3_u64));
+        let failure = id.with("failed");
+        let first = focus.steam_read_visit(failure, 10);
+        focus.selected = FailureAction::Retry;
+        assert_eq!(focus.steam_read_visit(failure, 11), first);
+        assert_eq!(focus.selected, FailureAction::Retry);
+        let pending = focus.steam_read_visit(id.with("waiting"), 12);
+        assert_ne!(first, pending);
+        assert_eq!(focus.selected, FailureAction::Close);
+        let later = focus.steam_read_visit(failure, 13);
+        assert_ne!(first, later, "a repeated failure must not reopen a previous scroll offset");
+        assert_ne!(later, focus.steam_read_visit(id.with(4_u64).with("failed"), 14));
+    }
+
+    #[test]
+    fn w45_failure_reader_does_not_take_covered_input_or_confirm_while_scrolling() {
+        let ctx = egui::Context::default();
+        let press = |key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run_ui(egui::RawInput {
+            events: vec![press(egui::Key::PageDown), press(egui::Key::Enter)], ..Default::default()
+        }, |_| {
+            let covered = failure_keys(&ctx, false, true, (1, true), true);
+            assert!(!covered.accept && !covered.back && covered.scroll.is_none());
+            let owned = failure_keys(&ctx, true, true, (0, true), false);
+            assert_eq!(owned.scroll, Some((1, true)));
+            assert!(!owned.accept && !owned.back);
+        });
+    }
+
+    #[test]
     fn w127_steam_abort_uses_one_instance_clock_and_consumes_early_back() {
         use SteamLaunchAbort::*;
         let mut slot = Some(LaunchPopup::new(42, "Fixture".into(), 100.0));
@@ -4954,7 +5146,7 @@ mod tests {
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() },
                 |_| {
-                    let (_, _, ready) = show_steam_d01_failure_modal(
+                    let (_, _, ready, _) = show_steam_d01_failure_modal(
                         &ctx,
                         egui::Id::unique("re8-test-failure"),
                         egui::Id::new("re8-test-failure-content"),
@@ -4963,7 +5155,7 @@ mod tests {
                         1.0,
                         true,
                         true,
-                        |ui, shown, _| {
+                        |ui, shown, _, _| {
                             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(shown.shrink(24.0)));
                             let _ = steam_pill_button(&mut child, &pal, t!("Close"), false, true, true, 1.0);
                         },

@@ -511,7 +511,16 @@ struct Re5Indicators {
 struct Re5Cells {
     left: Re5Left, controller: Option<Rect>, settings: Option<Rect>,
     support: Option<Rect>, chat: Option<Rect>, party: Option<Rect>, avatar_hit: Option<Rect>, battery_text: bool,
-    reason: Option<Rect>,
+    reason: Option<Rect>, cloud_sync: Option<Rect>, recording_save: Option<Rect>,
+}
+
+// Additional real, non-actionable activity and measured clock ink. Keeping
+// these separate from the static status flags avoids inventing a busy badge.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Re5Activity {
+    cloud_sync: bool,
+    recording_save: bool,
+    clock_ink_width: Option<f32>,
 }
 
 /// Allocate from the trailing edge in reverse presentation order. Do not leave a stub
@@ -529,9 +538,17 @@ fn re5_header_layout_with_battery_text(
     re5_header_layout_with_reason(screen, scale, left, flags, battery_text, None)
 }
 
+#[cfg(test)]
 fn re5_header_layout_with_reason(
     screen: Rect, scale: f32, left: Re5Left, flags: Re5Indicators, battery_text: bool,
     reason_width: Option<f32>,
+) -> TopBarLayout {
+    re5_header_layout_with_activity(screen, scale, left, flags, battery_text, reason_width, Re5Activity::default())
+}
+
+fn re5_header_layout_with_activity(
+    screen: Rect, scale: f32, left: Re5Left, flags: Re5Indicators, battery_text: bool,
+    reason_width: Option<f32>, activity: Re5Activity,
 ) -> TopBarLayout {
     let s = primitives::sanitize_scale(scale);
     let mut out = TopBarLayout { live:None,status_unit:s,bar_rect:Rect::NOTHING,search_rect:Rect::NOTHING,
@@ -544,16 +561,22 @@ fn re5_header_layout_with_reason(
 
     let battery_text = flags.battery && battery_text;
     let widths = [38.0, 38.0, 72.0, 38.0, 38.0, 38.0, 38.0, 28.0, 38.0, 28.0,
-        38.0, if battery_text { 82.0 } else { 48.0 }, 86.0, 42.0];
+        38.0, if battery_text { 82.0 } else { 48.0 }, 86.0, 42.0, 28.0, 28.0];
     let shown = [left == Re5Left::Icon, flags.controller, flags.download, flags.settings,
         flags.support, flags.bell, flags.chat, flags.recording, flags.party, flags.bluetooth,
-        true, flags.battery, true, flags.avatar];
+        true, flags.battery, true, flags.avatar, activity.cloud_sync, activity.recording_save];
     let actionable = [true, false, true, true, false, true, false, false, true, false,
-        true, true, false, true];
+        true, true, false, true, false, false];
     let nominal = s.min(bar.height()/32.0);
     let margin = (20.0 * nominal).min(bar.width() * 0.08);
     let space = (bar.width() - margin).max(0.0);
-    let desired = widths.map(|w| w * nominal);
+    let mut desired = widths.map(|w| w * nominal);
+    // Normal stock clock geometry stays 86 CSS px. A genuinely longer
+    // localized clock gets space for its measured ink and both insets before
+    // the smallest status cells or text need compression. Bound extreme input.
+    if let Some(measured) = activity.clock_ink_width.filter(|w| w.is_finite() && *w > 0.0) {
+        desired[12] = desired[12].max((measured + 20.0 * nominal).min(240.0 * nominal));
+    }
     // Real connection text participates in the same allocator as every
     // badge. With no actual message the old geometry remains unchanged.
     let reason_desired = reason_width.filter(|w| w.is_finite() && *w > 0.0)
@@ -568,7 +591,7 @@ fn re5_header_layout_with_reason(
     // Keep useful space for the time and opt-in battery reading before
     // returning surplus to long status copy. Keep the normal CSS widths when
     // room permits and retain a separate live cell for every present status.
-    let mut floors: [f32; 14] = std::array::from_fn(|i| {
+    let mut floors: [f32; 16] = std::array::from_fn(|i| {
         if !shown[i] { return 0.0; }
         desired[i].min(match i {
             12 => 48.0, // clock, including a localized day-period suffix
@@ -599,7 +622,7 @@ fn re5_header_layout_with_reason(
     let compression = ((allocation_space - minimum) / (ideal - minimum).max(0.001)).clamp(0.0, 1.0);
     let reduced = (allocation_space / minimum.max(0.001)).min(1.0);
     let reason_cell_width = (reason_floor + (reason_desired - reason_floor) * compression) * reduced;
-    let cells: [f32; 14] = std::array::from_fn(|i| {
+    let cells: [f32; 16] = std::array::from_fn(|i| {
         if !shown[i] { return 0.0; }
         (floors[i] + (desired[i] - floors[i]) * compression) * reduced
     });
@@ -622,10 +645,12 @@ fn re5_header_layout_with_reason(
     out.bt_rect = cell(9);
     let party = cell(8);
     out.recording_rect = cell(7);
+    let recording_save = cell(15);
     let chat = cell(6);
     out.bell_rect = cell(5).unwrap_or(Rect::NOTHING);
     let support = cell(4);
     let settings = cell(3);
+    let cloud_sync = cell(14);
     out.download_rect = cell(2);
     let controller = cell(1);
     // Right cluster is allocated first. End that borrow before reserving the
@@ -647,9 +672,42 @@ fn re5_header_layout_with_reason(
         _ => Rect::from_min_max(bar.min, pos2(x.min(bar.left()+1069.5*css).max(bar.left()),bar.bottom())),
     };
     out.status_unit = css;
-    out.live = Some(Re5Cells { left, controller, settings, support, chat, party, avatar_hit, battery_text, reason });
+    out.live = Some(Re5Cells { left, controller, settings, support, chat, party, avatar_hit, battery_text, reason,
+        cloud_sync, recording_save });
     out
 }
+
+    #[cfg(test)]
+    #[test]
+    fn w44_activity_cells_and_long_clock_are_separate_and_preserve_normal_geometry() {
+        let flags = Re5Indicators { controller:true, download:true, settings:true, support:true,
+            bell:true, chat:true, recording:true, party:true, bluetooth:true, battery:true, avatar:true };
+        for width in [500.0, 800.0, 1353.5, 1920.0] {
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let screen = Rect::from_min_size(pos2(17.0,5.0), vec2(width,720.0));
+                let normal = re5_header_layout_with_reason(screen, scale, Re5Left::Expanded, flags, true, None);
+                let short = re5_header_layout_with_activity(screen, scale, Re5Left::Expanded, flags, true, None,
+                    Re5Activity { clock_ink_width: Some(50.0 * scale), ..Default::default() });
+                assert_eq!(normal, short, "normal clock keeps the stock geometry");
+                let active = re5_header_layout_with_activity(screen, scale, Re5Left::Expanded, flags, true, Some(120.0 * scale),
+                    Re5Activity { cloud_sync: true, recording_save: true, clock_ink_width: Some(135.0 * scale) });
+                let c = active.live.unwrap();
+                let rects = [Some(active.search_rect), c.controller, active.download_rect, c.cloud_sync, c.settings,
+                    c.support, Some(active.bell_rect), c.chat, c.recording_save, active.recording_rect, c.party,
+                    active.bt_rect, Some(active.wifi_rect), active.battery_rect, Some(active.clock_rect), c.avatar_hit, c.reason];
+                let rects: Vec<_> = rects.into_iter().flatten().collect();
+                assert_eq!(rects.len(), 17);
+                for (i, r) in rects.iter().enumerate() {
+                    assert!(r.is_positive() && active.bar_rect.contains_rect(*r));
+                    assert!(rects[..i].iter().all(|old| !old.intersect(*r).is_positive()));
+                }
+                if width >= 1353.5 {
+                    assert!(active.clock_rect.width() > normal.clock_rect.width());
+                }
+                assert!(normal.live.unwrap().cloud_sync.is_none() && normal.live.unwrap().recording_save.is_none());
+            }
+        }
+    }
 
     #[cfg(test)]
     #[test]
@@ -1429,6 +1487,25 @@ fn paint_complete_header_text(
         font.size *= fit * 0.97;
     }
     // An unfit numeric run is not a partial or ellipsized reading.
+}
+
+/// Current activity cells are painter-only: no fabricated progress, success,
+/// focus target or capture authorization. Both use a neutral bounded pulse
+/// while genuinely active and visible, with a steady reduced-motion variant.
+fn paint_header_activity_badges(p: &Painter, layout: &TopBarLayout, now: f64, animate: bool) -> bool {
+    let Some(cells) = layout.live else { return false; };
+    let mut shown = false;
+    let factor = if animate && now.is_finite() {
+        (0.82 + 0.18 * (now.rem_euclid(1.5) * std::f64::consts::TAU / 1.5).cos()) as f32
+    } else { 1.0 };
+    for (rect, glyph) in [(cells.cloud_sync, icons::REFRESH), (cells.recording_save, icons::CLOCK)] {
+        let Some(rect) = rect.and_then(|r| header_clipped_cell(r, p.clip_rect().intersect(layout.bar_rect)))
+            .filter(|r| r.is_positive()) else { continue; };
+        let ink = SpPalette::HIGH_EMPHASIS.gamma_multiply(factor);
+        paint_complete_header_text(p, rect, glyph, w::font(16.0 * layout.status_unit), ink, false);
+        shown = true;
+    }
+    shown
 }
 
 fn paint_download_capsule(
