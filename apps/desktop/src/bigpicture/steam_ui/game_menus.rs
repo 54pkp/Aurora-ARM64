@@ -2921,7 +2921,7 @@ impl PropertiesDropdownKind {
     }
 
     fn requires_preference_key(self) -> bool {
-        matches!(self, Self::Resolution | Self::SteamInput)
+        matches!(self, Self::Language | Self::Resolution | Self::SteamInput)
     }
 
     fn origin(self, app: AppId) -> Id {
@@ -4118,6 +4118,59 @@ fn public_version_order_is_stable_across_input_orders() {
 
 #[cfg(any(test, target_os = "linux"))]
 type PropertyResolutionLimit = (u32, u32, bool);
+
+fn display_preference_value(cfg: &client::runtime_config::AppRuntimeConfig) -> (Option<String>, bool) {
+    (cfg.resolution_override.clone(), cfg.apply_resolution_to_internal)
+}
+
+enum DisplayPreferenceEdit<'a> {
+    Resolution(&'a str),
+    Internal(bool),
+}
+
+fn commit_display_preference(
+    ui: &Ui,
+    f: &mut Frame<'_>,
+    id: AppId,
+    displayed: &client::runtime_config::AppRuntimeConfig,
+    edit: DisplayPreferenceEdit<'_>,
+) {
+    use super::super::settings::property_input::{PropertyCommit, commit_property_value};
+    let rendered = display_preference_value(displayed);
+    let mut wanted = rendered.clone();
+    match &edit {
+        DisplayPreferenceEdit::Resolution(mode) => wanted.0 = (*mode != "Default").then(|| (*mode).to_owned()),
+        DisplayPreferenceEdit::Internal(value) => wanted.1 = *value,
+    }
+    let current = display_preference_value(&client::runtime_config::get(id));
+    let result = commit_property_value(&rendered, Some(current), wanted, |wanted| {
+        // Both setters return the committed snapshot after the existing atomic
+        // store or private QA transport succeeds. Do not publish a draft here.
+        let receipt = match &edit {
+            DisplayPreferenceEdit::Resolution(_) => client::runtime_config::set_resolution_override(id, wanted.0.clone()),
+            DisplayPreferenceEdit::Internal(_) => client::runtime_config::set_apply_resolution_to_internal(id, wanted.1),
+        }?;
+        Ok::<_, std::io::Error>((display_preference_value(&receipt) == *wanted)
+            .then(|| display_preference_value(&client::runtime_config::get(id))))
+    });
+    match result {
+        PropertyCommit::Unchanged => {}
+        PropertyCommit::Verified => {
+            if matches!(edit, DisplayPreferenceEdit::Internal(_))
+                && matches!(rendered.0.as_deref(), None | Some("Default"))
+            {
+                f.actions.push(extensions::Action::Toast(
+                    t!("Internal display permission saved for this game. The global cap is unchanged.").to_owned()));
+            }
+        }
+        PropertyCommit::Failed(_) => f.actions.push(extensions::Action::Toast(
+            t!("Could not save the display preference for this game. Try again.").to_owned())),
+        PropertyCommit::Unverified | PropertyCommit::Stale => f.actions.push(extensions::Action::Toast(
+            t!("Could not confirm the display preference.").to_owned())),
+    }
+    ui.ctx().request_repaint();
+}
+
 
 // The managed launch freezes the same per-title cap and internal-output
 // authorization. Global Default means no cap, and Native explicitly bypasses
@@ -5369,8 +5422,18 @@ impl CompleteRowInput {
     }
     fn consume(&mut self,frame:u64){self.consumed=Some(frame);self.pointer_press=false;}
 }
-fn guarded_complete_property_row(ui:&mut Ui,focus:&mut Focus,row_id:Id,rect:Rect,clip:Rect,scope:Option<Id>,
-    draw:impl FnOnce(&mut Ui,&mut Focus)->bool)->bool {
+pub(in crate::bigpicture) struct CompletePropertyGesture {
+    key: Id,
+    frame: u64,
+    gate: CompleteRowInput,
+    controller: bool,
+    pointer: bool,
+    released: bool,
+}
+
+pub(in crate::bigpicture) fn begin_complete_property_row(
+    ui: &Ui, focus: &mut Focus, row_id: Id, rect: Rect, clip: Rect, scope: Option<Id>,
+) -> CompletePropertyGesture {
     let frame=ui.ctx().cumulative_frame_nr();
     let key=row_id.with("complete-row-input");
     let mut gate=ui.ctx().data(|d|d.get_temp::<CompleteRowInput>(key)).unwrap_or_default();
@@ -5385,14 +5448,27 @@ fn guarded_complete_property_row(ui:&mut Ui,focus:&mut Focus,row_id:Id,rect:Rect
     let ready=gate.observe(signature,frame,down,pressed&&inside,released,scrolling);
     let controller=ready&&!down&&!released&&focus.last_dir.is_none()&&!focus.moved&&focus.controller_press_on(row_id);
     if !controller&&focus.controller_press_on(row_id){focus.take_press();}
-    let activated=draw(ui,focus);
-    let pointer=ready&&released&&inside&&gate.pointer_press&&!scrolling
-        &&ui.ctx().read_response(row_id).is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
-    let accepted=activated&&(controller||pointer);
-    if released||activated{gate.consume(frame);}
-    ui.ctx().data_mut(|d|d.insert_temp(key,gate));
-    if activated&&!accepted {ui.ctx().request_repaint();}
-    accepted
+    let pointer=ready&&released&&inside&&gate.pointer_press&&!scrolling;
+    CompletePropertyGesture { key, frame, gate, controller, pointer, released }
+}
+
+impl CompletePropertyGesture {
+    pub(in crate::bigpicture) fn accept(mut self, ui: &Ui, row_id: Id, activated: bool) -> bool {
+        let pointer = self.pointer && ui.ctx().read_response(row_id)
+            .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        let accepted = activated && (self.controller || pointer);
+        if self.released || activated { self.gate.consume(self.frame); }
+        ui.ctx().data_mut(|d| d.insert_temp(self.key, self.gate));
+        if activated && !accepted { ui.ctx().request_repaint(); }
+        accepted
+    }
+}
+
+fn guarded_complete_property_row(ui:&mut Ui,focus:&mut Focus,row_id:Id,rect:Rect,clip:Rect,scope:Option<Id>,
+    draw:impl FnOnce(&mut Ui,&mut Focus)->bool)->bool {
+    let gesture = begin_complete_property_row(ui, focus, row_id, rect, clip, scope);
+    let activated = draw(ui, focus);
+    gesture.accept(ui, row_id, activated)
 }
 fn property_language_shown_key() -> Id {
     Id::unique("properties-language-entrance-shown")
@@ -6847,6 +6923,7 @@ fn draw_properties_inner(
         // activation to the exact live choices instead, including selection.
         let signature = Id::new(("properties-dropdown-options", sheet.scope, dd_kind,
             dd_title, &options, selected, &choices, &language_codes,
+            resolution_cfg.as_ref().map(display_preference_value),
             (dd_kind == PropertiesDropdownKind::Language).then(|| (
                 snap.language.as_str(), installed_language.as_deref(),
                 snap.branch.as_str(), &bp.manage.installed_build,
@@ -6929,19 +7006,19 @@ fn draw_properties_inner(
                             open_language_review = true;
                         } else if let Some(code) = language_codes.get(idx)
                             && idx != language_selected
-                            && with_library(f.app, f.actions, |lib, _| lib.set_game_language(id, code)).is_some()
+                            && let Some(scope) = game_language::preference_scope(f, id)
+                            && game_language::save_preference(f, scope, &snap.language, code)
                         {
                             // Only the existing native reviewer may plan or confirm an actual
-                            // download. Choosing a language never queues depot writes itself.
+                            // download, and only after the preference has a real readback.
                             open_language_review = !code.is_empty() && installed.is_some()
                                 && installed_language.as_ref() != Some(code)
                                 && bp.manage.language_available(owned.as_ref(),installed.as_ref(),language_owner,code) == Some(true);
                         }
                     }
                     PropertiesDropdownKind::Resolution => {
-                        if let Some(&choice) = choices.get(idx)
-                            && let Err(err) = client::runtime_config::set_resolution_override(id, (choice != "Default").then(|| choice.to_owned())) {
-                            f.actions.push(extensions::Action::Toast(t!("Display preference could not be saved: {err}", err = err.to_string())));
+                        if let (Some(&choice), Some(displayed)) = (choices.get(idx), resolution_cfg.as_ref()) {
+                            commit_display_preference(ui, f, id, displayed, DisplayPreferenceEdit::Resolution(choice));
                         }
                     }
                     PropertiesDropdownKind::AutoUpdate => {
@@ -7111,13 +7188,13 @@ fn draw_properties_inner(
     let language_scope = if active_tab == GamePropertiesTab::General
         && language_access == PropertyLanguageAccess::Select
         && property_view_clear(bp, ui, id, has_inline_confirm)
-        && let (Some(owner), Some(app)) = (properties_owner, language_app)
+        && let (Some(key), Some(app)) = (property_preference_key(
+            bp, ui, id, properties_owner, &f.app.state, has_inline_confirm), language_app)
     {
-        // Changing the displayed preference or native choice set also needs
-        // a fresh frame. Do not store the actual labels or preference in egui.
-        Some(Id::new(("properties-language-entrance", owner, id, bp.page_since.to_bits(),
-            active_tab, snap.language.as_str(), installed_language.as_deref(),
-            snap.branch.as_str(), &bp.manage.installed_build,
+        // Reauthentication, the shell view or changed choices require a
+        // new presentation, even when their labels and AppID look identical.
+        Some(key.with(("properties-language-entrance", snap.language.as_str(),
+            installed_language.as_deref(), snap.branch.as_str(), &bp.manage.installed_build,
             client::game_language::choices(app))))
     } else {
         None
@@ -7288,9 +7365,11 @@ fn draw_properties_inner(
             if let Some(rect) = lang_rect {
                 let status = property_language_readout(language_access, &snap.language, installed_language.as_deref(), language_available);
                 let ready = property_language_row_ready(ui.ctx(), language_scope, rect, clip, &mut drawn.language);
-                if paint_property_language_entry(
+                let gesture = begin_complete_property_row(ui, &mut bp.focus, language_row, rect, clip, language_scope);
+                let activated = paint_property_language_entry(
                     ui, &mut bp.focus, language_row, rect, clip, &status, s, language_access, ready,
-                ) {
+                );
+                if gesture.accept(ui, language_row, activated) {
                     drawn.language = false;
                     active_dropdown = Some(PropertiesDropdownKind::Language);
                     ui.ctx().request_repaint();
@@ -7424,7 +7503,7 @@ fn draw_properties_inner(
                 };
                 let internal_value = cfg.as_ref().map(|cfg| cfg.apply_resolution_to_internal);
                 let internal_input = preference_key.filter(|_| resolution_block.is_none() && clean_input)
-                    .map(|key| key.with(internal_value));
+                    .map(|key| key.with((mode, internal_value)));
                 let internal_act = guarded_complete_property_row(ui, &mut bp.focus, internal_id,
                     internal_rect, clip, internal_input, |ui, focus| {
                     if let Some(reason) = resolution_block {
@@ -7454,22 +7533,10 @@ fn draw_properties_inner(
                     && property_preference_key(bp, ui, id,
                         identity::viewer(&f.app.state).filter(|owner| Some(*owner) == dropdown_owner),
                         &f.app.state, has_inline_confirm) == Some(key)
-                    && client::runtime_config::get(id).apply_resolution_to_internal == cfg.apply_resolution_to_internal
                 {
-                    // The setter only updates saved per-game output permission.
-                    // Do not materialize a cap or claim the active physical output changed.
-                    let wanted = !cfg.apply_resolution_to_internal;
-                    match client::runtime_config::set_apply_resolution_to_internal(id, wanted) {
-                        Err(err) => f.actions.push(extensions::Action::Toast(t!("Display preference could not be saved: {err}", err = err.to_string()))),
-                        Ok(_) if client::runtime_config::get(id).apply_resolution_to_internal != wanted => {
-                            f.actions.push(extensions::Action::Toast(t!("Could not confirm the display preference.").to_owned()));
-                        }
-                        Ok(_) if matches!(cfg.resolution_override.as_deref(), None | Some("Default")) => {
-                            f.actions.push(extensions::Action::Toast(t!("Internal display permission saved for this game. The global cap is unchanged.").to_owned()));
-                            ui.ctx().request_repaint();
-                        }
-                        Ok(_) => ui.ctx().request_repaint(),
-                    }
+                    // No optimistic state and no physical-output operation.
+                    commit_display_preference(ui, f, id, cfg,
+                        DisplayPreferenceEdit::Internal(!cfg.apply_resolution_to_internal));
                 }
                 y += int_h + if !compact && odin_body { card_gap } else { 0.0 };
             }
@@ -11910,7 +11977,7 @@ mod tests {
             bp.open(Page::GameManage(42), 1.0);
             let scope = PropertiesDropdownScope { owner: 7, app: 42, tab: kind.tab(), visit: bp.page_since.to_bits() };
             bp.manage.property_tab = scope.tab;
-            let preference_key = if kind == PropertiesDropdownKind::Resolution {
+            let preference_key = if kind.requires_preference_key() {
                 let mut state = client::State::default();
                 state.steam_id = scope.owner;
                 state.launch_epoch = 1;
@@ -11920,7 +11987,7 @@ mod tests {
                 }, |ui| {
                     key = property_preference_key(&bp, ui, scope.app, Some(scope.owner), &state, false);
                 }).textures_delta.clear();
-                Some(key.expect("resolution fixture has the live view preference key"))
+                Some(key.expect("fixture has the live view preference key"))
             } else {
                 None
             };
@@ -11932,7 +11999,8 @@ mod tests {
                 input: PropertiesDropdownInput::default(), preference_key,
             };
             assert!(sheet.preference_current(preference_key));
-            assert_eq!(sheet.preference_current(None), kind == PropertiesDropdownKind::Language);
+            assert!(!sheet.preference_current(None));
+            assert!(!sheet.preference_current(preference_key.map(|live| live.with("new login"))));
             ctx.data_mut(|d| d.insert_temp(properties_dropdown_key(), sheet));
             assert!(!dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(8)), "wrong viewer");
             assert_eq!(
