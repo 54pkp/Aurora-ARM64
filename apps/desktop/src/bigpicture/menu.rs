@@ -1918,6 +1918,86 @@ mod running_guides_identity_tests {
     }
 }
 
+/// The currently accepted running-menu achievements row, not a page argument.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) struct RunningAchievementOrigin{
+    pub(super) owner:SteamId,pub(super) login:u64,pub(super) app:AppId,pub(super) revision:u64,
+    viewport:egui::ViewportId,surface:super::PictureSurface,page_epoch:u64,stack_depth:usize,
+    parent_focus:Option<Id>,
+}
+impl RunningAchievementOrigin{
+    pub(super) fn identity_current(self,state:&client::State,ctx:&egui::Context)->bool{
+        self.owner!=0 && self.login!=0 && self.app!=0 && self.revision!=0 &&
+            ctx.viewport_id()==self.viewport && state.phase==client::state::Phase::LoggedIn &&
+            state.steam_id==self.owner && state.launch_epoch==self.login &&
+            state.playing==Some(self.app) && state.playing_revision==self.revision && state.launching.is_none()
+    }
+    fn from_row(menu:&Menu,bp:&BigPicture,ui:&Ui,f:&Frame,app:AppId,active:bool)->Option<Self>{
+        let state=&f.app.state;
+        let origin=Self{owner:state.steam_id,login:state.launch_epoch,app,revision:state.playing_revision,
+            viewport:ui.ctx().viewport_id(),surface:bp.surface,page_epoch:bp.page_focus_epoch,
+            stack_depth:bp.stack.len(),parent_focus:menu.parent_focus};
+        (active && bp.active && is_steam_skin(ui.ctx()) && !f.app.demo && !f.app.exiting
+            && !bp.chat_input_blocked && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+            && !bp.osk_open() && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+            && !bp.launch_dialog && !bp.launch_modal_owns_input() && !bp.guide_chord_sheet
+            && bp.quick_access.is_none() && bp.shortcut_picker.is_none() && f.app.overlay.ingame.is_none()
+            && menu.closing.is_none() && menu.view==View::RunningGame(app)
+            && menu.running_origin==Some((origin.owner,app,origin.revision))
+            && ui.is_enabled() && ui.is_visible() && super::handoff::focused(ui.ctx())
+            && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard()
+            && origin.identity_current(state,ui.ctx())).then_some(origin)
+    }
+    pub(super) fn page_current(self,bp:&BigPicture,ctx:&egui::Context)->bool{
+        let surface=if self.surface==super::PictureSurface::Drawer{super::PictureSurface::Pages}else{self.surface};
+        ctx.viewport_id()==self.viewport && bp.surface==surface
+            && bp.page_focus_epoch==self.page_epoch.wrapping_add(1)
+            && bp.stack.len()==self.stack_depth+1
+            && bp.page()==Page::Embedded("achievements".into(),Some(self.app.to_string()))
+    }
+    fn open(self,bp:&mut BigPicture,ui:&Ui,f:&Frame)->bool{
+        if !self.identity_current(&f.app.state,ui.ctx()) || bp.page_focus_epoch!=self.page_epoch
+            || bp.stack.len()!=self.stack_depth || bp.surface!=self.surface{return false;}
+        bp.open(Page::Embedded("achievements".into(),Some(self.app.to_string())),f.now);
+        if !self.page_current(bp,ui.ctx()){return false;}
+        super::begin_running_achievement_visit(ui.ctx(),self);
+        ui.ctx().request_repaint();true
+    }
+    pub(super) fn restore(self,bp:&mut BigPicture,ctx:&egui::Context,state:&client::State,now:f64){
+        if !self.page_current(bp,ctx) || !self.identity_current(state,ctx) || bp.menu.is_some(){return;}
+        bp.back(now);
+        if bp.stack.len()!=self.stack_depth{return;}
+        bp.surface=self.surface;
+        let mut menu=Menu::new(now);
+        menu.set_view(View::RunningGame(self.app));
+        menu.running_origin=Some((self.owner,self.app,self.revision));
+        menu.parent_focus=self.parent_focus;
+        menu.focus.current=Some(menu_id("running-achievements"));menu.focus.by_pointer=false;
+        menu.wait_pointer_up=true;menu.cancelled=true;menu.press=false;menu.pad_target=None;
+        bp.menu=Some(menu);
+        bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenLeftMenu);
+        ctx.request_repaint();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w29_running_achievement_ticket_rejects_login_owner_revision_and_wrong_game(){
+    let ctx=egui::Context::default();
+    let mut state=client::State::default();
+    state.phase=client::state::Phase::LoggedIn;state.steam_id=101;state.launch_epoch=2;
+    state.playing=Some(42);state.playing_revision=17;
+    let origin=RunningAchievementOrigin{owner:101,login:2,app:42,revision:17,
+        viewport:ctx.viewport_id(),surface:super::PictureSurface::Launcher,page_epoch:7,stack_depth:0,parent_focus:None};
+    assert!(origin.identity_current(&state,&ctx));
+    state.playing_revision+=1;assert!(!origin.identity_current(&state,&ctx));state.playing_revision-=1;
+    state.launch_epoch+=1;assert!(!origin.identity_current(&state,&ctx));state.launch_epoch-=1;
+    state.steam_id=102;assert!(!origin.identity_current(&state,&ctx));state.steam_id=101;
+    state.playing=Some(43);assert!(!origin.identity_current(&state,&ctx));state.playing=Some(42);
+    state.launching=Some(42);assert!(!origin.identity_current(&state,&ctx));
+    let action=map_main_menu_target(steam_ui::main_menu::MainMenuTarget::Achievements(42),&state);
+    assert!(matches!(action,MenuAction::RunningAchievements(42)));
+}
 fn menu_id(key: &str) -> Id {
     Id::unique(("bp-menu", key))
 }
@@ -2388,6 +2468,7 @@ pub(super) fn show_with_picture_scale(
             Some(MenuAction::Cancel) => Some(Cue::Back),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Some(MenuAction::RunningGuides(_)) => None,
+            Some(MenuAction::RunningAchievements(_)) => None,
             Some(_) => Some(Cue::Confirm),
             None if cue_direction && menu.focus.moved && menu.focus.current != cue_before => Some(Cue::FocusMove),
             None => None,
@@ -2407,6 +2488,13 @@ pub(super) fn show_with_picture_scale(
                 );
                 // Do not put the taken menu back over the new Pages surface.
                 return;
+            }
+        }
+        Some(MenuAction::RunningAchievements(id)) => {
+            if let Some(origin)=RunningAchievementOrigin::from_row(&menu,bp,ui,f,id,active)
+                && origin.open(bp,ui,f){
+                super::nav_sound::play_input_cue(ui.ctx(),super::nav_sound::Cue::Confirm,menu.nav_sounds);
+                return; // exact running page now owns the input, not the old menu
             }
         }
         Some(MenuAction::View(view)) => {
@@ -2736,6 +2824,7 @@ enum MenuAction {
     Page(Page),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     RunningGuides(AppId),
+    RunningAchievements(AppId),
     RunningNotes(AppId),
     RunningRecording(AppId),
     SaveRunningRecording(crate::app::client_lifecycle::RecordingIdentity, std::time::Instant),
@@ -3421,7 +3510,7 @@ fn map_main_menu_target(
         MainMenuTarget::OpenRunningGame(id) => MenuAction::View(View::RunningGame(id)),
         MainMenuTarget::ResumeGame => MenuAction::Leave,
         MainMenuTarget::ControllerSettings(id) => MenuAction::Page(Page::Controller(id)),
-        MainMenuTarget::Achievements(id) => MenuAction::Page(Page::Embedded("achievements".into(), Some(id.to_string()))),
+        MainMenuTarget::Achievements(id) => MenuAction::RunningAchievements(id),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         MainMenuTarget::Guides(id) => MenuAction::RunningGuides(id),
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]

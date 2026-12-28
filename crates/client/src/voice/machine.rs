@@ -19,7 +19,7 @@ use model::voice::{
 };
 use model::{SteamId, account_to_steam_id, steam_id_to_account};
 use std::collections::BTreeMap;
-use voice::engine::{EngineEvent, ME, Roster};
+use voice::engine::{EngineEvent, ME, ReceiveMember, Roster};
 
 /// Where the audio connection runs (Steam wants this back).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -93,9 +93,8 @@ pub enum Action {
     Transmit(bool),
     Mute(bool),
     Deaf(bool),
-    Speakers(Vec<u32>),
-    PersonGain(u32, f32),
-    PersonMuted(u32, bool),
+    /// Recompute one complete authenticated receive policy from the current machine.
+    RefreshReceive,
     InputGain(f32),
     OutputGain(f32),
     PushToTalk(Option<String>),
@@ -307,6 +306,17 @@ impl Machine {
         (current == revision && a.roster.account(ssrc).map(person) == Some(who)).then_some(ssrc)
     }
 
+    pub fn receive_members(&self) -> Vec<ReceiveMember> {
+        let Some(a) = self.active.as_ref().filter(|a| a.joined && !a.media_lost) else {
+            return Vec::new();
+        };
+        a.streams.iter().filter_map(|(&who, &(ssrc, revision))| {
+            (revision != 0 && a.roster.account(ssrc).map(person) == Some(who)).then(|| ReceiveMember {
+                who, revision, ssrc, gain: self.settings.volume_of(who), muted: self.settings.muted_for_me(who),
+            })
+        }).collect()
+    }
+
     pub fn confirmed_device(&mut self, scope: VoiceCallScope, input: bool) -> bool {
         // Selection/enumeration is never a microphone capture receipt.
         if input || self.call_scope() != Some(scope) { return false; }
@@ -461,9 +471,8 @@ impl Machine {
             }
             VoiceOp::SetPersonVolume(who, volume) => {
                 self.settings.set_volume(who, volume);
-                let volume = self.settings.volume_of(who);
-                if let Some(ssrc) = self.active.as_ref().and_then(|a| a.roster.ssrc_of(account(who))) {
-                    out.push(Action::PersonGain(ssrc, volume));
+                if self.active.as_ref().and_then(|a| a.roster.ssrc_of(account(who))).is_some() {
+                    out.push(Action::RefreshReceive);
                 }
                 out.push(Action::SaveSettings);
             }
@@ -621,6 +630,7 @@ impl Machine {
                 if !a.media_lost { return; }
                 a.media_lost = false;
                 a.engine_up = true;
+                if a.joined { out.push(Action::RefreshReceive); }
                 // Same transport may listen again, but needs a fresh grant to send.
                 self.try_join(out);
                 self.send_status(out);
@@ -699,9 +709,8 @@ impl Machine {
                 a.phase = CallPhase::InCall;
                 a.joined = true;
                 a.people.entry(me).or_insert(Participant { steam_id: me, ..Default::default() });
-                let speakers = a.roster.ssrcs();
-                if !speakers.is_empty() {
-                    out.push(Action::Speakers(speakers));
+                if !a.streams.is_empty() {
+                    out.push(Action::RefreshReceive);
                 }
                 let transmit = !self.muted();
                 if transmit {
@@ -782,21 +791,11 @@ impl Machine {
                     a.people.entry(who).or_insert(Participant { steam_id: who, ..Default::default() })
                         .stream_revision = bound;
                 }
-                // A reused numeric stream must discard the old decoder queue
-                // before the new user's gain/mute and the final allowlist.
-                if a.streams.iter().any(|(who, old)| next_streams.get(who) != Some(old)) {
-                    out.push(Action::Speakers(a.streams.iter().filter_map(|(who, old)|
-                        (next_streams.get(who) == Some(old)).then_some(old.0)).collect()));
-                }
                 a.streams = next_streams;
                 let routed: Vec<_> = pairs.into_iter().filter(|(ssrc, acct)|
                     a.streams.get(&person(*acct)).is_some_and(|(active, _)| active == ssrc)).collect();
                 a.roster.set(routed);
-                for (&who, &(ssrc, _)) in &a.streams {
-                    out.push(Action::PersonGain(ssrc, self.settings.volume_of(who)));
-                    out.push(Action::PersonMuted(ssrc, self.settings.muted_for_me(who)));
-                }
-                out.push(Action::Speakers(a.roster.ssrcs()));
+                out.push(Action::RefreshReceive);
                 if kind == "offer"
                     && let Some(session) = a.session
                 {
@@ -854,7 +853,7 @@ impl Machine {
                         let remaining: Vec<_> = a.roster.ssrcs().into_iter().filter(|id| *id != ssrc)
                             .filter_map(|id| a.roster.account(id).map(|acct| (id, acct))).collect();
                         a.roster.set(remaining);
-                        out.push(Action::Speakers(a.roster.ssrcs()));
+                        out.push(Action::RefreshReceive);
                     }
                 }
             }
@@ -1288,8 +1287,8 @@ mod tests {
         in_room(&mut m);
         notice(&mut m, Notice::UserJoined { voice_chat: 77, user: FRIEND });
         let a = notice(&mut m, Notice::Remote { kind: "offer".into(), version: 3, streams: vec![(500, 2)] });
-        assert_eq!(a, [Action::PersonGain(500, 1.0), Action::PersonMuted(500, false),
-            Action::Speakers(vec![500]), Action::Acknowledge { version: 3, session: SESSION }]);
+        assert_eq!(a, [Action::RefreshReceive, Action::Acknowledge { version: 3, session: SESSION }]);
+        assert_eq!(m.receive_members(), vec![ReceiveMember { who: FRIEND, revision: 1, ssrc: 500, gain: 1.0, muted: false }]);
         m.handle(Input::Engine(EngineEvent::Talking(vec![ME, 500])));
         let c = m.state().call.unwrap();
         assert!(c.people.iter().all(|p| p.talking), "{:?}", c.people);
@@ -1302,10 +1301,12 @@ mod tests {
     fn saved_volumes_apply_when_someone_shows_up() {
         let mut s = VoiceSettings::default();
         s.set_volume(FRIEND, 2.0);
+        s.people_muted.insert(FRIEND);
         let mut m = Machine::new(ME_ID, s);
         in_room(&mut m);
         let a = notice(&mut m, Notice::Remote { kind: "answer".into(), version: 1, streams: vec![(500, 2)] });
-        assert!(a.contains(&Action::PersonGain(500, 2.0)));
+        assert_eq!(a, [Action::RefreshReceive]);
+        assert_eq!(m.receive_members(), vec![ReceiveMember { who: FRIEND, revision: 1, ssrc: 500, gain: 2.0, muted: true }]);
         assert!(!a.iter().any(|x| matches!(x, Action::Acknowledge { .. })), "only an offer gets confirmed");
     }
 
@@ -1315,7 +1316,8 @@ mod tests {
         in_room(&mut m);
         notice(&mut m, Notice::Remote { kind: "answer".into(), version: 1, streams: vec![(500, 2)] });
         let a = op(&mut m, VoiceOp::SetPersonVolume(FRIEND, 0.5));
-        assert_eq!(a, [Action::PersonGain(500, 0.5), Action::SaveSettings]);
+        assert_eq!(a, [Action::RefreshReceive, Action::SaveSettings]);
+        assert_eq!(m.receive_members()[0].gain, 0.5);
         assert_eq!(m.settings.volume_of(FRIEND), 0.5);
     }
 
@@ -1349,8 +1351,8 @@ mod tests {
         let fresh = m.state().call.unwrap().people.into_iter().find(|p| p.steam_id == FRIEND).unwrap().stream_revision;
         assert_ne!(old, fresh);
         let actions = notice(&mut m, remote(3, vec![(500, 2), (500, 3)]));
-        assert!(actions.contains(&Action::Speakers(vec![])));
-        assert!(!actions.iter().any(|a| matches!(a, Action::PersonGain(..) | Action::PersonMuted(..))));
+        assert_eq!(actions, [Action::RefreshReceive]);
+        assert!(m.receive_members().is_empty());
     }
 
     #[test]

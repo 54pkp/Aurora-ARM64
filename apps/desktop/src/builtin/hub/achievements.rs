@@ -2,6 +2,7 @@
 //! like Steam's "Compare achievements".
 
 use super::{HubView, Io, View};
+use crate::bigpicture::{self as bp,RunningAchievementControl as AchControl};
 use client::Command;
 use client::hub::Request;
 use egui::{Align, Align2, CornerRadius, Layout, Rect, Sense, Ui, vec2};
@@ -11,6 +12,22 @@ use std::collections::HashMap;
 use ui::{Theme, icons, widgets as w};
 
 pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId, friend: Option<SteamId>) {
+    let running=bp::running_achievement_input(ui,io.state,app,friend);
+    if let Some(input)=running{
+        if !input.allowed{return;}
+        if input.fresh{
+            // This is an independent running-menu visit, not the prior
+            // desktop/another game's filter or comparison.
+            hv.ach_filter=0;hv.ach_sort=0;
+        }
+        if (input.clear_friend || input.fresh) && friend.is_some(){
+            if let Some(last)=hv.stack.last_mut(){
+                *last=View::Achievements{app,friend:None};
+                bp::running_achievement_friend_selected(ui,None,input.clear_friend);
+            }
+            return;
+        }
+    }
     let lang = io.lang();
     let have = io.state.achievement_list.contains_key(&app);
     if io.state.online() && hv.should_request(format!("ach{app}"), have) {
@@ -28,7 +45,8 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     ui.horizontal(|ui| {
         let (r, resp) = ui.allocate_exact_size(vec2(138.0, 64.0), Sense::click());
         w::image_or_title(ui, t, r, &art::header(app), &name, CornerRadius::same(4));
-        if resp.on_hover_text(t!("Community hub")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        if resp.on_hover_text(t!("Community hub")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+            && running.is_none_or(|input|!input.compare_open) {
             io.go(View::Hub { app, tab: super::HubTab::All });
         }
         ui.add_space(8.0);
@@ -42,8 +60,10 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     if have && io.state.achievement_refresh_failed.contains(&app) {
         ui.horizontal_wrapped(|ui| {
             ui.label(w::text(t!("Couldn't refresh achievements. Showing previous results."), 13.0, t.text_dim));
-            if io.state.online() && w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                io.send(Command::LoadAchievements { app_id: app, language: lang.clone() });
+            if io.state.online() {
+                let response=w::button(ui,t,Some(icons::REFRESH),t!("Try again"),w::Kind::Secondary,w::Size::Sm);
+                let accepted=if running.is_some(){bp::running_achievement_control(ui,&response,AchControl::RetryRefresh)}else{response.clicked()};
+                if accepted{io.send(Command::LoadAchievements{app_id:app,language:lang.clone()});}
             }
         });
     }
@@ -61,9 +81,23 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         }
         AchievementView::Error(e) => {
             let e = e.to_string();
-            if super::error(ui, t, &t!("Couldn't load achievements: {error}", error = e)) && io.state.online() {
-                io.send(Command::LoadAchievements { app_id: app, language: lang });
-            }
+            let message=t!("Couldn't load achievements: {error}", error=e);
+            let again=if running.is_some(){
+                let mut accepted=false;
+                ui.vertical_centered(|ui|{
+                    ui.add_space(40.0);
+                    ui.label(w::text(icons::WARNING,34.0,t.text_faint));
+                    ui.add_space(6.0);
+                    ui.label(w::text(i18n::tr_dyn(&message),14.0,t.text_dim));
+                    ui.add_space(8.0);
+                    if io.state.online(){
+                        let response=w::button(ui,t,Some(icons::REFRESH),t!("Try again"),w::Kind::Secondary,w::Size::Sm);
+                        accepted=bp::running_achievement_control(ui,&response,AchControl::RetryError);
+                    }
+                });
+                accepted
+            }else{super::error(ui,t,&message)};
+            if again && io.state.online(){io.send(Command::LoadAchievements{app_id:app,language:lang});}
             return;
         }
         AchievementView::Empty => return w::empty(ui, t, icons::TROPHY, t!("No achievements"), t!("This game has no achievements.")),
@@ -116,30 +150,59 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         ui.label(w::text(t!("Compare with"), 13.0, t.text_dim));
         let current = friend.map(|f| io.state.persona(f).name).unwrap_or_else(|| t!("Nobody").to_string());
         let mut pick: Option<Option<SteamId>> = None;
-        egui::ComboBox::from_id_salt(("ach-compare", app)).selected_text(current).width(200.0).show_ui(ui, |ui| {
-            if ui.selectable_label(friend.is_none(), t!("Nobody")).clicked() {
-                pick = Some(None);
-            }
-            for p in io.state.friend_list() {
-                if ui.selectable_label(friend == Some(p.steam_id), &p.name).clicked() {
-                    pick = Some(Some(p.steam_id));
+        if let Some(input)=running{
+            // The native running visit keeps comparison *within* its actual
+            // view. Every option is a real visible response, not a fake key
+            // sent into another ComboBox or an unrelated embedded page.
+            if io.state.online(){
+                let response=w::button(ui,t,None,&current,w::Kind::Secondary,w::Size::Sm);
+                if bp::running_achievement_control(ui,&response,AchControl::Compare){
+                    bp::running_achievement_compare_open(ui,!input.compare_open);
                 }
-            }
-        });
-        if let Some(f) = pick {
-            if io.overlay {
-                // Stay in this window: swap the view in place.
-                if let Some(last) = hv.stack.last_mut() {
-                    *last = View::Achievements { app, friend: f };
+                if input.compare_open{
+                    ui.vertical(|ui|{
+                        let response=ui.selectable_label(friend.is_none(),t!("Nobody"));
+                        if bp::running_achievement_control(ui,&response,AchControl::Friend(None)){pick=Some(None);}
+                        for p in io.state.friend_list(){
+                            if p.steam_id==0 || p.steam_id==io.state.steam_id{continue;}
+                            let response=ui.selectable_label(friend==Some(p.steam_id),&p.name);
+                            if bp::running_achievement_control(ui,&response,AchControl::Friend(Some(p.steam_id))){
+                                pick=Some(Some(p.steam_id));
+                            }
+                        }
+                    });
                 }
-            } else {
-                io.go(View::Achievements { app, friend: f });
+            }else{
+                ui.label(w::text(&current,13.0,t.text_dim));
             }
+        }else{
+            egui::ComboBox::from_id_salt(("ach-compare",app)).selected_text(current).width(200.0).show_ui(ui,|ui|{
+                if ui.selectable_label(friend.is_none(),t!("Nobody")).clicked(){pick=Some(None);}
+                for p in io.state.friend_list(){
+                    if ui.selectable_label(friend==Some(p.steam_id),&p.name).clicked(){pick=Some(Some(p.steam_id));}
+                }
+            });
+        }
+        if let Some(f)=pick{
+            if running.is_some() || io.overlay{
+                if let Some(last)=hv.stack.last_mut(){
+                    *last=View::Achievements{app,friend:f};
+                    if running.is_some(){bp::running_achievement_friend_selected(ui,f,false);}
+                }
+            }else{io.go(View::Achievements{app,friend:f});}
         }
         ui.add_space(12.0);
-        w::segmented(ui, t, &mut hv.ach_filter, &[(0, &t!("All")), (1, &t!("Unlocked")), (2, &t!("Locked"))]);
-        ui.add_space(6.0);
-        w::segmented(ui, t, &mut hv.ach_sort, &[(0, &t!("Default order")), (1, &t!("Recently unlocked")), (2, &t!("Rarest first"))]);
+        if let Some(input)=running{
+            ui.add_enabled_ui(!input.compare_open,|ui|{
+                running_segments(ui,t,&mut hv.ach_filter,&[(0,t!("All")),(1,t!("Unlocked")),(2,t!("Locked"))],AchControl::Filter);
+                ui.add_space(6.0);
+                running_segments(ui,t,&mut hv.ach_sort,&[(0,t!("Default order")),(1,t!("Recently unlocked")),(2,t!("Rarest first"))],AchControl::Sort);
+            });
+        }else{
+            w::segmented(ui,t,&mut hv.ach_filter,&[(0,&t!("All")),(1,&t!("Unlocked")),(2,&t!("Locked"))]);
+            ui.add_space(6.0);
+            w::segmented(ui,t,&mut hv.ach_sort,&[(0,&t!("Default order")),(1,&t!("Recently unlocked")),(2,&t!("Rarest first"))]);
+        }
     });
     ui.add_space(10.0);
 
@@ -161,9 +224,9 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         w::empty(ui, t, icons::TROPHY, t!("Nothing to show with this filter."), "");
         if hv.ach_filter != 0 {
             ui.vertical_centered(|ui| {
-                if w::button(ui, t, None, t!("All"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                    hv.ach_filter = 0;
-                }
+                let response=w::button(ui,t,None,t!("All"),w::Kind::Secondary,w::Size::Sm);
+                let accepted=if running.is_some(){bp::running_achievement_control(ui,&response,AchControl::Clear)}else{response.clicked()};
+                if accepted{hv.ach_filter=0;}
             });
         }
         return;
@@ -177,6 +240,18 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         row(ui, t, a, matched[idx], friend_name.as_deref());
         ui.add_space(4.0);
     }
+}
+
+/// Scoped segmented controls preserve the real filter/sort state and expose
+/// each visible response. The ordinary desktop segmented control is unchanged.
+fn running_segments(ui:&mut Ui,t:&Theme,value:&mut u8,options:&[(u8,&str)],key:impl Fn(u8)->AchControl){
+    ui.horizontal(|ui|{
+        ui.spacing_mut().item_spacing.x=4.0;
+        for &(opt,label) in options{
+            let response=w::button(ui,t,None,label,if *value==opt{w::Kind::Primary}else{w::Kind::Secondary},w::Size::Sm);
+            if bp::running_achievement_control(ui,&response,key(opt)){*value=opt;}
+        }
+    });
 }
 
 /// The model lacks a stable API achievement ID. Only compare an exact

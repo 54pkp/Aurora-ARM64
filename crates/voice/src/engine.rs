@@ -165,19 +165,122 @@ impl Gate {
 }
 
 enum Control {
-    Speakers(Vec<u32>),
     InputGain(f32),
-    PersonGain(u32, f32),
-    PersonMute(u32, bool),
     Input { request: Option<u64>, device: Option<String> },
     Output(OutputRequest),
     Barrier(ControlSender<()>),
 }
 
+/// One authenticated remote binding. A numeric SSRC is not a participant identity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReceiveMember {
+    pub who: u64,
+    pub revision: u64,
+    pub ssrc: u32,
+    pub gain: f32,
+    pub muted: bool,
+}
+
+impl ReceiveMember {
+    fn same_stream(&self, other: &Self) -> bool {
+        (self.who, self.revision, self.ssrc) == (other.who, other.revision, other.ssrc)
+    }
+}
+
+struct ReceivePolicy {
+    scope: Option<ptt::PadCall>,
+    version: u64,
+    members: Vec<ReceiveMember>,
+    mix: Mixer,
+}
+
+impl ReceivePolicy {
+    // Synchronized with Mixer::push and the actual device pull. A replacement
+    // cannot inherit old PCM, decoder state, gain or personal mute by SSRC.
+    fn replace(&mut self, mut next: Vec<ReceiveMember>) {
+        next.sort_unstable_by_key(|m| m.ssrc);
+        // Mirror the mixer's 64-entry bound. Never admit a stream whose
+        // controls could be silently refused by its bounded maps.
+        if next.iter().any(|m| m.ssrc == 0 || m.who == 0 || m.revision == 0)
+            || next.windows(2).any(|p| p[0].ssrc == p[1].ssrc) {
+            next.clear();
+        }
+        let mut people = std::collections::HashSet::new();
+        if next.iter().any(|m| !people.insert(m.who)) { next.clear(); }
+        next.truncate(64);
+        for m in &mut next { m.gain = finite_gain(m.gain); }
+        if next == self.members { return; }
+        let Some(version) = self.version.checked_add(1) else {
+            self.mix.retain(&[]); self.members.clear(); return;
+        };
+        // A mute/zero transition discards buffered PCM too, so unmute cannot
+        // replay speech accumulated while that person was not audible.
+        let retained: Vec<_> = next.iter().filter(|m| self.members.iter().any(|o|
+            o.same_stream(m) && o.muted == m.muted && (o.gain == 0.0) == (m.gain == 0.0)))
+            .map(|m| m.ssrc).collect();
+        self.mix.retain(&retained);
+        for m in &next {
+            self.mix.set_gain(m.ssrc, m.gain);
+            self.mix.set_muted(m.ssrc, m.muted);
+        }
+        self.members = next;
+        self.version = version;
+    }
+
+    fn admits(&self, version: u64, ssrc: u32) -> bool {
+        self.version == version && self.members.iter().any(|m| m.ssrc == ssrc && !m.muted && m.gain > 0.0)
+    }
+
+    fn receive(&mut self, version: u64, ssrc: u32, seq: u64, payload: &[u8]) -> bool {
+        if !self.admits(version, ssrc) { return false; }
+        self.mix.push(ssrc, seq, payload);
+        true
+    }
+}
+
 struct Shared {
     gate: Mutex<Gate>,
-    mixer: Mutex<Mixer>,
+    receive: Mutex<ReceivePolicy>,
     output: Mutex<OutputGate>,
+    retired: AtomicBool,
+    // The final bounded transport step and scope-local key changes are fenced
+    // here; backend open/drop and worker join never run under this lock.
+    life: Mutex<()>,
+}
+
+// There is one physical PTT adapter. Delayed cleanup by a superseded
+// engine must not clear a key edge accepted by its replacement.
+static PTT_ENGINE: Mutex<Option<std::sync::Weak<Shared>>> = Mutex::new(None);
+
+impl Shared {
+    fn claim_keys(this: &Arc<Self>) {
+        let mut owner = PTT_ENGINE.lock().unwrap_or_else(|p| p.into_inner());
+        *owner = Some(Arc::downgrade(this));
+        ptt::reset();
+    }
+
+    fn reset_owned_keys(&self, release: bool) {
+        let mut owner = PTT_ENGINE.lock().unwrap_or_else(|p| p.into_inner());
+        if owner.as_ref().is_some_and(|w| std::ptr::eq(w.as_ptr(), self)) {
+            ptt::reset();
+            if release { *owner = None; }
+        }
+    }
+
+    fn reset_key(&self) {
+        let _life = self.life.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.retired.load(Ordering::Acquire) { self.reset_owned_keys(false); }
+    }
+
+    fn retire(&self) {
+        let _life = self.life.lock().unwrap_or_else(|p| p.into_inner());
+        if self.retired.swap(true, Ordering::AcqRel) { return; }
+        self.reset_owned_keys(true);
+        stop_output(self);
+        let mut rx = self.receive.lock().unwrap_or_else(|p| p.into_inner());
+        rx.replace(Vec::new());
+        rx.mix.retain(&[]);
+    }
 }
 
 /// The transport seam is also the no-network fake used by regression tests.
@@ -222,11 +325,18 @@ impl Engine {
     pub fn start_with(link: Link, config: EngineConfig, backend: Box<dyn Backend>, on_event: OnEvent) -> Self {
         Self::start_transport(Box::new(link), config, backend, on_event)
     }
+    /// Production path: bind receive authority before any worker can accept an SSRC.
+    pub fn start_scoped(link: Link, config: EngineConfig, call: ptt::PadCall, on_event: OnEvent) -> Self {
+        Self::start_bound(Box::new(link), config, Box::new(System), Some(call), on_event)
+    }
     fn start_transport(transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn Backend>, on_event: OnEvent) -> Self {
-        ptt::reset();
+        Self::start_bound(transport, config, backend, None, on_event)
+    }
+    fn start_bound(transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn Backend>, scope: Option<ptt::PadCall>, on_event: OnEvent) -> Self {
         let mut mixer = Mixer::new(config.output_gain);
         mixer.set_deaf(config.deaf);
-        let shared = Arc::new(Shared { gate: Mutex::new(Gate::new(&config)), mixer: Mutex::new(mixer), output: Mutex::new(OutputGate::default()) });
+        let shared = Arc::new(Shared { gate: Mutex::new(Gate::new(&config)), receive: Mutex::new(ReceivePolicy { scope, version: 0, members: Vec::new(), mix: mixer }), output: Mutex::new(OutputGate::default()), retired: AtomicBool::new(false), life: Mutex::new(()) });
+        Shared::claim_keys(&shared);
         let (control, controls) = mpsc::channel();
         let state = Arc::clone(&shared);
         let thread = std::thread::Builder::new().name("voice".into())
@@ -239,6 +349,7 @@ impl Engine {
     // return until the worker has destroyed the old Stream and PCM/codec queue,
     // purged V5 or closed it. A dead worker disconnects the acknowledgement.
     fn barrier(&self) {
+        if self.shared.retired.load(Ordering::Acquire) { return; }
         let (ack, receiver) = mpsc::channel();
         if self.control.send(Control::Barrier(ack)).is_ok() { let _ = receiver.recv(); }
     }
@@ -271,7 +382,7 @@ impl Engine {
     /// The closure must not perform I/O, take external locks or call Engine.
     pub fn with_current_input_capture<R>(&self, proof: &InputCaptureProof, accept: impl FnOnce() -> R) -> Option<R> {
         let gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
-        if gate.live_capture.as_ref() != Some(proof) || gate.capture_context != Some(proof.context)
+        if self.shared.retired.load(Ordering::Acquire) || gate.live_capture.as_ref() != Some(proof) || gate.capture_context != Some(proof.context)
             || gate.input_route.as_ref() != Some(&proof.route) { return None; }
         ptt::with_key(gate.key.as_deref(), |key|
             (gate.permit(key) == Some(proof.permit())).then(accept))
@@ -285,7 +396,7 @@ impl Engine {
             gate.capture_context = context;
             gate.consent = true;
             gate.cut();
-            ptt::reset();
+            self.shared.reset_key();
         }
     }
 
@@ -296,7 +407,7 @@ impl Engine {
         {
             let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
             gate.revoke();
-            ptt::reset();
+            self.shared.reset_key();
         }
         self.barrier();
     }
@@ -307,10 +418,10 @@ impl Engine {
         {
             let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
             if on && !gate.stop {
-                if !gate.joined { gate.joined = true; gate.cut(); ptt::reset(); }
+                if !gate.joined { gate.joined = true; gate.cut(); self.shared.reset_key(); }
             } else if !on {
                 gate.revoke();
-                ptt::reset();
+                self.shared.reset_key();
             }
         }
         if !on { self.barrier(); }
@@ -323,24 +434,50 @@ impl Engine {
         {
             let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
             if gate.muted != muted || muted {
-                gate.muted = muted; gate.cut(); ptt::reset();
+                gate.muted = muted; gate.cut(); self.shared.reset_key();
             }
         }
         if muted { self.barrier(); }
     }
-    pub fn set_deaf(&self, deaf: bool) { self.shared.mixer.lock().unwrap_or_else(|p| p.into_inner()).set_deaf(deaf); }
-    pub fn set_output_gain(&self, gain: f32) { self.shared.mixer.lock().unwrap_or_else(|p| p.into_inner()).set_master(finite_gain(gain)); }
-    /// Keep mixer changes ordered with the current roster; mute preserves gain.
-    pub fn set_person_gain(&self, ssrc: u32, gain: f32) { let _ = self.control.send(Control::PersonGain(ssrc, finite_gain(gain))); }
-    pub fn set_person_muted(&self, ssrc: u32, muted: bool) { let _ = self.control.send(Control::PersonMute(ssrc, muted)); }
+    /// Synchronous authority cut; device destruction/worker join may finish later.
+    pub fn retire_call(&self) { self.shared.retire(); }
+
+    pub fn set_deaf(&self, deaf: bool) { self.shared.receive.lock().unwrap_or_else(|p| p.into_inner()).mix.set_deaf(deaf); }
+    pub fn set_output_gain(&self, gain: f32) { self.shared.receive.lock().unwrap_or_else(|p| p.into_inner()).mix.set_master(finite_gain(gain)); }
     pub fn set_input_gain(&self, gain: f32) { let _ = self.control.send(Control::InputGain(finite_gain(gain))); }
-    pub fn set_speakers(&self, list: Vec<u32>) { let _ = self.control.send(Control::Speakers(list)); }
+
+    pub fn set_receive_members(&self, call: ptt::PadCall, members: Vec<ReceiveMember>) -> bool {
+        let mut rx = self.shared.receive.lock().unwrap_or_else(|p| p.into_inner());
+        if self.shared.retired.load(Ordering::Acquire) || !call.valid() || rx.scope != Some(call) { return false; }
+        rx.replace(members);
+        true
+    }
+    // Compatibility for unscoped engines. Bare SSRCs can never change an
+    // authenticated actor's receive snapshot.
+    pub fn set_speakers(&self, list: Vec<u32>) {
+        let mut rx = self.shared.receive.lock().unwrap_or_else(|p| p.into_inner());
+        if rx.scope.is_some() || self.shared.retired.load(Ordering::Acquire) { return; }
+        let mut ids = list; ids.sort_unstable(); ids.dedup();
+        let members = ids.into_iter().filter(|id| *id != 0).map(|ssrc|
+            rx.members.iter().find(|m| m.ssrc == ssrc).copied().unwrap_or(ReceiveMember {
+                who: u64::from(ssrc), revision: 1, ssrc, gain: 1.0, muted: false,
+            })).collect();
+        rx.replace(members);
+    }
+    fn edit_legacy_member(&self, ssrc: u32, edit: impl FnOnce(&mut ReceiveMember)) {
+        let mut rx = self.shared.receive.lock().unwrap_or_else(|p| p.into_inner());
+        if rx.scope.is_some() || self.shared.retired.load(Ordering::Acquire) { return; }
+        let mut next = rx.members.clone();
+        if let Some(m) = next.iter_mut().find(|m| m.ssrc == ssrc) { edit(m); rx.replace(next); }
+    }
+    pub fn set_person_gain(&self, ssrc: u32, gain: f32) { self.edit_legacy_member(ssrc, |m| m.gain = gain); }
+    pub fn set_person_muted(&self, ssrc: u32, muted: bool) { self.edit_legacy_member(ssrc, |m| m.muted = muted); }
     pub fn set_push_to_talk(&self, key: Option<String>) {
         let _serial = self.transitions.lock().unwrap_or_else(|p| p.into_inner());
         {
             let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
             if gate.key == key { return; }
-            gate.key = key; gate.cut(); ptt::reset();
+            gate.key = key; gate.cut(); self.shared.reset_key();
         }
         self.barrier();
     }
@@ -355,7 +492,7 @@ impl Engine {
         {
             let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
             gate.revoke();
-            ptt::reset();
+            self.shared.reset_key();
         }
         self.barrier();
         if self.control.send(Control::Input { request, device }).is_ok() {
@@ -378,11 +515,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        {
-            let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
-            gate.revoke(); gate.stop = true; ptt::reset();
-        }
-        stop_output(&self.shared);
+        self.retire_call();
         // Synchronous destruction, not a detached task with an open microphone.
         if let Some(t) = self.thread.take() { let _ = t.join(); }
     }
@@ -405,7 +538,7 @@ fn open_mic(backend: &dyn Backend, device: Option<&str>, expected: Option<&Devic
         // The real-time callback never waits on the network/UI or accepts old
         // generation data. Wrong frame lengths / non-finite samples are dropped.
         let Ok(gate) = shared.gate.try_lock() else { return; };
-        if gate.current() != Some(permit) || pcm.len() != FRAME { return; }
+        if shared.retired.load(Ordering::Acquire) || gate.current() != Some(permit) || pcm.len() != FRAME { return; }
         let mut frame = [0f32; FRAME];
         for (dst, v) in frame.iter_mut().zip(pcm) {
             *dst = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
@@ -462,13 +595,13 @@ fn speaker_pull(shared: Arc<Shared>, generation: u64) -> Pull {
     Box::new(move |out| {
         out.fill(0.0);
         let Ok(output) = shared.output.try_lock() else { return; };
-        if output.active_generation != Some(generation) {
+        if shared.retired.load(Ordering::Acquire) || output.active_generation != Some(generation) {
             return;
         }
         // Lock remains held through pull: a stale or silent candidate cannot
         // consume a frame, including during the sole ownership switch.
-        if let Ok(mut mix) = shared.mixer.try_lock() {
-            mix.pull(out);
+        if let Ok(mut rx) = shared.receive.try_lock() {
+            rx.mix.pull(out);
         }
     })
 }
@@ -570,7 +703,7 @@ impl OutputSwitch {
     fn finish(&mut self, request: OutputRequest, prepared: Result<Speakers, String>, shared: &Shared, on_event: &OnEvent) {
         self.retire_if_invalid(shared, on_event);
         let mut gate = shared.output.lock().unwrap_or_else(|p| p.into_inner());
-        if gate.stopped || gate.latest_request != request.generation {
+        if shared.retired.load(Ordering::Acquire) || gate.stopped || gate.latest_request != request.generation {
             drop(gate);
             drop(prepared);
             request.report(Err("speaker selection superseded".into()), on_event);
@@ -723,27 +856,13 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
     let mut events = Vec::new();
     let mut failure = None;
     let mut barriers = Vec::new();
-    let mut roster = Vec::new();
+    let mut applied: Option<(u64, Vec<ReceiveMember>)> = None;
 
     'worker: loop {
+        if shared.retired.load(Ordering::Acquire) { break; }
         while let Ok(c) = controls.try_recv() {
             match c {
-                Control::Speakers(list) => {
-                    transport.expect_speakers(&list);
-                    shared.mixer.lock().unwrap_or_else(|p| p.into_inner()).retain(&list);
-                    roster = list;
-                }
                 Control::InputGain(g) => sender.gain = g,
-                Control::PersonGain(id, gain) => {
-                    if roster.contains(&id) {
-                        shared.mixer.lock().unwrap_or_else(|p| p.into_inner()).set_gain(id, gain);
-                    }
-                }
-                Control::PersonMute(id, muted) => {
-                    if roster.contains(&id) {
-                        shared.mixer.lock().unwrap_or_else(|p| p.into_inner()).set_muted(id, muted);
-                    }
-                }
                 Control::Input { request, device } => {
                     let result = backend.resolve_input(device.as_deref());
                     if let Ok(route) = &result {
@@ -776,7 +895,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                     Err(e) => { failure = Some(e); break 'worker; }
                 }
             }
-            if gate.stop { break 'worker; }
+            if gate.stop || shared.retired.load(Ordering::Acquire) { break 'worker; }
             // Pin the actual input for the explicit consent even while the
             // PTT key is up. Later presses can't silently adopt a replacement
             // node with the same saved name or a newly assigned default.
@@ -785,7 +904,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                     Ok(route) => { gate.input_route = route; gate.input_checked = true; }
                     Err(error) => {
                         mic_error = Some((gate.capture_context, error));
-                        gate.revoke(); ptt::reset();
+                        gate.revoke(); shared.reset_key();
                     }
                 }
             }
@@ -796,7 +915,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                     sender.begin().and_then(|()| open_mic(backend.as_ref(), gate.input.as_deref(), gate.input_route.as_ref(), &shared, permit))
                 };
                 match result {
-                    Ok(mut stream) if gate.current() == Some(permit) => {
+                    Ok(mut stream) if !shared.retired.load(Ordering::Acquire) && gate.current() == Some(permit) => {
                         if let (Some(context), Some(route)) = (gate.capture_context, stream.pinned_route.clone()) {
                             let proof = InputCaptureProof { context, permission_generation: permit.generation,
                                 key_epoch: permit.key_epoch, route };
@@ -814,13 +933,13 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                     }
                     Err(e) => {
                         mic_error = Some((gate.capture_context, e));
-                        gate.revoke(); ptt::reset(); sender.clear();
+                        gate.revoke(); shared.reset_key(); sender.clear();
                     }
                 }
             }
             if let Some(e) = capture.as_ref().and_then(capture_fault) {
                 mic_error = Some((gate.capture_context, e));
-                gate.revoke(); ptt::reset();
+                gate.revoke(); shared.reset_key();
                 match clear_capture(&mut capture, &mut sender, &mut transport_epoch, transport.as_mut()) {
                     Ok(Some(proof)) => capture_events.push(EngineEvent::InputCaptureClosed(proof)),
                     Ok(None) => {}
@@ -844,20 +963,37 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         // relative to synchronous mute and focused key-up/reset ingress.
         let mut late_closed = None;
         let mut late_error = None;
+        // Stamp events with the policy under which the transport step started.
+        // A concurrent change invalidates the whole old batch, even on SSRC reuse.
+        let update = {
+            let rx = shared.receive.lock().unwrap_or_else(|p| p.into_inner());
+            (applied.as_ref().map(|a| a.0) != Some(rx.version)).then(|| (rx.version, rx.members.clone()))
+        };
+        if let Some((version, next)) = update {
+            if let Some((_, old)) = &applied {
+                let keep: Vec<_> = old.iter().filter(|o| next.iter().any(|n| n.same_stream(o))).map(|m| m.ssrc).collect();
+                if keep.len() != old.len() { transport.expect_speakers(&keep); }
+            }
+            transport.expect_speakers(&next.iter().map(|m| m.ssrc).collect::<Vec<_>>());
+            applied = Some((version, next));
+        }
+        let receive_version = applied.as_ref().map(|p| p.0).unwrap_or(0);
         let step = {
             let mut gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
-            if gate.stop { break 'worker; }
+            if gate.stop || shared.retired.load(Ordering::Acquire) { break 'worker; }
             // A service replacement after the first poll must not send even
             // one queued frame on its old route. Do not hold the key lock
             // during the actual stream drop or transport purge.
             if let Some(e) = capture.as_ref().and_then(capture_fault) {
                 late_error = Some((gate.capture_context, e));
-                gate.revoke(); ptt::reset();
+                gate.revoke(); shared.reset_key();
                 match clear_capture(&mut capture, &mut sender, &mut transport_epoch, transport.as_mut()) {
                     Ok(proof) => late_closed = proof,
                     Err(error) => { failure = Some(error); break 'worker; }
                 }
             }
+            let _life = shared.life.lock().unwrap_or_else(|p| p.into_inner());
+            if shared.retired.load(Ordering::Acquire) { break 'worker; }
             ptt::with_key(gate.key.as_deref(), |key| {
                 let permitted = gate.permit(key);
                 if transport_epoch.is_some_and(|e| Some(e) != permitted) {
@@ -897,7 +1033,10 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                 }
                 LinkEvent::Audio { ssrc, seq, payload } => {
                     if ever_connected && lost_at.is_none() {
-                        shared.mixer.lock().unwrap_or_else(|p| p.into_inner()).push(ssrc, seq, &payload);
+                        let mut rx = shared.receive.lock().unwrap_or_else(|p| p.into_inner());
+                        if !shared.retired.load(Ordering::Acquire) {
+                            rx.receive(receive_version, ssrc, seq, &payload);
+                        }
                     }
                 }
                 LinkEvent::Lost => {
@@ -908,10 +1047,10 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                     let was_granted = {
                         let mut gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
                         let granted = gate.consent;
-                        gate.connected = false; gate.revoke(); ptt::reset(); granted
+                        gate.connected = false; gate.revoke(); shared.reset_key(); granted
                     };
                     let cleared = clear_capture(&mut capture, &mut sender, &mut transport_epoch, transport.as_mut());
-                    shared.mixer.lock().unwrap_or_else(|p| p.into_inner()).clear_received_audio();
+                    shared.receive.lock().unwrap_or_else(|p| p.into_inner()).mix.clear_received_audio();
                     on_event(EngineEvent::MediaLost);
                     match cleared {
                         Ok(Some(proof)) => on_event(EngineEvent::InputCaptureClosed(proof)),
@@ -937,7 +1076,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         }
         if checked.elapsed() >= Duration::from_millis(100) {
             checked = Instant::now();
-            let mut now = shared.mixer.lock().unwrap_or_else(|p| p.into_inner()).talking();
+            let mut now = shared.receive.lock().unwrap_or_else(|p| p.into_inner()).mix.talking();
             if sender.talking > 0 && shared.gate.lock().unwrap_or_else(|p| p.into_inner()).current().is_some() {
                 now.insert(0, ME);
             }
@@ -949,9 +1088,9 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
     // or notifying failure. Disconnect may happen concurrently with withdrawal.
     {
         let mut gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
-        gate.revoke(); gate.connected = false; gate.stop = true; ptt::reset();
+        gate.revoke(); gate.connected = false; gate.stop = true;
     }
-    stop_output(&shared);
+    shared.retire();
     speakers.retire(&shared);
     let retired_proof = capture.as_ref().and_then(|c| c.proof.clone());
     drop(capture.take()); sender.clear(); transport.close();
@@ -1137,11 +1276,14 @@ mod tests {
     }
     fn settle() { std::thread::sleep(Duration::from_millis(35)); }
     fn engine(config:EngineConfig)->(Engine,Arc<FakeState>,Receiver<EngineEvent>) {
+        engine_bound(config, None)
+    }
+    fn engine_bound(config:EngineConfig, scope: Option<ptt::PadCall>)->(Engine,Arc<FakeState>,Receiver<EngineEvent>) {
         let fixture=Arc::new(FakeState::default());
         fixture.events.lock().unwrap().push(LinkEvent::Connected);
         let (tx,rx)=mpsc::channel();
-        let e=Engine::start_transport(Box::new(FakeTransport(fixture.clone())),config,
-            Box::new(FakeAudio(fixture.clone())),Box::new(move |event| {let _=tx.send(event);}));
+        let e=Engine::start_bound(Box::new(FakeTransport(fixture.clone())),config,
+            Box::new(FakeAudio(fixture.clone())),scope,Box::new(move |event| {let _=tx.send(event);}));
         loop {
             if rx.recv_timeout(Duration::from_secs(5)).unwrap()==EngineEvent::Connected {break;}
         }
@@ -1468,11 +1610,11 @@ mod tests {
 
     fn w17_seed_output(e: &Engine) {
         let mut enc = Encoder::new().unwrap();
-        let mut mix = e.shared.mixer.lock().unwrap();
+        let mut rx = e.shared.receive.lock().unwrap();
         for seq in 0..8 {
             let mut packet = [0; 500];
             let n = enc.encode(&synthetic_speech(seq), &mut packet).unwrap();
-            mix.push(937, seq as u64, &packet[..n]);
+            rx.mix.push(937, seq as u64, &packet[..n]);
         }
     }
 
@@ -1580,6 +1722,96 @@ mod tests {
         assert_eq!(f.opens.load(Ordering::SeqCst),0);
         assert_eq!(f.writes.load(Ordering::SeqCst),0);
         drop(e);
+    }
+
+    #[test]
+    fn w29_first_receive_rebind_packet_loss_and_reordered_members() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let call = proof_context(1).call;
+        let (e, f, _) = engine_bound(EngineConfig::default(), Some(call));
+        let a = ReceiveMember { who: 11, revision: 1, ssrc: 7, gain: 2.0, muted: true };
+        let b = ReceiveMember { who: 22, revision: 2, ssrc: 8, gain: 0.0, muted: false };
+        assert!(e.set_receive_members(call, vec![b, a]));
+        let old = {
+            let mut r = e.shared.receive.lock().unwrap();
+            let v = r.version;
+            // Empty payloads exercise the real admission function without audio.
+            assert!(!r.receive(v, 7, 1, &[])); // first packet muted
+            assert!(!r.receive(v, 8, 1, &[])); // first packet zero gain
+            assert!(!r.receive(v, 99, 1, &[])); // not a member
+            v
+        };
+        assert!(e.set_receive_members(call, vec![a, b]));
+        assert_eq!(e.shared.receive.lock().unwrap().version, old, "order is not an identity");
+        let different = ptt::PadCall { generation: call.generation + 1, ..call };
+        assert!(!e.set_receive_members(different, Vec::new()));
+        // Bare compatibility controls must not mutate an actor-owned stream.
+        e.set_person_muted(7, false); e.set_speakers(vec![7, 99]); e.set_person_gain(8, 1.0);
+        assert_eq!(e.shared.receive.lock().unwrap().version, old);
+        let replacement = ReceiveMember { who: 33, revision: 3, gain: 0.25, muted: false, ..a };
+        assert!(e.set_receive_members(call, vec![replacement]));
+        {
+            let mut r = e.shared.receive.lock().unwrap();
+            let now = r.version;
+            assert_ne!(now, old);
+            assert!(!r.receive(old, 7, 2, &[]));  // old poll's same SSRC
+            assert!(!r.receive(now, 8, 5, &[]));  // left while packets were missing
+            assert!(r.receive(now, 7, 8, &[]));   // gap does not grant another SSRC
+            assert_eq!(r.members, vec![replacement]);
+        }
+        // Fill only the numeric fake mixer, then rebind the same SSRC.
+        // No real device or packet is used. The new owner must not hear its
+        // predecessor's queued PCM even with identical audible settings.
+        {
+            let mut enc = Encoder::new().unwrap();
+            let mut r = e.shared.receive.lock().unwrap();
+            let v = r.version;
+            for seq in 0..8 {
+                let mut packet = [0; 500];
+                let n = enc.encode(&synthetic_speech(seq), &mut packet).unwrap();
+                assert!(r.receive(v, 7, seq as u64, &packet[..n]));
+            }
+        }
+        assert!(e.set_receive_members(call, vec![ReceiveMember { who: 44, revision: 4, ..replacement }]));
+        let mut out = [1.0; FRAME];
+        e.shared.receive.lock().unwrap().mix.pull(&mut out);
+        assert_eq!(out, [0.0; FRAME]);
+        assert!(e.set_receive_members(call, Vec::new()));
+        assert!(!e.shared.receive.lock().unwrap().admits(old, 7));
+        assert_eq!(f.opens.load(Ordering::SeqCst), 0);
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn w29_retired_engine_cannot_pull_accept_or_reset_replacement_key() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let call = proof_context(1).call;
+        let (old, f, _) = engine_bound(EngineConfig::default(), Some(call));
+        wait_for(|| w17_active(&old) == Some(0));
+        let m = ReceiveMember { who: 42, revision: 1, ssrc: 7, gain: 1.0, muted: false };
+        assert!(old.set_receive_members(call, vec![m]));
+        old.revoke_microphone(); // mic alone never disables listening
+        assert_eq!(old.shared.receive.lock().unwrap().members, vec![m]);
+        assert_eq!(w17_active(&old), Some(0));
+        old.set_output_device_scoped(123, Some("old-output".into()));
+        wait_for(|| f.old_output_entered.load(Ordering::SeqCst));
+        // Leave returns even while this deliberately slow candidate is alive.
+        old.retire_call();
+        assert!(!f.release_old_output.load(Ordering::SeqCst));
+        assert_eq!(w17_active(&old), None);
+        assert!(old.shared.receive.lock().unwrap().members.is_empty());
+        assert!(!old.set_receive_members(call, vec![m]));
+        assert_eq!(w17_sample_output(&f, 0), [0.0; FRAME]);
+        let next = ptt::PadCall { epoch: call.epoch + 1, ..call };
+        let (_new, _, _) = engine_bound(EngineConfig::default(), Some(next));
+        let epoch = ptt::pad_generation();
+        assert!(ptt::publish_pad(epoch, next, "PadL3", true));
+        f.release_old_output.store(true, Ordering::Release);
+        drop(old); // stale worker teardown/Drop must leave the new input untouched
+        assert_eq!(ptt::pad_generation(), epoch);
+        assert!(ptt::is_down("PadL3"));
+        assert_eq!(f.opens.load(Ordering::SeqCst), 0);
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0);
     }
 
     #[test]

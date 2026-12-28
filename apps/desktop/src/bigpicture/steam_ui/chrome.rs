@@ -345,28 +345,40 @@ fn connected_presence(link: client::Link, presence: UserPresence) -> UserPresenc
     if link == client::Link::Online { presence } else { UserPresence::Offline }
 }
 
+// A transport failure outranks a radio notice; an online Steam client does
+// not prove radio connectivity or active voice. Keep fallbacks lazy and
+// preserve the existing current-scope, non-identifying labels.
+fn select_header_reason(transport: Option<&str>, radio: impl FnOnce() -> Option<String>,
+    voice: impl FnOnce() -> Option<String>) -> Option<String> {
+    transport.map(str::to_owned).or_else(radio).or_else(voice)
+}
+
 fn paint_steam_connection(p: &Painter, layout: &TopBarLayout, text: &str) {
-    let Some(cells) = layout.live else { return; };
-    let bar = layout.bar_rect.intersect(p.clip_rect());
-    let left = if layout.search_rect.is_positive() { layout.search_rect.right() } else { bar.left() };
-    let right = [cells.controller,layout.download_rect,cells.settings,cells.support,
-        layout.bell_rect.is_positive().then_some(layout.bell_rect),cells.chat,
-        layout.recording_rect,cells.party,layout.bt_rect,Some(layout.wifi_rect),
-        layout.battery_rect,Some(layout.clock_rect),Some(layout.avatar_rect)]
-        .into_iter().flatten().filter(|r| r.is_positive()).map(|r| r.left())
-        .fold(bar.right(),f32::min);
+    let Some(cell) = layout.live.and_then(|cells| cells.reason) else { return; };
+    let cell = cell.intersect(layout.bar_rect).intersect(p.clip_rect());
+    if !cell.is_positive() || text.is_empty() { return; }
     let s = layout.status_unit;
-    let gap = Rect::from_min_max(pos2(left+5.0*s,bar.top()),pos2(right-5.0*s,bar.bottom()));
-    if !gap.is_positive() { return; }
-    let font = w::font(18.0*s);
-    let g = p.layout_no_wrap(text.to_owned(),font.clone(),SpPalette::HIGH_EMPHASIS);
-    let size = g.size()+vec2(10.0*s,4.0*s);
-    if size.x <= gap.width() && size.y <= gap.height() {
-        let r=Rect::from_center_size(pos2(gap.right()-size.x*0.5,gap.center().y),size);
-        let p=p.with_clip_rect(gap);
-        p.rect_filled(r,primitives::corner_radius(4.0*s),Color32::from_rgb(65,54,34));
-        p.text(r.center(),Align2::CENTER_CENTER,text,font,SpPalette::HIGH_EMPHASIS);
-    }
+    let horizontal = (5.0 * s).min(cell.width() * 0.10);
+    let vertical = (2.0 * s).min(cell.height() * 0.10);
+    let font = w::font((18.0 * s).max(1.0).min(cell.height() * 0.70));
+    let ink = SpPalette::HIGH_EMPHASIS;
+    let available = (cell.width() - 4.0 * horizontal).max(0.0);
+    if available <= 0.0 { return; }
+    // One line in the allocated positive cell, clipping/ellipsis for long
+    // localized reasons rather than silently dropping the whole status.
+    // Paint directly, not QA line recording: no private query or label log.
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, ink, available);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = p.layout_job(job);
+    let size = vec2((galley.size().x + 2.0 * horizontal).min(cell.width() - 2.0 * horizontal),
+        (galley.size().y + 2.0 * vertical).min(cell.height() - 2.0 * vertical));
+    if size.x <= 0.0 || size.y <= 0.0 { return; }
+    let r = Rect::from_center_size(cell.center(), size);
+    let p = p.with_clip_rect(r.intersect(cell));
+    p.rect_filled(r, primitives::corner_radius(4.0*s), Color32::from_rgb(65,54,34));
+    p.galley(r.center() - galley.size() * 0.5, galley, ink);
 }
 
 #[cfg(test)]
@@ -1515,6 +1527,18 @@ fn current_header_recording(bp: &BigPicture, app: &super::super::SteamApp) -> He
     HeaderRecording::from_scoped_probe(Some(expected), healthy.as_ref())
 }
 
+/// Keep the native Expanded Search ink and its only hit in the same actual
+/// frame rect, including when a top-docked OSK occupies the normal header.
+fn adjust_launcher_search_field(bp: &mut BigPicture, ctx: &egui::Context, screen: Rect,
+    host_scale: f32, page: &Page, group: SteamHeaderGroup, layout: &mut TopBarLayout) {
+    if *page != Page::Search || !bp.search_osk_open
+        || matches!(group, SteamHeaderGroup::OverlaySuppressed { .. } | SteamHeaderGroup::Hidden)
+        || !layout.live.is_some_and(|cells| cells.left == Re5Left::Expanded)
+    { return; }
+    layout.search_rect = bp.osk.prepare_search_field(ctx, screen, host_scale, layout.search_rect)
+        .unwrap_or(Rect::NOTHING);
+}
+
 /// Stateful Top Bar entry point called from `BigPicture::top_bar()` when `self.is_steam_skin()`.
 pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, screen: Rect) {
     let s = f.s;
@@ -1566,30 +1590,34 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         settings: settings_alert, support, bell: unread>0, chat:dm_sender.is_some(),
         recording: recording.is_visible(), party, bluetooth: bluetooth.is_visible(),
         battery:battery_percent.is_some(), avatar:signed_in};
-    let mut shell_label=(!f.app.demo).then(||steam_connection_label(&f.app.state)).flatten().map(str::to_owned);
-    #[cfg(all(target_os="linux",target_arch="aarch64"))]
-    if shell_label.is_none()&&!f.app.demo {
-        shell_label=bp.sys_status.header_radio_notice();
-    }
-    if shell_label.is_none()&&!f.app.demo {shell_label=voice.label();}
+    let shell_label = (!f.app.demo).then(|| select_header_reason(steam_connection_label(&f.app.state),
+        || {
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            { bp.sys_status.header_radio_notice() }
+            #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+            { None }
+        },
+        || voice.label())).flatten();
     let frame_ctx = ui.ctx().clone();
     let frame_time = f.now;
     let frame_layout = |page: &Page, group| {
-        let mut l = re5_header_layout_with_battery_text(
+        let reason_width = if matches!(group, SteamHeaderGroup::OverlaySuppressed { .. } | SteamHeaderGroup::Hidden) {
+            None
+        } else {
+            shell_label.as_deref().filter(|label| !label.is_empty()).map(|label|
+                frame_ctx.fonts_mut(|fonts| fonts.layout_no_wrap(label.to_owned(),
+                    w::font(18.0 * chrome_s), SpPalette::HIGH_EMPHASIS).size().x) + 20.0 * chrome_s)
+        };
+        let mut l = re5_header_layout_with_reason(
             screen, chrome_s, re5_left(page, group, signed_in, false, None),
-            Re5Indicators {download:flags.download && *page!=Page::Tab(Tab::Downloads),..flags}, battery_text);
+            Re5Indicators {download:flags.download && *page!=Page::Tab(Tab::Downloads),..flags},
+            battery_text, reason_width);
         re5_enter_rail(&frame_ctx,&mut l,page,frame_time);
-        // Reserve space for real transport status before measuring any hit
-        // region; never overlay the W13-18 capsule or other status cells.
-        if let Some(label)=shell_label.as_deref()
-            && matches!(l.live.map(|c|c.left),Some(Re5Left::Expanded|Re5Left::Title|Re5Left::Browser)) {
-            let s=l.status_unit;
-            let need=frame_ctx.fonts_mut(|fonts|fonts.layout_no_wrap(label.to_owned(),w::font(18.0*s),SpPalette::HIGH_EMPHASIS).size().x)+20.0*s;
-            if l.search_rect.width()>need+38.0*s { l.search_rect.max.x-=need; }
-        }
         l
     };
-    let layout = frame_layout(&route_page,initial_group);
+    let search_open_before = bp.search_osk_open;
+    let mut layout = frame_layout(&route_page,initial_group);
+    adjust_launcher_search_field(bp, &frame_ctx, screen, s, &route_page, initial_group, &mut layout);
     let mut search_focused = false;
     let mut gear_focused = false;
     let mut dl_focused = false;
@@ -1610,9 +1638,11 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     ));
 
     if interactive && ui.is_enabled() {
+        let search_clip = screen.intersect(ui.clip_rect());
+        let search_container = if layout.bar_rect.contains_rect(layout.search_rect) { layout.bar_rect } else { screen };
         if layout.live.is_some_and(|cells| matches!(cells.left, Re5Left::Icon | Re5Left::Expanded))
-            && let Some(rect) = visible(layout.search_rect) {
-        let search_hit = top_search_hit(&mut bp.focus, ui, rect, clip);
+            && let Some(rect) = visible_header_target(layout.search_rect, search_container, search_clip) {
+        let search_hit = top_search_hit(&mut bp.focus, ui, rect, search_clip);
         search_focused = search_hit.focused;
         if search_hit.focused {
             bp.focus.hide_ring();
@@ -1739,7 +1769,14 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     }
     let suppressed = matches!(group, SteamHeaderGroup::OverlaySuppressed { .. });
     let mut appearance = appearance_for_header_group(group, &page, high_contrast);
-    let paint_layout = frame_layout(&page, group);
+    let paint_layout = if page == route_page && group == initial_group
+        && bp.search_osk_open == search_open_before {
+        layout
+    } else {
+        let mut next = frame_layout(&page, group);
+        adjust_launcher_search_field(bp, &frame_ctx, screen, s, &page, group, &mut next);
+        next
+    };
     appearance.expanded_search = matches!(paint_layout.live.map(|c| c.left), Some(Re5Left::Expanded));
     let search_active =
         (search_focused || (page == Page::Search && bp.search_osk_open)) && !suppressed;
@@ -4734,6 +4771,82 @@ mod tests {
                 && stroke.color == SpPalette::FOCUS_INK)),
             "Page::Search focused ExpandedSearch must paint #0E141B vertical caret"
         );
+    }
+
+    #[test]
+    fn w29_transport_reason_priority_is_lazy_and_steam_offline_wins_over_wifi() {
+        let mut state = client::State::default();
+        state.link = client::Link::Offline;
+        let offline = steam_connection_label(&state).unwrap();
+        assert_eq!(select_header_reason(Some(offline), || panic!("radio must not override Steam"),
+            || panic!("voice must not override Steam")).as_deref(), Some(offline));
+        state.link = client::Link::Online;
+        assert_eq!(select_header_reason(steam_connection_label(&state), || Some("wifi reason".into()),
+            || panic!("voice must not override radio")).as_deref(), Some("wifi reason"));
+        assert_eq!(select_header_reason(None, || None, || Some("voice notice".into())).as_deref(), Some("voice notice"));
+        assert!(select_header_reason(None, || None, || None).is_none());
+    }
+
+    #[test]
+    fn w29_short_and_long_reason_paint_only_inside_reserved_current_cell() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+        let flags = Re5Indicators { controller:true, download:true, settings:true, support:true,
+            bell:true, chat:true, recording:true, party:true, bluetooth:true, battery:true, avatar:true };
+        for label in ["Steam offline", "A very long localized offline reason for the synthetic layout that must be ellipsized not discarded"] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let layout = re5_header_layout_with_reason(screen, 1.42, Re5Left::Icon, flags, true, Some(280.0));
+                paint_steam_connection(ui.painter(), &layout, label);
+            });
+            out.textures_delta.clear();
+            let layout = re5_header_layout_with_reason(screen, 1.42, Re5Left::Icon, flags, true, Some(280.0));
+            let current = layout.live.unwrap().reason.unwrap();
+            let shapes = collect_shapes(&out.shapes);
+            assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r)
+                if r.fill == Color32::from_rgb(65,54,34) && current.contains_rect(r.rect))));
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                if current.contains_rect(shape.clip_rect) && !t.galley.job.text.is_empty())));
+        }
+    }
+
+    #[test]
+    fn w29_shifted_search_has_one_field_one_hit_and_caret_in_current_rect() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut layout = re5_header_layout(screen, 1.42, Re5Left::Expanded, Re5Indicators::default());
+        let original = layout.search_rect;
+        layout.search_rect = original.translate(vec2(0.0, 450.0));
+        let shifted = layout.search_rect;
+        let mut appearance = appearance_for_header_group(SteamHeaderGroup::for_route(&Page::Search),
+            &Page::Search, false);
+        appearance.search_has_query = true;
+        appearance.search_caret = 4;
+        appearance.search_show_caret = true;
+        let mut state = sample_top_state();
+        state.search_focused = true;
+        state.search_placeholder = "fixture";
+        let mut focus = super::super::super::focus::Focus::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let target = visible_header_target(shifted, screen, ui.clip_rect()).unwrap();
+            assert_eq!(target, shifted);
+            focus.begin(ui, None, false);
+            let hit = top_search_hit(&mut focus, ui, target, ui.clip_rect());
+            assert_eq!(hit.response.unwrap().rect, shifted);
+            paint_top_bar_with_home_marks(ui.painter(), &layout, &state, appearance, None);
+        });
+        out.textures_delta.clear();
+        let shapes = collect_shapes(&out.shapes);
+        assert_eq!(shapes.iter().filter(|s| matches!(s, egui::Shape::Rect(r)
+            if r.rect == shifted && r.fill == SpPalette::GREYNEUTRAL_12)).count(), 1);
+        assert!(!shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r)
+            if r.rect == original && r.fill == SpPalette::GREYNEUTRAL_12)));
+        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::LineSegment { points, stroke }
+            if shifted.contains(points[0]) && shifted.contains(points[1])
+                && (points[0].x - points[1].x).abs() < 0.01 && stroke.color == SpPalette::FOCUS_INK)));
+        // Closing the keyboard uses the unmodified native layout again.
+        assert_eq!(re5_header_layout(screen, 1.42, Re5Left::Expanded, Re5Indicators::default()).search_rect, original);
     }
 
     #[test]
