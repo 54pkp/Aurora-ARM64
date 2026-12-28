@@ -1035,15 +1035,16 @@ fn dependency_status(state: &client::State, dep: &FileEntry) -> DependencyStatus
         match cached {
             Err(_) => return DependencyStatus::Unavailable,
             Ok(item) if item.banned => return DependencyStatus::Unavailable,
+            Ok(item) if item.entry.app_id != dep.app_id => return DependencyStatus::Unconfirmed,
             Ok(item) => {
-                return match super::subscribed_for(state.steam_id, dep.id).or(Some(item.subscribed)) {
+                return match super::scoped_subscription(state.steam_id, dep.app_id, dep.id).or(Some(item.subscribed)) {
                     Some(true) => DependencyStatus::Subscribed,
                     _ => DependencyStatus::Missing,
                 };
             }
         }
     }
-    match super::subscribed_for(state.steam_id, dep.id) {
+    match super::scoped_subscription(state.steam_id, dep.app_id, dep.id) {
         Some(true) => DependencyStatus::Subscribed,
         Some(false) => DependencyStatus::Missing,
         None => DependencyStatus::Unconfirmed,
@@ -1096,7 +1097,7 @@ impl MembershipWatch {
     fn resolve(&mut self, verified: Option<bool>, now: f64) {
         self.waiting = None;
         if let Some(mut follow) = self.follow.take() {
-            // An admitted legacy subscription command isn't an acknowledgement.
+            // An admitted subscription command isn't an acknowledgement.
             // Re-read its exact membership without ever retrying the write.
             if verified != Some(follow.wanted) && follow.remaining > 0 {
                 follow.next_at = now + 0.5;
@@ -1190,12 +1191,12 @@ fn membership_controls(ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::Item, kind
                     let style = if on { w::Kind::Danger } else { w::Kind::Primary };
                     let mut button = w::button(ui, t, Some(if on { icons::TRASH } else { icons::PLUS }), label, style, w::Size::Sm);
                     if on { button = button.on_hover_text(t!("Unsubscribe and keep local files")); }
-                    if button.clicked() {
-                        // Keep the original actor path: it preserves the local
-                        // files on unsubscribe and normal job scheduling on subscribe.
-                        io.send(if on {
-                            Command::UnsubscribeWorkshop { app_id: key.app, file_id: key.file }
-                        } else { Command::WorkshopSubscribe { app_id: key.app, file_id: key.file } });
+                    if button.clicked() && !ui.ctx().will_discard()
+                        && let Some(command) = super::begin_workshop_change(key.owner, key.app, key.file, !on)
+                    {
+                        // The scoped actor preserves local files. Membership re-reads
+                        // remain independent; accepting a command is not confirmation.
+                        io.send(command);
                         watch.confirmed = None;
                         watch.failed = false;
                         watch.follow = Some(SubscriptionFollow { wanted: !on, remaining: 3, next_at: now + 0.5 });
@@ -1799,7 +1800,9 @@ mod tests {
         assert_eq!(missing_dependency_count(&state, &deps), 5);
 
         // Session subscribe for active account updates dependency 105 to Subscribed.
-        super::super::set_subscribed_for(41, 105, true);
+        let Command::WorkshopMutation(ticket) = super::super::begin_workshop_change(41, 11, 105, true).unwrap() else { panic!() };
+        assert!(super::super::SUBSCRIBED.lock().unwrap().as_mut().unwrap()
+            .finish(41, ticket, true, std::time::Instant::now()));
         assert_eq!(dependency_status(&state, &deps[4]), DependencyStatus::Subscribed);
         assert_eq!(missing_dependency_count(&state, &deps), 4);
 
