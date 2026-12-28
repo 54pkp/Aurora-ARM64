@@ -3508,6 +3508,9 @@ fn submit_key_id() -> Id {
 }
 
 fn commit_candidate(state: &mut OskState, index: usize, out: &mut Vec<OverlayAction>) {
+    // Direct pointer candidate selection bypasses compose, including when
+    // it commits only a prefix and leaves a different spelling suffix.
+    state.physical_backspace = None;
     if let Some(word) = state.pinyin.commit(index) {
         // The same slot may now show a different word for the remaining syllables.
         state.discard_presses();
