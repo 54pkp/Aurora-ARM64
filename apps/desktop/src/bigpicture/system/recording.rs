@@ -4357,19 +4357,26 @@ fn persist_published_asset(root:&Path,scope:&RecordingScope,job_id:u64,path:&Pat
 }
 #[cfg(target_os="linux")]
 fn read_published_asset(root:&Path,owner:u64,job_id:u64)->Option<RecordingAssetReceipt>{
+    read_published_asset_with(root,owner,job_id,&|_|true)
+}
+
+#[cfg(target_os="linux")]
+fn read_published_asset_with(root:&Path,owner:u64,job_id:u64,allowed:&impl Fn(&Path)->bool)->Option<RecordingAssetReceipt>{
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt,OpenOptionsExt};
     if owner==0||job_id==0{return None;}
     let dir=published_asset_dir(root,false).ok()?;
+    let manifest=dir.join(format!("{owner}-{job_id}.json"));
+    if !allowed(&manifest){return None;}
     let file=fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK)
-        .open(dir.join(format!("{owner}-{job_id}.json"))).ok()?;
+        .open(manifest).ok()?;
     let m=file.metadata().ok()?;
     if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o077!=0||m.len()>16*1024{return None;}
     let mut bytes=Vec::new();file.take(16*1024+1).read_to_end(&mut bytes).ok()?;
     if bytes.len()>16*1024{return None;}
     let r:RecordingAssetReceipt=serde_json::from_slice(&bytes).ok()?;
     (r.scope.account==owner&&r.scope.valid()&&r.job_id==job_id&&r.path.parent()==Some(root)
-        &&actual_container(&r.path)==Some(r.container)&&r.duration_ms>0
+        &&allowed(&r.path)&&actual_container(&r.path)==Some(r.container)&&r.duration_ms>0
         &&r.sha256.len()==64&&r.sha256.bytes().all(|b|b.is_ascii_hexdigit())
         &&TrimSourceStamp::read(&r.path).ok()==Some(r.stamp)).then_some(r)
 }
@@ -4399,6 +4406,39 @@ fn collect_recording_assets(root:&Path,owner:u64,current:impl Fn()->bool)->std::
     for path in ambiguous{assets.remove(&path);}
     assets
 }
+// Storage's scoped read distinguishes an unreadable index from a complete
+// empty index. It never reads another owner's receipt or another mount's asset.
+#[cfg(target_os="linux")]
+pub(crate) fn storage_owned_recording_assets(
+    root:&Path,owner:u64,current:impl Fn()->bool,allowed:impl Fn(&Path)->bool,
+)->Result<std::collections::BTreeMap<PathBuf,RecordingAssetReceipt>,()> {
+    if owner==0 || !current() {return Err(());}
+    let dir=match published_asset_dir(root,false){
+        Ok(dir)=>dir,
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(Default::default()),
+        Err(_)=>return Err(()),
+    };
+    if !allowed(&dir){return Err(());}
+    let mut assets=std::collections::BTreeMap::new();
+    let mut ambiguous=std::collections::BTreeSet::new();
+    let prefix=format!("{owner}-");
+    for entry in fs::read_dir(&dir).map_err(|_|())?{
+        if !current(){return Err(());}
+        let name=entry.map_err(|_|())?.file_name();
+        let Some(name)=name.to_str() else{continue;};
+        let Some(job)=name.strip_prefix(&prefix).and_then(|n|n.strip_suffix(".json")).and_then(|n|n.parse::<u64>().ok()) else{continue;};
+        if name!=format!("{owner}-{job}.json"){continue;}
+        if !allowed(&dir.join(name)){return Err(());}
+        if let Some(asset)=read_published_asset_with(root,owner,job,&allowed){
+            let path=asset.path.clone();
+            if assets.insert(path.clone(),asset).is_some(){ambiguous.insert(path);}
+        }
+    }
+    if !current() || !allowed(&dir){return Err(());}
+    for path in ambiguous{assets.remove(&path);}
+    Ok(assets)
+}
+
 #[cfg(target_os="linux")]
 pub(crate) fn owned_recording_stamp_current(asset:&RecordingAssetReceipt)->bool{
     TrimSourceStamp::read(&asset.path).ok()==Some(asset.stamp)
