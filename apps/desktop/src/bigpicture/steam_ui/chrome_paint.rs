@@ -2402,7 +2402,7 @@ mod chrome_footer_material_tests {
             ctx.set_pixels_per_point(scale);
             let screen = Rect::from_min_size(pos2(13.0, 7.0), vec2(width, 360.0));
             let used = std::cell::Cell::new(None);
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let p = ui.painter();
                 // Match the production reason measurement, without private state or device input.
                 let measured = p.layout_no_wrap(reason.clone(), w::font(18.0 * scale),
@@ -2423,6 +2423,7 @@ mod chrome_footer_material_tests {
                 };
                 paint_top_bar_with_home_marks(p, &l, &state, Some(PageChrome::Home), None);
             });
+            out.textures_delta.clear();
             let l = used.get().unwrap();
             let live = l.live.unwrap();
             let cells = [
