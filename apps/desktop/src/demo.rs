@@ -759,6 +759,9 @@ fn demo_profile_edit() -> model::ProfileEdit {
         .enumerate()
         .map(|(i, (app, name, game))| item(9300, i, *app, name, game, model::art::capsule(*app), String::new()))
         .collect(),
+        // Demo catalog art is not evidence of a signed-in owned movie.
+        startup_movies: Vec::new(),
+        startup_movies_owner: 0,
         equipped: [9100, 9200, 0, 0],
         background_full: true,
         favorite_badge: 2,

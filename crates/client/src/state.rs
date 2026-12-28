@@ -81,6 +81,10 @@ pub struct State {
     /// One explicit save batch across the two editors sharing this session.
     pub profile_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub profile_edit: Option<Result<model::ProfileEdit, String>>,
+    // A repeated LoggedIn revokes authority until a newer LaunchEpoch
+    // is received. This floor survives full State resets on logout.
+    startup_movies_identity: Option<(SteamId, u64)>,
+    startup_movies_epoch_floor: u64,
     /// Location lists by (country, state).
     pub locations: HashMap<(Option<String>, Option<String>), Vec<(String, String)>>,
     /// Names of games not in your library.
@@ -599,6 +603,55 @@ impl State {
         pending
     }
 
+    fn retire_startup_movies(&mut self) {
+        self.startup_movies_identity = None;
+        if let Some(Ok(edit)) = self.profile_edit.as_mut() {
+            edit.startup_movies.clear();
+            edit.startup_movies_owner = 0;
+            edit.startup_movies_epoch = 0;
+        }
+    }
+
+    fn startup_movies_current(&self, epoch: u64) -> bool {
+        self.phase == Phase::LoggedIn && self.online() && self.account != "demo"
+            && self.steam_id != 0 && epoch != 0 && self.launch_epoch == epoch
+            && self.startup_movies_identity == Some((self.steam_id, epoch))
+    }
+
+    /// Current authenticated transport's usable owned startup movie list;
+    /// None is unknown/unavailable, never a catalog or demo fallback.
+    pub fn owned_startup_movies(&self) -> Option<&[model::ProfileItemChoice]> {
+        let edit = self.profile_edit.as_ref()?.as_ref().ok()?;
+        if !self.startup_movies_current(edit.startup_movies_epoch) {
+            return None;
+        }
+        edit.owned_startup_movies(self.steam_id)
+    }
+
+    fn apply_profile_edit(&mut self, r: &Result<model::ProfileEdit, String>) {
+        let Ok(edit) = r else {
+            // Existing actor latest-read gate applies to legacy errors.
+            self.profile_edit = Some(r.clone());
+            return;
+        };
+        if edit.startup_movies_epoch != 0
+            && (!self.startup_movies_current(edit.startup_movies_epoch)
+                || (edit.startup_movies_owner != 0 && edit.startup_movies_owner != self.steam_id))
+        {
+            return; // Never let an explicitly stale reply replace current profile data.
+        }
+        let mut edit = edit.clone();
+        if !self.startup_movies_current(edit.startup_movies_epoch)
+            || edit.startup_movies_owner != self.steam_id
+            || edit.startup_movies_owner == 0
+        {
+            edit.startup_movies.clear();
+            edit.startup_movies_owner = 0;
+            edit.startup_movies_epoch = 0;
+        }
+        self.profile_edit = Some(Ok(edit));
+    }
+
     fn retire_store_recs(&mut self) {
         self.store_recs = None;
         self.store_recs_identity = None;
@@ -860,8 +913,10 @@ impl State {
     pub fn apply(&mut self, e: &Event) {
         let Some(projected) = self.project_login_event(e) else { return; };
         let floor = self.connection_attempt_floor;
+        let startup_floor = self.startup_movies_epoch_floor;
         let prior = self.connection_attempt;
         self.apply_projected(&projected);
+        self.startup_movies_epoch_floor = self.startup_movies_epoch_floor.max(startup_floor);
         // Reducer resets use State::default(); never reset the attempt floor.
         self.connection_attempt_floor = self.connection_attempt_floor.max(floor);
         self.connection_attempt = match e {
@@ -889,6 +944,7 @@ impl State {
             self.card_set_epoch = 0;
             self.card_sets.clear();
             self.retire_store_recs();
+            self.retire_startup_movies();
             // Same-account login and loss of transport revoke the old Home
             // authority immediately. Online alone cannot rearm an old epoch.
             self.hub.retire_home_activity();
@@ -1075,7 +1131,7 @@ impl State {
             }
             Event::MyListings(r) => self.my_listings = Some(r.clone()),
             Event::MarketHistory(r) => self.market_history = Some(r.clone()),
-            Event::ProfileEdit(r) => self.profile_edit = Some(r.clone()),
+            Event::ProfileEdit(r) => self.apply_profile_edit(r),
             Event::Locations { country, state, result: Ok(l) } => {
                 self.locations.insert((country.clone(), state.clone()), l.clone());
             }
@@ -1826,6 +1882,11 @@ impl State {
                     self.retire_properties_quota();
                     self.properties_quota_epoch = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
                     self.launch_epoch = *epoch;
+                    self.retire_startup_movies();
+                    if *owner != 0 && self.account != "demo" && *epoch > self.startup_movies_epoch_floor {
+                        self.startup_movies_epoch_floor = *epoch;
+                        self.startup_movies_identity = Some((*owner, *epoch));
+                    }
                     self.osk_inventory = crate::OskInventory {
                         scope: (*owner != 0 && self.account != "demo").then_some((*owner, *epoch)),
                         ready: None,
@@ -3731,6 +3792,100 @@ mod family_tests {
         }
         state.apply(&reply(20, 5, Ok(())));
         assert_eq!(preferred(&state), Some(30));
+    }
+}
+
+#[cfg(test)]
+mod startup_movie_receipt_tests {
+    use super::*;
+
+    fn login(state: &mut State, owner: u64, epoch: u64) {
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner, epoch });
+        state.apply(&Event::Link(crate::Link::Online));
+    }
+
+    fn response(owner: u64, epoch: u64, id: u64, name: &str) -> Event {
+        Event::ProfileEdit(Ok(model::ProfileEdit {
+            persona_name: name.into(),
+            startup_movies: vec![model::ProfileItemChoice { id, ..Default::default() }],
+            startup_movies_owner: owner,
+            startup_movies_epoch: epoch,
+            ..Default::default()
+        }))
+    }
+
+    #[test]
+    fn w49_startup_movie_scope_revokes_same_owner_relogin_and_late_replies() {
+        let mut s = State::default();
+        login(&mut s, 7, 31);
+        s.apply(&response(7, 31, 93, "current profile"));
+        assert_eq!(s.owned_startup_movies().unwrap()[0].id, 93);
+        s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        assert!(s.owned_startup_movies().is_none());
+        let current = s.profile_edit.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(current.persona_name, "current profile");
+        assert!(current.startup_movies.is_empty());
+        assert_eq!(current.startup_movies_owner, 0);
+        s.apply(&response(7, 31, 94, "late profile"));
+        assert!(s.owned_startup_movies().is_none());
+        assert_eq!(s.profile_edit.as_ref().unwrap().as_ref().unwrap().persona_name, "current profile");
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 32 });
+        s.apply(&response(7, 32, 95, "fresh profile"));
+        assert_eq!(s.owned_startup_movies().unwrap()[0].id, 95);
+        s.apply(&response(7, 31, 94, "old epoch"));
+        s.apply(&response(8, 32, 97, "wrong owner"));
+        assert_eq!(s.owned_startup_movies().unwrap()[0].id, 95);
+        assert_eq!(s.profile_edit.as_ref().unwrap().as_ref().unwrap().persona_name, "fresh profile");
+    }
+
+    #[test]
+    fn w49_startup_movie_reconnect_online_alone_cannot_rearm_old_receipt() {
+        let mut s = State::default();
+        login(&mut s, 7, 31);
+        s.apply(&response(7, 31, 93, "known"));
+        s.apply(&Event::Link(crate::Link::Offline));
+        assert!(s.owned_startup_movies().is_none());
+        s.apply(&response(7, 31, 94, "late offline"));
+        s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&response(7, 31, 94, "late online"));
+        assert!(s.owned_startup_movies().is_none());
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 32 });
+        s.apply(&response(7, 32, 95, "fresh"));
+        assert_eq!(s.owned_startup_movies().unwrap()[0].id, 95);
+        s.apply(&Event::LoggedOut { reason: "fixture".into() });
+        s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 32 });
+        s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&response(7, 32, 95, "replayed epoch"));
+        assert!(s.owned_startup_movies().is_none());
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 33 });
+        s.apply(&response(7, 33, 96, "new connection"));
+        assert_eq!(s.owned_startup_movies().unwrap()[0].id, 96);
+        login(&mut s, 8, 34);
+        s.apply(&response(7, 33, 96, "old account"));
+        assert!(s.owned_startup_movies().is_none());
+        s.apply(&response(8, 34, 97, "new account"));
+        assert_eq!(s.owned_startup_movies().unwrap()[0].id, 97);
+    }
+
+    #[test]
+    fn w49_startup_movie_unknown_or_empty_does_not_invent_ownership() {
+        let mut s = State::default();
+        login(&mut s, 7, 31);
+        s.apply(&response(7, 31, 93, "valid"));
+        s.apply(&Event::ProfileEdit(Ok(model::ProfileEdit {
+            startup_movies_owner: 7, startup_movies_epoch: 31, ..Default::default()
+        })));
+        assert_eq!(s.owned_startup_movies(), Some(&[][..]));
+        s.apply(&Event::ProfileEdit(Ok(model::ProfileEdit {
+            persona_name: "profile only".into(), startup_movies_epoch: 31, ..Default::default()
+        })));
+        assert!(s.owned_startup_movies().is_none());
+        assert_eq!(s.profile_edit.as_ref().unwrap().as_ref().unwrap().persona_name, "profile only");
+        s.apply(&response(7, 0, 94, "legacy payload"));
+        assert!(s.owned_startup_movies().is_none());
+        assert!(s.profile_edit.as_ref().unwrap().as_ref().unwrap().startup_movies.is_empty());
     }
 }
 

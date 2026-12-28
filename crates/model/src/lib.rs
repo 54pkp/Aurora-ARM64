@@ -917,6 +917,18 @@ pub struct ProfileEdit {
     pub mini_backgrounds: Vec<ProfileItemChoice>,
     pub frames: Vec<ProfileItemChoice>,
     pub animated_avatars: Vec<ProfileItemChoice>,
+    /// Full, validated startup movies returned by the signed-in owner's
+    /// GetProfileItemsOwned response, never a catalog or equipped item.
+    #[serde(default)]
+    pub startup_movies: Vec<ProfileItemChoice>,
+    /// Zero means no owned-list receipt (old data, failed lookup or demo).
+    /// A matching nonzero owner can have no usable validated movie choices.
+    #[serde(default)]
+    pub startup_movies_owner: u64,
+    /// Captured by the actor at request dispatch, not inferred from the
+    /// consumer's current generation. Zero means no authenticated receipt.
+    #[serde(default)]
+    pub startup_movies_epoch: u64,
     /// Equipped item ids: background, mini profile background, frame,
     /// animated avatar (0 = none).
     pub equipped: [u64; 4],
@@ -926,6 +938,15 @@ pub struct ProfileEdit {
     /// The featured badge (a community badge's id; 0 = none).
     #[serde(default)]
     pub favorite_badge: u32,
+}
+
+impl ProfileEdit {
+    /// The UI must additionally require its current login generation, and
+    /// validate the selected movie's URL again before opening the media.
+    pub fn owned_startup_movies(&self, owner: u64) -> Option<&[ProfileItemChoice]> {
+        (owner != 0 && self.startup_movies_owner == owner && self.startup_movies_epoch != 0)
+            .then_some(self.startup_movies.as_slice())
+    }
 }
 
 /// Which part of the profile a save was for.
@@ -4134,6 +4155,46 @@ pub mod art {
     pub fn community_item(path: &str) -> String {
         format!("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/{path}")
     }
+    // Only the established Steam community item CDN paths; unlike general
+    // profile art, startup clips can be passed to a media decoder.
+    fn startup_item_url(app_id: AppId, raw: &str, extensions: &[&str]) -> Option<String> {
+        const CDN_PREFIXES: &[&str] = &[
+            "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/",
+            "https://shared.akamai.steamstatic.com/community_assets/images/",
+            "https://shared.fastly.steamstatic.com/community_assets/images/",
+        ];
+        let (prefix, path) = CDN_PREFIXES.iter()
+            .find_map(|prefix| raw.strip_prefix(*prefix).map(|path| (*prefix, path)))
+            .unwrap_or((CDN_PREFIXES[0], raw));
+        let mut parts = path.split('/');
+        if parts.next()? != "items" || app_id == 0 || parts.next()? != app_id.to_string() {
+            return None;
+        }
+        let file = parts.next()?;
+        let (stem, ext) = file.rsplit_once('.')?;
+        // No userinfo, queries, fragment, URL escapes, dot segments or
+        // extra path components, and no arbitrary file type.
+        if parts.next().is_some() || stem.is_empty() || file.len() > 255
+            || !stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            || !extensions.contains(&ext)
+        {
+            return None;
+        }
+        Some(format!("{prefix}{path}"))
+    }
+
+    /// Canonical known-CDN URL for a full-sized owned startup movie.
+    /// This is a path/format gate, not proof the media exists or decodes.
+    /// Consumers must still enforce owner, safe redirect and decode gates.
+    pub fn startup_movie_url(app_id: AppId, raw: &str) -> Option<String> {
+        startup_item_url(app_id, raw, &["mp4", "webm"])
+    }
+
+    /// Optional real thumbnail, separate from the playback URL.
+    pub fn startup_movie_art_url(app_id: AppId, raw: &str) -> Option<String> {
+        startup_item_url(app_id, raw, &["png", "jpg", "jpeg", "webp"])
+    }
+
     /// Group chat icon from its SHA bytes.
     pub fn group_chat_avatar(sha: &[u8]) -> Option<String> {
         if sha.len() < 3 || sha.iter().all(|b| *b == 0) {

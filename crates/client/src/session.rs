@@ -10551,13 +10551,29 @@ async fn online(
                 Some(Command::LoadMarketHistory) => st.market_history(sink),
                 Some(Command::LoadProfileEdit { language }) => {
                     let conn = st.conn.clone();
+                    // Capture the real request authority, not the epoch
+                    // observed later when a consumer receives the result.
+                    let (owner, epoch) = (st.me, st.launch_epoch);
+                    let scoped = st.link == Link::Online && owner != 0 && epoch != 0
+                        && st.account != "demo" && conn.is_logged_on() && conn.steam_id() == owner;
                     // Only the latest requested snapshot may refresh the editors.
                     let read = st.profile_read.insert(login_events::LoginEvents::new(sink)).events.clone();
                     st.with_web(&read, move |web, sink| async move {
-                        let r = match web {
+                        let mut r = match web {
                             Ok(w) => crate::profile_edit::load(&w, &conn, &language).await,
                             Err(e) => Err(e),
                         };
+                        if let Ok(edit) = &mut r {
+                            let current = scoped && conn.is_logged_on() && conn.steam_id() == owner;
+                            if !current || edit.startup_movies_owner != owner {
+                                edit.startup_movies.clear();
+                                edit.startup_movies_owner = 0;
+                            }
+                            // Keep the originating epoch even when the owned
+                            // RPC failed; unknown is not a successful empty
+                            // list. An old transport reply remains old.
+                            edit.startup_movies_epoch = if scoped { epoch } else { 0 };
+                        }
                         sink(Event::ProfileEdit(r));
                     })
                 }
