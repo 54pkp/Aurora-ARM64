@@ -1012,6 +1012,565 @@ fn paint_tier2_color_pass_checked(
     );
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) mod native_drawer {
+    use super::*;
+    use crate::bigpicture::steam_skin::SpPalette;
+    use egui::{Context, emath::TSTransform, epaint::ClippedShape};
+
+    #[derive(Clone, Copy)]
+    pub(in crate::bigpicture) enum Side {
+        Guide,
+        Qam,
+    }
+
+    /// A single-use same-pass range of actual drawer paint, not open state, a
+    /// guessed drawer width, or an old paint receipt.
+    pub(in crate::bigpicture) struct PaintStart {
+        layer: LayerId,
+        viewport: egui::ViewportId,
+        pass: u64,
+        first: usize,
+        side: Side,
+    }
+
+    impl PaintStart {
+        pub(in crate::bigpicture) fn begin(ui: &Ui, side: Side) -> Option<Self> {
+            let ctx = ui.ctx();
+            let layer = ui.layer_id();
+            if !ui.is_visible()
+                || ui.is_sizing_pass()
+                || ui.opacity() != 1.0
+                || ctx.layer_transform_to_global(layer).unwrap_or_default() != TSTransform::IDENTITY
+            {
+                return None;
+            }
+            Some(Self {
+                layer,
+                viewport: ctx.viewport_id(),
+                pass: ctx.cumulative_pass_nr(),
+                first: ctx.graphics(|g| g.get(layer).map_or(0, |list| list.next_idx().0)),
+                side,
+            })
+        }
+
+        pub(in crate::bigpicture) fn finish(self, ui: &Ui, band: Rect) -> Option<PaintedPanel> {
+            let ctx = ui.ctx();
+            if self.layer != ui.layer_id()
+                || self.viewport != ctx.viewport_id()
+                || self.pass != ctx.cumulative_pass_nr()
+                || ctx.will_discard()
+                || !ui.is_visible()
+                || ui.is_sizing_pass()
+                || ui.opacity() != 1.0
+                || ctx
+                    .layer_transform_to_global(self.layer)
+                    .unwrap_or_default()
+                    != TSTransform::IDENTITY
+            {
+                return None;
+            }
+            let areas = ctx.graphics(|g| {
+                let list = g.get(self.layer)?;
+                if list
+                    .all_entries()
+                    .skip(self.first)
+                    .any(|entry| has_callback(&entry.shape))
+                {
+                    return None;
+                }
+                opaque_panel(self.side, band, list.all_entries().skip(self.first))
+            })?;
+            let ppp = ctx.pixels_per_point();
+            if !ppp.is_finite() || ppp <= 0.0 {
+                return None;
+            }
+            // Egui feathers solid edges. Inset *each* authored plate by a
+            // physical pixel; a QAM rail/content seam is not an opaque bridge.
+            let areas = areas.inset(ppp.recip(), ui.clip_rect())?;
+            Some(PaintedPanel {
+                layer: self.layer,
+                viewport: self.viewport,
+                pass: self.pass,
+                areas,
+            })
+        }
+    }
+
+    fn has_callback(shape: &egui::Shape) -> bool {
+        match shape {
+            egui::Shape::Callback(_) => true,
+            egui::Shape::Vec(children) => children.iter().any(has_callback),
+            _ => false,
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct OpaqueAreas {
+        first: Rect,
+        second: Option<Rect>,
+    }
+
+    impl OpaqueAreas {
+        fn inset(self, pixel: f32, clip: Rect) -> Option<Self> {
+            let inset = |rect: Rect| {
+                let inner = rect.shrink(pixel);
+                (inner.is_positive() && clip.contains_rect(inner)).then_some(inner)
+            };
+            Some(Self {
+                first: inset(self.first)?,
+                second: match self.second {
+                    Some(second) => Some(inset(second)?),
+                    None => None,
+                },
+            })
+        }
+    }
+
+    fn opaque_panel<'a>(
+        side: Side,
+        band: Rect,
+        shapes: impl Iterator<Item = &'a ClippedShape>,
+    ) -> Option<OpaqueAreas> {
+        if !rect_is_finite(band) || !band.is_positive() {
+            return None;
+        }
+        let backing = shapes.filter_map(|entry| {
+            let egui::Shape::Rect(rect) = &entry.shape else {
+                return None;
+            };
+            if entry.transform_after_tessellation != TSTransform::IDENTITY
+                || !rect_is_finite(entry.clip_rect)
+                || !rect_is_finite(rect.rect)
+                || rect.corner_radius != CornerRadius::ZERO
+                || rect.fill != SpPalette::GREYNEUTRAL_2
+                || rect.brush.is_some()
+                || !rect.stroke.is_empty()
+                || rect.blur_width != 0.0
+                || rect.rect.top() != band.top()
+                || rect.rect.bottom() != band.bottom()
+            {
+                return None;
+            }
+            let clipped = rect.rect.intersect(entry.clip_rect).intersect(band);
+            (clipped.is_positive()
+                && clipped.top() == band.top()
+                && clipped.bottom() == band.bottom())
+            .then_some((rect.rect, clipped))
+        });
+        // The Guide also paints a same-color vertical seam at its right
+        // edge. It is not a second backing and cannot mint an opaque region.
+        let mut backing = backing.filter(|(raw, _)| match side {
+            Side::Guide => raw.left() == band.left(),
+            Side::Qam => true,
+        });
+        let (raw, first) = backing.next()?;
+        match side {
+            Side::Guide => (raw.left() == band.left()
+                && raw.right() < band.right()
+                && first == raw
+                && backing.next().is_none())
+            .then_some(OpaqueAreas {
+                first,
+                second: None,
+            }),
+            Side::Qam => {
+                let (raw_other, second) = backing.next()?;
+                if raw != first || raw_other != second || backing.next().is_some() {
+                    return None;
+                }
+                let (left, right) = if first.left() < second.left() {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                // Native QAM paints rail and content separately. A missing,
+                // shifted, or gapped plate is not authorization to fill a hole.
+                (left.left() > band.left()
+                    && left.right() == right.left()
+                    && right.right() == band.right())
+                .then_some(OpaqueAreas {
+                    first: left,
+                    second: Some(right),
+                })
+            }
+        }
+    }
+
+    pub(in crate::bigpicture) struct PaintedPanel {
+        layer: LayerId,
+        viewport: egui::ViewportId,
+        pass: u64,
+        areas: OpaqueAreas,
+    }
+
+    fn placement_alpha(
+        plan: &ColorPassPlan,
+        current_native_peer: bool,
+        observation: Option<tint_guard::ScopedOutput>,
+        ctm: bool,
+        hdr_latched: bool,
+        direct_latched: bool,
+    ) -> Option<Color32> {
+        let ColorPassPlan::Tier2ViewportOverlay {
+            tint_rgba: [r, g, b, a],
+            ..
+        } = *plan
+        else {
+            return None;
+        };
+        if !current_native_peer || ctm {
+            return None;
+        }
+        let observation = observation.filter(|o| o.managed)?;
+        let alpha = tint_guard::visible_alpha_for_output(
+            a,
+            MAX_TIER2_TINT_ALPHA,
+            Some(observation),
+            hdr_latched,
+            direct_latched,
+        )?;
+        Some(Color32::from_rgba_unmultiplied(r, g, b, alpha))
+    }
+
+    impl PaintedPanel {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub(in crate::bigpicture) fn paint(
+            self,
+            ui: &Ui,
+            plan: &ColorPassPlan,
+            wake: u64,
+            current_native_peer: bool,
+        ) {
+            let Some(observation) = scoped_color_feedback_for_wake(wake) else {
+                return;
+            };
+            let Some(tint) = placement_alpha(
+                plan,
+                current_native_peer,
+                Some(tint_guard::ScopedOutput {
+                    managed: observation.managed,
+                    hdr: observation.hdr,
+                    direct_scanout: observation.direct_scanout,
+                }),
+                live_compositor_supports_ctm(),
+                live_output_hdr_active(),
+                live_direct_scanout_active(),
+            ) else {
+                return;
+            };
+            if crate::odin_resume::recovery::global_wake_epoch() == wake {
+                self.paint_checked(ui, tint);
+            }
+        }
+
+        fn paint_checked(self, ui: &Ui, tint: Color32) {
+            let ctx: &Context = ui.ctx();
+            if self.layer != ui.layer_id()
+                || self.viewport != ctx.viewport_id()
+                || self.pass != ctx.cumulative_pass_nr()
+                || ctx.will_discard()
+            {
+                return;
+            }
+            let key = Id::unique(("native-drawer-tier2-finished", self.viewport));
+            if !ctx.data_mut(|d| {
+                if d.get_temp::<u64>(key) == Some(self.pass) {
+                    return false;
+                }
+                d.insert_temp(key, self.pass);
+                true
+            }) {
+                return;
+            }
+            // Neither a new focusable widget nor a global foreground layer:
+            // later footer/HUD/toast paint stays independent of this panel.
+            let mut mesh = egui::Mesh::default();
+            mesh.add_colored_rect(self.areas.first, tint);
+            let clip = if let Some(second) = self.areas.second {
+                mesh.add_colored_rect(second, tint);
+                self.areas.first.union(second)
+            } else {
+                self.areas.first
+            };
+            ui.painter().with_clip_rect(clip).add(mesh);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn band() -> Rect {
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1000.0))
+        }
+
+        fn strip(left: f32, right: f32) -> Rect {
+            Rect::from_min_max(pos2(left, band().top()), pos2(right, band().bottom()))
+        }
+
+        fn plate(rect: Rect, color: Color32) -> ClippedShape {
+            ClippedShape::new(
+                band(),
+                egui::Shape::rect_filled(rect, CornerRadius::ZERO, color),
+            )
+        }
+
+        fn known_composited_sdr() -> tint_guard::ScopedOutput {
+            tint_guard::ScopedOutput {
+                managed: true,
+                hdr: Some(false),
+                direct_scanout: Some(false),
+            }
+        }
+
+        #[test]
+        fn w46_native_drawer_tints_same_color_on_both_and_only_once() {
+            let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1080.0));
+            let shell = SpPalette::GREYNEUTRAL_2;
+            let mask = Color32::from_black_alpha(178);
+            let footer = Rect::from_min_max(pos2(0.0, band().bottom()), screen.max);
+            // Exercise cool manual white, warm manual white, and scheduled
+            // Night Mode plans independently of which native drawer was used.
+            let base = DisplayColorParams::default();
+            for params in [
+                DisplayColorParams {
+                    temperature_k: 8000,
+                    ..base
+                },
+                DisplayColorParams {
+                    temperature_k: 4400,
+                    ..base
+                },
+                DisplayColorParams {
+                    night_mode_enabled: true,
+                    night_mode_strength: 0.6,
+                    ..base
+                },
+            ] {
+                let plan = evaluate_color_pipeline_for_scanout(&params, false, false, false);
+                let expected_color = placement_alpha(
+                    &plan,
+                    true,
+                    Some(known_composited_sdr()),
+                    false,
+                    false,
+                    false,
+                )
+                .expect("not neutral");
+                let mut colors = Vec::new();
+                for (side, bounds) in [
+                    (Side::Guide, strip(0.0, 480.0)),
+                    (Side::Qam, strip(1260.0, 1920.0)),
+                ] {
+                    let ctx = Context::default();
+                    let output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let first = PaintStart::begin(ui, side).unwrap();
+                            let duplicate = PaintStart::begin(ui, side).unwrap();
+                            let p = ui.painter();
+                            match side {
+                                Side::Guide => {
+                                    p.rect_filled(band(), CornerRadius::ZERO, mask);
+                                    p.rect_filled(bounds, CornerRadius::ZERO, shell);
+                                    p.rect_filled(strip(478.0, 480.0), CornerRadius::ZERO, shell);
+                                }
+                                Side::Qam => {
+                                    p.rect_filled(strip(1260.0, 1328.0), CornerRadius::ZERO, shell);
+                                    p.rect_filled(strip(1328.0, 1920.0), CornerRadius::ZERO, shell);
+                                }
+                            }
+                            let first = first.finish(ui, band()).unwrap();
+                            let duplicate = duplicate.finish(ui, band()).unwrap();
+                            first.paint_checked(ui, expected_color);
+                            duplicate.paint_checked(ui, expected_color);
+                            p.rect_filled(footer, CornerRadius::ZERO, mask);
+                        },
+                    );
+                    let meshes: Vec<_> = output
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| {
+                            let egui::Shape::Mesh(mesh) = &shape.shape else {
+                                return None;
+                            };
+                            Some((shape.clip_rect, mesh))
+                        })
+                        .collect();
+                    assert_eq!(meshes.len(), 1);
+                    let pixel = output.pixels_per_point.recip();
+                    let expected_parts = match side {
+                        Side::Guide => vec![bounds.shrink(pixel)],
+                        Side::Qam => vec![
+                            strip(1260.0, 1328.0).shrink(pixel),
+                            strip(1328.0, 1920.0).shrink(pixel),
+                        ],
+                    };
+                    let expected_clip = expected_parts[0].union(*expected_parts.last().unwrap());
+                    assert_eq!(meshes[0].0, expected_clip);
+                    let mesh = meshes[0].1;
+                    assert_eq!(mesh.vertices.len(), 4 * expected_parts.len());
+                    // No triangle crosses the rail/content AA seam.
+                    for (index, part) in expected_parts.iter().enumerate() {
+                        assert!(
+                            mesh.vertices[4 * index..4 * index + 4]
+                                .iter()
+                                .all(|v| part.contains(v.pos) && v.color == expected_color)
+                        );
+                        assert!(
+                            mesh.indices[6 * index..6 * index + 6]
+                                .iter()
+                                .all(|&i| (4 * index..4 * index + 4).contains(&(i as usize)))
+                        );
+                    }
+                    colors.push(meshes[0].1.vertices[0].color);
+                    assert!(matches!(
+                        &output.shapes.last().unwrap().shape,
+                        egui::Shape::Rect(r) if r.rect == footer && r.fill == mask
+                    ));
+                }
+                assert_eq!(colors[0], colors[1]);
+            }
+        }
+
+        #[test]
+        fn w46_native_drawer_rejects_missing_partial_or_ambiguous_backings() {
+            let shell = SpPalette::GREYNEUTRAL_2;
+            let mask = plate(band(), Color32::from_black_alpha(178));
+            let only_mask = [mask.clone()];
+            assert_eq!(opaque_panel(Side::Guide, band(), only_mask.iter()), None);
+            assert_eq!(opaque_panel(Side::Qam, band(), only_mask.iter()), None);
+            let whole_game = [plate(band(), shell)];
+            assert_eq!(opaque_panel(Side::Guide, band(), whole_game.iter()), None);
+            assert_eq!(opaque_panel(Side::Qam, band(), whole_game.iter()), None);
+            let qam_rail = plate(strip(1260.0, 1328.0), shell);
+            let surfaces = [qam_rail.clone()];
+            assert_eq!(opaque_panel(Side::Qam, band(), surfaces.iter()), None);
+            let gap = [qam_rail.clone(), plate(strip(1329.0, 1920.0), shell)];
+            assert_eq!(opaque_panel(Side::Qam, band(), gap.iter()), None);
+            let mut clipped = plate(strip(1328.0, 1920.0), shell);
+            clipped.clip_rect = clipped.clip_rect.shrink(1.0);
+            assert_eq!(
+                opaque_panel(Side::Qam, band(), [qam_rail, clipped].iter()),
+                None
+            );
+            let a = plate(strip(0.0, 480.0), shell);
+            let b = plate(strip(0.0, 500.0), shell);
+            assert_eq!(opaque_panel(Side::Guide, band(), [a, b].iter()), None);
+        }
+
+        #[test]
+        fn w46_native_drawer_needs_same_pass_and_no_opaque_callback_guess() {
+            let ctx = Context::default();
+            let screen = band();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let start = PaintStart::begin(ui, Side::Guide).unwrap();
+                    let mut stale = PaintStart::begin(ui, Side::Guide).unwrap();
+                    stale.pass = stale.pass.wrapping_add(1);
+                    ui.painter().rect_filled(
+                        strip(0.0, 480.0),
+                        CornerRadius::ZERO,
+                        SpPalette::GREYNEUTRAL_2,
+                    );
+                    assert!(stale.finish(ui, screen).is_none());
+                    // Foreign GL paint can alter the alpha behind our mesh.
+                    ui.painter().add(egui::Shape::Callback(egui::PaintCallback {
+                        rect: strip(0.0, 480.0),
+                        callback: std::sync::Arc::new(()),
+                    }));
+                    assert!(start.finish(ui, screen).is_none());
+                },
+            );
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .all(|s| !matches!(s.shape, egui::Shape::Mesh(_)))
+            );
+        }
+
+        #[test]
+        fn w46_native_drawer_preserves_identity_ctm_and_all_output_vetoes() {
+            let warm = DisplayColorParams {
+                temperature_k: 4200,
+                ..DisplayColorParams::default()
+            };
+            let plan = evaluate_color_pipeline_for_scanout(&warm, false, false, false);
+            let known = known_composited_sdr();
+            let gate = |peer, evidence, ctm, hdr, direct| {
+                placement_alpha(&plan, peer, evidence, ctm, hdr, direct)
+            };
+            assert!(gate(true, Some(known), false, false, false).is_some());
+            assert_eq!(gate(false, Some(known), false, false, false), None);
+            // Missing scope includes old-wake, wrong connection or expired receipt.
+            assert_eq!(gate(true, None, false, false, false), None);
+            assert_eq!(
+                gate(
+                    true,
+                    Some(tint_guard::ScopedOutput {
+                        managed: false,
+                        ..known
+                    }),
+                    false,
+                    false,
+                    false
+                ),
+                None
+            );
+            for mode in [Some(true), None] {
+                assert_eq!(
+                    gate(
+                        true,
+                        Some(tint_guard::ScopedOutput { hdr: mode, ..known }),
+                        false,
+                        false,
+                        false
+                    ),
+                    None
+                );
+                assert_eq!(
+                    gate(
+                        true,
+                        Some(tint_guard::ScopedOutput {
+                            direct_scanout: mode,
+                            ..known
+                        }),
+                        false,
+                        false,
+                        false
+                    ),
+                    None
+                );
+            }
+            assert_eq!(gate(true, Some(known), true, false, false), None);
+            assert_eq!(gate(true, Some(known), false, true, false), None);
+            assert_eq!(gate(true, Some(known), false, false, true), None);
+            for plan in [
+                ColorPassPlan::Identity,
+                ColorPassPlan::BypassedForHdr,
+                ColorPassPlan::BypassedForDirectScanout,
+                ColorPassPlan::Tier1DrmCtm {
+                    matrix_s31_32: [0; 9],
+                },
+            ] {
+                assert_eq!(
+                    placement_alpha(&plan, true, Some(known), false, false, false),
+                    None
+                );
+            }
+        }
+    }
+}
+
 /// Applies a 3x3 CTM to an 8-bit sRGB triplet for live preview swatches.
 /// If any matrix entry is non-finite, returns `rgb` unchanged (identity fallback).
 pub fn apply_ctm_to_srgb(ctm: &[[f32; 3]; 3], rgb: [u8; 3]) -> [u8; 3] {

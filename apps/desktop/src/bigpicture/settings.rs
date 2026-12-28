@@ -412,6 +412,8 @@ pub struct SettingsState {
     // Actual right-pane hits from the last root frame. Rail rows and the top
     // bar are also Place::Bar, so geometry/place alone cannot identify them.
     root_row_ids: Vec<Id>,
+    // Last actual paired notification draw, scoped to visit, frame and viewport.
+    notification_matrix_receipt: Option<(u64, u64, egui::ViewportId)>,
     // An unpainted parent (or another page) has no body to consume Back.
     // Unlike individual row IDs this survives a root reflow.
     root_rendered: bool,
@@ -815,41 +817,69 @@ use downloads::gap8_download_key;
 /// The settings page: scrollable sections on the left, scrollable rows on the right.
 // Stable event x channel coordinates. Never focus a cell not registered in
 // the actual previous draw, and never interpret a direction as activation.
-const NOTIFICATION_MATRIX: [[Option<&str>; 3]; 4] = [
-    [Some("notif-achievements"), Some("notif-achievements-sound"), Some("notif-achievements-ingame")],
-    [Some("notif-downloads"), Some("notif-downloads-sound"), Some("notif-downloads-ingame")],
-    [Some("notif-screenshot"), Some("notif-screenshot-sound"), Some("notif-screenshot-ingame")],
-    [Some("notif-chat-message-toast"), Some("notif-chat-message-sound"), Some("notif-chat-message-ingame")],
-];
+fn notification_matrix_position(source: Id, rendered: &[Id]) -> Option<(usize,usize)> {
+    let id = |key: &str| Id::unique(("bp-set-row", NOTIFICATIONS, key));
+    if !rendered.contains(&source) { return None; }
+    notifications::NOTIFICATION_PAIR_KEYS.iter().enumerate().find_map(|(row, keys)|
+        keys[..2].iter().position(|key| id(key) == source).map(|column| (row,column)))
+}
 
 fn notification_matrix_neighbour(source: Id, dir: Dir, rendered: &[Id]) -> Option<Id> {
     let id = |key: &str| Id::unique(("bp-set-row", NOTIFICATIONS, key));
-    if !rendered.contains(&source) { return None; }
-    let (r, c) = NOTIFICATION_MATRIX.iter().enumerate().find_map(|(r, row)|
-        row.iter().position(|k| k.is_some_and(|k| id(k) == source)).map(|c| (r, c)))?;
-    let (dr, dc) = match dir { Dir::Left => (0,-1), Dir::Right => (0,1), Dir::Up => (-1,0), Dir::Down => (1,0) };
-    let (mut y, mut x) = (r as isize, c as isize);
+    let (r,c) = notification_matrix_position(source, rendered)?;
+    let (dr,dc) = match dir { Dir::Left => (0,-1), Dir::Right => (0,1), Dir::Up => (-1,0), Dir::Down => (1,0) };
+    let (mut row,mut column) = (r as isize,c as isize);
     loop {
-        y += dr; x += dc;
-        let key = NOTIFICATION_MATRIX.get(usize::try_from(y).ok()?)?.get(usize::try_from(x).ok()?)?;
-        if let Some(target) = key.map(id).filter(|k| rendered.contains(k)) { return Some(target); }
+        row += dr; column += dc;
+        let key = *notifications::NOTIFICATION_PAIR_KEYS.get(usize::try_from(row).ok()?)?
+            .get(..2)?.get(usize::try_from(column).ok()?)?;
+        let target = id(key);
+        if rendered.contains(&target) { return Some(target); }
     }
 }
 
+fn notification_matrix_receipt_id(viewport: egui::ViewportId) -> Id {
+    Id::unique(("w46-notification-matrix-render", viewport))
+}
+
+fn notification_matrix_current(receipt: Option<(u64,u64,egui::ViewportId)>, frame: u64,
+    visit: u64, viewport: egui::ViewportId) -> bool {
+    receipt.is_some_and(|(previous, previous_visit, previous_viewport)|
+        previous.checked_add(1) == Some(frame) && previous_visit == visit && previous_viewport == viewport)
+}
+
+
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     if bp.settings.section != AUDIO || f.app.demo { bp.settings.audio_readback.retire(); }
+    // The same ROOT counters can recur in another egui context. The proof
+    // must be present in this context's own memory as well as this visit.
+    let matrix_receipt_id = notification_matrix_receipt_id(ui.ctx().viewport_id());
+    let context_receipt = ui.ctx().data(|d| d.get_temp::<(u64,u64,egui::ViewportId)>(matrix_receipt_id));
     if bp.is_steam_skin() && bp.settings.section == NOTIFICATIONS
         && !bp.focus.by_pointer && !settings_dropdown_open(bp) && !settings_dropdown_closed_this_frame(bp, ui.ctx())
         && !bp.settings.steam_theme_nav.is_open() && bp.settings.controller_hub.is_none()
         && bp.settings.gap18_advanced_parent.is_none()
+        && bp.settings.notification_matrix_receipt == context_receipt
+        && notification_matrix_current(context_receipt,
+            ui.ctx().cumulative_frame_nr(), bp.page_focus_epoch, ui.ctx().viewport_id())
         && let (Some((from, _)), Some(dir)) = (bp.focus.direction_source(), bp.focus.last_dir)
         && let Some(target) = notification_matrix_neighbour(from, dir, &bp.settings.root_row_ids)
+            // Right at the last column stays on that actual cell instead of
+            // wandering to a top bar or another setting. Left at Pop-ups
+            // still uses the ordinary return-to-rail path.
+            .or_else(|| (dir == Dir::Right
+                && notification_matrix_position(from, &bp.settings.root_row_ids).is_some_and(|(_,c)| c==1))
+                .then_some(from))
     {
+        bp.focus.take_press(); // A bundled with direction cannot toggle the arrival cell.
         bp.focus.redirect_direction(target);
         bp.settings.last_focus = Some(target);
         bp.settings.rows_paused = None;
         bp.focus.last_dir = None; // Arrived: do not pass the same left/right edge to rail navigation.
     }
+    // A page early-return or overlay may not leave a stale matrix receipt.
+    bp.settings.notification_matrix_receipt = None;
+    ui.ctx().data_mut(|d| d.remove::<(u64,u64,egui::ViewportId)>(matrix_receipt_id));
     let height = SettingsPageLayout::draw_page(bp, ui, f);
     if bp.page() != Page::Settings || bp.settings.section != AUDIO || f.app.demo {
         bp.settings.audio_readback.retire();
@@ -861,14 +891,29 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
 #[test]
 fn w11_matrix_skips_missing_cells_and_leaves_real_edges_to_standard_navigation() {
     let id = |s: &str| Id::unique(("bp-set-row", NOTIFICATIONS, s));
-    let all: Vec<_> = NOTIFICATION_MATRIX.iter().flatten().filter_map(|v| v.map(id)).collect();
+    let all: Vec<_> = notifications::NOTIFICATION_PAIR_KEYS.iter()
+        .flat_map(|keys| keys[..2].iter().map(|key| id(key))).collect();
     let origin = id("notif-achievements");
     assert_eq!(notification_matrix_neighbour(origin, Dir::Right, &all), Some(id("notif-achievements-sound")));
     assert_eq!(notification_matrix_neighbour(origin, Dir::Left, &all), None);
-    assert_eq!(notification_matrix_neighbour(id("notif-screenshot-sound"), Dir::Down, &all), Some(id("notif-chat-message-sound")));
-    let subset: Vec<_> = all.into_iter().filter(|&k| k != id("notif-screenshot-sound")).collect();
-    assert_eq!(notification_matrix_neighbour(id("notif-downloads-sound"), Dir::Down, &subset), Some(id("notif-chat-message-sound")));
+    // Preserve the old same-column/skip-missing assertions, now in the actual
+    // official friend game-start, online, direct chat order.
+    assert_eq!(notification_matrix_neighbour(id("notif-screenshot-sound"), Dir::Down, &all), Some(id("notif-friend-ingame-sound")));
+    let subset: Vec<_> = all.iter().copied().filter(|&k| k != id("notif-screenshot-sound")).collect();
+    assert_eq!(notification_matrix_neighbour(id("notif-downloads-sound"), Dir::Down, &subset), Some(id("notif-friend-ingame-sound")));
     assert!(notification_matrix_neighbour(id("notif-screenshot-sound"), Dir::Down, &subset).is_none());
+    assert_eq!(notification_matrix_neighbour(id("notif-friend-ingame-sound"), Dir::Left, &all), Some(id("notif-friend-ingame")));
+    assert_eq!(notification_matrix_neighbour(id("notif-friend-ingame"), Dir::Down, &all), Some(id("notif-friend-online")));
+    assert_eq!(notification_matrix_neighbour(id("notif-friend-online"), Dir::Down, &all), Some(id("notif-chat-message-toast")));
+    assert!(notification_matrix_neighbour(id("notif-chat-message-sound"), Dir::Right, &all).is_none());
+    assert!(notification_matrix_neighbour(id("notif-achievements-ingame"), Dir::Right, &all).is_none());
+    let frame = Some((6,9,egui::ViewportId::ROOT));
+    assert!(notification_matrix_current(frame,7,9,egui::ViewportId::ROOT));
+    assert!(!notification_matrix_current(frame,6,9,egui::ViewportId::ROOT));
+    assert!(!notification_matrix_current(frame,8,9,egui::ViewportId::ROOT));
+    assert!(!notification_matrix_current(frame,7,10,egui::ViewportId::ROOT));
+    assert!(!notification_matrix_current(frame,7,9,egui::ViewportId::from_hash_of("other")));
+    assert!(!notification_matrix_current(None,7,9,egui::ViewportId::ROOT));
 }
 
 #[cfg(test)]

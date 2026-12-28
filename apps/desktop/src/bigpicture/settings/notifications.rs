@@ -559,6 +559,97 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
 }
 
 
+/// The same six provider-backed event triplets in their displayed matrix order.
+pub(super) const NOTIFICATION_PAIR_KEYS: [[&str; 3]; 6] = [
+    ["notif-achievements", "notif-achievements-sound", "notif-achievements-ingame"],
+    ["notif-downloads", "notif-downloads-sound", "notif-downloads-ingame"],
+    ["notif-screenshot", "notif-screenshot-sound", "notif-screenshot-ingame"],
+    ["notif-friend-ingame", "notif-friend-ingame-sound", "notif-friend-ingame-while-playing"],
+    ["notif-friend-online", "notif-friend-online-sound", "notif-friend-online-ingame"],
+    ["notif-chat-message-toast", "notif-chat-message-sound", "notif-chat-message-ingame"],
+];
+
+fn event_matrix_title(index: usize) -> &'static str {
+    match index {
+        0 => t!("Achievement unlocked"),
+        1 => t!("Download complete"),
+        2 => t!("Screenshot saved"),
+        3 => t!("Friend starts a game"),
+        4 => t!("Friend online"),
+        5 => t!("Direct chat message"),
+        _ => unreachable!("validated event matrix index"),
+    }
+}
+
+pub(super) struct NotificationMatrixCell {
+    pub(super) key: String,
+    pub(super) label: String,
+    pub(super) note: String,
+    pub(super) on: bool,
+    pub(super) enabled: bool,
+    pub(super) act: Act,
+}
+
+pub(super) enum NotificationLayoutRow {
+    Ordinary(Row),
+    Heading { label: String, columns: bool },
+    Pair { label: &'static str, popup: NotificationMatrixCell, sound: NotificationMatrixCell },
+}
+
+fn matrix_cell(row: Row) -> NotificationMatrixCell {
+    let Row::Toggle { key, label, note, on, enabled, act } = row
+        else { unreachable!("validated event matrix cell"); };
+    NotificationMatrixCell { key, label, note, on, enabled, act }
+}
+
+/// Convert only the complete, exact known provider row block. This is a move
+/// of the original one-shot actions and their actual readback/availability,
+/// not a copy or a new notification backend. Unrecognized or unsupported
+/// shapes retain every original row (including Info) in their original order.
+pub(super) fn notification_matrix_layout(rows: Vec<Row>, paired: bool) -> (Vec<NotificationLayoutRow>, bool) {
+    use NotificationLayoutRow::*;
+    let start = rows.iter().position(|row| matches!(row,
+        Row::Toggle { key, .. } if key == NOTIFICATION_PAIR_KEYS[0][0]))
+        .and_then(|i| i.checked_sub(1));
+    // Original source order client achievement/download/screenshot,
+    // friends direct chat/online/game-start. Display pairs in official
+    // friend game-start/online/direct order, retain supported local extensions.
+    let offsets = [1usize, 4, 7, 17, 14, 11];
+    let valid = paired && start.is_some_and(|start| {
+        rows.get(start..start + 20).is_some_and(|block| {
+            matches!(&block[0], Row::Info { label, .. } if label == t!("Client notifications"))
+                && matches!(&block[10], Row::Info { label, .. } if label == t!("Friends notifications"))
+                && offsets.iter().enumerate().all(|(event, &offset)| {
+                    NOTIFICATION_PAIR_KEYS[event].iter().enumerate().all(|(channel, key)|
+                        matches!(&block[offset + channel], Row::Toggle { key: actual, .. } if actual.as_str() == *key))
+                })
+        })
+    });
+    if !valid { return (rows.into_iter().map(Ordinary).collect(), false); }
+    let start = start.expect("validated source block");
+    let mut rows: Vec<Option<Row>> = rows.into_iter().map(Some).collect();
+    let mut output: Vec<_> = rows[..start].iter_mut().map(|r| Ordinary(r.take().unwrap())).collect();
+    let mut while_playing = Vec::new();
+    for (event, offset) in offsets.into_iter().enumerate() {
+        if event == 0 || event == 3 {
+            let heading = start + if event == 0 { 0 } else { 10 };
+            let Row::Info { label, .. } = rows[heading].take().unwrap() else { unreachable!() };
+            output.push(Heading { label, columns: true });
+        }
+        let popup = matrix_cell(rows[start + offset].take().unwrap());
+        let sound = matrix_cell(rows[start + offset + 1].take().unwrap());
+        output.push(Pair { label: event_matrix_title(event), popup, sound });
+        // While-playing is a third real condition, not a duplicate popup or
+        // sound column. Keep it as a dedicated group with its original action.
+        while_playing.push(Ordinary(rows[start + offset + 2].take().unwrap()));
+    }
+    output.push(Heading { label: t!("While playing").into(), columns: false });
+    output.extend(while_playing);
+    output.extend(rows[start + 20..].iter_mut().map(|r| Ordinary(r.take().unwrap())));
+    debug_assert!(rows.into_iter().all(|r| r.is_none()));
+    (output, true)
+}
+
 fn persisted_notif_choice<T: Copy + PartialEq + 'static, const N: usize>(
     key: &'static str,
     label: &str,
@@ -1279,6 +1370,70 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
 #[cfg(test)]
 mod notif_persist_tests {
     use super::*;
+
+    #[test]
+    fn w46_notification_matrix_moves_every_real_cell_once_without_rewriting_policy() {
+        fn cells(rows: &[Row]) -> std::collections::BTreeMap<String, (bool, bool, String)> {
+            rows.iter().filter_map(|row| match row {
+                Row::Toggle {key, on, enabled, note, ..} => Some((key.clone(), (*on,*enabled,note.clone()))),
+                _ => None,
+            }).collect()
+        }
+        for muted in [false,true] {
+            let mut policy = notif_rules::NotificationPolicy::default();
+            policy.play_popup_sounds = !muted;
+            assert!(policy.toggle_cell(EventCategory::FriendOnline, Channel::Popup));
+            let original = local_notification_event_rows(&policy);
+            let expected = cells(&original);
+            assert_eq!(expected.len(),18);
+            let (projected, paired) = notification_matrix_layout(original,true);
+            assert!(paired);
+            let mut found = std::collections::BTreeMap::new();
+            let mut pairs = Vec::new();
+            let mut conditions = Vec::new();
+            let mut headings = Vec::new();
+            for row in projected {
+                match row {
+                    NotificationLayoutRow::Heading {label,columns} => headings.push((label,columns)),
+                    NotificationLayoutRow::Pair { popup, sound, .. } => {
+                        pairs.push([popup.key.clone(),sound.key.clone()]);
+                        for cell in [popup,sound] {
+                            assert!(found.insert(cell.key,(cell.on,cell.enabled,cell.note)).is_none());
+                        }
+                    }
+                    NotificationLayoutRow::Ordinary(Row::Toggle { key,on,enabled,note,.. }) => {
+                        conditions.push(key.clone());
+                        assert!(found.insert(key,(on,enabled,note)).is_none());
+                    }
+                    _ => panic!("no synthetic rows"),
+                }
+            }
+            assert_eq!(found,expected);
+            assert_eq!(headings.iter().map(|x| x.1).collect::<Vec<_>>(),[true,true,false]);
+            for (event,keys) in NOTIFICATION_PAIR_KEYS.iter().enumerate() {
+                assert_eq!(pairs[event],[keys[0].to_owned(),keys[1].to_owned()]);
+                assert_eq!(conditions[event],keys[2]);
+            }
+            let (fallback, paired) = notification_matrix_layout(local_notification_event_rows(&policy),false);
+            assert!(!paired);
+            let old = fallback.into_iter().map(|row| match row {
+                NotificationLayoutRow::Ordinary(row) => row,
+                _ => panic!("narrow layout keeps original rows"),
+            }).collect::<Vec<_>>();
+            assert_eq!(cells(&old),expected);
+        }
+
+        let mut incomplete = local_notification_event_rows(&notif_rules::NotificationPolicy::default());
+        incomplete.remove(2); // missing sound must not mint an independent checkbox
+        let expected = cells(&incomplete);
+        let (fallback, paired) = notification_matrix_layout(incomplete,true);
+        assert!(!paired);
+        let original = fallback.into_iter().map(|row| match row {
+            NotificationLayoutRow::Ordinary(row) => row,
+            _ => panic!("unproven cell"),
+        }).collect::<Vec<_>>();
+        assert_eq!(cells(&original),expected);
+    }
 
     #[test]
     fn w45_shared_notification_row_never_reverses_a_newer_live_readback() {
