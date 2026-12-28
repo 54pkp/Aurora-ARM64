@@ -554,10 +554,11 @@ mod tests {
             "preset" { "id" "1" "name" "Two" }
         }"#).unwrap();
         let saved = doc.write();
-        let _ = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
             assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
         });
-        let _ = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
             let mut batch = vec![(Press::Rb, false), (Press::A, false), (Press::X, false)];
             assert!(capture(&mut bp, ui.ctx(), &mut batch, true));
             assert!(batch.is_empty());
@@ -569,6 +570,7 @@ mod tests {
             assert!(!is_open(&bp));
             assert_eq!(bp.focus.current, Some(opener_id(42)));
         });
+        out.textures_delta.clear();
         assert_eq!(doc.write(), saved);
     }
 

@@ -745,11 +745,12 @@ mod tests {
             running: false, soundtrack: false, options_available: false, friends_playing: 0,
         });
         let mut urls = std::array::from_fn(|_| String::new());
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for (url, card) in urls.iter_mut().zip(&cards) {
                 *url = gap15::hero_urls(ui, None, card.app_id).remove(0);
             }
         });
+        output.textures_delta.clear();
         (ctx, fixture, cards, urls)
     }
 
@@ -758,7 +759,7 @@ mod tests {
     ) -> (Option<String>, Vec<(egui::TextureId, u8)>) {
         let mut result = (None, Vec::new());
         let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
-        let _ = ctx.run_ui(egui::RawInput {
+        let mut output = ctx.run_ui(egui::RawInput {
             screen_rect: Some(rect), time: Some(at), ..Default::default()
         }, |ui| {
             ui.set_clip_rect(rect);
@@ -770,6 +771,7 @@ mod tests {
                 _ => None,
             }).collect();
         });
+        output.textures_delta.clear();
         result
     }
 
@@ -838,7 +840,8 @@ mod tests {
         assert_eq!(uri.as_deref(), Some(current.as_str()));
         assert_ne!(restored[0].0, grown);
 
-        let _ = ctx.run_ui(egui::RawInput { time: Some(13.0), ..Default::default() }, |_| {});
+        let mut output = ctx.run_ui(egui::RawInput { time: Some(13.0), ..Default::default() }, |_| {});
+        output.textures_delta.clear();
         assert!(ctx.data(|d| d.get_temp::<Scene>(key())).is_none(), "unmount releases the Home scene");
     }
 

@@ -496,20 +496,44 @@ mod w33_launcher_caret_tests {
         let mut state = OskState::default();
         state.sync_target(scope.field.target(), "abc");
         state.field_rect = Some(field);
-        state.opened_at = Some(0.0);
+        state.nav_sounds = false;
+        // A new target retires old presses. Render the actual keyboard through
+        // its opening/settled neutral frames so that its owner, not a private
+        // test assignment, retires the old-release fence. The launcher field
+        // remains disabled throughout every interaction below.
+        assert!(state.ignore_pointer_release);
+        for now in [1.0, 1.5, 2.0] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
+                },
+                |ui| {
+                    assert!(draw_overlay(&mut state, ui, &Theme::default(), 1.0, screen, now,
+                        "Done", OskInput::default()).is_empty());
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert!(!state.ignore_pointer_release, "neutral keyboard must retire the old-release fence");
+        assert!(!state.last_caps.is_empty(), "keyboard must have reached its real live layout");
+
+        let mut now = 2.0;
         let mut tick = |grant, events| {
+            now += 0.016;
             let mut result = None;
-            let _ = ctx.run_ui(
-                egui::RawInput { screen_rect: Some(screen), events, focused: true, ..Default::default() },
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), events, focused: true, time: Some(now), ..Default::default() },
                 |ui| {
                     ui.disable();
                     if grant {
                         set_launcher_caret_scope(ui.ctx(), Some(scope), screen, 1.0);
                     }
                     assert!(!ui.is_enabled());
-                    result = state.launcher_caret_release(ui, scope, "abc", field, 1.0, 1.0);
+                    assert!(ui.is_visible());
+                    result = state.launcher_caret_release(ui, scope, "abc", field, 1.0, now);
                 },
             );
+            output.textures_delta.clear();
             result
         };
         assert_eq!(tick(true, vec![]), None);
@@ -530,7 +554,7 @@ mod w33_launcher_caret_tests {
             compose(&mut state, OverlayAction::Char(ch), &mut actions);
         }
         assert!(actions.is_empty());
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             let text = "long synthetic launcher field repeated twice long synthetic launcher field e\u{301}XY";
             let end = text.chars().count();
             for scale in [1.0, 1.25, 1.42, 1.5] {
@@ -557,7 +581,7 @@ mod w33_launcher_caret_tests {
             assert!(!state.selected_all);
             assert_eq!(state.pinyin.preedit(), "ni");
             assert!(state.composing());
-        });
+        }).textures_delta.clear();
     }
 }
 
@@ -6779,7 +6803,7 @@ mod tests {
     #[test]
     fn w30_visible_suffix_requires_a_new_candidate_round() {
         use egui::{Event, Key, Modifiers};
-        let key=|repeat| Event::Key {key:Key::Space,physical_key:None,pressed:true,repeat,modifiers:Modifiers::NONE};
+        let key=|pressed, repeat| Event::Key {key:Key::Space,physical_key:None,pressed,repeat,modifiers:Modifiers::NONE};
         let ctx=egui::Context::default();
         let mut state=OskState::default();
         let mut text=String::new();
@@ -6794,10 +6818,17 @@ mod tests {
             out.textures_delta.clear();
             (handled.unwrap(),text.clone(),state.pinyin.preedit().to_owned())
         };
-        let initial=run(1.0,vec![key(false),Event::Text(" ".into()),key(true),Event::Text(" ".into()),
-            key(false),Event::Text(" ".into())]);
+        let initial=run(1.0,vec![key(true,false),Event::Text(" ".into()),key(true,true),Event::Text(" ".into()),
+            key(false,false),key(true,false),Event::Text(" ".into())]);
         assert!(initial.0 && initial.1=="你好" && initial.2=="youxi");
-        let fresh=run(1.016,vec![key(false),Event::Text(" ".into())]);
+        // egui derives repeat from keys_down, overriding a supplied false.
+        // A held Space must not choose the suffix in a later frame either.
+        let held=run(1.016,vec![key(true,true),Event::Text(" ".into())]);
+        assert!(!held.0 && held.1==initial.1 && held.2==initial.2);
+        let released=run(1.032,vec![key(false,false)]);
+        assert!(!released.0 && released.1==initial.1 && released.2==initial.2);
+        // Only this new physical down after a real release starts a new round.
+        let fresh=run(1.048,vec![key(true,false),Event::Text(" ".into())]);
         assert!(fresh.0 && fresh.1.starts_with("你好") && fresh.1!="你好" && fresh.2.len()<initial.2.len());
     }
 

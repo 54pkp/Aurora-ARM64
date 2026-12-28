@@ -5868,11 +5868,11 @@ mod power_tests {
         let _ = menu.input(presses, 2.0);
         let active = !std::mem::take(&mut menu.cancelled) && menu.closing.is_none();
         let mut picked = None;
-        let _ = ctx.run_ui(egui::RawInput {
+        ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen), events, ..Default::default()
         }, |ui| {
             picked = menu.draw_steam_main(ui, screen, scale, extent, 2.0, active, true, model, None, None, scope);
-        });
+        }).textures_delta.clear();
         picked
     }
 

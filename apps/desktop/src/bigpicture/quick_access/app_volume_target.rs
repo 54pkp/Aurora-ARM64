@@ -2031,7 +2031,7 @@ mod tests {
         let mut prior = None;
         for (i, clip) in [screen, screen, cropped].into_iter().enumerate() {
             let mut issued = None;
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0 + i as f64 * 0.016), ..Default::default() }, |ui| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0 + i as f64 * 0.016), ..Default::default() }, |ui| {
                 focus.begin(ui, None, false);
                 let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip,
                     span: Rangef::new(160.0, 620.0), y: 90.0, s: 1.0,
@@ -2040,6 +2040,7 @@ mod tests {
                     &gain_only[0], StreamBackend::ObservedPulseSinkInput, "Fixture", Some(gain.clone()), false, false);
                 rows.focus.end(&[id], id);
             });
+            output.textures_delta.clear();
             match i {
                 0 => assert!(issued.is_none()),
                 1 => {

@@ -1847,7 +1847,7 @@ mod tests {
             (1.04, vec![egui::Event::PointerMoved(point), pointer(true)], None),
             (1.09, vec![pointer(false)], Some(ControllerOverviewAction::ViewLayout)),
         ] {
-            let _ = ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(view), time: Some(time), events, ..Default::default()
             }, |ui| {
                 ui.set_clip_rect(view);
@@ -1859,13 +1859,14 @@ mod tests {
                 assert_eq!(action, want);
                 height = h;
             });
+            out.textures_delta.clear();
         }
 
         // A partially clipped draw still returns the real visible target, but
         // neither it nor an A edge authorizes the higher-level View action.
         let top = view.bottom() - layout.inspect.bottom() + 1.0;
         let partial = overview_layout(view, top, scale).inspect;
-        let _ = ctx.run_ui(egui::RawInput {
+        let mut out = ctx.run_ui(egui::RawInput {
             screen_rect: Some(view), time: Some(1.14), ..Default::default()
         }, |ui| {
             ui.set_clip_rect(view);
@@ -1878,17 +1879,19 @@ mod tests {
             assert!(rect.is_positive() && rect.height() < partial.height());
             assert_eq!(action, None);
         });
+        out.textures_delta.clear();
 
         assert!(height > view.height());
         let scroll = layout.top_h.min(height - view.height());
         let detail_top = view.top() - scroll;
-        let out = ctx.run_ui(egui::RawInput {
+        let mut out = ctx.run_ui(egui::RawInput {
             screen_rect: Some(view), time: Some(1.19), ..Default::default()
         }, |ui| {
             ui.set_clip_rect(view);
             focus.begin(ui, None, false);
             draw_controller_overview_mode(ui, &mut focus, view, detail_top, scale, &model, mode);
         });
+        out.textures_delta.clear();
         let (clip, wrapped) = out.shapes.iter().find_map(|shape| {
             if let egui::Shape::Text(text) = &shape.shape
                 && text.galley.text().trim_end() == long.trim_end()

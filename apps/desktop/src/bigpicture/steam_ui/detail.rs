@@ -4490,7 +4490,7 @@ fn detail_note_short_view_keeps_unclipped_reading_height() {
     let context = egui::Context::default();
     let short = Rect::from_min_size(pos2(0.0, 0.0), vec2(190.0, 72.0));
     let synthetic = "Synthetic line for scroll geometry.\n".repeat(90);
-    let _ = context.run_ui(egui::RawInput {
+    let mut out = context.run_ui(egui::RawInput {
         screen_rect: Some(short), ..Default::default()
     }, |ui| {
         let height = detail_note_body(ui, short, short.left(), short.top(), short.width(), 1.0, &synthetic);
@@ -4530,6 +4530,7 @@ fn detail_note_short_view_keeps_unclipped_reading_height() {
         assert!(sc.target <= content_top);
         assert!(content_top + row.height() <= sc.target + short.height());
     });
+    out.textures_delta.clear();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5110,10 +5111,11 @@ mod tests {
         bp.focus.current = Some(focus);
         let tick = |bp: &mut BigPicture, intent, rect, press| {
             let mut accepted = false;
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, press);
                 accepted = detail_nav_row(bp, ui, intent, rect, view, true).1;
             });
+            out.textures_delta.clear();
             accepted
         };
         assert!(!tick(&mut bp, intent, row, false));
@@ -5256,7 +5258,7 @@ mod tests {
             assert!(d.finish_edit());
             bp.detail_status=Some(d);
             let mut height=0.0;
-            let _=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
                 bp.focus.begin(ui,None,false);
                 (height,_)=draw_status_composer(&mut bp,ui,
                     Rect::from_min_size(pos2(16.0,20.0),vec2(480.0,1.0)),
@@ -5266,6 +5268,7 @@ mod tests {
                 assert!(bp.focus.exists(Id::unique(("status-discard",None::<AppId>))));
                 assert!(bp.status_intent.is_none());
             });
+            out.textures_delta.clear();
             assert!(height>300.0 && bp.detail_status.as_ref().unwrap().submission_len()==1000);
         }
     }

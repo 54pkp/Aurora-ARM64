@@ -8945,7 +8945,7 @@ fn w31_qam_replay_help_wraps_native_en_zh_at_all_scales_and_never_takes_focus_or
                 let mut focus = Focus::default();
                 let other = qa_id("w31-neighbor");
                 focus.current = Some(other);
-                let _ = ctx.run_ui(egui::RawInput {focused:true,screen_rect:Some(bounds),..Default::default()}, |root| {
+                let mut output = ctx.run_ui(egui::RawInput {focused:true,screen_rect:Some(bounds),..Default::default()}, |root| {
                     let child = clipped_child(root,bounds,bounds);
                     focus.begin(&child,None,true);
                     let mut rows = DrawerRows {ui:&child,theme:&theme,focus:&mut focus,clip:bounds,
@@ -8963,6 +8963,7 @@ fn w31_qam_replay_help_wraps_native_en_zh_at_all_scales_and_never_takes_focus_or
                     let _ = rows.focus.end(&[other],other);
                     assert_eq!(rows.focus.current,Some(other));
                 });
+                output.textures_delta.clear();
             }
         });
     }

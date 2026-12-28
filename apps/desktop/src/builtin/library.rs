@@ -1527,7 +1527,7 @@ mod w32_library_stop_tests {
                 });
             }
             let mut observed = (false, false, None);
-            let _ = ctx.run_ui(egui::RawInput {
+            let mut output = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 200.0))),
                 focused: true, time: Some(time), events, ..Default::default()
             }, |ui| {
@@ -1542,6 +1542,7 @@ mod w32_library_stop_tests {
                 }
                 observed = (clicked, double_clicked, result);
             });
+            output.textures_delta.clear();
             observed
         };
         assert_eq!(frame(101, None), (false, false, None));

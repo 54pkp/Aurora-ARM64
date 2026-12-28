@@ -754,12 +754,12 @@ mod tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 850.0));
         let mut focus = Focus::default();
         focus.current = Some(visit().group_button(true));
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.begin(ui, None, true);
             let (_, intent) = draw_selected(ui, &mut focus, 10.0, 0.0, 880.0, 1.0, visit(), &snapshot,
                 &BindingChoice::Auto, ViewSelection::default(), false, true);
             assert_eq!(intent, Some(ViewLayoutIntent::SelectGroup(1, true)));
-        });
+        }).textures_delta.clear();
         assert_eq!(snapshot, before);
     }
 

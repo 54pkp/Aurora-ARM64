@@ -1041,11 +1041,11 @@ mod tests {
         let model = sample_idle_model(MainMenuRoute::Home);
         let home = main_menu_item_id("home");
         focus.current = Some(home);
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
             focus.begin_drawer(ui, None, false, |_| false, true);
             assert_eq!(draw(&mut focus, &mut scroll, &mut selection, MainMenuScope::default(),
                 ui, drawer, 1.5, 1.0, 0.0, false, true, false, false, &model, grid).0, None);
-        });
+        }).textures_delta.clear();
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
             focus.begin_drawer(ui, None, true, |_| false, true);
             let (target, _) = draw(&mut focus, &mut scroll, &mut selection, MainMenuScope::default(),
