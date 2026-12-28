@@ -10,6 +10,68 @@ pub enum Block {
     Image(String),
     /// A YouTube video id.
     Video(String),
+    /// Rich article text retains explicit, paired link targets separately
+    /// from their visible captions. Plain blocks keep their existing shape.
+    Linked { kind: ArticleTextKind, runs: Vec<ArticleRun> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArticleTextKind { Heading, Paragraph, Bullet }
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ArticleLink(String);
+
+impl ArticleLink {
+    /// Never infer an address from the caption, fill a template, or repair an
+    /// ambiguous address. This is data only; it does not authorize navigation.
+    pub fn from_explicit(raw: &str) -> Option<Self> {
+        if raw.is_empty() || raw.trim() != raw || raw.contains('\\')
+            || raw.chars().any(|c| c.is_whitespace() || c.is_control()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+        {
+            return None;
+        }
+        let safe = valid_http_url(raw)?;
+        let url = reqwest::Url::parse(&safe).ok()?;
+        let authority = raw.split_once("://")?.1.split(['/', '?', '#']).next()?;
+        if authority.contains('@') || !url.username().is_empty() || url.password().is_some() {
+            return None;
+        }
+        Some(Self(safe))
+    }
+
+    pub fn as_str(&self) -> &str { &self.0 }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArticleRun {
+    pub text: String,
+    pub bold: bool,
+    pub link: Option<ArticleLink>,
+}
+
+pub(crate) fn push_article_run(runs: &mut Vec<ArticleRun>, text: String, bold: bool, link: Option<&ArticleLink>) {
+    if text.is_empty() { return; }
+    if let Some(prev) = runs.last_mut().filter(|r| r.bold == bold && r.link.as_ref() == link) {
+        prev.text.push(' ');
+        prev.text.push_str(&text);
+    } else {
+        runs.push(ArticleRun { text, bold, link: link.cloned() });
+    }
+}
+
+pub(crate) fn flush_article_runs(blocks: &mut Vec<Block>, runs: &mut Vec<ArticleRun>, kind: ArticleTextKind) {
+    if runs.is_empty() { return; }
+    let runs = std::mem::take(runs);
+    if runs.iter().any(|r| r.link.is_some()) {
+        blocks.push(Block::Linked { kind, runs });
+    } else {
+        blocks.push(match kind {
+            ArticleTextKind::Heading => Block::Heading(runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" ")),
+            ArticleTextKind::Paragraph => Block::Paragraph(runs.into_iter().map(|r| (r.text, r.bold)).collect()),
+            ArticleTextKind::Bullet => Block::Bullet(runs.into_iter().map(|r| (r.text, r.bold)).collect()),
+        });
+    }
 }
 
 /// Plain text with tags removed and entities decoded.
@@ -278,6 +340,19 @@ pub fn parse(html: &str) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w41_article_link_target_never_repairs_or_infers_unsafe_address() {
+        let explicit = "https://example.invalid/路径?q=1#tail";
+        assert_eq!(ArticleLink::from_explicit(explicit).unwrap().as_str(), explicit);
+        for raw in ["", "example.invalid", "//example.invalid", "javascript:alert(1)",
+            "file:///fixture", " https://example.invalid", "https://example.invalid/a b",
+            "https://user:secret@example.invalid", "https://@example.invalid",
+            "https://example.invalid/\\path", "https://example.invalid/\nnext",
+            "https://example.invalid/\u{202e}hidden", "https://"] {
+            assert!(ArticleLink::from_explicit(raw).is_none(), "{raw}");
+        }
+    }
 
     #[test]
     fn parses_store_html() {

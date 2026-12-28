@@ -303,6 +303,8 @@
         description: Option<std::sync::Arc<egui::Galley>>,
         status: Option<std::sync::Arc<egui::Galley>>,
         stacked_date: Option<std::sync::Arc<egui::Galley>>,
+        left_pad: f32,
+        right_pad: f32,
         height: f32,
     }
     fn beta_row_text(p: &egui::Painter, branch: &model::Branch, status: Option<&str>,
@@ -311,7 +313,10 @@
         let date = (wide && branch.updated != 0).then(|| ui::date(branch.updated));
         let stacked = date.as_ref().is_some_and(|date| width < 260.0*s
             || paint::text_width(p,date,w::font(SpTypography::FIELD_DESC*s)) > width*0.26);
-        let text_w = (width * if wide && !stacked { 0.71 } else { 1.0 } - 48.0*s).max(1.0);
+        let left_pad = (40.0*s).min(width*0.22);
+        let right_pad = (9.0*s).min(width*0.08);
+        let split_date = date.is_some() && !stacked;
+        let text_w = WideBody { top: 0.0, unit: s }.beta_text_width(width,left_pad,right_pad,split_date);
         let layout = |value: &str, font, ink| {
             let mut job=egui::text::LayoutJob::simple(value.to_owned(),font,ink,text_w);
             job.wrap.break_anywhere=true;
@@ -326,7 +331,7 @@
         let height = (name.size().y + description.as_ref().map_or(0.0, |g|g.size().y + 3.0*s)
             + status.as_ref().map_or(0.0, |g|g.size().y + 3.0*s)
             + stacked_date.as_ref().map_or(0.0,|g|g.size().y+3.0*s)+12.0*s).max(minimum);
-        BetaRowText {name,description,status,stacked_date,height}
+        BetaRowText {name,description,status,stacked_date,left_pad,right_pad,height}
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -346,7 +351,7 @@
         let fill=if focused {SpPalette::SETTINGS_FOCUS_END}
             else if wide && index%2==0 {Color32::from_rgb(44,48,58)}else{SpPalette::GREYNEUTRAL_6};
         p.rect_filled(rect,CornerRadius::ZERO,fill);
-        let dot=pos2(rect.left()+19.0*s,target.center().y);
+        let dot=pos2(rect.left()+text.left_pad*0.47,target.center().y);
         if selected {
             p.rect_filled(Rect::from_min_size(rect.min,vec2(2.0*s,rect.height())),CornerRadius::ZERO,SpPalette::BLUE_8);
             p.circle_filled(dot,6.5*s,SpPalette::BLUE_8);
@@ -354,7 +359,7 @@
             p.circle_filled(dot,3.4*s,SpPalette::BLUE_8);
         }else{p.circle_stroke(dot,5.5*s,Stroke::new((1.5*s).max(1.0),SpPalette::FIELD_LABEL));}
         if focused{p.rect_stroke(target,CornerRadius::ZERO,Stroke::new(1.5*s,SpPalette::FOCUS_BG),egui::StrokeKind::Inside);}
-        let x=rect.left()+40.0*s;
+        let x=rect.left()+text.left_pad;
         let mut y=rect.top()+6.0*s;
         p.galley(pos2(x,y),text.name.clone(),SpPalette::HIGH_EMPHASIS);
         y+=text.name.size().y;
@@ -362,7 +367,7 @@
         if let Some(g)=text.description.as_ref(){y+=3.0*s;p.galley(pos2(x,y),g.clone(),SpPalette::GREYNEUTRAL_12);y+=g.size().y;}
         if let Some(g)=text.stacked_date.as_ref(){y+=3.0*s;p.galley(pos2(x,y),g.clone(),SpPalette::GREYNEUTRAL_12);}
         else if wide && branch.updated!=0{
-            paint::line(&p,pos2(rect.right()-9.0*s,target.center().y),Align2::RIGHT_CENTER,&ui::date(branch.updated),
+            paint::line(&p,pos2(rect.right()-text.right_pad,target.center().y),Align2::RIGHT_CENTER,&ui::date(branch.updated),
                 w::font(SpTypography::FIELD_DESC*s),SpPalette::GREYNEUTRAL_12,rect.width()*0.26);
         }
         activated

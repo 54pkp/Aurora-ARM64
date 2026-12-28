@@ -125,7 +125,7 @@ pub(super) fn observe_after_apply(state: &State, event: &Event) {
 }
 
 pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
-    let bound = crate::offline_ui::cloud_view();
+    let bound = OVERVIEW.with_borrow(|slot| slot.as_ref().map(|(visit, _)| visit.clone()));
     let cloud_policy_view = bound.clone();
     let screenshots_policy_view = bound.clone();
     let gallery_view = bound.clone();
@@ -282,7 +282,7 @@ fn cloud_page_current(bp: &super::super::BigPicture, f: &Frame<'_>, ctx: &egui::
 }
 
 fn local_cloud_control(bp: &super::super::BigPicture, f: &Frame<'_>, ctx: &egui::Context,
-    view: Option<&CloudRuntimeView>) -> bool {
+    view: Option<&Visit>) -> bool {
     cloud_page_current(bp, f, ctx) && match view {
         Some(view) => current_policy_view(view, f),
         // The two device preferences remain real even without a Steam
@@ -374,7 +374,8 @@ fn check_exact_copy(visit: &Visit, f: &mut Frame<'_>, ctx: &egui::Context,
         .filter(client::CloudReportSource::still_current) else { unavailable(f); return; };
     let mark = egui::Id::new(("settings-cloud-check-attempt", id));
     let previous = ctx.data(|d| d.get_temp::<CheckAttempt>(mark));
-    if let Some(previous) = previous.filter(|p| Arc::ptr_eq(&p.visit.connection, &visit.connection) && p.source == source) {
+    if let Some(previous) = previous.filter(|p| Arc::ptr_eq(&p.visit.connection, &visit.connection)
+        && p.visit.view.same_login(&visit.view) && p.source == source) {
         match prior_check(f.app.state.cloud_check_rejected(&previous.source, previous.request),
             f.app.state.cloud_read_for_request(&previous.source, previous.request).is_some()) {
             PriorCheck::Rejected => {
@@ -448,7 +449,7 @@ fn game_action(visit: &Visit, id: AppId, action: GameAction) -> Act {
                 bp.cloud_conflict.open_manual(f.app.state.steam_id, id, dir, r, drive, ctx.cumulative_frame_nr());
                 ctx.request_repaint();
             }
-            _ => unavailable(f),
+            GameAction::Browse => {},
         }
     })
 }

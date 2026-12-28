@@ -3,7 +3,7 @@
 //! Pure, serializable notification policy and per-category toast/sound rules
 //! persisted by `Settings -> Notifications`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -136,12 +136,12 @@ impl PresentationChannel {
     pub(crate) const fn supported(self, category: NotificationCategory) -> bool {
         use NotificationCategory::*;
         match self {
-            Self::Popup | Self::WhilePlaying => matches!(
-                category, ChatMessage | AchievementUnlocked | DownloadComplete | ScreenshotSaved
+            // All three cells are backed by the app's actual local dispatch.
+            // Other Steam inbox kinds are not aliases for a friend or chat event.
+            Self::Popup | Self::Sound | Self::WhilePlaying => matches!(
+                category, FriendOnline | FriendInGame | ChatMessage | AchievementUnlocked
+                    | DownloadComplete | ScreenshotSaved
             ),
-            // Only local event sources which have an identified dispatch path.
-            // Other Steam inbox kinds are not aliases for a message or an unlock.
-            Self::Sound => matches!(category, ChatMessage | AchievementUnlocked | DownloadComplete | ScreenshotSaved),
         }
     }
 
@@ -159,6 +159,156 @@ impl PresentationChannel {
             Self::Sound => rule.play_sound = value,
             Self::WhilePlaying => rule.show_in_game = value,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FriendPresenceKind {
+    Online,
+    InGame(model::AppId),
+}
+
+impl FriendPresenceKind {
+    #[cfg(test)]
+    pub(crate) const fn category(self) -> NotificationCategory {
+        match self {
+            Self::Online => NotificationCategory::FriendOnline,
+            Self::InGame(_) => NotificationCategory::FriendInGame,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FriendPresenceScope {
+    owner: model::SteamId,
+    login_epoch: u64,
+}
+
+impl FriendPresenceScope {
+    fn current(state: &client::State) -> Option<Self> {
+        (state.phase == client::state::Phase::LoggedIn && state.online()
+            && state.steam_id != 0 && state.launch_epoch != 0 && state.account != "demo")
+            .then_some(Self { owner: state.steam_id, login_epoch: state.launch_epoch })
+    }
+
+    fn accepts_friend(self, state: &client::State, friend: model::SteamId) -> bool {
+        friend != 0 && friend != self.owner
+            && state.friends.get(&friend) == Some(&model::Relationship::Friend)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FriendPresenceNotice {
+    scope: FriendPresenceScope,
+    pub(crate) friend: model::SteamId,
+    pub(crate) kind: FriendPresenceKind,
+}
+
+#[derive(Clone, Copy)]
+struct FriendPresenceSample {
+    visible_online: bool,
+    app_id: Option<model::AppId>,
+    unresolved_game: bool,
+    last_logoff: Option<u64>,
+}
+
+#[derive(Default)]
+pub(crate) struct FriendPresenceFeed {
+    scope: Option<FriendPresenceScope>,
+    roster_observed: bool,
+    seen: BTreeMap<model::SteamId, FriendPresenceSample>,
+}
+
+impl FriendPresenceFeed {
+    /// Called after the app has accepted and applied this FIFO event. Only
+    /// Persona changes following a current roster can create notices. Cached
+    /// State personas, initial observations, and policy unmute never replay.
+    pub(crate) fn observe(
+        &mut self, state: &client::State, event: &client::Event, session_permits: bool,
+    ) -> Vec<FriendPresenceNotice> {
+        use client::Event;
+        use model::PersonaState::{Invisible, Offline};
+
+        let scope = session_permits.then(|| FriendPresenceScope::current(state)).flatten();
+        let boundary = matches!(event, Event::Connecting | Event::LoggedIn { .. }
+            | Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_)
+            | Event::ConnectionError { .. })
+            || matches!(event, Event::Link(link) if *link != client::Link::Online);
+        if boundary || self.scope != scope {
+            self.seen.clear();
+            self.roster_observed = false;
+            self.scope = scope;
+        }
+        let Some(scope) = scope.filter(|_| !boundary) else { return Vec::new(); };
+        if matches!(event, Event::Friends(_)) {
+            // This is the accepted roster for the current transport, not
+            // the cache populated by an earlier login of the same account.
+            self.roster_observed = true;
+            self.seen.retain(|&friend, _| scope.accepts_friend(state, friend));
+            return Vec::new();
+        }
+        let Event::Personas(batch) = event else { return Vec::new(); };
+        if !self.roster_observed { return Vec::new(); }
+
+        // State applies the last row per identity. Compare only that final
+        // accepted row so duplicate or contradictory rows in one packet
+        // cannot produce several visible edges for one category.
+        let ids: BTreeSet<_> = batch.iter().map(|p| p.steam_id).collect();
+        let mut notices = Vec::new();
+        for friend in ids {
+            if !scope.accepts_friend(state, friend) { continue; }
+            let Some(persona) = state.personas.get(&friend) else { continue; };
+
+            let before = self.seen.get(&friend).copied();
+            let last_logoff = persona.last_logoff.filter(|&n| n != 0);
+            // PersonaState::Offline is also the wire projection's default
+            // when a group roster or lookup does not supply presence. A
+            // positive logoff is needed to arm an offline-to-online edge;
+            // an old logoff on a named partial row cannot unseat a live one.
+            if persona.state == Offline
+                && (last_logoff.is_none() || before.is_some_and(|sample|
+                    sample.visible_online && last_logoff <= sample.last_logoff))
+            { continue; }
+            if let Some((next, old)) = last_logoff.zip(before.and_then(|sample| sample.last_logoff))
+                && next < old { continue; }
+
+            let visible_online = !matches!(persona.state, Offline | Invisible);
+            let confirmed_app = persona.game_app_id.filter(|&app| app != 0);
+            let unresolved_game = visible_online && confirmed_app.is_none()
+                && (persona.game_app_id.is_some()
+                    || persona.game_name.as_deref().is_some_and(|name| !name.trim().is_empty()));
+            let app_id = if !visible_online {
+                None
+            } else if unresolved_game {
+                before.and_then(|sample| sample.app_id)
+            } else {
+                confirmed_app
+            };
+            let after = FriendPresenceSample {
+                visible_online, app_id, unresolved_game,
+                last_logoff: last_logoff.or(before.and_then(|sample| sample.last_logoff)),
+            };
+            self.seen.insert(friend, after);
+            let Some(before) = before else { continue; }; // first known snapshot is silent
+
+            if !before.visible_online && after.visible_online {
+                notices.push(FriendPresenceNotice { scope, friend, kind: FriendPresenceKind::Online });
+            }
+            // Do not report a disappearing game, an unresolved title being
+            // enriched, a rename, or a game ID from an offline/hidden row.
+            if !before.unresolved_game && !after.unresolved_game
+                && let Some(app) = after.app_id && Some(app) != before.app_id
+            {
+                notices.push(FriendPresenceNotice { scope, friend, kind: FriendPresenceKind::InGame(app) });
+            }
+        }
+        notices
+    }
+
+    pub(crate) fn keeps_visible(&self, state: &client::State, notice: FriendPresenceNotice) -> bool {
+        self.roster_observed && self.scope == Some(notice.scope)
+            && FriendPresenceScope::current(state) == Some(notice.scope)
+            && notice.scope.accepts_friend(state, notice.friend)
     }
 }
 
@@ -641,9 +791,147 @@ mod tests {
         assert_eq!(visible, saved);
         assert!(receipt.is_some());
         assert!(visible.allows_sound(ScreenshotSaved, true));
-        for category in [FriendOnline, FriendInGame] {
+        for category in [GameInvite, LowBattery, SystemUpdate] {
             assert!(PresentationChannel::ALL.into_iter().all(|c| visible.cell_value(category, c).is_none()));
         }
+    }
+
+    fn w41_apply_presence(
+        feed: &mut FriendPresenceFeed, state: &mut client::State, event: client::Event,
+    ) -> Vec<FriendPresenceNotice> {
+        state.apply(&event);
+        feed.observe(state, &event, true)
+    }
+
+    fn w41_log_in(feed: &mut FriendPresenceFeed, state: &mut client::State, owner: u64, epoch: u64) {
+        use client::Event;
+        for e in [
+            Event::LoggedIn { steam_id: owner, account: "synthetic".into() },
+            Event::LaunchEpoch { owner, epoch },
+            Event::Link(client::Link::Online),
+        ] {
+            assert!(w41_apply_presence(feed, state, e).is_empty());
+        }
+    }
+
+    fn w41_persona(id: u64, state: model::PersonaState, game_app_id: Option<u32>) -> model::Persona {
+        model::Persona {
+            steam_id: id, name: "Fixture".into(), state, game_app_id,
+            last_logoff: (state == model::PersonaState::Offline).then_some(50), ..Default::default()
+        }
+    }
+
+    #[test]
+    fn w41_initial_roster_personas_and_replay_never_notify() {
+        use client::Event;
+        use model::{PersonaState::{Offline, Online}, Relationship};
+        let mut state = client::State::default();
+        let mut feed = FriendPresenceFeed::default();
+        w41_log_in(&mut feed, &mut state, 7, 1);
+        let mut send = |event| w41_apply_presence(&mut feed, &mut state, event);
+        assert!(send(Event::Personas(vec![w41_persona(9, Online, Some(10))])).is_empty());
+        assert!(send(Event::Friends(vec![
+            (7, Relationship::Friend), (8, Relationship::RequestRecipient),
+            (9, Relationship::Friend), (10, Relationship::Friend),
+        ])).is_empty());
+        assert!(send(Event::Personas(vec![
+            w41_persona(7, Offline, None), w41_persona(8, Offline, None),
+            w41_persona(9, Online, Some(10)), w41_persona(10, Offline, None),
+        ])).is_empty());
+        let packet = Event::Personas(vec![
+            w41_persona(7, Online, None), w41_persona(8, Online, None),
+            w41_persona(9, Online, Some(10)), w41_persona(10, Online, None),
+            w41_persona(10, Online, None),
+        ]);
+        let edges = send(packet.clone());
+        assert_eq!(edges.len(), 1);
+        assert_eq!((edges[0].friend, edges[0].kind), (10, FriendPresenceKind::Online));
+        assert!(send(packet).is_empty());
+    }
+
+    #[test]
+    fn w41_only_confirmed_game_edges_and_no_replay_after_placeholder_or_name_update() {
+        use client::Event;
+        use model::{PersonaState::{Invisible, Online}, Relationship};
+        let mut state = client::State::default();
+        let mut feed = FriendPresenceFeed::default();
+        w41_log_in(&mut feed, &mut state, 7, 1);
+        let mut send = |event| w41_apply_presence(&mut feed, &mut state, event);
+        assert!(send(Event::Friends(vec![(9, Relationship::Friend)])).is_empty());
+        let mut a = w41_persona(9, Online, Some(10));
+        assert!(send(Event::Personas(vec![a.clone()])).is_empty());
+        assert!(send(Event::Personas(vec![model::Persona { steam_id: 9, ..Default::default() }])).is_empty());
+        a.game_name = Some("Different display name".into());
+        assert!(send(Event::Personas(vec![a.clone()])).is_empty());
+        a.game_app_id = Some(11);
+        let edges = send(Event::Personas(vec![a.clone()]));
+        assert_eq!(edges.iter().map(|n| n.kind).collect::<Vec<_>>(), [FriendPresenceKind::InGame(11)]);
+        assert!(send(Event::Personas(vec![a.clone()])).is_empty());
+        a.game_app_id = None;
+        assert!(send(Event::Personas(vec![a.clone()])).is_empty()); // title alone is unknown
+        a.game_app_id = Some(12);
+        assert!(send(Event::Personas(vec![a.clone()])).is_empty()); // ID enrichment of an unknown title
+        assert!(send(Event::Personas(vec![w41_persona(9, Online, None)])).is_empty()); // game disappearance
+        assert!(send(Event::Personas(vec![w41_persona(9, Invisible, Some(13))])).is_empty());
+    }
+
+    #[test]
+    fn w41_reconnect_or_new_owner_retires_old_notification_and_reseeds_friends() {
+        use client::Event;
+        use model::{PersonaState::{Offline, Online}, Relationship};
+        let mut state = client::State::default();
+        let mut feed = FriendPresenceFeed::default();
+        w41_log_in(&mut feed, &mut state, 7, 1);
+        let roster = || Event::Friends(vec![(9, Relationship::Friend)]);
+        let p = |status| Event::Personas(vec![w41_persona(9, status, None)]);
+        w41_apply_presence(&mut feed, &mut state, roster());
+        w41_apply_presence(&mut feed, &mut state, p(Offline));
+        let notice = w41_apply_presence(&mut feed, &mut state, p(Online))[0];
+        assert!(feed.keeps_visible(&state, notice));
+        w41_apply_presence(&mut feed, &mut state, Event::Friends(vec![(9, Relationship::Blocked)]));
+        assert!(!feed.keeps_visible(&state, notice));
+        assert!(w41_apply_presence(&mut feed, &mut state, p(Online)).is_empty());
+        w41_apply_presence(&mut feed, &mut state, roster());
+        assert!(w41_apply_presence(&mut feed, &mut state, p(Online)).is_empty());
+        for (owner, epoch) in [(7, 2), (8, 3)] {
+            w41_apply_presence(&mut feed, &mut state, Event::Link(client::Link::Offline));
+            assert!(!feed.keeps_visible(&state, notice));
+            w41_log_in(&mut feed, &mut state, owner, epoch);
+            assert!(w41_apply_presence(&mut feed, &mut state, p(Offline)).is_empty()); // before fresh roster
+            w41_apply_presence(&mut feed, &mut state, roster());
+            assert!(w41_apply_presence(&mut feed, &mut state, p(Online)).is_empty()); // initial snapshot
+            assert!(!feed.keeps_visible(&state, notice));
+        }
+    }
+
+#[test]
+    fn w41_named_partial_and_old_logoff_do_not_create_false_online_edges() {
+        use client::Event;
+        use model::{PersonaState::{Offline, Online}, Relationship};
+        let mut state = client::State::default();
+        let mut feed = FriendPresenceFeed::default();
+        w41_log_in(&mut feed, &mut state, 7, 1);
+        let mut send = |event| w41_apply_presence(&mut feed, &mut state, event);
+        assert!(send(Event::Friends(vec![(9, Relationship::Friend)])).is_empty());
+
+        let mut live = w41_persona(9, Online, None);
+        live.last_logoff = Some(45);
+        let mut named_partial = w41_persona(9, Offline, None);
+        named_partial.last_logoff = None;
+        assert!(send(Event::Personas(vec![named_partial.clone()])).is_empty());
+        assert!(send(Event::Personas(vec![live.clone()])).is_empty()); // first real online snapshot
+        assert!(send(Event::Personas(vec![named_partial])).is_empty());
+        assert!(send(Event::Personas(vec![live.clone()])).is_empty());
+
+        let mut older = w41_persona(9, Offline, None);
+        older.last_logoff = Some(45);
+        assert!(send(Event::Personas(vec![older.clone()])).is_empty());
+        assert!(send(Event::Personas(vec![live.clone()])).is_empty());
+        older.last_logoff = Some(60);
+        assert!(send(Event::Personas(vec![older])).is_empty());
+        live.last_logoff = Some(60);
+        let edges = send(Event::Personas(vec![live]));
+        assert_eq!(edges.iter().map(|n| n.kind).collect::<Vec<_>>(), [FriendPresenceKind::Online]);
     }
 
     fn fixture_observation(path: &Path) -> PolicyObservation {

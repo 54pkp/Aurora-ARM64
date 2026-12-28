@@ -112,7 +112,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         });
     }
     let view = resolve_achievement_view(io.state, app);
-    if !matches!(&view, AchievementView::Loaded(_)) {
+    if running.is_some() || refresh || comparison_changed || !matches!(&view, AchievementView::Loaded(_)) {
         ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
     }
     let mine = match view {
@@ -704,7 +704,7 @@ fn row(
     clip.galley(egui::pos2(x, r.top() + 31.0), desc_g, t.text_faint);
     // Unknown or masked rarity supplies neither a bar nor a fabricated
     // rarity number. Masked rows never reveal the rarity via sort order.
-    if !secret && layout.text_w > 0.0 {
+    if !is_hidden_for_viewer(a, other) && layout.text_w > 0.0 {
         let percent = visible_rarity(a, other);
         let label_x = if let Some(percent) = percent.filter(|_| layout.bar_w > 0.0) {
             let bar = Rect::from_min_size(egui::pos2(x, r.bottom() - 12.0), vec2(layout.bar_w, 4.0));

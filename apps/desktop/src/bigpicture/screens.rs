@@ -4232,6 +4232,10 @@ struct NewsVideoFrame {
     visible: Vec<(Id, Rect)>,
     notice: Option<(Id, &'static str)>,
     issued: bool,
+    // Separate from video notice; never carry a review to another visit.
+    link_review: Option<(Id, store::html::ArticleLink)>,
+    review_seen: bool,
+    link_actions: Vec<Id>,
 }
 
 impl NewsVideoFrame {
@@ -4388,7 +4392,8 @@ mod w26_news_sources {
     use std::cell::Cell;
 
     fn frame(visit: Id, frame: u64) -> NewsVideoFrame {
-        NewsVideoFrame { visit, frame, visible: Vec::new(), notice: None, issued: false }
+        NewsVideoFrame { visit, frame, visible: Vec::new(), notice: None, issued: false,
+            link_review: None, review_seen: false, link_actions: Vec::new() }
     }
 
     #[test]
@@ -4539,6 +4544,123 @@ fn news_reading_galley(p: &egui::Painter, at: egui::Pos2, job: egui::text::Layou
     rect
 }
 
+/// Paint explicit linked text in its original paragraph and register only
+/// fully visible line segments as source/visit-bound actions. A first press
+/// reviews the literal target; a distinct later press may open or copy it.
+#[allow(clippy::too_many_arguments)]
+fn news_linked_paragraph(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, at: egui::Pos2, width: f32,
+    kind: store::html::ArticleTextKind, runs: &[store::html::ArticleRun], ordinal: usize,
+    focused_reader: bool, previous: Option<&NewsVideoFrame>, current: &mut NewsVideoFrame,
+) -> f32 {
+    use crate::builtin::store::{article_link_job, article_link_rects, article_review_url};
+    let s = f.s;
+    let (job, spans) = article_link_job(kind, runs, width, 21.0 * s, 27.0 * s, f.t.text_dim, f.t.accent);
+    let galley = ui.painter().layout_job(job);
+    let bottom = at.y + galley.size().y;
+    ui.painter().galley(at, galley.clone(), f.t.text_dim);
+    let clip = ui.clip_rect().intersect(f.view);
+    let ready = focused_reader && !f.app.demo && !bp.focus.moved && bp.focus.last_dir.is_none()
+        && !ui.input(|input| input.key_pressed(egui::Key::Escape))
+        && !super::reader_frame_marked(ui.ctx(), "news-drag");
+    let mut review = None;
+    for (index, span) in spans.iter().enumerate() {
+        let Some(url) = article_review_url(&span.target) else { continue; };
+        // Bind exact source caption, ordinal and typed target in this visit.
+        // Layout movement also changes the previous-paint rectangle proof.
+        let link_id = current.visit.with(("article-link", ordinal, index, &galley.job.text, &span.target));
+        if current.link_review.as_ref().is_some_and(|(id, target)| *id == link_id && target == &span.target) {
+            current.review_seen = true;
+            review = Some((link_id, span.target.clone(), url.clone()));
+        }
+        for (line, rect) in article_link_rects(&galley, at, span).into_iter().enumerate() {
+            let id = link_id.with(line);
+            let shown = focused_reader && rect.is_positive() && clip.contains_rect(rect);
+            let hit = shelf_hit(shown, || bp.focus.item(ui, id, rect, clip, Place::Page));
+            if hit.focused {
+                bp.focus.ring_around_clipped(rect, 2.0 * s, clip);
+            }
+            if shown { current.link_actions.push(id); }
+            if current.approve(previous, id, rect, shown, ready, hit.activated) {
+                // Never follow the address on the inline activation itself.
+                current.link_review = Some((link_id, span.target.clone()));
+                current.review_seen = true;
+                review = Some((link_id, span.target.clone(), url.clone()));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    let Some((link_id, target, url)) = review.filter(|(id, target, _)|
+        current.link_review.as_ref().is_some_and(|(active, active_target)| active == id && active_target == target))
+    else { return bottom + 16.0 * s; };
+    let y = bottom + 10.0 * s;
+    let title = news_reading_text(t!("Open in browser"), w::font_semibold(22.0 * s), f.t.text, width);
+    let title_r = news_reading_galley(ui.painter(), pos2(at.x, y), title, f.t.text);
+    let url_job = news_reading_text(&url, w::font(18.0 * s), f.t.text_dim, width);
+    let url_r = news_reading_galley(ui.painter(), pos2(at.x, title_r.bottom() + 6.0 * s), url_job, f.t.text_dim);
+    let row_h = (52.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let row = |y| Rect::from_min_size(pos2(at.x, y), vec2(width, row_h));
+    let copy_r = row(url_r.bottom() + 6.0 * s);
+    let open_r = row(copy_r.bottom() + 6.0 * s);
+    let cancel_r = row(open_r.bottom() + 6.0 * s);
+    let mut result_bottom = cancel_r.bottom() + 16.0 * s;
+    let blocked = crate::links::external_browser_blocked_in_session();
+    for (key, rect, icon, label, enabled) in [
+        ("copy", copy_r, icons::COPY, t!("Copy link"), true),
+        ("open", open_r, icons::EXTERNAL, t!("Open in browser"), !blocked),
+        ("cancel", cancel_r, icons::X, t!("Cancel"), true),
+    ] {
+        let id = link_id.with(("review", key));
+        let shown = enabled && focused_reader && rect.is_positive() && clip.contains_rect(rect);
+        let hit = if shown {
+            compact_row(bp, ui, f, id, rect, icon, label, "")
+        } else {
+            // Keep the unavailable shape, but do not register a clickable
+            // row or focus target unless the whole current row is displayed.
+            let value = if enabled { label } else { t!("Not available in Aurora") };
+            let job = news_reading_text(value, w::font_semibold(20.0 * s), f.t.text_dim, width);
+            let drawn = news_reading_galley(ui.painter(), rect.min, job, f.t.text_dim);
+            result_bottom = result_bottom.max(drawn.bottom() + 8.0 * s);
+            shelf_hit(false, || unreachable!())
+        };
+        if shown { current.link_actions.push(id); }
+        if !current.approve(previous, id, rect, shown, ready, hit.activated) { continue; }
+        match key {
+            "copy" => ui.ctx().copy_text(url.clone()),
+            "open" => {
+                // Same A7 explicit review policy and existing controlled
+                // browser gate, revalidated on the second approved action.
+                if !crate::links::external_browser_blocked_in_session()
+                    && let Some(safe) = article_review_url(&target)
+                {
+                    crate::links::open_http(&safe);
+                }
+            }
+            "cancel" => {}
+            _ => unreachable!(),
+        }
+        current.link_review = None;
+        ui.ctx().request_repaint();
+    }
+    result_bottom
+}
+
+fn news_link_direction(ids: &[Id], links: &[Id], source: Id, dir: super::focus::Dir) -> Option<Id> {
+    use super::focus::Dir;
+    // Vertical navigation from an actual link/review action visits the next
+    // visible control. If no visible neighbour exists, normal reading scroll
+    // remains responsible for revealing further content.
+    if links.contains(&source) {
+        let index = ids.iter().position(|id| *id == source)?;
+        match dir {
+            Dir::Up => return index.checked_sub(1).and_then(|i| ids.get(i)).copied(),
+            Dir::Down => return ids.get(index + 1).copied(),
+            _ => {}
+        }
+    }
+    news_visible_action(ids, source, dir)
+}
+
 fn news_visible_action(ids: &[Id], source: Id, dir: super::focus::Dir) -> Option<Id> {
     use super::focus::Dir;
     match (ids.iter().position(|id| *id == source), dir) {
@@ -4590,6 +4712,9 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         visible: Vec::new(),
         notice: None,
         issued: false,
+        link_review: None,
+        review_seen: false,
+        link_actions: Vec::new(),
     };
     let clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
     let mut body = ui.new_child(egui::UiBuilder::new().max_rect(clip));
@@ -4638,6 +4763,9 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         .filter(|old| old.immediately_before(&video)
             || (old.visit == video.visit && old.frame == video.frame))
         .and_then(|old| old.notice);
+    video.link_review = last.as_ref().filter(|old| old.immediately_before(&video)
+        || (old.visit == video.visit && old.frame == video.frame))
+        .and_then(|old| old.link_review.clone());
     let previous = last.filter(|old| old.immediately_before(&video));
 
     let p = ui.painter().clone();
@@ -4673,6 +4801,11 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                         y = r.bottom() + (if bullet { 10.0 } else { 16.0 }) * s;
                     }
                 }
+                store::html::Block::Linked { kind, runs } => {
+                    if *kind == store::html::ArticleTextKind::Heading { y += 10.0 * s; }
+                    y = news_linked_paragraph(bp, ui, f, pos2(left, y), width, *kind, runs, ordinal,
+                        focused_reader, previous.as_ref(), &mut video);
+                }
                 store::html::Block::Image(url) => {
                     if let Some(url) = store::html::valid_http_url(url) {
                         y = news_image(ui, &f.t, s, left, y, width, &url, steam_skin);
@@ -4697,11 +4830,12 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             actions.push(game_id);
         }
         actions.extend(video.visible.iter().map(|(id, _)| *id));
-        if !video.visible.is_empty() && let Some(next) = news_visible_action(&actions, source, dir) {
+        if !video.visible.is_empty() && let Some(next) = news_link_direction(&actions, &video.link_actions, source, dir) {
             bp.focus.redirect_direction(next);
             ui.ctx().request_repaint();
         }
     }
+    if !video.review_seen { video.link_review = None; }
     if ui.ctx().current_pass_index() == 0 {
         ui.ctx().data_mut(|data| data.insert_temp(news_video_frame_store(), video));
     }
@@ -4736,6 +4870,10 @@ fn w40_native_news_preserves_long_tail_styled_runs_and_visible_actions() {
     assert_eq!(news_visible_action(&media, media[1], Dir::Right), None);
     assert_eq!(news_visible_action(&media, media[0], Dir::Down), None);
     assert_eq!(news_visible_action(&[], offscreen, Dir::Left), None);
+    assert_eq!(news_link_direction(&media, &media, media[0], Dir::Down), Some(media[1]));
+    assert_eq!(news_link_direction(&media, &media, media[1], Dir::Up), Some(media[0]));
+    assert_eq!(news_link_direction(&media, &media, media[1], Dir::Down), None);
+    assert_eq!(news_link_direction(&media, &[], media[0], Dir::Down), None);
 }
 
 // ---------- Library ----------

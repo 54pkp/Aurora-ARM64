@@ -1093,30 +1093,24 @@ impl ReplayLedger{
         if s.error.is_some()||s.ended||s.source_stopped||s.origin.is_none()||s.latest_ms==0||s.last_frame.is_none_or(|last|now.saturating_duration_since(last).as_millis()>MAX_CAPTURE_GAP_MS as u128){return Err("Replay has no live frame timeline yet");}
         if s.readers>=4{return Err("Replay save is busy");}
         if seconds==0{return Err("Empty replay interval");}
+        let end = s.latest_ms;
         let requested = u64::from(seconds.min(DEFAULT_CLIP_DURATION_SECS)) * 1000;
-        // Quota can discard the prefix before thirty seconds fit on disk.
-        // Freeze the shorter retained interval under the reader pin. A
-        // genuinely cold ring can wait for its first seal within the first
-        // fragment's source-time window, but an overdue or wholly evicted
-        // ring cannot reconstruct coverage from an old/missing close.
-        let (oldest, end) = match s.closed.front() {
-            Some(first) => {
-                let oldest = first.start_ms;
-                // A short retained tail uses the already proved closure.
-                // A full requested interval keeps its exact input-time cut.
-                let end = if s.latest_ms.saturating_sub(oldest) < requested {
-                    proved_closed_replay_end(&s).ok_or("Replay has not closed a segment")?
-                } else {
-                    s.latest_ms
-                };
-                (oldest, end)
+        let wanted = end.saturating_sub(requested);
+        // Retain the surviving, proved prefix after quota eviction, but
+        // never move the captured edge back to an older close. The ticket
+        // below waits for proof of that exact end if it isn't sealed yet.
+        let begin = match s.closed.front() {
+            Some(first) if end.saturating_sub(first.start_ms) < requested => {
+                if proved_closed_replay_end(&s).is_none_or(|sealed| sealed <= first.start_ms) {
+                    return Err("Replay has not closed a segment");
+                }
+                first.start_ms
             }
+            Some(first) => wanted.max(first.start_ms),
             None if s.next_seq == 0 && s.last_end.is_none()
-                && s.latest_ms <= u64::from(LIVE_SEGMENT_SECS) * 1000 =>
-                (0, s.latest_ms),
+                && end <= u64::from(LIVE_SEGMENT_SECS) * 1000 => wanted,
             None => return Err("Replay has not closed a segment"),
         };
-        let begin = oldest.max(end.saturating_sub(requested));
         if end <= begin { return Err("Replay has not closed a segment"); }
         // Keep the previously sealed/deduplicated tail ownership. If the exact
         // cut still awaits a close, the worker claims its proved segment later.
@@ -7507,18 +7501,17 @@ mod ui_w10_rolling_replay_tests{
             state.next_seq = 6;
             state.last_end = Some(2999);
         }
-        // A shorter retained interval is already sealed; do not stretch it to the live cut.
+        // Retain the proven quota-trimmed prefix, but neither the shorter
+        // nor full requested interval may replace the input-time cutoff.
         let short = l.admit_at(30, now).unwrap();
-        assert_eq!((short.begin, short.end), (1000, 3000));
-        let short_sealed = short.wait_closed().unwrap();
-        assert_eq!(short_sealed.iter().map(|s| s.seq).collect::<Vec<_>>(), [5]);
-        drop(short);
-        // A full requested duration still waits for the exact live cut.
+        assert_eq!((short.begin, short.end), (1000, 3100));
+        // A full requested duration also waits for the exact live cut.
         let a = l.admit_at(2, now).unwrap();
         assert_eq!((a.begin, a.end), (1100, 3100));
         {
             let state = l.state.lock().unwrap();
             let spans = proved_replay_spans(&state);
+            assert!(select_replay_span(&spans, short.begin, short.end).unwrap().is_none());
             assert!(select_replay_span(&spans, a.begin, a.end).unwrap().is_none());
             assert_eq!(state.closed[0].end_ms, 2999);
         }
@@ -7529,6 +7522,10 @@ mod ui_w10_rolling_replay_tests{
             state.next_seq = 7;
             state.last_end = Some(4000);
         }
+        let short_sealed = short.wait_closed().unwrap();
+        assert_eq!(short_sealed.iter().map(|s| s.seq).collect::<Vec<_>>(), [5, 6]);
+        assert_eq!(short_sealed[0].end_ms, 3000);
+        assert_eq!((short.begin, short.end), (1000, 3100));
         let frozen = a.wait_closed().unwrap();
         assert_eq!(frozen.iter().map(|s| s.seq).collect::<Vec<_>>(), [5, 6]);
         assert_eq!(frozen[0].end_ms, 3000);

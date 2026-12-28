@@ -471,10 +471,10 @@
                 ui.ctx().request_repaint();
             }
             let switching = if panel.is_none() {
-                if !closing&&pending_focus.is_none(){
-                    bp.preferred=Some(return_to(None));
+                if !closing && pending_focus.is_none() {
+                    bp.preferred = Some(return_to(None));
                 }
-                if move_block.is_none(){
+                if move_block.is_none() {
                     manage::apply_uninstall_focus(&mut pending_focus, move_id,
                         &mut bp.preferred, &mut bp.focus.current);
                 }
@@ -486,7 +486,7 @@
                 // the old single-line row, and never preselect a destination.
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let storage_handoff = bp.take_storage_move_picker(f, ui.ctx(), g,
-                    !retired && base_enabled && copy_live && allow_scoped_panel
+                    !closing && base_enabled && copy_live && allow_scoped_panel
                     && !busy && fresh && fully_visible(move_target) && move_block.is_none()
                     && !bp.pin_modal_open() && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open()
                     && bp.shortcut_picker.is_none() && !bp.guide_chord_sheet);

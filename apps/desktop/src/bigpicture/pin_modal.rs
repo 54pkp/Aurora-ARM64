@@ -23,7 +23,7 @@ use super::{
     steam_skin_modals::SteamModalPalette,
     system::family_pin::{
         MAX_PIN_LEN, MIN_PIN_LEN, MandatoryPinChallenge, PinCode, PinInputKey,
-        PinLockController, PinSessionScope, PinVerifyOutcome,
+        LockScreenPolicy, PinLockController, PinSessionScope, PinVerifyOutcome,
     },
 };
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -322,6 +322,48 @@ impl PinFamilyView {
     }
 }
 
+/// Negative-only lease for the current entry draft. Cloud membership never
+/// grants device unlocks or licenses; a changed target only invalidates input.
+#[derive(Clone, PartialEq, Eq)]
+struct PinDraftScope {
+    family: Option<PinFamilyView>,
+    connection: Option<client::family::FamilyGuardScope>,
+    roster: Vec<(model::SteamId, i32, u64)>,
+    visit: u64,
+    playing: Option<model::AppId>,
+    playing_revision: u64,
+    launching: Option<model::AppId>,
+    policy: LockScreenPolicy,
+    configured: bool,
+}
+
+impl PinDraftScope {
+    fn current(state: &client::State, visit: u64, ctrl: &PinLockController) -> Self {
+        let family = PinFamilyView::current(state);
+        let mut roster = Vec::new();
+        if family.is_some()
+            && let Some(group) = state.family.as_ref().and_then(|status| status.as_ref().ok())
+                .and_then(|status| status.family.as_ref())
+        {
+            roster.extend(group.members.iter().map(|member| {
+                (member.steam_id, member.role.to_steam(), member.joined)
+            }));
+            roster.sort_unstable();
+        }
+        Self {
+            family,
+            connection: client::family::family_guard_scope(state),
+            roster,
+            visit,
+            playing: state.playing,
+            playing_revision: state.playing_revision,
+            launching: state.launching,
+            policy: ctrl.policy(),
+            configured: ctrl.is_configured(),
+        }
+    }
+}
+
 /// The covered launcher focus is safe to retain only in this exact visit.
 #[derive(Clone, Copy)]
 struct PinReturnOrigin {
@@ -375,6 +417,9 @@ pub(crate) struct PinLockModal {
     // IDs only: never keep entered symbols, credentials or paths in the bookmark.
     opener: Option<(usize, Id, Id)>,
     return_origin: Option<PinReturnOrigin>,
+    draft_scope: Option<PinDraftScope>,
+    last_visible_frame: Option<u64>,
+    entry_inert: bool,
 }
 
 impl fmt::Debug for PinLockModal {
@@ -423,6 +468,9 @@ impl PinLockModal {
             status_notice: None,
             opener: None,
             return_origin: None,
+            draft_scope: None,
+            last_visible_frame: None,
+            entry_inert: false,
             bound_owner: None,
             presented_login: None,
             mandatory: None,
@@ -446,10 +494,40 @@ impl PinLockModal {
         self.pending_presses.clear();
         self.clear_batch = PinClearBatch::default();
         self.return_origin = None;
-        if self.mandatory.is_some() {
-            self.mandatory_input_fenced = true;
-            self.mandatory_release_frame = None;
+        // Retirement is a fresh-input boundary for ordinary modals too.
+        self.mandatory_input_fenced = true;
+        self.mandatory_release_frame = None;
+    }
+
+    fn replace_draft_scope(&mut self, current: PinDraftScope) -> bool {
+        let changed = self.draft_scope.as_ref().is_some_and(|old| old != &current);
+        self.draft_scope = Some(current);
+        if changed {
+            self.retire_entry();
         }
+        changed
+    }
+
+    /// A skipped ROOT frame, hidden/clipped view or focus loss may leave old
+    /// input queued. Inert frames cannot retain either configuration step.
+    fn observe_entry_visibility(&mut self, frame: u64, visible: bool) -> bool {
+        let retire = if visible {
+            let gap = self.last_visible_frame.is_some_and(|previous| {
+                frame < previous || frame > previous.saturating_add(1)
+            });
+            self.last_visible_frame = Some(frame);
+            self.entry_inert = false;
+            gap
+        } else {
+            let first_loss = !self.entry_inert;
+            self.last_visible_frame = None;
+            self.entry_inert = true;
+            first_loss
+        };
+        if retire {
+            self.retire_entry();
+        }
+        retire
     }
 
     #[cfg(test)]
@@ -526,7 +604,7 @@ impl PinLockModal {
     /// No key/pointer action on the old opening or neutral/release frame.
     fn mandatory_frame_armed(&mut self, frame: u64, mut armed: bool, neutral: bool) -> (bool, bool) {
         let mut released = false;
-        if self.mandatory.is_some() && self.mandatory_input_fenced {
+        if self.mandatory_input_fenced {
             if armed && neutral {
                 self.mandatory_input_fenced = false;
                 self.mandatory_release_frame = Some(frame);
@@ -542,8 +620,8 @@ impl PinLockModal {
     pub(crate) fn feed_presses(&mut self, presses: &[(Press, bool)], frame: u64) {
         let opened = *self.opened_frame.get_or_insert(frame);
         let armed = frame > opened;
-        if self.mandatory.is_some() && (!armed || self.mandatory_input_fenced
-            || self.mandatory_release_frame == Some(frame)) {
+        if (self.mandatory.is_some() && !armed) || self.mandatory_input_fenced
+            || self.mandatory_release_frame == Some(frame) {
             self.pending_presses.clear();
             return;
         }
@@ -1205,10 +1283,29 @@ impl PinLockModal {
             bp.focus.by_pointer = false;
             return PinModalOutcome::Cancelled;
         }
+        if ui.ctx().viewport_id() == egui::ViewportId::ROOT
+            && self.replace_draft_scope(PinDraftScope::current(
+                &f.app.state, bp.page_focus_epoch, ctrl))
+        {
+            self.opener = None;
+            self.feedback = None;
+            self.status_notice = None;
+            bp.retire_pin_input();
+            ui.ctx().stop_dragging();
+            ui.ctx().request_repaint();
+            if self.mandatory.is_none() {
+                bp.pin_pending_toast = None;
+                bp.focus.current = None;
+                bp.focus.by_pointer = false;
+                return PinModalOutcome::Cancelled;
+            }
+            // Mandatory local policy remains covered: the same authorized
+            // challenge requires a fresh entry rather than being dismissed.
+        }
         let covered = PinReturnOrigin {
             session: PinSessionScope::new(owner, f.app.state.launch_epoch),
-            // Cloud roster receipts do not operate the device PIN. They can
-            // only invalidate a bookmark to the previous Family view.
+            // Roster identity may invalidate input/return focus, never grant
+            // cloud access or override the controller's local PIN policy.
             family: PinFamilyView::current(&f.app.state),
             visit: bp.page_focus_epoch,
             viewport: ui.ctx().viewport_id(),
@@ -1261,11 +1358,18 @@ impl PinLockModal {
         let ctx = ui.ctx().clone();
         let frame_nr = ctx.cumulative_frame_nr();
         let opened_frame = *self.opened_frame.get_or_insert(frame_nr);
-        let mut armed = scope_valid && frame_nr > opened_frame && ctx.current_pass_index() == 0
-            && ctx.viewport_id() == egui::ViewportId::ROOT
+        let visible = scope_valid && ctx.viewport_id() == egui::ViewportId::ROOT
             && !bp.chat_input_blocked && super::handoff::focused(&ctx)
             && ui.is_visible() && ui.is_enabled() && ui.clip_rect().intersect(ui.max_rect()).is_positive();
-        let neutral = ctx.input(|i| i.keys_down.is_empty() && !i.pointer.any_down());
+        let retired = self.observe_entry_visibility(frame_nr, visible);
+        if retired {
+            bp.retire_pin_input();
+            ctx.stop_dragging();
+            ctx.request_repaint();
+        }
+        let mut armed = visible && !retired && frame_nr > opened_frame && ctx.current_pass_index() == 0;
+        let neutral = self.pending_presses.is_empty()
+            && ctx.input(|i| i.keys_down.is_empty() && !i.pointer.any_down());
         let (current_armed, released) = self.mandatory_frame_armed(frame_nr, armed, neutral);
         armed = current_armed;
         if released { ctx.request_repaint(); }
@@ -2843,6 +2947,52 @@ mod tests {
             PinReturnOrigin { focus: Some(Id::new("unrelated-row")), ..origin },
         ] {
             assert!(!origin.still_covers(other));
+        }
+    }
+
+    #[test]
+    fn w41_pin_blur_erases_both_configuration_steps_and_rearms_only_after_neutral() {
+        let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 1);
+        assert!(!modal.observe_entry_visibility(10, true));
+        modal.stage = ConfigureStage::ConfirmSecond { first_digits: vec![PinInputKey::Digit(1)] };
+        modal.digits.push(PinInputKey::Digit(2));
+        modal.feed_presses(&[(Press::A, false)], 11);
+        assert!(modal.observe_entry_visibility(11, false));
+        assert!(modal.digits.is_empty() && matches!(modal.stage, ConfigureStage::EnterFirst));
+        assert!(modal.pending_presses.is_empty());
+        modal.feed_presses(&[(Press::A, false)], 12);
+        assert!(modal.pending_presses.is_empty());
+        assert!(!modal.observe_entry_visibility(12, true));
+        assert_eq!(modal.mandatory_frame_armed(12, true, false), (false, false));
+        assert_eq!(modal.mandatory_frame_armed(13, true, true), (false, true));
+        assert_eq!(modal.mandatory_frame_armed(13, true, true), (false, false));
+        assert_eq!(modal.mandatory_frame_armed(14, true, false), (true, false));
+        modal.digits.push(PinInputKey::Digit(3));
+        assert!(!modal.observe_entry_visibility(12, true)); // duplicate pass
+        assert!(modal.observe_entry_visibility(14, true)); // skipped presentation
+        assert!(modal.digits.is_empty());
+    }
+
+    #[test]
+    fn w41_pin_draft_cannot_follow_same_family_roster_game_or_policy_change() {
+        let ctrl = PinLockController::unconfigured();
+        let original = PinDraftScope::current(&client::State::default(), 3, &ctrl);
+        for moved in [
+            PinDraftScope { roster: vec![(9, 1, 1)], ..original.clone() },
+            PinDraftScope { playing: Some(91), ..original.clone() },
+            PinDraftScope { playing_revision: original.playing_revision.wrapping_add(1), ..original.clone() },
+            PinDraftScope { visit: 4, ..original.clone() },
+            PinDraftScope { policy: LockScreenPolicy {
+                lock_on_login: !original.policy.lock_on_login, ..original.policy
+            }, ..original.clone() },
+        ] {
+            let mut modal = PinLockModal::open(PinModalPurpose::Unlock, 1);
+            assert!(!modal.replace_draft_scope(original.clone()));
+            modal.digits.push(PinInputKey::Digit(1));
+            assert!(!modal.replace_draft_scope(original.clone()));
+            assert_eq!(modal.digits.len(), 1);
+            assert!(modal.replace_draft_scope(moved));
+            assert!(modal.digits.is_empty() && modal.mandatory_input_fenced);
         }
     }
 
