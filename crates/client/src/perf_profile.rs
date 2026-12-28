@@ -355,7 +355,7 @@ pub struct GameProfileEntry {
     pub profile: PerformanceProfile,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProfileScope {
     Global,
     PerGame(AppId),
@@ -391,7 +391,35 @@ impl Default for ProfileStore {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileScopeSnapshot {
+    schema_version: u32,
+    entry: Option<GameProfileEntry>,
+    remembered_fps: Option<FpsLimit>,
+}
+
 impl ProfileStore {
+    /// Exact persisted scope, not just the active profile. A disabled game entry
+    /// and its remembered cap are distinct from a missing entry.
+    pub fn scope_snapshot(&self, scope: ProfileScope) -> ProfileScopeSnapshot {
+        let (entry, remembered_fps) = match scope {
+            ProfileScope::Global => (Some(GameProfileEntry { enabled: true, profile: self.global }), self.last_global_fps),
+            ProfileScope::PerGame(id) => (self.per_game.get(&id).copied(), self.last_game_fps.get(&id).copied()),
+        };
+        ProfileScopeSnapshot { schema_version: self.version, entry, remembered_fps }
+    }
+
+    pub fn changed_scopes(&self, next: &Self) -> Vec<ProfileScope> {
+        let mut scopes = vec![ProfileScope::Global];
+        scopes.extend(self.per_game.keys().chain(next.per_game.keys())
+            .chain(self.last_game_fps.keys()).chain(next.last_game_fps.keys())
+            .filter(|&&id| id != 0).map(|&id| ProfileScope::PerGame(id)));
+        scopes.sort_unstable();
+        scopes.dedup();
+        scopes.retain(|scope| self.scope_snapshot(*scope) != next.scope_snapshot(*scope));
+        scopes
+    }
+
     /// Normalize invariants after deserialization or before persisting.
     pub fn sanitize(&mut self) {
         if self.version == 0 {
@@ -488,6 +516,7 @@ impl ProfileStore {
         }.filter(|fps| fps.as_u32().is_some())
     }
 
+    /// Reports an in-memory edit only; a persisted receipt requires an explicit write/readback.
     pub fn update_active(&mut self, app_id: Option<AppId>, mutate: impl FnOnce(&mut PerformanceProfile)) -> bool {
         let scope = self.active_scope(app_id);
         let target = match scope {
@@ -532,6 +561,91 @@ pub enum LoadStatus {
     Loaded,
     Missing,
     CorruptFallback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfilePersistenceStatus { Selected, Pending, Verified, Failed }
+
+/// The editor owns a monotonic write generation. Each full-store readback may
+/// cover coalesced earlier edits, but only if the current scope and its
+/// required generation agree. No persisted generation is inferred from values.
+#[derive(Default)]
+pub struct ProfilePersistenceTracker {
+    floor: u64,
+    newest: u64,
+    selected: Option<ProfileStore>,
+    required: BTreeMap<ProfileScope, u64>,
+    verified: Option<(u64, ProfileStore)>,
+    failed: Option<(u64, std::io::ErrorKind)>,
+}
+
+impl ProfilePersistenceTracker {
+    /// Reopening cannot accept in-flight receipts belonging to the older editor.
+    pub fn load(&mut self, store: &ProfileStore, status: LoadStatus, floor: u64) {
+        *self = Self {
+            floor, newest: floor, selected: Some(store.clone()),
+            verified: (status == LoadStatus::Loaded).then(|| (floor, store.clone())),
+            ..Self::default()
+        };
+    }
+
+    pub fn verified_revision(&self) -> u64 { self.verified.as_ref().map_or(self.floor, |(rev, _)| *rev) }
+    pub fn failed_revision(&self) -> u64 { self.failed.map_or(self.floor, |(rev, _)| rev) }
+
+    pub fn record_selection(&mut self, revision: u64, store: &ProfileStore, retry: bool) {
+        if revision <= self.newest { return; }
+        let mut scopes = self.selected.as_ref().map_or_else(
+            || ProfileStore::default().changed_scopes(store), |old| old.changed_scopes(store));
+        if retry {
+            // Retag only unsettled earlier edits, including edits of another game.
+            scopes.extend(self.required.keys().copied().filter(|scope|
+                self.scope_status(store, *scope) != ProfilePersistenceStatus::Verified));
+        }
+        for scope in scopes { self.required.insert(scope, revision); }
+        self.selected = Some(store.clone());
+        self.newest = revision;
+    }
+
+    /// Only a verified full-store worker readback is accepted here. An older
+    /// write never clears a newer edit even if that edit restored an old value.
+    pub fn accept_verified(&mut self, revision: u64, store: ProfileStore) -> bool {
+        if revision <= self.floor || revision > self.newest || revision <= self.verified_revision()
+            || revision <= self.failed_revision() { return false; }
+        self.verified = Some((revision, store));
+        true
+    }
+
+    pub fn accept_failure(&mut self, revision: u64, kind: std::io::ErrorKind) -> bool {
+        if revision <= self.floor || revision > self.newest || revision <= self.failed_revision()
+            || revision <= self.verified_revision() { return false; }
+        self.failed = Some((revision, kind));
+        true
+    }
+
+    fn scope_status(&self, current: &ProfileStore, scope: ProfileScope) -> ProfilePersistenceStatus {
+        let wanted = self.required.get(&scope).copied().unwrap_or(self.floor);
+        if self.verified.as_ref().is_some_and(|(revision, readback)|
+            *revision >= wanted && readback.scope_snapshot(scope) == current.scope_snapshot(scope)) {
+            return ProfilePersistenceStatus::Verified;
+        }
+        if wanted == self.floor { return ProfilePersistenceStatus::Selected; }
+        if self.failed.is_some_and(|(revision, _)| revision >= wanted) {
+            ProfilePersistenceStatus::Failed
+        } else { ProfilePersistenceStatus::Pending }
+    }
+
+    pub fn status(&self, current: &ProfileStore, app_id: Option<AppId>) -> ProfilePersistenceStatus {
+        use ProfilePersistenceStatus::*;
+        let scope = current.active_scope(app_id);
+        let primary = self.scope_status(current, scope);
+        // Turning an override off changes the game entry while the selected
+        // profile falls back to Global. Both facts must agree with disk.
+        let secondary = app_id.filter(|&id| id != 0)
+            .filter(|_| scope == ProfileScope::Global)
+            .map_or(Verified, |id| self.scope_status(current, ProfileScope::PerGame(id)));
+        let rank = |s| match s { Verified => 0, Selected => 1, Pending => 2, Failed => 3 };
+        if rank(primary) >= rank(secondary) { primary } else { secondary }
+    }
 }
 
 pub fn default_profiles_path() -> PathBuf {
@@ -650,6 +764,12 @@ fn ensure_profiles_parent(path: &Path) -> std::io::Result<&Path> {
 
 /// Publish only a complete, synchronized JSON file in the target directory.
 pub fn save_to_path(path: &Path, store: &ProfileStore) -> std::io::Result<()> {
+    save_to_path_verified(path, store).map(|_| ())
+}
+
+/// The exact canonical store read back from the destination after publication.
+/// Success is a local file receipt, not any hardware acknowledgement.
+pub fn save_to_path_verified(path: &Path, store: &ProfileStore) -> std::io::Result<ProfileStore> {
     let dir = ensure_profiles_parent(path)?;
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
@@ -665,6 +785,9 @@ pub fn save_to_path(path: &Path, store: &ProfileStore) -> std::io::Result<()> {
     let mut payload = serde_json::to_vec_pretty(&clean)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     payload.push(b'\n');
+    if payload.len() as u64 > MAX_PROFILE_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "oversized performance profile file"));
+    }
 
     let base_name = path.file_name().and_then(|n| n.to_str()).unwrap_or(PROFILES_FILENAME);
     let (mut file, tmp) = open_unique_temp(dir, base_name)?;
@@ -682,7 +805,15 @@ pub fn save_to_path(path: &Path, store: &ProfileStore) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
-    Ok(())
+    // On Unix persist the containing directory entry as well as file data.
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    let (observed, status) = read_profiles(path, false)?;
+    if status != LoadStatus::Loaded || observed != clean {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+            "performance profile readback differs from requested configuration"));
+    }
+    Ok(observed)
 }
 
 // ---- Pure MangoHud & runtime environment override export ----
@@ -1525,6 +1656,90 @@ pub fn apply_to_command(cmd: &mut Command, app_id: Option<AppId>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w16_persistence_coalesces_revisions_without_cross_game_receipts() {
+        use ProfilePersistenceStatus::*;
+        let mut tracker = ProfilePersistenceTracker::default();
+        let mut store = ProfileStore::default();
+        let (a, b) = (42, 43);
+        store.set_per_game_enabled(a, true);
+        store.set_per_game_enabled(b, true);
+        tracker.load(&store, LoadStatus::Loaded, 10);
+        assert_eq!(tracker.status(&store, Some(a)), Verified);
+        store.update_active(Some(a), |p| p.fps_limit = FpsLimit::Fps30);
+        tracker.record_selection(11, &store, false);
+        let first = store.clone();
+        store.update_active(Some(a), |p| p.fps_limit = FpsLimit::Fps60);
+        tracker.record_selection(12, &store, false);
+        assert_eq!(tracker.status(&store, Some(b)), Verified);
+        store.update_active(Some(b), |p| p.fps_limit = FpsLimit::Fps90);
+        tracker.record_selection(13, &store, false);
+        assert!(tracker.accept_verified(11, first));
+        assert_eq!(tracker.status(&store, Some(a)), Pending);
+        assert_eq!(tracker.status(&store, Some(b)), Pending);
+        assert!(tracker.accept_verified(13, store.clone()));
+        assert_eq!(tracker.status(&store, Some(a)), Verified);
+        assert_eq!(tracker.status(&store, Some(b)), Verified);
+        assert!(!tracker.accept_failure(12, std::io::ErrorKind::StorageFull));
+    }
+
+    #[test]
+    fn w16_persistence_failure_restore_and_retry_require_new_readback() {
+        use ProfilePersistenceStatus::*;
+        let mut tracker = ProfilePersistenceTracker::default();
+        let mut store = ProfileStore::default();
+        store.set_per_game_enabled(42, true);
+        store.set_per_game_enabled(43, true);
+        tracker.load(&store, LoadStatus::Loaded, 1);
+        let original = store.active_profile(Some(42)).fps_limit;
+        store.update_active(Some(42), |p| p.fps_limit = FpsLimit::Fps90);
+        tracker.record_selection(2, &store, false);
+        let failed_store = store.clone();
+        assert!(tracker.accept_failure(2, std::io::ErrorKind::StorageFull));
+        assert_eq!(tracker.status(&store, Some(42)), Failed);
+        assert_eq!(tracker.status(&store, Some(43)), Verified);
+        store.update_active(Some(42), |p| p.fps_limit = original);
+        tracker.record_selection(3, &store, false);
+        assert_eq!(tracker.status(&store, Some(42)), Pending);
+        assert!(!tracker.accept_verified(2, failed_store));
+        assert!(tracker.accept_failure(3, std::io::ErrorKind::PermissionDenied));
+        assert_eq!(tracker.status(&store, Some(42)), Failed);
+        tracker.record_selection(4, &store, true);
+        assert_eq!(tracker.status(&store, Some(42)), Pending);
+        assert!(tracker.accept_verified(4, store.clone()));
+        assert_eq!(tracker.status(&store, Some(42)), Verified);
+    }
+
+    #[test]
+    fn w16_persistence_switching_to_global_does_not_hide_unsaved_override() {
+        use ProfilePersistenceStatus::*;
+        let mut tracker = ProfilePersistenceTracker::default();
+        let mut store = ProfileStore::default();
+        store.set_per_game_enabled(42, true);
+        tracker.load(&store, LoadStatus::Loaded, 7);
+        store.set_per_game_enabled(42, false);
+        tracker.record_selection(8, &store, false);
+        assert_eq!(tracker.status(&store, None), Verified);
+        assert_eq!(tracker.status(&store, Some(42)), Pending);
+        assert!(tracker.accept_verified(8, store.clone()));
+        assert_eq!(tracker.status(&store, Some(42)), Verified);
+        tracker.load(&store, LoadStatus::Missing, 8);
+        assert!(!tracker.accept_verified(8, store.clone()));
+        assert_eq!(tracker.status(&store, Some(42)), Selected);
+    }
+
+    #[test]
+    fn w16_atomic_save_receipt_is_the_actual_canonical_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(PROFILES_FILENAME);
+        let mut selected = ProfileStore::default();
+        selected.global.fps_limit = FpsLimit::Fps90;
+        let observed = save_to_path_verified(&path, &selected).unwrap();
+        assert_eq!(observed, selected);
+        assert_eq!(read_profiles(&path, false).unwrap(), (observed, LoadStatus::Loaded));
+        assert!(save_to_path_verified(&path.join("unwritable-child"), &selected).is_err());
+    }
 
     fn cmd_env_map(cmd: &Command) -> BTreeMap<String, Option<String>> {
         cmd.get_envs()

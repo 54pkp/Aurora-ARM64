@@ -501,6 +501,14 @@ impl PowerStatus {
 pub(crate) trait Bus {
     fn availability(&mut self, action: PowerAction) -> Availability;
     fn perform(&mut self, action: PowerAction) -> Result<(), Failure>;
+
+    /// Use the decision at the final send boundary, after any preparation.
+    fn perform_checked(&mut self, action: PowerAction, before_send: &dyn Fn() -> bool) -> Result<(), Failure> {
+        if !before_send() {
+            return Err(Failure::AuthorizationCancelled);
+        }
+        self.perform(action)
+    }
 }
 
 /// Single entry returned by `org.freedesktop.login1.Manager.ListInhibitors`.
@@ -782,6 +790,86 @@ impl DownloadConsent {
     }
 }
 
+/// The authoritative session projection supplied by ROOT, not by the dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PowerReviewScope {
+    pub account: model::SteamId,
+    pub login_generation: u64,
+    pub playing_revision: u64,
+    /// Exact launch instance (not AppId alone).
+    pub playing_instance: Option<(model::AppId, u64)>,
+    pub download_consent_version: u64,
+    pub download_consent: DownloadConsent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PowerReviewRejection {
+    StaleReview,
+    Revoked,
+    AlreadySubmitted,
+    Unavailable,
+    Blocked(Blocked),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewStage {
+    Open,
+    Queued,
+    Dispatched,
+    Rejected(PowerReviewRejection),
+}
+
+/// Action-specific ticket. Clones share one submission and one revocation.
+#[derive(Clone)]
+pub(crate) struct PowerReview {
+    action: PowerAction,
+    scope: Arc<PowerReviewScope>,
+    capability_generation: u64,
+    gate_generation: u64,
+    availability: Availability,
+    stage: Arc<Mutex<ReviewStage>>,
+}
+
+impl std::fmt::Debug for PowerReview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PowerReview").field("action", &self.action).finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for PowerReview {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.stage, &other.stage)
+    }
+}
+
+impl Eq for PowerReview {}
+
+impl PowerReview {
+    fn stage(&self) -> MutexGuard<'_, ReviewStage> {
+        self.stage.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn reject(&self, reason: PowerReviewRejection) {
+        let mut stage = self.stage();
+        if matches!(*stage, ReviewStage::Open | ReviewStage::Queued) {
+            *stage = ReviewStage::Rejected(reason);
+        }
+    }
+
+    /// Cancel even an enqueued copy, but never claim to retract a bus write.
+    pub(crate) fn revoke(&self) {
+        self.reject(PowerReviewRejection::Revoked);
+    }
+
+    /// Definitive no-send receipt, including rejection after queue admission.
+    pub(crate) fn rejection(&self) -> Option<PowerReviewRejection> {
+        match *self.stage() {
+            ReviewStage::Rejected(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
 /// Every destructive system or session action that requires an explicit
 /// confirmation modal defaulting focus to Cancel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -993,16 +1081,21 @@ fn availability_from_failure(action: PowerAction, failure: Failure) -> Availabil
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Job {
     Probe { gate: u64, seq: u64 },
-    Perform { action: PowerAction, gate: u64 },
+    Perform { action: PowerAction, gate: u64, review: Option<PowerReview> },
 }
 
 impl Job {
-    fn gate(self) -> u64 {
+    fn gate(&self) -> u64 {
         match self {
-            Self::Probe { gate, .. } | Self::Perform { gate, .. } => gate,
+            Self::Probe { gate, .. } | Self::Perform { gate, .. } => *gate,
+        }
+    }
+
+    fn reject_review(&self, reason: PowerReviewRejection) {
+        if let Self::Perform { review: Some(review), .. } = self {
+            review.reject(reason);
         }
     }
 }
@@ -1078,6 +1171,8 @@ struct State {
     /// Incremented per probe request. Only the newest generation may publish.
     probe_seq: u64,
     probe_done: u64,
+    capability_generation: u64,
+    review_scope: Option<Arc<PowerReviewScope>>,
     // A confirmed wake may arrive before the worker publishes its Suspend
     // reply. Remember that edge so a late timeout cannot recreate a sleep lock.
     confirmed_wakes: u64,
@@ -1094,6 +1189,8 @@ impl Default for State {
             published: PowerStatus::default(),
             probe_seq: 0,
             probe_done: 0,
+            capability_generation: 0,
+            review_scope: None,
             confirmed_wakes: 0,
             gate: Gate::default(),
             pre_sleep_hook: None,
@@ -1106,10 +1203,28 @@ impl State {
         self.probe_done < self.probe_seq
     }
 
+    fn review_current(&self, review: &PowerReview) -> bool {
+        !self.shutdown
+            && !self.unavailable
+            && !self.loading()
+            && self.published.indeterminate.is_none()
+            && self.gate.allowed()
+            && self.gate.generation == review.gate_generation
+            && self.capability_generation == review.capability_generation
+            && self.review_scope.as_ref().is_some_and(|scope| Arc::ptr_eq(scope, &review.scope))
+    }
+
+    fn cancel_queued_reviews(&self, reason: PowerReviewRejection) {
+        for job in &self.queued {
+            job.reject_review(reason);
+        }
+    }
+
     /// Cancel work that belongs to a generation invalidated by sleep. A
     /// request that already reached the bus is not repeated; its result is
     /// simply not shown.
     fn drop_stale(&mut self) {
+        self.cancel_queued_reviews(PowerReviewRejection::StaleReview);
         self.queued.clear();
         self.published.in_flight = None;
         self.published.loading = false;
@@ -1161,6 +1276,7 @@ impl Drop for PowerMonitor {
         {
             let mut state = lock(&self.shared);
             state.shutdown = true;
+            state.cancel_queued_reviews(PowerReviewRejection::Revoked);
             state.queued.clear();
             self.shared.1.notify_all();
         }
@@ -1261,6 +1377,7 @@ impl PowerMonitor {
             return;
         }
         state.gate.refresh();
+        state.capability_generation = state.capability_generation.wrapping_add(1);
         state.probe_seq = state.probe_seq.wrapping_add(1);
         let seq = state.probe_seq;
         let gate = state.gate.generation;
@@ -1274,7 +1391,73 @@ impl PowerMonitor {
         self.shared.1.notify_one();
     }
 
-    /// Queue one confirmed action. Returns `false` when the action is not
+    /// Publish on session changes even without a rendered menu, and publish
+    /// None when disconnected or the exact active instance cannot be proven.
+    /// A transition away and back does not revalidate the prior ticket.
+    pub(crate) fn publish_review_scope(&self, scope: Option<PowerReviewScope>) {
+        let mut state = lock(&self.shared);
+        if state.review_scope.as_deref() != scope.as_ref() {
+            state.review_scope = scope.map(Arc::new);
+        }
+    }
+
+    /// Capture at review, not at destructive activation.
+    pub(crate) fn review_power(&self, action: PowerAction) -> Option<PowerReview> {
+        if !self.enabled() {
+            return None;
+        }
+        let state = lock(&self.shared);
+        let availability = Self::dispatch_availability(&state, action).ok()?;
+        Some(PowerReview {
+            action,
+            scope: Arc::clone(state.review_scope.as_ref()?),
+            capability_generation: state.capability_generation,
+            gate_generation: state.gate.generation,
+            availability,
+            stage: Arc::new(Mutex::new(ReviewStage::Open)),
+        })
+    }
+
+    pub(crate) fn review_is_current(&self, review: &PowerReview) -> bool {
+        let state = lock(&self.shared);
+        state.review_current(review)
+            && Self::dispatch_availability(&state, review.action) == Ok(review.availability)
+            && *review.stage() == ReviewStage::Open
+    }
+
+    /// Ok means enqueued, not sent or accepted by the bus.
+    pub(crate) fn perform_scoped(&self, action: PowerAction, review: PowerReview) -> Result<(), PowerReviewRejection> {
+        if !self.enabled() || !self.ensure_started() {
+            return Err(PowerReviewRejection::Unavailable);
+        }
+        let mut state = lock(&self.shared);
+        {
+            let mut stage = review.stage();
+            match *stage {
+                ReviewStage::Open => {}
+                ReviewStage::Rejected(reason) => return Err(reason),
+                _ => return Err(PowerReviewRejection::AlreadySubmitted),
+            }
+            let outcome = if action != review.action || !state.review_current(&review) {
+                Err(PowerReviewRejection::StaleReview)
+            } else {
+                Self::dispatch_availability(&state, action).and_then(|availability| {
+                    if availability == review.availability { Ok(()) } else { Err(PowerReviewRejection::StaleReview) }
+                })
+            };
+            if let Err(reason) = outcome {
+                *stage = ReviewStage::Rejected(reason);
+                return Err(reason);
+            }
+            *stage = ReviewStage::Queued;
+        }
+        self.enqueue_perform(&mut state, action, Some(review));
+        Ok(())
+    }
+
+    /// Legacy non-menu actions retain their existing policy; the confirmed
+    /// menu uses the scoped entry point above.
+    /// Queue one action. Returns `false` when the action is not
     /// currently available, the snapshot is loading, or another action is in
     /// flight, so the caller cannot bypass the capability query or confirm.
     pub(crate) fn perform(&self, action: PowerAction) -> bool {
@@ -1282,34 +1465,37 @@ impl PowerMonitor {
             return false;
         }
         let mut state = lock(&self.shared);
-        if state.shutdown
-            || state.unavailable
-            || state.published.in_flight.is_some()
-            || state.published.indeterminate.is_some()
-            || state.loading()
+        if Self::dispatch_availability(&state, action).is_err() {
+            return false;
+        }
+        self.enqueue_perform(&mut state, action, None);
+        true
+    }
+
+    fn dispatch_availability(state: &State, action: PowerAction) -> Result<Availability, PowerReviewRejection> {
+        if state.shutdown || state.unavailable
+            || state.published.in_flight.is_some() || state.published.indeterminate.is_some()
+            || state.loading() || !state.gate.allowed()
         {
-            return false;
+            return Err(PowerReviewRejection::Unavailable);
         }
-        // No verified handler exists in this build; keep this second guard so
-        // no future capability mistake can send a lock signal.
         if action == PowerAction::Lock {
-            return false;
+            return Err(PowerReviewRejection::Blocked(Blocked::LockHandlerMissing));
         }
-        if !state.gate.allowed() {
-            return false;
+        let capabilities = state.published.capabilities.ok_or(PowerReviewRejection::Unavailable)?;
+        let availability = effective_availability(action, capabilities.actions[action.index()]);
+        match availability {
+            Availability::Blocked(blocked) => Err(PowerReviewRejection::Blocked(blocked)),
+            _ => Ok(availability),
         }
-        let Some(capabilities) = state.published.capabilities else {
-            return false;
-        };
-        if !effective_availability(action, capabilities.actions[action.index()]).is_available() {
-            return false;
-        }
+    }
+
+    fn enqueue_perform(&self, state: &mut State, action: PowerAction, review: Option<PowerReview>) {
         let gate = state.gate.generation;
         state.published.in_flight = Some(action);
         state.published.outcome = None;
-        state.queued.push_back(Job::Perform { action, gate });
+        state.queued.push_back(Job::Perform { action, gate, review });
         self.shared.1.notify_one();
-        true
     }
 
     pub(crate) fn clear_outcome(&self) {
@@ -1401,6 +1587,7 @@ impl PowerMonitor {
 fn mark_unavailable(shared: Shared) {
     let mut state = lock(&shared);
     state.unavailable = true;
+    state.cancel_queued_reviews(PowerReviewRejection::Unavailable);
     state.queued.clear();
     if let Some(action) = state.published.in_flight.take() {
         if state.published.indeterminate.is_none() {
@@ -1419,14 +1606,17 @@ fn mark_unavailable(shared: Shared) {
 /// it (for example a fresh probe) is left in place; stale capabilities are
 /// cleared so the UI cannot present pre-sleep state as current.
 fn clear_stale_job(state: &mut State, job: Job) {
+    job.reject_review(PowerReviewRejection::StaleReview);
     match job {
-        Job::Perform { action, .. } => {
+        Job::Perform { action, review, .. } => {
             if state.published.in_flight == Some(action) {
                 state.published.in_flight = None;
             }
             if state.published.indeterminate.is_none() {
                 state.published.capabilities = None;
-                state.published.outcome = None;
+                state.published.outcome = review
+                    .and_then(|review| review.rejection())
+                    .map(|_| Outcome::Failed(action, Failure::AuthorizationCancelled));
             }
         }
         Job::Probe { seq, .. } => {
@@ -1466,7 +1656,7 @@ fn run(shared: Shared, mut bus: impl Bus) {
                 break (job, state.confirmed_wakes);
             }
         };
-        let is_sleep = matches!(job, Job::Perform { action: PowerAction::Sleep, .. });
+        let is_sleep = matches!(&job, Job::Perform { action: PowerAction::Sleep, .. });
         let pre_sleep_hook = if is_sleep {
             lock(&shared).pre_sleep_hook.clone()
         } else {
@@ -1479,7 +1669,29 @@ fn run(shared: Shared, mut bus: impl Bus) {
                 && state.gate.allowed()
                 && (!is_sleep || state.confirmed_wakes == wakes_at_dispatch)
         };
-        let result = execute(&mut bus, job, &allowed, pre_sleep_hook.as_deref());
+        let authorize = |generation, review: Option<&PowerReview>, claim| {
+            let state = lock(&shared);
+            let system_current = !state.shutdown
+                && state.gate.generation == generation
+                && state.gate.allowed()
+                && (!is_sleep || state.confirmed_wakes == wakes_at_dispatch);
+            let Some(review) = review else { return system_current; };
+            let mut stage = review.stage();
+            if *stage != ReviewStage::Queued {
+                return false;
+            }
+            if !system_current || !state.review_current(review) {
+                *stage = ReviewStage::Rejected(PowerReviewRejection::StaleReview);
+                return false;
+            }
+            // This is the one-shot dispatch decision under the same lock as
+            // scope publication. Never hold the UI lock across bus I/O.
+            if claim {
+                *stage = ReviewStage::Dispatched;
+            }
+            true
+        };
+        let result = execute(&mut bus, &job, &allowed, &authorize, pre_sleep_hook.as_deref());
         let mut state = lock(&shared);
         if state.shutdown {
             return;
@@ -1506,11 +1718,12 @@ fn run(shared: Shared, mut bus: impl Bus) {
             } else if state.gate.allowed() {
                 clear_stale_job(&mut state, job);
             } else {
+                job.reject_review(PowerReviewRejection::StaleReview);
                 state.drop_stale();
             }
             continue;
         }
-        apply(&mut state, job, result);
+        apply(&mut state, result);
     }
 }
 
@@ -1525,37 +1738,45 @@ fn query(bus: &mut impl Bus, still_current: impl Fn() -> bool) -> Option<[Availa
     still_current().then_some(actions)
 }
 
-/// Execute one job. `allowed` is checked immediately before the bus write, so
-/// a sleep notification that arrived while waiting cannot turn into a queued
-/// action after wake. It is also checked around the probe.
+/// Check authoritative scope and system generation both around preflight and
+/// at the adapter's actual write boundary. A refused review never sends a write.
 fn execute(
     bus: &mut impl Bus,
-    job: Job,
+    job: &Job,
     allowed: &dyn Fn(u64) -> bool,
+    authorize: &dyn Fn(u64, Option<&PowerReview>, bool) -> bool,
     pre_sleep_hook: Option<&(dyn Fn() + Send + Sync)>,
 ) -> JobResult {
     match job {
         Job::Probe { gate, seq } => {
-            if !allowed(gate) {
-                return JobResult::Dropped;
-            }
-            let Some(actions) = query(bus, || allowed(gate)) else {
+            let Some(actions) = query(bus, || allowed(*gate)) else {
                 return JobResult::Dropped;
             };
-            JobResult::Probe { seq, actions: normalized_actions(actions) }
+            JobResult::Probe { seq: *seq, actions: normalized_actions(actions) }
         }
-        Job::Perform { action, gate } => {
-            if !allowed(gate) {
-                return JobResult::Dropped;
+        Job::Perform { action, gate, review } => {
+            let (action, gate, review) = (*action, *gate, review.as_ref());
+            let cancelled = || {
+                let Some(review) = review else { return JobResult::Dropped; };
+                review.reject(PowerReviewRejection::StaleReview);
+                JobResult::Perform {
+                    action,
+                    result: Err(Failure::AuthorizationCancelled),
+                    refreshed: None,
+                    attempted: false,
+                }
+            };
+            if !authorize(gate, review, false) {
+                return cancelled();
             }
-            // Re-check immediately before sending. The earlier snapshot came
-            // from a user confirmation that may now be stale.
             let availability = effective_availability(action, bus.availability(action));
-            if !availability.is_available() {
-                let blocked = match availability {
-                    Availability::Blocked(blocked) => blocked,
-                    _ => Blocked::Unknown,
-                };
+            if !authorize(gate, review, false) {
+                return cancelled();
+            }
+            if let Availability::Blocked(blocked) = availability {
+                if let Some(review) = review {
+                    review.reject(PowerReviewRejection::Blocked(blocked));
+                }
                 let refreshed = query(bus, || allowed(gate)).map(normalized_actions);
                 return JobResult::Perform {
                     action,
@@ -1564,38 +1785,57 @@ fn execute(
                     attempted: false,
                 };
             }
-            if !allowed(gate) {
-                return JobResult::Dropped;
+            if let Some(review) = review && review.availability != availability {
+                review.reject(PowerReviewRejection::StaleReview);
+                return JobResult::Perform {
+                    action,
+                    result: Err(Failure::AuthorizationCancelled),
+                    refreshed: query(bus, || allowed(gate)).map(normalized_actions),
+                    attempted: false,
+                };
             }
-            // Do not release the keep-alive on a stale or refused confirmation.
+            // Preserve the keep-alive until a still-current, permitted sleep.
             if action == PowerAction::Sleep && let Some(hook) = pre_sleep_hook {
                 hook();
-                if !allowed(gate) {
-                    return JobResult::Dropped;
+            }
+            if !authorize(gate, review, false) {
+                return cancelled();
+            }
+            let attempted = std::cell::Cell::new(false);
+            let before_send = || {
+                if attempted.get() || !authorize(gate, review, true) {
+                    return false;
+                }
+                attempted.set(true);
+                true
+            };
+            let result = bus.perform_checked(action, &before_send);
+            if !attempted.get() {
+                if result == Err(Failure::AuthorizationCancelled) {
+                    return cancelled();
+                }
+                if let Some(review) = review {
+                    review.reject(match result {
+                        Err(Failure::Blocked(blocked)) => PowerReviewRejection::Blocked(blocked),
+                        _ => PowerReviewRejection::Unavailable,
+                    });
                 }
             }
-            match bus.perform(action) {
-                Ok(()) => JobResult::Perform { action, result: Ok(()), refreshed: None, attempted: true },
-                // A refusal is final for this attempt; the caller must confirm
-                // again. Refresh causes so the UI stops offering an action the
-                // system no longer permits.
-                Err(failure) => {
-                    // An unknown outcome must not trigger more bus work; the
-                    // request may still be waiting for authorization.
-                    let refreshed = if failure == Failure::OutcomeUnknown {
-                        None
-                    } else {
-                        query(bus, || allowed(gate)).map(normalized_actions)
-                    };
-                    JobResult::Perform { action, result: Err(failure), refreshed, attempted: true }
-                }
-            }
+            // No optimistic success if an adapter returned without a send claim.
+            let result = if !attempted.get() && result.is_ok() { Err(Failure::Failed) } else { result };
+            let refreshed = match result {
+                // A pre-send cancellation and unconfirmed writes do not
+                // trigger work. Keep the old refresh for actual bus refusals.
+                Ok(()) | Err(Failure::OutcomeUnknown) => None,
+                Err(Failure::AuthorizationCancelled) if !attempted.get() => None,
+                Err(_) => query(bus, || allowed(gate)).map(normalized_actions),
+            };
+            JobResult::Perform { action, result, refreshed, attempted: attempted.get() }
         }
     }
 }
 
-fn apply(state: &mut State, job: Job, result: JobResult) {
-    let _ = job;
+fn apply(state: &mut State, result: JobResult) {
     match result {
         JobResult::Dropped => {}
         JobResult::Probe { seq, actions } => {
@@ -1608,6 +1848,7 @@ fn apply(state: &mut State, job: Job, result: JobResult) {
         }
         JobResult::Perform { action, result, refreshed, attempted: _ } => {
             if let Some(actions) = refreshed {
+                state.capability_generation = state.capability_generation.wrapping_add(1);
                 state.published.capabilities = Some(Capabilities { actions });
             }
             if state.published.in_flight == Some(action) {
@@ -1737,12 +1978,16 @@ mod live {
         }
 
         fn perform(&mut self, action: PowerAction) -> Result<(), Failure> {
+            self.perform_checked(action, &|| true)
+        }
+
+        fn perform_checked(&mut self, action: PowerAction, before_send: &dyn Fn() -> bool) -> Result<(), Failure> {
             let mut link = self.link.take();
             let result = self.runtime.block_on(async {
                 // Connection setup is bounded and happens before any write; a
                 // failure here is definitely "not sent".
                 let (connection, owner) = ensure_link(&mut link, CONNECT_BUDGET).await?;
-                perform_action(&connection, owner.as_str(), action).await
+                perform_action(&connection, owner.as_str(), action, before_send).await
             });
             self.link = link;
             if matches!(
@@ -1841,11 +2086,20 @@ mod live {
     /// timeout *after* the send attempt is OutcomeUnknown: the request may have
     /// reached logind and may still be waiting for polkit authorization.
     async fn send_message(connection: &Connection, message: Message, write: bool) -> Result<Sent, Failure> {
+        send_message_checked(connection, message, write, &|| true).await
+    }
+
+    async fn send_message_checked(
+        connection: &Connection, message: Message, write: bool, before_send: &dyn Fn() -> bool,
+    ) -> Result<Sent, Failure> {
         let serial = message.primary_header().serial_num();
         // The unfiltered receiver is activated before sending so no reply can
         // race the stream setup. We do not use zbus's method-return receiver:
         // it matches reply_serial only and does not verify the sender.
         let stream = MessageStream::from(connection);
+        if !before_send() {
+            return Err(Failure::AuthorizationCancelled);
+        }
         match tokio::time::timeout(SEND_LIMIT, connection.send(&message)).await {
             Ok(Ok(())) => Ok(Sent { serial, stream }),
             Ok(Err(error)) => Err(if write { Failure::OutcomeUnknown } else { classify(error) }),
@@ -1964,7 +2218,9 @@ mod live {
         }
     }
 
-    async fn perform_action(connection: &Connection, owner: &str, action: PowerAction) -> Result<(), Failure> {
+    async fn perform_action(
+        connection: &Connection, owner: &str, action: PowerAction, before_send: &dyn Fn() -> bool,
+    ) -> Result<(), Failure> {
         match action {
             // Defense in depth: do not send Session.Lock without a verified
             // handler. The menu never offers it, and the portable PowerMonitor
@@ -1974,10 +2230,10 @@ mod live {
                 // Flush neutral controller state before asking logind to suspend so no
                 // held button or stick axis stays latched if freeze races UI quiesce.
                 client::pads::flush_neutral_for_sleep();
-                interactive_power(connection, owner, "Suspend").await
+                interactive_power(connection, owner, "Suspend", before_send).await
             }
-            PowerAction::Restart => interactive_power(connection, owner, "Reboot").await,
-            PowerAction::ShutDown => interactive_power(connection, owner, "PowerOff").await,
+            PowerAction::Restart => interactive_power(connection, owner, "Reboot", before_send).await,
+            PowerAction::ShutDown => interactive_power(connection, owner, "PowerOff", before_send).await,
         }
     }
 
@@ -2057,7 +2313,9 @@ mod live {
         })
     }
 
-    async fn interactive_power(connection: &Connection, owner: &str, method: &str) -> Result<(), Failure> {
+    async fn interactive_power(
+        connection: &Connection, owner: &str, method: &str, before_send: &dyn Fn() -> bool,
+    ) -> Result<(), Failure> {
         // interactive=true plus AllowInteractiveAuth lets polkit ask through
         // its normal agent. No inhibitor-ignore flags and no bypass.
         let message = build_message(
@@ -2069,7 +2327,7 @@ mod live {
             Some(Flags::AllowInteractiveAuth),
             &(true,),
         )?;
-        let sent = send_message(connection, message, true).await?;
+        let sent = send_message_checked(connection, message, true, before_send).await?;
         let reply = match tokio::time::timeout(WRITE_WAIT_LIMIT, await_reply(sent, owner, true)).await {
             Ok(result) => result?,
             Err(_) => return Err(Failure::OutcomeUnknown),
@@ -2096,6 +2354,8 @@ mod tests {
         release: Option<Receiver<()>>,
         availability_started: Option<Sender<()>>,
         availability_release: Option<Receiver<()>>,
+        send_started: Option<Sender<()>>,
+        send_release: Option<Receiver<()>>,
         panic_on_perform: bool,
     }
 
@@ -2110,6 +2370,8 @@ mod tests {
                 release: None,
                 availability_started: None,
                 availability_release: None,
+                send_started: None,
+                send_release: None,
                 panic_on_perform: false,
             }
         }
@@ -2145,6 +2407,16 @@ mod tests {
             (started_rx, release_tx)
         }
 
+        fn block_send(&self) -> (Receiver<()>, Sender<()>) {
+            let (started_tx, started_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            self.inside(|inner| {
+                inner.send_started = Some(started_tx);
+                inner.send_release = Some(release_rx);
+            });
+            (started_rx, release_tx)
+        }
+
         fn block_availability(&self) -> (Receiver<()>, Sender<()>) {
             let (started_tx, started_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
@@ -2170,6 +2442,20 @@ mod tests {
                 let _ = release.recv();
             }
             result
+        }
+
+        fn perform_checked(&mut self, action: PowerAction, before_send: &dyn Fn() -> bool) -> Result<(), Failure> {
+            let (started, release) = self.inside(|inner| (inner.send_started.take(), inner.send_release.take()));
+            if let Some(started) = started {
+                let _ = started.send(());
+            }
+            if let Some(release) = release {
+                let _ = release.recv();
+            }
+            if !before_send() {
+                return Err(Failure::AuthorizationCancelled);
+            }
+            self.perform(action)
         }
 
         fn perform(&mut self, _action: PowerAction) -> Result<(), Failure> {
@@ -2205,6 +2491,150 @@ mod tests {
 
     fn loaded(monitor: &PowerMonitor) -> PowerStatus {
         wait_for(monitor, "capabilities", |status| !status.loading && status.capabilities.is_some())
+    }
+
+    fn test_review_scope() -> PowerReviewScope {
+        PowerReviewScope {
+            account: 1,
+            login_generation: 3,
+            playing_revision: 7,
+            playing_instance: Some((42, 11)),
+            download_consent_version: 13,
+            download_consent: DownloadConsent {
+                worker: Some((51, 17)),
+                rows: vec![(51, true, false, true)],
+                queued: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn w16_scoped_rejects_changed_context_after_confirmation_before_bus() {
+        for change in 0..6 {
+            let fake = Fake::ready();
+            let monitor = PowerMonitor::with_bus(fake.clone());
+            let original = test_review_scope();
+            monitor.publish_review_scope(Some(original.clone()));
+            monitor.probe();
+            loaded(&monitor);
+            let action = PowerAction::Restart;
+            let review = monitor.review_power(action).unwrap();
+            let (started, release) = fake.block_availability();
+            assert_eq!(monitor.perform_scoped(action, review.clone()), Ok(()));
+            started.recv_timeout(Duration::from_secs(3)).unwrap();
+
+            let mut changed = original.clone();
+            match change {
+                // Same AppId, but a different launched process.
+                0 => changed.playing_instance = Some((42, 12)),
+                // Resume the same download with no change in its AppId.
+                1 => changed.download_consent.rows[0].1 = false,
+                2 => changed.account = 2,
+                // Same-account sign-in and a new playing state are independent.
+                3 => changed.login_generation += 1,
+                4 => changed.playing_revision += 1,
+                5 => changed.download_consent_version += 1,
+                _ => unreachable!(),
+            }
+            monitor.publish_review_scope(Some(changed));
+            // Even a return to equal values must not rearm the old ticket.
+            monitor.publish_review_scope(Some(original));
+            release.send(()).unwrap();
+            let status = wait_for(&monitor, "stale ticket refused", |status| status.in_flight.is_none());
+            assert_eq!(review.rejection(), Some(PowerReviewRejection::StaleReview));
+            assert_eq!(status.outcome, Some(Outcome::Failed(action, Failure::AuthorizationCancelled)));
+            assert_eq!(fake.inside(|inner| inner.perform_calls), 0);
+        }
+    }
+
+    #[test]
+    fn w16_capability_refresh_or_explicit_revoke_stops_at_final_send_boundary() {
+        for revoke in [false, true] {
+            let fake = Fake::ready();
+            let monitor = PowerMonitor::with_bus(fake.clone());
+            monitor.publish_review_scope(Some(test_review_scope()));
+            monitor.probe();
+            loaded(&monitor);
+            let action = PowerAction::ShutDown;
+            let review = monitor.review_power(action).unwrap();
+            let (started, release) = fake.block_send();
+            assert_eq!(monitor.perform_scoped(action, review.clone()), Ok(()));
+            started.recv_timeout(Duration::from_secs(3)).unwrap();
+            let expected = if revoke {
+                review.revoke();
+                PowerReviewRejection::Revoked
+            } else {
+                // Even a refresh that ultimately returns Ready is a new epoch.
+                monitor.probe();
+                PowerReviewRejection::StaleReview
+            };
+            release.send(()).unwrap();
+            let status = wait_for(&monitor, "send boundary cancelled", |status| status.in_flight.is_none());
+            assert_eq!(review.rejection(), Some(expected));
+            assert_eq!(status.outcome, Some(Outcome::Failed(action, Failure::AuthorizationCancelled)));
+            assert_eq!(fake.inside(|inner| inner.perform_calls), 0);
+        }
+    }
+
+    #[test]
+    fn w16_sleep_hook_cannot_bypass_a_system_gate_change() {
+        let fake = Fake::ready();
+        let monitor = Arc::new(PowerMonitor::with_bus(fake.clone()));
+        let weak = Arc::downgrade(&monitor);
+        monitor.set_pre_sleep_hook(Arc::new(move || weak.upgrade().unwrap().set_paused(true)));
+        monitor.publish_review_scope(Some(test_review_scope()));
+        monitor.probe();
+        loaded(&monitor);
+        let action = PowerAction::Sleep;
+        let review = monitor.review_power(action).unwrap();
+        assert_eq!(monitor.perform_scoped(action, review.clone()), Ok(()));
+        wait_for(&monitor, "sleep gate refused", |status| status.in_flight.is_none());
+        assert_eq!(review.rejection(), Some(PowerReviewRejection::StaleReview));
+        assert_eq!(fake.inside(|inner| inner.perform_calls), 0);
+    }
+
+    #[test]
+    fn w16_equal_scope_allows_one_send_and_duplicates_never_resend() {
+        let fake = Fake::ready();
+        let monitor = PowerMonitor::with_bus(fake.clone());
+        monitor.publish_review_scope(Some(test_review_scope()));
+        monitor.probe();
+        loaded(&monitor);
+        let action = PowerAction::Restart;
+        let review = monitor.review_power(action).unwrap();
+        monitor.publish_review_scope(Some(test_review_scope()));
+        assert!(monitor.review_is_current(&review));
+        let (started, release) = fake.block_perform();
+        assert_eq!(monitor.perform_scoped(action, review.clone()), Ok(()));
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(monitor.perform_scoped(action, review.clone()), Err(PowerReviewRejection::AlreadySubmitted));
+        release.send(()).unwrap();
+        let status = wait_for(&monitor, "scoped send accepted", |status| status.in_flight.is_none());
+        assert_eq!(status.outcome, Some(Outcome::Accepted(action)));
+        assert_eq!(review.rejection(), None);
+        assert_eq!(monitor.perform_scoped(action, review), Err(PowerReviewRejection::AlreadySubmitted));
+        assert_eq!(fake.inside(|inner| inner.perform_calls), 1);
+    }
+
+    #[test]
+    fn w16_scoped_system_denial_and_permission_change_do_not_send() {
+        for (availability, reason) in [
+            (Availability::Blocked(Blocked::Inhibited), PowerReviewRejection::Blocked(Blocked::Inhibited)),
+            (Availability::Challenge, PowerReviewRejection::StaleReview),
+        ] {
+            let fake = Fake::ready();
+            let monitor = PowerMonitor::with_bus(fake.clone());
+            monitor.publish_review_scope(Some(test_review_scope()));
+            monitor.probe();
+            loaded(&monitor);
+            let action = PowerAction::Restart;
+            let review = monitor.review_power(action).unwrap();
+            fake.inside(|inner| inner.actions[action.index()] = availability);
+            assert_eq!(monitor.perform_scoped(action, review.clone()), Ok(()));
+            wait_for(&monitor, "changed capability refused", |status| status.in_flight.is_none());
+            assert_eq!(review.rejection(), Some(reason));
+            assert_eq!(fake.inside(|inner| inner.perform_calls), 0);
+        }
     }
 
     #[test]
@@ -2628,8 +3058,8 @@ mod tests {
     fn refused_sleep_preserves_keep_alive_and_opening_intent_is_not_remembered() {
         let mut fake = Fake::with([Availability::Blocked(Blocked::Inhibited); 4]);
         let res = execute(
-            &mut fake, Job::Perform { action: PowerAction::Sleep, gate: 0 },
-            &|_| true, Some(&|| panic!("refused Sleep released keep-alive")),
+            &mut fake, &Job::Perform { action: PowerAction::Sleep, gate: 0, review: None },
+            &|_| true, &|_, _, _| true, Some(&|| panic!("refused Sleep released keep-alive")),
         );
         assert!(matches!(res, JobResult::Perform { attempted: false, .. }));
         assert_eq!(fake.inside(|inner| inner.perform_calls), 0);
@@ -2945,7 +3375,10 @@ mod tests {
 
         // Defense-in-depth inside execute(): even a direct Lock job never calls bus.perform().
         let mut fake = Fake::ready();
-        let result = execute(&mut fake, Job::Perform { action: PowerAction::Lock, gate: 0 }, &|_| true, None);
+        let result = execute(
+            &mut fake, &Job::Perform { action: PowerAction::Lock, gate: 0, review: None },
+            &|_| true, &|_, _, _| true, None,
+        );
         assert_eq!(fake.inside(|inner| inner.perform_calls), 0);
         match result {
             JobResult::Perform { action, result, attempted, .. } => {

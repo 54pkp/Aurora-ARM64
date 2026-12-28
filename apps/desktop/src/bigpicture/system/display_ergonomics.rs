@@ -1582,6 +1582,32 @@ pub(crate) fn read_view_scale_preference(legacy_manual: f32) -> std::io::Result<
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid view scale preference"))
 }
 
+/// Recover from a rejected QAM write without guessing from runtime geometry.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_qam_view_scale_after_conflict(
+    legacy_manual: f32,
+) -> std::io::Result<(ViewScalePreference, AccessibilityConfig)> {
+    let current = read_view_scale_preference(legacy_manual)?;
+    match_view_scale_readback(&accessibility_preferences_path(), legacy_manual, current)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn match_view_scale_readback(
+    path: &Path,
+    legacy_manual: f32,
+    expected_read: ViewScalePreference,
+) -> std::io::Result<(ViewScalePreference, AccessibilityConfig)> {
+    // Do not use the missing-file defaults for a failed write. A second
+    // writer between these two reads must not publish a mixed generation.
+    let observed = read_accessibility_preferences_at(path, false)?;
+    if view_scale_preference(&observed, legacy_manual) != Some(expected_read) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock, "view scale changed during QAM readback",
+        ));
+    }
+    Ok((expected_read, observed))
+}
+
 fn write_accessibility_confirmed(
     path: &Path, candidate: &AccessibilityConfig,
 ) -> std::io::Result<AccessibilityConfig> {
@@ -1684,6 +1710,34 @@ mod w11_view_scale_tests {
             assert_eq!(cfg.ui_view_scale, Some(source));
             assert_eq!(cfg.ui_text_scale_pct, next.ui_text_scale_pct);
         }
+    }
+
+    #[test]
+    fn w16_qam_conflict_readback_keeps_external_text_and_exact_manual_restore() {
+        use std::io::ErrorKind;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accessibility.json");
+        let stale = ViewScalePreference::Manual(1.15);
+        let external = ViewScalePreference::Auto { restore: 1.5 };
+        assert_eq!(match_view_scale_readback(&path, 1.15, stale).unwrap_err().kind(), ErrorKind::NotFound);
+        let mut actual = AccessibilityConfig::default();
+        actual.set_ui_text_scale_pct(145);
+        actual.ui_view_scale = Some(external);
+        write_accessibility_confirmed(&path, &actual).unwrap();
+        let external_bytes = std::fs::read(&path).unwrap();
+
+        assert_eq!(commit_view_scale_at(&path, 1.15, stale, stale.request_auto(true).unwrap())
+            .unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!(match_view_scale_readback(&path, 1.15, stale).unwrap_err().kind(), ErrorKind::WouldBlock);
+        let (mode, snapshot) = match_view_scale_readback(&path, 1.15, external).unwrap();
+        assert_eq!(mode.effective_multiplier(), 1.0);
+        assert_eq!(mode.request_auto(false), Some(ViewScalePreference::Manual(1.5)));
+        assert_eq!(snapshot.ui_text_scale_pct, actual.ui_text_scale_pct);
+        assert_eq!(std::fs::read(&path).unwrap(), external_bytes, "reconciliation did not retry a write");
+
+        std::fs::write(&path, "{invalid").unwrap();
+        assert_eq!(match_view_scale_readback(&path, 1.15, external).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{invalid");
     }
 
     #[test]

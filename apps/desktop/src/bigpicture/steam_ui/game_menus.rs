@@ -2529,6 +2529,213 @@ pub(crate) fn dismiss_properties_dropdown_on_back(
     true
 }
 
+// This receipt holds only current editor identity and a weak close callback,
+// never the draft, a verified branch name or a Steam credential.
+#[derive(Clone)]
+struct PrivateBetaBackReceipt {
+    scope: (model::SteamId, u64, AppId, u64, u64),
+    frame: u64,
+    opener: Id,
+    viewport: egui::ViewportId,
+    is_live: std::sync::Arc<dyn Fn(u64) -> bool + Send + Sync>,
+    close: std::sync::Arc<dyn Fn(u64) -> bool + Send + Sync>,
+}
+
+impl PrivateBetaBackReceipt {
+    fn current(&self, scope: (model::SteamId, u64, AppId, u64, u64), frame: u64) -> bool {
+        self.scope == scope && (self.frame..=self.frame.saturating_add(1)).contains(&frame)
+    }
+}
+
+#[test]
+fn w16_private_beta_back_receipt_never_crosses_account_app_or_visit() {
+    let scope = (1, 2, 3, 4, 5);
+    let receipt = PrivateBetaBackReceipt {
+        scope, frame: 6, opener: Id::new("fixture-field"),
+        viewport: egui::ViewportId::ROOT, is_live: std::sync::Arc::new(|_| true),
+        close: std::sync::Arc::new(|_| panic!("pure validation must not run the callback")),
+    };
+    assert!(receipt.current(scope, 6));
+    assert!(receipt.current(scope, 7));
+    assert!(!receipt.current(scope, 5));
+    assert!(!receipt.current(scope, 8));
+    for mismatch in [(9, 2, 3, 4, 5), (1, 9, 3, 4, 5), (1, 2, 9, 4, 5),
+        (1, 2, 3, 9, 5), (1, 2, 3, 4, 9)]
+    {
+        assert!(!receipt.current(mismatch, 7));
+    }
+}
+
+#[test]
+fn w17_private_beta_read_does_not_close_and_relogin_scrubs_buffer() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let ctx = egui::Context::default();
+    let mut bp = BigPicture::default();
+    bp.open(Page::GameManage(42), 1.0);
+    bp.manage.property_tab = GamePropertiesTab::Betas;
+    let closed = Arc::new(AtomicUsize::new(0));
+    let mut raw = egui::RawInput { focused: true, events: vec![
+        egui::Event::Text("synthetic".into()), egui::Event::Paste("fixture".into()),
+    ], ..Default::default() };
+    raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+    ctx.run_ui(raw, |ui| {
+        let ctx = ui.ctx();
+        let stop = closed.clone();
+        publish_private_beta_back(ctx, PrivateBetaBackReceipt {
+            scope: private_beta_binding(&bp, Some(1), 2).unwrap(),
+            frame: ctx.cumulative_frame_nr(), opener: Id::new("private-fixture"),
+            viewport: ctx.viewport_id(), is_live: Arc::new(|_| true),
+            close: Arc::new(move |_| { stop.fetch_add(1, Ordering::Relaxed); true }),
+        });
+        assert!(private_beta_editor_active(&bp, ctx, Some(1), 2));
+        assert!(!private_beta_editor_active(&bp, ctx, Some(1), 3));
+        assert_eq!(closed.load(Ordering::Relaxed), 0);
+        assert!(!prepare_private_beta_input(&bp, ctx, Some(1), 3, true));
+        assert_eq!(closed.load(Ordering::Relaxed), 1);
+        assert!(private_beta_input_fenced(ctx));
+        assert!(!ctx.input(|i| i.events.iter().any(|e|
+            matches!(e, egui::Event::Text(_) | egui::Event::Paste(_)))));
+    }).textures_delta.clear();
+}
+
+fn private_beta_back_key(ctx: &egui::Context) -> Id {
+    Id::unique(("w16-private-beta-back", ctx.viewport_id()))
+}
+
+fn publish_private_beta_back(ctx: &egui::Context, receipt: PrivateBetaBackReceipt) {
+    let key = private_beta_back_key(ctx);
+    ctx.data_mut(|data| data.insert_temp(key, receipt));
+}
+
+fn retire_private_beta_back(ctx: &egui::Context) {
+    let key = private_beta_back_key(ctx);
+    ctx.data_mut(|data| data.remove::<PrivateBetaBackReceipt>(key));
+}
+
+fn private_beta_binding(bp: &BigPicture, owner: Option<model::SteamId>, epoch: u64)
+    -> Option<(model::SteamId, u64, AppId, u64, u64)>
+{
+    let (Page::GameManage(app), Some(owner)) = (bp.page(), owner) else { return None; };
+    (bp.manage.property_tab == GamePropertiesTab::Betas && owner != 0 && epoch != 0)
+        .then_some((owner, epoch, app, bp.page_since.to_bits(), bp.page_focus_epoch))
+}
+
+pub(crate) fn private_beta_editor_active(
+    bp: &BigPicture, ctx: &egui::Context, owner: Option<model::SteamId>, epoch: u64,
+) -> bool {
+    let Some(binding) = private_beta_binding(bp, owner, epoch) else { return false; };
+    let frame = ctx.cumulative_frame_nr();
+    let key = private_beta_back_key(ctx);
+    super::super::handoff::focused(ctx)
+        && ctx.data(|d| d.get_temp::<PrivateBetaBackReceipt>(key))
+            .is_some_and(|r| r.viewport == ctx.viewport_id() && r.current(binding, frame)
+                && (r.is_live)(frame))
+}
+
+fn private_input_fence_key(ctx: &egui::Context) -> Id {
+    Id::new(("w17-private-beta-fence", ctx.viewport_id()))
+}
+
+pub(crate) fn private_beta_input_fenced(ctx: &egui::Context) -> bool {
+    let key = private_input_fence_key(ctx);
+    ctx.data(|d| d.get_temp::<u64>(key)) == Some(ctx.cumulative_frame_nr())
+}
+
+fn fence_private_beta_input(ctx: &egui::Context) {
+    let key = private_input_fence_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(key, frame));
+}
+
+fn discard_private_beta_events(ctx: &egui::Context) {
+    ctx.input_mut(|input| {
+        input.events.retain_mut(|event| match event {
+            egui::Event::Text(value) | egui::Event::Paste(value) => {
+                std::mem::take(value).into_bytes().fill(0);
+                false
+            }
+            egui::Event::Ime(_) | egui::Event::Cut | egui::Event::Copy => false,
+            _ => true,
+        });
+    });
+}
+
+pub(crate) fn prepare_private_beta_input(
+    bp: &BigPicture, ctx: &egui::Context, owner: Option<model::SteamId>, epoch: u64,
+    uncovered: bool,
+) -> bool {
+    let key = private_beta_back_key(ctx);
+    if uncovered && private_beta_editor_active(bp, ctx, owner, epoch) {
+        fence_private_beta_input(ctx);
+        return true;
+    }
+    // Revoke a stale editor even when its old owner/page is no longer current.
+    // The opaque callback closes only the original instance, never a successor.
+    if let Some(r) = ctx.data_mut(|d| d.remove_temp::<PrivateBetaBackReceipt>(key)) {
+        let _ = (r.close)(ctx.cumulative_frame_nr());
+        fence_private_beta_input(ctx);
+        discard_private_beta_events(ctx);
+    }
+    false
+}
+
+type PrivateBetaEdges = (u64, (model::SteamId, u64, AppId, u64, u64), Option<Dir>, bool);
+
+fn private_beta_edges_key(ctx: &egui::Context) -> Id {
+    Id::new(("w17-private-beta-edges", ctx.viewport_id()))
+}
+
+pub(crate) fn route_private_beta_edges(ctx: &egui::Context, dir: Option<Dir>, confirm: bool) {
+    let receipt_key = private_beta_back_key(ctx);
+    let receipt = ctx.data(|d| d.get_temp::<PrivateBetaBackReceipt>(receipt_key));
+    if let Some(r) = receipt {
+        let event = (ctx.cumulative_pass_nr(), r.scope, dir, confirm && dir.is_none());
+        let key = private_beta_edges_key(ctx);
+        ctx.data_mut(|d| d.insert_temp(key, event));
+    }
+}
+
+fn take_private_beta_edges(
+    ctx: &egui::Context, scope: Option<(model::SteamId, u64, AppId, u64, u64)>,
+) -> (Option<Dir>, bool) {
+    let key = private_beta_edges_key(ctx);
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.remove_temp::<PrivateBetaEdges>(key))
+        .filter(|(p, binding, _, _)| *p == pass && Some(*binding) == scope)
+        .map_or((None, false), |(_, _, dir, confirm)| (dir, confirm))
+}
+
+fn finish_private_beta_editor_back(bp: &mut BigPicture, ctx: &egui::Context, opener: Id) {
+    retire_private_beta_back(ctx);
+    fence_private_beta_input(ctx);
+    discard_private_beta_events(ctx);
+    bp.focus.take_press();
+    bp.focus.set_first_page_entry(false);
+    bp.focus.current = Some(opener);
+    bp.preferred = Some(opener);
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+    ctx.request_repaint();
+}
+
+/// Consume B/Esc/Hide before the Properties host can leave Betas. True means
+/// the local code editor was closed, its draft cleared and its opener refocused.
+pub(crate) fn consume_private_beta_editor_back(
+    bp: &mut BigPicture, ctx: &egui::Context, owner: Option<model::SteamId>, epoch: u64,
+) -> bool {
+    let Some(scope) = private_beta_binding(bp, owner, epoch) else { return false; };
+    let frame = ctx.cumulative_frame_nr();
+    let key = private_beta_back_key(ctx);
+    let receipt = ctx.data(|data| data.get_temp::<PrivateBetaBackReceipt>(key));
+    let Some(receipt) = receipt.filter(|r| r.viewport == ctx.viewport_id() && r.current(scope, frame))
+        else { return false; };
+    if !(receipt.close)(frame) {
+        return false;
+    }
+    finish_private_beta_editor_back(bp, ctx, receipt.opener);
+    true
+}
+
 #[derive(Clone, Copy)]
 struct InstalledBackReceipt {
     owner: model::SteamId,
@@ -3481,15 +3688,31 @@ fn paint_properties_card_action(
     if let Some(resp) = hit.response {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
+    paint_properties_action_face(ui, rect, clip, label, sub, btn_label.unwrap_or(label),
+        danger, hit.focused, true, true, s);
+    hit.activated
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_properties_action_face(
+    ui: &Ui, rect: Rect, clip: Rect, label: &str, sub: Option<&str>, button_text: &str,
+    danger: bool, focused: bool, enabled: bool, card: bool, s: f32,
+) {
     let visible = rect.intersect(clip);
     if visible.is_positive() {
         let p = ui.painter().with_clip_rect(visible);
         let cr = primitives::corner_radius(2.0 * s);
-        let card_fill = if hit.focused { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 };
-        p.rect_filled(rect, cr, card_fill);
+        if card {
+            let card_fill = if focused { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 };
+            p.rect_filled(rect, cr, card_fill);
+        } else {
+            p.line_segment(
+                [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+                Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR),
+            );
+        }
         let pad = (12.0 * s).min(rect.width() * 0.08);
         let inner_w = (rect.width() - 2.0 * pad).max(1.0);
-        let button_text = btn_label.unwrap_or(label);
         let font = w::font(SpTypography::FIELD_LABEL * s);
         let measured = paint::text_width(&p, button_text, font.clone()) + 32.0 * s;
         let btn_w = measured.clamp(140.0 * s, 260.0 * s).min(inner_w * 0.48);
@@ -3498,25 +3721,26 @@ fn paint_properties_card_action(
             pos2(rect.right() - pad - btn_w * 0.5, rect.center().y),
             vec2(btn_w, btn_h),
         );
-        let (btn_fill, btn_ink) = match (danger, hit.focused) {
-            (true, true) => (SpPalette::DESTRUCTIVE_RED, SpPalette::HIGH_EMPHASIS),
-            (true, false) => (Color32::from_rgb(0x44, 0x46, 0x4d), SpPalette::DESTRUCTIVE_RED),
-            (false, true) => (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK),
-            (false, false) => (Color32::from_rgb(0x44, 0x46, 0x4d), SpPalette::FIELD_LABEL),
+        let (btn_fill, btn_ink) = match (enabled, danger, focused) {
+            (false, _, _) => (Color32::from_rgb(0x3b, 0x3e, 0x43), SpPalette::GREYNEUTRAL_12),
+            (true, true, true) => (SpPalette::DESTRUCTIVE_RED, SpPalette::HIGH_EMPHASIS),
+            (true, true, false) => (Color32::from_rgb(0x44, 0x46, 0x4d), SpPalette::DESTRUCTIVE_RED),
+            (true, false, true) => (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK),
+            (true, false, false) => (Color32::from_rgb(0x44, 0x46, 0x4d), SpPalette::FIELD_LABEL),
         };
         p.rect_filled(btn_rect, cr, btn_fill);
         paint::line(&p, btn_rect.center(), Align2::CENTER_CENTER,
             button_text, font.clone(), btn_ink, (btn_w - 16.0 * s).max(1.0));
         let text_x = rect.left() + pad;
         let text_w = (btn_rect.left() - text_x - 12.0 * s).max(1.0);
-        let title_ink = if danger && !hit.focused {
+        let title_ink = if danger && !focused {
             SpPalette::DESTRUCTIVE_RED
-        } else if hit.focused {
+        } else if focused {
             SpPalette::HIGH_EMPHASIS
         } else {
             SpPalette::FIELD_LABEL
         };
-        let sub_ink = if hit.focused { SpPalette::FIELD_LABEL } else { SpPalette::GREYNEUTRAL_12 };
+        let sub_ink = if focused { SpPalette::FIELD_LABEL } else { SpPalette::GREYNEUTRAL_12 };
         if let Some(sub) = sub {
             paint::line(&p, pos2(text_x, rect.center().y - 10.0 * s), Align2::LEFT_CENTER,
                 label, font, title_ink, text_w);
@@ -3527,11 +3751,49 @@ fn paint_properties_card_action(
                 label, font, title_ink, text_w);
         }
     }
-    hit.activated
 }
 
-/// SteamOS `tb1d2.properties.*` read-only `#23262e` card (`2px` radius, `12px` padding,
-/// zero bottom hairline) so passive info cards stay visually seamless with toggle/action cards.
+// A locked Move/Verify remains a Button with the same face and caption,
+// but has no focus item, press path, or selectable menu action.
+#[allow(clippy::too_many_arguments)]
+fn paint_locked_property_button(
+    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
+    title: &str, caption: &str, reason: &str, card: bool, s: f32,
+) {
+    if focus.current == Some(id) {
+        focus.take_press();
+        focus.current = None;
+    }
+    let visible = rect.intersect(clip);
+    if visible.is_positive() {
+        let response = ui.interact(visible, id, egui::Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(
+            egui::Role::Button, false, format!("{caption} · {reason}")));
+        paint_properties_action_face(ui, rect, clip, title, Some(reason), caption,
+            false, false, false, card, s);
+    }
+}
+
+fn paint_locked_dlc_action(
+    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, state: &str, s: f32,
+) {
+    if focus.current == Some(id) {
+        focus.take_press();
+        focus.current = None;
+    }
+    let visible = rect.intersect(clip);
+    if visible.is_positive() {
+        let response = ui.interact(visible, id, egui::Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, false, state));
+        let p = ui.painter().with_clip_rect(visible);
+        p.rect_filled(rect, primitives::corner_radius(2.0 * s), Color32::from_rgb(0x3b, 0x3e, 0x43));
+        paint::line(&p, rect.center(), Align2::CENTER_CENTER, state,
+            w::font(SpTypography::FIELD_LABEL * s), SpPalette::GREYNEUTRAL_12,
+            (rect.width() - 16.0 * s).max(1.0));
+    }
+}
+
+/// Passive Properties info rows never accept a pointer or controller action.
 fn paint_locked_property(
     ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, title: &str, reason: &str, card: bool, s: f32,
 ) {
@@ -5319,8 +5581,11 @@ fn draw_properties_inner(
         &mut bp.focus, &mut bp.manage.property_tab, tabs, language_row, language_access,
     );
 
+    // Private local input is neither an ordinary global OSK nor a Properties rail action.
+    let private_beta_blocks_rail = private_beta_input_fenced(ui.ctx())
+        || private_beta_editor_active(bp, ui.ctx(), properties_owner, f.app.state.launch_epoch);
     // Shoulder / trigger tab stepping when no inline confirmation or OSK launch edit is open.
-    if !controller_handoff && !has_inline_confirm && bp.manage.launch.is_none() {
+    if !private_beta_blocks_rail && !controller_handoff && !has_inline_confirm && bp.manage.launch.is_none() {
         if f.lb || f.lt || f.rb || f.rt {
             bp.focus.take_press();
         }
@@ -5343,8 +5608,9 @@ fn draw_properties_inner(
         chrome::launcher_detail_high_contrast(bp, ui, steam_launcher),
     );
     let enter_body = properties_column_move(&mut bp.focus, bp.manage.property_tab, tabs,
-        controller_handoff || focus_rebased || retired_dropdown || compat_focus_retired || has_inline_confirm
-            || bp.manage.launch.is_some() || f.lb || f.lt || f.rb || f.rt);
+        private_beta_blocks_rail || controller_handoff || focus_rebased || retired_dropdown
+            || compat_focus_retired || has_inline_confirm || bp.manage.launch.is_some()
+            || f.lb || f.lt || f.rb || f.rt);
     bp.focus.set_first_page_entry(enter_body);
     let parent_first = ui.ctx().graphics(|g| g.get(ui.layer_id()).map_or(0, |l| l.next_idx().0));
     // Paint the capability-filtered pinned left rail (`Place::Bar`).
@@ -5355,7 +5621,7 @@ fn draw_properties_inner(
         (id, &name),
         bp.manage.property_tab,
         &tabs,
-        has_inline_confirm || bp.manage.launch.is_some(),
+        private_beta_blocks_rail || has_inline_confirm || bp.manage.launch.is_some(),
         (props_rail_scale, frame_s),
         profile,
     ) {
@@ -6598,7 +6864,9 @@ fn draw_properties_inner(
                     let item_step = if odin_body { card_detail_h + card_gap } else { row_h };
                     let rect = Rect::from_min_size(pos2(left, y), vec2(width, item_h));
                     if !clip.intersects(rect) {
-                        bp.focus.item(ui, target, rect, clip, Place::Page);
+                        if !snap.dlc_pending {
+                            bp.focus.item(ui, target, rect, clip, Place::Page);
+                        }
                         y += item_step;
                         continue;
                     }
@@ -6610,6 +6878,22 @@ fn draw_properties_inner(
                         .installed_depots
                         .iter()
                         .any(|x| x.dlc_app == Some(dlc_id));
+                    if snap.dlc_pending {
+                        // Editable desired state is not the installed receipt.
+                        // While the download request is unresolved, all rows
+                        // retain truthful status but no Toggle or activation.
+                        let status = if is_installed {
+                            t!("Installed")
+                        } else if has_content {
+                            t!("Not installed")
+                        } else {
+                            t!("Busy")
+                        };
+                        paint_locked_property(ui, &mut bp.focus, target, rect, clip,
+                            dlc_name, status, odin_body, s);
+                        y += item_step;
+                        continue;
+                    }
                     let on=bp.manage.dlc_draft.as_ref().map_or(!snap.disabled_dlc.contains(&dlc_id),|d|d.desired(dlc_id,is_installed,has_content,installed.is_some()));
                     let size: u64 = owned
                         .as_ref()
@@ -6666,17 +6950,34 @@ fn draw_properties_inner(
                     y += 10.0 * s;
                     if dlc_plan_active {
                         let plan = bp.manage.dlc_plan.clone().unwrap();
-                        let detail = format!(
-                            "{} · {} {} ({}) · {} {} ({}) · {}",
-                            t!("Confirm DLC change plan"),
-                            t!("Install"),
-                            plan.to_install.len(),
-                            ui::bytes(plan.add_bytes),
-                            t!("Remove"),
-                            plan.to_remove.len(),
-                            ui::bytes(plan.remove_bytes),
-                            t!("Cancel touches zero files. Only selected DLC changes; saves, shared runtimes, and other games are untouched.")
-                        );
+                        let freeze_failed = bp.manage.frozen_dlc.is_none();
+                        let title = if snap.dlc_pending {
+                            t!("Download requested")
+                        } else if freeze_failed {
+                            t!("Unavailable")
+                        } else {
+                            t!("Confirm DLC change plan")
+                        };
+                        let requested_count = plan.to_install.len() + plan.to_remove.len();
+                        let detail = if freeze_failed && !snap.dlc_pending {
+                            // Counts describe attempted items, not accepted
+                            // actions. A failed freeze authorizes zero changes.
+                            let no_queue = match i18n::language() {
+                                i18n::Lang::English => "Could not verify the DLC list. Nothing was queued.",
+                                i18n::Lang::SimplifiedChinese => "无法核验 DLC 清单，未提交任何下载。",
+                                i18n::Lang::Russian => "Не удалось проверить список DLC. Загрузки не поставлены в очередь.",
+                                i18n::Lang::French => "Impossible de vérifier la liste des DLC. Aucun téléchargement n’a été mis en file d’attente.",
+                                i18n::Lang::Spanish => "No se pudo verificar la lista de DLC. No se puso ninguna descarga en cola.",
+                            };
+                            format!("{} · {} ({} {} · {} {}) · {}",
+                                title, requested_count, t!("Install"), plan.to_install.len(),
+                                t!("Remove"), plan.to_remove.len(), no_queue)
+                        } else {
+                            format!("{} · {} {} ({}) · {} {} ({}) · {}",
+                                title, t!("Install"), plan.to_install.len(), ui::bytes(plan.add_bytes),
+                                t!("Remove"), plan.to_remove.len(), ui::bytes(plan.remove_bytes),
+                                t!("Cancel touches zero files. Only selected DLC changes; saves, shared runtimes, and other games are untouched."))
+                        };
                         let callout = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
                         primitives::sp_warning_callout(ui.painter(), callout, &detail, false, s);
                         y = callout.bottom() + 10.0 * s;
@@ -6712,10 +7013,19 @@ fn draw_properties_inner(
                         let review_scope=bp.manage.frozen_dlc.as_ref().filter(|_|!snap.dlc_pending&&!defer_copy&&!offline_apply
                             &&property_view_clear(bp,ui,id,false)).map(|frozen|Id::new((frozen.draft.scope.owner,frozen.draft.scope.epoch,
                             frozen.draft.scope.visit,id,&frozen.target_depots,&frozen.installed_depots)));
-                        let confirm_active=guarded_complete_property_row(ui,&mut bp.focus,confirm_id,confirm_rect,clip,review_scope,|ui,focus|primitives::sp_button(
-                            ui,focus,confirm_id,confirm_rect,clip,Some(icons::DOWNLOAD),dlc_label,
-                            if defer_copy||offline_apply||snap.dlc_pending||!plan.has_changes(){SpButtonKind::Neutral}else{SpButtonKind::InstallBlue},
-                            None,s).activated);
+                        let confirm_active = if review_scope.is_some() && plan.has_changes() {
+                            guarded_complete_property_row(ui,&mut bp.focus,confirm_id,confirm_rect,clip,review_scope,|ui,focus|primitives::sp_button(
+                                ui,focus,confirm_id,confirm_rect,clip,Some(icons::DOWNLOAD),dlc_label,
+                                SpButtonKind::InstallBlue,None,s).activated)
+                        } else {
+                            let reason = if !plan.has_changes() && !freeze_failed && !snap.dlc_pending {
+                                t!("No DLC changes to apply.")
+                            } else {
+                                dlc_label
+                            };
+                            paint_locked_dlc_action(ui, &mut bp.focus, confirm_id, confirm_rect, clip, reason, s);
+                            false
+                        };
                         if cancel_hit.activated {
                             bp.manage.cancel_inline_confirm(&mut bp.focus);
                             pending_focus = Some(dlc_apply_id);
@@ -6745,9 +7055,11 @@ fn draw_properties_inner(
                         );
                         let apply_scope=identity::viewer(&f.app.state).filter(|_|!snap.dlc_pending&&!f.app.demo
                             &&property_view_clear(bp,ui,id,false)).map(|owner|Id::new((owner,id,bp.page_since.to_bits(),f.app.state.launch_epoch)));
-                        if guarded_complete_property_row(ui,&mut bp.focus,dlc_apply_id,btn_rect,clip,apply_scope,|ui,focus|primitives::sp_button(
+                        if snap.dlc_pending {
+                            paint_locked_dlc_action(ui, &mut bp.focus, dlc_apply_id, btn_rect, clip, dlc_label, s);
+                        } else if guarded_complete_property_row(ui,&mut bp.focus,dlc_apply_id,btn_rect,clip,apply_scope,|ui,focus|primitives::sp_button(
                             ui,focus,dlc_apply_id,btn_rect,clip,Some(icons::DOWNLOAD),dlc_label,
-                            if defer_copy||offline_apply||snap.dlc_pending{SpButtonKind::Neutral}else{SpButtonKind::InstallBlue},None,s).activated)
+                            if defer_copy||offline_apply{SpButtonKind::Neutral}else{SpButtonKind::InstallBlue},None,s).activated)
                         {
                             if defer_copy||snap.dlc_pending {
                                 manage::notify_locked(bp, f, manage::busy_message());

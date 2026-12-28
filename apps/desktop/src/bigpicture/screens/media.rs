@@ -2100,6 +2100,16 @@ struct TrimCompletion {
     published: recording::TrimSourceStamp,
 }
 
+struct VerifiedTrimCompletion {
+    source: PathBuf,
+    before: recording::TrimSourceStamp,
+    path: PathBuf,
+    published: recording::TrimSourceStamp,
+    scope: recording::RecordingScope,
+    job_id: u64,
+    tagged_app: AppId,
+}
+
 impl TrimCompletion {
     fn verified_path(&self) -> Result<PathBuf, &'static str> {
         if self.output.parent() != self.source.parent()
@@ -2129,6 +2139,7 @@ pub(crate) struct RecordingTrimJobs {
 
 struct PendingRecordingTrim {
     owner: u64,
+    login_epoch: u64,
     uid: libc::uid_t,
     steam_root: PathBuf,
     view_game: AppId,
@@ -2137,7 +2148,7 @@ struct PendingRecordingTrim {
     job_id:u64,
     permit:recording::PublicationPermit,
     cancelled: Arc<AtomicBool>,
-    rx: oneshot::Receiver<Result<TrimCompletion, &'static str>>,
+    rx: oneshot::Receiver<Result<VerifiedTrimCompletion, &'static str>>,
 }
 
 fn recording_trim_uid() -> libc::uid_t {
@@ -2151,19 +2162,20 @@ impl RecordingTrimJobs {
     pub(crate) fn invalidate(&mut self) {
         if let Some(job) = &self.pending {
             job.cancelled.store(true, Ordering::Release);
-            job.permit.revoke();
+            job.permit.revoke_trim_if_idle();
         }
     }
 
-    fn take_terminal(&mut self, owner: Option<u64>, steam_root: &Path)
-        -> Option<(PendingRecordingTrim, Result<TrimCompletion, &'static str>)>
+    fn take_terminal(&mut self, owner: Option<u64>, login_epoch: u64, steam_root: &Path)
+        -> Option<(PendingRecordingTrim, Result<VerifiedTrimCompletion, &'static str>)>
     {
         let pending = self.pending.as_mut()?;
-        if Some(pending.owner) != owner || pending.steam_root.as_path() != steam_root
+        if Some(pending.owner) != owner || login_epoch != pending.login_epoch
+            || pending.steam_root.as_path() != steam_root
             || pending.uid != recording_trim_uid()
         {
             pending.cancelled.store(true, Ordering::Release);
-            pending.permit.revoke();
+            pending.permit.revoke_trim_if_idle();
         }
         let result = match pending.rx.try_recv() {
             Err(oneshot::error::TryRecvError::Empty) => return None,
@@ -2179,32 +2191,49 @@ fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppI
     let owner = app.state.steam_id;
     if app.demo || app.exiting || app.login.cancelling || app.login.signing_in.is_some()
         || app.state.phase != client::state::Phase::LoggedIn || owner == 0
-        || app.recording_trim.is_pending() || !key.current()
+        || !app.state.online() || app.state.launch_epoch == 0 || app.recording_trim.is_pending()
         || key.source.file_name().and_then(|name|
             local::media_manager::recording_in_scope(name, Some(view_game))).is_none()
     {
         return false;
     }
     let Some(root)=recording::default_recordings_dir() else{return false};
-    let Some(asset)=recording::owned_recording_assets(&root,owner).remove(&key.source) else{return false};
-    if asset.scope.account!=owner||(view_game!=0&&asset.scope.app_id!=view_game){return false;}
+    // The reviewed range is frozen in memory; all source/receipt/permission
+    // inspection belongs to the cancellable worker, never the action frame.
+    let login_epoch = app.state.launch_epoch;
     let (tx, rx) = oneshot::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     let uid = recording_trim_uid();
-    let job_id=recording::new_trim_job();let permit=recording::PublicationPermit::new();
+    let job_id=recording::new_trim_job();let permit=recording::new_trim_publication_permit();
     app.recording_trim.pending = Some(PendingRecordingTrim {
-        owner, uid, steam_root: app.local.steam_root.clone(), view_game,
+        owner, login_epoch, uid, steam_root: app.local.steam_root.clone(), view_game,
         source: key.source.clone(), before: key.stamp, job_id, permit:permit.clone(),cancelled: Arc::clone(&cancelled), rx,
     });
     let wake = ctx.clone();
     app._rt.spawn_blocking(move || {
         if tx.is_closed() || cancelled.load(Ordering::Acquire) || recording_trim_uid() != uid { return; }
         let TrimReviewKey { source, stamp: before, range, .. } = key;
-        let result = recording::owned_recording_asset(&root,owner,&source)
-            .filter(|verified|verified==&asset).ok_or("Recording source authorization changed")
-            .and_then(|verified|RecordingManager::trim_clip_owned(&source,before,range,&verified,job_id,&permit))
-            .and_then(|output| Ok(TrimCompletion { source,before,
-                published: recording::TrimSourceStamp::read(&output)?,output }));
+        let result = (|| {
+            let asset=recording::trim_source_receipt(&root,owner,&source,before,&cancelled,&permit)
+                .filter(|a| a.scope.account==owner && (view_game==0 || a.scope.app_id==view_game))
+                .ok_or("Recording source authorization changed")?;
+            if recording_trim_uid()!=uid || tx.is_closed() || cancelled.load(Ordering::Acquire) {
+                return Err("Recording source authorization changed");
+            }
+            let output=RecordingManager::trim_clip_owned(&source,before,range,&asset,job_id,&permit,&cancelled)?;
+            let published=recording::checked_trim_publication(&root,&asset.scope,job_id,&output,&cancelled)
+                .ok_or("Recording publication receipt changed")?;
+            let done=TrimCompletion { source,before,output,published:published.stamp };
+            let path=done.verified_path()?;
+            let tagged_app=path.file_name().and_then(|name|
+                local::media_manager::recording_in_scope(name,Some(view_game)))
+                .ok_or(t!("Could not publish clip without overwriting media"))?.0.unwrap_or(0);
+            if tagged_app!=asset.scope.app_id || recording_trim_uid()!=uid || cancelled.load(Ordering::Acquire){
+                return Err("Recording publication scope changed");
+            }
+            Ok(VerifiedTrimCompletion { source:done.source, before:done.before, path,
+                published:done.published, scope:asset.scope, job_id, tagged_app })
+        })();
         // The shared permit guards final publication itself, not merely toast
         // delivery. Terminal delivery still revalidates exact owner and job.
         if !cancelled.load(Ordering::Acquire) && recording_trim_uid() == uid { let _ = tx.send(result); }
@@ -2215,21 +2244,17 @@ fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppI
 }
 
 pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f64) {
-    let Some((job, outcome)) = app.recording_trim.take_terminal(owner, &app.local.steam_root) else { return; };
+    let Some((job, outcome)) = app.recording_trim.take_terminal(owner, app.state.launch_epoch,
+        &app.local.steam_root) else { return; };
+    // Consume the verified result once. All filesystem/decoder work already
+    // ran on the worker. This frame only checks current owner/generation/job;
+    // the existing album loader still rechecks the published file when read.
     let outcome = outcome.and_then(|done| {
-        if done.source != job.source || done.before != job.before {
-            return Err(t!("Clip source changed before export"));
-        }
-        let path = done.verified_path()?;
-        let root=recording::default_recordings_dir().ok_or("Local recording directory is unavailable")?;
-        let published=recording::owned_recording_assets(&root,job.owner).remove(&path)
-            .filter(|receipt|receipt.job_id==job.job_id&&receipt.scope.account==job.owner)
-            .ok_or("Recording publication receipt changed")?;
-        if job.view_game!=0&&published.scope.app_id!=job.view_game{return Err("Recording publication scope changed");}
-        let tagged_app = path.file_name().and_then(|name|
-            local::media_manager::recording_in_scope(name, Some(job.view_game)))
-            .ok_or(t!("Could not publish clip without overwriting media"))?.0.unwrap_or(0);
-        Ok((path, done.published, tagged_app))
+        if done.source != job.source || done.before != job.before || done.job_id != job.job_id
+            || done.scope.account != job.owner || done.scope.app_id != done.tagged_app
+            || (job.view_game != 0 && done.scope.app_id != job.view_game)
+        { return Err("Recording publication scope changed"); }
+        Ok((done.path, done.published, done.tagged_app))
     });
     match outcome {
         Ok((path, stamp, game)) => {
@@ -4177,8 +4202,8 @@ enum MediaD01Action {
     TrimClip,
     SharePath,
     DeleteShot,
-    ToggleRecording,
-    SaveRecentClip,
+    Recording(MediaRecordingAction),
+    RecordingStatus,
     Refresh,
     Cancel,
 }
@@ -4203,11 +4228,115 @@ enum MediaListEntry {
 /// + Dual-Card List view with date group headers (`16px fw=800 #67707B`) and game subheaders (`24×24` icon +
 /// `14px fw=500 #67707B`). Zero redundant top/bottom inline control bars: `Select Game (X)`, `Filters (Y)`,
 /// and `Options (Start / F9)` live cleanly in Footer hints + centered `D01` context menu overlays.
-fn scoped_recording_running(app:&SteamApp,scope:Option<recording::RecordingScope>)->Option<recording::RecordingScope>{
-    scope.filter(|s|!app.demo&&app.state.phase==client::state::Phase::LoggedIn
-        &&s.account==app.state.steam_id&&s.account as u32!=0&&s.app_id!=0
-        &&Some(s.app_id)==app.state.playing&&s.session==app.state.playing_revision
-        &&!s.output.is_empty())
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MediaRecordingAction {
+    Review, Confirm, Cancel, Stop, SaveRecent(std::time::Instant),
+    SaveManual(u64), DiscardManual(u64),
+}
+
+impl MediaRecordingAction {
+    fn root(self) -> super::super::RecordingUiAction {
+        use super::super::RecordingUiAction as Ui;
+        match self {
+            Self::Review => Ui::Review, Self::Confirm => Ui::Confirm, Self::Cancel => Ui::Cancel,
+            Self::Stop => Ui::Revoke, Self::SaveRecent(_) => Ui::SaveRecent,
+            Self::SaveManual(ticket) => Ui::SaveManual(ticket), Self::DiscardManual(ticket) => Ui::DiscardManual(ticket),
+        }
+    }
+}
+
+struct MediaRecordingProjection {
+    scope: recording::RecordingScope,
+    login_epoch: u64,
+    reviewing: bool,
+    rows: Vec<MediaD01Row>,
+}
+
+fn media_recording_projection(app: &SteamApp, view_game: AppId) -> Option<MediaRecordingProjection> {
+    use crate::app::client_lifecycle::{RecentRecordingState,RecordingSurface};
+    use recording::{RecordingMode, RecordingState};
+    let launch = super::super::recording_identity(app)?;
+    if view_game != 0 && view_game != launch.1 { return None; }
+    let login_epoch = app.state.launch_epoch;
+    let now = std::time::Instant::now();
+    let ui = &app.recording_ui;
+    if !ui.matches_session(launch.0, login_epoch, Some(launch)) { return None; }
+    let scope = ui.sealed(Some(launch),now).or_else(||ui.target(Some(launch)))?.clone();
+    let Some(control) = super::super::try_recording_controls(app,RecordingSurface::Media) else {
+        // Don't borrow permissions or a former frame's enabled control when
+        // the manager is busy. Retain a disabled status at the actual route.
+        return Some(MediaRecordingProjection { scope, login_epoch,
+            reviewing:ui.is_reviewing(RecordingSurface::Media),
+            rows:vec![MediaD01Row { label:t!("Recording is busy").into(),
+                divider_after:false,enabled:false,action:MediaD01Action::RecordingStatus }] });
+    };
+    if control.mode == RecordingMode::Off { return None; }
+    let reviewing = control.reviewing;
+    let mut rows = Vec::new();
+    let mut add = |label:String, action:Option<MediaRecordingAction>| {
+        rows.push(MediaD01Row { label, divider_after:false, enabled:action.is_some(),
+            action:action.map_or(MediaD01Action::RecordingStatus,MediaD01Action::Recording) });
+    };
+    let start = || if control.mode == RecordingMode::Manual { t!("Start recording") } else { t!("Start background recording") };
+    if reviewing {
+        add(t!("Record only this game, without audio").into(),None);
+        add(t!("Allow video recording for this game").into(),Some(MediaRecordingAction::Confirm));
+        add(t!("Cancel").into(),Some(MediaRecordingAction::Cancel));
+    } else if control.awaiting_return {
+        add(t!("Return to the game to start recording").into(),None);
+    } else if control.review_elsewhere {
+        add(t!("Recording is busy").into(),None);
+    } else if matches!(control.recent,Some(RecentRecordingState::Saving)) {
+        add(t!("Saving").into(),None);
+    } else if control.mode == RecordingMode::Manual {
+        if let Some(ticket)=control.manual_ticket {
+            add(t!("Stop recording").into(),Some(MediaRecordingAction::SaveManual(ticket)));
+            add(t!("Discard recording").into(),Some(MediaRecordingAction::DiscardManual(ticket)));
+        } else {
+            match control.state {
+                Some(RecordingState::Recording { .. }) if control.can_revoke =>
+                    add(t!("Stop recording").into(),Some(MediaRecordingAction::Stop)),
+                Some(RecordingState::Saving) => add(t!("Saving").into(),None),
+                Some(RecordingState::Unavailable { reason }) => {
+                    add(reason.into(),None);
+                    if control.can_review { add(start().into(),Some(MediaRecordingAction::Review)); }
+                }
+                _ if control.can_review => add(start().into(),Some(MediaRecordingAction::Review)),
+                _ => add(t!("Recording state changed").into(),None),
+            }
+        }
+    } else {
+        let ready=(control.can_save).then_some(control.sealed_ticket)
+            .flatten().zip(control.savable_ms).filter(|(_,ms)|*ms>0);
+        if let Some((ticket,ms))=ready {
+            add(media_replay_label(ms),Some(MediaRecordingAction::SaveRecent(ticket)));
+        } else {
+            add(media_replay_label(0),None);
+        }
+        match control.state {
+            Some(RecordingState::Recording { .. }) if control.can_revoke =>
+                add(t!("Stop recording").into(),Some(MediaRecordingAction::Stop)),
+            Some(RecordingState::Saving) => add(t!("Saving").into(),None),
+            Some(RecordingState::Unavailable { reason }) => {
+                add(reason.into(),None);
+                if control.can_review { add(start().into(),Some(MediaRecordingAction::Review)); }
+            }
+            _ if control.can_review => add(start().into(),Some(MediaRecordingAction::Review)),
+            _ => {}
+        }
+    }
+    Some(MediaRecordingProjection { scope, login_epoch, reviewing, rows })
+}
+
+fn media_replay_label(sealed_ms: u64) -> String {
+    let seconds = (sealed_ms / 1000).min(u64::from(recording::DEFAULT_CLIP_DURATION_SECS));
+    format!("{} ({})", t!("Save 30s clip"), recording::format_duration_secs(seconds as u32))
+}
+
+fn cancel_media_recording_review(app: &mut SteamApp) {
+    if app.recording_ui.is_reviewing(crate::app::client_lifecycle::RecordingSurface::Media) {
+        app.recording_ui.cancel_unconfirmed();
+    }
 }
 
 fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: Rect, same: bool) -> f32 {
@@ -4237,18 +4366,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let show_delete = has_entry
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
-    let (rec_scope,rec_active,rec_elapsed_secs,rec_toggle_enabled,rec_save_enabled)=
-        if let Ok(mgr)=RecordingManager::global().try_lock(){
-            let running=scoped_recording_running(f.app,mgr.running_scope())
-                .filter(|scope|id==0||id==scope.app_id);
-            let active=mgr.active_scope();
-            let owned=running.as_ref().is_some_and(|s|active.as_ref()==Some(s));
-            let state=running.as_ref().map(|s|mgr.state_for_scope(s));
-            let recording=owned&&matches!(state,Some(recording::RecordingState::Recording{..}));
-            let toggle=running.is_some()&&(recording||(active.is_none()&&matches!(state,Some(recording::RecordingState::Idle))));
-            let secs=if recording{mgr.elapsed_secs(recording::now_unix_secs())}else{0};
-            (running,recording,secs,toggle,recording&&!mgr.is_saving())
-        }else{(None,false,0,false,false)};
+    if overlay != Some(SteamMediaOverlay::Options) || !same {
+        cancel_media_recording_review(f.app);
+    }
+    let rec = (same && overlay == Some(SteamMediaOverlay::Options))
+        .then(||media_recording_projection(f.app,id)).flatten();
 
     let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
     // Align with `tb1d1.media.grid` / `tb1d1.media.list`: deep `#0E141B` SteamOS canvas.
@@ -4701,8 +4823,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let mut play_req = tile_play_origin.is_some();
     let mut trim_req = false;
     let mut delete_req = false;
-    let mut rec_toggle_req = false;
-    let mut rec_save_clip_req = false;
+    let mut recording_req = None;
     let mut open_fullscreen_req = false;
 
     // Footer & gamepad/keyboard overlay triggers:
@@ -4916,28 +5037,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     last.divider_after = true;
                 }
                 if same {
-                    let rec_label = if rec_active {
-                        format!(
-                            "{} ({})",
-                            t!("Stop recording"),
-                            recording::format_duration_secs(rec_elapsed_secs.min(u32::MAX as u64) as u32)
-                        )
-                    } else {
-                        t!("Start recording").to_owned()
-                    };
-                    rows.push(MediaD01Row {
-                        label: if rec_toggle_enabled{rec_label}else{format!("{rec_label} · {}",t!("Unavailable"))},
-                        divider_after:false,
-                        enabled:rec_toggle_enabled,
-                        action:MediaD01Action::ToggleRecording,
-                    });
-                    rows.push(MediaD01Row {
-                        label: if rec_save_enabled{t!("Save 30s clip").to_owned()}
-                            else{format!("{} · {}",t!("Save 30s clip"),t!("Unavailable"))},
-                        divider_after:false,
-                        enabled:rec_save_enabled,
-                        action:MediaD01Action::SaveRecentClip,
-                    });
+                    if let Some(rec) = &rec {
+                        if rec.reviewing { rows.clear(); }
+                        rows.extend(rec.rows.iter().map(|row|MediaD01Row { label:row.label.clone(),
+                            divider_after:row.divider_after,enabled:row.enabled,action:row.action }));
+                    }
                     rows.push(MediaD01Row {
                         label: t!("Refresh").to_owned(),
                         divider_after: true,
@@ -4951,6 +5055,13 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     enabled: true,
                     action: MediaD01Action::Cancel,
                 });
+                if rec.as_ref().is_some_and(|control|control.reviewing) {
+                    rows.retain(|row|matches!(row.action,MediaD01Action::Recording(_) | MediaD01Action::RecordingStatus));
+                    if !rows.iter().any(|row|row.action==MediaD01Action::Recording(MediaRecordingAction::Cancel)) {
+                        rows.push(MediaD01Row { label:t!("Cancel").into(),divider_after:false,
+                            enabled:true,action:MediaD01Action::Recording(MediaRecordingAction::Cancel) });
+                    }
+                }
                 let item_name = bp
                     .media
                     .album
@@ -4958,7 +5069,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     .filter(|a| same && a.at < a.names.len() && !a.label.is_empty())
                     .map(|a| a.label.as_str())
                     .unwrap_or(&game_title);
-                format!("{item_name} · {LOCAL_ONLY_BADGE_TEXT}")
+                if let Some(rec)=rec.as_ref().filter(|control|control.reviewing) {
+                    f.app.state.app_name(rec.scope.app_id).map(|name|name.to_string()).unwrap_or_else(|| t!("Game Recording").to_owned())
+                } else {
+                    format!("{item_name} · {LOCAL_ONLY_BADGE_TEXT}")
+                }
             }
         };
 
@@ -4977,15 +5092,16 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         // recording timer text). If choices reorder or change, review again.
         let rows_id = Id::new(rows.iter().map(|row| (
             row.action, row.enabled, row.divider_after,
-            if row.action == MediaD01Action::ToggleRecording { "" } else { row.label.as_str() },
+            row.label.as_str(),
         )).collect::<Vec<_>>());
         let selected = bp.media.album.as_ref().and_then(|album| {
             let name = album.names.get(album.at)?;
             Some((name.as_os_str(), album.selected_id.map(|fid| (fid.0, fid.1))))
         });
-        let rec_identity=rec_scope.as_ref().map(|s|(s.account,s.app_id,s.session,s.output.as_str()));
+        let rec_identity=rec.as_ref().map(|r|(&r.scope.account,&r.scope.app_id,&r.scope.session,
+            r.scope.output.as_str(),r.login_epoch,r.reviewing));
         let content = Id::new((f.app.state.steam_id,id,bp.page_focus_epoch,
-            active_overlay as u8,active_idx,show_shared,rec_active,rec_identity,selected,&caption,rows_id));
+            active_overlay as u8,active_idx,show_shared,rec_identity,selected,&caption,rows_id));
         let identity = media_d01_identity(bp.media.d01_instance, content, card, screen.intersect(ui.clip_rect()));
         let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(
             ui, screen, card, scale, ui.is_enabled(), identity, true, 1.0);
@@ -5035,9 +5151,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 // Register/consume only a real available and visible row. Cancel remains
                 // available, but all other choices require reviewed visible
                 // geometry (including non-destructive context actions).
-                if row.action == MediaD01Action::Cancel && hit.activated && !bp.focus.moved {
+                let is_cancel = matches!(row.action, MediaD01Action::Cancel
+                    | MediaD01Action::Recording(MediaRecordingAction::Cancel));
+                if is_cancel && hit.activated && !bp.focus.moved {
                     chosen = Some(row.action);
-                } else if row.action != MediaD01Action::Cancel
+                } else if !is_cancel
                     && media_d01_affirmative(ui, ready, r, action_clip, hit.activated, bp.focus.moved)
                 {
                     chosen = Some(row.action);
@@ -5057,6 +5175,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         if !ready { bp.focus.take_press(); }
         drop(entrance);
         if chrome.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel_media_recording_review(f.app);
             bp.media.close_steam_overlay(&mut bp.focus);
             ui.ctx().request_repaint();
         } else if let Some(action) = chosen {
@@ -5120,19 +5239,18 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     bp.media.close_steam_overlay(&mut bp.focus);
                     delete_req = true;
                 }
-                MediaD01Action::ToggleRecording => {
+                MediaD01Action::Recording(MediaRecordingAction::Cancel) => {
+                    cancel_media_recording_review(f.app);
                     bp.media.close_steam_overlay(&mut bp.focus);
-                    rec_toggle_req = true;
                 }
-                MediaD01Action::SaveRecentClip => {
-                    bp.media.close_steam_overlay(&mut bp.focus);
-                    rec_save_clip_req = true;
-                }
+                MediaD01Action::Recording(action) => { recording_req = Some(action); }
+                MediaD01Action::RecordingStatus => {}
                 MediaD01Action::Refresh => {
                     bp.media.close_steam_overlay(&mut bp.focus);
                     bp.media.refresh = true;
                 }
                 MediaD01Action::Cancel => {
+                    cancel_media_recording_review(f.app);
                     bp.media.close_steam_overlay(&mut bp.focus);
                 }
             }
@@ -5146,28 +5264,20 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         return f.view.height();
     }
 
-    if rec_toggle_req||rec_save_clip_req {
-        let res=(||->Result<(),&'static str>{
-            let reviewed=rec_scope.as_ref().ok_or(t!("Unavailable"))?;
-            let mut mgr=RecordingManager::global().try_lock().map_err(|_|t!("Unavailable"))?;
-            let live=scoped_recording_running(f.app,mgr.running_scope()).ok_or(t!("Unavailable"))?;
-            if &live!=reviewed||(id!=0&&id!=live.app_id){return Err(t!("Unavailable"));}
-            let active=mgr.active_scope();
-            let state=mgr.state_for_scope(&live);
-            let recording=active.as_ref()==Some(&live)&&matches!(state,recording::RecordingState::Recording{..});
-            // The label's reviewed action, not a newly observed opposite
-            // state, decides start versus stop. Browsing id is never authority.
-            if rec_toggle_req && rec_toggle_enabled && recording==rec_active {
-                if recording {mgr.stop_and_save_scoped(&live).map(|_|())}
-                else if active.is_none()&&matches!(state,recording::RecordingState::Idle){
-                    mgr.start_manual_scoped(&live,recording::now_unix_secs()).map(|_|())
-                }else{Err(t!("Unavailable"))}
-            }else if rec_save_clip_req&&rec_save_enabled&&recording&&!mgr.is_saving(){
-                mgr.save_recent_clip_scoped(&live,recording::DEFAULT_CLIP_DURATION_SECS).map(|_|())
-            }else{Err(t!("Unavailable"))}
-        })();
-        // Admission only; the unique root owns the terminal job toast.
-        if let Err(message)=res{f.app.toast(f.now,message,"");}
+    if let Some(action) = recording_req {
+        let unchanged = rec.as_ref().zip(media_recording_projection(f.app,id).as_ref())
+            .is_some_and(|(seen,live)| seen.scope==live.scope&&seen.login_epoch==live.login_epoch
+                && live.rows.iter().any(|r|r.enabled&&r.action==MediaD01Action::Recording(action)));
+        if !unchanged {
+            f.app.toast(f.now,t!("Recording state changed"),"");
+        } else {
+            match super::super::request_recording_control(
+                f.app,crate::app::client_lifecycle::RecordingSurface::Media,action.root()) {
+                Ok(()) if action!=MediaRecordingAction::Review => bp.media.close_steam_overlay(&mut bp.focus),
+                Ok(()) => {}
+                Err(message) => f.app.toast(f.now,message,""),
+            }
+        }
         ui.ctx().request_repaint();
     }
 
@@ -6624,7 +6734,7 @@ mod tests {
         let fixture = || {
             let (tx, rx) = oneshot::channel();
             let mut jobs = RecordingTrimJobs::default();
-            jobs.pending = Some(PendingRecordingTrim { owner: 7, uid: recording_trim_uid(),
+            jobs.pending = Some(PendingRecordingTrim { owner: 7, login_epoch: 99, uid: recording_trim_uid(),
                 steam_root: dir.path().to_owned(), view_game: 42, source: source.clone(),
                 before, job_id:1,permit:recording::PublicationPermit::new(),cancelled: Arc::new(AtomicBool::new(false)), rx });
             (jobs, tx)
@@ -6633,14 +6743,18 @@ mod tests {
         Gallery::default().reset_for_scope_change(&mut Default::default());
         assert!(root.is_pending());
         assert!(tx.send(Err("synthetic terminal")).is_ok());
-        let (job, result) = root.take_terminal(Some(7), dir.path()).unwrap();
+        let (job, result) = root.take_terminal(Some(7), 99, dir.path()).unwrap();
         assert_eq!(job.view_game, 42);
         assert!(matches!(result, Err("synthetic terminal")));
-        assert!(root.take_terminal(Some(7), dir.path()).is_none());
+        assert!(root.take_terminal(Some(7), 99, dir.path()).is_none());
+        let (mut relogin, late) = fixture();
+        assert!(relogin.take_terminal(Some(7), 100, dir.path()).is_none());
+        assert!(late.send(Err("old login generation")).is_ok());
+        assert!(relogin.take_terminal(Some(7), 99, dir.path()).is_none());
         let (mut root, tx) = fixture();
-        assert!(root.take_terminal(Some(8), dir.path()).is_none());
+        assert!(root.take_terminal(Some(8), 99, dir.path()).is_none());
         assert!(tx.send(Err("old owner")).is_ok());
-        assert!(root.take_terminal(Some(7), dir.path()).is_none());
+        assert!(root.take_terminal(Some(7), 99, dir.path()).is_none());
         assert!(!root.is_pending());
     }
 
