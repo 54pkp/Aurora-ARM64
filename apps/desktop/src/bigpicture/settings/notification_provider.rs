@@ -81,6 +81,37 @@ static CATEGORIES: [Category; 18] = [
     category!(22, Family, "Requested games received", Child),
 ];
 
+// The UI grid projects only these exact provider-owned keys. Its three
+// columns are delivery targets, never aliases of local Sound or email.
+pub(super) fn matrix_columns() -> [&'static str; 3] {
+    CHANNELS.map(channel_name)
+}
+
+pub(super) fn matrix_key(row: usize, column: usize) -> Option<String> {
+    Some(format!("notif-account-{}-{}", CATEGORIES.get(row)?.kind, *CHANNELS.get(column)? as u32))
+}
+
+pub(super) fn matrix_position(key: &str) -> Option<(usize, usize)> {
+    let (kind, bit) = key.strip_prefix("notif-account-")?.split_once('-')?;
+    let kind: i32 = kind.parse().ok()?;
+    let bit: u32 = bit.parse().ok()?;
+    let row = CATEGORIES.iter().position(|c| c.kind == kind)?;
+    let col = CHANNELS.iter().position(|c| *c as u32 == bit)?;
+    (matrix_key(row, col).as_deref() == Some(key)).then_some((row, col))
+}
+
+pub(super) fn matrix_labels(row: usize) -> Option<(&'static str, &'static str)> {
+    let c = CATEGORIES.get(row)?;
+    Some(((c.label)(), c.group.label()))
+}
+
+pub(super) fn matrix_scope(bp: &BigPicture, f: &Frame, ctx: &egui::Context)
+    -> Option<(SteamId, u64, u64, egui::ViewportId)>
+{
+    let scope = current_lease(bp, f, ctx)?.scope;
+    Some((scope.owner, scope.epoch, scope.visit, scope.viewport))
+}
+
 fn supported<'a>(
     rows: &'a [NotificationPreference],
     role: FamilyRole,

@@ -735,6 +735,9 @@ pub enum ForceQuitEvent {
 
 pub enum PadEvent {
     Press(Press),
+    /// Horizontal SDL navigation still becomes the ordinary Move at routing,
+    /// but ROOT FPS editing gets only the proof carried by this exact event.
+    QamFpsMove(Dir, QamFpsMoveReceipt),
     /// Native replay chord stamped at the actual physical reader's enqueue.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Replay(super::ReplayQueueStamp),
@@ -981,10 +984,20 @@ impl QamFpsRawPad {
     }
 }
 
+// This envelope is deliberately separate from Press: every non-FPS owner
+// keeps the ordinary navigation stream without needing to interpret a lease.
+#[derive(Clone, Copy)]
+pub struct QamFpsMoveReceipt {
+    target: Option<(egui::Id, u64)>,
+    scope: Option<(egui::Id, u64)>,
+    tick: Option<QamFpsPadTick>,
+}
+
 #[derive(Default)]
 struct QamFpsPadInbox {
     target: Option<(egui::Id, u64)>,
     scope: Option<(egui::Id, u64)>,
+    generation: u64,
     tick: Option<QamFpsPadTick>,
     ambiguous: bool,
 }
@@ -995,16 +1008,42 @@ impl QamFpsPadInbox {
             let continuous = self.target.zip(target).is_some_and(|((a, frame), (b, next))| {
                 a == b && frame.checked_add(1) == Some(next)
             });
-            if !continuous { self.scope = target; }
+            if !continuous {
+                // A same-frame retire/repaint is also a new lease, even if
+                // the owner/paint frame pair happens to be identical.
+                self.scope = target.and_then(|(id, _)| {
+                    self.generation = self.generation.checked_add(1)?;
+                    Some((id, self.generation))
+                });
+            }
             self.target = target;
             self.tick = None;
             self.ambiguous = false;
         }
     }
 
-    fn sent(&mut self, next: Option<QamFpsPadTick>) {
-        if self.target.is_none() || self.ambiguous { return; }
-        let next = next.filter(|tick| tick.began_under == self.scope);
+    fn packet(&self, tick: Option<QamFpsPadTick>) -> QamFpsMoveReceipt {
+        QamFpsMoveReceipt { target: self.target, scope: self.scope, tick }
+    }
+
+    fn begin_drain(&mut self, already_queued_horizontal: bool) {
+        // An uncleared Move from an older root drain cannot borrow a newer
+        // envelope. Normal focus/OSK navigation still receives the Move.
+        self.tick = None;
+        self.ambiguous = already_queued_horizontal;
+    }
+
+    fn receive(&mut self, receipt: Option<QamFpsMoveReceipt>) {
+        if self.target.is_none() || self.scope.is_none() || self.ambiguous { return; }
+        // A real edge sent after last frame's root drain may arrive on the
+        // next consecutive paint of the same rail. Keep that unchanged lease,
+        // not an exact frame equality that would lose the edge forever and
+        // break an ordinary held direction. A scope interruption is distinct.
+        let next = receipt.filter(|r| r.scope == self.scope
+            && r.target.zip(self.target).is_some_and(|((old, sent), (current, painted))|
+                old == current && sent <= painted))
+            .and_then(|r| r.tick)
+            .filter(|tick| tick.began_under == self.scope);
         self.tick = match (self.tick, next) {
             (None, Some(next)) => Some(next),
             (Some(old), Some(mut next)) if old.hold == next.hold => {
@@ -1042,6 +1081,18 @@ pub(super) fn paint_qam_fps_pad(ctx: &egui::Context, target: Option<(egui::Id, u
     }
 }
 
+pub(super) fn begin_qam_fps_pad_drain(ctx: &egui::Context, already_queued_horizontal: bool) {
+    if let Some(input) = qam_fps_pad_input(ctx) {
+        input.lock().begin_drain(already_queued_horizontal);
+    }
+}
+
+pub(super) fn receive_qam_fps_pad(ctx: &egui::Context, receipt: Option<QamFpsMoveReceipt>) {
+    if let Some(input) = qam_fps_pad_input(ctx) {
+        input.lock().receive(receipt);
+    }
+}
+
 pub(super) fn take_qam_fps_pad(ctx: &egui::Context, owner: egui::Id, frame: u64, dir: Dir)
     -> Option<QamFpsPadTick>
 {
@@ -1061,9 +1112,80 @@ pub(super) fn qam_fps_test_sender(ctx: &egui::Context)
     move |sample, send| {
         let mut inbox = input.lock();
         raw.observe(sample, &mut generation, true, inbox.scope);
-        if send { inbox.sent(raw.tick); }
+        if send {
+            let packet = inbox.packet(raw.tick);
+            inbox.receive(Some(packet));
+        }
         if let Some(tick) = &mut raw.tick { tick.fresh = false; }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w48_root_fps_proof_is_received_with_exact_event_not_latest_send() {
+    let mut inbox = QamFpsPadInbox::default();
+    let mut raw = QamFpsRawPad::default();
+    let mut generation = 0;
+    let rail = egui::Id::new("fps");
+    let sample = |buttons| client::LauncherPadSample { id: 7, buttons, ..Default::default() };
+    inbox.paint(Some((rail, 10)));
+    raw.observe(&sample(BTN_DPAD_RIGHT), &mut generation, true, inbox.scope);
+    let old = inbox.packet(raw.tick);
+    let (tx, rx) = mpsc::channel();
+    tx.send(PadEvent::QamFpsMove(Dir::Right, old)).unwrap();
+
+    // The old Move is still queued. New scope receives a real fresh edge
+    // *after* the UI's collection of the old event. Sending it cannot make
+    // the old receipt usable or pre-authorize next-frame editing.
+    inbox.paint(None);
+    inbox.paint(Some((rail, 11)));
+    inbox.begin_drain(false);
+    let drained = rx.try_recv().unwrap();
+    raw.observe(&sample(0), &mut generation, true, inbox.scope);
+    raw.observe(&sample(BTN_DPAD_RIGHT), &mut generation, true, inbox.scope);
+    let fresh = inbox.packet(raw.tick);
+    tx.send(PadEvent::QamFpsMove(Dir::Right, fresh)).unwrap();
+    assert!(inbox.take((rail, 11), Dir::Right).is_none());
+    let PadEvent::QamFpsMove(Dir::Right, old) = drained else { panic!() };
+    inbox.receive(Some(old));
+    assert!(inbox.take((rail, 11), Dir::Right).is_none());
+
+    // Only actually dequeuing the next event under the same certified rail
+    // can authorize a fresh hold. The following repeat preserves its identity.
+    // An uninterrupted next paint must still accept the legitimately delayed
+    // fresh event, rather than require another physical release.
+    inbox.paint(Some((rail, 12)));
+    inbox.begin_drain(false);
+    let PadEvent::QamFpsMove(Dir::Right, fresh) = rx.try_recv().unwrap() else { panic!() };
+    inbox.receive(Some(fresh));
+    let first = inbox.take((rail, 12), Dir::Right).unwrap();
+    assert!(first.fresh);
+    assert!(inbox.take((rail, 12), Dir::Right).is_none());
+    raw.tick.as_mut().unwrap().fresh = false;
+    inbox.paint(Some((rail, 13)));
+    inbox.begin_drain(false);
+    let repeated = inbox.packet(raw.tick);
+    inbox.receive(Some(repeated));
+    let again = inbox.take((rail, 13), Dir::Right).unwrap();
+    assert!(!again.fresh);
+    assert_eq!(again.hold, first.hold);
+
+    // Same-frame scope retirement and re-paint must not revive an old packet.
+    inbox.paint(None);
+    inbox.paint(Some((rail, 13)));
+    inbox.begin_drain(false);
+    inbox.receive(Some(repeated));
+    assert!(inbox.take((rail, 13), Dir::Right).is_none());
+    raw.observe(&sample(0), &mut generation, true, inbox.scope);
+    raw.observe(&sample(BTN_DPAD_RIGHT), &mut generation, true, inbox.scope);
+    let next = inbox.packet(raw.tick);
+    inbox.begin_drain(true);
+    inbox.receive(Some(next));
+    assert!(inbox.take((rail, 13), Dir::Right).is_none(), "old ROOT queue cannot borrow proof");
+    inbox.begin_drain(false);
+    inbox.receive(None);
+    inbox.receive(Some(next));
+    assert!(inbox.take((rail, 13), Dir::Right).is_none(), "unwitnessed horizontal Move poisons same drain");
 }
 
 #[cfg(test)]
@@ -2044,15 +2166,15 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 other => other,
             };
             let is_press = matches!(e, PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::ForceQuitWitness(ForceQuitEvent::Prompt(_)));
-            let horizontal = matches!(e, PadEvent::Press(Press::Move(Dir::Left | Dir::Right)));
             let deliver = |tx: &mpsc::Sender<PadEvent>, e: PadEvent| {
-                if horizontal && let Some(input) = &fps_pad_input {
-                    // A routed Move can't beat its matching receipt to the
-                    // QAM consumer. Do not record dropped/epoch-stale sends.
-                    let mut inbox = input.lock();
-                    if tx.send(e).is_err() { return false; }
-                    inbox.sent(fps_tick);
-                    return true;
+                if let PadEvent::Press(Press::Move(dir @ (Dir::Left | Dir::Right))) = &e
+                    && let Some(input) = &fps_pad_input
+                {
+                    // The sender must NOT write the consumable proof. A later
+                    // edge can be sent after ROOT has drained an old Move.
+                    // Carry exactly this event's ticket through the channel.
+                    let receipt = input.lock().packet(fps_tick);
+                    return tx.send(PadEvent::QamFpsMove(*dir, receipt)).is_ok();
                 }
                 tx.send(e).is_ok()
             };

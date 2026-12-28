@@ -4,6 +4,23 @@
 use egui::Id;
 use model::AppId;
 
+/// Preferences still use their original account/visit/policy CAS. Language
+/// is presentation provenance, not permission: an old painted choice must
+/// not send a confirmation after either language changes.
+pub(in crate::bigpicture) fn recording_property_presentation_scope(
+    scope: Id,
+    ui_locale: &str,
+    game_language: &str,
+) -> Id {
+    scope.with((ui_locale, game_language))
+}
+
+pub(in crate::bigpicture) fn recording_property_stack(
+    label: f32, description: f32, value: f32, label_lane: f32, value_lane: f32,
+) -> bool {
+    label > label_lane || description > label_lane || value > value_lane
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(in crate::bigpicture) enum RecordingPropertyRow {
     Review, ReviewCancel, Audio, Confirm, AwaitingCancel, Save, Discard, Revoke,
@@ -112,6 +129,27 @@ impl RecordingPropertyInput {
 mod tests {
     use super::{RecordingPropertyInput as Input, RecordingPropertyRow as Row, RecordingPropertyRows as Rows};
     use egui::Id;
+
+    #[test]
+    fn w48_recording_choice_does_not_follow_a_different_game_or_language() {
+        use super::recording_property_presentation_scope as scope;
+        let first_visit = Id::new((1u32, 10u64));
+        let next_visit = Id::new((2u32, 11u64));
+        let shown = scope(first_visit, "en", "english");
+        assert_eq!(shown, scope(first_visit, "en", "english"));
+        assert_ne!(shown, scope(next_visit, "en", "english"));
+        assert_ne!(shown, scope(first_visit, "fr", "english"));
+        assert_ne!(shown, scope(first_visit, "en", "french"));
+    }
+
+    #[test]
+    fn w48_recording_stacks_when_any_localized_lane_overflows() {
+        use super::recording_property_stack as stack;
+        assert!(!stack(70.0, 140.0, 86.0, 148.0, 90.0));
+        assert!(stack(149.0, 140.0, 86.0, 148.0, 90.0));
+        assert!(stack(70.0, 190.0, 86.0, 148.0, 90.0));
+        assert!(stack(70.0, 140.0, 91.0, 148.0, 90.0));
+    }
 
     #[test]
     fn w42_properties_recording_return_and_other_review_never_offer_new_review() {

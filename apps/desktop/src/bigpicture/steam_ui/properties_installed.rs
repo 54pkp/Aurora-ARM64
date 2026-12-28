@@ -2,8 +2,9 @@
         // A retired panel may refer to a now-disabled opener after an update,
         // changed volume, or verify transition. Focus only a live root action.
         fn installed_return_target(opener:Option<Id>,move_id:Id,verify_id:Id,manage_id:Id,
-            move_ready:bool,verify_ready:bool,manage_ready:bool)->Id{
+            move_ready:bool,verify_ready:bool,manage_ready:bool,rescan:Option<Id>)->Id{
             if opener==Some(move_id)&&move_ready{move_id}
+            else if opener==Some(move_id)&&let Some(rescan)=rescan{rescan}
             else if opener==Some(manage_id)&&manage_ready{manage_id}
             else if opener==Some(verify_id)&&verify_ready{verify_id}
             else if move_ready{move_id}
@@ -30,17 +31,28 @@
         fn installed_panel_available(base_enabled: bool, copy_live: bool, busy: bool) -> bool {
             base_enabled && copy_live && !busy
         }
+        fn installed_move_input(copy: Id, viewing_picker: bool, locale: &str, game_language: &str) -> Id {
+            copy.with((viewing_picker, locale, game_language))
+        }
         #[cfg(test)]
         {
             let move_id=Id::new("w37-move");
             let verify_id=Id::new("w37-verify");
             let manage_id=Id::new("w37-manage");
-            assert_eq!(installed_return_target(Some(move_id),move_id,verify_id,manage_id,true,true,true),move_id);
-            assert_eq!(installed_return_target(Some(manage_id),move_id,verify_id,manage_id,true,true,true),manage_id);
-            assert_eq!(installed_return_target(Some(move_id),move_id,verify_id,manage_id,false,true,false),verify_id);
-            assert_eq!(installed_return_target(Some(move_id),move_id,verify_id,manage_id,false,false,true),manage_id);
-            assert_eq!(installed_return_target(Some(manage_id),move_id,verify_id,manage_id,true,false,false),move_id);
-            assert_eq!(installed_return_target(Some(move_id),move_id,verify_id,manage_id,false,false,false),GamePropertiesTab::InstalledFiles.id());
+            let scan = Id::new("w48-rescan");
+            assert_eq!(installed_return_target(Some(move_id),move_id,verify_id,manage_id,true,true,true,Some(scan)),move_id);
+            assert_eq!(installed_return_target(Some(manage_id),move_id,verify_id,manage_id,true,true,true,Some(scan)),manage_id);
+            assert_eq!(installed_return_target(Some(move_id),move_id,verify_id,manage_id,false,true,false,None),verify_id);
+            assert_eq!(installed_return_target(Some(move_id),move_id,verify_id,manage_id,false,false,true,None),manage_id);
+            assert_eq!(installed_return_target(Some(manage_id),move_id,verify_id,manage_id,true,false,false,None),move_id);
+            assert_eq!(installed_return_target(Some(move_id),move_id,verify_id,manage_id,false,false,false,None),GamePropertiesTab::InstalledFiles.id());
+            assert_eq!(installed_return_target(Some(move_id),move_id,verify_id,manage_id,false,true,true,Some(scan)),scan);
+            let source = Id::new((88u32, "matched-copy"));
+            let shown = installed_move_input(source, true, "en", "english");
+            assert_ne!(shown, installed_move_input(source, false, "en", "english"));
+            assert_ne!(shown, installed_move_input(source, true, "zh-CN", "english"));
+            assert_ne!(shown, installed_move_input(source, true, "en", "french"));
+            assert_ne!(shown, installed_move_input(source.with("replacement"), true, "en", "english"));
             // Exact destination order and membership are the painted target;
             // a Manage panel has no destination list to invalidate.
             let p = std::path::PathBuf::from;
@@ -170,6 +182,7 @@
             // Native move_ui keeps missing rows visible, but retires its own
             // readiness against the live list and mount receipts.
             move_libraries: Option<Vec<std::path::PathBuf>>,
+            presentation: Id,
         }
         if let Some(g) = installed.as_ref() {
             let copy = InstalledCopy {
@@ -210,7 +223,12 @@
             let move_libraries: Vec<_> = f.app.local.libraries.iter()
                 .filter(|path| *path != &g.library).cloned().collect();
             let old = ui.ctx().data(|d| d.get_temp::<PanelVisit>(panel_key));
+            let locale = i18n::language().code();
+            let copy_key = Id::new((copy.account, copy.login_epoch, copy.app, copy.visit,
+                &copy.library, &copy.folder, copy.bytes, copy.updated, std::mem::discriminant(&copy.state)));
+            let panel_presentation = installed_move_input(copy_key, true, locale, &snap.language);
             let panel_scope_changed = old.as_ref().is_some_and(|v| v.copy != copy
+                || (odin_body && matches!(&v.panel, FilePanel::Move) && v.presentation != panel_presentation)
                 || installed_move_list_changed(v.move_libraries.as_deref(), &move_libraries));
             if panel_scope_changed {
                 // A same-account relog, changed installation or replacement
@@ -230,6 +248,7 @@
             let manage_id = Id::unique(("bp-installed-manage-picker", id));
             let manage_back = manage_id.with("back");
             let move_back = move_id.with("back");
+            let scan_id = move_id.with("rescan");
             let returning_uninstall = bp.focus.current == Some(Id::unique(("bp-manage-uninst", id)))
                 || pending_focus == Some(Id::unique(("bp-manage-uninst", id)));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -248,7 +267,7 @@
             });
             let old_in_visit=old.as_ref().filter(|v|v.copy.account==copy.account
                 && v.copy.login_epoch==copy.login_epoch && v.copy.app==copy.app && v.copy.visit==copy.visit);
-            let invalidated=old_in_visit.is_some()&&visible.is_none();
+            let invalidated=(old_in_visit.is_some()||panel_scope_changed)&&visible.is_none();
             let closing=retired||invalidated;
             let fresh=fresh&&!closing;
             let mut next_panel = visible.map(|v| v.panel.clone());
@@ -325,6 +344,12 @@
             // Keep the official side-by-side card whenever all three text
             // lanes fit. At a narrow viewport or larger type, measure a
             // stacked fallback instead of clipping the action or its reason.
+            let move_action_scope = |row| {
+                (fresh && i18n::language().code() == locale).then(|| installed_move_input(
+                    copy_key, row == move_back, locale, &snap.language,
+                ))
+            };
+            let is_scoped_move_action = |row| odin_body && (row == move_id || row == move_back || row == scan_id);
             let draw_action = |ui: &Ui, focus: &mut Focus, y: &mut f32, row: Id,
                                title: &str, caption: &str, disabled: Option<&str>| {
                 let base_h = if odin_body { card_detail_h } else { row_h };
@@ -359,6 +384,8 @@
                             title, caption, reason, odin_body, s);
                         return (false, target);
                     }
+                    let move_gesture = is_scoped_move_action(row).then(||
+                        begin_complete_property_row(ui,focus,row,target,clip,move_action_scope(row)));
                     let hit = if odin_body {
                         paint_properties_card_action(ui, focus, row, rect, clip, title,
                             None, Some(caption), false, s)
@@ -366,6 +393,7 @@
                         primitives::sp_row_action(ui, focus, row, rect, clip, title,
                             None, Some(caption), false, s).activated
                     };
+                    let hit = move_gesture.map_or(hit, |witness| witness.accept(ui,row,hit));
                     return (hit && fully_visible(target), target);
                 }
 
@@ -400,12 +428,15 @@
                     return (false, target);
                 }
                 let (focus_here, pressed) = if disabled.is_none() {
+                    let move_gesture = is_scoped_move_action(row).then(||
+                        begin_complete_property_row(ui,focus,row,target,clip,move_action_scope(row)));
                     let hit = focus.item(ui, row, target, clip, Place::Page);
                     record_qa_focus_label(row, target, clip, hit.focused, title);
                     if let Some(resp) = hit.response {
                         resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     }
-                    (hit.focused, hit.activated && fully_visible(target))
+                    let pressed = move_gesture.map_or(hit.activated, |witness| witness.accept(ui,row,hit.activated));
+                    (hit.focused, pressed && fully_visible(target))
                 } else {
                     if focus.current == Some(row) {
                         focus.take_press();
@@ -483,8 +514,9 @@
             };
             #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
             let verify_ready=legacy_verify_ready;
+            let can_rescan = (!live_target || !copy_live) && !busy && base_enabled && copy.account != 0;
             let return_to=|opener:Option<Id>|installed_return_target(opener,move_id,verify_id,manage_id,
-                move_block.is_none(),verify_ready,manage_ready);
+                move_block.is_none(),verify_ready,manage_ready,can_rescan.then_some(scan_id));
             let stale_root=if panel.is_none(){
                 [pending_focus,bp.focus.current].into_iter().flatten().find(|row|
                     (*row==move_id&&move_block.is_some())||(*row==verify_id&&!verify_ready)
@@ -677,8 +709,10 @@
             }
 
             if panel.is_none() && !switching && (!live_target || !copy_live) && !busy {
-                let scan_id = move_id.with("rescan");
-                let can_rescan = base_enabled && copy.account != 0;
+                if can_rescan {
+                    manage::apply_uninstall_focus(&mut pending_focus, scan_id,
+                        &mut bp.preferred, &mut bp.focus.current);
+                }
                 if action(ui, &mut bp.focus, &mut y, scan_id, t!("Rescan libraries"),
                           t!("Rescan"), (!can_rescan).then(|| t!("Unavailable"))) && fresh
                 {
@@ -1099,7 +1133,8 @@
                         });
                         let move_libraries = (!cfg!(all(target_os = "linux", target_arch = "aarch64"))
                             && !matches!(&panel, FilePanel::Manage)).then_some(move_libraries);
-                        d.insert_temp(panel_key, PanelVisit { copy, panel, frame, move_libraries });
+                        d.insert_temp(panel_key, PanelVisit { copy, panel, frame, move_libraries,
+                            presentation: panel_presentation });
                     } else {
                         d.remove::<PanelVisit>(panel_key);
                         d.remove::<InstalledBackReceipt>(back_key);

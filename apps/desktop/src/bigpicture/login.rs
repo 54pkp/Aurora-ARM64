@@ -186,6 +186,7 @@ fn retire_picker_draft(form: &mut crate::login::LoginForm) {
 }
 
 fn retire_login_ui(bp: &mut BigPicture, app: &mut SteamApp) {
+    app.login.retire_ui_input();
     super::pin_modal::retire_session(bp);
     wipe_qr_challenge(&mut app.state.phase);
     app.state.last_error = None;
@@ -194,7 +195,7 @@ fn retire_login_ui(bp: &mut BigPicture, app: &mut SteamApp) {
     bp.focus.current = None;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LoginScreen {
     Language,
     Guard,
@@ -202,6 +203,31 @@ enum LoginScreen {
     Splash,
     Saved,
     Form,
+}
+
+// Non-secret presentation fence, separate from the actor's authorization.
+// No focus, pointer release or keyboard edge may select a replacement
+// screen/form until that exact new visit has been painted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoginInputPaint {
+    visit: u64,
+    screen: LoginScreen,
+    first: u64,
+    last: u64,
+}
+impl LoginInputPaint {
+    fn observe(old: Option<Self>, visit: u64, screen: LoginScreen, frame: u64) -> (Self, bool) {
+        let fresh = old.filter(|p| p.visit == visit && p.screen == screen
+            && frame >= p.last && frame - p.last <= 1);
+        let next = fresh.map_or(Self { visit, screen, first: frame, last: frame },
+            |p| Self { last: frame, ..p });
+        (next, fresh.is_some() && frame > next.first)
+    }
+}
+
+fn login_enter_isolated(enter: bool, armed: bool, retargeted: bool, other_action: bool,
+    pointer_edge: bool) -> bool {
+    enter && armed && !retargeted && !other_action && !pointer_edge
 }
 
 fn exit_bp_id() -> Id {
@@ -541,6 +567,27 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         LoginScreen::Form
     };
 
+    let input_key = Id::new(("bp-login-input-visit", ctx.viewport_id()));
+    let frame = ctx.cumulative_frame_nr();
+    let visit = app.login.ui_input_visit();
+    let focused = super::handoff::focused(&ctx);
+    let input_armed = ctx.data_mut(|d| {
+        if !focused {
+            d.remove::<LoginInputPaint>(input_key);
+            return false;
+        }
+        let (next, armed) = LoginInputPaint::observe(d.get_temp(input_key), visit, screen_kind, frame);
+        d.insert_temp(input_key, next);
+        armed
+    });
+    if !input_armed {
+        // Reset old geometry and keyboard cursor/selection, not the user's
+        // newly authorized draft or the current saved-owner focus request.
+        bp.focus = Default::default();
+        bp.osk = Default::default();
+        if focused { ctx.request_repaint(); }
+    }
+
     // Track initial field selection when entering Form or Guard.
     if screen_kind == LoginScreen::Form
         && !matches!(app.login.osk_field, Some(LoginField::Account | LoginField::Password))
@@ -565,7 +612,9 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         }
     }
 
-    if !matches!(screen_kind, LoginScreen::Form | LoginScreen::Guard) {
+    if !matches!(screen_kind, LoginScreen::Form | LoginScreen::Guard)
+        || (screen_kind == LoginScreen::Form && !app.login.password_form_editable())
+    {
         app.login.bp_osk_open = false;
     }
     if screen_kind != LoginScreen::Saved {
@@ -605,9 +654,9 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         }
         _ => false,
     };
-    let typing = focused_on_field
+    let typing = input_armed && focused_on_field
         && match screen_kind {
-            LoginScreen::Form => true,
+            LoginScreen::Form => app.login.password_form_editable(),
             LoginScreen::Guard => guard_has_code,
             _ => false,
         };
@@ -630,6 +679,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         bp.osk.sync_target(tid, cur);
     }
 
+    let mut field_retargeted = false;
     if typing {
         let guard_code = screen_kind == LoginScreen::Guard;
         loop {
@@ -649,6 +699,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
             if tab == 0 {
                 break;
             }
+            field_retargeted = true;
             if password {
                 app.login.osk_field = Some(LoginField::Account);
                 bp.focus.current = Some(form_account_id());
@@ -665,7 +716,8 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         &ctx, bp.nav_sound_policy(app).with_local_enabled(super::handoff::focused(&ctx)),
     );
     let _owned_cues = nav_sound::mute_generic_focus_cues(&ctx);
-    let presses = bp.drain_pad_and_keys(&ctx, typing);
+    let mut presses = bp.drain_pad_and_keys(&ctx, typing);
+    if !input_armed { presses.clear(); }
     // Under SteamGameMode (`SteamHeaderGroup::Hidden`), Exit Big Picture lives in `.BasicFooter` (`Start`).
     if steam_skin && !app.login.bp_osk_open && presses.iter().any(|(p, _)| *p == Press::Start) {
         ctx.data_mut(|d|d.remove::<RecoveryPaint>(recovery_paint_key(&ctx)));
@@ -742,6 +794,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     let (mut x, mut y, mut lt, mut rt) = (false, false, false, false);
     let mut physical_enter = false;
     let mut osk_input = super::osk::OskInput::default();
+    let was_osk_open = app.login.bp_osk_open;
 
     if app.login.bp_osk_open {
         for (p, from_keys) in presses {
@@ -783,7 +836,8 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
                     nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
                     press = true;
                 }
-                Press::ToggleOsk if matches!(screen_kind, LoginScreen::Form) || (screen_kind == LoginScreen::Guard && guard_has_code) => {
+                Press::ToggleOsk if (screen_kind == LoginScreen::Form && app.login.password_form_editable())
+                    || (screen_kind == LoginScreen::Guard && guard_has_code) => {
                     nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
                     app.login.bp_osk_open = true;
                     bp.osk.reset_focus();
@@ -809,9 +863,21 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         }
     }
 
+    let pointer_edge = ctx.input(|i| i.events.iter().any(|e| matches!(e,
+        egui::Event::PointerButton { .. } | egui::Event::Touch { .. })));
+    let opened_osk = !was_osk_open && app.login.bp_osk_open;
+    physical_enter = login_enter_isolated(physical_enter, input_armed, field_retargeted,
+        dir.is_some() || press || x || y || lt || rt || opened_osk || app.login.bp_osk_open,
+        pointer_edge);
+    if opened_osk {
+        // Do not route the remaining same-batch A/Enter into the newly
+        // opened keyboard. It belongs to the old form/field.
+        dir = None; press = false; x = false; y = false; lt = false; rt = false;
+        osk_input = Default::default();
+    }
     // Guard resolves Enter after polling the Cancel button.
     if physical_enter && screen_kind == LoginScreen::Form {
-        let busy = app.login.submitted && phase == Phase::Connecting;
+        let busy = !app.login.password_form_editable();
         if let Some(cmd) = crate::login::apply_form_osk_key(&mut app.login, super::osk::Key::Go, busy) {
             send_interactive(app, cmd);
         } else if !app.login.bp_osk_open && app.login.osk_field == Some(LoginField::Password) {
@@ -838,7 +904,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     );
 
     let (saved_scale, compact) = saved_layout(view.width() - 2.0 * pad, view.height(), s, app.state.last_error.is_some());
-    if app.login.bp_osk_open {
+    if !input_armed || app.login.bp_osk_open {
         bp.focus.pause_frame();
     } else {
         let saved = screen_kind == LoginScreen::Saved;
@@ -943,7 +1009,8 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         LoginScreen::Form => {
             // The side-by-side card and the saved-account row must both fit.
             // Leave the system bars, hints and keyboard at their chosen scale.
-            f.s = login_form_scale_for_skin(view.width() - 2.0 * pad, view.height(), s, steam_skin);
+            f.s = login_form_scale_for_error(view.width() - 2.0 * pad, view.height(), s,
+                steam_skin, f.app.login.password_error.is_some());
             draw_form(bp, ui, &mut f, &phase)
         }
     };
@@ -982,7 +1049,9 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
                 screen_kind == LoginScreen::Form && f.app.login.osk_field == Some(LoginField::Account),
             ),
         );
-        for action in osk::draw_overlay(&mut bp.osk, ui, &t, s, screen, now, go_label, osk_input) {
+        let overlay_actions = osk::draw_overlay(&mut bp.osk, ui, &t, s, screen, now, go_label, osk_input);
+        let isolated_submit = input_armed && overlay_actions.as_slice() == [osk::OverlayAction::Submit];
+        for action in overlay_actions.into_iter().filter(|_| input_armed) {
             ctx.request_repaint();
             bp.osk.queue_function_key(action);
             let max_chars = (screen_kind == LoginScreen::Guard).then_some(5);
@@ -1018,8 +1087,8 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
                     bp.osk.sync_target(form_password_id(), &f.app.login.password);
                 }
             }
-            if outcome.submitted {
-                let busy = f.app.login.submitted && phase == Phase::Connecting;
+            if outcome.submitted && isolated_submit && outcome.tab_dir == 0 && !outcome.hide {
+                let busy = !f.app.login.password_form_editable();
                 match screen_kind {
                     LoginScreen::Form => {
                         if let Some(cmd) = crate::login::apply_form_osk_key(&mut f.app.login, super::osk::Key::Go, busy) {
@@ -1487,12 +1556,12 @@ fn draw_language(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> 
 // before reducing text. Both confirmation and code may be offered at once.
 fn guard_layout(width: f32, height: f32, requested: f32, confirm: bool, code: bool, error: bool, keyboard: bool) -> (bool, f32) {
     let normal = 36.0 + 56.0 + 48.0 + if confirm { 84.0 } else { 0.0 }
-        + if code { 28.0 + 70.0 + 10.0 + if error { 26.0 } else { 0.0 } } else { 12.0 }
+        + if code { 28.0 + 70.0 + 10.0 + if error { 72.0 } else { 0.0 } } else { 12.0 }
         + 54.0 + 12.0;
     let compact = keyboard || height < normal * requested;
     let needed = if compact {
         10.0 + 38.0 + if confirm { 60.0 } else { 0.0 }
-            + if code { 28.0 + 58.0 + 10.0 + if error { 26.0 } else { 0.0 } } else { 12.0 }
+            + if code { 28.0 + 58.0 + 10.0 + if error { 72.0 } else { 0.0 } } else { 12.0 }
             + 54.0 + 12.0
     } else {
         normal
@@ -1638,8 +1707,10 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
         y += box_h + 10.0 * s;
 
         if let Some(e) = &f.app.state.guard_error {
-            paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, &format!("{}  {}", icons::WARNING, crate::login::login_error_text(e)), w::font(16.0 * s), ink.danger, col_w);
-            y += 26.0 * s;
+            let (message, galley, height) = login_error_galley(&p, e, col_w, s, ink.danger);
+            paint::line_galley(&p.with_clip_rect(f.view), pos2(f.view.center().x, y),
+                Align2::CENTER_TOP, &message, galley, ink.danger);
+            y += height;
         }
 
         let ready = f.app.login.code.trim().len() == 5;
@@ -2571,6 +2642,28 @@ fn login_form_scale_for_skin(width: f32, height: f32, requested: f32, steam_skin
         .min(height.max(1.0) / (416.0 + 2.0 * LOGIN_FORM_CONTAINER_PAD_Y_CSS))
 }
 
+fn login_form_scale_for_error(width: f32, height: f32, requested: f32,
+    steam_skin: bool, has_error: bool) -> f32 {
+    let base = login_form_scale_for_skin(width, height, requested, steam_skin);
+    if !has_error { return base; }
+    // Reserve at most three wrapped diagnostic lines, plus the minimum
+    // action height and the existing container padding before drawing.
+    let needed = 416.0 + 56.0 + if steam_skin { 2.0 * LOGIN_FORM_CONTAINER_PAD_Y_CSS } else { 0.0 };
+    base.min(height.max(1.0) / needed)
+}
+
+fn login_error_galley(p: &egui::Painter, error: &str, width: f32, s: f32,
+    color: Color32) -> (String, std::sync::Arc<egui::Galley>, f32) {
+    let message = format!("{}  {}", icons::WARNING, recovery_reason(&crate::login::login_error_text(error)));
+    let mut job = egui::text::LayoutJob::simple(message.clone(), w::font(16.0 * s), color, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    job.wrap.max_rows = 3;
+    job.wrap.overflow_character = Some('…');
+    let galley = p.layout_job(job);
+    let height = (26.0 * s).max(galley.size().y + 5.0 * s);
+    (message, galley, height)
+}
+
 fn login_form_container_rect(left: f32, top_y: f32, total_w: f32, content_h: f32, s: f32) -> Rect {
     let pad_x = LOGIN_FORM_CONTAINER_PAD_X_CSS * s;
     let pad_y = LOGIN_FORM_CONTAINER_PAD_Y_CSS * s;
@@ -2588,6 +2681,58 @@ fn paint_steam_form_container(p: &egui::Painter, rect: Rect, s: f32) {
 
 #[cfg(test)]
 #[test]
+fn w47_login_input_visit_blocks_old_screen_and_mixed_enter() {
+    let (first, armed) = LoginInputPaint::observe(None, 10, LoginScreen::Form, 1);
+    assert!(!armed);
+    let (same, armed) = LoginInputPaint::observe(Some(first), 10, LoginScreen::Form, 1);
+    assert!(!armed);
+    let (live, armed) = LoginInputPaint::observe(Some(same), 10, LoginScreen::Form, 2);
+    assert!(armed && login_enter_isolated(true, armed, false, false, false));
+    assert!(!login_enter_isolated(true, armed, true, false, false)); // Tab then Enter
+    assert!(!login_enter_isolated(true, armed, false, true, false)); // toggle/direction
+    assert!(!login_enter_isolated(true, armed, false, false, true)); // QR pointer edge
+    let (next, armed) = LoginInputPaint::observe(Some(live), 11, LoginScreen::Form, 3);
+    assert!(!armed && !login_enter_isolated(true, armed, false, false, false));
+    let (splash, armed) = LoginInputPaint::observe(Some(next), 11, LoginScreen::Splash, 4);
+    assert!(!armed);
+    let (_, armed) = LoginInputPaint::observe(Some(splash), 11, LoginScreen::Splash, 8);
+    assert!(!armed, "hidden visit cannot reuse an input witness");
+}
+
+#[cfg(test)]
+#[test]
+fn w47_long_login_error_is_measured_before_short_form_actions() {
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let text = "Fixture extremely long diagnostic without any real account or credentials ".repeat(6);
+        for steam in [false, true] {
+            for (width, height) in [(772.0,364.0),(640.0,320.0),(1184.0,648.0)] {
+                let s = login_form_scale_for_error(width,height,1.5,steam,true);
+                let pad_x = if steam { LOGIN_FORM_CONTAINER_PAD_X_CSS * s } else { 0.0 };
+                let pad_y = if steam { LOGIN_FORM_CONTAINER_PAD_Y_CSS * s } else { 0.0 };
+                let total_w = (width - 2.0 * pad_x).min(if steam {920.0*s}else{1000.0*s});
+                let form_w = (total_w - 368.0*s).max(360.0*s);
+                let (_, galley, error_h) = login_error_galley(ui.painter(), &text, form_w, s, Color32::WHITE);
+                assert!(galley.rows.len() > 1 && galley.rows.len() <= 3);
+                assert!(galley.size().x <= form_w + 1.0 && error_h >= galley.size().y);
+                let content = 404.0*s + (error_h - 26.0*s).max(0.0);
+                assert!(content + 2.0*pad_y <= height);
+                // The measured error participates in the real sign/secondary
+                // vertical extent, including the existing minimum hit heights.
+                let top = ((height - content)*0.5).max(pad_y + 12.0*s);
+                let remember_h = if height >= 440.0 { (42.0*s).max(42.0) } else { 32.0*s };
+                let bottom = top + 50.0*s + 22.0*s + 54.0*s + 12.0*s
+                    + 22.0*s + 54.0*s + 10.0*s + remember_h + 8.0*s
+                    + error_h + (52.0*s).max(42.0) + 12.0*s + (46.0*s).max(42.0);
+                assert!(bottom <= height, "short form controls must fit");
+            }
+        }
+    });
+    output.textures_delta.clear();
+}
+
+#[cfg(test)]
+#[test]
 fn qr_form_fits_refresh_and_saved_account_buttons_in_short_views() {
     for (w, h, requested) in [(772.0, 364.0, 1.35), (640.0, 320.0, 1.0), (1184.0, 648.0, 1.0)] {
         let s = login_form_scale(w, h, requested);
@@ -2601,7 +2746,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     let steam_skin = bp.is_steam_skin();
     let ink = LoginInk::new(steam_skin, &f.t);
     let p = ui.painter().clone();
-    let busy = f.app.login.submitted && *phase == Phase::Connecting;
+    let busy = !f.app.login.password_form_editable();
     let ready = !f.app.login.account.trim().is_empty() && !f.app.login.password.is_empty();
     let osk_open = f.app.login.bp_osk_open;
 
@@ -2615,7 +2760,10 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     let form_w = (total_w - qr_col_w - col_gap).max(360.0 * s);
     let left = f.view.center().x - total_w * 0.5;
     let right_x = left + form_w + col_gap;
-    let content_h = 404.0 * s;
+    let error = f.app.login.password_error.as_ref()
+        .map(|e| login_error_galley(&p, e, form_w, s, ink.danger));
+    let extra = error.as_ref().map_or(0.0, |(_, _, h)| (*h - 26.0 * s).max(0.0));
+    let content_h = 404.0 * s + extra;
     let top_y = if osk_open {
         f.view.top() + pad_y + 14.0 * s
     } else {
@@ -2637,6 +2785,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
 
     // Left column: account, password, remember me, sign in, keyboard toggle, saved accounts.
     let mut y = top_y;
+    let mut form_retargeted = false;
     paint::line(&p, pos2(left, y), Align2::LEFT_TOP, t!("Sign in"), w::font_bold(36.0 * s), ink.text, form_w);
     y += 50.0 * s;
 
@@ -2650,7 +2799,8 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
         let acc_caret = if acc_active { bp.osk.caret } else { fr.app.login.account.chars().count() };
         text_box(bp, ui, fr, form_account_id(), acc_r, &fr.app.login.account, t!("Account"), false, acc_active, acc_caret, acc_active && bp.osk.selected_all)
     };
-    if acc_act || (!osk_open && acc_foc && f.x) {
+    if !busy && (acc_act || (!osk_open && acc_foc && f.x)) {
+        form_retargeted = true;
         f.app.login.osk_field = Some(LoginField::Account);
         f.app.login.bp_osk_open = true;
         bp.osk.reset_focus();
@@ -2667,7 +2817,8 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
         let pass_caret = if pass_active { bp.osk.caret } else { fr.app.login.password.chars().count() };
         text_box(bp, ui, fr, form_password_id(), pass_r, &fr.app.login.password, t!("Password"), true, pass_active, pass_caret, pass_active && bp.osk.selected_all)
     };
-    if pass_act || (!osk_open && pass_foc && f.x) {
+    if !busy && (pass_act || (!osk_open && pass_foc && f.x)) {
+        form_retargeted = true;
         f.app.login.osk_field = Some(LoginField::Password);
         f.app.login.bp_osk_open = true;
         bp.osk.reset_focus();
@@ -2708,15 +2859,17 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
         }
     }
     if rem_hit.activated && !bp.focus.moved && !busy {
+        form_retargeted = true;
         nav_sound::play_input_cue(ui.ctx(), Cue::Confirm, ui.is_enabled() && ui.is_visible());
         f.app.login.toggle_remember_me();
         f.app.client.send(client::Command::SetRememberLogin(f.app.login.remember_me()));
     }
     y += rem_h + 8.0 * s;
 
-    if let Some(e) = &f.app.login.password_error {
-        paint::line(&p, pos2(left, y), Align2::LEFT_TOP, &format!("{}  {}", icons::WARNING, crate::login::login_error_text(e)), w::font(16.0 * s), ink.danger, form_w);
-        y += 26.0 * s;
+    if let Some((message, galley, height)) = error {
+        paint::line_galley(&p.with_clip_rect(f.view), pos2(left, y),
+            Align2::LEFT_TOP, &message, galley, ink.danger);
+        y += height;
     } else {
         y += 4.0 * s;
     }
@@ -2725,10 +2878,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     let sign_h = (52.0 * s).max(42.0);
     let sign_r = Rect::from_min_size(pos2(left, y), vec2(form_w, sign_h));
     let sign_kind = if ready && !busy { Kind::Primary } else { Kind::Muted };
-    if pill_btn(bp, ui, f, form_signin_id(), sign_r, None, sign_label, sign_kind) && ready && !busy {
-        let cmd = f.app.login.submit_password();
-        send_interactive(f.app, cmd);
-    }
+    let sign_clicked = pill_btn(bp, ui, f, form_signin_id(), sign_r, None, sign_label, sign_kind);
     y += sign_h + 12.0 * s;
 
     // Secondary action row: Keyboard toggle + Saved accounts.
@@ -2738,7 +2888,8 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
         kbd_w = kbd_w.min(form_w * 0.45);
     }
     let kbd_r = Rect::from_min_size(pos2(left, y), vec2(kbd_w, sec_h));
-    if compact_btn(bp, ui, f, form_osk_btn_id(), kbd_r, None, t!("Keyboard"), osk_open) {
+    if compact_btn(bp, ui, f, form_osk_btn_id(), kbd_r, None, t!("Keyboard"), osk_open) && !busy {
+        form_retargeted = true;
         f.app.login.bp_osk_open = !f.app.login.bp_osk_open;
         if f.app.login.bp_osk_open {
             bp.osk.reset_focus();
@@ -2808,6 +2959,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
         if compact_btn(bp, ui, f, form_qr_refresh_id(), ref_r, Some(icons::REFRESH), t!("Get a new code"), false)
             && !bp.focus.moved && let Some(cmd) = f.app.login.request_qr(phase, true)
         {
+            form_retargeted = true;
             wipe_qr_challenge(&mut f.app.state.phase);
             f.app.state.last_error = None;
             bp.focus.current = None;
@@ -2826,6 +2978,17 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
         );
     }
 
+    // Draw all mutually exclusive choices first. Saved accounts returns
+    // early, QR refresh/field change takes its own edge, and a clipped or
+    // moved button is never a password submission.
+    if sign_clicked && ready && !busy && !form_retargeted && !bp.focus.moved
+        && f.app.login.password_form_editable() && !f.app.login.bp_osk_open
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && super::handoff::focused(ui.ctx()) && ui.clip_rect().intersect(f.view).contains_rect(sign_r)
+    {
+        let cmd = f.app.login.submit_password();
+        send_interactive(f.app, cmd);
+    }
     Some(if f.app.login.account.is_empty() {
         form_account_id()
     } else {

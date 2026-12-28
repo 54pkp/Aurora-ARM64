@@ -7831,7 +7831,9 @@ fn draw_properties_inner(
 
                 // The only cold metadata operation is one path-free quota RPC.
                 // A later visit/switch/retry cannot consume an earlier completion.
-                let quota_allowed = verified && !f.app.demo && live && global_on && cloud_on
+                // Sync preferences gate file work, not this path-free
+                // metadata read. The official disabled switch still has quota.
+                let quota_allowed = verified && !f.app.demo && live
                     && !cloud_hit && !pending && !syncing && !launch_pending && !op_busy && !running
                     && !activity.locks_actions() && f.app.state.launching != Some(id)
                     && f.app.state.restoring.is_none() && property_view_clear(bp, ui, id, has_inline_confirm);
@@ -7868,7 +7870,12 @@ fn draw_properties_inner(
                         manage::busy_message()
                     }
                 };
-                let notice = crate::offline_ui::cloud_notice(live, if scoped_copy { checking } else { syncing }, pending, report.as_ref())
+                let wall_now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let displayed=crate::builtin::library::Library::current_cloud_property_report(
+                    &f.app.state,id,report.as_ref());
+                let notice = crate::builtin::library::Library::cloud_property_notice(
+                    live,checking || syncing,pending,displayed,wall_now)
                     .or_else(|| activity.message().map(str::to_owned));
                 let summary = if let Some(reason) = activity.message().filter(|_| activity.locks_actions()) {
                     reason.to_owned()
@@ -7886,24 +7893,20 @@ fn draw_properties_inner(
                     msg
                 } else if !global_on {
                     t!("Automatic Steam Cloud sync is off in Settings.").to_string()
-                } else if let Some(r) = &report {
-                    if r.uploaded > 0 || r.downloaded > 0 {
-                        t!(
-                            "Synced {when}: {up} up, {down} down",
-                            when = ui::ago(r.finished),
-                            up = r.uploaded,
-                            down = r.downloaded
-                        )
-                    } else {
-                        t!(
-                            "{n} files in the cloud · checked {when}",
-                            n = r.cloud_files,
-                            when = ui::ago(r.finished)
-                        )
-                    }
+                } else if let Some(r) = displayed {
+                    crate::builtin::library::Library::cloud_property_summary(r,wall_now)
                 } else {
                     t!("Not verified").to_string()
                 };
+                // No selected installed game is not necessarily a known empty
+                // disk: an incomplete scan or multiple copies stays unknown.
+                let install_absent = installed.is_none();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let install_absent = install_absent && f.app.local.incomplete_scans.is_empty()
+                    && !f.app.local.installations.iter().any(|g| g.app_id == id);
+                let summary = if install_absent {
+                    format!("{} · {summary}",t!("Not installed"))
+                } else { summary };
                 if let Some(status) = quota {
                     use client::cloud::PropertiesQuotaStatus::*;
                     let retryable = matches!(status, Failed) || matches!(status, Ready(q) if q.used.is_none() || q.limit.is_none());
@@ -7913,7 +7916,21 @@ fn draw_properties_inner(
                         y += height; r
                     };
                     let btn_w = (102.0 * s).min(rect.width() * 0.38);
-                    let info = if retryable { Rect::from_min_max(rect.min, pos2(rect.right() - btn_w - 6.0*s, rect.bottom())) } else { rect };
+                    let mut info = if retryable { Rect::from_min_max(rect.min, pos2(rect.right() - btn_w - 6.0*s, rect.bottom())) } else { rect };
+                    if compact && install_absent {
+                        // The noninstalled title can still have measured remote
+                        // bytes. Show both facts without claiming local saves
+                        // were inspected or exposing copy actions.
+                        let label_w = (info.width()*0.32).max(0.0);
+                        let label = Rect::from_min_size(info.min,vec2(label_w,info.height()));
+                        let visible=label.intersect(clip);
+                        if visible.is_positive() {
+                            paint::line(&ui.painter().with_clip_rect(visible),label.left_center(),
+                                Align2::LEFT_CENTER,t!("Not installed"),w::font(13.0*s),
+                                SpPalette::GREYNEUTRAL_11,label.width());
+                        }
+                        info.min.x=(info.min.x+label_w+6.0*s).min(info.max.x);
+                    }
                     match status {
                         Ready(data) => paint_properties_cloud_quota(ui, info, clip, data, s),
                         Pending | Failed => {
@@ -10253,6 +10270,44 @@ mod tests {
             self.app.state.apply(&client::Event::Link(client::Link::Offline));
             self.frame(None, false, 0);
             assert!(!self.last_labels.iter().any(|text| text == &label));
+
+            // The same production page with both automatic-sync preferences
+            // disabled still gets exactly one path-free observation. No
+            // CloudSync, copy Check, file list or Delete may be emitted.
+            self.app.state.apply(&client::Event::Link(client::Link::Online));
+            let (owner,epoch)=(self.app.state.steam_id,self.app.state.launch_epoch+1);
+            self.app.state.apply(&client::Event::LaunchEpoch { owner,epoch });
+            self.app.prefs.cloud=false;
+            with_library(self.app, &mut Vec::new(), |lib,cx| {
+                lib.set_game_cloud(cx,id,false);
+                assert!(lib.game_manage_snapshot(id).cloud_off);
+            }).expect("isolated Library");
+            self.bp.switch_tab(crate::bigpicture::Tab::Home, 2.0, false);
+            self.bp.open(Page::GameManage(id), 2.1);
+            self.bp.manage.property_tab=GamePropertiesTab::General;
+            self.bp.focus=Focus::default();
+            self.bp.focus.current=Some(GamePropertiesTab::General.id());
+            self.scroll=Scroller::default();
+            self.frame(None,false,0);
+            let off=request(rx).expect("disabled preferences still admit path-free quota");
+            self.frame(None,false,0);
+            assert!(request(rx).is_none());
+            let off_visit=(self.bp.page_focus_epoch,self.bp.page_since.to_bits());
+            let value=client::cloud::PropertiesQuota {used:Some(17),limit:Some(95)};
+            self.app.state.apply(&client::Event::PropertiesQuotaResult {ticket:off.clone(),result:Some(value)});
+            self.frame(None,false,0);
+            assert_eq!(self.app.state.properties_quota_status(id,off_visit),Some(client::cloud::PropertiesQuotaStatus::Ready(value)));
+            let used=t!("Used: {size}",size=ui::bytes(17));
+            let available=t!("Available: {size}",size=ui::bytes(78));
+            let off_label=format!("{used} / {available}");
+            assert!(self.last_labels.iter().any(|text| text==&off_label));
+            self.app.state.apply(&client::Event::Link(client::Link::Offline));
+            // A later old reply after revocation cannot restore those values.
+            self.app.state.apply(&client::Event::PropertiesQuotaResult {ticket:off,result:Some(value)});
+            self.frame(None,false,0);
+            assert!(self.app.state.properties_quota_status(id,off_visit).is_none());
+            assert!(!self.last_labels.iter().any(|text| text==&off_label));
+            assert!(request(rx).is_none());
         }
 
         fn at(&self, tab: GamePropertiesTab, place: Place) {

@@ -442,6 +442,14 @@ fn ordinary_launcher_caret_field(page: &Page, search_open: bool, library_open: b
     }
 }
 
+// Search policy belongs to the actual edited field, not merely to a
+// page which also hosts a library-style text box (e.g. a collection name).
+fn launcher_pinyin_search_field(page: &Page, library_open: bool, status_typing: bool, typing: bool) -> bool {
+    typing && (*page == Page::Search
+        || (*page == Page::Tab(Tab::Library) && library_open)
+        || status_typing)
+}
+
 impl Page {
     fn library_field(&self) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4418,6 +4426,11 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let mut save_clip_requested = false;
     let mut had_pad_activity = false;
+    // Bind FPS evidence to this actual drain, not a producer-side mailbox
+    // that may contain a later event than the ones collected below.
+    let horizontal = |press: &Press| matches!(press, Press::Move(Dir::Left | Dir::Right));
+    input::begin_qam_fps_pad_drain(ctx,
+        bp.queued.iter().any(horizontal) || bp.pointer_hint.as_ref().is_some_and(horizontal));
     let events: Vec<_> = rx.try_iter().collect();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut replay_requests = Vec::new();
@@ -4432,9 +4445,10 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     for event in events {
         // Restore the exact original X press before any existing owner makes
         // a routing decision. Only the ordinary launcher branch may use its hold.
-        let (event, physical_osk_x) = match event {
-            PadEvent::OskHeldXPress => (PadEvent::Press(Press::X), true),
-            event => (event, false),
+        let (event, physical_osk_x, fps_receipt) = match event {
+            PadEvent::OskHeldXPress => (PadEvent::Press(Press::X), true, None),
+            PadEvent::QamFpsMove(dir, receipt) => (PadEvent::Press(Press::Move(dir)), false, Some(receipt)),
+            event => (event, false, None),
         };
         if pad_event_counts_as_user_activity(&event) {
             had_pad_activity = true;
@@ -4564,9 +4578,17 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 if physical_osk_x && focused && bp.active && signed_in && bp.is_steam_skin() && bp.osk_open() {
                     bp.osk.set_launcher_osk_x_down(true);
                 }
+                // handle_pad_press queues only focused active ROOT. Native
+                // drawer, menu capture and background branches above have
+                // already returned and may not certify a ROOT FPS step.
+                if focused && bp.active && signed_in && !app.exiting && !app.demo
+                    && horizontal(&press)
+                {
+                    input::receive_qam_fps_pad(ctx, fps_receipt);
+                }
                 show_window |= bp.handle_pad_press(ctx, press, focused, playing);
             }
-            PadEvent::Press(_) | PadEvent::OskHeldXPress => {}
+            PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::QamFpsMove(..) => {}
         }
     }
     bp.pad = Some(rx);
@@ -4614,7 +4636,8 @@ fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
     match event {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         PadEvent::Replay(_) => true,
-        PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::ForceQuitWitness(input::ForceQuitEvent::Prompt(_)) => true,
+        PadEvent::Press(_) | PadEvent::QamFpsMove(..) | PadEvent::OskHeldXPress
+            | PadEvent::ForceQuitWitness(input::ForceQuitEvent::Prompt(_)) => true,
         PadEvent::ConfirmDown(true, _, _) => true,
         PadEvent::GuideChordSheet(true) => true,
         PadEvent::Touchpads(pads) => pads.iter().any(|t| t.down || t.click),
@@ -5515,7 +5538,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         }
         let mut notices = Vec::new();
         if timed_out && launch.is_some() {
-            notices.push((t!("Recording"), t!("Recording authorization cancelled or expired").to_owned()));
+            notices.push((t!("Recording"), t!("Recording authorization cancelled or expired").to_owned(), None));
         }
         let awaiting_return = app.recording_ui.awaiting_return();
         if !covered && !private && let Some((scope, mode)) = app.recording_ui.consume_return(observed.as_ref(), instant) {
@@ -5546,20 +5569,20 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 },
             };
             if let Err(reason) = result {
-                notices.push((t!("Recording"), i18n::tr(reason).to_owned()));
+                notices.push((t!("Recording"), i18n::tr(reason).to_owned(), None));
             }
         } else if observed.is_some() {
             // Leaving an unapproved review may never start. Do not retain it
             // when gameplay is already visible or a different surface opens.
             app.recording_ui.cancel_unconfirmed();
             if awaiting_return && !app.recording_ui.awaiting_return() {
-                notices.push((t!("Recording"), t!("Recording scope changed or expired").to_owned()));
+                notices.push((t!("Recording"), t!("Recording scope changed or expired").to_owned(), None));
             }
         }
         let active_scope = manager.active_scope().filter(|s| Some(recording_scope_identity(s)) == launch);
         if active_scope.is_some() && let Some(reason) = manager.reconcile_early_exit()
         {
-            notices.push((t!("Recording"), i18n::tr(reason).to_owned()));
+            notices.push((t!("Recording"), i18n::tr(reason).to_owned(), None));
         }
         let saving_before_drain = drain_recording_save_receipts(
             &mut *manager,
@@ -5591,8 +5614,14 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 }
                 if recording_notice_current(launch, recording_scope_identity(scope), private, admitted) {
                     match result {
-                        Ok(duration_ms) => notices.push((t!("Clip saved locally"), format!("{duration_ms} ms"))),
-                        Err(reason) => notices.push((t!("Recording"), reason.message().to_owned())),
+                        // Only the admitted, verified publication above mints a
+                        // replay key. Text-equivalent independent jobs are distinct.
+                        Ok(duration_ms) => {
+                            let key = crate::app::ReplayFeedbackKey::new(scope.account, scope.app_id,
+                                scope.session, app.state.launch_epoch, receipt.job_id);
+                            notices.push((t!("Clip saved locally"), format!("{duration_ms} ms"), Some(key)));
+                        }
+                        Err(reason) => notices.push((t!("Recording"), reason.message().to_owned(), None)),
                     }
                 }
             },
@@ -5612,8 +5641,12 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         }
         (notices, mode, saving_before_drain)
     };
-    for (title, body) in notices {
-        app.toast(now, title, body);
+    for (title, body, replay_key) in notices {
+        if let Some(key) = replay_key {
+            app.toast_verified_replay(now, key, title, body);
+        } else {
+            app.toast(now, title, body);
+        }
     }
     #[cfg(target_os = "linux")]
     screens::media::poll_recording_trim(app, current_owner, now);
@@ -7448,7 +7481,8 @@ impl BigPicture {
                 && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         };
         self.osk.configure_launcher_pinyin(
-            (page == Page::Search || status_typing) && typing, activate_open || pin_open,
+            launcher_pinyin_search_field(&page, self.library_search_open, status_typing, typing),
+            activate_open || pin_open || private_beta_fenced,
             i18n::language() == i18n::Lang::SimplifiedChinese,
         );
         let osk_active = !private_beta_fenced && self.osk_open()

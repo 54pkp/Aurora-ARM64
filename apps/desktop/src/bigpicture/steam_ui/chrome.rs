@@ -1027,6 +1027,37 @@ pub(in crate::bigpicture) fn root_launcher_geometry_scale(ctx: &egui::Context) -
 }
 
 
+#[derive(Clone, Copy)]
+struct LauncherToastHeader {
+    pass: u64,
+    rect: Rect,
+}
+
+fn launcher_toast_header_key(ctx: &egui::Context) -> Id {
+    Id::unique(("w47-launcher-toast-header", ctx.viewport_id()))
+}
+
+fn publish_launcher_toast_header(ctx: &egui::Context, rect: Rect) {
+    let rect = rect.intersect(ctx.content_rect());
+    let key = launcher_toast_header_key(ctx);
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|data| {
+        if rect.is_finite() && rect.is_positive() {
+            data.insert_temp(key, LauncherToastHeader { pass, rect });
+        } else {
+            data.remove::<LauncherToastHeader>(key);
+        }
+    });
+}
+
+pub(in crate::bigpicture) fn launcher_toast_header(ctx: &egui::Context) -> Option<Rect> {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|data| data.get_temp::<LauncherToastHeader>(launcher_toast_header_key(ctx)))
+        .filter(|receipt| receipt.pass == pass)
+        .map(|receipt| receipt.rect)
+}
+
+
 fn launcher_footer_rect(viewport: Rect, height: f32) -> Rect {
     Rect::from_min_max(pos2(viewport.left(), viewport.bottom() - height), viewport.max)
 }
@@ -2487,6 +2518,13 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     }
 
     paint_top_bar_with_home_marks(&p, &paint_layout, &state, appearance, None);
+    if launcher_root && ui.is_visible() && !suppressed {
+        let mut header = paint_layout.bar_rect;
+        if paint_layout.search_rect.is_positive() {
+            header = header.union(paint_layout.search_rect);
+        }
+        publish_launcher_toast_header(ui.ctx(), header.intersect(ui.clip_rect()));
+    }
     let animate_activity = !reduced_motion && !high_contrast && !suppressed && ui.is_visible() && ui.is_enabled();
     if paint_header_activity_badges(&p, &paint_layout, f.now, animate_activity) && animate_activity {
         // Only the visible real pending badges request a bounded animation wake.
@@ -4122,6 +4160,22 @@ mod tests {
     }
 
     #[test]
+    fn w48_controller_title_preserves_stock_inset_until_ink_needs_space() {
+        let slot = |width| Rect::from_min_size(pos2(11.0, 7.0), vec2(width, 60.0));
+        let scale = 1.5;
+        let room = controller_title_text_cell(slot(147.5), scale).unwrap();
+        assert_eq!(room.left(), 68.0); // 11 origin + 38 CSS px at 150%.
+        assert_eq!(room.right(), 146.5);
+
+        let crowded = controller_title_text_cell(slot(80.0), scale).unwrap();
+        assert_eq!(crowded.left(), 35.0);
+        assert_eq!(crowded.width(), 48.0);
+        let very_narrow = controller_title_text_cell(slot(40.0), scale).unwrap();
+        assert_eq!(very_narrow.left(), 11.0);
+        assert!(slot(40.0).contains_rect(very_narrow));
+    }
+
+    #[test]
     fn odin_top_library_draws_search_at_left_and_retains_actual_status_information() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -4206,6 +4260,24 @@ mod tests {
             if r.rect == bar && r.fill == SpPalette::BAR_TRANSLUCENT_BG)));
         assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Mesh(m)
             if m.vertices.iter().any(|v| v.pos.y < bar.top()))));
+    }
+
+    #[test]
+    fn w47_launcher_toast_header_requires_the_current_painted_pass() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(11.0, 23.0), vec2(780.0, 470.0));
+        let bar = Rect::from_min_max(screen.min - vec2(1.0, 8.0), pos2(screen.right(), screen.top() + 69.0));
+        // Identical timestamps do not allow a present frame to inherit old paint.
+        let raw = || egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() };
+        ctx.run_ui(raw(), |ui| {
+            publish_launcher_toast_header(ui.ctx(), bar);
+            assert_eq!(launcher_toast_header(ui.ctx()), Some(bar.intersect(screen)));
+        }).textures_delta.clear();
+        ctx.run_ui(raw(), |ui| {
+            assert_eq!(launcher_toast_header(ui.ctx()), None);
+            publish_launcher_toast_header(ui.ctx(), Rect::NOTHING);
+            assert_eq!(launcher_toast_header(ui.ctx()), None);
+        }).textures_delta.clear();
     }
 
     #[test]

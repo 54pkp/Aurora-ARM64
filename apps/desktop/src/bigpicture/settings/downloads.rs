@@ -1171,7 +1171,105 @@ fn live_storage_receipt(
     storage_receipt_current(bp, f, ctx, receipt, Some(root), STORAGE_DETAILS_MAX_AGE)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct StorageCardScope {
+    viewport: egui::ViewportId, frame: u64, pass: u64, visit: u64,
+    owner: model::SteamId, login: u64, inventory: u64,
+}
+impl StorageCardScope {
+    fn current(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Self {
+        Self { viewport: ctx.viewport_id(), frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr(),
+            visit: bp.page_since.to_bits(), owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
+            inventory: f.app.local_rev }
+    }
+}
+type StorageCards = std::sync::Arc<std::collections::HashMap<Id, storage_details::StorageCopyCard>>;
+fn storage_cards_key(ctx: &egui::Context) -> Id {
+    Id::unique(("w48-storage-copy-paint", ctx.viewport_id()))
+}
+
+pub(super) fn storage_copy_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> StorageCards {
+    let current = StorageCardScope::current(bp, f, ctx);
+    ctx.data(|data| data.get_temp::<(StorageCardScope,StorageCards)>(storage_cards_key(ctx)))
+        .filter(|(scope,_)| *scope == current && !f.app.demo && bp.is_steam_skin()
+            && bp.page() == Page::Settings && bp.settings.section == STORAGE)
+        .map(|(_,cards)| cards).unwrap_or_default()
+}
+
+// Local usage was read for the most-recent local account (or first fallback),
+// not necessarily the active client account. Never display another account's
+// LastPlayed date. Same-copy identity and current manifest size must also agree.
+fn copy_played_date(cached: &storage_details::CachedCopy, root: &std::path::Path,
+    candidates: &[&model::InstalledGame], matching_owner: bool, now_unix: Option<u64>) -> Option<u64>
+{
+    if !matching_owner { return None; }
+    let first = *candidates.first()?;
+    let matches = |g: &model::InstalledGame| g.app_id == cached.app_id && g.library == root
+        && g.install_dir == cached.install_dir && g.size_on_disk == cached.base_bytes
+        && g.last_played == first.last_played;
+    if !candidates.iter().all(|g| matches(g)) { return None; }
+    first.last_played.filter(|&date| date > 0 && now_unix.is_some_and(|now| date <= now))
+}
+
+#[test]
+fn w48_storage_date_requires_current_owner_and_exact_copy_without_future_or_ambiguity() {
+    let root = PathBuf::from("/synthetic/current");
+    let cached = storage_details::CachedCopy { app_id: 42, name: "Fixture".into(),
+        base_bytes: 100, install_dir: root.join("common/game") };
+    let game = model::InstalledGame { app_id: 42, library: root.clone(), name: cached.name.clone(),
+        install_dir: cached.install_dir.clone(), size_on_disk: 100, last_played: Some(1000),
+        last_updated: None, last_update_bytes: None, playtime_minutes: None, state: model::InstallState::Installed };
+    assert_eq!(copy_played_date(&cached,&root,&[&game],true,Some(2000)),Some(1000));
+    assert_eq!(copy_played_date(&cached,&root,&[&game],false,Some(2000)),None);
+    assert_eq!(copy_played_date(&cached,&root,&[&game],true,Some(999)),None);
+    let mut same_name_other = game.clone();
+    same_name_other.install_dir = root.join("common/other");
+    assert_eq!(copy_played_date(&cached,&root,&[&same_name_other],true,Some(2000)),None);
+    assert_eq!(copy_played_date(&cached,&root,&[&game,&same_name_other],true,Some(2000)),None);
+    let mut changed = game.clone();
+    changed.last_played = Some(1500);
+    assert_eq!(copy_played_date(&cached,&root,&[&game,&changed],true,Some(2000)),None);
+}
+
+fn publish_storage_copy_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    entry: &StorageEntry, selected: &storage_details::ReadOnlyLibrarySelection, rows: &[Row])
+{
+    if !bp.is_steam_skin() || f.app.demo || selected.volume().is_none() { return; }
+    // This is the same Ready scan from storage_rows/update_storage_probe,
+    // not a fresh mount/manifest read at paint time.
+    let current = StorageCardScope::current(bp,f,ctx);
+    let local_usage_owner = f.app.local.accounts.iter().find(|a| a.most_recent)
+        .or(f.app.local.accounts.first()).map(|a| a.steam_id);
+    let matching_owner = current.login != 0 && crate::offline_ui::session_owner(&f.app.state)
+        .is_some_and(|owner| Some(owner) == local_usage_owner && owner == current.owner);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|t| t.as_secs());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let installed = &f.app.local.installations;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let installed = &f.app.local.games;
+    let mut current_games = std::collections::BTreeMap::<model::AppId,Vec<&model::InstalledGame>>::new();
+    if matching_owner {
+        for g in installed.iter().filter(|g| g.library == entry.path) {
+            current_games.entry(g.app_id).or_default().push(g);
+        }
+    }
+    let mut cards = std::collections::HashMap::new();
+    for row in rows {
+        let Row::Button { act: Act::InspectStorageCopy(copy), .. } = row else { continue };
+        if &copy.volume != selected { continue; }
+        let Some(cached) = storage_top_apps::unambiguous_copy(entry,copy.app_id) else { continue };
+        let date = copy_played_date(cached, &entry.path,
+            current_games.get(&copy.app_id).map_or(&[],Vec::as_slice), matching_owner, now);
+        if let Some(card) = storage_details::storage_copy_card(entry, copy, date) {
+            cards.insert(copy.row_id(), card);
+        }
+    }
+    ctx.data_mut(|data| data.insert_temp(storage_cards_key(ctx),(current,std::sync::Arc::new(cards))));
+}
+
 pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
+    // Scan transitions or a changed scope never re-use a prior rendered card.
+    ctx.data_mut(|d| d.remove::<(StorageCardScope,StorageCards)>(storage_cards_key(ctx)));
     if !bp.settings.storage_prefs_loaded {
         bp.settings.storage_prefs_loaded = true;
         if !f.app.demo {
@@ -1476,6 +1574,7 @@ fn append_storage_volume(
     }
     let drive_label = entry.mount_summary.kind.label(locale);
     if bp.is_steam_skin() {
+        publish_storage_copy_cards(bp, f, ctx, entry, &selected, out);
         append_storage_media_rows(out, bp, f, ctx, &selected);
     }
     out.push(storage_details_entry_row_for(selected, entry, drive_label));

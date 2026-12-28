@@ -617,6 +617,7 @@ pub(crate) struct PerfHudLayout {
     pub scale: f32,
     pub font_size: f32,
     row_height: f32,
+    bar_plot_below: bool,
 }
 
 fn sanitize_non_negative(value: Option<f32>, max_allowed: f32) -> Option<f32> {
@@ -1040,6 +1041,7 @@ fn layout_with_pack(
         scale,
         font_size: font_size * (row_height / row_h),
         row_height,
+        bar_plot_below: false,
     })
 }
 
@@ -1193,7 +1195,7 @@ const HUD_SEPARATOR_COLOR: Color32 = Color32::from_rgba_premultiplied(55, 55, 55
 fn hud_text_rect(layout: &PerfHudLayout) -> Rect {
     let mut text = layout.content_rect;
     if let Some(plot) = layout.sparkline_rect {
-        if layout.level == PerfOverlayLevel::HorizontalBar {
+        if layout.level == PerfOverlayLevel::HorizontalBar && !layout.bar_plot_below {
             text.max.x = (plot.left() - 10.0 * layout.scale).max(text.left());
         } else {
             text.max.y = (plot.top() - (6.0 * layout.scale).round()).max(text.top());
@@ -1205,14 +1207,43 @@ fn hud_text_rect(layout: &PerfHudLayout) -> Rect {
 /// Wrap whole readings, not their glyphs or units. Normal-width geometry
 /// remains unchanged; narrow viewports grow only by the necessary rows.
 fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Rect, corner: HudCorner) {
-    if layout.rows.iter().all(|row| row.segments.len() < 2) {
-        return;
-    }
     let scale = layout.scale;
     let font = FontId::monospace(layout.font_size);
     let bar = layout.level == PerfOverlayLevel::HorizontalBar;
     let label_gap = (4.0 * scale).round();
     let group_gap = ((if bar { 14.0 } else { 10.0 }) * scale).round();
+    let margin = (14.0 * scale).round().min(viewport.width().min(viewport.height()) * 0.25);
+    let padding = layout.content_rect.min - layout.panel_rect.min;
+    let had_plot = layout.sparkline_rect.is_some();
+    let target_height = ((if layout.level == PerfOverlayLevel::FullVertical { 44.0 } else { 38.0 }) * scale).round();
+
+    // Give an individual complete metric first claim on the available width.
+    // A side graph must not force its labels/readings to shrink even when the
+    // same viewport can fit them whole. Free-form text still uses ellipsis.
+    let widest = ctx.fonts_mut(|fonts| {
+        layout.rows.iter().flat_map(|row| &row.segments).map(|seg| {
+            let label_w = if seg.label.is_empty() { 0.0 } else {
+                fonts.layout_no_wrap(seg.label.clone(), font.clone(), HUD_LABEL_COLOR).size().x + label_gap
+            };
+            let value = if seg.text_value { "…" } else { &seg.value };
+            label_w + fonts.layout_no_wrap(value.to_owned(), font.clone(), seg.tone.color()).size().x
+        }).fold(0.0_f32, f32::max)
+    });
+    let needed_width = widest + 2.0;
+    if bar && had_plot && needed_width > hud_text_rect(layout).width() {
+        layout.bar_plot_below = true;
+        layout.sparkline_rect = None;
+    } else if !bar && needed_width > layout.content_rect.width() {
+        let extra = (needed_width - layout.content_rect.width()).ceil();
+        layout.panel_rect = anchor_corner_rect(viewport, layout.panel_rect.size() + vec2(extra, 0.0),
+            margin, corner);
+        layout.content_rect = inset_hud_panel(layout.panel_rect, padding);
+        if had_plot {
+            layout.sparkline_rect = vertical_sparkline(layout.content_rect,
+                layout.rows.len(), scale, target_height);
+        }
+    }
+
     let room = (hud_text_rect(layout).width() - 1.0).max(0.0);
     let mut rows = Vec::with_capacity(layout.rows.len());
     let old_rows = layout.rows.len();
@@ -1246,29 +1277,34 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
         }
     });
     layout.rows = rows;
-    if layout.rows.len() == old_rows {
+    if layout.rows.len() == old_rows && !layout.bar_plot_below {
         return;
     }
-    let margin = (14.0 * scale).round();
-    let extra = (layout.rows.len() - old_rows) as f32 * (22.0 * scale).round();
-    let padding = layout.content_rect.min - layout.panel_rect.min;
-    layout.panel_rect = anchor_corner_rect(viewport, layout.panel_rect.size() + vec2(0.0, extra),
+    let row_h = (22.0 * scale).round();
+    let extra = (layout.rows.len() - old_rows) as f32 * row_h;
+    let plot_extra = if layout.bar_plot_below { target_height + (6.0 * scale).round() } else { 0.0 };
+    layout.panel_rect = anchor_corner_rect(viewport, layout.panel_rect.size() + vec2(0.0, extra + plot_extra),
         margin, if bar { HudCorner::TopLeft } else { corner });
     layout.content_rect = inset_hud_panel(layout.panel_rect, padding);
     let content = layout.content_rect;
     layout.sparkline_rect = match layout.level {
         PerfOverlayLevel::Off | PerfOverlayLevel::FpsOnly => None,
-        PerfOverlayLevel::HorizontalBar => layout.sparkline_rect.map(|plot| {
-            Rect::from_min_max(pos2(plot.left(), content.top()), content.max)
+        PerfOverlayLevel::HorizontalBar if layout.bar_plot_below => {
+            // On a genuinely short viewport the readings take priority;
+            // retain a below-row plot only when the full rows still fit.
+            vertical_sparkline(content, layout.rows.len(), scale, target_height)
+        }
+        PerfOverlayLevel::HorizontalBar => layout.sparkline_rect.and_then(|_| {
+            let width = (128.0 * scale).min((content.width() * 0.22).max(0.0));
+            (width >= 32.0 && content.height() >= 8.0).then(||
+                Rect::from_min_max(pos2(content.right() - width, content.top()), content.max))
         }),
-        PerfOverlayLevel::DetailVertical | PerfOverlayLevel::FullVertical if layout.sparkline_rect.is_some() => {
-            let target_height = (if layout.level == PerfOverlayLevel::FullVertical { 44.0 } else { 38.0 }) * scale;
-            vertical_sparkline(content, layout.rows.len(), scale, target_height.round())
+        PerfOverlayLevel::DetailVertical | PerfOverlayLevel::FullVertical if had_plot => {
+            vertical_sparkline(content, layout.rows.len(), scale, target_height)
         }
         PerfOverlayLevel::DetailVertical | PerfOverlayLevel::FullVertical => None,
     };
-    layout.row_height = (22.0 * scale).round()
-        .min(hud_text_rect(layout).height() / layout.rows.len().max(1) as f32);
+    layout.row_height = row_h.min(hud_text_rect(layout).height() / layout.rows.len().max(1) as f32);
 }
 
 fn ellipsize_hud_text(
@@ -1350,21 +1386,33 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                     break;
                 }
                 let color = seg.tone.color();
+                // A free-text value must not take the space needed to identify its row.
+                // Measure its label first, then ellipsize only the remaining value cell.
+                let text_label = (seg.text_value && !seg.label.is_empty())
+                    .then(|| clipped.layout_no_wrap(seg.label.clone(), font.clone(), label_color));
+                let value_room = text_label.as_ref().map_or(room, |label| {
+                    (room - label.size().x - label_gap).max(0.0)
+                });
+                if value_room <= 0.0 {
+                    continue;
+                }
                 let mut value = clipped.layout_no_wrap(seg.value.clone(), font.clone(), color);
-                if value.size().x > room || value.size().y > row_h {
+                if value.size().x > value_room || value.size().y > row_h {
                     // A clipped number could claim a different measurement.
                     // Free-text rows may keep a prefix; numeric readings may not.
                     value = if seg.text_value {
-                        ellipsize_hud_text(&clipped, &seg.value, &font, color, room)
+                        ellipsize_hud_text(&clipped, &seg.value, &font, color, value_room)
                     } else {
                         clipped.layout_no_wrap("…".to_owned(), font.clone(), color)
                     };
                 }
-                if value.size().x > room || value.size().y > row_h {
+                if value.size().x > value_room || value.size().y > row_h {
                     continue;
                 }
                 let label_room = (room - value.size().x - label_gap).max(0.0);
-                let label = if label_room > 0.0 {
+                let label = if let Some(label) = text_label {
+                    (label.size().y <= row_h).then_some(label)
+                } else if label_room > 0.0 {
                     let mut label = clipped.layout_no_wrap(seg.label.clone(), font.clone(), label_color);
                     if label.size().x > label_room {
                         label = ellipsize_hud_text(&clipped, &seg.label, &font, label_color, label_room);
@@ -1423,24 +1471,36 @@ fn paint_sparkline(p: &egui::Painter, plot_rect: Rect, history: &FrametimeRing, 
     if history.is_empty() {
         return;
     }
+    // Use one mapping for the reference and real samples. Clip the peak
+    // strokes/dots to the graph rather than letting them invade reading rows.
+    let p = p.with_clip_rect(plot_rect);
+    let plot = plot_rect.shrink(1.0);
+    if !plot.is_positive() { return; }
     let bounds = history.sparkline_bounds();
     let span = (bounds.max_ms - bounds.min_ms).max(1.0);
-    // Subtle 60 FPS (16.67 ms) reference line.
     if bounds.target_60_ms < bounds.max_ms {
         let ty = ((bounds.target_60_ms - bounds.min_ms) / span).clamp(0.0, 1.0);
-        let y = plot_rect.bottom() - ty * plot_rect.height();
+        let y = plot.bottom() - ty * plot.height();
         p.line_segment(
-            [pos2(plot_rect.left() + 1.0, y), pos2(plot_rect.right() - 1.0, y)],
+            [pos2(plot.left(), y), pos2(plot.right(), y)],
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(104, 224, 146, 55)),
         );
     }
 
-    let pts = history.sparkline_points(plot_rect.shrink(1.0));
+    let pts = history.sparkline_points(plot);
     let line_color = Color32::from_rgb(104, 224, 146);
+    let clipped_peaks: Vec<_> = history.samples.iter().zip(&pts)
+        .filter_map(|(&ms, &point)| (ms > bounds.max_ms).then_some(point)).collect();
     if pts.len() >= 2 {
         p.add(Shape::line(pts, Stroke::new((1.5 * scale).clamp(1.0, 2.5), line_color)));
     } else if let Some(&pt) = pts.first() {
         p.circle_filled(pt, (2.0 * scale).clamp(1.5, 3.0), line_color);
+    }
+    // Mark true samples beyond the visible ceiling, without changing the
+    // bounded axis (which preserves the ordinary frame detail) or raw stats.
+    for point in clipped_peaks {
+        p.circle_filled(point, (1.8 * scale).clamp(1.5, 3.0),
+            Color32::from_rgb(255, 184, 104));
     }
 }
 
@@ -1883,6 +1943,8 @@ mod tests {
                 let rect = hud_text_rect(&layout);
                 let mut rendered = Vec::new();
                 let mut long_text_elided = false;
+                let mut complete_scanout_label = false;
+                let scanout_label = labels_for(HudLocale::ZhCn).scanout;
                 for shape in output.shapes {
                     if let Shape::Text(text) = shape.shape {
                         let ink = text.galley.rect.translate(text.pos.to_vec2());
@@ -1897,6 +1959,9 @@ mod tests {
                         if text.galley.text().starts_with("长进程显示名/") {
                             long_text_elided = text.galley.elided;
                         }
+                        if text.galley.text() == scanout_label && !text.galley.elided {
+                            complete_scanout_label = true;
+                        }
                         rendered.push((text.galley.text().to_owned(), ink));
                     }
                 }
@@ -1910,6 +1975,7 @@ mod tests {
                 }
                 if level == PerfOverlayLevel::FullVertical {
                     assert!(found("18446744073709551615") && long_text_elided, "{dpi} {rendered:?}");
+                    assert!(complete_scanout_label, "{dpi} {level:?}: lost scanout label");
                 }
                 if dpi == 1.5 && level == PerfOverlayLevel::HorizontalBar {
                     assert!(layout.rows.len() > 1, "narrow localized bar must wrap");
@@ -2134,6 +2200,61 @@ mod tests {
         ring.push(500.0);
         let spike_pts = ring.sparkline_points(plot_rect);
         assert_eq!(spike_pts.last().unwrap().y, plot_rect.top());
+    }
+
+    #[test]
+    fn w47_bar_reflows_graph_below_long_reading_without_changing_samples() {
+        let ctx = egui::Context::default();
+        let mut snap = sample_snapshot();
+        snap.gpu_percent = Some(100.0);
+        snap.gpu_temp_c = Some(150.0);
+        snap.frametime_history.clear();
+        for ms in [TARGET_60FPS_MS, 120.0, 500.0, 8.0] { snap.push_frametime(ms); }
+        let viewport = Rect::from_min_size(pos2(15.0, 20.0), vec2(360.0, 600.0));
+        let mut layout = compute_perf_hud_layout(PerfOverlayLevel::HorizontalBar,
+            &snap, viewport, HudCorner::TopRight, HudLocale::En).unwrap();
+        let mut retained = String::new();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            let before = hud_text_rect(&layout).width();
+            let full = layout.content_rect.width();
+            let gpu = layout.rows[0].segments.iter_mut().find(|seg| seg.label == "GPU").unwrap();
+            // Substitute only the displayed fixture label to model an expanded
+            // localized provider name. Use actual measured glyph width.
+            let font = FontId::monospace(layout.font_size);
+            for n in 1..80 {
+                let label = format!("GPU {}", "W".repeat(n));
+                let need = ui.painter().layout_no_wrap(label.clone(), font.clone(), HUD_LABEL_COLOR).size().x
+                    + (4.0 * layout.scale).round()
+                    + ui.painter().layout_no_wrap(gpu.value.clone(), font.clone(), gpu.tone.color()).size().x + 2.0;
+                if need > before + 2.0 && need <= full - 2.0 {
+                    gpu.label = label.clone(); retained = label; break;
+                }
+            }
+            assert!(!retained.is_empty(), "fixture must fit full width but not the side graph");
+            reflow_hud_rows(ui.ctx(), &mut layout, viewport, HudCorner::TopRight);
+            assert!(layout.bar_plot_below);
+            let graph = layout.sparkline_rect.expect("tall view has room to retain the graph");
+            assert!(hud_text_rect(&layout).bottom() < graph.top());
+            assert!(viewport.contains_rect(layout.panel_rect));
+            assert!(layout.content_rect.contains_rect(graph));
+            paint_layout_contents(ui.painter(), &layout, &snap);
+        });
+        let text: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            Shape::Text(g) => Some(g),
+            _ => None,
+        }).collect();
+        assert!(text.iter().any(|g| g.galley.text() == retained && !g.galley.elided));
+        assert!(text.iter().any(|g| g.galley.text() == "100% 150°C" && !g.galley.elided));
+        let plot = layout.sparkline_rect.unwrap();
+        let peaks: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            Shape::Circle(c) if c.fill == Color32::from_rgb(255, 184, 104) => Some((c.center, shape.clip_rect)),
+            _ => None,
+        }).collect();
+        assert_eq!(peaks.len(), 2);
+        assert!(peaks.iter().all(|(p, clip)| plot.contains(*p) && plot.contains_rect(*clip)));
+        assert_eq!(snap.frametime_history.stats().unwrap().max_ms, 500.0);
+        assert_eq!(snap.frametime_history.latest(), Some(8.0));
+        out.textures_delta.clear();
     }
 
     #[test]

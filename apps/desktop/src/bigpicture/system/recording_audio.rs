@@ -176,15 +176,15 @@ mod delivery {
 // A receipt is tied to a single wake generation and boot/monotonic offset.
 // MONOTONIC deliberately excludes suspend, so graph/PCM age on that clock
 // alone cannot tell a buffered pre-suspend packet from a current one.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy)]
-struct WakeFence {
+pub(super) struct WakeFence {
     epoch: u64,
     suspended_min_ns: u64,
     suspended_max_ns: u64,
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl WakeFence {
     const MAX_SAMPLE_WINDOW_NS: u64 = 2_000_000;
     const CLOCK_SLOP_NS: u64 = 10_000;
@@ -207,6 +207,70 @@ impl WakeFence {
             && observed.suspended_min_ns
                 <= self.suspended_max_ns.saturating_add(Self::CLOCK_SLOP_NS)
     }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn current() -> io::Result<Self> {
+        wake_observation().map(|(fence, _)| fence)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn ensure_current(self) -> io::Result<()> {
+        self.verify(Self::current().map_err(|_| denied("recording wake clock could not be verified"))?)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn epoch_current(self) -> bool {
+        self.epoch == crate::odin_resume::recovery::global_wake_epoch()
+    }
+
+    fn verify(self, observed: Self) -> io::Result<()> {
+        if self.accepts(observed) {
+            Ok(())
+        } else {
+            Err(denied("recording source crossed suspend or wake generation"))
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn clock_ns(clock: libc::clockid_t) -> io::Result<u64> {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: the supplied POSIX clock ID writes one initialized timespec.
+    if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let nanos = u32::try_from(ts.tv_nsec).ok().filter(|n| *n < 1_000_000_000);
+    u64::try_from(ts.tv_sec)
+        .ok()
+        .and_then(|secs| secs.checked_mul(1_000_000_000))
+        .and_then(|base| base.checked_add(u64::from(nanos?)))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid recording clock"))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn mono_ns() -> io::Result<u64> {
+    clock_ns(libc::CLOCK_MONOTONIC)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn wake_observation() -> io::Result<(WakeFence, u64)> {
+    use crate::odin_resume::recovery::global_wake_epoch;
+
+    let epoch = global_wake_epoch();
+    // BOOTTIME detects suspend even before the dedicated wake event arrives.
+    // Retry a wide scheduler interval only; never accept a changed epoch.
+    for _ in 0..3 {
+        let before = mono_ns()?;
+        let boot = clock_ns(libc::CLOCK_BOOTTIME)?;
+        let after = mono_ns()?;
+        if global_wake_epoch() != epoch {
+            return Err(denied("recording wake generation changed"));
+        }
+        if let Some(fence) = WakeFence::observe(epoch, before, boot, after) {
+            return Ok((fence, after));
+        }
+    }
+    Err(denied("recording wake clock could not be verified"))
 }
 
 /// Implemented by the recording manager's real, currently observed game scope.
@@ -490,7 +554,7 @@ impl RecordingAudioReceipt {
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
             route_evidence: evidence::Published::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
-            wake_fence: linux::wake_observation()?.0,
+            wake_fence: WakeFence::current()?,
             #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
             child: Mutex::new(None),
             #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
@@ -1067,46 +1131,6 @@ mod linux {
         verify_owner(grant)?;
         current_mono_ns(grant)?;
         Ok(())
-    }
-
-    fn clock_ns(clock: libc::clockid_t) -> io::Result<u64> {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        u64::try_from(ts.tv_sec)
-            .ok()
-            .and_then(|ns| ns.checked_mul(1_000_000_000))
-            .and_then(|ns| ns.checked_add(u64::try_from(ts.tv_nsec).ok()?))
-            .ok_or_else(|| invalid("invalid game audio clock"))
-    }
-
-    fn mono_ns() -> io::Result<u64> {
-        // The paired native game-frame contract uses CLOCK_MONOTONIC.
-        clock_ns(libc::CLOCK_MONOTONIC)
-    }
-
-    pub(super) fn wake_observation() -> io::Result<(WakeFence, u64)> {
-        use crate::odin_resume::recovery::global_wake_epoch;
-
-        let epoch = global_wake_epoch();
-        // Bracket BOOTTIME by MONOTONIC. Allow scheduler noise via a small
-        // offset interval; retry only an over-wide observation, never a wake.
-        for _ in 0..3 {
-            let before = mono_ns()?;
-            let boot = clock_ns(libc::CLOCK_BOOTTIME)?;
-            let after = mono_ns()?;
-            if global_wake_epoch() != epoch {
-                return Err(denied("game audio wake generation changed"));
-            }
-            if let Some(fence) = WakeFence::observe(epoch, before, boot, after) {
-                return Ok((fence, after));
-            }
-        }
-        Err(denied("game audio wake clock could not be verified"))
     }
 
     fn current_mono_ns(grant: &Admission) -> io::Result<u64> {
@@ -1836,6 +1860,22 @@ mod tests {
         let mut replaced=SampleClock::after_drain(7,at).unwrap();
         assert!(replaced.packet(7,at+20_000_000,vec![0;CHUNK_BYTES/2]).is_err());
         assert!(replaced.packet(8,at+20_000_000,vec![0;CHUNK_BYTES]).is_err());
+    }
+
+    #[test]
+    fn w47_recording_wake_fence_never_reanchors_silent_video() {
+        let origin = WakeFence::observe(4, 1_000_000_000, 1_100_000_020, 1_000_000_040).unwrap();
+        let next = WakeFence::observe(4, 1_020_000_000, 1_120_000_025, 1_020_000_040).unwrap();
+        assert!(origin.verify(next).is_ok());
+
+        // Playback/capture can appear continuous in compositor MONOTONIC
+        // while BOOTTIME alone exposes five seconds of suspended wall time.
+        let suspended = WakeFence::observe(4, 1_020_000_000, 6_120_000_020, 1_020_000_040).unwrap();
+        assert_eq!(origin.verify(suspended).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let restarted = WakeFence::observe(5, 1_040_000_000, 6_140_000_025, 1_040_000_040).unwrap();
+        assert!(origin.verify(restarted).is_err());
+        let fresh = WakeFence::observe(5, 1_060_000_000, 6_160_000_020, 1_060_000_040).unwrap();
+        assert!(restarted.verify(fresh).is_ok()); // new authorization, never old PTS
     }
 
     #[test]

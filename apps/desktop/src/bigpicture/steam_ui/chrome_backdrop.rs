@@ -31,6 +31,7 @@ fn same_home_buffer(read: u32, draw: u32) -> bool {
 
 pub(super) fn paint(p: &Painter, bar: Rect) {
     if !enabled(p.ctx())
+        || p.ctx().viewport_id() != egui::ViewportId::ROOT
         || p.opacity() < 0.999
         || !bar.is_positive()
         || !bar.is_finite()
@@ -38,9 +39,14 @@ pub(super) fn paint(p: &Painter, bar: Rect) {
     {
         return;
     }
+    let expected_ppp = p.ctx().pixels_per_point();
     p.with_clip_rect(bar).add(PaintCallback {
         rect: bar,
-        callback: Arc::new(CallbackFn::new(|info, painter| {
+        callback: Arc::new(CallbackFn::new(move |info, painter| {
+            // A layout callback from the preceding scale may still be queued.
+            if expected_ppp.to_bits() != info.pixels_per_point.to_bits() {
+                return;
+            }
             let Some((radius, kernel)) = footer_blur_kernel(info.pixels_per_point) else {
                 return;
             };
@@ -60,7 +66,8 @@ pub(super) fn paint(p: &Painter, bar: Rect) {
                     || !same_home_buffer(gl.get_parameter_i32(glow::READ_BUFFER) as u32,
                         gl.get_parameter_i32(glow::DRAW_BUFFER0) as u32)
                     || gl.get_parameter_i32(glow::SAMPLES) != 0
-                    || gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) < region.width
+                    || gl.get_parameter_i32(glow::PIXEL_UNPACK_BUFFER_BINDING) != 0
+                    || gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) < region.width.max(region.height)
                 {
                     return;
                 }
@@ -83,41 +90,42 @@ struct Region {
     width: i32,
     height: i32,
     grid: [i32; 2],
-    crop: f32,
+    crop: [f32; 2],
+    offset_y: f32,
 }
 impl Region {
     fn new(info: &PaintCallbackInfo, radius: isize) -> Option<Self> {
         let [w, h] = info.screen_size_px;
-        let b = FOOTER_BLOCK as i32;
-        // Exact 8-pixel blocks aligned with the software kernel. Other surface
-        // geometries keep the proved tint rather than invent a cropped image.
-        if !(1..=8192).contains(&w)
-            || !(1..=8192).contains(&h)
-            || w % b as u32 != 0
-            || h % b as u32 != 0
+        let v = info.viewport_in_pixels();
+        if v.from_bottom_px != 0 || v.left_px != 0 || i32::try_from(w).ok() != Some(v.width_px) {
+            return None;
+        }
+        Self::footer(w, h, u32::try_from(v.height_px).ok()?, radius)
+    }
+
+    fn footer(w: u32, h: u32, visible: u32, radius: isize) -> Option<Self> {
+        if !(1..=8192).contains(&w) || !(1..=8192).contains(&h)
+            || visible == 0 || visible > h / 4
             || !(0..=MAX_FOOTER_RADIUS as isize).contains(&radius)
         {
             return None;
         }
-        let v = info.viewport_in_pixels();
-        if v.from_bottom_px != 0
-            || v.left_px != 0
-            || v.width_px != w as i32
-            || v.height_px <= 0
-            || v.height_px > h as i32 / 4
-        {
-            return None;
-        }
-        // GL reads bottom-up, with the block grid aligned to the screen.
-        // Keep all source rows needed by the same Gaussian and bilinear plan.
-        let blocks = h as usize / FOOTER_BLOCK;
-        let source = footer_source_blocks(0..v.height_px as usize, blocks, radius as usize);
-        let height = (source.len() * FOOTER_BLOCK) as i32;
+        // The software compositor uses a top-aligned 8px grid with actual
+        // partial edge blocks. GL reads bottom-up: select that same global
+        // span, not a separately bottom-aligned grid on an odd-sized window.
+        let (nw, nh) = ((w as usize).div_ceil(FOOTER_BLOCK), (h as usize).div_ceil(FOOTER_BLOCK));
+        let source = footer_source_blocks((h-visible) as usize..h as usize, nh, radius as usize);
+        if source.is_empty() || source.end != nh { return None; }
+        let height = h as usize - source.start * FOOTER_BLOCK;
+        let grid_px = [nw * FOOTER_BLOCK, source.len() * FOOTER_BLOCK];
         Some(Self {
             width: w as i32,
-            height,
-            grid: [w as i32 / b, height / b],
-            crop: v.height_px as f32 / height as f32,
+            height: height as i32,
+            grid: [nw as i32, source.len() as i32],
+            // Interpolate in global block coordinates, not by stretching
+            // the final short block across a nominal full-width texel.
+            crop: [w as f32 / grid_px[0] as f32, visible as f32 / grid_px[1] as f32],
+            offset_y: 1.0 - height as f32 / grid_px[1] as f32,
         })
     }
 }
@@ -243,6 +251,9 @@ impl Glass {
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.framebuffer));
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::BLEND);
+            // A preceding glass pass can preserve destination alpha. The
+            // intermediates, unlike the final window, are fresh RGBA.
+            gl.color_mask(true, true, true, true);
             gl.viewport(0, 0, region.grid[0], region.grid[1]);
             gl.use_program(Some(self.program));
             gl.bind_vertex_array(Some(self.vao));
@@ -286,7 +297,8 @@ impl Glass {
             gl.color_mask(true, true, true, false);
             gl.bind_texture(glow::TEXTURE_2D, Some(a));
             gl.uniform_1_i32(u("mode").as_ref(), 2);
-            gl.uniform_1_f32(u("crop").as_ref(), region.crop);
+            gl.uniform_2_f32(u("crop").as_ref(), region.crop[0], region.crop[1]);
+            gl.uniform_1_f32(u("offset_y").as_ref(), region.offset_y);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
     }
@@ -307,15 +319,25 @@ uniform int mode;
 uniform int radius;
 uniform float weights[97];
 uniform ivec2 axis;
-uniform float crop;
+uniform vec2 crop;
+uniform float offset_y;
 void main() {
     ivec2 xy=ivec2(gl_FragCoord.xy);
     if (mode==0) {
+        // Source is copied bottom-up, but logical blocks start at the top.
+        // Average only captured real texels in partial right/bottom blocks.
+        ivec2 size=textureSize(image,0);
+        int rows=(size.y+7)/8;
+        ivec2 origin=ivec2(xy.x, rows-1-xy.y)*8;
+        ivec2 end=min(origin+ivec2(8),size);
         color=vec4(0.0);
         for(int y=0;y<8;y++) for(int x=0;x<8;x++) {
-            color+=texelFetch(image,xy*8+ivec2(x,y),0);
+            ivec2 q=origin+ivec2(x,y);
+            if(q.x<end.x && q.y<end.y) {
+                color+=texelFetch(image,ivec2(q.x,size.y-1-q.y),0);
+            }
         }
-        color/=64.0;
+        color/=float(max(1,(end.x-origin.x)*(end.y-origin.y)));
     } else if (mode==1) {
         ivec2 hi=textureSize(image,0)-ivec2(1);
         color=texelFetch(image,xy,0)*weights[0];
@@ -325,7 +347,7 @@ void main() {
                    +texelFetch(image,clamp(xy-off,ivec2(0),hi),0))*weights[i];
         }
     } else {
-        color=texture(image,vec2(uv.x,uv.y*crop));
+        color=texture(image,vec2(uv.x*crop.x,offset_y+uv.y*crop.y));
     }
 }
 "#;
@@ -365,6 +387,49 @@ fn compile(gl: &glow::Context) -> Option<glow::Program> {
             gl.delete_program(program);
             None
         }
+    }
+}
+
+#[test]
+fn w47_odd_footer_native_mapping_matches_software_global_blocks() {
+    use super::home_scene_paint::footer_sample;
+    // Actual shared software formula supplies the expected block indices
+    // and fractional bilinear weight. No GPU execution or image inference.
+    for (w, h, visible) in [(145u32, 111u32, 26u32), (1013, 577, 59), (1920, 1080, 59), (8, 5, 1)] {
+        for radius in [0, 8, 54, 96] {
+            let r = Region::footer(w, h, visible, radius).expect("valid footer");
+            let (nw, nh) = ((w as usize).div_ceil(FOOTER_BLOCK), (h as usize).div_ceil(FOOTER_BLOCK));
+            let start = (h as usize - r.height as usize) / FOOTER_BLOCK;
+            assert_eq!((h as usize-r.height as usize)%FOOTER_BLOCK, 0);
+            assert_eq!(r.grid, [nw as i32, (nh-start) as i32]);
+            let local = |f: f32, n: usize| {
+                let f = f.clamp(0.0, (n-1) as f32);
+                let a = f as usize;
+                (a, (a+1).min(n-1), f.fract())
+            };
+            for x in 0..w as usize {
+                let uv = (x as f32+0.5)/w as f32*r.crop[0];
+                let native = local(uv*r.grid[0] as f32-0.5, nw);
+                let expected = footer_sample(x, nw);
+                assert!((native.0 as f32+native.2-expected.0 as f32-expected.2).abs()<0.0002);
+            }
+            for y in 0..visible as usize {
+                let uv = r.offset_y+(y as f32+0.5)/visible as f32*r.crop[1];
+                let native = local((1.0-uv)*r.grid[1] as f32-0.5, r.grid[1] as usize);
+                let expected = footer_sample(h as usize-1-y, nh);
+                assert!(((native.0+start) as f32+native.2-expected.0 as f32-expected.2).abs()<0.0002);
+            }
+        }
+    }
+    let old = Region::footer(1920,1080,59,54).unwrap();
+    assert_eq!(old.crop[0],1.0);
+    assert_eq!(old.offset_y,0.0);
+    let odd = Region::footer(145,111,26,0).unwrap();
+    assert_eq!(odd.grid[0],19);
+    assert_eq!(odd.height%8,7);
+    assert!(odd.crop[0]<1.0 && odd.offset_y>0.0);
+    for (w,h,v,r) in [(0,111,26,0),(145,0,26,0),(145,111,0,0),(145,111,28,0),(145,111,26,97)] {
+        assert!(Region::footer(w,h,v,r).is_none());
     }
 }
 

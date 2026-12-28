@@ -2491,7 +2491,25 @@ pub(in super::super) async fn open<T: Send + 'static>(
     let view_probe = view.clone();
     let opening = async {
         let socket = connect().await?;
-        start(identity, socket, lease, check_session, async move { view.closed().await }).await
+        let selection = (*plugin).clone();
+        let current_installation = async move {
+            // A bounded blocking scan can outlive a cancelled open. Hold the
+            // permit in the worker so rapid tab switches cannot pile up scans.
+            static SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+            let permit = SCAN.try_acquire().map_err(|_| Failure::Busy)?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                Inventory::scan().selection_is_current(&selection)
+            })
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .then_some(())
+            .ok_or(Failure::Unavailable)
+        };
+        start_with_local_check(
+            identity, socket, lease, check_session, async move { view.closed().await },
+            Some(current_installation),
+        ).await
     };
     let result = timeout(
         OPEN_TIME,
@@ -2527,12 +2545,26 @@ async fn wait_cancelled_deferred(deferred: &mut Option<Call>) {
 // Exactly one task owns the socket, including during idle event delivery.
 // Waiting for a method never blocks the host from consuming progress events,
 // native install prompts, or multiplexed concurrent RPCs.
+#[cfg(test)]
 async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
     identity: Identity,
     socket: Socket,
     lease: MutexGuard<'static, ()>,
     gate: fn() -> F,
     revoked: impl Future<Output = ()> + Send + 'static,
+) -> Result<Session, Failure> {
+    start_with_local_check(
+        identity, socket, lease, gate, revoked, None::<std::future::Ready<Result<(), Failure>>>,
+    ).await
+}
+
+async fn start_with_local_check<F: Future<Output = Result<(), Failure>> + Send + 'static>(
+    identity: Identity,
+    socket: Socket,
+    lease: MutexGuard<'static, ()>,
+    gate: fn() -> F,
+    revoked: impl Future<Output = ()> + Send + 'static,
+    local_check: Option<impl Future<Output = Result<(), Failure>> + Send>,
 ) -> Result<Session, Failure> {
     let identity = Arc::new(identity);
     let (commands, mut rx) = mpsc::channel::<Call>(MAX_IN_FLIGHT_CALLS);
@@ -2550,6 +2582,22 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
         biased;
         _ = &mut revoked => return Err(Failure::Interrupted),
         result = wire.verify() => result?,
+    }
+    // The picker and bundle may predate a successful Loader reply. Close the
+    // opening if the current disk no longer corroborates that exact selection.
+    // Keep listening for Loader retirement while blocked on the passive scan;
+    // an old reply must not revive an unloaded/disabled/reimported view.
+    if let Some(local_check) = local_check {
+        tokio::pin!(local_check);
+        let mut no_requests = BTreeMap::new();
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut revoked => return Err(Failure::Interrupted),
+                frame = wire.socket.next() => { wire.receive_multiplexed(frame, &mut no_requests).await?; }
+                result = &mut local_check => { result?; break; }
+            }
+        }
     }
     wire.bound = true;
     let events_watch = Arc::clone(&wire.events);
