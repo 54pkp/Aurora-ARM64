@@ -1136,12 +1136,16 @@ impl QuickSliderGeometry {
         )
     }
 
+    pub(super) fn is_adjustable(self) -> bool {
+        self.track.is_finite() && self.track.is_positive() && self.travel_max > self.travel_min
+    }
+
     pub(super) fn fraction_at(self, x: f32) -> f32 {
         ((x - self.travel_min) / (self.travel_max - self.travel_min)).clamp(0.0, 1.0)
     }
 
     pub(super) fn contains(self, pos: Pos2, fraction: f32, knob_scale: f32) -> bool {
-        if !self.track.is_finite() || self.travel_max <= self.travel_min {
+        if !self.is_adjustable() {
             return false;
         }
         let resting_band = Rect::from_center_size(
@@ -1153,6 +1157,33 @@ impl QuickSliderGeometry {
             || (pos - self.thumb_center(fraction)).length_sq() <= ink_r * ink_r
     }
 }
+/// Preserve the reference slider in normal drawers. In a narrowed drawer,
+/// fit the icon column and thumb before deriving travel from the real rail.
+/// Paint, pointer hit testing and controller stepping use this one geometry.
+pub(super) fn qam_slider_geometry(
+    row: Rect, span: Rangef, icon: QamRowIcon, scale: f32,
+) -> QuickSliderGeometry {
+    let s = sanitize_scale(scale);
+    if !row.is_positive() || !rect_is_finite(row) || !span.min.is_finite() || !span.max.is_finite() {
+        return QuickSliderGeometry::new(Rect::ZERO, 0.0);
+    }
+    let left = span.min.clamp(row.left(), row.right());
+    let right_gap = (12.0 * s).min(row.width() * 0.12);
+    // Golden DOM extends 1.8 CSS px beyond the nominal content span.
+    let right = (span.max + 1.8 * s).min(row.right() - right_gap).max(left);
+    let icon_column = if icon == QamRowIcon::None { 0.0 }
+        else { (30.0 * s).min((right - left) * 0.42) };
+    let track_h = ((SLIDER_TRACK_HEIGHT_CSS + 0.3) * s).min(row.height());
+    let track = Rect::from_min_max(
+        pos2(left + icon_column, row.center().y - track_h * 0.5),
+        pos2(right, row.center().y + track_h * 0.5),
+    );
+    let thumb = (SLIDER_HANDLE_DIAMETER_CSS * 0.5 * s)
+        .min(track.width() * 0.25)
+        .min(row.height() * 0.32);
+    QuickSliderGeometry::new(track, thumb)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_qam_slider_row_at_scale(
     p: &Painter,
@@ -1175,25 +1206,20 @@ pub(super) fn paint_qam_slider_row_at_scale(
     let cy = row_rect.center().y;
     let icon_color = if focused { QamPalette::WHITE } else { QamPalette::SLIDER_ICON_INK };
     let icon_bg = if focused { Color32::from_rgb(50, 55, 61) } else { QamPalette::PANEL_BG };
+    let geometry = qam_slider_geometry(row_rect, content_span_x, icon, s);
+    let track = geometry.track;
     if icon != QamRowIcon::None {
-        paint_row_icon(p, pos2(content_span_x.min + 10.0 * s, cy), 20.0 * s, icon, icon_color, icon_bg);
+        let start = content_span_x.min.max(row_rect.left());
+        let size = (20.0 * s).min((track.left() - start) * (2.0 / 3.0));
+        if size > 0.0 {
+            paint_row_icon(p, pos2(start + size * 0.5, cy), size, icon, icon_color, icon_bg);
+        }
     }
-    let track_left = if icon != QamRowIcon::None {
-        content_span_x.min + 30.0 * s
-    } else {
-        content_span_x.min
-    };
-    // Golden DOM: slider track ends 1.8 CSS px beyond nominal 267.5 span (`94 + 240 = 334` -> `1901px`).
-    let track_right = (content_span_x.max + 1.8 * s).min(row_rect.right() - 12.0 * s).max(track_left + 1.0);
-    let track_h = (SLIDER_TRACK_HEIGHT_CSS + 0.3) * s;
-    let track = Rect::from_min_max(
-        pos2(track_left, cy - track_h * 0.5),
-        pos2(track_right, cy + track_h * 0.5),
-    );
-    let r = corner_radius(track_h * 0.5);
-    let geometry = QuickSliderGeometry::new(track, (SLIDER_HANDLE_DIAMETER_CSS * 0.5) * s);
-    p.rect_filled(track, r, QamPalette::SURFACE_15);
-    if !measured {
+    let r = corner_radius(track.height() * 0.5);
+    if track.is_positive() {
+        p.rect_filled(track, r, QamPalette::SURFACE_15);
+    }
+    if !measured || !geometry.is_adjustable() {
         // A retained rail explains geometry only; it certifies no zero value or knob.
         if show_separator { paint_row_separator(p, content_span_x, row_rect.bottom(), s); }
         return geometry;
@@ -1584,6 +1610,100 @@ fn paint_qam_action_button_sep(
         paint_row_separator(p, content_span_x, row_rect.bottom(), s);
     }
 }
+
+/// Pure soundtrack card geometry shared by the visible art and input host.
+#[derive(Clone, Copy)]
+pub struct SoundtrackCardLayout {
+    pub title: Rect,
+    pub controls: [Rect; 3],
+}
+
+impl SoundtrackCardLayout {
+    pub fn new(card: Rect, scale: f32) -> Option<Self> {
+        if !rect_is_finite(card) || !card.is_positive() {
+            return None;
+        }
+        let s = sanitize_scale(scale);
+        let inset = (10.0 * s).min(card.width() * 0.10);
+        let left = card.left() + inset;
+        let right = card.right() - inset;
+        let gap = (6.0 * s).min((right - left) * 0.12);
+        let width = (right - left - 2.0 * gap) / 3.0;
+        let top = card.top() + card.height() * 0.44;
+        let bottom = card.bottom() - (8.0 * s).min(card.height() * 0.12);
+        let title = Rect::from_min_max(pos2(left, card.top()), pos2(right, top));
+        let controls = std::array::from_fn(|i| {
+            let x = left + i as f32 * (width + gap);
+            let end = if i == 2 { right } else { x + width };
+            Rect::from_min_max(pos2(x, top), pos2(end, bottom))
+        });
+        Some(Self { title, controls })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SoundtrackControlVisual {
+    pub glyph: &'static str,
+    pub available: bool,
+    pub focused: bool,
+}
+
+/// No session, audio, input or app dependencies: the host supplies only the
+/// currently observed title and the affordances for that observation.
+pub fn paint_soundtrack_card(
+    painter: &Painter,
+    card: Rect,
+    layout: SoundtrackCardLayout,
+    title: &str,
+    controls: [SoundtrackControlVisual; 3],
+    scale: f32,
+) {
+    let clip = card.intersect(painter.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let p = painter.with_clip_rect(clip);
+    let s = sanitize_scale(scale);
+    p.rect_filled(card, corner_radius(2.0 * s), QamPalette::SURFACE_15);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = layout.title.width();
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    job.append(
+        title,
+        0.0,
+        egui::text::TextFormat {
+            font_id: font_regular(16.0 * s),
+            color: QamPalette::FIELD_LABEL_INK,
+            ..Default::default()
+        },
+    );
+    let text = p.layout_job(job);
+    let title_height = text.size().y;
+    p.with_clip_rect(clip.intersect(layout.title)).galley(
+        pos2(layout.title.left(), layout.title.center().y - title_height * 0.5),
+        text,
+        QamPalette::FIELD_LABEL_INK,
+    );
+    for (rect, control) in layout.controls.into_iter().zip(controls) {
+        let (bg, fg) = match (control.available, control.focused) {
+            (true, true) => (QamPalette::WHITE, QamPalette::BUTTON_FOCUSED_INK),
+            (true, false) => (QamPalette::SURFACE_15, QamPalette::FIELD_LABEL_INK),
+            (false, _) => (
+                QamPalette::SURFACE_15.gamma_multiply(0.55),
+                QamPalette::FIELD_LABEL_INK.gamma_multiply(0.45),
+            ),
+        };
+        let control_clip = clip.intersect(rect);
+        if control_clip.is_positive() {
+            let item = p.with_clip_rect(control_clip);
+            item.rect_filled(rect, corner_radius(2.0 * s), bg);
+            item.text(rect.center(), Align2::CENTER_CENTER, control.glyph, font_regular(18.0 * s), fg);
+        }
+    }
+}
+
 
 /// Paint a QAM dropdown/combobox row (`性能配置文件` -> `均衡 ▾`).
 pub fn paint_qam_dropdown_row(
@@ -3259,6 +3379,25 @@ mod tests {
             let narrow = Rect::from_min_size(track.min, egui::vec2(10.0 * s, track.height()));
             let collapsed = QuickSliderGeometry::new(narrow, 12.0 * s);
             assert!(!collapsed.contains(narrow.center(), 0.5, 1.4));
+        }
+    }
+
+    #[test]
+    fn w47_quick_slider_keeps_real_bounded_travel_in_compact_drawers() {
+        for factor in [1.0, 1.25, 1.5] {
+            let s = 1.42 * factor;
+            for width in [35.0, 56.0, 95.0, 298.6] {
+                let row = Rect::from_min_size(pos2(20.0, 100.0), vec2(width, 44.0 * s));
+                let geom = qam_slider_geometry(row, qam_content_span(row, s), QamRowIcon::VolumeSpeaker, s);
+                assert!(geom.is_adjustable() && row.contains_rect(geom.track));
+                let low = geom.thumb_center(0.0);
+                let high = geom.thumb_center(1.0);
+                assert!(high.x > low.x && row.contains(low) && row.contains(high));
+                assert_eq!(geom.fraction_at(low.x), 0.0);
+                assert!((geom.fraction_at(high.x) - 1.0).abs() < 0.0001);
+                assert!(geom.contains(low, 0.0, 1.0));
+                assert!(geom.contains(high, 1.0, 1.0));
+            }
         }
     }
 

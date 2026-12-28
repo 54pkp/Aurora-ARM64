@@ -254,9 +254,17 @@ impl SearchIme {
         events: &mut Vec<egui::Event>,
     ) -> (String, bool) {
         use egui::{Event, ImeEvent};
-        if self.frame == Some(frame) && self.scope == Some(scope) {
-            // Layout passes can revisit the same raw events. Never commit
-            // twice or cancel an active preedit merely because pass > 0.
+        if self.frame == Some(frame) {
+            // A commit itself changes edit_epoch before egui's next pass.
+            // The physical frame still belongs to the same edit, not to a new
+            // result/card/submit edge. Retire a preedit on a real scope change.
+            if self.scope != Some(scope) {
+                self.retired |= self.preediting;
+                self.fenced |= self.preediting;
+                self.preediting = false;
+                self.scope = Some(scope);
+            }
+            // Layout passes can revisit the same raw events. Never commit twice.
             events.retain(|event| {
                 if matches!(event, Event::Ime(_)) {
                     self.fenced = true;
@@ -325,12 +333,20 @@ struct SearchTabExt {
     tab: SearchTab,
     grid_focus: Option<GridFocusStamp>,
     ime: SearchIme,
+    transition_frame: Option<u64>,
     library_games_count: Option<usize>,
     friends_count: Option<usize>,
     tools_count: Option<usize>,
 }
 
 impl SearchTabExt {
+    /// Keep the edit/Back/category fence for every pass of the physical frame.
+    /// Re-syncing an already saved Visit must not re-admit its old input.
+    fn transition_in_frame(&mut self, frame: u64, changed: bool) -> bool {
+        if changed { self.transition_frame = Some(frame); }
+        self.transition_frame == Some(frame)
+    }
+
     fn clear_counts(&mut self) {
         self.library_partition = None;
         self.grid_focus = None;
@@ -339,11 +355,12 @@ impl SearchTabExt {
         self.tools_count = None;
     }
 
-    fn filtered_counts(&self, visit: &Visit) -> SearchCounts {
+    fn filtered_counts(&self, visit: &Visit, store_poll_current: bool) -> SearchCounts {
         SearchCounts {
             library: self.library_games_count,
             friends: self.friends_count,
-            store: visit.pill_count(Scope::Store),
+            // A blocked old submission/IME edge has no current Store answer.
+            store: store_poll_current.then(|| visit.pill_count(Scope::Store)).flatten(),
             tools: self.tools_count,
         }
     }
@@ -1227,6 +1244,24 @@ mod card_activation_tests {
     }
 
     #[test]
+    fn w44_search_ime_commit_epoch_cannot_release_the_same_physical_frame() {
+        use egui::{Event, ImeEvent};
+        let old = SearchImeScope { visit: 10, account: 42, session: (1, 2), language: "japanese", edit_epoch: 1 };
+        let next = SearchImeScope { edit_epoch: 2, ..old };
+        let mut ime = SearchIme::default();
+        assert_eq!(ime.take(old, 1, true, &mut vec![]), (String::new(), false));
+        let mut events = vec![Event::Ime(ImeEvent::Commit("\u{65e5}".into()))];
+        assert_eq!(ime.take(old, 2, true, &mut events), ("\u{65e5}".into(), true));
+        // The committed field has a new epoch on the next layout pass.
+        assert_eq!(ime.take(next, 2, false, &mut vec![]), (String::new(), true));
+        assert_eq!(ime.take(next, 2, true, &mut vec![Event::Ime(ImeEvent::Commit("duplicate".into()))]),
+            (String::new(), true));
+        // Delayed footer confirm is still owned by the edit, not the result.
+        assert_eq!(ime.take(next, 3, true, &mut vec![]), (String::new(), true));
+        assert_eq!(ime.take(next, 4, true, &mut vec![]), (String::new(), false));
+    }
+
+    #[test]
     fn w41_late_ime_commit_cannot_cross_the_search_owner_language_login_visit_or_edit() {
         use egui::{Event, ImeEvent};
         let old = SearchImeScope { visit: 5, account: 42, session: (1, 2), language: "english", edit_epoch: 1 };
@@ -1574,11 +1609,18 @@ impl Entry {
             bp.search_osk_open = false;
             restore_search_result_focus(bp, &visit);
         }
+        let transitioned = ext.transition_in_frame(frame, changed || return_from_result);
+        if transitioned || editor_fenced {
+            // Keep page geometry registered for the restored entity/scroll,
+            // but the old A/Enter/pointer edge must not move or activate focus.
+            let _ = bp.focus.take_press();
+            bp.focus.suppress_drawer_pointer();
+        }
         Self {
             owner,
             visit,
             ext,
-            transitioned: changed || return_from_result,
+            transitioned,
             editor_fenced,
         }
     }
@@ -1625,19 +1667,23 @@ impl Entry {
             self.ext.grid_focus = None;
             self.visit.scope = Scope::All;
             self.visit.clear_focus();
-            self.transitioned = true;
+            self.transitioned = self.ext.transition_in_frame(ui.ctx().cumulative_frame_nr(), true);
             let _ = bp.focus.take_press();
+            bp.focus.suppress_drawer_pointer();
             bp.focus.current = Some(if bp.search_osk_open { top_search_id() } else { tab_focus_id(SearchTab::All) });
             bp.focus.moved = true;
             ui.ctx().request_repaint();
         }
         let browse = browse && !forced_switch && !self.editor_fenced;
+        let epoch = bp.query_changed.to_bits();
+        let store_poll_current = self.visit.store_poll(
+            &owner(bp, f), search_session(f), &query, epoch, &bp.submitted, self.editor_fenced,
+        ).is_some();
         let pill_counts = search_pill_counts(
             query_empty,
             || read_idle_counts(&self.owner, ui, f),
-            || self.ext.filtered_counts(&self.visit),
+            || self.ext.filtered_counts(&self.visit, store_poll_current),
         );
-        let epoch = bp.query_changed.to_bits();
         let pill_font = w::font_bold(12.0 * s);
         let p = ui.painter().clone();
         // Same QA-only paint gate as the Home/Library cover probe; no extra
@@ -1756,6 +1802,8 @@ impl Entry {
             // pill is still registered, so a preferred fallback alone cannot
             // dislodge it (and A on the next frame would select it again).
             settle_switched_tab_focus(bp, next_tab, shoulder_tab.is_some());
+            self.transitioned = self.ext.transition_in_frame(ui.ctx().cumulative_frame_nr(), true);
+            bp.focus.suppress_drawer_pointer();
             self.ext.grid_focus = None;
             self.visit.clear_focus();
             // Paint the exiting tab once with its own original projection
@@ -1878,6 +1926,11 @@ impl Entry {
                 store_rows.as_ref().map_or(All::Unknown, All::from_projection)
             };
             let aggregate = projection::all_sources_state([library_source, friends_source, store_source_state]);
+            // A current signed-in offline owner is different from a missing
+            // extension, unclassified rows, a restriction or an empty query.
+            let store_offline = !query_empty && self.owner.current_offline() && self.owner.store_allowed;
+            let friends_offline = !friend_ready && self.owner.current_offline();
+            let all_offline = friends_offline || store_offline;
 
             let store_items: &[store::Item] = match store_rows.as_ref() {
                 Some(Projection::Ready(items) | Projection::Partial(items, _)) => items.as_slice(),
@@ -2223,7 +2276,8 @@ impl Entry {
                 match self.ext.tab {
                     SearchTab::Friends => {
                         notice(ui, left, s, &mut y,
-                            if friend_ready { t!("No friends to show") } else { t!("Unavailable") }, false);
+                            if friend_ready { t!("No friends to show") }
+                            else if friends_offline { t!("Offline") } else { t!("Unavailable") }, false);
                     }
                     SearchTab::Library => match lib_rows {
                         status if complete_empty_category(&status) => {
@@ -2247,6 +2301,9 @@ impl Entry {
                                 Projection::Error(_) => {
                                     notice(ui, left, s, &mut y, t!("The store didn't load"), true);
                                 }
+                                Projection::Unavailable if store_offline => {
+                                    notice(ui, left, s, &mut y, t!("Offline"), false);
+                                }
                                 other => status_notice_ref(ui, left, s, &mut y, other, true),
                             }
                         }
@@ -2261,6 +2318,8 @@ impl Entry {
                         All::Loading => notice(ui, left, s, &mut y, t!("Loading…"), false),
                         All::Failed if store_source_state == All::Failed =>
                             notice(ui, left, s, &mut y, t!("The store didn't load"), true),
+                        All::Unknown if all_offline =>
+                            notice(ui, left, s, &mut y, t!("Offline"), false),
                         All::Failed | All::Unknown | All::Matches =>
                             notice(ui, left, s, &mut y, t!("Some search results are unavailable"), false),
                     },
@@ -2270,7 +2329,12 @@ impl Entry {
             if self.ext.tab == SearchTab::All && !cards.is_empty()
                 && [library_source, friends_source, store_source_state].contains(&All::Unknown)
             {
-                notice(ui, left, s, &mut y, t!("Some search results are unavailable"), false);
+                // A partial Library projection already paints its own literal
+                // offline reason below. Do not duplicate the status.
+                if !all_offline || lib_partial != Some(PartialStatus::Offline) {
+                    notice(ui, left, s, &mut y,
+                        if all_offline { t!("Offline") } else { t!("Some search results are unavailable") }, false);
+                }
             }
 
             if matches!(self.ext.tab, SearchTab::All | SearchTab::Library | SearchTab::Tools)
@@ -2670,15 +2734,23 @@ fn re5_paint_status(p: &egui::Painter, card: &ssv::SearchCardLayout, icon: Optio
     }
 }
 
+fn paint_search_notice(p: &egui::Painter, left: f32, right: f32, s: f32,
+    y: f32, text: &str, error: bool) -> f32
+{
+    let width = (right - left).max(1.0);
+    let ink = if error { SpPalette::DANGER } else { SpPalette::GREYNEUTRAL_11 };
+    // A wrapped localized reason owns real content height; it may not
+    // overlap the following retry or another source's status at large scale.
+    let galley = p.layout(text.to_owned(), w::font(16.0 * s), ink, width);
+    let height = galley.rect.height();
+    let bounds = Rect::from_min_size(pos2(left, y), vec2(width, height));
+    p.with_clip_rect(p.clip_rect().intersect(bounds)).galley(bounds.min, galley, ink);
+    (height + 12.0 * s).max(34.0 * s)
+}
+
 fn notice(ui: &Ui, left: f32, s: f32, y: &mut f32, text: &str, error: bool) {
-    ui.painter().text(
-        pos2(left, *y),
-        Align2::LEFT_TOP,
-        text,
-        w::font(16.0 * s),
-        if error { SpPalette::DANGER } else { SpPalette::GREYNEUTRAL_11 },
-    );
-    *y += 34.0 * s;
+    let right = ui.ctx().content_rect().right() - 38.0 * s;
+    *y += paint_search_notice(ui.painter(), left, right, s, *y, text, error);
 }
 
 fn partial_notice(ui: &Ui, left: f32, s: f32, y: &mut f32, status: PartialStatus, store: bool) {
@@ -3176,6 +3248,78 @@ mod search_idle_count_tests {
     }
 
     #[test]
+    fn w44_search_five_tabs_clear_rapid_edit_and_back_keep_current_input_fenced() {
+        let (mut visit, who) = w19_friend_visit(42);
+        let session = (9, 11);
+        visit.sync_session(session);
+        visit.sync(who.clone(), "alpha", 1, 1, false);
+        let mut ext = SearchTabExt::default();
+        // All five official tabs share the same input revision, not cached
+        // result counts. Tools and Library deliberately share a projection scope.
+        for (i, tab) in SearchTab::ALL.into_iter().enumerate() {
+            ext.tab = tab;
+            visit.scope = tab.projection_scope();
+            let frame = i as u64 * 4 + 10;
+            let old_epoch = frame - 1;
+            visit.sync(who.clone(), "alpha", old_epoch, 1, false);
+            let old = visit.key(if tab == SearchTab::Store { Source::Store } else { Source::Library }, 99);
+            let old_friend = visit.friend_key(123);
+            visit.store_polled();
+            visit.set_source_count(Source::Store, Some(21));
+            ext.library_games_count = Some(2);
+            ext.friends_count = Some(3);
+            ext.tools_count = Some(4);
+            // Even the preceding verified Store total is not current during
+            // an IME fence or an unmatched submission.
+            assert_eq!(ext.filtered_counts(&visit, false).store, None);
+            assert_eq!(ext.filtered_counts(&visit, true).store, Some(21));
+            let (changed, back) = visit.sync(who.clone(), "", frame, 1, false);
+            assert!(changed && !back);
+            ext.clear_counts();
+            assert!(ext.transition_in_frame(frame, changed));
+            assert!(ext.transition_in_frame(frame, false));
+            assert_eq!(ext.tab, tab);
+            assert_eq!(visit.scope, tab.projection_scope());
+            assert!(!visit.current(old, &who, "", frame));
+            if let Some(key) = old_friend { assert!(!visit.friend_current(key, &who, "", frame)); }
+            assert!(visit.store_poll(&who, session, "", frame, "alpha", false).is_none());
+            assert_eq!(SearchTab::visible("", 0), &SearchTab::ALL);
+            assert!(!ext.transition_in_frame(frame + 1, false));
+            // Rapidly replace the text; old Store response/input must not open.
+            let (changed, _) = visit.sync(who.clone(), "beta", frame + 2, 1, false);
+            assert!(ext.transition_in_frame(frame + 2, changed));
+            assert!(visit.store_poll(&who, session, "beta", frame + 2, "alpha", false).is_none());
+            assert_eq!(visit.store_poll(&who, session, "beta", frame + 2, "beta", false), Some(true));
+            // The fixture now admits a fresh response; no old row is treated
+            // as the current beta result merely because its app ID matches.
+            visit.observe_store(true, &Projection::Ready(vec![99u32]));
+            visit.set_source_count(Source::Store, Some(1));
+            let key = match tab {
+                SearchTab::Friends => FocusAnchor::Friend { key: visit.friend_key(123).unwrap(), slot: 8 },
+                SearchTab::Store => FocusAnchor::Row(visit.key(Source::Store, 99)),
+                _ => FocusAnchor::Row(visit.key(Source::Library, 99)),
+            };
+            visit.remember_focus(key);
+            let (changed, back) = visit.sync(who.clone(), "beta", frame + 2, 2, true);
+            assert!(!changed && back);
+            assert!(ext.transition_in_frame(frame + 3, back));
+            assert!(ext.transition_in_frame(frame + 3, false));
+            assert_eq!(visit.focus_anchor(), Some(key));
+            assert_eq!(visit.scope, tab.projection_scope());
+            let mut bp = BigPicture::default();
+            bp.focus.current = None;
+            bp.scroller("page").pos = 123.0;
+            bp.scroller("page").target = 123.0;
+            restore_search_result_focus(&mut bp, &visit);
+            assert_eq!(bp.focus.current, Some(focus_id(key)));
+            assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (123.0, 123.0));
+            assert!(!ext.transition_in_frame(frame + 4, false));
+            // A new forward visit is distinct from the preceding Back.
+            visit.sync(who.clone(), "beta", frame + 2, 1, false);
+        }
+    }
+
+    #[test]
     fn library_search_idle_uses_account_sort_as_not_recent_while_typed_search_still_ranks() {
         let mut state = client::State::default();
         state.steam_id = 7;
@@ -3386,6 +3530,54 @@ mod re5_search_geometry_tests {
         }
         ctx.set_fonts(fonts);
         ctx
+    }
+
+    #[test]
+    fn w47_long_localized_search_notice_wraps_without_overlapping_following_control() {
+        let ctx = search_paint_context();
+        let message = "An unavailable source has not produced a current complete response. ".repeat(5);
+        for s in [1.0, 1.25, 1.5] {
+            let bounds = Rect::from_min_size(pos2(38.0*s, 104.0*s), vec2(180.0*s, 700.0*s));
+            let mut consumed = 0.0;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                consumed = paint_search_notice(ui.painter(), bounds.left(), bounds.right(),
+                    s, bounds.top(), &message, true);
+            });
+            out.textures_delta.clear();
+            let text = out.shapes.iter().find_map(|shape| {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    (t.galley.job.text == message).then_some((t, shape.clip_rect))
+                } else { None }
+            }).expect("actual status text");
+            assert!(text.0.galley.rows.len() > 1);
+            assert!(consumed >= text.0.galley.rect.height() + 12.0*s);
+            assert!(consumed > 34.0*s);
+            assert!(text.1.right() <= bounds.right());
+            assert!(text.0.visual_bounding_rect().bottom() < bounds.top() + consumed);
+        }
+    }
+
+    #[test]
+    fn w47_long_missing_header_title_stays_inside_card_at_100_to_150_percent() {
+        let ctx = search_paint_context();
+        let title = "An exceptionally long synthetic library title ".repeat(12);
+        for s in [1.0, 1.25, 1.5] {
+            let art = re5_grid_layout(38.0*s, 104.0*s, 1, s).cards[0].art_rect;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                re5_paint_art_title(ui.painter(), art, &title, s);
+            });
+            out.textures_delta.clear();
+            let (paint, clip) = out.shapes.iter().find_map(|shape| {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    (text.galley.job.text == title).then_some((text, shape.clip_rect))
+                } else { None }
+            }).expect("real missing header text");
+            assert!(paint.galley.elided && paint.galley.rows.len() == 2);
+            assert!(paint.galley.num_vertices > 0);
+            let inner = art.shrink(8.0*s);
+            assert_eq!(clip, inner);
+            assert!(inner.expand(1.0).contains_rect(paint.visual_bounding_rect()));
+        }
     }
 
     #[test]

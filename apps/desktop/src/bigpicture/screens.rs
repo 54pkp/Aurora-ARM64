@@ -2104,38 +2104,263 @@ pub(super) fn select_game_note(ui: &Ui, ticket: GameNotesTicket, id: Option<u64>
     }
 }
 
-#[derive(Clone)]
-struct CachedSoundtrackAlbum {
-    app_id: AppId,
-    dir: std::path::PathBuf,
-    album: std::sync::Arc<Option<local::soundtrack::SoundtrackAlbum>>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct SoundtrackDetailKey {
+    owner: model::SteamId,
+    login: u64,
+    app: AppId,
+    visit: u64,
+    sources: Id,
 }
 
-fn cached_soundtrack_album(
-    ui: &Ui,
-    app_id: AppId,
-    dir: &std::path::Path,
-) -> std::sync::Arc<Option<local::soundtrack::SoundtrackAlbum>> {
-    let key = Id::unique(("bp-soundtrack-album", app_id));
-    if let Some(cached) = ui.ctx().data(|d| d.get_temp::<CachedSoundtrackAlbum>(key))
-        && cached.app_id == app_id
-        && cached.dir == dir
+fn soundtrack_detail_key(
+    bp: &BigPicture, app: &SteamApp, id: AppId, rows: &[&model::InstalledGame],
+) -> Option<SoundtrackDetailKey> {
+    if id == 0 || app.demo || app.exiting || bp.in_game() || bp.page() != Page::Game(id)
+        || !app.state.apps.as_ref().and_then(|apps| apps.get(&id))
+            .is_some_and(|owned| local::is_music_kind(&owned.kind))
     {
-        return cached.album;
+        return None;
     }
-    let loaded = local::soundtrack::enumerate_soundtrack_tracks(dir).ok();
-    let album = std::sync::Arc::new(loaded);
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(
-            key,
-            CachedSoundtrackAlbum {
-                app_id,
-                dir: dir.to_path_buf(),
-                album: album.clone(),
-            },
-        );
+    let owner = crate::offline_ui::session_owner(&app.state)?;
+    let sources = Id::new((app.local_rev, app.apps_rev, app.state.launch_epoch)).with(
+        rows.iter().map(|row| (&row.library, &row.install_dir, row.last_updated,
+            row.size_on_disk, std::mem::discriminant(&row.state))).collect::<Vec<_>>(),
+    );
+    Some(SoundtrackDetailKey {
+        owner,
+        login: app.qam_identity_epochs().0,
+        app: id,
+        visit: bp.page_focus_epoch,
+        sources,
+    })
+}
+
+#[derive(Clone)]
+enum SoundtrackDetailRead {
+    Loading,
+    Missing,
+    Failed,
+    Ready(std::sync::Arc<local::soundtrack::SoundtrackAlbum>),
+}
+
+#[derive(Clone)]
+struct SoundtrackDetailJob {
+    key: SoundtrackDetailKey,
+    result: std::sync::Arc<std::sync::OnceLock<SoundtrackDetailRead>>,
+}
+
+impl SoundtrackDetailJob {
+    fn read_for(&self, key: SoundtrackDetailKey) -> Option<SoundtrackDetailRead> {
+        (self.key == key).then(|| self.result.get().cloned().unwrap_or(SoundtrackDetailRead::Loading))
+    }
+}
+
+fn soundtrack_detail_rows(app: &SteamApp, id: AppId) -> Vec<&model::InstalledGame> {
+    let mut rows: Vec<_> = app.local.games.iter()
+        .filter(|row| row.app_id == id && complete_manifest(row.state))
+        .collect();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    rows.extend(app.local.installations.iter()
+        .filter(|row| row.app_id == id && complete_manifest(row.state)));
+    // Keep the same primary-copy order as Browse files.
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|row| {
+        let row = *row;
+        seen.insert((row.library.as_path(), row.install_dir.as_path()))
     });
-    album
+    rows
+}
+
+fn read_soundtrack_detail(
+    ui: &Ui, key: SoundtrackDetailKey, rows: &[&model::InstalledGame],
+) -> SoundtrackDetailRead {
+    let ctx = ui.ctx();
+    let viewport = ctx.viewport_id();
+    let slot = Id::new(("bp-detail-soundtrack-read", viewport));
+    if let Some(active) = ctx.data(|d| d.get_temp::<SoundtrackDetailJob>(slot)) {
+        if let Some(read) = active.read_for(key) {
+            return read;
+        }
+        if active.result.get().is_none() {
+            // Keep at most one directory walk per viewport in flight. The
+            // old worker wakes us, but its result cannot bind to this view key.
+            return SoundtrackDetailRead::Loading;
+        }
+    }
+    let result = std::sync::Arc::new(std::sync::OnceLock::new());
+    let rows: Vec<model::InstalledGame> = rows.iter().map(|row| (**row).clone()).collect();
+    let output = result.clone();
+    let wake = ctx.clone();
+    let started = std::thread::Builder::new().name("detail-soundtrack-read".into()).spawn(move || {
+        let read = match rows.iter().find_map(|row| local::soundtrack::cover_directory(key.app, row)) {
+            Some(root) => match local::soundtrack::enumerate_soundtrack_tracks(&root) {
+                Ok(album) => SoundtrackDetailRead::Ready(std::sync::Arc::new(album)),
+                Err(_) => SoundtrackDetailRead::Failed,
+            },
+            None => SoundtrackDetailRead::Missing,
+        };
+        let _ = output.set(read);
+        wake.request_repaint_of(viewport);
+    }).is_ok();
+    if !started {
+        let _ = result.set(SoundtrackDetailRead::Failed);
+    }
+    let job = SoundtrackDetailJob { key, result };
+    let read = job.read_for(key).unwrap_or(SoundtrackDetailRead::Failed);
+    ctx.data_mut(|d| d.insert_temp(slot, job));
+    read
+}
+
+fn soundtrack_track_focus(
+    key: SoundtrackDetailKey, relative: &std::path::Path,
+) -> Id {
+    Id::new(("bp-detail-soundtrack-track", key, relative))
+}
+
+fn soundtrack_detail_can_activate(clip: Rect, row: Rect, moved: bool) -> bool {
+    row.is_positive() && clip.contains_rect(row) && !moved
+}
+
+fn soundtrack_caption(label: &str) -> String {
+    label.chars().filter(|c| !c.is_control()
+        && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).take(180).collect()
+}
+
+fn draw_soundtrack_tracks(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, top: f32, can_dispatch: bool,
+) -> f32 {
+    use super::steam_ui::primitives::{sp_row_action, sp_row_info};
+
+    let rows = soundtrack_detail_rows(f.app, id);
+    let Some(key) = soundtrack_detail_key(bp, f.app, id, &rows) else { return 0.0; };
+    if rows.is_empty() {
+        return 0.0;
+    }
+    let read = read_soundtrack_detail(ui, key, &rows);
+    // Missing or removed media is not an invitation to download or start a game.
+    if matches!(read, SoundtrackDetailRead::Missing) {
+        return 0.0;
+    }
+
+    let s = f.s;
+    let left = f.view.left() + f.pad;
+    let width = (f.view.width() - 2.0 * f.pad).min(960.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let clip = ui.clip_rect().intersect(f.view);
+    let mut y = top + 12.0 * s;
+    let row_h = paint::row_height(56.0, s);
+    let rect_at = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+    let info = |y: &mut f32, title: &str, value: &str| {
+        sp_row_info(ui.painter(), rect_at(*y), title, value, s);
+        *y += row_h;
+    };
+
+    let player_available = cfg!(target_os = "linux");
+    let album = match read {
+        SoundtrackDetailRead::Loading => {
+            info(&mut y, t!("Soundtracks"), t!("Loading…"));
+            return y - top + 16.0 * s;
+        }
+        SoundtrackDetailRead::Failed => {
+            info(&mut y, t!("Soundtracks"), t!("Unable to read tracks."));
+            return y - top + 16.0 * s;
+        }
+        SoundtrackDetailRead::Ready(album) if !album.is_empty() => album,
+        SoundtrackDetailRead::Ready(_) => {
+            info(&mut y, t!("Soundtracks"), t!("No tracks found."));
+            return y - top + 16.0 * s;
+        }
+        SoundtrackDetailRead::Missing => return 0.0,
+    };
+
+    // Always reserve one heading row so backend readback cannot move the
+    // targets under an in-flight pointer contact or pad focus.
+    let readback = super::soundtrack::snapshot(f.app).filter(|snapshot| snapshot.app_id == id);
+    if let Some(snapshot) = readback {
+        // A title cannot identify a unique file across discs. Show the real
+        // playback title once, not a guessed "playing" badge on every match.
+        let title = soundtrack_caption(&snapshot.title);
+        info(&mut y, if snapshot.paused { t!("Paused") } else { t!("Listening") }, &title);
+    } else {
+        info(&mut y, t!("Soundtracks"), "");
+    }
+    if !player_available {
+        info(&mut y, t!("Soundtracks"), t!("Unavailable"));
+    }
+    let interactive = can_dispatch && player_available && bp.page() == Page::Game(id)
+        && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && !f.lb && !f.rb && !f.start
+        && bp.game_gear_menu.is_none() && !bp.cloud_conflict.is_open()
+        && !f.app.overlay.is_visible() && super::handoff::focused(ui.ctx())
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    let mut selected = None;
+    for (index, track) in album.tracks.iter().enumerate() {
+        let row = rect_at(y);
+        y += row_h;
+        let Ok(relative) = track.path.strip_prefix(&album.root_dir) else { continue; };
+        let name = soundtrack_caption(&track.title);
+        let label = format!("{:02}.  {}", track.track_number.unwrap_or((index + 1) as u32), name);
+        let format = track.format.extension().to_uppercase();
+        if interactive {
+            let hit_clip = if clip.contains_rect(row) { clip } else { Rect::NOTHING };
+            let hit = sp_row_action(ui, &mut bp.focus, soundtrack_track_focus(key, relative),
+                row, hit_clip, &label, None, Some(&format), false, s);
+            if hit.activated {
+                let navigation = bp.focus.moved || bp.focus.last_dir.is_some();
+                if soundtrack_detail_can_activate(clip, row, navigation) {
+                    selected = Some(&track.path);
+                } else if hit.focused && !clip.contains_rect(row) {
+                    bp.focus.moved = true;
+                }
+            }
+        } else if row.intersects(clip) {
+            sp_row_info(ui.painter(), row, &label, &format, s);
+        }
+    }
+    if let Some(track) = selected {
+        // Recheck the live binding before requesting audio. An accepted
+        // request is not a playback receipt; only the service snapshot is.
+        let live_rows = soundtrack_detail_rows(f.app, id);
+        if soundtrack_detail_key(bp, f.app, id, &live_rows) == Some(key)
+            && !super::soundtrack::play(f.app, id, &album.root_dir, track)
+        {
+            f.actions.push(Action::Toast(t!("Unavailable").into()));
+        }
+    }
+    y - top + 16.0 * s
+}
+
+#[test]
+fn soundtrack_detail_jobs_never_adopt_a_prior_owner_visit_or_copy() {
+    let key = SoundtrackDetailKey { owner: 3, login: 5, app: 8, visit: 13, sources: Id::new("copy-a") };
+    let result = std::sync::Arc::new(std::sync::OnceLock::new());
+    let job = SoundtrackDetailJob { key, result: result.clone() };
+    assert!(matches!(job.read_for(key), Some(SoundtrackDetailRead::Loading)));
+    assert!(result.set(SoundtrackDetailRead::Ready(std::sync::Arc::new(
+        local::soundtrack::SoundtrackAlbum { root_dir: "synthetic".into(), tracks: vec![] },
+    ))).is_ok());
+    for retired in [
+        SoundtrackDetailKey { owner: 34, ..key }, SoundtrackDetailKey { login: 34, ..key },
+        SoundtrackDetailKey { app: 34, ..key }, SoundtrackDetailKey { visit: 34, ..key },
+        SoundtrackDetailKey { sources: Id::new("copy-b"), ..key },
+    ] {
+        assert!(job.read_for(retired).is_none());
+        let path = std::path::Path::new("Disc 1/Silent.wav");
+        assert_ne!(soundtrack_track_focus(key, path), soundtrack_track_focus(retired, path));
+    }
+    assert!(matches!(job.read_for(key), Some(SoundtrackDetailRead::Ready(_))));
+    assert_ne!(soundtrack_track_focus(key, std::path::Path::new("Disc 1/Silent.wav")),
+        soundtrack_track_focus(key, std::path::Path::new("Disc 2/Silent.wav")));
+}
+
+#[test]
+fn soundtrack_detail_clipped_or_navigation_edge_cannot_send_play() {
+    let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 200.0));
+    let current = Rect::from_min_size(pos2(20.0, 40.0), vec2(300.0, 56.0));
+    assert!(soundtrack_detail_can_activate(clip, current, false));
+    assert!(!soundtrack_detail_can_activate(clip, current, true));
+    assert!(!soundtrack_detail_can_activate(clip, current.translate(vec2(0.0, 120.0)), false));
+    assert!(!soundtrack_detail_can_activate(clip, current.translate(vec2(0.0, 220.0)), false));
 }
 
 pub(super) fn game_notes_scope(
@@ -4685,8 +4910,11 @@ fn news_visible_action(ids: &[Id], source: Id, dir: super::focus::Dir) -> Option
 
 fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, index: usize) -> f32 {
     let s = f.s;
-    let left = f.view.left() + f.pad;
-    let width = (f.view.width() - 2.0 * f.pad).clamp(1.0, (1100.0 * s).max(1.0));
+    let Some(column) = community_news::article_column(f.view, f.pad, s) else {
+        return 0.0;
+    };
+    let left = column.left();
+    let width = column.width();
     let mut y = top + 20.0 * s;
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
     let scope = news_scope(f.app);
@@ -4749,26 +4977,6 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             ui.ctx().request_repaint();
         }
     }
-    let game_name = f.app.state.app_name(id).unwrap_or_default().to_string();
-    let game_id = Id::unique(("bp-news-open-game", id));
-    let game_width = paint::pill_width(ui, true, &game_name, s);
-    let (r, open_hit) = if game_width > width {
-        let r = Rect::from_min_size(pos2(left, y), vec2(width, (72.0 * s).max(paint::MIN_HIT_TARGET_PX)));
-        (r, compact_row(bp, ui, f, game_id, r, icons::CONTROLLER, &game_name, ""))
-    } else {
-        button(bp, ui, f, game_id, pos2(left, y), 0.0, Some(icons::CONTROLLER), &game_name, Kind::Secondary, None)
-    };
-    bp.preferred = Some(game_id);
-    if open_hit.activated && focused_reader && !bp.focus.moved && bp.focus.last_dir.is_none()
-        && super::recording_full_rect(r, clip)
-    {
-        open_game(bp, f, id);
-    }
-    y += (92.0 * s).max(r.height() + 12.0 * s);
-    if bp.page() != Page::News(id, index) {
-        return y - top;
-    }
-
     let last = ui.ctx().data(|data| data.get_temp::<NewsVideoFrame>(news_video_frame_store()));
     video.notice = last.as_ref()
         .filter(|old| old.immediately_before(&video)
@@ -4779,21 +4987,63 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         .and_then(|old| old.link_review.clone());
     let previous = last.filter(|old| old.immediately_before(&video));
 
+    let mut flow = community_news::ArticleFlow::new(video.visit, video.frame);
+    let flow_scope = video.visit;
+    let game_top = y;
+    let game_name = f.app.state.app_name(id).unwrap_or_default().to_string();
+    let game_id = Id::unique(("bp-news-open-game", id));
+    let game_width = paint::pill_width(ui, true, &game_name, s);
+    let (r, open_hit) = if game_width > width {
+        let r = Rect::from_min_size(pos2(left, y), vec2(width, (72.0 * s).max(paint::MIN_HIT_TARGET_PX)));
+        (r, compact_row(bp, ui, f, game_id, r, icons::CONTROLLER, &game_name, ""))
+    } else {
+        button(bp, ui, f, game_id, pos2(left, y), 0.0, Some(icons::CONTROLLER), &game_name, Kind::Secondary, None)
+    };
+    bp.preferred = Some(game_id);
+    let game_ready = focused_reader && !bp.focus.moved && bp.focus.last_dir.is_none()
+        && !ui.input(|input| input.key_pressed(egui::Key::Escape))
+        && !super::reader_frame_marked(ui.ctx(), "news-drag");
+    if video.approve(previous.as_ref(), game_id, r,
+        focused_reader && super::recording_full_rect(r, clip), game_ready, open_hit.activated)
+    {
+        open_game(bp, f, id);
+    }
+    y += (92.0 * s).max(r.height() + 12.0 * s);
+    flow.extent(flow_scope.with("game"), game_top - top, y - top);
+    if bp.page() != Page::News(id, index) {
+        return y - top;
+    }
+
+
     let p = ui.painter().clone();
+    // Record actual painted galley rows in article-local coordinates. The
+    // same article and text can retain its reading anchor across a reflow.
+    macro_rules! reading {
+        ($key:expr, $at:expr, $job:expr, $ink:expr) => {{
+            let at = $at;
+            let galley = p.layout_job($job);
+            let rect = Rect::from_min_size(at, galley.size());
+            flow.text(flow_scope.with($key), at.y - top, galley.clone());
+            if rect.intersect(p.clip_rect()).is_positive() { p.galley(at, galley, $ink); }
+            rect
+        }};
+    }
     let title_job = news_reading_text(&event.title, w::font_bold(38.0 * s), f.t.text, width);
-    let title_r = news_reading_galley(&p, pos2(left, y), title_job, f.t.text);
+    let title_r = reading!("title", pos2(left, y), title_job, f.t.text);
     y = title_r.bottom() + 10.0 * s;
     p.text(pos2(left, y), Align2::LEFT_TOP, ui::date(news_local_wall_time(event.time).unwrap_or(event.time)), w::font_medium(19.0 * s), f.t.text_dim);
     y += 38.0 * s;
 
     if let Some(url) = event.header.as_deref().and_then(store::html::valid_http_url)
         .or_else(|| event.capsule.as_deref().and_then(store::html::valid_http_url)) {
+        let start = y;
         y = news_image(ui, &f.t, s, left, y, width, &url, steam_skin);
+        flow.extent(flow_scope.with(("header", &url)), start - top, y - top);
     }
 
     if event.body.is_empty() && !event.summary.is_empty() {
         let job = news_reading_text(&event.summary, w::font(22.0 * s), f.t.text, width);
-        let r = news_reading_galley(&p, pos2(left, y), job, f.t.text);
+        let r = reading!("summary", pos2(left, y), job, f.t.text);
         y = r.bottom() + 20.0 * s;
     } else {
         for (ordinal, block) in event.body.iter().enumerate() {
@@ -4801,31 +5051,38 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                 store::html::Block::Heading(h) => {
                     y += 10.0 * s;
                     let job = news_reading_text(h, w::font_bold(27.0 * s), f.t.text, width);
-                    let r = news_reading_galley(&p, pos2(left, y), job, f.t.text);
+                    let r = reading!(("heading", ordinal), pos2(left, y), job, f.t.text);
                     y = r.bottom() + 14.0 * s;
                 }
                 block @ (store::html::Block::Paragraph(runs) | store::html::Block::Bullet(runs)) => {
                     let bullet = matches!(block, store::html::Block::Bullet(_));
                     let indent = if bullet { (20.0 * s).min(width * 0.12) } else { 0.0 };
                     if let Some(job) = news_reading_runs(runs, bullet, width - indent, s, f.t.text_dim) {
-                        let r = news_reading_galley(&p, pos2(left + indent, y), job, f.t.text_dim);
+                        let r = reading!(("paragraph", ordinal, bullet), pos2(left + indent, y), job, f.t.text_dim);
                         y = r.bottom() + (if bullet { 10.0 } else { 16.0 }) * s;
                     }
                 }
                 store::html::Block::Linked { kind, runs } => {
                     if *kind == store::html::ArticleTextKind::Heading { y += 10.0 * s; }
+                    let (job, _) = crate::builtin::store::article_link_job(
+                        *kind, runs, width, 21.0 * s, 27.0 * s, f.t.text_dim, f.t.accent);
+                    flow.text(flow_scope.with(("linked", ordinal)), y - top, p.layout_job(job));
                     y = news_linked_paragraph(bp, ui, f, pos2(left, y), width, *kind, runs, ordinal,
                         focused_reader, previous.as_ref(), &mut video);
                 }
                 store::html::Block::Image(url) => {
                     if let Some(url) = store::html::valid_http_url(url) {
+                        let start = y;
                         y = news_image(ui, &f.t, s, left, y, width, &url, steam_skin);
+                        flow.extent(flow_scope.with(("image", ordinal, &url)), start - top, y - top);
                     }
                 }
                 store::html::Block::Video(id) => {
                     let box_head = Rect::from_min_size(pos2(left, y), vec2(width, 0.0));
+                    let start = y;
                     y = news_video_card(bp, ui, f, box_head, steam_skin, ordinal, id,
                         previous.as_ref(), &mut video);
+                    flow.extent(flow_scope.with(("video", ordinal, id)), start - top, y - top);
                 }
             }
         }
@@ -4836,16 +5093,14 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         && let Some(dir) = bp.focus.last_dir
         && let Some((source, Place::Page)) = bp.focus.direction_source()
     {
-        let mut actions = Vec::with_capacity(video.visible.len() + 1);
-        if super::recording_full_rect(r, clip) {
-            actions.push(game_id);
-        }
-        actions.extend(video.visible.iter().map(|(id, _)| *id));
+        let actions: Vec<_> = video.visible.iter().map(|(id, _)| *id).collect();
         if !video.visible.is_empty() && let Some(next) = news_link_direction(&actions, &video.link_actions, source, dir) {
             bp.focus.redirect_direction(next);
             ui.ctx().request_repaint();
         }
     }
+    let same_reader = focused_reader && bp.page() == Page::News(id, index);
+    flow.apply(bp, ui.ctx(), Id::new("bp-home-news-flow"), same_reader);
     if !video.review_seen { video.link_review = None; }
     if ui.ctx().current_pass_index() == 0 {
         ui.ctx().data_mut(|data| data.insert_temp(news_video_frame_store(), video));
@@ -8669,7 +8924,7 @@ pub(crate) fn build_game_detail_model(
         .and_then(|p| f.app.state.app_name(p).filter(|s| !s.trim().is_empty()).map(|n| (p, n.to_owned())));
     let compat_badge = steam_detail_compat_badge(owned_app);
     let compat_summary = if soundtrack {
-        t!("Soundtracks are downloaded in Steam. Aurora only browses their files.").to_string()
+        t!("Soundtracks are downloaded in Steam.").to_string()
     } else {
         crate::builtin::library::compat_label::odin3_compatibility_disclaimer().to_string()
     };
@@ -9770,13 +10025,19 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     if bp.is_steam_skin() {
         let model = build_game_detail_model(bp, ui, f, id);
         let (height, action) = super::steam_ui::detail::draw(bp, ui, f, top, &model);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let no_detail_action=action.is_none();
         if let Some(act) = action {
             apply_game_detail_action(bp, ui, f, id, act);
             if bp.page() != Page::Game(id) || bp.steam_detail_tab != super::steam_ui::detail::DetailTab::YourStuff {
                 clear_game_notes(ui.ctx());
             }
+        }
+        if model.is_soundtrack {
+            return if bp.page() == Page::Game(id) {
+                height + draw_soundtrack_tracks(bp, ui, f, id, top + height, no_detail_action)
+            } else {
+                height
+            };
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if no_detail_action && bp.page()==Page::Game(id)
@@ -9896,7 +10157,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         y = paint::wrapped(
             ui.painter(),
             pos2(left, y),
-            t!("Soundtracks are downloaded in Steam. Aurora only browses their files."),
+            t!("Soundtracks are downloaded in Steam."),
             w::font(19.0 * s),
             f.t.text_dim,
             right - left,
@@ -9916,41 +10177,8 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             fx = r.right().max(fx + 180.0 * s) + 60.0 * s;
         }
         y += 90.0 * s;
-        if let Some(copy) = &soundtrack_copy {
-            let album = cached_soundtrack_album(ui, id, &copy.install_dir);
-            if let Some(album) = album.as_ref()
-                && !album.is_empty()
-            {
-                let track_w = (right - left).min(960.0 * s);
-                for (idx, track) in album.tracks.iter().take(24).enumerate() {
-                    let row_h = (48.0 * s).max(44.0);
-                    let row = Rect::from_min_size(pos2(left, y), vec2(track_w, row_h));
-                    let rad = paint::radius(8.0 * s);
-                    p.rect_filled(row, rad, f.t.surface);
-                    let num = track.track_number.unwrap_or((idx + 1) as u32);
-                    let left_label = format!("{num:02}.  {}", track.title);
-                    let meta = format!("{}  ·  {}", track.format.extension().to_uppercase(), ui::bytes(track.size_bytes));
-                    paint::line(
-                        &p,
-                        pos2(row.left() + 16.0 * s, row.center().y),
-                        Align2::LEFT_CENTER,
-                        &left_label,
-                        w::font_semibold(18.0 * s),
-                        f.t.text,
-                        (track_w - 180.0 * s).max(100.0),
-                    );
-                    paint::line(
-                        &p,
-                        pos2(row.right() - 16.0 * s, row.center().y),
-                        Align2::RIGHT_CENTER,
-                        &meta,
-                        w::font(16.0 * s),
-                        f.t.text_dim,
-                        150.0 * s,
-                    );
-                    y = row.bottom() + 8.0 * s;
-                }
-            }
+        if bp.page() == Page::Game(id) {
+            y += draw_soundtrack_tracks(bp, ui, f, id, y, true);
         }
         return y - top + 40.0 * s;
     }
@@ -10491,7 +10719,7 @@ fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             y,
             icons::FOLDER,
             t!("Soundtracks"),
-            t!("Soundtracks are downloaded in Steam. Aurora only browses their files."),
+            t!("Soundtracks are downloaded in Steam."),
             None,
         );
         return y - top + 320.0 * s;
@@ -14306,7 +14534,7 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
         // Audio never enters the common game-install pipeline.
         *bp.stack.last_mut().expect("install page is stacked") = Page::StoreApp(id);
         f.actions.push(extensions::Action::Toast(
-            t!("Soundtracks are downloaded in Steam. Aurora only browses their files.").into(),
+            t!("Soundtracks are downloaded in Steam.").into(),
         ));
         return 0.0;
     }
@@ -15667,41 +15895,9 @@ fn re5_shown_width(ctx: &egui::Context, id: Id, target: f32, now: f64, frame: u6
     shown
 }
 
-#[derive(Clone, Default)]
-struct DownloadThroughputHistory {
-    last_sample: f64,
-    net_bps: Vec<f64>,
-    disk_bps: Vec<f64>,
-    peak_net_bps: f64,
-    total_bytes: u64,
-}
-
-impl DownloadThroughputHistory {
-    fn record(&mut self, now: f64, net_bps: f64, disk_bps: f64, total_bytes: u64) {
-        self.total_bytes = self.total_bytes.max(total_bytes);
-        if net_bps.is_finite() && net_bps > self.peak_net_bps {
-            self.peak_net_bps = net_bps;
-        }
-        let clean = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
-        let (net, disk) = (clean(net_bps), clean(disk_bps));
-        if self.net_bps.is_empty() || (now - self.last_sample) >= 0.5 {
-            self.last_sample = now;
-            let max_samples = super::steam_skin_views::DOWNLOADS_GRAPH_SAMPLES;
-            if self.net_bps.len() >= max_samples {
-                self.net_bps.remove(0);
-            }
-            if self.disk_bps.len() >= max_samples {
-                self.disk_bps.remove(0);
-            }
-            self.net_bps.push(net);
-            self.disk_bps.push(disk);
-        } else {
-            // Keep older buckets; the right-hand endpoint is always instantaneous.
-            if let Some(last) = self.net_bps.last_mut() { *last = net; }
-            if let Some(last) = self.disk_bps.last_mut() { *last = disk; }
-        }
-    }
-}
+// Graph history belongs to the actual download-event source and exact
+// native job, not to page-local egui data or a frame-rate-derived sample
+// count. Reentering the same view cannot revive an expired history.
 
 const DOWNLOADS_INSET: f32 = 24.0;
 
@@ -16411,24 +16607,40 @@ fn re5_action_frame_key(ui: &Ui) -> Id {
     Id::unique(("bp-download-action-frame", ui.ctx().viewport_id()))
 }
 
+fn re5_download_action_stamp(ui: &Ui, row: &Re5DownloadRow, action_rect: Rect,
+    browse: bool) -> Option<Re5DownloadActionStamp> {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let ctx = ui.ctx();
+    let scope = ctx.data(|d| d.get_temp::<Re5DownloadActionFrame>(re5_action_frame_key(ui)))
+        .filter(|s| s.frame == frame && s.settled && browse && ui.is_enabled())
+        .filter(|_| row.primary.is_some() || !row.options.is_empty())?;
+    Some(Re5DownloadActionStamp { scope: scope.scope, row: row.key, app: row.app,
+        primary: row.primary.clone(), options: row.options.clone(),
+        rect: action_rect, clip: ui.clip_rect().intersect(ctx.content_rect()) })
+}
+
+fn re5_download_contact_key(ui: &Ui, row: Id) -> Id {
+    Id::unique(("bp-download-contact", ui.ctx().viewport_id(), row))
+}
+
+fn re5_download_hero_action_continuous(ui: &Ui, row: &Re5DownloadRow, action_rect: Rect, browse: bool) -> bool {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let previous = ui.ctx().data(|d| d.get_temp::<Re5DownloadActionContact>(re5_download_contact_key(ui, row.key)));
+    previous.as_ref().zip(re5_download_action_stamp(ui, row, action_rect, browse).as_ref())
+        .is_some_and(|(prior, stamp)| prior.continues(stamp, frame))
+}
+
 fn re5_download_pointer_action(
     ui: &Ui, row: &Re5DownloadRow, action_rect: Rect, browse: bool,
     pointer_click: bool, controller_before: bool,
 ) -> bool {
     let frame = ui.ctx().cumulative_frame_nr();
-    let key = Id::unique(("bp-download-contact", ui.ctx().viewport_id(), row.key));
+    let key = re5_download_contact_key(ui, row.key);
     let ctx = ui.ctx();
-    let frame_key=re5_action_frame_key(ui);
-    let Some(scope) = ctx.data(|d| d.get_temp::<Re5DownloadActionFrame>(frame_key))
-        .filter(|s| s.frame == frame && s.settled && browse && ui.is_enabled())
-        .filter(|_| row.primary.is_some() || !row.options.is_empty())
-    else {
+    let Some(stamp) = re5_download_action_stamp(ui, row, action_rect, browse) else {
         ctx.data_mut(|d| d.remove::<Re5DownloadActionContact>(key));
         return false;
     };
-    let stamp = Re5DownloadActionStamp { scope: scope.scope, row: row.key, app: row.app,
-        primary: row.primary.clone(), options: row.options.clone(),
-        rect: action_rect, clip: ui.clip_rect().intersect(ctx.content_rect()) };
     let shown = super::recording_full_rect(stamp.rect, stamp.clip);
     let previous = ctx.data(|d| d.get_temp::<Re5DownloadActionContact>(key));
     let continuous = shown && !controller_before && previous.as_ref().is_some_and(|p| p.continues(&stamp, frame));
@@ -17017,14 +17229,37 @@ fn re5_download_pending_row(f: &Frame, id: AppId, n: usize, queue_len: usize, ne
 
 fn re5_download_top_input(
     bp: &mut BigPicture, ui: &Ui, rect: Rect, row: &Re5DownloadRow,
-    browse: bool, request_options: bool, frame: u64,
+    action_rect: Option<Rect>, browse: bool, request_options: bool, frame: u64,
     menu: &mut Option<Re5DownloadMenu>, chosen: &mut Option<Re5DownloadAction>,
 ) -> bool {
-    if !browse || !rect.is_positive() { return false; }
+    if !browse || !rect.is_positive() {
+        ui.ctx().data_mut(|d| d.remove::<Re5DownloadActionContact>(re5_download_contact_key(ui, row.key)));
+        return false;
+    }
+    let controller_before = bp.focus.controller_press_on(row.key);
     let hit = downloads_focus_item(&mut bp.focus, ui, row.key, rect, ui.clip_rect(), &row.title);
     bp.preferred = Some(row.key);
     let right_clicked = hit.response.as_ref().is_some_and(egui::Response::secondary_clicked);
-    let activate = hit.activated && !bp.focus.moved;
+    let activate = if let Some(button) = action_rect.filter(|_| row.primary.is_some()) {
+        // Keep the hero's logical focus/restoration ID across Pause/Resume,
+        // but use the visible single icon plate as the physical action
+        // surface and require a stable previous stamp for a fresh A too.
+        // An A/down from the old direction may reveal/focus, not toggle the
+        // new direction in the same transition frame.
+        let enabled = browse && !bp.focus.moved;
+        let stable = re5_download_hero_action_continuous(ui, row, button, enabled);
+        let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        let pointer_busy = ui.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()
+            || i.pointer.primary_released() || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })));
+        let pointer = re5_download_pointer_action(ui, row, button, enabled, clicked,
+            controller_before || bp.recording_fresh_a);
+        enabled && (pointer || (stable && controller_before && !pointer_busy && hit.activated))
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<Re5DownloadActionContact>(re5_download_contact_key(ui, row.key)));
+        // Pending/missing primary can still expose the existing safe options
+        // surface; it is not a Pause/Resume control.
+        hit.activated && !bp.focus.moved && row.primary.is_none()
+    };
     let opts = !bp.focus.moved && (right_clicked || (hit.focused && request_options));
     if hit.focused { bp.focus.hide_ring(); }
     if re5_download_row_opens_options(row, activate, opts) {
@@ -17242,6 +17477,7 @@ fn steam_downloads(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let native_current = native.as_ref().and_then(|lease| lease.current.as_ref()).filter(|job| {
         reported_worker == Some((job.app, job.job)) && job.owner == f.app.state.steam_id
+            && job.login_epoch == f.app.state.launch_epoch
     });
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let native_status = native_current.and_then(|job| project_native_transfer(job.app, job.metrics));
@@ -17378,38 +17614,42 @@ fn steam_downloads(
     };
     if let Some(Re5DownloadHero::Transfer(d)) = hero_top {
         let id = d.app_id;
-        let online = f.app.state.online();
-        let (net, disk) = bp_download_totals(std::slice::from_ref(d), online);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let hist_key = Id::unique(("bp-dl-throughput-hist", bp.in_game(), owner, id,
-            native_current.map(|job| (job.login_epoch,job.job))));
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let hist_key = Id::unique(("bp-dl-throughput-hist", bp.in_game(), owner, id));
-        let mut hist = ui.ctx().data(|data| data.get_temp::<DownloadThroughputHistory>(hist_key)).unwrap_or_default();
-        hist.record(f.now, net as f64, disk as f64, d.downloaded);
-        let peak_u64 = hist.peak_net_bps.round().max(0.0) as u64;
+        let online = f.app.state.online();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let hist = native_current.and_then(|job| with_downloads(f.app, f.actions, |dl, cx|
+            dl.native_throughput(cx.state, job)).flatten()).unwrap_or_default();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let hist = crate::builtin::downloads::NativeThroughputView {
+            rates: Some(bp_download_totals(std::slice::from_ref(d), online)),
+            // No authenticated job/time origin on this compatibility route;
+            // an instantaneous raw rate is not a historical peak.
+            ..Default::default()
+        };
+        let net = hist.rates.map(|(net, _)| net);
+        let disk = hist.rates.map(|(_, disk)| disk);
         let (net_rate_text, peak_rate_text, disk_rate_text, throttle_rate) = with_downloads(f.app, f.actions, |dl, _cx| {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let throttle_rate = native_current.and_then(|job| download_queue::published_throttle_rate(dl, _cx.state, id, job));
             // A non-native/raw transfer does not provide a scoped limits receipt.
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let throttle_rate: Option<String> = None;
-            (dl.tv_rate(net), dl.tv_rate(peak_u64), dl.tv_rate(disk), throttle_rate)
-        }).unwrap_or_else(|| (
-            ssv::format_throughput_bps(net as f64),
-            ssv::format_throughput_bps(hist.peak_net_bps),
-            ssv::format_throughput_bps(disk as f64),
-            None,
-        ));
+            let rate = |v: Option<u64>| v.map(|value| dl.tv_rate(value)).unwrap_or_else(|| "—".into());
+            (rate(net), rate(hist.peak), rate(disk), throttle_rate)
+        }).unwrap_or_else(|| {
+            let rate = |v: Option<u64>| v.map(|value| ssv::format_throughput_bps(value as f64)).unwrap_or_else(|| "—".into());
+            (rate(net), rate(hist.peak), rate(disk), None)
+        });
         let throttle_text = throttle_rate.map(|lim| {
             format!("{} {lim}", i18n::steam_loc_or("#Downloads_Throttle", "Downloads limited to:"))
         });
         let (net_bar, disk_bar, fallback_status) = re5_download_active_bars(d);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let eta = native_current.and_then(|job| job.metrics.eta_seconds)
+        let eta = net.filter(|&rate| rate > 0)
+            .and_then(|_| native_current.and_then(|job| job.metrics.eta_seconds))
             .map(|seconds| seconds.saturating_add(59)/60);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let eta = download_minutes_left(d, net);
+        let eta = net.and_then(|rate| download_minutes_left(d, rate));
         let eta_text = eta.map(|mins| {
             i18n::steam_loc_args("#Downloads_Time_Remaining", "Estimated %1$s remaining", &[&ui::playtime(mins)])
         });
@@ -17457,7 +17697,7 @@ fn steam_downloads(
         }
 
         let hero_focused = re5_download_top_input(
-            bp, ui, top_rect, &row, browse, request_options, frame, &mut menu, &mut chosen,
+            bp, ui, top_rect, &row, controls.then_some(layout.action_btn), browse, request_options, frame, &mut menu, &mut chosen,
         );
 
         // Paint left 55% HeroAndLogo + frameless 120-bar graph + green disk line, then right 45% stats/bars/button.
@@ -17469,7 +17709,7 @@ fn steam_downloads(
         let left_p = p.with_clip_rect(layout.left_rect.intersect(ui.clip_rect()));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let graph_start = extra.as_ref().map(|_| super::qa_download::Cursor::at(&left_p));
-        ssv::paint_downloads_active_graph(&left_p, &layout, &hist.net_bps, &hist.disk_bps, s);
+        ssv::paint_downloads_active_graph(&left_p, &layout, &hist.net, &hist.disk, s);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let (Some(probe), Some(start)) = (&mut extra, graph_start) { probe.graph(start, &left_p, layout.graph_rect); }
         let visible_transfer = browse && menu.is_none() && chosen.is_none()
@@ -17498,14 +17738,15 @@ fn steam_downloads(
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let (Some(probe), Some(start)) = (&mut extra, action_start) {
             probe.action(start, &p, layout.action_btn);
-            drawn_rates = Some((net, disk));
+            drawn_rates = hist.rates;
         }
         ssv::paint_downloads_top_section_shadow(&p, top_rect, s);
 
-        ui.ctx().data_mut(|store| store.insert_temp(hist_key, hist));
-        // Throughput sampling is separate from animation, only while visible.
-        if visible_transfer && re5_download_is_active(d) && d.error.is_none() {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        // Sampling is event-driven. While the page is visible, redraw only
+        // to reveal actual new data or age the historical time window (also
+        // while paused); repainting can never manufacture a throughput sample.
+        if visible_transfer && (re5_download_is_active(d) || !hist.net.is_empty()) && d.error.is_none() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         }
         hero_key_opt = Some(hero_key);
         hero_row = Some(row);
@@ -17514,7 +17755,7 @@ fn steam_downloads(
         let row = re5_download_pending_row(f, id, 0, queue.len(), true);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { let visible=top_rect.intersect(ui.clip_rect()); if visible.is_positive(){drag_rows.push((id,Rect::NOTHING,visible));} }
-        re5_download_top_input(bp, ui, top_rect, &row, browse, request_options, frame, &mut menu, &mut chosen);
+        re5_download_top_input(bp, ui, top_rect, &row, None, browse, request_options, frame, &mut menu, &mut chosen);
         let layout = ssv::layout_downloads_active_top_section(top_rect, false, false, false, false, s);
         paint_re5_active_hero_and_logo(ui, f, &layout, id, &row.title, show_remote_pill, s);
         // A waiting queue head has no sampled rates, ETA or Pause/Play authority.
@@ -23922,26 +24163,88 @@ mod steam_skin_screens_tests {
         assert_eq!(bp_download_totals(&rows, false), (0, 8));
         assert_eq!(download_minutes_left(&wire, 8), Some(2));
         assert_eq!(download_minutes_left(&wire, 0), None);
-        let mut history = DownloadThroughputHistory::default();
-        history.record(0.0, 20.0, 10.0, 0);
-        history.record(1.0, 8.0, 8.0, 1);
-        history.record(1.1, 0.0, 5.0, 1);
-        assert_eq!(history.net_bps, [20.0, 0.0]);
-        assert_eq!(history.disk_bps, [10.0, 5.0]);
-        assert_eq!(history.peak_net_bps, 20.0);
+        let mut history = crate::builtin::downloads::NativeThroughputHistory::default();
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        history.record(at(0), (20, 10), false);
+        history.record(at(1000), (8, 8), false);
+        history.record(at(1100), (0, 5), false);
+        let history = history.view(at(1100), false);
+        assert_eq!(history.net, [20.0, 0.0]);
+        assert_eq!(history.disk, [10.0, 5.0]);
+        assert_eq!(history.peak, Some(20));
+    }
+
+    #[test]
+    fn w47_hero_primary_contact_expires_on_pause_resume_and_clipped_action() {
+        let row = Id::new("hero-worker");
+        let rect = Rect::from_min_size(pos2(50.0, 60.0), vec2(44.0, 44.0));
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0));
+        let active = Re5DownloadActionStamp {
+            scope: Id::new("running"), row, app: Some(7),
+            primary: Some((Re5DownloadAction::Pause(7), "Pause".into())),
+            options: vec![], rect, clip,
+        };
+        let prior = Re5DownloadActionContact { stamp: active.clone(), frame: 10, down: None };
+        assert!(prior.continues(&active, 11));
+        let paused = Re5DownloadActionStamp {
+            scope: Id::new("paused"), primary: Some((Re5DownloadAction::Resume(7), "Resume".into())),
+            ..active.clone()
+        };
+        assert!(!prior.continues(&paused, 11));
+        let prior = Re5DownloadActionContact { stamp: paused.clone(), frame: 11, down: None };
+        assert!(prior.continues(&paused, 12));
+        assert!(!prior.continues(&active, 12), "same row back to Pause still needs new evidence");
+        assert!(!prior.continues(&Re5DownloadActionStamp {
+            clip: Rect::from_min_max(clip.min, pos2(rect.right() - 1.0, clip.bottom())), ..paused.clone()
+        }, 12));
+        assert!(!prior.continues(&paused, 13), "hidden frame");
+        assert!(!prior.continues(&Re5DownloadActionStamp { scope: Id::new("replacement"),
+            ..paused.clone() }, 12));
+
+        // Exercise the production contact reducer, not only its stamp. A
+        // contact started on Pause cannot become Resume on release; a fresh
+        // full same-button contact in the new stable direction must work.
+        let edge = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let (down, fired) = super::super::recording_contact_edges(
+            &[edge(rect.center(), true)], rect, None, true);
+        assert!(down.is_some() && !fired);
+        let held = Re5DownloadActionContact { stamp: active, frame: 10, down };
+        let same = held.continues(&paused, 11);
+        assert!(!super::super::recording_contact_edges(&[edge(rect.center(), false)],
+            rect, held.down.filter(|_| same), same).1);
+        let (down, fired) = super::super::recording_contact_edges(
+            &[edge(rect.center(), true)], rect, None, true);
+        assert!(down.is_some() && !fired);
+        let held = Re5DownloadActionContact { stamp: paused.clone(), frame: 12, down };
+        assert!(held.continues(&paused, 13));
+        assert!(super::super::recording_contact_edges(&[edge(rect.center(), false)],
+            rect, held.down, true).1);
+        assert!(!super::super::recording_contact_edges(&[
+            edge(pos2(rect.left() - 1.0, rect.center().y), true), edge(rect.center(), false)],
+            rect, None, true).1);
     }
 
     #[test]
     fn downloads_throughput_history_normalizes_zero_and_burst_safely() {
-        let mut hist = DownloadThroughputHistory::default();
-        hist.record(0.0, 0.0, 0.0, 0);
-        let zero = super::super::steam_skin_views::normalize_throughput(&hist.net_bps, &hist.disk_bps);
+        let mut hist = crate::builtin::downloads::NativeThroughputHistory::default();
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        hist.record(at(0), (0, 0), false);
+        let view = hist.view(at(0), false);
+        let zero = super::super::steam_skin_views::normalize_throughput(&view.net, &view.disk);
         assert_eq!(zero.scale_max_bps, 0.0);
         assert_eq!(zero.net_norm, vec![0.0_f32]);
 
-        hist.record(0.6, 50_000_000.0, 25_000_000.0, 1024);
-        hist.record(1.2, f64::NAN, -10.0, 2048);
-        let burst = super::super::steam_skin_views::normalize_throughput(&hist.net_bps, &hist.disk_bps);
+        hist.record(at(1000), (50_000_000, 25_000_000), false);
+        // No fabricated third rate: the missing slot remains NaN until a
+        // real receipt, and a malformed normalization input stays safe too.
+        let mut view = hist.view(at(2000), false);
+        assert!(view.net[2].is_nan() && view.disk[2].is_nan());
+        view.disk[2] = -10.0;
+        let burst = super::super::steam_skin_views::normalize_throughput(&view.net, &view.disk);
         assert_eq!(burst.sample_count, 3);
         assert!(burst.scale_max_bps > 50_000_000.0);
         assert!(burst.net_norm.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));

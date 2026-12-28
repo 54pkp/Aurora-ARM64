@@ -190,7 +190,8 @@ pub(super) struct CachedCopy {
 pub(super) struct GameLine {
     pub app_id: model::AppId,
     pub name: String,
-    pub bytes: u64,
+    // Presentation only: preserve recorded totals above the legacy u64 formatter.
+    pub bytes: u128,
 }
 
 pub(super) struct DetailView {
@@ -298,18 +299,21 @@ impl VolumeUsage {
         // The breakdown's unavailable fallback is all zero with no free-space
         // observation. Neither it nor the host's separate fallback free value
         // proves an empty folder or a full volume.
-        let Some(free) = b.free_space_bytes.filter(|_| b.library == entry.path) else {
+        if !entry_is_observed(entry) {
             return Self { omitted_copies, ..Self::default() };
-        };
+        }
         let occupied = [b.games_bytes, b.shader_cache_bytes, b.compat_prefixes_bytes, b.workshop_bytes];
-        let total = entry.mount_summary.total_bytes;
+        let capacity = observed_capacity(entry);
+        let free = capacity.map(|(free, _)| free);
         // The legacy host substitutes total_accounted_bytes when fs4 has no
         // total. Only a distinct total can attest the residual "Other".
-        let other = (total != b.total_accounted_bytes()).then_some(total)
-            .and_then(|total| total.checked_sub(free))
-            .and_then(|used| occupied.into_iter().try_fold(used, u64::checked_sub));
+        let other = capacity.and_then(|(free, total)| {
+            total.filter(|&total| total != b.total_accounted_bytes())
+                .and_then(|total| total.checked_sub(free))
+                .and_then(|used| occupied.into_iter().try_fold(used, u64::checked_sub))
+        });
         Self {
-            observed: [Some(occupied[0]), Some(occupied[1]), Some(occupied[2]), Some(occupied[3]), other, Some(free)],
+            observed: [Some(occupied[0]), Some(occupied[1]), Some(occupied[2]), Some(occupied[3]), other, free],
             omitted_copies,
         }
     }
@@ -388,15 +392,28 @@ pub(super) fn entry_is_observed(entry: &StorageEntry) -> bool {
         && entry.breakdown.free_space_bytes.is_some()
 }
 
+/// A missing total does not negate an independent free-space observation.
+/// A contradictory known total does: no fabricated denominator or progress.
+fn observed_capacity(entry: &StorageEntry) -> Option<(u64, Option<u64>)> {
+    if !entry_is_observed(entry) { return None; }
+    let free = entry.breakdown.free_space_bytes?;
+    let total = (entry.mount_summary.total_bytes > 0).then_some(entry.mount_summary.total_bytes);
+    if total.is_some_and(|total| free > total) { return None; }
+    Some((free, total))
+}
+
+pub(super) fn volume_capacity_caption(entry: &StorageEntry) -> Option<String> {
+    let (free, total) = observed_capacity(entry)?;
+    let free = ui::bytes(free);
+    let free = t!("{free} free", free = free);
+    Some(total.map_or_else(|| free.to_string(), |total| format!("{free} / {}", ui::bytes(total))))
+}
+
 pub(super) fn volume_caption(label: &str, entry: &StorageEntry) -> String {
     if !entry_is_observed(entry) {
         return format!("{label} · {}", t!("Drive unavailable"));
     }
-    let free = entry.breakdown.free_space_bytes.map(ui::bytes).unwrap_or_default();
-    let total = (entry.mount_summary.total_bytes > 0)
-        .then(|| ui::bytes(entry.mount_summary.total_bytes));
-    let free = t!("{free} free", free = free);
-    total.map_or_else(|| format!("{label} · {free}"), |total| format!("{label} · {free} / {total}"))
+    format!("{label} · {}", volume_capacity_caption(entry).unwrap_or_else(|| t!("Unknown").to_owned()))
 }
 
 const USAGE_COLORS: [egui::Color32; 6] = [
@@ -451,7 +468,9 @@ pub(super) fn append_observed_rows(
     }).collect::<Vec<_>>().join(" · ");
     out.push(Row::StorageBar {
         label: view.library, detail: description,
-        segments: volume_segments(usage.observed, entry.mount_summary.total_bytes),
+        segments: if observed_capacity(entry).is_some() {
+            volume_segments(usage.observed, entry.mount_summary.total_bytes)
+        } else { Vec::new() },
     });
 
     let key = sort_id(path).with(("root-order", selected.volume().map(|k| &k.mount)));
@@ -481,7 +500,7 @@ pub(super) fn append_observed_rows(
         };
         out.push(Row::Button {
             key: target.row_key(), icon: icons::DRIVES,
-            label: format!("{} · {}", game.name, ui::bytes(game.bytes)),
+            label: format!("{} · {}", game.name, storage_top_apps::recorded_bytes_label(game.bytes)),
             danger: false, checked: false,
             act: copy_row(&target),
         });
@@ -735,6 +754,38 @@ fn draw(
     draw_detail(ui, focus, clip, origin, s, text, active, requested_root, view, None, None, None, None, None)
 }
 
+// One viewer-local paint stamp: only layout continuity, never ownership or
+// evidence that a volume is usable. Do not carry it across receipt or view gaps.
+#[derive(Clone, Copy)]
+struct StorageDetailPaint {
+    frame: u64,
+    scope: Id,
+    recovery: bool,
+    clip: Rect,
+    scale: f32,
+    text: f32,
+    resumed: bool,
+    reflowed: bool,
+}
+
+fn storage_detail_paint(
+    ctx: &egui::Context, scope: Id, recovery: bool, clip: Rect, scale: f32, text: f32,
+) -> (bool, bool) {
+    let frame = ctx.cumulative_frame_nr();
+    let id = Id::unique(("storage-details-paint", ctx.viewport_id()));
+    ctx.data_mut(|data| {
+        let previous = data.get_temp::<StorageDetailPaint>(id)
+            .filter(|p| p.scope == scope && frame.saturating_sub(p.frame) <= 1);
+        let resumed = !recovery && previous.is_some_and(|p|
+            p.recovery || (p.frame == frame && p.resumed));
+        let reflowed = !recovery && previous.is_some_and(|p| !p.recovery &&
+            (p.clip != clip || p.scale != scale || p.text != text
+                || (p.frame == frame && p.reflowed)));
+        data.insert_temp(id, StorageDetailPaint { frame, scope, recovery, clip, scale, text, resumed, reflowed });
+        (resumed, reflowed)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_detail(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32, text: f32,
@@ -750,9 +801,21 @@ fn draw_detail(
     let span = clip.x_range();
     let painter = ui.painter().with_clip_rect(clip);
     let active = active && ui.is_enabled();
+    let (resumed, reflowed) = if active {
+        receipt_scope.map_or((false, false), |scope|
+            storage_detail_paint(ui.ctx(), scope, view.is_none(), clip, s, text))
+    } else { (false, false) };
     let mut passive = Focus::default();
     let focus = if active { focus } else { &mut passive };
-    let hit_clip = if active { clip } else { Rect::NOTHING };
+    if resumed {
+        // Recovery pinned Back while retaining a valid scroll offset for its
+        // hint. On the first normal paint, register Back at its real content
+        // position and make the host reveal it, without reusing old A/touch.
+        focus.take_press();
+        focus.redirect_direction(back_id());
+    }
+    let input_active = active && !resumed;
+    let hit_clip = if input_active { clip } else { Rect::NOTHING };
     // Row measurements live in content coordinates. Project a completed row
     // only once: summing heights from an already scrolled origin can round a
     // different final edge than the one the scroller measured.
@@ -767,8 +830,8 @@ fn draw_detail(
     let crumb_layout = layout(t!("Storage"), "", Some(icons::CARET_LEFT));
     let crumb_height = crumb_layout.height(52.0, s);
     if view.is_none() {
-        // Recover from a stale offset by painting at the visible pane, but
-        // report content height from the incoming origin so the host can clamp.
+        // Keep the safe Back action anchored while the disabled details are
+        // replaced. The recovery text still needs to respond to host scrolling.
         if active {
             ui.ctx().data_mut(|d| {
                 d.remove::<(u64, DetailOrder)>(scope(sort_id(requested_root)).with("order"));
@@ -815,7 +878,7 @@ fn draw_detail(
     }
     let crumb = row(y, crumb_height);
     let painted_crumb = project(crumb);
-    let whole = active && clip.contains_rect(painted_crumb);
+    let whole = input_active && clip.contains_rect(painted_crumb);
     let back = crumb_layout.action(ui, focus, &painter, back_id(), painted_crumb,
         if whole { hit_clip } else { Rect::NOTHING }, s) && whole;
     y = crumb.bottom();
@@ -867,7 +930,7 @@ fn draw_detail(
                 y = rect.bottom();
                 let rect = project(rect);
                 if item.enabled {
-                    let complete = active && clip.contains_rect(rect);
+                    let complete = input_active && clip.contains_rect(rect);
                     let activated = field.action(ui, focus, &painter, item.action.detail_id(selected),
                         rect, if complete { clip } else { Rect::NOTHING }, s);
                     if complete && activated && !back && media_action.is_none() {
@@ -883,7 +946,7 @@ fn draw_detail(
             let rect = row(y, field.height(52.0, s));
             y = rect.bottom();
             let rect = project(rect);
-            let complete = active && clip.contains_rect(rect);
+            let complete = input_active && clip.contains_rect(rect);
             let activated = field.action(ui, focus, &painter, copy.row_id().with("review"),
                 rect, if complete { clip } else { Rect::NOTHING }, s);
             manage = complete && activated && !back;
@@ -915,7 +978,7 @@ fn draw_detail(
             };
             info(&count_field, project(count_rect));
             let painted_order = project(order_rect);
-            let whole = active && clip.contains_rect(painted_order);
+            let whole = input_active && clip.contains_rect(painted_order);
             let activated = order_field.action(ui, focus, &painter, sort, painted_order,
                 if whole { hit_clip } else { Rect::NOTHING }, s);
             if whole && !back && activated {
@@ -947,7 +1010,7 @@ fn draw_detail(
         }
         for source_index in ordered_games(&view.games, order) {
             let game = &view.games[source_index];
-            let field = layout(&game.name, &ui::bytes(game.bytes), None);
+            let field = layout(&game.name, &storage_top_apps::recorded_bytes_label(game.bytes), None);
             let rect = row(y, field.height(58.0, s));
             y = rect.bottom();
             let rect = project(rect);
@@ -962,6 +1025,14 @@ fn draw_detail(
             info(&field, rect);
         }
 
+    }
+    // Resize or text scale can move the same controller focus out of view
+    // without generating a direction edge. Reuse the host's truthful extent
+    // and reveal once; ordinary wheel scrolling does not mark a layout change.
+    if reflowed && !focus.by_pointer && ui.input(|i| i.smooth_scroll_delta.y == 0.0)
+        && focus.focused().is_some_and(|(rect, place)| place == Place::Page && !clip.contains_rect(rect))
+    {
+        focus.moved = true;
     }
     BodyResult { next_y: origin + y, back, manage, media: media_action }
 }
@@ -1369,6 +1440,38 @@ mod tests {
     }
 
     #[test]
+    fn w45_capacity_caption_does_not_show_contradictory_total_or_borrow_other_root() {
+        let root = PathBuf::from("/fixture/a/Steam");
+        let mut entry = StorageEntry {
+            path: root.clone(), free_bytes: Some(80), summary: Default::default(),
+            breakdown: local::storage_breakdown::LibraryStorageBreakdown {
+                library: root.clone(), games_bytes: 10, free_space_bytes: Some(80),
+                ..Default::default()
+            },
+            per_game: Default::default(), cached_copies: vec![], orphaned: Default::default(),
+            mount_summary: Default::default(), verified_removable_mount: None,
+        };
+        assert_eq!(observed_capacity(&entry), Some((80, None)));
+        assert_eq!(volume_capacity_caption(&entry), Some(t!("{free} free", free = ui::bytes(80)).to_string()));
+        entry.mount_summary.total_bytes = 79;
+        assert!(volume_capacity_caption(&entry).is_none());
+        assert_eq!(volume_caption("Steam", &entry), format!("Steam · {}", t!("Unknown")));
+        let observed = VolumeUsage::from_entry(&entry, 0);
+        assert_eq!(observed.observed[0], Some(10)); // independent measured item survives
+        assert_eq!((observed.observed[4], observed.observed[5]), (None, None));
+        entry.mount_summary.total_bytes = 80;
+        assert_eq!(observed_capacity(&entry), Some((80, Some(80))));
+        entry.breakdown.library = PathBuf::from("/fixture/b/Steam");
+        assert!(volume_capacity_caption(&entry).is_none());
+        assert_eq!(volume_caption("Steam", &entry), format!("Steam · {}", t!("Drive unavailable")));
+        entry.breakdown.library = root;
+        entry.breakdown.free_space_bytes = Some(0);
+        entry.free_bytes = Some(0);
+        assert_eq!(observed_capacity(&entry), Some((0, Some(80))));
+        assert!(volume_capacity_caption(&entry).unwrap().contains(&ui::bytes(0)));
+    }
+
+    #[test]
     fn w13_segments_respect_actual_denominator_and_do_not_guess_unknown_space() {
         let v = [Some(10), Some(4), None, Some(1), None, Some(20)];
         let segments = volume_segments(v, 100);
@@ -1609,6 +1712,188 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w43_storage_recovery_scrolls_guidance_without_moving_back() {
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(950.0, 720.0));
+        let old = w37_observed_entry("/fixture/internal", 900, 17);
+        let fresh = w37_observed_entry("/fixture/card", 0, 23);
+        let receipt = Instant::now();
+        let selected = ReadOnlyLibrarySelection::from_visible_row(receipt, &fresh.path);
+        let old_focus = sort_id(&old.path);
+        let mut failed = fresh.clone();
+        failed.breakdown.free_space_bytes = None;
+        let failed = [old.clone(), failed];
+        let ready = [old, fresh];
+        let (model, usage) = observed_detail(&selected, VolumeSnapshot::Ready {
+            receipt, entries: &ready,
+        }, |_| String::new()).expect("a successful exact receipt shows only the selected drive");
+        assert_eq!(model.games.iter().map(|g| g.app_id).collect::<Vec<_>>(), [23]);
+        assert_eq!(usage.observed[5], Some(0));
+        for (s, text) in [(1.0, 1.0), (1.25, 1.25), (1.42, 1.5), (1.5, 1.5)] {
+            let pane = Rect::from_min_size(pos2(180.0, 18.0), egui::vec2(300.0 * s, 123.0 * s));
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            focus.current = Some(old_focus);
+            let mut draw_recovery = |offset: f32, press: bool, scanning: bool| {
+                let mut measurement = (0.0, Rect::NOTHING);
+                let origin = pane.top() - offset;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, press);
+                    let snapshot = if scanning { VolumeSnapshot::Scanning }
+                        else { VolumeSnapshot::Ready { receipt, entries: &failed } };
+                    let result = draw_observed(ui, &mut focus, pane, origin, s, text, true,
+                        &selected, snapshot, None, false, &[],
+                        |_| panic!("failed or in-flight readout must withhold cached data"));
+                    assert!(!result.back && !result.manage && result.media.is_none());
+                    assert_eq!(focus.current, Some(back_id()));
+                    measurement = (result.next_y - origin,
+                        focus.focused().expect("pinned Back").0);
+                });
+                out.textures_delta.clear();
+                (measurement, out.shapes)
+            };
+            let ((extent, back), top) = draw_recovery(0.0, true, false);
+            let limit = extent - pane.height();
+            assert!(limit > 0.0);
+            assert!(pane.contains_rect(back));
+            let ((_, after_back), bottom) = draw_recovery(limit, false, false);
+            assert_eq!(back, after_back);
+            let carries_hint = |shape: &egui::epaint::ClippedShape, require_visible: bool| {
+                let egui::Shape::Text(t) = &shape.shape else { return false; };
+                t.galley.job.text == t!("Refresh storage info")
+                    && (!require_visible || shape.clip_rect.expand(0.5)
+                        .contains_rect(t.galley.rect.translate(t.pos.to_vec2())))
+            };
+            assert!(!top.iter().any(|shape| carries_hint(shape, true)));
+            assert!(bottom.iter().any(|shape| carries_hint(shape, true)));
+            let (_, scanning) = draw_recovery(limit, false, true);
+            assert!(!scanning.iter().any(|shape| carries_hint(shape, false)));
+        }
+    }
+
+    #[test]
+    fn w44_recovered_back_uses_normal_content_coordinates_without_replaying_confirm() {
+        use crate::bigpicture::focus::Scroller;
+
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(950.0, 720.0));
+        let fixture = w37_observed_entry("/fixture/card", 0, 23);
+        let entries = [fixture];
+        let receipt = Instant::now();
+        let selected = ReadOnlyLibrarySelection::from_visible_row(receipt, &entries[0].path);
+        for (s, text) in [(1.0, 1.0), (1.25, 1.25), (1.42, 1.5), (1.5, 1.5)] {
+            let pane = Rect::from_min_size(pos2(180.0, 18.0), egui::vec2(300.0 * s, 123.0 * s));
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            focus.current = Some(sort_id(selected.root()));
+            let mut sample = |ready, position, press| {
+                let origin = pane.top() - position;
+                let mut result = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, press);
+                    let snapshot = if ready { VolumeSnapshot::Ready { receipt, entries: &entries } }
+                        else { VolumeSnapshot::Unavailable };
+                    let body = draw_observed(ui, &mut focus, pane, origin, s, text, true,
+                        &selected, snapshot, None, false, &[], |_| "0 B".into());
+                    assert_eq!(focus.current, Some(back_id()));
+                    assert!(!body.manage && body.media.is_none());
+                    result = Some((focus.focused().expect("real Back bounds").0,
+                        focus.moved, body.next_y - origin, body.back));
+                });
+                out.textures_delta.clear();
+                result.expect("frame rendered")
+            };
+            let (pinned, _, recovery_extent, back) = sample(false, 0.0, true);
+            assert!(pane.contains_rect(pinned));
+            assert!(!back, "stale previous-row confirm only redirects");
+            let old_scroll = recovery_extent - pane.height();
+            assert!(old_scroll > 0.0);
+            assert_eq!(sample(false, old_scroll, false).0, pinned);
+            let (normal, moved, extent, back) = sample(true, old_scroll, true);
+            assert!(!back && moved, "first ready paint requests a reveal, not an action");
+            assert!((normal.top() + old_scroll - pinned.top()).abs() < 0.01);
+            assert!(!pane.contains_rect(normal), "fixture retains the real recovery offset");
+            let mut scroll = Scroller::default();
+            scroll.target = old_scroll;
+            let origin = pane.top() - old_scroll;
+            scroll.reveal(normal.top() - origin, normal.bottom() - origin, pane.height(), 16.0 * s);
+            scroll.clamp(extent, pane.height());
+            assert_eq!(scroll.target, 0.0);
+            let (visible, _, _, back) = sample(true, scroll.target, false);
+            assert!(pane.contains_rect(visible) && !back);
+            assert!(sample(true, scroll.target, true).3, "fresh confirm reaches restored Back");
+        }
+    }
+
+    #[test]
+    fn w44_reflow_reveals_same_bottom_action_and_keeps_full_capacity_value() {
+        use crate::bigpicture::focus::Scroller;
+
+        let root = Path::new("/run/media/fixture/LongSyntheticDeviceLabel/SteamLibrary");
+        let selected = ReadOnlyLibrarySelection::from_visible_row(Instant::now(), root);
+        let view = DetailView {
+            library: format!("{}/{}", root.display(), "LongUnbrokenPathComponent".repeat(5)),
+            summary: format!("{} · 999.5 GiB", "Verified synthetic capacity ".repeat(5)),
+            games: vec![],
+        };
+        let media = [StorageMediaRow { action: StorageMediaAction::Screenshots,
+            measured: Some((1000, 1_610_612_736)), enabled: true, reason: "" }];
+        let media_id = media[0].action.detail_id(&selected);
+        let capacity = media[0].value();
+        let scope = Some(selected.row_id());
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(950.0, 720.0));
+        let pane = Rect::from_min_size(pos2(180.0, 18.0), egui::vec2(300.0, 250.0));
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        focus.current = Some(media_id);
+        let mut sample = |text, position, press| {
+            let origin = pane.top() - position;
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, press);
+                let body = draw_detail(ui, &mut focus, pane, origin, 1.0, text, true, root,
+                    Some(&view), None, None, None, Some((&selected, &media)), scope);
+                assert_eq!(focus.current, Some(media_id));
+                assert!(!body.back && !body.manage);
+                result = Some((focus.focused().expect("same media action").0,
+                    focus.moved, body.next_y - origin, body.media));
+            });
+            out.textures_delta.clear();
+            (result.expect("frame rendered"), out.shapes)
+        };
+        let ((initial, _, _, _), shapes) = sample(1.0, 0.0, false);
+        let label = shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text.contains(&view.library) => Some(text),
+            _ => None,
+        }).expect("full long path is painted");
+        assert!(!label.galley.elided);
+        let old_scroll = (initial.bottom() - pane.bottom() + 4.0).max(0.0);
+        assert!(pane.contains_rect(sample(1.0, old_scroll, false).0.0));
+        let ((changed, moved, extent, opened), _) = sample(1.5, old_scroll, false);
+        assert!(moved && !pane.contains_rect(changed));
+        assert_eq!(opened, None);
+        let mut scroll = Scroller::default();
+        scroll.target = old_scroll;
+        let origin = pane.top() - old_scroll;
+        scroll.reveal(changed.top() - origin, changed.bottom() - origin, pane.height(), 16.0);
+        scroll.clamp(extent, pane.height());
+        let ((visible, _, _, opened), shapes) = sample(1.5, scroll.target, true);
+        assert!(pane.contains_rect(visible));
+        assert_eq!(opened, Some(StorageMediaAction::Screenshots));
+        let (label, text_clip) = shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == capacity => Some((text, shape.clip_rect)),
+            _ => None,
+        }).expect("full formatted capacity is painted");
+        assert!(!label.galley.elided);
+        assert!(text_clip.expand(0.5).contains_rect(label.galley.rect.translate(label.pos.to_vec2())));
+        assert!(!sample(1.5, 0.0, false).0.1, "unchanged layout does not fight manual scroll");
     }
 
     #[test]

@@ -521,11 +521,16 @@ fn reviewed_transfer_metrics(
 ) -> TransferMetrics {
     // Only the reviewed worker owns these amounts and rate windows. Name the
     // axis explicitly: a measured disk denominator is not a wire denominator.
-    let disk_only = sample.network.done == 0 && sample.network.total.is_none()
-        && sample.disk.total.is_some();
-    let (axis, amount) = if sample.network.total.is_some()
-        || (sample.disk.total.is_none() && sample.network.done > 0)
-    { (t!("Network"), sample.network) } else { (t!("Disk"), sample.disk) };
+    // An unknown wire denominator is not permission to substitute the
+    // known disk percentage. In particular the admitted sample may be
+    // Downloading with actual wire work before its final size is measured.
+    let wire_axis = sample.network.total.is_some() || sample.network.done > 0
+        || sample.phase == TransferActivity::Downloading;
+    let (axis, amount) = if wire_axis {
+        (t!("Network"), sample.network)
+    } else {
+        (t!("Disk"), sample.disk)
+    };
     let total = amount.total.filter(|&total| total > 0 && amount.done <= total);
     let fraction = total.map_or(0.0, |total| (amount.done as f64 / total as f64) as f32);
     let bytes_line = match total {
@@ -544,7 +549,6 @@ fn reviewed_transfer_metrics(
         None => String::new(),
     };
     let net = if state == QueueVisualState::Active && sample.phase == TransferActivity::Downloading
-        && !disk_only
     { sample.network_bps } else { 0 };
     let disk = if matches!(state, QueueVisualState::Active | QueueVisualState::OfflineRetry)
         && !matches!(sample.phase, TransferActivity::Paused(_) | TransferActivity::Failed | TransferActivity::Queued)
@@ -558,9 +562,21 @@ fn render_transfer_metrics(
     done: u64, total: u64, net: u64, disk: u64, eta: Option<u64>, state: QueueVisualState,
 ) -> TransferMetrics {
     let fraction = if total == 0 { 0.0 } else { (done as f32 / total as f32).clamp(0.0, 1.0) };
-    let percent = (fraction * 100.0).round().clamp(0.0, 100.0) as u8;
     let bytes_line = if total > 0 {
-        format!("{percent}%  ·  {} / {}", ui::bytes(done), ui::bytes(total))
+        let done_text = ui::bytes(done);
+        let total_text = ui::bytes(total);
+        // Byte equality is not a success event. These values are also used by
+        // failed history; never round an incomplete transfer to 100%.
+        if done == total {
+            format!("{done_text} / {total_text}")
+        } else {
+            let percent = u128::from(done) * 100 / u128::from(total);
+            if done_text == total_text {
+                format!("{percent}%  ·  {done} / {total} {}", t!("B"))
+            } else {
+                format!("{percent}%  ·  {done_text} / {total_text}")
+            }
+        }
     } else if done > 0 {
         ui::bytes(done)
     } else {
@@ -752,6 +768,18 @@ fn review_activity(observed: Option<TransferReadback>) -> &'static str {
         Some(Waiting) => t!("Waiting for content servers…"),
         _ => "",
     }
+}
+
+// Do not keep the review's moving sheen alive after the same worker loses
+// its rate window (Waiting), pauses, or is publishing/retired. The bar helper
+// already scopes visibility and reduced-motion preferences.
+fn review_progress_animates(state: QueueVisualState, sample: Option<TransferReadback>) -> bool {
+    state == QueueVisualState::Active && sample.is_some_and(|s| match s.phase {
+        TransferActivity::Downloading => s.network_bps > 0 || s.disk_bps > 0,
+        TransferActivity::Checking | TransferActivity::DiskWrite | TransferActivity::DiskReuse =>
+            s.disk_bps > 0,
+        _ => false,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1003,7 +1031,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
         if let (Some(bar), Some(metrics)) = (layout.bar, current_metrics.as_ref()) {
             if metrics.known_total {
                 let steam_t = super::super::steam_skin_modals::steam_surface_theme(&f.t);
-                paint::bar(ui, &steam_t, bar, metrics.fraction, state == QueueVisualState::Active);
+                paint::bar(ui, &steam_t, bar, metrics.fraction, review_progress_animates(state, observed));
             }
             if !metrics.bytes_line.is_empty() {
                 paint::line(&p, layout.bytes_pos, egui::Align2::LEFT_TOP, &metrics.bytes_line, w::font(14.5 * s), dim_color, layout.bytes_w);
@@ -1095,7 +1123,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
     }
     if let (Some(bar), Some(metrics)) = (layout.bar, current_metrics.as_ref()) {
         if metrics.known_total {
-            paint::bar(ui, &f.t, bar, metrics.fraction, state == QueueVisualState::Active);
+            paint::bar(ui, &f.t, bar, metrics.fraction, review_progress_animates(state, observed));
         }
         if !metrics.bytes_line.is_empty() {
             paint::line(
@@ -1422,10 +1450,98 @@ mod tests {
         assert!(settling.bytes_line.starts_with(t!("Network")) && !settling.bytes_line.contains('%'));
         raw.downloaded = 0;
         raw.download_total = 0;
-        let disk_only = reviewed_transfer_metrics(status(&raw, true, None),
+        // An actual local reuse witness is what retires the old wire rate in
+        // the producer; unknown wire size by itself is not disk reuse.
+        raw.reused = 20;
+        let disk_sample = status(&raw, true, None);
+        assert_eq!(disk_sample.phase, TransferActivity::DiskReuse);
+        let disk_only = reviewed_transfer_metrics(disk_sample,
             QueueVisualState::Active, Some("retired-wire"));
         assert!(disk_only.bytes_line.starts_with(t!("Disk")) && disk_only.bytes_line.contains("20%"));
         assert!(!disk_only.rate_eta_line.contains("retired-wire"));
+    }
+
+    #[test]
+    fn w44_unknown_wire_size_never_borrows_known_disk_percentage_or_eta() {
+        let mut raw = DownloadStatus {
+            app_id: 42, phase: Phase::Downloading, download_total: 0, downloaded: 9,
+            disk_done: 20, disk_total: 100, speed: 60, disk_speed: 5, reused: 56,
+            ..Default::default()
+        };
+        let sample = |raw: &DownloadStatus| client::download::transfer_readback(raw, true, None);
+        let first = sample(&raw);
+        assert_eq!((first.phase, first.network.total, first.disk.total, first.eta_seconds),
+            (TransferActivity::Downloading, None, Some(100), None));
+        let metrics = reviewed_transfer_metrics(first, QueueVisualState::Active, Some("wire-live"));
+        assert_eq!(metrics.bytes_line, format!("{} {}", t!("Network"), ui::bytes(9)));
+        assert!(!metrics.known_total && metrics.fraction == 0.0);
+        assert!(metrics.rate_eta_line.contains("wire-live"));
+        assert!(!metrics.rate_eta_line.contains(&t!("{time} left", time = ui::playtime(1))));
+        let paused = client::download::transfer_readback(&raw, true, Some(TransferPause::Storage));
+        let paused_metrics = reviewed_transfer_metrics(paused, QueueVisualState::Paused, Some("wire-old"));
+        assert_eq!(paused_metrics.bytes_line, metrics.bytes_line);
+        assert!(paused_metrics.rate_eta_line.is_empty());
+        raw.download_total = 69;
+        raw.speed = 1;
+        assert_eq!(sample(&raw).eta_seconds, Some(60));
+        let known = reviewed_transfer_metrics(sample(&raw), QueueVisualState::Active, Some("wire-slow"));
+        assert!(known.known_total && known.rate_eta_line.contains("wire-slow"));
+        assert!(known.rate_eta_line.contains(&t!("{time} left", time = ui::playtime(1))));
+        raw.speed = 0;
+        let stalled = sample(&raw);
+        assert_eq!((stalled.phase, stalled.eta_seconds), (TransferActivity::DiskWrite, None));
+        let metrics = reviewed_transfer_metrics(stalled, QueueVisualState::Active, Some("wire-old"));
+        assert!(!metrics.rate_eta_line.contains("wire-old"));
+        assert!(!metrics.rate_eta_line.contains(&t!("{time} left", time = ui::playtime(1))));
+        // A zero-received wire sample without reuse may still have a real rate.
+        raw.downloaded = 0;
+        raw.download_total = 0;
+        raw.reused = 0;
+        raw.speed = 300;
+        let beginning = sample(&raw);
+        assert_eq!(beginning.phase, TransferActivity::Downloading);
+        let metrics = reviewed_transfer_metrics(beginning, QueueVisualState::Active, Some("wire-new"));
+        assert!(!metrics.known_total && metrics.bytes_line.is_empty());
+        assert!(metrics.rate_eta_line.contains("wire-new"));
+    }
+
+    #[test]
+    fn w44_review_shine_retires_when_waiting_paused_finishing_or_replaced() {
+        let mut raw = DownloadStatus { app_id: 42, phase: Phase::Downloading,
+            downloaded: 9, download_total: 100, speed: 10, disk_done: 4, disk_total: 100,
+            disk_speed: 2, ..Default::default() };
+        let sample = |raw: &DownloadStatus| client::download::transfer_readback(raw, true, None);
+        assert!(review_progress_animates(QueueVisualState::Active, Some(sample(&raw))));
+        let paused = client::download::transfer_readback(&raw, true, Some(TransferPause::Storage));
+        assert!(!review_progress_animates(QueueVisualState::Paused, Some(paused)));
+        assert!(!review_progress_animates(QueueVisualState::Active, Some(paused)));
+        raw.speed = 0;
+        assert!(review_progress_animates(QueueVisualState::Active, Some(sample(&raw))));
+        raw.disk_speed = 0;
+        let waiting = sample(&raw);
+        assert_eq!(waiting.phase, TransferActivity::Waiting);
+        assert!(!review_progress_animates(QueueVisualState::Active, Some(waiting)));
+        raw.phase = Phase::Finishing;
+        raw.disk_speed = 9;
+        assert!(!review_progress_animates(QueueVisualState::Active, Some(sample(&raw))));
+        assert!(active_target(42, Some((42, 12)), Some(&raw)).is_none());
+        assert!(!review_progress_animates(QueueVisualState::Active, None));
+    }
+
+    #[test]
+    fn w44_failed_history_reports_exact_bytes_not_early_completion() {
+        let mut raw = DownloadStatus { app_id: 42, phase: Phase::Failed,
+            downloaded: 1_049_999, download_total: 1_050_000,
+            error: Some("fixture producer failed".into()), ..Default::default() };
+        let metrics = transfer_metrics(&raw, false, QueueVisualState::Error);
+        assert!(metrics.bytes_line.starts_with("99%"));
+        assert!(!failed_detail(&raw).contains("100%"));
+        assert!(metrics.rate_eta_line.is_empty());
+        raw.downloaded = raw.download_total;
+        let full_bytes = transfer_metrics(&raw, false, QueueVisualState::Error);
+        assert!(!full_bytes.bytes_line.contains('%'));
+        assert!(failed_detail(&raw).ends_with(&full_bytes.bytes_line));
+        assert_eq!(outcome(&raw), Outcome::Failed);
     }
 
     #[test]

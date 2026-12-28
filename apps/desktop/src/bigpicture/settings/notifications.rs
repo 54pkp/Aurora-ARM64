@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "notification_provider.rs"]
+mod notification_provider;
+
 pub(super) const NOTIF_RULES_FILENAME: &str = "notif_rules.json";
 
 // One notification settings view is active on the UI thread. Reset this
@@ -559,6 +562,97 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
 }
 
 
+/// The same six provider-backed event triplets in their displayed matrix order.
+pub(super) const NOTIFICATION_PAIR_KEYS: [[&str; 3]; 6] = [
+    ["notif-achievements", "notif-achievements-sound", "notif-achievements-ingame"],
+    ["notif-downloads", "notif-downloads-sound", "notif-downloads-ingame"],
+    ["notif-screenshot", "notif-screenshot-sound", "notif-screenshot-ingame"],
+    ["notif-friend-ingame", "notif-friend-ingame-sound", "notif-friend-ingame-while-playing"],
+    ["notif-friend-online", "notif-friend-online-sound", "notif-friend-online-ingame"],
+    ["notif-chat-message-toast", "notif-chat-message-sound", "notif-chat-message-ingame"],
+];
+
+fn event_matrix_title(index: usize) -> &'static str {
+    match index {
+        0 => t!("Achievement unlocked"),
+        1 => t!("Download complete"),
+        2 => t!("Screenshot saved"),
+        3 => t!("Friend starts a game"),
+        4 => t!("Friend online"),
+        5 => t!("Direct chat message"),
+        _ => unreachable!("validated event matrix index"),
+    }
+}
+
+pub(super) struct NotificationMatrixCell {
+    pub(super) key: String,
+    pub(super) label: String,
+    pub(super) note: String,
+    pub(super) on: bool,
+    pub(super) enabled: bool,
+    pub(super) act: Act,
+}
+
+pub(super) enum NotificationLayoutRow {
+    Ordinary(Row),
+    Heading { label: String, columns: bool },
+    Pair { label: &'static str, popup: NotificationMatrixCell, sound: NotificationMatrixCell },
+}
+
+fn matrix_cell(row: Row) -> NotificationMatrixCell {
+    let Row::Toggle { key, label, note, on, enabled, act } = row
+        else { unreachable!("validated event matrix cell"); };
+    NotificationMatrixCell { key, label, note, on, enabled, act }
+}
+
+/// Convert only the complete, exact known provider row block. This is a move
+/// of the original one-shot actions and their actual readback/availability,
+/// not a copy or a new notification backend. Unrecognized or unsupported
+/// shapes retain every original row (including Info) in their original order.
+pub(super) fn notification_matrix_layout(rows: Vec<Row>, paired: bool) -> (Vec<NotificationLayoutRow>, bool) {
+    use NotificationLayoutRow::*;
+    let start = rows.iter().position(|row| matches!(row,
+        Row::Toggle { key, .. } if key == NOTIFICATION_PAIR_KEYS[0][0]))
+        .and_then(|i| i.checked_sub(1));
+    // Original source order client achievement/download/screenshot,
+    // friends direct chat/online/game-start. Display pairs in official
+    // friend game-start/online/direct order, retain supported local extensions.
+    let offsets = [1usize, 4, 7, 17, 14, 11];
+    let valid = paired && start.is_some_and(|start| {
+        rows.get(start..start + 20).is_some_and(|block| {
+            matches!(&block[0], Row::Info { label, .. } if label == t!("Client notifications"))
+                && matches!(&block[10], Row::Info { label, .. } if label == t!("Friends notifications"))
+                && offsets.iter().enumerate().all(|(event, &offset)| {
+                    NOTIFICATION_PAIR_KEYS[event].iter().enumerate().all(|(channel, key)|
+                        matches!(&block[offset + channel], Row::Toggle { key: actual, .. } if actual.as_str() == *key))
+                })
+        })
+    });
+    if !valid { return (rows.into_iter().map(Ordinary).collect(), false); }
+    let start = start.expect("validated source block");
+    let mut rows: Vec<Option<Row>> = rows.into_iter().map(Some).collect();
+    let mut output: Vec<_> = rows[..start].iter_mut().map(|r| Ordinary(r.take().unwrap())).collect();
+    let mut while_playing = Vec::new();
+    for (event, offset) in offsets.into_iter().enumerate() {
+        if event == 0 || event == 3 {
+            let heading = start + if event == 0 { 0 } else { 10 };
+            let Row::Info { label, .. } = rows[heading].take().unwrap() else { unreachable!() };
+            output.push(Heading { label, columns: true });
+        }
+        let popup = matrix_cell(rows[start + offset].take().unwrap());
+        let sound = matrix_cell(rows[start + offset + 1].take().unwrap());
+        output.push(Pair { label: event_matrix_title(event), popup, sound });
+        // While-playing is a third real condition, not a duplicate popup or
+        // sound column. Keep it as a dedicated group with its original action.
+        while_playing.push(Ordinary(rows[start + offset + 2].take().unwrap()));
+    }
+    output.push(Heading { label: t!("While playing").into(), columns: false });
+    output.extend(while_playing);
+    output.extend(rows[start + 20..].iter_mut().map(|r| Ordinary(r.take().unwrap())));
+    debug_assert!(rows.into_iter().all(|r| r.is_none()));
+    (output, true)
+}
+
 fn persisted_notif_choice<T: Copy + PartialEq + 'static, const N: usize>(
     key: &'static str,
     label: &str,
@@ -625,8 +719,67 @@ fn persisted_notif_rows(
     ]
 }
 
-pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags,
-    download_scanout_unreachable: bool) -> Vec<Row> {
+/// Settings and Quick Access share these live flags. Each Settings action
+/// must apply the value its row offered, never invert a newer readback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SharedNoticeFlag { Quiet, ChatPopup, ChatPrivacy, SteamPopup }
+
+impl SharedNoticeFlag {
+    fn value_mut(self, flags: &mut AppFlags) -> &mut bool {
+        match self {
+            Self::Quiet => &mut flags.do_not_disturb,
+            Self::ChatPopup => &mut flags.toast_messages,
+            Self::ChatPrivacy => &mut flags.hide_chat_previews,
+            Self::SteamPopup => &mut flags.toast_notifications,
+        }
+    }
+
+    fn apply(self, flags: &mut AppFlags, expected: bool, privacy_locked: bool) -> bool {
+        if self == Self::ChatPrivacy && privacy_locked { return false; }
+        let actual = self.value_mut(flags);
+        if *actual != expected { return false; }
+        *actual = !expected;
+        true
+    }
+}
+
+fn shared_notice_action(field: SharedNoticeFlag, expected: bool) -> Act {
+    act(move |_, f, ctx| {
+        // Match Quick Access: a saved/protected independent privacy policy
+        // cannot be bypassed by a stale shared-preference action.
+        let locked = field == SharedNoticeFlag::ChatPrivacy
+            && notif_rules::live_policy().hide_chat_previews;
+        let shared = f.app.shared_flags();
+        match shared.lock() {
+            Ok(mut current) => { field.apply(&mut current, expected, locked); }
+            Err(_) => f.actions.push(Action::Toast(t!("Could not save notification settings. The change was not applied.").into())),
+        }
+        // A competing surface may already have applied the intended value.
+        // Do not replay or undo it; the next row projects actual shared state.
+        ctx.request_repaint();
+    })
+}
+
+fn shared_chat_privacy_row(requested: bool, policy_locked: bool, read: NotifRead) -> Row {
+    let note = if policy_locked {
+        read.message().unwrap_or(t!("The saved notification policy also hides previews."))
+    } else {
+        t!("Hide names and messages in pop-ups. Notification history stays visible.")
+    };
+    let action = if policy_locked {
+        // A row painted locked cannot acquire write authority later.
+        act(|_, _, _| {})
+    } else {
+        shared_notice_action(SharedNoticeFlag::ChatPrivacy, requested)
+    };
+    // Preserve the requested shared flag independently, but display effective
+    // privacy (shared OR local policy) just as the live dispatcher does.
+    toggle_enabled("notif-hide-chat", t!("Hide chat previews"), note,
+        requested || policy_locked, !policy_locked, action)
+}
+
+pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
+    flags: AppFlags, download_scanout_unreachable: bool) -> Vec<Row> {
     let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
     let path_changed = NOTIF_VIEW_PATH.with(|prior| {
         let changed = prior.borrow().as_ref() != Some(&path);
@@ -659,7 +812,7 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags,
             t!("Do Not Disturb"),
             t!("The shared Quick Access setting can mute routine pop-ups independently of the schedule."),
             flags.do_not_disturb,
-            flag(|x| &mut x.do_not_disturb),
+            shared_notice_action(SharedNoticeFlag::Quiet, flags.do_not_disturb),
         ),
         corner,
         toggle(
@@ -667,21 +820,15 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags,
             t!("Allow chat pop-ups"),
             t!("Shared chat setting; direct chat also has an event preference below."),
             flags.toast_messages,
-            flag(|x| &mut x.toast_messages),
+            shared_notice_action(SharedNoticeFlag::ChatPopup, flags.toast_messages),
         ),
-        toggle(
-            "notif-hide-chat",
-            t!("Hide chat previews"),
-            t!("Hide names and messages in pop-ups. Notification history stays visible."),
-            flags.hide_chat_previews,
-            flag(|x| &mut x.hide_chat_previews),
-        ),
+        shared_chat_privacy_row(flags.hide_chat_previews, policy.hide_chat_previews, read),
         toggle(
             "notif-steam",
             t!("Steam notifications"),
             t!("Master setting for Steam, achievement and download pop-ups."),
             flags.toast_notifications,
-            flag(|x| &mut x.toast_notifications),
+            shared_notice_action(SharedNoticeFlag::SteamPopup, flags.toast_notifications),
         ),
     ];
     let download_playing_reason = download_playing_popup_reason(policy, flags.do_not_disturb,
@@ -697,12 +844,7 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags,
         checked: false,
         act: act(|bp, f, _| bp.open(Page::Notifications, f.now)),
     });
-    // These channels require account/provider read and write support. Do not
-    // manufacture local checkboxes whose value does not affect delivery.
-    rows.push(Row::Info {
-        label: t!("Account notification preferences").into(),
-        value: t!("Email, mobile and push notification preferences cannot be edited here.").into(),
-    });
+    notification_provider::append(&mut rows, bp, f, ctx);
     // The forced privacy fallback must not be attributed to a saved choice.
     // Diagnostic rows remain non-selectable, preserving cell indices.
     if read == NotifRead::Saved && policy.hide_chat_previews {
@@ -1226,6 +1368,122 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
 #[cfg(test)]
 mod notif_persist_tests {
     use super::*;
+
+    #[test]
+    fn w46_notification_matrix_moves_every_real_cell_once_without_rewriting_policy() {
+        fn cells(rows: &[Row]) -> std::collections::BTreeMap<String, (bool, bool, String)> {
+            rows.iter().filter_map(|row| match row {
+                Row::Toggle {key, on, enabled, note, ..} => Some((key.clone(), (*on,*enabled,note.clone()))),
+                _ => None,
+            }).collect()
+        }
+        for muted in [false,true] {
+            let mut policy = notif_rules::NotificationPolicy::default();
+            policy.play_popup_sounds = !muted;
+            assert!(policy.toggle_cell(EventCategory::FriendOnline, Channel::Popup));
+            let original = local_notification_event_rows(&policy);
+            let expected = cells(&original);
+            assert_eq!(expected.len(),18);
+            let (projected, paired) = notification_matrix_layout(original,true);
+            assert!(paired);
+            let mut found = std::collections::BTreeMap::new();
+            let mut pairs = Vec::new();
+            let mut conditions = Vec::new();
+            let mut headings = Vec::new();
+            for row in projected {
+                match row {
+                    NotificationLayoutRow::Heading {label,columns} => headings.push((label,columns)),
+                    NotificationLayoutRow::Pair { popup, sound, .. } => {
+                        pairs.push([popup.key.clone(),sound.key.clone()]);
+                        for cell in [popup,sound] {
+                            assert!(found.insert(cell.key,(cell.on,cell.enabled,cell.note)).is_none());
+                        }
+                    }
+                    NotificationLayoutRow::Ordinary(Row::Toggle { key,on,enabled,note,.. }) => {
+                        conditions.push(key.clone());
+                        assert!(found.insert(key,(on,enabled,note)).is_none());
+                    }
+                    _ => panic!("no synthetic rows"),
+                }
+            }
+            assert_eq!(found,expected);
+            assert_eq!(headings.iter().map(|x| x.1).collect::<Vec<_>>(),[true,true,false]);
+            for (event,keys) in NOTIFICATION_PAIR_KEYS.iter().enumerate() {
+                assert_eq!(pairs[event],[keys[0].to_owned(),keys[1].to_owned()]);
+                assert_eq!(conditions[event],keys[2]);
+            }
+            let (fallback, paired) = notification_matrix_layout(local_notification_event_rows(&policy),false);
+            assert!(!paired);
+            let old = fallback.into_iter().map(|row| match row {
+                NotificationLayoutRow::Ordinary(row) => row,
+                _ => panic!("narrow layout keeps original rows"),
+            }).collect::<Vec<_>>();
+            assert_eq!(cells(&old),expected);
+        }
+
+        let mut incomplete = local_notification_event_rows(&notif_rules::NotificationPolicy::default());
+        incomplete.remove(2); // missing sound must not mint an independent checkbox
+        let expected = cells(&incomplete);
+        let (fallback, paired) = notification_matrix_layout(incomplete,true);
+        assert!(!paired);
+        let original = fallback.into_iter().map(|row| match row {
+            NotificationLayoutRow::Ordinary(row) => row,
+            _ => panic!("unproven cell"),
+        }).collect::<Vec<_>>();
+        assert_eq!(cells(&original),expected);
+    }
+
+    #[test]
+    fn w45_shared_notification_row_never_reverses_a_newer_live_readback() {
+        use SharedNoticeFlag::*;
+        let controls = [Quiet, ChatPopup, ChatPrivacy, SteamPopup];
+        let values = |f: &AppFlags| [f.do_not_disturb, f.toast_messages,
+            f.hide_chat_previews, f.toast_notifications];
+        for (index, field) in controls.into_iter().enumerate() {
+            let mut flags = AppFlags { overlay_enabled: true, ..Default::default() };
+            assert!(field.apply(&mut flags, false, false));
+            let mut expected = [false; 4];
+            expected[index] = true;
+            assert_eq!(values(&flags), expected);
+            // The same old row or a competing QAM toggle already applied its
+            // intended value. Neither duplicate edge may undo that readback.
+            assert!(!field.apply(&mut flags, false, false));
+            assert_eq!(values(&flags), expected);
+            assert!(flags.overlay_enabled);
+            assert!(field.apply(&mut flags, true, false)); // fresh On row
+            assert_eq!(values(&flags), [false; 4]);
+
+            // An old On row arriving after an independent surface switched Off
+            // is also retired; no opposite write is allowed.
+            assert!(!field.apply(&mut flags, true, false));
+            assert_eq!(values(&flags), [false; 4]);
+        }
+        let mut flags = AppFlags { hide_chat_previews: true, ..Default::default() };
+        assert!(!ChatPrivacy.apply(&mut flags, true, true)); // policy acquired after painting
+        assert!(flags.hide_chat_previews);
+        assert!(Quiet.apply(&mut flags, false, true)); // independent guard still editable
+        assert!(flags.do_not_disturb && flags.hide_chat_previews);
+        assert!(ChatPrivacy.apply(&mut flags, true, false));
+        assert!(!flags.hide_chat_previews);
+    }
+
+    #[test]
+    fn w45_shared_privacy_switch_projects_effective_saved_or_protected_readback() {
+        for requested in [false, true] {
+            for read in [NotifRead::Saved, NotifRead::Corrupt, NotifRead::Unreadable] {
+                let Row::Toggle { key, on, enabled, note, .. } =
+                    shared_chat_privacy_row(requested, true, read) else { panic!("real privacy control"); };
+                assert_eq!(key, "notif-hide-chat");
+                assert!(on && !enabled);
+                assert_eq!(note, read.message().unwrap_or(t!("The saved notification policy also hides previews.")));
+            }
+            let Row::Toggle { key, on, enabled, .. } =
+                shared_chat_privacy_row(requested, false, NotifRead::Saved) else { panic!("real privacy control"); };
+            assert_eq!(key, "notif-hide-chat");
+            assert_eq!(on, requested);
+            assert!(enabled);
+        }
+    }
 
     #[test]
     fn local_matrix_rows_keep_stable_ids_and_sound_is_independent_of_popup() {

@@ -562,8 +562,11 @@ fn capture_one_frame(pipe: &mut impl Read, on_frame: &mut OnFrame, signal: &Sign
     for (sample, pair) in frame.iter_mut().zip(bytes.chunks_exact(2)) {
         *sample = f32::from(i16::from_ne_bytes([pair[0], pair[1]])) / 32768.0;
     }
-    let Some(_callback) = signal.admit_callback() else { return Ok(!signal.stopping()); };
+    // Check the clock before acquiring the final callback permit. If the
+    // stream is retired while checking time, no callback has been admitted.
+    // An already-executing callback remains nonblocking on retirement.
     if expired() { return Err(frame_timeout("capture")); }
+    let Some(_callback) = signal.admit_callback() else { return Ok(!signal.stopping()); };
     on_frame(frame);
     if signal.stopping() { return Ok(false); }
     // The already-admitted callback may have consumed that frame. Do not
@@ -643,12 +646,14 @@ fn playback_one_frame(pipe: &mut impl Write, pull: &mut Pull, signal: &Signal,
     let began_verified = signal.verified.load(Ordering::Acquire);
     frame.fill(0.0);
     let mut pulled = false;
-    if began_verified
-        && let Some(_callback) = signal.admit_callback()
-    {
+    if began_verified && signal.live() {
+        // As for capture, the clock check must precede the final admission;
+        // retirement during that check cannot start an old mixer callback.
         if expired() { return Err(frame_timeout("playback")); }
-        pull(frame);
-        pulled = true;
+        if let Some(_callback) = signal.admit_callback() {
+            pull(frame);
+            pulled = true;
+        }
     }
     if signal.stopping() { return Ok(false); }
     encode(frame, bytes);
@@ -1893,6 +1898,60 @@ mod tests {
         drop(successor);
         assert!(next.admit_callback().is_some());
         assert!(!next.stopping());
+    }
+
+    #[test]
+    fn w46_retirement_during_last_clock_check_cannot_start_old_callback() {
+        let mut bytes = [0; FRAME_BYTES];
+        let mut frame = [0.0; FRAME];
+        for failed in [false, true] {
+            let input = Signal::default();
+            assert!(input.verify());
+            let mut calls = 0;
+            let mut callback: OnFrame = Box::new(|_| panic!("retired capture began"));
+            // A full read: before read, after read, then callback admission.
+            // The last injected clock observation represents concurrent
+            // removal/retirement just before entering the actual callback.
+            let result = capture_one_frame(&mut Cursor::new([0; FRAME_BYTES]), &mut callback,
+                &input, &mut bytes, &mut frame, || {
+                    calls += 1;
+                    if calls == 3 {
+                        if failed { input.fail("fixture route lost".into()); }
+                        else { input.retire(); }
+                    }
+                    false
+                });
+            assert!(!result.unwrap());
+            assert_eq!(calls, 3);
+            assert_eq!(input.pulse.load(Ordering::Relaxed), 0);
+            assert_eq!(input.failure().is_some(), failed);
+            assert!(!input.verify());
+
+            let output = Signal::default();
+            assert!(output.verify());
+            let mut callback: Pull = Box::new(|_| panic!("retired playback began"));
+            let mut sink = Vec::new();
+            assert!(!playback_one_frame(&mut sink, &mut callback, &output,
+                &mut bytes, &mut frame, || {
+                    if failed { output.fail("fixture route lost".into()); }
+                    else { output.retire(); }
+                    false
+                }).unwrap());
+            assert!(sink.is_empty());
+            assert_eq!(output.pulse.load(Ordering::Relaxed), 0);
+            assert_eq!(output.failure().is_some(), failed);
+            assert!(!output.verify());
+
+            // A new pipe remains completely independent of the old stop gate.
+            let fresh = Signal::default();
+            assert!(fresh.verify());
+            let mut callback: Pull = Box::new(|out| out[0] = 0.25);
+            assert!(playback_one_frame(&mut sink, &mut callback, &fresh,
+                &mut bytes, &mut frame, || false).unwrap());
+            assert_eq!(sink.len(), FRAME_BYTES);
+            assert_eq!(&sink[..2], &8192i16.to_ne_bytes());
+            assert_eq!(fresh.pulse.load(Ordering::Relaxed), 1);
+        }
     }
 
     #[test]

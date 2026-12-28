@@ -1030,6 +1030,7 @@ mod prefix_cleanup_receipt_tests {
 pub(super) mod beta_access;
 pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
+pub(super) mod notifications;
 mod cart_scope;
 pub use cart_scope::{Decision, TransactionKind};
 
@@ -2662,7 +2663,7 @@ impl Queued {
             Command::CloudSettings { disabled, steam_root } => inbox.issue_at(None, true, disabled, steam_root.as_deref()),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::LaunchSelected { .. } => inbox.revision(),
-            Command::CloudSync { .. } | Command::CheckCloudCopy { .. } | Command::CloudDelete { .. } | Command::ReviewCloudChoice { .. } | Command::PlayWithoutCloudChoice { .. }
+            Command::ReadPropertiesQuota(_) | Command::CloudSync { .. } | Command::CheckCloudCopy { .. } | Command::CheckHeldCloudCopy { .. } | Command::CloudDelete { .. } | Command::ReviewCloudChoice { .. } | Command::PlayWithoutCloudChoice { .. }
             | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } => inbox.revision(),
             _ => 0,
         };
@@ -2742,6 +2743,10 @@ impl Cmds {
                         | Command::StartOffline { .. } | Command::LoginQr => *next = Some(item.command),
                         Command::SetRememberLogin(remember) => {
                             self.remember_login = remember;
+                            continue;
+                        }
+                        Command::NotificationPreferences(request) => {
+                            request.reject();
                             continue;
                         }
                         Command::PeerContentSettings(request) => {
@@ -3941,6 +3946,10 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             // including device requests. A logged-in offline session handles
             // explicit account-independent device enumeration below.
             Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..) | Command::VoiceRoomJoinScoped(_) => continue,
+            Command::NotificationPreferences(request) => {
+                request.reject();
+                continue;
+            }
             Command::PeerContentSettings(request) => {
                 request.reject(crate::peer_content::PeerContentReason::SessionChanged);
                 continue;
@@ -5580,6 +5589,12 @@ enum CloudWork {
 
 enum CloudUpdate {
     Ready(crate::cloud::Target, cloud_policy::Permit, CloudGuard),
+    HeldChecked {
+        generation: u64, read: u64, scope: crate::LaunchScope,
+        old: std::sync::Arc<()>, source: crate::CloudReportSource, request: u64,
+        permit: cloud_policy::Permit, guard: CloudGuard,
+        report: model::CloudReport, review: crate::cloud::Review, limit: Option<u64>,
+    },
     Finished {
         generation: u64,
         owner: SteamId,
@@ -6067,9 +6082,13 @@ struct Online {
     cloud_review_sources: HashMap<AppId, crate::CloudReportSource>,
     // Actor-issued report identity and exact held launch authority, never inferred from AppID.
     cloud_review_origins: HashMap<AppId, (std::sync::Arc<()>, Option<crate::LaunchScope>, std::path::PathBuf, Option<crate::LaunchArgs>)>,
+    // While an exact held report is refreshing (including a failed refresh),
+    // its old capability is not eligible for another destructive confirmation.
+    cloud_retry_blocked: HashMap<AppId, std::sync::Arc<()>>,
     cloud_choices: HashMap<AppId, (crate::CloudChoiceTicket, Option<crate::LaunchScope>)>,
     download_settings_seen: [u64; 2],
     peer_content_settings: crate::peer_content::Gate,
+    notification_preferences: notifications::Gate,
     cloud_runs: HashMap<AppId, crate::cloud::ownership::Run>,
     cloud_reviews: HashMap<AppId, crate::cloud::Review>,
     cloud_turn: u64,
@@ -6128,6 +6147,7 @@ struct Online {
     // Revoke writes on disconnect and older reads when a fresher snapshot is requested.
     profile_events: login_events::LoginEvents,
     profile_read: Option<login_events::LoginEvents>,
+    discovery_reads:crate::discovery::QueueReadLane,
     // Revoke even same-account family replies at the connection boundary.
     family_events: login_events::LoginEvents,
     family_launch: crate::family::FamilyLaunchSnapshot,
@@ -8484,6 +8504,10 @@ async fn online(
     let (cloud_tx, mut cloud_rx) = mpsc::unbounded_channel();
     let (region_probe_tx, mut region_probe_rx) = mpsc::unbounded_channel::<crate::RegionProbeReceipt>();
     let mut region_probes = RegionProbeGate::default();
+    let (quota_tx, mut quota_rx) = mpsc::unbounded_channel::<(
+        crate::cloud::PropertiesQuotaTicket, cloud_policy::Permit, u64, Option<crate::cloud::PropertiesQuota>
+    )>();
+    let mut last_quota: Option<crate::cloud::PropertiesQuotaTicket> = None;
     let (manual_app_tx,mut manual_app_rx)=mpsc::unbounded_channel::<ManualAppReceipt>();
     let (free_tool_tx,mut free_tool_rx)=mpsc::unbounded_channel::<FreeToolEvent>();
     let mut achievement_reads = achievement_reads::Reads::default();
@@ -8524,9 +8548,11 @@ async fn online(
         cloud_active: HashMap::new(),
         cloud_review_sources: HashMap::new(),
         cloud_review_origins: HashMap::new(),
+        cloud_retry_blocked: HashMap::new(),
         cloud_choices: HashMap::new(),
         download_settings_seen: [0; 2],
         peer_content_settings: Default::default(),
+        notification_preferences: Default::default(),
         cloud_runs: HashMap::new(),
         cloud_reviews: HashMap::new(),
         launch_epoch: next_launch_epoch(),
@@ -8577,6 +8603,7 @@ async fn online(
         workshop_since: download_login,
         profile_events: login_events::LoginEvents::new(sink),
         profile_read: None,
+        discovery_reads:Default::default(),
         family_events: login_events::LoginEvents::new(sink),
         family_launch: Default::default(),
         store_recs_attempt: 0,
@@ -9228,7 +9255,19 @@ async fn online(
                 let live = st.live_social() && st.account != "demo";
                 st.peer_content_settings.complete(result, st.me, st.launch_epoch, st.generation, live);
             }
+            result = st.notification_preferences.next() => {
+                let scope = st.notification_preferences_scope();
+                st.notification_preferences.complete(result, scope, &st.conn);
+            }
             result = st.inbox.next() => st.inbox.finish(result, st.me, st.launch_epoch, sink),
+            Some((ticket, permit, revision, result)) = quota_rx.recv() => {
+                if last_quota.as_ref().is_some_and(|latest| latest.same(&ticket))
+                    && ticket.current(st.me, st.launch_epoch)
+                {
+                    let valid = permit.valid() && st.properties_quota_authorized(&ticket, revision);
+                    sink(Event::PropertiesQuotaResult { ticket, result: result.filter(|_| valid) });
+                }
+            }
             Some(receipt) = region_probe_rx.recv() => {
                 region_probes.finish(receipt, st.me, st.launch_epoch, sink);
             }
@@ -9935,6 +9974,7 @@ async fn online(
                     if current && (idle_holder || active) {
                         st.cloud_review_origins.remove(&scope.app_id);
                         st.cloud_reviews.remove(&scope.app_id);
+                        st.cloud_retry_blocked.remove(&scope.app_id);
                         st.cloud_turn = st.cloud_turn.wrapping_add(1);
                         sink(Event::LaunchScoped { scope, outcome: crate::LaunchOutcome::Cancelled });
                     } else {
@@ -10151,8 +10191,78 @@ async fn online(
                         st.flush_cloud(sink);
                     }
                 }
+                Some(Command::ReadPropertiesQuota(ticket)) => {
+                    if !ticket.current(st.me, st.launch_epoch)
+                        || last_quota.as_ref().is_some_and(|old| old.same(&ticket)) { continue; }
+                    last_quota = Some(ticket.clone());
+                    let permit = st.properties_quota_authorized(&ticket, cloud_revision)
+                        .then(|| st.auto_cloud.preflight(ticket.app)).flatten().filter(|p| p.valid());
+                    let Some(permit) = permit else {
+                        sink(Event::PropertiesQuotaResult { ticket, result: None });
+                        continue;
+                    };
+                    let (conn, tx) = (st.conn.clone(), quota_tx.clone());
+                    tokio::spawn(async move {
+                        let result = if permit.valid() {
+                            crate::cloud::properties_quota_rpc(&conn, &ticket).await
+                        } else { None };
+                        let _ = tx.send((ticket, permit, cloud_revision, result));
+                    });
+                }
+                Some(Command::CheckHeldCloudCopy { source, scope, review: old, request }) => {
+                    let app_id = source.app_id();
+                    let valid = request != 0 && st.held_refresh_current(&source, scope, &old)
+                        && !store::qa_transfers_active() && st.auto_cloud.current(cloud_revision, app_id);
+                    let target = valid.then(|| st.cloud_target_any(app_id, source.install_dir())).flatten();
+                    let permit = st.auto_cloud.preflight(app_id).filter(|_| valid);
+                    let Some((target, permit)) = target.zip(permit) else {
+                        sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                        continue;
+                    };
+                    if st.cloud_active.contains_key(&app_id) || st.cloud_target_busy(app_id, source.install_dir())
+                        || storage_busy(storage, app_id) {
+                        sink(Event::CloudSourceReadRejected { source, request, busy: true });
+                        continue;
+                    }
+                    let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
+                        sink(Event::CloudSourceReadRejected { source, request, busy: true });
+                        continue;
+                    };
+                    if !st.held_refresh_current(&source, scope, &old) || !permit.valid() {
+                        sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                        continue;
+                    }
+                    // The original held args and review stay in the actor; the worker
+                    // receives neither a side choice nor launch authority.
+                    st.cloud_retry_blocked.insert(app_id, old.clone());
+                    st.cloud_report_read = st.cloud_report_read.wrapping_add(1).max(1);
+                    let read = st.cloud_report_read;
+                    st.cloud_active.insert(app_id, (read, None));
+                    let (conn, tx, generation) = (st.conn.clone(), st.cloud_tx.clone(), st.generation);
+                    tokio::spawn(async move {
+                        let mut review = crate::cloud::Review::new(&target, None, None);
+                        let valid = || permit.valid() && source.still_current();
+                        let (report, limit) = if valid() {
+                            let claim = offline::pending_claim(target.steam_id, app_id, &target.install_dir);
+                            crate::cloud::sync_reviewed_with_quota(&conn, &target, crate::cloud::Mode::Check,
+                                &[], &[], &valid, &mut review, &claim, false).await
+                        } else {
+                            (model::CloudReport { app_id, ..Default::default() }, None)
+                        };
+                        let _ = tx.send(CloudUpdate::HeldChecked {
+                            generation, read, scope, old, source, request, permit, guard, report, review, limit,
+                        });
+                    });
+                }
                 Some(Command::CheckCloudCopy { source, request }) => {
                     let app_id = source.app_id();
+                    // An ordinary manual-copy read must never retire a current held offer.
+                    // A superseded turn is no longer an offer and must not block manual reads.
+                    if st.cloud_review_origins.get(&app_id).is_some_and(|(_, holder, _, _)|
+                        *holder == Some(st.launch_scope(app_id, crate::LaunchPhase::Cloud))) {
+                        sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                        continue;
+                    }
                     let target = (request != 0 && st.link == Link::Online
                         && source.is_owner(st.me, st.launch_epoch) && source.still_current())
                         .then(|| st.cloud_target_any(app_id, source.install_dir())).flatten();
@@ -10173,6 +10283,12 @@ async fn online(
                         None, Some((source, request)), sink);
                 }
                 Some(Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch }) => {
+                    if then_launch.is_none() && st.cloud_review_origins.get(&app_id)
+                        .is_some_and(|(_, holder, _, _)|
+                            *holder == Some(st.launch_scope(app_id, crate::LaunchPhase::Cloud))) {
+                        sink(Event::StoreError("This held cloud review requires a new explicit review action.".into()));
+                        continue;
+                    }
                     // The conflict dialog can stay open across a card swap.
                     // Recheck before touching the chosen copy's saves.
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -10789,6 +10905,10 @@ async fn online(
                         sink(scope.receipt(result));
                     });
                 }
+                Some(Command::NotificationPreferences(request)) => {
+                    let scope = st.notification_preferences_scope();
+                    st.notification_preferences.submit(request, scope, &st.conn);
+                }
                 Some(Command::LoadNotifications) => st.load_notifications(),
                 Some(Command::MarkNotificationsRead { ticket, ids, read }) => {
                     if st.link == Link::Online && st.inbox.can_read(&ticket, &ids, &read, st.me, st.launch_epoch) {
@@ -11246,6 +11366,9 @@ async fn online(
                 Some(Command::WishlistRemove { app_id, ticket }) => st.start_wishlist(ticket, WishAction::Change(app_id, false), sink),
                 Some(Command::WishlistMove { app_id, to, ticket }) => st.start_wishlist(ticket, WishAction::Move(app_id, to), sink),
                 Some(Command::LoadDiscoveryQueue { country, rebuild }) => st.load_discovery_queue(country, rebuild, sink),
+                Some(Command::LoadDiscoveryQueueScoped { country, rebuild, owner, launch_epoch, request }) => {
+                    st.load_discovery_queue_scoped(country, rebuild, owner, launch_epoch, request);
+                },
                 Some(Command::LoadPointsBalance) => {
                     let conn = conn.clone();
                     let refresh = st.refresh_token.clone();
@@ -12806,7 +12929,10 @@ impl Online {
             }
             emsg::SERVICE_METHOD => {
                 let name = p.header.target_job_name().to_string();
-                if name.starts_with("SteamNotificationClient.NotificationsReceived") {
+                if matches!(name.as_str(), "SteamNotificationClient.PreferencesUpdated#1" | "SteamNotificationClient.PreferencesUpdated") {
+                    let scope = self.notification_preferences_scope();
+                    self.notification_preferences.preferences_updated(&p, scope, &self.conn);
+                } else if name.starts_with("SteamNotificationClient.NotificationsReceived") {
                     let n: proto::webui::CSteamNotificationNotificationsReceivedNotification = p.body()?;
                     let items: Vec<model::Notification> = n.notifications.iter().map(crate::notify::convert).collect();
                     if !items.is_empty() {
@@ -12918,6 +13044,11 @@ impl Online {
             other => sink(Event::Unhandled { emsg: other, name: emsg::name(other) }),
         }
         Ok(None)
+    }
+
+    fn notification_preferences_scope(&self) -> Option<notifications::Scope> {
+        notifications::Scope::new(self.me, self.launch_epoch, self.generation,
+            self.live_social() && self.account != "demo")
     }
 
     fn live_social(&self) -> bool {
@@ -13953,11 +14084,43 @@ impl Online {
 
     fn load_discovery_queue(&self, country: String, rebuild: bool, sink: &Sink) {
         let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
+        let lane=self.discovery_reads.clone();
         tokio::spawn(async move {
+            // Legacy command/result remains public. Share ordering so it
+            // cannot race a newer native rebuild on the same connection.
+            let guard=lane.serial().await;
+            if !lane.is_live(){return;}
             let result = crate::discovery::queue(&conn, &country, rebuild).await;
+            drop(guard);
+            if !lane.is_live(){return;}
             sink(Event::DiscoveryQueue(result));
-            if let Ok(followed) = crate::discovery::followed(&conn, me).await {
+            if let Ok(followed) = crate::discovery::followed(&conn, me).await && lane.is_live() {
                 sink(Event::FollowedApps(followed));
+            }
+        });
+    }
+
+    fn load_discovery_queue_scoped(&self, country:String, rebuild:bool, owner:SteamId, launch_epoch:u64,
+        request:std::sync::Weak<()>) {
+        if !crate::discovery::scoped_queue_current(owner,launch_epoch,self.me,self.launch_epoch,
+            self.link==Link::Online,&request) { return; }
+        let conn=self.conn.clone();
+        // As well as the immutable request epoch, retire this transport's
+        // event path on account/connection replacement.
+        let sink=self.profile_events.events.clone();
+        let lane=self.discovery_reads.clone();
+        tokio::spawn(async move {
+            let current=||lane.is_live() && request.strong_count()!=0;
+            let guard=lane.serial().await;
+            if !current(){return;}
+            let result=crate::discovery::queue(&conn,&country,rebuild).await;
+            drop(guard);
+            if !current(){return;}
+            sink(Event::DiscoveryQueueScoped { owner, launch_epoch, request:request.clone(), result });
+            if !current(){return;}
+            if let Ok(ids)=crate::discovery::followed(&conn,owner).await
+                && current() {
+                sink(Event::DiscoveryQueueFollowedScoped { owner, launch_epoch, request:request.clone(), ids });
             }
         });
     }
@@ -14571,6 +14734,15 @@ impl Online {
                 Err(e) => tracing::warn!("chat history: {e}"),
             }
         });
+    }
+
+    /// Pure metadata admission: do not construct a file target/Proton prefix.
+    fn properties_quota_authorized(&self, ticket: &crate::cloud::PropertiesQuotaTicket, revision: u64) -> bool {
+        ticket.current(self.me, self.launch_epoch) && self.account != "demo" && self.link == Link::Online
+            && self.conn.is_logged_on() && !self.conn.is_closed() && self.conn.steam_id() == self.me
+            && self.apps_fresh && !store::qa_transfers_active()
+            && crate::cloud::ownership::supports_cloud(self.apps.get(&ticket.app).and_then(|a| a.cloud.as_ref()))
+            && self.auto_cloud.current(revision, ticket.app)
     }
 
     /// What Steam Cloud needs for this game, if it uses the cloud and the
@@ -16106,6 +16278,7 @@ impl Online {
                 self.legacy_link_floor = legacy_link_order();
             }
             if link!=Link::Online {
+                self.discovery_reads.retire();
                 self.family_launch.retire();
                 self.family_launch = Default::default();
                 self.store_recs_attempt = 0;
@@ -16113,6 +16286,7 @@ impl Online {
                 self.retire_cloud_choices(sink);
                 self.download_settings_seen = [0; 2];
                 self.peer_content_settings.retire();
+                self.notification_preferences.retire();
                 self.retire_manual_intent();
                 self.manual_catalog.retire();
                 self.apps_fresh=false;
@@ -16158,6 +16332,7 @@ impl Online {
         self.workshop_events = std::sync::Arc::new(login_events::LoginEvents::new(sink));
         self.profile_read = None;
         self.profile_events = login_events::LoginEvents::new(sink);
+        self.discovery_reads.retire();
         self.family_events = login_events::LoginEvents::new(sink);
         self.family_launch.retire();
         self.family_launch = Default::default();
@@ -16246,6 +16421,7 @@ impl Online {
         // Retire any reads issued while disconnected before announcing the new transport.
         self.profile_read = None;
         self.profile_events = login_events::LoginEvents::new(sink);
+        self.discovery_reads.retire();
         self.set_link(Link::Online, sink);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = Some((crate::download::held::ticket(), login_events::LoginEvents::new(sink))); }
@@ -16260,6 +16436,7 @@ impl Online {
         self.move_scope.bind(self.me, self.launch_epoch);
         self.download_settings_seen = [0; 2];
         self.peer_content_settings.retire();
+        self.notification_preferences.retire();
         self.cloud_review_origins.clear();
         sink(Event::LaunchEpoch { owner: self.me, epoch: self.launch_epoch });
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -16517,10 +16694,24 @@ impl Online {
             || self.shaders_busy(app_id)
     }
 
+    fn held_refresh_current(&self, source: &crate::CloudReportSource, scope: crate::LaunchScope,
+        old: &std::sync::Arc<()>) -> bool {
+        let app = source.app_id();
+        self.link == Link::Online && source.is_owner(self.me, self.launch_epoch)
+            && source.still_current() && scope.turn != 0
+            && scope == self.launch_scope(app, crate::LaunchPhase::Cloud)
+            && !self.cloud_choices.contains_key(&app) && self.cloud_reviews.contains_key(&app)
+            && self.cloud_review_sources.get(&app) == Some(source)
+            && self.cloud_review_origins.get(&app).is_some_and(|(key, holder, dir, args)|
+                std::sync::Arc::ptr_eq(key, old) && *holder == Some(scope)
+                && dir.as_path() == source.install_dir() && args.is_some())
+    }
+
     fn accepts_cloud_choice(&self, ticket: &crate::CloudChoiceTicket, dir: &std::path::Path, then_launch: bool) -> bool {
         let app_id = ticket.app_id();
         self.link == Link::Online && ticket.owner() == self.me && ticket.epoch() == self.launch_epoch
             && !self.cloud_choices.contains_key(&app_id) && !self.cloud_active.contains_key(&app_id)
+            && !self.cloud_retry_blocked.get(&app_id).is_some_and(|key| ticket.exact_report(key))
             && self.cloud_reviews.contains_key(&app_id)
             && then_launch == ticket.origin().is_some()
             && (then_launch || self.cloud_review_sources.get(&app_id)
@@ -16535,6 +16726,7 @@ impl Online {
     fn retire_cloud_choices(&mut self, sink: &Sink) {
         self.cloud_review_origins.clear();
         self.cloud_review_sources.clear();
+        self.cloud_retry_blocked.clear();
         for (_, (ticket, _)) in self.cloud_choices.drain() {
             if ticket.revoked() { continue; }
             let _ = ticket.revoke();
@@ -16584,6 +16776,7 @@ impl Online {
             Some(files)
         };
         self.cloud_review_origins.remove(&app_id);
+        self.cloud_retry_blocked.remove(&app_id);
         let choice_source = self.cloud_review_sources.remove(&app_id).filter(|_| choice.is_some());
         let mut review = crate::cloud::Review::new(&target, self.cloud_reviews.remove(&app_id), receipt);
         self.cloud_report_read = self.cloud_report_read.wrapping_add(1).max(1);
@@ -16679,6 +16872,55 @@ impl Online {
 
     fn finish_cloud(&mut self, update: CloudUpdate, sink: &Sink) -> Option<(AppId, std::path::PathBuf, crate::LaunchArgs)> {
         use crate::cloud::Mode;
+        let update = match update {
+            CloudUpdate::HeldChecked { generation, read, scope, old, source, request,
+                permit, guard, mut report, review, limit } => {
+                let app_id = source.app_id();
+                if generation != self.generation || !source.is_owner(self.me, self.launch_epoch)
+                    || self.cloud_active.get(&app_id) != Some(&(read, None)) {
+                    return None;
+                }
+                self.cloud_active.remove(&app_id);
+                if !permit.valid() || !self.held_refresh_current(&source, scope, &old)
+                    || self.cloud_target_busy(app_id, source.install_dir())
+                    || self.cloud_target_any(app_id, source.install_dir()).is_none()
+                    || report.app_id != app_id || !report.errors.is_empty()
+                    || report.review_changed || report.conflicts.is_empty() {
+                    // No fresh actionable conflict: retain the original held
+                    // launch (and block the old choice). No generic report or
+                    // success receipt that could accidentally release it.
+                    sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                    return None;
+                }
+                let Some(review) = review.publish(&mut report) else {
+                    sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                    return None;
+                };
+                let Some(key) = report.review.clone() else {
+                    sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                    return None;
+                };
+                let Some((_, _, dir, args)) = self.cloud_review_origins.get(&app_id).cloned() else {
+                    sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                    return None;
+                };
+                // Same held turn and args, new capability. Only subsequent
+                // independent confirmation can consume it; never launch here.
+                self.cloud_reviews.insert(app_id, review);
+                self.cloud_review_origins.insert(app_id, (key.clone(), Some(scope), dir, args.clone()));
+                self.cloud_retry_blocked.remove(&app_id);
+                sink(Event::CloudSyncing { app_id });
+                sink(Event::CloudQuotaReadStarted { owner: scope.owner, epoch: scope.login_epoch, app_id, read });
+                sink(Event::CloudReviewOrigin { owner: scope.owner, epoch: scope.login_epoch, app_id,
+                    report: key, origin: Some(scope) });
+                sink(Event::CloudReport { report: report.clone(), held_launch: args });
+                sink(Event::CloudQuotaReadFinished { owner: scope.owner, epoch: scope.login_epoch, app_id, read, limit });
+                sink(Event::CloudSourceRead { source, read, request: Some(request), report });
+                drop(guard);
+                return None;
+            }
+            other => other,
+        };
         let CloudUpdate::Finished { generation, owner, login_epoch, read, applied_limit, source, request, permit, guard,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             files,

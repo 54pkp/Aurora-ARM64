@@ -57,7 +57,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use voice::ring::Ringer;
 use voice::{Description, Engine, EngineConfig, Link};
-use voice::engine::{InputCaptureContext, InputCaptureProof};
+use voice::engine::{InputCaptureContext, InputCaptureProof, TalkingGeneration};
 
 const RING_TIMEOUT: Duration = Duration::from_secs(300);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(25);
@@ -788,17 +788,35 @@ impl Transport {
     }
 }
 
-/// Untagged wire moves may apply at most once to the very first admission
-/// of a room on this CM transport. An ambiguous late move cannot displace a
-/// new call to the same (group, room). Explicit joins are never restricted.
+/// The wire room-move notice has no visit token, even on a replacement CM
+/// connection. The production session creates a new voice actor on reconnect,
+/// so remember prior admissions in memory, keyed by authenticated account.
+/// No eviction may make an ambiguous notice eligible again. Capacity only
+/// disables automatic moves; the explicit membership-checked join still works.
+#[derive(Default)]
+struct RoomMoveHistory {
+    rooms: BTreeMap<SteamId, BTreeSet<(u64, u64)>>,
+}
+impl RoomMoveHistory {
+    fn first_visit(&mut self, account: SteamId, group: u64, room: u64) -> bool {
+        if account == 0 || (!self.rooms.contains_key(&account) && self.rooms.len() >= 8) {
+            return false;
+        }
+        let rooms = self.rooms.entry(account).or_default();
+        rooms.len() < 256 && rooms.insert((group, room))
+    }
+}
+
+static ROOM_MOVE_HISTORY: Mutex<RoomMoveHistory> =
+    Mutex::new(RoomMoveHistory { rooms: BTreeMap::new() });
+
 #[derive(Default)]
 struct RoomVisits {
-    rooms: BTreeSet<(u64, u64)>,
     move_allowed: bool,
 }
 impl RoomVisits {
-    fn begin(&mut self, group: u64, room: u64) {
-        self.move_allowed = self.rooms.len() < 256 && self.rooms.insert((group, room));
+    fn begin(&mut self, history: &mut RoomMoveHistory, account: SteamId, group: u64, room: u64) {
+        self.move_allowed = history.first_visit(account, group, room);
     }
     fn take_move(&mut self) -> bool { std::mem::take(&mut self.move_allowed) }
 }
@@ -1097,7 +1115,15 @@ impl FriendOpen {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FriendPhase { Opening { retired: bool }, Open, Ending, Unknown }
+enum FriendRetirement { Live, Local, Remote }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FriendPhase {
+    Opening { expected_chat: Option<u64>, retirement: FriendRetirement },
+    Open,
+    Ending,
+    Unknown,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FriendOpenDisposition { Forward, SendEnd, RemoteEnded }
@@ -1120,10 +1146,14 @@ impl FriendWire {
         self.calls.contains_key(&(session.account, session.epoch, peer))
     }
 
-    fn begin(&mut self, call: VoiceCallScope) -> bool {
+    fn begin(&mut self, call: VoiceCallScope, op: FriendOpen) -> bool {
         let Some(key) = Self::key(call) else { return false };
         let std::collections::btree_map::Entry::Vacant(slot) = self.calls.entry(key) else { return false };
-        slot.insert((call, FriendPhase::Opening { retired: false }));
+        let expected_chat = match op {
+            FriendOpen::Request => None,
+            FriendOpen::Answer(id) => Some(id),
+        };
+        slot.insert((call, FriendPhase::Opening { expected_chat, retirement: FriendRetirement::Live }));
         true
     }
 
@@ -1135,14 +1165,28 @@ impl FriendWire {
     // A true return is the sole permission to issue one actual peer-only End.
     fn retire(&mut self, call: VoiceCallScope) -> bool {
         match self.phase_mut(call) {
-            Some(FriendPhase::Opening { retired }) => { *retired = true; false }
+            Some(FriendPhase::Opening { retirement, .. }) => {
+                if *retirement == FriendRetirement::Live { *retirement = FriendRetirement::Local; }
+                false
+            }
             Some(phase @ FriendPhase::Open) => { *phase = FriendPhase::Ending; true }
             _ => false,
         }
     }
 
     fn observe_remote_end(&mut self, voice_chat: u64) {
-        if voice_chat == 0 || self.remote_ended.contains(&voice_chat) { return; }
+        if voice_chat == 0 { return; }
+        // An Answer already knows its exact invitation ID. Preserve matched
+        // departure proof until that RPC settles, including after local teardown
+        // or enough unrelated terminal notices to evict the unbound cache.
+        for (_, phase) in self.calls.values_mut() {
+            if let FriendPhase::Opening { expected_chat: Some(id), retirement } = phase
+                && *id == voice_chat
+            {
+                *retirement = FriendRetirement::Remote;
+            }
+        }
+        if self.remote_ended.contains(&voice_chat) { return; }
         if self.remote_ended.len() == MAX_SUPERSEDED {
             self.remote_ended.pop_front();
         }
@@ -1155,15 +1199,15 @@ impl FriendWire {
         let key = Self::key(call)?;
         let ended = matches!(result, FriendResult::Opened(id) if self.remote_ended.contains(&id));
         let phase = self.phase_mut(call)?;
-        let FriendPhase::Opening { retired } = *phase else { return None };
+        let FriendPhase::Opening { retirement, .. } = *phase else { return None };
         let disposition = match result {
-            FriendResult::Opened(_) if ended => {
+            FriendResult::Opened(_) if ended || retirement == FriendRetirement::Remote => {
                 // The successful reply identifies a chat Steam already ended.
                 // Do not replay an early Accept or dispatch a peer-wide End.
                 self.calls.remove(&key);
                 FriendOpenDisposition::RemoteEnded
             }
-            FriendResult::Opened(_) if retired => {
+            FriendResult::Opened(_) if retirement == FriendRetirement::Local => {
                 *phase = FriendPhase::Ending;
                 FriendOpenDisposition::SendEnd
             }
@@ -1196,7 +1240,7 @@ impl FriendWire {
         // in-flight Request/Answer/End or release its unconfirmed service job.
         match self.phase_mut(call) {
             Some(FriendPhase::Open) => { self.calls.remove(&key); }
-            Some(FriendPhase::Opening { retired }) => { *retired = true; }
+            Some(FriendPhase::Opening { retirement, .. }) => { *retirement = FriendRetirement::Remote; }
             _ => {}
         }
     }
@@ -1346,7 +1390,7 @@ impl Runner {
     fn start_friend_open(&mut self, call: VoiceCallScope, op: FriendOpen) {
         let Some((account, origin, peer)) = FriendWire::key(call) else { return };
         let tx = self.tx.clone();
-        if !self.friend_wire.begin(call) {
+        if !self.friend_wire.begin(call, op) {
             let _ = tx.send(Msg::ForCall(call, Input::Reply(op.reply(Err(
                 "The previous voice operation for this friend is not confirmed.".into(),
             )))));
@@ -1734,6 +1778,9 @@ impl Runner {
     }
 
     fn terminal_chat_notice(&mut self, voice_chat: u64) -> Option<Notice> {
+        // Ended and an authenticated self-departure both retire this exact
+        // chat locally. Neither permits a new peer-only End for that old chat.
+        self.friend_wire.observe_remote_end(voice_chat);
         if voice_chat == 0 || self.retired.contains(&voice_chat) { return None; }
         let invited = self.pending.values().any(|ticket| ticket.voice_chat == voice_chat);
         if self.voice_chat == Some(voice_chat) || invited {
@@ -2082,6 +2129,33 @@ impl Runner {
         let apply = || engine.with_active_output(|request, route| {
             (self.epoch.load(Ordering::Acquire) == call.session.epoch).then(|| accept(request, route))
         }).flatten();
+        if let CallTarget::Room { group, room } = call.target {
+            let mut result = None;
+            if self.room_lease.is_some_and(|(g, r, lease)| g == group && r == room
+                && self.groups.as_ref().is_some_and(|registry|
+                    registry.with_voice_lease(g, r, lease, || { result = apply(); }))) {
+                result
+            } else { None }
+        } else { apply() }
+    }
+
+    // A queued talking sample must still belong to the current engine AND
+    // media gates. Use the established room -> capture registration -> engine
+    // lock ordering, and mutate only the pure reducer under those guards.
+    fn with_live_talking<R>(
+        &self, call: VoiceCallScope, sampled: TalkingGeneration,
+        accept: impl FnOnce(TalkingGeneration) -> R,
+    ) -> Option<R> {
+        let (owner, engine) = self.engine.as_ref()?;
+        if *owner != call { return None; }
+        let apply = || {
+            let slot = self.capture.current.lock().unwrap();
+            if !slot.as_ref().is_some_and(|(registered, weak)|
+                *registered == call && weak.ptr_eq(&Arc::downgrade(engine))) { return None; }
+            engine.with_current_talking(Self::pad_call(call), sampled, |current| {
+                (self.epoch.load(Ordering::Acquire) == call.session.epoch).then(|| accept(current))
+            }).flatten()
+        };
         if let CallTarget::Room { group, room } = call.target {
             let mut result = None;
             if self.room_lease.is_some_and(|(g, r, lease)| g == group && r == room
@@ -2480,7 +2554,11 @@ impl Runner {
                     return;
                 };
                 self.drop_other_invites(machine, session, None);
-                self.visits.begin(group, room);
+                if let Ok(mut history) = ROOM_MOVE_HISTORY.lock() {
+                    self.visits.begin(&mut history, session.account, group, room);
+                } else {
+                    self.visits = RoomVisits::default();
+                }
                 VoiceOp::JoinRoom { group, room }
             }
             VoiceOp::Accept(ticket) => {
@@ -2617,9 +2695,6 @@ impl Runner {
                 if voice_chat == 0 || self.retired.contains(&voice_chat) => return,
             Wire::Call(Notice::Rejoin { .. }) => return, // Only the pinned RejoinRoom message may request a move.
             Wire::Call(Notice::Ended { voice_chat }) => {
-                // The peer wire may need this before its open receipt; only
-                // terminal_chat_notice can admit it to the current reducer.
-                self.friend_wire.observe_remote_end(voice_chat);
                 let Some(ended) = self.terminal_chat_notice(voice_chat) else { return };
                 ended
             }
@@ -2674,6 +2749,14 @@ impl Runner {
             }
         }
         match &input {
+            Input::Engine(voice::EngineEvent::TalkingScoped { generation, .. }) => {
+                let sampled = *generation;
+                let Input::Engine(event) = input else { unreachable!() };
+                let _ = self.with_live_talking(call, sampled, |current| {
+                    machine.apply_current_talking(call, event, current)
+                });
+                return;
+            }
             Input::Engine(voice::EngineEvent::Connected) => {
                 if let Some(t) = self.transport.as_mut().filter(|t| t.scope == call) {
                     t.engine_connected = true;
@@ -3077,7 +3160,7 @@ mod tests {
     impl HeldFriendService {
         fn dial(&mut self, call: VoiceCallScope) -> bool {
             let CallTarget::Friend(peer) = call.target else { return false };
-            if self.wire.blocks(call.session, peer) || !self.wire.begin(call) { return false; }
+            if self.wire.blocks(call.session, peer) || !self.wire.begin(call, FriendOpen::Request) { return false; }
             self.sent.push(("Request", call));
             true
         }
@@ -3169,12 +3252,12 @@ mod tests {
     fn w26_friend_remote_end_after_confirmed_open_or_explicit_incoming_answer() {
         let mut wire = FriendWire::default();
         let call = friend_call(1, 12, 1);
-        assert!(wire.begin(call));
+        assert!(wire.begin(call, FriendOpen::Request));
         assert_eq!(wire.opened(call, FriendResult::Opened(25)), Some(FriendOpenDisposition::Forward));
         wire.remote_end(call);
         assert!(!wire.blocks(call.session, 12));
         let incoming = friend_call(1, 12, 2);
-        assert!(wire.begin(incoming));
+        assert!(wire.begin(incoming, FriendOpen::Answer(26)));
         assert!(!wire.retire(incoming)); // don't send peer-wide End before Answer arrives
         assert_eq!(FriendOpen::Answer(26).reply(Ok(26)), Reply::Answered(Ok(())));
         assert_eq!(wire.opened(incoming, FriendResult::Opened(26)), Some(FriendOpenDisposition::SendEnd));
@@ -3207,7 +3290,7 @@ mod tests {
             let ready = Session { ssrc: 9, client_ip: 1, client_port: 2, server_ip: 3, server_port: 4 };
             assert!(machine.handle_call(old, Input::Notice(Notice::SessionConnected(ready)))
                 .contains(&Action::RequestCall(peer)));
-            assert!(runner.friend_wire.begin(old));
+            assert!(runner.friend_wire.begin(old, FriendOpen::Request));
             let accepted = || Wire::Call(Notice::CallResponse { voice_chat: chat, from: peer, accepted: true });
             if accept_first { runner.notice(&mut machine, session, accepted()); }
             runner.notice(&mut machine, session, Wire::Call(Notice::Ended { voice_chat: chat }));
@@ -3225,7 +3308,7 @@ mod tests {
             assert_eq!(machine.handle_session(session, Input::Op(VoiceOp::CallFriend(peer))), [Action::Connect]);
             let redial = machine.call_scope().unwrap();
             assert_ne!(redial, old);
-            assert!(runner.friend_wire.begin(redial));
+            assert!(runner.friend_wire.begin(redial, FriendOpen::Request));
             runner.friend_opened(&mut machine, old, FriendOpen::Request, FriendResult::Opened(chat));
             runner.deliver(&mut machine, old, Input::Engine(voice::EngineEvent::MediaBack));
             runner.notice(&mut machine, session, Wire::Call(Notice::Ended { voice_chat: chat }));
@@ -3248,7 +3331,7 @@ mod tests {
         machine.handle_session(session, Input::Op(VoiceOp::Accept(ticket)));
         let old = machine.call_scope().unwrap();
         let (mut runner, mut rx, _) = offline_friend_runner(session.epoch);
-        assert!(runner.friend_wire.begin(old));
+        assert!(runner.friend_wire.begin(old, FriendOpen::Answer(chat)));
         runner.notice(&mut machine, session, Wire::Call(Notice::Ended { voice_chat: chat }));
         assert!(machine.call_scope().is_none());
         assert!(runner.friend_wire.blocks(session, peer), "the id-specific Answer is still pending");
@@ -3256,6 +3339,81 @@ mod tests {
         assert!(machine.call_scope().is_none());
         assert!(!runner.friend_wire.blocks(session, peer));
         assert!(rx.try_recv().is_err(), "a matching normal Ended makes a follow-up End unnecessary");
+    }
+
+    #[test]
+    fn w44_self_departure_of_old_answer_cannot_hang_up_the_replacement_invite() {
+        for leave_locally_first in [false, true] {
+            let (peer, chat) = (10, 46);
+            let session = friend_call(1, peer, 0).session;
+            let mut machine = Machine::new(1, VoiceSettings::default());
+            machine.bind_session(session);
+            let (mut runner, mut rx, _) = offline_friend_runner(session.epoch);
+            machine.handle_session(session, Input::Notice(Notice::CallRequested { voice_chat: chat, from: peer }));
+            let old_ticket = machine.invitation(peer).unwrap();
+            machine.handle_session(session, Input::Op(VoiceOp::Accept(old_ticket)));
+            let old = machine.call_scope().unwrap();
+            runner.voice_chat = Some(chat);
+            assert!(runner.friend_wire.begin(old, FriendOpen::Answer(chat)));
+
+            // Another participant leaving is not local departure evidence.
+            runner.notice(&mut machine, session, Wire::Call(Notice::UserLeft { voice_chat: chat, user: peer }));
+            assert_eq!(machine.call_scope(), Some(old));
+            if leave_locally_first {
+                runner.op(&mut machine, session, VoiceOp::Leave);
+            }
+            runner.notice(&mut machine, session, Wire::Call(Notice::UserLeft { voice_chat: chat, user: session.account }));
+            assert!(machine.call_scope().is_none());
+            assert!(runner.friend_wire.blocks(session, peer), "hold the original answer fence until its receipt");
+            for id in 100..100 + MAX_SUPERSEDED as u64 + 1 {
+                runner.notice(&mut machine, session, Wire::Call(Notice::Ended { voice_chat: id }));
+            }
+
+            // Seed the already-authenticated replacement invite without an
+            // actual ringtone or transport; subsequent actor transitions are real.
+            machine.handle_session(session, Input::Notice(Notice::CallRequested { voice_chat: chat + 1, from: peer }));
+            let new_ticket = machine.invitation(peer).unwrap();
+            runner.pending.insert(peer, new_ticket);
+            runner.friend_opened(&mut machine, old, FriendOpen::Answer(chat), FriendResult::Opened(chat));
+            runner.deliver(&mut machine, old, Input::RingTimeout);
+            runner.notice(&mut machine, session, Wire::Call(Notice::Ended { voice_chat: chat }));
+            assert!(!runner.current_invite(&machine, session, old_ticket));
+            assert!(runner.current_invite(&machine, session, new_ticket));
+            assert!(!runner.friend_wire.blocks(session, peer));
+            assert!(rx.try_recv().is_err(), "never dispatch a peer-wide End for this old Answer");
+
+            runner.op(&mut machine, session, VoiceOp::Accept(new_ticket));
+            let fresh = machine.call_scope().unwrap();
+            assert_ne!(fresh, old);
+            assert!(machine.muted() && !machine.microphone_authorized());
+            assert!(matches!(rx.try_recv(), Ok(Msg::FriendOpened(scope, FriendOpen::Answer(id), FriendResult::NotSent))
+                if scope == fresh && id == chat + 1));
+        }
+    }
+
+    #[test]
+    fn w44_self_departure_before_outgoing_request_receipt_never_replays_early_accept() {
+        let (peer, chat) = (10, 47);
+        let session = friend_call(1, peer, 0).session;
+        let mut machine = Machine::new(1, VoiceSettings::default());
+        machine.bind_session(session);
+        let (mut runner, mut rx, _) = offline_friend_runner(session.epoch);
+        machine.handle_session(session, Input::Op(VoiceOp::CallFriend(peer)));
+        let old = machine.call_scope().unwrap();
+        machine.handle_call(old, Input::Reply(Reply::Offer(Ok("synthetic".into()))));
+        machine.handle_call(old, Input::Engine(voice::EngineEvent::Connected));
+        let ready = Session { ssrc: 9, client_ip: 1, client_port: 2, server_ip: 3, server_port: 4 };
+        assert!(machine.handle_call(old, Input::Notice(Notice::SessionConnected(ready)))
+            .contains(&Action::RequestCall(peer)));
+        assert!(runner.friend_wire.begin(old, FriendOpen::Request));
+        runner.notice(&mut machine, session, Wire::Call(Notice::CallResponse { voice_chat: chat, from: peer, accepted: true }));
+        runner.notice(&mut machine, session, Wire::Call(Notice::UserLeft { voice_chat: chat, user: session.account }));
+        assert_eq!(machine.call_scope(), Some(old), "the Request has not identified this chat yet");
+        runner.friend_opened(&mut machine, old, FriendOpen::Request, FriendResult::Opened(chat));
+        assert!(machine.call_scope().is_none());
+        assert!(machine.muted() && !machine.microphone_authorized());
+        assert!(!runner.friend_wire.blocks(session, peer));
+        assert!(rx.try_recv().is_err(), "no report and no peer-wide End");
     }
 
     fn room_call(generation: u64) -> VoiceCallScope {
@@ -3744,17 +3902,38 @@ mod tests {
 
     #[test]
     fn ui_w12_untagged_room_move_cannot_restart_repeat_admission() {
+        let mut history = RoomMoveHistory::default();
         let mut visits = RoomVisits::default();
-        visits.begin(7, 8);
+        visits.begin(&mut history, 1, 7, 8);
         assert!(visits.take_move());
         assert!(!visits.take_move());
-        visits.begin(7, 9);
+        visits.begin(&mut history, 1, 7, 9);
         assert!(visits.take_move());
-        visits.begin(7, 8);
+        visits.begin(&mut history, 1, 7, 8);
         assert!(!visits.take_move());
-        for n in 0..300 { visits.begin(9, n); }
-        assert_eq!(visits.rooms.len(), 256);
+        for n in 0..300 { visits.begin(&mut history, 1, 9, n); }
+        assert_eq!(history.rooms[&1].len(), 256);
         assert!(!visits.take_move());
+    }
+
+    #[test]
+    fn w44_recreated_voice_actor_cannot_attach_untagged_move_to_the_same_room() {
+        let mut history = RoomMoveHistory::default();
+        let mut previous_actor = RoomVisits::default();
+        previous_actor.begin(&mut history, 1, 7, 8);
+        assert!(previous_actor.take_move());
+
+        let mut replacement_actor = RoomVisits::default();
+        // Same authenticated account, same room, new actor and transport.
+        replacement_actor.begin(&mut history, 1, 7, 8);
+        assert!(!replacement_actor.take_move());
+        // A first room for this account (or the same room for another account)
+        // still allows one valid relocation. There is no cross-account hit.
+        replacement_actor.begin(&mut history, 1, 7, 9);
+        assert!(replacement_actor.take_move());
+        replacement_actor.begin(&mut history, 2, 7, 8);
+        assert!(replacement_actor.take_move());
+        assert!(!replacement_actor.take_move());
     }
 
     fn room_generation() -> Transport {

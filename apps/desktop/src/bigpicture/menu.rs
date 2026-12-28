@@ -995,12 +995,21 @@ impl RunningCardScope {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RunningPaneScroll {
+    scope:RunningCardScope,
+    child:View,
+    pos:f32,
+    target:f32,
+}
+
 pub struct Menu {
     force_quit_pad_confirm: bool,
     native_pad_hold: Option<NativePadHold>,
     native_pad_poisoned: bool,
     lifecycle_stamp: Option<(u64, u64, u64)>,
     running_origin: Option<RunningCardScope>,
+    running_pane_scroll: Option<RunningPaneScroll>,
     running_recorder: RunningRecorder,
     running_notes: Option<RunningNotesEditor>,
     stop_review: Option<StopReview>,
@@ -1065,6 +1074,7 @@ impl Menu {
             native_pad_hold: None,
             native_pad_poisoned: false,
             running_origin: None,
+            running_pane_scroll: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             game_windows: RunningWindowMenu::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1144,6 +1154,19 @@ impl Menu {
     }
 
     fn set_view(&mut self, view: View) {
+        // Internal child actions only borrow the running-pane scroll. Preserve
+        // it for the same account/login/app/playing revision and exact child;
+        // never use it after a new game or an unrelated parent takes ownership.
+        let saved=self.running_pane_scroll.take();
+        let restore=saved.filter(|bookmark|self.running_origin==Some(bookmark.scope)
+            && self.view==bookmark.child && view==View::RunningGame(bookmark.scope.app));
+        self.running_pane_scroll=self.running_origin.and_then(|scope|{
+            if self.view==View::RunningGame(scope.app)
+                && matches!(view,View::RunningNotes(id)|View::RunningRecording(id)|View::ConfirmStop(id) if id==scope.app)
+                && self.scroll.pos.is_finite()&&self.scroll.target.is_finite()&&self.scroll.pos>=0.0&&self.scroll.target>=0.0
+            {Some(RunningPaneScroll{scope,child:view,pos:self.scroll.pos,target:self.scroll.target})}
+            else {saved.filter(|bookmark|bookmark.scope==scope&&self.view==view&&view==bookmark.child)}
+        });
         self.stop_review = None;
         let wait_pointer_up = self.wait_pointer_up | self.scroll.cancel_drawer_gesture();
         self.cancel_native_pad();
@@ -1183,6 +1206,12 @@ impl Menu {
         self.focus = Focus::default();
         self.focus.current = Some(view.default_item());
         self.scroll = Scroller::default();
+        if let Some(bookmark)=restore {
+            self.scroll.pos=bookmark.pos;
+            self.scroll.target=bookmark.target;
+            // Next active draw clamps to the newly measured pane and reveals
+            // the restored exact opener; no prior gesture/press is retained.
+        }
         self.dir = None;
         self.press = false;
         self.stick = 0.0;
@@ -2067,7 +2096,7 @@ impl RunningControllerOrigin {
         if !active || !running_controller_input_live(bp,f.app,ui.ctx())
             || !ui.is_enabled() || !ui.is_visible() || ui.ctx().current_pass_index()!=0
             || ui.ctx().will_discard() { return None; }
-        let model=build_main_menu_model(bp,f.app,false);
+        let model=build_main_menu_model(bp,f.app,false,false);
         let running=model.running_game.as_ref().filter(|g|g.app_id==app)?;
         let row=steam_ui::main_menu::running_controller_row(running)?;
         Self::capture(menu,bp,&f.app.state,f.app.qam_identity_epochs(),ui.ctx().viewport_id(),app,row)
@@ -2237,7 +2266,7 @@ fn sync_running_drawer_child_return(bp: &mut BigPicture, app: &super::SteamApp, 
     {
         return false;
     }
-    let model = build_main_menu_model(bp, app, false);
+    let model = build_main_menu_model(bp, app, false, false);
     let Some(game) = model.running_game.as_ref().filter(|game| game.app_id == origin.scope.app) else {
         return false;
     };
@@ -2301,7 +2330,7 @@ pub(super) fn sync_running_controller_return(bp:&mut BigPicture,app:&super::Stea
         return sync_running_drawer_child_return(bp, app, ctx, now);
     };
     // Verify the original row remains in the actual current native menu model.
-    let model=build_main_menu_model(bp,app,false);
+    let model=build_main_menu_model(bp,app,false,false);
     if !model.running_game.as_ref().filter(|game|game.app_id==origin.app)
         .is_some_and(|game|steam_ui::main_menu::running_controller_row(game)==Some(origin.row)) {
         return false;
@@ -2475,6 +2504,34 @@ fn w38_running_child_return_distinguishes_the_direct_pop_from_new_navigation() {
     }
     state.launch_epoch += 1;
     assert!(!origin.signed_scope_current(&state));
+}
+
+#[cfg(test)]
+#[test]
+fn w45_running_child_back_preserves_only_exact_pane_scroll_and_opener() {
+    let mut state=client::State::default();
+    state.steam_id=101;state.launch_epoch=7;state.playing=Some(42);state.playing_revision=12;
+    let scope=RunningCardScope::current(&state,42).unwrap();
+    for (child,row) in [(View::RunningNotes(42),menu_id("running-notes")),
+        (View::RunningRecording(42),menu_id("running-recording")),(View::ConfirmStop(42),menu_id("stop"))]{
+        let mut m=Menu::restored_running_card(1.0,scope,row,None);
+        m.cancelled=false;
+        m.scroll.pos=180.0;m.scroll.target=200.0;
+        m.set_view(child);
+        assert_eq!((m.scroll.pos,m.scroll.target),(0.0,0.0));
+        m.scroll.pos=33.0;m.scroll.target=40.0;m.press=true;
+        assert!(m.leave_to_parent());
+        assert_eq!(m.view,View::RunningGame(42));
+        assert_eq!(m.focus.current,Some(row));
+        assert_eq!((m.scroll.pos,m.scroll.target),(180.0,200.0));
+        assert!(!m.press&&m.running_pane_scroll.is_none());
+        m.set_view(child);
+        let mut replaced=state.clone();replaced.playing_revision+=1;
+        assert!(m.retire_stale_running_card(&replaced,true));
+        assert_eq!(m.view,View::Main);
+        assert!(m.running_pane_scroll.is_none());
+        assert_eq!((m.scroll.pos,m.scroll.target),(0.0,0.0));
+    }
 }
 
 #[cfg(test)]
@@ -2810,7 +2867,9 @@ pub(super) fn show_with_picture_scale(
             }
             None
         } else if matches!(menu.view, View::Main | View::RunningGame(_) | View::RunningShortcut(_)) {
-            let model = build_main_menu_model(bp, f.app, can_switch_windows);
+            let settings_update_pending = !f.app.demo && !f.app.exiting
+                && cached_settings_update_available(ui.ctx());
+            let model = build_main_menu_model(bp, f.app, can_switch_windows, settings_update_pending);
             let chrome_geometry = chrome_body
                 .filter(|_| standard_launcher)
                 .zip(steam_ui::chrome::root_launcher_geometry_scale(ui.ctx()));
@@ -4056,10 +4115,53 @@ fn has_running_overlay(app: &super::SteamApp, id: AppId) -> bool {
         && app.overlay.ingame.as_ref().is_some_and(|r| r.conn.app_id == id && r.is_alive())
 }
 
+type SettingsUpdateReadback = std::sync::Arc<
+    dyn Fn(std::time::Instant) -> Option<std::time::Instant> + Send + Sync,
+>;
+
+const SETTINGS_UPDATE_READBACK: &str = "at:managed-settings-update-readback";
+
+/// Installs only the projection of the existing Settings readback, never a
+/// provider or a request to check for updates.
+pub(super) fn install_settings_update_readback(
+    ctx: &egui::Context,
+    readback: impl Fn(std::time::Instant) -> Option<std::time::Instant> + Send + Sync + 'static,
+) {
+    if ctx.viewport_id() == egui::ViewportId::ROOT {
+        ctx.data_mut(|data| {
+            let id = Id::new(SETTINGS_UPDATE_READBACK);
+            if data.get_temp::<SettingsUpdateReadback>(id).is_none() {
+                let readback: SettingsUpdateReadback = std::sync::Arc::new(readback);
+                data.insert_temp(id, readback);
+            }
+        });
+    }
+}
+
+/// Read-only status shared by launcher chrome; false until a trusted
+/// observation has been accepted. Schedule a paint, not a provider refresh,
+/// so an idle drawer clears its indication even without input.
+pub(super) fn cached_settings_update_available(ctx: &egui::Context) -> bool {
+    if ctx.viewport_id() != egui::ViewportId::ROOT {
+        return false;
+    }
+    let readback = ctx.data(|data| data.get_temp::<SettingsUpdateReadback>(Id::new(SETTINGS_UPDATE_READBACK)));
+    let now = std::time::Instant::now();
+    let Some(remaining) = readback.and_then(|cached| cached(now))
+        .and_then(|until| until.checked_duration_since(now))
+        .filter(|left| !left.is_zero())
+    else {
+        return false;
+    };
+    ctx.request_repaint_after(remaining);
+    true
+}
+
 fn build_main_menu_model(
     bp: &BigPicture,
     app: &super::SteamApp,
     can_switch_windows: bool,
+    settings_update_pending: bool,
 ) -> steam_ui::main_menu::MainMenuModel {
     use crate::app::client_lifecycle::RecordingSurface;
     use steam_ui::main_menu::{MainMenuModel, MainMenuRoute, MainMenuRunningGame, RunningRecording};
@@ -4118,10 +4220,25 @@ fn build_main_menu_model(
     MainMenuModel {
         active_route,
         running_game,
-        // No verified update provider is available at this boundary yet.
-        // Never derive a client/system update from game downloads.
-        settings_update_pending: false,
+        settings_update_pending,
     }
+}
+
+#[test]
+fn w47_settings_update_badge_reads_only_the_current_context_projection() {
+    use std::{sync::{Arc, Mutex}, time::{Duration, Instant}};
+
+    let ctx = egui::Context::default();
+    assert!(!cached_settings_update_available(&ctx));
+    let until = Arc::new(Mutex::new(Some(Instant::now() + Duration::from_secs(30))));
+    let observed = until.clone();
+    install_settings_update_readback(&ctx, move |_| *observed.lock().unwrap());
+    assert!(cached_settings_update_available(&ctx));
+    assert!(!cached_settings_update_available(&egui::Context::default()));
+    *until.lock().unwrap() = Some(Instant::now());
+    assert!(!cached_settings_update_available(&ctx));
+    *until.lock().unwrap() = None;
+    assert!(!cached_settings_update_available(&ctx));
 }
 
 #[test]

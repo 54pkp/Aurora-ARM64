@@ -19,7 +19,7 @@ use model::voice::{
 };
 use model::{SteamId, account_to_steam_id, steam_id_to_account};
 use std::collections::{BTreeMap, BTreeSet};
-use voice::engine::{EngineEvent, ME, ReceiveMember, Roster};
+use voice::engine::{EngineEvent, ME, ReceiveMember, Roster, TalkingGeneration};
 
 /// Where the audio connection runs (Steam wants this back).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -249,6 +249,8 @@ impl Machine {
         }
         match input {
             Input::Op(VoiceOp::SetMuted(false)) => self.grant_microphone(scope),
+            // The activity event's call ID is not a freshness witness.
+            Input::Engine(EngineEvent::TalkingScoped { .. }) => Vec::new(),
             Input::Reply(_) | Input::Engine(_) | Input::RingTimeout
             | Input::Notice(Notice::SessionConnected(_) | Notice::Remote { .. }) => self.dispatch(input),
             _ => Vec::new(),
@@ -492,6 +494,14 @@ impl Machine {
             VoiceOp::SetMuted(false) | VoiceOp::GrantMicrophone { .. } => {}
             VoiceOp::SetDeaf(deaf) => {
                 self.deaf = deaf;
+                // Local capture is independent. Clear receive marks at the
+                // cut rather than letting a queued, pre-deafen mark linger.
+                let me = self.me;
+                if deaf && let Some(a) = &mut self.active {
+                    for p in a.people.values_mut().filter(|p| p.steam_id != me) {
+                        p.talking = false;
+                    }
+                }
                 out.push(Action::Deaf(deaf));
                 self.send_status(out);
             }
@@ -621,18 +631,46 @@ impl Machine {
         self.finish(CallEnd::Failed(why), true, out);
     }
 
+    /// The runner acquires the current engine's generation under its live
+    /// gates. Call identity and the full authenticated roster still have to
+    /// match independently; neither a stale positive nor stale empty applies.
+    pub(super) fn apply_current_talking(
+        &mut self, scope: VoiceCallScope, event: EngineEvent, current: TalkingGeneration,
+    ) -> bool {
+        let EngineEvent::TalkingScoped { generation, roster, active, me: local } = event else {
+            return false;
+        };
+        if generation != current || self.call_scope() != Some(scope) {
+            return false;
+        }
+        let me = self.me;
+        let local_may_talk = current.capture_live && self.microphone_authorized() && !self.muted();
+        let receive_audible = !self.deaf;
+        let expected: BTreeSet<_> = self.receive_members().into_iter()
+            .map(|m| (m.who, m.revision, m.ssrc)).collect();
+        let Some(a) = &mut self.active else { return false; };
+        if !a.joined || !a.engine_up || a.media_lost || a.phase != CallPhase::InCall {
+            return false;
+        }
+        let roster_set: BTreeSet<_> = roster.iter().copied().collect();
+        let active_set: BTreeSet<_> = active.iter().copied().collect();
+        if roster_set.len() != roster.len() || roster_set != expected
+            || active_set.len() != active.len() || !active_set.is_subset(&roster_set) {
+            return false;
+        }
+        let local_talking = local && local_may_talk && a.no_mic.is_none();
+        for p in a.people.values_mut() {
+            p.talking = if p.steam_id == me { local_talking } else {
+                receive_audible && a.streams.get(&p.steam_id).is_some_and(|&(ssrc, revision)| {
+                    p.stream_revision == revision && active_set.contains(&(p.steam_id, revision, ssrc))
+                })
+            };
+        }
+        true
+    }
+
     fn engine(&mut self, e: EngineEvent, out: &mut Vec<Action>) {
         let me = self.me;
-        let scoped_call = self.call_scope().is_some();
-        let local_may_talk = scoped_call && self.microphone_authorized() && !self.muted();
-        // Use the same authoritative receive-members projection that supplies
-        // the engine: the whole roster (including inactive members) is evidence
-        // for this sample, not a lookup of bare SSRCs through a newer map.
-        let expected: BTreeSet<(u64, u64, u32)> = if matches!(&e, EngineEvent::TalkingScoped { .. }) {
-            self.receive_members().into_iter().map(|m| (m.who, m.revision, m.ssrc)).collect()
-        } else {
-            BTreeSet::new()
-        };
         let Some(a) = &mut self.active else { return };
         match e {
             EngineEvent::Connected => {
@@ -658,28 +696,7 @@ impl Machine {
                     p.talking = talking.contains(&p.steam_id);
                 }
             }
-            EngineEvent::TalkingScoped { roster, active, me: local } => {
-                if !scoped_call || !a.joined || !a.engine_up || a.media_lost || a.phase != CallPhase::InCall {
-                    return;
-                }
-                let roster_set: BTreeSet<_> = roster.iter().copied().collect();
-                let active_set: BTreeSet<_> = active.iter().copied().collect();
-                // Whole-snapshot validation: even an old empty active list
-                // must not clear a later speaker. Duplicates/malformed subsets
-                // are rejected as a unit, without changing any current mark.
-                if roster_set.len() != roster.len() || roster_set != expected
-                    || active_set.len() != active.len() || !active_set.is_subset(&roster_set) {
-                    return;
-                }
-                let local_talking = local && local_may_talk && a.no_mic.is_none();
-                for p in a.people.values_mut() {
-                    p.talking = if p.steam_id == me { local_talking } else {
-                        a.streams.get(&p.steam_id).is_some_and(|&(ssrc, revision)| {
-                            p.stream_revision == revision && active_set.contains(&(p.steam_id, revision, ssrc))
-                        })
-                    };
-                }
-            }
+            EngineEvent::TalkingScoped { .. } => {} // Only apply_current_talking accepts it.
             EngineEvent::MediaLost => {
                 if a.media_lost { return; }
                 a.media_lost = true;
@@ -1467,9 +1484,15 @@ mod tests {
         m.state().call.unwrap().people.iter().any(|person| person.steam_id == who && person.talking)
     }
 
+    const TEST_TALK_GENERATION: TalkingGeneration = TalkingGeneration {
+        capture_generation: 2, key_epoch: 3, receive_revision: 4, capture_live: true,
+    };
+
     fn scoped_talking(m: &mut Machine, call: VoiceCallScope, roster: Vec<(u64,u64,u32)>,
         active: Vec<(u64,u64,u32)>, me: bool) {
-        m.handle_call(call, Input::Engine(EngineEvent::TalkingScoped { roster, active, me }));
+        m.apply_current_talking(call, EngineEvent::TalkingScoped {
+            generation: TEST_TALK_GENERATION, roster, active, me,
+        }, TEST_TALK_GENERATION);
     }
 
     fn speaking_roster(m: &Machine) -> Vec<(u64,u64,u32)> {
@@ -1569,10 +1592,50 @@ mod tests {
         assert!(marked(&m, FRIEND));
         m.revoke_session(next.session);
         assert!(m.state().call.is_none());
-        assert!(m.handle_call(next, Input::Engine(EngineEvent::TalkingScoped {
-            roster: roster.clone(), active: roster, me: true,
-        })).is_empty());
+        assert!(!m.apply_current_talking(next, EngineEvent::TalkingScoped {
+            generation: TEST_TALK_GENERATION, roster: roster.clone(), active: roster, me: true,
+        }, TEST_TALK_GENERATION));
         assert!(m.state().call.is_none());
+    }
+
+    #[test]
+    fn w46_same_call_same_roster_rejects_old_activity_after_media_cuts() {
+        let mut m = scoped_machine();
+        in_room(&mut m);
+        let call = m.call_scope().unwrap();
+        notice(&mut m, Notice::Remote {
+            kind: "answer".into(), version: 1, streams: vec![(500,2)],
+        });
+        let roster = speaking_roster(&m);
+        let old = TEST_TALK_GENERATION;
+        let sample = |generation, active, me| EngineEvent::TalkingScoped {
+            generation, roster: roster.clone(), active, me,
+        };
+        m.grant_microphone(call);
+        assert!(m.apply_current_talking(call, sample(old, roster.clone(), true), old));
+        assert!(marked(&m, FRIEND) && marked(&m, ME_ID));
+        op(&mut m, VoiceOp::SetMuted(true));
+        m.grant_microphone(call);
+        let capture = TalkingGeneration { capture_generation: old.capture_generation + 1, ..old };
+        assert!(!m.apply_current_talking(call, sample(old, roster.clone(), true), capture));
+        assert!(!marked(&m, ME_ID));
+        assert!(m.apply_current_talking(call, sample(capture, roster.clone(), true), capture));
+        assert!(marked(&m, ME_ID));
+        op(&mut m, VoiceOp::SetDeaf(true));
+        assert!(!marked(&m, FRIEND) && marked(&m, ME_ID));
+        op(&mut m, VoiceOp::SetDeaf(false));
+        let resumed = TalkingGeneration { receive_revision: capture.receive_revision + 1, ..capture };
+        assert_eq!(speaking_roster(&m), roster);
+        assert!(!m.apply_current_talking(call, sample(capture, roster.clone(), false), resumed));
+        assert!(!marked(&m, FRIEND) && marked(&m, ME_ID));
+        // An exact call with no live-generation check may not set activity.
+        m.handle_call(call, Input::Engine(sample(resumed, roster.clone(), false)));
+        assert!(!marked(&m, FRIEND) && marked(&m, ME_ID));
+        assert!(m.apply_current_talking(call, sample(resumed, roster.clone(), true), resumed));
+        assert!(!m.apply_current_talking(call, sample(capture, vec![], false), resumed));
+        assert!(marked(&m, FRIEND) && marked(&m, ME_ID));
+        assert!(m.apply_current_talking(call, sample(resumed, vec![], false), resumed));
+        assert!(!marked(&m, FRIEND) && !marked(&m, ME_ID));
     }
 
     #[test]
@@ -1874,7 +1937,9 @@ mod tests {
         assert!(!m.expects_chat_receipt(old, false));
         assert!(m.handle_call(old, Input::Reply(Reply::Requested(Ok(55)))).is_empty());
         assert!(m.handle_call(old, Input::RingTimeout).is_empty());
-        assert!(m.handle_call(old, Input::Engine(EngineEvent::TalkingScoped { roster: vec![], active: vec![], me: true })).is_empty());
+        assert!(!m.apply_current_talking(old, EngineEvent::TalkingScoped {
+            generation: TEST_TALK_GENERATION, roster: vec![], active: vec![], me: true,
+        }, TEST_TALK_GENERATION));
         assert!(m.handle_session(session, Input::Notice(Notice::CallResponse { voice_chat: 55, from: FRIEND, accepted: true })).is_empty());
         reply(&mut m, Reply::Requested(Ok(56)));
         assert!(!m.expects_chat_receipt(second, false));

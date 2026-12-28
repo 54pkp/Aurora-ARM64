@@ -1532,6 +1532,8 @@ impl PowerMonitor {
             state.published.outcome = None;
         }
         drop(state);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+        super::armada_power::invalidate_tuning_on_wake();
         if self.started.load(Ordering::Acquire) {
             self.probe(); // Read-only; refreshes the Odin generation before dispatch.
         }

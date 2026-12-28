@@ -859,6 +859,9 @@ pub(crate) fn paint_downloads_active_graph(
 
     let net_start_slot = slots - net_window.len();
     for (i, &val) in net_norm.net_norm.iter().enumerate() {
+        // Missing observation occupies a timestamp slot, but it is not
+        // a measured zero. Never paint a bar for that slot.
+        if !net_window[i].is_finite() || net_window[i] < 0.0 { continue; }
         let x = plot.left() + (net_start_slot + i) as f32 * unit_x;
         let fade = alpha_at(x + unit_x * 0.5);
         let bar_h = magnitude(val) * 100.0 * unit_y;
@@ -876,6 +879,13 @@ pub(crate) fn paint_downloads_active_graph(
     if disk_window.len() >= 2 && disk_norm.disk_norm.iter().any(|&v| v > 0.0) {
         let mut prev: Option<Pos2> = None;
         for (i, &val) in disk_norm.disk_norm.iter().enumerate() {
+            // A missing second must not become a zero-rate valley or a
+            // synthetic connecting segment. A real sampled zero remains
+            // a legitimate baseline endpoint in the same time slot.
+            if !disk_window[i].is_finite() || disk_window[i] < 0.0 {
+                prev = None;
+                continue;
+            }
             let cx = plot.left() + (disk_start_slot as f32 + i as f32 + 0.5) * unit_x;
             let dist = ((magnitude(val) * 1000.0).round() * 0.1 - 1.0).max(0.0);
             let pt = pos2(cx, plot.bottom() - dist * unit_y);
@@ -3197,6 +3207,44 @@ mod tests {
         }
         assert!(bars > 0 && bars < DOWNLOADS_GRAPH_SAMPLES && has_fade && has_solid);
         assert_eq!(disk_segments, disk.len() - 1);
+    }
+
+    #[test]
+    fn w47_downloads_graph_distinguishes_missing_slots_from_measured_zero() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let s = STEAMOS_VIEWS_DPR;
+        let top = Rect::from_min_size(pos2(23.0, 70.0), vec2(1850.0, DOWNLOADS_BANNER_HEIGHT_CSS * s));
+        let layout = layout_downloads_active_top_section(top, true, true, false, true, s);
+        let plot = layout.graph_rect;
+        let svg_w = plot.width() / 120.5;
+        let rates = [20.0, 0.0, f64::NAN, 10.0, 0.0];
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_downloads_active_graph(ui.painter(), &layout, &rates, &rates, s);
+        });
+        out.textures_delta.clear();
+        let start = DOWNLOADS_GRAPH_SAMPLES - rates.len();
+        let x = |i: usize| plot.left() + (start as f32 + i as f32 + 0.5) * svg_w;
+        let mut bars = Vec::new();
+        let mut lines = Vec::new();
+        for clipped in &out.shapes {
+            match &clipped.shape {
+                Shape::Rect(r) if r.fill.a() > 0 && r.fill.b() > r.fill.r() => {
+                    bars.push(r.rect.center().x);
+                }
+                Shape::LineSegment { points, stroke } if stroke.color.g() > stroke.color.b() => {
+                    lines.push(*points);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(bars.len(), 2);
+        assert!((bars[0] - x(0)).abs() < 0.02 && (bars[1] - x(3)).abs() < 0.02);
+        assert_eq!(lines.len(), 2);
+        for (points, (from, to)) in lines.iter().zip([(0, 1), (3, 4)]) {
+            assert!((points[0].x - x(from)).abs() < 0.02 && (points[1].x - x(to)).abs() < 0.02);
+            assert!((points[1].y - plot.bottom()).abs() < 0.02, "measured zero stays at baseline");
+        }
     }
 
     #[test]

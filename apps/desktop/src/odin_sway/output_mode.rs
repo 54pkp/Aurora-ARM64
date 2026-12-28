@@ -64,6 +64,22 @@ impl Snapshot {
             automatic: false, ticket: None, phase: Phase::Unavailable,
             remaining_ms: 0, detail: detail.into() }
     }
+    fn withdraw_observation(&mut self) {
+        let detail = "Output identity or exact state unavailable";
+        if self.phase == Phase::Unavailable && self.generation == 0 && self.ticket.is_some() {
+            return; // Keep the previous terminal diagnostic across unavailable polls.
+        }
+        let previous = self.ticket.filter(|_| !self.armed()
+            && matches!(self.phase, Phase::Confirmed | Phase::Reverted | Phase::Failed));
+        let reason = if previous.is_some() && !self.detail.is_empty() {
+            format!("{detail}; previous mode result: {}", self.detail)
+        } else {
+            detail.into()
+        };
+        *self = Self::unavailable(&reason);
+        // Preserve correlation, not proof of a current mode or durable save.
+        self.ticket = previous;
+    }
     fn armed(&self) -> bool {
         matches!(self.phase, Phase::Applying | Phase::Preview) ||
             self.phase == Phase::Confirmed && self.remaining_ms != 0
@@ -752,9 +768,7 @@ impl Guard {
         let Ok(obs)=self.native.observe() else {
             if self.trial.is_none() {
                 self.observation=None;
-                if self.state.ticket.is_none() {
-                    self.state=Snapshot::unavailable("Output identity or exact state unavailable");
-                }
+                self.state.withdraw_observation();
             }
             return;
         };
@@ -852,6 +866,7 @@ impl Guard {
             self.state.current=None;self.state.phase=Phase::Failed;
             self.state.detail="Original output could not be proven/restored; no substitute head written".into();
             self.observation=None;
+            self.state.withdraw_observation();
         }
         self.publish();
     }
@@ -960,6 +975,31 @@ mod tests {
         assert!(s.armed());s.phase=Phase::Confirmed;assert!(s.armed());
         s.remaining_ms=0;assert!(!s.armed());s.phase=Phase::Applying;assert!(s.armed());
     }
+    #[test]
+    fn w47_old_terminal_ticket_does_not_keep_a_live_output_observation() {
+        let mode = Mode { width: 1920, height: 1080, mhz: 59_940 };
+        for (phase, ticket) in [
+            (Phase::Idle, None), (Phase::Confirmed, Some(7)),
+            (Phase::Reverted, Some(7)), (Phase::Failed, Some(7)),
+        ] {
+            let mut s = Snapshot {
+                generation: 3, connector: "HDMI-A-1".into(), current: Some(mode),
+                modes: vec![mode], automatic: true, ticket, phase, remaining_ms: 0,
+                detail: "prior receipt".into(),
+            };
+            s.withdraw_observation();
+            assert_eq!(s.phase, Phase::Unavailable);
+            assert_eq!((s.generation, s.ticket, s.remaining_ms), (0, ticket, 0));
+            assert!(s.connector.is_empty() && s.modes.is_empty());
+            assert_eq!(s.current, None);
+            assert!(!s.automatic && !s.armed());
+            assert_eq!(s.detail.contains("prior receipt"), ticket.is_some());
+            let first = s.clone();
+            s.withdraw_observation();
+            assert_eq!(s, first);
+        }
+    }
+
     #[test]
     fn clock_expiry_wins_over_same_instant_confirmation() {
         // Pure clock/receipt gate: no device, compositor or real channel.

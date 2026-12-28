@@ -193,6 +193,7 @@ fn ranked_album(dir: &Path, hashed: bool) -> Option<std::path::PathBuf> {
         let (w,h) = dimensions(&path)?;
         let side = w.min(h);
         if !(128..=4096).contains(&side) || w.max(h) > 4096
+            || u64::from(w)*u64::from(h)>4096*2160
             || (hashed && (w != h || side < 256))
             || w.abs_diff(h) > side / 8
         { return None; }
@@ -277,7 +278,11 @@ fn valid_game_art_with_pixel_gain(
 }
 
 fn valid_game_art_size(kind: CachedArtwork, w: u32, h: u32) -> bool {
-    if w == 0 || h == 0 || w > 8192 || h > 8192 { return false; }
+    // Raw same-app file URIs decode at their original dimensions. Limit
+    // decoded pixels as well as compressed bytes before admitting a texture.
+    // 4096x2160 is the largest admitted Hero; normal 1x/2x cards fit easily.
+    if w == 0 || h == 0 || w > 8192 || h > 8192
+        || u64::from(w)*u64::from(h)>4096*2160 { return false; }
     match kind {
         CachedArtwork::Portrait => w < h,
         CachedArtwork::Header => w > h && h <= 4096,
@@ -582,10 +587,78 @@ fn named_cached_game_art(
     })
 }
 
+// Short-lived lookup state is explicitly bounded, not one indefinitely
+// retained egui temp-map value per visited game/source. A checked result is
+// admitted only by the exact still-current worker ticket.
+#[derive(Clone)]
+enum ArtProbe<T> { Pending(u64), Checked(T) }
+struct ArtProbeState<T> {
+    next:u64,
+    entries:std::collections::VecDeque<(Id,Instant,ArtProbe<T>)>,
+}
+struct ArtworkMemo<T>(egui::mutex::Mutex<ArtProbeState<T>>);
+impl<T> Default for ArtworkMemo<T> {
+    fn default()->Self {
+        Self(egui::mutex::Mutex::new(ArtProbeState{next:0,entries:Default::default()}))
+    }
+}
+impl<T:Clone> ArtworkMemo<T> {
+    const MAX_ENTRIES:usize=512;
+    const TTL:Duration=Duration::from_secs(180);
+
+    fn prune(state:&mut ArtProbeState<T>,now:Instant){
+        state.entries.retain(|(_,when,_)|now.saturating_duration_since(*when)<Self::TTL);
+    }
+    fn get(&self,key:Id,now:Instant)->Option<ArtProbe<T>> {
+        let mut state=self.0.lock();
+        Self::prune(&mut state,now);
+        let pos=state.entries.iter().position(|(id,_,_)|*id==key)?;
+        let entry=state.entries.remove(pos)?;
+        let result=entry.2.clone();
+        state.entries.push_back(entry); // LRU recency, not an immortal TTL
+        Some(result)
+    }
+    fn begin(&self,key:Id,now:Instant)->Option<u64>{
+        let mut state=self.0.lock();
+        Self::prune(&mut state,now);
+        if state.entries.iter().any(|(id,_,entry)|*id==key&&matches!(entry,ArtProbe::Pending(_))){
+            return None;
+        }
+        state.entries.retain(|(id,_,_)|*id!=key);
+        let ticket=state.next.checked_add(1)?;
+        state.next=ticket;
+        while state.entries.len()>=Self::MAX_ENTRIES{state.entries.pop_front();}
+        state.entries.push_back((key,now,ArtProbe::Pending(ticket)));
+        Some(ticket)
+    }
+    fn complete(&self,key:Id,ticket:u64,now:Instant,resolve:impl FnOnce()->T)->bool{
+        let mut state=self.0.lock();
+        Self::prune(&mut state,now);
+        let Some(pos)=state.entries.iter().position(|(id,_,entry)|
+            *id==key&&matches!(entry,ArtProbe::Pending(current) if *current==ticket))
+        else{return false;};
+        // Keep byte publication within this same ticket fence. A late worker
+        // must not repopulate the compressed LRU after a reset or replacement.
+        let result=resolve();
+        state.entries.remove(pos);
+        state.entries.push_back((key,now,ArtProbe::Checked(result)));
+        true
+    }
+    fn clear(&self){self.0.lock().entries.clear();} // tickets never reused on reset
+}
+
+#[derive(Clone)]
+struct CardResolved {local:Option<String>,rejected:Vec<String>}
+
 /// Bytes supplied only by same-app artwork resolvers, not a general file loader.
 /// Keep a small compressed LRU so a texture can reload after a GPU eviction.
 #[derive(Default)]
-struct LocalGameArtBytes(egui::mutex::Mutex<std::collections::VecDeque<(String, (Bytes, egui::Vec2))>>);
+struct LocalGameArtBytes(
+    egui::mutex::Mutex<std::collections::VecDeque<(String, (Bytes, egui::Vec2))>>,
+    ArtworkMemo<CardResolved>,
+    ArtworkMemo<Option<String>>,
+    ArtworkMemo<Option<String>>,
+);
 
 impl LocalGameArtBytes {
     fn contains(&self, uri: &str) -> bool {
@@ -594,6 +667,7 @@ impl LocalGameArtBytes {
 
     fn insert(&self, uri: String, source: (Bytes, egui::Vec2)) {
         const MAX_BYTES: usize = 24 * 1024 * 1024;
+        if source.0.len()>MAX_BYTES{return;}
         let mut entries = self.0.lock();
         entries.retain(|(key, _)| key != &uri);
         let mut total = source.0.len() + entries.iter().map(|(_, (data, _))| data.len()).sum::<usize>();
@@ -620,7 +694,11 @@ impl BytesLoader for LocalGameArtBytes {
     // egui also calls this when uploading a texture. Keep the bounded source
     // cache across uploads; a full image reset still drops all sources.
     fn forget(&self, _: &str) {}
-    fn forget_all(&self) { self.0.lock().clear(); }
+    fn forget_all(&self) {
+        // Retire all probe tickets before clearing their byte backing.
+        self.1.clear();self.2.clear();self.3.clear();
+        self.0.lock().clear();
+    }
     fn byte_size(&self) -> usize { self.0.lock().iter().map(|(_, (data, _))| data.len()).sum() }
 }
 
@@ -795,13 +873,10 @@ fn card_art_lookup(
     };
     let loader = local_game_art_loader(ui);
     const MAX_FAILED_CARD_ART: usize = 4;
-    #[derive(Clone)]
-    enum Lookup { Pending, Checked(Option<String>, Vec<String>) }
-    type Entry = (Instant, Lookup);
     let key = Id::new(("steam-card-art", kind.slot(), root, account, app, lang, prefer_2x, &remote));
-    let mut rejected = match ui.data(|d| d.get_temp::<Entry>(key)).filter(|(at, _)| at.elapsed() < Duration::from_secs(180)) {
-        Some((_, Lookup::Pending)) => return CardArtLookup { urls: custom.iter().cloned().collect(), pending: CardArtProbe::Pending(source) },
-        Some((_, Lookup::Checked(Some(local), mut rejected))) => {
+    let mut rejected = match loader.1.get(key,Instant::now()) {
+        Some(ArtProbe::Pending(_)) => return CardArtLookup { urls: custom.iter().cloned().collect(), pending: CardArtProbe::Pending(source) },
+        Some(ArtProbe::Checked(CardResolved{local:Some(local),mut rejected})) => {
             match egui::Image::new(local.as_str()).load_for_size(ui.ctx(), rect.size()) {
                 // A resident or decoding texture does not need another source
                 // read just because the compressed-source LRU evicted it.
@@ -811,13 +886,17 @@ fn card_art_lookup(
             }
             rejected
         }
-        Some((_, Lookup::Checked(None, _))) => {
+        Some(ArtProbe::Checked(CardResolved{local:None,..})) => {
             return CardArtLookup::checked(source, candidates(None));
         }
         None => Vec::new(),
     };
     if rejected.len() >= MAX_FAILED_CARD_ART {
-        ui.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(None, rejected))));
+        let now=Instant::now();
+        let Some(ticket)=loader.1.begin(key,now) else {
+            return CardArtLookup{urls:custom.iter().cloned().collect(),pending:CardArtProbe::Pending(source)};
+        };
+        loader.1.complete(key,ticket,now,||CardResolved{local:None,rejected});
         return CardArtLookup::checked(source, candidates(None));
     }
     let throttle = ui.data_mut(|d| {
@@ -828,7 +907,7 @@ fn card_art_lookup(
     let Ok(permit) = throttle.try_acquire_owned() else {
         return CardArtLookup::waiting(source);
     };
-    ui.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Pending)));
+    let Some(ticket)=loader.1.begin(key,Instant::now()) else{return CardArtLookup::waiting(source);};
     let root = root.to_owned();
     let ctx = ui.ctx().clone();
     runtime.spawn_blocking(move || {
@@ -838,12 +917,14 @@ fn card_art_lookup(
             let Some(uri) = card_file_with_tiers(&root, account, app, kind, lang, &catalog, prefer_2x, &rejected)
                 else { break None; };
             if let Some(bytes) = read_selected_game_art(&root, &uri, kind) {
-                loader.insert(uri.clone(), bytes);
-                break Some(uri);
+                break Some((uri,bytes));
             }
             rejected.push(uri);
         };
-        ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(local, rejected))));
+        loader.1.complete(key,ticket,Instant::now(),||CardResolved {
+            local:local.map(|(uri,bytes)|{loader.insert(uri.clone(),bytes);uri}),
+            rejected,
+        });
         drop(permit);
         ctx.request_repaint();
     });
@@ -868,14 +949,11 @@ pub(in super::super) fn hero_urls(
     let Some((root, runtime)) = art.filter(|(root, _)| root.is_absolute()) else {
         return vec![remote];
     };
-    #[derive(Clone)]
-    enum Lookup { Pending, Checked(Option<String>) }
-    type Entry = (Instant, Lookup);
     let loader = local_game_art_loader(ui);
     let key = Id::new(("steam-home-hero-art", root, app, lang, &remote));
-    match ui.data(|d| d.get_temp::<Entry>(key)).filter(|(at, _)| at.elapsed() < Duration::from_secs(180)) {
-        Some((_, Lookup::Pending)) => return Vec::new(),
-        Some((_, Lookup::Checked(Some(local)))) => {
+    match loader.2.get(key,Instant::now()) {
+        Some(ArtProbe::Pending(_)) => return Vec::new(),
+        Some(ArtProbe::Checked(Some(local))) => {
             // A Hero texture can outlive its compressed LRU entry. Otherwise
             // re-admit the verified source instead of dropping to the CDN.
             if loader.contains(&local) || matches!(ui.ctx().try_load_texture(
@@ -884,7 +962,7 @@ pub(in super::super) fn hero_urls(
                 return vec![local, remote];
             }
         }
-        Some((_, Lookup::Checked(None))) => return vec![remote],
+        Some(ArtProbe::Checked(None)) => return vec![remote],
         None => {}
     }
     let throttle = ui.data_mut(|d| {
@@ -893,16 +971,17 @@ pub(in super::super) fn hero_urls(
         }).clone()
     });
     let Ok(permit) = throttle.try_acquire_owned() else { return Vec::new(); };
-    ui.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Pending)));
+    let Some(ticket)=loader.2.begin(key,Instant::now()) else{return Vec::new();};
     let root = root.to_owned();
     let ctx = ui.ctx().clone();
     runtime.spawn_blocking(move || {
         let local = hero_file(&root, app, lang).and_then(|uri| {
             let bytes = read_selected_game_art(&root, &uri, CachedArtwork::Hero)?;
-            loader.insert(uri.clone(), bytes);
-            Some(uri)
+            Some((uri,bytes))
         });
-        ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), Lookup::Checked(local))));
+        loader.2.complete(key,ticket,Instant::now(),||local.map(|(uri,bytes)|{
+            loader.insert(uri.clone(),bytes);uri
+        }));
         drop(permit);
         ctx.request_repaint();
     });
@@ -924,17 +1003,12 @@ pub(super) fn album_cover_lookup(
     if !rect.intersect(ui.clip_rect()).is_positive() {
         return CardArtLookup::waiting(source);
     }
-    #[derive(Clone)]
-    enum AlbumLookup { Pending, Checked(Option<String>) }
-    type Entry = (Instant, AlbumLookup);
+    let loader=local_game_art_loader(ui);
     let key = Id::new(("aurora-library-local-art", root, id, lang));
-    if let Some((_, state)) = ui
-        .data(|d| d.get_temp::<Entry>(key))
-        .filter(|(when, _)| when.elapsed() < Duration::from_secs(180))
-    {
+    if let Some(state)=loader.3.get(key,Instant::now()){
         return match state {
-            AlbumLookup::Pending => CardArtLookup::waiting(source),
-            AlbumLookup::Checked(url) => CardArtLookup::checked(source, url.into_iter().collect()),
+            ArtProbe::Pending(_) => CardArtLookup::waiting(source),
+            ArtProbe::Checked(url) => CardArtLookup::checked(source, url.into_iter().collect()),
         };
     }
     let throttle = ui.data_mut(|d| {
@@ -946,7 +1020,7 @@ pub(super) fn album_cover_lookup(
     let Ok(permit) = throttle.try_acquire_owned() else {
         return CardArtLookup::waiting(source);
     };
-    ui.data_mut(|d| d.insert_temp(key, (Instant::now(), AlbumLookup::Pending)));
+    let Some(ticket)=loader.3.begin(key,Instant::now()) else{return CardArtLookup::waiting(source);};
     let root = root.to_owned();
     let installs: Vec<_> = scene.installed.iter().filter(|g| g.app_id == id).cloned().collect();
     let ctx = ui.ctx().clone();
@@ -954,7 +1028,7 @@ pub(super) fn album_cover_lookup(
         let url = album_file(&root, id, &installs)
             .or_else(|| game_cache_file(&root, id, true, lang))
             .or_else(|| game_cache_file(&root, id, false, lang));
-        ctx.data_mut(|d| d.insert_temp(key, (Instant::now(), AlbumLookup::Checked(url))));
+        loader.3.complete(key,ticket,Instant::now(),||url);
         drop(permit);
         ctx.request_repaint();
     });
@@ -963,6 +1037,45 @@ pub(super) fn album_cover_lookup(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w47_artwork_probe_bound_and_ticket_reject_late_publication() {
+        use super::*;
+        let memo=ArtworkMemo::<u32>::default();
+        let now=Instant::now();
+        let key=Id::new(("owner-a",12));
+        let other=Id::new(("owner-b",12));
+        let first=memo.begin(key,now).unwrap();
+        assert!(memo.begin(key,now).is_none());
+        let after=now+ArtworkMemo::<u32>::TTL;
+        let second=memo.begin(key,after).unwrap();
+        assert_ne!(first,second);
+        assert!(!memo.complete(key,first,after,||panic!("retired source bytes must not publish")));
+        assert!(memo.complete(key,second,after,||42));
+        assert!(matches!(memo.get(key,after),Some(ArtProbe::Checked(42))));
+        assert!(memo.get(other,after).is_none());
+        let pending=memo.begin(other,after).unwrap();
+        memo.clear();
+        assert!(!memo.complete(other,pending,after,||panic!("reset must retire producer")));
+        let current=memo.begin(other,after).unwrap();
+        assert_ne!(pending,current);
+        for n in 0..ArtworkMemo::<u32>::MAX_ENTRIES+20{
+            let k=Id::new(("fixture",n));let tick=memo.begin(k,after).unwrap();
+            assert!(memo.complete(k,tick,after,||n as u32));
+        }
+        assert_eq!(memo.0.lock().entries.len(),ArtworkMemo::<u32>::MAX_ENTRIES);
+        assert!(!memo.complete(other,current,after,||panic!("evicted producer cannot repopulate")));
+    }
+
+    #[test]
+    fn w47_raw_art_dimension_budget_preserves_real_low_and_high_density() {
+        use super::*;
+        assert!(valid_game_art_size(CachedArtwork::Portrait,300,450));
+        assert!(valid_game_art_size(CachedArtwork::Portrait,600,900));
+        assert!(valid_game_art_size(CachedArtwork::Hero,4096,2160));
+        assert!(!valid_game_art_size(CachedArtwork::Portrait,7000,8192));
+        assert!(!valid_game_art_size(CachedArtwork::Header,8192,4096));
+    }
+
     #[test]
     fn w112_interleaved_card_lookups_keep_their_own_source_even_without_urls() {
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();

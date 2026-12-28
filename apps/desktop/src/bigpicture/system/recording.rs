@@ -58,8 +58,9 @@ struct CaptureGrant {
     // The supplier callback is nonblocking even while a nonblocking submit
     // holds the lease mutex; otherwise the callback would self-revoke.
     clock:Arc<(Instant,AtomicU64)>,
-    // Only an explicit first-party ordinary cover may finish an already
-    // admitted in-memory packet. This never permits acquisition of another.
+    // An explicit first-party ordinary manual cover or same-scope manual
+    // Stop may finish an already admitted private in-memory packet.
+    // This never permits acquisition of another packet.
     ordinary_cover:Arc<std::sync::atomic::AtomicBool>,
     max_bytes:Arc<AtomicU64>,
     storage_ceiling:Arc<AtomicU64>,
@@ -143,6 +144,14 @@ impl CaptureGrant {
         // after this point. A writer with an accepted prefix owns private bytes.
         self.ordinary_cover.store(true,Ordering::Release);
         *seen=None;self.clock.1.store(0,Ordering::Release);true
+    }
+    #[cfg(target_os="linux")]
+    fn fence_manual_stop(&self, scope: &RecordingScope) -> bool {
+        // Only the live manual source can use the bounded private drain.
+        // Never turn a hard replay/source revocation into an ordinary drain.
+        &self.scope == scope && self.budget() > 0
+            && self.replay_source.lock().is_ok_and(|slot|slot.is_none())
+            && self.fence_ordinary_cover()
     }
     /// Freeze the live source and its verified closes in the same critical
     /// section. Unlike manual cover, even a partially submitted frame gets no
@@ -1121,13 +1130,19 @@ impl ReplayLedger{
         {
             return Err(REPLAY_SEGMENT_REQUESTED);
         }
+        // Freeze actual compositor video samples for the exact half-open
+        // request. Future frames/segment closures can prove the bytes, but
+        // cannot move these endpoints or manufacture a missing tail.
+        let coverage = if s.source_pts.is_some() {
+            Some(replay_source_coverage(&s, begin, end).ok_or("Replay source coverage expired")?)
+        } else { None };
         s.readers+=1;
         let ticket = Arc::new(ReplayReadTicket {
             source: Arc::downgrade(self), begin, end,
             deadline: OnceLock::new(),
             seal: Mutex::new(None),
         });
-        Ok(ReplayReadLease { ledger:self.clone(), begin, end, ticket:Some(ticket), #[cfg(test)] sealed:None })
+        Ok(ReplayReadLease { ledger:self.clone(), begin, end, ticket:Some(ticket), coverage, #[cfg(test)] sealed:None })
     }
     #[cfg(test)]
     fn seal_closed_prefix(self:&Arc<Self>)->Result<ReplayReadLease,&'static str>{
@@ -1142,7 +1157,7 @@ impl ReplayLedger{
         let begin=oldest.max(end.saturating_sub(u64::from(DEFAULT_CLIP_DURATION_SECS)*1000));
         let frozen=select_replay_span(&closed,begin,end)?.ok_or("Replay interval has not closed")?;
         state.readers+=1;
-        Ok(ReplayReadLease { ledger:self.clone(), begin, end, ticket:None, sealed:Some(frozen) })
+        Ok(ReplayReadLease { ledger:self.clone(), begin, end, ticket:None, coverage:None, sealed:Some(frozen) })
     }
 }
 // FFmpeg segment CSV can report the last millisecond before the next
@@ -1204,8 +1219,29 @@ fn current_closed_replay_ms(state: &ReplayLedgerState) -> u64 {
 }
 
 #[cfg(any(target_os="linux",test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplaySourceCoverage { frames:usize, span_ms:u64 }
+
+#[cfg(any(target_os="linux",test))]
+fn replay_source_coverage(state:&ReplayLedgerState,begin:u64,end:u64)->Option<ReplaySourceCoverage>{
+    if end<=begin || *state.accepted_source_ms.front()?>begin
+        || *state.accepted_source_ms.back()?<end {return None;}
+    let mut frames=state.accepted_source_ms.iter().copied().filter(|&ms|ms>=begin&&ms<end);
+    let first=frames.next()?;
+    let mut last=first;
+    let mut count=1usize;
+    for ms in frames {
+        if ms<=last{return None;}
+        count=count.checked_add(1)?;
+        last=ms;
+    }
+    Some(ReplaySourceCoverage{frames:count,span_ms:last.checked_sub(first)?})
+}
+
+#[cfg(any(target_os="linux",test))]
 struct ReplayReadLease {
     ledger:Arc<ReplayLedger>, begin:u64, end:u64, ticket:Option<Arc<ReplayReadTicket>>,
+    coverage:Option<ReplaySourceCoverage>,
     #[cfg(test)]
     sealed:Option<Vec<ClosedReplaySegment>>,
 }
@@ -1332,7 +1368,7 @@ impl ReplayReadLease{
         let mut state=self.ledger.state.lock().map_err(|_|"Replay ledger unavailable")?;
         if state.readers>=4{return Err("Replay save is busy");}
         state.readers+=1;
-        Ok(Self { ledger:self.ledger.clone(), begin, end:self.end, ticket:None, sealed:Some(selected) })
+        Ok(Self { ledger:self.ledger.clone(), begin, end:self.end, ticket:None, coverage:None, sealed:Some(selected) })
     }
     fn wait_closed(&self)->Result<Vec<ClosedReplaySegment>,&'static str>{
         #[cfg(test)]
@@ -2968,15 +3004,18 @@ impl RecordingManager {
             return Err("Recording requires confirmation of the currently running game and exclusive output");
         };
         if self.capture_scope.is_some() || self.manual_recording() || self.background_armed { return Err("Recording is busy"); }
-        // A scoped manual stop has already retired the source but still owns
-        // the finalizer and its one-shot permit. Starting another mode here
-        // would run clear_sealed_replay() and silently revoke that explicit
-        // save. Wait for its terminal receipt without carrying any authority.
-        if matches!(self.state, RecordingState::Saving)
-            && self.async_save.lock().map_err(|_| "Recording save status unavailable")?
-                .scoped_pending.values().any(|pending| pending == scope)
+        // A prior scoped manual finalizer or independently admitted replay
+        // owns its one-shot permit and terminal receipt. Starting a new mode
+        // here would clear_sealed_replay() and revoke that explicit save.
+        // Wait without transferring any old capture/publication authority.
+        if self.async_save.lock().map_err(|_| "Recording save status unavailable")?
+            .scoped_pending.values().any(|pending| pending == scope)
         {
-            return Err("Wait for the manual recording to finish saving");
+            return Err(if matches!(self.state, RecordingState::Saving) {
+                "Wait for the manual recording to finish saving"
+            } else {
+                "Replay save is busy"
+            });
         }
 
         let grant=CaptureGrant::new(observed.clone(),*seen);
@@ -3326,6 +3365,31 @@ impl RecordingManager {
     pub(crate) fn update_config(&mut self, cfg: RecordingConfig) -> io::Result<()> {
         let clamped = cfg.clamped();
         let old_mode = self.config.mode;
+        // A non-Off mode switch is not cancellation of an already admitted
+        // same-live-session save. Keep the old preference and source until
+        // its terminal receipt; do not carry its permission into a new mode.
+        // Off, a lower storage ceiling, and lost/foreign scope retain the
+        // existing hard revocation behavior.
+        let current_scope = self.running_scope();
+        #[cfg(target_os="linux")]
+        let current_scope=current_scope.or_else(|| {
+            if self.observed.is_some() {return None;}
+            self.covered.as_ref().filter(|cover|Instant::now()<cover.expires)
+                .map(|cover|cover.scope.clone())
+        });
+        if old_mode != clamped.mode && old_mode != RecordingMode::Off
+            && clamped.mode != RecordingMode::Off
+            && clamped.max_storage_bytes() >= self.config.max_storage_bytes()
+            && let Some(scope) = current_scope
+        {
+            let status = self.async_save.lock().map_err(|_|io::Error::other("Recording save status unavailable"))?;
+            if status.scoped_pending.values().any(|pending| pending == &scope) {
+                let reason = if matches!(self.state, RecordingState::Saving) {
+                    "Wait for the manual recording to finish saving"
+                } else { "Replay save is busy" };
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, reason));
+            }
+        }
         // Persistence failure must not change preference or capture lifecycle.
         let path = self.config_path.as_ref().ok_or_else(|| io::Error::other("Recording configuration path unavailable"))?;
         save_config_to(path, &clamped)?;
@@ -3711,6 +3775,13 @@ impl RecordingManager {
         if !matches!(self.state, RecordingState::Recording { .. }) { return Ok(None); }
         let requested_app_id = match self.state { RecordingState::Recording { app_id, .. } => app_id, _ => None };
         let receipt_scope=self.capture_scope.take();
+        #[cfg(target_os="linux")]
+        let allow_publish=allow_publish && receipt_scope.as_ref().is_none_or(|scope|
+            self.running_scope().as_ref()==Some(scope)
+                && self.consent.as_ref().is_some_and(|grant|grant.fence_manual_stop(scope)));
+        // The explicit same-scope stop above can finish only an already
+        // admitted private packet. Scope loss/Off/other hard stops have no
+        // such exception and never get a publication permit.
         #[cfg(target_os="linux")]
         let admitted_budget=self.consent.as_ref().map_or(0,CaptureGrant::budget);
         #[cfg(target_os="linux")]
@@ -4678,8 +4749,12 @@ fn bounded_media_output_with_input(cmd:&mut std::process::Command,timeout:Durati
 }
 #[cfg(target_os="linux")]
 fn measured_container_duration(probe:&Path,path:&Path)->Option<u64>{
-    let text=bounded_media_output(media_command(probe).args(["-v","error","-protocol_whitelist","file",
-        "-format_whitelist",TRIM_FORMATS,"-show_entries","format=duration","-of","default=noprint_wrappers=1:nokey=1","-i"]).arg(path),Duration::from_secs(8))?;
+    measured_container_duration_while(probe,path,&||true)
+}
+#[cfg(target_os="linux")]
+fn measured_container_duration_while(probe:&Path,path:&Path,current:&impl Fn()->bool)->Option<u64>{
+    let text=bounded_media_output_while(media_command(probe).args(["-v","error","-protocol_whitelist","file",
+        "-format_whitelist",TRIM_FORMATS,"-show_entries","format=duration","-of","default=noprint_wrappers=1:nokey=1","-i"]).arg(path),Duration::from_secs(8),current)?;
     let secs=text.trim().parse::<f64>().ok()?;
     (secs.is_finite()&&secs>0.0&&secs<=f64::from(u32::MAX)).then(||(secs*1000.0).round() as u64).filter(|v|*v>0)
 }
@@ -4702,15 +4777,53 @@ fn game_audio_layout(text:&str)->Option<bool>{
 }
 #[cfg(target_os="linux")]
 fn verified_video(ffmpeg:&Path,probe:&Path,path:&Path)->Option<u64>{
-    if !is_valid_non_empty_file(path){return None;}
+    verify_video_decode(ffmpeg,probe,path,&||true,false).map(|(ms,_)|ms)
+}
+#[cfg(target_os="linux")]
+fn verify_video_decode(ffmpeg:&Path,probe:&Path,path:&Path,current:&impl Fn()->bool,replay_exact:bool)
+    ->Option<(u64,u64)>
+{
+    if !current()||!is_valid_non_empty_file(path){return None;}
     let stamp=TrimSourceStamp::read(path).ok()?;
-    let ms=measured_container_duration(probe,path)?;
+    let ms=measured_container_duration_while(probe,path,current)?;
     let timeout=Duration::from_secs((ms/1000).saturating_mul(2).clamp(30,240));
-    let text=bounded_media_output(media_command(ffmpeg).args(["-nostdin","-v","error","-xerror","-protocol_whitelist","file","-format_whitelist",TRIM_FORMATS,"-i"])
-        .arg(path).args(["-map","0:v:0","-map","0:a:0?","-abort_on","empty_output+empty_output_stream",
-            "-progress","pipe:1","-f","null","-"]),timeout)?;
-    let frames=text.lines().filter_map(|s|s.strip_prefix("frame=")?.trim().parse::<u64>().ok()).max()?;
-    (frames>0 && TrimSourceStamp::read(path).ok()==Some(stamp)).then_some(ms)
+    let mut cmd=media_command(ffmpeg);
+    cmd.args(["-nostdin","-v","error","-xerror","-protocol_whitelist","file","-format_whitelist",TRIM_FORMATS]);
+    if replay_exact { cmd.args(["-err_detect","explode"]); }
+    cmd.arg("-i").arg(path).args(["-map","0:v:0","-map","0:a:0?","-abort_on","empty_output+empty_output_stream"]);
+    // The null verification output must not duplicate/drop frames to reach a
+    // nominal cadence. The replay gate compares its count to actual MP4 samples.
+    if replay_exact { cmd.args(["-fps_mode","passthrough"]); }
+    cmd.args(["-progress","pipe:1","-f","null","-"]);
+    let text=bounded_media_output_while(&mut cmd,timeout,current)?;
+    let frames=if replay_exact {
+        replay_terminal_decoded_frames(&text)?
+    } else {
+        text.lines().filter_map(|s|s.strip_prefix("frame=")?.trim().parse::<u64>().ok()).max()?
+    };
+    (frames>0 && current() && TrimSourceStamp::read(path).ok()==Some(stamp)).then_some((ms,frames))
+}
+
+#[cfg(any(target_os="linux",test))]
+fn replay_terminal_decoded_frames(text:&str)->Option<u64>{
+    let mut frame=None;
+    let mut prior=0;
+    let mut end=None;
+    for line in text.lines().filter(|line|!line.trim().is_empty()){
+        if end.is_some(){return None;}
+        if let Some(count)=line.strip_prefix("frame="){
+            if frame.replace(count.trim().parse::<u64>().ok()?).is_some(){return None;}
+        }else if let Some(progress)=line.strip_prefix("progress="){
+            let count=frame.take()?;
+            if count<prior{return None;}
+            match progress{
+                "continue"=>prior=count,
+                "end"=>end=Some(count),
+                _=>return None,
+            }
+        }
+    }
+    end.filter(|&count|count>0)
 }
 // Score only decoded video presentations on the player's container-relative clock.
 // Audio and the container's declared duration are never coverage witnesses.
@@ -5073,7 +5186,19 @@ fn tail_output_duration_ok(measured:u64, requested:u64)->bool{
 // re-encoded video packets. Container duration can be extended by AAC and
 // cannot stand in for the requested video interval.
 #[cfg(any(target_os="linux",test))]
-fn replay_output_video_duration_ms(text:&str,requested_ms:u64)->Option<u64>{
+#[derive(Clone, Copy, Debug)]
+struct ReplayVideoCoverage {
+    first_us:i64,
+    last_pts_us:i64,
+    end_us:i64,
+    duration_ms:u64,
+}
+#[cfg(any(target_os="linux",test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplayOutputVideoProof { duration_ms:u64, frames:usize, span_us:u64 }
+
+#[cfg(any(target_os="linux",test))]
+fn replay_output_video_coverage(text:&str,requested_ms:u64,decoded_frames:u64)->Option<ReplayVideoCoverage>{
     let requested=i64::try_from(requested_ms).ok()?.checked_mul(1000)?;
     let slop=i64::try_from(MAX_CAPTURE_GAP_MS).ok()?.checked_mul(1000)?+2;
     let mut origin=None;
@@ -5100,32 +5225,150 @@ fn replay_output_video_duration_ms(text:&str,requested_ms:u64)->Option<u64>{
             _=>return None,
         }
     }
-    // Packet decode order is not necessarily presentation order (B frames).
+    // One picture per muxed sample in our replay encoder outputs. A clean
+    // process exit after decoding only a subset is not complete playback.
+    if u64::try_from(packets.len()).ok()?!=decoded_frames{return None;}
+    let first_key_pts=packets.first()?.0;
+    // Decode order may differ after that independent start (B frames), but
+    // a presentation before the first key is not an independent replay head.
     packets.sort_unstable_by_key(|(pts,_)|*pts);
-    if packets.windows(2).any(|pair|{
+    if packets.first()?.0!=first_key_pts||packets.windows(2).any(|pair|{
         pair[1].0.checked_sub(pair[0].0).is_none_or(|gap|gap==0||gap>slop)
     }) {return None;}
     let origin=origin?;
-    let first=packets.first()?.0.checked_sub(origin)?;
+    let first=first_key_pts.checked_sub(origin)?;
     let &(last,duration)=packets.last()?;
-    let duration=duration.filter(|&d|d>0)?;
+    // The final sample has no following PTS to expose a stalled encoder.
+    // Never let a declared hold longer than one admitted capture interval
+    // stand in for the missing video presentations at the end of the tail.
+    let duration=duration.filter(|&d|(1..=slop).contains(&d))?;
     let end=last.checked_sub(origin)?.checked_add(duration)?;
     let visible=end.checked_sub(first.max(0))?;
     // Re-encoding an unaligned VFR cut can start/end one admitted frame
     // away, but even a startup tail cannot pass on a token frame near its end.
-    (requested>0&&first>=-2&&first<=slop.min(requested/2)&&visible>=requested/2
-        &&end.abs_diff(requested)<=slop as u64&&visible.abs_diff(requested)<=slop as u64)
-        .then(||u64::try_from(visible).ok()?.checked_add(500).map(|us|us/1000))
-        .flatten().filter(|ms|*ms>0)
+    if !(requested>0&&first>=-2&&first<=slop.min(requested/2)&&visible>=requested/2
+        &&end.abs_diff(requested)<=slop as u64&&visible.abs_diff(requested)<=slop as u64){return None;}
+    let duration_ms=u64::try_from(visible).ok()?.checked_add(500)?/1000;
+    (duration_ms>0).then_some(ReplayVideoCoverage {
+        first_us:packets.first()?.0,last_pts_us:last,end_us:last.checked_add(duration)?,duration_ms
+    })
+}
+#[cfg(test)]
+fn replay_output_video_duration_ms(text:&str,requested_ms:u64)->Option<u64>{
+    let packets=u64::try_from(text.lines().filter(|line|line.starts_with("packet|")).count()).ok()?;
+    replay_output_video_coverage(text,requested_ms,packets).map(|coverage|coverage.duration_ms)
+}
+#[cfg(any(target_os="linux",test))]
+fn replay_output_proof_from_coverage(video:ReplayVideoCoverage,decoded_frames:u64)->Option<ReplayOutputVideoProof>{
+    Some(ReplayOutputVideoProof { duration_ms:video.duration_ms, frames:usize::try_from(decoded_frames).ok()?,
+        span_us:u64::try_from(video.last_pts_us.checked_sub(video.first_us)?).ok()? })
+}
+#[cfg(test)]
+fn replay_output_video_proof(text:&str,requested_ms:u64)->Option<ReplayOutputVideoProof>{
+    let frames=u64::try_from(text.lines().filter(|line|line.starts_with("packet|")).count()).ok()?;
+    replay_output_proof_from_coverage(replay_output_video_coverage(text,requested_ms,frames)?,frames)
+}
+#[cfg(any(target_os="linux",test))]
+fn replay_output_matches_source(proof:ReplayOutputVideoProof,coverage:ReplaySourceCoverage,segments:usize)->bool{
+    // Every accepted picture in the cut must survive the re-encode. A short
+    // missing final fragment may still fit the old generic mux tolerance.
+    // Allow only bounded millisecond timebase rounding across concat seams,
+    // not a missing/extra sample or invented duration.
+    let Some(span)=coverage.span_ms.checked_mul(1000) else {return false;};
+    let rounding=(segments as u64).saturating_add(1).saturating_mul(2000);
+    coverage.frames>0 && proof.frames==coverage.frames && proof.span_us.abs_diff(span)<=rounding
 }
 #[cfg(target_os="linux")]
-fn probe_replay_video_duration(probe:&Path,stage:&Path,length:u64,current:&impl Fn()->bool)->Option<u64>{
+fn probe_replay_video_duration(probe:&Path,stage:&Path,length:u64,decoded_frames:u64,
+    source:ReplaySourceCoverage,segments:usize,current:&impl Fn()->bool)->Option<ReplayVideoCoverage>{
     let file=fs::File::open(stage).ok()?;
     let report=bounded_media_output_with_input(media_command(probe).args(["-v","error","-protocol_whitelist","file",
         "-format_whitelist",TRIM_FORMATS,"-select_streams","v:0","-show_packets",
         "-show_entries","packet=pts_time,duration_time,flags:format=start_time","-of","compact=p=1:nk=0",
         "-i","/proc/self/fd/0"]),Duration::from_secs(8),current,file.into(),512*1024)?;
-    replay_output_video_duration_ms(&report,length)
+    let video=replay_output_video_coverage(&report,length,decoded_frames)?;
+    let proof=replay_output_proof_from_coverage(video,decoded_frames)?;
+    replay_output_matches_source(proof,source,segments).then_some(video)
+}
+// Audio proof for the finalized replay MP4. Both tracks use the same absolute
+// container clock. Keep exact 48kHz sample ticks; an AAC track label, packet
+// count, or container duration alone does not prove covered audio.
+#[cfg(any(target_os="linux",test))]
+fn replay_aac_coverage(text:&str,video:ReplayVideoCoverage)->Option<()> {
+    const RATE:i128=48_000;
+    const AAC_SAMPLES:i64=1024;
+    // Two bounded PCM blocks plus one AAC frame of boundary/encoder rounding.
+    // Compare the tail to the actual last video PTS, not a guessed frame rate.
+    const AAC_EDGE_US:i128=MAX_REPLAY_AAC_PREROLL_US as i128;
+    const EDGE_US:i128=40_000+AAC_EDGE_US;
+    let v:serde_json::Value=serde_json::from_str(text).ok()?;
+    let [stream]=v.get("streams")?.as_array()?.as_slice() else{return None;};
+    if stream.get("codec_name")?.as_str()!=Some("aac")
+        || stream.get("sample_rate")?.as_str()!=Some("48000")
+        || stream.get("channels")?.as_u64()!=Some(2){return None;}
+    let index=stream.get("index")?.as_u64()?;
+    let (num,den)=stream.get("time_base")?.as_str()?.split_once('/')?;
+    let num=i128::from(num.parse::<u32>().ok()?);
+    let den=i128::from(den.parse::<u32>().ok()?);
+    if num==0||den==0{return None;}
+    let samples=|tick:i64|->Option<i64>{
+        let scaled=i128::from(tick).checked_mul(num)?.checked_mul(RATE)?;
+        (scaled%den==0).then(||i64::try_from(scaled/den).ok()).flatten()
+    };
+    let packets=v.get("packets")?.as_array()?;
+    let mut raw_end=None::<i64>;
+    let mut first=None::<i64>;
+    let mut end=None::<i64>;
+    for (i,p) in packets.iter().enumerate(){
+        if p.get("stream_index")?.as_u64()!=Some(index){return None;}
+        let flags=p.get("flags")?.as_str()?;
+        if flags.contains('C'){return None;}
+        let pts=samples(p.get("pts")?.as_i64()?)?;
+        let duration=samples(p.get("duration")?.as_i64()?)?;
+        if !(1..=AAC_SAMPLES).contains(&duration)||raw_end.is_some_and(|prior|pts!=prior){return None;}
+        let next=pts.checked_add(duration)?;
+        raw_end=Some(next);
+        let (mut skip,mut discard)=(0i64,0i64);
+        if let Some(side)=p.get("side_data_list"){
+            match side.as_array()?.as_slice(){
+                []=>{},
+                [data] if data.get("side_data_type")?.as_str()==Some("Skip Samples")=>{
+                    skip=i64::try_from(data.get("skip_samples")?.as_u64()?).ok()?;
+                    discard=i64::try_from(data.get("discard_padding")?.as_u64()?).ok()?;
+                }
+                _=>return None,
+            }
+        }
+        if skip.checked_add(discard)?>duration || (skip!=0&&i!=0)
+            || (discard!=0&&i+1!=packets.len()){return None;}
+        let visible_start=pts.checked_add(skip)?;
+        let visible_end=next.checked_sub(discard)?;
+        if flags.contains('D')&&visible_start!=visible_end{return None;}
+        if visible_start==visible_end { continue; } // exact reported priming/padding, not content
+        if end.is_some_and(|prior|visible_start!=prior){return None;}
+        first.get_or_insert(visible_start);
+        end=Some(visible_end);
+    }
+    let first=i128::from(first?).checked_mul(1_000_000)?;
+    let end=i128::from(end?).checked_mul(1_000_000)?;
+    let vf=i128::from(video.first_us).checked_mul(RATE)?;
+    let vl=i128::from(video.last_pts_us).checked_mul(RATE)?;
+    let ve=i128::from(video.end_us).checked_mul(RATE)?;
+    (end>first && first>=vf-EDGE_US*RATE && first<=vf+EDGE_US*RATE
+        && end>=vl-EDGE_US*RATE && end<=ve+AAC_EDGE_US*RATE
+        && end-first>=(vl-vf-EDGE_US*RATE).max(0)).then_some(())
+}
+#[cfg(target_os="linux")]
+fn probe_replay_audio_coverage(probe:&Path,stage:&Path,video:ReplayVideoCoverage,current:&impl Fn()->bool)->Option<()>{
+    if !current(){return None;}
+    let stamp=TrimSourceStamp::read(stage).ok()?;
+    let file=fs::File::open(stage).ok()?;
+    let report=bounded_media_output_with_input(media_command(probe).args(["-v","error","-protocol_whitelist","file",
+        "-format_whitelist",TRIM_FORMATS,"-select_streams","a:0","-show_packets","-show_streams",
+        "-show_entries","packet=stream_index,pts,duration,flags:packet_side_data=side_data_type,skip_samples,discard_padding:stream=index,codec_name,sample_rate,channels,time_base",
+        "-of","json","-i","/proc/self/fd/0"]),Duration::from_secs(8),current,file.into(),512*1024)?;
+    replay_aac_coverage(&report,video)?;
+    (current()&&TrimSourceStamp::read(stage).ok()==Some(stamp)).then_some(())
 }
 // FFprobe prints PTS and format start as decimal seconds. Parse their
 // signed microsecond values without a floating-point or guessed origin.
@@ -5210,6 +5453,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
     if target.parent()!=Some(root)||!is_supported_clip_extension(target){return (Err("Invalid replay destination"),None);}
     let current=||permit.valid();
     if !current() || !scope.valid() || job_id==0{return (Err("Recording publication authorization revoked"),None);}
+    let Some(coverage)=read.coverage else{return (Err("Replay source coverage unavailable"),None);};
     let selected = match read.wait_closed() {
         Ok(segments) => segments,
         Err(reason) => return (Err(reason), None),
@@ -5299,17 +5543,26 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
         // is preferable to interrupting capture or restarting to save a clip.
         let mut cmd=media_command(ffmpeg);
         cmd.args(["-nostdin","-n","-v","error","-xerror","-protocol_whitelist","file","-f","concat","-safe","1","-i"]).arg(&list)
-            .args(["-ss",&offset,"-t",&duration,"-map","0:v:0","-map","0:a:0?","-c:a","aac","-c:v",export_encoder.name(),"-pix_fmt","yuv420p","-fps_mode","vfr","-movflags","+faststart"]).arg(&stage);
+            // Keep the native millisecond PTS grid, not the TS header's nominal
+            // rate, so distinct VFR presentations do not quantize to one tick.
+            .args(["-ss",&offset,"-t",&duration,"-map","0:v:0","-map","0:a:0?","-c:a","aac","-c:v",export_encoder.name(),"-pix_fmt","yuv420p",
+                "-fps_mode","vfr","-enc_time_base","1:1000","-movflags","+faststart"]).arg(&stage);
         bounded_media_output_while(&mut cmd,Duration::from_secs((length/1000).saturating_mul(4).clamp(30,240)),&current).ok_or("Failed to export actual replay interval")?;
         if !current(){return Err("Recording publication authorization revoked");}
         let stamp=TrimSourceStamp::read(&stage)?;
-        let mux_duration=verified_video(ffmpeg,probe,&stage).ok_or("Replay output could not be decoded")?;
+        let decoded=verify_video_decode(ffmpeg,probe,&stage,&current,true);
         if !current(){return Err("Recording publication authorization revoked");}
+        let (mux_duration,decoded_frames)=decoded.ok_or("Replay output could not be decoded")?;
         if !tail_output_duration_ok(mux_duration,length){return Err("Replay mux duration differs from requested captured interval");}
-        let measured=probe_replay_video_duration(probe,&stage,length,&current)
-            .ok_or("Replay video does not cover the requested captured interval")?;
+        let coverage=probe_replay_video_duration(probe,&stage,length,decoded_frames,coverage,selected.len(),&current);
         if !current(){return Err("Recording publication authorization revoked");}
-        if encoded_game_audio(probe,&stage)!=Some(expected_audio){return Err("Replay audio did not survive export");}
+        let video=coverage.ok_or("Replay video does not cover the requested captured interval")?;
+        let measured=video.duration_ms;
+        if !current(){return Err("Recording publication authorization revoked");}
+        let audio_ok=encoded_game_audio(probe,&stage)==Some(expected_audio)
+            && (!expected_audio||probe_replay_audio_coverage(probe,&stage,video,&current).is_some());
+        if !current(){return Err("Recording publication authorization revoked");}
+        if !audio_ok{return Err("Replay audio did not survive export");}
         fs::File::open(&stage).and_then(|f|f.sync_all()).map_err(|_|"Replay writeback failed")?;
         if TrimSourceStamp::read(&stage)?!=stamp{return Err("Replay staging file changed during verification");}
         quota.publish(root,&stage,stamp,target,permit,|| {
@@ -5321,7 +5574,10 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
     // Do not let another press duplicate that visible file. Pre-link failures
     // release the claim, preserving the existing private recovery behavior.
     if result.is_ok() { segment_save.mark_linked(); }
-    let recovery=if result.is_err()&&copied{Some(work.keep())}else{None};
+    // A hard scope/permission revocation must not retain a new private
+    // recovery copy of that previous source. Keep recoverable failures only
+    // while the already admitted publication authority has not been revoked.
+    let recovery=if result.is_err()&&copied&&permit.not_expired(){Some(work.keep())}else{None};
     (result,recovery)
 }
 
@@ -7031,6 +7287,95 @@ mod ui_w09_k3_scope_tests{
         assert_eq!(replay_output_video_duration_ms(&format!("{short}{last}"),110),None);
     }
     #[test]
+    fn w44_replay_decode_requires_terminal_count_for_all_vfr_samples(){
+        let mut pts=0;
+        let mut report=String::new();
+        for index in 0..800 {
+            let duration=[8_000,42_000,25_000,75_000][index%4];
+            let flags=if index==0{"K__"}else{"___"};
+            report.push_str(&format!("packet|pts_time={}|duration_time={}|flags={flags}\n",
+                replay_microseconds_text(pts),replay_microseconds_text(duration)));
+            pts+=duration;
+        }
+        assert_eq!(pts,30_000_000);
+        report.push_str("format|start_time=0.000000\n");
+        let ended="frame= 200\nprogress=continue\nframe= 800\nprogress=end\n";
+        let frames=replay_terminal_decoded_frames(ended).unwrap();
+        assert_eq!(replay_output_video_coverage(&report,30_000,frames).unwrap().duration_ms,30_000);
+        assert!(replay_output_video_coverage(&report,30_000,799).is_none());
+        assert!(replay_output_video_coverage(&report,30_000,801).is_none());
+        assert!(replay_terminal_decoded_frames("frame=800\nprogress=continue\n").is_none());
+        assert!(replay_terminal_decoded_frames("frame=800\nprogress=continue\nframe=799\nprogress=end\n").is_none());
+        assert!(replay_terminal_decoded_frames("frame=799\nframe=800\nprogress=end\n").is_none());
+        assert!(replay_terminal_decoded_frames("frame=0\nprogress=end\n").is_none());
+    }
+
+    #[test]
+    fn w44_replay_does_not_pad_a_stalled_tail_or_present_before_first_key(){
+        let origin="format|start_time=0.000000\n";
+        let held=format!("packet|pts_time=0.000000|duration_time=30.000000|flags=K__\n{origin}");
+        assert!(replay_output_video_coverage(&held,30_000,1).is_none());
+        let vfr=format!("packet|pts_time=0.000000|duration_time=0.037000|flags=K__\n\
+            packet|pts_time=0.112000|duration_time=0.038000|flags=___\n\
+            packet|pts_time=0.037000|duration_time=0.075000|flags=___\n{origin}");
+        assert_eq!(replay_output_video_coverage(&vfr,150,3).unwrap().duration_ms,150);
+        let padded=vfr.replace("0.038000|flags","0.188000|flags");
+        assert!(replay_output_video_coverage(&padded,300,3).is_none());
+        let leading=format!("packet|pts_time=0.037000|duration_time=0.075000|flags=K__\n\
+            packet|pts_time=0.000000|duration_time=0.037000|flags=___\n\
+            packet|pts_time=0.112000|duration_time=0.038000|flags=___\n{origin}");
+        assert!(replay_output_video_coverage(&leading,150,3).is_none());
+    }
+
+    #[test]
+    fn w43_replay_aac_coverage_uses_real_sample_ticks_and_common_video_origin(){
+        use serde_json::json;
+        let stream=json!({"index":1,"codec_name":"aac","sample_rate":"48000","channels":2,"time_base":"1/48000"});
+        let make=|packets:Vec<serde_json::Value>|json!({"streams":[stream.clone()],"packets":packets}).to_string();
+        let packet=|pts:i64,duration:i64|json!({"stream_index":1,"pts":pts,"duration":duration,"flags":"K__"});
+        let mut initial=packet(-1024,1024);
+        initial["flags"]=json!("KD_");
+        initial["side_data_list"]=json!([{"side_data_type":"Skip Samples","skip_samples":1024,"discard_padding":0}]);
+        // 29.97, 60 and 120 FPS source presentations. AAC is one independent
+        // sample clock, with actual video first/last/end rather than frame count.
+        for (num,den) in [(30_000i64,1001i64),(60,1),(120,1)]{
+            let n=num/den;
+            let last=n*den*1_000_000/num;
+            let end=(n+1)*den*1_000_000/num;
+            let video=ReplayVideoCoverage{first_us:0,last_pts_us:last,end_us:end,duration_ms:(end/1000)as u64};
+            let mut good=vec![initial.clone()];
+            for i in 0..47 { good.push(packet(i*1024,1024)); }
+            assert_eq!(replay_aac_coverage(&make(good.clone()),video),Some(()));
+            let mut hole=good.clone(); hole.remove(12);
+            assert!(replay_aac_coverage(&make(hole),video).is_none());
+            let mut padded_hole=good.clone(); padded_hole.remove(12); padded_hole[11]["duration"]=json!(2048);
+            assert!(replay_aac_coverage(&make(padded_hole),video).is_none());
+            let mut overlap=good.clone(); overlap[10]["pts"]=json!(8*1024);
+            assert!(replay_aac_coverage(&make(overlap),video).is_none());
+            assert!(replay_aac_coverage(&make(good[..20].to_vec()),video).is_none()); // early audio tail
+            let mut wrong_clock=good.clone();
+            for p in &mut wrong_clock {p["pts"]=json!(p["pts"].as_i64().unwrap()+48_000);}
+            let shifted=ReplayVideoCoverage{first_us:video.first_us+1_000_000,last_pts_us:video.last_pts_us+1_000_000,
+                end_us:video.end_us+1_000_000,..video};
+            assert!(replay_aac_coverage(&make(wrong_clock.clone()),shifted).is_some());
+            assert!(replay_aac_coverage(&make(wrong_clock),video).is_none());
+            let mut extra=good.clone();
+            extra.push(packet(47*1024,1024)); extra.push(packet(48*1024,1024)); extra.push(packet(49*1024,1024));
+            assert!(replay_aac_coverage(&make(extra),video).is_none());
+            let mut corrupt=good.clone(); corrupt[5]["flags"]=json!("K_C");
+            assert!(replay_aac_coverage(&make(corrupt),video).is_none());
+            let mut unproven_trim=good.clone(); unproven_trim[0]["side_data_list"]=json!([]);
+            assert!(replay_aac_coverage(&make(unproven_trim),video).is_none());
+            // The final partial duration and actual discard are distinct, not
+            // inferred full AAC frames.
+            let mut partial=good.clone();
+            partial.last_mut().unwrap()["duration"]=json!(900);
+            partial.last_mut().unwrap()["side_data_list"]=json!([{"side_data_type":"Skip Samples","skip_samples":0,"discard_padding":100}]);
+            assert!(replay_aac_coverage(&make(partial),video).is_some());
+        }
+    }
+
+    #[test]
     fn ui_w36_only_one_expected_pcm_derived_track_is_accepted(){
         let stereo=r#"{"channels":2,"sample_rate":"48000"}"#;
         assert_eq!(game_audio_layout(r#"{"streams":[]}"#),Some(false));
@@ -7176,14 +7521,17 @@ mod ui_w10_rolling_replay_tests{
         }
         let tail=l.admit_at(30,now).unwrap();
         assert_eq!((tail.begin,tail.end),(32_000,40_000));
+        assert_eq!(tail.coverage,Some(ReplaySourceCoverage{frames:80,span_ms:7900}));
         let shorter=l.admit_at(3,now).unwrap();
         assert_eq!((shorter.begin,shorter.end),(37_000,40_000));
+        assert_eq!(shorter.coverage,Some(ReplaySourceCoverage{frames:30,span_ms:2900}));
         for i in 401..=410 {
             l.note_source_frame(now,1_000_000+i*100_000_000).unwrap();
         }
         assert_eq!(l.state.lock().unwrap().latest_ms,41_000);
         assert_eq!(tail.wait_closed().unwrap().iter().map(|s|s.seq).collect::<Vec<_>>(),[16,17,18,19]);
         assert_eq!(tail.end,40_000); // later input never moves this admitted cutoff
+        assert_eq!(tail.coverage,Some(ReplaySourceCoverage{frames:80,span_ms:7900}));
         drop(tail);
         drop(shorter);
         l.state.lock().unwrap().closed.clear(); // simulate complete quota eviction, no filesystem
@@ -7667,6 +8015,115 @@ mod ui_w10_rolling_replay_tests{
         assert_eq!(tail.wait_closed().unwrap().iter().map(|s|s.seq).collect::<Vec<_>>(),[0]);
         assert!(l.admit(30).is_err());
     }
+    #[test]
+    fn w46_replay_short_tail_requires_every_actual_admitted_picture() {
+        let l=ledger(Path::new("memory-only"));
+        let now=Instant::now();
+        for ms in [0,33,66,99,132] {
+            l.note_source_frame(now+Duration::from_millis(ms),1_000_000+ms*1_000_000).unwrap();
+        }
+        let read=l.admit_at(30,now+Duration::from_millis(132)).unwrap();
+        let coverage=read.coverage.expect("real source PTS proof");
+        assert_eq!((read.begin,read.end,coverage),(0,132,ReplaySourceCoverage{frames:4,span_ms:99}));
+        let frame=|ms:u64|format!("packet|pts_time={:.3}|duration_time=0.033000|flags=K__\n",ms as f64/1000.0);
+        let report=|times:&[u64]|times.iter().map(|&ms|frame(ms)).collect::<String>()+"format|start_time=0.000000\n";
+        let complete=replay_output_video_proof(&report(&[0,33,66,99]),132).unwrap();
+        assert_eq!((complete.duration_ms,complete.frames),(132,4));
+        assert!(replay_output_matches_source(complete,coverage,1));
+        let missing_tail=replay_output_video_proof(&report(&[0,33,66]),132).unwrap();
+        assert_eq!(missing_tail.duration_ms,99); // old general tolerance alone was insufficient
+        assert!(!replay_output_matches_source(missing_tail,coverage,1));
+        let compressed=replay_output_video_proof(&report(&[0,20,40,60]),132).unwrap();
+        assert!(!replay_output_matches_source(compressed,coverage,1));
+        l.note_source_frame(now+Duration::from_millis(165),166_000_000).unwrap();
+        assert_eq!(read.coverage,Some(coverage)); // later frame cannot move the admitted cutoff
+        l.stop_source();
+        assert!(l.admit_at(30,now+Duration::from_millis(165)).is_err());
+        let other=ledger(Path::new("different-memory-only"));
+        other.note_source_frame(now,9_000_000_000).unwrap();
+        assert!(other.admit_at(30,now).is_err(),"one new source PTS has no interval");
+        other.note_source_frame(now+Duration::from_millis(33),9_033_000_000).unwrap();
+        let next=other.admit_at(30,now+Duration::from_millis(33)).unwrap();
+        assert_eq!(next.coverage,Some(ReplaySourceCoverage{frames:1,span_ms:0}));
+        assert_eq!((next.begin,next.end),(0,33));
+        assert!(other.note_source_frame(now+Duration::from_millis(500),9_500_000_000).is_err());
+        assert!(!other.healthy()); // pause/wake is not replay stitching
+    }
+
+    #[test]
+    fn w46_mode_switch_waits_for_same_replay_terminal_but_off_revokes() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("cfg.json");
+        let mut config=RecordingConfig::default();config.mode=RecordingMode::Background;
+        save_config_to(&path,&config).unwrap();
+        let mut mgr=RecordingManager::new_for_test(path.clone(),dir.path().join("recordings"),BackendCaps::default());
+        let owner=scope(2,3,4,"synthetic");mgr.observe_running_scope(Some(owner.clone()));
+        let l=ledger(dir.path());let now=Instant::now();
+        source_range(&l,now,0,20);closed(&l,0,0,2000);
+        let read=l.admit_at(30,now+Duration::from_millis(2000)).unwrap();
+        let permit=PublicationPermit::new();
+        {
+            let mut status=mgr.async_save.lock().unwrap();
+            status.in_flight=1;status.scoped_pending.insert(91,owner.clone());
+            status.save_permits.insert(91,permit.clone());
+            status.replay_reads.insert(91,read.ticket.clone().unwrap());
+        }
+        let mut next=config.clone();next.mode=RecordingMode::Manual;
+        mgr.observe_running_scope(Some(owner.clone()));
+        let blocked=mgr.update_config(next.clone()).unwrap_err();
+        assert_eq!(blocked.kind(),io::ErrorKind::WouldBlock);
+        assert_eq!(mgr.config(),&config);
+        assert_eq!(load_config_from(&path),config);
+        assert!(permit.valid() && mgr.save_receipt(&owner,91).is_none());
+        mgr.observe_running_scope(Some(owner.clone()));
+        assert_eq!(mgr.authorize_scope(&owner).err(),Some("Replay save is busy"));
+        assert!(mgr.capture_scope.is_none());
+        record_scoped_save_receipt(&mgr.async_save,91,Some(owner.app_id),None,Some(owner.clone()),
+            Err("synthetic publication failure"),None,None);
+        assert!(mgr.save_receipt(&owner,91).unwrap().result.is_err());
+        mgr.update_config(next.clone()).unwrap();
+        assert_eq!(load_config_from(&path),next);
+        assert!(!mgr.background_capture_requested());
+        let hard=PublicationPermit::new();
+        {
+            let mut status=mgr.async_save.lock().unwrap();
+            status.in_flight=1;status.scoped_pending.insert(92,owner.clone());
+            status.save_permits.insert(92,hard.clone());
+        }
+        next.mode=RecordingMode::Off;
+        mgr.update_config(next.clone()).unwrap();
+        assert_eq!(load_config_from(&path),next);
+        assert!(!hard.valid(),"Off always revokes pending publication");
+        assert!(mgr.capture_scope.is_none());
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn w46_direct_manual_stop_fences_only_the_current_manual_packet() {
+        let owner=scope(2,3,4,"synthetic");
+        let grant=CaptureGrant::new(owner.clone(),Instant::now());
+        let foreign=scope(2,3,5,"synthetic");
+        assert!(!grant.fence_manual_stop(&foreign));
+        assert!(grant.valid());
+        // Only the already accepted private in-memory packet may drain.
+        assert_eq!(grant.submit_if_current(||Ok(1)).unwrap(),1);
+        assert!(grant.fence_manual_stop(&owner));
+        assert!(grant.ordinary_cover.load(Ordering::Acquire));
+        assert!(!grant.valid());
+        assert!(grant.submit_if_current::<()>(||panic!("new video/PCM packet after manual stop")).is_err());
+        assert!(!grant.renew(Instant::now()));
+        let replay=CaptureGrant::new(owner.clone(),Instant::now());
+        let l=ledger(Path::new("memory-only"));
+        replay.bind_replay_source(&l).unwrap();
+        assert!(!replay.fence_manual_stop(&owner));
+        replay.revoke();
+        assert!(!replay.ordinary_cover.load(Ordering::Acquire));
+        assert!(l.state.lock().unwrap().source_stopped);
+        let old=CaptureGrant::new(owner.clone(),Instant::now()-Duration::from_secs(1));
+        assert!(!old.fence_manual_stop(&owner));
+        assert!(!old.ordinary_cover.load(Ordering::Acquire));
+    }
+
     #[test]
     fn ui_w13_source_timeline_uses_pts_and_caps_window() {
         let dir = tempfile::tempdir().unwrap();

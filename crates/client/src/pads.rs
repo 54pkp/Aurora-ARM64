@@ -16,7 +16,7 @@
 mod shm;
 
 pub use crate::input_config::active_game_app_id;
-pub use crate::input_config::paddle_binding_readback;
+pub use crate::input_config::{GameControllerRuntimeConfig, RearProgramGroup, paddle_binding_readback};
 pub use crate::input_config::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,native_binding_written,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,GyroBehaviorMode as ScopedGyroMode};
 /// Exact single connection, supplied by the native SDL producer. A slot/name
 /// alone is not an address; a new hot-plug generation must be selected again.
@@ -1423,29 +1423,38 @@ fn runtime_configured_paddles(
 ) -> u16 {
     if let Some(g) = cfg {
         if !g.extended_buttons_enabled { return buttons; }
-        // A programmed R5 owns that source; do not emit the additional reorder
-        // mapping alongside the program, even if a legacy profile is installed.
-        if g.active_r5_program().is_some() { paddles[2] = false; }
+        // Every configured program owns only its own physical source, even
+        // during delay or an unbound primary. Other legacy/reorder inputs live.
+        paddles = rear_programs(Some(g)).unowned(paddles);
     }
     apply_configured_paddles(mapping, buttons, paddles)
 }
 
+/// Only consume the identity-bound snapshot supplied by the existing foreground gate.
+fn rear_programs(cfg: Option<&GameControllerRuntimeConfig>) -> action_layers::RearPrograms {
+    cfg.map(GameControllerRuntimeConfig::active_rear_programs).unwrap_or_default()
+}
+
 /// Read one gated paddle sample per SDL tick for both virtual pad and UI monitor.
-fn r5_sample(
-    state: &mut action_layers::R5Runtime,
+fn rear_sample(
+    state: &mut action_layers::RearRuntime,
     app: u32,
     cfg: Option<&crate::input_config::GameControllerRuntimeConfig>,
     paddles: [bool; 4],
     buttons: u16,
-) -> u16 {
+) -> action_layers::RearFrame {
     static CLOCK: OnceLock<std::time::Instant> = OnceLock::new();
     let elapsed = CLOCK
         .get_or_init(std::time::Instant::now)
         .elapsed()
         .as_millis() as u64;
-    r5_sample_at(state, app, cfg, paddles, buttons, elapsed)
+    state.tick(app, cfg.map_or(0, |g| g.active_action_set), rear_programs(cfg),
+        paddles, buttons, elapsed)
 }
 
+// Direct single-key compatibility fixtures exercise the same activator used
+// by each member of the rear bank.
+#[cfg(test)]
 fn r5_sample_at(
     state: &mut action_layers::R5Runtime,
     app: u32,
@@ -1492,7 +1501,7 @@ fn build_live_input_runtime(
     let sample = paddles.into();
     let paddles = sample.physical;
     let effective = sample.effective;
-    let paddle_mask = game_cfg.map_or(0, |g| g.legacy_paddle_mask(effective));
+    let paddle_mask = game_cfg.map_or(0, |g| g.legacy_paddle_mask(rear_programs(Some(g)).unowned(effective)));
     let mapped_buttons =
         (if c.nintendo_layout { shm::swap_nintendo_buttons(buttons) } else { buttons }) | paddle_mask;
     let mapped_buttons = runtime_configured_paddles(game_cfg, paddle_mapping, mapped_buttons, effective);
@@ -1711,7 +1720,11 @@ impl GyroOutputState {
             active.and(clock).map(|c| (t.epoch, t.session, c))
         });
         let relative_active = active.is_some_and(|cfg| cfg.behavior == gyro::GyroBehavior::AsMouse);
-        if !relative_active || *scope != next || next.is_none() {
+        if *scope != next || next.is_none() {
+            self.cancel_pending_relative();
+            aim.retire_scope();
+        } else if !relative_active {
+            // Ordinary absolute-stick frames do not retire their live gate.
             self.cancel_pending_relative();
             aim.reset_motion();
         }
@@ -1720,9 +1733,10 @@ impl GyroOutputState {
             target = None;
             next = None;
             self.endpoint = None;
-            aim.reset_motion();
+            aim.retire_scope();
         }
         let scope_changed = *scope != next;
+        if scope_changed { aim.retire_scope(); }
         // Releasing the gate retires the aim scope, not the foreground lease.
         // Reactivation must anchor on a fresh report, not a held stick reading
         // or a batch collected before the new activation was observed.
@@ -1743,7 +1757,7 @@ impl GyroOutputState {
         self.endpoint = None;
         self.clear();
         *scope = None;
-        aim.reset_motion();
+        aim.retire_live();
         true
     }
 
@@ -1768,7 +1782,7 @@ impl GyroOutputState {
         // An enqueue without an ACK is not current output.
         self.pending_relative = sink.and_then(|send| send(rel.dx, rel.dy));
         if self.pending_relative.is_none() || !self.settle_relative(std::time::Instant::now(), true) {
-            aim.reset_motion();
+            aim.retire_live();
             self.endpoint = None;
             self.clear();
             return false;
@@ -2491,7 +2505,7 @@ fn build_virtual_pad_state(
 ) -> crate::vpad::VirtualPadState {
     let c = cal.clamped();
     let effective = paddles.into().effective;
-    let paddle_mask = game_cfg.map_or(0, |g| g.legacy_paddle_mask(effective));
+    let paddle_mask = game_cfg.map_or(0, |g| g.legacy_paddle_mask(rear_programs(Some(g)).unowned(effective)));
     let mapped_buttons =
         (if c.nintendo_layout { shm::swap_nintendo_buttons(buttons) } else { buttons }) | paddle_mask;
     let mapped_buttons = runtime_configured_paddles(game_cfg, paddle_mapping, mapped_buttons, effective);
@@ -4022,7 +4036,7 @@ mod platform {
         gyro_instance: Option<u64>,
         sdl_rates: super::gyro::FreshSdlRates,
         gyro_endpoint: super::inspection::GyroEndpoint,
-        r5: super::action_layers::R5Runtime,
+        r5: super::action_layers::RearRuntime,
         extended_gate: super::action_layers::ExtendedButtonsGate,
         id: u32,
         gp: Gp,
@@ -4271,7 +4285,7 @@ mod platform {
                 for pad in &mut pads {
                     pad.sdl_rates.discard();
                     pad.gyro_endpoint.revoke();
-                    pad.aim.reset_motion();
+                    pad.aim.retire_live();
                 }
             }
             gyro_events.clear();
@@ -4321,20 +4335,23 @@ mod platform {
                 let (buttons, misc, touchpad, paddles, sticks, triggers, sensors) = sdl_dyn::read_raw(sdl, o.gp);
                 let motion = sensors.legacy_motion;
                 let report_now = Instant::now();
-                if o.sdl_rates.expire(report_now) {
+                let expired = o.sdl_rates.expire(report_now);
+                if expired {
                     o.gyro_endpoint.revoke();
-                    o.aim.reset_motion();
+                    o.aim.retire_live();
                 }
+                let mut fresh = false;
                 if o.has_gyro && gyro_stream_ok {
                     for (_, sample, _) in gyro_events.iter().filter(|(id, _, _)| *id == o.id) {
-                        o.sdl_rates.accept(*sample, report_now);
+                        fresh |= o.sdl_rates.accept(*sample, report_now);
                     }
                 } else {
                     o.sdl_rates.discard();
                 }
-                if o.sdl_rates.take_discontinuity() | o.sdl_rates.take_clock_change() {
+                let discontinuity = o.sdl_rates.take_discontinuity() | o.sdl_rates.take_clock_change();
+                if discontinuity {
                     o.gyro_endpoint.revoke();
-                    o.aim.reset_motion();
+                    o.aim.retire_live();
                 }
                 let timed = o.sdl_rates.current_report(report_now);
                 let report = timed.zip(o.gyro_instance).map(|((rate, received_at), generation)|
@@ -4344,7 +4361,13 @@ mod platform {
                     .filter(|_| pad_cal.gyro_enabled && motion.is_some())
                     .map(|_| super::inspection::GyroSource::Sdl3));
                 let paddles = super::PaddleSample::gated(&mut o.extended_gate, game_cfg.as_ref(), paddles);
-                let r5_mask = super::r5_sample(&mut o.r5, game_id, game_cfg.as_ref(), paddles.effective, buttons);
+                o.r5.bind(&o.conn_id);
+                let rear_cfg = if !flush_neutral && !super::inspection::active()
+                    && cfg.families.is_enabled(o.family) && (game_active || virtual_on) {
+                    game_cfg.as_ref()
+                } else { None };
+                let mut r5_mask = super::rear_sample(&mut o.r5, game_id, rear_cfg,
+                    paddles.effective, buttons).mask();
                 let lx_f = sticks[0] as f32 / 32767.0;
                 let ly_f = sticks[1] as f32 / 32767.0;
                 let rx_f = sticks[2] as f32 / 32767.0;
@@ -4373,8 +4396,16 @@ mod platform {
                 let effective = super::effective_gyro_config(pad_cal.gyro_enabled, gyro_config, game_cfg.as_ref());
                 let hold_mask = effective.filter(|_| report.is_some()).map_or(0, |cfg| cfg.activation_button_mask);
                 let trigger = super::gyro_trigger(buttons, hold_mask, triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(), touch);
-                o.aim.configure(game_id, effective, gyro_bias);
-                let gyro_output = o.aim.gamepad(timed.filter(|_| report.is_some()).map(|(rate, _)| rate.degrees_per_second), trigger);
+                let mode_changed = o.aim.configure(game_id, effective, gyro_bias);
+                // Existing SDL virtual/SHM pad route: the native timed report
+                // alone is not authority to reuse the activation/inspection
+                // boundary's already-drained sample.
+                let gyro_output = o.aim.admit_scoped_live(
+                    report.is_some() && !flush_neutral && !super::inspection::active(),
+                    !mode_changed && !expired && !discontinuity, fresh, trigger,
+                ).then(|| o.aim.gamepad(
+                    timed.filter(|_| report.is_some()).map(|(rate, _)| rate.degrees_per_second), trigger,
+                )).flatten();
                 let mut vstate = build_virtual_pad_state(
                     buttons,
                     paddles,
@@ -4482,6 +4513,10 @@ mod platform {
                     }
                 } else if o.vpad.is_some() {
                     o.vpad = None;
+                }
+                if assigned_slot.is_none() {
+                    o.r5 = Default::default();
+                    r5_mask = 0;
                 }
 
                 if ui_on {
@@ -5512,13 +5547,31 @@ mod platform {
             self.motor = endpoint("qcom-hv-haptics").filter(|(_, kernel)| advertises_ff_rumble(Some(kernel)));
         }
 
-        fn sample(&self) -> [bool; 4] {
-            let Some((_, file)) = &self.paddles else { return [false; 4]; };
+        fn sample(&self) -> Option<[bool; 4]> {
+            let (_, file) = self.paddles.as_ref()?;
             let mut keys = [0u8; 96];
             let req = ((2u32 << 30) | ((keys.len() as u32) << 16) | ((b'E' as u32) << 8) | 0x18) as libc::Ioctl;
-            if unsafe { libc::ioctl(file.as_raw_fd(), req, keys.as_mut_ptr()) } < 0 { return [false; 4]; }
-            odin_paddle_bits(&keys)
+            if unsafe { libc::ioctl(file.as_raw_fd(), req, keys.as_mut_ptr()) } < 0 { return None; }
+            Some(odin_paddle_bits(&keys))
         }
+    }
+
+    /// An expected auxiliary source with no valid sample is not a release edge.
+    /// Ordinary diagnostics retain the same native fallback; programs revoke.
+    fn merge_odin_paddle_sample(native: [bool; 4], sample: Option<[bool; 4]>) -> ([bool; 4], bool) {
+        match sample {
+            Some(aux) => (std::array::from_fn(|i| native[i] || aux[i]), true),
+            None => (native, false),
+        }
+    }
+
+    #[test]
+    fn w42_failed_odin_sample_is_not_an_observed_release() {
+        let native=[true,false,false,false];
+        assert_eq!(merge_odin_paddle_sample(native, None),(native,false));
+        assert_eq!(merge_odin_paddle_sample(native, Some([false;4])),(native,true));
+        assert_eq!(merge_odin_paddle_sample(native, Some([false,true,false,false])),
+            ([true,true,false,false],true));
     }
 
     fn odin_paddle_bits(keys: &[u8]) -> [bool; 4] {
@@ -5594,9 +5647,16 @@ mod platform {
         }
         fn bound_primary(&self, p: Option<&Path>) -> bool { self.source_bound && self.is_primary(p) }
         fn paddles(&self, p: Option<&Path>, native: [bool; 4]) -> [bool; 4] {
-            if !self.bound_primary(p) { return native; }
-            let aux = self.aux.sample();
-            std::array::from_fn(|i| native[i] || aux[i])
+            self.paddles_with_quality(p, native).0
+        }
+        fn paddles_with_quality(&self, p: Option<&Path>, native: [bool; 4])
+            -> ([bool; 4], bool, Option<&Path>) {
+            let source = if self.bound_primary(p) {
+                self.aux.paddles.as_ref().map(|(key, _)| key.as_path())
+            } else { None };
+            let Some(key) = source else { return (native, true, None); };
+            let (bits, valid) = merge_odin_paddle_sample(native, self.aux.sample());
+            (bits, valid, Some(key))
         }
         fn is_primary(&self, p: Option<&Path>) -> bool { p.is_some() && self.primary.as_deref() == p }
         fn is_companion(&self, p: Option<&Path>) -> bool {
@@ -5741,8 +5801,10 @@ mod platform {
     }
 
     struct SdlPad {
-        r5: super::action_layers::R5Runtime,
+        r5: super::action_layers::RearRuntime,
         r5_scope: Option<crate::input_config::VirtualActionScope>,
+        rear_legacy_gate: super::action_layers::RearLegacyGate,
+        r5_aux_source: Option<PathBuf>,
         extended_gate: super::action_layers::ExtendedButtonsGate,
         id: u32,
         // SDL may recycle its ID after the subsystem is reinitialized.
@@ -6260,9 +6322,9 @@ mod platform {
                     o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     o.gyro_endpoint.revoke();
                     o.r5 = Default::default();
-                    o.aim.reset_motion();
+                    o.aim.retire_live();
                     o.sdl_rates.discard();
-                    o.gyro_output_aim.reset_motion();
+                    o.gyro_output_aim.retire_live();
                     o.gyro_route_clock = None;
                     o.gyro_scope = None;
                     super::revoke_gyro_device(o.launcher_id);
@@ -6397,6 +6459,8 @@ mod platform {
                     pads.push(SdlPad {
                         r5: Default::default(),
                         r5_scope: None,
+                        rear_legacy_gate: Default::default(),
+                        r5_aux_source: None,
                         extended_gate: Default::default(),
                         id,
                         launcher_id,
@@ -6537,11 +6601,11 @@ mod platform {
                     o.r5 = Default::default();
                     o.r5_scope = None;
                     o.last_action_vpad_buttons = None;
-                    o.aim.reset_motion();
+                    o.aim.retire_live();
                     o.gyro_endpoint.revoke();
                     o.sdl_rates.discard();
                     o.idle.reset();
-                    o.gyro_output_aim.reset_motion();
+                    o.gyro_output_aim.retire_live();
                     o.gyro_route_clock = None;
                     o.gyro_scope = None;
                     o.gyro_mode_ticket=None;
@@ -6560,8 +6624,8 @@ mod platform {
                     o.sdl_rates.discard();
                     o.gyro_endpoint.revoke();
                     if o.gyro_scope.take().is_some() { super::revoke_gyro_foreground(); }
-                    o.aim.reset_motion();
-                    o.gyro_output_aim.reset_motion();
+                    o.aim.retire_live();
+                    o.gyro_output_aim.retire_live();
                     o.gyro_route_clock = None;
                     super::revoke_gyro_device(o.launcher_id);
                     o.r5 = Default::default();
@@ -6570,7 +6634,7 @@ mod platform {
                 // Even a valid new lease cannot consume the already-drained
                 // event batch that predates its publication.
                 let deck_ready = deck_uhid_identity::sample_ready(deck_generation, deck_changed, flush_neutral);
-                if deck_changed {o.native_source_gate=Default::default();o.native_dpad_gate.revoke();}
+                if deck_changed {o.native_source_gate=Default::default();o.native_dpad_gate.revoke();o.r5=Default::default();o.r5_scope=None;}
                 let pad_cal = cfg.calibration_for(&o.cal_key);
                 if let Some(stamp) = rumble_targets.remove(o.scoped_id(&pair).as_ref()) {
                     let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
@@ -6581,11 +6645,18 @@ mod platform {
                     }
                 }
                 let (buttons, misc, touchpad, paddles, sticks, triggers, sensors) = sdl_dyn::read_raw(sdl, o.gp);
-                let paddles = if o.deck_proof_required {
-                    o.deck_button_gate.sample(deck_ready, paddles)
+                let (paddles, rear_sample_valid, rear_aux_source) = if o.deck_proof_required {
+                    (o.deck_button_gate.sample(deck_ready, paddles), deck_ready, None)
                 } else {
-                    pair.paddles(o.kernel_input.as_deref(), paddles)
+                    pair.paddles_with_quality(o.kernel_input.as_deref(), paddles)
                 };
+                // An auxiliary endpoint can disappear/rebind without dropping the
+                // primary SDL handle. It must not generate a fake Release action.
+                if o.r5_aux_source.as_deref() != rear_aux_source || !rear_sample_valid {
+                    o.r5=Default::default();
+                    o.r5_scope=None;
+                    o.r5_aux_source=rear_aux_source.map(Path::to_path_buf);
+                }
                 let paddles = super::PaddleSample::gated(&mut o.extended_gate, game_cfg.as_ref(), paddles);
                 // Same actual instance identity used by DetectedController and
                 // the editor. No saved-device data participates in its creation.
@@ -6653,7 +6724,7 @@ mod platform {
                 let sdl_admitted = o.has_gyro && sdl_generation.is_some() && gyro_stream_ok && !flush_neutral;
                 let sdl_expired = o.sdl_rates.expire(report_now);
                 if sdl_expired {
-                    o.aim.reset_motion();
+                    o.aim.retire_live();
                     o.gyro_endpoint.revoke();
                 }
                 if sdl_admitted {
@@ -6667,7 +6738,7 @@ mod platform {
                 }
                 let sdl_discontinuity = o.sdl_rates.take_discontinuity() | o.sdl_rates.take_clock_change();
                 if sdl_discontinuity {
-                    o.aim.reset_motion();
+                    o.aim.retire_live();
                     o.gyro_endpoint.revoke();
                 }
                 // One admitted SDL event supplies rate and the identical calibration receipt.
@@ -6738,7 +6809,7 @@ mod platform {
                 let gyro_mode_changed=o.gyro_mode_ticket!=next_gyro_ticket;
                 if gyro_mode_changed{
                     o.gyro_mode_ticket=next_gyro_ticket;
-                    o.aim.reset_motion();o.gyro_output_aim.reset_motion();o.gyro_scope=None;
+                    o.aim.retire_live();o.gyro_output_aim.retire_live();o.gyro_scope=None;
                     super::revoke_gyro_device(o.launcher_id);
                 }
                 let gyro_config=super::effective_scoped_gyro_config(pad_cal.gyro_enabled,gyro_config,game_cfg.as_ref(),
@@ -6768,7 +6839,7 @@ mod platform {
                     || ((sdl_expired || sdl_discontinuity)
                         && (sdl_gyro_selected || previous_clock.is_some_and(is_sdl_clock)))
                 {
-                    o.gyro_output_aim.reset_motion();
+                    o.gyro_output_aim.retire_live();
                     o.gyro_scope = None;
                     super::revoke_gyro_device(o.launcher_id);
                 }
@@ -6776,7 +6847,8 @@ mod platform {
                 // present a cached deflection as a newly activated gyro.
                 let inspect_current = !gyro_mode_changed && !sdl_discontinuity && !sdl_expired
                     && degree_rate.is_some() && report.is_some();
-                let gyro_output = o.aim.admit_live(inspect_current, fresh, trigger)
+                let gyro_output = o.aim.admit_scoped_live(inspect_current,
+                    previous_clock == clock && !gyro_mode_changed, fresh, trigger)
                     .then(|| o.aim.gamepad(degree_rate, trigger)).flatten();
                 o.gyro_route_clock = clock;
                 if o.gyro_output_aim.configure(game_id, gyro_config, gyro_bias) {
@@ -6790,7 +6862,7 @@ mod platform {
                 if o.gyro_companion_route != want_relative_companion {
                     // Switching either output route invalidates the old endpoint/grant.
                     o.gyro_companion_route = want_relative_companion;
-                    o.gyro_output_aim.reset_motion();
+                    o.gyro_output_aim.retire_live();
                     o.gyro_scope = None;
                     super::revoke_gyro_device(o.launcher_id);
                 }
@@ -6840,9 +6912,11 @@ mod platform {
                             o.r5=Default::default();
                             o.r5_scope=next_r5_scope.cloned();
                         }
-                        // Only the local R5 machine consumes the selected set,
+                        // Only the local rear bank consumes the selected set,
                         // not the game's native action-set receiver.
-                        r5_mask=super::r5_sample(&mut o.r5,game_id,r5_cfg,paddles.effective,buttons);
+                        o.r5.bind(&device_id);
+                        let rear_frame=super::rear_sample(&mut o.r5,game_id,r5_cfg.filter(|_|rear_sample_valid),paddles.effective,buttons);
+                        r5_mask=rear_frame.mask();
                         let v2=exact.as_ref().and_then(|identity|
                             crate::input_config::scoped_native_route(game_id,identity)).filter(|r|r.still_current());
                         // Preserve the existing exact sole-device legacy
@@ -6859,6 +6933,13 @@ mod platform {
                         // new route. Legacy selection and gyro retain the old sole gate.
                         let mut native_pads=if native_route.is_some() || tune_route.is_some(){sdl_dyn::paired_native_touchpads(sdl,o.gp,touchpad,
                             o.vendor==0x28de && matches!(o.product,0x1205|0x12f0),touchpads)}else{[super::TouchpadFinger::default();2]};
+                        // Suppress just the admitted advanced sources at legacy/reorder
+                        // projection. Physical button bits and other paddles remain intact.
+                        let paddles = super::PaddleSample {
+                            effective: o.rear_legacy_gate.sample(super::rear_programs(r5_cfg.filter(|_| rear_sample_valid)),
+                                paddles.physical, paddles.effective, rear_sample_valid),
+                            ..paddles
+                        };
                         let untuned_physical_base=build_virtual_pad_state(buttons,paddles,sticks,triggers,&pad_cal,&ergo,
                             game_cfg.as_ref(),paddle_mapping,None);
                         let physical_buttons=o.native_dpad_gate.project(dpad_route.and_then(|r|r.tuning.map(|t|(r.generation,t.dpad_mode))),buttons);
@@ -6898,9 +6979,9 @@ mod platform {
                         );
                         // A fresh lease anchor may register the activation edge,
                         // but may not project or enqueue that same input batch.
-                        let gyro_live = o.gyro_output_aim.admit_live(
-                            o.gyro_scope.is_some(), fresh, trigger,
-                        ) && current_scope;
+                        let gyro_live = o.gyro_output_aim.admit_scoped_live(
+                            o.gyro_scope.is_some(), current_scope, fresh, trigger,
+                        );
                         let mut vstate = base;
                         if gyro_live
                             && let Some(output) = o.gyro_output_aim.gamepad(rate, trigger)
@@ -6938,7 +7019,7 @@ mod platform {
                         );
                         if !connected { vstate = Default::default(); }
                         if gyro_revoked {
-                            o.aim.reset_motion();
+                            o.aim.retire_live();
                             o.gyro_mode_ticket = None;
                             if connected && !revoked { vstate = base; }
                         }
@@ -6946,7 +7027,7 @@ mod platform {
                         // Revalidate proof at the actual output boundary. Dropping
                         // this pad's synthetic bits does not clear its physical
                         // buttons or another pad's state or receipts.
-                        let r5_live=allowed && !revoked && unsafe{(sdl.connected)(o.gp)}
+                        let r5_live=allowed && rear_sample_valid && !revoked && unsafe{(sdl.connected)(o.gp)}
                             && !super::inspection::active() && game_id==crate::input_config::active_game_app_id()
                             && match &scoped{
                                 ScopedActionSet::Ready(_,stamp)=>stamp.still_current(o.launcher_id,&device_id),
@@ -6958,7 +7039,8 @@ mod platform {
                             o.r5=Default::default();
                             o.r5_scope=None;
                         }
-                        let new_r5_buttons=r5_mask & !vstate.buttons;
+                        // Never treat L4/R4/L5 or a same-bit collision as a legacy R5 receipt.
+                        let new_r5_buttons=if r5_live { rear_frame.exclusive_r5() & !vstate.buttons } else { 0 };
                         vstate.buttons|=r5_mask;
                         let mut witness_base=physical_base; witness_base.buttons|=r5_mask;menu.input.apply(&mut witness_base);
                         // Kernel write receipt is distinct from native game consumption.
@@ -6990,7 +7072,7 @@ mod platform {
                                 &mut o.gyro_output_aim, &mut o.gyro_scope, relative_current, gyro_now,
                             );
                             if relative_revoked {
-                                o.aim.reset_motion();
+                                o.aim.retire_live();
                                 o.gyro_mode_ticket = None;
                             }
                             if !scope_guard.drive_relative(&mut o.gyro_output_aim, target.as_ref(),
@@ -7000,7 +7082,7 @@ mod platform {
                         } else {
                             scope_guard.endpoint = None;
                             scope_guard.clear();
-                            o.gyro_output_aim.reset_motion();
+                            o.gyro_output_aim.retire_live();
                             o.gyro_scope = None;
                             if let Err(err) = &written {
                                 tracing::warn!("controllers: virtual pad write failed for {} ({err}); recreating uinput device", o.name);
@@ -7086,7 +7168,7 @@ mod platform {
                         o.last_action_vpad_buttons = None;
                         super::revoke_gyro_device(o.launcher_id);
                         o.gyro_scope = None;
-                        o.gyro_output_aim.reset_motion();
+                        o.gyro_output_aim.retire_live();
                     }
                 } else {
                     crate::input_config::retire_scoped_r5_device(o.launcher_id);
@@ -7101,7 +7183,7 @@ mod platform {
                         let _ = vp.flush_neutral();
                         super::revoke_gyro_device(o.launcher_id);
                         o.gyro_scope = None;
-                        o.gyro_output_aim.reset_motion();
+                        o.gyro_output_aim.retire_live();
                     }
                     if want_relative_companion {
                         // Keep InputPlumber's existing gamepad untouched. Only the same
@@ -7118,9 +7200,9 @@ mod platform {
                         );
                         // A fresh lease anchor may register the activation edge,
                         // but may not project or enqueue that same input batch.
-                        let gyro_live = o.gyro_output_aim.admit_live(
-                            o.gyro_scope.is_some(), fresh, trigger,
-                        ) && current_scope;
+                        let gyro_live = o.gyro_output_aim.admit_scoped_live(
+                            o.gyro_scope.is_some(), current_scope, fresh, trigger,
+                        );
                         let samples = super::gyro_relative_samples(&gyro_events, sdl_gyro_selected,
                             o.id, bound_imu.map_or(&[][..], |m| m.fresh.as_slice()), clock);
                         let gyro_now = Instant::now();
@@ -7137,7 +7219,7 @@ mod platform {
                             &mut o.gyro_output_aim, &mut o.gyro_scope, gyro_current, gyro_now,
                         );
                         if gyro_revoked {
-                            o.aim.reset_motion();
+                            o.aim.retire_live();
                             o.gyro_mode_ticket = None;
                         }
                         if !scope_guard.drive_relative(&mut o.gyro_output_aim, target.as_ref(),
@@ -7147,7 +7229,7 @@ mod platform {
                     } else {
                         super::revoke_gyro_device(o.launcher_id);
                         o.gyro_scope = None;
-                        o.gyro_output_aim.reset_motion();
+                        o.gyro_output_aim.retire_live();
                     }
                 }
 
@@ -7965,7 +8047,7 @@ mod platform {
             let flush_neutral = FLUSH_NEUTRAL.swap(false, Ordering::AcqRel);
             if flush_neutral {
                 for (aim, endpoint) in native_aim.values_mut() {
-                    aim.reset_motion();
+                    aim.retire_live();
                     endpoint.revoke();
                 }
                 if let Some(imu) = pair.aux.imu.as_mut() { imu.discard_report(); }
@@ -8098,6 +8180,7 @@ mod platform {
                 };
                 let gyro_bias = gyro_endpoint.observe(bound.as_deref(),
                     gyro_source.filter(|_| pad_cal.gyro_enabled && !flush_neutral));
+                if !ui_on { aim.retire_live(); }
                 if ui_on {
                     let (accel, degrees) = motion.map_or(([0.; 3], [0.; 3]), |m| (m.accel, m.rate_deg_s));
                     let mut live = match node {
@@ -8126,7 +8209,7 @@ mod platform {
                     // No native virtual-output owner here; keep this as an inspection projection.
                     let effective = super::effective_gyro_config(pad_cal.gyro_enabled && live.has_motion,
                         gyro_config, game_cfg.as_ref());
-                    aim.configure(game_id, effective, gyro_bias);
+                    let mode_changed = aim.configure(game_id, effective, gyro_bias);
                     let touch = match node {
                         OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } => raw.touchpads.iter().any(|pad| pad.down),
                         OpenNode::MetadataOnly => false,
@@ -8134,7 +8217,11 @@ mod platform {
                     let hold_mask = effective.filter(|_| report.is_some()).map_or(0, |cfg| cfg.activation_button_mask);
                     let mut trigger = super::gyro::GyroTriggerState::from_live_input(&live, touch, hold_mask);
                     trigger.back_paddle = paddles.physical.iter().any(|down| *down);
-                    let output = aim.gamepad(motion.filter(|_| report.is_some()).map(|m| m.rate_deg_s), trigger);
+                    let fresh = motion.is_some_and(|m| !m.fresh.is_empty());
+                    let output = aim.admit_scoped_live(report.is_some() && !flush_neutral,
+                        !mode_changed, fresh, trigger).then(|| aim.gamepad(
+                            motion.filter(|_| report.is_some()).map(|m| m.rate_deg_s), trigger,
+                        )).flatten();
                     super::apply_gyro_to_pad(output, &mut live);
                     live.set_raw_gyro_report(report);
                     live.gyro = live.gyro.map(f32::to_radians);
@@ -8493,6 +8580,59 @@ mod tests {
     }
 
     #[test]
+    fn w44_replaced_live_gyro_scope_requires_a_post_boundary_fresh_report() {
+        use gyro::{AimStream, GyroActivation, GyroBehavior, GyroConfig, GyroTriggerState, MotionClock};
+        use std::time::{Duration, Instant};
+
+        for activation in [GyroActivation::AlwaysOn, GyroActivation::ButtonHold] {
+            for behavior in [GyroBehavior::AsMouse, GyroBehavior::AsRightStick] {
+                let cfg = GyroConfig { behavior, activation, activation_button_mask: 0x1000,
+                    deadzone_deg_s: 0.0, ..Default::default() };
+                let mut state = GyroOutputState {
+                    target: Some(GyroOutputTarget {
+                        epoch: 1, session: 4, app: 42, device: 9, id: "pad-9".into(),
+                        expires: Instant::now() + Duration::from_secs(60), relative: None,
+                    }),
+                    ..Default::default()
+                };
+                let mut aim = AimStream::default();
+                aim.configure(42, Some(cfg), Default::default());
+                let mut scope = Some((1, 4, MotionClock::Sdl));
+                let trigger = GyroTriggerState { button_hold: true, ..Default::default() };
+                // Identical short-circuit order to the native vpad and
+                // companion production callsites, with no output sink.
+                let tick = |state: &mut GyroOutputState, aim: &mut AimStream,
+                            scope: &mut Option<(u64, u64, MotionClock)>, clock, fresh| {
+                    let (target, current) = state.prepare_aim_scope(aim, scope, 42, 9, "pad-9",
+                        true, Some(clock), fresh, Some(cfg), trigger);
+                    assert!(target.is_some());
+                    aim.admit_live(scope.is_some(), fresh, trigger) && current
+                };
+
+                let _ = tick(&mut state, &mut aim, &mut scope, MotionClock::Sdl, true);
+                assert!(tick(&mut state, &mut aim, &mut scope, MotionClock::Sdl, true));
+                assert!(tick(&mut state, &mut aim, &mut scope, MotionClock::Sdl, false));
+                // Each independent replacement must retire Active, even
+                // when the scope-registration batch contains a fresh report.
+                for (epoch, session, clock) in [
+                    (2, 4, MotionClock::Sdl),
+                    (2, 5, MotionClock::Sdl),
+                    (2, 5, MotionClock::SdlDevice),
+                ] {
+                    let target = state.target.as_mut().unwrap();
+                    target.epoch = epoch;
+                    target.session = session;
+                    assert!(!tick(&mut state, &mut aim, &mut scope, clock, true));
+                    assert!(!tick(&mut state, &mut aim, &mut scope, clock, false));
+                    assert!(!tick(&mut state, &mut aim, &mut scope, clock, false));
+                    assert!(tick(&mut state, &mut aim, &mut scope, clock, true));
+                    assert!(tick(&mut state, &mut aim, &mut scope, clock, false));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w37_stick_release_and_reactivation_do_not_reuse_cached_motion() {
         use gyro::{AimStream, GyroActivation, GyroBehavior, GyroConfig, GyroTriggerState, MotionClock};
         use std::time::{Duration, Instant};
@@ -8521,7 +8661,7 @@ mod tests {
                 "pad-9", true, Some(clock), fresh, Some(cfg), trigger);
             assert!(target.is_some());
             let mut out = physical;
-            if aim.admit_live(current, fresh, trigger)
+            if aim.admit_scoped_live(scope.is_some(), current, fresh, trigger)
                 && let Some(output) = aim.gamepad(Some([0., -45., 0.]), trigger)
             {
                 apply_gyro_projection(output, &mut out);
@@ -8537,6 +8677,63 @@ mod tests {
         assert_eq!(tick(true, false), physical); // no fresh post-anchor motion
         assert!(tick(true, true).rx > physical.rx);
         assert!(tick(true, false).rx > physical.rx);
+    }
+
+    #[test]
+    fn w46_always_on_native_scope_requires_report_after_source_and_calibration_boundary() {
+        use gyro::{AimStream, GyroActivation, GyroBehavior, GyroConfig, GyroTriggerState, MotionClock};
+        use std::time::{Duration, Instant};
+        let target = |epoch| GyroOutputTarget {
+            epoch, session: 4, app: 42, device: 9, id: "pad-9".into(),
+            expires: Instant::now() + Duration::from_secs(60), relative: None,
+        };
+        let mut state = GyroOutputState { target: Some(target(1)), ..Default::default() };
+        let config = GyroConfig { behavior: GyroBehavior::AsRightStick,
+            activation: GyroActivation::AlwaysOn, deadzone_deg_s: 0.0,
+            stick_full_scale_deg_s: 90.0, ..Default::default() };
+        let mut aim = AimStream::default();
+        aim.configure(42, Some(config), Default::default());
+        let mut scope = None;
+        let physical = crate::vpad::VirtualPadState { rx: 500, ry: -250, ..Default::default() };
+        let tick = |state: &mut GyroOutputState, aim: &mut AimStream, scope: &mut Option<(u64, u64, MotionClock)>,
+                    ready: bool, clock: Option<MotionClock>, fresh: bool| {
+            let trigger = GyroTriggerState::default();
+            let (_, current) = state.prepare_aim_scope(aim, scope, 42, 9,
+                "pad-9", ready, clock, fresh, Some(config), trigger);
+            let mut out = physical;
+            if aim.admit_scoped_live(scope.is_some(), current, fresh, trigger)
+                && let Some(output) = aim.gamepad(Some([0., -45., 0.]), trigger)
+            {
+                apply_gyro_projection(output, &mut out);
+            }
+            out
+        };
+        let a = Some(MotionClock::SdlDevice);
+        let b = Some(MotionClock::Evdev(4));
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, a, true), physical);
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, a, false), physical);
+        assert!(tick(&mut state, &mut aim, &mut scope, true, a, true).rx > physical.rx);
+        assert!(tick(&mut state, &mut aim, &mut scope, true, a, false).rx > physical.rx);
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, b, true), physical);
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, b, false), physical);
+        assert!(tick(&mut state, &mut aim, &mut scope, true, b, true).rx > physical.rx);
+
+        // The inspection/calibration/no-report boundary revokes the actual
+        // output lease, not physical stick axes or a previously committed bias.
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, false, None, false), physical);
+        assert!(scope.is_none() && state.target.is_none());
+        state.target = Some(target(2));
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, b, false), physical);
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, b, true), physical);
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, b, false), physical);
+        assert!(tick(&mut state, &mut aim, &mut scope, true, b, true).rx > physical.rx);
+
+        assert!(aim.configure(42, Some(config), gyro::GyroBias {
+            offset_deg_s: [0., -45., 0.], calibrated: true,
+        }));
+        scope = None;
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, b, true), physical);
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, b, true), physical);
     }
 
     #[test]
@@ -9375,6 +9572,8 @@ mod tests {
             active_action_set: 0,
             extended_buttons_enabled: true,
             r5_program: None,
+            rear_programs: Default::default(),
+            rear_program_groups: Vec::new(),
             gyro_behavior: crate::input_config::GyroBehaviorMode::Off,
             stick_deadzone_pct: 15,
             trigger_curve: crate::input_config::TriggerCurvePreset::HairTrigger,
@@ -9431,6 +9630,36 @@ mod tests {
         assert!(vstate.lx > vstate.rx && vstate.rx > 0);
         assert_eq!(vstate.lt, 255);
         assert_eq!(vstate.rt, 0);
+    }
+
+    #[test]
+    fn w43_rear_resolved_bank_is_consumed_once_without_ordinary_button_loss() {
+        use action_layers::{R5Button, R5Program, RearPrograms, RearRuntime};
+        let program = |main| R5Program { main, ..Default::default() };
+        let mut cfg = GameControllerRuntimeConfig { rear_programs: RearPrograms {
+            r4:Some(program(R5Button::A)), l4:Some(program(R5Button::B)),
+            l5:Some(program(R5Button::X)), ..Default::default()
+        }, active_action_set:1, ..Default::default() };
+        let cal = PadCalibration::default();
+        let ergo = haptics::ControllerErgonomicsProfile::default();
+        let raw=0x40; // physical L3 never masked by an advanced rear source
+        let all=[true;4];
+        let vpad=build_virtual_pad_state(raw,all,[0;4],[0;2],&cal,&ergo,Some(&cfg),None,None);
+        assert_eq!(vpad.buttons,raw|0x8000); // only legacy R5 is not owned
+        let mut rear=RearRuntime::default(); rear.bind("synthetic-controller");
+        assert_eq!(rear.tick(42,1,rear_programs(Some(&cfg)),[false;4],raw,0).mask(),0);
+        let frame=rear.tick(42,1,rear_programs(Some(&cfg)),all,raw,10);
+        assert_eq!(frame.mask(),0x1000|0x2000|0x4000);
+        assert_eq!(frame.exclusive_r5(),0);
+        assert_eq!(vpad.buttons | frame.mask(),raw|0xF000);
+        // New set/scope must retire old clocks; held keys cannot start or release.
+        cfg.active_action_set=2;
+        assert_eq!(rear.tick(42,2,rear_programs(Some(&cfg)),all,raw,20).mask(),0);
+        assert_eq!(rear.tick(42,2,rear_programs(Some(&cfg)),[false;4],raw,30).mask(),0);
+        assert_eq!(rear.tick(42,2,rear_programs(Some(&cfg)),all,raw,40).mask(),0x7000);
+        cfg.extended_buttons_enabled=false;
+        assert_eq!(rear.tick(42,2,rear_programs(Some(&cfg)),all,raw,50).mask(),0);
+        assert_eq!(build_virtual_pad_state(raw,all,[0;4],[0;2],&cal,&ergo,Some(&cfg),None,None).buttons,raw);
     }
 
     #[test]

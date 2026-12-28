@@ -116,6 +116,12 @@ pub use launch::{LaunchArgs, LaunchMode, STEAM_DRM, HandoffFailureKind, HANDOFF_
 pub use launch::runtime_config::OrdinaryLaunchFault;
 pub use state::State;
 pub use session::beta_access::{AppBetaReceipt, AppBetaRequest, AppBetaResult};
+#[doc(hidden)]
+pub use session::notifications::NotificationPreferencesRequest;
+pub use session::notifications::{
+    NotificationDelivery, NotificationPreference, NotificationPreferenceResult,
+    NotificationPreferencesError, NotificationPreferencesSnapshot, NotificationPreferencesState,
+};
 pub use store::SavedAccount;
 
 use model::{
@@ -1280,6 +1286,10 @@ pub enum Command {
     LoadAppReviews { app_id: AppId, language: String, cursor: Option<String>, filter: model::ReviewFilter },
     /// Your store discovery queue (`rebuild` skips the current one and asks Steam for a fresh dozen).
     LoadDiscoveryQueue { country: String, rebuild: bool },
+    /// Same queue request, scoped to one current logged-in presentation.
+    /// The caller retains the sole strong request handle while current.
+    LoadDiscoveryQueueScoped { country: String, rebuild: bool, owner: SteamId,
+        launch_epoch: u64, request: std::sync::Weak<()> },
     /// Load your Steam Points Shop balance.
     LoadPointsBalance,
     /// Mark a game in your discovery queue as seen ("Next in queue").
@@ -1300,6 +1310,8 @@ pub enum Command {
     /// A game's trading-card collection on a profile (`foil`: the foil set).
     LoadCardSet { steam_id: SteamId, app_id: AppId, foil: bool },
     LoadNotifications,
+    #[doc(hidden)]
+    NotificationPreferences(NotificationPreferencesRequest),
     /// Mark notifications as read (empty = all).
     MarkNotificationsRead { ticket: std::sync::Weak<()>, ids: Vec<u64>, read: NotificationReadRequest },
     /// Your Steam Support requests.
@@ -1462,6 +1474,10 @@ pub enum Command {
     LoadFriendsGameplayInfo { app_id: AppId },
     /// Read-only verification of the requested copy (no write or launch arguments).
     CheckCloudCopy { source: CloudReportSource, request: u64 },
+    /// Account/app quota, without enumerating any cloud or local files.
+    ReadPropertiesQuota(cloud::PropertiesQuotaTicket),
+    /// Refresh a still-held launch review without consuming its offer or permitting launch.
+    CheckHeldCloudCopy { source: CloudReportSource, scope: LaunchScope, review: Arc<()>, request: u64 },
     LoadAppUserNews { app_id: AppId, language: String },
     PostStatusToFriends { app_id: AppId, status_text: String, language: String },
     /// Explicit actual-login-scoped status post; receipt only via its handle.
@@ -1515,6 +1531,23 @@ impl std::fmt::Debug for CloudReportSource {
         f.debug_struct("CloudReportSource").field("app_id", &self.app_id).finish_non_exhaustive()
     }
 }
+fn next_cloud_copy_request() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static REQUESTS: AtomicU64 = AtomicU64::new(1);
+    REQUESTS.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn held_cloud_copy_command(source: CloudReportSource, scope: LaunchScope,
+    report: &model::CloudReport) -> Option<(Command, u64)> {
+    if !source.is_owner(scope.owner, scope.login_epoch) || source.app_id() != scope.app_id
+        || scope.app_id != report.app_id || scope.turn == 0 || scope.phase != LaunchPhase::Cloud {
+        return None;
+    }
+    let review = report.review.clone()?;
+    let request = next_cloud_copy_request();
+    (request != 0).then_some((Command::CheckHeldCloudCopy { source, scope, review, request }, request))
+}
+
 impl CloudReportSource {
     pub fn capture(owner: SteamId, login_epoch: u64, app_id: AppId, dir: &std::path::Path) -> Option<Self> {
         if owner == 0 || login_epoch == 0 || app_id == 0 || !dir.is_absolute()
@@ -1630,7 +1663,9 @@ impl std::fmt::Debug for Command {
             Command::SkipShaderCompileScoped { ticket } => f.debug_struct("SkipShaderCompileScoped").field("ticket", ticket).finish(),
             Command::CloudPreferences { enabled, disabled, .. } => f.debug_struct("CloudPreferences").field("enabled", enabled).field("excluded", &disabled.len()).finish(),
             Command::CloudSettings { steam_root, disabled } => f.debug_struct("CloudSettings").field("steam_root", steam_root).field("disabled", disabled).finish(),
+            Command::ReadPropertiesQuota(_) => f.write_str("ReadPropertiesQuota"),
             Command::CheckCloudCopy { source, request } => f.debug_struct("CheckCloudCopy").field("source", source).field("request", request).finish(),
+            Command::CheckHeldCloudCopy { source, request, .. } => f.debug_struct("CheckHeldCloudCopy").field("source", source).field("request", request).finish_non_exhaustive(),
             Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch } => f.debug_struct("CloudSync").field("app_id", app_id).field("install_dir", install_dir).field("mode", mode).field("keep_local", keep_local).field("keep_cloud", keep_cloud).field("then_launch", then_launch).finish(),
             Command::CloudDelete { app_id, install_dir, names } => f.debug_struct("CloudDelete").field("app_id", app_id).field("install_dir", install_dir).field("names", names).finish(),
             Command::CancelHeldCloudLaunch { .. } => f.write_str("CancelHeldCloudLaunch"),
@@ -1733,6 +1768,7 @@ impl std::fmt::Debug for Command {
                 f.debug_struct("LoadAppReviews").field("app_id", app_id).field("language", language).field("cursor", cursor).field("filter", filter).finish()
             }
             Command::LoadDiscoveryQueue { country, rebuild } => f.debug_struct("LoadDiscoveryQueue").field("country", country).field("rebuild", rebuild).finish(),
+            Command::LoadDiscoveryQueueScoped { country, rebuild, .. } => f.debug_struct("LoadDiscoveryQueueScoped").field("country", country).field("rebuild", rebuild).finish(),
             Command::LoadPointsBalance => write!(f, "LoadPointsBalance"),
             Command::SkipDiscoveryQueueItem { app_id, .. } => f.debug_struct("SkipDiscoveryQueueItem").field("app_id", app_id).finish(),
             Command::IgnoreApp { app_id, ignore } => f.debug_struct("IgnoreApp").field("app_id", app_id).field("ignore", ignore).finish(),
@@ -1744,6 +1780,7 @@ impl std::fmt::Debug for Command {
             Command::LoadGroups { steam_id } => f.debug_struct("LoadGroups").field("steam_id", steam_id).finish(),
             Command::LoadCardSet { steam_id, app_id, foil } => f.debug_struct("LoadCardSet").field("steam_id", steam_id).field("app_id", app_id).field("foil", foil).finish(),
             Command::LoadNotifications => f.write_str("LoadNotifications"),
+            Command::NotificationPreferences(_) => f.write_str("NotificationPreferences"),
             Command::MarkNotificationsRead { ids, .. } => f.debug_struct("MarkNotificationsRead").field("count", &ids.len()).finish(),
             Command::LoadSupportTickets => f.write_str("LoadSupportTickets"),
             Command::LoadSupportTicket { id, url } => f.debug_struct("LoadSupportTicket").field("id", id).field("url", url).finish(),
@@ -2388,6 +2425,7 @@ pub enum Event {
     CloudSourceRead { source: CloudReportSource, read: u64, request: Option<u64>, report: model::CloudReport },
     /// The selected read did not yield a verified result for this copy.
     CloudSourceReadRejected { source: CloudReportSource, request: u64, busy: bool },
+    PropertiesQuotaResult { ticket: cloud::PropertiesQuotaTicket, result: Option<cloud::PropertiesQuota> },
     /// Same actor read as CloudSyncing / CloudReport; optional quota is not a sentinel.
     CloudQuotaReadStarted { owner: SteamId, epoch: u64, app_id: AppId, read: u64 },
     CloudQuotaReadFinished { owner: SteamId, epoch: u64, app_id: AppId, read: u64, limit: Option<u64> },
@@ -2481,6 +2519,12 @@ pub enum Event {
     AppReviews { app_id: AppId, filter: model::ReviewFilter, more: bool, result: Result<model::AppReviews, String> },
     /// Your store discovery queue (app ids, next to see first).
     DiscoveryQueue(Result<Vec<AppId>, String>),
+    /// A response never holds a strong handle that could revive a retired request.
+    DiscoveryQueueScoped { owner: SteamId, launch_epoch:u64, request:std::sync::Weak<()>,
+        result:Result<Vec<AppId>,String> },
+    /// The existing companion followed-list refresh, bound to the same queue read.
+    DiscoveryQueueFollowedScoped { owner: SteamId, launch_epoch:u64, request:std::sync::Weak<()>,
+        ids:Vec<AppId> },
     DiscoverySkipped { request: Arc<()>, confirmed: bool },
     /// Your Steam Points Shop balance.
     PointsBalance(Result<u64, String>),
@@ -3302,6 +3346,32 @@ impl Client {
             && self.send_with_review(Command::VoiceRoomJoinScoped(ticket), None)
     }
 
+    /// Observe current account notification preference targets on the real engine.
+    /// Keep the receiver for the active settings view; it is retired on login,
+    /// reconnect or view change. Use the scope of the current logged-in State.
+    pub fn try_watch_notification_preferences(
+        &self, owner: SteamId, login_epoch: u64,
+    ) -> Option<tokio::sync::watch::Receiver<NotificationPreferencesState>> {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None };
+        let (request, rx) = NotificationPreferencesRequest::watch(owner, login_epoch)?;
+        tx.send(session::Queued::new(Command::NotificationPreferences(request), inbox)).ok()?;
+        Some(rx)
+    }
+
+    /// Set an explicitly selected NotificationDelivery target, preserving all
+    /// other bits except the disclosed Feed prerequisite for Popup or Mobile.
+    /// This is not email opt-out. Await the scoped service readback;
+    /// channel admission alone is not success. Never retry a write on timeout.
+    pub fn try_set_notification_preference(
+        &self, snapshot: &NotificationPreferencesSnapshot, notification_type: i32,
+        target_bit: u32, enabled: bool,
+    ) -> Option<tokio::sync::oneshot::Receiver<NotificationPreferenceResult>> {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None };
+        let (request, rx) = NotificationPreferencesRequest::set(snapshot, notification_type, target_bit, enabled)?;
+        tx.send(session::Queued::new(Command::NotificationPreferences(request), inbox)).ok()?;
+        Some(rx)
+    }
+
     /// Queue an explicitly selected notification read without changing the badge.
     pub fn request_notification_read(&self, state: &mut State, id: Option<u64>) -> bool {
         let Some(cmd) = state.notification_read(id) else { return false; };
@@ -3369,7 +3439,7 @@ impl Client {
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(&cmd, Command::ManualDownloadScoped(_)) { return; } // engine-owned manual API
-        if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_)) { return; } // sole deliberate one-shot API above
+        if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_) | Command::NotificationPreferences(_)) { return; } // use deliberate scoped APIs above
         if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
             | Command::LoginPassword { .. } | Command::StartOffline { .. })
             || !cfg!(all(target_os = "linux", target_arch = "aarch64")) && matches!(&cmd, Command::GoOffline)
@@ -3469,13 +3539,22 @@ impl Client {
             && self.send_with_review(Command::LaunchSelected { ticket, args }, None)
     }
 
+    pub fn try_read_properties_quota(&self, ticket: cloud::PropertiesQuotaTicket) -> bool {
+        self.send_with_review(Command::ReadPropertiesQuota(ticket), None)
+    }
+
     pub fn try_check_cloud_copy(&self, source: CloudReportSource) -> Option<u64> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static REQUESTS: AtomicU64 = AtomicU64::new(1);
         if !matches!(&self.tx, ClientTx::Engine(..)) { return None; }
-        let request = REQUESTS.fetch_add(1, Ordering::Relaxed);
+        let request = next_cloud_copy_request();
         (request != 0 && self.send_with_review(Command::CheckCloudCopy { source, request }, None))
             .then_some(request)
+    }
+
+    pub fn try_check_held_cloud_copy(&self, source: CloudReportSource, scope: LaunchScope,
+        report: &model::CloudReport) -> Option<u64> {
+        if !matches!(&self.tx, ClientTx::Engine(..)) { return None; }
+        let (command, request) = held_cloud_copy_command(source, scope, report)?;
+        self.send_with_review(command, None).then_some(request)
     }
 
     fn send_with_review(&self, mut cmd: Command, review: Option<Arc<()>>) -> bool {

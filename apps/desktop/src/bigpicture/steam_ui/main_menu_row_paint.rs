@@ -87,6 +87,42 @@ pub(super) fn menu_label_top(top: f32, height: f32, measured_h: f32) -> f32 {
     top + ((height - measured_h) * 0.5).max(0.0)
 }
 
+// Measure the actual medium-weight controls text at the largest focused
+// transform. Keep row bounds stable while focus animation runs, and retain the
+// reference 48css/44pt baseline for labels that fit. For a narrow/short viewport,
+// use at most three lines and ellipsis rather than reducing the text indefinitely.
+fn running_control_label_width(p:&Painter,width:f32,s:f32,label:&str,content_scale:f32)->(f32,f32,bool) {
+    let geometry_s=menu_content_geometry_scale(width,s);
+    let (left,right)=MenuPane::RunningControls.row_insets(width,geometry_s);
+    let size=SpTypography::MENU_ITEM*s*content_scale;
+    let measured=paint::text_width(p,label,w::font_medium(size));
+    let room=width-left-30.0*geometry_s;
+    let width=(room-menu_trailing_inset(room,measured,right,6.0*geometry_s)).max(1.0);
+    let fitted=size*(width/measured.max(1.0)).clamp(0.84,1.0);
+    (width,fitted,measured*fitted/size<=width+0.01)
+}
+fn running_control_galley(p:&Painter,label:&str,width:f32,size:f32,max_rows:usize,color:Color32)->std::sync::Arc<egui::Galley> {
+    let mut job=egui::text::LayoutJob::simple(label.to_owned(),w::font_medium(size),color,width.max(1.0));
+    job.wrap.max_rows=max_rows;
+    job.wrap.break_anywhere=true;
+    job.wrap.overflow_character=Some('\u{2026}');
+    p.layout_job(job)
+}
+pub(super) fn running_control_row_height(p:&Painter,width:f32,s:f32,label:&str,base:f32,view:f32)->f32 {
+    let (width,size,single)=running_control_label_width(p,width,s,label,1.1);
+    if single {return base;}
+    let text=running_control_galley(p,label,width,size,3,Color32::PLACEHOLDER);
+    base.max((text.size().y+8.0*s).min(view.max(base)))
+}
+fn fitted_running_control_galley(p:&Painter,label:&str,width:f32,size:f32,height:f32,s:f32,color:Color32)->std::sync::Arc<egui::Galley> {
+    let allowed=(height-8.0*s).max(1.0);
+    for lines in (2..=3).rev(){
+        let g=running_control_galley(p,label,width,size,lines,color);
+        if g.size().y<=allowed{return g;}
+    }
+    running_control_galley(p,label,width,size,1,color)
+}
+
 // Exact, locally captured inline icon art from Steam UI module 69385. The
 // MainTabs call sites select Home, Library, Store, Friends, MediaGallery,
 // Download, Settings and Power respectively. Source SHA-256 (sp.js):
@@ -282,9 +318,7 @@ pub(super) fn paint_main_menu_row_face(
     }
 
     let mark_font = w::font_medium(SpTypography::ACTIVITY_META * geometry_s);
-    let mark_w = if settings_mark {
-        (14.0 * geometry_s).min(rect.width() * 0.28)
-    } else if disclosure {
+    let mark_w = if disclosure {
         paint::text_width(p, end_mark, mark_font.clone()).min(rect.width() * 0.28)
     } else {
         0.0
@@ -339,6 +373,12 @@ pub(super) fn paint_main_menu_row_face(
             fg,
             width,
         );
+    } else if matches!(pane, MenuPane::RunningControls) {
+        // The host reserved this real height prior to focus/scroll registration.
+        // Never hide the bottom line by painting a larger unbounded galley.
+        let galley=fitted_running_control_galley(p,label,width,fitted,rect.height(),s,fg);
+        let y=menu_label_top(rect.top(),rect.height(),galley.size().y);
+        label_painter.galley(pos2(label_x,y),galley,fg);
     } else {
         // Keep arbitrary game titles bounded; real route labels get two lines.
         // Center the actual wrapped galley rather than guessing two line heights.
@@ -352,13 +392,11 @@ pub(super) fn paint_main_menu_row_face(
                 fg,
                 width,
             );
-            if compressed {
-                // Do not let an exceptionally long localized control label
-                // spill several rows behind the clip; bound it visibly.
-                job.wrap.max_rows = 2;
-                job.wrap.break_anywhere = true;
-                job.wrap.overflow_character = Some('…');
-            }
+            // Normal-width localized root labels can be exceptionally long too.
+            // Keep the official fixed grid and explicitly elide beyond two lines.
+            job.wrap.max_rows = 2;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('…');
             let g = p.layout_job(job);
             if g.size().y <= rect.height() || text_size <= floor {
                 break g;
@@ -369,12 +407,20 @@ pub(super) fn paint_main_menu_row_face(
         label_painter.galley(pos2(label_x, y), galley, fg);
     }
 
-    if settings_mark && mark_w > 0.0 {
-        let center = pos2(rect.right() - pad_right - mark_w * 0.5, cy);
-        let radius = (mark_w * 0.5).min(rect.height() * 0.25);
-        p.circle_filled(center, radius, SpPalette::BATTERY_LOW_YELLOW);
-        p.text(center, Align2::CENTER_CENTER, "!", w::font(radius * 1.6), SpPalette::GREYNEUTRAL_2);
-    } else if disclosure && mark_w > 0.0 {
+    if settings_mark {
+        // The reference puts a tiny unboxed exclamation on the gear's
+        // upper-right quadrant. Its box scales and moves with the gear,
+        // not with the trailing edge or the width of the translated title.
+        let q = |x: f32, y: f32| pos2(icon_rect.left() + x * icon_size, icon_rect.top() + y * icon_size);
+        let badge = p.with_clip_rect(p.clip_rect().intersect(rect));
+        badge.add(egui::Shape::convex_polygon(
+            vec![q(0.774, 0.07), q(0.946, 0.07), q(0.908, 0.29), q(0.812, 0.29)],
+            SpPalette::BATTERY_LOW_YELLOW,
+            egui::Stroke::NONE,
+        ));
+        badge.circle_filled(q(0.86, 0.40), icon_size * 0.071, SpPalette::BATTERY_LOW_YELLOW);
+    }
+    if disclosure && mark_w > 0.0 {
         paint::line(
             p,
             pos2(rect.right() - pad_right, cy),
@@ -561,17 +607,36 @@ mod dark_tint_tests {
             (icons::GEAR, "", "Settings", false),
             (icons::GEAR, "!", "Settings", true),
         ] {
+            let mut gear = None;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_main_menu_row_face(ui.painter(), row, MenuPane::Root, 1.42, label, mark,
-                    icon, false, false, false, false, 0.0, false, 1.0, |_| false);
+                    icon, false, false, false, false, 0.0, false, 1.0, |rect| {
+                        gear = Some(rect);
+                        false
+                    });
             });
             out.textures_delta.clear();
+            let gear = gear.expect("icon layout");
+            let upper_right = Rect::from_min_max(pos2(gear.center().x, gear.top()), pos2(gear.right(), gear.center().y));
             assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
                 if t.galley.job.text == label)));
-            assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c)
-                if c.fill == SpPalette::BATTERY_LOW_YELLOW)), expected);
-            assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
-                if t.galley.job.text == "!")), expected);
+            let yellow_dot = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Circle(c) if c.fill == SpPalette::BATTERY_LOW_YELLOW => Some(c),
+                _ => None,
+            });
+            let yellow_stem = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Path(path) if path.fill == SpPalette::BATTERY_LOW_YELLOW => Some(path),
+                _ => None,
+            });
+            assert_eq!(yellow_dot.is_some(), expected);
+            assert_eq!(yellow_stem.is_some(), expected);
+            if let (Some(dot), Some(stem)) = (yellow_dot, yellow_stem) {
+                assert!(upper_right.contains(dot.center) && dot.radius < gear.width() * 0.1);
+                assert_eq!(stem.points.len(), 4);
+                assert!(stem.points.iter().all(|point| upper_right.contains(*point)));
+            }
+            assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                if t.galley.job.text == "!")));
             assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
                 if t.galley.job.text == "105" || t.galley.job.text == "7")));
         }

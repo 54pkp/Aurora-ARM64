@@ -130,6 +130,7 @@ impl InputPermit {
 struct InputPolicy {
     viewport: egui::ViewportId,
     pass: u64,
+    frame: u64,
     policy: PlaybackPolicy,
     permit: InputPermit,
 }
@@ -139,6 +140,7 @@ struct DirectInput {
     ctx: egui::Context,
     viewport: egui::ViewportId,
     pass: u64,
+    frame: u64,
 }
 
 thread_local! {
@@ -152,6 +154,7 @@ fn bind_direct_input(ctx: &egui::Context) {
         ctx: ctx.clone(),
         viewport: ctx.viewport_id(),
         pass: ctx.cumulative_pass_nr(),
+        frame: ctx.cumulative_frame_nr(),
     };
     DIRECT_INPUT.with(|slot| *slot.borrow_mut() = Some(input));
 }
@@ -241,6 +244,7 @@ pub(super) fn set_input_policy(ctx: &egui::Context, policy: PlaybackPolicy) -> P
     }
     let viewport = ctx.viewport_id();
     let pass = ctx.cumulative_pass_nr();
+    let frame = ctx.cumulative_frame_nr();
     let id = input_epoch_id(viewport);
     let revision_id = policy_revision_id(viewport);
     // Retire already admitted audio on a newly observed veto, even when no
@@ -250,7 +254,7 @@ pub(super) fn set_input_policy(ctx: &egui::Context, policy: PlaybackPolicy) -> P
         let epoch = d.get_temp_mut_or_insert_with(id, InputEpoch::default);
         epoch.observe(policy);
         let permit = epoch.permit(master_generation);
-        d.insert_temp(input_policy_id(), InputPolicy { viewport, pass, policy, permit });
+        d.insert_temp(input_policy_id(), InputPolicy { viewport, pass, frame, policy, permit });
         d.insert_temp(generic_focus_policy_id(), policy);
         let revision = d.get_temp::<u64>(revision_id).unwrap_or(0).wrapping_add(1);
         d.insert_temp(revision_id, revision);
@@ -261,14 +265,14 @@ pub(super) fn set_input_policy(ctx: &egui::Context, policy: PlaybackPolicy) -> P
 
 pub(super) fn clear_input_policy(ctx: &egui::Context) {
     let viewport = ctx.viewport_id();
-    let pass = ctx.cumulative_pass_nr();
+    let frame = ctx.cumulative_frame_nr();
     if !input_muted(ctx) {
         DIRECT_INPUT.with(|slot| {
             let mut slot = slot.borrow_mut();
-            // A cleared live pass is a denial, not permission to fall back to
-            // unowned playback. Retire the binding only when that pass ended.
+            // A cleared or discarded pass is still a denial for this
+            // logical frame. Only later frames can use the truly unowned API.
             if slot.as_ref().is_some_and(|active| &active.ctx == ctx
-                && active.viewport == viewport && active.pass != pass) {
+                && active.viewport == viewport && active.frame != frame) {
                 *slot = None;
             }
         });
@@ -280,6 +284,13 @@ pub(super) fn clear_input_policy(ctx: &egui::Context) {
         }
         d.remove::<InputPolicy>(input_policy_id());
         d.remove::<PlaybackPolicy>(generic_focus_policy_id());
+        let id = release_confirm_id(viewport);
+        if let Some(mut release) = d.get_temp::<ReleaseConfirm>(id) {
+            // Clearing a native owner or handing it off cannot revive a
+            // provisional click if input is published again in this pass.
+            release.permit = None;
+            d.insert_temp(id, release);
+        }
         let revision_id = policy_revision_id(viewport);
         let revision = d.get_temp::<u64>(revision_id).unwrap_or(0).wrapping_add(1);
         d.insert_temp(revision_id, revision);
@@ -290,8 +301,9 @@ fn current_input(ctx: &egui::Context) -> Option<InputPolicy> {
     if ctx.current_pass_index() != 0 || input_muted(ctx) || handoff_retired(ctx) { return None; }
     let pass = ctx.cumulative_pass_nr();
     let viewport = ctx.viewport_id();
+    let frame = ctx.cumulative_frame_nr();
     ctx.data(|d| d.get_temp::<InputPolicy>(input_policy_id()))
-        .filter(|s| s.pass == pass && s.viewport == viewport)
+        .filter(|s| s.pass == pass && s.frame == frame && s.viewport == viewport)
 }
 
 #[cfg(test)]
@@ -299,15 +311,80 @@ pub(super) fn input_policy(ctx: &egui::Context) -> PlaybackPolicy {
     current_input(ctx).map_or(PlaybackPolicy::SILENT, |s| s.policy)
 }
 
-pub(super) struct InputFrame(egui::Context);
+#[derive(Clone)]
+struct ReleaseConfirm {
+    pass: u64,
+    permit: Option<InputPermit>,
+}
+
+fn release_confirm_id(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::new(("nav-release-confirm", viewport))
+}
+
+fn cue_mask_id(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::new(("w19-nav-cue-mask", viewport))
+}
+
+fn has_navigation_action(bits: u8) -> bool {
+    bits & ((1u8 << Cue::TabSwitch.index()) | (1u8 << Cue::Back.index())) != 0
+}
+
+pub(super) struct InputFrame {
+    ctx: egui::Context,
+    release_pass: Option<(egui::ViewportId, u64, u64)>,
+}
 
 impl Drop for InputFrame {
-    fn drop(&mut self) { clear_input_policy(&self.0); }
+    fn drop(&mut self) {
+        if let Some((viewport, pass, frame)) = self.release_pass {
+            let permit = self.ctx.data_mut(|d| {
+                let id = release_confirm_id(viewport);
+                let staged = d.get_temp::<ReleaseConfirm>(id);
+                d.remove::<ReleaseConfirm>(id);
+                let superseded = d.get_temp::<(u64, u8)>(cue_mask_id(viewport))
+                    .is_some_and(|(seen, bits)| seen == frame && has_navigation_action(bits));
+                staged.filter(|s| s.pass == pass && !superseded).and_then(|s| s.permit)
+            });
+            if let Some(permit) = permit
+                && self.ctx.viewport_id() == viewport
+                && self.ctx.cumulative_pass_nr() == pass
+                && self.ctx.cumulative_frame_nr() == frame
+                && current_input(&self.ctx).is_some_and(|input| {
+                    input.policy.allows_playback() && input.permit.current()
+                })
+                && permit.current()
+                && !std::thread::panicking()
+            {
+                submit_cue(Cue::Confirm, Some(permit));
+            }
+        }
+        clear_input_policy(&self.ctx);
+    }
 }
 
 pub(super) fn input_frame(ctx: &egui::Context) -> InputFrame {
     clear_input_policy(ctx);
-    InputFrame(ctx.clone())
+    // Bind before a current owner publishes; no compatibility escape in this frame.
+    bind_direct_input(ctx);
+    let viewport = ctx.viewport_id();
+    let pass = ctx.cumulative_pass_nr();
+    let frame = ctx.cumulative_frame_nr();
+    let release_pass = if ctx.current_pass_index() == 0
+        && ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
+    {
+        ctx.data_mut(|d| {
+            let id = release_confirm_id(viewport);
+            if d.get_temp::<ReleaseConfirm>(id).is_some_and(|s| s.pass == pass) {
+                None // A nested input scope does not own the outer flush.
+            } else {
+                d.insert_temp(id, ReleaseConfirm { pass, permit: None });
+                Some((viewport, pass, frame))
+            }
+        })
+    } else {
+        None
+    };
+    InputFrame { ctx: ctx.clone(), release_pass }
 }
 
 /// Owned widgets admit their own final action. Do not let the generic focus
@@ -350,10 +427,10 @@ pub(super) fn mute_generic_focus_cues(ctx: &egui::Context) -> GenericFocusMute {
     GenericFocusMute { ctx: ctx.clone(), previous, viewport, revision }
 }
 
-/// Exactly one cue of each kind in the same input pass, whether it came
+/// Exactly one cue of each kind in the same logical input frame, whether it came
 /// from the controller, generic focus click or an owned touch widget.
 pub(super) fn play_input_cue(ctx: &egui::Context, cue: Cue, local_enabled: bool) -> bool {
-    local_enabled && current_input(ctx).is_some_and(|input| play_for_input(ctx, cue, input))
+    local_enabled && current_input(ctx).is_some_and(|input| play_for_input(ctx, cue, input, false))
 }
 
 /// Generic focus clicks need both the exact drawing viewport's current-pass
@@ -365,24 +442,52 @@ pub(super) fn play_generic_focus_confirm(ctx: &egui::Context) -> bool {
     if ctx.data(|d| d.get_temp::<PlaybackPolicy>(generic_focus_policy_id())) != Some(input.policy) {
         return false;
     }
-    play_for_input(ctx, Cue::Confirm, input)
+    play_for_input(ctx, Cue::Confirm, input, true)
 }
 
-fn play_for_input(ctx: &egui::Context, cue: Cue, input: InputPolicy) -> bool {
+fn play_for_input(ctx: &egui::Context, cue: Cue, input: InputPolicy, legacy: bool) -> bool {
     if !input.policy.allows_playback() || !input.permit.current() { return false; }
-    let id = egui::Id::new(("w19-nav-cue-mask", input.viewport));
+    enum Admission { Denied, Deferred, Immediate }
+    let id = cue_mask_id(input.viewport);
+    let release_id = release_confirm_id(input.viewport);
     let pass = input.pass;
-    let fresh = ctx.data_mut(|d| {
-        let mut bits = d.get_temp::<(u64, u8)>(id)
-            .filter(|(seen, _)| *seen == pass)
+    let frame = input.frame;
+    let admission = ctx.data_mut(|d| {
+        let bits = d.get_temp::<(u64, u8)>(id)
+            .filter(|(seen, _)| *seen == frame)
             .map_or(0, |(_, bits)| bits);
         let bit = 1u8 << cue.index();
-        if bits & bit != 0 { return false; }
-        bits |= bit;
-        d.insert_temp(id, (pass, bits));
-        true
+        if cue == Cue::Confirm
+            && let Some(mut release) = d.get_temp::<ReleaseConfirm>(release_id)
+                .filter(|s| s.pass == pass)
+        {
+            if legacy {
+                if bits & bit != 0 || has_navigation_action(bits) {
+                    return Admission::Denied;
+                }
+                // A Focus::item release can be followed by the actual page
+                // TabSwitch/Back in this input pass. Do not race the worker
+                // with both cues; wait only for this pass to finish.
+                release.permit = Some(input.permit.clone());
+                d.insert_temp(release_id, release);
+                d.insert_temp(id, (frame, bits | bit));
+                return Admission::Deferred;
+            }
+            if release.permit.take().is_some() {
+                // An explicit owned Confirm may replace the generic fallback.
+                d.insert_temp(release_id, release);
+                return Admission::Immediate;
+            }
+        }
+        if bits & bit != 0 { return Admission::Denied; }
+        d.insert_temp(id, (frame, bits | bit));
+        Admission::Immediate
     });
-    fresh && submit_cue(cue, Some(input.permit))
+    match admission {
+        Admission::Denied => false,
+        Admission::Deferred => true,
+        Admission::Immediate => submit_cue(cue, Some(input.permit)),
+    }
 }
 
 #[cfg(test)]
@@ -1033,12 +1138,16 @@ pub fn play_with_policy(cue: Cue, policy: PlaybackPolicy) -> bool {
     if !policy.allows_playback() { return false; }
     let direct = DIRECT_INPUT.with(|slot| slot.borrow().clone());
     if let Some(direct) = direct
-        && direct.ctx.viewport_id() == direct.viewport
-        && direct.ctx.cumulative_pass_nr() == direct.pass
+        && direct.ctx.cumulative_frame_nr() == direct.frame
     {
-        // A controller snapshot cannot override a newer veto in this pass.
-        return current_input(&direct.ctx).is_some_and(|input| play_for_input(&direct.ctx, cue, input));
+        // A controller snapshot cannot override a newer veto, a repeated
+        // paint or a nested viewport during the logical input frame.
+        return direct.ctx.viewport_id() == direct.viewport
+            && direct.ctx.cumulative_pass_nr() == direct.pass
+            && current_input(&direct.ctx).is_some_and(|input| play_for_input(&direct.ctx, cue, input, true));
     }
+    // Independent notification deliveries outside an input frame retain the
+    // full-policy compatibility path; no stale same-frame owner can use it.
     submit_cue(cue, None)
 }
 
@@ -1200,6 +1309,64 @@ mod tests {
     }
 
     #[test]
+    fn w43_pointer_confirm_yields_to_actual_tab_or_back_without_retiring_next_frame() {
+        enum Sequence { TabAfter, TabBefore, BackAfter, ConfirmOnly, Explicit, Retired }
+        for (order, expected) in [
+            (Sequence::TabAfter, vec![Cue::TabSwitch, Cue::TabSwitch]),
+            (Sequence::TabBefore, vec![Cue::TabSwitch, Cue::TabSwitch]),
+            (Sequence::BackAfter, vec![Cue::Back, Cue::TabSwitch]),
+            (Sequence::ConfirmOnly, vec![Cue::Confirm, Cue::TabSwitch]),
+            (Sequence::Explicit, vec![Cue::Confirm, Cue::TabSwitch]),
+            (Sequence::Retired, vec![Cue::TabSwitch]),
+        ] {
+            let ctx = egui::Context::default();
+            let (_, cues) = record_test_cues(|| {
+                for (time, pressed) in [(1.0, true), (1.01, false)] {
+                    ctx.run_ui(egui::RawInput {
+                        time: Some(time),
+                        events: vec![egui::Event::PointerButton {
+                            pos: egui::pos2(50.0, 50.0),
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                        ..Default::default()
+                    }, |ui| {
+                        let ctx = ui.ctx();
+                        if ctx.current_pass_index() != 0 { return; }
+                        let _frame = input_frame(ctx);
+                        let policy = set_input_policy(ctx, audible());
+                        if pressed { return; }
+                        assert!(ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary)));
+                        if matches!(order, Sequence::TabBefore) {
+                            assert!(play_with_policy(Cue::TabSwitch, policy));
+                            assert!(!play_with_policy(Cue::Confirm, policy));
+                            return;
+                        }
+                        assert!(play_with_policy(Cue::Confirm, policy));
+                        assert!(!play_with_policy(Cue::Confirm, policy));
+                        match order {
+                            Sequence::TabAfter => assert!(play_with_policy(Cue::TabSwitch, policy)),
+                            Sequence::BackAfter => assert!(play_input_cue(ctx, Cue::Back, true)),
+                            Sequence::Explicit => assert!(play_input_cue(ctx, Cue::Confirm, true)),
+                            Sequence::Retired => seal_input_handoff(ctx),
+                            Sequence::ConfirmOnly | Sequence::TabBefore => {}
+                        }
+                    }).textures_delta.clear();
+                }
+                ctx.run_ui(egui::RawInput { time: Some(1.02), ..Default::default() }, |ui| {
+                    let ctx = ui.ctx();
+                    if ctx.current_pass_index() != 0 { return; }
+                    let _frame = input_frame(ctx);
+                    let policy = set_input_policy(ctx, audible());
+                    assert!(play_with_policy(Cue::TabSwitch, policy));
+                }).textures_delta.clear();
+            });
+            assert_eq!(cues, expected);
+        }
+    }
+
+    #[test]
     fn w40_web_handoff_keeps_one_accepted_cue_and_rejects_retired_pass_suffix() {
         let ctx = egui::Context::default();
         let (_, cues) = record_test_cues(|| {
@@ -1231,6 +1398,47 @@ mod tests {
             }).textures_delta.clear();
         });
         assert_eq!(cues, [Cue::Back, Cue::Confirm]);
+    }
+
+    #[test]
+    fn w47_discarded_input_pass_cannot_emit_again_via_direct_compatibility() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+        let (_, cues) = record_test_cues(|| {
+            let mut passes = 0;
+            ctx.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                passes += 1;
+                if ctx.current_pass_index() == 0 {
+                    let _frame = input_frame(ctx);
+                    assert!(!play_with_policy(Cue::Confirm, audible()), "not yet published");
+                    let snapshot = set_input_policy(ctx, audible());
+                    assert!(play_with_policy(Cue::Confirm, snapshot));
+                    assert!(!play_generic_focus_confirm(ctx));
+                    ctx.request_discard("w47 deliberately replay a paint on the same frame");
+                } else {
+                    // The first pass already retired its owner. A stale direct
+                    // snapshot cannot gain an unowned cue during repaint.
+                    assert!(!play_with_policy(Cue::Confirm, audible()));
+                    let _frame = input_frame(ctx);
+                    assert_eq!(set_input_policy(ctx, audible()), PlaybackPolicy::SILENT);
+                    assert!(!play_with_policy(Cue::Back, audible()));
+                    assert!(!play_input_cue(ctx, Cue::Confirm, true));
+                }
+            }).textures_delta.clear();
+            assert_eq!(passes, 2);
+            ctx.run_ui(Default::default(), |ui| {
+                let _frame = input_frame(ui.ctx());
+                assert!(!play_with_policy(Cue::Confirm, audible()));
+                set_input_policy(ui.ctx(), audible());
+                assert!(play_generic_focus_confirm(ui.ctx()));
+                assert!(!play_with_policy(Cue::Confirm, audible()));
+            }).textures_delta.clear();
+            // Independently authorized notification delivery is not a
+            // discarded paint and retains its compatibility entry point.
+            assert!(play_with_policy(Cue::Back, audible()));
+        });
+        assert_eq!(cues, [Cue::Confirm, Cue::Confirm, Cue::Back]);
     }
 
     #[test]

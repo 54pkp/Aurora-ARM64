@@ -55,6 +55,46 @@ fn sanitize_draft(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// The composer and the picker share the OSK scalar/cluster boundaries, while
+/// treating a complete Steam token as one unit as well.
+pub(super) fn snap_draft_caret(text: &str, caret: usize) -> usize {
+    use super::steam_ui::chrome::launcher_caret::osk_snap_caret;
+    let caret = osk_snap_caret(text, caret);
+    let mut pos = 0;
+    let mut rest = text;
+    while pos < caret {
+        let Some(ch) = rest.chars().next() else { break };
+        let n = crate::builtin::chat_render::chat_token_len(rest).unwrap_or(ch.len_utf8());
+        pos += rest[..n].chars().count();
+        rest = &rest[n..];
+    }
+    osk_snap_caret(text, pos)
+}
+
+#[derive(Clone, Copy)]
+struct DraftCaret {
+    scalar: usize,
+    revision: u64,
+}
+
+impl DraftCaret {
+    fn revision(text: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hash);
+        hash.finish()
+    }
+
+    fn new(text: &str, scalar: usize) -> Self {
+        Self { scalar, revision: Self::revision(text) }
+    }
+
+    // This is only an in-memory editing hint, never a send or disk witness.
+    fn for_text(self, text: &str) -> Option<usize> {
+        (self.revision == Self::revision(text)).then(|| snap_draft_caret(text, self.scalar))
+    }
+}
+
 fn sanitize_in_place(text: &mut String) {
     if let std::borrow::Cow::Owned(clean) = sanitize_draft(text) {
         *text = clean;
@@ -339,6 +379,10 @@ impl EmoticonSearch {
         }
     }
 
+    pub(super) fn native_preedit_active(&self) -> bool {
+        self.native_baseline.is_some()
+    }
+
     pub(super) fn cancel_native_preedit(&mut self) -> bool {
         if let Some(committed) = self.native_baseline.take() {
             self.query = committed;
@@ -382,7 +426,7 @@ pub(super) struct Drafts {
     pub(super) emoticon_search: EmoticonSearch,
     // Last visible picker pass; retain a one-frame tail to swallow the
     // release or IME batch when an overlay closes before it can repaint.
-    emoticon_input: Option<(egui::Context, u64, bool)>,
+    emoticon_input: Option<(egui::Context, u64)>,
     owner: SteamId,
     disk: Option<DraftDisk>,
     // If a private recovery directory is locked/unwritable during sign-out,
@@ -393,7 +437,8 @@ pub(super) struct Drafts {
     // A local queue rejection belongs to the editable draft, never to a
     // different room or to a later sign-in. No extra text snapshot is kept.
     rejected: bool,
-    saved: Vec<(DraftKey, String, bool, Option<String>, Option<DraftProblem>)>,
+    saved: Vec<(DraftKey, String, bool, Option<String>, Option<DraftProblem>, Option<DraftCaret>)>,
+    caret: Option<DraftCaret>,
     tracked: Vec<TrackedSend>,
     wake: Option<egui::Context>,
     navigation_blocked: bool,
@@ -410,6 +455,7 @@ pub(super) struct Drafts {
     offline: bool,
     system_preedit: bool,
     reader: Option<ReaderView>,
+    reader_needs_paint: bool,
     retired_reader_frame: Option<u64>,
     reader_wait_for_neutral: bool,
 }
@@ -491,7 +537,8 @@ impl Drafts {
 
     fn observe_reader_frame(&mut self, view: ReaderView, frame: u64, confirm_held: bool) -> bool {
         let old = self.reader.replace(view);
-        if old == Some(view) {
+        let needs_paint = std::mem::take(&mut self.reader_needs_paint);
+        if !needs_paint && old == Some(view) {
             if self.reader_wait_for_neutral && !confirm_held {
                 // This can be the late release itself. Retire the complete
                 // neutral frame, including a second egui pass.
@@ -516,7 +563,7 @@ impl Drafts {
     }
 
     fn reader_edge_retired(&self) -> bool {
-        self.reader_wait_for_neutral || self.retired_reader_frame.zip(self.wake.as_ref())
+        self.reader_needs_paint || self.reader_wait_for_neutral || self.retired_reader_frame.zip(self.wake.as_ref())
             .is_some_and(|(frame, ctx)| frame == ctx.cumulative_frame_nr())
     }
 
@@ -570,7 +617,7 @@ impl Drafts {
             && has_visible_content(&entry.original)).map(|entry| (
             entry.id,
             self.text.is_empty() && self.suspended.is_none() && !self.system_preedit
-                && !self.navigation_blocked && !self.reader_edge_retired(),
+                && !self.navigation_blocked && !self.reader_edge_retired() && !self.emoticon_input_recent(),
         ))
     }
 
@@ -581,8 +628,8 @@ impl Drafts {
         let key = self.key(target);
         let Some(index) = self.tracked.iter().position(|entry| entry.key == key && entry.id == id
             && entry.status == SendStatus::Unconfirmed) else { return false };
-        // This is a local edit only; old Enter/release events cannot confirm it.
-        self.cancel_confirmation();
+        // The Restore press is an edit, never confirmation of its new text.
+        self.retire_action_frame();
         self.text = self.tracked.remove(index).original;
         self.rejected = false;
         self.checkpoint(true);
@@ -612,7 +659,7 @@ impl Drafts {
             || self.checkpoint_problem.is_some()
             || self.disk.as_ref().is_none_or(|disk| disk.read_failed || disk.seen != current));
         current_unsaved
-            || self.saved.iter().any(|(_, text, _, expected, problem)| {
+            || self.saved.iter().any(|(_, text, _, expected, problem, _)| {
                 has_visible_content(text) && (problem.is_some() || expected.as_ref() != Some(text))
             })
             || self.tracked.iter().any(|entry| entry.status != SendStatus::Accepted)
@@ -623,38 +670,81 @@ impl Drafts {
         self.rendered = None;
     }
 
-    /// Physical edit/IME routes are evaluated before the picker paints.
-    fn emoticon_input_recent(&self) -> Option<bool> {
-        let (ctx, seen, editing) = self.emoticon_input.as_ref()?;
-        (ctx.cumulative_frame_nr().checked_sub(*seen)? <= 1).then_some(*editing)
-    }
-
-    pub(super) fn observe_emoticon_input(&mut self, ctx: &egui::Context, editing: bool) {
-        let frame = ctx.cumulative_frame_nr();
-        let editing = editing || self.emoticon_input.as_ref()
-            .is_some_and(|(_, seen, was_editing)| *seen == frame && *was_editing);
-        self.emoticon_input = Some((ctx.clone(), frame, editing));
-        self.system_preedit = false;
-        if editing {
-            self.pending = None;
+    fn retire_action_frame(&mut self) {
+        self.cancel_confirmation();
+        if let Some(ctx) = &self.wake {
+            self.retired_reader_frame = Some(ctx.cumulative_frame_nr());
         }
     }
 
+    /// Physical edit/IME routes are evaluated before the picker paints.
+    fn emoticon_input_recent(&self) -> bool {
+        self.emoticon_input.as_ref().is_some_and(|(ctx, seen)| {
+            ctx.cumulative_frame_nr().checked_sub(*seen).is_some_and(|gap| gap <= 1)
+        })
+    }
+
+    pub(super) fn observe_emoticon_input(&mut self, ctx: &egui::Context) {
+        // The tray owns the complete input batch even without a search field.
+        // A Send edge may already be pending from the composer under it.
+        self.emoticon_input = Some((ctx.clone(), ctx.cumulative_frame_nr()));
+        self.system_preedit = false;
+        self.cancel_confirmation();
+    }
+
     pub(super) fn system_preedit(&mut self, active: bool) {
-        self.system_preedit = active && self.emoticon_input_recent().is_none();
+        self.system_preedit = active && !self.emoticon_input_recent();
     }
 
     // Physical edits run before painting. The first unavailable frame must
     // not modify or copy the draft that belonged to the previous view.
     pub(super) fn accepts_editor_input(&self, state: &client::State) -> bool {
-        self.emoticon_input_recent().is_none() && self.accepts_picker_owner(state)
+        !self.emoticon_input_recent()
+            && !self.reader_edge_retired()
+            && self.reader.is_none_or(|view| view.online == state.online())
+            && self.accepts_picker_owner(state)
+    }
+
+    pub(super) fn accepts_picker_edge(&self, target: ChatTarget, frame: u64) -> bool {
+        self.owner != 0
+            && self.target == Some(target)
+            && self.reader.is_some_and(|view| view.target == target && view.owner == self.owner)
+            && !self.reader_needs_paint
+            && !self.reader_wait_for_neutral
+            && self.retired_reader_frame != Some(frame)
+    }
+
+    fn remember_caret_mark(&mut self, target: ChatTarget, mark: DraftCaret) {
+        if self.owner != 0 && self.target == Some(target) && self.suspended.is_none()
+            && !self.navigation_blocked && !self.system_preedit
+        {
+            self.caret = Some(mark);
+        }
+    }
+
+    pub(super) fn remember_caret(&mut self, target: ChatTarget, caret: usize) {
+        let mark = DraftCaret::new(&self.text, caret);
+        self.remember_caret_mark(target, mark);
+    }
+
+    // The picker returns a token to its existing host, which inserts after the
+    // header painted. Record the prospective caret only for the exact result;
+    // if insertion did not happen, the witness cannot move the old draft.
+    pub(super) fn remember_picker_caret(&mut self, target: ChatTarget, text: &str, caret: usize) {
+        self.remember_caret_mark(target, DraftCaret::new(text, caret));
+    }
+
+    pub(super) fn composer_caret(&self, target: ChatTarget) -> usize {
+        self.caret.filter(|_| self.owner != 0 && self.target == Some(target))
+            .and_then(|mark| mark.for_text(&self.text))
+            .unwrap_or_else(|| self.text.chars().count())
     }
 
     // The picker may own text input without making its authenticated draft
     // unavailable. This does not authorize physical edits to the composer.
     pub(super) fn accepts_picker_owner(&self, state: &client::State) -> bool {
         self.owner != 0 && self.owner == state.steam_id && self.suspended.is_none()
-            && self.reader.is_none_or(|view| view.owner == state.steam_id
+            && self.reader.is_none_or(|view| view.owner == state.steam_id && self.target == Some(view.target)
                 && state.phase == client::state::Phase::LoggedIn && view.epoch == state.launch_epoch)
             && !self.navigation_blocked && match self.target {
             Some(ChatTarget::Group(group, room)) => state.chat_groups.get(&group)
@@ -666,13 +756,17 @@ impl Drafts {
 
     pub(super) fn suspend(&mut self, caret: usize) {
         self.cancel_confirmation();
-        self.reader = None; // A reappearing room still needs a new visible reader.
+        self.reader_needs_paint |= self.reader.take().is_some(); // A reappearing room needs a new visible reader.
         self.emoticon_search = Default::default();
         self.system_preedit = false;
         if self.owner != 0 && self.target.is_some() && self.suspended.is_none() {
+            // Measure the same prefix after normalization (e.g., CRLF becomes
+            // one scalar) before snapping to the committed token/cluster.
+            let byte = super::osk::char_to_byte(&self.text, caret);
+            let normalized = sanitize_draft(&self.text[..byte]).chars().count();
             sanitize_in_place(&mut self.text);
-            let clamped = caret.min(self.text.chars().count());
-            self.suspended = Some((std::mem::take(&mut self.text), clamped));
+            let caret = snap_draft_caret(&self.text, normalized);
+            self.suspended = Some((std::mem::take(&mut self.text), caret));
         } else {
             self.text.clear();
         }
@@ -684,7 +778,9 @@ impl Drafts {
         self.cancel_confirmation();
         sanitize_in_place(&mut draft);
         self.text = draft;
-        Some(caret.min(self.text.chars().count()))
+        let caret = snap_draft_caret(&self.text, caret);
+        self.caret = Some(DraftCaret::new(&self.text, caret));
+        Some(caret)
     }
 
     /// Compatibility for callers that already selected a page. A refused
@@ -692,7 +788,7 @@ impl Drafts {
     pub(super) fn select(&mut self, next: Option<ChatTarget>) {
         if !self.try_select(next) {
             self.navigation_blocked = true;
-            let caret = self.text.chars().count();
+            let caret = self.target.map_or(0, |target| self.composer_caret(target));
             self.suspend(caret);
         }
     }
@@ -716,6 +812,7 @@ impl Drafts {
             self.text.clear();
             self.rejected = false;
             self.saved.clear();
+            self.caret = None;
             self.suspended = None;
             self.system_preedit = false;
             return true;
@@ -742,6 +839,7 @@ impl Drafts {
         self.draft_limit_reached = false;
         self.send_limit_reached = false;
         let _ = self.resume();
+        self.reader_needs_paint |= self.reader.is_some();
         self.system_preedit = false;
         self.checkpoint(true);
         let prior_seen = self.disk.as_ref().filter(|disk| !disk.read_failed).map(|disk| disk.seen.clone());
@@ -749,36 +847,37 @@ impl Drafts {
         let recovered = next.and_then(|target| self.disk.as_mut().map(|disk| disk.open(target)));
         let load_problem = self.disk.as_ref().is_some_and(|disk| disk.read_failed)
             .then_some(DraftProblem::CheckpointUnavailable);
-        let (restored, rejected, problem) = next.and_then(|target| {
+        let (restored, rejected, problem, caret) = next.and_then(|target| {
             let scope = self.key(target);
             let index = self.saved.iter().position(|(key, ..)| *key == scope)?;
-            let (_, mut text, rejected, expected, problem) = self.saved.remove(index);
+            let (_, mut text, rejected, expected, problem, caret) = self.saved.remove(index);
             sanitize_in_place(&mut text);
             if let (Some(expected), Some(disk)) = (expected, self.disk.as_mut()) {
                 if !disk.read_failed && expected == text && !rejected && problem.is_none() {
                     // An unchanged parked copy must not replace another surface's edit.
-                    return Some((disk.seen.clone(), false, None));
+                    return Some((disk.seen.clone(), false, None, caret.filter(|_| disk.seen == text)));
                 }
                 if !disk.read_failed && disk.seen != expected {
                     // Keep the divergent text, but preserve its original CAS
                     // expectation. Never overwrite the other window's draft.
                     disk.seen = expected;
-                    return Some((text, rejected, Some(DraftProblem::CheckpointConflict)));
+                    return Some((text, rejected, Some(DraftProblem::CheckpointConflict), caret));
                 }
                 disk.seen = expected;
             } else if problem.is_some() {
                 // No readable old checkpoint can authorize an overwrite.
                 if let Some(disk) = self.disk.as_mut() { disk.read_failed = true; }
             }
-            Some((text, rejected, problem.or(load_problem)))
-        }).unwrap_or_else(|| (recovered.unwrap_or_default(), false, load_problem));
+            Some((text, rejected, problem.or(load_problem), caret))
+        }).unwrap_or_else(|| (recovered.unwrap_or_default(), false, load_problem, None));
         let mut old = std::mem::replace(&mut self.text, restored);
+        let prior_caret = std::mem::replace(&mut self.caret, caret);
         let was_rejected = std::mem::replace(&mut self.rejected, rejected);
         sanitize_in_place(&mut old);
         if let Some(key) = self.target
             && has_visible_content(&old)
         {
-            self.saved.push((self.key(key), old, was_rejected, prior_seen, prior_problem));
+            self.saved.push((self.key(key), old, was_rejected, prior_seen, prior_problem, prior_caret));
         }
         self.target = next;
         self.emoticon_search = Default::default();
@@ -836,7 +935,7 @@ impl Drafts {
     }
 
     pub(super) fn request(&mut self, target: ChatTarget) {
-        if self.emoticon_input_recent() != Some(true)
+        if !self.emoticon_input_recent()
             && !self.offline && self.owner != 0 && self.target == Some(target)
             && self.suspended.is_none() && self.pending.is_none() && !self.navigation_blocked
             && !self.system_preedit && !self.reader_edge_retired()
@@ -888,7 +987,7 @@ impl Drafts {
     ) -> Option<(client::Command, String)> {
         let (confirmed_target, confirmed_text) = self.pending.take()?;
         let scope = DraftKey { owner, target };
-        if self.emoticon_input_recent() == Some(true)
+        if self.emoticon_input_recent()
             || self.offline || self.navigation_blocked || self.reader_edge_retired() || confirmed_target != scope
             || confirmed_text != self.text
             || self.system_preedit
@@ -923,6 +1022,9 @@ impl Drafts {
                 text,
             },
         };
+        // A repaint/pass in this frame cannot mint a second attempt, even
+        // if the local queue rejects this one and immediately restores text.
+        self.retire_action_frame();
         Some((command, original))
     }
 }
@@ -944,6 +1046,84 @@ pub(super) fn caught_up(
 mod tests {
     use super::*;
     use ChatTarget::{Friend, Group};
+
+    #[test]
+    fn w47_parked_caret_tracks_exact_friend_group_and_draft_revision() {
+        let friend = Friend(12);
+        let room = Group(12, 34);
+        let mut d = Drafts::default();
+        d.bind(1);
+        assert!(d.try_select(Some(friend)));
+        d.text = "e\u{301} \u{2764}\u{fe0f}Z".into();
+        d.remember_caret(friend, 1); // Inside a combining sequence.
+        assert!(d.try_select(Some(room)));
+        assert!(d.text.is_empty());
+        d.text = "甲乙丙丁".into();
+        d.remember_caret(room, 1);
+
+        assert!(d.try_select(Some(friend)));
+        assert_eq!(d.composer_caret(friend), 2);
+        // The picker host applies exactly this later-in-the-frame edit.
+        let picked = "e\u{301}⭐ \u{2764}\u{fe0f}Z";
+        d.remember_picker_caret(friend, picked, 3);
+        d.text = picked.into();
+        assert!(d.try_select(Some(room)));
+        assert_eq!(d.composer_caret(room), 1);
+        assert!(d.try_select(Some(friend)));
+        assert_eq!((&*d.text, d.composer_caret(friend)), (picked, 3));
+
+        // A same-length replacement cannot inherit another draft revision.
+        d.text = "a\u{301}⭐ \u{2764}\u{fe0f}Z".into();
+        assert_eq!(d.composer_caret(friend), d.text.chars().count());
+        assert!(d.bind(2));
+        assert!(d.try_select(Some(friend)));
+        assert!(d.text.is_empty());
+        assert_eq!(d.composer_caret(friend), 0);
+    }
+
+    #[test]
+    fn w47_reader_edge_cannot_move_an_old_picker_token_into_reopened_draft() {
+        let target = Friend(2);
+        let other = Group(3, 4);
+        let mut d = Drafts::default();
+        d.bind(1);
+        d.select(Some(target));
+        d.text = "synthetic draft".into();
+        let before = ReaderView { target, owner: 1, login: 8, epoch: 2, visit: 10, online: false };
+        assert!(d.observe_reader_frame(before, 20, false));
+        assert!(!d.accepts_picker_edge(target, 20));
+        assert!(d.accepts_picker_edge(target, 21)); // Same offline editor remains usable.
+
+        let online = ReaderView { online: true, ..before };
+        assert!(d.observe_reader_frame(online, 21, true));
+        assert!(!d.accepts_picker_edge(target, 21));
+        assert!(!d.accepts_picker_edge(target, 22));
+        assert!(!d.observe_reader_frame(online, 22, false));
+        assert!(!d.accepts_picker_edge(target, 22)); // The old release is not a pick.
+        assert!(d.accepts_picker_edge(target, 23));
+
+        assert!(d.try_select(Some(other)));
+        assert!(!d.accepts_picker_edge(target, 23));
+        assert!(d.try_select(Some(target)));
+        assert!(!d.accepts_picker_edge(target, 23)); // A -> B -> A before paint.
+        assert!(d.observe_reader_frame(ReaderView { visit: 11, ..online }, 23, false));
+        assert!(!d.accepts_picker_edge(target, 23));
+        assert!(d.accepts_picker_edge(target, 24));
+        assert_eq!(d.text, "synthetic draft");
+        assert!(d.pending.is_none());
+    }
+
+    #[test]
+    fn w47_unavailable_draft_recovers_normalized_cluster_caret() {
+        let mut d = Drafts::default();
+        d.bind(1);
+        d.select(Some(Group(3, 4)));
+        d.text = "a\r\ne\u{301}Z".into();
+        d.suspend(4); // Before the combining mark, with CRLF in the prefix.
+        assert!(d.text.is_empty());
+        assert_eq!(d.resume(), Some(4)); // After e + mark, before Z.
+        assert_eq!(d.text, "a\ne\u{301}Z");
+    }
 
     #[test]
     fn ui_w41_chat_search_restores_exact_token_in_friend_and_group() {
@@ -1104,8 +1284,8 @@ mod tests {
         d.request(Friend(2));
         assert!(d.pending.is_some());
 
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            d.observe_emoticon_input(ui.ctx(), true);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            d.observe_emoticon_input(ui.ctx());
             d.emoticon_search.query = "机甲 CAT".into();
             d.system_preedit(true);
             d.request(Friend(2));
@@ -1123,6 +1303,80 @@ mod tests {
             assert!(d.accepts_editor_input(&state));
             assert_eq!(d.text, original);
         }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w43_picker_browse_owns_send_edge_and_its_close_tail() {
+        for target in [Friend(2), Group(3, 4)] {
+            let ctx = egui::Context::default();
+            let original = "长草稿：你好🎮\n第二行 ".repeat(48);
+            let mut d = Drafts { owner: 1, target: Some(target), text: original.clone(),
+                ..Default::default() };
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                d.rendered(target);
+                d.request(target);
+                assert!(d.pending.is_some());
+                // Even the narrow browse-only tray that registers no Search
+                // control must revoke an already-captured underlying send.
+                d.observe_emoticon_input(ui.ctx());
+                assert!(!d.emoticon_search.editing);
+                d.request(target);
+                assert!(d.take_send(1, target, true, false).is_none());
+            });
+            let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+                d.rendered(target);
+                d.request(target);
+                assert!(d.take_send(1, target, true, false).is_none());
+                assert_eq!(d.text, original);
+            });
+            let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+                d.rendered(target);
+                d.request(target);
+                assert!(d.take_send(1, target, true, false).is_some());
+            });
+        }
+    }
+
+    #[test]
+    fn w43_restore_and_rejected_send_require_a_new_confirm_frame() {
+        let ctx = egui::Context::default();
+        let target = Friend(2);
+        let original = "未确认：你好🌙\n下一行 ".repeat(48);
+        let mut d = Drafts { owner: 1, target: Some(target), ..Default::default() };
+        d.tracked.push(TrackedSend { key: d.key(target), id: 9, original: original.clone(),
+            status: SendStatus::Unconfirmed, receipt: None });
+        let mut model = client::State::default();
+        model.steam_id = 1;
+        model.phase = client::state::Phase::LoggedIn;
+        model.launch_epoch = 7;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        let closed = client::Client::from_sender(tx);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            d.observe_reader(ui.ctx(), &model, 1, 1, target, true);
+        });
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+            assert!(d.restore_unconfirmed(1, target, 9));
+            d.rendered(target);
+            d.request(target);
+            assert!(d.take_send(1, target, true, false).is_none());
+            assert_eq!(d.text, original);
+        });
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+            d.rendered(target);
+            d.request(target);
+            assert!(!d.queue_send(1, target, true, false, &closed));
+            assert_eq!(d.text, original);
+            assert!(d.not_sent(target));
+            d.rendered(target);
+            d.request(target);
+            assert!(d.pending.is_none());
+        });
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+            d.rendered(target);
+            d.request(target);
+            assert!(d.take_send(1, target, true, false).is_some());
+        });
     }
 
     #[test]
@@ -1726,6 +1980,43 @@ mod tests {
         std::fs::write(disk.dir.join("generation-v1"), "broken").unwrap();
         assert!(DraftDisk::at(temp.path(), 9).is_err());
     }
+
+    #[test]
+    fn w44_multiline_picker_switch_never_reuses_the_previous_conversation_confirmation() {
+        let owner = 71;
+        let friend = Friend(20);
+        let group = Group(3, 9);
+        for (before, after) in [(friend, group), (group, friend)] {
+            // No account binding, recovery directory, client or transport.
+            let mut d = Drafts { owner, ..Default::default() };
+            let old_text = "第一行\n第二行 😀";
+            let new_text = "另一个会话\n多行草稿";
+            d.select(Some(before));
+            d.text = old_text.into();
+            d.rendered(before);
+            d.request(before);
+            assert!(d.pending.is_some());
+
+            let ctx = egui::Context::default();
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                d.select(Some(after));
+                d.text = new_text.into();
+                d.rendered(after);
+                assert!(d.pending.is_none());
+                d.observe_emoticon_input(ui.ctx()); // Signed C45's whole-tray witness.
+                d.request(before); // Late old A release.
+                d.request(after); // Same input is still owned by the picker.
+                assert!(d.take_send(owner, before, true, false).is_none());
+                assert!(d.take_send(owner, after, true, false).is_none());
+                assert_eq!(d.text, new_text);
+            });
+            d.select(Some(before));
+            d.rendered(before);
+            assert!(d.take_send(owner, before, true, false).is_none());
+            assert_eq!(d.text, old_text);
+        }
+    }
+
 
     #[test]
     fn w11_seventeenth_draft_refuses_eviction_and_existing_room_can_be_revisited() {

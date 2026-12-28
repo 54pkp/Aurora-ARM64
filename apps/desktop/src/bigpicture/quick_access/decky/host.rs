@@ -1080,14 +1080,18 @@ impl Host {
     fn page(&mut self, action: &str, data: Value) {
         self.send(Action::Page(json!({"action":action,"data":data})));
     }
-    fn page_best_effort(&mut self, action: &str, data: Value) {
+    fn page_best_effort(&mut self, action: &str, data: Value) -> bool {
         let Some(actions) = &self.actions else {
             self.fail(Fault::Renderer);
-            return;
+            return false;
         };
         match actions.try_send(Action::Page(json!({"action":action,"data":data}))) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-            Err(mpsc::error::TrySendError::Closed(_)) => self.fail(Fault::Renderer),
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => false,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.fail(Fault::Renderer);
+                false
+            }
         }
     }
     fn sync_language(&mut self, language: &str) {
@@ -1386,10 +1390,27 @@ impl Host {
             return p != Press::B;
         }
         if let Press::Scroll(delta) = p {
-            self.wheel(80 * i32::from(delta));
+            // Unlike a page key, a page wheel does not retire a held press.
+            // Don't send it if the cancel could not reach the renderer queue.
+            if let Some(contact) = self.pointer {
+                if !self.send_touch_cancel(contact) {
+                    return true;
+                }
+                let _ = self.retire_touch();
+            }
+            if self.wheel(80 * i32::from(delta)) {
+                let _ = self.retire_touch();
+            }
             return true;
         }
         let Some(k) = key(p) else { return false };
+        if !self.page_best_effort("key", json!(k)) {
+            return true;
+        }
+        // The page takes pad ownership and rechecks focus scope around its
+        // synchronous cancellation. Leave that atomic; retire only the
+        // native capture so the old up cannot arm a new keyboard gesture.
+        let _ = self.retire_touch();
         if !self.read_only
             && matches!(
                 p,
@@ -1404,14 +1425,13 @@ impl Host {
             self.gesture = Some(Instant::now());
             self.gesture_origin = Some(GestureOrigin::PadOrKey);
         }
-        self.page_best_effort("key", json!(k));
         true
     }
-    fn wheel(&mut self, delta: i32) {
+    fn wheel(&mut self, delta: i32) -> bool {
         self.page_best_effort(
             "pointer",
             json!({"kind":"wheel","x":self.size[0]/2,"y":self.size[1]/2,"delta":delta.clamp(-400,400)}),
-        );
+        )
     }
     #[cfg(target_arch = "aarch64")]
     pub(super) fn preview(&mut self) -> bool {
@@ -1568,18 +1588,24 @@ impl Host {
         None
     }
 
-    pub(super) fn cancel_touch(&mut self) {
+    fn retire_touch(&mut self) -> Option<touch::Contact> {
         self.wheel = None;
-        let had_contact = if let Some(contact) = self.pointer.take() {
-            let [x, y] = contact.last;
-            self.page_best_effort("pointer", json!({"kind":"cancel","x":x,"y":y}));
-            true
-        } else {
-            false
-        };
-        if had_contact || self.gesture_origin == Some(GestureOrigin::Touch) {
+        let contact = self.pointer.take();
+        if contact.is_some() || self.gesture_origin == Some(GestureOrigin::Touch) {
             self.gesture = None;
             self.gesture_origin = None;
+        }
+        contact
+    }
+
+    fn send_touch_cancel(&mut self, contact: touch::Contact) -> bool {
+        let [x, y] = contact.last;
+        self.page_best_effort("pointer", json!({"kind":"cancel","x":x,"y":y}))
+    }
+
+    pub(super) fn cancel_touch(&mut self) {
+        if let Some(contact) = self.retire_touch() {
+            self.send_touch_cancel(contact);
         }
     }
 
@@ -2787,6 +2813,114 @@ mod tests {
         let Ok(Action::Page(v)) = input.try_recv() else { panic!() };
         assert_eq!(v["data"]["kind"], "cancel");
         assert!(h.gesture.is_none() && input.try_recv().is_err());
+    }
+
+    #[test]
+    fn accepted_page_pad_actions_retire_native_contact_without_arming_an_old_release() {
+        use crate::bigpicture::focus::{Focus, Place};
+        use egui::{Event, PointerButton, RawInput};
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(400., 320.));
+        for (press, route, pad_gesture) in [
+            (Press::A, json!({"action":"key","data":"accept"}), true),
+            (Press::Move(Dir::Down), json!({"action":"key","data":"down"}), true),
+            (Press::Rb, json!({"action":"key","data":"rb"}), false),
+            (Press::B, json!({"action":"key","data":"back"}), false),
+            (Press::Scroll(1), json!({"action":"pointer","data":{
+                "kind":"wheel","x":200,"y":160,"delta":80
+            }}), false),
+        ] {
+            for read_only in [false, true] {
+                let ctx = egui::Context::default();
+                let (mut h, _events, mut input) = harness();
+                h.read_only = read_only;
+                h.image = Some(ctx.load_texture(
+                    "decky-input-fixture",
+                    ColorImage::filled([1, 1], Color32::WHITE),
+                    TextureOptions::NEAREST,
+                ));
+                let paint = |h: &mut Host, pressed| {
+                    ctx.run_ui(RawInput {
+                        screen_rect: Some(rect),
+                        events: vec![Event::PointerButton {
+                            pos: pos2(100., 100.),
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        }],
+                        ..Default::default()
+                    }, |ui| {
+                        h.point(
+                            &DrawerRows {
+                                ui,
+                                theme: &Theme::default(),
+                                focus: &mut Focus::default(),
+                                clip: rect,
+                                span: rect.x_range(),
+                                y: 0.,
+                                s: 1.,
+                                active: true,
+                                place: Place::Page,
+                                open_style: true,
+                            },
+                            rect,
+                            None,
+                        );
+                    }).textures_delta.clear();
+                };
+                paint(&mut h, true);
+                let Ok(Action::Page(down)) = input.try_recv() else { panic!() };
+                assert_eq!(down["data"]["kind"], "down");
+                assert!(!h.input(Press::Guide));
+                assert!(h.pointer.is_some() && input.try_recv().is_err());
+                assert!(h.input(press));
+                assert!(h.pointer.is_none());
+
+                // Page keys must keep the page's own atomic cancel/scope
+                // check; only the pointer-wheel action needs a prior cancel.
+                if matches!(press, Press::Scroll(_)) {
+                    let Ok(Action::Page(cancel)) = input.try_recv() else { panic!() };
+                    assert_eq!(cancel, json!({"action":"pointer","data":{
+                        "kind":"cancel","x":100,"y":100
+                    }}));
+                }
+                let Ok(Action::Page(routed)) = input.try_recv() else { panic!() };
+                assert_eq!(routed, route);
+                paint(&mut h, false);
+                assert!(input.try_recv().is_err());
+                let allows_pad = pad_gesture && !read_only;
+                assert_eq!(h.gesture.is_some(), allows_pad);
+                assert_eq!(matches!(h.gesture_origin, Some(GestureOrigin::PadOrKey)), allows_pad);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_pad_input_on_a_full_queue_does_not_claim_a_touch_takeover() {
+        let ctx = egui::Context::default();
+        let (mut h, _events, mut input) = harness();
+        h.image = Some(ctx.load_texture(
+            "decky-input-full-fixture",
+            ColorImage::filled([1, 1], Color32::WHITE),
+            TextureOptions::NEAREST,
+        ));
+        h.pointer = Some(touch::Contact::new([42, 20], Rect::EVERYTHING));
+        for _ in 0..8 {
+            h.page("key", json!("down"));
+        }
+        assert!(h.input(Press::A) && h.input(Press::Scroll(1)));
+        assert!(h.pointer.is_some() && h.gesture.is_none() && h.failure.is_none());
+        for _ in 0..8 {
+            let Ok(Action::Page(v)) = input.try_recv() else { panic!() };
+            assert_eq!(v, json!({"action":"key","data":"down"}));
+        }
+        assert!(input.try_recv().is_err());
+        assert!(h.input(Press::Scroll(1)));
+        assert!(h.pointer.is_none());
+        let Ok(Action::Page(cancel)) = input.try_recv() else { panic!() };
+        let Ok(Action::Page(wheel)) = input.try_recv() else { panic!() };
+        assert_eq!(cancel["data"]["kind"], "cancel");
+        assert_eq!(wheel["data"]["kind"], "wheel");
+        assert!(input.try_recv().is_err());
     }
 
     #[test]

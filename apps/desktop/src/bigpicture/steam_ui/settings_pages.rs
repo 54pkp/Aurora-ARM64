@@ -1973,6 +1973,34 @@ mod row_renderer {
         }).textures_delta.clear();
     }
 
+    #[test]
+    fn w46_notification_matrix_wrapped_text_at_150_percent_does_not_cover_either_hit() {
+        let ctx=egui::Context::default();
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui| {
+            let width=320.0;
+            let scale=1.5;
+            let probe=settings_paint::notification_matrix_geometry(
+                Rect::from_min_size(egui::Pos2::ZERO,vec2(width,1.0)),scale).unwrap();
+            let label="Long synthetic notification about a friend's game session and a multiline localized event description";
+            let note="The master sound setting must permit this independent event.";
+            let font=|size| settings_paint::with_text_scale(egui::FontId::proportional(size),1.5);
+            let ink=steam_skin_settings::COLOR_SETTING_LABEL;
+            let title=layout_wrapped(ui.painter(),label,font(16.0),ink,probe.label.width(),usize::MAX);
+            let reason=layout_wrapped(ui.painter(),note,font(12.0),ink,probe.label.width(),usize::MAX);
+            assert!(title.rows.len()>1 && reason.rows.len()>1);
+            let h=(title.size().y+reason.size().y+24.0*scale).max(44.0*scale);
+            let rect=Rect::from_min_size(egui::Pos2::ZERO,vec2(width,h));
+            let g=settings_paint::notification_matrix_geometry(rect,scale).unwrap();
+            assert!(g.label.height()>=title.size().y+reason.size().y+6.0*scale);
+            assert!(g.label.right()<g.cells[0].left() && g.cells[0].right()<g.cells[1].left());
+            let left=g.cells[0].center(); let right=g.cells[1].center();
+            assert!(g.cells[0].contains(left)&&!g.cells[1].contains(left));
+            assert!(g.cells[1].contains(right)&&!g.cells[0].contains(right));
+            steam_skin_settings::paint_settings_toggle_text(ui.painter(),g.label,title,Some(reason),(ink,ink),scale);
+        });
+        out.textures_delta.clear();
+    }
+
     #[derive(Clone)]
     struct AudioPointerLease<T> {
         id: Id,
@@ -2040,8 +2068,120 @@ mod row_renderer {
         p.add(egui::Shape::line(vec![c + vec2(4.*u,-4.*u), c + vec2(6.*u,0.), c + vec2(4.*u,4.*u)], stroke));
         p.add(egui::Shape::line(vec![c + vec2(7.*u,-7.*u), c + vec2(10.*u,0.), c + vec2(7.*u,7.*u)], stroke));
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    use crate::bigpicture::system::net_diag::WifiSecurity;
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    use crate::bigpicture::system::net_diag::{WifiNetwork, WifiSecurity};
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    const INTERNET_AP_PREFIX: &str = "net-wifi-ap-";
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct InternetPeer {
+        security: WifiSecurity,
+        strength: settings_paint::PeerSignal,
+        connected: bool,
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn internet_peer(
+        key: &str,
+        scan: &[WifiNetwork],
+        scan_current: bool,
+        association_current: bool,
+        checked: bool,
+    ) -> Option<InternetPeer> {
+        if !scan_current {
+            return None;
+        }
+        let (index, bssid) = key.strip_prefix(INTERNET_AP_PREFIX)?.split_once('-')?;
+        let index = index.parse::<usize>().ok()?;
+        if !crate::bigpicture::system::bluez_manager::is_valid_mac(bssid)
+            || bssid == "00:00:00:00:00:00"
+            || !u8::from_str_radix(&bssid[..2], 16).is_ok_and(|first| first & 1 == 0)
+        {
+            return None;
+        }
+        let net = scan.get(index).filter(|net| net.bssid == bssid)?;
+        // Same name is not identity, and an ambiguous or reordered key may not
+        // borrow another row's badges (or acquire an actionable row).
+        if scan.iter().enumerate().any(|(i, other)| {
+            i != index && other.bssid.eq_ignore_ascii_case(bssid)
+        }) {
+            return None;
+        }
+        let connected = association_current && checked && net.in_use
+            && !scan.iter().enumerate().any(|(i, other)| i != index && other.in_use);
+        Some(InternetPeer {
+            security: net.security,
+            strength: settings_paint::PeerSignal::from_scan_percent(net.signal),
+            connected,
+        })
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn internet_peer_scale(width: f32, preferred: f32) -> f32 {
+        // Compress only the icon rail under narrow panes. Keep accessible text
+        // at the existing text scale and let the measured row grow as it wraps.
+        preferred.min(width.max(0.0) / 144.0)
+    }
+
+    #[cfg(test)]
+    mod internet_peer_tests {
+        use super::*;
+
+        fn ap(bssid: &str, security: WifiSecurity, signal: Option<u8>, in_use: bool) -> WifiNetwork {
+            WifiNetwork {
+                ssid: "Synthetic identical name".into(),
+                bssid: bssid.into(),
+                signal,
+                band: Default::default(),
+                security,
+                in_use,
+                saved: false,
+                saved_uuid: None,
+            }
+        }
+
+        #[test]
+        fn w47_internet_peer_keeps_identity_and_independent_readbacks() {
+            use settings_paint::PeerSignal;
+            let secure = ap("02:00:00:00:00:01", WifiSecurity::Wpa3, Some(0), true);
+            let open = ap("02:00:00:00:00:02", WifiSecurity::Open, None, false);
+            let mut scan = vec![secure.clone(), open.clone()];
+            let a = "net-wifi-ap-0-02:00:00:00:00:01";
+            let b = "net-wifi-ap-1-02:00:00:00:00:02";
+            assert_eq!(internet_peer(a, &scan, true, true, true), Some(InternetPeer {
+                security: WifiSecurity::Wpa3, strength: PeerSignal::Zero, connected: true,
+            }));
+            assert_eq!(internet_peer(b, &scan, true, true, false), Some(InternetPeer {
+                security: WifiSecurity::Open, strength: PeerSignal::Unknown, connected: false,
+            }));
+            assert!(!internet_peer(a, &scan, true, false, true).unwrap().connected);
+            assert_eq!(internet_peer(a, &scan, false, true, true), None);
+            scan.swap(0, 1);
+            assert_eq!(internet_peer(a, &scan, true, true, true), None);
+            scan.swap(0, 1);
+            scan[1].in_use = true;
+            assert!(!internet_peer(a, &scan, true, true, true).unwrap().connected);
+            scan[1] = secure;
+            assert_eq!(internet_peer(a, &scan, true, true, true), None);
+        }
+
+        #[test]
+        fn w47_internet_peer_distinguishes_unknown_security_and_fits_a_narrow_rail() {
+            let scan = [ap("02:00:00:00:00:01", WifiSecurity::Unknown, Some(101), false)];
+            assert_eq!(
+                internet_peer("net-wifi-ap-0-02:00:00:00:00:01", &scan, true, false, false),
+                Some(InternetPeer { security: WifiSecurity::Unknown,
+                    strength: settings_paint::PeerSignal::Unknown, connected: false }),
+            );
+            assert_eq!(internet_peer_scale(1400.0, 1.42), 1.42);
+            let width = 118.0;
+            let u = internet_peer_scale(width, 2.0);
+            // Left check + both right-hand slots still leave a text lane.
+            assert!(width - (3.0 * 12.0 + 24.0 + 56.0) * u > 0.0);
+        }
+    }
 
     impl SettingsRowPass {
         pub(in crate::bigpicture::settings) fn render(
@@ -2061,6 +2201,23 @@ mod row_renderer {
             let calibrated = steam_skin && launcher_page_scale.is_some();
             let s = launcher_page_scale.or_else(|| display::recorded_settings_page_scale(ui.ctx())).unwrap_or(f.s);
             let section = bp.settings.section;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let internet_launcher = steam_skin && steam_launcher && section == INTERNET;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let (internet_scan_current, internet_association_current, internet_scan_empty) = {
+                let controls = &bp.sys_status.controls;
+                let scan = internet_launcher && !f.app.demo && !f.app.exiting
+                    && !controls.unavailable && !controls.loading
+                    && controls.radios.wifi == crate::bigpicture::system::RadioState::On
+                    && controls.wifi_scan_device_ready;
+                let association = scan && !controls.wifi_read_pending();
+                let empty = association && controls.wifi_scan_epoch != 0 && !controls.wifi_busy
+                    && !controls.pending_radio && controls.wifi_status.is_none()
+                    && controls.wifi_networks.is_empty();
+                (scan, association, empty)
+            };
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let (mut internet_connected_heading, mut internet_found_heading) = (false, false);
             let alias_keyboard = if steam_skin && section == CONTROLLER && body_input.active {
                 controller::alias_keyboard_input(bp, f, ui.ctx())
             } else { None };
@@ -2207,7 +2364,100 @@ mod row_renderer {
                 );
                 *y = r.bottom();
             };
-            for (index, row) in list_rows.into_iter().enumerate() {
+            use notifications::NotificationLayoutRow as NoticeLayout;
+            let can_pair = steam_skin && section == NOTIFICATIONS
+                && settings_paint::notification_matrix_geometry(column.row(0.0,1.0),control_scale).is_some();
+            let (list_rows, matrix_paired) = notifications::notification_matrix_layout(list_rows, can_pair);
+            let mut matrix_complete = matrix_paired;
+            for (index, layout_row) in list_rows.into_iter().enumerate() {
+                let row = match layout_row {
+                    NoticeLayout::Ordinary(row) => row,
+                    NoticeLayout::Heading { label, columns } => {
+                        // Real group headings and column labels are measured but never focus stops.
+                        y += 18.0 * control_scale;
+                        let Some(geom) = settings_paint::notification_matrix_geometry(column.row(0.0,1.0),control_scale)
+                            else { matrix_complete=false; continue; };
+                        let ink = steam_skin_settings::COLOR_SETTING_LABEL;
+                        let title_width = if columns { geom.label.width() } else { width };
+                        let title = layout_wrapped(&q,&label,field_label_font.clone(),ink,title_width,usize::MAX);
+                        let headings = columns.then(|| [t!("Pop-ups"), t!("Play sound")].map(|label|
+                            layout_wrapped(&q,label,field_note_font.clone(),SpPalette::HIGH_EMPHASIS,
+                                geom.cells[0].width(),usize::MAX)));
+                        let text_height = headings.as_ref().map_or(title.size().y, |headings|
+                            headings.iter().map(|g| g.size().y).fold(title.size().y,f32::max));
+                        let rect = column.next(&mut y,text_height + 12.0*control_scale,row_gap);
+                        let Some(geom) = settings_paint::notification_matrix_geometry(rect,control_scale)
+                            else { matrix_complete=false; continue; };
+                        let title_rect = if columns { geom.label } else { rect };
+                        let title_pos = pos2(title_rect.left(),title_rect.center().y-title.size().y*0.5);
+                        q.with_clip_rect(title_rect.intersect(row_clip)).galley(title_pos,title,ink);
+                        if let Some(headings) = headings {
+                            for (galley,cell) in headings.into_iter().zip(geom.cells) {
+                                let gpos = cell.center()-galley.size()*0.5;
+                                q.with_clip_rect(cell.intersect(row_clip)).galley(gpos,galley,SpPalette::HIGH_EMPHASIS);
+                            }
+                        }
+                        continue;
+                    }
+                    NoticeLayout::Pair { label, popup, sound } => {
+                        // One shared card, two original readback/actions and stable child IDs.
+                        // Only cell rectangles are registered, never the label/background.
+                        let Some(geom) = settings_paint::notification_matrix_geometry(column.row(0.0,1.0),control_scale)
+                            else { matrix_complete=false; continue; };
+                        let ink = steam_skin_settings::COLOR_SETTING_LABEL;
+                        let note_ink = steam_skin_settings::COLOR_SETTING_SECONDARY;
+                        let label_g = layout_wrapped(&q,label,field_label_font.clone(),ink,
+                            geom.label.width(),usize::MAX);
+                        // Disabled cells retain their specific reason, with full text wrapping.
+                        // Enabled event semantics remain available from each cell's hover help.
+                        let mut reasons = Vec::new();
+                        if !popup.enabled { reasons.push(format!("{}: {}",t!("Pop-ups"),popup.note)); }
+                        if !sound.enabled && (popup.enabled || sound.note != popup.note) {
+                            reasons.push(format!("{}: {}",t!("Play sound"),sound.note));
+                        }
+                        let note_g = (!reasons.is_empty()).then(|| layout_wrapped(&q,&reasons.join("\n"),
+                            field_note_font.clone(),note_ink,geom.label.width(),usize::MAX));
+                        let h = field_height(label_g.size().y,note_g.as_ref().map_or(0.0,|g|g.size().y),note_g.is_some())
+                            .max((44.0*control_scale).max(44.0));
+                        let row = column.next(&mut y,h,row_gap);
+                        let Some(geom) = settings_paint::notification_matrix_geometry(row,control_scale)
+                            else { matrix_complete=false; continue; };
+                        steam_skin_settings::paint_settings_field_card(&q,row,false,row_scale);
+                        steam_skin_settings::paint_settings_toggle_text(&q,geom.label,label_g,note_g,(ink,note_ink),s);
+                        for (cell,rect) in [popup,sound].into_iter().zip(geom.cells) {
+                            let id = Id::unique(("bp-set-row",section,cell.key.as_str()));
+                            let bounds = (id,row.top()-row_top,row.bottom()-row_top);
+                            let row_index = rendered_rows.len();
+                            rendered_rows.push(bounds);
+                            first_row.get_or_insert(bounds);
+                            paint::qa_record_control(&q,rect.intersect(row_clip),&cell.label);
+                            let hit = body_input.focus_item(&mut bp.focus,&child,id,rect,row_clip);
+                            if hit.focused {
+                                bp.settings.last_row_index = Some(row_index);
+                                reveal = Some(bounds);
+                                steam_skin_settings::paint_settings_field_card(&q,rect,true,row_scale);
+                            }
+                            let track = primitives::toggle_track_rect(rect,control_scale);
+                            let track = track.translate(vec2(rect.center().x-track.center().x,0.0));
+                            let phase = crate::bigpicture::steam_ui::game_menus::mt38_direct_toggle_phase(
+                                &child,id.with("sp-switch"),track,q.clip_rect(),cell.on,reduced_motion||!cell.enabled,
+                            );
+                            if cell.enabled {
+                                primitives::sp_toggle(&q,track,cell.on,hit.focused,phase,control_scale);
+                            } else {
+                                steam_skin_settings::paint_locked_settings_toggle(&q,track,cell.on);
+                            }
+                            if !cell.note.is_empty() && let Some(response) = hit.response.as_ref() {
+                                response.clone().on_hover_text(&cell.note);
+                            }
+                            // Use the existing body/visible pointer gate and one-shot Act. A
+                            // left/right direction is consumed as focus only by the host.
+                            dispatch_body(&child,&mut picked,f.actions,id,&hit,rect,Some(track),true,
+                                (!cell.enabled).then_some(cell.note.as_str()),cell.act);
+                        }
+                        continue;
+                    }
+                };
                 // A group title is neither a second tab stop nor an action. Height is part of the real scroll extent.
                 if gap19_security && index == 0 && let Some(style) = gap_style {
                     if calibrated {
@@ -3227,51 +3477,80 @@ mod row_renderer {
                             continue;
                         }
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        if steam_skin && steam_launcher && reference.is_some() && section == INTERNET
-                            && width >= 240.0 * s
-                            && let Some((index, bssid)) = key.strip_prefix("net-wifi-ap-")
-                                .and_then(|k| k.split_once('-'))
-                            && let Ok(index) = index.parse::<usize>()
-                            && let Some(net) = bp.sys_status.controls.wifi_networks.get(index)
-                                .filter(|net| net.bssid == bssid)
-                        {
-                            // Project only the same live scan row's data; the fixture's
-                            // neutral/anonymous presentation cannot confer state or input.
-                            let secured = !matches!(net.security, WifiSecurity::Open | WifiSecurity::Unknown);
-                            let strength = settings_paint::PeerSignal::from_scan_percent(net.signal);
-                            let u = control_scale;
+                        if internet_scan_empty && key == "net-wifi-scan" {
+                            // A successful, idle empty scan, not unavailable,
+                            // radio OFF, discovery in progress or wired state.
+                            paint_calibrated_subheader(&mut y, t!("No Wi-Fi networks found."), false);
+                        }
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        if internet_launcher && key.starts_with(INTERNET_AP_PREFIX) {
+                            let peer = internet_peer(&key, &bp.sys_status.controls.wifi_networks,
+                                internet_scan_current, internet_association_current, checked);
+                            let connected = peer.is_some_and(|p| p.connected);
+                            if peer.is_some() {
+                                let (painted, title) = if connected {
+                                    (&mut internet_connected_heading, t!("Connected networks"))
+                                } else {
+                                    (&mut internet_found_heading, t!("Found networks"))
+                                };
+                                if !*painted {
+                                    paint_calibrated_subheader(&mut y, title, false);
+                                    *painted = true;
+                                }
+                            }
+                            // Reference/calibration is a geometry aid, not a
+                            // capability gate. Do not replace a real AP with a
+                            // generic action row at narrow widths or 150% text.
+                            let u = internet_peer_scale(width, control_scale);
                             let inset = 12.0 * u;
-                            let reserve = if secured { 56.0 * u } else { 24.0 * u };
-                            let label_room = (width - 3.0 * inset - reserve - if checked { 24.0 * u } else { 0.0 }).max(1.0);
+                            let reserve = peer.map_or(0.0, |p|
+                                if p.security == WifiSecurity::Open { 24.0 * u } else { 56.0 * u });
+                            let check_slot = if connected { 24.0 * u } else { 0.0 };
+                            let label_room = (width - 3.0 * inset - reserve - check_slot).max(1.0);
                             let mut galley = layout_wrapped(&q, &label, field_label_font.clone(), c, label_room, usize::MAX);
                             let h = field_height(galley.size().y, 0.0, false);
                             let r = column.next(&mut y, h, row_gap);
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                             let peer_ink = if hit.focused {
-                                galley = layout_wrapped(&q, &label, field_label_font.clone(), SpPalette::HIGH_EMPHASIS, label_room, usize::MAX);
+                                galley = layout_wrapped(&q, &label, field_label_font.clone(),
+                                    SpPalette::HIGH_EMPHASIS, label_room, usize::MAX);
                                 SpPalette::HIGH_EMPHASIS
                             } else {
                                 c
                             };
-                            let p = q.with_clip_rect(shown);
-                            let size = vec2(24.0, 24.0) * u;
-                            let cy = shown.center().y - 2.25 * u;
-                            let cx = shown.right() - 24.0 * u;
-                            settings_paint::PeerGlyphs {
-                                security: secured.then(|| Rect::from_center_size(pos2(cx - 32.0 * u, cy), size)),
-                                signal: Rect::from_center_size(pos2(cx, cy), size),
-                                strength,
-                                signal_ink: peer_ink,
-                                row_surface: if hit.focused { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 },
-                            }.paint(&p);
+                            let p = q.with_clip_rect(shown.intersect(row_clip));
+                            if let Some(peer) = peer {
+                                let size = vec2(24.0, 24.0) * u;
+                                let cy = shown.center().y - 2.25 * u;
+                                let cx = shown.right() - 24.0 * u;
+                                let secure_slot = pos2(cx - 32.0 * u, cy);
+                                let secured = matches!(peer.security, WifiSecurity::Wep | WifiSecurity::Wpa2
+                                    | WifiSecurity::Wpa3 | WifiSecurity::Enterprise);
+                                settings_paint::PeerGlyphs {
+                                    security: secured.then(|| Rect::from_center_size(secure_slot, size)),
+                                    signal: Rect::from_center_size(pos2(cx, cy), size),
+                                    strength: peer.strength,
+                                    signal_ink: peer_ink,
+                                    row_surface: if hit.focused { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 },
+                                }.paint(&p);
+                                if peer.security == WifiSecurity::Unknown {
+                                    p.text(secure_slot, Align2::CENTER_CENTER, icons::QUESTION,
+                                        w::font(16.0 * u), SpPalette::GREYNEUTRAL_10);
+                                }
+                            }
                             let left = shown.left() + inset;
-                            let text_left = if checked {
+                            if connected {
                                 p.text(pos2(left + 9.0 * u, shown.center().y), Align2::CENTER_CENTER,
                                     icons::CHECK, w::font(20.0 * u), SpPalette::PLAY_GREEN);
-                                left + 24.0 * u
-                            } else { left };
-                            p.galley(pos2(text_left, shown.center().y - galley.size().y * 0.5), galley, peer_ink);
-                            dispatch_body(&child, &mut picked, f.actions, id, &hit, r, None, true, None, act);
+                            }
+                            // Clip an oversized glyph to the text lane, never
+                            // underneath the security/strength rail.
+                            let text_left = left + check_slot;
+                            let label_clip = Rect::from_min_size(pos2(text_left, shown.top()), vec2(label_room, shown.height()));
+                            p.with_clip_rect(label_clip.intersect(p.clip_rect())).galley(
+                                pos2(text_left, shown.center().y - galley.size().y * 0.5), galley, peer_ink);
+                            dispatch_body(&child, &mut picked, f.actions, id, &hit, r, None,
+                                peer.is_some(), None, act);
                             continue;
                         }
                         let btn_s = row_scale;
@@ -3352,6 +3631,14 @@ mod row_renderer {
                 picked = None;
                 picked_step = None;
                 volume_pick = None;
+            }
+            if matrix_complete && body_input.active && child.is_enabled() && !child.ctx().will_discard()
+                && !skin_overlay && !settings_dropdown_open(bp)
+            {
+                let receipt = (child.ctx().cumulative_frame_nr(),bp.page_focus_epoch,child.ctx().viewport_id());
+                let key = notification_matrix_receipt_id(receipt.2);
+                child.ctx().data_mut(|d| d.insert_temp(key,receipt));
+                bp.settings.notification_matrix_receipt = Some(receipt);
             }
             let height = y - row_top + if steam_skin { 60.0 * s } else { 0.0 };
             RenderedSettingsRows { height, first_row, reveal, rendered_rows, picked: volume_pick.or(picked), picked_step }
@@ -3530,7 +3817,7 @@ mod categories {
                     ).is_some();
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     let download_scanout_unreachable = false;
-                    notifications::notification_rows(bp, flags, download_scanout_unreachable)
+                    notifications::notification_rows(bp, f, ctx, flags, download_scanout_unreachable)
                 },
                 CONTROLLER => controller::controller_rows(bp, f, ctx, steam_skin),
                 OVERLAY => notifications::overlay_rows(flags),

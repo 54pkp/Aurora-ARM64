@@ -440,6 +440,32 @@ fn ui_w38_move_terminal_uses_the_typed_reason_only_for_failed() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn move_status_for_copy(
+    label: String, source: &std::path::Path, viewing_source: bool,
+) -> String {
+    if viewing_source {
+        label
+    } else {
+        use i18n::t;
+        format!("{label}\n{}", t!("Move from {path}", path = source.display()))
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w47_move_status_keeps_a_long_original_copy_distinct() {
+    use i18n::t;
+    use std::path::Path;
+    let source = Path::new("/fixture/removable/long_original_library_name/steamapps/common/FakeGame");
+    let text = t!("Moving game…").to_string();
+    assert_eq!(move_status_for_copy(text.clone(), source, true), text);
+    assert_eq!(
+        move_status_for_copy(text.clone(), source, false),
+        format!("{text}\n{}", t!("Move from {path}", path = source.display())),
+    );
+}
+
 /// Return true when opening a review or leaving Manage so the old page stops registering actions.
 pub(super) fn show(
     bp: &mut super::BigPicture,
@@ -515,6 +541,27 @@ pub(super) fn show(
             .map(crate::builtin::downloads::held_ui::failure_detail)
             .unwrap_or_else(|| t!("The last download did not finish.").to_owned()),
     };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(snapshot) = scoped_move {
+        let ticket = &snapshot.ticket;
+        let viewing_source = bp.installation(f.app, id).is_some_and(|game| ticket.matches_source(game))
+            && ticket.mounts_current();
+        if matches!(summary, Summary::Moving(_)) {
+            text = move_status_for_copy(text, ticket.source_path(), viewing_source);
+        } else if snapshot.phase.is_terminal() {
+            let phase = move_phase_label(snapshot.phase);
+            let detail = move_terminal_label(snapshot.phase, snapshot.storage_failure());
+            let label = if detail == phase { detail } else { format!("{phase}\n{detail}") };
+            let result = move_status_for_copy(label, ticket.source_path(), viewing_source);
+            if matches!(summary, Summary::MoveTerminal(..)) {
+                text = result;
+            } else if matches!(summary, Summary::Incomplete) {
+                // A retained failure belongs to Downloads, not the newer or
+                // separately scoped Move receipt. Keep both reasons visible.
+                text = format!("{result}\n{}\n{text}", t!("The last download did not finish."));
+            }
+        }
+    }
     if let Some(game) = bp.installation(f.app, id) {
         let target = match summary {
             Summary::Transfer(..) | Summary::Incomplete =>

@@ -237,6 +237,7 @@ struct PadAlertCache {
     seen_at: Option<std::time::Instant>,
     measured_at: Option<std::time::Instant>,
     sampled_at: Option<std::time::Instant>,
+    notice_feed: super::super::system::notif_rules::ControllerNoticeFeed,
 }
 impl PadAlertCache {
     fn invalidate(&mut self) {
@@ -314,9 +315,10 @@ fn accept_header_inventory(
     // if the previous and next samples both described a low battery.
     let was_visible = cache.remaining(now).is_some();
     let had_low = !cache.low_instances.is_empty();
+    let notices_changed = cache.notice_feed.observe(sample, now);
     cache.observe(sample, now);
     let visible = cache.remaining(now).is_some();
-    visible != was_visible || (!visible && had_low)
+    notices_changed || visible != was_visible || (!visible && had_low)
 }
 
 pub(crate) type HeaderControllerScope = (model::SteamId, u64, u64);
@@ -335,6 +337,20 @@ impl HeaderControllerObserver {
     pub(crate) fn remaining(&self, now: std::time::Instant) -> Option<std::time::Duration> {
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.remaining(now)
     }
+
+    pub(crate) fn take_notices(&self, now: std::time::Instant)
+        -> Vec<super::super::system::notif_rules::ControllerNotice>
+    {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            .map_or_else(Vec::new, |cache| cache.notice_feed.take_pending(now))
+    }
+
+    pub(crate) fn keeps_notice(&self, notice: super::super::system::notif_rules::ControllerNotice,
+        now: std::time::Instant) -> bool
+    {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            .is_some_and(|cache| cache.notice_feed.keeps_visible(notice, now))
+    }
 }
 
 impl Drop for HeaderControllerObserver {
@@ -350,8 +366,10 @@ pub(crate) fn observe_header_controller_alert(
     scope: HeaderControllerScope,
 ) -> HeaderControllerObserver {
     let ctx = ctx.clone();
+    let now = std::time::Instant::now();
     let cache = std::sync::Arc::new(std::sync::Mutex::new(Some(PadAlertCache {
-        seen_at: Some(std::time::Instant::now()),
+        seen_at: Some(now),
+        notice_feed: super::super::system::notif_rules::ControllerNoticeFeed::new(now),
         ..PadAlertCache::default()
     })));
     let callback_cache = cache.clone();
@@ -375,7 +393,7 @@ fn re5_controller_alert(ctx: &egui::Context, app: &crate::app::SteamApp, active:
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SteamConnectionStatus {
     NotSignedIn, Connecting, OfflineMode, Reconnecting, NetworkUnreachable,
-    ConnectionFailed, Online,
+    ConnectionFailed, Online, Pending, OnlineSignInRequired, GoOnlineFailed,
 }
 
 impl SteamConnectionStatus {
@@ -388,6 +406,9 @@ impl SteamConnectionStatus {
             Self::NetworkUnreachable => t!("Network unreachable"),
             Self::ConnectionFailed => t!("Connection error"),
             Self::Online => t!("Connected to Steam"),
+            Self::Pending => t!("Pending"),
+            Self::OnlineSignInRequired => t!("Sign in again to go online."),
+            Self::GoOnlineFailed => t!("Couldn't connect to Steam. Still offline."),
         }
     }
 
@@ -398,7 +419,8 @@ impl SteamConnectionStatus {
     fn settings_link(self, authenticated:bool) -> bool {
         // Navigate to the existing Internet view/review only. While a retry
         // is pending, the existing original button remains gated by its actor.
-        authenticated && matches!(self,Self::OfflineMode|Self::Reconnecting)
+        authenticated && matches!(self, Self::OfflineMode | Self::Reconnecting
+            | Self::Pending | Self::OnlineSignInRequired | Self::GoOnlineFailed)
     }
 }
 
@@ -431,11 +453,30 @@ fn steam_status_from_observations(
     Status::NotSignedIn
 }
 
+fn with_connection_activity(
+    status: SteamConnectionStatus,
+    activity: Option<quick_access::steam_offline_switch::ConnectionActivity>,
+) -> SteamConnectionStatus {
+    use SteamConnectionStatus as S;
+    use quick_access::steam_offline_switch::ConnectionActivity as A;
+    match (status, activity) {
+        (S::Online | S::OfflineMode, Some(A::Pending)) => S::Pending,
+        (S::OfflineMode, Some(A::AuthenticationRequired)) => S::OnlineSignInRequired,
+        (S::OfflineMode, Some(A::FailedStillOffline)) => S::GoOnlineFailed,
+        // Neither a prior ticket nor a radio sample can override actual login or reconnect.
+        _ => status,
+    }
+}
+
 pub(crate) fn steam_connection_status(f:&Frame<'_>) -> SteamConnectionStatus {
+    if f.app.demo || f.app.exiting { return SteamConnectionStatus::NotSignedIn; }
     let login = &f.app.login;
-    let error = (!f.app.demo && !login.cancelling && login.signing_in.is_none())
+    let error = (!login.cancelling && login.signing_in.is_none())
         .then(|| login.connection_error.as_ref().map(|card|card.message.as_str())).flatten();
-    steam_status_from_observations(&f.app.state,error)
+    with_connection_activity(
+        steam_status_from_observations(&f.app.state, error),
+        quick_access::steam_offline_switch::connection_activity(f),
+    )
 }
 
 // Never paint a disconnected avatar as online just because a cached Persona
@@ -1042,7 +1083,8 @@ fn footer_action_scope(bp: &BigPicture, ctx: &egui::Context) -> FooterScope {
     let owners = [bp.in_game(), bp.quick_access.is_some(), bp.menu.is_some(), bp.game_gear_menu.is_some(),
         bp.library_filter_drawer.is_some(), bp.cloud_conflict.is_open(), bp.activate_product.is_open(),
         bp.pin_modal_open(), bp.shortcut_picker.is_some(), bp.launch_dialog,
-        super::super::settings::settings_dropdown_visible(bp)];
+        super::super::settings::settings_dropdown_visible(bp), bp.osk_open(), bp.guide_chord_sheet,
+        bp.is_lock_screen_active(), super::super::system::power::critical_countdown_rect(ctx).is_some()];
     let flags = owners.into_iter().enumerate().fold(0, |mask, (bit, set)| mask | ((set as u16) << bit));
     let mut qam_scope = None;
     let (focus,sublayer) = if let Some(gear) = &bp.game_gear_menu {
@@ -1073,6 +1115,7 @@ struct FooterPressStamp {
     rect: Rect,
     last_frame: u64,
     session: Option<(u64,u64,u64)>,
+    presentation: (GlyphFamily, bool),
 }
 fn footer_session_key() -> Id { Id::unique("w14-footer-session") }
 fn footer_queue_key() -> Id { Id::unique("w14-footer-queued") }
@@ -1081,7 +1124,8 @@ fn footer_session(ctx: &egui::Context) -> Option<(u64,u64,u64)> {
 }
 /// A footer release is only a fresh press on the same complete visible action.
 /// Holds are retired if the target disappears, moves, changes focus or owner.
-fn footer_fresh_click(ui:&Ui, response:&egui::Response, scope:&FooterScope, press:Option<Press>, hit:Rect) -> bool {
+fn footer_fresh_click(ui:&Ui, response:&egui::Response, scope:&FooterScope, press:Option<Press>, hit:Rect,
+    presentation: (GlyphFamily, bool)) -> bool {
     let ctx=ui.ctx();
     if !scope.allows(press) { return false; }
     let frame=ctx.cumulative_frame_nr();
@@ -1097,10 +1141,11 @@ fn footer_fresh_click(ui:&Ui, response:&egui::Response, scope:&FooterScope, pres
     ctx.data_mut(|d| {
         let previous=d.get_temp::<FooterPressStamp>(key);
         let current=previous.filter(|p|p.scope==*scope && p.press==press && p.rect==hit
-            && p.session==session && frame>=p.last_frame && frame-p.last_frame<=1);
+            && p.session==session && p.presentation==presentation
+            && frame>=p.last_frame && frame-p.last_frame<=1);
         let accepted=clicked && current.is_some() && retained;
         if pressed_here {
-            d.insert_temp(key,FooterPressStamp{scope:scope.clone(),press,rect:hit,last_frame:frame,session});
+            d.insert_temp(key,FooterPressStamp{scope:scope.clone(),press,rect:hit,last_frame:frame,session,presentation});
         } else if down && let Some(mut p)=current {
             p.last_frame=frame;d.insert_temp(key,p);
         } else { d.remove::<FooterPressStamp>(key); }
@@ -1827,6 +1872,69 @@ fn current_header_recording(bp: &BigPicture, app: &super::super::SteamApp) -> He
     })
 }
 
+fn current_header_cloud_sync(state: &client::State) -> bool {
+    // Pending paired receipt, not an old completed report or a guessed upload.
+    state.launch_epoch != 0 && state.cloud_syncing.iter()
+        .any(|&app| state.cloud_pending_readout_stamp(app).is_some())
+}
+
+fn header_recording_save_for(
+    playback: super::super::Playback,
+    launch: Option<crate::app::client_lifecycle::RecordingIdentity>,
+    login_epoch: u64, ui: &crate::app::client_lifecycle::RecordingUiLifecycle,
+) -> bool {
+    let Some((owner, app_id, _)) = launch else { return false; };
+    playback == super::super::Playback::Steam(app_id)
+        && ui.matches_session(owner, login_epoch, launch)
+        && ui.recent_busy(launch)
+}
+
+#[cfg(test)]
+#[test]
+fn w44_header_cloud_sync_requires_current_paired_receipt() {
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&client::Event::Link(client::Link::Online));
+    state.launch_epoch = 11;
+    state.cloud_syncing.insert(42);
+    assert!(!current_header_cloud_sync(&state), "an unpaired active-looking cache is not a status");
+    state.apply(&client::Event::CloudSyncing { app_id: 42 });
+    assert!(current_header_cloud_sync(&state));
+    state.launch_epoch = 12;
+    assert!(!current_header_cloud_sync(&state), "old login receipt must disappear");
+    state.apply(&client::Event::CloudSyncing { app_id: 42 });
+    assert!(current_header_cloud_sync(&state));
+    state.apply(&client::Event::Link(client::Link::Offline));
+    assert!(!current_header_cloud_sync(&state));
+}
+
+#[cfg(test)]
+#[test]
+fn w44_header_save_badge_is_only_the_current_admitted_job() {
+    use crate::app::client_lifecycle::RecordingUiLifecycle;
+    use super::super::{Playback, system::recording::RecordingScope};
+    let mut ui = RecordingUiLifecycle::default();
+    let launch = Some((7, 42, 3));
+    let scope = RecordingScope { account: 7, app_id: 42, session: 3, output: "fixture".into() };
+    ui.bind_session(Some(7), 11, launch);
+    assert!(!header_recording_save_for(Playback::Steam(42), launch, 11, &ui));
+    ui.record_recent_admission(scope.clone(), 5, false);
+    assert!(header_recording_save_for(Playback::Steam(42), launch, 11, &ui));
+    for (playback, candidate, epoch) in [
+        (Playback::Idle, launch, 11),
+        (Playback::Steam(43), launch, 11),
+        (Playback::Steam(42), Some((7, 42, 4)), 11),
+        (Playback::Steam(42), Some((8, 42, 3)), 11),
+        (Playback::Steam(42), launch, 12),
+    ] {
+        assert!(!header_recording_save_for(playback, candidate, epoch, &ui));
+    }
+    ui.record_recent_result(&scope, 6, Some(1000));
+    assert!(header_recording_save_for(Playback::Steam(42), launch, 11, &ui), "wrong job must not retire current save");
+    ui.record_recent_result(&scope, 5, Some(1000));
+    assert!(!header_recording_save_for(Playback::Steam(42), launch, 11, &ui));
+}
+
 /// Keep the native Expanded Search ink and its only hit in the same actual
 /// frame rect, including when a top-docked OSK occupies the normal header.
 fn adjust_launcher_search_field(bp: &mut BigPicture, ctx: &egui::Context, screen: Rect,
@@ -1852,6 +1960,9 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let signed_in = f.app.state.steam_id != 0 && matches!(&f.app.state.phase,client::state::Phase::LoggedIn);
     let dl_summary = (!f.app.demo).then(|| header_download(f)).flatten();
     let recording = current_header_recording(bp, f.app);
+    let cloud_sync = !f.app.demo && current_header_cloud_sync(&f.app.state);
+    let recording_save = !f.app.demo && header_recording_save_for(bp.playback,
+        super::super::recording_identity(f.app), f.app.state.launch_epoch, &f.app.recording_ui);
     if recording == HeaderRecording::Checking {
         // Retry the nonblocking read while the same legal scope is visible,
         // not an unconditional 120 Hz polling loop.
@@ -1869,6 +1980,11 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let high_contrast = chrome_high_contrast(bp);
     let standard_chrome_s = standard_launcher_chrome_scale(bp, ui, screen, s, steam_skin, high_contrast);
     let chrome_s = standard_chrome_s.unwrap_or(s);
+    // Measure the exact same current reading before layout, then reuse that
+    // owned reading for this frame's paint even if focus changes its route.
+    let clock_text = if !bp.in_game() && !high_contrast && steam_skin {
+        bp.settings.gap2_session_clock()
+    } else { None }.unwrap_or_else(|| bp.sys_status.clock.clone());
     let interactive = ui.is_enabled() && ui.is_visible()
         && !matches!(initial_group, SteamHeaderGroup::OverlaySuppressed { .. });
     let unread = f.app.state.notification_badge();
@@ -1896,6 +2012,9 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         settings: settings_alert, support, bell: unread>0, chat:dm_sender.is_some(),
         recording: recording.is_visible(), party, bluetooth: bluetooth.is_visible(),
         battery:battery_percent.is_some(), avatar:signed_in};
+    if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+        quick_access::steam_offline_switch::observe_connection_receipt(f);
+    }
     let steam_status=steam_connection_status(f);
     let shell_label = (!f.app.demo).then(|| select_header_reason(steam_status.notice(),
         || {
@@ -1928,10 +2047,18 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         } else {
             re5_left(page, group, signed_in, false, None)
         };
-        let mut l = re5_header_layout_with_reason(
+        let nominal = primitives::sanitize_scale(chrome_s).min(header_height(screen, chrome_s) / 32.0);
+        let clock_ink_width = (!clock_text.is_empty() && nominal.is_finite() && nominal > 0.0).then(||
+            frame_ctx.fonts_mut(|fonts| {
+                let g = fonts.layout_no_wrap(clock_text.clone(), w::font_medium(16.0 * nominal), SpPalette::HIGH_EMPHASIS);
+                let logical = Rect::from_min_size(Pos2::ZERO, g.size());
+                let ink = if g.mesh_bounds.is_positive() { logical.union(g.mesh_bounds) } else { logical };
+                ink.width()
+            }));
+        let mut l = re5_header_layout_with_activity(
             screen, chrome_s, left,
             Re5Indicators {download:flags.download && *page!=Page::Tab(Tab::Downloads),..flags},
-            battery_text, reason_width);
+            battery_text, reason_width, Re5Activity { cloud_sync, recording_save, clock_ink_width });
         re5_enter_rail(&frame_ctx,&mut l,page,frame_time);
         l
     };
@@ -2286,17 +2413,6 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     };
 
     let presence = connected_presence(f.app.state.link, presence);
-    let session_clock = (!bp.in_game() && !high_contrast && steam_skin)
-        .then(|| bp.settings.gap2_session_clock())
-        .flatten();
-    let clock_text = if let Some(text) = session_clock.as_deref() {
-        text
-    } else if bp.sys_status.clock.is_empty() {
-        ""
-    } else {
-        bp.sys_status.clock.as_str()
-    };
-
     let download_amount = dl_summary.and_then(|summary| summary.amount)
         .and_then(|(done, total)| observed_download_fraction(done, total))
         .map(|(fraction, percent)| (fraction, format!("{percent}%")));
@@ -2330,7 +2446,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         wifi_strength,
         battery_percent,
         battery_charging: bp.sys_status.battery_charging,
-        clock_text,
+        clock_text: &clock_text,
         avatar_initials: &initials,
         presence,
         avatar_focused: avatar_focused && !suppressed,
@@ -2371,6 +2487,21 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     }
 
     paint_top_bar_with_home_marks(&p, &paint_layout, &state, appearance, None);
+    let animate_activity = !reduced_motion && !high_contrast && !suppressed && ui.is_visible() && ui.is_enabled();
+    if paint_header_activity_badges(&p, &paint_layout, f.now, animate_activity) && animate_activity {
+        // Only the visible real pending badges request a bounded animation wake.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+    }
+    if !suppressed && ui.is_enabled() && let Some(cells) = paint_layout.live {
+        for (cell, key, label) in [
+            (cells.cloud_sync, "bp-header-cloud-sync", t!("Syncing Steam Cloud…")),
+            (cells.recording_save, "bp-header-recording-save", t!("Saving recording clip…")),
+        ] {
+            if let Some(rect) = cell.and_then(|r| header_clipped_cell(r, ui.clip_rect())).filter(|r| r.is_positive()) {
+                ui.interact(rect, Id::unique(key), Sense::hover()).on_hover_text(label);
+            }
+        }
+    }
     if !f.app.demo && !suppressed {
         if let Some(label) = shell_label.as_deref() {
             paint_steam_connection_reason(&p,&paint_layout,label,online_reason);
@@ -2432,8 +2563,8 @@ pub(in crate::bigpicture) fn gap6_keyboard_unit(bp: &mut BigPicture, ui: &Ui, sc
         && bp.menu.as_ref().is_none_or(|m| m.gap6_main_root()) && bp.quick_access.is_none()
         && bp.library_filter_drawer.is_none() && !bp.cloud_conflict.is_open()
         && !bp.activate_product.is_open() && !bp.pin_modal_open() && !bp.osk_open()
-        && bp.shortcut_picker.is_none() && ui.is_enabled()
-        && !bp.settings.ensure_accessibility_loaded().high_contrast;
+        && bp.shortcut_picker.is_none() && !super::super::settings::settings_dropdown_visible(bp)
+        && ui.is_enabled() && !bp.settings.ensure_accessibility_loaded().high_contrast;
     if !eligible || !primitives::rect_is_finite(screen) || !scale.is_finite() || scale <= 0.0 {
         return None;
     }
@@ -2533,7 +2664,7 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
             cap, font.clone(), ink);
         p.with_clip_rect(hit).text(pos2(x(tx),cy), Align2::LEFT_CENTER, label,
             font.clone(), Color32::WHITE);
-        if !footer_cover_owns_input(bp, ui.ctx()) && footer_fresh_click(ui,&resp,&scope,press,hit) && bp.pointer_hint.is_none() {
+        if !footer_cover_owns_input(bp, ui.ctx()) && footer_fresh_click(ui,&resp,&scope,press,hit,(GlyphFamily::Keyboard, false)) && bp.pointer_hint.is_none() {
             if let Some(press) = press { queue_footer_press(bp,ui.ctx(),&scope,press); }
             else if super::super::handoff::focused(ui.ctx())
                 && let Some(footer) = super::library::gap6_library_footer(ui, bp.steam_library_tab, bp.focus.current)
@@ -2603,6 +2734,53 @@ fn apply_settings_audio_footer(hints: &mut Vec<(Press, String)>, step: Option<(b
     }
 }
 
+// The caller's explicit modal legends (including Settings Cancel) are
+// distinct from a root legend inferred from its underlying Page. An OSK,
+// launch popup or chord sheet has its own real actions, while an inactive
+// Settings return frame must not republish the parent's retired shortcuts.
+fn inferred_footer_covered(bp: &BigPicture, ui: &Ui, page: &Page) -> bool {
+    if bp.is_lock_screen_active() || bp.guide_chord_sheet
+        || super::super::system::power::critical_countdown_rect(ui.ctx()).is_some()
+    {
+        return true;
+    }
+    // Follow the actual priority: PIN/Cloud cover launch, launch covers
+    // Activate; an OSK retained behind a foreground drawer is not its owner.
+    if bp.pin_modal_open() || bp.cloud_conflict.is_open() {
+        return false;
+    }
+    if bp.launch_dialog {
+        return true;
+    }
+    if bp.activate_product.is_open() || bp.game_gear_menu.is_some() {
+        return false;
+    }
+    let foreground_drawer = bp.quick_access.is_some() || bp.menu.is_some()
+        || bp.library_filter_drawer.is_some() || bp.shortcut_picker.is_some();
+    !foreground_drawer && (bp.osk_open() || super::super::settings::settings_dropdown_visible(bp)
+        || (*page == Page::Settings && !ui.is_enabled()))
+}
+
+fn page_owns_footer_bindings(bp: &BigPicture, ui: &Ui, page: &Page) -> bool {
+    !bp.in_game() && !footer_cover_owns_input(bp, ui.ctx())
+        && active_overlay_kind(bp, ui, page) == SteamOverlayKind::None
+}
+
+fn inferred_footer_covered_above_picker(bp: &BigPicture, ui: &Ui) -> bool {
+    footer_cover_owns_input(bp, ui.ctx()) || bp.launch_dialog || bp.pin_modal_open()
+        || bp.cloud_conflict.is_open() || bp.activate_product.is_open()
+        || bp.game_gear_menu.is_some() || bp.menu.is_some() || bp.quick_access.is_some()
+        || bp.library_filter_drawer.is_some() || bp.shortcut_picker.is_some()
+}
+
+fn dropdown_footer_prompts(hints: &[(Press, String)], actual_picker: bool) -> Option<[(Press, String); 2]> {
+    // mod.rs supplies B/Cancel to the real Settings picker before it paints.
+    // Its capture_settings_dropdown owns physical A/confirm too. Do not
+    // pretend the root footer can synthesize that A to an unknown option.
+    (actual_picker && hints.len() == 1 && hints[0].0 == Press::B)
+        .then(|| [(Press::A, t!("Select").to_owned()), hints[0].clone()])
+}
+
 pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, screen: Rect) {
     let hints_mode = f.app.prefs.bigpicture_hints;
     let drawer_open =
@@ -2611,8 +2789,15 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     let activate_open = bp.activate_product.is_open();
     let pin_open = bp.pin_modal_open();
     let gear_open = bp.game_gear_menu.is_some();
-    let modal_open = conflict_open || activate_open || pin_open || gear_open;
+    let page = bp.page();
+    let modal_open = conflict_open || activate_open || pin_open || gear_open
+        || properties_subsheet_open(bp, ui, &page);
     let osk_open = bp.osk_open();
+    if inferred_footer_covered(bp, ui, &page) {
+        let pad_mode = bp.effective_pad_mode(hints_mode);
+        draw_footer_items(bp, ui, f.s, screen, pad_mode, f.now, &[]);
+        return;
+    }
 
     let back = if conflict_open || pin_open {
         t!("Cancel")
@@ -2630,6 +2815,10 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         }
     } else if bp.library_filter_drawer.as_ref().is_some_and(|drawer| drawer.is_sort_menu()) {
         t!("Cancel")
+    } else if bp.quick_access.is_some() {
+        // The actual QAM's B also unwinds nested Help/report/preset pages.
+        // Official QAM and its preset dropdown use Back, not a parent close.
+        t!("Back")
     } else if let Some(menu) = &bp.menu {
         menu.back_label()
     } else if drawer_open || osk_open {
@@ -2638,7 +2827,6 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         t!("Back")
     };
 
-    let page = bp.page();
     // On handheld Auto, a real contextual keyboard edge selects the keyboard
     // legend just as it does for the existing gap6 pages. Pad input restores it.
     let storage_ticket = (page == Page::Settings && !drawer_open && !modal_open && !osk_open
@@ -2656,7 +2844,11 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         && bp.quick_access.is_none() && bp.library_filter_drawer.is_none()
         && bp.shortcut_picker.is_none() && !super::super::settings::settings_dropdown_visible(bp)
         && bp.menu.as_ref().is_some_and(|menu| menu.power_footer_guide_active());
-    if !power_guide && draw_gap6_keyboard_footer(bp, ui, f, screen, &page) { return; }
+    // The fixed keyboard legend has special real gear/sort/main-menu
+    // branches; never use it for a different covered root (including QAM).
+    if !power_guide && !conflict_open && !activate_open && !pin_open
+        && bp.quick_access.is_none() && !properties_subsheet_open(bp, ui, &page)
+        && draw_gap6_keyboard_footer(bp, ui, f, screen, &page) { return; }
     let hints = steam_page_footer_prompts(
         &page,
         drawer_open,
@@ -2752,11 +2944,17 @@ pub(crate) fn draw_footer_items(
     let swap_face_ink = pad_mode && super::super::input::active_pad_glyph_family().is_some()
         && super::super::input::swapped_ab();
     let page = bp.page();
-    let storage_ticket = (page == Page::Settings)
+    let base_bindings = page_owns_footer_bindings(bp, ui, &page);
+    let picker = page == Page::Settings
+        && super::super::settings::settings_dropdown_visible(bp)
+        && !inferred_footer_covered_above_picker(bp, ui);
+    let picker_prompts = dropdown_footer_prompts(hints, picker);
+    let hints = picker_prompts.as_ref().map_or(hints, |items| items.as_slice());
+    let storage_ticket = (base_bindings && page == Page::Settings)
         .then(|| bp.settings_storage_footer(ui.ctx())).flatten();
-    let storage_page = bp.storage_shortcut_page();
-    let keyboard_delete = (page.library_field() && bp.library_search_open)
-        || bp.profile.active_text_mut(&page).is_some();
+    let storage_page = base_bindings && bp.storage_shortcut_page();
+    let keyboard_delete = base_bindings && ((page.library_field() && bp.library_search_open)
+        || bp.profile.active_text_mut(&page).is_some());
     let flash_press = bp
         .flash
         .filter(|(_, at)| (0.0..0.3).contains(&(now - at)))
@@ -2767,8 +2965,8 @@ pub(crate) fn draw_footer_items(
         .iter()
         .enumerate()
         .map(|(idx, (press, label))| {
-            let glyph = if let Some(keycap) = editor_footer_keycap(&page, *press, steam_skin && !pad_mode)
-                .or_else(|| settings_storage_keycap(*press, storage_ticket, steam_skin && !pad_mode)) {
+            let glyph = if let Some(keycap) = editor_footer_keycap(&page, *press, base_bindings && steam_skin && !pad_mode)
+                .or_else(|| settings_storage_keycap(*press, storage_ticket, base_bindings && steam_skin && !pad_mode)) {
                 SteamGlyph::KeyCap(keycap)
             } else if !pad_mode && *press == Press::X && keyboard_delete {
                 SteamGlyph::KeyCap("Backspace")
@@ -2836,10 +3034,14 @@ pub(crate) fn draw_footer_items(
         let Some((press, label)) = hints.get(hint_index) else {
             continue;
         };
+        // The picker accepts physical Select through its own current focus
+        // and batch. This root chrome has no option identity or presentation
+        // receipt, so its informational A glyph must not synthesize a click.
+        if picker_prompts.is_some() && *press == Press::A { continue; }
         // The D-pad badge indicates direction(s). A single footer click
         // cannot choose left vs right or acquire an audio route ticket.
         // The actual slider track retains its native pointer interaction.
-        if matches!(press, Press::Move(Dir::Left | Dir::Right))
+        if base_bindings && matches!(press, Press::Move(Dir::Left | Dir::Right))
             && bp.settings_audio_footer_adjust(ui.ctx()).is_some() { continue; }
         // Storage's touch footer is just another request on this same fully
         // painted row and frame. No stale/hidden button may queue an X/Y edge.
@@ -2870,7 +3072,7 @@ pub(crate) fn draw_footer_items(
         if !label.is_empty() {
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
         }
-        if footer_fresh_click(ui,&resp,&owner,Some(*press),hit) && bp.pointer_hint.is_none() {
+        if footer_fresh_click(ui,&resp,&owner,Some(*press),hit,(family, swap_face_ink)) && bp.pointer_hint.is_none() {
             let edge=if bp.in_game() && *press == Press::Guide { Press::Start } else { *press };
             if !storage_page || !matches!(edge, Press::X | Press::Y)
                 || settings_storage_edge_allowed(edge, bp.settings_storage_footer(ui.ctx()))
@@ -2910,6 +3112,79 @@ mod tests {
         );
         assert_eq!(covered.iter().map(|(p, _)| *p).collect::<Vec<_>>(), [Press::A, Press::B]);
         assert_eq!(covered[1].1, "Cancel review");
+    }
+
+    #[test]
+    fn w46_root_footer_does_not_infer_parent_bindings_during_real_cover() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::Settings);
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let page = bp.page();
+            assert!(page_owns_footer_bindings(&bp, ui, &page));
+            assert!(!inferred_footer_covered(&bp, ui, &page));
+            bp.quick_access = Some(quick_access::QuickAccess::new(1.0, quick_access::Section::System));
+            assert!(!page_owns_footer_bindings(&bp, ui, &page));
+            assert!(!inferred_footer_covered(&bp, ui, &page), "QAM keeps its own legend");
+            bp.quick_access = None;
+            bp.launch_dialog = true;
+            assert!(inferred_footer_covered(&bp, ui, &page));
+            assert!(!page_owns_footer_bindings(&bp, ui, &page));
+            bp.launch_dialog = false;
+            bp.guide_chord_sheet = true;
+            assert!(inferred_footer_covered(&bp, ui, &page));
+            assert!(!page_owns_footer_bindings(&bp, ui, &page));
+            bp.guide_chord_sheet = false;
+            let mut retired = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+            retired.disable();
+            assert!(inferred_footer_covered(&bp, &retired, &page),
+                "Settings dropdown close frame has blocked background and no inferred parent legend");
+            assert!(!inferred_footer_covered(&bp, ui, &page));
+        });
+        frame.textures_delta.clear();
+
+        let supplied = [(Press::B, "Existing cancel".to_owned())];
+        let picker = dropdown_footer_prompts(&supplied, true).unwrap();
+        assert_eq!(picker[0], (Press::A, t!("Select").to_owned()));
+        assert_eq!(picker[1], supplied[0]);
+        assert!(dropdown_footer_prompts(&supplied, false).is_none());
+        assert!(dropdown_footer_prompts(&picker, true).is_none());
+        assert!(dropdown_footer_prompts(&[], true).is_none());
+    }
+
+    #[test]
+    fn w46_footer_release_retires_same_rect_on_input_family_or_face_mapping_change() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let hit = Rect::from_min_size(pos2(900.0, 600.0), vec2(120.0, 60.0));
+        for (end, expected) in [((GlyphFamily::Xbox, false), true),
+            ((GlyphFamily::Keyboard, false), false), ((GlyphFamily::Nintendo, false), false),
+            ((GlyphFamily::Xbox, true), false)] {
+            let ctx = egui::Context::default();
+            let bp = BigPicture::default();
+            let scope = footer_action_scope(&bp, &ctx);
+            let frame = |events, presentation| {
+                let mut accepted = false;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
+                    let response = ui.interact(hit, Id::unique("w46-footer-same-hit"), Sense::click());
+                    accepted |= footer_fresh_click(ui, &response, &scope, Some(Press::A), hit, presentation);
+                });
+                out.textures_delta.clear();
+                accepted
+            };
+            let edge = |pressed| vec![egui::Event::PointerMoved(hit.center()), egui::Event::PointerButton {
+                pos: hit.center(), button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            }];
+            let original = (GlyphFamily::Xbox, false);
+            assert!(!frame(vec![], original));
+            assert!(!frame(edge(true), original));
+            assert_eq!(frame(edge(false), end), expected);
+            assert!(!frame(vec![], end));
+            assert!(!frame(edge(true), end));
+            assert!(frame(edge(false), end), "a fresh gesture on the newly painted legend still works");
+        }
     }
 
     #[test]
@@ -5638,6 +5913,31 @@ mod tests {
         assert!(S::Reconnecting.settings_link(true));
         assert!(!S::Online.settings_link(true));
         assert!(!S::OfflineMode.settings_link(false));
+    }
+
+    #[test]
+    fn w43_header_projection_keeps_ticket_failure_distinct_from_login_and_reconnect() {
+        use SteamConnectionStatus as S;
+        use quick_access::steam_offline_switch::ConnectionActivity as A;
+        for status in [S::NotSignedIn, S::Connecting, S::Reconnecting, S::ConnectionFailed, S::NetworkUnreachable] {
+            for activity in [A::Pending, A::AuthenticationRequired, A::FailedStillOffline] {
+                assert_eq!(with_connection_activity(status, Some(activity)), status);
+            }
+        }
+        for (status, activity, expected) in [
+            (S::Online, A::Pending, S::Pending),
+            (S::OfflineMode, A::Pending, S::Pending),
+            (S::OfflineMode, A::AuthenticationRequired, S::OnlineSignInRequired),
+            (S::OfflineMode, A::FailedStillOffline, S::GoOnlineFailed),
+            (S::Online, A::FailedStillOffline, S::Online),
+        ] {
+            assert_eq!(with_connection_activity(status, Some(activity)), expected);
+        }
+        for status in [S::Pending, S::OnlineSignInRequired, S::GoOnlineFailed] {
+            assert!(status.settings_link(true));
+            assert!(!status.settings_link(false));
+        }
+        assert!(!S::ConnectionFailed.settings_link(false));
     }
 
     #[test]

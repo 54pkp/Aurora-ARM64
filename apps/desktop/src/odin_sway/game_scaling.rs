@@ -276,7 +276,9 @@ impl Gate {
             && root.connection_generation == generation
             && root.matches_target(target)
             && self.pending.is_none_or(|p| now < p.deadline)
-            && self.limit_pending.is_none_or(|p| now < p.deadline))
+            // Unlike a presentation-only scale, the v2 configure can replace
+            // the backing buffer without changing the output or object epoch.
+            && self.limit_pending.is_none())
         .then_some(root)
     }
 
@@ -1381,6 +1383,40 @@ mod tests {
         assert!(refused.confirm_limit(no, None, now));
         assert_eq!(refused.target, Some(target()));
         assert_eq!(refused.begin(8, Mode::Fit, now).unwrap().ticket.seq, 2);
+    }
+
+    #[test]
+    fn w47_native_root_waits_for_the_resized_buffer_and_uses_current_aspect() {
+        let now = Instant::now();
+        let scope = Scope::new(1, 2, 3, 4).unwrap();
+        let original = target();
+        let root = NativeForegroundProof::new(scope, 5, original, 71, 123).unwrap();
+        let mut gate = Gate::default();
+        assert!(gate.seal_ready(root, original));
+        let cap = ManagedResolutionLimit { width: 640, height: 360, allow_internal: false };
+        let limit = gate.begin_limit(5, cap, now).unwrap();
+
+        assert!(gate.native_root(scope, 5, now).is_none());
+        let next = Target { source: (640, 360), ..original };
+        let applied = LimitResult {
+            ticket: limit.ticket, status: 0, width: 640, height: 360, commit: 12,
+        };
+        assert!(!gate.confirm_limit(applied, Some(Target { epoch: 24, ..next }), now));
+        assert!(gate.native_root(scope, 5, now).is_none());
+        assert!(gate.confirm_limit(applied, Some(next), now));
+        assert!(gate.native_root(scope, 5, now) == Some(root));
+
+        let full = Rect { x: 0, y: 0, width: 640, height: 360 };
+        let output = Rect { width: 1280, height: 720, ..full };
+        for (mode, destination, commit) in [
+            (Mode::Fit, output, 13),
+            (Mode::Integer, output, 14),
+            (Mode::Auto, Rect { x: 320, y: 180, ..full }, 15),
+        ] {
+            let q = gate.begin(5, mode, now).unwrap();
+            assert!(!gate.confirm(receipt(q, commit), now));
+            assert!(gate.confirm(Receipt { source: full, destination, ..receipt(q, commit) }, now));
+        }
     }
 
     #[test]

@@ -1,0 +1,651 @@
+//! Account notification targets from the existing SteamNotification service.
+//! No local defaults, email flags, or guessed channel meanings are authoritative.
+
+use model::SteamId;
+use net::{Connection, Packet, eresult};
+use proto::webui::{
+    CSteamNotificationGetPreferencesRequest, CSteamNotificationGetPreferencesResponse,
+    CSteamNotificationPreferencesUpdatedNotification, CSteamNotificationSetPreferencesRequest,
+    CSteamNotificationSetPreferencesResponse, SteamNotificationPreference,
+};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}},
+};
+use tokio::sync::{oneshot, watch};
+
+const GET: &str = "SteamNotification.GetPreferences#1";
+const SET: &str = "SteamNotification.SetPreferences#1";
+const MAX_WIRE: usize = 64 * 1024;
+const MAX_ROWS: usize = 256;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NotificationPreference {
+    pub notification_type: i32,
+    /// Opaque bitmask from Steam. This field is not an email subscription.
+    pub notification_targets: u32,
+}
+
+/// Verified SteamNotification account delivery targets. "Feed" is the Steam
+/// notification inbox (shown as Push Notifications on some gamepad locales),
+/// not a mobile OS push permission. Email uses a different service and is
+/// intentionally not writable here, even if its bit appears in this mask.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum NotificationDelivery {
+    Feed = 0x01,
+    Mobile = 0x02,
+    Popup = 0x08,
+}
+
+impl NotificationDelivery {
+    pub fn enabled(self, mask: u32) -> bool { mask & self as u32 != 0 }
+
+    pub fn linked_feed(self, mask: u32) -> bool {
+        self == Self::Feed && (Self::Popup.enabled(mask) || Self::Mobile.enabled(mask))
+    }
+
+    fn from_bit(bit: u32) -> Option<Self> {
+        match bit {
+            0x01 => Some(Self::Feed),
+            0x02 => Some(Self::Mobile),
+            0x08 => Some(Self::Popup),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NotificationPreferencesSnapshot {
+    scope: Scope,
+    rows: Arc<[NotificationPreference]>,
+    witness: Weak<()>,
+}
+
+impl NotificationPreferencesSnapshot {
+    pub fn owner(&self) -> SteamId {
+        self.scope.owner
+    }
+
+    pub fn login_epoch(&self) -> u64 {
+        self.scope.epoch
+    }
+
+    /// Check against the current UI login before displaying or editing.
+    pub fn is_current(&self, owner: SteamId, login_epoch: u64) -> bool {
+        self.scope.belongs(owner, login_epoch) && self.witness.strong_count() != 0
+    }
+
+    pub fn preferences(&self) -> &[NotificationPreference] {
+        &self.rows
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NotificationPreferencesError {
+    NotCurrent,
+    Busy,
+    StaleSnapshot,
+    ReadUnavailable,
+    /// A write was not confirmed. Do not retry it automatically.
+    WriteUnconfirmed,
+    ReadbackMismatch,
+}
+
+#[derive(Clone, Debug)]
+pub enum NotificationPreferencesState {
+    Loading,
+    Ready(NotificationPreferencesSnapshot),
+    Unavailable(NotificationPreferencesError),
+}
+
+pub type NotificationPreferenceResult =
+    Result<NotificationPreferencesSnapshot, NotificationPreferencesError>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Scope {
+    owner: SteamId,
+    epoch: u64,
+    transport: u64,
+}
+
+impl Scope {
+    pub(super) fn new(owner: SteamId, epoch: u64, transport: u64, live: bool) -> Option<Self> {
+        (live && owner != 0 && epoch != 0).then_some(Self { owner, epoch, transport })
+    }
+
+    fn belongs(self, owner: SteamId, epoch: u64) -> bool {
+        self.owner == owner && self.epoch == epoch
+    }
+
+    fn uses(self, conn: &Connection) -> bool {
+        conn.steam_id() == self.owner && conn.is_logged_on() && !conn.is_closed()
+    }
+
+    fn accepts_sender(self, packet: &Packet) -> bool {
+        packet.header.steamid.is_none_or(|sender| sender == 0 || sender == self.owner)
+    }
+}
+
+enum Intent {
+    Watch {
+        owner: SteamId,
+        epoch: u64,
+        view: watch::Sender<NotificationPreferencesState>,
+    },
+    Set {
+        snapshot: NotificationPreferencesSnapshot,
+        edit: TargetEdit,
+        reply: oneshot::Sender<NotificationPreferenceResult>,
+    },
+}
+
+/// Internal, one-use envelope. Cloning a Command cannot replay a write.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct NotificationPreferencesRequest(Arc<Mutex<Option<Intent>>>);
+
+impl NotificationPreferencesRequest {
+    pub(crate) fn watch(
+        owner: SteamId,
+        epoch: u64,
+    ) -> Option<(Self, watch::Receiver<NotificationPreferencesState>)> {
+        if owner == 0 || epoch == 0 {
+            return None;
+        }
+        let (view, rx) = watch::channel(NotificationPreferencesState::Loading);
+        Some((Self::new(Intent::Watch { owner, epoch, view }), rx))
+    }
+
+    pub(crate) fn set(
+        snapshot: &NotificationPreferencesSnapshot,
+        notification_type: i32,
+        target_bit: u32,
+        enabled: bool,
+    ) -> Option<(Self, oneshot::Receiver<NotificationPreferenceResult>)> {
+        let edit = TargetEdit { notification_type, target_bit, enabled };
+        if !snapshot.is_current(snapshot.owner(), snapshot.login_epoch()) {
+            return None;
+        }
+        edit.changed_mask(&snapshot.rows)?;
+        let (reply, rx) = oneshot::channel();
+        Some((Self::new(Intent::Set { snapshot: snapshot.clone(), edit, reply }), rx))
+    }
+
+    fn new(intent: Intent) -> Self {
+        Self(Arc::new(Mutex::new(Some(intent))))
+    }
+
+    fn take(&self) -> Option<Intent> {
+        self.0.lock().ok()?.take()
+    }
+
+    pub(super) fn reject(self) {
+        if let Some(intent) = self.take() {
+            reject(intent, NotificationPreferencesError::NotCurrent);
+        }
+    }
+}
+
+fn reject(intent: Intent, reason: NotificationPreferencesError) {
+    match intent {
+        Intent::Watch { view, .. } => {
+            view.send_replace(NotificationPreferencesState::Unavailable(reason));
+        }
+        Intent::Set { reply, .. } => {
+            let _ = reply.send(Err(reason));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TargetEdit {
+    notification_type: i32,
+    target_bit: u32,
+    enabled: bool,
+}
+
+impl TargetEdit {
+    fn changed_mask(self, rows: &[NotificationPreference]) -> Option<u32> {
+        let target = NotificationDelivery::from_bit(self.target_bit)?;
+        let current = self.mask(rows)?;
+        if target.enabled(current) == self.enabled || target.linked_feed(current) {
+            return None;
+        }
+        let mut next = if self.enabled { current | self.target_bit } else { current & !self.target_bit };
+        if self.enabled && matches!(target, NotificationDelivery::Popup | NotificationDelivery::Mobile) {
+            // Official Settings treats Feed as a prerequisite of Popup/Mobile.
+            // Do not touch delivery bits outside this explicit dependency.
+            next |= NotificationDelivery::Feed as u32;
+        }
+        Some(next)
+    }
+
+    fn mask(self, rows: &[NotificationPreference]) -> Option<u32> {
+        rows.iter()
+            .find(|p| p.notification_type == self.notification_type)
+            .map(|p| p.notification_targets)
+    }
+}
+
+fn rows(raw: Vec<SteamNotificationPreference>) -> Option<Vec<NotificationPreference>> {
+    if raw.len() > MAX_ROWS {
+        return None;
+    }
+    let mut rows = raw.into_iter()
+        .map(|row| Some(NotificationPreference {
+            notification_type: row.notification_type?,
+            notification_targets: row.notification_targets?,
+        }))
+        .collect::<Option<Vec<_>>>()?;
+    rows.sort_unstable_by_key(|row| row.notification_type);
+    if rows.windows(2).any(|pair| pair[0].notification_type == pair[1].notification_type) {
+        return None;
+    }
+    Some(rows)
+}
+
+async fn read(conn: Connection, scope: Scope) -> Result<Vec<NotificationPreference>, NotificationPreferencesError> {
+    use NotificationPreferencesError::ReadUnavailable;
+    if !scope.uses(&conn) {
+        return Err(ReadUnavailable);
+    }
+    let request = CSteamNotificationGetPreferencesRequest {};
+    let packet = conn.call_packet(GET, &request).await.map_err(|_| ReadUnavailable)?;
+    if packet.header.eresult != Some(eresult::OK) || !scope.accepts_sender(&packet) || packet.body.len() > MAX_WIRE {
+        return Err(ReadUnavailable);
+    }
+    let reply: CSteamNotificationGetPreferencesResponse = packet.body().map_err(|_| ReadUnavailable)?;
+    rows(reply.preferences).ok_or(ReadUnavailable)
+}
+
+async fn write(conn: Connection, scope: Scope, updated: Vec<NotificationPreference>) -> Result<(), NotificationPreferencesError> {
+    use NotificationPreferencesError::WriteUnconfirmed;
+    if !scope.uses(&conn) {
+        return Err(WriteUnconfirmed);
+    }
+    let request = CSteamNotificationSetPreferencesRequest {
+        preferences: updated.into_iter()
+            .map(|p| SteamNotificationPreference {
+                notification_type: Some(p.notification_type),
+                notification_targets: Some(p.notification_targets),
+            })
+            .collect(),
+    };
+    let packet = conn.call_packet(SET, &request).await.map_err(|_| WriteUnconfirmed)?;
+    if packet.header.eresult != Some(eresult::OK) || !scope.accepts_sender(&packet) || packet.body.len() > MAX_WIRE {
+        return Err(WriteUnconfirmed);
+    }
+    let _: CSteamNotificationSetPreferencesResponse = packet.body().map_err(|_| WriteUnconfirmed)?;
+    Ok(())
+}
+
+pub(super) enum JobResult {
+    Read(Result<Vec<NotificationPreference>, NotificationPreferencesError>),
+    Preflight(Result<Vec<NotificationPreference>, NotificationPreferencesError>),
+    Write(Result<(), NotificationPreferencesError>),
+}
+
+type Job = Pin<Box<dyn Future<Output = JobResult> + Send>>;
+
+struct PendingWrite {
+    before: Arc<[NotificationPreference]>,
+    edit: TargetEdit,
+    expected_mask: u32,
+    reply: oneshot::Sender<NotificationPreferenceResult>,
+}
+
+impl PendingWrite {
+    /// Re-read before SET so a later account/service update cannot silently
+    /// reuse a previously rendered mask. The service has no atomic revision.
+    fn read_for_write(&self, current: &[NotificationPreference]) -> Option<Vec<NotificationPreference>> {
+        if self.reply.is_closed() || current != &*self.before {
+            return None;
+        }
+        let mut changed = current.to_vec();
+        let row = changed.iter_mut().find(|row| row.notification_type == self.edit.notification_type)?;
+        row.notification_targets = self.expected_mask;
+        Some(changed)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Gate {
+    scope: Option<Scope>,
+    view: Option<watch::Sender<NotificationPreferencesState>>,
+    current: Option<(Arc<()>, NotificationPreferencesSnapshot)>,
+    job: Option<Job>,
+    write: Option<PendingWrite>,
+    /// A push received after starting the current read supersedes that read.
+    dirty: bool,
+    /// A push can arrive after preflight but before the actor first polls SET.
+    unsent_write: Option<Arc<AtomicBool>>,
+}
+
+impl Gate {
+    pub(super) fn retire(&mut self) {
+        use NotificationPreferencesError::NotCurrent;
+        self.scope = None;
+        if let Some(send) = self.unsent_write.take() {
+            send.store(false, Ordering::Release);
+        }
+        self.current = None;
+        self.job = None;
+        self.dirty = false;
+        self.finish_write(Err(NotCurrent));
+        if let Some(view) = self.view.take() {
+            view.send_replace(NotificationPreferencesState::Unavailable(NotCurrent));
+        }
+    }
+
+    pub(super) fn submit(
+        &mut self,
+        request: NotificationPreferencesRequest,
+        live: Option<Scope>,
+        conn: &Connection,
+    ) {
+        use NotificationPreferencesError::{Busy, NotCurrent, StaleSnapshot};
+        let Some(intent) = request.take() else { return };
+        let Some(scope) = live.filter(|scope| scope.uses(conn)) else {
+            self.retire();
+            reject(intent, NotCurrent);
+            return;
+        };
+        if self.scope.is_some() && self.scope != Some(scope) {
+            self.retire();
+        }
+        match intent {
+            Intent::Watch { owner, epoch, view } => {
+                if !scope.belongs(owner, epoch) || view.is_closed() {
+                    view.send_replace(NotificationPreferencesState::Unavailable(NotCurrent));
+                } else if self.write.is_some() {
+                    view.send_replace(NotificationPreferencesState::Unavailable(Busy));
+                } else {
+                    self.retire();
+                    self.scope = Some(scope);
+                    self.view = Some(view);
+                    self.start_read(scope, conn, false);
+                }
+            }
+            Intent::Set { snapshot, edit, reply } => {
+                if reply.is_closed() {
+                    return;
+                }
+                if !scope.belongs(snapshot.owner(), snapshot.login_epoch())
+                    || !self.observing() || self.scope != Some(scope)
+                {
+                    let _ = reply.send(Err(NotCurrent));
+                    return;
+                }
+                if self.job.is_some() || self.write.is_some() {
+                    let _ = reply.send(Err(Busy));
+                    return;
+                }
+                let Some(current) = self.current_snapshot(&snapshot, scope) else {
+                    let _ = reply.send(Err(StaleSnapshot));
+                    return;
+                };
+                let Some(expected_mask) = edit.changed_mask(&current.rows) else {
+                    let _ = reply.send(Err(StaleSnapshot));
+                    return;
+                };
+                self.write = Some(PendingWrite { before: current.rows.clone(), edit, expected_mask, reply });
+                self.invalidate();
+                self.start_read(scope, conn, true);
+            }
+        }
+    }
+
+    fn current_snapshot(&self, offered: &NotificationPreferencesSnapshot, scope: Scope) -> Option<&NotificationPreferencesSnapshot> {
+        let (token, actual) = self.current.as_ref()?;
+        (offered.scope == scope && actual.scope == scope
+            && Weak::ptr_eq(&offered.witness, &Arc::downgrade(token))).then_some(actual)
+    }
+
+    pub(super) async fn next(&mut self) -> JobResult {
+        match self.job.as_mut() {
+            Some(job) => job.await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(super) fn complete(&mut self, done: JobResult, live: Option<Scope>, conn: &Connection) {
+        use NotificationPreferencesError::{ReadbackMismatch, StaleSnapshot, WriteUnconfirmed};
+        self.job = None;
+        let Some(scope) = live.filter(|scope| self.scope == Some(*scope) && scope.uses(conn)) else {
+            self.retire();
+            return;
+        };
+        match done {
+            JobResult::Preflight(rows) => {
+                let changed = rows.as_ref().ok()
+                    .filter(|_| self.observing() && !self.dirty)
+                    .and_then(|current| self.write.as_ref()?.read_for_write(current));
+                if let (Some(changed), Some(view)) = (changed, self.view.clone()) {
+                    let conn = conn.clone();
+                    let send = Arc::new(AtomicBool::new(true));
+                    self.unsent_write = Some(send.clone());
+                    self.job = Some(Box::pin(async move {
+                        let sent = if send.load(Ordering::Acquire) && !view.is_closed() {
+                            write(conn, scope, changed).await
+                        } else {
+                            Err(WriteUnconfirmed)
+                        };
+                        JobResult::Write(sent)
+                    }));
+                } else {
+                    self.finish_write(Err(StaleSnapshot));
+                    if self.dirty {
+                        self.refresh_if_observed(scope, conn);
+                    } else {
+                        self.publish(scope, rows);
+                    }
+                }
+            }
+            JobResult::Write(result) => {
+                self.unsent_write = None;
+                if result.is_err() {
+                    self.finish_write(Err(WriteUnconfirmed));
+                }
+                // The SET response has no preferences. Do not echo local
+                // requested values as applied or ever resend this write.
+                self.refresh_if_observed(scope, conn);
+            }
+            JobResult::Read(rows) => {
+                if self.dirty {
+                    self.finish_write(Err(WriteUnconfirmed));
+                    self.refresh_if_observed(scope, conn);
+                    return;
+                }
+                let snapshot = self.publish(scope, rows);
+                if let Some(pending) = self.write.as_ref() {
+                    let outcome = snapshot.ok_or(WriteUnconfirmed).and_then(|snapshot|
+                        if pending.edit.mask(&snapshot.rows) == Some(pending.expected_mask) {
+                            Ok(snapshot)
+                        } else {
+                            Err(ReadbackMismatch)
+                        });
+                    self.finish_write(outcome);
+                }
+            }
+        }
+    }
+
+    pub(super) fn preferences_updated(&mut self, packet: &Packet, live: Option<Scope>, conn: &Connection) {
+        let Some(scope) = live.filter(|scope| self.scope == Some(*scope) && scope.uses(conn)) else {
+            return;
+        };
+        if !scope.accepts_sender(packet) || packet.header.eresult.is_some_and(|r| r != eresult::OK)
+            || packet.body.len() > MAX_WIRE
+            || packet.body::<CSteamNotificationPreferencesUpdatedNotification>().is_err()
+        {
+            return;
+        }
+        // This event has no revision and its repeated rows need not be a
+        // complete table. Treat it as an invalidation, not a new snapshot.
+        self.invalidate();
+        if self.job.is_some() {
+            self.dirty = true;
+        } else {
+            self.refresh_if_observed(scope, conn);
+        }
+    }
+
+    fn observing(&self) -> bool {
+        self.view.as_ref().is_some_and(|view| !view.is_closed())
+    }
+
+    fn invalidate(&mut self) {
+        if let Some(send) = self.unsent_write.take() {
+            send.store(false, Ordering::Release);
+        }
+        self.current = None;
+        if let Some(view) = &self.view {
+            view.send_replace(NotificationPreferencesState::Loading);
+        }
+    }
+
+    fn refresh_if_observed(&mut self, scope: Scope, conn: &Connection) {
+        if self.observing() || self.write.is_some() {
+            self.start_read(scope, conn, false);
+        }
+    }
+
+    fn start_read(&mut self, scope: Scope, conn: &Connection, preflight: bool) {
+        let conn = conn.clone();
+        self.dirty = false;
+        self.job = Some(Box::pin(async move {
+            let result = read(conn, scope).await;
+            if preflight { JobResult::Preflight(result) } else { JobResult::Read(result) }
+        }));
+    }
+
+    fn publish(
+        &mut self,
+        scope: Scope,
+        result: Result<Vec<NotificationPreference>, NotificationPreferencesError>,
+    ) -> Option<NotificationPreferencesSnapshot> {
+        self.current = None;
+        let view = self.view.as_ref()?;
+        let rows = match result {
+            Ok(rows) => rows,
+            Err(reason) => {
+                view.send_replace(NotificationPreferencesState::Unavailable(reason));
+                return None;
+            }
+        };
+        let token = Arc::new(());
+        let snapshot = NotificationPreferencesSnapshot {
+            scope,
+            rows: rows.into(),
+            witness: Arc::downgrade(&token),
+        };
+        self.current = Some((token, snapshot.clone()));
+        view.send_replace(NotificationPreferencesState::Ready(snapshot.clone()));
+        Some(snapshot)
+    }
+
+    fn finish_write(&mut self, outcome: NotificationPreferenceResult) {
+        if let Some(write) = self.write.take() {
+            let _ = write.reply.send(outcome);
+        }
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wire(kind: Option<i32>, targets: Option<u32>) -> SteamNotificationPreference {
+        SteamNotificationPreference { notification_type: kind, notification_targets: targets }
+    }
+
+    #[test]
+    fn preference_projection_preserves_zero_and_unknown_bits_and_rejects_ambiguous_rows() {
+        let projected = rows(vec![wire(Some(9), Some(0x8000_0002)), wire(Some(3), Some(0))]).unwrap();
+        assert_eq!(projected, [
+            NotificationPreference { notification_type: 3, notification_targets: 0 },
+            NotificationPreference { notification_type: 9, notification_targets: 0x8000_0002 },
+        ]);
+        assert!(rows(vec![wire(Some(3), None)]).is_none());
+        assert!(rows(vec![wire(None, Some(0))]).is_none());
+        assert!(rows(vec![wire(Some(9), Some(1)), wire(Some(9), Some(2))]).is_none());
+        assert_eq!(rows(Vec::new()), Some(Vec::new()));
+    }
+
+    #[test]
+    fn preference_write_preflight_requires_the_complete_unmodified_snapshot_and_live_waiter() {
+        let before: Arc<[NotificationPreference]> = rows(vec![wire(Some(3), Some(0x8000_0002)), wire(Some(9), Some(8))]).unwrap().into();
+        let edit = TargetEdit { notification_type: 3, target_bit: 2, enabled: false };
+        let (reply, rx) = oneshot::channel();
+        let pending = PendingWrite { before: before.clone(), edit, expected_mask: edit.changed_mask(&before).unwrap(), reply };
+        let expected = pending.read_for_write(&before).unwrap();
+        assert_eq!(expected[0].notification_targets, 0x8000_0000);
+        assert_eq!(expected[1], before[1]);
+        assert!(pending.read_for_write(&expected).is_none());
+        assert!(pending.read_for_write(&before[..1]).is_none());
+        assert!((TargetEdit { target_bit: 3, ..edit }).changed_mask(&before).is_none());
+        assert!((TargetEdit { notification_type: 8, ..edit }).changed_mask(&before).is_none());
+        drop(rx);
+        assert!(pending.read_for_write(&before).is_none());
+    }
+
+    #[test]
+    fn preference_delivery_requires_feed_and_never_toggles_email_or_unknown_bits() {
+        let base = 0x8000_0004;
+        let edit = |mask, target_bit, enabled| TargetEdit { notification_type: 9, target_bit, enabled }
+            .changed_mask(&[NotificationPreference { notification_type: 9, notification_targets: mask }]);
+        assert_eq!(edit(base, 8, true), Some(base | 9));
+        assert_eq!(edit(base, 2, true), Some(base | 3));
+        assert_eq!(edit(base | 11, 8, false), Some(base | 3));
+        assert_eq!(edit(base | 3, 2, false), Some(base | 1));
+        assert_eq!(edit(base | 1, 1, false), Some(base));
+        assert_eq!(edit(base, 1, true), Some(base | 1));
+        assert_eq!(edit(base | 9, 1, false), None);
+        assert_eq!(edit(base | 3, 1, false), None);
+        assert_eq!(edit(base | 8, 1, true), None);
+        assert_eq!(edit(base, 0x04, false), None);
+        assert_eq!(edit(base, 0x10, true), None);
+        assert_eq!(edit(base, 0x8000_0000, false), None);
+        assert_eq!(edit(base, 0, true), None);
+    }
+
+    #[test]
+    fn preference_witness_is_single_use_and_dies_on_refresh_or_same_owner_relogin() {
+        let scope = Scope::new(7, 2, 1, true).unwrap();
+        let same_owner_new_login = Scope::new(7, 3, 2, true).unwrap();
+        let other_owner = Scope::new(8, 2, 1, true).unwrap();
+        let make_rows = || rows(vec![wire(Some(4), Some(0))]).unwrap();
+        let (view, rx) = watch::channel(NotificationPreferencesState::Loading);
+        let mut gate = Gate::default();
+        gate.scope = Some(scope);
+        gate.view = Some(view);
+        let old = gate.publish(scope, Ok(make_rows())).unwrap();
+        assert!(old.is_current(7, 2));
+        assert!(!old.is_current(8, 2));
+        assert!(gate.current_snapshot(&old, other_owner).is_none());
+        assert!(gate.current_snapshot(&old, same_owner_new_login).is_none());
+        let (request, _response) = NotificationPreferencesRequest::set(&old, 4, 1, true).unwrap();
+        assert!(request.clone().take().is_some());
+        assert!(request.take().is_none());
+        let unsent = Arc::new(AtomicBool::new(true));
+        gate.unsent_write = Some(unsent.clone());
+        gate.invalidate();
+        assert!(!unsent.load(Ordering::Acquire));
+        assert!(!old.is_current(7, 2));
+        assert!(matches!(&*rx.borrow(), NotificationPreferencesState::Loading));
+        let renewed = gate.publish(scope, Ok(make_rows())).unwrap();
+        assert!(gate.current_snapshot(&old, scope).is_none());
+        assert!(gate.current_snapshot(&renewed, scope).is_some());
+        gate.retire();
+        assert!(!renewed.is_current(7, 2));
+        assert!(matches!(&*rx.borrow(), NotificationPreferencesState::Unavailable(NotificationPreferencesError::NotCurrent)));
+    }
+}

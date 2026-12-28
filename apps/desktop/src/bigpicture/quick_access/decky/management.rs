@@ -202,40 +202,86 @@ fn mgmt_status_card(rows: &mut DrawerRows<'_>, text: &str, accent: Color32) {
     rows.y = card.bottom() + 10.0 * s;
 }
 
-fn mgmt_store_filter_bar(rows: &mut DrawerRows<'_>, id: Id, updates_only: bool) -> bool {
+fn store_filter_id(updates_only: bool) -> Id {
+    qa_id("decky-store-filter").with(updates_only)
+}
+
+fn store_filter_rects(rect: Rect, s: f32) -> [Rect; 2] {
+    let pad = (6.0 * s).min(rect.width() * 0.1);
+    let gap = (zoo::PILL_TAB_GAP_CSS * s).min(rect.width() * 0.1);
+    let inner = rect.shrink2(vec2(pad, (4.0 * s).min(rect.height() * 0.1)));
+    let width = (inner.width() - gap) * 0.5;
+    [
+        Rect::from_min_size(inner.min, vec2(width, inner.height())),
+        Rect::from_min_size(pos2(inner.right() - width, inner.top()), vec2(width, inner.height())),
+    ]
+}
+
+fn mgmt_store_filter_bar(rows: &mut DrawerRows<'_>, updates_only: bool) -> Option<bool> {
+    let labels = [t!("All plugins"), t!("Updates only")];
     if !mgmt_is_steam(rows) {
-        let filter_label = if updates_only { t!("Updates only") } else { t!("All plugins") };
-        return rows.button(id, icons::SORT, t!("Filter"), filter_label, false);
+        let mut target = None;
+        for (label, option) in labels.into_iter().zip([false, true]) {
+            if mgmt_button(rows, store_filter_id(option), icons::SORT, label, "", false)
+                && rows.active && option != updates_only
+            {
+                target = Some(option);
+            }
+        }
+        return target;
     }
     let s = rows.s;
-    let row_h = (48.0 * s).max(bp_paint::MIN_HIT_TARGET_PX);
-    let rect = Rect::from_min_size(pos2(rows.span.min, rows.y), vec2(rows.span.span(), row_h));
+    let rect = Rect::from_min_size(
+        pos2(rows.span.min, rows.y),
+        vec2(rows.span.span(), (48.0 * s).max(bp_paint::MIN_HIT_TARGET_PX)),
+    );
     rows.y = rect.bottom() + 8.0 * s;
     let clip = if rows.active { rows.clip } else { Rect::NOTHING };
-    let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
-    if hit.focused {
-        rows.focus.hide_ring();
-    }
     let p = rows.ui.painter().with_clip_rect(rows.clip);
-    zoo::paint_field_card(&p, rect, hit.focused, s);
-    if hit.focused {
-        p.rect_stroke(
-            rect,
-            bp_paint::radius(zoo::CARD_RADIUS_CSS * s),
-            Stroke::new((1.5 * s).max(1.0), SpPalette::FOCUS_BG),
-            egui::StrokeKind::Inside,
-        );
+    zoo::paint_field_card(&p, rect, false, s);
+    let mut target = None;
+    for ((pill, label), option) in store_filter_rects(rect, s).into_iter().zip(labels).zip([false, true]) {
+        let id = store_filter_id(option);
+        let hit = rows.focus.item(rows.ui, id, pill, clip, rows.place);
+        zoo::paint_pill_tab(&p, pill, label, updates_only == option, s);
+        if hit.focused {
+            rows.focus.ring_around_clipped(pill, zoo::CARD_RADIUS_CSS * s, rows.clip);
+        }
+        if pill.intersect(rows.clip).is_positive() {
+            crate::bigpicture::qa_state::record_focus_label(id, pill.intersect(rows.clip), label);
+        }
+        if rows.active && hit.activated && pill.intersect(clip).is_positive() && option != updates_only {
+            target = Some(option);
+        }
     }
-    let pad = 6.0 * s;
-    let gap = zoo::PILL_TAB_GAP_CSS * s;
-    let pill_h = (zoo::PILL_TAB_HEIGHT_CSS * s).min(rect.height() - pad * 2.0).max(24.0);
-    let pill_w = ((rect.width() - pad * 2.0 - gap) * 0.5).max(1.0);
-    let py = rect.center().y - pill_h * 0.5;
-    let left_pill = Rect::from_min_size(pos2(rect.left() + pad, py), vec2(pill_w, pill_h));
-    let right_pill = Rect::from_min_size(pos2(left_pill.right() + gap, py), vec2(pill_w, pill_h));
-    zoo::paint_pill_tab(&p, left_pill, t!("All plugins"), !updates_only, s);
-    zoo::paint_pill_tab(&p, right_pill, t!("Updates only"), updates_only, s);
-    hit.activated
+    target
+}
+
+fn store_refresh_id() -> Id {
+    qa_id("decky-store-refresh")
+}
+
+fn store_description_layout(s: f32, width: f32, description: &str) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple(
+        description.to_owned(),
+        w::font(15.0 * s),
+        SpPalette::GREYNEUTRAL_12,
+        width.max(1.0),
+    );
+    job.wrap.break_anywhere = true;
+    job.wrap.max_rows = usize::MAX;
+    job
+}
+
+fn mgmt_store_description(rows: &mut DrawerRows<'_>, description: &str) {
+    let s = rows.s;
+    let p = rows.ui.painter().with_clip_rect(rows.clip);
+    let job = store_description_layout(s, rows.span.span() - 8.0 * s, description);
+    let galley = p.layout_job(job);
+    let pos = pos2(rows.span.min + 4.0 * s, rows.y);
+    let rect = Rect::from_min_size(pos, galley.size());
+    p.galley(pos, galley, SpPalette::GREYNEUTRAL_12);
+    rows.y = rect.bottom() + 10.0 * s;
 }
 
 const BACK: &str = "decky-manage-back";
@@ -837,11 +883,60 @@ struct StorePending {
     rx: Receiver<Result<Vec<staging::StorePluginEntry>, staging::StageError>>,
 }
 
+// The selected artifact is defined by the exact fresh entry, not by its
+// ordinal in the fetched or locally filtered catalog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoreIdentity {
+    name: String,
+    version: String,
+    download_url: String,
+}
+
+impl StoreIdentity {
+    fn from_entry(entry: &staging::StorePluginEntry) -> Self {
+        Self { name: entry.name.clone(), version: entry.version.clone(), download_url: entry.download_url.clone() }
+    }
+
+    fn matches(&self, entry: &staging::StorePluginEntry) -> bool {
+        self.name == entry.name && self.version == entry.version && self.download_url == entry.download_url
+    }
+
+    fn row_id(entry: &staging::StorePluginEntry) -> Id {
+        qa_id("decky-store-entry").with((&entry.name, &entry.version, &entry.download_url))
+    }
+}
+
+fn store_update<'a>(
+    updates: &'a [staging::StoreUpdateCandidate],
+    entry: &staging::StorePluginEntry,
+) -> Option<&'a staging::StoreUpdateCandidate> {
+    updates.iter().find(|update| {
+        let available = &update.available;
+        available.name == entry.name && available.version == entry.version && available.download_url == entry.download_url
+    })
+}
+
+fn store_row_visible(
+    entry: &staging::StorePluginEntry,
+    filter: &controls::SearchTerms,
+    updates_only: bool,
+    is_update: bool,
+) -> bool {
+    (!updates_only || is_update)
+        && filter.matches(
+            [entry.name.as_str(), entry.author.as_str(), entry.version.as_str(), entry.description.as_str()]
+                .into_iter()
+                .chain(entry.tags.iter().map(String::as_str)),
+        )
+}
+
 #[derive(Default)]
 struct StoreBrowser {
     open: bool,
     updates_checked: bool,
     updates_only_filter: bool,
+    search: controls::PluginSearch,
+    last_row: Option<StoreIdentity>,
     entries: Option<Vec<staging::StorePluginEntry>>,
     failed: bool,
     pending: Option<StorePending>,
@@ -852,6 +947,8 @@ impl StoreBrowser {
         self.abort();
         self.open = true;
         self.updates_only_filter = false;
+        self.search.clear();
+        self.last_row = None;
         self.failed = false;
     }
 
@@ -859,6 +956,8 @@ impl StoreBrowser {
         self.open = false;
         self.updates_checked = false;
         self.updates_only_filter = false;
+        self.search.clear();
+        self.last_row = None;
         self.entries = None;
         self.failed = false;
         self.abort();
@@ -874,7 +973,8 @@ impl StoreBrowser {
         if self.pending.is_some() || (!self.open && !self.updates_checked) || !available() {
             return;
         }
-        self.entries = None;
+        // Keep the previous geometry visible while checking. Its rows are
+        // fenced inputs until a fresh result replaces it or fails.
         self.failed = false;
         let (tx, rx) = mpsc::channel();
         let task = f.app._rt.spawn(async move {
@@ -919,6 +1019,31 @@ impl StoreBrowser {
             }
         }
         true
+    }
+
+    fn focus_after_fetch(&mut self, updates: &[staging::StoreUpdateCandidate]) -> Id {
+        let target = (|| {
+            let identity = self.last_row.as_ref()?;
+            let mut matching = self.entries.as_ref()?.iter().filter(|entry| identity.matches(entry));
+            let entry = matching.next()?;
+            if matching.next().is_some()
+                || !store_row_visible(
+                    entry,
+                    &self.search.filter(),
+                    self.updates_only_filter,
+                    store_update(updates, entry).is_some(),
+                )
+            {
+                return None;
+            }
+            Some(StoreIdentity::row_id(entry))
+        })();
+        if let Some(id) = target {
+            id
+        } else {
+            self.last_row = None;
+            store_refresh_id()
+        }
     }
 }
 
@@ -1098,6 +1223,7 @@ pub(super) struct Management {
     armada_tweaks_active: bool,
     selected: Option<Selection>,
     list: Option<SectionState>,
+    catalog_search: controls::PluginSearch,
     detail_refresh: Option<DetailRefresh>,
     refresh_catalog_return: Option<Id>,
     main_blocked_frame: Option<u64>,
@@ -2362,9 +2488,7 @@ impl Management {
                 section.focus.by_pointer = false;
                 self.leave();
             } else {
-                *section = self.list.take().unwrap_or_default();
-                section.focus.current = Some(qa_id("decky-manage-install-store"));
-                section.focus.by_pointer = false;
+                self.restore_catalog_list(section, qa_id("decky-manage-install-store"));
             }
         } else if let Some(review) = self.grants.review.take() {
             *section = self.grants.saved_list.take().unwrap_or_default();
@@ -2414,6 +2538,7 @@ impl Management {
         self.zip_picker = None;
         self.store.close();
         self.store_direct_entry = false;
+        self.catalog_search.clear();
         self.grants.blur();
         self.suppress = true;
         if (self.pending.as_ref().is_some_and(|p| !p.writing)
@@ -2453,6 +2578,7 @@ impl Management {
         self.zip_picker = None;
         self.store.close();
         self.store_direct_entry = false;
+        self.catalog_search.clear();
         self.selected = None;
         self.list = None;
         self.grants.close();
@@ -3347,6 +3473,9 @@ impl Management {
     ) -> FrameAction {
         let previous_owner = self.grants.owner;
         if self.grants.sync_owner(owner) {
+            self.catalog_search.clear();
+            self.store.search.clear();
+            self.store.last_row = None;
             // A staged plan is deliberately reviewed before the write and grant
             // invalidation. Never let a new account confirm an old ZIP preview.
             // Retire a published worker just like blur, even on an inactive
@@ -3712,13 +3841,19 @@ impl Management {
             }
             if loader_done || grants_done || store_done {
                 self.suppress = true;
-                let mut focus = qa_id(BACK);
+                let mut focus = if grants_done && self.grants.open {
+                    Some(qa_id(BACK))
+                } else if loader_done && !self.store.open && !self.grants.open {
+                    Some(controls::list_refresh_id())
+                } else {
+                    None
+                };
                 if loader_done && let Some(refresh) = self.detail_refresh.take() {
                     let fresh = self.catalog.as_ref().map(|c| (c.entries(), &c.local));
                     match refresh.landing(fresh) {
                         DetailRefreshLanding::Detail(selected) => {
                             self.selected = Some(selected);
-                            focus = controls::detail_refresh_id();
+                            focus = Some(controls::detail_refresh_id());
                         }
                         DetailRefreshLanding::Catalog(row) => {
                             self.refresh_catalog_return = Some(row);
@@ -3728,8 +3863,17 @@ impl Management {
                         }
                     }
                 }
-                rows.focus.current = Some(focus);
-                rows.focus.by_pointer = false;
+                if store_done && self.store.open {
+                    let installed = installed_plugin_versions(self.catalog.as_ref());
+                    let updates = self.store.entries.as_deref()
+                        .map(|entries| staging::compute_available_updates(&installed, entries))
+                        .unwrap_or_default();
+                    focus = Some(self.store.focus_after_fetch(&updates));
+                }
+                if let Some(id) = focus {
+                    rows.focus.current = Some(id);
+                    rows.focus.by_pointer = false;
+                }
                 ctx.request_repaint();
             }
         } else if self.has_in_flight() || self.grants.pending.is_some() || self.store.pending.is_some() {
@@ -3917,10 +4061,10 @@ impl Management {
             {
                 self.store.launch_fetch(f, ctx.clone());
             }
-            let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
+            let blocked = self.main_input_blocked(protected, ctx.cumulative_frame_nr(), ctx.current_pass_index() == 0);
             let store_loading = self.store.pending.is_some();
             let store_actions = [super::SteamHeaderAction {
-                id: qa_id("decky-store-refresh"),
+                id: store_refresh_id(),
                 glyph: icons::REFRESH,
                 tooltip: t!("Refresh"),
                 dimmed: store_loading,
@@ -3929,36 +4073,45 @@ impl Management {
             enum StoreOutcome {
                 Back,
                 Refresh,
-                ToggleFilter,
+                Filter(bool),
+                SearchChanged,
                 Choose(staging::StorePluginEntry),
                 None,
+            }
+            let mut focused_row = None;
+            let store_active = rows.active;
+            if blocked {
+                rows.active = false;
             }
             let outcome = with_mgmt_header(
                 rows,
                 "decky-mgmt-store",
-                t!("Decky Store"),
+                if store_loading { t!("Loading Decky Store catalog…") } else { t!("Decky Store") },
                 t!("Manage plugins"),
                 &store_actions,
                 |body, back, header_action| {
                     if back && !blocked {
                         return StoreOutcome::Back;
                     }
-                    if header_action == Some(0) && !store_loading && !blocked {
-                        return StoreOutcome::Refresh;
-                    }
+                    let header_refresh = header_action == Some(0) && !store_loading && !blocked;
                     let steam = mgmt_is_steam(body);
                     if !steam {
                         mgmt_heading(body, t!("Decky Store"));
                     }
-                    if store_loading {
+                    let inline_refresh = !steam
+                        && mgmt_button(
+                            body,
+                            store_refresh_id(),
+                            icons::REFRESH,
+                            t!("Refresh"),
+                            if store_loading { t!("Checking…") } else { "" },
+                            false,
+                        )
+                        && !store_loading && !blocked;
+                    let refresh = header_refresh || inline_refresh;
+                    if store_loading && self.store.entries.is_none() {
                         mgmt_status_card(body, t!("Loading Decky Store catalog…"), SpPalette::BLUE_8);
                         return StoreOutcome::None;
-                    }
-                    if !steam
-                        && mgmt_button(body, qa_id("decky-store-refresh"), icons::REFRESH, t!("Refresh"), "", false)
-                        && !blocked
-                    {
-                        return StoreOutcome::Refresh;
                     }
                     if self.store.failed {
                         mgmt_status_card(
@@ -3966,7 +4119,7 @@ impl Management {
                             t!("Could not load Decky Store catalog. Refresh to try again."),
                             SpPalette::DESTRUCTIVE_RED,
                         );
-                        return StoreOutcome::None;
+                        return if refresh { StoreOutcome::Refresh } else { StoreOutcome::None };
                     }
                     let installed_versions = installed_plugin_versions(self.catalog.as_ref());
                     let available_updates = self
@@ -3975,24 +4128,29 @@ impl Management {
                         .as_deref()
                         .map(|entries| staging::compute_available_updates(&installed_versions, entries))
                         .unwrap_or_default();
-                    if mgmt_store_filter_bar(body, qa_id("decky-store-filter"), self.store.updates_only_filter)
-                        && !blocked
-                    {
-                        return StoreOutcome::ToggleFilter;
-                    }
+                    let body_active = body.active;
+                    body.active &= !store_loading && !refresh;
+                    let edited = self.store.search.show(body, qa_id("decky-store-search"));
+                    body.active &= !edited;
+                    let filter_change = mgmt_store_filter_bar(body, self.store.updates_only_filter);
+                    body.active &= filter_change.is_none();
+                    let updates_only = filter_change.unwrap_or(self.store.updates_only_filter);
+                    let search = self.store.search.filter();
                     if let Some(entries) = &self.store.entries {
                         if entries.is_empty() {
                             mgmt_note(body, t!("No plugins available in Decky Store."));
                         } else {
-                            let mut shown = 0usize;
-                            for (idx, entry) in entries.iter().enumerate() {
-                                let update = available_updates
-                                    .iter()
-                                    .find(|u| u.plugin_name.eq_ignore_ascii_case(&entry.name));
-                                if self.store.updates_only_filter && update.is_none() {
+                            let mut counts = std::collections::HashMap::new();
+                            for entry in entries {
+                                *counts.entry(StoreIdentity::row_id(entry)).or_insert(0usize) += 1;
+                            }
+                            let mut shown = false;
+                            for entry in entries {
+                                let update = store_update(&available_updates, entry);
+                                if !store_row_visible(entry, &search, updates_only, update.is_some()) {
                                     continue;
                                 }
-                                shown += 1;
+                                shown = true;
                                 let detail = if let Some(u) = update {
                                     format!("{} -> {}", u.installed_version, entry.version)
                                 } else if installed_versions
@@ -4003,38 +4161,64 @@ impl Management {
                                 } else {
                                     format!("{} · {}", entry.version, entry.author)
                                 };
-                                if mgmt_button(
-                                    body,
-                                    qa_id("decky-store-entry").with(idx),
-                                    icons::DOWNLOAD,
-                                    &entry.name,
-                                    &detail,
-                                    false,
-                                ) && !blocked
-                                {
-                                    return StoreOutcome::Choose(entry.clone());
+                                let row = StoreIdentity::row_id(entry);
+                                if counts.get(&row) == Some(&1) {
+                                    if mgmt_button(body, row, icons::DOWNLOAD, &entry.name, &detail, false)
+                                        && body.active
+                                    {
+                                        return StoreOutcome::Choose(entry.clone());
+                                    }
+                                    if body.active && body.focus.current == Some(row) {
+                                        focused_row = Some(StoreIdentity::from_entry(entry));
+                                    }
+                                } else {
+                                    // Two identical action IDs cannot be assigned separate hit targets.
+                                    mgmt_note(body, &entry.name);
+                                    mgmt_note(body, &detail);
                                 }
                                 if !entry.description.is_empty() {
-                                    mgmt_note(body, &entry.description);
+                                    mgmt_store_description(body, &entry.description);
                                 }
                             }
-                            if shown == 0 {
-                                mgmt_note(body, t!("All installed plugins are up to date."));
+                            if !shown {
+                                mgmt_note(body, if search.is_empty() {
+                                    t!("All installed plugins are up to date.")
+                                } else {
+                                    t!("No results")
+                                });
                             }
                         }
                     }
-                    StoreOutcome::None
+                    body.active = body_active;
+                    if refresh {
+                        StoreOutcome::Refresh
+                    } else if let Some(value) = filter_change {
+                        StoreOutcome::Filter(value)
+                    } else if edited {
+                        StoreOutcome::SearchChanged
+                    } else {
+                        StoreOutcome::None
+                    }
                 },
             );
+            rows.active = store_active;
+            if let Some(target) = focused_row {
+                self.store.last_row = Some(target);
+            }
             return match outcome {
                 StoreOutcome::Back => Some(Navigation::Back),
                 StoreOutcome::Refresh => {
                     self.store.launch_fetch(f, ctx);
                     self.suppress = true;
-                    Some(Navigation::Focus(BACK))
+                    None
                 }
-                StoreOutcome::ToggleFilter => {
-                    self.store.updates_only_filter = !self.store.updates_only_filter;
+                StoreOutcome::Filter(value) => {
+                    self.store.updates_only_filter = value;
+                    self.suppress = true;
+                    rows.ui.ctx().request_repaint();
+                    None
+                }
+                StoreOutcome::SearchChanged => {
                     rows.ui.ctx().request_repaint();
                     None
                 }
@@ -4216,6 +4400,7 @@ impl Management {
                     owner.is_some(),
                     update_view,
                     overlap,
+                    &mut self.catalog_search,
                 );
                 if blocked {
                     return MainOutcome::None;
@@ -4245,6 +4430,10 @@ impl Management {
         };
         match intent {
             controls::Intent::Refresh => self.launch_refresh(f, ctx),
+            controls::Intent::SearchChanged => {
+                ctx.request_repaint();
+                None
+            }
             controls::Intent::Grants => {
                 if owner.is_some() {
                     self.grants.enter(owner);
@@ -6027,6 +6216,7 @@ mod health_and_rollback_tests {
                                             candidates: None,
                                         },
                                         controls::OverlapContext::default(),
+                                        &mut controls::PluginSearch::default(),
                                     )
                                 },
                             );

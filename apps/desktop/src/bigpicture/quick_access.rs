@@ -1,7 +1,7 @@
 //! Quick Access's system controls, performance settings, and Steam activity.
 
 use super::focus::{Dir, Focus, Hit, Place, Scroller};
-use super::input::Press;
+use super::input::{self, Press, QamFpsPadHold, QamFpsPadTick};
 use super::menu::{
     DrawerRows, active_downloads, avatar, clipped_child, drawer_panel, drawer_position, friend_is_online, friend_unread,
     game_name, paint_vertical_scroll_fades, running_game, scroll_body, scroll_body_with_follow,
@@ -242,7 +242,43 @@ pub(super) mod steam_offline_switch {
             && (surface == Surface::QuickAccess || bp.quick_access.is_none())
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ConnectionActivity {
+        Pending,
+        AuthenticationRequired,
+        FailedStillOffline,
+    }
+
     impl Transition {
+        /// Status only, with no receipt consumption, consent change or retry.
+        /// The operation owner, login generation, transport and source Link
+        /// must all still match for a request to describe this session.
+        fn connection_activity(
+            &self, live: Option<&Login>, link: client::Link, now: Instant,
+        ) -> Option<ConnectionActivity> {
+            let live = live?;
+            if self.pending.as_ref().is_some_and(|p| {
+                p.request.login.current_for(live)
+                    && now < p.deadline
+                    && matches!(p.terminal, None | Some(GoOnlineResult::Authenticated { .. }))
+                    && matches!((p.request.offline, link),
+                        (true, client::Link::Online) | (false, client::Link::Offline))
+            }) {
+                return Some(ConnectionActivity::Pending);
+            }
+
+            let (request, result) = self.online_failure.as_ref()?;
+            if request.offline || link != client::Link::Offline || !request.login.current_for(live) {
+                return None;
+            }
+            match result {
+                GoOnlineResult::AuthenticationRequired => Some(ConnectionActivity::AuthenticationRequired),
+                GoOnlineResult::FailedStillOffline => Some(ConnectionActivity::FailedStillOffline),
+                // A replaced ticket, missing reply or wait bound isn't a connection failure.
+                _ => None,
+            }
+        }
+
         // actual comes only from client::Link. Review clocks are viewport-local;
         // an in-flight request instead has a process-monotonic deadline.
         fn observe(&mut self, live: Option<&Login>, actual: Option<bool>, now: Instant) -> Option<u64> {
@@ -344,6 +380,25 @@ pub(super) mod steam_offline_switch {
         }
     }
 
+    /// Let the existing UI reducer settle its reply even when only the root
+    /// header is visible. This consumes an already-issued reply, never a command.
+    pub(crate) fn observe_connection_receipt(f: &Frame<'_>) {
+        if f.app.demo || f.app.exiting { return; }
+        let login = live_login(f);
+        SWITCH.with(|slot| {
+            let _ = slot.borrow_mut().observe(login.as_ref(), known(f.app.state.link), Instant::now());
+        });
+    }
+
+    /// Shared by the root header and Internet rows; no account or raw error
+    /// data crosses this boundary, and reading it cannot modify the reducer.
+    pub(crate) fn connection_activity(f: &Frame<'_>) -> Option<ConnectionActivity> {
+        let login = live_login(f);
+        SWITCH.with(|slot| {
+            slot.borrow().connection_activity(login.as_ref(), f.app.state.link, Instant::now())
+        })
+    }
+
     pub(crate) fn view(bp: &BigPicture, f: &mut Frame<'_>, surface: Surface, active: bool) -> View {
         let login = live_login(f);
         let scope = live_scope(bp, login.as_ref(), surface);
@@ -369,18 +424,22 @@ pub(super) mod steam_offline_switch {
             if review.is_none() && switch.review.as_ref().is_some_and(|r| r.scope.surface == surface) {
                 switch.review = None;
             }
+            let activity = switch.connection_activity(login.as_ref(), f.app.state.link, Instant::now());
             let note = if scope.is_none() {
                 t!("Unavailable")
-            } else if switch.pending.is_some() {
-                t!("Reconnecting…")
+            } else if let Some(activity) = activity {
+                match activity {
+                    ConnectionActivity::Pending => t!("Pending"),
+                    ConnectionActivity::AuthenticationRequired => t!("Sign in again to go online."),
+                    ConnectionActivity::FailedStillOffline => t!("Couldn't connect to Steam. Still offline."),
+                }
             } else if matches!(f.app.state.link, client::Link::Reconnecting { .. }) {
                 t!("Reconnecting…")
-            } else if let Some((_, result)) = switch.online_failure.as_ref() {
+            } else if actual == Some(true) && let Some((_, result)) = switch.online_failure.as_ref() {
+                // These outcomes describe the request, not the network.
                 match result {
-                    GoOnlineResult::AuthenticationRequired => t!("Sign in again to go online."),
-                    GoOnlineResult::FailedStillOffline => t!("Couldn't connect to Steam. Still offline."),
                     GoOnlineResult::Replaced => t!("Request no longer current."),
-                    GoOnlineResult::Authenticated { .. } => t!("Unknown"),
+                    _ => t!("Unknown"),
                 }
             } else if switch.unconfirmed.is_some() {
                 t!("Unknown")
@@ -643,6 +702,67 @@ pub(super) mod steam_offline_switch {
                 let fresh = issue(&mut tx, &live, Link::Online, start + Duration::from_secs(2));
                 assert_ne!(old, fresh);
                 assert_eq!(tx.observe(Some(&live.login), Some(false), start + Duration::from_secs(3)), None);
+            }
+        }
+
+        #[test]
+        fn w43_switch_projection_requires_current_generation_and_observed_source_link() {
+            let now = Instant::now();
+            for (source, target) in [(Link::Offline, Link::Online), (Link::Online, Link::Offline)] {
+                let owner = state(7, source, 30);
+                let current = scope_at_generation(&owner, Surface::Internet, 2, 2, 4);
+                let next = scope_at_generation(&owner, Surface::Internet, 2, 2, 5);
+                let other = state(8, source, 30);
+                let other_owner = scope_at_generation(&other, Surface::Internet, 2, 2, 4);
+                let replaced = state(7, source, 30);
+                let unrelated_lifetime = scope_at_generation(&replaced, Surface::Internet, 2, 2, 4);
+                let mut new_transport = current.login.clone();
+                new_transport.transport += 1;
+                let mut tx = Transition::default();
+                issue(&mut tx, &current, source, now);
+
+                assert_eq!(tx.connection_activity(Some(&current.login), source, now), Some(ConnectionActivity::Pending));
+                for wrong in [None, Some(&other_owner.login), Some(&unrelated_lifetime.login), Some(&next.login), Some(&new_transport)] {
+                    assert_eq!(tx.connection_activity(wrong, source, now), None);
+                }
+                assert_eq!(tx.connection_activity(Some(&current.login), target, now), None);
+                assert_eq!(tx.connection_activity(Some(&current.login), Link::Reconnecting { attempt: 2, retry_in: 1 }, now), None);
+                assert_eq!(tx.connection_activity(Some(&current.login), source, now + REQUEST_TIMEOUT), None);
+                assert!(tx.pending.is_some(), "a passive read cannot settle, retry or discard an operation");
+            }
+        }
+
+        #[test]
+        fn w43_only_an_exact_current_go_online_reply_explains_the_failure() {
+            use ConnectionActivity as A;
+            let now = Instant::now();
+            let owner = state(7, Link::Offline, 30);
+            let current = scope_at_generation(&owner, Surface::Internet, 2, 2, 4);
+            let next = scope_at_generation(&owner, Surface::Internet, 2, 2, 5);
+            let mut tx = Transition::default();
+            let mut previous = 0;
+            for (result, wrong_ticket, expected) in [
+                (GoOnlineResult::FailedStillOffline, false, Some(A::FailedStillOffline)),
+                (GoOnlineResult::AuthenticationRequired, false, Some(A::AuthenticationRequired)),
+                (GoOnlineResult::FailedStillOffline, true, None),
+            ] {
+                let id = issue(&mut tx, &current, Link::Offline, now);
+                assert!(id > previous);
+                previous = id;
+                let live = Some(&current.login);
+                let p = tx.pending.as_mut().unwrap();
+                let mut ticket = p.request.online_ticket();
+                if wrong_ticket { ticket.operation -= 1; }
+                let (send, receive) = tokio::sync::oneshot::channel();
+                p.reply = Some(receive);
+                send.send(GoOnlineReceipt { ticket, result }).unwrap();
+
+                assert_eq!(tx.connection_activity(live, Link::Offline, now), Some(A::Pending));
+                assert_eq!(tx.observe(live, Some(true), now), None);
+                assert_eq!(tx.connection_activity(live, Link::Offline, now), expected);
+                assert_eq!(tx.connection_activity(live, Link::Online, now), None);
+                assert_eq!(tx.connection_activity(Some(&next.login), Link::Offline, now), None);
+                assert_eq!(tx.connection_activity(None, Link::Offline, now), None);
             }
         }
 
@@ -1377,6 +1497,7 @@ struct SectionState {
     scroll: Scroller,
     // Once the user scrolls away, don't pull this row back until focus moves.
     steam_manual_row: Option<Id>,
+    soundtrack_presented: QamPresentedGate<QamSoundtrackPaintKey>,
 }
 
 // The renderer and the focus reveal use exactly the same complete card.
@@ -1549,6 +1670,8 @@ impl SectionState {
 #[derive(Default)]
 struct PendingInput {
     dir: Option<Dir>,
+    dir_from_pad: bool,
+    fps_navigation_boundary: bool,
     press: bool,
     block_activate: bool,
     // Back retired the preset, but its input drain and paint still belong to it.
@@ -1568,6 +1691,8 @@ impl PendingInput {
     fn suppress_body_actions(&mut self) {
         self.press = false;
         self.dir = None;
+        self.dir_from_pad = false;
+        self.fps_navigation_boundary = true;
         self.stick = 0.0;
         // enter_decky_body is a focus-only handoff, not a queued confirm.
     }
@@ -1888,6 +2013,174 @@ struct QamInputScope {
     native_drawer: bool,
     steam_skin: bool,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct QamSoundtrackScope {
+    owner: SteamId,
+    login: u64,
+    visit: u64,
+    page: u64,
+    wake: u64,
+    viewport: egui::ViewportId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QamSoundtrackWitness {
+    app_id: AppId,
+    generation: u64,
+    paused: bool,
+    can_previous: bool,
+    can_next: bool,
+}
+
+impl QamSoundtrackWitness {
+    fn from_snapshot(state: &super::soundtrack::Snapshot) -> Self {
+        Self {
+            app_id: state.app_id,
+            generation: state.generation,
+            paused: state.paused,
+            can_previous: state.can_previous,
+            can_next: state.can_next,
+        }
+    }
+
+    fn controls(self) -> [(qam::activity::SoundtrackAction, bool); 3] {
+        qam::activity::soundtrack_controls(self.paused, self.can_previous, self.can_next)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct QamSoundtrackPaintKey {
+    scope: QamSoundtrackScope,
+    shown: QamSoundtrackWitness,
+    card: Rect,
+}
+
+fn qam_soundtrack_command(
+    shown: QamSoundtrackWitness,
+    current: QamSoundtrackWitness,
+    action: qam::activity::SoundtrackAction,
+) -> Option<super::soundtrack::Transport> {
+    use qam::activity::SoundtrackAction as A;
+    use super::soundtrack::Transport as Command;
+    if shown != current || !shown.controls().contains(&(action, true)) {
+        return None;
+    }
+    Some(match action {
+        A::Previous => Command::Previous,
+        A::Pause => Command::Pause,
+        A::Resume => Command::Resume,
+        A::Next => Command::Next,
+    })
+}
+
+fn draw_qam_soundtrack(
+    rows: &mut DrawerRows<'_>,
+    app: &crate::app::SteamApp,
+    gate: &mut QamPresentedGate<QamSoundtrackPaintKey>,
+    scope: Option<QamSoundtrackScope>,
+    admit_input: bool,
+    input_neutral: bool,
+) {
+    let ctx = rows.ui.ctx().clone();
+    let frame = ctx.cumulative_frame_nr();
+    let Some(scope) = scope else {
+        gate.observe(None, frame);
+        return;
+    };
+    // A visible Linux drawer must pick up asynchronous native responses even
+    // if the renderer has no other animation or user input.
+    if cfg!(target_os = "linux") {
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+    let Some(snapshot) = super::soundtrack::snapshot(app) else {
+        gate.observe(None, frame);
+        return;
+    };
+    let shown = QamSoundtrackWitness::from_snapshot(&snapshot);
+    let card = rows.next_rect(90.0);
+    let Some(layout) = qam::panel_paint::SoundtrackCardLayout::new(card, rows.s) else {
+        gate.observe(None, frame);
+        return;
+    };
+    let viewport = rows.clip.intersect(rows.ui.clip_rect());
+    let full = layout.controls.into_iter().all(|rect| viewport.contains_rect(rect));
+    let visible = admit_input && full && rows.active && rows.ui.is_enabled()
+        && rows.ui.is_visible() && !ctx.will_discard();
+    let key = QamSoundtrackPaintKey { scope, shown, card };
+    let armed = gate.observe(visible.then_some(key), frame);
+    let identity = Id::unique(("bp-qa", "soundtrack-live", scope, shown.app_id, shown.generation));
+    let (intent, pressed) = qam::activity::soundtrack_card(
+        rows, card, layout, &snapshot.title, identity, shown.controls(), armed,
+    );
+    if let Some(action) = intent {
+        gate.spend(frame);
+        // Never reinterpret a pending toggle or skip using the replacement
+        // track/session. The backend checks this generation again at dispatch.
+        if let Some(current) = super::soundtrack::snapshot(app)
+            && let Some(command) = qam_soundtrack_command(
+                shown, QamSoundtrackWitness::from_snapshot(&current), action,
+            )
+        {
+            let _accepted = super::soundtrack::transport(app, shown.generation, command);
+        }
+        ctx.request_repaint();
+        return;
+    }
+    let pointer_neutral = rows.ui.input(|i| {
+        !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
+    });
+    if gate.presented(frame, visible, pointer_neutral && input_neutral && !pressed) {
+        ctx.request_repaint();
+    }
+}
+
+#[test]
+fn w44_qam_soundtrack_never_retargets_stale_or_unavailable_actions() {
+    use qam::activity::SoundtrackAction as A;
+    use super::soundtrack::Transport as T;
+    let current = QamSoundtrackWitness {
+        app_id: 1, generation: 17, paused: false, can_previous: false, can_next: true,
+    };
+    assert!(matches!(qam_soundtrack_command(current, current, A::Pause), Some(T::Pause)));
+    assert!(matches!(qam_soundtrack_command(current, current, A::Next), Some(T::Next)));
+    assert!(qam_soundtrack_command(current, current, A::Previous).is_none());
+    assert!(qam_soundtrack_command(current, current, A::Resume).is_none());
+    let replacement = QamSoundtrackWitness { generation: 18, ..current };
+    assert!(qam_soundtrack_command(current, replacement, A::Pause).is_none());
+    let paused = QamSoundtrackWitness { paused: true, ..current };
+    assert!(qam_soundtrack_command(current, paused, A::Next).is_none());
+    assert!(matches!(qam_soundtrack_command(paused, paused, A::Resume), Some(T::Resume)));
+}
+
+#[test]
+fn w44_qam_soundtrack_requires_current_neutral_paint_and_retires_covered_input() {
+    let scope = QamSoundtrackScope {
+        owner: 9, login: 1, visit: 2, page: 3, wake: 4, viewport: egui::ViewportId::ROOT,
+    };
+    let shown = QamSoundtrackWitness {
+        app_id: 1, generation: 7, paused: false, can_previous: true, can_next: true,
+    };
+    let card = Rect::from_min_size(pos2(10.0, 20.0), vec2(260.0, 90.0));
+    let key = QamSoundtrackPaintKey { scope, shown, card };
+    let mut gate = QamPresentedGate::default();
+    assert!(!gate.observe(Some(key), 30));
+    assert!(!gate.presented(30, true, false));
+    assert!(!gate.observe(Some(key), 31));
+    assert!(gate.presented(31, true, true));
+    assert!(!gate.observe(Some(key), 31));
+    assert!(gate.observe(Some(key), 32));
+    gate.spend(32);
+    assert!(!gate.observe(Some(key), 32));
+    assert!(!gate.observe(None, 33)); // clipped, covered or no longer authorised
+    assert!(!gate.observe(Some(key), 34));
+    assert!(gate.presented(34, true, true));
+    let replaced = QamSoundtrackPaintKey {
+        scope: QamSoundtrackScope { login: 2, ..scope }, ..key
+    };
+    assert!(!gate.observe(Some(replaced), 35));
+}
+
 
 // A queued input must not authorize a replacement game, account, or cover.
 // The new owner must paint a separate neutral frame before accepting input.
@@ -3002,7 +3295,10 @@ impl QuickAccess {
             }
             return;
         }
-        for (p, _) in presses {
+        for (p, keyboard) in presses {
+            if matches!(p, Press::Move(Dir::Up | Dir::Down) | Press::Scroll(_)) {
+                self.pending.fps_navigation_boundary = true;
+            }
             // A previous edge in this same drain may have switched tabs.
             if self.shield_unaligned_tab_press(*p, now) {
                 if self.closing.is_some() { return; }
@@ -3053,6 +3349,7 @@ impl QuickAccess {
                 Press::Move(d) => {
                     self.block_navigation_activation();
                     self.pending.dir = Some(*d);
+                    self.pending.dir_from_pad = !*keyboard;
                 }
                 Press::B if !self.help_active && self.section == Section::System
                     && steam_offline_switch::cancel_surface(steam_offline_switch::Surface::QuickAccess) =>
@@ -4044,13 +4341,19 @@ fn show_with_geometry(
     launcher: Option<LauncherQamFrame>,
 ) -> Option<NativeQamPaint> {
     quick_settings::clear_painted_levels(ui.ctx());
-    let mut drawer = bp.quick_access.take()?;
+    let Some(mut drawer) = bp.quick_access.take() else {
+        input::paint_qam_fps_pad(ui.ctx(), None);
+        return None;
+    };
     // Focus::item otherwise emits a pointer-click cue before QAM applies DND.
     // Drawer actions own their cues and must use the current input stamp.
     let _owned_cue = nav_sound::mute_generic_focus_cues(ui.ctx());
     let now = f.now;
     let steam_skin = is_steam_skin(ui.ctx());
     drawer.steam_mode = steam_skin;
+    if !steam_skin || drawer.section != Section::Performance || drawer.help_active || drawer.closing.is_some() {
+        input::paint_qam_fps_pad(ui.ctx(), None);
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let hud_scope = (steam_skin && bp.active).then(|| ManagedHudSession::current(f.app, bp.playback)).flatten();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4750,8 +5053,11 @@ fn show_with_geometry(
                     let repeated_a = rows.ui.input(|i| i.raw.events.iter().any(|e| matches!(e,
                         egui::Event::Key { key: egui::Key::Enter | egui::Key::Space,
                             pressed: true, repeat: true, .. })));
-                    begin_qam_perf_edits(rows.ui.ctx(), owner, viewport,
-                        QamPerfEditInput::from_pending(&input, settled, prev_focus, repeated_a));
+                    let mut edit_input = QamPerfEditInput::from_pending(&input, settled, prev_focus, repeated_a);
+                    // The independent Odin drawer has a different context
+                    // and bridge queue; it cannot borrow the ROOT SDL proof.
+                    edit_input.track_pad = !drawer_surface;
+                    begin_qam_perf_edits(rows.ui.ctx(), owner, viewport, edit_input);
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let defer_color_note = early_profile;
@@ -4830,10 +5136,21 @@ fn show_with_geometry(
                 let browse_id = qa_id("browse-soundtracks");
                 let open = help_action(&mut rows, browse_id, browse, true, gap12).0;
                 if open && bp.browse_soundtracks_from_qam(f.now) {
+                    section.soundtrack_presented = QamPresentedGate::default();
                     play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
                     true
                 } else {
                     if open { rows.ui.ctx().request_repaint(); }
+                    let scope = (steam_skin && modal_clear && bp.active && !close
+                        && logged_in && login != 0 && !f.app.demo && !f.app.exiting)
+                        .then(|| QamSoundtrackScope {
+                            owner: f.app.state.steam_id, login, visit: drawer.visit,
+                            page: bp.page_focus_epoch, wake: wake_epoch, viewport: rows.ui.ctx().viewport_id(),
+                        });
+                    let admit = !open && !animating && !body_input_blocked
+                        && !input.block_activate && native_qam_uncovered(bp, rows.ui.ctx());
+                    draw_qam_soundtrack(&mut rows, f.app, &mut section.soundtrack_presented, scope,
+                        admit, !input.press && input.dir.is_none() && input.stick == 0.0);
                     false
                 }
             }
@@ -6040,12 +6357,15 @@ impl Step {
 
 // Kept local to Steam QAM Performance: Focus still handles ordinary
 // navigation, including selection/reveal of rows outside the body clip.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct QamPerfEditInput {
     eligible: bool,
     focus: Option<Id>,
     a: bool,
     touch: bool,
+    track_pad: bool,
+    pad_dir: Option<Dir>,
+    pad_boundary: bool,
 }
 
 impl QamPerfEditInput {
@@ -6058,6 +6378,9 @@ impl QamPerfEditInput {
             focus,
             a: input.press && !input.block_activate && input.dir.is_none() && !repeated_a,
             touch: !input.block_activate,
+            track_pad: false,
+            pad_dir: input.dir.filter(|d| input.dir_from_pad && matches!(d, Dir::Left | Dir::Right)),
+            pad_boundary: input.fps_navigation_boundary,
         }
     }
 }
@@ -6091,6 +6414,8 @@ struct QamPerfEditFrame {
     rows: Vec<(Id, Rect)>,
     fps: Option<QamPerfFpsPaint>,
     fps_keys_owned: bool,
+    fps_pad_scope: Option<Id>,
+    fps_pad_hold: Option<QamFpsPadHold>,
     color_revision: Option<u64>,
 }
 
@@ -6113,7 +6438,8 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
         gate.reveal = None;
         gate.current = Some(QamPerfEditFrame {
             number, owner, profile: None, viewport, input, rows: Vec::new(),
-            fps: None, fps_keys_owned: false, color_revision: None,
+            fps: None, fps_keys_owned: false, fps_pad_scope: None, fps_pad_hold: None,
+            color_revision: None,
         });
     });
 }
@@ -6134,6 +6460,8 @@ fn qam_perf_edit_profile(
                 frame.rows.clear();
                 frame.fps = None;
                 frame.fps_keys_owned = false;
+                frame.fps_pad_scope = None;
+                frame.fps_pad_hold = None;
                 frame.profile = profile;
             }
         }
@@ -6142,11 +6470,15 @@ fn qam_perf_edit_profile(
 
 fn end_qam_perf_edits(ctx: &egui::Context) -> Option<(Id, Rect)> {
     let discard = ctx.will_discard();
-    ctx.data_mut(|data| {
+    let (reveal, target, track_pad) = ctx.data_mut(|data| {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        let track_pad = gate.current.as_ref().is_some_and(|frame| frame.input.track_pad);
         gate.previous = gate.current.take().filter(|_| !discard);
-        gate.reveal.take().filter(|_| !discard)
-    })
+        let target = gate.previous.as_ref().and_then(|frame| Some((frame.fps_pad_scope?, frame.number)));
+        (gate.reveal.take().filter(|_| !discard), target, track_pad)
+    });
+    if track_pad { input::paint_qam_fps_pad(ctx, target); }
+    reveal
 }
 
 fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hit: &Hit) -> Option<i32> {
@@ -6213,6 +6545,16 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
     }))
 }
 
+fn qam_fps_pad_scope(frame: &QamPerfEditFrame, paint: QamPerfFpsPaint, viewport: egui::ViewportId) -> Id {
+    let rect = |r: Rect| [r.left().to_bits(), r.top().to_bits(), r.right().to_bits(), r.bottom().to_bits()];
+    frame.owner.with(("physical-fps", viewport, frame.profile, paint.item))
+        .with((rect(frame.viewport), rect(paint.bar), rect(paint.visible)))
+}
+
+fn qam_fps_pad_accept(tick: Option<QamFpsPadTick>, held: Option<QamFpsPadHold>) -> Option<QamFpsPadHold> {
+    tick.filter(|tick| tick.fresh || Some(tick.hold) == held).map(|tick| tick.hold)
+}
+
 // Bind the paired FPS rail to the same settled QAM frame as the regular
 // settings. Unlike a toggle, the editing surface is the visible rail band:
 // a candidate is accepted only when its *quantized* painted center is visible.
@@ -6243,7 +6585,8 @@ fn qam_perf_fps_edit<T>(
         }
         (i.pointer.primary_down(), i.pointer.primary_released(), release, held, fresh, repeated)
     });
-    let (number, eligible, stable, touch, delta) = ctx.data_mut(|data| {
+    let viewport = ctx.viewport_id();
+    let (number, eligible, stable, touch, delta, physical) = ctx.data_mut(|data| {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         let frame = gate.current.as_mut()?;
         paint.visible = paint.visible.intersect(frame.viewport);
@@ -6258,19 +6601,36 @@ fn qam_perf_fps_edit<T>(
         let stable = before.is_some();
         let focus_matches = focused && frame.input.focus == Some(paint.item);
         let delta = if focus_matches && !frame.input.a { step.for_item(paint.item, false) } else { 0 };
-        // Keep ordinary same-owner D-pad navigation/repeats. A raw keyboard
-        // repeat alone may not arm a new scope or a newly focused rail.
+        // Keyboard editing keeps its own existing raw-key lease. A pad
+        // step uses only a real SDL receipt, not a keyboard's held level.
         let owns_keys = before.is_some_and(|before| before.fps_keys_owned);
         let step_allowed = stable && !pointer_down && !pointer_up
             && (!repeated_key || fresh_key || owns_keys);
         frame.fps = eligible.then_some(paint);
         frame.fps_keys_owned = stable && focus_matches && horizontal_held
             && (owns_keys || (fresh_key && delta != 0 && step_allowed));
+        let ready_pad = frame.input.track_pad && eligible && focus_matches && !frame.input.pad_boundary
+            && !frame.input.a && !pointer_down && !pointer_up;
+        frame.fps_pad_scope = ready_pad.then(|| qam_fps_pad_scope(frame, paint, viewport));
+        let previous_pad = before.filter(|before| before.fps_pad_scope == frame.fps_pad_scope);
+        frame.fps_pad_hold = previous_pad.and_then(|before| before.fps_pad_hold).filter(|_| ready_pad);
+        let physical = frame.input.track_pad && frame.input.pad_dir.is_some() && delta != 0;
+        let physical = physical.then(|| {
+            frame.fps_pad_scope.zip(previous_pad).and_then(|(owner, before)| {
+                let dir = frame.input.pad_dir?;
+                (delta.signum() == if dir == Dir::Left { -1 } else { 1 })
+                    .then_some((owner, before.number, dir, frame.fps_pad_hold))
+            })
+        });
         let touch = frame.input.touch && !frame.input.a && delta == 0
             && before.and_then(|before| before.fps).is_some_and(|old| old.selected == paint.selected);
-        Some((frame.number, eligible, stable, touch, if step_allowed { delta } else { 0 }))
+        Some((frame.number, eligible, stable, touch, if step_allowed { delta } else { 0 }, physical))
     })?;
 
+    let pad_hold = physical.flatten().and_then(|(owner, before, dir, held)| {
+        qam_fps_pad_accept(input::take_qam_fps_pad(ctx, owner, before, dir), held)
+    });
+    let delta = if physical.is_some() && pad_hold.is_none() { 0 } else { delta };
     let grab = paint.bar.expand2(vec2(12.0 * rows.s, 15.0 * rows.s)).intersect(paint.visible);
     let over_rail = grab.is_positive() && rows.ui.rect_contains_pointer(grab);
     if eligible && !stable && (focused || over_rail) {
@@ -6297,6 +6657,9 @@ fn qam_perf_fps_edit<T>(
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         if gate.used_frame == Some(number) { return None; }
         gate.used_frame = Some(number);
+        if let Some(hold) = pad_hold && let Some(frame) = &mut gate.current {
+            frame.fps_pad_hold = Some(hold);
+        }
         Some((next, from_pointer))
     })
 }
@@ -7061,7 +7424,7 @@ fn w40_qam_color_rail_requires_current_press_and_unchanged_readback_revision() {
         let mut result = None;
         let mut out = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
             begin_qam_perf_edits(ui.ctx(), Id::new("w40-color-rail-owner"), bounds,
-                QamPerfEditInput { eligible: true, focus: Some(item), a: false, touch: true });
+                QamPerfEditInput { eligible: true, focus: Some(item), a: false, touch: true, ..Default::default() });
             ui.ctx().data_mut(|data| {
                 data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key())
                     .current.as_mut().unwrap().color_revision = Some(revision);

@@ -130,6 +130,42 @@ impl MembershipTarget {
     }
 }
 
+// A destructive confirmation owns the exact collection snapshot which opened
+// it, not merely a numeric key that could be encountered in another visit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeletionTarget {
+    visit: MembershipVisit,
+    key: u64,
+    generation: u64,
+    name: String,
+    members: BTreeSet<Member>,
+}
+
+impl DeletionTarget {
+    fn capture(visit: MembershipVisit, key: u64, shelf: &Shelf) -> Option<Self> {
+        if visit.login == 0 || visit.app == 0 { return None; }
+        shelf.rename_target(visit.owner, key).ok()?;
+        let (_, group) = shelf.groups().iter().enumerate().find(|(i, _)| shelf.id(*i) == key)?;
+        Some(Self {
+            visit, key, generation: shelf.generation(), name: group.name.clone(),
+            members: shelf.members(key).ok()?,
+        })
+    }
+
+    fn confirmed_edit(&self, visit: MembershipVisit, shelf: &Shelf) -> Option<Edit<'static>> {
+        (Self::capture(visit, self.key, shelf).as_ref() == Some(self))
+            .then_some(Edit::Delete(self.key))
+    }
+
+    fn confirm_id(&self, base: Id) -> Id {
+        // egui's pointer capture and the controller focus share this identity.
+        // Include the actual snapshot/visit so a late release cannot confirm
+        // even if the same numeric group key occupies the same rectangle.
+        base.with((self.visit.owner, self.visit.login, self.visit.app, self.visit.visit,
+            self.key, self.generation, &self.name, &self.members))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct MembershipCard {
     target: MembershipTarget,
@@ -225,6 +261,7 @@ pub(super) struct Local {
     create_editor: Option<AccountCreateEditor>,
     rule_editor: Option<RuleEditor>,
     rename_editor: Option<RenameEditor>,
+    delete_target: Option<DeletionTarget>,
     pub(super) draft: String,
 }
 
@@ -234,6 +271,7 @@ impl Local {
         self.create_editor = None;
         self.rule_editor = None;
         self.rename_editor = None;
+        self.delete_target = None;
         self.membership_input.painted.clear();
         self.preview_input = PreviewInput::default();
         // Only the page transition retiring a real visit gets a one-shot
@@ -298,6 +336,24 @@ impl Local {
         self.mode = Mode::Rename(key);
         self.draft = name.to_owned();
         true
+    }
+
+    fn begin_delete(&mut self, visit: MembershipVisit, key: u64) -> bool {
+        if self.owner != visit.owner || self.edit_visit != Some(visit) { return false; }
+        let Some(target) = self.shelf.as_ref().and_then(|shelf| DeletionTarget::capture(visit, key, shelf)) else {
+            return false;
+        };
+        self.delete_target = Some(target);
+        self.mode = Mode::Delete(key);
+        true
+    }
+
+    fn deletion_edit(&self, visit: MembershipVisit, key: u64) -> Option<Edit<'static>> {
+        if self.owner != visit.owner || self.edit_visit != Some(visit) || self.mode != Mode::Delete(key) {
+            return None;
+        }
+        let target = self.delete_target.as_ref().filter(|target| target.key == key)?;
+        target.confirmed_edit(visit, self.shelf.as_ref()?)
     }
 
     fn rename_pending(&self) -> bool {
@@ -1179,15 +1235,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         return 0.0;
     }
     let item = |code: u8, key: u64| Id::unique(("local-membership", owner, app, code, key));
-    if !steam_skin && preview_ui_active(ui) && let Some(target) = bp.local_groups.reveal_group.take() {
-        // Legacy layout keeps the standard page focus recovery.
-        bp.focus.pause_frame();
-        bp.focus.current = None;
-        bp.focus.by_pointer = false;
-        bp.preferred = Some(match target {
-            GroupReturn::Group(key) => item(4, key),
-            GroupReturn::Create => item(1, 0),
-        });
+    if !steam_skin && preview_ui_active(ui) {
+        // Same durable-key fallback as the Steam grid, including the last
+        // group deleted while the previous editor was open.
+        let keys: Vec<_> = bp.local_groups.shelf.as_ref().map(|shelf|
+            (0..shelf.groups().len()).map(|i| shelf.id(i)).collect()).unwrap_or_default();
+        if let Some(target) = bp.local_groups.take_group_return(true, keys) {
+            bp.focus.pause_frame();
+            bp.focus.current = None;
+            bp.focus.by_pointer = false;
+            bp.preferred = Some(target.map_or_else(|| item(1, 0), |key| item(4, key)));
+        }
     }
 
     let game = collection_titles(f.app)(app).to_string();
@@ -1285,7 +1343,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 (
                     bp.local_groups.shelf.as_ref().expect("checked").id(i),
                     g.name.clone(),
-                    g.games.len(),
+                    bp.local_groups.shelf.as_ref().expect("checked").member_count(bp.local_groups.shelf.as_ref().expect("checked").id(i)).unwrap_or(g.games.len()),
                     g.games.contains(&app),
                     collage,
                 )
@@ -1590,8 +1648,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                             bp.osk.reset_focus();
                             ui.ctx().request_repaint();
                         }
-                        Some(6) => {
-                            bp.local_groups.mode = Mode::Delete(key);
+                        Some(6) if first_draw && !back_key && !repeated_confirm
+                            && membership_surface(bp, ui, f, visit)
+                            && bp.local_groups.begin_delete(visit, key) => {
                             bp.focus.current = Some(item(0, 0));
                             bp.focus.by_pointer = false;
                             ui.ctx().request_repaint();
@@ -1605,17 +1664,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     ui.ctx().request_repaint();
                 }
             } else {
-                bp.local_groups.mode = Mode::Browse;
+                bp.local_groups.cancel();
+                bp.focus.pause_frame();
+                bp.focus.suppress_drawer_pointer();
+                ui.ctx().request_repaint();
             }
         } else if let Mode::Delete(key) = mode {
             // Centered D01 delete confirmation modal (Cancel strictly first & default-focused).
-            let target_label = groups.iter().find(|g| g.0 == key).map(|(_, n, c, _, _)| collection_label(n, *c));
+            let target_label = bp.local_groups.delete_target.as_ref().filter(|target| target.key == key && target.visit == visit)
+                .map(|target| collection_label(&target.name, target.members.len()));
             let card_w = super::steam_ui::modals::confirm_card_width(f.view, vs);
             let card_h = (240.0 * vs).min(f.view.height());
             let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
             let screen = ui.max_rect();
-            let target_exists = groups.iter().any(|g| g.0 == key);
-            let identity = collection_d01_identity(Id::new((owner,app,bp.page_focus_epoch,key,target_exists,bp.local_groups.revision,"collection-delete")), card, screen, ui.clip_rect(), vs);
+            let target_exists = bp.local_groups.deletion_edit(visit, key).is_some();
+            let ticket_generation = bp.local_groups.delete_target.as_ref().map(|target| target.generation);
+            let identity = collection_d01_identity(Id::new((owner,visit.login,app,bp.page_focus_epoch,key,target_exists,ticket_generation,bp.local_groups.revision,"collection-delete")), card, screen, ui.clip_rect(), vs);
             let active = ui.is_enabled() && !bp.library_search_open;
             let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,active,identity,true,1.0);
             let ready = entrance.confirmation_allowed();
@@ -1633,7 +1697,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             super::paint::wrapped(
                 ui.painter(),
                 pos2(left_in, cy),
-                t!("Delete collection only? Games will be kept."),
+                if target_exists { t!("Delete collection only? Games will be kept.") } else { message(Error::Stale) },
                 ui::widgets::font(16.0 * vs),
                 SpPalette::FIELD_LABEL,
                 inner_w,
@@ -1643,17 +1707,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let clip = card.intersect(ui.clip_rect());
             bp.preferred = Some(item(0, 0));
             let cancel_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(0, 0), cancel_r, clip, Some(icons::CARET_LEFT), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, vs);
-            let canceled = (cancel_hit.activated || chrome.dismissed_outside) && !bp.library_search_open;
+            let canceled = (cancel_hit.activated || chrome.dismissed_outside || back_key) && !bp.library_search_open;
             // Run the real hit even when no affirmative action is available.
-            let confirm_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(9, key), confirm_r, clip, Some(icons::X), t!("Confirm"), zoo::ZooButtonState::Idle, true, target_exists, vs);
+            let confirm_id = bp.local_groups.delete_target.as_ref().filter(|target| target.key == key)
+                .map_or_else(|| item(9, key), |target| target.confirm_id(item(9, key)));
+            let confirm_hit = zoo::zoo_focus_button(ui, &mut bp.focus, confirm_id, confirm_r, clip, Some(icons::X), t!("Confirm"), zoo::ZooButtonState::Idle, true, target_exists, vs);
             drain_blocked_d01(&mut bp.focus, ready);
             if canceled {
                 bp.local_groups.cancel();
                 ui.ctx().request_repaint();
-            } else if target_exists && !bp.library_search_open
+            } else if target_exists && first_draw && !repeated_confirm && !bp.library_search_open
+                && membership_surface(bp, ui, f, visit)
                 && collection_d01_positive(ui, ready, confirm_hit.activated, card, confirm_r, clip.intersect(screen))
             {
-                edit = Some(Edit::Delete(key));
+                edit = bp.local_groups.deletion_edit(visit, key);
             }
         } else if matches!(mode, Mode::Rename(_) | Mode::Rules(_)) || !draft.is_empty() || bp.library_search_open {
             let rule_mode = matches!(mode, Mode::Rules(_));
@@ -1895,6 +1962,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     }
     let mut row = |bp: &mut BigPicture, code: u8, key: u64, icon: &str, label: &str, hint: &str| {
         let id = item(code, key);
+        let id = if code == 9 {
+            bp.local_groups.delete_target.as_ref().filter(|target| target.key == key)
+                .map_or(id, |target| target.confirm_id(id))
+        } else { id };
         let row_h = (72.0 * s).max(44.0);
         let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(f.view.width() - 2.0 * f.pad, row_h));
         y += row_h + (10.0 * s).max(6.0);
@@ -1932,10 +2003,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     let mut edit = None;
     if let Mode::Delete(key) = mode {
         // The activating control has a different identity. Cancel is always first.
-        if groups.iter().any(|g| g.0 == key) {
-            if row(bp, 9, key, icons::X, t!("Delete collection only? Games will be kept."), t!("Confirm")) {
-                edit = Some(Edit::Delete(key));
-            }
+        if bp.local_groups.deletion_edit(visit, key).is_some()
+            && row(bp, 9, key, icons::X, t!("Delete collection only? Games will be kept."), t!("Confirm"))
+            && membership_surface(bp, ui, f, visit)
+        {
+            edit = bp.local_groups.deletion_edit(visit, key);
         }
     } else {
         let rename_pending = bp.local_groups.rename_pending();
@@ -1988,8 +2060,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     bp.osk.reset_focus();
                     ui.ctx().request_repaint();
                 }
-                if row(bp, 6, key, icons::X, t!("Delete local collection"), &name) {
-                    bp.local_groups.mode = Mode::Delete(key);
+                if row(bp, 6, key, icons::X, t!("Delete local collection"), &name)
+                    && membership_surface(bp, ui, f, visit)
+                    && bp.local_groups.begin_delete(visit, key)
+                {
                     bp.focus.current = Some(item(0, 0));
                     bp.focus.by_pointer = false;
                     ui.ctx().request_repaint();
@@ -3674,6 +3748,54 @@ mod tests {
         assert!(member_card(2).target.confirmed_edit(one.visit, &shelf).is_none());
     }
 
+
+    #[test]
+    fn w47_delete_confirmation_keeps_the_exact_seen_collection_and_visit() {
+        let shelf: Shelf = serde_json::from_str(
+            r#"{"owner":41,"generation":4,"ids":[1,2],"groups":[{"name":"Same name","games":[7]},{"name":"Same name","games":[9]}]}"#,
+        ).unwrap();
+        let visit = member_card(1).target.visit;
+        let mut local = Local { owner: visit.owner, edit_visit: Some(visit), shelf: Some(shelf.clone()), ..Default::default() };
+        assert!(local.begin_delete(visit, 1));
+        assert!(matches!(local.deletion_edit(visit, 1), Some(Edit::Delete(1))));
+        let id = Id::new("same confirmation rectangle");
+        let original_contact = local.delete_target.as_ref().unwrap().confirm_id(id);
+        assert!(local.deletion_edit(visit, 2).is_none());
+        for changed in [
+            MembershipVisit { login: visit.login + 1, ..visit },
+            MembershipVisit { owner: visit.owner + 1, ..visit },
+            MembershipVisit { app: visit.app + 1, ..visit },
+            MembershipVisit { visit: visit.visit + 1, ..visit },
+        ] {
+            assert!(local.deletion_edit(changed, 1).is_none());
+        }
+        // Another projection can carry the same durable ID and generation,
+        // but different content must never inherit an earlier modal.
+        let changed: Shelf = serde_json::from_str(
+            r#"{"owner":41,"generation":4,"ids":[1,2],"groups":[{"name":"Same name","games":[8]},{"name":"Same name","games":[9]}]}"#,
+        ).unwrap();
+        assert_ne!(original_contact, DeletionTarget::capture(visit, 1, &changed).unwrap().confirm_id(id));
+        local.shelf = Some(changed);
+        assert!(local.deletion_edit(visit, 1).is_none());
+        let renamed: Shelf = serde_json::from_str(
+            r#"{"owner":41,"generation":4,"ids":[1,2],"groups":[{"name":"Renamed","games":[7]},{"name":"Same name","games":[9]}]}"#,
+        ).unwrap();
+        local.shelf = Some(renamed);
+        assert!(local.deletion_edit(visit, 1).is_none());
+        let newer: Shelf = serde_json::from_str(
+            r#"{"owner":41,"generation":5,"ids":[1,2],"groups":[{"name":"Same name","games":[7]},{"name":"Same name","games":[9]}]}"#,
+        ).unwrap();
+        assert_ne!(original_contact, DeletionTarget::capture(visit, 1, &newer).unwrap().confirm_id(id));
+        local.shelf = Some(newer);
+        assert!(local.deletion_edit(visit, 1).is_none());
+        assert!(local.cancel());
+        local.shelf = Some(shelf);
+        assert!(local.deletion_edit(visit, 1).is_none());
+        assert!(local.begin_delete(visit, 2));
+        assert!(matches!(local.deletion_edit(visit, 2), Some(Edit::Delete(2))));
+        assert_ne!(original_contact, local.delete_target.as_ref().unwrap().confirm_id(id));
+        assert!(local.deletion_edit(visit, 1).is_none());
+    }
 
     #[test]
     fn wave32_logout_clears_private_rows_and_retains_public_groups() {
