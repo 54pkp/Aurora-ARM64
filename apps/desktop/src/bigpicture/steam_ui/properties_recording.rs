@@ -1,6 +1,7 @@
 {
             use super::super::settings::recording_property_input::{
                 RecordingPropertyInput, RecordingPropertyRow as Row, RecordingPropertyRows as Rows,
+                recording_property_presentation_scope, recording_property_stack,
             };
             use super::super::settings::property_input::{
                 PropertyCommit, commit_property_value, recording_preference_readout,
@@ -32,7 +33,12 @@
             let identity_key = key.with("login-global-policy");
             let owner = super::super::signed_recording_owner(f.app);
             let live_scope = live_properties_dropdown_scope(bp, ui, id, owner, has_inline_confirm);
-            let preference_scope = property_preference_key(bp,ui,id,owner,&f.app.state,has_inline_confirm);
+            let ui_locale = i18n::language().code();
+            let presentation_scope = |scope, locale| {
+                recording_property_presentation_scope(scope, locale, &snap.language)
+            };
+            let preference_scope = property_preference_key(bp,ui,id,owner,&f.app.state,has_inline_confirm)
+                .map(|scope| presentation_scope(scope, ui_locale));
             let mode_code = |mode| match mode { RecordingMode::Off => 0u8, RecordingMode::Manual => 1, RecordingMode::Background => 2 };
             let policy_index = preference.selected;
             let identity = preference_scope.zip(policy_index).map(|(scope,index)| scope.with((mode_code(global_mode),index)));
@@ -50,7 +56,8 @@
                 scope.owner == sheet.owner && scope.app == sheet.app_id && scope.visit == sheet.visit)
                 && frame.checked_sub(sheet.frame).is_some_and(|age| age <= 1) && policy == Ok(sheet.initial)
                 && policy_ready && identity == previous_identity);
-            if current.is_some() && dropdown.is_none() {
+            let picker_retired = current.is_some() && dropdown.is_none();
+            if picker_retired {
                 ui.ctx().data_mut(|d| {
                     d.remove::<RecordingPolicyDropdown>(key);
                     d.remove::<PropertiesDropdownInput>(input_key);
@@ -83,7 +90,8 @@
                         // picker paints. Recheck before the real owner CAS.
                         let global_now=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner()).config().mode;
                         let owner_now=super::super::signed_recording_owner(f.app);
-                        let scope_now=property_preference_key(bp,ui,id,owner_now,&f.app.state,has_inline_confirm);
+                        let scope_now=property_preference_key(bp,ui,id,owner_now,&f.app.state,has_inline_confirm)
+                            .map(|scope| presentation_scope(scope, i18n::language().code()));
                         let current = (global_now == global_mode && global_now != RecordingMode::Off
                             && scope_now.is_some() && scope_now == preference_scope
                             && owner_now == Some(sheet.owner))
@@ -151,7 +159,7 @@
                 scope.with((launch, state_app, idle, unavailable, saving, ctl.manual_ticket,
                     review_eligible, ctl.reviewing, ctl.awaiting_return, ctl.review_elsewhere, ctl.can_revoke))
             });
-            let clean_input = !focus_rebased && !retired_dropdown && !controller_handoff
+            let clean_input = !focus_rebased && !retired_dropdown && !picker_retired && !controller_handoff
                 && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y;
             let view_clear = property_view_clear(bp, ui, id, has_inline_confirm);
             let fallback = if policy_ready { policy_id } else { settings_id };
@@ -175,6 +183,7 @@
             let settings_scope = (view_clear && clean_input).then(|| Id::new((
                 id, f.app.state.launch_epoch, bp.page_since.to_bits(), bp.page_focus_epoch,
                 ui.ctx().viewport_id(), identity, mode_code(global_mode), runtime_scope,
+                ui_locale, snap.language.as_str(),
             )));
             let reason = if global_mode == RecordingMode::Off { t!("Enable recording in Settings first") }
                 else if policy.is_err() { t!("Capture settings unavailable") }
@@ -283,51 +292,98 @@
             let policy_value = if global_mode == RecordingMode::Off { t!("Disabled") } else {
                 policy_index.map(|idx| options[idx]).unwrap_or(t!("Unavailable"))
             };
-            let row = Rect::from_min_size(pos2(left, y), vec2(width, if odin_body { card_detail_h } else { row_h }));
-            y = row.bottom() + if odin_body { card_gap } else { 0.0 };
-            // Reuse the picker identity, and reject old edges from focus changes or another widget.
+            // Keep the normal right-hand well, but measure narrow/large-text
+            // rows before placing controls. The well owns the stacked hit.
             let policy_input_scope = identity.filter(|_| policy_ready && clean_input)
                 .map(|scope| scope.with(runtime_scope));
-            let policy_act = if !policy_ready {
-                // A disabled/removed row cannot retain an earlier press.
-                ui.ctx().data_mut(|d| d.remove::<CompleteRowInput>(policy_id.with("complete-row-input")));
-                // Preserve the actual disabled dropdown well when global Off
-                // (official reference node 55), with a noninteractive cause.
-                if odin_body && row.intersects(clip) {
-                    let painter = ui.painter().with_clip_rect(row.intersect(clip));
-                    let radius = primitives::corner_radius(2.0 * s);
-                    painter.rect_filled(row, radius, SpPalette::GREYNEUTRAL_6);
-                    let pad = (12.0 * s).min(row.width() * 0.08);
-                    let well_w = (250.0 * s).min((row.width() - pad * 2.0) * 0.5).max(1.0);
-                    let well = Rect::from_center_size(pos2(row.right() - pad - well_w * 0.5, row.center().y),
-                        vec2(well_w, (40.0 * s).min(row.height())));
-                    let ink = SpPalette::GREYNEUTRAL_10;
-                    painter.rect_filled(well, radius, Color32::from_rgb(19, 20, 24));
-                    let text_w = (well.left() - row.left() - pad * 2.0).max(1.0);
-                    paint::line(&painter, pos2(row.left() + pad, row.center().y - 10.0 * s), Align2::LEFT_CENTER,
-                        title, w::font(SpTypography::FIELD_LABEL * s), ink, text_w);
-                    paint::line(&painter, pos2(row.left() + pad, row.center().y + 12.0 * s), Align2::LEFT_CENTER,
-                        if global_mode == RecordingMode::Off { t!("Aurora will not record your display.") } else { t!("Unavailable") },
-                        w::font(SpTypography::FIELD_DESC * s), ink, text_w);
-                    paint::line(&painter, pos2(well.left() + pad, well.center().y), Align2::LEFT_CENTER,
-                        policy_value, w::font(SpTypography::FIELD_LABEL * s), ink, (well_w - 3.0 * pad).max(1.0));
-                    let tip = pos2(well.right() - pad, well.center().y);
-                    let size = (5.0 * s).min(well.width() * 0.08);
-                    painter.add(egui::Shape::convex_polygon(vec![
-                        tip + vec2(-size, -size * 0.45), tip + vec2(size, -size * 0.45), tip + vec2(0.0, size * 0.55)
-                    ], ink, Stroke::NONE));
-                } else {
-                    paint_locked_property(ui, &mut bp.focus, policy_id, row, clip, title, policy_value, odin_body, s);
-                }
-                false
-            } else if odin_body {
-                guarded_complete_property_row(ui,&mut bp.focus,policy_id,row,clip,policy_input_scope,|ui,focus|
-                    paint_properties_card_dropdown(ui,focus,policy_id,row,clip,title,
-                        Some(policy_cue),policy_value,s))
+            let policy_act = if odin_body {
+                let p = ui.painter();
+                let pad = (12.0 * s).min(width * 0.08);
+                let inner = (width - 2.0 * pad).max(1.0);
+                let title_font = w::font(SpTypography::FIELD_LABEL * s);
+                let cue_font = w::font(SpTypography::FIELD_DESC * s);
+                let cue = if policy_ready { policy_cue } else if global_mode == RecordingMode::Off {
+                    t!("Aurora will not record your display.")
+                } else { t!("Unavailable") };
+                let value_w = paint::text_width(p, policy_value, title_font.clone());
+                let well_w = (if policy_ready { (value_w + 48.0 * s).clamp(250.0 * s, 290.0 * s) }
+                    else { 250.0 * s }).min(inner * 0.5);
+                let inline_left = (inner - well_w - 12.0 * s).max(1.0);
+                let stacked = recording_property_stack(
+                    paint::text_width(p, title, title_font.clone()),
+                    paint::text_width(p, cue, cue_font.clone()),
+                    value_w + 36.0 * s, inline_left, well_w,
+                );
+                let well_w = if stacked { inner } else { well_w };
+                let text_w = if stacked { inner } else { inline_left };
+                let face_pad = (12.0 * s).min(well_w * 0.12);
+                let arrow_lane = (24.0 * s).min(well_w * 0.23);
+                let label = recording_wrapped_galley(p, title, title_font.clone(), text_w);
+                let sub = recording_wrapped_galley(p, cue, cue_font, text_w);
+                let value = recording_wrapped_galley(p, policy_value, title_font,
+                    (well_w - face_pad - arrow_lane).max(1.0));
+                let line_gap = 4.0 * s;
+                let text_h = label.size().y + line_gap + sub.size().y;
+                let well_h = (40.0 * s).max(value.size().y + 12.0 * s);
+                let content_h = if stacked { text_h + 8.0 * s + well_h } else { text_h.max(well_h) };
+                let row = Rect::from_min_size(pos2(left,y),
+                    vec2(width, card_detail_h.max(content_h + 20.0 * s)));
+                let text_top = if stacked { row.top() + 10.0 * s } else { row.center().y - text_h * 0.5 };
+                let well_top = if stacked { text_top + text_h + 8.0 * s } else { row.center().y - well_h * 0.5 };
+                let well = Rect::from_min_size(pos2(row.right() - pad - well_w, well_top),
+                    vec2(well_w, well_h));
+                let hit_rect = if stacked { well } else { row };
+                y = row.bottom() + card_gap;
+                let draw = |ui: &mut Ui, focus: &mut Focus| {
+                    let hit = policy_ready.then(|| focus.item(ui, policy_id, hit_rect, clip, Place::Page));
+                    let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+                    if let Some(hit) = &hit {
+                        record_qa_focus_label(policy_id, hit_rect, clip, focused, title);
+                        if focused { focus.hide_ring(); }
+                        if let Some(response) = hit.response.clone() {
+                            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        }
+                    }
+                    let visible = row.intersect(clip).intersect(ui.clip_rect());
+                    if visible.is_positive() {
+                        let p = ui.painter().with_clip_rect(visible);
+                        let radius = primitives::corner_radius(2.0 * s);
+                        p.rect_filled(row, radius, if focused { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 });
+                        let text = if !policy_ready { SpPalette::GREYNEUTRAL_10 } else if focused {
+                            SpPalette::HIGH_EMPHASIS
+                        } else { SpPalette::FIELD_LABEL };
+                        let description = if !policy_ready { text } else { SpPalette::GREYNEUTRAL_12 };
+                        let (fill, ink) = if !policy_ready { (Color32::from_rgb(19, 20, 24), text) }
+                            else if focused { (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK) }
+                            else { (Color32::from_rgb(0x44, 0x46, 0x4d), SpPalette::FIELD_LABEL) };
+                        p.rect_filled(well, radius, fill);
+                        paint::line_galley(&p, pos2(left+pad,text_top), Align2::LEFT_TOP,
+                            title, label.clone(), text);
+                        paint::line_galley(&p, pos2(left+pad,text_top+label.size().y+line_gap),
+                            Align2::LEFT_TOP, cue, sub, description);
+                        paint::line_galley(&p, pos2(well.left()+face_pad,well.center().y),
+                            Align2::LEFT_CENTER, policy_value, value, ink);
+                        let tip = pos2(well.right() - arrow_lane * 0.5, well.center().y);
+                        let size = (5.0 * s).min(well.width() * 0.08);
+                        p.add(egui::Shape::convex_polygon(vec![
+                            tip + vec2(-size, -size * 0.45), tip + vec2(size, -size * 0.45), tip + vec2(0.0, size * 0.55)
+                        ], ink, Stroke::NONE));
+                    }
+                    hit.is_some_and(|hit| hit.activated)
+                };
+                guarded_complete_property_row(ui,&mut bp.focus,policy_id,hit_rect,clip,policy_input_scope,draw)
             } else {
-                guarded_complete_property_row(ui,&mut bp.focus,policy_id,row,clip,policy_input_scope,|ui,focus|
-                    primitives::sp_row_action(ui,focus,policy_id,row,clip,title,
-                        Some(policy_cue),Some(policy_value),false,s).activated)
+                let row = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                y = row.bottom();
+                if !policy_ready {
+                    ui.ctx().data_mut(|d| d.remove::<CompleteRowInput>(policy_id.with("complete-row-input")));
+                    paint_locked_property(ui, &mut bp.focus, policy_id, row, clip, title, policy_value, odin_body, s);
+                    false
+                } else {
+                    guarded_complete_property_row(ui,&mut bp.focus,policy_id,row,clip,policy_input_scope,|ui,focus|
+                        primitives::sp_row_action(ui,focus,policy_id,row,clip,title,
+                            Some(policy_cue),Some(policy_value),false,s).activated)
+                }
             };
             if policy_act && let (Some(scope), Ok(initial), Some(identity)) = (live_scope, policy, identity) {
                 // This activation opens a chooser only; no mode or capture write.
