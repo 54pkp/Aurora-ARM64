@@ -6775,3 +6775,8 @@
 "Recommended tags" = "Рекомендуемые метки"
 "Cloud not verified. Retry in More options." = "Облако не проверено. Повторите в меню «Дополнительные параметры»."
 "No single running game is confirmed. Use the mixer." = "Не удалось определить единственную запущенную игру. Используйте микшер."
+"Frame generation request" = "Запрос генерации кадров"
+"Measured frame generation" = "Генерация кадров (замер)"
+"Running shortcut; frame generation not measured" = "Запущен ярлык; генерация кадров не измерена"
+"No single game confirmed" = "Не удалось однозначно определить игру"
+"Text symbols" = "Текстовые символы"
