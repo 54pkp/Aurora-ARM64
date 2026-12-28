@@ -3062,6 +3062,9 @@ fn draw_panel(
     let mut input = input;
     let mut extended_chosen: Option<char> = None;
     let popup_at_start = state.extended_popup.is_some();
+    // Snapshot the original batch before taking the direction. Even an
+    // Up/Down that does not change selection revokes this batch's commit.
+    let popup_navigation_batch = popup_at_start && input.dir.is_some();
     let modifier_transition = !popup_at_start && state.steam_extra_page == SteamExtraPage::Keyboard
         && (input.lt || input.l3);
     if popup_at_start {
@@ -3070,7 +3073,7 @@ fn draw_panel(
                 ui.ctx().request_repaint();
             }
         }
-        if input.confirm {
+        if input.confirm && !popup_navigation_batch {
             if let Some(ch) = state.extended_popup_confirm() {
                 super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
                 extended_chosen = Some(ch);
@@ -4332,10 +4335,14 @@ fn draw_panel(
             });
             let clip = p.clip_rect().intersect(screen);
             if let Some(live) = state.extended_popup.as_mut() {
-                if pressed && !released {
+                if popup_navigation_batch {
+                    // A held contact cannot select a pill after controller
+                    // navigation takes over, even if it releases later.
+                    live.pointer_origin = None;
+                } else if pressed && !released {
                     live.pointer_origin = pointer_pos.filter(|&pos| clip.contains(pos));
                 }
-                if released {
+                if released && !popup_navigation_batch {
                     let origin = live.pointer_origin.take();
                     if !pressed && clicked
                         && let (Some(from), Some(to)) = (origin, pointer_pos.filter(|&pos| clip.contains(pos)))
@@ -4418,7 +4425,7 @@ fn draw_panel(
     // Includes the long-press opening frame, RT during an open strip, and
     // the closing frame. Raw popup gestures cannot fall through to a draft.
     if popup_owned_frame {
-        if let Some(ch) = extended_chosen {
+        if !popup_navigation_batch && let Some(ch) = extended_chosen {
             compose(state, OverlayAction::Char(ch), &mut actions);
         }
         if state.extended_popup.is_none() {
@@ -8350,6 +8357,231 @@ mod tests {
         assert!(state.extended_popup.is_none());
         assert!(run(&mut state, 2.1, edge(false), OskInput { rt: true, ..idle() }).is_empty());
         assert_eq!(run(&mut state, 2.2, vec![], OskInput { rt: true, ..idle() }), [OverlayAction::Submit]);
+    }
+
+
+    fn w18_osk_accent_frame(
+        ctx: &egui::Context,
+        state: &mut OskState,
+        scale: f32,
+        now: f64,
+        presses: &[super::super::input::Press],
+        events: Vec<egui::Event>,
+    ) -> Vec<OverlayAction> {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut input = OskInput::default();
+        for &press in presses {
+            input.handle_press(press, false);
+        }
+        let mut pending = Some(input);
+        let mut actions = Vec::new();
+        ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(now),
+            events,
+            ..Default::default()
+        }, |ui| {
+            if let Some(input) = pending.take() {
+                actions = draw_overlay(state, ui, &Theme::default(), scale, screen, now, "Done", input);
+            }
+        }).textures_delta.clear();
+        actions
+    }
+
+    fn w18_osk_open_accent(
+        ctx: &egui::Context,
+        dock: OskPositionMode,
+        scale: f32,
+        base: char,
+        game_draft: bool,
+    ) -> OskState {
+        use super::super::input::Press;
+        let mut state = if game_draft { OskState::game_draft() } else { OskState::local_draft() };
+        state.apply_preferences(OskPreferences {
+            position: dock,
+            scale_pct: (scale * 100.0) as u8,
+            enabled_languages: vec![OskInputLanguage::EnUsQwerty],
+            ..Default::default()
+        });
+        state.allow_pinyin(false);
+        state.instant_menus = true;
+        state.nav_sounds = false;
+        state.sync_target(Id::unique("w18-accent-first-field"), "sample");
+        let key = match base {
+            'a' => Id::unique(("bp-osk-k", 2usize, 1usize)),
+            'e' => Id::unique(("bp-osk-k", 1usize, 3usize)),
+            _ => panic!("test only opens real a/e caps"),
+        };
+        assert!(w18_osk_accent_frame(ctx, &mut state, scale, 1.0, &[], vec![]).is_empty());
+        let anchor = state.last_caps.iter().find(|(id, _)| *id == key).unwrap().1;
+        assert_eq!(anchor.center().y < 540.0, dock == OskPositionMode::DockTop);
+        state.focus.current = Some(key);
+        state.set_confirm_down(true);
+        assert!(w18_osk_accent_frame(ctx, &mut state, scale, 1.1, &[Press::A], vec![]).is_empty());
+        assert!(state.extended_popup().is_none(), "a tap is not a long press");
+        assert!(w18_osk_accent_frame(
+            ctx, &mut state, scale, 1.1 + EXTENDED_KEY_LONG_PRESS_SECS + 0.01, &[], vec![],
+        ).is_empty());
+        assert_eq!(state.extended_popup().unwrap().base_char, base);
+        state.set_confirm_down(false);
+        assert!(w18_osk_accent_frame(ctx, &mut state, scale, 1.7, &[], vec![]).is_empty());
+        state
+    }
+
+    fn w18_osk_pill_point(ctx: &egui::Context, state: &OskState, scale: f32, index: usize) -> Pos2 {
+        // Use the production painter's full pill geometry at the real cap;
+        // a guessed point might be a key or the gutter and never arm a release.
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let popup = state.extended_popup().unwrap();
+        let anchor = state.last_caps.iter().find(|(id, _)| *id == popup.anchor_id).unwrap().1;
+        let effective_scale = effective_steam_osk_scale(ctx, screen, scale, state);
+        let (_, pills) = steam_osk::paint_extended_row(
+            &ctx.debug_painter(), screen, anchor, popup.variants, popup.selected, effective_scale,
+            false, &OskSkinColors::for_preset(active_osk_theme(ctx, state)),
+        );
+        assert!(complete_cap(pills[index], screen));
+        pills[index].center()
+    }
+
+    fn w18_osk_pointer_edge(pos: Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    #[test]
+    fn w18_osk_accent_navigation_owns_mixed_controller_batch() {
+        use super::super::input::Press;
+        use OskPositionMode::{DockBottom, DockTop};
+
+        for (scale, dock) in [(1.0, DockTop), (1.0, DockBottom), (1.5, DockTop), (1.5, DockBottom)] {
+            for base in ['a', 'e'] {
+                for dir in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
+                    for reverse in [false, true] {
+                        let ctx = m5_steam_context();
+                        let mut state = w18_osk_open_accent(&ctx, dock, scale, base, false);
+                        let mut draft = "sample".to_owned();
+                        state.caret = 3;
+                        state.selected_all = true;
+                        let batch = if reverse {
+                            [Press::A, Press::Move(dir), Press::Rt]
+                        } else {
+                            [Press::Move(dir), Press::A, Press::Rt]
+                        };
+                        let actions = w18_osk_accent_frame(&ctx, &mut state, scale, 1.8, &batch, vec![]);
+                        assert!(actions.is_empty(), "{base} {dock:?} {scale} {dir:?} reverse={reverse}");
+                        assert_eq!((draft.as_str(), state.caret, state.selected_all), ("sample", 3, true));
+                        let popup = state.extended_popup().expect("nav previews without closing");
+                        let index = match dir {
+                            Dir::Left => popup.variants.len() - 1,
+                            Dir::Right => 1,
+                            Dir::Up | Dir::Down => 0,
+                        };
+                        assert_eq!(popup.selected, index);
+                        let chosen = popup.variants[index];
+                        let actions = w18_osk_accent_frame(&ctx, &mut state, scale, 1.9, &[Press::A], vec![]);
+                        assert_eq!(actions, [OverlayAction::Char(chosen)]);
+                        let _ = apply_overlay_action(&mut state, &mut draft, actions[0], None, false);
+                        assert_eq!(draft, chosen.to_string());
+                        assert!(!state.selected_all && state.extended_popup().is_none());
+                        assert!(w18_osk_accent_frame(&ctx, &mut state, scale, 2.0, &[], vec![]).is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w18_osk_accent_retires_armed_touch_then_allows_a_fresh_pill() {
+        use super::super::input::Press;
+        use OskPositionMode::{DockBottom, DockTop};
+
+        for (scale, dock) in [(1.0, DockTop), (1.0, DockBottom), (1.5, DockTop), (1.5, DockBottom)] {
+            for base in ['a', 'e'] {
+                for release_same_batch in [true, false] {
+                    let ctx = m5_steam_context();
+                    let mut state = w18_osk_open_accent(&ctx, dock, scale, base, false);
+                    let mut draft = "sample".to_owned();
+                    state.caret = 3;
+                    state.selected_all = true;
+                    let pos = w18_osk_pill_point(&ctx, &state, scale, 1);
+                    assert!(w18_osk_accent_frame(
+                        &ctx, &mut state, scale, 1.8, &[], w18_osk_pointer_edge(pos, true),
+                    ).is_empty());
+                    assert_eq!(state.extended_popup().unwrap().pointer_origin, Some(pos));
+
+                    let mixed = [Press::Move(Dir::Right), Press::A, Press::Rt];
+                    let ev = if release_same_batch { w18_osk_pointer_edge(pos, false) } else { vec![] };
+                    assert!(w18_osk_accent_frame(&ctx, &mut state, scale, 1.9, &mixed, ev).is_empty());
+                    assert_eq!(state.extended_popup().unwrap().pointer_origin, None);
+                    if !release_same_batch {
+                        assert!(w18_osk_accent_frame(
+                            &ctx, &mut state, scale, 2.0, &[], w18_osk_pointer_edge(pos, false),
+                        ).is_empty(), "a retired touch stays retired after navigation");
+                    }
+                    assert_eq!((draft.as_str(), state.caret, state.selected_all), ("sample", 3, true));
+                    let chosen = state.extended_popup().unwrap().variants[1];
+                    assert!(w18_osk_accent_frame(
+                        &ctx, &mut state, scale, 2.1, &[], w18_osk_pointer_edge(pos, true),
+                    ).is_empty());
+                    let actions = w18_osk_accent_frame(
+                        &ctx, &mut state, scale, 2.2, &[], w18_osk_pointer_edge(pos, false),
+                    );
+                    assert_eq!(actions, [OverlayAction::Char(chosen)]);
+                    let _ = apply_overlay_action(&mut state, &mut draft, actions[0], None, false);
+                    assert_eq!(draft, chosen.to_string());
+                    assert!(state.extended_popup().is_none());
+                    assert!(w18_osk_accent_frame(&ctx, &mut state, scale, 2.3, &[], vec![]).is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w18_osk_accent_cancel_blur_or_owner_change_revokes_old_contact() {
+        use super::super::input::Press;
+        use OskPositionMode::{DockBottom, DockTop};
+
+        for (scale, dock) in [(1.0, DockTop), (1.5, DockBottom)] {
+            for revoke in 0..4 {
+                let ctx = m5_steam_context();
+                let mut state = w18_osk_open_accent(&ctx, dock, scale, 'e', revoke == 1);
+                let pos = w18_osk_pill_point(&ctx, &state, scale, 0);
+                assert!(w18_osk_accent_frame(
+                    &ctx, &mut state, scale, 1.8, &[], w18_osk_pointer_edge(pos, true),
+                ).is_empty());
+                assert_eq!(state.extended_popup().unwrap().pointer_origin, Some(pos));
+                let mixed = [Press::Move(Dir::Left), Press::A, Press::Rt];
+                match revoke {
+                    0 => assert!(w18_osk_accent_frame(
+                        &ctx, &mut state, scale, 1.9, &[Press::B, mixed[0], mixed[1], mixed[2]], vec![],
+                    ).is_empty()),
+                    1 => assert_eq!(w18_osk_accent_frame(
+                        &ctx, &mut state, scale, 1.9, &mixed,
+                        vec![egui::Event::Key {
+                            key: egui::Key::Escape,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                    ), [OverlayAction::Hide]),
+                    2 => assert!(w18_osk_accent_frame(
+                        &ctx, &mut state, scale, 1.9, &mixed,
+                        vec![egui::Event::WindowFocused(false), egui::Event::WindowFocused(true)],
+                    ).is_empty()),
+                    _ => state.sync_target(Id::unique("w18-accent-other-field"), "other"),
+                }
+                assert!(state.extended_popup().is_none());
+                assert!(w18_osk_accent_frame(
+                    &ctx, &mut state, scale, 2.0, &[Press::Rt], w18_osk_pointer_edge(pos, false),
+                ).is_empty(), "an old contact or RT must not escape into the current owner");
+                assert!(w18_osk_accent_frame(&ctx, &mut state, scale, 2.1, &[], vec![]).is_empty());
+            }
+        }
     }
 
     #[test]

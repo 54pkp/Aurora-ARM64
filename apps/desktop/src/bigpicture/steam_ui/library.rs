@@ -4508,6 +4508,10 @@ fn draw_sort_picker_row(
     None
 }
 
+fn w08_sort_cancel_id() -> Id {
+    Id::unique("bp-w08-sort-cancel")
+}
+
 fn sort_cancel_is_settled(rect: Rect, clip: Rect, painted_pos: f32, scroll: &Scroller) -> bool {
     primitives::rect_is_finite(rect)
         && rect.is_positive()
@@ -4533,7 +4537,7 @@ fn sort_cancel_pointer_release(
                 if *pressed {
                     *armed = (ready && rect.contains(*pos)).then_some(rect);
                 } else {
-                    confirm = armed.take().is_some() && rect.contains(*pos);
+                    confirm = armed.take().is_some() && ready && rect.contains(*pos);
                 }
             }
             egui::Event::PointerGone => { *armed = None; confirm = false; }
@@ -4577,20 +4581,14 @@ fn draw_sort_menu(
     if !card.is_positive() {
         return (None, false);
     }
-    let viewport = if reference.is_some() {
-        if draw_reference_sort_picker_shell(ui, bounds, card) {
-            return (None, true);
-        }
-        card
+    let (viewport, dismissed) = if reference.is_some() {
+        (card, draw_reference_sort_picker_shell(ui, bounds, card))
     } else {
         // Preserve the existing accessible/compact/non-Odin modal and scrim.
         ui.painter().with_clip_rect(bounds).rect_filled(bounds, CornerRadius::ZERO,
             Color32::from_black_alpha(191));
         let shell = primitives::sp_modal_shell(ui, bounds, card, 1.0, None, s);
-        if shell.dismissed_outside {
-            return (None, true);
-        }
-        shell.content_rect.intersect(bounds)
+        (shell.content_rect.intersect(bounds), shell.dismissed_outside)
     };
     if !viewport.is_positive() {
         return (None, false);
@@ -4608,6 +4606,7 @@ fn draw_sort_menu(
     let height = rows_height + cancel_h;
     let touch = if state.w08_controls { state.w08_touch.read(ui, list) } else { W08TouchSample::default() };
     touch.apply(&mut state.scroll);
+    if dismissed && !touch.blocks_tap { return (None, true); }
     // Flat titleless picker, unlike the other titled modal shells.
     ui.painter().with_clip_rect(viewport).rect_filled(viewport, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
     // Keep the stored selection unchanged on open, cancel, and navigation.
@@ -4628,21 +4627,25 @@ fn draw_sort_menu(
     let can_activate = std::mem::take(&mut state.press);
     let body = menu::clipped_child(ui, list, list);
     state.focus.begin_drawer(&body, dir, can_activate && !opening && input_dir.is_none() && !touch.blocks_tap, |_| false, true);
-    state.scroll.clamp(height, list.height());
+    state.scroll.clamp(height, viewport.height());
     let painted_pos = state.scroll.pos;
     let cancel_id = w08_sort_cancel_id();
-    let cancel_bottom = list.bottom() + ((height - list.height()) - painted_pos);
+    // At the end of the scroll use the exact clip edge, avoiding a rounding
+    // gap that could make a fully revealed row fail containment indefinitely.
+    let cancel_bottom = viewport.bottom() + ((height - viewport.height()) - painted_pos);
     let cancel_rect = Rect::from_min_max(
-        pos2(list.left(), cancel_bottom - cancel_h),
-        pos2(list.right(), cancel_bottom),
+        pos2(viewport.left(), cancel_bottom - cancel_h),
+        pos2(viewport.right(), cancel_bottom),
     );
-    let controller_confirm = can_activate && !opening && input_dir.is_none()
+    let controller_confirm = can_activate && !opening && input_dir.is_none() && !touch.blocks_tap
         && state.focus.current == Some(cancel_id);
-    let wheel_active = body.rect_contains_pointer(list)
+    let wheel_active = body.rect_contains_pointer(viewport)
         && body.input(|input| input.smooth_scroll_delta.y != 0.0);
-    let ready = !opening && !touch.blocks_tap && input_dir.is_none() && !wheel_active
-        && was_painted == Some((cancel_rect, list))
-        && sort_cancel_is_settled(cancel_rect, list, painted_pos, &state.scroll);
+    let ready = !opening && input_dir.is_none() && !wheel_active && !touch.blocks_tap
+        && was_painted == Some((cancel_rect, viewport))
+        && sort_cancel_is_settled(cancel_rect, viewport, painted_pos, &state.scroll);
+    // A touch/mouse click starts earlier than its release. It cannot gain
+    // authority just because the list settles between the two events.
     let pointer_confirm = body.input(|input| {
         sort_cancel_pointer_release(&mut pointer, cancel_rect, ready, &input.events)
     });
@@ -4652,38 +4655,42 @@ fn draw_sort_menu(
         let row = SortPickerRow::new(list, i, row_h, state.scroll.pos, reference);
         action = action.or(draw_sort_picker_row(&body, &mut state.focus, entry, row, list, current, text));
     }
-    let cancel = primitives::sp_button(&body, &mut state.focus, cancel_id, cancel_rect, list,
-        None, t!("Cancel"), SpButtonKind::Neutral, None, s);
+    let cancel = primitives::sp_button(
+        &body, &mut state.focus, cancel_id, cancel_rect, viewport,
+        None, t!("Cancel"), SpButtonKind::Neutral, None, s,
+    );
     let cancel_touch = cancel.response.as_ref().is_some_and(|r| r.clicked());
     state.focus.end(&[active_id], active_id);
     menu::scroll_body_with_follow(&body, &state.focus, &mut state.scroll, list, height, 0.0, true, !touch.blocks_tap);
-    let still_settled = !touch.blocks_tap && !wheel_active
-        && sort_cancel_is_settled(cancel_rect, list, painted_pos, &state.scroll);
+    let still_settled = !wheel_active && !touch.blocks_tap
+        && sort_cancel_is_settled(cancel_rect, viewport, painted_pos, &state.scroll);
     if still_settled {
-        state.sort_cancel_painted = Some((cancel_rect, list));
+        state.sort_cancel_painted = Some((cancel_rect, viewport));
         state.sort_cancel_pointer = pointer;
     }
-    if touch.blocks_tap || opening {
-        return (None, false);
-    }
+
+    if touch.blocks_tap || opening { return (None, false); }
+
     if cancel.activated || controller_confirm {
         if cancel.activated && ready && still_settled
             && (controller_confirm || (cancel_touch && pointer_confirm))
         {
+            // CloseTopOverlay restores the original library card; no sort write.
             return (None, true);
         }
         // An offscreen/newly revealed row consumes this press, never queues it.
-        state.scroll.reveal(rows_height, height, list.height(), 0.0);
-        state.scroll.clamp(height, list.height());
+        state.scroll.reveal(rows_height, height, viewport.height(), 0.0);
+        state.scroll.clamp(height, viewport.height());
         state.sort_cancel_pointer = None;
         if state.scroll.pos != state.scroll.target {
             state.sort_cancel_painted = None;
             ui.ctx().request_repaint();
         }
+        // Reveal consumes this press. No deferred activation can survive it.
         return (None, false);
     }
-    let selected = action.is_some();
-    (action, selected)
+    let selected=action.is_some();
+    (action,selected)
 }
 
 /// Start on a tab or the empty shelf never borrows an unrelated game's AppId.
@@ -4721,10 +4728,6 @@ fn draw_library_options(
     state.focus.end(&[key.with(0usize)], key.with(0usize));
     let close = selected.is_some();
     (selected, close)
-}
-
-fn w08_sort_cancel_id() -> Id {
-    Id::unique("bp-w08-sort-cancel")
 }
 
 enum W08ShortcutIntent {
@@ -6778,6 +6781,7 @@ mod tests {
         assert_eq!(sort.focus.current, Some(w08_sort_cancel_id()));
         sort.scroll.pos = sort.scroll.target;
         assert_eq!(frame(&mut sort), (None, false));
+        assert_eq!(frame(&mut sort), (None, false), "a settled neutral frame cannot replay A");
         assert!(!sort.handle_press(Press::A, 1.2));
         assert_eq!(frame(&mut sort), (None, true));
         assert_eq!(model.sort_mode, LibrarySortMode::Title);
@@ -8719,6 +8723,33 @@ mod tests {
                 assert!(ui.ctx().read_response(id).is_some_and(|r|r.interact_rect.is_positive()));
             });
             assert_eq!((action,close),(None,false),"no queued activation");
+            let (action,close,_)=w07_sort_frame(&ctx,&mut state,screen,scale,&model,vec![]);
+            assert_eq!((action,close),(None,false));
+            assert!(ctx.read_response(id).is_some_and(|r|r.interact_rect.is_positive()));
+            // Independently exercise direct focus and A before a settled paint.
+            // The direction+A route above must not stand in for this case.
+            let direct_ctx=egui::Context::default();
+            let mut direct=LibraryFilterDrawerState::sort_menu(0.);
+            let (action,close,_)=w07_sort_frame(&direct_ctx,&mut direct,screen,scale,&model,vec![]);
+            assert_eq!((action,close),(None,false));
+            direct.focus.current=Some(id);
+            assert!(!direct.handle_press(Press::A,0.2));
+            let (action,close,_)=w07_sort_frame(&direct_ctx,&mut direct,screen,scale,&model,vec![]);
+            assert_eq!((action,close),(None,false));
+            direct.scroll.pos=direct.scroll.target;
+            let (action,close,_)=sort_frame_observe(&direct_ctx,&mut direct,screen,scale,&model,vec![],|ui,state|{
+                let (row,clip)=state.sort_cancel_painted.expect("fully painted direct Cancel");
+                assert!(clip.contains_rect(row));
+                assert!(ui.ctx().read_response(id).is_some_and(|r|r.interact_rect.is_positive()));
+            });
+            assert_eq!((action,close),(None,false));
+            let (action,close,_)=w07_sort_frame(&direct_ctx,&mut direct,screen,scale,&model,vec![]);
+            assert_eq!((action,close),(None,false));
+            assert!(direct_ctx.read_response(id).is_some_and(|r|r.interact_rect.is_positive()));
+            assert!(!direct.handle_press(Press::A,0.3));
+            let (action,close,_)=w07_sort_frame(&direct_ctx,&mut direct,screen,scale,&model,vec![]);
+            assert_eq!((action,close),(None,true));
+            assert_eq!(model.sort_mode,LibrarySortMode::Title);
             assert!(!state.handle_press(Press::A,0.3));
             let (action,close,_)=w07_sort_frame(&ctx,&mut state,screen,scale,&model,vec![]);
             assert_eq!((action,close),(None,true));
@@ -8901,6 +8932,81 @@ mod tests {
             assert_eq!(current.owner, other.owner);
             assert!(current.ready);
         }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w17_sort_cancel_gate_uses_the_entire_painted_row_and_scroll_settlement() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(360.0, 300.0));
+        let row = |y| Rect::from_min_size(pos2(0.0, y), vec2(360.0, 44.0));
+        let mut scroll = Scroller::default();
+        assert!(!sort_cancel_is_settled(row(305.0), clip, 0.0, &scroll));
+        assert!(!sort_cancel_is_settled(row(278.0), clip, 0.0, &scroll));
+        assert!(!sort_cancel_is_settled(row(-1.0), clip, 0.0, &scroll));
+        scroll.target = 18.0;
+        assert!(!sort_cancel_is_settled(row(256.0), clip, 0.0, &scroll));
+        scroll.pos = 18.0;
+        assert!(!sort_cancel_is_settled(row(256.0), clip, 0.0, &scroll),
+            "settling after paint cannot retroactively authorize that frame");
+        assert!(sort_cancel_is_settled(row(256.0), clip, 18.0, &scroll));
+    }
+
+    #[test]
+    fn w17_sort_cancel_touch_must_start_and_end_on_the_same_settled_paint() {
+        let row = Rect::from_min_size(pos2(0.0, 256.0), vec2(360.0, 44.0));
+        let press = |pressed| egui::Event::PointerButton {
+            pos: row.center(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut armed = None;
+        assert!(!sort_cancel_pointer_release(&mut armed, row, false, &[press(true)]));
+        assert!(!sort_cancel_pointer_release(&mut armed, row, true, &[press(false)]));
+        assert!(!sort_cancel_pointer_release(&mut armed, row, true, &[press(true)]));
+        let shifted = row.translate(vec2(0.0, -1.0));
+        assert!(!sort_cancel_pointer_release(&mut armed, shifted, true, &[press(false)]));
+        assert!(!sort_cancel_pointer_release(&mut armed, row, true, &[press(true)]));
+        assert!(!sort_cancel_pointer_release(&mut armed, row, false, &[]));
+        assert!(!sort_cancel_pointer_release(&mut armed, row, true, &[press(false)]));
+        assert!(!sort_cancel_pointer_release(&mut armed, row, true, &[press(true)]));
+        assert!(sort_cancel_pointer_release(&mut armed, row, true, &[press(false)]));
+        assert!(!sort_cancel_pointer_release(&mut armed, row, true, &[press(false)]));
+        assert!(!sort_cancel_pointer_release(&mut armed, row, true, &[press(true)]));
+        let outside = egui::Event::PointerButton {
+            pos: row.left_top() - vec2(1.0, 1.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(!sort_cancel_pointer_release(&mut armed, row, true, &[outside]));
+    }
+
+    #[test]
+    fn w17_sort_cancel_direction_and_a_only_reveal_then_require_a_new_a() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 300.0));
+        let scale = 1.5;
+        let model = sample_model(LibraryTab::AllGames);
+        let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+        let frame = |state: &mut LibraryFilterDrawerState| {
+            let (action, close, _) = w07_sort_frame(&ctx, state, screen, scale, &model, vec![]);
+            (action, close)
+        };
+        assert_eq!(frame(&mut state), (None, false));
+        assert!(state.focus.exists(w08_sort_cancel_id()));
+        state.focus.current = Some(SORT_MENU_ENTRIES.last().unwrap().id());
+        assert!(!state.handle_press(Press::Move(Dir::Down), 0.1));
+        assert!(!state.handle_press(Press::A, 0.1));
+        assert_eq!(frame(&mut state), (None, false));
+        assert_eq!(state.focus.current, Some(w08_sort_cancel_id()));
+        assert!(state.scroll.target > state.scroll.pos);
+        assert!(!state.handle_press(Press::A, 0.2));
+        assert_eq!(frame(&mut state), (None, false));
+        state.scroll.pos = state.scroll.target;
+        assert_eq!(frame(&mut state), (None, false), "no queued activation");
+        assert!(!state.handle_press(Press::A, 0.3));
+        assert_eq!(frame(&mut state), (None, true));
+        assert_eq!(model.sort_mode, LibrarySortMode::Title);
     }
 
     #[test]
