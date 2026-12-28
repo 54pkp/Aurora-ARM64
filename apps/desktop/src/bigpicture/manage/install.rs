@@ -34,7 +34,7 @@ fn preflight_space(space: Space, estimated_bytes: u64) -> Result<u64, StorageErr
 /// Never display the same rounded number for a required peak and a smaller
 /// available amount. Round the required value up and the free value down,
 /// carrying a rounded-up 1024.0 into the next unit without floating point.
-fn capacity_bound(bytes: u64, upward: bool) -> String {
+pub(super) fn capacity_bound(bytes: u64, upward: bool) -> String {
     let units = [t!("B"), t!("KB"), t!("MB"), t!("GB"), t!("TB")];
     let mut unit = 1_u128;
     let mut index = 0;

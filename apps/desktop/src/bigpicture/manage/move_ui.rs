@@ -130,8 +130,8 @@ fn preflight_error_label(error: StorageError) -> String {
             available,
         } => t!(
             "Not enough space: need {need}, {free} free",
-            need = ui::bytes(required),
-            free = ui::bytes(available)
+            need = super::install::capacity_bound(required, true),
+            free = super::install::capacity_bound(available, false)
         ),
         other => install_storage::message(other).to_string(),
     }
@@ -2827,6 +2827,63 @@ fn move_preflight_blocks_insufficient_destination_space() {
         .expect("ample space passes preflight");
     assert_eq!(report.app_id, 420);
     assert_eq!(report.target_library, dest);
+}
+
+#[cfg(test)]
+#[test]
+fn ui_w42_move_preflight_preserves_visible_shortfall_and_byte_gate() {
+    let mib = 1_u64 << 20;
+    let gib = 1_u64 << 30;
+    let from = Path::new("source");
+    let to = Path::new("destination");
+    for (required, available, need, free) in [
+        (
+            80 * mib,
+            80 * mib - 1,
+            format!("80.0 {}", t!("MB")),
+            format!("79.9 {}", t!("MB")),
+        ),
+        (
+            gib,
+            gib - 1,
+            format!("1.0 {}", t!("GB")),
+            format!("1023.9 {}", t!("MB")),
+        ),
+        (
+            80 * mib,
+            0,
+            format!("80.0 {}", t!("MB")),
+            format!("0 {}", t!("B")),
+        ),
+        (
+            u64::MAX,
+            u64::MAX - 1,
+            format!("16777216.0 {}", t!("TB")),
+            format!("16777215.9 {}", t!("TB")),
+        ),
+    ] {
+        let reason = MovePreflightError::InsufficientSpace {
+            required_bytes: required,
+            margin_bytes: 0,
+            available_bytes: available,
+        };
+        assert_eq!(
+            move_preflight_message(reason, from, to),
+            t!("Not enough space: need {need}, {free} free", need = need, free = free),
+        );
+    }
+
+    let game_bytes = 16 * mib;
+    let required = move_required_bytes(game_bytes, false).unwrap();
+    assert_eq!(
+        validate_move_space(required - 1, game_bytes, false),
+        Err(StorageError::Insufficient {
+            required,
+            available: required - 1,
+        }),
+    );
+    assert_eq!(validate_move_space(required, game_bytes, false), Ok(required));
+    assert_eq!(validate_move_space(0, game_bytes, false), Err(StorageError::Full));
 }
 
 #[cfg(test)]
