@@ -120,7 +120,7 @@ fn page_footer(pages: &[Page]) -> Footer<'_> {
 #[derive(Clone,PartialEq,Eq)]
 struct CatalogKey {
     shelf:Shelf, apps:Vec<AppId>, owner:model::SteamId, login:u64,
-    country:String, language:String, online:bool, native_visit:Option<u64>,
+    connection:Option<u64>, country:String, language:String, online:bool, native_visit:Option<u64>,
 }
 
 #[derive(Clone,Copy,PartialEq,Eq,Hash,Debug)]
@@ -283,7 +283,7 @@ pub(super) struct Points {
     pages: Vec<Shared<std::sync::Arc<RewardPage>>>,
     key: Option<CatalogKey>,
     generation:u64,
-    balance_scope:Option<(model::SteamId,u64)>,
+    balance_scope:Option<(model::SteamId,u64,Option<u64>)>,
     balance_asked: bool,
     preview:Option<Preview>,
     focus:Option<Target>,
@@ -295,6 +295,14 @@ pub(super) struct Points {
 impl Points {
     fn retire_view(&mut self){
         self.preview=None;self.focus=None;self.restore=None;self.painted=None;self.contact=None;
+    }
+    // The actual Store market/transport transition can happen between
+    // Points draws. Retire even if the next visible CatalogKey equals A
+    // again after A -> B -> A. Workers own only weak old page slots.
+    fn retire_context(&mut self,transport:bool){
+        self.key=None;self.generation=self.generation.wrapping_add(1);
+        self.pages.clear();self.retire_view();self.last_frame=None;
+        if transport {self.balance_scope=None;self.balance_asked=false;}
     }
     fn reconcile(&mut self,key:CatalogKey)->bool{
         if self.key.as_ref()==Some(&key){return false;}
@@ -354,6 +362,7 @@ impl Store {
     pub(crate) fn native_points_restricted(ctx:&egui::Context)->bool{native_frame(ctx).is_some_and(|n|n.restricted)}
     pub(crate) fn native_points_visit(ctx:&egui::Context)->Option<u64>{native_frame(ctx).map(|n|n.scope.visit)}
     pub(super) fn retire_points_visit(&mut self) {self.points.retire_view();self.points.last_frame=None;}
+    pub(super) fn retire_points_context(&mut self,transport:bool) {self.points.retire_context(transport);}
 
     pub(super) fn points_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let native=native_frame(ui.ctx());
@@ -367,11 +376,12 @@ impl Store {
         self.points.last_frame=Some((vp,frame));
         if native.is_some_and(|n|!n.active){self.points.retire_view();return;}
         let owner=ctx.state.steam_id;let login=ctx.state.launch_epoch;
+        let connection=ctx.state.connection_attempt;
         if native.is_some_and(|n|n.scope.owner!=owner||n.scope.login!=login){
             self.points.retire_view();return;
         }
-        if self.points.balance_scope!=Some((owner,login)){
-            self.points.balance_scope=Some((owner,login));self.points.balance_asked=false;
+        if self.points.balance_scope!=Some((owner,login,connection)){
+            self.points.balance_scope=Some((owner,login,connection));self.points.balance_asked=false;
         }
         if !self.points.balance_asked && owner!=0 && login!=0 && ctx.state.online() {
             self.points.balance_asked=true;ctx.send(client::Command::LoadPointsBalance);
@@ -383,7 +393,7 @@ impl Store {
                 Shelf::YourGames=>canonical_apps(self.owned.iter().copied().collect()),
                 _=>Vec::new(),
             };
-            CatalogKey{shelf,apps,owner,login,country:self.locale.0.clone(),language:self.locale.1.clone(),online:ctx.state.online(),native_visit:native.map(|n|n.scope.visit)}
+            CatalogKey{shelf,apps,owner,login,connection,country:self.locale.0.clone(),language:self.locale.1.clone(),online:ctx.state.online(),native_visit:native.map(|n|n.scope.visit)}
         };
         let key=catalog_key(self.points.shelf);
         let empty=matches!(key.shelf,Shelf::Game(0))||key.shelf==Shelf::YourGames&&key.apps.is_empty();
@@ -638,6 +648,42 @@ mod tests {
 
     fn page(next: &str) -> Page {
         Some(Ok(std::sync::Arc::new(RewardPage { next: Some(next.into()), ..Default::default() })))
+    }
+
+    #[test]
+    fn w50_points_market_and_transport_a_b_a_retire_catalog_and_old_input() {
+        let mut points=Points::default();
+        let key=CatalogKey{shelf:Shelf::Game(7),apps:vec![7],owner:9,login:11,connection:Some(12),
+            country:"us".into(),language:"english".into(),online:true,native_visit:Some(3)};
+        assert!(points.reconcile(key.clone()));
+        points.shelf=key.shelf;
+        let first=points.generation;
+        let pending=std::sync::Arc::new(std::sync::Mutex::new(Load::Loading));
+        let late=std::sync::Arc::downgrade(&pending);
+        points.pages.push(pending);
+        points.painted=Some(Painted{frame:8,generation:first,cells:vec![]});
+        points.focus=Some(Target::More);
+        points.contact=Some(Contact{target:Target::More,rect:Rect::from_min_size(egui::Pos2::ZERO,vec2(80.0,40.0)),
+            origin:egui::Pos2::ZERO,frame:8});
+        points.last_frame=Some((egui::ViewportId::ROOT,8));
+        points.balance_scope=Some((9,11,Some(12)));points.balance_asked=true;
+        // Locale can leave and return without rendering the Points surface.
+        points.retire_context(false);points.retire_context(false);
+        assert!(points.key.is_none()&&points.painted.is_none()&&points.focus.is_none()
+            &&points.contact.is_none()&&points.last_frame.is_none()&&points.pages.is_empty());
+        assert!(late.upgrade().is_none(),"old weak page worker cannot populate another market");
+        assert!(points.balance_asked,"same-account market change is not a new points balance");
+        assert_eq!(points.shelf,Shelf::Game(7));
+        assert!(points.reconcile(key.clone()),"A must obtain new catalog even if its visible key matches");
+        assert_ne!(points.generation,first);
+        let reconnect=CatalogKey{connection:Some(13),..key.clone()};
+        assert!(points.reconcile(reconnect));
+        let generation=points.generation;
+        // A Link Offline/Online cycle may be delivered before the next draw.
+        points.retire_context(true);
+        assert!(points.balance_scope.is_none()&&!points.balance_asked);
+        assert!(points.reconcile(key));
+        assert_ne!(points.generation,generation);
     }
 
     #[test]

@@ -736,6 +736,7 @@ impl Store {
 
     fn reset_locale_cache(&mut self) {
         self.home_platforms.retire();
+        self.retire_points_context(false);
         self.bump_fetch_epoch();
         self.front = None;
         self.details.clear();
@@ -792,6 +793,7 @@ impl Store {
 
     fn cancel_transient_on_offline(&mut self) {
         self.home_platforms.retire();
+        self.retire_points_context(true);
         self.online = false;
         self.stop_trailer();
         self.micro = Default::default();
@@ -1316,6 +1318,7 @@ impl Extension for Store {
         if matches!(event, client::Event::Link(link) if *link != client::Link::Online) {
             self.cancel_transient_on_offline();
         } else if matches!(event, client::Event::LaunchEpoch { .. }) {
+            self.retire_points_context(true);
             self.reset_personal_scope(None);
             self.reconcile_discovery_scope(ctx.state);
         }
