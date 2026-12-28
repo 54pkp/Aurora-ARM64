@@ -626,9 +626,12 @@ mod tests {
             fs::set_permissions(isolated.path(), fs::Permissions::from_mode(0o700)).unwrap();
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", FILTER, "--test-threads=1", "--nocapture"])
+                .env_clear()
                 .env(CHILD, isolated.path())
                 .env("HOME", isolated.path())
                 .env("XDG_CONFIG_HOME", isolated.path())
+                .env("XDG_DATA_HOME", isolated.path().join("fixture-data"))
+                .env("STEAM_ROOT", isolated.path().join("fixture-steam"))
                 // The test-only store profile uses tempfile::Builder::tempdir();
                 // constrain it to this subprocess's private root, not global /tmp.
                 .env("TMPDIR", isolated.path())
@@ -644,6 +647,8 @@ mod tests {
             assert!(isolated.file_name().unwrap().to_str().unwrap().starts_with("aurora-w121-fake-config-"));
             assert_eq!(isolated.canonicalize().unwrap(), isolated);
             assert_eq!(std::env::temp_dir(), isolated);
+            crate::compat::register_private_selection_fixtures(
+                &isolated.join("fixture-steam"), &["GE-Proton11-7-aarch64"]);
 
             // The real QA queue gate requires literal top-level /tmp/agy-qa-*
             // siblings. These remain independently generated 0700 private
@@ -686,6 +691,9 @@ mod tests {
             odin_display::set(APP, Choice::Unchanged);
             assert_eq!(odin_display::choice(APP), Choice::Unchanged);
             assert_eq!(odin_display::save(), old_display);
+            assert!(cfg::set_compat_tool(APP, Some("aurora-w121-fixture-not-installed".into()))
+                .unwrap_err().to_string().contains("not installed"));
+            assert!(cfg::get(APP).compat_tool.is_none());
             cfg::set_compat_tool(APP, Some("GE-Proton11-7-aarch64".into())).unwrap();
             assert_eq!(crate::app_proton(APP).as_deref(), Some("GE-Proton11-7-aarch64"));
             cfg::edit_display_preferences(APP, |p| p.prefer_direct_scanout = Some(false)).unwrap();
