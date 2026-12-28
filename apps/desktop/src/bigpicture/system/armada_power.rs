@@ -2767,15 +2767,47 @@ impl AppliedTuning {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TuningScope {
+    owner: TuningOwner,
+    wake: u64,
+}
+
+#[cfg(any(test, target_os = "linux"))]
 #[derive(Default)]
 struct TuningContext {
     owner: TuningOwner,
+    wake: u64,
     takeover: Option<(u64, u16, u16, GpuGeneration)>,
     result: Option<TuningResult>,
     gpu_state: Option<(GpuGeneration, GpuPolicyState)> ,
     gpu_retry: Option<(u64, GpuGeneration)> ,
 }
+#[cfg(any(test, target_os = "linux"))]
+impl TuningContext {
+    fn scope(&self) -> TuningScope {
+        TuningScope { owner: self.owner, wake: self.wake }
+    }
+
+    fn on_wake(&mut self) {
+        // A still-owned lease keeps its original pair in AppliedTuning.
+        // Only the pre-wake readback and transient user tickets are retired.
+        self.wake = self.wake.wrapping_add(1);
+        self.takeover = None;
+        self.result = None;
+        self.gpu_state = None;
+        self.gpu_retry = None;
+    }
+
+    fn publish(&mut self, scope: TuningScope, active_app: u32, result: TuningResult,
+        gpu: Option<(GpuGeneration, GpuPolicyState)>) {
+        if self.scope() != scope { return; }
+        self.result = (scope.owner.app != 0 && active_app == scope.owner.app).then_some(result);
+        self.gpu_state = self.result.and(gpu);
+    }
+}
+
 #[cfg(target_os = "linux")]
 static TUNING_CONTEXT: std::sync::LazyLock<std::sync::Mutex<TuningContext>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(TuningContext::default()));
@@ -2793,9 +2825,17 @@ pub(crate) fn observe_tuning_context(account: u64, app: Option<u32>, revision: u
         context.gpu_retry = None;
     }
 }
+/// Existing confirmed Odin wake hook. No device I/O or additional writer here.
+#[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+pub(super) fn invalidate_tuning_on_wake() {
+    if let Ok(mut context) = TUNING_CONTEXT.lock() {
+        context.on_wake();
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn current_tuning_owner() -> TuningOwner {
-    TUNING_CONTEXT.lock().map_or(TuningOwner::default(), |c| c.owner)
+fn current_tuning_scope() -> Option<TuningScope> {
+    TUNING_CONTEXT.lock().ok().map(|c| c.scope())
 }
 #[cfg(target_os = "linux")]
 pub(crate) fn authorize_manual_takeover(account: u64, app: u32, revision: u64, observed: u16, requested: u16, capability: &GpuCapability) -> bool {
@@ -2809,12 +2849,11 @@ pub(crate) fn authorize_manual_takeover(account: u64, app: u32, revision: u64, o
 }
 
 #[cfg(target_os = "linux")]
-fn record_tuning_result(owner: TuningOwner, policy: u64, result: TuningResult,
+fn record_tuning_result(scope: TuningScope, policy: u64, result: TuningResult,
     gpu: Option<(GpuGeneration, GpuPolicyState)>) {
-    if let Ok(mut context) = TUNING_CONTEXT.lock() && context.owner == owner
+    if let Ok(mut context) = TUNING_CONTEXT.lock()
         && TUNING_POLICY_SEQ.load(std::sync::atomic::Ordering::Acquire) == policy {
-        context.result = (owner.app != 0 && client::pads::active_game_app_id() == owner.app).then_some(result);
-        context.gpu_state = context.result.and(gpu);
+        context.publish(scope, client::pads::active_game_app_id(), result, gpu);
     }
 }
 #[cfg(target_os = "linux")]
@@ -2875,21 +2914,24 @@ pub(crate) fn sync_hardware_profiles(store: &TuningStore) {
             let mut retry = std::time::Instant::now();
             loop {
                 while let Ok((seq, new)) = rx.try_recv() { if seq >= policy { policy = seq; store = new; } }
-                let (owner, takeover, user_retry) = TUNING_CONTEXT.lock().map_or(
-                    (TuningOwner::default(), None, None), |mut c| {
+                let (scope, takeover, user_retry) = TUNING_CONTEXT.lock().map_or(
+                    (TuningScope::default(), None, None), |mut c| {
                         let permit = c.takeover.take().and_then(|(seq, observed, requested, generation)|
                             (seq == policy && seq == TUNING_POLICY_SEQ.load(std::sync::atomic::Ordering::Acquire))
                                 .then_some((observed, requested, generation)));
                         let retry = c.gpu_retry.take().and_then(|(seq, generation)| (seq == policy).then_some(generation));
-                        (c.owner, permit, retry)
+                        (c.scope(), permit, retry)
                     });
+                let owner = scope.owner;
                 let id = owner.app;
                 let p = store.active_profile(Some(id));
                 let actual = client::pads::active_game_app_id();
                 let desired = if owner.account != 0 && owner.revision != 0 && id != 0 && id == actual {
                     (p.manual_gpu_clock_mhz, p.cpu_lavd)
                 } else { (None, None) };
-                let request = (owner, desired, policy);
+                // A confirmed wake requires a fresh observation even if the
+                // AppID, daemon, and OPP table did not change.
+                let request = (scope, desired, policy);
                 if last != Some(request) || takeover.is_some() || user_retry.is_some() || std::time::Instant::now() >= retry {
                     applied.gpu_capability = read_gpu_capability();
                     let takeover = takeover.and_then(|(from, to, generation)| applied.gpu_capability.as_ref()
@@ -2902,17 +2944,16 @@ pub(crate) fn sync_hardware_profiles(store: &TuningStore) {
                     }
                     let result = applied.reconcile_for_context(owner, desired.0, desired.1, takeover, |request| {
                         let Ok(cmd) = request else { return TuningIo::NotSent };
-                        // Retire stale work before every setter (including
-                        // same AppID restart), without guessing old properties.
-                        if cmd.args.get(2).is_some_and(|op| op == "set-property")
-                            && (current_tuning_owner() != owner || client::pads::active_game_app_id() != id
-                                || TUNING_POLICY_SEQ.load(std::sync::atomic::Ordering::Acquire) != policy) {
+                        // Retire stale work before every setter, including a
+                        // same-AppID restart or a wake during a readback.
+                        let current = || current_tuning_scope() == Some(scope)
+                            && client::pads::active_game_app_id() == id
+                            && TUNING_POLICY_SEQ.load(std::sync::atomic::Ordering::Acquire) == policy;
+                        if cmd.args.get(2).is_some_and(|op| op == "set-property") && !current() {
                             return TuningIo::NotSent;
                         }
                         if let Some(guard) = &cmd.gpu_set_guard {
-                            return send_owned_gpu_set(&cmd, guard, || current_tuning_owner() == owner
-                                && client::pads::active_game_app_id() == id
-                                && TUNING_POLICY_SEQ.load(std::sync::atomic::Ordering::Acquire) == policy);
+                            return send_owned_gpu_set(&cmd, guard, current);
                         }
                         if let Some(generation) = &cmd.gpu_read_generation
                             && !gpu_generation_is_current(generation) {
@@ -2920,7 +2961,7 @@ pub(crate) fn sync_hardware_profiles(store: &TuningStore) {
                         }
                         TuningIo::from_output(output(Ok(cmd)))
                     });
-                    record_tuning_result(owner, policy, result, applied.gpu_capability.as_ref().map(|cap| (cap.generation.clone(), applied.gpu_state)));
+                    record_tuning_result(scope, policy, result, applied.gpu_capability.as_ref().map(|cap| (cap.generation.clone(), applied.gpu_state)));
                     last = Some(request);
                     // A successful target is a readback, not a day-long
                     // lease on the OPP table, authorization, or mode. Use
@@ -2956,7 +2997,9 @@ pub(crate) fn sync_hardware_profiles(store: &TuningStore) {
                 }
             }
         }).map_err(|err| {
-            record_tuning_result(current_tuning_owner(), ticket, TuningResult { gpu: false, cpu: false }, None);
+            if let Some(scope) = current_tuning_scope() {
+                record_tuning_result(scope, ticket, TuningResult { gpu: false, cpu: false }, None);
+            }
             tracing::warn!("could not start game power worker: {err}");
         }).ok()?;
         Some(tx)
@@ -3684,6 +3727,48 @@ mod tests {
         let third = applied.reconcile_for_context(b, Some(610), Some(true), Some((410,610)), |r| bus.execute(r));
         assert_eq!(third, TuningResult { gpu: true, cpu: true });
         assert_eq!(bus.clock, 610);
+    }
+
+    #[test]
+    fn w47_wake_retires_receipt_and_tickets_without_losing_the_owned_restore_pair() {
+        let owner = TuningOwner { account: 7, app: 11, revision: 1 };
+        let mut context = TuningContext { owner, ..Default::default() };
+        let mut applied = AppliedTuning::with_fixture();
+        let generation = applied.gpu_capability.as_ref().unwrap().generation.clone();
+        let mut bus = FakeTuningBus { clock: 410, ..Default::default() };
+
+        let before = context.scope();
+        let applied_result = applied.reconcile_for_context(owner, Some(610), None, None, |r| bus.execute(r));
+        assert!(applied_result.gpu && bus.manual && bus.clock == 610);
+        context.publish(before, owner.app, applied_result, Some((generation.clone(), GpuPolicyState::ConfirmedTarget)));
+        assert!(context.gpu_state.is_some());
+        context.takeover = Some((1, 410, 610, generation.clone()));
+        context.gpu_retry = Some((1, generation.clone()));
+
+        context.on_wake();
+        let after = context.scope();
+        assert_eq!(after.owner, before.owner);
+        assert_ne!(after, before);
+        assert!(context.takeover.is_none() && context.gpu_retry.is_none());
+        context.publish(before, owner.app, applied_result, Some((generation.clone(), GpuPolicyState::ConfirmedTarget)));
+        assert!(context.result.is_none() && context.gpu_state.is_none());
+
+        // The fresh scope still has to reconcile the same real pair. A
+        // matching sample sends no setter; the old receipt was not reused.
+        let writes = bus.writes.len();
+        let fresh = applied.reconcile_for_context(owner, Some(610), None, None, |r| bus.execute(r));
+        assert!(fresh.gpu);
+        assert_eq!(bus.writes.len(), writes);
+        context.publish(after, owner.app, fresh, Some((generation, GpuPolicyState::ConfirmedTarget)));
+        context.publish(before, owner.app, TuningResult { gpu: false, cpu: false }, None);
+        assert_eq!(context.result, Some(fresh));
+
+        // Actual game exit still restores the captured target and original
+        // Auto mode, with the existing full readback and provider checks.
+        let exited = TuningOwner { app: 0, revision: 2, ..owner };
+        assert!(applied.reconcile_for_context(exited, None, None, None, |r| bus.execute(r)).gpu);
+        assert_eq!((bus.manual, bus.clock), (false, 410));
+        assert!(applied.gpu.is_none());
     }
 
     #[test]
