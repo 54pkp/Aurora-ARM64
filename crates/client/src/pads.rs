@@ -1770,6 +1770,12 @@ fn companion_relative_route(
         && config.is_some_and(|cfg| cfg.behavior == gyro::GyroBehavior::AsMouse)
 }
 
+// Last-moment source/owner fence applies equally to scoped mode and
+// legacy sole-pad output. Do not let a missing scoped mode bypass it.
+fn gyro_write_boundary_current(connected: bool, inspecting: bool, game_matches: bool, scoped_current: bool) -> bool {
+    connected && !inspecting && game_matches && scoped_current
+}
+
 fn gyro_relative_samples<'a>(
     events: &'a [(u32, gyro::TimedRate, bool)], sdl_selected: bool, instance: u32,
     evdev: &'a [gyro::TimedRate], clock: Option<gyro::MotionClock>,
@@ -6720,8 +6726,6 @@ mod platform {
                 let trigger = super::gyro_trigger(buttons, hold_mask, triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(),
                     touchpads.iter().any(|t| t.down));
                 o.aim.configure(game_id, gyro_config, gyro_bias);
-                let gyro_output = if gyro_mode_changed{None}else{o.aim.gamepad(degree_rate, trigger)};
-
                 // Inspection may retain its own projection. Output has a separate
                 // integrator, tied to a timed device report and foreground grant.
                 use super::gyro::MotionClock;
@@ -6747,6 +6751,12 @@ mod platform {
                     o.gyro_scope = None;
                     super::revoke_gyro_device(o.launcher_id);
                 }
+                // Inspection is a separate, non-output stream but must not
+                // present a cached deflection as a newly activated gyro.
+                let inspect_current = !gyro_mode_changed && !sdl_discontinuity && !sdl_expired
+                    && degree_rate.is_some() && report.is_some();
+                let gyro_output = o.aim.admit_live(inspect_current, fresh, trigger)
+                    .then(|| o.aim.gamepad(degree_rate, trigger)).flatten();
                 o.gyro_route_clock = clock;
                 if o.gyro_output_aim.configure(game_id, gyro_config, gyro_bias) {
                     o.gyro_scope = None;
@@ -6865,8 +6875,9 @@ mod platform {
                             &mut o.gyro_output_aim, &mut o.gyro_scope, game_id, o.launcher_id,
                             gyro_endpoint_id.as_ref(), ready, clock, fresh, gyro_config, trigger,
                         );
+                        let gyro_live = o.gyro_output_aim.admit_live(current_scope, fresh, trigger);
                         let mut vstate = base;
-                        if current_scope
+                        if gyro_live
                             && let Some(output) = o.gyro_output_aim.gamepad(rate, trigger)
                         {
                             super::apply_gyro_projection(output, &mut vstate);
@@ -6886,8 +6897,11 @@ mod platform {
                             }else{untuned_physical_base};
                             if tuned{vstate.rx=0;vstate.ry=0;}
                         }
-                        let gyro_revoked=scoped_gyro.as_ref().is_some_and(|r|!r.still_current()
-                            || !unsafe{(sdl.connected)(o.gp)} || super::inspection::active());
+                        let gyro_revoked=(target.is_some() || scoped_gyro.is_some())
+                            && !super::gyro_write_boundary_current(
+                                unsafe{(sdl.connected)(o.gp)}, super::inspection::active(),
+                                game_id==crate::input_config::active_game_app_id(),
+                                scoped_gyro.as_ref().is_none_or(|r|r.still_current()));
                         if gyro_revoked{
                             scope_guard.endpoint=None;scope_guard.clear();o.gyro_scope=None;
                             o.gyro_output_aim.reset_motion();o.aim.reset_motion();o.gyro_mode_ticket=None;
@@ -6926,14 +6940,16 @@ mod platform {
                                 o.id, bound_imu.map_or(&[][..], |m| m.fresh.as_slice()), clock);
                             // The pad write may have taken time; recheck the
                             // exact scoped mode again at relative enqueue.
-                            let relative_current=!gyro_revoked && scoped_gyro.as_ref().is_none_or(|r|r.still_current())
-                                && unsafe{(sdl.connected)(o.gp)} && !super::inspection::active();
+                            let relative_current=!gyro_revoked && super::gyro_write_boundary_current(
+                                unsafe{(sdl.connected)(o.gp)}, super::inspection::active(),
+                                game_id==crate::input_config::active_game_app_id(),
+                                scoped_gyro.as_ref().is_none_or(|r|r.still_current()));
                             if !relative_current{
                                 scope_guard.endpoint=None;scope_guard.clear();o.gyro_scope=None;
                                 o.gyro_output_aim.reset_motion();o.aim.reset_motion();o.gyro_mode_ticket=None;
                             }
                             if !scope_guard.drive_relative(&mut o.gyro_output_aim, target.as_ref(),
-                                current_scope && relative_current, trigger, samples) {
+                                gyro_live && relative_current, trigger, samples) {
                                 o.gyro_scope = None;
                             }
                         } else {
@@ -7055,16 +7071,20 @@ mod platform {
                             &mut o.gyro_output_aim, &mut o.gyro_scope, game_id, o.launcher_id,
                             gyro_endpoint_id.as_ref(), ready, clock, fresh, gyro_config, trigger,
                         );
+                        let gyro_live = o.gyro_output_aim.admit_live(current_scope, fresh, trigger);
                         let samples = super::gyro_relative_samples(&gyro_events, sdl_gyro_selected,
                             o.id, bound_imu.map_or(&[][..], |m| m.fresh.as_slice()), clock);
-                        let gyro_revoked=scoped_gyro.as_ref().is_some_and(|r|!r.still_current()
-                            || !unsafe{(sdl.connected)(o.gp)} || super::inspection::active());
+                        let gyro_revoked=(target.is_some() || scoped_gyro.is_some())
+                            && !super::gyro_write_boundary_current(
+                                unsafe{(sdl.connected)(o.gp)}, super::inspection::active(),
+                                game_id==crate::input_config::active_game_app_id(),
+                                scoped_gyro.as_ref().is_none_or(|r|r.still_current()));
                         if gyro_revoked{
                             scope_guard.endpoint=None;scope_guard.clear();o.gyro_scope=None;
                             o.gyro_output_aim.reset_motion();o.aim.reset_motion();o.gyro_mode_ticket=None;
                         }
                         if !scope_guard.drive_relative(&mut o.gyro_output_aim, target.as_ref(),
-                            current_scope && !gyro_revoked, trigger, samples) {
+                            gyro_live && !gyro_revoked, trigger, samples) {
                             o.gyro_scope = None;
                         }
                     } else {
@@ -8366,6 +8386,52 @@ mod tests {
         assert!(state.pending_relative.is_none());
         assert!(state.last_write.is_none());
         assert_eq!(state.receipt, GyroOutputReceipt::Idle);
+    }
+
+    #[test]
+    fn w39_gated_virtual_projection_requires_post_press_new_report_and_preserves_physical_axes() {
+        let cfg=gyro::GyroConfig {behavior:gyro::GyroBehavior::AsRightStick,
+            activation:gyro::GyroActivation::ButtonHold,activation_button_mask:0x1000,
+            deadzone_deg_s:0.,stick_full_scale_deg_s:90.,..Default::default()};
+        let mut aim=gyro::AimStream::default();
+        let held=gyro::GyroTriggerState {button_hold:true,..Default::default()};
+        let release=gyro::GyroTriggerState::default();
+        let base=crate::vpad::VirtualPadState {rx:500,ry:-250,..Default::default()};
+        let rate=[0.,-45.,0.];
+        aim.configure(42,Some(cfg),gyro::GyroBias::default());
+        let project=|aim:&mut gyro::AimStream,owned,fresh,trigger| {
+            let mut state=base;
+            if aim.admit_live(owned,fresh,trigger) {
+                if let Some(output)=aim.gamepad(Some(rate),trigger) {
+                    apply_gyro_projection(output,&mut state);
+                }
+            }
+            state
+        };
+        assert_eq!(project(&mut aim,true,true,held),base); // activation batch retired
+        assert_eq!(project(&mut aim,true,false,held),base); // cached value is not proof
+        let rotating=project(&mut aim,true,true,held);
+        assert!(rotating.rx>base.rx && rotating.ry==base.ry);
+        // Final native write checks apply even with no scoped tuning entry
+        // (scoped_current=true in that case). An old projection is not proof.
+        assert!(gyro_write_boundary_current(true,false,true,true));
+        for (connected,inspecting,game_matches,scoped_current) in [
+            (false,false,true,true),(true,true,true,true),(true,false,false,true),(true,false,true,false),
+        ] {
+            assert!(!gyro_write_boundary_current(connected,inspecting,game_matches,scoped_current));
+        }
+        assert_eq!(project(&mut aim,true,false,held),rotating); // current timed held report
+        assert_eq!(project(&mut aim,true,false,release),base);
+        assert_eq!(project(&mut aim,true,false,held),base);
+        assert_eq!(project(&mut aim,true,true,held),rotating);
+        assert_eq!(project(&mut aim,false,true,held),base); // revoked endpoint
+        assert_eq!(project(&mut aim,true,true,held),base);
+        assert_eq!(project(&mut aim,true,true,held),rotating);
+        // Profile/bias replacement cannot retain the old deflection.
+        aim.configure(42,Some(GyroConfig {behavior:gyro::GyroBehavior::AsLeftStick,..cfg}),
+            gyro::GyroBias {offset_deg_s:rate,calibrated:true});
+        assert_eq!(project(&mut aim,true,true,held),base);
+        assert_eq!(project(&mut aim,true,true,held),base); // actual stationary corrected sample
     }
 
     #[test]
