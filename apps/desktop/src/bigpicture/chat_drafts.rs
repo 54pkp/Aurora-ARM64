@@ -2,6 +2,7 @@
 //! AURORA_SAVE_CHAT_DRAFTS=1 enables user-private, local plaintext recovery
 //! of unsent text. Never persist commands, confirmations, credentials or VDF.
 use super::{ChatTarget, SteamId};
+use super::osk_prefs::quick_chat::QuickSet;
 use client::chat_delivery::{Receipt, Status as SendStatus, Target as ReceiptTarget};
 
 const PARKED: usize = 16;
@@ -297,6 +298,58 @@ struct ReaderView {
     online: bool,
 }
 
+// Kept only in the authenticated, visit-local editor; never persisted as a
+// preference, exposed via Debug, or used as a Send receipt.
+struct QuickPicker {
+    reader: ReaderView,
+    viewport: egui::ViewportId,
+    set: QuickSet,
+    before: String,
+    caret: usize,
+    selected_all: bool,
+    seen: u64,
+    armed_after: Option<u64>,
+}
+
+struct QuickUndo {
+    reader: ReaderView,
+    viewport: egui::ViewportId,
+    before: String,
+    after: String,
+    caret: usize,
+    selected_all: bool,
+}
+
+fn quick_phrase_fits(text: &str, selected_all: bool, phrase: &str) -> bool {
+    has_visible_content(phrase) && phrase.chars().count() <= 256 && phrase.len() <= 1024
+        && !phrase.chars().any(|ch| ch.is_control()
+            || is_disallowed_control(ch) || matches!(ch, '\u{2028}' | '\u{2029}'))
+        && (if selected_all { 0 } else { text.chars().count() })
+            .saturating_add(phrase.chars().count()) <= MAX_DRAFT_CHARS
+}
+
+fn insert_quick_phrase(osk: &mut super::osk::OskState, text: &mut String,
+    caret: usize, selected_all: bool, phrase: &str) -> bool
+{
+    if !quick_phrase_fits(text, selected_all, phrase) { return false; }
+    let prior = (osk.caret, osk.selected_all);
+    osk.caret = snap_draft_caret(text, caret);
+    osk.selected_all = selected_all;
+    if !super::osk::insert_text_at_caret(osk, text, phrase, Some(MAX_DRAFT_CHARS), false) {
+        (osk.caret, osk.selected_all) = prior;
+        return false;
+    }
+    true
+}
+
+fn quick_neutral_after(armed: &mut Option<u64>, frame: u64, held: bool) -> bool {
+    // The opening edge and the first neutral frame cannot select anything.
+    if armed.is_none() && !held {
+        *armed = Some(frame);
+    }
+    armed.is_some_and(|seen| frame > seen)
+}
+
 struct TrackedSend {
     key: DraftKey,
     id: u64,
@@ -427,6 +480,8 @@ pub(super) struct Drafts {
     // Last visible picker pass; retain a one-frame tail to swallow the
     // release or IME batch when an overlay closes before it can repaint.
     emoticon_input: Option<(egui::Context, u64)>,
+    quick_picker: Option<QuickPicker>,
+    quick_undo: Option<QuickUndo>,
     owner: SteamId,
     disk: Option<DraftDisk>,
     // If a private recovery directory is locked/unwritable during sign-out,
@@ -547,6 +602,8 @@ impl Drafts {
             }
             return false;
         }
+        self.quick_picker = None;
+        self.quick_undo = None;
         // Pre-paint input and a late release from the old reader can both
         // land in the boundary frame. Neither is a fresh send or restore.
         self.cancel_confirmation();
@@ -679,7 +736,7 @@ impl Drafts {
 
     /// Physical edit/IME routes are evaluated before the picker paints.
     fn emoticon_input_recent(&self) -> bool {
-        self.emoticon_input.as_ref().is_some_and(|(ctx, seen)| {
+        self.quick_picker.is_some() || self.emoticon_input.as_ref().is_some_and(|(ctx, seen)| {
             ctx.cumulative_frame_nr().checked_sub(*seen).is_some_and(|gap| gap <= 1)
         })
     }
@@ -690,6 +747,138 @@ impl Drafts {
         self.emoticon_input = Some((ctx.clone(), ctx.cumulative_frame_nr()));
         self.system_preedit = false;
         self.cancel_confirmation();
+    }
+
+    /// The quick-chat chooser shares the existing picker input owner and
+    /// physical editor/Send fence. It never generates an input or send event.
+    pub(super) fn quick_chat_open(&self) -> bool {
+        self.quick_picker.is_some()
+    }
+
+    pub(super) fn quick_chat_owner(&self, state: &client::State, target: ChatTarget) -> bool {
+        state.phase == client::state::Phase::LoggedIn
+            && state.steam_id != 0 && state.launch_epoch != 0
+            && self.target == Some(target) && self.accepts_picker_owner(state)
+            && self.reader.is_some_and(|view| view.target == target
+                && view.online == state.online() && view.epoch == state.launch_epoch)
+            && match target {
+                ChatTarget::Friend(peer) => peer != state.steam_id && peer != 0
+                    && state.friends.get(&peer) == Some(&model::Relationship::Friend),
+                ChatTarget::Group(group, room) => state.chat_groups.get(&group)
+                    .and_then(|g| g.channel(room)).is_some_and(|c| !c.voice_allowed),
+            }
+    }
+
+    pub(super) fn begin_quick_chat(
+        &mut self, ctx: &egui::Context, state: &client::State, target: ChatTarget,
+        set: QuickSet, caret: usize, selected_all: bool,
+    ) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        if self.quick_picker.is_some() || self.system_preedit
+            || !self.quick_chat_owner(state, target) || !self.accepts_picker_edge(target, frame)
+        {
+            return false;
+        }
+        let Some(reader) = self.reader else { return false; };
+        self.quick_picker = Some(QuickPicker {
+            reader, viewport: ctx.viewport_id(), set, before: self.text.clone(),
+            caret: snap_draft_caret(&self.text, caret), selected_all,
+            seen: frame, armed_after: None,
+        });
+        self.observe_emoticon_input(ctx);
+        self.retire_action_frame();
+        true
+    }
+
+    pub(super) fn observe_quick_chat(
+        &mut self, ctx: &egui::Context, state: &client::State, target: ChatTarget, set: &QuickSet,
+    ) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        // Read the viewport/physical state outside all Context data locks.
+        let viewport = ctx.viewport_id();
+        let held = ctx.input(|i| i.pointer.any_down() || i.key_down(egui::Key::Enter)
+            || i.key_down(egui::Key::Space));
+        if self.system_preedit || !self.quick_chat_owner(state, target) {
+            return false;
+        }
+        let Some(picker) = self.quick_picker.as_mut() else { return false; };
+        if Some(picker.reader) != self.reader || picker.viewport != viewport
+            || &picker.set != set || picker.before != self.text
+            || !frame.checked_sub(picker.seen).is_some_and(|gap| gap <= 1)
+        {
+            return false;
+        }
+        picker.seen = frame;
+        quick_neutral_after(&mut picker.armed_after, frame, held);
+        self.observe_emoticon_input(ctx);
+        true
+    }
+
+    pub(super) fn quick_chat_armed(&self, frame: u64) -> bool {
+        self.quick_picker.as_ref().is_some_and(|picker| picker.seen == frame
+            && picker.armed_after.is_some_and(|neutral| frame > neutral))
+    }
+
+    pub(super) fn quick_chat_fits(&self, index: usize) -> bool {
+        self.quick_picker.as_ref().is_some_and(|picker| picker.before == self.text
+            && picker.set.slots.get(index).is_some_and(|phrase|
+                quick_phrase_fits(&self.text, picker.selected_all, phrase)))
+    }
+
+    pub(super) fn quick_chat_can_undo(&self, ctx: &egui::Context) -> bool {
+        self.quick_undo.as_ref().is_some_and(|undo| Some(undo.reader) == self.reader
+            && undo.viewport == ctx.viewport_id() && undo.after == self.text)
+    }
+
+    pub(super) fn close_quick_chat(&mut self, ctx: &egui::Context) {
+        if self.quick_picker.take().is_some() {
+            self.observe_emoticon_input(ctx);
+            self.retire_action_frame();
+            // Wait through the release/neutral frame as well. A held Enter
+            // that closed the chooser must not become a composer submission.
+            self.reader_wait_for_neutral = true;
+        }
+    }
+
+    pub(super) fn apply_quick_chat(
+        &mut self, ctx: &egui::Context, state: &client::State, target: ChatTarget,
+        set: &QuickSet, index: usize, osk: &mut super::osk::OskState,
+    ) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        // Re-obtain the account-local revision at the accepting edge. A
+        // concurrent options save must not retarget the displayed slot.
+        if !self.quick_chat_owner(state, target)
+            || super::osk_prefs::quick_chat::snapshot(state.steam_id).as_ref() != Some(set)
+            || !self.observe_quick_chat(ctx, state, target, set)
+            || !self.quick_chat_armed(frame) || !self.accepts_picker_edge(target, frame)
+            || osk.composing()
+        {
+            return false;
+        }
+        // The sole undo offer is for the exact still-current post-insert draft.
+        if index == 8 {
+            if !self.quick_chat_can_undo(ctx) { return false; }
+            let Some(undo) = self.quick_undo.take() else { return false; };
+            self.text = undo.before;
+            osk.caret = undo.caret;
+            osk.selected_all = undo.selected_all;
+        } else {
+            if !self.quick_chat_fits(index) { return false; }
+            let Some(picker) = self.quick_picker.as_ref() else { return false; };
+            let Some(phrase) = picker.set.slots.get(index) else { return false; };
+            if !insert_quick_phrase(osk, &mut self.text, picker.caret, picker.selected_all, phrase) {
+                return false;
+            }
+            self.quick_undo = Some(QuickUndo {
+                reader: picker.reader, viewport: picker.viewport,
+                before: picker.before.clone(), after: self.text.clone(),
+                caret: picker.caret, selected_all: picker.selected_all,
+            });
+        }
+        osk.cancel_confirm();
+        self.remember_caret(target, osk.caret);
+        self.close_quick_chat(ctx);
+        true
     }
 
     pub(super) fn system_preedit(&mut self, active: bool) {
@@ -758,6 +947,8 @@ impl Drafts {
         self.cancel_confirmation();
         self.reader_needs_paint |= self.reader.take().is_some(); // A reappearing room needs a new visible reader.
         self.emoticon_search = Default::default();
+        self.quick_picker = None;
+        self.quick_undo = None;
         self.system_preedit = false;
         if self.owner != 0 && self.target.is_some() && self.suspended.is_none() {
             // Measure the same prefix after normalization (e.g., CRLF becomes
@@ -809,6 +1000,8 @@ impl Drafts {
         if self.owner == 0 {
             self.cancel_confirmation();
             self.target = None;
+            self.quick_picker = None;
+            self.quick_undo = None;
             self.text.clear();
             self.rejected = false;
             self.saved.clear();
@@ -826,6 +1019,8 @@ impl Drafts {
         }
         // Repeated render/select of the current target is not navigation.
         // Any actual transition (even a refused one) retires old confirmation.
+        self.quick_picker = None;
+        self.quick_undo = None;
         self.cancel_confirmation();
         let current = self.suspended.as_ref().map_or(self.text.as_str(), |(draft, _)| draft.as_str());
         let will_unpark = next.is_some_and(|dest| self.saved.iter().any(|(key, ..)| *key == self.key(dest)));
@@ -920,6 +1115,9 @@ impl Drafts {
         if self.suspended.is_none() {
             sanitize_in_place(&mut self.text);
         }
+        if self.quick_undo.as_ref().is_some_and(|undo| undo.after != self.text) {
+            self.quick_undo = None;
+        }
         if !self.system_preedit { self.checkpoint(false); }
         if !has_visible_content(&self.text) && self.suspended.is_none() {
             self.draft_limit_reached = false;
@@ -1002,6 +1200,7 @@ impl Drafts {
         {
             return None;
         }
+        self.quick_undo = None;
         let mut original = std::mem::take(&mut self.text);
         let clean_reuse = !needs_sanitize(&original) && original.trim().len() == original.len();
         let text = if clean_reuse {
@@ -2183,5 +2382,51 @@ mod tests {
         d.select(Some(Friend(2)));
         assert!(d.text.is_empty());
         assert!(!d.has(Friend(2)));
+    }
+}
+
+
+#[cfg(test)]
+mod quick_chat_regressions {
+    use super::*;
+
+    #[test]
+    fn quick_phrase_preserves_unicode_and_rejects_partial_or_unsafe_insert() {
+        assert!(quick_phrase_fits("甲🙂乙", false, "e\u{301}"));
+        assert!(!quick_phrase_fits("draft", false, "x\u{202e}y"));
+        assert!(!quick_phrase_fits("draft", false, "x\ny"));
+        assert!(!quick_phrase_fits("draft", false, " \t "));
+        let full = "甲".repeat(MAX_DRAFT_CHARS);
+        assert!(!quick_phrase_fits(&full, false, "🙂"));
+        assert!(quick_phrase_fits(&full, true, "🙂"));
+        assert!(!quick_phrase_fits("", true, &"x".repeat(257)));
+        assert!(quick_phrase_fits("", true, &"🙂".repeat(256)));
+    }
+
+    #[test]
+    fn quick_phrase_edit_is_atomic_at_caret_selection_and_capacity() {
+        let mut osk = super::super::osk::OskState::default();
+        let mut text = "甲🙂乙".to_owned();
+        assert!(insert_quick_phrase(&mut osk, &mut text, 1, false, "e\u{301}"));
+        assert_eq!(text, "甲e\u{301}🙂乙");
+        assert_eq!(osk.caret, 3);
+        let mut full = "甲".repeat(MAX_DRAFT_CHARS);
+        let before = full.clone();
+        assert!(!insert_quick_phrase(&mut osk, &mut full, 2, false, "🙂"));
+        assert_eq!(full, before);
+        assert!(insert_quick_phrase(&mut osk, &mut full, 2, true, "🙂"));
+        assert_eq!(full, "🙂");
+        assert!(!osk.selected_all);
+        assert_eq!(osk.caret, 1);
+    }
+
+    #[test]
+    fn quick_chat_opener_and_release_are_not_selection_edges() {
+        let mut armed = None;
+        assert!(!quick_neutral_after(&mut armed, 10, true));
+        assert!(!quick_neutral_after(&mut armed, 11, true));
+        assert!(!quick_neutral_after(&mut armed, 12, false));
+        assert!(!quick_neutral_after(&mut armed, 12, true));
+        assert!(quick_neutral_after(&mut armed, 13, true));
     }
 }
