@@ -72,6 +72,8 @@ pub(crate) struct Update {
     depots: Vec<(u32, u64)>,
     platform: String,
     target_depots: Vec<(u32,u64)>,
+    source: client::ipc::LanguageContent,
+    copy: Option<client::download::LanguageCopy>,
 }
 
 impl Update {
@@ -127,6 +129,7 @@ impl Update {
             depots,
             platform: platform.to_owned(),
             target_depots,
+            source: source.clone(), copy:None,
         })
     }
 
@@ -141,7 +144,7 @@ impl Update {
             self.scope, &self.language, &self.library, &self.install_dir,
             &self.branch, self.installed_build, self.target_build,
             &self.previous, &self.depots, &self.platform, &self.target_depots,
-        ))
+        )).with((&self.source.mounted,&self.source.platform,&self.source.depots))
     }
 
     fn request(&self, root: &std::path::Path) -> client::download::InstallRequest {
@@ -372,7 +375,12 @@ pub(super) fn save_preference(
         }).unwrap_or(PropertyCommit::Stale)
     };
     let notice = match result {
-        PropertyCommit::Verified => return true,
+        PropertyCommit::Verified => {
+            LANGUAGE_RECEIPT.with_borrow_mut(|pending| {
+                if let Some(p)=pending.remove(&scope) {p.signal.retire();}
+            });
+            return true;
+        }
         PropertyCommit::Unchanged => return false,
         PropertyCommit::Stale => t!("The game or its installation has changed. Return to the game and try again."),
         PropertyCommit::Failed(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -479,6 +487,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     // The empty follow-game choice is an intentional sentinel, not a UI locale.
     let current = client::game_language::canonical_token(&saved).unwrap_or_else(|| saved.clone());
     let current_in_options = options.contains(&current);
+    let job_note=language_progress(bp,f,ui,id,&current);
     let update = next_update(bp, f, id, &current, busy);
     let visit = Id::unique(("language-list", f.app.state.steam_id, f.app.state.launch_epoch,
         id, bp.page_since.to_bits(), bp.page_focus_epoch, ui.ctx().viewport_id()));
@@ -508,6 +517,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         width,
         t!("This preference applies to the next installation or update. It does not change the menu language."),
     );
+    if let Some(note)=job_note {
+        f.actions.push(extensions::Action::Toast(note.into()));
+    }
     if has_owned && !current.is_empty() && !current_in_options {
         paragraph_at(
             ui,
@@ -550,6 +562,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
                         f.actions.push(extensions::Action::Toast(crate::builtin::library::install_storage::message(error).into()));
                         return y - top + step;
                     }
+                }
+                selected.copy=client::download::capture_language_copy(&selected.request(&f.app.local.steam_root));
+                if selected.copy.is_none() {
+                    f.actions.push(extensions::Action::Toast(ReviewNotice::Ineligible.text(i18n::language()).into()));
+                    return y-top+step;
                 }
                 selected
             };
@@ -688,7 +705,8 @@ fn current_review(bp: &mut BigPicture, f: &mut Frame, review: &Update, apply: bo
     let plan = {
         let target = review.target.as_ref()?;
         if apply { target.check(id).ok()?; }
-        Update { target: Some(target.clone()), ..plan }
+        if apply && client::download::capture_language_copy(&review.request(&f.app.local.steam_root)).as_ref()!=review.copy.as_ref() {return None;}
+        Update { target: Some(target.clone()), copy:review.copy.clone(), ..plan }
     };
     Some(plan)
 }
@@ -711,18 +729,65 @@ impl ReviewNotice {
 fn submit_review(
     action: ReviewAction,
     valid: bool,
-    send_install: impl FnOnce(),
+    send_install: impl FnOnce() -> bool,
 ) -> Option<ReviewNotice> {
     match action {
         ReviewAction::Cancel => None,
         ReviewAction::Apply if !valid => Some(ReviewNotice::Ineligible),
         ReviewAction::Apply => {
-            // Client::send has no delivery result. Download events do not
-            // acknowledge this exact owner, language, target and request.
-            send_install();
-            Some(ReviewNotice::Requested)
+            Some(if send_install() {ReviewNotice::Requested} else {ReviewNotice::Ineligible})
         }
     }
+}
+
+struct LanguageView {
+    update: Update,
+    signal: client::game_language::PendingContent,
+    shown: client::game_language::ContentPhase,
+}
+
+// Per-copy signals never cross between titles or logins on the desktop UI thread.
+thread_local! { static LANGUAGE_RECEIPT: std::cell::RefCell<std::collections::HashMap<PreferenceScope,LanguageView>> = std::cell::RefCell::new(std::collections::HashMap::new()); }
+
+fn language_progress(bp:&BigPicture,f:&Frame<'_>,ui:&Ui,app:AppId,selected:&str)->Option<&'static str> {
+    use client::game_language::ContentPhase::*;
+    LANGUAGE_RECEIPT.with_borrow_mut(|slot|{
+        let scope=preference_scope(f,app);
+        slot.retain(|s,v| {
+            let current=scope.is_some_and(|n|n.owner==s.owner && n.login==s.login);
+            if !current {v.signal.retire();} current
+        });
+        let scope=scope?;
+        let view=slot.get_mut(&scope)?; let u=&view.update;
+        let intact=preference_scope(f,app)==Some(u.scope) && f.app.state.has_current_catalog_license(app)
+            && u.language==selected && bp.installation(f.app,app).is_some_and(|g|
+                g.app_id==app && g.library==u.library && g.install_dir==u.install_dir)
+            && f.app.state.apps.as_ref().and_then(|a|a.get(&app)).is_some_and(|a|
+                a.branches.iter().any(|b| !b.password && b.name==u.branch && b.build_id==u.target_build)
+                    && client::game_language::content_target(a,&u.platform,&u.branch,&u.language).as_ref()==Some(&u.target_depots));
+        if !intact {
+            view.signal.retire(); slot.remove(&scope); return None;
+        }
+        // Recheck source/target, branch and physical placement before drawing a
+        // transition. A receipt alone cannot make a switched installation active.
+        let phase=view.signal.phase();
+        if matches!(phase,Submitted|Accepted) {ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));}
+        if phase==view.shown {return None;}
+        view.shown=phase;
+        if matches!(phase,Accepted|Mounted) && !view.signal.current_mount(phase==Mounted) {
+            if phase==Mounted { slot.remove(&scope); return Some(t!("Could not confirm the write. Check the saved value before trying again.")); }
+            return None;
+        }
+        if matches!(phase,Rejected|Unverified|Failed|Cancelled|Mounted) {slot.remove(&scope);}
+        Some(match phase {
+            Submitted=>t!("Download requested"), Accepted=>t!("Added to downloads"),
+            Rejected=>t!("The game or its installation has changed. Return to the game and try again."),
+            Cancelled=>return None, // normal Downloads already presents user cancellation
+            Failed=>t!("Download failed"),
+            Unverified=>t!("Could not confirm the write. Check the saved value before trying again."),
+            Mounted=>t!("Installed"),
+        })
+    })
 }
 
 fn finish_review(bp: &mut BigPicture, f: &mut Frame, update: &Update, action: Option<ReviewAction>) {
@@ -731,10 +796,19 @@ fn finish_review(bp: &mut BigPicture, f: &mut Frame, update: &Update, action: Op
         // Re-read the installation on confirmation, including a removed SD card
         // or a newly busy download, rather than trusting the visible preview.
         let current = current_review(bp, f, update, true);
-        update.can_download(f.app.state.online(), preference_scope(f, update.id), current.as_ref())
+        f.app.state.has_current_catalog_license(update.id) && update.can_download(f.app.state.online(), preference_scope(f, update.id), current.as_ref())
     };
     if let Some(notice) = submit_review(action, valid, || {
-        f.app.client.send(client::Command::Install(update.request(&f.app.local.steam_root)));
+        let Some(signal)=f.app.client.try_submit_language(update.request(&f.app.local.steam_root),
+            update.scope.login,update.source.clone(),update.depots.clone(),update.target_build,update.target_depots.clone(),update.copy.clone()) else {return false;};
+        LANGUAGE_RECEIPT.with_borrow_mut(|slot| {
+            use client::game_language::ContentPhase::*;
+            slot.retain(|_,v| matches!(v.signal.phase(),Submitted|Accepted));
+            if let Some(old)=slot.insert(update.scope,LanguageView{update:update.clone(),signal,shown:Submitted}) {
+                old.signal.retire();
+            }
+        });
+        true
     }) {
         f.actions.push(extensions::Action::Toast(notice.text(i18n::language()).into()));
     }
@@ -805,7 +879,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         d.insert_temp(lifetime_key, next);
         next.retired
     });
-    let eligible = !retired && update.can_download(online, scope, current.as_ref());
+    let eligible = !retired && f.app.state.has_current_catalog_license(update.id) && update.can_download(online, scope, current.as_ref());
     // A catalog title refresh is visible immediately; never accept input left
     // over from the preceding title or a no-longer-applicable review.
     let rows = review.with((&title, eligible));
@@ -1174,42 +1248,23 @@ mod tests {
             install_dir: PathBuf::from("card-a/steamapps/common/Original"), branch: "public".into(),
             installed_build: 1, target_build: 2, previous: None, depots: vec![(7, 9)],
             platform:"linux".into(),target_depots:vec![(7,10)],
+            copy:None, source:client::ipc::LanguageContent {app_id:42,owner:Some(11),install_dir:"card-a/steamapps/common/Original".into(),branch:"public".into(),build:1,mounted:None,platform:Some("linux".into()),depots:vec![(7,9)]},
         }
     }
 
     #[test]
-    fn w05_game_language_request_never_claims_acceptance() {
+    fn w41_cancel_refusal_and_mailbox_delivery_are_not_actor_acceptance() {
         use ReviewNotice::{Ineligible, Requested};
-
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let client = client::Client::from_sender(tx);
-        let reviewed = reviewed_language_update();
-        let root = std::path::Path::new("internal");
-        let submit = |action, valid, update: &Update| {
-            submit_review(action, valid, || client.send(client::Command::Install(update.request(root))))
-        };
-        assert_eq!(submit(review_action(true, true).unwrap(), true, &reviewed), None);
-        assert_eq!(submit(ReviewAction::Apply, false, &reviewed), Some(Ineligible));
+        assert_eq!(submit_review(ReviewAction::Cancel,true,||panic!("no send")),None);
+        assert_eq!(submit_review(ReviewAction::Apply,false,||panic!("no send")),Some(Ineligible));
+        assert_eq!(submit_review(ReviewAction::Apply,true,||false),Some(Ineligible));
+        assert_eq!(submit_review(ReviewAction::Apply,true,||true),Some(Requested));
+        let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();
+        let fake=client::Client::from_sender(tx);
+        let u=reviewed_language_update();
+        assert!(fake.try_submit_language(u.request(&u.library),u.scope.login,u.source.clone(),
+            u.depots.clone(),u.target_build,u.target_depots.clone(),None).is_none());
         assert!(rx.try_recv().is_err());
-
-        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(120.0, 44.0));
-        let other = Update { language: "japanese".into(), ..reviewed.clone() };
-        // A, touch, and a separate later request of the same language each
-        // emit only one command and never infer acceptance from that send.
-        for (focused, clicked, update) in [(true, false, &reviewed), (false, true, &other), (true, false, &reviewed)] {
-            let apply = presented_apply(true, rect, rect, true, false, focused, clicked);
-            let action = review_action(false, apply).unwrap();
-            assert_eq!(submit(action, true, update), Some(Requested));
-            let client::Command::Install(req) = rx.try_recv().unwrap() else { panic!("expected install request") };
-            assert_eq!(req.app_id, update.id);
-            assert_eq!(req.language, update.language);
-            assert_eq!(req.library, update.library);
-            assert_eq!(req.branch, update.branch);
-            assert!(rx.try_recv().is_err());
-        }
-        drop(rx);
-        // A closed command channel is indistinguishable to this public API.
-        assert_eq!(submit(ReviewAction::Apply, true, &reviewed), Some(Requested));
     }
 
     #[test]
