@@ -1,5 +1,128 @@
 use super::*;
 
+fn w47_store_entry(name: &str, version: &str, artifact: &str) -> staging::StorePluginEntry {
+    staging::StorePluginEntry {
+        name: name.into(),
+        author: "M\u{e9}lodie".into(),
+        description: "Simulation fixture".into(),
+        tags: vec!["\u{4e2d}\u{6587}".into()],
+        version: version.into(),
+        download_url: artifact.into(),
+    }
+}
+
+#[test]
+fn w47_store_filter_targets_are_distinct_at_supported_scales() {
+    assert_ne!(store_filter_id(false), store_filter_id(true));
+    for s in [1.0, 1.25, 1.42, 1.50] {
+        let outer = Rect::from_min_size(pos2(13.0, 29.0), vec2(300.0 * s, 48.0 * s));
+        let [all, updates] = store_filter_rects(outer, s);
+        assert!(all.is_positive() && updates.is_positive());
+        assert!(outer.contains_rect(all) && outer.contains_rect(updates));
+        assert!(!all.intersect(updates).is_positive());
+        assert!(all.contains(all.center()) && !all.contains(updates.center()));
+        assert!(updates.contains(updates.center()) && !updates.contains(all.center()));
+    }
+}
+
+#[test]
+fn w47_store_focus_restores_only_the_unique_visible_artifact_after_reordering() {
+    let a = w47_store_entry("Vela", "2.0", "a.zip");
+    let b = w47_store_entry("Armada", "1.0", "b.zip");
+    let target = StoreIdentity::from_entry(&a);
+    let mut store = StoreBrowser {
+        entries: Some(vec![b.clone(), a.clone()]),
+        last_row: Some(target.clone()),
+        ..Default::default()
+    };
+    assert_eq!(store.focus_after_fetch(&[]), StoreIdentity::row_id(&a));
+    assert_ne!(StoreIdentity::row_id(&a), StoreIdentity::row_id(&b));
+
+    let mut changed_artifact = a.clone();
+    changed_artifact.download_url = "other.zip".into();
+    let mut changed_version = a.clone();
+    changed_version.version = "3.0".into();
+    assert_ne!(StoreIdentity::row_id(&a), StoreIdentity::row_id(&changed_version));
+    assert_ne!(StoreIdentity::row_id(&a), StoreIdentity::row_id(&changed_artifact));
+    for invalid in [
+        vec![b.clone()],
+        vec![b.clone(), changed_artifact],
+        vec![b.clone(), changed_version],
+        vec![a.clone(), a.clone()],
+    ] {
+        store.entries = Some(invalid);
+        store.last_row = Some(target.clone());
+        assert_eq!(store.focus_after_fetch(&[]), store_refresh_id());
+        assert!(store.last_row.is_none());
+    }
+    store.last_row = Some(target.clone());
+    store.entries = Some(vec![a.clone(), b]);
+    store.search = controls::PluginSearch::fixture("Wine");
+    assert_eq!(store.focus_after_fetch(&[]), store_refresh_id());
+    store.last_row = Some(target);
+    store.search.clear();
+    store.updates_only_filter = true;
+    assert_eq!(store.focus_after_fetch(&[]), store_refresh_id());
+}
+
+#[test]
+fn w47_store_search_matches_unicode_and_update_filter_binds_exact_package() {
+    let a = w47_store_entry("Wine Cellar", "2.0", "exact.zip");
+    let b = w47_store_entry("Wine Cellar", "1.0", "different.zip");
+    let updates = [staging::StoreUpdateCandidate {
+        plugin_name: "Wine Cellar".into(),
+        installed_version: "1.0".into(),
+        available: a.clone(),
+    }];
+    let search = controls::PluginSearch::fixture("  WINE M\u{c9}LODIE \u{4e2d}\u{6587}  ").filter();
+    assert!(store_row_visible(&a, &search, false, false));
+    assert!(store_row_visible(&a, &search, true, store_update(&updates, &a).is_some()));
+    assert!(!store_row_visible(&b, &search, true, store_update(&updates, &b).is_some()));
+    let installed_search = controls::PluginSearch::fixture("armada LITE").filter();
+    assert!(installed_search.matches(["Armada", "Lite"]));
+    assert!(!installed_search.matches(["Armada", "Wine Cellar"]));
+    assert!(controls::PluginSearch::fixture("  ").filter().matches(["Vela"]));
+}
+
+#[test]
+fn w47_store_long_description_wraps_beyond_four_rows_without_eliding_text() {
+    let ctx = egui::Context::default();
+    let text = format!("{} {}", "\u{8bf4}\u{660e}abc123".repeat(18), "tail");
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        for s in [1.0, 1.42, 1.5] {
+            let job = store_description_layout(s, 112.0 * s, &text);
+            assert_eq!(job.text, text);
+            assert!(job.wrap.break_anywhere);
+            assert_eq!(job.wrap.max_rows, usize::MAX);
+            let galley = ui.painter().layout_job(job);
+            assert!(galley.rows.len() > 4);
+            assert!(galley.size().x <= 113.0 * s);
+        }
+    });
+}
+
+#[test]
+fn w47_back_preserves_catalog_search_and_scroll_without_reusing_store_search() {
+    let mut page = Management::default();
+    let mut section = SectionState::default();
+    page.open(&mut section);
+    page.catalog_search = controls::PluginSearch::fixture("Armada");
+    section.scroll.pos = 93.0;
+    page.store.open_fresh();
+    page.store.search = controls::PluginSearch::fixture("Vela");
+    page.remember_list(&mut section);
+    section.scroll.pos = 27.0;
+
+    assert!(page.back(&mut section));
+    assert_eq!(section.scroll.pos, 93.0);
+    assert_eq!(section.focus.current, Some(qa_id("decky-manage-install-store")));
+    assert!(page.catalog_search.filter().matches(["Armada"]));
+    assert!(!page.catalog_search.filter().matches(["Vela"]));
+    assert!(page.store.search.filter().is_empty());
+    page.blur();
+    assert!(page.catalog_search.filter().is_empty());
+}
+
 #[test]
 fn back_restores_parent_and_consumes_the_transition_once() {
     let mut page = Management::default();
@@ -821,7 +944,7 @@ fn d0411_draw_stage_route_for_owner(
             } else {
                 controls::list(&mut rows, page.notice, page.refresh_error, page.catalog.as_ref(), true,
                     controls::UpdateCheckView { checking: false, failed: false, candidates: None },
-                    controls::OverlapContext::default())
+                    controls::OverlapContext::default(), &mut page.catalog_search)
             };
             match intent.filter(|_| !blocked) {
                 Some(controls::Intent::Select(selected)) => Some(page.select_management_item(selected)),

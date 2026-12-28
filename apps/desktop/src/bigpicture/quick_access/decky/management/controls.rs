@@ -25,6 +25,7 @@ pub(super) enum Choice {
 
 pub(super) enum Intent {
     Select(Selection),
+    SearchChanged,
     Refresh,
     Grants,
     InstallLocalZip,
@@ -312,6 +313,95 @@ pub(super) fn message(notice: Notice) -> Option<&'static str> {
     })
 }
 
+#[derive(Default)]
+pub(super) struct PluginSearch {
+    query: String,
+}
+
+impl PluginSearch {
+    pub(super) fn clear(&mut self) {
+        self.query.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(query: &str) -> Self {
+        Self { query: query.to_owned() }
+    }
+
+    pub(super) fn filter(&self) -> SearchTerms {
+        SearchTerms(self.query.split_whitespace().map(str::to_lowercase).collect())
+    }
+
+    // Same draft and same focus IDs, regardless of which result rows exist.
+    // The text widget owns pointer/IME input; the drawer row owns pad focus.
+    pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, id: Id) -> bool {
+        let rect = rows.next_rect(44.0);
+        let clip = rows.clip.intersect(rows.ui.clip_rect());
+        let visible = rect.intersect(clip).is_positive();
+        let editable = rows.active && visible;
+        let hit = rows.focus.item(rows.ui, id, rect, Rect::NOTHING, rows.place);
+        let text_id = id.with("query");
+        if editable && hit.activated {
+            rows.ui.memory_mut(|m| m.request_focus(text_id));
+        }
+        let mut field = egui::Ui::new(
+            rows.ui.ctx().clone(),
+            id.with("field"),
+            egui::UiBuilder::new().max_rect(rect).layer_id(rows.ui.layer_id()),
+        );
+        field.set_clip_rect(clip);
+        let response = field
+            .add_enabled_ui(editable, |ui| {
+                ui.add_sized(
+                    rect.size(),
+                    egui::TextEdit::singleline(&mut self.query)
+                        .id(text_id)
+                        .font(w::font(16.0 * rows.s))
+                        .hint_text(t!("Search"))
+                        .char_limit(128),
+                )
+            })
+            .inner;
+        if editable && (response.gained_focus() || response.clicked()) {
+            rows.focus.current = Some(id);
+            rows.focus.by_pointer = false;
+        }
+        if rows.active && response.has_focus() && (!visible || rows.focus.current != Some(id)) {
+            rows.ui.memory_mut(|m| m.surrender_focus(text_id));
+        }
+        if rows.focus.current == Some(id) {
+            rows.focus.ring_around_clipped(rect, 4.0 * rows.s, clip);
+        }
+        record_qa_focus_label(rows, id, rect, rows.focus.current == Some(id), t!("Search"));
+
+        let editing = editable && response.changed();
+        let clear = !self.query.is_empty()
+            && action_button(rows, id.with("clear"), icons::X, t!("Clear"), "", false);
+        if clear {
+            self.clear();
+            rows.focus.current = Some(id);
+            rows.focus.by_pointer = false;
+        }
+        editing || clear
+    }
+}
+
+pub(super) struct SearchTerms(Vec<String>);
+
+impl SearchTerms {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn matches<'a>(&self, fields: impl IntoIterator<Item = &'a str>) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let folded: Vec<_> = fields.into_iter().map(str::to_lowercase).collect();
+        self.0.iter().all(|term| folded.iter().any(|field| field.contains(term.as_str())))
+    }
+}
+
 pub(super) fn list(
     rows: &mut DrawerRows<'_>,
     notice: Notice,
@@ -320,6 +410,7 @@ pub(super) fn list(
     show_grants: bool,
     updates: UpdateCheckView<'_>,
     overlap: OverlapContext<'_>,
+    search: &mut PluginSearch,
 ) -> Option<Intent> {
     // The Steam management page already has the sticky Decky header.
     if !super::mgmt_is_steam(rows) {
@@ -424,7 +515,7 @@ pub(super) fn list(
                 };
                 if action_button(
                     rows,
-                    qa_id("decky-manage-store-update").with(idx),
+                    super::StoreIdentity::row_id(&candidate.available).with(&candidate.installed_version),
                     icons::DOWNLOAD,
                     cand_label,
                     &transition,
@@ -474,7 +565,23 @@ pub(super) fn list(
         .unwrap_or_default();
     let notices = evaluate_overlap_notices(catalog.entries(), &catalog.local.plugins, active_profile, overlap);
     super::super::super::perf_profile::render_conflict_banners(rows, &notices);
+    super::mgmt_heading(rows, t!("Installed plugins"));
+    let edited = search.show(rows, qa_id("decky-manage-search"));
+    let was_active = rows.active;
+    rows.active &= !edited;
+    let next = plugin_list(rows, catalog, &search.filter());
+    rows.active = was_active;
+    if edited { Some(Intent::SearchChanged) } else { next }
+}
+
+fn plugin_list(rows: &mut DrawerRows<'_>, catalog: &Catalog, filter: &SearchTerms) -> Option<Intent> {
+    let mut shown = false;
     for (index, entry) in catalog.entries().iter().enumerate() {
+        let data = catalog.facts(entry);
+        if !filter.matches([entry.name.as_str()].into_iter().chain(entry.version.as_deref()).chain(data.author)) {
+            continue;
+        }
+        shown = true;
         let read_only = staging::is_npu_locked(&entry.name);
         let quarantined = !read_only && super::plugin_is_quarantined(&entry.name);
         let icon = if read_only {
@@ -495,7 +602,6 @@ pub(super) fn list(
         } else {
             status(entry)
         };
-        let data = catalog.facts(entry);
         if summary(rows, selected_id(entry), icon, &entry.name, row_status, &data.summary(), true) {
             return Some(Intent::Select(Selection::Loader(index)));
         }
@@ -504,8 +610,12 @@ pub(super) fn list(
         if catalog.entries().iter().any(|entry| entry.name == plugin.name) {
             continue;
         }
-        let read_only = staging::is_npu_locked(&plugin.name);
         let data = catalog.local_facts(plugin);
+        if !filter.matches([plugin.name.as_str()].into_iter().chain(plugin.version.as_deref()).chain(data.author)) {
+            continue;
+        }
+        shown = true;
+        let read_only = staging::is_npu_locked(&plugin.name);
         if summary(
             rows,
             local_id(plugin),
@@ -517,6 +627,9 @@ pub(super) fn list(
         ) {
             return Some(Intent::Select(Selection::Local(i)));
         }
+    }
+    if !shown && !filter.is_empty() {
+        rows.note(t!("No results"));
     }
     None
 }
