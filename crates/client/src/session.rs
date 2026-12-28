@@ -14694,7 +14694,10 @@ impl Online {
                 claimed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }));
             let (owner, epoch) = (self.me, self.launch_epoch);
-            tokio::task::spawn_blocking(move || probe.wait(child, &stop_flag, &tx, owner, epoch));
+            // Only the original successfully spawned child can hand its frozen profile
+            // to this installed route. A stale/missing/non-allow ticket leaves HDR unchanged.
+            let tearing = launch::TearingLaunch::for_child(owner, epoch, app_id, &child);
+            tokio::task::spawn_blocking(move || probe.wait(child, &stop_flag, &tx, owner, epoch, tearing));
             return Ok(());
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]

@@ -21,6 +21,7 @@ pub(crate) struct HelpModel {
     /// The page host supplies these from the actual route and runtime state.
     pub keyboard: bool,
     pub screenshot: bool,
+    /// Current game and grant, not merely a detected export tool.
     pub save_clip: bool,
     pub brightness: bool,
     pub magnifier: bool,
@@ -296,6 +297,21 @@ pub(crate) fn draw_help(
         if label_clip.is_positive() {
             p.with_clip_rect(label_clip).galley(label_at, label, SpPalette::HIGH_EMPHASIS);
         }
+    }
+    if !model.save_clip {
+        // Plain information, not a chord badge or a focus/activation target.
+        let pad = (10.0 * s).min((end_x - span.min) * 0.08);
+        let width = (end_x - span.min - 2.0 * pad).max(1.0);
+        let caption = super::super::super::save30_unavailable_caption();
+        let label = help_label(&body, &caption, width, s);
+        let rect = Rect::from_min_size(pos2(span.min, y), vec2(end_x - span.min, label.size().y + 12.0 * s));
+        let visible = rect.intersect(clip);
+        if visible.is_positive() {
+            body.with_clip_rect(visible).galley(
+                pos2(rect.left() + pad, rect.top() + 6.0 * s), label, SpPalette::LABEL_SUBTEXT,
+            );
+        }
+        y = rect.bottom();
     }
     y
 }

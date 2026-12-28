@@ -24,6 +24,7 @@ pub(super) const STEAM_COMMUNITY_CONTEXT_ID: u64 = 6;
 pub(super) const TRAY_COLS: usize = 6;
 const MAX_OWNED_EMOTICONS: usize = 24;
 const MAX_DRAFT_CHARS: usize = 4096;
+const MAX_QUERY_CHARS: usize = 64;
 
 pub(super) const CURATED_EMOTICONS: &[&str] = &[
     "steamhappy",
@@ -205,15 +206,67 @@ pub(super) fn collect_items_from_inventory(inv: Option<&model::Inventory>) -> Ve
     items
 }
 
-pub(super) fn collect_items(state: &client::State) -> Vec<PickerItem> {
-    let inv = (state.steam_id != 0)
-        .then(|| {
-            state
-                .inventories
-                .get(&(state.steam_id, STEAM_COMMUNITY_APP_ID, STEAM_COMMUNITY_CONTEXT_ID))
-        })
-        .flatten();
-    collect_items_from_inventory(inv)
+fn community_inventory(state: &client::State) -> Option<&model::Inventory> {
+    (state.steam_id != 0)
+        .then(|| state.inventories.get(&(state.steam_id, STEAM_COMMUNITY_APP_ID, STEAM_COMMUNITY_CONTEXT_ID)))
+        .flatten()
+}
+
+fn normalize_query(query: &str) -> String {
+    query.trim().trim_matches(|ch| matches!(ch, ':' | 'ː' | '：')).trim().to_lowercase()
+}
+
+fn matching_items(
+    inv: Option<&model::Inventory>, confirmed: &[String], raw_query: &str,
+) -> Vec<PickerItem> {
+    let mut items = collect_items_from_inventory(inv);
+    let query = normalize_query(raw_query);
+    if query.is_empty() {
+        return items;
+    }
+
+    let mut seen: HashSet<_> = items.iter().filter_map(|item| match item {
+        PickerItem::Emoticon { name } => Some(name.to_ascii_lowercase()),
+        PickerItem::Emoji { .. } => None,
+    }).collect();
+    // The client API only exposes this list for the current confirmed login.
+    // Search can find a known name beyond the tray's first-page inventory cap.
+    for name in confirmed {
+        if is_valid_emoticon_name(name) && seen.insert(name.to_ascii_lowercase()) {
+            items.push(PickerItem::Emoticon { name: name.clone() });
+        }
+    }
+
+    // Only names already authenticated by the existing inventory parser can
+    // contribute display aliases. Neither alias is ever returned as a token.
+    let mut alias_matches = HashSet::new();
+    if let Some(inv) = inv.filter(|inv| inv.error.is_none()) {
+        for item in &inv.items {
+            if [&item.name, &item.market_hash_name].into_iter().any(|alias| {
+                alias.chars().take(256).collect::<String>().to_lowercase().contains(&query)
+            }) && let Some(name) = extract_inventory_emoticon_name(item)
+            {
+                alias_matches.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+    items.retain(|item| match item {
+        PickerItem::Emoticon { name } => {
+            let name = name.to_ascii_lowercase();
+            name.contains(&query) || alias_matches.contains(&name)
+        }
+        PickerItem::Emoji { glyph, file } => glyph.contains(&query) || file.contains(&query),
+    });
+    items
+}
+
+fn tray_items(state: &client::State, query: &str) -> Vec<PickerItem> {
+    let confirmed = if normalize_query(query).is_empty() {
+        &[]
+    } else {
+        state.owned_osk_assets().map_or(&[][..], |(names, _)| names)
+    };
+    matching_items(community_inventory(state), confirmed, query)
 }
 
 /// Insert an emoticon or emoji token at `osk.caret` without splitting UTF-8.
@@ -430,6 +483,11 @@ struct TrayLayout {
     bounds: Rect,
     cols: usize,
     max_rows: usize,
+    search: bool,
+}
+
+fn search_header_height(s: f32) -> f32 {
+    (42.0 * s).max(paint::MIN_HIT_TARGET_PX)
 }
 
 fn tray_layout(bounds: Rect, s: f32) -> Option<TrayLayout> {
@@ -437,16 +495,25 @@ fn tray_layout(bounds: Rect, s: f32) -> Option<TrayLayout> {
         return None;
     }
     let grid_w = bounds.width() - 28.0 * s;
-    // Header, both paddings, header/grid gap, and the gap to the transcript.
-    let body_h = bounds.height() - 70.0 * s;
-    let preferred = body_h - 120.0 * s;
-    let avail = if preferred >= 52.0 * s { preferred } else { body_h - 40.0 * s };
+    // Reserve actual header geometry before paging the result grid. Keep
+    // W39's compact tray when there isn't room for two usable header targets.
+    let body_available = |header_h, transcript| {
+        let body_h = bounds.height() - (42.0 * s + header_h);
+        let preferred = body_h - transcript;
+        if preferred >= 52.0 * s { preferred } else { body_h - 40.0 * s }
+    };
+    // Reallocate at most 20 nominal points from W39's preferred transcript
+    // reservation, without reducing its compact minimum or clipping a row.
+    let search_avail = body_available(search_header_height(s), 100.0 * s);
+    let search = grid_w >= (176.0 * s).max(3.0 * paint::MIN_HIT_TARGET_PX + 12.0 * s)
+        && search_avail >= 52.0 * s;
+    let avail = if search { search_avail } else { body_available(28.0 * s, 120.0 * s) };
     if grid_w < 44.0 * s || avail < 52.0 * s {
         return None;
     }
     let cols = (((grid_w + 8.0 * s) / (52.0 * s)).floor() as usize).min(TRAY_COLS);
     let max_rows = (((avail + 8.0 * s) / (60.0 * s)).floor() as usize).min(5);
-    Some(TrayLayout { bounds, cols, max_rows })
+    Some(TrayLayout { bounds, cols, max_rows, search })
 }
 
 #[derive(Clone, Copy)]
@@ -468,6 +535,103 @@ fn chosen_cell(focused: Option<Id>, cell: Id, activated: bool, accept: bool) -> 
     (selected, selected && activated && accept)
 }
 
+/// A real local text editor for the query plus the existing Steam OSK for
+/// touch/controller. No action here has a ChatTarget or a sending client.
+fn edit_tray_query(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, search_id: Id, opening: bool,
+) {
+    let screen = f.view.intersect(ui.clip_rect());
+    let s = f.s;
+    if !screen.is_positive() || screen.height() < 120.0 * s {
+        bp.drafts.emoticon_search.finish_edit();
+        return;
+    }
+    let dir = bp.focus.last_dir.filter(|_| !opening && !bp.focus.by_pointer
+        && bp.focus.direction_source_id() == Some(search_id));
+    let press = bp.focus.take_press() && !opening && dir.is_none()
+        && bp.focus.current == Some(search_id);
+    let pad = bp.device == super::super::input::Device::Pad;
+    let input = osk::OskInput {
+        dir: dir.filter(|_| pad),
+        confirm: press && pad,
+        rt: f.rt && !opening && dir.is_none(),
+        ..Default::default()
+    };
+    bp.focus.redirect_direction(search_id);
+    bp.focus.hide_ring();
+    bp.preferred = Some(search_id);
+    let state = &mut bp.drafts.emoticon_search;
+    let editor = search_id.with("query");
+    let margin = (12.0 * s).min(screen.width() * 0.04);
+    let row_h = search_header_height(s) + 8.0 * s;
+    let bar = Rect::from_min_max(
+        screen.min + vec2(margin, margin),
+        pos2(screen.right() - margin, screen.top() + margin + row_h),
+    );
+    let keyboard_screen = Rect::from_min_max(pos2(screen.left(), bar.bottom() + margin), screen.max);
+    let mut close = press && !pad;
+
+    egui::Area::new(search_id.with("overlay"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .movable(false)
+        .show(ui.ctx(), |ui| {
+            ui.set_min_size(screen.size());
+            let area_painter = ui.painter().with_clip_rect(screen);
+            area_painter.rect_filled(bar, paint::radius(8.0 * s), SpPalette::GREYNEUTRAL_2);
+            let pad_x = 5.0 * s;
+            let inner = bar.shrink(pad_x);
+            let action_w = (inner.width() * 0.22).min(104.0 * s).max(paint::MIN_HIT_TARGET_PX);
+            let done = Rect::from_min_max(pos2(inner.right() - action_w, inner.top()), inner.max);
+            let clear = done.translate(vec2(-action_w - pad_x, 0.0));
+            let field = Rect::from_min_max(inner.min, pos2(clear.left() - pad_x, inner.bottom()));
+            let physical_edit = ui.put(field, egui::TextEdit::singleline(&mut state.query)
+                .id(editor).hint_text(t!("Search")).char_limit(MAX_QUERY_CHARS)
+                .font(w::font(18.0 * s)).desired_width(field.width()));
+
+            if opening || (!physical_edit.has_focus() && !close) {
+                physical_edit.request_focus();
+            }
+            if physical_edit.changed() {
+                state.keyboard.caret = state.query.chars().count();
+                state.keyboard.selected_all = false;
+                ui.ctx().request_repaint();
+            }
+            if ui.put(clear, egui::Button::new(t!("Clear"))).clicked() {
+                state.query.clear();
+                state.keyboard = OskState::default();
+                ui.ctx().request_repaint();
+            }
+            close |= ui.put(done, egui::Button::new(t!("Done"))).clicked();
+            if !close && keyboard_screen.is_positive() {
+                state.keyboard.configure_private_field_pinyin(true,
+                    i18n::language() == i18n::Lang::SimplifiedChinese);
+                state.keyboard.sync_target(editor, &state.query);
+                let actions = osk::draw_overlay(&mut state.keyboard, ui, &f.t, s,
+                    keyboard_screen, f.now, t!("Done"), input);
+                for action in actions {
+                    use osk::OverlayAction::*;
+                    match action {
+                        Submit | Hide | Escape => { close = true; break; }
+                        Char(_) | Backspace | ForwardDelete | CaretLeft | CaretRight | Home | End | SelectAll => {
+                            let outcome = osk::apply_overlay_action(&mut state.keyboard, &mut state.query,
+                                action, Some(MAX_QUERY_CHARS), false);
+                            if outcome.changed { ui.ctx().request_repaint(); }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if close {
+                ui.memory_mut(|m| m.surrender_focus(editor));
+            }
+        });
+    if close {
+        state.finish_edit();
+        ui.ctx().request_repaint();
+    }
+}
+
 /// Draw a paged picker, keeping the active controller cell in view.
 /// Returns `(consumed_height, picked_token)`.
 #[allow(clippy::too_many_arguments)]
@@ -487,9 +651,11 @@ pub(super) fn draw_tray(
     let cache_key = Id::unique(("bp-chat-picker-cursor", bp.in_game()));
     let candidate = Rect::from_min_max(pos2(left, head_bottom), pos2(right, bottom));
     let bounds = candidate.intersect(ui.clip_rect()).intersect(f.view);
-    let items = collect_items(&f.app.state);
     let cached = ui.ctx().data(|d| d.get_temp::<TrayCursor>(cache_key));
-    let Some(layout) = tray_layout(bounds, s).filter(|_| !items.is_empty()) else {
+    let Some(layout) = tray_layout(bounds, s) else {
+        if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+            bp.drafts.emoticon_search = Default::default();
+        }
         ui.ctx().data_mut(|d| { d.remove::<TrayCursor>(cache_key); });
         // Leave B/Y and the composer available without stealing an A/B
         // navigation target outside the picker.
@@ -505,19 +671,36 @@ pub(super) fn draw_tray(
             f.app.state.launch_epoch, target),
         bp.page_focus_epoch, steam_skin,
     ));
-    let ids: Vec<_> = items.iter().map(|item| item_id(scope, item)).collect();
-    let listing = Id::unique(&ids);
-    let prior = cached.filter(|c| c.scope == scope && frame.saturating_sub(c.frame) <= 1);
+    let search_id = scope.with("emoticon-search");
+    let clear_id = scope.with("emoticon-clear");
+    let prior = cached.filter(|c| c.scope == scope && frame.checked_sub(c.frame).is_some_and(|gap| gap <= 1));
     let first_pass = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
     let url_open = steam_skin && ui.ctx().data(|d|
         d.get_temp::<Option<String>>(Id::unique(("bp-chat-pending-url", target))).flatten().is_some());
     let active = ui.is_enabled() && ui.opacity() >= 0.99 && !url_open && !f.app.exiting
         && !bp.chat_keys && !bp.osk.composing() && bp.chat_visible(target, ui.ctx())
         && super::super::handoff::focused(ui.ctx());
+    if first_pass {
+        if active && layout.search {
+            let reopened = bp.focus.current == Some(first_item_id());
+            bp.drafts.emoticon_search.observe(scope, frame, reopened);
+            let editing = bp.drafts.emoticon_search.editing;
+            bp.drafts.observe_emoticon_input(ui.ctx(), editing);
+        } else {
+            bp.drafts.emoticon_search = Default::default();
+        }
+    }
+    let search = active && layout.search && bp.drafts.emoticon_search.current(scope, frame);
+    let editing = search && bp.drafts.emoticon_search.editing;
+    let browse = active && !editing;
+    let query = if search { bp.drafts.emoticon_search.query.clone() } else { String::new() };
+    let items = tray_items(&f.app.state, &query);
+    let ids: Vec<_> = items.iter().map(|item| item_id(scope, item)).collect();
+    let listing = Id::unique((&ids, &query, editing));
 
     let pad_x = 14.0 * s;
     let pad_y = 12.0 * s;
-    let header_h = 28.0 * s;
+    let header_h = if layout.search { search_header_height(s) } else { 28.0 * s };
     let gap = 8.0 * s;
     let cell_h = 52.0 * s;
 
@@ -527,27 +710,30 @@ pub(super) fn draw_tray(
     let current = ids.iter().position(|id| bp.focus.current == Some(*id));
     let previous = prior.and_then(|c| ids.iter().position(|id| *id == c.item));
     let mut index = current.or(previous).unwrap_or(0);
-    if active && first_pass {
+    if browse && first_pass {
         if bp.focus.current == Some(first_item_id()) {
             index = 0;
-            bp.focus.current = Some(ids[0]);
-        } else if let Some(prev) = prior.filter(|c| c.frame < frame && c.owns)
-            && let Some(dir) = bp.focus.last_dir.filter(|_| !bp.focus.by_pointer) {
-            // Begin-frame saw the prior page geometry. Walk the current list
-            // from the same item (not the old index) after an inventory refresh.
-            index = previous.and_then(|i| tray_next(i, items.len(), cols, dir))
-                .unwrap_or_else(|| prev.index.min(items.len() - 1));
-            bp.focus.current = Some(ids[index]);
-            bp.focus.moved = true;
-        } else if current.is_none()
-            && cached.is_some_and(|c| c.owns && bp.focus.current == Some(c.item)) {
-            index = prior.map_or(0, |c| c.index.min(items.len() - 1));
-            bp.focus.current = Some(ids[index]);
+            bp.focus.current = ids.first().copied().or(search.then_some(search_id));
+        } else if !items.is_empty()
+            && let Some(prev) = prior.filter(|c| c.frame < frame && c.owns)
+            && let Some(dir) = bp.focus.last_dir.filter(|_| !bp.focus.by_pointer)
+        {
+            // Up from row one reaches Search; otherwise keep W39 token navigation.
+            if search && dir == Dir::Up && previous.is_some_and(|i| i < cols) {
+                bp.focus.redirect_direction(search_id);
+            } else {
+                index = previous.and_then(|i| tray_next(i, items.len(), cols, dir))
+                    .unwrap_or_else(|| prev.index.min(items.len() - 1));
+                bp.focus.redirect_direction(ids[index]);
+            }
+        } else if current.is_none() && cached.is_some_and(|c| c.owns && bp.focus.current == Some(c.item)) {
+            index = prior.map_or(0, |c| c.index.min(items.len().saturating_sub(1)));
+            bp.focus.current = ids.get(index).copied().or(search.then_some(search_id));
         }
     }
     let start = index / capacity * capacity;
-    let visible_count = (items.len() - start).min(capacity);
-    let rows = visible_count.div_ceil(cols);
+    let visible_count = items.len().saturating_sub(start).min(capacity);
+    let rows = visible_count.div_ceil(cols).max(1);
     let grid_h = rows as f32 * cell_h + rows.saturating_sub(1) as f32 * gap;
     let tray_h = pad_y * 2.0 + header_h + 8.0 * s + grid_h;
     let tray = Rect::from_min_max(
@@ -578,26 +764,41 @@ pub(super) fn draw_tray(
         f.t.text_dim
     };
     let header_y = tray.top() + pad_y + header_h * 0.5;
-    paint::line(
-        &p,
-        pos2(tray.left() + pad_x, header_y),
-        Align2::LEFT_CENTER,
-        &title,
-        w::font_semibold(18.0 * s),
-        title_col,
-        ((tray.width() - 2.0 * pad_x - gap) * 0.54).max(1.0),
-    );
-    paint::line(
-        &p,
-        pos2(tray.right() - pad_x, header_y),
-        Align2::RIGHT_CENTER,
-        t!("Insert emoticon"),
-        w::font(16.0 * s),
-        hint_col,
-        ((tray.width() - 2.0 * pad_x - gap) * 0.46).max(1.0),
-    );
+    let (search_rect, clear_rect) = if layout.search {
+        let clear_w = (grid_w * 0.28).max(paint::MIN_HIT_TARGET_PX).min((grid_w - gap) * 0.5);
+        let header_top = tray.top() + pad_y;
+        let search_rect = Rect::from_min_size(pos2(tray.left() + pad_x, header_top),
+            vec2(grid_w - clear_w - gap, header_h));
+        let clear_rect = Rect::from_min_size(pos2(search_rect.right() + gap, header_top),
+            vec2(clear_w, header_h));
+        (Some(search_rect), Some(clear_rect))
+    } else {
+        paint::line(
+            &p,
+            pos2(tray.left() + pad_x, header_y),
+            Align2::LEFT_CENTER,
+            &title,
+            w::font_semibold(18.0 * s),
+            title_col,
+            ((tray.width() - 2.0 * pad_x - gap) * 0.54).max(1.0),
+        );
+        paint::line(
+            &p,
+            pos2(tray.right() - pad_x, header_y),
+            Align2::RIGHT_CENTER,
+            t!("Insert emoticon"),
+            w::font(16.0 * s),
+            hint_col,
+            ((tray.width() - 2.0 * pad_x - gap) * 0.46).max(1.0),
+        );
+        (None, None)
+    };
 
     let grid_top = tray.top() + pad_y + header_h + 8.0 * s;
+    if items.is_empty() {
+        paint::line(&p, pos2(tray.center().x, grid_top + cell_h * 0.5), Align2::CENTER_CENTER,
+            t!("No results"), w::font(16.0 * s), hint_col, grid_w);
+    }
     let cell_w = ((grid_w - gap * (cols - 1) as f32) / cols as f32).max(1.0);
     let clip = bounds.intersect(tray);
     let cell_rad = paint::radius(if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 10.0 * s });
@@ -608,20 +809,46 @@ pub(super) fn draw_tray(
     }).collect();
     let stable = prior.filter(|prev| prev.frame.checked_add(1) == Some(frame)
         && prev.listing == listing && prev.layout == layout);
-    let accept = active && first_pass && stable.is_some() && bp.focus.last_dir.is_none();
+    let accept = browse && first_pass && stable.is_some() && bp.focus.last_dir.is_none();
     let mut tap = stable.map_or_else(VisibleTap::default, |prev| prev.tap);
     let released = if accept {
         let targets: Vec<_> = rects.iter().copied()
+            .chain(search_rect.map(|rect| (search_id, rect)))
+            .chain(clear_rect.filter(|_| !query.is_empty()).map(|rect| (clear_id, rect)))
             .filter(|(_, rect)| popup_fully_visible(*rect, clip)).collect();
         tap.release(ui, &targets)
     } else {
         tap = VisibleTap::default();
         None
     };
+    let mut open_search = false;
+    let mut clear_search = false;
+    for (id, rect, label, enabled) in [
+        (search_id, search_rect, if query.is_empty() { t!("Search") } else { query.as_str() }, search),
+        (clear_id, clear_rect, t!("Clear"), search && !query.is_empty()),
+    ] {
+        let Some(rect) = rect else { continue };
+        let hit = (browse && enabled && popup_fully_visible(rect, clip))
+            .then(|| bp.focus.item(ui, id, rect, clip, Place::Page));
+        let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+        let selected = accept && hit.as_ref().is_some_and(|hit| current_popup_activation(hit, id, released));
+        if selected && !open_search && !clear_search {
+            open_search = id == search_id;
+            clear_search = id == clear_id;
+        }
+        apply_cell_focus_ring(bp, rect, s, steam_skin, focused);
+        let fill = if steam_skin {
+            if focused { SpPalette::FOCUS_BG } else { SpPalette::GREYNEUTRAL_6 }
+        } else if focused { f.t.surface_hover } else { f.t.surface };
+        p.rect_filled(rect, cell_rad, fill);
+        let color = if enabled { emoticon_cell_fg(steam_skin, focused, &f.t) } else { hint_col };
+        paint::line(&p, rect.center(), Align2::CENTER_CENTER, label, w::font(16.0 * s),
+            color, (rect.width() - 8.0 * s).max(1.0));
+    }
     let mut picked = None;
     let mut cells = Vec::with_capacity(visible_count);
     for (pos, &(id, cell)) in rects.iter().enumerate() {
-        let (activated, glow) = if active && popup_fully_visible(cell, clip) {
+        let (activated, glow) = if browse && popup_fully_visible(cell, clip) {
             let hit = bp.focus.item(ui, id, cell, clip, Place::Page);
             (current_popup_activation(&hit, id, released), hit.glow)
         } else {
@@ -629,10 +856,10 @@ pub(super) fn draw_tray(
         };
         cells.push((start + pos, id, cell, activated, glow));
     }
-    let final_focus = active.then_some(bp.focus.current).flatten();
+    let final_focus = browse.then_some(bp.focus.current).flatten();
     for (idx, id, cell, activated, glow) in cells {
         let item = &items[idx];
-        let (focused, select) = chosen_cell(final_focus, id, activated, accept);
+        let (focused, select) = chosen_cell(final_focus, id, activated, accept && !open_search && !clear_search);
         if focused { index = idx; }
         apply_cell_focus_ring(bp, cell, s, steam_skin, focused);
 
@@ -684,14 +911,29 @@ pub(super) fn draw_tray(
 
         if select { picked = Some(item.token()); }
     }
-    let owns = active && bp.focus.current == Some(ids[index]);
+    let item = ids.get(index).copied().unwrap_or(search_id);
+    let owns = browse && !items.is_empty() && bp.focus.current == Some(item);
     if first_pass {
         if active {
             ui.ctx().data_mut(|d| d.insert_temp(cache_key,
-                TrayCursor { scope, frame, listing, layout, index, item: ids[index], owns, tap }));
+                TrayCursor { scope, frame, listing, layout, index, item, owns, tap }));
+            if clear_search {
+                bp.drafts.emoticon_search.query.clear();
+                bp.focus.redirect_direction(search_id);
+                ui.ctx().request_repaint();
+            }
+            if open_search {
+                bp.drafts.emoticon_search.editing = true;
+                bp.drafts.observe_emoticon_input(ui.ctx(), true);
+                ui.ctx().request_repaint();
+            }
         } else {
             ui.ctx().data_mut(|d| { d.remove::<TrayCursor>(cache_key); });
         }
+    }
+    if first_pass && (editing || open_search) {
+        edit_tray_query(bp, ui, f, search_id, open_search);
+        picked = None;
     }
 
     (bottom - tray.top() + 10.0 * s, picked)
@@ -804,6 +1046,54 @@ mod tests {
         assert_eq!(happy_count, 1);
         assert!(items.iter().any(|i| matches!(i, PickerItem::Emoticon { name } if name == "custom_cat")));
         assert!(items.iter().any(|i| matches!(i, PickerItem::Emoji { glyph, .. } if *glyph == "🎮")));
+    }
+
+    #[test]
+    fn w40_search_uses_cached_labels_and_returns_only_original_tokens() {
+        let inv = model::Inventory {
+            steam_id: 42,
+            app_id: STEAM_COMMUNITY_APP_ID,
+            context_id: STEAM_COMMUNITY_CONTEXT_ID,
+            items: vec![
+                model::InventoryItem {
+                    name: "机甲猫".into(),
+                    kind: "Emoticon".into(),
+                    market_hash_name: "Robot Cat - :Mech_Cat:".into(),
+                    ..Default::default()
+                },
+                model::InventoryItem { name: "机甲猫饰品".into(), kind: "Trading Card".into(), ..Default::default() },
+            ],
+            total: 2,
+            error: None,
+        };
+        let confirmed = vec!["Only_Client".to_owned(), "mech_cat".to_owned(), "坏值".to_owned()];
+        for input in ["MeCH", " ：MECH_CAT： ", "Robot Cat", "机甲猫"] {
+            let found = matching_items(Some(&inv), &confirmed, input);
+            assert_eq!(found.iter().map(PickerItem::token).collect::<Vec<_>>(), vec![":Mech_Cat:"]);
+        }
+        assert_eq!(matching_items(Some(&inv), &confirmed, "only_client")[0].token(), ":Only_Client:");
+        assert_eq!(matching_items(Some(&inv), &confirmed, "❤️")[0].token(), "❤️");
+        assert!(matching_items(Some(&inv), &confirmed, "饰品").is_empty());
+        assert!(matching_items(Some(&inv), &[], "only_client").is_empty());
+    }
+
+    #[test]
+    fn w40_empty_search_clear_restores_signed_order_and_ids() {
+        let scope = Id::unique(("room-fixture", 42, 7));
+        let default = matching_items(None, &[], "");
+        let before: Vec<_> = default.iter().map(|item| item_id(scope, item)).collect();
+        assert!(matching_items(None, &[], "无匹配").is_empty());
+        assert_eq!(matching_items(None, &[], "  "), default);
+        let found = matching_items(None, &[], "thumbs");
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|item| before.contains(&item_id(scope, item))));
+        let bounds = |width, height| Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+        for s in [0.72, 1.0, 1.25, 1.42, 1.5] {
+            let layout = tray_layout(bounds(550.0 * s, 350.0 * s), s).unwrap();
+            assert!(layout.search);
+            let empty_tray = 24.0 * s + search_header_height(s) + 8.0 * s + 52.0 * s;
+            assert!(layout.bounds.height() - empty_tray >= 40.0 * s);
+        }
     }
 
     #[test]

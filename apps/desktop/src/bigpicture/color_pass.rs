@@ -238,6 +238,12 @@ pub(crate) struct DisplayColorSettings {
     pub(crate) vibrancy: f32,
     /// White-point color temperature in Kelvin (`2700..=9300`, default `6500`).
     pub(crate) temperature_k: u32,
+    // Optional on disk: old Custom records carry their values in the active
+    // fields, so they can seed this memory without a migration write.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_vibrancy: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_temperature_k: Option<u32>,
 }
 
 impl Default for DisplayColorSettings {
@@ -246,6 +252,8 @@ impl Default for DisplayColorSettings {
             preset: ColorPreset::Native,
             vibrancy: VIBRANCY_DEFAULT,
             temperature_k: TEMPERATURE_DEFAULT_K,
+            custom_vibrancy: None,
+            custom_temperature_k: None,
         }
     }
 }
@@ -257,31 +265,45 @@ impl DisplayColorSettings {
             preset: self.preset,
             vibrancy: clamp_vibrancy(self.vibrancy),
             temperature_k: clamp_temperature_k(self.temperature_k),
+            custom_vibrancy: self.custom_vibrancy.map(clamp_vibrancy),
+            custom_temperature_k: self.custom_temperature_k.map(clamp_temperature_k),
         }
     }
 
-    /// Select a preset, updating vibrancy and temperature for built-in presets.
+    fn remember_custom(&mut self) {
+        self.custom_vibrancy = Some(clamp_vibrancy(self.vibrancy));
+        self.custom_temperature_k = Some(clamp_temperature_k(self.temperature_k));
+    }
+
+    /// Built-in presets change the active parameters without discarding Custom.
     pub(crate) fn apply_preset(&mut self, preset: ColorPreset) {
+        if preset == self.preset { return; }
+        if self.preset == ColorPreset::Custom {
+            self.remember_custom();
+        }
         self.preset = preset;
         if let Some((vib, temp)) = preset.default_params() {
             self.vibrancy = vib;
             self.temperature_k = temp;
         } else {
-            self.vibrancy = clamp_vibrancy(self.vibrancy);
-            self.temperature_k = clamp_temperature_k(self.temperature_k);
+            self.vibrancy = clamp_vibrancy(self.custom_vibrancy.unwrap_or(self.vibrancy));
+            self.temperature_k = clamp_temperature_k(self.custom_temperature_k.unwrap_or(self.temperature_k));
+            self.remember_custom();
         }
     }
 
-    /// Set continuous vibrancy (`0.5..=2.0`) and switch to [`ColorPreset::Custom`].
+    /// Change only Custom vibrancy, keeping the remembered Custom temperature.
     pub(crate) fn set_vibrancy(&mut self, vibrancy: f32) {
+        self.apply_preset(ColorPreset::Custom);
         self.vibrancy = clamp_vibrancy(vibrancy);
-        self.preset = ColorPreset::Custom;
+        self.remember_custom();
     }
 
-    /// Set continuous color temperature (`2700..=9300 K`) and switch to [`ColorPreset::Custom`].
+    /// Change only Custom temperature, keeping the remembered Custom vibrancy.
     pub(crate) fn set_temperature_k(&mut self, temperature_k: u32) {
+        self.apply_preset(ColorPreset::Custom);
         self.temperature_k = clamp_temperature_k(temperature_k);
-        self.preset = ColorPreset::Custom;
+        self.remember_custom();
     }
 
     /// Reset all adjustments to default (`Native`, `1.0`, `6500 K`), restoring the exact identity CTM.
@@ -1266,6 +1288,27 @@ mod tests {
         let from_empty: DisplayColorParams =
             serde_json::from_str("{}").expect("empty object should use defaults");
         assert_eq!(from_empty, DisplayColorParams::default());
+    }
+
+    #[test]
+    fn w40_custom_color_round_trips_through_builtins_and_another_slider() {
+        let mut color: DisplayColorSettings = serde_json::from_str(
+            r#"{"preset":"custom","vibrancy":1.7,"temperature_k":4300}"#,
+        ).unwrap();
+        color.apply_preset(ColorPreset::Srgb);
+        color.apply_preset(ColorPreset::Boosted);
+        assert_eq!(color.temperature_k, TEMPERATURE_DEFAULT_K);
+        let mut reopened: DisplayColorSettings =
+            serde_json::from_slice(&serde_json::to_vec(&color).unwrap()).unwrap();
+        reopened.apply_preset(ColorPreset::Custom);
+        assert_eq!((reopened.vibrancy, reopened.temperature_k), (1.7, 4300));
+        reopened.apply_preset(ColorPreset::Native);
+        reopened.set_temperature_k(4800);
+        assert_eq!((reopened.vibrancy, reopened.temperature_k), (1.7, 4800));
+        reopened.apply_preset(ColorPreset::Boosted);
+        reopened.set_vibrancy(1.4);
+        assert_eq!((reopened.vibrancy, reopened.temperature_k), (1.4, 4800));
+        assert_eq!(reopened.preset, ColorPreset::Custom);
     }
 
     #[test]
