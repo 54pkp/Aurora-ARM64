@@ -1,35 +1,68 @@
 //! The short-lived Proton prefix initializer. Never use this for a game,
 //! a persistent server, a shared prefix, or a process found by name.
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
 
-/// A lease stops overlapping initializers; completion is never cached by AppId.
-/// Only the actor's current scoped readback can authorize the continuation.
+/// An active initializer serializes the actor's setup work. A retained
+/// unverified initializer is a distinct instance, not an AppID-wide lock.
 #[derive(Default)]
-pub(crate) struct PrefixSetups(Arc<Mutex<HashSet<u32>>>);
+pub(crate) struct PrefixSetups(Arc<Mutex<HashMap<u32, u64>>>);
 
 impl PrefixSetups {
     pub(crate) fn running(&self, id: u32) -> bool {
-        self.0.lock().unwrap().contains(&id)
+        self.0.lock().unwrap().contains_key(&id)
     }
 
     pub(crate) fn begin(&self, id: u32) -> Option<Setup> {
-        if id == 0 || !self.0.lock().unwrap().insert(id) {
-            return None;
-        }
-        Some(Setup { id, jobs: Arc::clone(&self.0) })
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if id == 0 { return None; }
+        let mut jobs = self.0.lock().unwrap();
+        if jobs.contains_key(&id) { return None; }
+        let instance = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |value| value.checked_add(1)).ok()?;
+        jobs.insert(id, instance);
+        Some(Setup { id, instance, jobs: Arc::clone(&self.0) })
     }
 }
 
 pub(crate) struct Setup {
     id: u32,
-    jobs: Arc<Mutex<HashSet<u32>>>,
+    instance: u64,
+    jobs: Arc<Mutex<HashMap<u32, u64>>>,
+}
+
+impl Setup {
+    pub(crate) fn instance(&self) -> u64 { self.instance }
+
+    /// The session has transferred this exact initializer to its physical
+    /// copy quarantine. Retire only the actor's active scheduling entry;
+    /// keep this value with the physical lease, never release a newer setup.
+    pub(crate) fn detach_active(&self) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.get(&self.id) == Some(&self.instance) { jobs.remove(&self.id); }
+    }
 }
 
 impl Drop for Setup {
     fn drop(&mut self) {
-        self.jobs.lock().unwrap().remove(&self.id);
+        self.detach_active();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w29_retained_setup_instance_does_not_release_replacement() {
+    let jobs = PrefixSetups::default();
+    let retained = jobs.begin(42).unwrap();
+    let first = retained.instance();
+    retained.detach_active();
+    let other = jobs.begin(42).unwrap();
+    assert_ne!(first, other.instance());
+    assert!(jobs.running(42));
+    drop(retained);
+    assert!(jobs.running(42));
+    drop(other);
+    assert!(!jobs.running(42));
 }
 
 #[derive(Debug)]

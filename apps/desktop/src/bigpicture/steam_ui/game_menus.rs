@@ -1309,12 +1309,122 @@ pub(crate) enum GearMenuView {
     RemoveFromCollection,
 }
 
+// Continuous, complete geometry and exact row meaning, tied to the real
+// login and overlay visit. No cached visual receipt grants an action.
+#[derive(Clone, Debug, PartialEq)]
+struct GearRowWitness {
+    owner: model::SteamId,
+    epoch: u64,
+    app: AppId,
+    view: GearMenuView,
+    visit: u64,
+    id: Id,
+    row: GearMenuRowSpec,
+    rect: Rect,
+    clip: Rect,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GearContact { Mouse, Touch(egui::TouchDeviceId, egui::TouchId) }
+#[derive(Clone)]
+struct GearTap {
+    witness: GearRowWitness,
+    contact: GearContact,
+    origin: Pos2,
+}
+#[derive(Default)]
+struct GearInputGuard {
+    frame: Option<u64>,
+    previous: Vec<GearRowWitness>,
+    observed: Vec<GearRowWitness>,
+    tap: Option<GearTap>,
+    consumed: bool,
+    drag_blocked: bool,
+}
+impl GearInputGuard {
+    fn begin(&mut self, frame: u64) -> bool {
+        if self.frame == Some(frame) {
+            self.observed.clear();
+            return false;
+        }
+        if self.frame.and_then(|f| f.checked_add(1)) == Some(frame) {
+            self.previous = std::mem::take(&mut self.observed);
+        } else {
+            self.previous.clear();
+            self.observed.clear();
+            self.tap = None;
+        }
+        self.frame = Some(frame);
+        self.consumed = false;
+        self.drag_blocked = false;
+        true
+    }
+    fn continuous(&self, witness: &GearRowWitness) -> bool {
+        self.previous.iter().any(|old| old == witness)
+    }
+}
+fn gear_full_rect(rect: Rect, clip: Rect) -> bool {
+    primitives::rect_is_finite(rect) && primitives::rect_is_finite(clip)
+        && rect.is_positive() && clip.is_positive() && clip.contains_rect(rect)
+}
+fn gear_guarded_row(view: GearMenuView, row: &GearMenuRowSpec) -> bool {
+    view == GearMenuView::Manage || (view == GearMenuView::Root && matches!(row.key, "favorite" | "manage"))
+}
+
+// Raw touch plus Wayland's projected primary mouse event are one tap.
+fn gear_contact_edges(events: &[egui::Event], witness: &GearRowWitness, prior: Option<GearTap>)
+    -> (Option<GearTap>, bool)
+{
+    use egui::{Event, PointerButton, TouchPhase};
+    let rect = witness.rect;
+    let has_touch = events.iter().any(|e| matches!(e, Event::Touch { .. }))
+        || prior.as_ref().is_some_and(|p| matches!(p.contact, GearContact::Touch(..)));
+    let mut down = prior;
+    let mut released = false;
+    let mut bad = false;
+    let valid = |p: &GearTap, contact: GearContact, pos: Pos2| {
+        p.contact == contact && rect.contains(pos) && p.origin.distance(pos) < 8.0
+    };
+    let begin = |contact, origin| GearTap { witness: witness.clone(), contact, origin };
+    for e in events {
+        match *e {
+            Event::WindowFocused(false) => bad = true,
+            Event::Touch { device_id, id, phase, pos, .. } => {
+                let contact = GearContact::Touch(device_id, id);
+                match phase {
+                    TouchPhase::Start if down.is_none() && rect.contains(pos) && !released => down = Some(begin(contact, pos)),
+                    TouchPhase::Move if down.as_ref().is_some_and(|p| valid(p, contact, pos)) => (),
+                    TouchPhase::End if down.as_ref().is_some_and(|p| valid(p, contact, pos)) && !released => {
+                        released = true; down = None;
+                    }
+                    _ => bad = true,
+                }
+            }
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } if !has_touch => {
+                if pressed && down.is_none() && rect.contains(pos) && !released {
+                    down = Some(begin(GearContact::Mouse, pos));
+                } else if !pressed && down.as_ref().is_some_and(|p| valid(p, GearContact::Mouse, pos)) && !released {
+                    released = true; down = None;
+                } else { bad = true; }
+            }
+            Event::PointerMoved(pos) if !has_touch && down.as_ref().is_some_and(|p| !valid(p, GearContact::Mouse, pos)) => bad = true,
+            Event::PointerGone if !has_touch && down.is_some() => bad = true,
+            _ => (),
+        }
+    }
+    if bad { (None, false) } else { (down, released) }
+}
+
 /// Overlay state for the `⚙` Game Gear Context Menu
 /// (owned by `BigPicture::game_gear_menu`, synced with `FocusArbitratorState`).
 pub(crate) struct GameGearMenuState {
     pub app_id: AppId,
     // A retained Gear stack belongs to its original account and app, not the next model.
     bound_owner: Option<model::SteamId>,
+    login: Option<(model::SteamId, u64)>,
+    login_retired: bool,
+    visit: u64,
+    input_guard: GearInputGuard,
+    accepted_confirm: bool,
     pub view: GearMenuView,
     pub focus: Focus,
     pub scroll: Scroller,
@@ -1333,6 +1443,11 @@ impl GameGearMenuState {
         Self {
             app_id,
             bound_owner: None,
+            login: None,
+            login_retired: false,
+            visit: 1,
+            input_guard: GearInputGuard::default(),
+            accepted_confirm: false,
             view: GearMenuView::Root,
             focus: Focus::default(),
             scroll: Scroller::default(),
@@ -1345,6 +1460,35 @@ impl GameGearMenuState {
             root_return_scroll: Scroller::default(),
             gap6_legend: false,
         }
+    }
+
+    /// The actual overlay owner supplies the session epoch; even a
+    /// same-account re-login retires this old visit.
+    pub(crate) fn observe_login(&mut self, owner: model::SteamId, epoch: u64) {
+        if self.login.is_some_and(|bound| bound != (owner, epoch)) {
+            self.login_retired = true;
+            self.retire_input();
+        } else if owner != 0 && epoch != 0 {
+            self.login = Some((owner, epoch));
+        } else {
+            self.retire_input(); // no authenticated proof for a guarded row
+        }
+    }
+
+    /// Consumed by the overlay owner immediately after the actual draw.
+    /// A pointer click has its own confirmed sound and cannot set this.
+    pub(crate) fn take_accepted_confirm(&mut self) -> bool {
+        std::mem::take(&mut self.accepted_confirm)
+    }
+
+    fn retire_input(&mut self) {
+        self.visit = self.visit.wrapping_add(1);
+        self.input_guard = GearInputGuard::default();
+        self.accepted_confirm = false;
+        self.scroll.cancel_drawer_gesture();
+        self.pending_press = false;
+        self.pending_dir = None;
+        self.focus.take_press();
     }
 
     /// Handle overlay-exclusive presses: `B` pops submenu (`AddToCollection`/`Manage`) back to `Root`,
@@ -1379,6 +1523,7 @@ impl GameGearMenuState {
     }
 
     fn push_submenu(&mut self, next: GearMenuView, return_id: Id) {
+        self.retire_input();
         self.pending_dir = None;
         self.pending_press = false;
         self.root_return_focus = Some(return_id);
@@ -1390,6 +1535,7 @@ impl GameGearMenuState {
     }
 
     fn pop_submenu(&mut self) {
+        self.retire_input();
         self.submenu_back_pending = true;
         self.view = GearMenuView::Root;
         self.focus = Focus::default();
@@ -1974,14 +2120,15 @@ pub(crate) fn draw_gear_menu(
     stick_delta: f32,
     model: &GameGearMenuModel,
 ) -> (Option<GameGearAction>, bool) {
+    state.accepted_confirm = false; // expires at the next draw/pass
     let frame_s = primitives::sanitize_scale(scale);
     if !primitives::rect_is_finite(screen) {
         return (None, false);
     }
-    if state.app_id != model.app_id || state.bound_owner.is_some_and(|owner| owner != model.steam_account) {
-        state.pending_dir = None;
-        state.pending_press = false;
-        state.focus.take_press();
+    if state.login_retired || state.app_id != model.app_id
+        || state.login.is_some_and(|(owner, _)| owner != model.steam_account)
+        || state.bound_owner.is_some_and(|owner| owner != model.steam_account) {
+        state.retire_input();
         return (None, true);
     }
     state.bound_owner = Some(model.steam_account);
@@ -2110,19 +2257,6 @@ pub(crate) fn draw_gear_menu(
     } else {
         primitives::sp_modal_shell(ui, bounds, card_rect, extent, Some(header_title), s)
     };
-    if !input_retired && modal_chrome.dismissed_outside {
-        if side.is_some_and(|(parent, _)| ui.input(|input| {
-            input.pointer.interact_pos().is_some_and(|pos| parent.contains(pos))
-        })) {
-            // The parent is not a second action list. A click in it acts as Back.
-            state.pending_dir = None;
-            state.pending_press = false;
-            state.pop_submenu();
-            ui.ctx().request_repaint();
-            return (None, false);
-        }
-        return (None, true);
-    }
     let p = ui.painter().with_clip_rect(bounds);
     if let (Some((parent, _)), Some(root)) = (side, parent_rows.as_ref()) {
         if qa84_backdrop {
@@ -2145,7 +2279,7 @@ pub(crate) fn draw_gear_menu(
     let exact_core_aperture = side.is_some();
     let row_id = |row: &GearMenuRowSpec, idx| gear_rendered_row_id(model, view, row, idx);
     let viewport = modal_chrome.content_rect;
-    let body_clip = viewport.intersect(bounds);
+    let body_clip = viewport.intersect(bounds).intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
     // A preselected row on first layout (e.g. restoring Manage) may be past
     // the native three-row aperture. Set its initial scroll before hit-testing
     // and painting. On subsequent frames a clipped A still only reveals the row.
@@ -2171,7 +2305,46 @@ pub(crate) fn draw_gear_menu(
     let collection_selection_retired = gear_collection_selection_retired(model, view, state.focus.current, rows);
     let dir = state.pending_dir.take().filter(|_| !input_retired && !collection_selection_retired);
     let press = std::mem::take(&mut state.pending_press) && !input_retired && !collection_selection_retired;
+    let fresh_frame = state.input_guard.begin(frame);
+    let local_pointer = matches!(view, GearMenuView::Root | GearMenuView::Manage);
+    let pointer_eligible = ui.is_enabled() && super::super::handoff::focused(ui.ctx()) && !input_retired;
+    let (events, pointer_busy, pointer_moved, repeat, wheel) = ui.input(|i| (
+        i.events.clone(),
+        i.pointer.primary_down() || i.pointer.primary_released() || i.pointer.primary_pressed()
+            || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })),
+        i.pointer.delta() != Vec2::ZERO,
+        i.events.iter().any(|e| matches!(e, egui::Event::Key {
+            key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. })),
+        i.smooth_scroll_delta.y,
+    ));
+    if local_pointer && fresh_frame {
+        state.input_guard.drag_blocked = state.scroll.drawer_gesture(ui, &mut state.focus, body_clip, pointer_eligible);
+    }
+    let drag_blocked = state.input_guard.drag_blocked;
+    if !input_retired && !drag_blocked && modal_chrome.dismissed_outside {
+        if side.is_some_and(|(parent, _)| ui.input(|input| {
+            input.pointer.interact_pos().is_some_and(|pos| parent.contains(pos))
+        })) {
+            // The parent is not a second action list. A click in it acts as Back.
+            state.pop_submenu();
+            ui.ctx().request_repaint();
+            return (None, false);
+        }
+        state.retire_input();
+        return (None, true);
+    }
     state.focus.begin_drawer(ui, dir, press, |_| false, true);
+    if local_pointer {
+        // Register geometry and controller edges with shared Focus, but
+        // do not let its generic clicked() emit a premature confirm.
+        state.focus.suppress_drawer_pointer();
+    }
+    let positioned = state.scroll.pos.is_finite() && state.scroll.target.is_finite()
+        && (state.scroll.pos - state.scroll.target).abs() < 0.01
+        && wheel == 0.0 && stick_delta == 0.0 && !animating && !drag_blocked;
+    let observed_login = state.login.filter(|(owner, epoch)| *owner == model.steam_account && *epoch != 0);
+    let prior_tap = state.input_guard.tap.take();
+    let mut next_tap = None;
     if !rows.iter().enumerate().any(|(i, row)| Some(row_id(row, i)) == state.focus.current) {
         state.focus.take_press();
         state.focus.current = rows.first().map(|row| row_id(row, 0));
@@ -2189,6 +2362,7 @@ pub(crate) fn draw_gear_menu(
     let mut close_menu = false;
     let mut submenu_push: Option<(GearMenuView, Id)> = None;
     let mut pop_submenu = false;
+    let mut accepted_pad = false;
 
     let pad_x = 14.0 * s;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2202,7 +2376,64 @@ pub(crate) fn draw_gear_menu(
             first_id = Some(id);
         }
         let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
+        let guarded = gear_guarded_row(view, row);
+        let visible = rect.intersect(body_clip);
+        let local_response = (local_pointer && visible.is_positive())
+            .then(|| body_ui.interact(visible, id, egui::Sense::click()));
+        let clicked = local_response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        if let Some(resp) = &local_response {
+            if pointer_eligible && !drag_blocked && resp.hovered() && pointer_moved
+                && !press && dir.is_none() && state.focus.current != Some(id)
+            {
+                state.focus.current = Some(id);
+                state.focus.by_pointer = true;
+            }
+            if pointer_eligible && !drag_blocked && clicked {
+                state.focus.current = Some(id);
+                state.focus.by_pointer = false;
+            }
+            resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
         let hit = state.focus.item(&body_ui, id, rect, body_clip, Place::Page);
+        let witness = observed_login.filter(|_| pointer_eligible && positioned && !ui.ctx().will_discard()
+            && gear_full_rect(rect, body_clip)).map(|(owner, epoch)| GearRowWitness {
+                owner, epoch, app: model.app_id, view, visit: state.visit, id, row: row.clone(),
+                rect, clip: body_clip,
+            });
+        let continuous = witness.as_ref().is_some_and(|w| state.input_guard.continuous(w));
+        let mut released = false;
+        if guarded && let Some(w) = &witness && continuous {
+            let existing = prior_tap.as_ref().filter(|tap| &tap.witness == w).cloned();
+            if fresh_frame {
+                let (down, release) = gear_contact_edges(&events, w, existing);
+                if down.is_some() { next_tap = down; }
+                released = release;
+            } else if existing.is_some() {
+                next_tap = existing;
+            }
+        }
+        if guarded && let Some(w) = witness {
+            state.input_guard.observed.push(w);
+        }
+        let local_click = clicked && pointer_eligible && !drag_blocked;
+        let pad_edge = hit.activated && press && !pointer_busy && !repeat && dir.is_none() && !state.focus.moved;
+        let activated = if guarded {
+            let valid = fresh_frame && !state.input_guard.consumed && continuous
+                && (pad_edge || local_click && released && !press && dir.is_none());
+            if !valid && (hit.activated || local_click) && hit.focused {
+                state.focus.by_pointer = false;
+                state.focus.moved = true;
+            }
+            if valid { state.input_guard.consumed = true; next_tap = None; }
+            valid
+        } else {
+            hit.activated || local_click
+        };
+        if local_click && activated && (!guarded || released)
+            && let Some(policy) = ui.ctx().data(|d| d.get_temp::<super::super::nav_sound::PlaybackPolicy>(
+                Id::unique("aurora_nav_sound_policy"))) {
+            super::super::nav_sound::play_with_policy(super::super::nav_sound::Cue::Confirm, policy);
+        }
         record_qa_focus_label(id, rect, body_clip, hit.focused, &row.label);
         if hit.focused {
             state.focus.hide_ring();
@@ -2297,7 +2528,7 @@ pub(crate) fn draw_gear_menu(
         let bottom = if local_scope && !inline_scope { cy + 1.0 * s } else { rect.bottom() };
         let cell = Rect::from_min_max(pos2(text_x, rect.top()), pos2(text_x + max_w, bottom));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let tool_ink = qa_tool_properties::Cursor::start(&body_ui, model.app_id, tool_nav.is_some() && !hit.activated);
+        let tool_ink = qa_tool_properties::Cursor::start(&body_ui, model.app_id, tool_nav.is_some() && !activated);
         super::chrome::paint_cell_label(p, cell, &row.label, font, ink);
 
         let next = rows.get(idx + 1);
@@ -2318,12 +2549,13 @@ pub(crate) fn draw_gear_menu(
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(nav) = &mut tool_nav {
             let action = if row.key == "properties" { qa_tool_properties::Action::GearProperties } else { qa_tool_properties::Action::GearOther };
-            nav.row(tool_ink, &body_ui, id, rect, body_clip, action, hit.focused && !hit.activated);
+            nav.row(tool_ink, &body_ui, id, rect, body_clip, action, hit.focused && !activated);
         }
 
         // Focus consumes A and requests reveal even for a fully clipped row.
         // Keep the row registered for scrolling, but do not dispatch an unseen action.
-        if !input_retired && hit.activated && rect.intersect(body_clip).is_positive() {
+        if !input_retired && activated && rect.intersect(body_clip).is_positive()
+            && emitted_action.is_none() && !close_menu && submenu_push.is_none() && !pop_submenu {
             match row.key {
                 "play_ready" if model.gap6_keyboard_play == Some(true) && model.installed && !model.is_soundtrack => {
                     emitted_action = Some(GameGearAction::PlayReadyCopy(model.app_id));
@@ -2432,6 +2664,9 @@ pub(crate) fn draw_gear_menu(
                 }
                 _ => {}
             }
+            accepted_pad = pad_edge && !local_click && observed_login.is_some()
+                && fresh_frame && pointer_eligible && !ui.ctx().will_discard()
+                && (emitted_action.is_some() || close_menu || submenu_push.is_some() || pop_submenu);
         }
 
         y += row_h + if flat && current.gaps[idx] { list.gap } else { 0.0 };
@@ -2460,12 +2695,16 @@ pub(crate) fn draw_gear_menu(
         &body_ui,
         &state.focus,
         &mut state.scroll,
-        viewport,
+        body_clip,
         content_h,
         safe_stick,
         true,
     );
 
+    state.input_guard.tap = if input_retired || close_menu || !pointer_eligible || drag_blocked
+        || dir.is_some() || press || wheel != 0.0 || stick_delta != 0.0 {
+        None
+    } else { next_tap };
     if let Some((next_view, ret_id)) = submenu_push {
         state.push_submenu(next_view, ret_id);
         ui.ctx().request_repaint();
@@ -2474,6 +2713,7 @@ pub(crate) fn draw_gear_menu(
         ui.ctx().request_repaint();
     }
 
+    state.accepted_confirm = accepted_pad;
     if let Some(GameGearAction::OpenProperties(app, tab)) = &emitted_action {
         let source = (model.steam_account, *tab, ui.ctx().cumulative_frame_nr());
         ui.ctx().data_mut(|d| d.insert_temp(gear_destination_key(*app), source));
@@ -9741,6 +9981,7 @@ mod tests {
 
         let mut state = GameGearMenuState::new(model.app_id, 0.0);
         state.push_submenu(GearMenuView::Manage, gear_row_id(model.app_id, GearMenuView::Root, "manage", idx));
+        state.observe_login(model.steam_account, 1);
         let mut action = (None, false);
         let mut browse_visible = false;
         let mut frame = |n, dir, accept| {
@@ -9854,9 +10095,10 @@ mod tests {
         let root = build_gear_menu_rows(&model, GearMenuView::Root);
         let manage = root.iter().position(|r| r.key == "manage").unwrap();
         gear.push_submenu(GearMenuView::Manage, gear_row_id(id, GearMenuView::Root, "manage", manage));
+        gear.observe_login(model.steam_account, 1);
         let mut activated = (None, false);
         let mut seen = Vec::new();
-        for (i, press) in [None, Some(Press::Move(Dir::Down)), Some(Press::Move(Dir::Down)), Some(Press::A)]
+        for (i, press) in [None, Some(Press::Move(Dir::Down)), Some(Press::Move(Dir::Down)), None, Some(Press::A)]
             .into_iter().enumerate()
         {
             let now = 1.0 + i as f64 / 60.0;
@@ -10500,6 +10742,7 @@ mod tests {
         let controller = gear_row_id(model.app_id, GearMenuView::Manage, "controller", 0);
         let mut state = GameGearMenuState::new(model.app_id, 0.0);
         state.push_submenu(GearMenuView::Manage, origin);
+        state.observe_login(model.steam_account, 1);
         state.focus.current = Some(controller);
 
         let render = |state: &mut GameGearMenuState, now| {
@@ -10531,8 +10774,13 @@ mod tests {
         assert!(state.scroll.target > 0.0);
         state.scroll.pos = state.scroll.target;
         assert!(!state.handle_press(Press::A, 2.2));
-        let (action, hit_height) = render(&mut state, 2.2);
+        assert_eq!(render(&mut state, 2.2).0, (None, false), "newly revealed geometry needs a genuine fresh edge");
+        assert!(!state.take_accepted_confirm());
+        assert_eq!(render(&mut state, 2.25).0, (None, false));
+        assert!(!state.handle_press(Press::A, 2.3));
+        let (action, hit_height) = render(&mut state, 2.3);
         assert_eq!(action, (Some(GameGearAction::OpenControllerLayout(model.app_id)), true));
+        assert!(state.take_accepted_confirm());
         assert!(hit_height > 0.0);
     }
 
@@ -10700,7 +10948,11 @@ mod tests {
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
         let mut live = GameGearMenuState::new(440, 1.0);
+        live.observe_login(game_model.steam_account, 1);
         live.focus.current = Some(gear_row_id(440, GearMenuView::Root, "manage", 2));
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert_eq!(draw_gear_menu(&mut live, ui, screen, 1.0, 1.9, 0.0, &game_model), (None, false));
+        }).textures_delta.clear();
         assert!(!live.handle_press(Press::A, 2.0));
         let mut out = ctx.run_ui(
             egui::RawInput {
@@ -11803,6 +12055,183 @@ mod tests {
         assert_eq!(recording_status_for_app(&State::Idle, 440), None);
     }
 
+    fn w29_gear_fixture(model: &GameGearMenuModel, view: GearMenuView, key: &'static str) -> GameGearMenuState {
+        let mut state = GameGearMenuState::new(model.app_id, 0.0);
+        state.observe_login(model.steam_account, 1);
+        if view == GearMenuView::Manage {
+            state.push_submenu(view, gear_row_id(model.app_id, GearMenuView::Root, "manage", 0));
+        }
+        state.focus.current = Some(gear_row_id(model.app_id, view, key, 0));
+        state
+    }
+
+    #[test]
+    fn w29_gear_full_row_and_exact_consecutive_geometry_not_one_pixel() {
+        for scale in [1.0, 1.5] {
+            let row = Rect::from_min_size(pos2(10.0, 20.0), vec2(280.0, 48.0) * scale);
+            let clip = row.expand(2.0);
+            assert!(gear_full_rect(row, clip));
+            assert!(!gear_full_rect(row, Rect::from_min_max(pos2(row.left(), row.bottom()-1.0), row.max)));
+            assert!(!gear_full_rect(row, Rect::from_min_max(row.min, pos2(row.right()-1.0, row.bottom()))));
+            assert!(!gear_full_rect(row, Rect::NOTHING));
+            let w = GearRowWitness { owner: 7, epoch: 1, app: 42, view: GearMenuView::Manage, visit: 2,
+                id: Id::unique("private"), row: gear_row("private", "fixture"), rect: row, clip };
+            let mut guard = GearInputGuard::default();
+            assert!(guard.begin(10));
+            guard.observed.push(w.clone());
+            assert!(guard.begin(11) && guard.continuous(&w));
+            assert!(!guard.continuous(&GearRowWitness { epoch: 2, ..w.clone() }));
+            assert!(!guard.continuous(&GearRowWitness { visit: 3, ..w.clone() }));
+            assert!(!guard.continuous(&GearRowWitness { rect: row.translate(vec2(0.0, 1.0)), ..w.clone() }));
+            assert!(!guard.continuous(&GearRowWitness { row: gear_row("private", "changed"), ..w.clone() }));
+            guard.consumed = true;
+            assert!(!guard.begin(11) && guard.consumed);
+            assert!(guard.begin(13) && !guard.continuous(&w)); // intervening overlay frame
+        }
+    }
+
+    #[test]
+    fn w29_gear_manage_partial_and_motion_only_reveal_fresh_pad_once() {
+        let model = sample_game_gear_model(false, true);
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut state = w29_gear_fixture(&model, GearMenuView::Manage, "hide");
+        let id = gear_row_id(model.app_id, GearMenuView::Manage, "hide", 0);
+        let mut now = 1.0;
+        let mut frame = |state: &mut GameGearMenuState, parent: Rect, press: bool| {
+            now += 0.1;
+            if press { assert!(!state.handle_press(Press::A, now)); }
+            let mut result = (None, false);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+                ui.set_clip_rect(parent);
+                result = draw_gear_menu(state, ui, screen, 1.5, now, 0.0, &model);
+            }).textures_delta.clear();
+            result
+        };
+        assert_eq!(frame(&mut state, screen, false), (None, false));
+        let row = state.focus.focused().unwrap().0;
+        assert_eq!(state.focus.current, Some(id));
+        let one = Rect::from_min_max(pos2(row.left(), row.bottom() - 1.0), row.max);
+        assert_eq!(frame(&mut state, one, true), (None, false));
+        assert!(!state.take_accepted_confirm());
+        state.scroll = Scroller::default();
+        state.focus.current = Some(id);
+        assert_eq!(frame(&mut state, screen, true), (None, false), "first fully revealed frame is not permission");
+        assert!(!state.take_accepted_confirm());
+        state.scroll.target = state.scroll.pos + 16.0;
+        assert_eq!(frame(&mut state, screen, true), (None, false), "moving target is not settled");
+        assert!(!state.take_accepted_confirm());
+        state.scroll = Scroller::default();
+        assert_eq!(frame(&mut state, screen, false), (None, false));
+        assert_eq!(frame(&mut state, screen, false), (None, false));
+        assert_eq!(frame(&mut state, screen, true), (Some(GameGearAction::ToggleHidden(model.app_id)), true));
+        assert!(state.take_accepted_confirm());
+        assert!(!state.take_accepted_confirm(), "one actual pad receipt");
+        assert_eq!(frame(&mut state, screen, false), (None, false));
+        assert!(!state.take_accepted_confirm());
+    }
+
+    #[test]
+    fn w29_gear_contact_requires_same_origin_and_never_survives_drag_or_lone_release() {
+        let row = Rect::from_min_size(pos2(20.0, 20.0), vec2(420.0, 72.0));
+        let w = GearRowWitness { owner: 7, epoch: 1, app: 42, view: GearMenuView::Manage, visit: 2,
+            id: Id::unique("private"), row: gear_row("private", "fixture"), rect: row, clip: row };
+        let pos = row.center();
+        let button = |pos, pressed| egui::Event::PointerButton { pos, pressed,
+            button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        let (down, accepted) = gear_contact_edges(&[button(pos, true)], &w, None);
+        assert!(down.is_some() && !accepted);
+        assert!(gear_contact_edges(&[button(pos, false)], &w, down.clone()).1);
+        assert!(!gear_contact_edges(&[button(pos, false)], &w, None).1);
+        assert!(!gear_contact_edges(&[egui::Event::PointerMoved(pos+vec2(0.0,9.0)),
+            button(pos, false)], &w, down.clone()).1);
+        assert!(!gear_contact_edges(&[egui::Event::PointerGone, button(pos, false)], &w, down).1);
+        let touch = |id, phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(id), phase, pos, force: None };
+        let (native, accepted) = gear_contact_edges(&[touch(10, egui::TouchPhase::Start), button(pos, true)], &w, None);
+        assert!(native.is_some() && !accepted);
+        assert!(!gear_contact_edges(&[touch(11, egui::TouchPhase::End), button(pos, false)], &w, native.clone()).1);
+        assert!(!gear_contact_edges(&[touch(10, egui::TouchPhase::Cancel), button(pos, false)], &w, native.clone()).1);
+        assert!(gear_contact_edges(&[touch(10, egui::TouchPhase::End), button(pos, false)], &w, native).1,
+            "native and projected primary are one qualified contact, not two");
+        for _ in 0..2 {
+            let (down, accepted) = gear_contact_edges(&[button(pos, true)], &w, None);
+            assert!(!accepted && down.is_some());
+            assert!(gear_contact_edges(&[button(pos, false)], &w, down).1);
+        }
+    }
+
+    #[test]
+    fn w29_gear_root_favorite_and_manage_need_actual_fresh_confirm() {
+        let model = sample_game_gear_model(false, true);
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut now = 1.0;
+        let mut render = |state: &mut GameGearMenuState, confirm: bool| {
+            now += 0.1;
+            if confirm { assert!(!state.handle_press(Press::A, now)); }
+            let mut result = (None, false);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+                result = draw_gear_menu(state, ui, screen, 1.5, now, 0.0, &model);
+            }).textures_delta.clear();
+            result
+        };
+        let mut favorite = w29_gear_fixture(&model, GearMenuView::Root, "favorite");
+        assert_eq!(render(&mut favorite, true), (None, false), "opening frame A is only reveal");
+        assert!(!favorite.take_accepted_confirm());
+        assert_eq!(render(&mut favorite, false), (None, false));
+        assert_eq!(render(&mut favorite, true), (Some(GameGearAction::ToggleFavorite(model.app_id)), true));
+        assert!(favorite.take_accepted_confirm());
+        assert!(!favorite.take_accepted_confirm());
+        let mut manage = w29_gear_fixture(&model, GearMenuView::Root, "manage");
+        assert_eq!(render(&mut manage, false), (None, false));
+        assert_eq!(render(&mut manage, false), (None, false));
+        assert_eq!(render(&mut manage, true), (None, false));
+        assert_eq!(manage.view, GearMenuView::Manage);
+        assert!(manage.take_accepted_confirm(), "one actual submenu entry receipt");
+        assert!(!manage.take_accepted_confirm());
+        assert_eq!(render(&mut manage, false), (None, false));
+    }
+
+    #[test]
+    fn w29_gear_actual_touch_never_emits_pad_receipt_and_login_retires_visit() {
+        let model = sample_game_gear_model(false, true);
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut state = w29_gear_fixture(&model, GearMenuView::Manage, "private");
+        let mut now = 1.0;
+        let mut frame = |state: &mut GameGearMenuState, events: Vec<egui::Event>| {
+            now += 0.1;
+            let mut result = (None, false);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() }, |ui| {
+                result = draw_gear_menu(state, ui, screen, 1.5, now, 0.0, &model);
+            }).textures_delta.clear();
+            result
+        };
+        assert_eq!(frame(&mut state, vec![]), (None, false));
+        assert_eq!(frame(&mut state, vec![]), (None, false));
+        let pos = state.focus.focused().unwrap().0.center();
+        let button = |pressed| egui::Event::PointerButton { pos, pressed,
+            button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        assert_eq!(frame(&mut state, vec![egui::Event::PointerMoved(pos), button(true)]), (None, false));
+        assert_eq!(frame(&mut state, vec![button(false)]), (Some(GameGearAction::TogglePrivate(model.app_id)), true));
+        assert!(!state.take_accepted_confirm());
+        assert_eq!(frame(&mut state, vec![button(false)]), (None, false), "release cannot replay");
+        assert_eq!(frame(&mut state, vec![button(true)]), (None, false));
+        state.observe_login(model.steam_account, 2);
+        assert_eq!(frame(&mut state, vec![button(false)]), (None, true));
+        assert!(!state.take_accepted_confirm());
+        let mut next = w29_gear_fixture(&model, GearMenuView::Manage, "private");
+        assert!(!next.handle_press(Press::B, now));
+        assert_eq!(next.view, GearMenuView::Root);
+        assert!(!next.take_accepted_confirm());
+        assert!(!next.handle_press(Press::A, now));
+        assert!(!next.pending_press, "B consumes same-batch A");
+    }
+
     #[test]
     fn game_manage_draws_and_activates_privacy_controller_and_developer_routes() {
         let ctx = egui::Context::default();
@@ -11824,6 +12253,10 @@ mod tests {
                 state.push_submenu(GearMenuView::Manage, root_focus);
             }
             state.focus.current = Some(submenu_focus);
+            state.observe_login(model.steam_account, 1);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                assert_eq!(draw_gear_menu(&mut state, ui, screen, 1.0, 1.9, 0.0, &model), (None, false));
+            }).textures_delta.clear();
             assert!(!state.handle_press(Press::A, 2.0));
             let mut actual = None;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {

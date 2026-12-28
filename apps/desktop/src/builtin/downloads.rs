@@ -501,11 +501,59 @@ mod capsule_tests {
     }
 }
 
+/// A verified physical copy shown in the independent integrity surface.
+/// It is neither a transfer job nor an AppID-only cancel permission.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IntegrityCopy {
+    pub owner: model::SteamId,
+    pub epoch: u64,
+    pub app: model::AppId,
+    pub library: std::path::PathBuf,
+    pub install_dir: std::path::PathBuf,
+    pub updated: Option<u64>,
+    pub state: model::InstallState,
+    pub volume: local::odin_storage::LibraryId,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone)]
+pub(crate) struct IntegrityView {
+    pub copy: IntegrityCopy,
+    pub title: String,
+    pub status: String,
+    pub fraction: Option<f32>,
+    pub ticket: Option<client::IntegrityVerifyTicket>,
+    pub can_start: bool,
+    pub can_cancel: bool,
+    pub has_job: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn integrity_fraction(progress: client::IntegrityVerifyProgress) -> Option<f32> {
+    let total = progress.total_bytes.filter(|&total| total > 0)?;
+    Some((progress.done_bytes.min(total) as f64 / total as f64) as f32)
+}
+
+#[cfg(test)]
+#[test]
+fn w29_integrity_unknown_total_is_not_zero_percent_and_no_overflow() {
+    use client::IntegrityVerifyProgress as P;
+    assert_eq!(integrity_fraction(P { done_bytes: 17, total_bytes: None }), None);
+    assert_eq!(integrity_fraction(P { done_bytes: 17, total_bytes: Some(0) }), None);
+    assert_eq!(integrity_fraction(P { done_bytes: 5, total_bytes: Some(10) }), Some(0.5));
+    assert_eq!(integrity_fraction(P { done_bytes: u64::MAX, total_bytes: Some(1) }), Some(1.0));
+}
+
 pub struct Downloads {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     capsule: CapsuleEvidence,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     reconnect: ReconnectSweep,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    integrity_pending: std::collections::HashMap<model::AppId, client::IntegrityVerifyRequest>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    integrity_cancel_sent: Vec<client::IntegrityVerifyTicket>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     queue_owner: u64,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1297,6 +1345,10 @@ impl Downloads {
             capsule: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             reconnect: Default::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            integrity_pending: Default::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            integrity_cancel_sent: Default::default(),
             flags, regions: None, region_probe: RegionProbe::default(),
             preferences: Default::default(), settings: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1362,6 +1414,124 @@ impl Downloads {
     pub(crate) fn capsule_worker_seen(&self, state: &client::State, app: model::AppId) -> bool {
         native_queue_scope(state).is_some_and(|scope| self.capsule.scope == Some(scope))
             && capsule_worker(state).filter(|w| w.app == app).is_some_and(|w| self.capsule.ready(w))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn integrity_copy(ctx: &Ctx, game: &model::InstalledGame) -> Option<IntegrityCopy> {
+        if ctx.state.steam_id == 0 || ctx.state.account == "demo"
+            || ctx.state.phase != client::state::Phase::LoggedIn
+            || ctx.state.integrity_verify_epoch != Some((ctx.state.steam_id,ctx.state.launch_epoch))
+            || ctx.local.incomplete_scans.iter().any(|root| root==&game.library) { return None; }
+        if !local::odin_verify::manual_targets(game.app_id, &ctx.local.installations)
+            .any(|g| g.library == game.library && g.install_dir == game.install_dir
+                && g.last_updated == game.last_updated && g.state == game.state) { return None; }
+        // A visible scan identity is mandatory. Do not adopt a freshly mounted
+        // replacement just because it uses the same root path.
+        let volume = local::odin_storage::scanned_library(&game.library).ok()?;
+        Some(IntegrityCopy { owner: ctx.state.steam_id, epoch: ctx.state.launch_epoch,
+            app: game.app_id, library: game.library.clone(), install_dir: game.install_dir.clone(),
+            updated: game.last_updated, state: game.state, volume })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn integrity_game<'a>(ctx: &'a Ctx<'_>, copy: &IntegrityCopy) -> Option<&'a model::InstalledGame> {
+        local::odin_verify::manual_targets(copy.app, &ctx.local.installations)
+            .find(|g| Self::integrity_copy(ctx,g).as_ref() == Some(copy))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn prune_integrity(&mut self, state: &client::State) {
+        self.integrity_pending.retain(|_, request| request.matches_context(state.steam_id, state.launch_epoch)
+            && state.phase == client::state::Phase::LoggedIn && state.account != "demo");
+        self.integrity_cancel_sent.retain(|ticket| state.integrity_verifies.get(&ticket.app_id()).is_some_and(|s|
+            s.ticket == *ticket && s.phase.active() && ticket.matches_context(state.steam_id, state.launch_epoch)));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn integrity_view(&self, ctx: &Ctx, game: &model::InstalledGame, copy: IntegrityCopy) -> IntegrityView {
+        use client::{IntegrityVerifyPhase as P, IntegrityVerifyOutcome as O};
+        let snapshot = ctx.state.integrity_verify_for(game, &copy.volume);
+        let pending = self.integrity_pending.get(&copy.app).filter(|r|
+            r.matches_context(copy.owner,copy.epoch) && r.matches_game(game) && r.matches_volume(&copy.volume));
+        let rejected = pending.and_then(|r| ctx.state.integrity_verify_rejection(r));
+        let waiting = pending.is_some_and(|r| snapshot.is_none_or(|s| s.ticket.request()!=r)) && rejected.is_none();
+        let cancel_sent = snapshot.is_some_and(|s| self.integrity_cancel_sent.contains(&s.ticket));
+        let active_app = ctx.state.integrity_verifies.get(&copy.app).is_some_and(|s|
+            s.ticket.matches_context(copy.owner,copy.epoch) && s.phase.active());
+        let waiting_app = self.integrity_pending.get(&copy.app).is_some_and(|r|
+            r.matches_context(copy.owner,copy.epoch) && ctx.state.integrity_verify_rejection(r).is_none()
+            && ctx.state.integrity_verifies.get(&copy.app).is_none_or(|s| s.ticket.request()!=r));
+        let can_start = !active_app && !waiting_app && ctx.state.playing != Some(copy.app)
+            && ctx.state.launching != Some(copy.app);
+        let (status, fraction, ticket, can_cancel) = if waiting {
+            (t!("Waiting for verification acceptance").to_owned(),None,None,false)
+        } else if let Some(reason) = rejected {
+            (format!("{}: {}",t!("Verification unavailable"),super::library::format_generic_io_error(reason)),None,None,false)
+        } else if let Some(s) = snapshot {
+            let fraction = integrity_fraction(s.progress);
+            let progress = match s.progress.total_bytes.filter(|&n| n > 0) {
+                Some(total) => format!("{} / {} · {:.0}%", ui::bytes(s.progress.done_bytes.min(total)), ui::bytes(total),
+                    f64::from(fraction.unwrap_or_default())*100.0),
+                None => format!("{} · {}", ui::bytes(s.progress.done_bytes), t!("Total unknown")),
+            };
+            let status = match &s.phase {
+                P::Running if cancel_sent => format!("{} · {}",t!("Cancellation requested. Waiting for confirmation."), progress),
+                P::Running => format!("{} · {}", t!("Verifying files"),progress),
+                P::CancelRequested => format!("{} · {}", t!("Cancelling verification"),progress),
+                P::Terminal(O::Cancelled) => t!("Verification cancelled").to_owned(),
+                P::Terminal(O::Failed { reason }) => format!("{}: {}",t!("Verification failed"),super::library::format_generic_io_error(reason)),
+                P::Terminal(O::Passed { report }) => format!("{} · {}/{}",t!("Verification completed"),report.ok,report.files),
+                P::Terminal(O::NeedsReview { report }) => format!("{} · {} missing / {} corrupt / {} unchecked",t!("Review required"),
+                    report.missing.len(),report.corrupt.len(),report.unchecked_depots.len()),
+            };
+            let active = s.phase.active();
+            (status, if active { fraction } else { None }, Some(s.ticket.clone()),
+                matches!(s.phase,P::Running) && !cancel_sent)
+        } else {
+            (if can_start { t!("Read-only verification").into() } else { t!("Verification unavailable").into() },
+                None,None,false)
+        };
+        IntegrityView { copy, title: game.name.clone(), status, fraction, ticket, can_start, can_cancel,
+            has_job: waiting || rejected.is_some() || snapshot.is_some() }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn integrity_views(&mut self, ctx: &Ctx, app: Option<model::AppId>) -> Vec<IntegrityView> {
+        self.prune_integrity(ctx.state);
+        let mut ids: Vec<_> = match app {
+            Some(id) => vec![id],
+            None => ctx.state.integrity_verifies.keys().chain(self.integrity_pending.keys()).copied().collect(),
+        };
+        ids.sort_unstable(); ids.dedup();
+        ids.into_iter().flat_map(|id| local::odin_verify::manual_targets(id,&ctx.local.installations))
+            .filter_map(|g| Some(self.integrity_view(ctx,g,Self::integrity_copy(ctx,g)?)))
+            .filter(|view| app.is_some() || view.has_job).collect()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn begin_integrity(&mut self, ctx: &Ctx, expected: &IntegrityCopy,
+        old_ticket: Option<&client::IntegrityVerifyTicket>) -> bool {
+        self.prune_integrity(ctx.state);
+        let Some(game) = Self::integrity_game(ctx,expected) else {return false;};
+        let view=self.integrity_view(ctx,game,expected.clone());
+        if !view.can_start || view.ticket.as_ref()!=old_ticket {return false;}
+        let Some(request) = ctx.state.integrity_verify_request(game,ctx.local.steam_root.clone(),expected.volume.clone())
+            else{return false;};
+        self.integrity_pending.insert(expected.app,request.clone());
+        ctx.send(client::Command::VerifyGameScoped { request });
+        true
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn cancel_integrity(&mut self, ctx: &Ctx, expected: &IntegrityCopy,
+        ticket: &client::IntegrityVerifyTicket) -> bool {
+        self.prune_integrity(ctx.state);
+        let Some(game) = Self::integrity_game(ctx,expected) else {return false;};
+        let view = self.integrity_view(ctx,game,expected.clone());
+        if !view.can_cancel || view.ticket.as_ref()!=Some(ticket) {return false;}
+        self.integrity_cancel_sent.push(ticket.clone());
+        ctx.send(client::Command::CancelVerifyScoped { ticket: ticket.clone() });
+        true
     }
 
     pub(crate) fn native_queue_frame(&self, state: &client::State) -> Option<NativeQueueFrame> {
@@ -1531,6 +1701,18 @@ impl Extension for Downloads {
         self.observe_capsule(event, ctx.state);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
+            // Accepted/progress/terminal are actual actor publications.
+            // Rejection stays bound to the exact request for the retry UI.
+            use client::IntegrityVerifyEvent as I;
+            if let client::Event::IntegrityVerify(I::Accepted(s)|I::Progress(s)|I::Terminal(s))=event {
+                let app=s.ticket.app_id();
+                if ctx.state.integrity_verifies.get(&app).is_some_and(|current|current.ticket==s.ticket)
+                    && self.integrity_pending.get(&app)==Some(s.ticket.request()) {
+                    self.integrity_pending.remove(&app);
+                }
+            }
+            self.prune_integrity(ctx.state);
+
             let owner = ctx.state.steam_id;
             if self.reconnect.last.is_some_and(|(id, _)| id != owner) {
                 self.reconnect = Default::default();
