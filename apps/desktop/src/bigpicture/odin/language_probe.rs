@@ -165,14 +165,17 @@ mod tests {
     use crate::builtin::library::Library;
     use egui::{Context, Rect, Vec2, pos2, vec2};
 
-    // Register rows with the real Focus implementation. Even in the fixture
-    // the next highlighted ID must come from a move, never an assignment.
-    fn frame(bp: &mut BigPicture, rows: &[Id], key: Option<Press>, size: Vec2) -> Option<Id> {
+    // Register rows with the real Focus implementation. Each navigation
+    // sequence has one actual egui context (owner) and advancing physical
+    // frame numbers. A brand-new context on every step is a handoff: the
+    // real Focus fence must suppress those unpainted moves/confirm edges.
+    // The next highlighted ID still comes from a move, never an assignment.
+    fn frame(ctx: &Context, bp: &mut BigPicture, rows: &[Id], key: Option<Press>, size: Vec2) -> Option<Id> {
         let screen = Rect::from_min_size(pos2(0., 0.), size);
         let offset = bp.scroller("page").target;
         let mut hit = None;
         let mut input = key;
-        let _ = Context::default().run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let key = input.take();
             let dir = if let Some(Press::Move(dir)) = key { Some(dir) } else { None };
             bp.focus.begin(ui, dir, key == Some(Press::A));
@@ -185,6 +188,9 @@ mod tests {
             }
             bp.focus.end(&rows[..1], Id::NULL);
         });
+        // This headless fixture owns no renderer. Consume its real output
+        // before the next frame on the same context.
+        output.textures_delta.clear();
         hit
     }
 
@@ -193,19 +199,19 @@ mod tests {
             .map(|k| Id::unique((k, APP)))
     }
 
-    fn at_options() -> (BigPicture, Trial) {
+    fn at_options(ctx: &Context) -> (BigPicture, Trial) {
         let mut bp = BigPicture::game_drawer();
         bp.bind_chat_account(7);
         bp.switch_tab(Tab::Home, 0., true);
         bp.open(Page::GameManage(APP), 1.);
         let mut trial = Trial::default();
         let size = vec2(1280., 720.);
-        frame(&mut bp, &manage(), None, size);
+        frame(ctx, &mut bp, &manage(), None, size);
         for label in ["lang-fav", "lang-hidden", "lang-overlay"] {
             assert_eq!(stage(bp.page(), bp.focus.current.unwrap(), Some("")), label);
             let key = button(&bp, Some(label), false, &mut trial);
             assert_eq!(key, Some(Press::Move(Dir::Down)));
-            assert_eq!(frame(&mut bp, &manage(), key, size), None);
+            assert_eq!(frame(ctx, &mut bp, &manage(), key, size), None);
         }
         assert_eq!(bp.focus.current, Some(launch_options()));
         assert!(trial.running());
@@ -213,18 +219,46 @@ mod tests {
     }
 
     #[test]
+    fn w50_language_probe_context_handoff_consumes_old_move_before_fresh_input() {
+        let first = Context::default();
+        let next = Context::default();
+        let mut bp = BigPicture::game_drawer();
+        bp.open(Page::GameManage(APP), 1.);
+        let rows = manage();
+        let size = vec2(1280., 720.);
+        let mut trial = Trial::default();
+        assert!(frame(&first, &mut bp, &rows, None, size).is_none());
+        assert_eq!(bp.focus.current, Some(rows[0]));
+        let move_down = button(&bp, Some("lang-fav"), false, &mut trial);
+        assert_eq!(move_down, Some(Press::Move(Dir::Down)));
+
+        // A new input-context owner cannot inherit yesterday's movement.
+        assert!(frame(&next, &mut bp, &rows, move_down, size).is_none());
+        assert_eq!(bp.focus.current, Some(rows[0]));
+        // Neutral registration alone must not replay that old edge.
+        assert!(frame(&next, &mut bp, &rows, None, size).is_none());
+        assert_eq!(bp.focus.current, Some(rows[0]));
+        let fresh = button(&bp, Some("lang-fav"), false, &mut trial);
+        assert_eq!(fresh, Some(Press::Move(Dir::Down)));
+        assert!(frame(&next, &mut bp, &rows, fresh, size).is_none());
+        assert_eq!(bp.focus.current, Some(rows[1]));
+        assert_eq!(stage(bp.page(), rows[1], Some("")), "lang-hidden");
+    }
+
+    #[test]
     fn language_probe_crosses_launch_options_then_returns_through_the_same_link() {
-        let (mut bp, mut trial) = at_options();
+        let ctx = &Context::default();
+        let (mut bp, mut trial) = at_options(ctx);
         let size = vec2(1280., 720.);
         assert_eq!(stage(bp.page(), bp.focus.current.unwrap(), Some("")), "lang-options");
         let second = trial.before_frame(&bp);
         assert_eq!(second, Some(Press::Move(Dir::Down)));
         assert_eq!(trial.before_frame(&bp), None);
         assert_eq!(button(&bp, Some("lang-open"), false, &mut trial), None);
-        assert_eq!(frame(&mut bp, &manage(), second, size), None);
+        assert_eq!(frame(ctx, &mut bp, &manage(), second, size), None);
         assert_eq!(bp.focus.current, Some(link()));
         let key = button(&bp, Some("lang-open"), false, &mut trial);
-        assert_eq!(frame(&mut bp, &manage(), key, size), Some(link()));
+        assert_eq!(frame(ctx, &mut bp, &manage(), key, size), Some(link()));
         bp.open(Page::GameLanguage(APP), 2.);
         bp.back(3.);
         assert_eq!(bp.page(), Page::GameManage(APP));
@@ -238,7 +272,8 @@ mod tests {
     #[test]
     fn language_probe_interrupted_move_is_consumed_without_replay() {
         for change in 0..4 {
-            let (mut bp, mut trial) = at_options();
+            let ctx = &Context::default();
+            let (mut bp, mut trial) = at_options(ctx);
             match change {
                 0 => bp.launch_dialog = true,
                 1 => bp.queued.push(Press::B),
@@ -259,13 +294,14 @@ mod tests {
 
     #[test]
     fn language_probe_saved_choice_requires_the_right_row_before_clear() {
+        let ctx = &Context::default();
         let mut bp = BigPicture::game_drawer();
         bp.open(Page::GameLanguage(APP), 1.);
         let mut trial = Trial::default();
         let mut lib = Library::default();
         let size = vec2(1280., 720.);
         let rows = ["", "english", "japanese", "schinese"].map(row);
-        frame(&mut bp, &rows, None, size);
+        frame(ctx, &mut bp, &rows, None, size);
         assert_eq!(stage(bp.page(), rows[0], None), "page");
         assert_eq!(stage(Page::GameManage(APP), link(), Some("japanese")), "page");
         assert_eq!(stage(Page::GameManage(APP + 1), link(), Some("")), "page");
@@ -273,7 +309,7 @@ mod tests {
             let id = bp.focus.current.unwrap();
             assert_eq!(stage(bp.page(), id, Some("")), name);
             let key = button(&bp, Some(name), false, &mut trial);
-            let activated = frame(&mut bp, &rows, key, size);
+            let activated = frame(ctx, &mut bp, &rows, key, size);
             if name == "lang-zh" {
                 assert_eq!(activated, Some(row("schinese")));
                 lib.set_game_language(APP, "schinese");
@@ -288,12 +324,12 @@ mod tests {
             assert_eq!(stage(bp.page(), bp.focus.current.unwrap(), Some(&saved)), name);
             let key = button(&bp, Some(name), true, &mut trial);
             assert_eq!(key, Some(Press::Move(Dir::Up)));
-            assert!(frame(&mut bp, &rows, key, size).is_none());
+            assert!(frame(ctx, &mut bp, &rows, key, size).is_none());
         }
         assert_eq!(stage(bp.page(), bp.focus.current.unwrap(), Some(&saved)), "lang-clear");
         assert_eq!(lib.game_manage_snapshot(APP).language, "schinese");
         let key = button(&bp, Some("lang-clear"), false, &mut trial);
-        assert_eq!(frame(&mut bp, &rows, key, size), Some(row("")));
+        assert_eq!(frame(ctx, &mut bp, &rows, key, size), Some(row("")));
         lib.set_game_language(APP, "");
         assert_eq!(stage(bp.page(), rows[0], Some(&lib.game_manage_snapshot(APP).language)), "lang-default");
     }
@@ -309,10 +345,11 @@ mod tests {
         rows.extend(choices.iter().map(|s| row(s)));
         rows.push(Id::unique(("game-language-info", APP)));
         for size in [vec2(1280., 720.), vec2(1920., 1080.)] {
+            let ctx = &Context::default();
             let mut bp = BigPicture::game_drawer();
             bp.open(Page::GameLanguage(APP), 1.);
             let mut trial = Trial::default();
-            frame(&mut bp, &rows, None, size);
+            frame(ctx, &mut bp, &rows, None, size);
             let mut lib = Library::default();
             for expected in rows.iter().skip(1) {
                 let id = bp.focus.current.unwrap();
@@ -321,14 +358,14 @@ mod tests {
                     let name = stage(bp.page(), id, Some(&saved));
                     assert_eq!(name, "lang-zh");
                     let key = button(&bp, Some(name), false, &mut trial);
-                    assert_eq!(frame(&mut bp, &rows, key, size), Some(id));
+                    assert_eq!(frame(ctx, &mut bp, &rows, key, size), Some(id));
                     lib.set_game_language(APP, "schinese");
                 }
                 let saved = lib.game_manage_snapshot(APP).language;
                 let label = stage(bp.page(), id, Some(&saved));
                 let key = button(&bp, Some(label), false, &mut trial);
                 assert_eq!(key, Some(Press::Move(Dir::Down)));
-                assert!(frame(&mut bp, &rows, key, size).is_none());
+                assert!(frame(ctx, &mut bp, &rows, key, size).is_none());
                 assert_eq!(bp.focus.current, Some(*expected));
                 let (rect, _) = bp.focus.focused().unwrap();
                 let scroll = bp.scroller("page");
@@ -337,7 +374,7 @@ mod tests {
                 scroll.clamp(100. + 62. * rows.len() as f32, size.y);
             }
             assert!(bp.scroller("page").target > 0.);
-            frame(&mut bp, &rows, None, size);
+            frame(ctx, &mut bp, &rows, None, size);
             let (rect, _) = bp.focus.focused().unwrap();
             assert!(rect.top() >= 0. && rect.bottom() <= size.y);
             let saved = lib.game_manage_snapshot(APP).language;
