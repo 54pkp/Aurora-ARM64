@@ -334,7 +334,9 @@ mod capsule_tests {
     #[test]
     fn ui_w13_capsule_keeps_network_disk_offline_paused_unknown_and_publish_distinct() {
         let mut d = live(91, Phase::Downloading);
-        let summary = |d, online, paused| capsule_sample(WORKER, d, online, paused).unwrap();
+        fn summary(d: &DownloadStatus, online: bool, paused: bool) -> CapsuleTransfer {
+            capsule_sample(WORKER, d, online, paused).unwrap()
+        }
         let row = summary(&d, true, false);
         assert_eq!((row.phase, row.amount, row.focus_target()), (CapsulePhase::Network, Some((33, 80)), Some(WORKER)));
         for (online, paused, phase) in [(false, false, CapsulePhase::Offline), (true, true, CapsulePhase::Paused)] {

@@ -3286,7 +3286,9 @@ mod tests {
                 focus.item(ui, tab, layout.rail_rect, layout.bounds, Place::Bar);
                 let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: layout.bounds, span,
                     y: banner + 4.0 * s, s, active: true, place: Place::Bar, open_style: true };
-                assert_eq!(qa::running_banner_rows(&mut rows, &state, 553420, false), (false, false));
+                let (view, stop, fully_visible) = qa::running_banner_rows(&mut rows, &state, 553420, false);
+                assert_eq!((view, stop), (false, false));
+                assert!(fully_visible, "the pinned running-game stop row is wholly inside the visible drawer");
                 rows.place = Place::Page;
                 rows.clip = viewport;
                 rows.y = body + 6.0 * s;
