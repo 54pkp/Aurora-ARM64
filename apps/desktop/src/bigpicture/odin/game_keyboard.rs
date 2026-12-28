@@ -443,6 +443,8 @@ pub(super) struct Editor {
     cancel_touch_frame: Option<f64>,
     prefs_cache: OskPrefsCache,
     physical: DraftTextInput,
+    // egui may replay the same RawInput across layout passes.
+    retired_native_frame: Option<u64>,
     draft: String,
     status: Status,
     fallback: bool,
@@ -479,6 +481,7 @@ impl Editor {
             cancel_touch_frame: None,
             prefs_cache: OskPrefsCache::new(),
             physical: DraftTextInput::default(),
+            retired_native_frame: None,
             draft: String::new(),
             status: Status::Waiting,
             fallback: false,
@@ -537,6 +540,7 @@ impl Editor {
             cancel_touch_frame: None,
             prefs_cache: OskPrefsCache::new(),
             physical: DraftTextInput::default(),
+            retired_native_frame: None,
             draft,
             status: Status::Waiting,
             fallback: false,
@@ -697,6 +701,20 @@ impl Editor {
         self.osk.alt = false;
     }
 
+    // Steamworks modal callbacks and the compatibility fallback keep their
+    // own lifecycle. This fence belongs to a verified native text field.
+    fn owns_native_draft(&self) -> bool {
+        self.osk.game_layer_back_cancels() && self.status == Status::Active
+            && !self.fallback && !self.is_steamworks_modal()
+    }
+
+    fn retire_native_frame(&mut self, ctx: &egui::Context) {
+        self.retired_native_frame = Some(ctx.cumulative_frame_nr());
+        self.release_input();
+        self.physical.take_frame(ctx, false);
+        osk::drain_closed_draft_edges(ctx);
+    }
+
     fn discard_draft(&mut self) {
         self.cancel_touch = None;
         self.cancel_touch_frame = None;
@@ -711,6 +729,7 @@ impl Editor {
         };
         self.osk.discard_presses();
         self.physical = DraftTextInput::default();
+        self.retired_native_frame = None;
         self.prefs_cache.last_applied = None;
         self.fallback = false;
         self.fallback_opened_at = None;
@@ -798,8 +817,10 @@ impl Editor {
         lo
     }
 
-    fn sync_osk_preferences(&mut self, ctx: &egui::Context) {
+    fn sync_osk_preferences(&mut self, ctx: &egui::Context) -> bool {
         let prefs = self.prefs_cache.resolve(ctx);
+        let languages_changed = self.prefs_cache.last_applied.as_ref()
+            .is_some_and(|old| old.enabled_languages != prefs.enabled_languages);
         let allow_pinyin = !self.is_password() && self.status != Status::Protected
             && prefs.enabled_languages.contains(&OskInputLanguage::ZhCnPinyin);
         // Install a changed language list before deciding whether this field
@@ -812,6 +833,7 @@ impl Editor {
             self.osk.apply_preferences(prefs);
         }
         self.osk.allow_pinyin(allow_pinyin);
+        languages_changed
     }
 
     fn cancel(&mut self) {
@@ -1143,8 +1165,12 @@ impl Editor {
         // A waiting, dismissed, invalid-surface or private editor must never
         // reuse the preceding painted keyboard's public focus witness.
         super::super::qa_state::clear_keyboard_focus(ui.ctx());
+        let native = self.owns_native_draft();
         if self.closed {
             keys.clear();
+            if native {
+                self.retire_native_frame(ui.ctx());
+            }
             return;
         }
         // B dismisses the game-owned request, even during preedit, opening
@@ -1156,20 +1182,42 @@ impl Editor {
             && (keys.iter().any(|key| matches!(key, Press::B | Press::Guide | Press::QuickAccess | Press::ToggleOsk))
                 || ui.input(|i| i.events.iter().any(osk::draft_escape_edge)))
         {
-            self.physical.take_frame(ui.ctx(), false);
+            if native {
+                self.retire_native_frame(ui.ctx());
+            } else {
+                self.physical.take_frame(ui.ctx(), false);
+            }
             keys.clear();
             self.cancel();
             return;
         }
         if !screen.is_finite() || !screen.is_positive() || !s.is_finite() || s <= 0.0 {
-            self.physical.take_frame(ui.ctx(), false);
+            if native {
+                self.retire_native_frame(ui.ctx());
+            } else {
+                self.physical.take_frame(ui.ctx(), false);
+                self.release_input();
+            }
             self.osk.avoid_rect = None;
             // A transient empty layer configure must not replay a held action.
             keys.clear();
-            self.release_input();
             return;
         }
-        self.sync_osk_preferences(ui.ctx());
+        let composing_before_refresh = native && self.osk.composing();
+        let languages_changed = self.sync_osk_preferences(ui.ctx());
+        let retired = native && (languages_changed
+            || self.retired_native_frame == Some(ui.ctx().cumulative_frame_nr()));
+        if retired {
+            // Removing Pinyin can cancel "choose a word" before an old RT
+            // or Enter is dispatched. It is NOT then permission to submit
+            // the existing draft under the newly enabled keyboard layout.
+            keys.clear();
+            if composing_before_refresh && !self.osk.composing() {
+                self.too_long = false;
+            }
+            self.retire_native_frame(ui.ctx());
+            self.osk.reserve_physical_draft_frame(ui.ctx());
+        }
         let steam_skin = is_steam_skin_ctx(ui.ctx());
         let skin = GameKeyboardSkin::resolve(steam_skin, self.osk.theme_preset, t);
         let p = ui.painter();
@@ -1256,7 +1304,7 @@ impl Editor {
             input.handle_press(press, false);
         }
         let escape = ui.input(|i| i.events.iter().any(osk::draft_escape_edge));
-        let accept_physical = !self.is_password() && !input.back && !escape
+        let accept_physical = !retired && !self.is_password() && !input.back && !escape
             && ui.is_enabled() && ui.is_visible() && self.osk.accepts_input(ui.ctx());
         let (physical_text, mut physical_typing) = self.physical.take_frame(ui.ctx(), accept_physical);
         let physical_backspace = accept_physical && ui.ctx().input_mut(|i| {
@@ -1429,7 +1477,19 @@ impl Editor {
         if captured_frame {
             input.rt = false;
         }
+        let language = native.then(|| self.osk.qa_language());
         let mut actions = osk::draw_overlay(&mut self.osk, ui, t, overlay_s, screen, now, t!("Insert text"), input);
+        if retired || language.is_some_and(|old| old != self.osk.qa_language()) {
+            // The in-panel toggle already cancels the old spelling. Keep
+            // later passes of this same frame from reusing its raw edges,
+            // and never keep a touch armed by a paint-only pass.
+            if spelling.is_some() && !self.osk.composing() {
+                self.too_long = false;
+            }
+            self.retire_native_frame(ui.ctx());
+            ui.ctx().request_repaint();
+            return;
+        }
         let cancel_id = Id::unique(("bp-osk-k", 4usize, 6usize));
         let cancel_response = (game_layer && ui.is_enabled() && ui.is_visible()
             && super::super::handoff::focused(ui.ctx()) && self.osk.focus.exists(cancel_id))
@@ -2760,6 +2820,153 @@ mod tests {
                 assert!(ed.take_submission().is_none());
             }
         }
+    }
+
+    fn w47_native_active_pinyin() -> (egui::Context, Editor, Rect) {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use OskInputLanguage::{EnUsQwerty, ZhCnPinyin};
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+            d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                enabled_languages: vec![ZhCnPinyin, EnUsQwerty],
+                ..Default::default()
+            });
+        });
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let mut editor = Editor::for_game_layer();
+        assert!(editor.change(Status::Active));
+        editor.draft = "seed".into();
+        editor.osk.caret = 4;
+        editor.osk.instant_menus = true;
+        editor.osk.nav_sounds = false;
+        w07_g11_draw(&ctx, &mut editor, screen, 1.0, vec![]);
+        editor.osk.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 3usize)));
+        w07_g11_draw(&ctx, &mut editor, screen, 1.2, vec![Press::A]);
+        assert!(editor.osk.demo_composition().is_some_and(|(spelling, _)| spelling == "d"));
+        (ctx, editor, screen)
+    }
+
+    fn w47_enter(pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn w47_native_language_refresh_retires_rt_enter_and_same_frame_replay() {
+        for (old_pad, old_raw) in [
+            (vec![Press::Rt], vec![]),
+            (vec![], vec![w47_enter(true)]),
+            (vec![Press::Rt], vec![egui::Event::Text("stale".into()), w47_enter(true)]),
+        ] {
+            let (ctx, mut editor, screen) = w47_native_active_pinyin();
+            ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                enabled_languages: vec![OskInputLanguage::EnUsQwerty],
+                ..Default::default()
+            }));
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen), time: Some(1.4), focused: true,
+                events: old_raw, ..Default::default()
+            };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+            let _ = ctx.run_ui(input, |ui| {
+                let mut old_pad = old_pad.clone();
+                editor.frame(ui, screen, 1.0, &Theme::default(), 1.4, &mut old_pad);
+                assert!(old_pad.is_empty());
+                assert_eq!(editor.draft, "seed");
+                assert!(!editor.closed);
+
+                // Simulate a second pass seeing events from this same RawInput
+                // after last_applied already contains the new preferences.
+                ui.ctx().input_mut(|i| i.events.extend([
+                    egui::Event::Ime(egui::ImeEvent::Commit("late".into())),
+                    w47_enter(false), w47_enter(true),
+                ]));
+                let mut replay = vec![Press::Rt];
+                editor.frame(ui, screen, 1.0, &Theme::default(), 1.4, &mut replay);
+                assert!(replay.is_empty());
+                assert_eq!(editor.draft, "seed");
+                assert!(!editor.closed && editor.take_submission().is_none());
+            });
+            assert_eq!(editor.osk.qa_language(), "EnUsQwerty");
+            assert!(!editor.osk.composing());
+
+            g11_frame_with_events(&ctx, &mut editor, screen, 1.6, vec![], vec![w47_enter(false)]);
+            assert!(editor.take_submission().is_none());
+            w07_g11_draw(&ctx, &mut editor, screen, 1.8, vec![Press::Rt]);
+            assert_eq!(editor.take_submission().and_then(|s| s.wayland_commit).as_deref(), Some("seed"));
+            assert!(editor.take_submission().is_none());
+        }
+    }
+
+    #[test]
+    fn w47_native_layout_change_retires_held_cancel_and_preserves_fresh_cancel() {
+        let (ctx, mut editor, screen) = w47_native_active_pinyin();
+        let cancel_id = Id::unique(("bp-osk-k", 4usize, 6usize));
+        let cancel = ctx.read_response(cancel_id).expect("visible cancel cap").rect.center();
+        g11_frame_with_events(&ctx, &mut editor, screen, 1.3, vec![], g11_touch(cancel, true));
+        assert!(editor.cancel_touch.is_some());
+        editor.too_long = true; // warning belonged to the now-retired preedit
+        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+            enabled_languages: vec![OskInputLanguage::EnUsQwerty],
+            ..Default::default()
+        }));
+        w07_g11_draw(&ctx, &mut editor, screen, 1.4, vec![Press::Rt]);
+        assert!(editor.cancel_touch.is_none() && !editor.closed && !editor.too_long);
+        // The old up edge must not close the replacement layout, and its
+        // competing RT must not submit the unchanged draft.
+        g11_frame_with_events(&ctx, &mut editor, screen, 1.5, vec![Press::Rt], g11_touch(cancel, false));
+        assert_eq!(editor.draft, "seed");
+        assert!(!editor.closed && editor.take_submission().is_none());
+
+        let cancel = ctx.read_response(cancel_id).expect("replacement cancel cap").rect.center();
+        g11_frame_with_events(&ctx, &mut editor, screen, 1.6, vec![], g11_touch(cancel, true));
+        g11_frame_with_events(&ctx, &mut editor, screen, 1.7, vec![Press::Rt], g11_touch(cancel, false));
+        assert!(editor.closed && editor.draft.is_empty() && editor.take_submission().is_none());
+    }
+
+    #[test]
+    fn w47_native_empty_configure_does_not_replay_when_geometry_recovers_same_frame() {
+        let (ctx, mut editor, screen) = w47_native_active_pinyin();
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen), time: Some(1.4), focused: true,
+            events: vec![w47_enter(true)], ..Default::default()
+        };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+        let _ = ctx.run_ui(input, |ui| {
+            let mut old = vec![Press::Rt];
+            editor.frame(ui, Rect::NOTHING, 1.0, &Theme::default(), 1.4, &mut old);
+            assert!(old.is_empty());
+            ui.ctx().input_mut(|i| i.events.push(w47_enter(true)));
+            let mut replay = vec![Press::Rt];
+            editor.frame(ui, screen, 1.0, &Theme::default(), 1.4, &mut replay);
+            assert!(replay.is_empty());
+            assert!(editor.osk.composing());
+            assert_eq!(editor.draft, "seed");
+            assert!(!editor.closed);
+        });
+        w07_g11_draw(&ctx, &mut editor, screen, 1.6, vec![Press::B]);
+        assert!(editor.closed && editor.draft.is_empty() && editor.take_submission().is_none());
+    }
+
+    #[test]
+    fn w47_native_destroyed_field_cannot_dispatch_local_draft() {
+        let (ctx, mut editor, screen) = w47_native_active_pinyin();
+        let lang = Id::unique(("bp-osk-k", 4usize, 1usize));
+        editor.osk.focus.current = Some(lang);
+        w07_g11_draw(&ctx, &mut editor, screen, 1.3, vec![Press::A, Press::Rt]);
+        assert_eq!(editor.osk.qa_language(), "EnUsQwerty");
+        assert_eq!(editor.draft, "seed");
+        assert!(!editor.closed);
+        assert!(editor.change(Status::Lost));
+        g11_frame_with_events(&ctx, &mut editor, screen, 1.4, vec![Press::Rt],
+            vec![egui::Event::Text("late".into()), w47_enter(true)]);
+        assert!(editor.draft.is_empty() && editor.take_submission().is_none());
     }
 
     #[test]

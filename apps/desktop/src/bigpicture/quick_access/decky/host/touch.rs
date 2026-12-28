@@ -14,8 +14,8 @@ const MAX_STARTS: usize = 4;
 pub(super) struct Contact {
     origin: Point,
     pub(super) last: Point,
-    rect: Rect,
-    size: [u32; 2],
+    surface: Surface,
+    frame: u64,
     origin_pos: Pos2,
     last_pos: Pos2,
     dragged: bool,
@@ -24,26 +24,41 @@ pub(super) struct Contact {
 impl Contact {
     #[cfg(test)]
     pub(super) fn new(origin: Point, rect: Rect) -> Self {
-        Self::capture(origin, rect.min, rect, [1, 1])
+        Self::capture(
+            origin,
+            rect.min,
+            Surface {
+                rect,
+                clip: rect,
+                cover: None,
+                size: [1, 1],
+                scale: 1.0,
+            },
+            0,
+        )
     }
 
-    fn capture(origin: Point, pos: Pos2, rect: Rect, size: [u32; 2]) -> Self {
+    fn capture(origin: Point, pos: Pos2, surface: Surface, frame: u64) -> Self {
         Self {
             origin,
             last: origin,
-            rect,
-            size,
+            surface,
+            frame,
             origin_pos: pos,
             last_pos: pos,
             dragged: false,
         }
     }
 
-    fn still_visible(self, hit: TextureHitMap, rect: Rect, size: [u32; 2]) -> bool {
-        self.rect == rect
-            && self.size == size
+    fn continues(&mut self, hit: TextureHitMap, surface: Surface, frame: u64) -> bool {
+        let continuous = self.frame.checked_add(1) == Some(frame)
+            && self.surface == surface
             && hit.contains(self.origin_pos)
-            && hit.contains(self.last_pos)
+            && hit.contains(self.last_pos);
+        if continuous {
+            self.frame = frame;
+        }
+        continuous
     }
 
     fn beyond_slop(&self, [x, y]: Point) -> bool {
@@ -122,9 +137,9 @@ pub(super) fn collect(
         out.tap = Some(false);
         return out;
     };
-    // A moving viewport can clip the held point without moving the texture
-    // or producing a pointer event. Don't resurrect it when scrolling back.
-    if contact.is_some_and(|c| !c.still_visible(hit, rect, size)) {
+    // Do not carry an old down through an unpainted frame or a changed
+    // hit map, even when both recorded points still happen to be visible.
+    if contact.as_mut().is_some_and(|c| !c.continues(hit, surface, frame)) {
         out.cancel(contact);
     }
     let pixel = |pos| hit.page_pixel(pos);
@@ -188,7 +203,7 @@ pub(super) fn collect(
                     break;
                 }
                 starts += 1;
-                *contact = Some(Contact::capture(p, pos, rect, size));
+                *contact = Some(Contact::capture(p, pos, surface, frame));
                 out.events.push(("down", p));
             }
             Event::PointerMoved(pos) => {
@@ -277,6 +292,15 @@ mod tests {
         size: [u32; 2],
         scale: f32,
     ) -> Batch {
+        pass_surface(ctx, contact, events, Surface { rect, clip, cover: None, size, scale })
+    }
+
+    fn pass_surface(
+        ctx: &Context,
+        contact: &mut Option<Contact>,
+        events: Vec<Event>,
+        surface: Surface,
+    ) -> Batch {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900., 800.));
         let raw = RawInput {
             events,
@@ -285,8 +309,8 @@ mod tests {
         };
         let mut batch = Batch::default();
         ctx.run_ui(raw, |ui| {
-            let surface = Surface { rect, clip, cover: None, size, scale };
-            batch = ui.input(|i| collect(contact, &mut None, 1, i, surface));
+            let frame = ui.ctx().cumulative_frame_nr();
+            batch = ui.input(|i| collect(contact, &mut None, frame, i, surface));
         })
         .textures_delta
         .clear();
@@ -467,7 +491,8 @@ mod tests {
                 let surface = Surface { rect, clip, cover: None, size, scale };
                 ctx.run_ui(raw, |ui| {
                     ui.ctx().input_mut(|i| i.smooth_scroll_delta = vec2(0., 14. * scale));
-                    out = ui.input(|i| collect(&mut contact, &mut None, 2, i, surface));
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    out = ui.input(|i| collect(&mut contact, &mut None, frame, i, surface));
                 }).textures_delta.clear();
                 assert_eq!(out.events, [("cancel", target)]);
                 assert_eq!(out.tap, Some(false));
@@ -484,6 +509,49 @@ mod tests {
                 let fresh = pass_at(&ctx, &mut contact,
                     vec![end, button(pos.x, pos.y, true), button(pos.x, pos.y, false)], rect, clip, size, scale);
                 assert_eq!(fresh.events, [("down", target), ("up", target)]);
+                assert_eq!(fresh.tap, Some(true));
+            }
+        }
+    }
+
+    #[test]
+    fn held_release_needs_continuous_identical_paint_even_within_the_new_clip() {
+        let rect = Rect::from_min_size(pos2(40., 30.), vec2(440., 350.));
+        let pos = rect.center();
+        let press = |pressed| button(pos.x, pos.y, pressed);
+        for scale in [1.0, 1.25, 1.5, 1.42] {
+            let surface = Surface { rect, clip: rect, cover: None, size: [440, 350], scale };
+            for change in [
+                None,
+                Some(Surface { clip: rect.shrink(4.), ..surface }),
+                Some(Surface { cover: Some(Rect::from_min_size(rect.min, vec2(30., 25.))), ..surface }),
+                Some(Surface { scale: scale + 0.25, ..surface }),
+                Some(Surface { rect: rect.translate(vec2(1., 0.)), ..surface }),
+                Some(Surface { size: [441, 350], ..surface }),
+            ] {
+                let ctx = Context::default();
+                let mut contact = None;
+                let down = pass_surface(&ctx, &mut contact, vec![press(true)], surface);
+                assert_eq!(down.events, [("down", [220, 175])]);
+                assert!(pass_surface(&ctx, &mut contact, vec![], surface).events.is_empty());
+                if change.is_none() {
+                    // egui rendered another route without painting this surface.
+                    ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
+                }
+                let current = change.unwrap_or(surface);
+                let cancelled = pass_surface(&ctx, &mut contact, vec![press(false)], current);
+                assert_eq!(cancelled.events, [("cancel", [220, 175])]);
+                assert_eq!(cancelled.tap, Some(false));
+                assert!(contact.is_none());
+
+                // A new contact on the current surface survives consecutive
+                // frames and uses that surface's hit map, not the old one.
+                let now = TextureHitMap::new(current.rect, current.clip, current.size)
+                    .unwrap().excluding(current.cover).page_pixel(pos).unwrap();
+                let fresh = pass_surface(&ctx, &mut contact, vec![press(true)], current);
+                assert_eq!(fresh.events, [("down", now)]);
+                let fresh = pass_surface(&ctx, &mut contact, vec![press(false)], current);
+                assert_eq!(fresh.events, [("up", now)]);
                 assert_eq!(fresh.tap, Some(true));
             }
         }

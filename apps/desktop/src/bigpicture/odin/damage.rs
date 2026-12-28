@@ -8,6 +8,25 @@ type Scene = Arc<[ClippedPrimitive]>;
 
 const MAX_RETAINED_BYTES: usize = 2 * 1024 * 1024;
 
+// Match the native egui_glow scissor conversion (round in physical pixels,
+// then clamp to the framebuffer). Equal *unclamped* integer bounds remain
+// equal for every framebuffer size. A non-positive rounded span is empty
+// after clamping too. Never infer visibility from vertex alpha, UVs, or an
+// unverified callback. Invalid/nonfinite coordinates use exact comparison.
+fn raster_clip(item: &ClippedPrimitive, ppp: f32) -> Option<[i32; 4]> {
+    if !ppp.is_finite() || ppp <= 0.0 { return None; }
+    let r = item.clip_rect;
+    let physical = [r.min.x, r.min.y, r.max.x, r.max.y].map(|v| v * ppp);
+    physical.iter().all(|v| v.is_finite())
+        .then(|| physical.map(|v| v.round() as i32))
+}
+
+fn empty_mesh_scissor(item: &ClippedPrimitive, ppp: f32) -> bool {
+    matches!(&item.primitive, Primitive::Mesh(_))
+        && raster_clip(item, ppp).is_some_and(|[x0, y0, x1, y1]| x1 <= x0 || y1 <= y0)
+}
+
+
 struct LastScene {
     scene: Scene,
     scale_bits: u32,
@@ -52,24 +71,32 @@ fn same_point(a: egui::Pos2, b: egui::Pos2) -> bool {
         && !a.y.is_nan()
 }
 
-fn equal(a: &[ClippedPrimitive], b: &[ClippedPrimitive]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(a, b)| {
-            if !same_point(a.clip_rect.min, b.clip_rect.min)
-                || !same_point(a.clip_rect.max, b.clip_rect.max)
-            {
-                return false;
+// Compare only meshes that can cover physical pixels. Keep the prior
+// bit-exact vertex/UV/index/color proof and fail closed for callbacks.
+fn equal(a: &[ClippedPrimitive], b: &[ClippedPrimitive], ppp: f32) -> bool {
+    let mut a = a.iter().filter(|item| !empty_mesh_scissor(item, ppp));
+    let mut b = b.iter().filter(|item| !empty_mesh_scissor(item, ppp));
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) => {
+                let same_clip = match (raster_clip(a, ppp), raster_clip(b, ppp)) {
+                    (Some(x), Some(y)) => x == y,
+                    (None, None) => same_point(a.clip_rect.min, b.clip_rect.min)
+                        && same_point(a.clip_rect.max, b.clip_rect.max),
+                    _ => false,
+                };
+                let (Primitive::Mesh(a), Primitive::Mesh(b)) = (&a.primitive, &b.primitive) else {
+                    return false;
+                };
+                if !same_clip || a.texture_id != b.texture_id || a.vertices.len() != b.vertices.len()
+                    || a.indices != b.indices || !a.vertices.iter().zip(&b.vertices).all(|(a,b)|
+                        a.color == b.color && same_point(a.pos,b.pos) && same_point(a.uv,b.uv))
+                { return false; }
             }
-            let (Primitive::Mesh(a), Primitive::Mesh(b)) = (&a.primitive, &b.primitive) else {
-                return false;
-            };
-            a.texture_id == b.texture_id
-                && a.vertices.len() == b.vertices.len()
-                && a.indices == b.indices
-                && a.vertices.iter().zip(&b.vertices).all(|(a, b)| {
-                    a.color == b.color && same_point(a.pos, b.pos) && same_point(a.uv, b.uv)
-                })
-        })
+            _ => return false,
+        }
+    }
 }
 
 impl Damage {
@@ -98,18 +125,19 @@ impl Damage {
         // retained scene bounds an exact comparison. Active candidates never
         // scan vertex/index data here; idle ones can exit at first difference.
         let scale_bits = ppp.to_bits();
+        let retain = ppp.is_finite() && ppp > 0.0 && textures.free.is_empty() && comparable(&primitives);
         if idle
+            && retain
             && textures.is_empty()
             && let Some(last) = &self.last
             && last.scale_bits == scale_bits
             && last.label == label
-            && equal(&last.scene, &primitives)
+            && equal(&last.scene, &primitives, ppp)
         {
             #[cfg(test)]
             { self.suppressed_frames = self.suppressed_frames.saturating_add(1); }
             return None;
         }
-        let retain = ppp.is_finite() && textures.free.is_empty() && comparable(&primitives);
         let scene: Scene = primitives.into();
         #[cfg(test)]
         { self.committed_frames = self.committed_frames.saturating_add(1); }
@@ -271,6 +299,73 @@ mod tests {
         for _ in 0..2 {
             assert!(damage.prepare(scene_with_x(f32::NAN), 1., &textures, None, true).is_some());
         }
+    }
+
+    #[test]
+    fn w47_idle_subpixel_mask_churn_keeps_last_visible_pixel_and_active_frames() {
+        let mut d = Damage::default();
+        let t = TexturesDelta::default();
+        let ppp = 1.5;
+        // Native scissor rounds x0/x1 to the same pixel (15). The mask has
+        // real mesh vertices and a positive egui clip, but covers no pixels.
+        let frame = |edge: f32, step: u8| {
+            let mut scene = square();
+            let mut mask = square().pop().unwrap();
+            mask.clip_rect = Rect::from_min_max(Pos2::new(10.05, 0.0), Pos2::new(edge, 16.0));
+            let Primitive::Mesh(mesh) = &mut mask.primitive else { unreachable!() };
+            mesh.vertices[0].color = Color32::from_rgb(step, 64, 128);
+            scene.push(mask);
+            scene
+        };
+        let first = frame(10.15, 0);
+        assert!(first[1].clip_rect.is_positive());
+        assert!(empty_mesh_scissor(&first[1], ppp));
+        assert!(d.prepare(first, ppp, &t, Some("system"), true).is_some());
+        for tick in 1..=120 {
+            let f = frame(10.15 + f32::from(tick % 4) * 0.01, tick);
+            assert!(empty_mesh_scissor(&f[1], ppp));
+            assert!(d.prepare(f, ppp, &t, Some("system"), true).is_none());
+        }
+        assert_eq!((d.committed_frames, d.suppressed_frames), (1, 120));
+
+        // The first physical column appears and must be attached, even in
+        // an otherwise idle/terminal frame. Returning to zero removes it.
+        let visible = frame(10.51, 121);
+        assert!(!empty_mesh_scissor(&visible[1], ppp));
+        assert!(d.prepare(visible.clone(), ppp, &t, Some("system"), true).is_some());
+        assert!(d.prepare(visible, ppp, &t, Some("system"), true).is_none());
+        assert!(d.prepare(frame(10.15, 122), ppp, &t, Some("system"), true).is_some());
+        assert!(d.prepare(frame(10.18, 123), ppp, &t, Some("system"), true).is_none());
+
+        // Do not suppress actual animations, worker retry, or a configured
+        // first frame even when the visible pixels are unchanged.
+        assert!(d.prepare(frame(10.15, 124), ppp, &t, Some("system"), false).is_some());
+        d.reset();
+        assert!(d.prepare(frame(10.15, 125), ppp, &t, Some("system"), true).is_some());
+        assert_eq!(d.committed_frames, 5);
+    }
+
+    #[test]
+    fn w47_visible_clip_rounding_is_exact_and_non_mesh_is_never_hidden() {
+        let mut d = Damage::default();
+        let t = TexturesDelta::default();
+        let mut a = square();
+        a[0].clip_rect.max.x = 31.99;
+        let mut b = a.clone();
+        b[0].clip_rect.max.x = 31.95;
+        assert_eq!(raster_clip(&a[0], 1.5), raster_clip(&b[0], 1.5));
+        assert!(d.prepare(a, 1.5, &t, None, true).is_some());
+        assert!(d.prepare(b.clone(), 1.5, &t, None, true).is_none());
+        b[0].clip_rect.max.x = 31.50;
+        assert!(d.prepare(b, 1.5, &t, None, true).is_some());
+        let mut cb = square();
+        cb[0].clip_rect.max.x = cb[0].clip_rect.min.x;
+        cb[0].primitive = Primitive::Callback(egui::PaintCallback {
+            rect: cb[0].clip_rect, callback: Arc::new(()),
+        });
+        assert!(!empty_mesh_scissor(&cb[0], 1.5));
+        assert!(d.prepare(cb.clone(), 1.5, &t, None, true).is_some());
+        assert!(d.prepare(cb, 1.5, &t, None, true).is_some());
     }
 
     #[test]
