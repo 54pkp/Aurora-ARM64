@@ -497,7 +497,7 @@ pub(super) fn paint_return_chip(
 pub(super) fn draw(
     state: &mut LibraryFilterDrawerState,
     ui: &mut Ui,
-    _screen: Rect,
+    screen: Rect,
     profile: Profile,
     m: &LibraryModel,
 ) -> (Option<LibraryAction>, bool) {
@@ -514,7 +514,8 @@ pub(super) fn draw(
     state.gap16.suppress_input = false; // legacy reference fixture consumes the Back edge.
     let p0 = state.scroll.pos.max(0.);
     let panel = profile.panel_rect(p0);
-    if draw_reference_sort_picker_shell(ui, bounds, panel) && !touch.blocks_tap {
+    paint_library_dialog_backdrop(ui, screen, bounds, u * 1.8);
+    if reference_sort_outside_clicked(ui, bounds, panel) && !touch.blocks_tap {
         state.batch_filter_draft = None;
         return (None, true);
     }
@@ -1115,7 +1116,13 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     if opening{state.gap16.started=true;state.focus.current=Some(first);state.scroll=Scroller::default();}
     let touch=if state.w08_controls { state.w08_touch.read(ui,panel) } else { W08TouchSample::default() };
     touch.apply(&mut state.scroll);
-    let shell=primitives::sp_modal_shell(ui,bounds,panel,1.0,None,s);
+    let dialog_high = library_dialog_contrast(ui).unwrap_or_else(|| is_high_contrast_ctx(ui.ctx()));
+    let shell = if !dialog_high && crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ui.ctx()) {
+        paint_library_dialog_backdrop(ui, screen, bounds, s);
+        primitives::sp_modal_shell_without_scrim(ui, bounds, panel, None, s)
+    } else {
+        primitives::sp_modal_shell(ui, bounds, panel, 1.0, None, s)
+    };
     if shell.dismissed_outside && !touch.blocks_tap { return state.finish_filter_live(ui,live,false); }
     let p=ui.painter().with_clip_rect(panel.intersect(bounds));
     p.rect_filled(panel,CornerRadius::ZERO,Color32::from_rgb(16,22,29));
