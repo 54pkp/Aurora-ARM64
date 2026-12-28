@@ -55,6 +55,38 @@ pub const SECTION_HEADER_HEIGHT_CSS: f32 = 22.0;
 pub const SECTION_HEADER_GAP_CSS: f32 = 8.0;
 /// Vertical gap between sections (`24 CSS px`, `sp.css:258:1471`).
 pub const SECTION_GAP_CSS: f32 = 24.0;
+/// Mode switching reserves space around the 40 CSS-px button, separately from its hit face.
+pub(super) const PERFORMANCE_MODE_ROW_HEIGHT_CSS: f32 = 60.0;
+
+/// The unavailable Performance toggle keeps one horizontal label/reason lane.
+/// The reason must not restart at the row inset and paint under the glyph.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PerformanceToggleColumns {
+    pub icon: Option<Rangef>,
+    pub text: Rangef,
+    pub switch: Rangef,
+}
+
+pub(super) fn performance_toggle_columns(
+    width: f32,
+    scale: f32,
+    has_icon: bool,
+) -> PerformanceToggleColumns {
+    let s = sanitize_scale(scale);
+    let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
+    let inset = (CONTENT_PAD_X_CSS * s).min(width * 0.16);
+    let right = width - inset;
+    let inner = (right - inset).max(0.0);
+    let switch_width = (TOGGLE_WIDTH_CSS * s).min(inner * 0.36);
+    let switch = Rangef::new(right - switch_width, right);
+    let before_switch = (switch.min - inset).max(0.0);
+    let text_end = switch.min - (10.0 * s).min(before_switch * 0.20);
+    let icon = (has_icon && before_switch >= 86.0 * s)
+        .then(|| Rangef::new(inset, inset + 20.0 * s));
+    let text_start = if icon.is_some() { inset + 28.0 * s } else { inset };
+    let text = Rangef::new(text_start, text_end.max(text_start));
+    PerformanceToggleColumns { icon, text, switch }
+}
 /// Quick Settings slider row height (`44 CSS px`).
 pub const SLIDER_ROW_HEIGHT_CSS: f32 = 44.0;
 /// Standard toggle row height (`42.5 CSS px`).
@@ -2829,7 +2861,7 @@ fn paint_performance_body(
 
     // 4. Basic / Advanced view toggle button (`y=295..355 CSS`, button `305..345`,
     //    separator at `354.5 CSS` -> `560px` when advanced settings follow).
-    let btn_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + 60.0 * s));
+    let btn_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + PERFORMANCE_MODE_ROW_HEIGHT_CSS * s));
     match row_clip_decision(btn_row, viewport, allow_partial) {
         RowVisibility::Paint(c) => {
             paint_qam_action_button_sep(
@@ -2850,7 +2882,7 @@ fn paint_performance_body(
 
     if v.advanced_view {
         // 5. `性能设置` heading (`y=379..401 CSS`, color `#8b929a`) + `(i)` glyph (`cx=span.max-10.2, cy=394`).
-        y += 24.0 * s;
+        y += SECTION_GAP_CSS * s;
         let hdr = Rect::from_min_max(pos2(span.min, y), pos2(span.max, y + SECTION_HEADER_HEIGHT_CSS * s));
         if let RowVisibility::Paint(c) = row_clip_decision(hdr, viewport, allow_partial) {
             paint_qam_section_header_tinted(&p.with_clip_rect(c), hdr, v.settings_heading, QamPalette::RAIL_ICON_IDLE, s);
