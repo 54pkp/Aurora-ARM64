@@ -87,6 +87,7 @@ pub struct MoveSnapshot {
     pub phase: MovePhase,
     pub done_bytes: u64,
     pub total_bytes: u64,
+    storage_failure: Option<StorageError>,
 }
 
 impl MoveSnapshot {
@@ -97,7 +98,75 @@ impl MoveSnapshot {
             done_bytes: progress.done_bytes.load(Ordering::Relaxed),
             total_bytes: progress.total_bytes.load(Ordering::Relaxed),
             phase: progress.move_phase(),
+            storage_failure: None,
         }
+    }
+
+    pub fn storage_failure(&self) -> Option<StorageError> {
+        self.storage_failure
+    }
+
+    pub(crate) fn terminal(ticket: MoveTicket, progress: &Progress, failure: Option<&MoveFailure>) -> Self {
+        let mut snapshot = Self::read(ticket, progress);
+        snapshot.record_worker_failure(failure);
+        snapshot
+    }
+
+    fn record_worker_failure(&mut self, failure: Option<&MoveFailure>) {
+        if let Some(failure) = failure {
+            // Locks, source checks and Prepare can fail before the local mover
+            // sets a phase. An Err there is terminal, not evidence of rollback.
+            if !self.phase.is_terminal() {
+                self.phase = MovePhase::Failed;
+            }
+            // The worker's real cancellation/completion takes precedence.
+            if self.phase == MovePhase::Failed {
+                self.storage_failure = failure.storage;
+            }
+        }
+    }
+}
+
+/// Keep the machine-readable reason through the actor without changing
+/// the legacy completion/rescan event's error text.
+#[derive(Debug)]
+pub(crate) struct MoveFailure {
+    storage: Option<StorageError>,
+    message: String,
+}
+
+impl MoveFailure {
+    pub(crate) fn into_message(self) -> String {
+        self.message
+    }
+}
+
+impl From<String> for MoveFailure {
+    fn from(message: String) -> Self {
+        Self { storage: None, message }
+    }
+}
+
+impl From<&'static str> for MoveFailure {
+    fn from(message: &'static str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<StorageError> for MoveFailure {
+    fn from(error: StorageError) -> Self {
+        Self { storage: Some(error), message: error.to_string() }
+    }
+}
+
+fn checked_move_storage_failure(step: MoveStep, error: StorageError) -> StorageError {
+    match (step, error) {
+        // Full is a measured zero, unlike SpaceUnknown. Copy gives the real
+        // walked byte count, including manifests and Workshop content.
+        (MoveStep::Copy(required), StorageError::Full) if required > 0 => {
+            StorageError::Insufficient { required, available: 0 }
+        }
+        (_, error) => error,
     }
 }
 
@@ -294,46 +363,78 @@ pub(crate) fn run(
     game: &model::InstalledGame,
     dest: &Path,
     progress: &local::manage::Progress,
-) -> Result<local::manage::MoveReport, String> {
-    let selection = selection.map_err(|e| e.to_string())?;
-    let check = |step| {
-        selection
-            .check(game, dest, step)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    };
+) -> Result<local::manage::MoveReport, MoveFailure> {
+    let selection = selection?;
     // Both locks are nonblocking. Never wait in reverse order for another transfer.
-    let _from = crate::download::odin::reserve_library(&selection.from).map_err(|e| e.to_string())?;
-    let _to = crate::download::odin::reserve_library(&selection.to).map_err(|e| e.to_string())?;
-    check(MoveStep::Prepare)?;
+    let _from = crate::download::odin::reserve_library(&selection.from)?;
+    let _to = crate::download::odin::reserve_library(&selection.to)?;
+    selection.check(game, dest, MoveStep::Prepare)?;
     // Discovery deduplicates app IDs. Check the underlying manifest rows
     // before moving a directory that another application may still need.
     let rows = local::move_owners(&game.library)?;
-    let folder = game.install_dir.file_name().ok_or_else(|| StorageError::UnsafeDirectory.to_string())?;
+    let folder = game.install_dir.file_name().ok_or(StorageError::UnsafeDirectory)?;
     if local::move_owners(dest)?.iter().any(|g| g.app_id == game.app_id || g.install_dir.file_name() == Some(folder)) {
-        return Err(StorageError::Occupied.to_string());
+        return Err(StorageError::Occupied.into());
     }
     let mut matching = rows.iter().filter(|g| g.install_dir == game.install_dir);
-    let first = matching
-        .next()
-        .ok_or_else(|| StorageError::GameMissing.to_string())?;
+    let first = matching.next().ok_or(StorageError::GameMissing)?;
     if first.app_id != game.app_id || matching.next().is_some() {
         return Err(
             "Multiple manifests refer to this game folder. Check the library before moving.".into(),
         );
     }
     if first.last_updated != game.last_updated || first.size_on_disk != game.size_on_disk || first.state != game.state {
-        return Err(StorageError::LibraryChanged.to_string());
+        return Err(StorageError::LibraryChanged.into());
     }
     // Only the selected, locked libraries and the verified manifest owner
     // are in scope. The first check happens before the mover stages anything.
     let prefix = MovePrefixGuard::new(&_from, &_to, game.app_id, progress)?;
     prefix.preflight()?;
+    // The existing mover accepts a String callback and immediately
+    // propagates a failed check. Carry its typed cause beside that call,
+    // without changing the mover or guessing from the returned text.
+    let typed = std::cell::Cell::new(None);
     let result = local::manage::move_game_locked(game, dest, progress, &_from, &_to, |step| {
-        check(step)?;
+        selection.check(game, dest, step).map_err(|error| {
+            typed.set(Some(checked_move_storage_failure(step, error)));
+            error.to_string()
+        })?;
         prefix.check(step)
     });
-    prefix.finish(result)
+    prefix.finish(result).map_err(|message| MoveFailure { storage: typed.get(), message })
+}
+
+#[cfg(test)]
+#[test]
+fn ui_w38_move_failure_preserves_measured_space_and_real_terminal_phases() {
+    let ticket = crate::session::ui_w18_move_fixture(41, 3);
+    let mut snapshot = MoveSnapshot::read(ticket, &Progress::default());
+    assert_eq!(snapshot.phase, MovePhase::Preparing);
+    assert_eq!(snapshot.storage_failure(), None);
+
+    let step = MoveStep::Copy(80);
+    let space = odin_storage::Space::measured(79, 1).unwrap();
+    let error = space.require_peak(Some(80)).unwrap_err();
+    let failure = MoveFailure::from(checked_move_storage_failure(step, error));
+    snapshot.record_worker_failure(Some(&failure));
+    assert_eq!(snapshot.phase, MovePhase::Failed);
+    assert_eq!(snapshot.storage_failure(), Some(StorageError::Insufficient { required: 80, available: 79 }));
+    assert_eq!(
+        checked_move_storage_failure(step, StorageError::Full),
+        StorageError::Insufficient { required: 80, available: 0 }
+    );
+    assert_eq!(
+        checked_move_storage_failure(step, StorageError::SpaceUnknown),
+        StorageError::SpaceUnknown
+    );
+
+    for phase in [MovePhase::Cancelled, MovePhase::CancelledSourceRetained, MovePhase::Completed] {
+        let mut original = MoveSnapshot::read(snapshot.ticket.clone(), &Progress::default());
+        original.phase = phase;
+        original.record_worker_failure(Some(&failure));
+        assert_eq!(original.phase, phase);
+        assert_eq!(original.storage_failure(), None);
+    }
 }
 
 #[cfg(test)]
