@@ -281,6 +281,40 @@ pub(crate) enum ConnectionChoice {
     Back,
 }
 
+// egui may produce both a focused-key and a pointer activation in one
+// paint. Cancel owns that frame; distinct positive intents are ambiguous.
+#[derive(Default)]
+pub(crate) struct ConnectionActions(u8);
+
+impl ConnectionActions {
+    pub(crate) fn record(&mut self, choice: ConnectionChoice) {
+        self.0 |= match choice {
+            ConnectionChoice::Retry => 1,
+            ConnectionChoice::Offline => 2,
+            ConnectionChoice::Back => 4,
+        };
+    }
+
+    pub(crate) fn choice(&self) -> Option<ConnectionChoice> {
+        match self.0 {
+            v if v & 4 != 0 => Some(ConnectionChoice::Back),
+            1 => Some(ConnectionChoice::Retry),
+            2 => Some(ConnectionChoice::Offline),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool { self.0 == 0 }
+}
+
+fn current_recovery_card(login: &LoginForm, shown: &ConnectionError, visit: u64) -> bool {
+    login.owns_connection_visit(visit) && !login.cancelling && login.signing_in.is_none()
+        && login.connection_error.as_ref().is_some_and(|current| {
+            current.account.eq_ignore_ascii_case(&shown.account)
+                && current.offline_ready == shown.offline_ready && current.message == shown.message
+        })
+}
+
 fn resolve_connection(
     login: &mut LoginForm,
     shown: &ConnectionError,
@@ -290,12 +324,8 @@ fn resolve_connection(
     cache_ready: impl FnOnce(u64, &str) -> bool,
     admit: impl FnOnce(Command) -> bool,
 ) -> bool {
-    let Some(current) = login.connection_error.as_ref() else { return false };
-    if !login.owns_connection_visit(visit)
-        || !current.account.eq_ignore_ascii_case(&shown.account)
-        || current.offline_ready != shown.offline_ready || current.message != shown.message
-        || login.cancelling || login.signing_in.is_some()
-        || (choice == ConnectionChoice::Offline && !current.offline_ready)
+    if !current_recovery_card(login, shown, visit)
+        || (choice == ConnectionChoice::Offline && !shown.offline_ready)
     {
         return false;
     }
@@ -307,7 +337,9 @@ fn resolve_connection(
         login.recovery_notice = Some(RecoveryNotice::AccountChanged);
         return false;
     };
-    let account = current.account.clone();
+    let Some(account) = login.connection_error.as_ref().map(|current| current.account.clone()) else {
+        return false;
+    };
     let intent = if choice == ConnectionChoice::Offline {
         if !cache_ready(owner, &account) {
             if let Some(card) = login.connection_error.as_mut() {
@@ -343,7 +375,16 @@ fn offline_cache_ready(owner: u64, account: &str) -> bool {
     client::offline::inspect_account_for(owner, account).is_ok()
 }
 
+pub(crate) fn set_auto_offline_for_card(app: &mut SteamApp, shown: &ConnectionError, visit: u64, value: bool) {
+    if shown.offline_ready && current_recovery_card(&app.login, shown, visit)
+        && recovery_owner(app, &shown.account).is_some()
+    {
+        app.prefs.auto_offline = value;
+    }
+}
+
 pub(crate) fn choose_connection(app: &mut SteamApp, shown: &ConnectionError, visit: u64, choice: ConnectionChoice) -> bool {
+    if app.demo || app.state.phase == client::state::Phase::LoggedIn { return false; }
     let owner = recovery_owner(app, &shown.account);
     let client = &app.client;
     let accepted = resolve_connection(&mut app.login, shown, visit, choice, owner, offline_cache_ready,
@@ -454,6 +495,64 @@ fn w32_login_recovery_invalid_cache_and_back_never_send() {
     assert!(!login.admit_event(&Event::LoggedIn { steam_id: 7, account: card.account }));
 }
 
+#[cfg(test)]
+#[test]
+fn w39_recovery_simultaneous_actions_do_not_submit_or_toggle() {
+    use ConnectionChoice::*;
+    for ordering in [[Retry, Offline], [Offline, Retry]] {
+        let mut actions = ConnectionActions::default();
+        assert!(actions.is_empty());
+        for action in ordering {
+            actions.record(action);
+        }
+        assert_eq!(actions.choice(), None);
+        assert!(!actions.is_empty(), "neither conflicting action can fall back to a preference change");
+        actions.record(Back);
+        assert_eq!(actions.choice(), Some(Back));
+    }
+    for (one, other) in [(Retry, Offline), (Offline, Retry)] {
+        let mut actions = ConnectionActions::default();
+        actions.record(one);
+        actions.record(one);
+        assert_eq!(actions.choice(), Some(one), "duplicate delivery of one choice");
+        actions.record(Back);
+        actions.record(other);
+        assert_eq!(actions.choice(), Some(Back), "Back still owns the batch");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w39_offline_preference_needs_current_login_not_a_transient_or_anonymous_link() {
+    use client::State;
+    let mut state = State::default();
+    let mut login = LoginForm::default();
+    let offline = Event::Link(Link::Offline);
+    let online = Event::Link(Link::Online);
+    let transient = Event::Link(Link::Reconnecting { attempt: 2, retry_in: 5 });
+    let event = |id, name: &str| Event::LoggedIn { steam_id: id, account: name.into() };
+    assert_eq!(offline_preference_for_event(&state, &login, &offline), None);
+    assert_eq!(offline_preference_for_event(&state, &login, &online), None);
+
+    assert!(matches!(login.begin_saved("fixture".into(), 7, Some("fixture"), true),
+        Some(Command::StartOffline { .. })));
+    state.apply(&offline);
+    assert_eq!(offline_preference_for_event(&state, &login, &event(8, "fixture")), None);
+    assert_eq!(offline_preference_for_event(&state, &login, &event(7, "replacement")), None);
+    let matching = event(7, "fixture");
+    assert_eq!(offline_preference_for_event(&state, &login, &matching), Some(true));
+
+    state.apply(&matching);
+    assert_eq!(offline_preference_for_event(&state, &login, &transient), None);
+    assert_eq!(offline_preference_for_event(&state, &login, &offline), Some(true));
+    assert_eq!(offline_preference_for_event(&state, &login, &online), Some(false));
+    // A stale same-number Login event must not be used as an offline choice.
+    assert_eq!(offline_preference_for_event(&state, &login, &matching), None);
+    login.offline_once = crate::login::OfflineOnce::Starting;
+    assert_eq!(offline_preference_for_event(&state, &login, &offline), None);
+    assert_eq!(offline_preference_for_event(&state, &login, &online), None);
+}
+
 /// Pages that only work with a connection to Steam.
 const NEEDS_STEAM: &[&str] = &["store", "community", "community_home", "profile", "inventory", "workshop", "support"];
 
@@ -510,8 +609,28 @@ pub(crate) fn cloud_review_install(state: &client::State, local: &local::LocalSt
         .then(|| game.install_dir.clone())
 }
 
+// The actor emits Offline before LoggedIn when starting cached play (and
+// Reconnecting, not Offline, during transient network loss). An anonymous
+// Offline link alone is not authority to change the next-start preference.
+fn offline_preference_for_event(state: &client::State, login: &LoginForm, e: &Event) -> Option<bool> {
+    if login.offline_once.protected() { return None; }
+    match e {
+        Event::Link(Link::Offline) if session_owner(state).is_some() => Some(true),
+        Event::Link(Link::Online) if session_owner(state).is_some() => Some(false),
+        Event::LoggedIn { steam_id, account } if state.link == Link::Offline
+            && session_owner(state).is_none() && login.loading_offline
+            && *steam_id != 0 && account != "demo" && login.saved_focus == Some(*steam_id)
+            && login.awaiting_saved(account) => Some(true),
+        Event::LoggedOut { .. } => Some(false),
+        _ => None,
+    }
+}
+
 /// Called for every engine event, before the state snapshot changes.
 pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
+    if !app.demo && let Some(offline) = offline_preference_for_event(&app.state, &app.login, e) {
+        app.prefs.wants_offline = offline;
+    }
     // This hook runs on admitted events, before state.apply. Never carry a
     // verification grant through a logout, direct replacement or same-ID relogin.
     if matches!(e, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
@@ -535,6 +654,9 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
         }
         Event::LaunchScoped { scope, outcome } => crate::launch_popup::observe_scoped_outcome(app, *scope, outcome, now),
         Event::ConnectionError { account, message, offline_ready } => {
+            // Keep the normal PIN/cloud retirement above, but never open or
+            // act on a login recovery card over an authenticated session.
+            if app.state.phase == client::state::Phase::LoggedIn { return; }
             let one_time = app.login.can_boot_offline(client::STANDALONE_ARM,
                 account, app.prefs.auto_login.as_deref(), *offline_ready);
             let auto_pref = *offline_ready && app.prefs.auto_offline
@@ -568,20 +690,11 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
             // The actor's real link/login events remain the only receipts.
         }
         Event::LoggedIn { .. } => app.login.retire_recovery_card(),
-        Event::LoggedOut { .. } if !app.login.offline_once.protected() => app.prefs.wants_offline = false,
         Event::Link(link) => {
             let before = app.state.link;
             match link {
-                // Offline mode sticks until "Go online", like Steam's.
-                Link::Offline => {
-                    if !app.demo && !app.login.offline_once.protected() {
-                        app.prefs.wants_offline = true;
-                    }
-                }
+                Link::Offline => {}
                 Link::Online => {
-                    if !app.login.offline_once.protected() {
-                        app.prefs.wants_offline = false;
-                    }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     let quiet_wake = app.note_resume_link_online();
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -684,9 +797,12 @@ pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &Connec
     // controls. Wrap the actions and keep raw diagnostics below them.
     let Some(visit) = app.login.connection_visit() else { return };
     let id = ("connection-recovery", visit, app.login.saved_focus, err.offline_ready);
-    let mut choice = (!ui.ctx().egui_wants_keyboard_input()
-        && ui.input(|i| i.key_pressed(egui::Key::Escape)))
-    .then(default_connection_choice);
+    let mut actions = ConnectionActions::default();
+    if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        actions.record(default_connection_choice());
+    }
+    let old_auto = app.prefs.auto_offline;
+    let mut auto = old_auto;
     egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
         ui.vertical_centered(|ui| {
             ui.label(w::text(icons::PLUGS, 32.0, t.away));
@@ -704,21 +820,21 @@ pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &Connec
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 let retry = if err.offline_ready { w::Kind::Secondary } else { w::Kind::Primary };
                 if w::button(ui, t, Some(icons::REFRESH), t!("Retry connection"), retry, w::Size::Md).clicked() {
-                    choice = Some(ConnectionChoice::Retry);
+                    actions.record(ConnectionChoice::Retry);
                 }
                 if err.offline_ready
                     && w::button(ui, t, Some(icons::PLUGS), t!("Start in offline mode"), w::Kind::Primary, w::Size::Md).clicked()
                 {
-                    choice = Some(ConnectionChoice::Offline);
+                    actions.record(ConnectionChoice::Offline);
                 }
                 if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
-                    choice = Some(ConnectionChoice::Back);
+                    actions.record(ConnectionChoice::Back);
                 }
             });
             ui.add_space(12.0);
             if err.offline_ready {
                 ui.horizontal(|ui| {
-                    ui.add(crate::builtin::settings::toggle(&mut app.prefs.auto_offline));
+                    ui.add(crate::builtin::settings::toggle(&mut auto));
                     let label = t!("Next time, start in offline mode by itself when Steam can't be reached");
                     ui.add(egui::Label::new(w::text(label, 12.5, t.text_dim)).wrap());
                 });
@@ -729,10 +845,36 @@ pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &Connec
             ui.add(egui::Label::new(w::text(crate::login::login_error_text(&err.message), 12.0, t.text_faint)).wrap());
         });
     });
-    if let Some(choice) = choice {
+    if let Some(choice) = actions.choice() {
         choose_connection(app, err, visit, choice);
         ui.ctx().request_repaint();
+    } else if actions.is_empty() && auto != old_auto {
+        set_auto_offline_for_card(app, err, visit, auto);
+        ui.ctx().request_repaint();
     }
+}
+
+// Leave the countdown outside the UI ID so a harmless timer tick does
+// not lose a press. Replacing the authenticated lifetime, transport, or
+// kind of link retires that press before it can release onto a new command.
+type LinkUiScope = (model::SteamId, u64, u64, u8);
+
+fn link_ui_scope(state: &client::State, login_generation: u64) -> Option<LinkUiScope> {
+    let owner = session_owner(state)?;
+    if login_generation == 0 || state.launch_epoch == 0 { return None; }
+    let kind = match state.link {
+        Link::Online => 0,
+        Link::Offline => 1,
+        Link::Reconnecting { .. } => 2,
+    };
+    Some((owner, login_generation, state.launch_epoch, kind))
+}
+
+fn live_link_ui_scope(app: &SteamApp) -> Option<LinkUiScope> {
+    if app.demo || app.login.cancelling || app.login.signing_in.is_some() {
+        return None;
+    }
+    link_ui_scope(&app.state, app.qam_identity_epochs().0)
 }
 
 /// "Offline" / "Reconnecting…" in the top bar (nothing while online).
@@ -744,18 +886,24 @@ pub fn badge(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
         Link::Offline => (icons::PLUGS, t!("Offline"), t.away),
         Link::Reconnecting { .. } => (icons::REFRESH, t!("Reconnecting…"), t.text_dim),
     };
+    let scope = live_link_ui_scope(app);
     let galley = ui.painter().layout_no_wrap(format!("{icon}  {text}"), w::font_semibold(12.5), color);
-    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 22.0, 28.0), Sense::click());
+    let (rect, resp) = ui.push_id(("steam-link-badge", scope), |ui| {
+        let sense = if scope.is_some() { Sense::click() } else { Sense::hover() };
+        ui.allocate_exact_size(vec2(galley.size().x + 22.0, 28.0), sense)
+    }).inner;
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
     ui.painter().rect(rect, CornerRadius::same(14), w::mix(color.gamma_multiply(0.12), color.gamma_multiply(0.22), hover), Stroke::new(1.0, color.gamma_multiply(0.6)), egui::StrokeKind::Inside);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let clicked = resp.clicked();
-    if resp.hovered() {
-        resp.on_hover_text(badge_tooltip(link).as_ref());
-    }
-    if clicked {
-        app.client.send(Command::GoOnline);
+    if scope.is_some() {
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let clicked = resp.clicked();
+        if resp.hovered() {
+            resp.on_hover_text(badge_tooltip(link).as_ref());
+        }
+        if clicked && live_link_ui_scope(app) == scope {
+            app.client.send(Command::GoOnline);
+        }
     }
     let minimized = ui.input(|i| i.viewport().minimized == Some(true));
     if let Some(delay) = badge_repaint_delay(link, minimized) {
@@ -768,27 +916,23 @@ pub fn account_items(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     let item = |ui: &mut Ui, icon: &str, label: &str, color: Color32| {
         w::menu_item_tinted(ui, t, icon, label, (color != t.text).then_some(color)).clicked()
     };
-    match app.state.link {
-        Link::Online => {
-            if item(ui, icons::PLUGS, t!("Go offline"), t.text) {
-                app.client.send(Command::GoOffline);
+    let scope = live_link_ui_scope(app);
+    let (go_online, go_offline) = ui.push_id(("steam-link-account", scope), |ui| {
+        ui.add_enabled_ui(scope.is_some(), |ui| match app.state.link {
+            Link::Online => (false, item(ui, icons::PLUGS, t!("Go offline"), t.text)),
+            Link::Offline => {
+                ui.label(w::text(format!("{}  {}", icons::PLUGS, t!("You're in offline mode")), 12.5, t.away));
+                (item(ui, icons::GLOBE, t!("Go online"), t.accent), false)
             }
-        }
-        Link::Offline => {
-            ui.label(w::text(format!("{}  {}", icons::PLUGS, t!("You're in offline mode")), 12.5, t.away));
-            if item(ui, icons::GLOBE, t!("Go online"), t.accent) {
-                app.client.send(Command::GoOnline);
+            Link::Reconnecting { .. } => {
+                ui.label(w::text(format!("{}  {}", icons::REFRESH, t!("Reconnecting…")), 12.5, t.text_dim));
+                (item(ui, icons::REFRESH, t!("Try again now"), t.text),
+                    item(ui, icons::PLUGS, t!("Go offline"), t.text))
             }
-        }
-        Link::Reconnecting { .. } => {
-            ui.label(w::text(format!("{}  {}", icons::REFRESH, t!("Reconnecting…")), 12.5, t.text_dim));
-            if item(ui, icons::REFRESH, t!("Try again now"), t.text) {
-                app.client.send(Command::GoOnline);
-            }
-            if item(ui, icons::PLUGS, t!("Go offline"), t.text) {
-                app.client.send(Command::GoOffline);
-            }
-        }
+        }).inner
+    }).inner;
+    if go_online != go_offline && scope.is_some() && live_link_ui_scope(app) == scope {
+        app.client.send(if go_online { Command::GoOnline } else { Command::GoOffline });
     }
     ui.separator();
 }
@@ -814,7 +958,13 @@ pub fn page(app: &mut SteamApp, ui: &mut Ui, page: &str) -> bool {
             ui.spacing_mut().item_spacing.x = 10.0;
             ui.add_space(clamp_finite_space((ui.available_width() - 340.0) / 2.0));
             let label = if reconnecting { t!("Try again now") } else { t!("Go online") };
-            if w::button(ui, &t, Some(icons::GLOBE), label, w::Kind::Primary, w::Size::Md).clicked() {
+            let scope = live_link_ui_scope(app);
+            let clicked = ui.push_id(("steam-link-page", page, scope), |ui| {
+                ui.add_enabled_ui(scope.is_some(), |ui| {
+                    w::button(ui, &t, Some(icons::GLOBE), label, w::Kind::Primary, w::Size::Md).clicked()
+                }).inner
+            }).inner;
+            if clicked && scope.is_some() && live_link_ui_scope(app) == scope {
                 app.client.send(Command::GoOnline);
             }
             if w::button(ui, &t, Some(icons::BOOKS), t!("Library"), w::Kind::Secondary, w::Size::Md).clicked() {
@@ -823,6 +973,31 @@ pub fn page(app: &mut SteamApp, ui: &mut Ui, page: &str) -> bool {
         });
     });
     true
+}
+
+#[cfg(test)]
+#[test]
+fn w39_offline_action_identity_retires_relogin_transport_and_link_kind() {
+    let mut state = client::State::default();
+    let login = Event::LoggedIn { steam_id: 7, account: "fixture".into() };
+    let epoch = |epoch| Event::LaunchEpoch { owner: 7, epoch };
+    let reconnecting = |retry_in| Event::Link(Link::Reconnecting { attempt: 2, retry_in });
+    assert_eq!(link_ui_scope(&state, 1), None);
+    state.apply(&login);
+    assert_eq!(link_ui_scope(&state, 1), None);
+    state.apply(&epoch(10));
+    state.apply(&reconnecting(5));
+    let original = link_ui_scope(&state, 1).unwrap();
+    state.apply(&reconnecting(4));
+    assert_eq!(link_ui_scope(&state, 1), Some(original));
+    state.apply(&Event::Link(Link::Offline));
+    assert_ne!(link_ui_scope(&state, 1), Some(original));
+    state.apply(&reconnecting(3));
+    assert_ne!(link_ui_scope(&state, 2), Some(original), "same-account re-login");
+    state.apply(&epoch(11));
+    assert_ne!(link_ui_scope(&state, 1), Some(original), "new transport");
+    state.apply(&Event::LoggedIn { steam_id: 8, account: "other-fixture".into() });
+    assert_ne!(link_ui_scope(&state, 1), Some(original), "new owner");
 }
 
 /// A thin notice strip (friends list, downloads).
