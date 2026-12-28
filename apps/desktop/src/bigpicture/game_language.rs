@@ -2,6 +2,8 @@
 //! Only an explicit confirmation requests content. Reading this page never installs it.
 use super::paint;
 use super::screens::{compact_row, heading, with_library};
+use super::settings::property_input::{PropertyCommit, commit_property_value};
+use super::steam_ui::game_menus::begin_complete_property_row;
 use super::steam_skin::SpPalette;
 use super::{BigPicture, Frame, Page};
 use client::game_language::{choices, in_game_only};
@@ -58,7 +60,7 @@ pub(crate) fn label(key: &str) -> &str {
 pub(crate) struct Update {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     target: Option<client::download::odin::Target>,
-    owner: model::SteamId,
+    scope: PreferenceScope,
     id: AppId,
     language: String,
     library: PathBuf,
@@ -73,9 +75,14 @@ pub(crate) struct Update {
 }
 
 impl Update {
-    fn plan(app: &OwnedApp, game: &InstalledGame, chosen: &str, state: &super::manage::ManageState, owner: model::SteamId) -> Option<Self> {
+    fn plan(
+        app: &OwnedApp, game: &InstalledGame, chosen: &str,
+        state: &super::manage::ManageState, scope: PreferenceScope,
+    ) -> Option<Self> {
         let (build, branch) = &state.installed_build;
-        if game.app_id != app.app_id || app.is_dlc() || owner == 0
+        let owner = scope.owner;
+        if game.app_id != app.app_id || app.is_dlc()
+            || owner == 0 || scope.login == 0 || scope.app != game.app_id
             || state.app_id != Some(game.app_id)
             || *build == 0
             || state.installed_depots.is_empty()
@@ -108,7 +115,7 @@ impl Update {
         Some(Self {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             target: None,
-            owner,
+            scope,
             id: game.app_id,
             language: canonical,
             library: game.library.clone(),
@@ -125,8 +132,16 @@ impl Update {
 
     // A review is not a download capability. Revalidate the exact account and
     // mounted installation at the only point that constructs an Install command.
-    fn can_download(&self, online: bool, viewer: Option<model::SteamId>, current: Option<&Self>) -> bool {
-        online && self.owner != 0 && viewer == Some(self.owner) && current == Some(self)
+    fn can_download(&self, online: bool, scope: Option<PreferenceScope>, current: Option<&Self>) -> bool {
+        online && scope == Some(self.scope) && current == Some(self)
+    }
+
+    fn presentation_id(&self, visit: Id) -> Id {
+        visit.with((
+            self.scope, &self.language, &self.library, &self.install_dir,
+            &self.branch, self.installed_build, self.target_build,
+            &self.previous, &self.depots, &self.platform, &self.target_depots,
+        ))
     }
 
     fn request(&self, root: &std::path::Path) -> client::download::InstallRequest {
@@ -201,6 +216,56 @@ fn suppress_outer_ring_if_steam(bp: &mut BigPicture, steam_skin: bool, focused: 
     }
 }
 
+// Keep focus and pointer bounds identical to the actual wrapped text row.
+// Status is a separate column only while there is room for both readings.
+#[derive(Clone, Copy, Debug)]
+struct LanguageColumns {
+    pad: f32,
+    icon_lane: f32,
+    title_w: f32,
+    status_w: f32,
+    stacked: bool,
+}
+
+fn language_columns(width: f32, s: f32, status_width: Option<f32>) -> LanguageColumns {
+    let pad = (16.0 * s).min(width * 0.10);
+    let icon_lane = (30.0 * s).min(width * 0.20);
+    let usable = (width - 2.0 * pad - icon_lane).max(1.0);
+    let Some(status_width) = status_width else {
+        return LanguageColumns { pad, icon_lane, title_w: usable, status_w: 0.0, stacked: false };
+    };
+    if usable < 220.0 * s {
+        LanguageColumns { pad, icon_lane, title_w: usable, status_w: usable, stacked: true }
+    } else {
+        let status_w = status_width.min(usable * 0.36).max(1.0);
+        let gap = (12.0 * s).min(usable * 0.08);
+        LanguageColumns { pad, icon_lane, title_w: (usable - status_w - gap).max(1.0),
+            status_w, stacked: false }
+    }
+}
+
+fn lang_row_columns(p: &egui::Painter, width: f32, s: f32, status: &str) -> LanguageColumns {
+    language_columns(width, s, (!status.is_empty()).then(||
+        paint::text_width(p, status, w::font_semibold(15.0 * s))))
+}
+
+fn language_text_extent(title_h: f32, status_h: f32, stacked: bool, s: f32) -> f32 {
+    if stacked && status_h > 0.0 { title_h + 5.0 * s + status_h }
+    else { title_h.max(status_h) }
+}
+
+fn lang_row_height(p: &egui::Painter, width: f32, s: f32, title: &str, status: &str) -> f32 {
+    let c = lang_row_columns(p, width, s, status);
+    let measure = |text: &str, font: egui::FontId, width: f32|
+        p.layout(text.to_owned(), font, egui::Color32::WHITE, width).size().y;
+    // Focus/selection changes the font weight, not the surrounding geometry.
+    let title_h = measure(title, w::font(17.0 * s), c.title_w)
+        .max(measure(title, w::font_semibold(17.0 * s), c.title_w));
+    let status_h = if status.is_empty() { 0.0 }
+        else { measure(status, w::font_semibold(15.0 * s), c.status_w) };
+    (language_text_extent(title_h, status_h, c.stacked, s) + 16.0 * s).max(54.0 * s).max(44.0)
+}
+
 fn lang_row(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -233,55 +298,91 @@ fn lang_row(
         );
         p.rect_filled(accent, egui::CornerRadius::ZERO, SpPalette::BLUE_8);
     }
+    let c = lang_row_columns(p, rect.width(), s, status);
+    let content = p.with_clip_rect(rect.intersect(ui.clip_rect()));
     let cy = rect.center().y;
-    let icon_x = rect.left() + 18.0 * s;
-    p.text(
-        pos2(icon_x, cy),
-        Align2::LEFT_CENTER,
-        icon,
-        w::font(18.0 * s),
-        icon_color,
+    let icon_x = rect.left() + c.pad;
+    content.text(
+        pos2(icon_x, cy), Align2::LEFT_CENTER, icon, w::font(18.0 * s), icon_color,
     );
-    let status_w = if status.is_empty() {
-        0.0
-    } else {
-        let sw = paint::text_width(p, status, w::font_semibold(15.0 * s));
-        paint::line(
-            p,
-            pos2(rect.right() - 16.0 * s, cy),
-            Align2::RIGHT_CENTER,
-            status,
-            w::font_semibold(15.0 * s),
-            sub_ink,
-            (rect.width() * 0.35).max(1.0),
-        );
-        sw + 24.0 * s
-    };
-    let text_x = icon_x + 28.0 * s;
-    paint::line(
-        p,
-        pos2(text_x, cy),
-        Align2::LEFT_CENTER,
-        label_text,
-        if hit.focused || selected {
-            w::font_semibold(17.0 * s)
-        } else {
-            w::font(17.0 * s)
-        },
-        ink,
-        (rect.right() - text_x - status_w - 16.0 * s).max(1.0),
-    );
+    let title = content.layout(label_text.to_owned(),
+        if hit.focused || selected { w::font_semibold(17.0 * s) } else { w::font(17.0 * s) },
+        ink, c.title_w);
+    let status = (!status.is_empty()).then(|| content.layout(status.to_owned(),
+        w::font_semibold(15.0 * s), sub_ink, c.status_w));
+    let status_h = status.as_ref().map_or(0.0, |g| g.size().y);
+    let title_h = title.size().y;
+    let text_x = icon_x + c.icon_lane;
+    let extent = language_text_extent(title_h, status_h, c.stacked, s);
+    let title_y = if c.stacked { cy - extent * 0.5 } else { cy - title_h * 0.5 };
+    content.galley(pos2(text_x, title_y), title, ink);
+    if let Some(status) = status {
+        let (x, y) = if c.stacked { (text_x, title_y + title_h + 5.0 * s) }
+            else { ((rect.right() - c.pad - status.size().x).max(text_x + c.title_w), cy - status_h * 0.5) };
+        content.galley(pos2(x, y), status, sub_ink);
+    }
     hit
 }
 
 fn next_update(bp: &BigPicture, f: &Frame, id: AppId, language: &str, busy: bool) -> Option<Update> {
-    let owner = super::identity::viewer(&f.app.state)?;
-    if busy || f.app.demo || language.is_empty() {
+    if busy || language.is_empty() {
         return None;
     }
+    let scope = preference_scope(f, id)?;
     let game = bp.installation(f.app, id)?;
     let app = f.app.state.apps.as_ref()?.get(&id)?;
-    Update::plan(app, game, language, &bp.manage, owner)
+    Update::plan(app, game, language, &bp.manage, scope)
+}
+
+// Native held/review/paused plans can exist without a raw queued or working
+// download. Match the General page's guard before saving or making a new plan.
+fn language_busy(state: &client::State, app: AppId, busy: bool, launch_pending: bool) -> bool {
+    busy || launch_pending || state.download_held(app)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PreferenceScope {
+    owner: model::SteamId,
+    login: u64,
+    app: AppId,
+}
+
+pub(super) fn preference_scope(f: &Frame<'_>, id: AppId) -> Option<PreferenceScope> {
+    let state = &f.app.state;
+    let owner = super::identity::viewer(state)?;
+    (!f.app.demo && state.launch_epoch != 0 && id != 0)
+        .then_some(PreferenceScope { owner, login: state.launch_epoch, app: id })
+}
+
+pub(super) fn save_preference(
+    f: &mut Frame<'_>, scope: PreferenceScope, displayed: &str, chosen: &str,
+) -> bool {
+    let expected = displayed.to_owned();
+    let result = if preference_scope(f, scope.app) != Some(scope) {
+        PropertyCommit::Stale
+    } else {
+        with_library(f.app, f.actions, |lib, cx| {
+            if language_busy(cx.state, scope.app, lib.is_app_busy(cx, scope.app), lib.launch_dialog_pending()) {
+                return PropertyCommit::Stale;
+            }
+            let current = lib.game_manage_snapshot(scope.app).language;
+            commit_property_value(&expected, Some(current), chosen.to_owned(), |wanted| {
+                lib.commit_game_language(cx.state, scope.owner, scope.login, scope.app, &expected, wanted)
+            })
+        }).unwrap_or(PropertyCommit::Stale)
+    };
+    let notice = match result {
+        PropertyCommit::Verified => return true,
+        PropertyCommit::Unchanged => return false,
+        PropertyCommit::Stale => t!("The game or its installation has changed. Return to the game and try again."),
+        PropertyCommit::Failed(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            t!("Could not confirm the write. Check the saved value before trying again.")
+        }
+        PropertyCommit::Failed(_) => t!("Could not save the preference; previous preference retained"),
+        PropertyCommit::Unverified => t!("Could not confirm the write. Check the saved value before trying again."),
+    };
+    f.actions.push(extensions::Action::Toast(notice.to_owned()));
+    false
 }
 
 // Retain one presentation stamp, never the labels or another game's rows.
@@ -305,7 +406,8 @@ impl Shown {
 fn readiness(bp: &BigPicture, ui: &Ui, visit: Id, rows: Id, empty: bool) -> (bool, bool) {
     let key = Id::unique("game-language-shown");
     if !ui.is_enabled() || !super::handoff::focused(ui.ctx()) || bp.menu.is_some()
-        || bp.quick_access.is_some() || bp.launch_dialog
+        || bp.quick_access.is_some() || bp.game_gear_menu.is_some()
+        || bp.launch_dialog || bp.osk_open()
     {
         ui.ctx().data_mut(|d| d.remove::<Shown>(key));
         return (false, false);
@@ -342,8 +444,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
 
     let s = f.s;
     let steam_skin = f.is_steam_skin();
-    let (current, busy) = with_library(f.app, f.actions, |lib, cx| {
-        (lib.game_manage_snapshot(id).language, lib.is_app_busy(cx, id))
+    let (saved, busy) = with_library(f.app, f.actions, |lib, cx| {
+        (lib.game_manage_snapshot(id).language,
+            language_busy(cx.state, id, lib.is_app_busy(cx, id), lib.launch_dialog_pending()))
     })
     .unwrap_or_else(|| (String::new(), true));
     let installed = bp.installation(f.app, id);
@@ -374,12 +477,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     let mut y = top + 20.0 * s;
     // Compare Steam keys even for older preferences/manifests stored as locale tags.
     // The empty follow-game choice is an intentional sentinel, not a UI locale.
-    let current = client::game_language::canonical_token(&current).unwrap_or(current);
+    let current = client::game_language::canonical_token(&saved).unwrap_or_else(|| saved.clone());
     let current_in_options = options.contains(&current);
     let update = next_update(bp, f, id, &current, busy);
-    let visit = Id::unique(("language-list", f.app.state.steam_id, id, bp.page_since.to_bits()));
-    let target = update.as_ref().map(|u| (&u.language, &u.library, &u.branch, u.installed_build, u.target_build));
-    let rows = visit.with((&options, &current, has_owned, target));
+    let visit = Id::unique(("language-list", f.app.state.steam_id, f.app.state.launch_epoch,
+        id, bp.page_since.to_bits(), bp.page_focus_epoch, ui.ctx().viewport_id()));
+    let clip = ui.clip_rect();
+    let geometry = (left.to_bits(), width.to_bits(), s.to_bits(),
+        clip.left().to_bits(), clip.top().to_bits(), clip.right().to_bits(), clip.bottom().to_bits());
+    let target = update.as_ref().map(|u| u.presentation_id(visit));
+    let rows = visit.with((&options, &saved, has_owned, busy, target, geometry));
     let (ready, initial_load) = readiness(bp, ui, visit, rows, options.is_empty());
     if initial_load
         && current_in_options
@@ -412,7 +519,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         );
     }
     if let Some(update) = update {
-        let row_h = (54.0 * s).max(44.0);
+        let update_label = t!("Update to use {language}", language = label(&update.language));
+        let row_h = if steam_skin { lang_row_height(ui.painter(), width, s, &update_label, t!("Preview")) }
+            else { (54.0 * s).max(44.0) };
         let step = row_h + (10.0 * s).max(6.0);
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let update_id = Id::unique(("language-update", id, &update.language, update.target_build));
@@ -424,12 +533,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             update_id,
             rect,
             icons::DOWNLOAD,
-            &t!("Update to use {language}", language = label(&update.language)),
+            &update_label,
             t!("Preview"),
             true,
         );
         let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-        if deliberate_activate(ready, hit.activated, bp.focus.moved, already_focused, clicked) {
+        if presented_apply(ready, rect, ui.clip_rect(), hit.activated, bp.focus.moved, already_focused, clicked) {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let update = {
                 let mut selected = update;
@@ -451,6 +560,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     }
     let language_owner=super::identity::viewer(&f.app.state).filter(|_| !f.app.demo);
     let installed = bp.manage.proven_language(owned, bp.installation(f.app,id), language_owner);
+    let preference = preference_scope(f, id).filter(|_| {
+        !busy && has_owned && bp.page() == Page::GameLanguage(id) && ui.is_enabled()
+            && super::handoff::focused(ui.ctx()) && bp.menu.is_none() && bp.quick_access.is_none()
+            && bp.game_gear_menu.is_none() && !bp.launch_dialog && !bp.osk_open()
+    });
+    let mut consumed = false;
     for code in std::iter::once("").chain(options.iter().map(String::as_str)) {
         let row = Id::unique(("game-language", id, code));
         let selected = current.eq_ignore_ascii_case(code);
@@ -477,14 +592,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         } else {
             ""
         };
-        let row_h = (54.0 * s).max(44.0);
+        let row_h = if steam_skin { lang_row_height(ui.painter(), width, s, title, status) }
+            else { (54.0 * s).max(44.0) };
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let icon = if selected { icons::CHECK } else { icons::GLOBE };
-        let already_focused = bp.focus.current == Some(row);
+        let gesture = begin_complete_property_row(ui, &mut bp.focus, row, rect, clip,
+            preference.map(|scope| rows.with((scope, code))));
         let hit = lang_row(bp, ui, f, row, rect, icon, title, status, selected);
-        let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-        if deliberate_activate(ready, hit.activated, bp.focus.moved, already_focused, clicked) && !selected {
-            with_library(f.app, f.actions, |lib, _| lib.set_game_language(id, code));
+        if gesture.accept(ui, row, hit.activated) && ready && !selected && !consumed
+            && let Some(scope) = preference
+        {
+            consumed = true;
+            save_preference(f, scope, &saved, code);
+            ui.ctx().request_repaint();
         }
         y += row_h + (8.0 * s).max(6.0);
     }
@@ -547,9 +667,16 @@ fn review_action(cancel: bool, apply: bool) -> Option<ReviewAction> {
 // explicit apply action, also force a fresh mount read and target validation.
 fn current_review(bp: &mut BigPicture, f: &mut Frame, review: &Update, apply: bool) -> Option<Update> {
     let id = review.id;
+    if preference_scope(f, id) != Some(review.scope) {
+        return None;
+    }
     let (choice, busy) = with_library(f.app, f.actions, |lib, cx| {
-        (lib.game_manage_snapshot(id).language, lib.is_app_busy(cx, id))
+        (lib.game_manage_snapshot(id).language,
+            language_busy(cx.state, id, lib.is_app_busy(cx, id), lib.launch_dialog_pending()))
     })?;
+    if busy || client::game_language::canonical_token(&choice).as_deref() != Some(review.language.as_str()) {
+        return None;
+    }
     let game = bp.installation(f.app, id)?;
     if apply {
         if !game.install_dir.is_dir() { return None; }
@@ -604,7 +731,7 @@ fn finish_review(bp: &mut BigPicture, f: &mut Frame, update: &Update, action: Op
         // Re-read the installation on confirmation, including a removed SD card
         // or a newly busy download, rather than trusting the visible preview.
         let current = current_review(bp, f, update, true);
-        update.can_download(f.app.state.online(), super::identity::viewer(&f.app.state), current.as_ref())
+        update.can_download(f.app.state.online(), preference_scope(f, update.id), current.as_ref())
     };
     if let Some(notice) = submit_review(action, valid, || {
         f.app.client.send(client::Command::Install(update.request(&f.app.local.steam_root)));
@@ -614,15 +741,33 @@ fn finish_review(bp: &mut BigPicture, f: &mut Frame, update: &Update, action: Op
     bp.back(f.now);
 }
 
+// Once this visit observed a changed choice, mount or job, seeing the same
+// values again is not a fresh review. Offline by itself is preview-only.
+#[derive(Clone, Copy)]
+struct ReviewLifetime {
+    visit: Id,
+    retired: bool,
+}
+
+impl ReviewLifetime {
+    fn observe(old: Option<Self>, visit: Id, same_plan: bool) -> Self {
+        Self {
+            visit,
+            retired: !same_plan || old.is_some_and(|old| old.visit == visit && old.retired),
+        }
+    }
+}
+
 pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, update: Update) -> f32 {
     use super::steam_ui::modals::{confirm_card_width, zoo};
 
     let s = f.s;
     let steam_skin = f.is_steam_skin();
     let id = update.id;
-    let viewer = super::identity::viewer(&f.app.state);
-    if viewer != Some(update.owner) || update.owner == 0 {
-        // Do not render a previous account's captured installation path.
+    let scope = preference_scope(f, id);
+    if scope != Some(update.scope) {
+        // Do not render an installation or reuse input from a retired login.
+        bp.focus.take_press();
         bp.back(f.now);
         return 0.0;
     }
@@ -649,13 +794,21 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     );
     let lib_line = update.library.display().to_string();
 
-    let visit = Id::unique(("language-review", f.app.state.steam_id, id, bp.page_since.to_bits()));
+    let visit = Id::unique(("language-review", f.app.state.steam_id, f.app.state.launch_epoch,
+        id, bp.page_since.to_bits(), bp.page_focus_epoch, ui.ctx().viewport_id()));
     let online = f.app.state.online();
     let current = current_review(bp, f, &update, false);
-    let eligible = update.can_download(online, viewer, current.as_ref());
+    let review = update.presentation_id(visit);
+    let lifetime_key = Id::unique(("game-language-review-lifetime", ui.ctx().viewport_id()));
+    let retired = ui.ctx().data_mut(|d| {
+        let next = ReviewLifetime::observe(d.get_temp(lifetime_key), review, current.as_ref() == Some(&update));
+        d.insert_temp(lifetime_key, next);
+        next.retired
+    });
+    let eligible = !retired && update.can_download(online, scope, current.as_ref());
     // A catalog title refresh is visible immediately; never accept input left
     // over from the preceding title or a no-longer-applicable review.
-    let rows = visit.with((&title, &update.language, &update.library, &update.branch, update.installed_build, update.target_build, eligible));
+    let rows = review.with((&title, eligible));
     let (can_act, _) = readiness(bp, ui, visit, rows, false);
     let cancel = Id::unique(("language-cancel", id));
     bp.preferred = Some(cancel);
@@ -925,21 +1078,21 @@ mod tests {
             state
         };
         let state = read(&game);
-        let plan = Update::plan(&app, &game, "schinese", &state, 11).unwrap();
+        let plan = Update::plan(&app, &game, "schinese", &state, test_scope(11)).unwrap();
         assert_eq!(plan.platform,"linux");
         assert_eq!(plan.target_depots,vec![(43,222)]);
-        assert!(Update::plan(&app,&game,"schinese",&state,12).is_none());
+        assert!(Update::plan(&app,&game,"schinese",&state,test_scope(12)).is_none());
         // User preference cannot substitute for the mounted receipt; an
         // old manifest remains pending, and a same-build catalog change
         // must change the exact reviewed target.
         assert!(state.proven_language(Some(&app),Some(&game),Some(11)).is_none());
         let mut different_target=app.clone();
         different_target.depots[0].manifests[0].1=333;
-        assert_ne!(Update::plan(&different_target,&game,"schinese",&state,11).as_ref(),Some(&plan));
+        assert_ne!(Update::plan(&different_target,&game,"schinese",&state,test_scope(11)).as_ref(),Some(&plan));
         let mut unavailable=app.clone();
         unavailable.depots.push(model::DepotInfo { id:44, os:"windows".into(),
             language:"schinese".into(), manifests:vec![("preview".into(),444,1)], ..Default::default() });
-        assert!(Update::plan(&unavailable,&game,"schinese",&state,11).is_none());
+        assert!(Update::plan(&unavailable,&game,"schinese",&state,test_scope(11)).is_none());
         assert_eq!(state.language_available(Some(&unavailable),Some(&game),Some(11),"schinese"),Some(false));
         // Another viewer must see unknown, not this installation's unavailable result.
         assert_eq!(state.language_available(Some(&unavailable), Some(&game), Some(12), "schinese"), None);
@@ -950,7 +1103,7 @@ mod tests {
         fs::write(&file,&current).unwrap();
         let current_state=read(&game);
         assert_eq!(current_state.proven_language(Some(&app),Some(&game),Some(11)).as_deref(),Some("japanese"));
-        assert!(Update::plan(&app,&game,"japanese",&current_state,11).is_none());
+        assert!(Update::plan(&app,&game,"japanese",&current_state,test_scope(11)).is_none());
         assert!(current_state.proven_language(Some(&app),Some(&game),Some(12)).is_none());
         let mut wrong_copy=game.clone();
         wrong_copy.library=root.clone();
@@ -962,7 +1115,7 @@ mod tests {
             candidate.install_dir = invalid.to_string();
             let mut install = game.clone();
             install.install_dir = game.library.join("steamapps/common").join(invalid);
-            assert!(Update::plan(&candidate, &install, "schinese", &state, 11).is_none());
+            assert!(Update::plan(&candidate, &install, "schinese", &state, test_scope(11)).is_none());
         }
         // Clear the per-game override: with the original mounted Japanese build,
         // following the installed game must not stage any language or library move.
@@ -971,7 +1124,7 @@ mod tests {
         assert_eq!(lib.game_manage_snapshot(42).language, "schinese");
         lib.set_game_language(42, "");
         let restored = lib.game_manage_snapshot(42).language;
-        assert!(Update::plan(&app, &game, &restored, &state, 11).is_none());
+        assert!(Update::plan(&app, &game, &restored, &state, test_scope(11)).is_none());
         for menu in ["english", "zh-CN"] {
             assert!(state.proven_language(Some(&app),Some(&game),Some(11)).is_none());
             // Runtime preference compatibility is independent of proof on UI.
@@ -987,33 +1140,37 @@ mod tests {
             "linux"
         );
         assert_eq!(req.language, "schinese");
-        assert_eq!(Update::plan(&app, &game, "SCHINESE", &state, 11).as_ref(), Some(&plan));
-        assert_eq!(Update::plan(&app, &game, "zh-CN", &state, 11).as_ref(), Some(&plan));
+        assert_eq!(Update::plan(&app, &game, "SCHINESE", &state, test_scope(11)).as_ref(), Some(&plan));
+        assert_eq!(Update::plan(&app, &game, "zh-CN", &state, test_scope(11)).as_ref(), Some(&plan));
         for unsupported in ["", "bad,value", "welsh", "english"] {
-            assert!(Update::plan(&app, &game, unsupported, &state, 11).is_none());
+            assert!(Update::plan(&app, &game, unsupported, &state, test_scope(11)).is_none());
         }
         app.branches[0].password = true;
-        assert!(Update::plan(&app, &game, "schinese", &state, 11).is_none());
+        assert!(Update::plan(&app, &game, "schinese", &state, test_scope(11)).is_none());
         app.branches[0].password = false;
         app.branches[0].build_id += 1;
-        assert_ne!(Update::plan(&app, &game, "schinese", &state, 11).as_ref(), Some(&plan));
+        assert_ne!(Update::plan(&app, &game, "schinese", &state, test_scope(11)).as_ref(), Some(&plan));
         app.branches[0].build_id -= 1;
         game.state = InstallState::Downloading;
-        assert!(Update::plan(&app, &game, "schinese", &state, 11).is_none());
+        assert!(Update::plan(&app, &game, "schinese", &state, test_scope(11)).is_none());
         game.state = InstallState::Installed;
         assert_eq!(fs::read_to_string(&file).unwrap(), original);
         fs::write(&file, original.replace("111", "777")).unwrap();
-        assert_ne!(Update::plan(&app, &game, "schinese", &read(&game), 11).as_ref(), Some(&plan));
+        assert_ne!(Update::plan(&app, &game, "schinese", &read(&game), test_scope(11)).as_ref(), Some(&plan));
         fs::rename(&card, tmp.path().join("ejected")).unwrap();
-        assert!(Update::plan(&app, &game, "schinese", &read(&game), 11).is_none());
+        assert!(Update::plan(&app, &game, "schinese", &read(&game), test_scope(11)).is_none());
         assert!(!card.exists() && !root.exists());
+    }
+
+    fn test_scope(owner: model::SteamId) -> PreferenceScope {
+        PreferenceScope { owner, login: 5, app: 42 }
     }
 
     fn reviewed_language_update() -> Update {
         Update {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             target: None,
-            owner: 11, id: 42, language: "german".into(), library: PathBuf::from("card-a"),
+            scope: test_scope(11), id: 42, language: "german".into(), library: PathBuf::from("card-a"),
             install_dir: PathBuf::from("card-a/steamapps/common/Original"), branch: "public".into(),
             installed_build: 1, target_build: 2, previous: None, depots: vec![(7, 9)],
             platform:"linux".into(),target_depots:vec![(7,10)],
@@ -1079,15 +1236,36 @@ mod tests {
     fn language_review_is_preview_only_until_exact_online_receipt_matches() {
         let reviewed = reviewed_language_update();
         let moved = Update { library: PathBuf::from("card-b"), ..reviewed.clone() };
-        assert!(!reviewed.can_download(false, Some(11), Some(&reviewed)));
+        assert!(!reviewed.can_download(false, Some(test_scope(11)), Some(&reviewed)));
         assert!(!reviewed.can_download(true, None, Some(&reviewed)));
-        assert!(!reviewed.can_download(true, Some(12), Some(&reviewed)));
-        assert!(!reviewed.can_download(true, Some(11), Some(&moved)));
+        assert!(!reviewed.can_download(true, Some(test_scope(12)), Some(&reviewed)));
+        assert!(!reviewed.can_download(true, Some(test_scope(11)), Some(&moved)));
         let renamed = Update { install_dir: PathBuf::from("card-a/steamapps/common/Renamed"), ..reviewed.clone() };
-        assert!(!reviewed.can_download(true, Some(11), Some(&renamed)));
-        assert!(!reviewed.can_download(true, Some(11), None));
-        assert!(reviewed.can_download(true, Some(11), Some(&reviewed)));
+        assert!(!reviewed.can_download(true, Some(test_scope(11)), Some(&renamed)));
+        assert!(!reviewed.can_download(true, Some(test_scope(11)), None));
+        assert!(reviewed.can_download(true, Some(test_scope(11)), Some(&reviewed)));
         assert_eq!(reviewed.request(std::path::Path::new("internal")).library, reviewed.library);
+    }
+
+    #[test]
+    fn w40_language_review_cannot_cross_relogin_or_revive_after_plan_change() {
+        let reviewed = reviewed_language_update();
+        let relogin = PreferenceScope { login: 6, ..reviewed.scope };
+        let new = Update { scope: relogin, ..reviewed.clone() };
+        assert!(!reviewed.can_download(true, Some(relogin), Some(&new)));
+        assert!(!reviewed.can_download(true, Some(relogin), Some(&reviewed)));
+        let blank = Update { scope: PreferenceScope { login: 0, ..reviewed.scope }, ..reviewed.clone() };
+        assert_ne!(blank.presentation_id(Id::new(1)), reviewed.presentation_id(Id::new(1)));
+
+        let old_visit = reviewed.presentation_id(Id::new(1));
+        let opened = ReviewLifetime::observe(None, old_visit, true);
+        assert!(!opened.retired);
+        assert!(!reviewed.can_download(false, Some(reviewed.scope), Some(&reviewed)));
+        let changed = ReviewLifetime::observe(Some(opened), old_visit, false);
+        let restored = ReviewLifetime::observe(Some(changed), old_visit, true);
+        assert!(changed.retired && restored.retired);
+        let fresh = ReviewLifetime::observe(Some(restored), reviewed.presentation_id(Id::new(2)), true);
+        assert!(!fresh.retired);
     }
 
     #[test]
@@ -1114,6 +1292,44 @@ mod tests {
         assert!(!deliberate_activate(true, true, false, false, false));
         assert!(deliberate_activate(true, true, false, true, false));
         assert!(deliberate_activate(true, true, false, false, true));
+    }
+
+    #[test]
+    fn w36_language_row_columns_preserve_long_names_and_status_at_large_text_scale() {
+        for s in [1.20, 1.35, 1.50] {
+            let width = 440.0;
+            let c = language_columns(width, s, Some(3000.0));
+            let usable = width - 2.0 * c.pad - c.icon_lane;
+            assert!(c.title_w > usable * 0.5);
+            assert!(c.status_w <= usable * 0.36 + 0.01);
+            assert!(c.title_w + c.status_w <= usable + 0.01);
+            let narrow = language_columns(200.0, s, Some(2000.0));
+            assert!(narrow.stacked && narrow.title_w == narrow.status_w);
+            let full = language_columns(width, s, None);
+            assert_eq!(full.title_w, usable);
+            assert!(language_text_extent(48.0, 35.0, true, s) > 83.0);
+            assert_eq!(language_text_extent(48.0, 35.0, false, s), 48.0);
+        }
+    }
+
+    #[test]
+    fn w36_language_activation_rejects_replacement_scope_and_clipped_row() {
+        let row = Rect::from_min_size(pos2(10.0, 20.0), vec2(300.0, 120.0));
+        let visible = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 200.0));
+        let original = Id::unique(("lang", 1u64, 2u64, 9u32));
+        let old = Shown { frame: 10, visit: original, rows: Id::unique("rows"), empty: false };
+        let same = Shown { frame: 11, ..old };
+        for visit in [Id::unique(("lang", 1u64, 3u64, 9u32)),
+            Id::unique(("lang", 1u64, 2u64, 10u32))] {
+            let new = Shown { visit, ..same };
+            assert!(!new.follows(Some(old)).0);
+        }
+        assert!(same.follows(Some(old)).0);
+        let relayout = Shown { rows: Id::unique("different geometry"), ..same };
+        assert!(!relayout.follows(Some(old)).0);
+        assert!(!presented_apply(true, row, visible.shrink2(vec2(0.0, 70.0)), true, false, true, true));
+        assert!(!presented_apply(false, row, visible, true, false, true, true));
+        assert!(presented_apply(true, row, visible, true, false, true, true));
     }
 
     #[test]

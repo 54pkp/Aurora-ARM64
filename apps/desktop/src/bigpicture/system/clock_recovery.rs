@@ -223,30 +223,74 @@ pub(crate) fn is_tls_clock_skew_error(err_msg: &str) -> bool {
 // is not a suspend, and must not synthesize a game/network/pad wake.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) mod wake_readback {
+    use std::time::{Duration, Instant};
+
+    const REFRESH_AFTER: Duration = Duration::from_secs(15);
+    // Let the existing bounded worker refresh without flickering the value
+    // on every request, but do not cache a healthy service or zone forever.
+    const MAX_AGE: Duration = Duration::from_secs(20);
+
     #[derive(Default)]
     struct Cache {
         wake_epoch: u64,
         generation: u64,
         running: bool,
+        requested: bool,
+        completed_at: Option<Instant>,
         snapshot: Option<(bool, String)>,
     }
 
     impl Cache {
-        fn invalidate(&mut self, wake_epoch: u64, clock_step: bool) -> Option<u64> {
-            if self.wake_epoch == wake_epoch && !clock_step { return None; }
+        fn invalidate(&mut self, wake_epoch: u64, clock_step: bool) -> bool {
+            if self.wake_epoch == wake_epoch && !clock_step {
+                return false;
+            }
             self.wake_epoch = wake_epoch;
             self.generation = self.generation.wrapping_add(1);
+            self.completed_at = None;
             self.snapshot = None;
-            if self.running { return None; }
+            true
+        }
+
+        fn poll(&mut self, wake_epoch: u64, clock_step: bool, now: Instant) -> Option<u64> {
+            let invalidated = self.invalidate(wake_epoch, clock_step);
+            let requested = std::mem::take(&mut self.requested);
+            let due = self
+                .completed_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= REFRESH_AFTER);
+            if self.running || !(invalidated || requested && due) {
+                return None;
+            }
             self.running = true;
             Some(self.generation)
         }
 
+        fn request_snapshot(&mut self, wake_epoch: u64, now: Instant) -> Option<(bool, String)> {
+            self.requested = true;
+            let fresh = self
+                .completed_at
+                .and_then(|at| now.checked_duration_since(at))
+                .is_some_and(|age| age < MAX_AGE);
+            if self.wake_epoch == wake_epoch && fresh {
+                self.snapshot.clone()
+            } else {
+                None
+            }
+        }
+
         // Only the newest generation may publish. Coalesce any intervening
         // wakes/steps into one follow-up on the same worker.
-        fn finish(&mut self, ticket: u64, value: Option<(bool, String)>) -> Option<u64> {
-            if ticket != self.generation { return Some(self.generation); }
+        fn finish(
+            &mut self,
+            ticket: u64,
+            value: Option<(bool, String)>,
+            now: Instant,
+        ) -> Option<u64> {
+            if ticket != self.generation {
+                return Some(self.generation);
+            }
             self.running = false;
+            self.completed_at = Some(now);
             self.snapshot = value;
             None
         }
@@ -258,13 +302,14 @@ pub(crate) mod wake_readback {
         CACHE.get_or_init(Default::default)
     }
 
-    /// No I/O and never waits on a worker. Unavailable or invalidated
-    /// observations stay unknown; a time jump is never evidence of NTP sync.
+    /// No I/O and never waits on a worker. Request the next bounded read on
+    /// the existing observation path; unmeasured or stale data stays unknown.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn cached_snapshot() -> Option<(bool, String)> {
-        let c = cache().try_lock().ok()?;
-        (c.wake_epoch == crate::odin_resume::recovery::global_wake_epoch())
-            .then(|| c.snapshot.clone()).flatten()
+        cache().try_lock().ok()?.request_snapshot(
+            crate::odin_resume::recovery::global_wake_epoch(),
+            Instant::now(),
+        )
     }
 
     fn parse_properties(text: &str) -> Option<(bool, String)> {
@@ -272,12 +317,25 @@ pub(crate) mod wake_readback {
         let mut zone = None;
         for line in text.lines() {
             if let Some(value) = line.strip_prefix("NTPSynchronized=") {
-                if synchronized.is_some() { return None; }
-                synchronized = Some(match value { "yes" => true, "no" => false, _ => return None });
+                if synchronized.is_some() {
+                    return None;
+                }
+                synchronized = Some(match value {
+                    "yes" => true,
+                    "no" => false,
+                    _ => return None,
+                });
             } else if let Some(value) = line.strip_prefix("Timezone=") {
-                if zone.is_some() || value.len() > 255 || value.split('/').any(|part|
-                    part.is_empty() || matches!(part, "." | "..") ||
-                    !part.bytes().all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))) {
+                if zone.is_some()
+                    || value.len() > 255
+                    || value.split('/').any(|part| {
+                        part.is_empty()
+                            || matches!(part, "." | "..")
+                            || !part
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))
+                    })
+                {
                     return None;
                 }
                 zone = Some(value.to_owned());
@@ -289,56 +347,129 @@ pub(crate) mod wake_readback {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn observe(clock_step: bool) {
         use crate::odin_resume::recovery::global_wake_epoch;
-        let ticket = cache().lock().ok().and_then(|mut c| c.invalidate(global_wake_epoch(), clock_step));
-        let Some(mut ticket) = ticket else { return; };
+        let ticket = cache()
+            .lock()
+            .ok()
+            .and_then(|mut c| c.poll(global_wake_epoch(), clock_step, Instant::now()));
+        let Some(mut ticket) = ticket else { return };
         // Query only two local timedate1 properties. No HTTP, RTC, NTP setter,
         // user preference writes, or waiting on the GUI thread.
-        if std::thread::Builder::new().name("aurora-clock-readback".into()).spawn(move || loop {
-            let value = std::process::Command::new("/usr/bin/timeout")
-                .args(["--kill-after=1s", "2s", "/usr/bin/timedatectl", "--no-pager", "show",
-                    "--property=NTPSynchronized", "--property=Timezone"])
-                .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-                .output().ok().filter(|o| o.status.success())
-                .and_then(|o| parse_properties(std::str::from_utf8(&o.stdout).ok()?));
-            let Ok(mut c) = cache().lock() else { break; };
-            let _ = c.invalidate(global_wake_epoch(), false);
-            match c.finish(ticket, value) {
-                Some(next) => ticket = next,
-                None => {
-                    drop(c);
-                    let sample = cached_snapshot();
-                    tracing::debug!(synchronized = ?sample.as_ref().map(|v| v.0),
-                        has_timezone = sample.is_some(), "refreshed read-only clock diagnostics");
-                    break;
+        if std::thread::Builder::new()
+            .name("aurora-clock-readback".into())
+            .spawn(move || loop {
+                let value = std::process::Command::new("/usr/bin/timeout")
+                    .args([
+                        "--kill-after=1s",
+                        "2s",
+                        "/usr/bin/timedatectl",
+                        "--no-pager",
+                        "show",
+                        "--property=NTPSynchronized",
+                        "--property=Timezone",
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| parse_properties(std::str::from_utf8(&o.stdout).ok()?));
+                let Ok(mut c) = cache().lock() else { break };
+                c.invalidate(global_wake_epoch(), false);
+                match c.finish(ticket, value, Instant::now()) {
+                    Some(next) => ticket = next,
+                    None => {
+                        let synchronized = c.snapshot.as_ref().map(|value| value.0);
+                        drop(c);
+                        tracing::debug!(
+                            ?synchronized,
+                            has_timezone = synchronized.is_some(),
+                            "refreshed read-only clock diagnostics"
+                        );
+                        break;
+                    }
                 }
+            })
+            .is_err()
+        {
+            if let Ok(mut c) = cache().lock() {
+                // No worker exists to consume a newer generation either.
+                let current = c.generation;
+                let _ = c.finish(current, None, Instant::now());
             }
-        }).is_err() {
-            if let Ok(mut c) = cache().lock() { c.running = false; }
         }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
         #[test]
         fn stale_result_cannot_replace_latest_wake_or_clock_step() {
+            let now = Instant::now();
             let mut c = Cache::default();
-            assert_eq!(c.invalidate(0, false), None);
-            let t = c.invalidate(1, false).unwrap();
-            assert_eq!(c.invalidate(1, false), None);
-            assert_eq!(c.invalidate(1, true), None);
-            assert_eq!(c.invalidate(2, false), None);
-            let next = c.finish(t, Some((true, "Old".into()))).unwrap();
-            assert!(c.snapshot.is_none());
-            assert_eq!(c.finish(next, Some((false, "UTC".into()))), None);
-            assert_eq!(c.snapshot, Some((false, "UTC".into())));
-            assert!(c.invalidate(3, false).is_some() && c.snapshot.is_none());
+            assert_eq!(c.poll(0, false, now), None);
+            let ticket = c.poll(1, false, now).unwrap();
+            assert_eq!(c.poll(1, false, now), None);
+            assert_eq!(c.poll(1, true, now), None);
+            assert_eq!(c.poll(2, false, now), None);
+            let next = c.finish(ticket, Some((true, "Old".into())), now).unwrap();
+            assert_eq!(c.request_snapshot(2, now), None);
+            assert_eq!(c.finish(next, Some((false, "UTC".into())), now), None);
+            assert_eq!(c.request_snapshot(2, now), Some((false, "UTC".into())));
+            assert!(c.poll(3, false, now).is_some());
+            assert_eq!(c.request_snapshot(3, now), None);
         }
+
+        #[test]
+        fn same_wake_refresh_expires_old_success_and_recovers_half_hour_zone() {
+            let boot = Instant::now();
+            let mut c = Cache::default();
+            assert_eq!(c.request_snapshot(0, boot), None);
+            let ticket = c.poll(0, false, boot).unwrap();
+            let utc = parse_properties("Timezone=UTC\nNTPSynchronized=yes");
+            assert_eq!(c.finish(ticket, utc, boot), None);
+            let before_due = boot + REFRESH_AFTER - Duration::from_millis(1);
+            assert_eq!(c.request_snapshot(0, before_due), Some((true, "UTC".into())));
+            assert_eq!(c.poll(0, false, before_due), None);
+
+            let due = boot + REFRESH_AFTER;
+            assert_eq!(c.request_snapshot(0, due), Some((true, "UTC".into())));
+            let refresh = c.poll(0, false, due).unwrap();
+            assert_eq!(c.poll(0, false, due), None);
+            let expired = boot + MAX_AGE;
+            assert_eq!(c.request_snapshot(0, expired), None);
+            assert_eq!(c.finish(refresh, None, expired), None);
+            assert_eq!(c.request_snapshot(0, expired), None);
+            assert_eq!(c.poll(0, false, expired), None);
+
+            let retry_at = expired + REFRESH_AFTER;
+            assert_eq!(c.request_snapshot(0, retry_at), None);
+            let retry = c.poll(0, false, retry_at).unwrap();
+            let half_hour = parse_properties("Timezone=America/St_Johns\nNTPSynchronized=no");
+            assert_eq!(c.finish(retry, half_hour, retry_at), None);
+            assert_eq!(
+                c.request_snapshot(0, retry_at),
+                Some((false, "America/St_Johns".into()))
+            );
+        }
+
         #[test]
         fn clock_readback_needs_both_exact_properties() {
-            assert_eq!(parse_properties("Timezone=Etc/GMT+8\nNTPSynchronized=no"), Some((false,"Etc/GMT+8".into())));
-            for invalid in ["NTPSynchronized=yes", "NTPSynchronized=maybe\nTimezone=UTC",
-                "Timezone=UTC\nTimezone=A\nNTPSynchronized=yes", "Timezone=../UTC\nNTPSynchronized=yes"] {
+            assert_eq!(
+                parse_properties("Timezone=Etc/GMT+8\nNTPSynchronized=no"),
+                Some((false, "Etc/GMT+8".into()))
+            );
+            assert_eq!(
+                parse_properties("NTPSynchronized=yes\r\nTimezone=Asia/Kolkata\r\n"),
+                Some((true, "Asia/Kolkata".into()))
+            );
+            for invalid in [
+                "NTPSynchronized=yes",
+                "NTPSynchronized=maybe\nTimezone=UTC",
+                "Timezone=UTC\nTimezone=A\nNTPSynchronized=yes",
+                "Timezone=../UTC\nNTPSynchronized=yes",
+                "Timezone=\nNTPSynchronized=yes",
+            ] {
                 assert!(parse_properties(invalid).is_none());
             }
         }
