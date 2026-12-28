@@ -6833,3 +6833,14 @@
 "Wishlist activity" = "愿望单动态"
 "Wishlist sales" = "愿望单游戏促销"
 "Workshop rating: {stars}/5" = "创意工坊评分：{stars}/5"
+
+# W49 ARM candidate: observed production coverage gaps
+"Check family copy availability" = "检查家庭副本是否可用"
+"Checking family copy availability…" = "正在检查家庭副本是否可用…"
+"Live family copy report received (not tied to this request)" = "已收到家庭副本实时报告（未关联本次请求）"
+"Family copy check requested; awaiting live report" = "已请求检查家庭副本，正在等待实时报告"
+"Family copy check could not be confirmed" = "未能确认家庭副本检查结果"
+"Ready to play|library-filter" = "可以开始游戏"
+"These filters affect all library views and collections." = "这些筛选条件适用于所有库视图和合集。"
+"Connected without Internet" = "已连接，但无法访问互联网"
+"Ethernet" = "以太网"
