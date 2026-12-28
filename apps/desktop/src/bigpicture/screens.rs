@@ -60,6 +60,12 @@ pub fn with_store<R>(app: &mut SteamApp, actions: &mut Vec<Action>, f: impl FnOn
 
 pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     let top = f.view.top() - pos;
+    if !matches!(bp.page(), Page::Game(..)) {
+        clear_game_notes(ui.ctx());
+    }
+    if !matches!(bp.page(), Page::ControllerCalibration(..)) {
+        clear_controller_calibration(ui.ctx());
+    }
     // Leaving a trailer stops it.
     if bp.video_on && !matches!(bp.page(), Page::Video(..)) {
         bp.video_on = false;
@@ -67,6 +73,8 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(height) = super::slot::gate(bp, ui, f, top) {
+        clear_game_notes(ui.ctx());
+        clear_controller_calibration(ui.ctx());
         return height;
     }
     match bp.page() {
@@ -1381,13 +1389,20 @@ fn detect_missing_compat_tool(mode: Option<&client::LaunchMode>) -> Option<Strin
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-/// Build ordered `(title, body, pinned)` preview rows for `paint_game_notes_card`
-/// from cached `local::notes::GameNotes` (pinned first, newest updated first).
-fn game_notes_preview_rows(doc: &local::notes::GameNotes) -> Vec<(&str, &str, bool)> {
+// Both detail surfaces use the same stable, pin-first store order.
+pub(super) fn game_notes_ordered_rows(doc: &local::notes::GameNotes) -> Vec<&local::notes::NoteEntry> {
     doc.sorted_notes()
-        .into_iter()
-        .map(|n| (n.title.as_str(), n.body.as_str(), n.pinned))
-        .collect()
+}
+
+pub(super) fn game_note_summary(raw: &str) -> String {
+    let mut chars = raw.trim().chars()
+        .filter(|ch| !ch.is_control() || ch.is_whitespace())
+        .map(|ch| if ch.is_whitespace() { ' ' } else { ch });
+    let mut summary: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        summary.push('…');
+    }
+    summary
 }
 
 #[test]
@@ -1593,11 +1608,280 @@ fn private_ui_id_preserves_hash_without_exposing_source() {
     );
 }
 
+// Exactly one live projection per viewport. Each disk read has a fresh
+// request ticket and a receiver owned by that projection, not by the worker.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct GameNotesScope {
+    pub owner: u64,
+    pub app_id: AppId,
+    pub view: Id,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct GameNotesTicket {
+    scope: GameNotesScope,
+    request: u64,
+}
+
 #[derive(Clone)]
-struct CachedGameNotes {
-    steam_id: u64,
-    app_id: AppId,
-    notes: std::sync::Arc<local::notes::GameNotes>,
+pub(super) enum GameNotesRead {
+    Loading,
+    Empty,
+    Ready(std::sync::Arc<local::notes::GameNotes>),
+    Failed,
+}
+
+#[derive(Clone)]
+pub(super) struct GameNotesSnapshot {
+    pub ticket: GameNotesTicket,
+    pub read: GameNotesRead,
+    pub open_note: Option<u64>,
+}
+
+type GameNotesReceiver = std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<GameNotesSnapshot>>>;
+
+#[derive(Clone)]
+struct GameNotesAttempt {
+    snapshot: GameNotesSnapshot,
+    reply: Option<GameNotesReceiver>,
+    last_frame: u64,
+}
+
+fn game_notes_loaded(result: local::notes::Result<local::notes::GameNotes>) -> GameNotesRead {
+    match result {
+        Ok(doc) if doc.notes.is_empty() => GameNotesRead::Empty,
+        Ok(doc) => GameNotesRead::Ready(std::sync::Arc::new(doc)),
+        // NotesError may contain a private file path. It is deliberately
+        // dropped here rather than retained, formatted, published or logged.
+        Err(_) => GameNotesRead::Failed,
+    }
+}
+
+impl GameNotesAttempt {
+    fn start(ctx: &egui::Context, scope: GameNotesScope) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let ticket = GameNotesTicket { scope, request: NEXT.fetch_add(1, Ordering::Relaxed) };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let viewport = ctx.viewport_id();
+        let wake = ctx.clone();
+        let started = std::thread::Builder::new().name("game-notes-read".into()).spawn(move || {
+            let read = game_notes_loaded(local::notes::NotesStore::default_store()
+                .and_then(|store| store.load(scope.owner, scope.app_id)));
+            if tx.try_send(GameNotesSnapshot { ticket, read, open_note: None }).is_ok() {
+                wake.request_repaint_of(viewport);
+            }
+        }).is_ok();
+        Self {
+            snapshot: GameNotesSnapshot { ticket, read: if started { GameNotesRead::Loading } else { GameNotesRead::Failed }, open_note: None },
+            reply: started.then(|| std::sync::Arc::new(std::sync::Mutex::new(rx))),
+            last_frame: ctx.cumulative_frame_nr(),
+        }
+    }
+
+    fn accept(&mut self, reply: GameNotesSnapshot) {
+        if self.snapshot.ticket == reply.ticket && matches!(&self.snapshot.read, GameNotesRead::Loading) {
+            self.snapshot = reply;
+            self.reply = None;
+        }
+    }
+
+    fn select_note(&mut self, ticket: GameNotesTicket, id: Option<u64>) -> bool {
+        if self.snapshot.ticket != ticket || self.snapshot.open_note == id {
+            return false;
+        }
+        let GameNotesRead::Ready(doc) = &self.snapshot.read else { return false };
+        if id.is_some_and(|id| !doc.notes.iter().any(|note| note.id == id)) {
+            return false;
+        }
+        self.snapshot.open_note = id;
+        true
+    }
+
+    fn poll(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(reply) = self.reply.as_ref() else { return };
+        let next = reply.lock().map(|rx| rx.try_recv()).unwrap_or(Err(TryRecvError::Disconnected));
+        match next {
+            Ok(reply) => self.accept(reply),
+            Err(TryRecvError::Disconnected) => {
+                self.accept(GameNotesSnapshot { ticket: self.snapshot.ticket, read: GameNotesRead::Failed, open_note: None });
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+}
+
+fn game_notes_slot(ctx: &egui::Context) -> Id {
+    Id::unique(("bp-active-game-notes-v2", ctx.viewport_id()))
+}
+
+#[derive(Clone, Copy)]
+struct GameNoteBackPaint {
+    ticket: GameNotesTicket,
+    note: u64,
+    row: Id,
+    close: Id,
+    frame: u64,
+    viewport_rect: egui::Rect,
+}
+
+#[derive(Clone, Copy, Default)]
+struct GameNoteBackEdges {
+    painted: Option<GameNoteBackPaint>,
+    consumed: Option<(GameNotesTicket, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GameNoteBack {
+    Collapsed(Id),
+    Duplicate,
+}
+
+fn game_note_back_slot(ctx: &egui::Context) -> Id {
+    Id::unique(("bp-game-note-back-edges", ctx.viewport_id()))
+}
+
+/// Paint is evidence, never a second source of selection. A covered or
+/// unpainted pass cannot renew it; keep only this frame's duplicate fence.
+pub(super) fn begin_game_note_back_paint(ctx: &egui::Context) {
+    let key = game_note_back_slot(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|data| {
+        if let Some(mut edges) = data.get_temp::<GameNoteBackEdges>(key) {
+            edges.painted = None;
+            edges.consumed = edges.consumed.filter(|(_, consumed)| *consumed == frame);
+            if edges.consumed.is_some() {
+                data.insert_temp(key, edges);
+            } else {
+                data.remove_temp::<GameNoteBackEdges>(key);
+            }
+        }
+    });
+}
+
+pub(super) fn record_game_note_back_paint(
+    ctx: &egui::Context, ticket: GameNotesTicket, note: u64, row: Id, close: Id,
+) {
+    if ctx.will_discard() {
+        return;
+    }
+    let key = game_note_back_slot(ctx);
+    let note_slot = game_notes_slot(ctx);
+    let proof = GameNoteBackPaint {
+        ticket, note, row, close, frame: ctx.cumulative_frame_nr(),
+        viewport_rect: ctx.content_rect(),
+    };
+    ctx.data_mut(|data| {
+        if !data.get_temp::<GameNotesAttempt>(note_slot).is_some_and(|attempt| {
+            attempt.snapshot.ticket == ticket && attempt.snapshot.open_note == Some(note)
+        }) {
+            return;
+        }
+        let mut edges = data.get_temp::<GameNoteBackEdges>(key).unwrap_or_default();
+        edges.painted = Some(proof);
+        data.insert_temp(key, edges);
+    });
+}
+
+pub(super) fn consume_game_note_back(
+    ctx: &egui::Context, scope: GameNotesScope, focus: Option<Id>,
+) -> Option<GameNoteBack> {
+    let slot = game_notes_slot(ctx);
+    let key = game_note_back_slot(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let viewport_rect = ctx.content_rect();
+    ctx.data_mut(|data| {
+        let mut attempt = data.get_temp::<GameNotesAttempt>(slot)?;
+        let ticket = attempt.snapshot.ticket;
+        if ticket.scope != scope {
+            return None;
+        }
+        let mut edges = data.get_temp::<GameNoteBackEdges>(key)?;
+        if edges.consumed == Some((ticket, frame)) {
+            return Some(GameNoteBack::Duplicate);
+        }
+        let paint = edges.painted?;
+        if paint.ticket != ticket || paint.frame.wrapping_add(1) != frame
+            || paint.viewport_rect != viewport_rect || attempt.snapshot.open_note != Some(paint.note)
+            || !focus.is_some_and(|id| id == paint.row || id == paint.close)
+        {
+            return None;
+        }
+        let GameNotesRead::Ready(doc) = &attempt.snapshot.read else { return None };
+        if !doc.notes.iter().any(|note| note.id == paint.note)
+            || !attempt.select_note(ticket, None)
+        {
+            return None;
+        }
+        data.insert_temp(slot, attempt);
+        edges.painted = None;
+        edges.consumed = Some((ticket, frame));
+        data.insert_temp(key, edges);
+        Some(GameNoteBack::Collapsed(paint.row))
+    })
+}
+
+pub(super) fn clear_game_notes(ctx: &egui::Context) {
+    let slot = game_notes_slot(ctx);
+    let back_slot = game_note_back_slot(ctx);
+    ctx.data_mut(|data| {
+        data.remove::<GameNotesAttempt>(slot);
+        data.remove::<GameNoteBackEdges>(back_slot);
+    });
+}
+
+pub(super) fn observe_game_notes(ui: &Ui, scope: Option<GameNotesScope>) -> Option<GameNotesSnapshot> {
+    let ctx = ui.ctx();
+    let Some(scope) = scope else {
+        clear_game_notes(ctx);
+        return None;
+    };
+    let slot = game_notes_slot(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let old = ctx.data(|data| data.get_temp::<GameNotesAttempt>(slot));
+    let mut attempt = match old {
+        Some(attempt) if attempt.snapshot.ticket.scope == scope
+            && (attempt.last_frame == frame || attempt.last_frame.wrapping_add(1) == frame) => attempt,
+        _ => {
+            // Drop the old receiver before reading a different owner/visit.
+            clear_game_notes(ctx);
+            GameNotesAttempt::start(ctx, scope)
+        }
+    };
+    attempt.last_frame = frame;
+    attempt.poll();
+    let snapshot = attempt.snapshot.clone();
+    ctx.data_mut(|data| data.insert_temp(slot, attempt));
+    Some(snapshot)
+}
+
+pub(super) fn retry_game_notes(ui: &Ui, ticket: GameNotesTicket) {
+    let ctx = ui.ctx();
+    let slot = game_notes_slot(ctx);
+    if ctx.data(|data| data.get_temp::<GameNotesAttempt>(slot))
+        .is_some_and(|a| a.snapshot.ticket == ticket && matches!(a.snapshot.read, GameNotesRead::Failed))
+    {
+        let next = GameNotesAttempt::start(ctx, ticket.scope);
+        ctx.data_mut(|data| data.insert_temp(slot, next));
+        ctx.request_repaint();
+    }
+}
+
+pub(super) fn select_game_note(ui: &Ui, ticket: GameNotesTicket, id: Option<u64>) {
+    let ctx = ui.ctx();
+    let slot = game_notes_slot(ctx);
+    let changed = ctx.data_mut(|data| {
+        let Some(mut attempt) = data.get_temp::<GameNotesAttempt>(slot) else { return false };
+        if !attempt.select_note(ticket, id) {
+            return false;
+        }
+        data.insert_temp(slot, attempt);
+        true
+    });
+    if changed {
+        ctx.request_repaint();
+    }
 }
 
 #[derive(Clone)]
@@ -1634,27 +1918,19 @@ fn cached_soundtrack_album(
     album
 }
 
-/// Load per-game local notes once per `(steam_id, app_id)` and cache in `egui` temp data.
-fn cached_game_notes(ui: &Ui, steam_id: u64, app_id: AppId) -> std::sync::Arc<local::notes::GameNotes> {
-    let key = Id::unique(("bp-game-notes-cache", steam_id, app_id));
-    if let Some(cached) = ui.ctx().data(|d| d.get_temp::<CachedGameNotes>(key))
-        && cached.steam_id == steam_id
-        && cached.app_id == app_id
-    {
-        return cached.notes;
+pub(super) fn game_notes_scope(
+    bp: &BigPicture, app: &SteamApp, app_id: AppId, steam: bool,
+) -> Option<GameNotesScope> {
+    if app.demo || app.exiting || app_id == 0 || bp.in_game() || bp.page() != Page::Game(app_id) {
+        return None;
     }
-    let loaded = if steam_id != 0 && app_id != 0 {
-        local::notes::NotesStore::default_store()
-            .and_then(|store| store.load_or_recover(steam_id, app_id).map(|(doc, _)| doc))
-            .unwrap_or_else(|_| local::notes::GameNotes::empty(steam_id, app_id))
-    } else {
-        local::notes::GameNotes::empty(steam_id, app_id)
-    };
-    let notes = std::sync::Arc::new(loaded);
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(key, CachedGameNotes { steam_id, app_id, notes: notes.clone() });
-    });
-    notes
+    let owner = crate::offline_ui::session_owner(&app.state)?;
+    let login = app.qam_identity_epochs().0;
+    Some(GameNotesScope {
+        owner,
+        app_id,
+        view: Id::unique(("bp-notes-visit", login, bp.page_focus_epoch, bp.page_since.to_bits(), steam)),
+    })
 }
 
 fn toggle_favorite_with_feedback(bp: &mut BigPicture, f: &mut Frame, id: AppId, _was_fav: bool) {
@@ -3452,6 +3728,19 @@ impl LibraryFilters {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LibrarySearchSortScope {
+    visit: super::steam_ui::library::FilterScope,
+    login: u64,
+}
+
+#[derive(Clone)]
+struct LibrarySearchSort {
+    scope: LibrarySearchSortScope,
+    query: String,
+    mode: library_search::LibrarySortMode,
+}
+
 #[derive(Clone, Default)]
 struct LibraryView {
     owner: u64,
@@ -3461,11 +3750,46 @@ struct LibraryView {
     steam_filter: library_search::LibraryFilterState,
     shortcut_view: super::steam_ui::library::ShortcutView,
     shortcut_login: u64,
+    explicit_search_sort: Option<LibrarySearchSort>,
     // Restore the pre-search tile when the query is cleared in the same source.
     before_search: Option<(super::LibraryFilter, Id)>,
     editing: bool,
     waiting: Option<Id>,
     grid: Option<std::sync::Arc<LibraryGrid>>,
+}
+
+impl LibraryView {
+    fn retain_search_sort(
+        &mut self,
+        scope: Option<LibrarySearchSortScope>,
+        query: &str,
+    ) -> Option<library_search::LibrarySortMode> {
+        match self.explicit_search_sort.as_ref() {
+            Some(sort) if Some(sort.scope) == scope && sort.query == query => Some(sort.mode),
+            _ => {
+                self.explicit_search_sort = None;
+                None
+            }
+        }
+    }
+
+    // Selecting the same mode is still an explicit choice for this query.
+    fn set_sort(
+        &mut self,
+        mode: library_search::LibrarySortMode,
+        scope: LibrarySearchSortScope,
+        query: &str,
+    ) -> bool {
+        if !super::steam_ui::library::set_supported_sort(&mut self.steam_filter.sort_mode, mode) {
+            return false;
+        }
+        self.explicit_search_sort = (!query.trim().is_empty()).then(|| LibrarySearchSort {
+            scope,
+            query: query.to_owned(),
+            mode,
+        });
+        true
+    }
 }
 
 fn library_fingerprint(
@@ -3887,6 +4211,169 @@ impl LibrarySortRow {
     }
 }
 
+fn steam_library_query_title(
+    app_id: AppId,
+    base: &[&str],
+    aliases: Option<&[&str]>,
+    query: &library_search::Query,
+    prefer_han: bool,
+) -> Option<String> {
+    let names = library_search::expand_titles(base, aliases);
+    (query.is_empty() || query.matches_any(&names)).then(|| {
+        library_title(&names, query, prefer_han).map_or_else(|| app_id.to_string(), str::to_owned)
+    })
+}
+
+fn order_steam_library_rows(
+    rows: &mut Vec<LibrarySortRow>,
+    query: &str,
+    mode: library_search::LibrarySortMode,
+    explicit: Option<library_search::LibrarySortMode>,
+    aliases: Option<&std::collections::HashMap<AppId, Vec<&str>>>,
+) {
+    // The projection orders every matched card once. For relevance, keep the
+    // field sort as fallback when a query has no ranked match for a row.
+    let effective = super::steam_ui::library::effective_sort(explicit.unwrap_or(mode));
+    rows.sort_by(|a, b| effective.cmp_entries(&a.sort_key(), &b.sort_key()));
+    if explicit.is_none() {
+        super::search_rank::rank_filtered_entries_with_aliases(
+            query,
+            rows,
+            |row| {
+                let item = &row.item;
+                (item.app_id, item.title.as_str(), item.installed, item.last_played_unix.unwrap_or(0))
+            },
+            |id| aliases.and_then(|a| a.get(&id)).map(Vec::as_slice).unwrap_or_default(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod w22_library_search_sort {
+    use super::library_search::{GridAnchor, LibrarySortMode as Sort, Query};
+    use super::super::steam_ui::library::{CapsuleDeckBadge, FilterScope, LibraryCapsuleItem};
+    use super::*;
+    use std::collections::{HashMap, hash_map::DefaultHasher};
+    use std::hash::Hasher;
+
+    fn scope() -> LibrarySearchSortScope {
+        LibrarySearchSortScope { visit: FilterScope { owner: 81, visit: 3, epoch: 2 }, login: 9 }
+    }
+
+    fn row(
+        app_id: AppId, title: String, installed: bool, recent: u64,
+        release: Option<u64>, review: Option<u8>,
+    ) -> LibrarySortRow {
+        LibrarySortRow {
+            item: LibraryCapsuleItem {
+                app_id, focus_id: Id::unique(("bp-lib", app_id)), title, installed,
+                update_pending: false, running: false, soundtrack: false,
+                last_played_unix: (recent != 0).then_some(recent), never_played: recent == 0,
+                full_controller: false, deck_badge: CapsuleDeckBadge::None,
+            },
+            meta: model::LibrarySortMetadata { release, review_percent: review, ..Default::default() },
+            friends: None, achievements: None, playtime_mins: 0, size_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn explicit_default_choice_is_scoped_and_never_revives_after_change() {
+        let current = scope();
+        let mut view = LibraryView::default();
+        assert_eq!(view.steam_filter.sort_mode, Sort::Recent);
+        assert_eq!(view.retain_search_sort(Some(current), "test"), None);
+        // Same as the displayed default; not the absence of an explicit choice.
+        assert!(view.set_sort(Sort::Recent, current, "test"));
+        for _ in 0..2 {
+            // Opening the sort menu and canceling dispatches no change.
+            assert_eq!(view.retain_search_sort(Some(current), "test"), Some(Sort::Recent));
+        }
+        for (other, query) in [
+            (Some(current), "test!"),
+            (Some(current), ""),
+            (None, "test"),
+            (Some(LibrarySearchSortScope { login: 10, ..current }), "test"),
+            (Some(LibrarySearchSortScope { visit: FilterScope { owner: 82, ..current.visit }, ..current }), "test"),
+            (Some(LibrarySearchSortScope { visit: FilterScope { visit: 4, ..current.visit }, ..current }), "test"),
+            (Some(LibrarySearchSortScope { visit: FilterScope { epoch: 3, ..current.visit }, ..current }), "test"),
+        ] {
+            assert!(view.set_sort(Sort::ReleaseDate, current, "test"));
+            assert_eq!(view.retain_search_sort(other, query), None);
+            assert_eq!(view.retain_search_sort(Some(current), "test"), None, "no stale A→B→A");
+        }
+        assert!(view.set_sort(Sort::Title, current, ""));
+        assert_eq!(view.retain_search_sort(Some(current), "test"), None);
+    }
+
+    #[test]
+    fn same_mode_explicit_and_login_do_not_reuse_warm_projection() {
+        let key = |mode, login| {
+            let mut h = DefaultHasher::new();
+            hash_library_search_sort(mode, login, &mut h);
+            h.finish()
+        };
+        assert_ne!(key(None, 9), key(Some(Sort::Recent), 9));
+        assert_ne!(key(Some(Sort::Recent), 9), key(Some(Sort::ReviewScore), 9));
+        assert_ne!(key(Some(Sort::ReviewScore), 9), key(Some(Sort::ReviewScore), 10));
+        assert_eq!(key(Some(Sort::Recent), 9), key(Some(Sort::Recent), 9));
+    }
+
+    #[test]
+    fn submitted_alias_query_uses_one_order_and_keeps_selected_card_identity() {
+        let query = Query::new("test");
+        let aliases = HashMap::from([(5, vec!["Other Test"])]);
+        let make_rows = || {
+            [
+                (1, "Test Zeta", false, 0, Some(300), Some(70)),
+                (2, "Test Beta", true, 40, Some(100), Some(80)),
+                (3, "Alpha Test", false, 0, None, None),
+                (5, "Other copy", false, 500, Some(200), Some(99)),
+                (9, "Unrelated", true, 900, Some(600), Some(100)),
+            ].into_iter().filter_map(|(id, name, installed, at, release, review)| {
+                steam_library_query_title(id, &[name], aliases.get(&id).map(Vec::as_slice), &query, false)
+                    .map(|title| row(id, title, installed, at, release, review))
+            }).collect::<Vec<_>>()
+        };
+        // The retained query text is identical after physical Enter and OSK
+        // Submit. Test the production projection downstream of either closure.
+        let ids = |rows: &[LibrarySortRow]| rows.iter().map(|r| r.item.app_id).collect::<Vec<_>>();
+        let focus_id = |r: &LibrarySortRow| r.item.focus_id;
+        let mut reference = make_rows();
+        order_steam_library_rows(&mut reference, "test", Sort::Recent, None, Some(&aliases));
+        assert_eq!(ids(&reference), [2, 1, 5, 3]);
+        let selected = reference[0].item.focus_id;
+        let anchor = GridAnchor::at(0, reference.len(), |i| focus_id(&reference[i])).unwrap();
+        for (sort, expected) in [
+            (Sort::ReleaseDate, [1, 5, 2, 3]),
+            (Sort::ReviewScore, [5, 2, 1, 3]),
+            (Sort::Title, [3, 5, 2, 1]),
+            (Sort::Recent, [5, 2, 3, 1]),
+        ] {
+            let mut next = make_rows();
+            order_steam_library_rows(&mut next, "test", Sort::Recent, Some(sort), Some(&aliases));
+            assert_eq!(ids(&next), expected);
+            assert_eq!(anchor.replacement(Some(selected), next.len(), |i| focus_id(&next[i])), None);
+            assert_eq!(next.iter().find(|r| focus_id(r) == selected).map(|r| r.item.app_id), Some(2));
+            assert_eq!(next.last().unwrap().item.app_id, expected[3]);
+        }
+    }
+
+    #[test]
+    fn pinyin_alias_and_missing_values_are_not_a_second_sort() {
+        let query = Query::new("hadisi");
+        let title = steam_library_query_title(4, &["Hades"], Some(&["哈迪斯"]), &query, true);
+        assert_eq!(title.as_deref(), Some("哈迪斯"));
+        assert_eq!(steam_library_query_title(4, &["Hades"], None, &query, true), None);
+        let mut rows = vec![
+            row(90, "Same title".into(), true, 0, None, None),
+            row(4, "Same title".into(), false, 500, Some(100), Some(89)),
+            row(3, "Same title".into(), true, 0, Some(100), Some(89)),
+        ];
+        order_steam_library_rows(&mut rows, "same", Sort::Recent, Some(Sort::ReviewScore), None);
+        assert_eq!(rows.into_iter().map(|r| r.item.app_id).collect::<Vec<_>>(), [3, 4, 90]);
+    }
+}
+
 const LIBRARY_SHORTCUT_DISCOVERY: &str = "steam-library-discovered-shortcuts";
 
 // Keep mutable source probes outside the cached projection. In particular a
@@ -4083,6 +4570,7 @@ struct SteamLibraryInputs {
     sources: SteamLibrarySources,
     draw_deck_badges: bool,
     steam_filter: library_search::LibraryFilterState,
+    explicit_search_sort: Option<library_search::LibrarySortMode>,
     ready_apps: std::collections::BTreeSet<AppId>,
     shortcut_view: super::steam_ui::library::ShortcutView,
     shortcut_revision: u64,
@@ -4095,6 +4583,7 @@ fn steam_library_inputs(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> SteamLib
         view.shortcut_login=f.app.state.launch_epoch;view.shortcut_view=Default::default();
     }
     let steam_filter = view.steam_filter.clone();
+    let explicit_search_sort = view.retain_search_sort(library_search_sort_scope(bp, f), &bp.library_query);
     let shortcut_view=view.shortcut_view;
     ui.ctx().data_mut(|d| d.insert_temp(view_key, view));
     let draw_deck_badges = f.app.prefs.bp_library_deck_badges || super::settings::gap7_unit(bp, ui.ctx(), f).is_none();
@@ -4104,7 +4593,7 @@ fn steam_library_inputs(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> SteamLib
     let ready_apps=if steam_filter.ready_only && super::steam_ui::library::uses_steam_facets(bp.steam_library_tab) {
         actual_ready_apps(bp,f,&folders)
     }else{Default::default()};
-    SteamLibraryInputs { folders,sources,draw_deck_badges,steam_filter,ready_apps,shortcut_view,shortcut_revision }
+    SteamLibraryInputs { folders,sources,draw_deck_badges,steam_filter,explicit_search_sort,ready_apps,shortcut_view,shortcut_revision }
 }
 
 fn shortcut_revision(f:&Frame,sources:&SteamLibrarySources)->u64 {
@@ -4157,6 +4646,15 @@ fn actual_ready_apps(bp:&BigPicture,f:&mut Frame,folders:&FolderCheck)->std::col
     }).unwrap_or_default()
 }
 
+fn hash_library_search_sort(
+    mode: Option<library_search::LibrarySortMode>,
+    login: u64,
+    h: &mut impl std::hash::Hasher,
+) {
+    use std::hash::Hash;
+    (login, mode.as_ref().map(std::mem::discriminant)).hash(h);
+}
+
 fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryInputs, collect_languages: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -4164,6 +4662,7 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
         bp.steam_library_tab, &bp.steam_library_collection, bp.library_search_open, &bp.library_query,
         inputs.draw_deck_badges, collect_languages).hash(&mut h);
     hash_steam_filter(&inputs.steam_filter, &mut h);
+    hash_library_search_sort(inputs.explicit_search_sort, f.app.state.launch_epoch, &mut h);
     (&inputs.ready_apps,inputs.shortcut_view,inputs.shortcut_revision).hash(&mut h);
     let sources = &inputs.sources;
     (sources.collection_rev, &sources.favorites, &sources.hidden, &sources.collections,
@@ -4243,6 +4742,13 @@ fn library_filter_scope(bp:&BigPicture,f:&Frame)->Option<super::steam_ui::librar
     Some(super::steam_ui::library::FilterScope{owner,visit:bp.page_since.to_bits(),epoch:bp.page_focus_epoch})
 }
 
+fn library_search_sort_scope(bp: &BigPicture, f: &Frame) -> Option<LibrarySearchSortScope> {
+    Some(LibrarySearchSortScope {
+        visit: library_filter_scope(bp, f)?,
+        login: f.app.state.launch_epoch,
+    })
+}
+
 pub(super) fn library_import_scope(bp: &BigPicture, ui: &Ui, f: &Frame)
     -> Option<super::shortcuts::LibraryImportScope>
 {
@@ -4318,7 +4824,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     use std::collections::{BTreeSet, HashMap};
 
     let owner = f.app.state.steam_id;
-    let SteamLibraryInputs { folders, draw_deck_badges, steam_filter, sources,ready_apps,shortcut_view,shortcut_revision } = inputs;
+    let SteamLibraryInputs { folders, draw_deck_badges, steam_filter, explicit_search_sort, sources,ready_apps,shortcut_view,shortcut_revision } = inputs;
     let installed_map = folders.ready.get();
     let SteamLibrarySources { favorites, hidden, collections: steam_collections, imported,
         discovered, shortcut_rows, shortcut_stops, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic,
@@ -4399,12 +4905,9 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     let owns_history = crate::offline_ui::owns_local_history(&f.app.state, &f.app.local.accounts);
     let prefer_han = i18n::language() == i18n::Lang::SimplifiedChinese;
     let query = library_search::Query::new(&bp.library_query);
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let aliases = (!query.is_empty() && !f.app.demo).then(|| {
-        library_search::copy_titles(
-            f.app.local.installations.iter().map(|g| (g.app_id, g.name.as_str())),
-        )
-    });
+    // The same eligible title/alias snapshot feeds membership and relevance.
+    let aliases = (!query.is_empty() && !f.app.demo)
+        .then(|| super::search_rank::library_copy_aliases(&f.app.state, &f.app.local));
 
     // Counts, top genre tags, and active tab items.
     let mut counts = LibraryTabCounts {
@@ -4505,18 +5008,13 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         let account = history.get(&e.app_id);
         let local_name = local_copy.map_or("", |g| g.name.as_str());
         let history_name = account.map_or("", |g| g.name.as_str());
-        let names = [e.name, local_name, history_name];
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let names = library_search::expand_titles(
-            &names,
+        let Some(title) = steam_library_query_title(
+            e.app_id,
+            &[e.name, local_name, history_name],
             aliases.as_ref().and_then(|a| a.get(&e.app_id)).map(Vec::as_slice),
-        );
-        if !query.is_empty() && !query.matches_any(&names) {
-            continue;
-        }
-        let title = library_title(&names, &query, prefer_han)
-            .map(str::to_owned)
-            .unwrap_or_else(|| e.app_id.to_string());
+            &query,
+            prefer_han,
+        ) else { continue; };
         let played = crate::offline_ui::indexed_play_history(
             &f.app.state,
             e.app_id,
@@ -4563,14 +5061,9 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         project_collection_cards(&mut collections,&collection_members,&eligible_collection_members);
         counts.collections=collections.len();
     }
-    // Compare real account/PICS keys, with title/AppID ties for absent metadata.
     let sort_mode = super::steam_ui::library::effective_sort(steam_filter.sort_mode);
-    raw_games.sort_by(|a, b| sort_mode.cmp_entries(&a.sort_key(), &b.sort_key()));
-    if !query.is_empty() {
-        library_search::rank_filtered_entries(&bp.library_query, &mut raw_games, |r| {
-            (r.item.app_id, r.item.title.as_str(), r.item.installed, r.item.last_played_unix.unwrap_or(0))
-        });
-    }
+    let raw_query: &str = if query.is_empty() { "" } else { &bp.library_query };
+    order_steam_library_rows(&mut raw_games, raw_query, sort_mode, explicit_search_sort, aliases.as_ref());
     let games: Vec<LibraryCapsuleItem> = raw_games.into_iter().map(|r| r.item).collect();
 
     let mut tag_list: Vec<(String, usize)> = genre_counts.into_iter().collect();
@@ -4600,6 +5093,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         active_tab,
         counts,
         sort_mode,
+        explicit_search_sort,
         active_filter_count: if active_tab==LibraryTab::NonSteam{shortcut_view.active_count()}else{steam_filter.active_filter_count()},
         search_open: bp.library_search_open,
         search_query: bp.library_query.clone(),
@@ -4871,11 +5365,17 @@ pub(crate) fn apply_library_action(
         LibraryAction::CloseSearch => {
             bp.library_search_open = false;
             bp.library_query.clear();
+            view.explicit_search_sort = None;
+            dirty_view = true;
             bp.osk.reset_focus();
             bp.focus.current = None;
         }
         LibraryAction::UpdateSearchQuery(q) => {
-            bp.library_query = q;
+            if bp.library_query != q {
+                view.explicit_search_sort = None;
+                dirty_view = true;
+                bp.library_query = q;
+            }
         }
         LibraryAction::SetShortcutView{expected,revision,next}=>{
             if !nonsteam || view.shortcut_view!=expected {return;}
@@ -4885,7 +5385,8 @@ pub(crate) fn apply_library_action(
         }
         LibraryAction::ToggleReady=>{view.steam_filter.ready_only=!view.steam_filter.ready_only;dirty_view=true;}
         LibraryAction::SetSort(mode) => {
-            if super::steam_ui::library::set_supported_sort(&mut view.steam_filter.sort_mode, mode) {
+            let Some(scope) = library_search_sort_scope(bp, f) else { return; };
+            if !bp.library_search_open && view.set_sort(mode, scope, &bp.library_query) {
                 sync_bp_sort_from_steam(bp, mode);
                 dirty_view = true;
             }
@@ -6747,12 +7248,16 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         let (height, action) = super::steam_ui::detail::draw(bp, ui, f, top, &model);
         if let Some(act) = action {
             apply_game_detail_action(bp, ui, f, id, act);
+            if bp.page() != Page::Game(id) || bp.steam_detail_tab != super::steam_ui::detail::DetailTab::YourStuff {
+                clear_game_notes(ui.ctx());
+            }
         }
         return height;
     }
     let s = f.s;
     bp.bg_want = Some(id);
     let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, id);
+    let notes = observe_game_notes(ui, (!soundtrack).then(|| game_notes_scope(bp, f.app, id, false)).flatten());
     let soundtrack_copy = soundtrack.then(|| music_copy(&f.app.state, &f.app.local, id)).flatten();
     let installed = if soundtrack {
         soundtrack_copy.clone()
@@ -7299,15 +7804,14 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             y += 90.0 * s;
         }
     }
-    if !f.app.demo && f.app.state.steam_id != 0 {
-        let notes_doc = cached_game_notes(ui, f.app.state.steam_id, id);
-        let note_rows = game_notes_preview_rows(&notes_doc);
-        if let Some((first_title, first_body, _)) = note_rows.first() {
-            let summary = if !first_title.trim().is_empty() {
-                first_title.trim()
-            } else {
-                first_body.trim()
-            };
+    if let Some(GameNotesSnapshot { read: GameNotesRead::Ready(doc), .. }) = notes
+        && bp.page() == Page::Game(id)
+        && game_notes_scope(bp, f.app, id, false).is_some()
+    {
+        let note_rows = game_notes_ordered_rows(&doc);
+        if let Some(first) = note_rows.first() {
+            let label = if first.title.trim().is_empty() { &first.body } else { &first.title };
+            let summary = game_note_summary(label);
             if !summary.is_empty() {
                 let header = format!("{}  {} ({})", icons::NOTE, t!("Game notes"), note_rows.len());
                 paint::line(
@@ -7323,7 +7827,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
                 y = paint::wrapped(
                     &p,
                     pos2(left, y),
-                    summary,
+                    &summary,
                     w::font(18.0 * s),
                     f.t.text_dim,
                     (right - left).max(120.0),
@@ -7721,6 +8225,77 @@ fn controller_calibration_owner(bp: &BigPicture, app: &SteamApp, id: AppId) -> O
         && owner != 0 && model::account_id(owner) != 0 && id != 0).then_some(owner)
 }
 
+
+const CONTROLLER_CALIBRATION_VISIT_ID: &str = "controller-calibration-readonly-visit";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ControllerCalibrationVisit {
+    owner: model::SteamId,
+    app: AppId,
+    opened: u64,
+    login: u64,
+    actor_login: u64,
+    playing_revision: Option<u64>,
+    wake: Option<crate::odin_resume::InputStamp>,
+}
+
+fn clear_controller_calibration(ui: &egui::Context) {
+    ui.data_mut(|data| data.remove::<ControllerCalibrationVisit>(Id::unique(CONTROLLER_CALIBRATION_VISIT_ID)));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    controller_layout::clear_read_only_sticks(ui);
+}
+
+fn running_calibration_revision(
+    playback: super::Playback, playing: Option<AppId>, revision: u64, id: AppId,
+) -> Option<u64> {
+    (id != 0 && playback == super::Playback::Steam(id) && playing == Some(id) && revision != 0)
+        .then_some(revision)
+}
+
+fn controller_calibration_context(
+    bp: &BigPicture, ui: &Ui, app: &SteamApp, id: AppId,
+) -> Option<ControllerCalibrationVisit> {
+    let owner = app.state.steam_id;
+    if !bp.is_steam_skin() || app.demo || app.exiting || app.state.account == "demo"
+        || app.state.phase != client::state::Phase::LoggedIn || app.state.launching.is_some()
+        || app.login.cancelling || app.login.signing_in.is_some()
+        || model::account_id(owner) == 0 || owner == 0 || id == 0
+    {
+        return None;
+    }
+    let playing_revision = if controller_calibration_owner(bp, app, id) == Some(owner) {
+        None
+    } else {
+        Some(running_calibration_revision(bp.playback, app.state.playing, app.state.playing_revision, id)?)
+    };
+    let source = ui.ctx().data(|data| data.get_temp::<crate::odin_resume::Input>(Id::NULL));
+    let wake = source.as_ref().map(crate::odin_resume::Input::stamp);
+    if source.as_ref().zip(wake).is_some_and(|(source, stamp)| !source.accepts(stamp)) {
+        return None;
+    }
+    let login = app.qam_identity_epochs().0;
+    let opened = bp.page_since.to_bits();
+    if login == 0 || opened == 0 {
+        return None;
+    }
+    Some(ControllerCalibrationVisit { owner, app: id, opened, login,
+        actor_login: if app.state.online() { app.state.launch_epoch } else { 0 },
+        playing_revision, wake })
+}
+
+fn controller_calibration_uncovered(bp: &BigPicture, ui: &Ui) -> bool {
+    ui.is_enabled() && super::handoff::focused(ui.ctx())
+        && !bp.pin_modal_open() && bp.menu.is_none() && bp.quick_access.is_none()
+        && !bp.launch_dialog && !bp.osk_open()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+}
+
+fn controller_calibration_visible(bp: &BigPicture, ui: &Ui) -> bool {
+    use super::system::family_pin::RestrictedSurface;
+    controller_calibration_uncovered(bp, ui)
+        && !bp.is_surface_pin_restricted(RestrictedSurface::Settings)
+}
+
 fn controller_calibration_values(
     bp: &BigPicture, owner: model::SteamId, id: AppId, current_owner: Option<model::SteamId>,
     read: impl FnOnce() -> client::PadCalibration,
@@ -7748,13 +8323,41 @@ fn controller_calibration_readback(
             super::steam_skin::SpPalette::PROPERTIES_CONTENT_BG,
         );
     }
-    let values = controller_calibration_values(bp, owner, id,
-        controller_calibration_owner(bp, f.app, id), || client::controller_settings().calibration);
-    // Do not request an input snapshot, grab the pad, or enter the existing
-    // mutable calibration/test wizard. This page only reads the cached settings.
+    let authorized_visit = ui.ctx().data(|data|
+        data.get_temp::<ControllerCalibrationVisit>(Id::unique(CONTROLLER_CALIBRATION_VISIT_ID)));
+    let current = controller_calibration_context(bp, ui, f.app, id).filter(|visit| {
+        Some(*visit) == authorized_visit && visit.owner == owner
+            && bp.page() == Page::ControllerCalibration(owner, id)
+            && bp.stack.iter().rev().nth(1) == Some(&Page::Controller(id))
+    });
+    if current.is_none() {
+        clear_controller_calibration(ui.ctx());
+    }
+    // Retain the original Idle preference read. The running route requires its
+    // own explicit visit and is never the mutable calibration/test wizard.
+    let idle_owner = controller_calibration_owner(bp, f.app, id);
+    let visible = controller_calibration_visible(bp, ui);
+    let current_owner = idle_owner.or_else(|| current.filter(|_| visible).map(|v| v.owner));
+    let values = controller_calibration_values(bp, owner, id, current_owner,
+        || client::controller_settings().calibration);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let axes = if let Some(v) = current.filter(|_| visible) {
+        controller_layout::read_only_sticks(ui.ctx()).map(|sample| controller::ControllerAxesReadback {
+            owner, app: id, visit: v.opened, instance: sample.instance, observation: sample.observation,
+            left: sample.left, right: sample.right,
+        })
+    } else {
+        controller_layout::clear_read_only_sticks(ui.ctx());
+        None
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let axes = None;
     bp.preferred = Some(controller::calibration_back_id(id));
-    let (height, back) = controller::draw_calibration_readback(ui, &mut bp.focus, f.view, top, f.s, id, values);
+    let (height, back) = controller::draw_calibration_with_axes(
+        ui, &mut bp.focus, f.view, top, f.s, id, values, axes,
+    );
     if back && super::handoff::focused(ui.ctx()) {
+        clear_controller_calibration(ui.ctx());
         bp.back(f.now);
     }
     height
@@ -7787,14 +8390,17 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 let face = game_input::effective_game_face_label(id);
                 (game_input::virtual_target_row_value(id), face, game_input::target_capability_hint(target))
             }),
-            can_edit.then(|| controller_layout::overview_summary_scoped(bp, f, id)),
+            can_edit.then(|| controller_layout::overview_summary_scoped(bp, ui, f, id)),
         )
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (can_edit, can_view, target, quick) = (false, false, None::<(String, &str, &str)>, None);
     bp.preferred = bp.preferred.or(Some(controller::overview_entry_focus(id, can_edit, can_view)));
     let can_open_input = !f.app.demo && id != 0 && owner != 0;
-    let calibration_owner = controller_calibration_owner(bp, f.app, id);
+    let calibration_owner = controller_calibration_owner(bp, f.app, id).or_else(|| {
+        controller_calibration_context(bp, ui, f.app, id)
+            .filter(|visit| visit.playing_revision.is_some()).map(|visit| visit.owner)
+    });
 
     let layout_name = if can_edit || can_view {
         match client::app_binding(id) {
@@ -7842,9 +8448,18 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     let (height, action) = controller::draw_controller_overview(ui, &mut bp.focus, f.view, top, f.s, &model);
     match action {
         Some(Intent::OpenControllerSettings) => controller_settings_navigation(bp, f.now),
-        Some(Intent::OpenCalibrationReadback) if super::handoff::focused(ui.ctx()) => {
+        Some(Intent::OpenCalibrationReadback)
+            if !bp.focus.moved && controller_calibration_uncovered(bp, ui) =>
+        {
             if let Some(owner) = calibration_owner {
+                clear_controller_calibration(ui.ctx());
                 bp.open(Page::ControllerCalibration(owner, id), f.now);
+                if bp.page() == Page::ControllerCalibration(owner, id)
+                    && bp.stack.iter().rev().nth(1) == Some(&Page::Controller(id))
+                    && let Some(visit) = controller_calibration_context(bp, ui, f.app, id)
+                {
+                    ui.ctx().data_mut(|data| data.insert_temp(Id::unique(CONTROLLER_CALIBRATION_VISIT_ID), visit));
+                }
             }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7997,6 +8612,27 @@ fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     y - top + 96.0 * s
 }
 
+
+#[test]
+fn w22_running_calibration_requires_exact_playback_and_explicit_visit() {
+    use super::Playback;
+    let a = 42;
+    let b = 77;
+    assert_eq!(running_calibration_revision(Playback::Steam(a), Some(a), 9, a), Some(9));
+    assert_eq!(running_calibration_revision(Playback::Steam(a), Some(b), 9, a), None);
+    assert_eq!(running_calibration_revision(Playback::Steam(b), Some(b), 10, a), None);
+    assert_eq!(running_calibration_revision(Playback::Steam(a), Some(a), 0, a), None);
+    assert_eq!(running_calibration_revision(Playback::Multiple, Some(a), 9, a), None);
+    assert_eq!(running_calibration_revision(Playback::Idle, Some(a), 9, a), None);
+    let original = ControllerCalibrationVisit { owner: 76561197960265729, app: a,
+        opened: 44, login: 5, actor_login: 6, playing_revision: Some(9), wake: None };
+    let reopened = ControllerCalibrationVisit { opened: 45, ..original };
+    let relaunched = ControllerCalibrationVisit { playing_revision: Some(10), ..original };
+    let relogged = ControllerCalibrationVisit { login: 6, ..original };
+    assert_ne!(reopened, original);
+    assert_ne!(relaunched, original);
+    assert_ne!(relogged, original);
+}
 
 #[test]
 fn calibration_readback_uses_the_native_back_stack_and_existing_pin_gate() {
@@ -16621,6 +17257,223 @@ fn narrow_chat_composer_keeps_send_inside_viewport() {
     }
 }
 
+fn chat_composer_input_bottom(
+    ctx: &egui::Context,
+    screen: Rect,
+    view_bottom: f32,
+    s: f32,
+    keyboard: Option<&super::osk::OskState>,
+) -> f32 {
+    keyboard.map_or(view_bottom, |osk| {
+        // Keep the chat reservation in the same units as the painted keyboard,
+        // including the live Steam theme, DPI and high-contrast setting.
+        screen.bottom() - super::osk::overlay_height_for_ctx(ctx, screen, s, osk)
+    })
+}
+
+#[cfg(test)]
+mod w22_chat_osk_tests {
+    use super::*;
+    use super::super::{
+        osk,
+        osk_prefs::{OskInputLanguage, OskPositionMode, OskPreferences, OskThemePreset},
+        pinyin::Pinyin,
+        steam_skin_switch::ActiveSkin,
+    };
+
+    fn steam_context(high_contrast: bool) -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+            d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast);
+        });
+        ctx
+    }
+
+    fn keyboard(position: OskPositionMode, scale_pct: u8) -> osk::OskState {
+        let mut state = osk::OskState::default();
+        state.instant_menus = true;
+        state.nav_sounds = false;
+        state.apply_preferences(OskPreferences {
+            position,
+            scale_pct,
+            theme: OskThemePreset::SteamDeckDefault,
+            key_hover_haptics: false,
+            ..Default::default()
+        });
+        state
+    }
+
+    fn close_to(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 0.05, "{actual} vs {expected}");
+    }
+
+    fn overlay_frame(
+        ctx: &egui::Context,
+        state: &mut osk::OskState,
+        screen: Rect,
+        s: f32,
+        ppp: f32,
+        now: f64,
+        input: osk::OskInput,
+    ) -> (f32, Option<Rect>, Vec<osk::OverlayAction>) {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(now),
+            focused: true,
+            ..Default::default()
+        };
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(ppp);
+        let mut frame = None;
+        let mut out = ctx.run_ui(raw, |ui| {
+            let bottom = chat_composer_input_bottom(ui.ctx(), screen, screen.bottom(), s, Some(state));
+            let actions = osk::draw_overlay(state, ui, &ui::Theme::default(), s, screen, now, "Send", input);
+            frame = Some((bottom, osk::painted_keyboard_rect(ui.ctx()), actions));
+        });
+        out.textures_delta.clear();
+        frame.expect("the overlay frame ran")
+    }
+
+    #[test]
+    fn w22_chat_high_contrast_composer_matches_real_1080p_keyboard() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let s = 1.794;
+        let ctx = steam_context(true);
+        let mut state = keyboard(OskPositionMode::DockBottom, 100);
+        let (bottom, painted, _) =
+            overlay_frame(&ctx, &mut state, screen, s, 1.0, 1.0, osk::OskInput::default());
+        let painted = painted.expect("visible high-contrast keyboard");
+        close_to(painted.height(), 428.766);
+        close_to(painted.top(), 651.234);
+        close_to(bottom, painted.top());
+        close_to(bottom - 12.0 * s, 629.706);
+        assert_eq!(chat_composer_input_bottom(&ctx, screen, 1000.0, s, None), 1000.0);
+
+        let plain = steam_context(false);
+        let mut state = keyboard(OskPositionMode::DockBottom, 100);
+        let (plain_bottom, plain_painted, _) =
+            overlay_frame(&plain, &mut state, screen, s, 1.0, 1.0, osk::OskInput::default());
+        let plain_painted = plain_painted.expect("visible default keyboard");
+        close_to(plain_bottom, plain_painted.top());
+        assert!(plain_painted.height() < painted.height());
+    }
+
+    #[test]
+    fn w22_chat_keyboard_inset_preserves_dock_scale_and_narrow_composer_space() {
+        use OskPositionMode::{AutoAvoidFocus, DockBottom, DockTop};
+        for (width, s, ppp, scale, position, high_contrast, top) in [
+            (1920.0, 1.794, 1.0, 130, DockBottom, true, false),
+            (1280.0, 1.0, 1.5, 130, DockTop, false, true),
+            (560.0, 1.5, 1.0, 150, DockBottom, true, false),
+            (1280.0, 1.0, 1.5, 100, AutoAvoidFocus, true, true),
+        ] {
+            let ctx = steam_context(high_contrast);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 1080.0));
+            let mut state = keyboard(position, scale);
+            if position == AutoAvoidFocus {
+                state.field_rect = Some(Rect::from_min_size(
+                    pos2(32.0, screen.bottom() - 100.0),
+                    vec2(180.0, 48.0),
+                ));
+            }
+            let (bottom, painted, _) =
+                overlay_frame(&ctx, &mut state, screen, s, ppp, 1.0, osk::OskInput::default());
+            let painted = painted.expect("visible keyboard for scale and dock case");
+            close_to(bottom, screen.bottom() - painted.height());
+            if top {
+                close_to(painted.top(), screen.top());
+            } else {
+                close_to(painted.bottom(), screen.bottom());
+                let hit_bounds = state.rendered_key_bounds().expect("real key hit bounds");
+                assert!(hit_bounds.top() + 0.05 >= painted.top());
+                assert!(hit_bounds.bottom() <= painted.bottom() + 0.05);
+                let available = screen.width() - 48.0 * s;
+                let (field, emo, send, gap, stacked) =
+                    chat_composer_widths(available, 160.0 * s, 112.0 * s, 96.0 * s, 10.0 * s);
+                assert_eq!(stacked, width < 600.0);
+                let used = if stacked { emo + gap + send } else { field + emo + send + 2.0 * gap };
+                assert!(send > 0.0 && used <= available + 0.05);
+                let button_h = (42.0 * s).max(paint::MIN_HIT_TARGET_PX);
+                let send_bottom = bottom - 12.0 * s;
+                let field_bottom = send_bottom - if stacked { button_h + gap } else { 0.0 };
+                for lines in [1.0, 4.0] {
+                    let input_h = (lines * 18.0 * s + 18.0 * s).max(button_h);
+                    assert!(field_bottom - input_h > screen.top());
+                    assert!(send_bottom < hit_bounds.top());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w22_chat_inset_follows_painted_preedit_and_emoji_shells() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let s = 1.794;
+        let ctx = steam_context(true);
+        let mut state = keyboard(OskPositionMode::DockBottom, 100);
+        state.allow_pinyin(true);
+        state.apply_preferences(OskPreferences {
+            position: OskPositionMode::DockBottom,
+            enabled_languages: vec![OskInputLanguage::ZhCnPinyin],
+            key_hover_haptics: false,
+            ..Default::default()
+        });
+        state.sync_target(Id::unique("w22-chat-test-pinyin"), "");
+        let (idle_bottom, _, _) =
+            overlay_frame(&ctx, &mut state, screen, s, 1.0, 1.0, osk::OskInput::default());
+        let mut prior = Pinyin::default();
+        prior.push('n');
+        state.retry_rejected_word(prior.spelling(), &[osk::OverlayAction::Char('i')]);
+        assert!(state.composing());
+        let (preedit_bottom, preedit_painted, _) =
+            overlay_frame(&ctx, &mut state, screen, s, 1.0, 1.1, osk::OskInput::default());
+        close_to(preedit_bottom, preedit_painted.expect("painted Pinyin panel").top());
+        assert!(preedit_bottom < idle_bottom);
+
+        let ctx = steam_context(true);
+        let mut state = keyboard(OskPositionMode::DockBottom, 100);
+        state.sync_target(Id::unique("w22-chat-test-emoji"), "");
+        let (idle_bottom, _, _) =
+            overlay_frame(&ctx, &mut state, screen, s, 1.0, 1.0, osk::OskInput::default());
+        let emoji_entry = Id::unique("bp-osk-emoji-tab");
+        assert!(state.focus.exists(emoji_entry));
+        state.focus.current = Some(emoji_entry);
+        let _ = overlay_frame(
+            &ctx, &mut state, screen, s, 1.0, 1.1,
+            osk::OskInput { confirm: true, ..Default::default() },
+        );
+        let (emoji_bottom, emoji_painted, _) =
+            overlay_frame(&ctx, &mut state, screen, s, 1.0, 1.2, osk::OskInput::default());
+        close_to(emoji_bottom, emoji_painted.expect("painted emoji panel").top());
+        assert!((emoji_bottom - idle_bottom).abs() > 0.5);
+    }
+
+    #[test]
+    fn w22_chat_b_closes_only_keyboard_and_releases_reservation() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let ctx = steam_context(true);
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        let page = Page::Chat(ChatTarget::Friend(42));
+        bp.open(page.clone(), 2.0);
+        assert!(bp.toggle_osk());
+        bp.osk = keyboard(OskPositionMode::DockBottom, 100);
+        let _ = overlay_frame(&ctx, &mut bp.osk, screen, 1.794, 1.0, 2.0, osk::OskInput::default());
+        let (_, _, actions) = overlay_frame(
+            &ctx, &mut bp.osk, screen, 1.794, 1.0, 2.1,
+            osk::OskInput { back: true, ..Default::default() },
+        );
+        assert_eq!(actions, vec![osk::OverlayAction::Hide]);
+        // Exercise the existing local overlay close; never dispatch a message.
+        assert!(bp.close_osk());
+        assert!(bp.page() == page && !bp.chat_keys);
+        assert_eq!(chat_composer_input_bottom(&ctx, screen, 1030.0, 1.794, None), 1030.0);
+    }
+}
+
 fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: ChatTarget) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
@@ -16757,11 +17610,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
 
     let input_id = chat_input_id();
     let screen = ui.max_rect();
-    let input_bottom = if bp.chat_keys {
-        screen.bottom() - super::osk::overlay_height(screen, s, &bp.osk)
-    } else {
-        f.view.bottom()
-    };
+    let input_bottom = chat_composer_input_bottom(
+        ui.ctx(), screen, f.view.bottom(), s, bp.chat_keys.then_some(&bp.osk),
+    );
 
     // The message box grows to four lines and keeps the caret visible.
     let emo_label = t!("Emoticons");
@@ -19134,11 +19985,188 @@ mod steam_skin_screens_tests {
             created_at: 5,
             updated_at: 10,
         });
-        let rows = game_notes_preview_rows(&doc);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0], ("Pinned", "body 2", true));
-        assert_eq!(rows[1], ("Regular", "body 1", false));
+        doc.notes.push(local::notes::NoteEntry {
+            id: 3, title: "Later pinned row".into(), body: "body 3".into(),
+            pinned: true, created_at: 25, updated_at: 30,
+        });
+        let rows = game_notes_ordered_rows(&doc);
+        assert_eq!(rows.iter().map(|note| note.id).collect::<Vec<_>>(), vec![2, 3, 1]);
+        assert_eq!(rows[0].body, "body 2");
+        assert_eq!(rows[2].title, "Regular");
+        assert_eq!(game_note_summary(&"长".repeat(400)).chars().count(), 161);
+        assert_eq!(game_note_summary("line\n\tline"), "line  line");
     }
+
+    #[test]
+    fn game_notes_projection_read_distinguishes_empty_corrupt_and_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let owner = 76561198000000001;
+        let app_id = 570;
+        let store = local::notes::NotesStore::new(directory.path());
+        let file = store.game_path(owner, app_id);
+        let read = || game_notes_loaded(store.load(owner, app_id));
+
+        assert!(matches!(read(), GameNotesRead::Empty));
+        assert!(!file.exists());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let empty = local::notes::GameNotes::empty(owner, app_id);
+        std::fs::write(&file, serde_json::to_vec(&empty).unwrap()).unwrap();
+        assert!(matches!(read(), GameNotesRead::Empty));
+
+        let mut doc = empty;
+        doc.notes.push(local::notes::NoteEntry {
+            id: 7, title: "Pinned draft".into(), body: "长段落\n".repeat(500),
+            pinned: true, created_at: 5, updated_at: 9,
+        });
+        let original = serde_json::to_vec(&doc).unwrap();
+        std::fs::write(&file, &original).unwrap();
+        let GameNotesRead::Ready(loaded) = read() else { panic!("valid synthetic notes not loaded") };
+        let rows = loaded.sorted_notes();
+        assert_eq!(rows[0].id, 7);
+        assert_eq!(rows[0].body, doc.notes[0].body);
+
+        std::fs::write(&file, b"{broken").unwrap();
+        assert!(matches!(read(), GameNotesRead::Failed));
+        assert_eq!(std::fs::read(&file).unwrap().as_slice(), b"{broken");
+
+        let wrong = local::notes::GameNotes::empty(owner + 1, app_id);
+        let bytes = serde_json::to_vec(&wrong).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(matches!(read(), GameNotesRead::Failed));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+        doc.notes[0].title = "Revised".into();
+        let revised = serde_json::to_vec(&doc).unwrap();
+        std::fs::write(&file, &revised).unwrap();
+        let GameNotesRead::Ready(loaded) = read() else { panic!("fixed synthetic notes did not reload") };
+        assert_eq!(loaded.notes[0].title, "Revised");
+        assert_eq!(std::fs::read(&file).unwrap(), revised);
+    }
+
+    #[test]
+    fn game_notes_projection_discards_old_login_app_visit_and_request() {
+        let scope = GameNotesScope { owner: 76561198000000001, app_id: 570, view: Id::unique(("synthetic-notes", 2_u64, 3_u64)) };
+        let current = GameNotesTicket { scope, request: 5 };
+        let mut attempt = GameNotesAttempt {
+            snapshot: GameNotesSnapshot { ticket: current, read: GameNotesRead::Loading, open_note: None },
+            reply: None,
+            last_frame: 1,
+        };
+        for ticket in [
+            GameNotesTicket { scope: GameNotesScope { owner: scope.owner + 1, ..scope }, ..current },
+            GameNotesTicket { scope: GameNotesScope { app_id: 730, ..scope }, ..current },
+            GameNotesTicket { scope: GameNotesScope { view: Id::unique(("synthetic-notes", 1_u64, 3_u64)), ..scope }, ..current },
+            GameNotesTicket { scope: GameNotesScope { view: Id::unique(("synthetic-notes", 2_u64, 2_u64)), ..scope }, ..current },
+            GameNotesTicket { request: 4, ..current },
+        ] {
+            attempt.accept(GameNotesSnapshot { ticket, read: GameNotesRead::Empty, open_note: None });
+            assert!(matches!(attempt.snapshot.read, GameNotesRead::Loading));
+        }
+        attempt.accept(GameNotesSnapshot { ticket: current, read: GameNotesRead::Failed, open_note: None });
+        assert!(matches!(attempt.snapshot.read, GameNotesRead::Failed));
+        attempt.accept(GameNotesSnapshot { ticket: current, read: GameNotesRead::Empty, open_note: None });
+        assert!(matches!(attempt.snapshot.read, GameNotesRead::Failed));
+    }
+
+
+    #[test]
+    fn game_notes_projection_expands_only_an_owned_note_and_clear_retires_it() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let scope = GameNotesScope { owner: 76561198000000001, app_id: 570, view: Id::unique("notes-synthetic-visit") };
+            let ticket = GameNotesTicket { scope, request: 2 };
+            let mut doc = local::notes::GameNotes::empty(scope.owner, scope.app_id);
+            doc.notes.push(local::notes::NoteEntry {
+                id: 7, title: "Synthetic".into(), body: "fixture".into(), pinned: false,
+                created_at: 5, updated_at: 9,
+            });
+            let slot = game_notes_slot(ui.ctx());
+            let last_frame = ui.ctx().cumulative_frame_nr();
+            ui.ctx().data_mut(|data| data.insert_temp(slot, GameNotesAttempt {
+                snapshot: GameNotesSnapshot { ticket, read: GameNotesRead::Ready(std::sync::Arc::new(doc)), open_note: None },
+                reply: None,
+                last_frame,
+            }));
+            let open = || ui.ctx().data(|data| data.get_temp::<GameNotesAttempt>(slot).and_then(|a| a.snapshot.open_note));
+            select_game_note(ui, GameNotesTicket { request: 1, ..ticket }, Some(7));
+            select_game_note(ui, ticket, Some(8));
+            assert_eq!(open(), None);
+            select_game_note(ui, ticket, Some(7));
+            assert_eq!(open(), Some(7));
+            select_game_note(ui, ticket, None);
+            assert_eq!(open(), None);
+            clear_game_notes(ui.ctx());
+            assert!(ui.ctx().data(|data| data.get_temp::<GameNotesAttempt>(slot)).is_none());
+        });
+    }
+
+    #[test]
+    fn game_note_physical_back_requires_prior_live_scope_and_consumes_only_one_frame() {
+        let ctx = egui::Context::default();
+        let scope = GameNotesScope {
+            owner: 76561198000000001, app_id: 570,
+            view: Id::unique(("synthetic-note-back-visit", 1_u64, 1_u64)),
+        };
+        let ticket = GameNotesTicket { scope, request: 9 };
+        let row = private_ui_id(("bp-detail-read-note", ticket, 7_u64));
+        let close = private_ui_id(("bp-detail-note-close", ticket, 7_u64));
+        let frame_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(240.0, 80.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(frame_input(), |ui| {
+            let ctx = ui.ctx();
+            let mut doc = local::notes::GameNotes::empty(scope.owner, scope.app_id);
+            doc.notes.push(local::notes::NoteEntry {
+                id: 7, title: "Synthetic".into(), body: "Line for the short view.\n".repeat(90),
+                pinned: false, created_at: 0, updated_at: 0,
+            });
+            let attempt = GameNotesAttempt {
+                snapshot: GameNotesSnapshot {
+                    ticket, read: GameNotesRead::Ready(std::sync::Arc::new(doc)), open_note: Some(7),
+                },
+                reply: None,
+                last_frame: ctx.cumulative_frame_nr(),
+            };
+            let slot = game_notes_slot(ctx);
+            ctx.data_mut(|data| data.insert_temp(slot, attempt));
+            record_game_note_back_paint(ctx, ticket, 7, row, close);
+            assert_eq!(consume_game_note_back(ctx, scope, Some(row)), None);
+        });
+        let _ = ctx.run_ui(frame_input(), |ui| {
+            let ctx = ui.ctx();
+            for other in [
+                GameNotesScope { owner: scope.owner + 1, ..scope },
+                GameNotesScope { app_id: scope.app_id + 1, ..scope },
+                GameNotesScope { view: Id::unique(("synthetic-note-back-visit", 2_u64, 1_u64)), ..scope },
+                GameNotesScope { view: Id::unique(("synthetic-note-back-visit", 1_u64, 2_u64)), ..scope },
+            ] {
+                assert_eq!(consume_game_note_back(ctx, other, Some(row)), None);
+            }
+            assert_eq!(consume_game_note_back(ctx, scope, Some(Id::unique("another-row"))), None);
+            assert_eq!(consume_game_note_back(ctx, scope, None), None);
+            let slot = game_notes_slot(ctx);
+            let original = ctx.data(|data| data.get_temp::<GameNotesAttempt>(slot)).unwrap();
+            let mut new_request = original.clone();
+            new_request.snapshot.ticket.request += 1;
+            ctx.data_mut(|data| data.insert_temp(slot, new_request));
+            assert_eq!(consume_game_note_back(ctx, scope, Some(close)), None);
+            let mut other_note = original.clone();
+            other_note.snapshot.open_note = Some(8);
+            ctx.data_mut(|data| data.insert_temp(slot, other_note));
+            assert_eq!(consume_game_note_back(ctx, scope, Some(close)), None);
+            ctx.data_mut(|data| data.insert_temp(slot, original));
+
+            assert_eq!(consume_game_note_back(ctx, scope, Some(close)), Some(GameNoteBack::Collapsed(row)));
+            assert!(ctx.data(|data| data.get_temp::<GameNotesAttempt>(slot).unwrap().snapshot.open_note.is_none()));
+            begin_game_note_back_paint(ctx);
+            assert_eq!(consume_game_note_back(ctx, scope, Some(row)), Some(GameNoteBack::Duplicate));
+        });
+        let _ = ctx.run_ui(frame_input(), |ui| {
+            assert_eq!(consume_game_note_back(ui.ctx(), scope, Some(row)), None);
+        });
+    }
+
 
     #[test]
     fn w177_known_game_kinds_and_fallback() {
