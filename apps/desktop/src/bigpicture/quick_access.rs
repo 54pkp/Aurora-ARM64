@@ -3756,8 +3756,42 @@ fn draw_steam_qam_panel(
         [pos2(layout.divider_x, edge.top()), pos2(layout.divider_x, edge.bottom())],
         Stroke::new(1.0 * s, palette.qam_rail_divider),
     );
+    // Publish the pixels actually painted, not a requested tab or a
+    // settled width. Opening, reversal and B-close all use this moving edge.
+    if ui.is_rect_visible(visible) && !ui.is_sizing_pass() && ui.opacity() > 0.0 {
+        crate::shell::reserve_qam_panel_rect(ui.ctx(), visible);
+    }
     ui.interact(visible, qa_id("panel"), Sense::click());
     outside_clicked
+}
+
+#[test]
+fn w50_qam_panel_toast_receipt_tracks_actual_moving_clip_and_retires_after_close() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let matrix = [(100, 1.0, 0.25), (100, 1.0, 1.0), (150, 1.0, 1.0),
+        (130, 2.0, 0.4), (130, 2.0, 0.1)];
+    for (index, (text, ppp, extent)) in matrix.into_iter().enumerate() {
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(index as f64 + 1.0), ..Default::default()
+        }, |ui| {
+            assert!(crate::shell::painted_qam_panel_rect(ui.ctx()).is_none());
+            let (layout, s) = rail::compute_calibrated_qam_layout(
+                screen, 1.90, ppp, text, false, extent, false);
+            let visible = layout.visible_panel().intersect(ui.clip_rect());
+            assert!(visible.is_positive());
+            draw_steam_qam_panel(ui, layout, &palette, s, extent, false);
+            assert_eq!(crate::shell::painted_qam_panel_rect(ui.ctx()), Some(visible.intersect(ui.ctx().content_rect())));
+        });
+        out.textures_delta.clear();
+    }
+    // B finished retracting: no panel is drawn in this next pass, and no
+    // previous open/reversing/closing stamp can keep displacing a notice.
+    let mut out = ctx.run_ui(egui::RawInput {
+        screen_rect: Some(screen), time: Some(6.0), ..Default::default()
+    }, |ui| assert!(crate::shell::painted_qam_panel_rect(ui.ctx()).is_none()));
+    out.textures_delta.clear();
 }
 
 /// A closing in-game shell has no exterior paint. Retire the surface only
