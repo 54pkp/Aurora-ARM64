@@ -8317,6 +8317,17 @@ impl BigPicture {
         let s = self.launcher_page_scale(picture_scale);
         // ---- draw ----
         let steam_skin = self.is_steam_skin();
+        let chrome_mode = if steam_skin && !self.in_game() {
+            let acc = self.settings.ensure_accessibility_loaded();
+            if !acc.high_contrast && acc.ui_text_scale_pct == 100 {
+                root_view_scale.committed
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        steam_ui::chrome::publish_root_launcher_geometry(&ctx, screen, chrome_mode, picture_scale);
         let top_h = if steam_skin {
             steam_ui::chrome::reserved_header_height(self, ui, screen, s, view_layout_frame)
         } else {
