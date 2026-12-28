@@ -244,10 +244,12 @@ pub struct CloudReport {
     pub errors: Vec<(String, String)>,
     pub cloud_files: u32,
     pub cloud_bytes: u64,
-    /// True when the listing had a missing raw size and no independent quota
-    /// usage was reported. The legacy numeric value is not a display total.
+    /// True when even one persisted entry in the provider listing lacked raw size.
     #[serde(default)]
     pub cloud_list_size_incomplete: bool,
+    /// Whether the independent quota RPC supplied cloud_bytes, including zero.
+    #[serde(default)]
+    pub cloud_usage_reported_by_quota: bool,
     pub quota_bytes: u64,
     /// Unix seconds.
     pub finished: u64,

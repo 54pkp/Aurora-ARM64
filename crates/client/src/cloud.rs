@@ -55,8 +55,12 @@ impl CloudCapacity {
         let fresh = report.filter(|r| r.app_id != 0 && r.finished != 0 && r.errors.is_empty()
             && !r.review_changed && r.uploaded == 0 && r.downloaded == 0
             && r.cloud_files as usize == r.files.len());
+        // The legacy aggregate cannot establish that a nonempty listing was
+        // complete. A real quota usage field is independent of the file sizes.
         let used = fresh
-            .filter(|r| !r.cloud_list_size_incomplete)
+            .filter(|r| r.cloud_usage_reported_by_quota
+                || (!r.cloud_list_size_incomplete
+                    && r.files.iter().all(|f| f.reported_size().is_some())))
             .map(|r| r.cloud_bytes);
         // CloudReport's legacy integer cannot express an explicit zero limit
         // versus an absent RPC field. Positive server limits are authoritative;
@@ -76,7 +80,7 @@ fn apply_quota_readout(report: &mut CloudReport, q: CCloudClientGetAppQuotaUsage
     // Presence matters: explicit zero overrides the list total; absent retains it.
     if let Some(used) = q.existing_bytes {
         report.cloud_bytes = used;
-        report.cloud_list_size_incomplete = false;
+        report.cloud_usage_reported_by_quota = true;
     }
     q.max_num_bytes
 }
@@ -106,6 +110,15 @@ mod w13_capacity_tests {
             ],
             ..Default::default()
         };
+        let mut legacy = report.clone();
+        legacy.cloud_list_size_incomplete = false; // absent evidence on an older report
+        legacy.files[0].size = 7;
+        legacy.cloud_bytes = 24;
+        assert_eq!(legacy.files[0].size_for_display(), Some(7));
+        assert_eq!(CloudCapacity::from_fresh_report(None, Some(&legacy)).used, None);
+        legacy.files[0].size_reported = true;
+        assert_eq!(CloudCapacity::from_fresh_report(None, Some(&legacy)).used, Some(24));
+
         let limit = apply_quota_readout(&mut report, CCloudClientGetAppQuotaUsageResponse {
             max_num_bytes: Some(40), ..Default::default()
         });
@@ -119,6 +132,7 @@ mod w13_capacity_tests {
         });
         let measured = CloudCapacity::from_fresh_report_with_quota(None, Some(&report), limit);
         assert_eq!((measured.used, measured.used_source), (Some(0), CloudCapacitySource::Measured));
+        assert!(report.cloud_list_size_incomplete);
         assert_eq!(report.files[0].reported_size(), None, "quota usage is not a per-file proof");
     }
 

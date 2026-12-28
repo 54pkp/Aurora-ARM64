@@ -346,7 +346,9 @@ mod tests {
                 ..Default::default()
             },
         )]));
-        let report = sample();
+        let mut report = sample();
+        // This fixture represents a complete remote listing of two empty files.
+        for file in &mut report.files { file.size_reported = true; }
         let completion = Event::CloudReport { report: report.clone(), held_launch: None };
 
         for (read, limit) in [(8, Some(1024)), (9, Some(0)), (0, None)] {
