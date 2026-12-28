@@ -242,7 +242,43 @@ pub(super) mod steam_offline_switch {
             && (surface == Surface::QuickAccess || bp.quick_access.is_none())
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ConnectionActivity {
+        Pending,
+        AuthenticationRequired,
+        FailedStillOffline,
+    }
+
     impl Transition {
+        /// Status only, with no receipt consumption, consent change or retry.
+        /// The operation owner, login generation, transport and source Link
+        /// must all still match for a request to describe this session.
+        fn connection_activity(
+            &self, live: Option<&Login>, link: client::Link, now: Instant,
+        ) -> Option<ConnectionActivity> {
+            let live = live?;
+            if self.pending.as_ref().is_some_and(|p| {
+                p.request.login.current_for(live)
+                    && now < p.deadline
+                    && matches!(p.terminal, None | Some(GoOnlineResult::Authenticated { .. }))
+                    && matches!((p.request.offline, link),
+                        (true, client::Link::Online) | (false, client::Link::Offline))
+            }) {
+                return Some(ConnectionActivity::Pending);
+            }
+
+            let (request, result) = self.online_failure.as_ref()?;
+            if request.offline || link != client::Link::Offline || !request.login.current_for(live) {
+                return None;
+            }
+            match result {
+                GoOnlineResult::AuthenticationRequired => Some(ConnectionActivity::AuthenticationRequired),
+                GoOnlineResult::FailedStillOffline => Some(ConnectionActivity::FailedStillOffline),
+                // A replaced ticket, missing reply or wait bound isn't a connection failure.
+                _ => None,
+            }
+        }
+
         // actual comes only from client::Link. Review clocks are viewport-local;
         // an in-flight request instead has a process-monotonic deadline.
         fn observe(&mut self, live: Option<&Login>, actual: Option<bool>, now: Instant) -> Option<u64> {
@@ -344,6 +380,25 @@ pub(super) mod steam_offline_switch {
         }
     }
 
+    /// Let the existing UI reducer settle its reply even when only the root
+    /// header is visible. This consumes an already-issued reply, never a command.
+    pub(crate) fn observe_connection_receipt(f: &Frame<'_>) {
+        if f.app.demo || f.app.exiting { return; }
+        let login = live_login(f);
+        SWITCH.with(|slot| {
+            let _ = slot.borrow_mut().observe(login.as_ref(), known(f.app.state.link), Instant::now());
+        });
+    }
+
+    /// Shared by the root header and Internet rows; no account or raw error
+    /// data crosses this boundary, and reading it cannot modify the reducer.
+    pub(crate) fn connection_activity(f: &Frame<'_>) -> Option<ConnectionActivity> {
+        let login = live_login(f);
+        SWITCH.with(|slot| {
+            slot.borrow().connection_activity(login.as_ref(), f.app.state.link, Instant::now())
+        })
+    }
+
     pub(crate) fn view(bp: &BigPicture, f: &mut Frame<'_>, surface: Surface, active: bool) -> View {
         let login = live_login(f);
         let scope = live_scope(bp, login.as_ref(), surface);
@@ -369,18 +424,22 @@ pub(super) mod steam_offline_switch {
             if review.is_none() && switch.review.as_ref().is_some_and(|r| r.scope.surface == surface) {
                 switch.review = None;
             }
+            let activity = switch.connection_activity(login.as_ref(), f.app.state.link, Instant::now());
             let note = if scope.is_none() {
                 t!("Unavailable")
-            } else if switch.pending.is_some() {
-                t!("Reconnecting…")
+            } else if let Some(activity) = activity {
+                match activity {
+                    ConnectionActivity::Pending => t!("Pending"),
+                    ConnectionActivity::AuthenticationRequired => t!("Sign in again to go online."),
+                    ConnectionActivity::FailedStillOffline => t!("Couldn't connect to Steam. Still offline."),
+                }
             } else if matches!(f.app.state.link, client::Link::Reconnecting { .. }) {
                 t!("Reconnecting…")
-            } else if let Some((_, result)) = switch.online_failure.as_ref() {
+            } else if actual == Some(true) && let Some((_, result)) = switch.online_failure.as_ref() {
+                // These outcomes describe the request, not the network.
                 match result {
-                    GoOnlineResult::AuthenticationRequired => t!("Sign in again to go online."),
-                    GoOnlineResult::FailedStillOffline => t!("Couldn't connect to Steam. Still offline."),
                     GoOnlineResult::Replaced => t!("Request no longer current."),
-                    GoOnlineResult::Authenticated { .. } => t!("Unknown"),
+                    _ => t!("Unknown"),
                 }
             } else if switch.unconfirmed.is_some() {
                 t!("Unknown")
@@ -643,6 +702,67 @@ pub(super) mod steam_offline_switch {
                 let fresh = issue(&mut tx, &live, Link::Online, start + Duration::from_secs(2));
                 assert_ne!(old, fresh);
                 assert_eq!(tx.observe(Some(&live.login), Some(false), start + Duration::from_secs(3)), None);
+            }
+        }
+
+        #[test]
+        fn w43_switch_projection_requires_current_generation_and_observed_source_link() {
+            let now = Instant::now();
+            for (source, target) in [(Link::Offline, Link::Online), (Link::Online, Link::Offline)] {
+                let owner = state(7, source, 30);
+                let current = scope_at_generation(&owner, Surface::Internet, 2, 2, 4);
+                let next = scope_at_generation(&owner, Surface::Internet, 2, 2, 5);
+                let other = state(8, source, 30);
+                let other_owner = scope_at_generation(&other, Surface::Internet, 2, 2, 4);
+                let replaced = state(7, source, 30);
+                let unrelated_lifetime = scope_at_generation(&replaced, Surface::Internet, 2, 2, 4);
+                let mut new_transport = current.login.clone();
+                new_transport.transport += 1;
+                let mut tx = Transition::default();
+                issue(&mut tx, &current, source, now);
+
+                assert_eq!(tx.connection_activity(Some(&current.login), source, now), Some(ConnectionActivity::Pending));
+                for wrong in [None, Some(&other_owner.login), Some(&unrelated_lifetime.login), Some(&next.login), Some(&new_transport)] {
+                    assert_eq!(tx.connection_activity(wrong, source, now), None);
+                }
+                assert_eq!(tx.connection_activity(Some(&current.login), target, now), None);
+                assert_eq!(tx.connection_activity(Some(&current.login), Link::Reconnecting { attempt: 2, retry_in: 1 }, now), None);
+                assert_eq!(tx.connection_activity(Some(&current.login), source, now + REQUEST_TIMEOUT), None);
+                assert!(tx.pending.is_some(), "a passive read cannot settle, retry or discard an operation");
+            }
+        }
+
+        #[test]
+        fn w43_only_an_exact_current_go_online_reply_explains_the_failure() {
+            use ConnectionActivity as A;
+            let now = Instant::now();
+            let owner = state(7, Link::Offline, 30);
+            let current = scope_at_generation(&owner, Surface::Internet, 2, 2, 4);
+            let next = scope_at_generation(&owner, Surface::Internet, 2, 2, 5);
+            let mut tx = Transition::default();
+            let mut previous = 0;
+            for (result, wrong_ticket, expected) in [
+                (GoOnlineResult::FailedStillOffline, false, Some(A::FailedStillOffline)),
+                (GoOnlineResult::AuthenticationRequired, false, Some(A::AuthenticationRequired)),
+                (GoOnlineResult::FailedStillOffline, true, None),
+            ] {
+                let id = issue(&mut tx, &current, Link::Offline, now);
+                assert!(id > previous);
+                previous = id;
+                let live = Some(&current.login);
+                let p = tx.pending.as_mut().unwrap();
+                let mut ticket = p.request.online_ticket();
+                if wrong_ticket { ticket.operation -= 1; }
+                let (send, receive) = tokio::sync::oneshot::channel();
+                p.reply = Some(receive);
+                send.send(GoOnlineReceipt { ticket, result }).unwrap();
+
+                assert_eq!(tx.connection_activity(live, Link::Offline, now), Some(A::Pending));
+                assert_eq!(tx.observe(live, Some(true), now), None);
+                assert_eq!(tx.connection_activity(live, Link::Offline, now), expected);
+                assert_eq!(tx.connection_activity(live, Link::Online, now), None);
+                assert_eq!(tx.connection_activity(Some(&next.login), Link::Offline, now), None);
+                assert_eq!(tx.connection_activity(None, Link::Offline, now), None);
             }
         }
 

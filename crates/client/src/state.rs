@@ -1111,7 +1111,13 @@ impl State {
                 self.app_reviews.retain(|(id, _), _| id != app_id);
             }
             Event::ReviewSaved { .. } => {}
-            Event::DiscoveryQueue(_) | Event::DiscoverySkipped { .. } => {}
+            Event::DiscoveryQueue(_) | Event::DiscoveryQueueScoped { .. } | Event::DiscoverySkipped { .. } => {}
+            Event::DiscoveryQueueFollowedScoped {owner,launch_epoch,request,ids} => {
+                if crate::discovery::scoped_queue_current(*owner,*launch_epoch,self.steam_id,self.launch_epoch,
+                    self.online() && self.phase==Phase::LoggedIn,request) {
+                    self.followed_apps=ids.iter().copied().collect();
+                }
+            }
             Event::PointsBalance(Ok(pts)) => {
                 self.points_balance = Some(*pts);
             }
