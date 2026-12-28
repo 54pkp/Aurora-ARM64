@@ -1929,12 +1929,22 @@ pub fn set_apply_resolution_to_internal(app_id: AppId, enabled: bool) -> std::io
 #[test]
 fn w181_resolution_scope_is_local_and_legacy_defaults_to_external() {
     let dir = tempfile::tempdir().unwrap();
-    let legacy: AppRuntimeConfig = serde_json::from_str(r#"{"resolution_override":"1600x900"}"#).unwrap();
-    assert!(!legacy.apply_resolution_to_internal);
-    let configured = AppRuntimeConfig { apply_resolution_to_internal: true, ..legacy };
-    save_to(dir.path(), 42, &configured).unwrap();
-    assert_eq!(load_from(dir.path(), 42), configured);
-    assert_eq!(load_from(dir.path(), 7), AppRuntimeConfig::default());
+    for mode in ["1600x900","1024x576","800x450","640x360","1280x720","1280x800",
+        "1920x1080","2560x1440","3840x2160","Default","Native","1680x1050"] {
+        let legacy: AppRuntimeConfig = serde_json::from_value(serde_json::json!({"resolution_override":mode})).unwrap();
+        assert!(!legacy.apply_resolution_to_internal);
+        assert_eq!(legacy.resolution_override.as_deref(),Some(mode));
+        for internal in [false,true] {
+            let configured = AppRuntimeConfig {apply_resolution_to_internal:internal,..legacy.clone()};
+            save_to(dir.path(),42,&configured).unwrap();
+            assert_eq!(load_from(dir.path(),42),configured);
+            assert_eq!(load_from(dir.path(),7),AppRuntimeConfig::default());
+        }
+    }
+    for invalid in [None,Some("640X360"),Some("640x0360"),Some("640x0"),
+        Some("99999x1"),Some("640x360x1"),Some("640x360;bad")] {
+        assert_eq!(sanitize_resolution_override(invalid),None);
+    }
 }
 
 /// Reset only Aurora's local per-game compatibility tool override back to

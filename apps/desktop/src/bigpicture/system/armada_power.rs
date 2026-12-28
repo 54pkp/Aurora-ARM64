@@ -1118,6 +1118,21 @@ impl GpuCapability {
     pub(crate) fn permits(&self, mhz: u16) -> bool {
         self.writable_targets().is_some_and(|set| set.binary_search(&mhz).is_ok())
     }
+    #[cfg(any(test, target_os = "linux"))]
+    fn provider_bounds_mhz(&self) -> Option<(u16, u16)> {
+        // A verified set contains both endpoints. Kernel min/max are
+        // measured limits, not the signed provider's admissible bounds.
+        let set = self.manual_targets_mhz()?;
+        Some((*set.first()?, *set.last()?))
+    }
+    #[cfg(any(test, target_os = "linux"))]
+    fn blocked_target(&self, mhz: u16) -> GpuPolicyState {
+        if self.manual_targets_mhz().is_some_and(|set| set.binary_search(&mhz).is_err()) {
+            GpuPolicyState::NotLegal
+        } else {
+            GpuPolicyState::AuthorizationUnknown
+        }
+    }
     #[cfg(test)]
     pub(crate) fn fixture(targets: &[u16], generation: u64, writable: bool) -> Self {
         Self { generation: GpuGeneration { bus: Some(("fixture-bus".into(), ":1.7".into())),
@@ -1138,8 +1153,24 @@ pub(crate) enum GpuPolicyState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GpuSetGuard {
     generation: GpuGeneration,
+    opps_hz: Vec<u64>,
+    provider_bounds_mhz: (u16, u16),
+    original_target: u16,
     target: u16,
     expected: GpuTuningSnapshot,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl GpuSetGuard {
+    fn same_opps(&self, cap: &GpuCapability) -> bool {
+        self.generation == cap.generation && self.opps_hz == cap.available_hz
+    }
+    fn permits_on(&self, cap: &GpuCapability) -> bool {
+        self.same_opps(cap)
+            && cap.provider_bounds_mhz() == Some(self.provider_bounds_mhz)
+            && [self.original_target, self.expected.target, self.target].into_iter()
+                .all(|target| cap.permits(target))
+    }
 }
 
 /// Read-only & active configuration telemetry snapshot from `org.armada.Power1`.
@@ -2022,25 +2053,14 @@ fn gpu_bound_read(generation: &GpuGeneration, property: Option<&str>) -> Result<
 fn read_managed_gpu() -> Option<(GpuCapability, Option<GpuTuningSnapshot>)> {
     let bus = gpu_bus_generation();
     let begin = gpu_devfreq_readback(bus.clone())?;
-    let read = |property| output(gpu_bound_read(&begin.generation, property));
-    let pair = read_gpu_tuning_bound(&begin, &mut |cmd| TuningIo::from_output(output(cmd)));
-    let control = (|| {
-        let state = pair?;
-        managed_limit::GpuControl::verified(
-            &read(None)?,
-            &read(Some(managed_limit::GPU_MODES))?,
-            &read(Some(managed_limit::GPU_CLOCK_MIN))?,
-            &read(Some(managed_limit::GPU_CLOCK_MAX))?,
-            state.target,
-            &begin.available_hz,
-        )
-    })();
+    // Read the same pair on either side of the contract, not twice before it.
+    let provider = read_gpu_contract_snapshot(&begin, &mut |request| TuningIo::from_output(output(request)));
     let mut end = gpu_devfreq_readback(bus.clone())?;
     if end.generation != begin.generation || end.available_hz != begin.available_hz
         || gpu_bus_generation() != bus { return None; }
     // Linux physical frequency is still available without a bus owner.
     // Provider state is never published as MHz without a verified contract.
-    let pair = control.as_ref().and(pair);
+    let (control, pair) = provider.unzip();
     end.control = control;
     Some((end, pair))
 }
@@ -2087,6 +2107,9 @@ enum TuningIo {
     // The owner changed or a command never passed local validation. Unlike
     // a transport error, this must not create a pending attempted value.
     NotSent,
+    // A definitive structured provider error: not a timeout or an
+    // ambiguous daemon failure. No pending attempted value is created.
+    Refused,
     // A fresh pre-write observation disagreed with the lease. Do not
     // reacquire or roll back over the new owner of the setting.
     StateChanged,
@@ -2098,10 +2121,10 @@ impl TuningIo {
         output.map_or(Self::Failed, Self::Reply)
     }
     fn data(self) -> Option<String> {
-        match self { Self::Reply(value) => Some(value), Self::Failed | Self::NotSent | Self::StateChanged => None }
+        match self { Self::Reply(value) => Some(value), Self::Failed | Self::NotSent | Self::Refused | Self::StateChanged => None }
     }
     fn ack(self) -> Option<bool> {
-        match self { Self::Reply(_) => Some(true), Self::Failed => Some(false), Self::NotSent | Self::StateChanged => None }
+        match self { Self::Reply(_) => Some(true), Self::Failed => Some(false), Self::NotSent | Self::Refused | Self::StateChanged => None }
     }
 }
 
@@ -2186,42 +2209,50 @@ struct AppliedTuning {
     scheduler_owner: Option<TuningOwner>,
     gpu_capability: Option<GpuCapability>,
     gpu_lease_generation: Option<GpuGeneration>,
+    // A pre-existing matching pair is observable but not owned. Keep
+    // that distinction on periodic rechecks: later external changes
+    // cannot silently convert it into a game lease.
+    gpu_unowned_match: Option<(GpuGeneration, GpuTuningSnapshot)>,
     gpu_state: GpuPolicyState,
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn read_gpu_mode(execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> Option<bool> {
-    match parse_busctl_string(&execute(TuneProperty::GpuLevel.get()).data()?).ok()?.as_str() {
-        "auto" => Some(false), "manual" => Some(true), _ => None,
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn read_gpu_tuning(execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo)
-    -> Option<GpuTuningSnapshot> {
-    let manual = read_gpu_mode(execute)?;
-    let raw = execute(TuneProperty::GpuClock.get()).data()?;
+fn read_gpu_pair_once(generation: &GpuGeneration,
+    execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> Option<GpuTuningSnapshot> {
+    let (_, owner) = generation.bus.as_ref()?;
+    if !valid_unique_owner(owner) { return None; }
+    let mut read = |name| execute(gpu_bound_read(generation, Some(name))).data();
+    let manual = match parse_busctl_string(&read("GpuPerformanceLevel")?).ok()?.as_str() {
+        "auto" => false, "manual" => true, _ => return None,
+    };
+    let raw = read("ManualGpuClock")?;
     let ("u", target) = parse_clock(&raw)? else { return None; };
-    let signature = "u";
-    // An unsupported original value cannot be restored with the existing
-    // typed setter. Do not enter manual mode on such a partial snapshot.
-    if target == 0 || read_gpu_mode(execute)? != manual { return None; }
-    let repeated = execute(TuneProperty::GpuClock.get()).data()?;
-    if parse_clock(&repeated)? != (signature, target) { return None; }
-    Some(GpuTuningSnapshot { manual, signature, target })
+    (target != 0).then_some(GpuTuningSnapshot { manual, signature: "u", target })
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn read_gpu_tuning_bound(capability: &GpuCapability,
     execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> Option<GpuTuningSnapshot> {
-    let (_, owner) = capability.generation.bus.as_ref()?;
-    if !valid_unique_owner(owner) { return None; }
-    read_gpu_tuning(&mut |request| {
-        let Ok(cmd) = request else { return TuningIo::NotSent };
-        // Address the named service's proven unique owner, not whichever
-        // daemon subsequently acquires the well-known name.
-        execute(gpu_bound_read(&capability.generation, cmd.args.get(6).map(String::as_str)))
-    })
+    let first = read_gpu_pair_once(&capability.generation, execute)?;
+    (read_gpu_pair_once(&capability.generation, execute)? == first).then_some(first)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_gpu_contract_snapshot(capability: &GpuCapability,
+    execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo)
+    -> Option<(managed_limit::GpuControl, GpuTuningSnapshot)> {
+    let first = read_gpu_pair_once(&capability.generation, execute)?;
+    let mut read = |property| execute(gpu_bound_read(&capability.generation, property)).data();
+    let control = managed_limit::GpuControl::verified(
+        &read(None)?, &read(Some(managed_limit::GPU_MODES))?,
+        &read(Some(managed_limit::GPU_CLOCK_MIN))?, &read(Some(managed_limit::GPU_CLOCK_MAX))?,
+        first.target, &capability.available_hz,
+    )?;
+    // The service may change mode/clock without replacing its D-Bus owner
+    // or device. A split sample is not an observed target or a writable cap.
+    // Kernel Hz telemetry remains independent. No extra Get or Set is needed.
+    let last = read_gpu_pair_once(&capability.generation, execute)?;
+    (first == last).then_some((control, last))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2236,34 +2267,49 @@ fn read_cpu_tuning(execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError
 fn cpu_tuning_token(value: bool) -> &'static str { if value { "lavd" } else { "none" } }
 
 #[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuTransition { Held, Pending, Drift, NotSent, Refused }
+
+#[cfg(any(target_os = "linux", test))]
 fn transition_gpu(
     lease: &mut TuningLease<GpuTuningSnapshot>, next: GpuTuningSnapshot, capability: &GpuCapability,
     execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo,
-) -> LeaseReadback {
+) -> GpuTransition {
     let before = lease.held;
-    if before == next { return LeaseReadback::Held; }
+    if before == next { return GpuTransition::Held; }
     // Each command changes exactly one property. Never combine a mode and
     // target guess or mutate an unverified signature.
-    let command = if before.signature != next.signature { return LeaseReadback::Drift; }
+    let command = if before.signature != next.signature { return GpuTransition::Drift; }
         else if before.manual != next.manual && before.target == next.target {
             TuneProperty::GpuLevel.set("s", if next.manual { "manual" } else { "auto" })
         } else if before.manual && next.manual && before.target != next.target {
             TuneProperty::GpuClock.set(before.signature, &next.target.to_string())
-        } else { return LeaseReadback::Drift; };
-    if !capability.permits(next.target) { return LeaseReadback::Pending; }
+        } else { return GpuTransition::Drift; };
+    let Some(provider_bounds_mhz) = capability.provider_bounds_mhz() else { return GpuTransition::NotSent; };
+    let guard = GpuSetGuard {
+        generation: capability.generation.clone(), opps_hz: capability.available_hz.clone(),
+        provider_bounds_mhz, original_target: lease.original.target, target: next.target, expected: before,
+    };
+    if !guard.permits_on(capability) { return GpuTransition::NotSent; }
     let command = command.and_then(|mut cmd| {
         let (_, owner) = capability.generation.bus.as_ref().ok_or(ArmadaPowerError::InvalidCommand { reason: "GPU provider identity unavailable".into() })?;
         if !valid_unique_owner(owner) { return Err(ArmadaPowerError::InvalidCommand { reason: "GPU provider changed".into() }); }
         cmd.args[3] = owner.clone(); // never retarget a replaced well-known name
-        cmd.gpu_set_guard = Some(GpuSetGuard {
-            generation: capability.generation.clone(), target: next.target, expected: before
-        });
+        cmd.gpu_set_guard = Some(guard);
         Ok(cmd)
     });
-    let result = execute(command);
-    if matches!(result, TuningIo::StateChanged) { return LeaseReadback::Drift; }
-    let Some(ack) = result.ack() else { return LeaseReadback::Pending };
-    lease.post_write(next, ack, || read_gpu_tuning_bound(capability, execute))
+    let ack = match execute(command) {
+        TuningIo::StateChanged => return GpuTransition::Drift,
+        TuningIo::NotSent => return GpuTransition::NotSent,
+        TuningIo::Refused => return GpuTransition::Refused,
+        TuningIo::Reply(_) => true,
+        TuningIo::Failed => false,
+    };
+    match lease.post_write(next, ack, || read_gpu_tuning_bound(capability, execute)) {
+        LeaseReadback::Held => GpuTransition::Held,
+        LeaseReadback::Pending => GpuTransition::Pending,
+        LeaseReadback::Drift => GpuTransition::Drift,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2283,6 +2329,17 @@ async fn gpu_pair_on_connection(props: &zbus::Proxy<'_>) -> Option<GpuTuningSnap
 }
 
 #[cfg(target_os = "linux")]
+async fn gpu_bounds_on_connection(props: &zbus::Proxy<'_>) -> Option<(u16, u16)> {
+    use zbus::{proxy::MethodFlags, zvariant::OwnedValue};
+    let min: OwnedValue = props.call_with_flags("Get", MethodFlags::NoAutoStart.into(),
+        &(ARMADA_INTERFACE, managed_limit::GPU_CLOCK_MIN)).await.ok()??;
+    let max: OwnedValue = props.call_with_flags("Get", MethodFlags::NoAutoStart.into(),
+        &(ARMADA_INTERFACE, managed_limit::GPU_CLOCK_MAX)).await.ok()??;
+    Some((u16::try_from(u32::try_from(min).ok()?).ok()?,
+          u16::try_from(u32::try_from(max).ok()?).ok()?))
+}
+
+#[cfg(target_os = "linux")]
 fn send_owned_gpu_set(cmd: &ArgvCommand, guard: &GpuSetGuard, current: impl FnOnce() -> bool) -> TuningIo {
     use std::{cell::Cell, time::Duration};
     use zbus::{Connection, Proxy, proxy::{CacheProperties, MethodFlags}, zvariant::Value};
@@ -2290,8 +2347,7 @@ fn send_owned_gpu_set(cmd: &ArgvCommand, guard: &GpuSetGuard, current: impl FnOn
     const PROPS: &str = "org.freedesktop.DBus.Properties";
     const TIMEOUT: Duration = Duration::from_secs(2);
     if cmd.program != BUSCTL_PROGRAM || cmd.validate().is_err() || !cmd.has_known_dbus_contract()
-        || !read_gpu_capability().is_some_and(|fresh| fresh.generation == guard.generation
-            && fresh.permits(guard.target) && fresh.permits(guard.expected.target)) {
+        || !read_gpu_capability().is_some_and(|fresh| guard.permits_on(&fresh)) {
         return TuningIo::NotSent;
     }
     let Some((bus_id, owner)) = &guard.generation.bus else { return TuningIo::NotSent; };
@@ -2315,13 +2371,15 @@ fn send_owned_gpu_set(cmd: &ArgvCommand, guard: &GpuSetGuard, current: impl FnOn
                 .destination(owner.as_str()).ok()?.path(ARMADA_OBJECT_PATH).ok()?
                 .interface(PROPS).ok()?.cache_properties(CacheProperties::No).build().await.ok()?;
             let first = gpu_pair_on_connection(&props).await?;
+            let same_bounds = gpu_bounds_on_connection(&props).await == Some(guard.provider_bounds_mhz);
             let second = gpu_pair_on_connection(&props).await?;
             if !prewrite_gpu_pair_matches(guard, first, second) { return Some(TuningIo::StateChanged); }
+            if !same_bounds { return Some(TuningIo::NotSent); }
             let still_owner: String = dbus.call_with_flags("GetNameOwner", flags.into(),
                 &(ARMADA_SERVICE,)).await.ok()??;
             if &still_owner != owner
                 || !gpu_devfreq_readback(guard.generation.bus.clone())
-                    .is_some_and(|cap| cap.generation == guard.generation)
+                    .is_some_and(|cap| guard.same_opps(&cap))
                 || !current() { return Some(TuningIo::NotSent); }
             let (next, value) = match cmd.args[6].as_str() {
                 "ManualGpuClock" => (
@@ -2345,19 +2403,21 @@ fn send_owned_gpu_set(cmd: &ArgvCommand, guard: &GpuSetGuard, current: impl FnOn
                     // Confirm on the actual Set connection and unique owner,
                     // not a later process on a new bus. Readback failure or a
                     // delayed implementation is ambiguous, never another Set.
+                    let bounds_after = gpu_bounds_on_connection(&props).await;
                     let matched = gpu_pair_on_connection(&props).await == Some(next);
                     let owner_after: Option<String> = dbus.call_with_flags("GetNameOwner", flags.into(),
                         &(ARMADA_SERVICE,)).await.ok().flatten();
-                    if matched && owner_after.as_deref() == Some(owner.as_str())
+                    if matched && bounds_after == Some(guard.provider_bounds_mhz)
+                        && owner_after.as_deref() == Some(owner.as_str())
                         && gpu_devfreq_readback(guard.generation.bus.clone())
-                            .is_some_and(|cap| cap.generation == guard.generation) {
+                            .is_some_and(|cap| guard.same_opps(&cap)) {
                         TuningIo::Reply(String::new())
                     } else {
                         TuningIo::Failed
                     }
                 }
                 Err(zbus::Error::MethodError(name, _, _)) if definitive_gpu_refusal(name.as_str())
-                    => TuningIo::NotSent,
+                    => TuningIo::Refused,
                 _ => TuningIo::Failed,
             })
         }).await
@@ -2405,6 +2465,7 @@ impl AppliedTuning {
     }
     fn release_gpu(&mut self,
         execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> bool {
+        self.gpu_unowned_match = None;
         let restored = self.restore_gpu_lease(execute);
         if self.gpu.is_none() {
             self.gpu_failure_restore = false;
@@ -2429,9 +2490,11 @@ impl AppliedTuning {
             self.gpu_state = GpuPolicyState::DeviceChanged;
             return false;
         }
-        if !capability.permits(lease.original.target) {
+        // A readonly but still verified contract can prove a previously
+        // attempted restore. Never let lost write permission hide readback.
+        if capability.manual_targets_mhz().is_none() {
             self.gpu = Some(lease);
-            self.gpu_state = if capability.writable_targets().is_none() { GpuPolicyState::AuthorizationUnknown } else { GpuPolicyState::NotLegal };
+            self.gpu_state = if lease.pending.is_some() { GpuPolicyState::Pending } else { GpuPolicyState::AuthorizationUnknown };
             return false;
         }
         let Some(actual) = read_gpu_tuning_bound(&capability, execute) else { self.gpu = Some(lease); self.gpu_state = GpuPolicyState::Pending; return false };
@@ -2441,36 +2504,27 @@ impl AppliedTuning {
             LeaseReadback::Held => {}
         }
         let original = lease.original;
-        if lease.held.target != original.target {
-            if !lease.held.manual { return false; }
-            let next = GpuTuningSnapshot { target: original.target, ..lease.held };
-            match transition_gpu(&mut lease, next, &capability, execute) {
-                LeaseReadback::Held => {}
-                LeaseReadback::Pending => {
-                    self.gpu_state = if lease.pending.is_some() { GpuPolicyState::Pending } else { GpuPolicyState::Failed };
-                    self.gpu = Some(lease);
-                    return false;
-                }
-                LeaseReadback::Drift => {
-                    self.gpu_state = GpuPolicyState::ExternalChange;
-                    self.gpu_lease_generation = None;
-                    return false;
-                },
+        if lease.held != original {
+            if let Some(blocked) = [original.target, lease.held.target].into_iter().find(|&mhz| !capability.permits(mhz)) {
+                self.gpu = Some(lease);
+                self.gpu_state = capability.blocked_target(blocked);
+                return false;
             }
-        }
-        if lease.held.manual != original.manual {
-            match transition_gpu(&mut lease, original, &capability, execute) {
-                LeaseReadback::Held => {}
-                LeaseReadback::Pending => {
-                    self.gpu_state = if lease.pending.is_some() { GpuPolicyState::Pending } else { GpuPolicyState::Failed };
-                    self.gpu = Some(lease);
-                    return false;
+            let target = GpuTuningSnapshot { target: original.target, ..lease.held };
+            for next in [target, original] {
+                match transition_gpu(&mut lease, next, &capability, execute) {
+                    GpuTransition::Held => {}
+                    outcome @ (GpuTransition::Pending | GpuTransition::NotSent | GpuTransition::Refused) => {
+                        self.gpu = Some(lease);
+                        self.gpu_state = if outcome == GpuTransition::Refused { GpuPolicyState::Failed } else { GpuPolicyState::Pending };
+                        return false;
+                    }
+                    GpuTransition::Drift => {
+                        self.gpu_state = GpuPolicyState::ExternalChange;
+                        self.gpu_lease_generation = None;
+                        return false;
+                    }
                 }
-                LeaseReadback::Drift => {
-                    self.gpu_state = GpuPolicyState::ExternalChange;
-                    self.gpu_lease_generation = None;
-                    return false;
-                },
             }
         }
         let restored = lease.held == original;
@@ -2492,17 +2546,28 @@ impl AppliedTuning {
     }
 
     fn keep_unconfirmed_gpu_set(&mut self, want: u16, lease: TuningLease<GpuTuningSnapshot>, acquired: bool,
+        outcome: GpuTransition,
         execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> bool {
         self.gpu = Some(lease);
-        if lease.pending.is_some() {
-            self.gpu_state = GpuPolicyState::Pending;
-        } else {
-            self.gpu_failed = Some(want);
-            if acquired {
-                self.gpu_failure_restore = true;
-                if !self.reconcile_gpu_failure_restore(want, execute) { return false; }
+        match outcome {
+            GpuTransition::Refused => {
+                self.gpu_failed = Some(want);
+                if acquired {
+                    self.gpu_failure_restore = true;
+                    if !self.reconcile_gpu_failure_restore(want, execute) { return false; }
+                }
+                self.gpu_state = GpuPolicyState::Failed;
             }
-            self.gpu_state = GpuPolicyState::Failed;
+            GpuTransition::NotSent => {
+                // Nothing was sent: never adopt a later matching value as
+                // ours, and never misreport a stale local guard as denial.
+                if lease.held == lease.original && lease.pending.is_none() {
+                    self.gpu = None;
+                    self.gpu_lease_generation = None;
+                }
+                self.gpu_state = GpuPolicyState::Unknown;
+            }
+            _ => self.gpu_state = GpuPolicyState::Pending,
         }
         false
     }
@@ -2528,13 +2593,36 @@ impl AppliedTuning {
             self.gpu_state = GpuPolicyState::DeviceChanged;
             return false;
         }
-        if capability.writable_targets().is_none() { self.gpu_state = if self.gpu.as_ref().is_some_and(|lease| lease.pending.is_some()) { GpuPolicyState::Pending } else { GpuPolicyState::AuthorizationUnknown }; return false; }
-        if !capability.permits(want) { self.gpu_state = GpuPolicyState::NotLegal; return false; }
+        if self.gpu_unowned_match.as_ref().is_some_and(|(generation, _)| *generation != capability.generation) {
+            self.gpu_unowned_match = None;
+            self.gpu_revoked = Some(want);
+            self.gpu_state = GpuPolicyState::DeviceChanged;
+            return false;
+        }
+        let blocked = [Some(want), self.gpu.as_ref().map(|lease| lease.original.target)]
+            .into_iter().flatten().find(|&mhz| !capability.permits(mhz));
+        if let Some(blocked) = blocked {
+            // Stop the old override when a replacement target is invalid.
+            // An unresolved old Set still gets only reads, and a restore
+            // can only use the old exact pair under today's legal steps.
+            if self.gpu.is_some() && !self.release_gpu(execute) {
+                if self.gpu.is_none() { self.gpu_revoked = Some(want); }
+                return false;
+            }
+            self.gpu_state = capability.blocked_target(blocked);
+            return false;
+        }
         if self.gpu_failed == Some(want) { self.gpu_state = GpuPolicyState::Failed; return false; }
         self.gpu_failed = None;
         if self.gpu_revoked == Some(want) && takeover.is_none() { self.gpu_state = GpuPolicyState::ExternalChange; return false; }
         self.gpu_revoked = None;
         let Some(actual) = read_gpu_tuning_bound(&capability, execute) else { self.gpu_state = if self.gpu.is_some() { GpuPolicyState::Pending } else { GpuPolicyState::Unknown }; return false };
+        if self.gpu_unowned_match.as_ref().is_some_and(|(_, old)| *old != actual) {
+            self.gpu_unowned_match = None;
+            self.gpu_revoked = Some(want);
+            self.gpu_state = GpuPolicyState::ExternalChange;
+            return false;
+        }
         if self.gpu.is_none() && !capability.permits(actual.target) { self.gpu_state = GpuPolicyState::NotLegal; return false; }
         let acquired = self.gpu.is_none();
         let mut lease = if let Some(mut existing) = self.gpu.take() {
@@ -2547,20 +2635,26 @@ impl AppliedTuning {
             // A saved explicit game policy authorizes a temporary override
             // of a *known* original pair. If already equal, there is no
             // write and no ownership to falsely claim on exit.
-            if actual.manual && actual.target == want { self.gpu_state = GpuPolicyState::ConfirmedTarget; return true; }
+            if actual.manual && actual.target == want {
+                self.gpu_unowned_match = Some((capability.generation.clone(), actual));
+                self.gpu_state = GpuPolicyState::ConfirmedTarget;
+                return true;
+            }
             // A saved clock preference is not consent to replace someone
             // else's manual mode. Only the current user's explicit takeover
             // of this observed target for this exact desired target permits it.
             if actual.manual && takeover != Some((actual.target, want)) { self.gpu_state = GpuPolicyState::ExternalChange; return false; }
+            self.gpu_unowned_match = None;
             self.gpu_lease_generation = Some(capability.generation.clone());
             TuningLease::new(actual)
         };
         if !lease.held.manual {
             let next = GpuTuningSnapshot { manual: true, ..lease.held };
             match transition_gpu(&mut lease, next, &capability, execute) {
-                LeaseReadback::Held => {}
-                LeaseReadback::Pending => return self.keep_unconfirmed_gpu_set(want, lease, acquired, execute),
-                LeaseReadback::Drift => {
+                GpuTransition::Held => {}
+                outcome @ (GpuTransition::Pending | GpuTransition::NotSent | GpuTransition::Refused) =>
+                    return self.keep_unconfirmed_gpu_set(want, lease, acquired, outcome, execute),
+                GpuTransition::Drift => {
                     self.gpu_revoked = Some(want);
                     self.gpu_lease_generation = None;
                     self.gpu_state = GpuPolicyState::ExternalChange;
@@ -2570,13 +2664,14 @@ impl AppliedTuning {
         }
         let next = GpuTuningSnapshot { target: want, ..lease.held };
         match transition_gpu(&mut lease, next, &capability, execute) {
-            LeaseReadback::Held => {
+            GpuTransition::Held => {
                 self.gpu = Some(lease);
                 self.gpu_state = GpuPolicyState::ConfirmedTarget;
                 true
             }
-            LeaseReadback::Pending => self.keep_unconfirmed_gpu_set(want, lease, acquired, execute),
-            LeaseReadback::Drift => {
+            outcome @ (GpuTransition::Pending | GpuTransition::NotSent | GpuTransition::Refused) =>
+                self.keep_unconfirmed_gpu_set(want, lease, acquired, outcome, execute),
+            GpuTransition::Drift => {
                 self.gpu_revoked = Some(want);
                 self.gpu_lease_generation = None;
                 self.gpu_state = GpuPolicyState::ExternalChange;
@@ -2827,7 +2922,12 @@ pub(crate) fn sync_hardware_profiles(store: &TuningStore) {
                     });
                     record_tuning_result(owner, policy, result, applied.gpu_capability.as_ref().map(|cap| (cap.generation.clone(), applied.gpu_state)));
                     last = Some(request);
-                    retry = std::time::Instant::now() + std::time::Duration::from_secs(if result.gpu && result.cpu { 86400 } else { 15 });
+                    // A successful target is a readback, not a day-long
+                    // lease on the OPP table, authorization, or mode. Use
+                    // the existing retry cadence while a game requests a
+                    // GPU override; a held matching pair sends no Set.
+                    retry = std::time::Instant::now() + std::time::Duration::from_secs(
+                        if desired.0.is_none() && result.gpu && result.cpu { 86400 } else { 15 });
                 }
                 if applied.gpu.is_none() && applied.scheduler.is_none() && !has_hardware_policy(&store) {
                     match rx.recv() { Ok((seq, updated)) => { if seq >= policy { policy = seq; store = updated; } continue; }, Err(_) => break }
@@ -3441,6 +3541,50 @@ mod tests {
     }
 
     #[test]
+    fn w40_gpu_contract_brackets_mode_and_clock_without_more_reads_or_any_write() {
+        let cap = GpuCapability::fixture(&[160, 222, 734, 1100], 1, true);
+        let contract = concat!(
+            ".AvailableGpuPerformanceLevels property as 2 \"auto\" \"manual\" const\n",
+            ".GpuPerformanceLevel property s \"auto\" emits-change writable\n",
+            ".ManualGpuClock property u 222 emits-change writable\n",
+            ".ManualGpuClockMin property u 160 const\n.ManualGpuClockMax property u 1100 const\n",
+        );
+        for (mode, clock, accepted) in [
+            ("auto", "u 222", true), ("manual", "u 222", false),
+            ("auto", "u 734", false), ("auto", "q 222", false),
+        ] {
+            let (mut during_contract, mut calls) = (false, 0);
+            let sample = read_gpu_contract_snapshot(&cap, &mut |request| {
+                let cmd = request.expect("bound offline read");
+                assert_eq!(cmd.args[3], ":1.7");
+                assert!(cmd.gpu_set_guard.is_none());
+                calls += 1;
+                let value = match (cmd.args[2].as_str(), cmd.args.get(6).map(String::as_str)) {
+                    ("get-property", Some("GpuPerformanceLevel")) => {
+                        let level = if during_contract { mode } else { "auto" };
+                        return TuningIo::Reply(format!("s \"{level}\""));
+                    }
+                    ("get-property", Some("ManualGpuClock")) => if during_contract { clock } else { "u 222" },
+                    ("introspect", None) => { during_contract = true; contract },
+                    ("get-property", Some(managed_limit::GPU_MODES)) => r#"as 2 "auto" "manual""#,
+                    ("get-property", Some(managed_limit::GPU_CLOCK_MIN)) => "u 160",
+                    ("get-property", Some(managed_limit::GPU_CLOCK_MAX)) => "u 1100",
+                    _ => panic!("unexpected operation"),
+                };
+                TuningIo::Reply(value.to_owned())
+            });
+            assert_eq!(calls, 8);
+            assert_eq!(sample.is_some(), accepted, "{mode}, {clock}");
+            if let Some((control, actual)) = sample {
+                assert!(control.requestable);
+                assert_eq!(control.legal_mhz, [160, 222, 734, 1100]);
+                assert!(!actual.manual);
+                assert_eq!(actual.target, 222);
+            }
+        }
+    }
+
+    #[test]
     fn owned_tuning_enter_exit_and_failed_clock_rollback() {
         let mut applied = AppliedTuning::with_fixture();
         let mut bus = FakeTuningBus { clock: 320, ..Default::default() };
@@ -3581,7 +3725,7 @@ mod tests {
         let original = GpuTuningSnapshot { manual: true, signature: "u", target: 500 };
         let attempted = GpuTuningSnapshot { target: 800, ..original };
         let mut lease = TuningLease::new(original);
-        assert_eq!(transition_gpu(&mut lease, attempted, &GpuCapability::fixture(&[500,800], 1, true), &mut |_| TuningIo::NotSent), LeaseReadback::Pending);
+        assert_eq!(transition_gpu(&mut lease, attempted, &GpuCapability::fixture(&[500,800], 1, true), &mut |_| TuningIo::NotSent), GpuTransition::NotSent);
         assert_eq!(lease.held, original);
         assert!(lease.pending.is_none());
         assert_eq!(lease.observe(attempted), LeaseReadback::Drift);
@@ -3672,7 +3816,7 @@ mod tests {
         let mut execute = |request: Result<ArgvCommand, ArmadaPowerError>| {
             if request.as_ref().is_ok_and(|cmd| cmd.gpu_set_guard.is_some() && cmd.args[6] == "ManualGpuClock") {
                 clock_attempts += 1;
-                TuningIo::NotSent // structured AccessDenied or other definite refusal
+                TuningIo::Refused // structured AccessDenied or other definite refusal
             } else {
                 bus.execute(request)
             }
@@ -3718,7 +3862,7 @@ mod tests {
                 match (cmd.args[6].as_str(), cmd.args.last().map(String::as_str)) {
                     ("ManualGpuClock", Some("734")) => {
                         self.refused_targets += 1;
-                        return TuningIo::NotSent;
+                        return TuningIo::Refused;
                     }
                     ("GpuPerformanceLevel", Some("auto")) => {
                         self.auto_attempts += 1;
@@ -3854,6 +3998,99 @@ mod tests {
         assert_eq!(bus.writes, [("GpuPerformanceLevel".to_owned(), "manual".to_owned())]);
         assert!(bus.manual);
         assert_eq!(bus.clock, 1050);
+    }
+
+    #[test]
+    fn w38_narrowed_range_releases_owned_pair_for_unavailable_next_step() {
+        let mut tuning = AppliedTuning {
+            gpu_capability: Some(GpuCapability::fixture(&[160, 734, 900, 1100], 1, true)),
+            ..Default::default()
+        };
+        let mut bus = FakeTuningBus { clock: 1100, ..Default::default() };
+        assert!(tuning.reconcile_gpu(Some(734), None, &mut |cmd| bus.execute(cmd)));
+        let n = bus.writes.len();
+        tuning.gpu_capability = Some(GpuCapability::fixture(&[734, 1100], 1, true));
+        assert!(!tuning.reconcile_gpu(Some(900), None, &mut |cmd| bus.execute(cmd)));
+        assert_eq!(tuning.gpu_state, GpuPolicyState::NotLegal);
+        assert_eq!((bus.manual, bus.clock), (false, 1100));
+        assert_eq!(&bus.writes[n..], [
+            ("ManualGpuClock".to_owned(), "1100".to_owned()),
+            ("GpuPerformanceLevel".to_owned(), "auto".to_owned()),
+        ]);
+        assert!(tuning.gpu.is_none());
+    }
+
+    #[test]
+    fn w38_original_step_removed_never_adopts_an_unrestorable_target() {
+        let mut tuning = AppliedTuning {
+            gpu_capability: Some(GpuCapability::fixture(&[160, 734, 900, 1100], 1, true)),
+            ..Default::default()
+        };
+        let mut bus = FakeTuningBus { clock: 1100, ..Default::default() };
+        assert!(tuning.reconcile_gpu(Some(734), None, &mut |cmd| bus.execute(cmd)));
+        let n = bus.writes.len();
+        tuning.gpu_capability = Some(GpuCapability::fixture(&[160, 734, 900], 1, true));
+        assert!(!tuning.reconcile_gpu(Some(900), None, &mut |cmd| bus.execute(cmd)));
+        assert_eq!(tuning.gpu_state, GpuPolicyState::NotLegal);
+        assert_eq!(bus.writes.len(), n);
+        assert_eq!(tuning.gpu.unwrap().original.target, 1100);
+        assert_eq!((bus.manual, bus.clock), (true, 734));
+        tuning.gpu_capability = Some(GpuCapability::fixture(&[160, 734, 900, 1100], 1, true));
+        assert!(tuning.reconcile_gpu(None, None, &mut |cmd| bus.execute(cmd)));
+        assert_eq!((bus.manual, bus.clock), (false, 1100));
+    }
+
+    #[test]
+    fn w38_readonly_range_keeps_observing_a_single_shot_restore() {
+        let (mut tuning, mut bus, owner) = gpu_restore_fixture();
+        assert!(!bus.reconcile(&mut tuning, owner, Some(734)));
+        tuning.gpu_capability = Some(GpuCapability::fixture(&[900, 1100], 1, false));
+        bus.advance_to(30);
+        assert!(!bus.reconcile(&mut tuning, owner, None));
+        assert_eq!(tuning.gpu_state, GpuPolicyState::Pending);
+        assert!(tuning.gpu.is_some());
+        bus.advance_to(45);
+        assert!(bus.reconcile(&mut tuning, owner, None));
+        assert_eq!(tuning.gpu_state, GpuPolicyState::Released);
+        assert!(tuning.gpu.is_none());
+        assert_eq!((bus.refused_targets, bus.auto_attempts), (1, 1));
+        assert_eq!((bus.bus.manual, bus.bus.clock), (false, 1100));
+    }
+
+    #[test]
+    fn w38_periodic_readback_does_not_take_over_a_changed_unowned_match() {
+        let mut tuning = AppliedTuning {
+            gpu_capability: Some(GpuCapability::fixture(&[160, 734, 1100], 1, true)),
+            ..Default::default()
+        };
+        let mut bus = FakeTuningBus { manual: true, clock: 734, ..Default::default() };
+        assert!(tuning.reconcile_gpu(Some(734), None, &mut |cmd| bus.execute(cmd)));
+        assert!(tuning.gpu.is_none());
+        bus.manual = false;
+        for _ in 0..2 {
+            assert!(!tuning.reconcile_gpu(Some(734), None, &mut |cmd| bus.execute(cmd)));
+            assert_eq!(tuning.gpu_state, GpuPolicyState::ExternalChange);
+        }
+        assert!(bus.writes.is_empty());
+    }
+
+    #[test]
+    fn w38_write_guard_pins_provider_range_and_discrete_opps_not_thermal_telemetry() {
+        let mut cap = GpuCapability::fixture(&[160, 734, 900, 1100], 1, true);
+        let guard = GpuSetGuard {
+            generation: cap.generation.clone(), opps_hz: cap.available_hz.clone(),
+            provider_bounds_mhz: (160, 1100), target: 900, original_target: 1100,
+            expected: GpuTuningSnapshot { manual: true, signature: "u", target: 734 },
+        };
+        cap.current_hz = Some(160_000_000);
+        cap.max_hz = Some(160_000_000);
+        assert!(guard.permits_on(&cap));
+        let mut narrowed = cap.clone();
+        narrowed.control.as_mut().unwrap().legal_mhz.remove(0);
+        assert!(narrowed.permits(734) && narrowed.permits(900) && narrowed.permits(1100));
+        assert!(!guard.permits_on(&narrowed));
+        cap.available_hz.insert(2, 850_500_000);
+        assert!(!guard.permits_on(&cap));
     }
 
     #[test]

@@ -28,12 +28,18 @@ mod decky {
                 events: vec![button(true), button(false), Event::PointerGone],
                 ..RawInput::default()
             };
+            let surface = touch::Surface {
+                rect: ui_rect,
+                clip: ui_rect,
+                cover: None,
+                size: [480, 256],
+                scale: 1.5,
+            };
             let mut contact = None;
+            let mut wheel = None;
             let mut batch = touch::Batch::default();
             ctx.run_ui(input, |ui| {
-                batch = ui.input(|input| {
-                    touch::collect(&mut contact, input, ui_rect, ui_rect, [480, 256], 1.5)
-                });
+                batch = ui.input(|input| touch::collect(&mut contact, &mut wheel, 1, input, surface));
             })
             .textures_delta
             .clear();
