@@ -10,7 +10,7 @@ use super::super::paint;
 use super::super::steam_skin::SpPalette;
 use super::super::steam_ui::modals::zoo;
 use super::super::{BigPicture, Frame};
-use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, Id, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use model::AppId;
 use std::collections::HashSet;
@@ -65,12 +65,14 @@ pub(super) fn button_id() -> Id {
     Id::unique("bp-chat-emoticon")
 }
 
-pub(super) fn item_id(index: usize) -> Id {
-    Id::unique(("bp-chat-emoticon-item", index))
+// The host initially focuses this entry anchor. It is never an interactive
+// cell; those IDs identify an actual token in the current visit.
+pub(super) fn first_item_id() -> Id {
+    Id::unique("bp-chat-emoticon-entry")
 }
 
-pub(super) fn first_item_id() -> Id {
-    item_id(0)
+fn item_id(scope: Id, item: &PickerItem) -> Id {
+    Id::unique(("bp-chat-emoticon-item", scope, item))
 }
 
 /// Whether parsed chat pieces contain any inline media (emoticons, stickers, or emoji).
@@ -355,13 +357,108 @@ fn tray_next(index: usize, count: usize, cols: usize, dir: Dir) -> Option<usize>
     })
 }
 
+pub(super) fn popup_fully_visible(rect: Rect, clip: Rect) -> bool {
+    rect.is_positive() && rect.intersect(clip) == rect
+}
+
+// Focus::item's click can retain a previous pass's widget. Only a fresh
+// physical press and release on the same current, fully visible target/box
+// can authorize that click. Controller/keyboard activation stays separate.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct VisibleTap {
+    armed: Option<(Id, Rect)>,
+}
+
+impl VisibleTap {
+    pub(super) fn release(&mut self, ui: &Ui, targets: &[(Id, Rect)]) -> Option<Id> {
+        let to_local = ui.ctx().layer_transform_from_global(ui.layer_id());
+        let local = |pos| to_local.map_or(pos, |tr| tr * pos);
+        ui.input(|input| self.events(
+            targets, &input.raw.events, local,
+            input.pointer.primary_down(), input.pointer.interact_pos(),
+        ))
+    }
+
+    fn events(
+        &mut self, targets: &[(Id, Rect)], events: &[egui::Event],
+        local: impl Fn(Pos2) -> Pos2, down: bool, pointer: Option<Pos2>,
+    ) -> Option<Id> {
+        if self.armed.is_some_and(|key| !targets.contains(&key)) {
+            self.armed = None;
+        }
+        let mut released = None;
+        for event in events {
+            match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                    let pos = local(*pos);
+                    if *pressed {
+                        self.armed = targets.iter().copied().find(|(_, rect)| rect.contains(pos));
+                        released = None;
+                    } else {
+                        released = self.armed.take().filter(|(_, rect)| rect.contains(pos)).map(|(id, _)| id);
+                    }
+                }
+                egui::Event::PointerMoved(pos) if self.armed.is_some_and(|(_, rect)| !rect.contains(local(*pos))) => {
+                    self.armed = None;
+                }
+                egui::Event::PointerGone => self.armed = None,
+                egui::Event::WindowFocused(false)
+                | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => {
+                    self.armed = None;
+                    released = None;
+                }
+                _ => {}
+            }
+        }
+        if !down || !pointer.is_some_and(|pos| self.armed.is_some_and(|(_, rect)| rect.contains(local(pos)))) {
+            self.armed = None;
+        }
+        released
+    }
+}
+
+pub(super) fn current_popup_activation(
+    hit: &super::super::focus::Hit, id: Id, released: Option<Id>,
+) -> bool {
+    hit.activated
+        && (!hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary))
+            || released == Some(id))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TrayLayout {
+    bounds: Rect,
+    cols: usize,
+    max_rows: usize,
+}
+
+fn tray_layout(bounds: Rect, s: f32) -> Option<TrayLayout> {
+    if !s.is_finite() || s <= 0.0 || !bounds.is_positive() {
+        return None;
+    }
+    let grid_w = bounds.width() - 28.0 * s;
+    // Header, both paddings, header/grid gap, and the gap to the transcript.
+    let body_h = bounds.height() - 70.0 * s;
+    let preferred = body_h - 120.0 * s;
+    let avail = if preferred >= 52.0 * s { preferred } else { body_h - 40.0 * s };
+    if grid_w < 44.0 * s || avail < 52.0 * s {
+        return None;
+    }
+    let cols = (((grid_w + 8.0 * s) / (52.0 * s)).floor() as usize).min(TRAY_COLS);
+    let max_rows = (((avail + 8.0 * s) / (60.0 * s)).floor() as usize).min(5);
+    Some(TrayLayout { bounds, cols, max_rows })
+}
+
 #[derive(Clone, Copy)]
 struct TrayCursor {
     scope: Id,
     frame: u64,
+    listing: Id,
+    layout: TrayLayout,
     index: usize,
     item: Id,
     owns: bool,
+    tap: VisibleTap,
 }
 
 // A pointer hover can change Focus.current while cells register. Only a sealed
@@ -385,10 +482,38 @@ pub(super) fn draw_tray(
     steam_skin: bool,
 ) -> (f32, Option<String>) {
     let s = f.s;
+    let Some(target) = bp.chat_for else { return (0.0, None); };
+    let frame = ui.ctx().cumulative_frame_nr();
+    let cache_key = Id::unique(("bp-chat-picker-cursor", bp.in_game()));
+    let candidate = Rect::from_min_max(pos2(left, head_bottom), pos2(right, bottom));
+    let bounds = candidate.intersect(ui.clip_rect()).intersect(f.view);
     let items = collect_items(&f.app.state);
-    if items.is_empty() {
+    let cached = ui.ctx().data(|d| d.get_temp::<TrayCursor>(cache_key));
+    let Some(layout) = tray_layout(bounds, s).filter(|_| !items.is_empty()) else {
+        ui.ctx().data_mut(|d| { d.remove::<TrayCursor>(cache_key); });
+        // Leave B/Y and the composer available without stealing an A/B
+        // navigation target outside the picker.
+        let owned_focus = bp.focus.current == Some(first_item_id())
+            || cached.is_some_and(|c| c.owns && bp.focus.current == Some(c.item));
+        if owned_focus && ui.is_enabled() && bp.chat_visible(target, ui.ctx()) {
+            bp.focus.current = Some(super::chat_input_id());
+        }
         return (0.0, None);
-    }
+    };
+    let scope = Id::unique((
+        super::chat_history::reader_scope(f.app.state.steam_id, f.app.qam_identity_epochs().0,
+            f.app.state.launch_epoch, target),
+        bp.page_focus_epoch, steam_skin,
+    ));
+    let ids: Vec<_> = items.iter().map(|item| item_id(scope, item)).collect();
+    let listing = Id::unique(&ids);
+    let prior = cached.filter(|c| c.scope == scope && frame.saturating_sub(c.frame) <= 1);
+    let first_pass = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    let url_open = steam_skin && ui.ctx().data(|d|
+        d.get_temp::<Option<String>>(Id::unique(("bp-chat-pending-url", target))).flatten().is_some());
+    let active = ui.is_enabled() && ui.opacity() >= 0.99 && !url_open && !f.app.exiting
+        && !bp.chat_keys && !bp.osk.composing() && bp.chat_visible(target, ui.ctx())
+        && super::super::handoff::focused(ui.ctx());
 
     let pad_x = 14.0 * s;
     let pad_y = 12.0 * s;
@@ -396,29 +521,28 @@ pub(super) fn draw_tray(
     let gap = 8.0 * s;
     let cell_h = 52.0 * s;
 
-    let avail_h = (bottom - head_bottom - 120.0 * s).max(header_h + pad_y * 2.0 + cell_h);
-    let max_rows = (((avail_h - header_h - pad_y * 2.0 + gap) / (cell_h + gap)).floor() as usize)
-        .clamp(2, 5);
-    let grid_w = (right - left - pad_x * 2.0).max(1.0);
-    let cols = (((grid_w + gap) / (44.0 * s + gap)).floor() as usize).clamp(1, TRAY_COLS);
-    let capacity = max_rows * cols;
-    let frame = ui.ctx().cumulative_frame_nr();
-    let cache_key = Id::unique(("bp-chat-picker-cursor", bp.in_game()));
-    let scope = Id::unique((f.app.state.steam_id, bp.chat_for));
-    let prior = ui.ctx().data(|d| d.get_temp::<TrayCursor>(cache_key))
-        .filter(|c| c.scope == scope && frame.saturating_sub(c.frame) <= 1 && c.index < items.len());
-    let current = (0..items.len()).find(|&i| bp.focus.current == Some(item_id(i)));
-    let stable = prior.filter(|c| Id::unique(&items[c.index]) == c.item);
-    let mut index = current.or(stable.map(|c| c.index)).unwrap_or(0);
-    if let Some(prev) = stable {
-        if prev.frame == frame {
-            index = prev.index;
-        } else if let Some(dir) = bp.focus.last_dir.filter(|_| prev.owns && ui.is_enabled() && !bp.focus.by_pointer) {
-            // begin_frame has already run nearest-neighbour on last frame's
-            // page. Use the prior picker item, not that tentative result.
-            index = tray_next(prev.index, items.len(), cols, dir).unwrap_or(0);
-            bp.focus.current = Some(item_id(index));
+    let grid_w = bounds.width() - pad_x * 2.0;
+    let cols = layout.cols;
+    let capacity = layout.max_rows * cols;
+    let current = ids.iter().position(|id| bp.focus.current == Some(*id));
+    let previous = prior.and_then(|c| ids.iter().position(|id| *id == c.item));
+    let mut index = current.or(previous).unwrap_or(0);
+    if active && first_pass {
+        if bp.focus.current == Some(first_item_id()) {
+            index = 0;
+            bp.focus.current = Some(ids[0]);
+        } else if let Some(prev) = prior.filter(|c| c.frame < frame && c.owns)
+            && let Some(dir) = bp.focus.last_dir.filter(|_| !bp.focus.by_pointer) {
+            // Begin-frame saw the prior page geometry. Walk the current list
+            // from the same item (not the old index) after an inventory refresh.
+            index = previous.and_then(|i| tray_next(i, items.len(), cols, dir))
+                .unwrap_or_else(|| prev.index.min(items.len() - 1));
+            bp.focus.current = Some(ids[index]);
             bp.focus.moved = true;
+        } else if current.is_none()
+            && cached.is_some_and(|c| c.owns && bp.focus.current == Some(c.item)) {
+            index = prior.map_or(0, |c| c.index.min(items.len() - 1));
+            bp.focus.current = Some(ids[index]);
         }
     }
     let start = index / capacity * capacity;
@@ -426,9 +550,12 @@ pub(super) fn draw_tray(
     let rows = visible_count.div_ceil(cols);
     let grid_h = rows as f32 * cell_h + rows.saturating_sub(1) as f32 * gap;
     let tray_h = pad_y * 2.0 + header_h + 8.0 * s + grid_h;
-    let tray = Rect::from_min_max(pos2(left, bottom - tray_h), pos2(right, bottom));
+    let tray = Rect::from_min_max(
+        pos2(bounds.left(), bounds.bottom() - tray_h),
+        pos2(bounds.right(), bounds.bottom()),
+    );
 
-    let p = ui.painter().clone();
+    let p = ui.painter().with_clip_rect(bounds);
     let rad = paint::radius(if steam_skin { zoo::MODAL_DIALOG_RADIUS_CSS * s } else { 16.0 * s });
     let fill = if steam_skin {
         SpPalette::GREYNEUTRAL_2
@@ -458,7 +585,7 @@ pub(super) fn draw_tray(
         &title,
         w::font_semibold(18.0 * s),
         title_col,
-        (tray.width() * 0.5).max(120.0 * s),
+        ((tray.width() - 2.0 * pad_x - gap) * 0.54).max(1.0),
     );
     paint::line(
         &p,
@@ -467,32 +594,45 @@ pub(super) fn draw_tray(
         t!("Insert emoticon"),
         w::font(16.0 * s),
         hint_col,
-        (tray.width() * 0.45).max(120.0 * s),
+        ((tray.width() - 2.0 * pad_x - gap) * 0.46).max(1.0),
     );
 
     let grid_top = tray.top() + pad_y + header_h + 8.0 * s;
     let cell_w = ((grid_w - gap * (cols - 1) as f32) / cols as f32).max(1.0);
-    let clip = ui.clip_rect().intersect(tray);
+    let clip = bounds.intersect(tray);
     let cell_rad = paint::radius(if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 10.0 * s });
-
+    let rects: Vec<_> = (0..visible_count).map(|pos| {
+        let x = tray.left() + pad_x + (pos % cols) as f32 * (cell_w + gap);
+        let y = grid_top + (pos / cols) as f32 * (cell_h + gap);
+        (ids[start + pos], Rect::from_min_size(pos2(x, y), vec2(cell_w, cell_h)))
+    }).collect();
+    let stable = prior.filter(|prev| prev.frame.checked_add(1) == Some(frame)
+        && prev.listing == listing && prev.layout == layout);
+    let accept = active && first_pass && stable.is_some() && bp.focus.last_dir.is_none();
+    let mut tap = stable.map_or_else(VisibleTap::default, |prev| prev.tap);
+    let released = if accept {
+        let targets: Vec<_> = rects.iter().copied()
+            .filter(|(_, rect)| popup_fully_visible(*rect, clip)).collect();
+        tap.release(ui, &targets)
+    } else {
+        tap = VisibleTap::default();
+        None
+    };
     let mut picked = None;
     let mut cells = Vec::with_capacity(visible_count);
-    for pos in 0..visible_count {
-        let idx = start + pos;
-        let row = pos / cols;
-        let col = pos % cols;
-        let x = tray.left() + pad_x + col as f32 * (cell_w + gap);
-        let y = grid_top + row as f32 * (cell_h + gap);
-        let cell = Rect::from_min_size(pos2(x, y), vec2(cell_w, cell_h));
-        let hit = bp.focus.item(ui, item_id(idx), cell, clip, Place::Page);
-        cells.push((idx, cell, hit.activated, hit.glow));
+    for (pos, &(id, cell)) in rects.iter().enumerate() {
+        let (activated, glow) = if active && popup_fully_visible(cell, clip) {
+            let hit = bp.focus.item(ui, id, cell, clip, Place::Page);
+            (current_popup_activation(&hit, id, released), hit.glow)
+        } else {
+            (false, 0.0)
+        };
+        cells.push((start + pos, id, cell, activated, glow));
     }
-    let final_focus = bp.focus.current;
-    let accept = stable.is_some_and(|prev| prev.frame < frame)
-        && bp.focus.last_dir.is_none() && ui.ctx().current_pass_index() == 0;
-    for (idx, cell, activated, glow) in cells {
+    let final_focus = active.then_some(bp.focus.current).flatten();
+    for (idx, id, cell, activated, glow) in cells {
         let item = &items[idx];
-        let (focused, select) = chosen_cell(final_focus, item_id(idx), activated, accept);
+        let (focused, select) = chosen_cell(final_focus, id, activated, accept);
         if focused { index = idx; }
         apply_cell_focus_ring(bp, cell, s, steam_skin, focused);
 
@@ -516,7 +656,7 @@ pub(super) fn draw_tray(
         }
 
         let fg = emoticon_cell_fg(steam_skin, focused, &f.t);
-        let icon_side = (cell_h - 14.0 * s).max(24.0 * s);
+        let icon_side = (cell_h - 14.0 * s).min(cell.width() - 8.0 * s);
         let icon_rect = Rect::from_center_size(cell.center(), vec2(icon_side, icon_side));
 
         match item {
@@ -544,10 +684,17 @@ pub(super) fn draw_tray(
 
         if select { picked = Some(item.token()); }
     }
-    let owns = bp.focus.current == Some(item_id(index));
-    ui.ctx().data_mut(|d| d.insert_temp(cache_key, TrayCursor { scope, frame, index, item: Id::unique(&items[index]), owns }));
+    let owns = active && bp.focus.current == Some(ids[index]);
+    if first_pass {
+        if active {
+            ui.ctx().data_mut(|d| d.insert_temp(cache_key,
+                TrayCursor { scope, frame, listing, layout, index, item: ids[index], owns, tap }));
+        } else {
+            ui.ctx().data_mut(|d| { d.remove::<TrayCursor>(cache_key); });
+        }
+    }
 
-    (tray_h + 10.0 * s, picked)
+    (bottom - tray.top() + 10.0 * s, picked)
 }
 
 #[cfg(test)]
@@ -724,13 +871,63 @@ mod tests {
 
     #[test]
     fn pointer_after_controller_has_one_visual_owner_and_only_one_insert() {
-        let ids = [item_id(0), item_id(1), item_id(2)];
+        let scope = Id::unique("test-cursor-scope");
+        let ids = ["one", "two", "three"].map(|name| item_id(scope, &PickerItem::Emoticon { name: name.into() }));
         // Both previous pad focus and a later pointer target reported activation
         // while registering. Only the final, visible target gets either effect.
         let selected = ids.map(|id| chosen_cell(Some(ids[2]), id, id != ids[1], true));
         assert_eq!(selected, [(false, false), (false, false), (true, true)]);
         assert_eq!(chosen_cell(Some(ids[2]), ids[2], true, false), (true, false));
         assert_eq!(chosen_cell(None, ids[0], true, true), (false, false));
+    }
+
+    #[test]
+    fn w39_picker_reserves_real_height_and_stable_token_ids() {
+        let bounds = |w, h| Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+        for s in [1.0, 1.25, 1.42, 1.5] {
+            assert!(tray_layout(bounds(300.0, 155.0 * s), s).is_none());
+            let compact = tray_layout(bounds(300.0, 167.0 * s), s).unwrap();
+            assert_eq!(compact.max_rows, 1);
+            assert!(compact.cols >= 1 && compact.cols <= TRAY_COLS);
+            assert!(tray_layout(bounds(45.0 * s, 300.0), s).is_none());
+            let roomy = tray_layout(bounds(800.0 * s, 310.0 * s), s).unwrap();
+            assert_eq!((roomy.cols, roomy.max_rows), (6, 2));
+            assert_eq!(tray_next(6, 7, roomy.cols, Dir::Down), Some(0));
+            assert_eq!(tray_next(5, 7, roomy.cols, Dir::Down), Some(5));
+        }
+        let item = |name: &str| PickerItem::Emoticon { name: name.into() };
+        let a = Id::unique("account-a/visit-1");
+        let b = Id::unique("account-a/visit-2");
+        let before = [item("cat"), item("dog")].map(|i| item_id(a, &i));
+        let after = [item("bird"), item("cat"), item("dog")].map(|i| item_id(a, &i));
+        assert_eq!(before[1], after[2]);
+        assert_ne!(before[1], after[1]);
+        assert_ne!(before[1], item_id(b, &item("dog")));
+        assert_ne!(first_item_id(), before[0]);
+    }
+
+    #[test]
+    fn w39_popup_rejects_press_after_layout_or_target_changes() {
+        let a = Id::unique("old");
+        let b = Id::unique("new");
+        let r = Rect::from_min_size(pos2(30.0, 40.0), vec2(56.0, 78.0));
+        let moved = r.translate(vec2(0.0, 10.0));
+        let p = r.center();
+        assert!(moved.contains(p));
+        let change = |pressed| egui::Event::PointerButton {
+            pos: p, button: egui::PointerButton::Primary, pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let mut tap = VisibleTap::default();
+        for target in [vec![(a, moved)], vec![(b, r)], vec![]] {
+            assert_eq!(tap.events(&[(a, r)], &[change(true)], |p| p, true, Some(p)), None);
+            assert_eq!(tap.events(&target, &[change(false)], |p| p, false, Some(p)), None);
+        }
+        assert_eq!(tap.events(&[(a, r)], &[change(true)], |p| p, true, Some(p)), None);
+        assert_eq!(tap.events(&[(a, r)], &[change(false), egui::Event::PointerGone],
+            |p| p, false, None), Some(a));
+        assert!(!popup_fully_visible(r, r.shrink(1.0)));
+        assert!(popup_fully_visible(r, r));
     }
 
     #[test]
