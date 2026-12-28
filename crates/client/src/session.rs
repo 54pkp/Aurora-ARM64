@@ -4256,6 +4256,148 @@ fn notification_read_cannot_follow_an_old_inbox() {
 }
 
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RegionProbeTicket {
+    owner: SteamId,
+    epoch: u64,
+    request_id: u64,
+}
+
+impl RegionProbeTicket {
+    fn current(self, owner: SteamId, epoch: u64) -> bool {
+        self.owner != 0 && self.owner == owner
+            && self.epoch != 0 && self.epoch == epoch && self.request_id != 0
+    }
+
+    fn receipt(self, regions: Vec<model::DownloadRegion>) -> crate::RegionProbeReceipt {
+        crate::RegionProbeReceipt {
+            owner: self.owner, epoch: self.epoch, request_id: self.request_id, regions,
+        }
+    }
+}
+
+/// Admission and publication both belong to the serialized login actor. A
+/// detached worker may finish after a new request or epoch, but may never
+/// turn its payload into a receipt for that new request.
+#[derive(Default)]
+struct RegionProbeGate {
+    latest: Option<RegionProbeTicket>,
+    pending: bool,
+}
+
+impl RegionProbeGate {
+    fn admit(&mut self, ticket: RegionProbeTicket, owner: SteamId, epoch: u64) -> bool {
+        // A signed-in offline account is eligible too: the region probe does
+        // not require an authenticated CM transport. No online-link predicate.
+        if !ticket.current(owner, epoch) || self.latest.is_some_and(|latest| {
+            latest.owner == owner && latest.epoch == epoch
+                && latest.request_id >= ticket.request_id
+        }) {
+            return false;
+        }
+        self.latest = Some(ticket);
+        self.pending = true;
+        true
+    }
+
+    fn finish(&mut self, receipt: crate::RegionProbeReceipt, owner: SteamId, epoch: u64, sink: &Sink) -> bool {
+        let ticket = RegionProbeTicket {
+            owner: receipt.owner, epoch: receipt.epoch, request_id: receipt.request_id,
+        };
+        if !ticket.current(owner, epoch) || self.latest != Some(ticket) || !self.pending {
+            return false;
+        }
+        // Consume before publication: duplicate or superseded completions cannot
+        // become a new result. The UI additionally checks its still-live view ticket.
+        self.pending = false;
+        sink(Event::Regions(receipt));
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ui_w25_region_probe_rejects_mismatched_and_superseded_tickets_without_publishing() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink: Sink = std::sync::Arc::new(move |event| { tx.send(event).unwrap(); });
+    let mut gate = RegionProbeGate::default();
+    let old = RegionProbeTicket { owner: 41, epoch: 9, request_id: 1 };
+    let latest = RegionProbeTicket { request_id: 2, ..old };
+    assert!(!gate.admit(RegionProbeTicket { owner: 0, ..old }, 41, 9));
+    assert!(!gate.admit(RegionProbeTicket { owner: 42, ..old }, 41, 9));
+    assert!(!gate.admit(RegionProbeTicket { epoch: 0, ..old }, 41, 9));
+    assert!(!gate.admit(RegionProbeTicket { epoch: 8, ..old }, 41, 9));
+    assert!(!gate.admit(RegionProbeTicket { request_id: 0, ..old }, 41, 9));
+    assert!(gate.admit(old, 41, 9));
+    assert!(!gate.admit(old, 41, 9));
+    assert!(gate.admit(latest, 41, 9));
+    assert!(!gate.admit(old, 41, 9));
+    assert!(!gate.finish(old.receipt(Vec::new()), 41, 9, &sink));
+    assert!(!gate.finish(latest.receipt(Vec::new()), 42, 9, &sink));
+    assert!(!gate.finish(latest.receipt(Vec::new()), 41, 10, &sink));
+    assert!(rx.try_recv().is_err());
+
+    let region = model::DownloadRegion {
+        cell_id: 7, name: "synthetic".into(), speed_kbps: Some(42), ..Default::default()
+    };
+    assert!(gate.finish(latest.receipt(vec![region]), 41, 9, &sink));
+    let Event::Regions(receipt) = rx.try_recv().expect("exact current result") else { panic!("wrong event") };
+    assert_eq!((receipt.owner, receipt.epoch, receipt.request_id), (41, 9, 2));
+    assert_eq!(receipt.regions.len(), 1);
+    assert_eq!(receipt.regions[0].cell_id, 7);
+    assert_eq!(receipt.regions[0].speed_kbps, Some(42));
+    assert!(!gate.finish(latest.receipt(Vec::new()), 41, 9, &sink));
+    assert!(!gate.admit(latest, 41, 9));
+    assert!(rx.try_recv().is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn ui_w25_region_probe_offline_owner_keeps_capability_but_relogin_retires_old_worker() {
+    // The actor uses the same admission and return gate in its signed-in
+    // offline loop. An absent CM connection does not invalidate this local
+    // account/epoch or fabricate a result. No actual network/Steam calls.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink: Sink = std::sync::Arc::new(move |event| { tx.send(event).unwrap(); });
+    let mut gate = RegionProbeGate::default();
+    let offline = RegionProbeTicket { owner: 41, epoch: 12, request_id: 20 };
+    let mut state = crate::State::default();
+    // Mirror the event sequence used by Online::start_offline.
+    state.apply(&Event::Link(Link::Offline));
+    state.apply(&Event::LoggedIn { steam_id: 41, account: "synthetic".into() });
+    state.apply(&Event::LaunchEpoch { owner: 41, epoch: 12 });
+    assert!(!state.online());
+    assert_eq!((state.steam_id, state.launch_epoch), (41, 12));
+    assert!(gate.admit(offline, state.steam_id, state.launch_epoch));
+    assert!(gate.finish(offline.receipt(Vec::new()), state.steam_id, state.launch_epoch, &sink));
+    assert!(matches!(rx.try_recv(), Ok(Event::Regions(crate::RegionProbeReceipt {
+        owner: 41, epoch: 12, request_id: 20, ..
+    }))));
+    let retired = RegionProbeTicket { request_id: 21, ..offline };
+    assert!(gate.admit(retired, 41, 12));
+    // Reconnect or same-owner relogin installs a new launch epoch.
+    assert!(!gate.finish(retired.receipt(Vec::new()), 41, 13, &sink));
+    let fresh = RegionProbeTicket { epoch: 13, request_id: 1, ..offline };
+    assert!(gate.admit(fresh, 41, 13));
+    assert!(!gate.finish(retired.receipt(Vec::new()), 41, 13, &sink));
+    assert!(!gate.admit(retired, 41, 13));
+    assert!(rx.try_recv().is_err());
+    // Even empty genuine results retain their original ticket.
+    assert!(gate.finish(fresh.receipt(Vec::new()), 41, 13, &sink));
+    assert!(matches!(rx.try_recv(), Ok(Event::Regions(crate::RegionProbeReceipt {
+        owner: 41, epoch: 13, request_id: 1, ..
+    }))));
+    let switched = RegionProbeTicket { owner: 42, epoch: 14, request_id: 1 };
+    assert!(gate.admit(switched, 42, 14));
+    assert!(!gate.finish(fresh.receipt(Vec::new()), 42, 14, &sink));
+    assert!(rx.try_recv().is_err());
+    assert!(gate.finish(switched.receipt(Vec::new()), 42, 14, &sink));
+    assert!(matches!(rx.try_recv(), Ok(Event::Regions(crate::RegionProbeReceipt {
+        owner: 42, epoch: 14, request_id: 1, ..
+    }))));
+    assert!(rx.try_recv().is_err());
+}
+
 type SaleAssetSnapshot = std::sync::Arc<std::sync::OnceLock<HashMap<u64, (String, Option<f64>, u64)>>>;
 
 /// Data the online loop keeps between messages.
@@ -6713,6 +6855,8 @@ async fn online(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let qa_login = qa_verify::begin_login(me);
     let (cloud_tx, mut cloud_rx) = mpsc::unbounded_channel();
+    let (region_probe_tx, mut region_probe_rx) = mpsc::unbounded_channel::<crate::RegionProbeReceipt>();
+    let mut region_probes = RegionProbeGate::default();
     let (manual_app_tx,mut manual_app_rx)=mpsc::unbounded_channel::<ManualAppReceipt>();
     let (free_tool_tx,mut free_tool_rx)=mpsc::unbounded_channel::<FreeToolEvent>();
     let mut achievement_reads = achievement_reads::Reads::default();
@@ -7386,6 +7530,9 @@ async fn online(
         let mut cloud_review = None;
         tokio::select! {
             result = st.inbox.next() => st.inbox.finish(result, st.me, st.launch_epoch, sink),
+            Some(receipt) = region_probe_rx.recv() => {
+                region_probes.finish(receipt, st.me, st.launch_epoch, sink);
+            }
             result = st.cart.next() => st.cart.finish(result, sink),
             () = st.inventory_writes.next() => st.inventory_writes.ready(st.me, sink),
             result = st.review_scope.next() => st.review_scope.finish(result, sink),
@@ -8088,10 +8235,15 @@ async fn online(
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     let _ = ticket;
                 }
-                Some(Command::ProbeRegions) => {
-                    let (sink, root) = (sink.clone(), st.steam_root.clone());
+                Some(Command::ProbeRegions { owner, epoch, request_id }) => {
+                    let ticket = RegionProbeTicket { owner, epoch, request_id };
+                    if !region_probes.admit(ticket, st.me, st.launch_epoch) { continue; }
+                    let (tx, root) = (region_probe_tx.clone(), st.steam_root.clone());
                     tokio::spawn(async move {
-                        sink(Event::Regions(crate::regions::probe(root).await));
+                        let regions = crate::regions::probe(root).await;
+                        // If the session ended, its receiver is gone. Never send
+                        // directly through a stale UI sink or synthesize success.
+                        let _ = tx.send(ticket.receipt(regions));
                     });
                 }
                 Some(Command::DownloadRegion { cell_id, host }) => {

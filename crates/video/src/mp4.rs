@@ -5,7 +5,7 @@
 /// Maximum video width or height (pixels) accepted from untrusted MP4 headers.
 pub(crate) const MAX_DIM: u32 = 4096;
 /// Maximum sample count accepted in MP4 sample tables (`stsz`/`stts`/`ctts`/`trun`, etc.).
-const MAX_SAMPLES: usize = 500_000;
+pub(crate) const MAX_SAMPLES: usize = 500_000;
 /// Cap on initial `Vec::with_capacity` preallocations from untrusted box counts.
 const MAX_PREALLOC: usize = 16_384;
 
@@ -48,6 +48,18 @@ pub struct Sample {
 }
 
 impl Track {
+    /// Internal non-fragmented track for an already authorized local byte image.
+    /// Fragment defaults stay private; neither network nor ISO-BMFF parsing uses this.
+    pub(crate) fn local_index(id: u32, timescale: u32, codec: Codec, width: u32, height: u32) -> Option<Self> {
+        if id == 0 || timescale == 0 { return None; }
+        match &codec {
+            Codec::H264 { .. } if (1..=MAX_DIM).contains(&width) && (1..=MAX_DIM).contains(&height) => {}
+            Codec::Aac { .. } if width == 0 && height == 0 => {}
+            _ => return None,
+        }
+        Some(Self { id, timescale, codec, width, height, delay: 0, duration: 0, samples: Vec::new(),
+            default_duration: 0, default_size: 0, default_flags: 0 })
+    }
     pub fn is_video(&self) -> bool {
         matches!(self.codec, Codec::H264 { .. })
     }
@@ -271,7 +283,7 @@ fn parse_stsd(stsd: &[u8]) -> Option<(Codec, u32, u32)> {
     }
 }
 
-fn parse_avcc(d: &[u8]) -> Option<Codec> {
+pub(crate) fn parse_avcc(d: &[u8]) -> Option<Codec> {
     let mut r = R::new(d);
     r.skip(4)?;
     let nal_len = (r.u8()? & 3) as usize + 1;
