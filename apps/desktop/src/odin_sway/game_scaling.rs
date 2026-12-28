@@ -23,6 +23,7 @@ mod protocol {
     wayland_scanner::generate_client_code!("../../packaging/odin3/experiments/aurora-game-scaling-v1.xml");
 }
 use protocol::aurora_game_scaling_v1::{AuroraGameScalingV1 as Scale, Event, Request as WireRequest};
+use client::{ManagedResolutionLimit, ManagedResolutionObserver};
 
 const ROOT_TTL: Duration = Duration::from_millis(200);
 const REQUEST_TTL: Duration = Duration::from_millis(500);
@@ -92,7 +93,7 @@ pub(crate) struct Receipt {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Status {
-    NoManagedForeground, ProviderUnavailable, Checking, Ready(Ticket),
+    NoManagedForeground, ProviderUnavailable, Checking, ResolutionPending, Ready(Ticket),
     Pending { ticket: Ticket, mode: Mode }, Applied(Receipt),
 }
 
@@ -191,13 +192,37 @@ impl Target {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Command { ticket:Ticket, mode:Mode, deadline:Instant }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LimitCommand { ticket: Ticket, limit: ManagedResolutionLimit, deadline: Instant }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LimitResult { ticket: Ticket, status: u32, width: u32, height: u32, commit: u32 }
+
+// The refresh is a new logical source from the same server object/output.
+// The receipt's dimensions describe the actual transformed committed buffer.
+fn valid_limit_result(request: LimitCommand, original: Target, refresh: Option<Target>,
+    result: LimitResult, last_commit: u32, now: Instant) -> bool
+{
+    if request.ticket != result.ticket || now >= request.deadline { return false; }
+    match result.status {
+        0 => result.commit > last_commit && result.width > 0 && result.height > 0
+            && result.width <= request.limit.width && result.height <= request.limit.height
+            && refresh.is_some_and(|t| t.valid() && t.epoch == original.epoch
+                && t.output == original.output && t.destination == original.destination),
+        1 => result.width == 0 && result.height == 0 && result.commit == 0 && refresh.is_none(),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct Gate {
     target: Option<Target>,
     root: Option<NativeForegroundProof>,
     pending: Option<Command>,
+    limit_pending: Option<LimitCommand>,
     applied: Option<Receipt>,
     seq: u32,
+    last_commit: u32,
 }
 
 impl Gate {
@@ -229,13 +254,41 @@ impl Gate {
         (root.scope == scope
             && root.connection_generation == generation
             && root.matches_target(target)
-            && self.pending.is_none_or(|p| now < p.deadline))
+            && self.pending.is_none_or(|p| now < p.deadline)
+            && self.limit_pending.is_none_or(|p| now < p.deadline))
         .then_some(root)
+    }
+
+    fn begin_limit(&mut self, generation: u64, limit: ManagedResolutionLimit, now: Instant)
+        -> Result<LimitCommand, Blocked>
+    {
+        let target = self.target.ok_or(Blocked::NoCurrentProof)?;
+        if self.pending.is_some() || self.limit_pending.is_some() || self.seq != 0 {
+            return Err(Blocked::Busy);
+        }
+        self.seq = self.seq.checked_add(1).ok_or(Blocked::TransportFailed)?;
+        let ticket = Ticket { connection_generation: generation, output_generation: target.output,
+            resource_generation: target.epoch, seq: self.seq };
+        let command = LimitCommand { ticket, limit, deadline: now.checked_add(REQUEST_TTL).ok_or(Blocked::TransportFailed)? };
+        self.limit_pending = Some(command);
+        Ok(command)
+    }
+
+    fn confirm_limit(&mut self, result: LimitResult, refresh: Option<Target>, now: Instant) -> bool {
+        let (Some(request), Some(target)) = (self.limit_pending, self.target) else { return false; };
+        if !valid_limit_result(request, target, refresh, result, self.last_commit, now) { return false; }
+        self.limit_pending = None;
+        if result.status == 0 {
+            self.target = refresh;
+            self.applied = None;
+            self.last_commit = result.commit;
+        }
+        true
     }
 
     fn begin(&mut self, generation:u64, mode:Mode, now:Instant) -> Result<Command, Blocked> {
         let target = self.target.ok_or(Blocked::NoCurrentProof)?;
-        if self.pending.is_some() { return Err(Blocked::Busy); }
+        if self.pending.is_some() || self.limit_pending.is_some() { return Err(Blocked::Busy); }
         self.seq = self.seq.checked_add(1).ok_or(Blocked::TransportFailed)?;
         let ticket = Ticket { connection_generation:generation, output_generation:target.output,
             resource_generation:target.epoch, seq:self.seq };
@@ -247,8 +300,9 @@ impl Gate {
     fn confirm(&mut self, receipt:Receipt, now:Instant) -> bool {
         let Some(request) = self.pending.filter(|p| p.ticket == receipt.ticket) else { return false; };
         let Some(target) = self.target else { return false; };
-        if !valid_receipt(request, target, self.applied.map_or(0, |a| a.commit), receipt, now) { return false; }
+        if !valid_receipt(request, target, self.last_commit, receipt, now) { return false; }
         self.pending = None;
+        self.last_commit = receipt.commit;
         self.applied = Some(receipt);
         true
     }
@@ -262,11 +316,12 @@ fn valid_receipt(request:Command, target:Target, last_commit:u32, receipt:Receip
 
 struct Shared {
     live:AtomicBool, last_root:Mutex<Instant>, gate:Mutex<Gate>,
+    resolution: Mutex<Option<ManagedResolutionObserver>>,
 }
 
 impl Shared {
     fn new(now:Instant) -> Self {
-        Self { live:AtomicBool::new(true), last_root:Mutex::new(now), gate:Mutex::default() }
+        Self { live:AtomicBool::new(true), last_root:Mutex::new(now), gate:Mutex::default(), resolution: Mutex::new(None) }
     }
 
     fn available(&self) -> bool {
@@ -280,7 +335,32 @@ impl Shared {
         if let Ok(mut at) = self.last_root.try_lock() { *at = now.max(*at); }
     }
 
-    fn retire(&self) { self.live.store(false, Release); }
+    fn begin_resolution(&self, observer: ManagedResolutionObserver, t: Ticket) -> bool {
+        let Ok(mut slot) = self.resolution.lock() else { return false; };
+        if !self.available() || slot.is_some() || !observer.begin(t.resource_generation, t.output_generation, t.seq) {
+            return false;
+        }
+        *slot = Some(observer);
+        true
+    }
+
+    fn publish_resolution(&self, result: LimitResult) -> bool {
+        let Ok(slot) = self.resolution.lock() else { return false; };
+        self.available() && slot.as_ref().is_some_and(|w| w.result(result.ticket.resource_generation,
+            result.ticket.output_generation, result.ticket.seq, result.status,
+            result.width, result.height, result.commit))
+    }
+
+    fn touch_resolution(&self) -> bool {
+        let Ok(slot) = self.resolution.lock() else { return false; };
+        self.available() && slot.as_ref().is_none_or(|w| w.touch())
+    }
+
+    fn retire(&self) {
+        self.live.store(false, Release);
+        // Release only this observer's serial; an old worker cannot retire its successor.
+        if let Ok(mut slot) = self.resolution.lock() { drop(slot.take()); }
+    }
 }
 
 struct Worker { shared:Arc<Shared>, send:mpsc::SyncSender<Command> }
@@ -342,6 +422,7 @@ impl Controller {
         let Ok(gate) = w.shared.gate.try_lock() else { return Status::Checking; };
         if !w.shared.available() { return Status::ProviderUnavailable; }
         let Some(target) = gate.target else { return Status::Checking; };
+        if gate.limit_pending.is_some() { return Status::ResolutionPending; }
         if let Some(p) = gate.pending {
             return if Instant::now() < p.deadline { Status::Pending { ticket:p.ticket, mode:p.mode } }
                 else { Status::ProviderUnavailable };
@@ -387,6 +468,7 @@ impl Controller {
         if self.scope != Some(scope) { return Err(Blocked::NotCurrent); }
         let w = self.worker.as_ref().filter(|w| w.shared.available()).ok_or(Blocked::NoCurrentProof)?;
         let mut gate = w.shared.gate.try_lock().map_err(|_| Blocked::Busy)?;
+        if gate.limit_pending.is_some() { return Err(Blocked::Busy); }
         if gate.pending.is_none() {
             if let Some(a) = gate.applied.filter(|a| a.mode == mode) {
                 return if w.shared.available() { Ok(Submission::AlreadyApplied(a)) }
@@ -407,6 +489,8 @@ struct Wire {
     shared:Arc<Shared>, scope:Scope, pid:u32, birth:u64, instance:String, generation:u64,
     registry_done:bool, global:Option<u32>, proxy:Option<Scale>,
     observing:bool, target:Option<Target>, pending:Option<Command>,
+    limit_checked: bool, limit_pending: Option<LimitCommand>, resize_ready: Option<Target>,
+    limit_result: Option<(LimitResult, Option<Target>)>,
     last_commit:u32, applied:Option<Receipt>,
 }
 
@@ -421,7 +505,7 @@ impl Dispatch<wl_registry::WlRegistry,()> for Wire {
             wl_registry::Event::Global { name, interface, version } if interface=="aurora_game_scaling_v1" => {
                 if version < 1 || s.global.is_some() { s.shared.retire(); return; }
                 s.global = Some(name);
-                s.proxy = Some(registry.bind(name,1,q,()));
+                s.proxy = Some(registry.bind(name,version.min(2),q,()));
             }
             wl_registry::Event::GlobalRemove { name } if s.global == Some(name) => s.shared.retire(),
             _ => {}
@@ -444,12 +528,21 @@ impl Dispatch<Scale,()> for Wire {
                 source_width, source_height, target_width, target_height } => {
                 let target = Target { epoch, output:output_generation,
                     source:(source_width,source_height), destination:(target_width,target_height) };
-                if !s.observing || s.target.is_some() || !target.valid() || app_id != s.scope.app
-                    || game_pid != s.pid || launch_instance != s.instance {
+                if !target.valid() || app_id != s.scope.app || game_pid != s.pid || launch_instance != s.instance {
                     s.shared.retire(); return;
                 }
-                s.observing = false;
-                s.target = Some(target);
+                if s.observing && s.target.is_none() {
+                    s.observing = false;
+                    s.target = Some(target);
+                } else if s.limit_pending.is_some() && s.resize_ready.is_none()
+                    && s.target.is_some_and(|old| old.epoch == target.epoch && old.output == target.output
+                        && old.destination == target.destination)
+                {
+                    // A successful v2 configure reports its refreshed source before its receipt.
+                    s.resize_ready = Some(target);
+                } else {
+                    s.shared.retire(); return;
+                }
             }
             Event::Result { epoch, output_generation, seq, mode, status, src_x, src_y, src_width, src_height,
                 dst_x, dst_y, dst_width, dst_height, commit } => {
@@ -469,6 +562,23 @@ impl Dispatch<Scale,()> for Wire {
                 s.last_commit = commit;
                 s.applied = Some(r);
             }
+            Event::LimitResult { epoch, output_generation, seq, status, width, height, commit } => {
+                let ticket = Ticket { connection_generation: s.generation, output_generation,
+                    resource_generation: epoch, seq };
+                let Some(request) = s.limit_pending.filter(|q| q.ticket == ticket) else { return; };
+                let Some(target) = s.target else { s.shared.retire(); return; };
+                let result = LimitResult { ticket, status, width, height, commit };
+                let refresh = s.resize_ready.take();
+                if !valid_limit_result(request, target, refresh, result, s.last_commit, Instant::now()) {
+                    s.shared.retire(); return;
+                }
+                s.limit_pending = None;
+                if status == 0 {
+                    s.target = refresh;
+                    s.last_commit = commit;
+                }
+                s.limit_result = Some((result, refresh));
+            }
             // This object never accepts a new scope. No global rollback, and
             // no regrant/repaint from old events after revoke/error.
             Event::Revoked { .. } | Event::Unavailable { .. } => s.shared.retire(),
@@ -482,35 +592,66 @@ impl Wire {
         // Call after dispatching the whole batch. In particular an Applied
         // followed by a revoke in the same batch must never reach the host.
         let now = Instant::now();
-        if !self.shared.available() || self.pending.is_some_and(|p| now >= p.deadline) {
+        if !self.shared.available() || self.pending.is_some_and(|p| now >= p.deadline)
+            || self.limit_pending.is_some_and(|p| now >= p.deadline) {
             return Err(invalid());
         }
         if let Some(target) = self.target {
-            let mut gate = self.shared.gate.lock().map_err(|_| invalid())?;
-            if !self.shared.available() { return Err(invalid()); }
-            if gate.target.is_none() {
-                let root = NativeForegroundProof::new(
-                    self.scope,
-                    self.generation,
-                    target,
-                    self.pid,
-                    self.birth,
-                )
-                .ok_or_else(invalid)?;
-                if !gate.seal_ready(root, target) {
-                    return Err(invalid());
+            if !self.limit_checked {
+                self.limit_checked = true;
+                let proxy = self.proxy.as_ref().ok_or_else(invalid)?;
+                // v1 still scales normally. v2 may negotiate a finite cap only
+                // after the same real spawned process/scope is authenticated.
+                let expected = (proxy.version() >= 2).then(|| client::managed_resolution_request(
+                    self.scope.owner, self.scope.login, self.scope.app, self.scope.launch)).flatten();
+                let observer = if let Some(limit) = expected {
+                    let watch = client::begin_managed_resolution_observation(
+                        self.scope.owner, self.scope.login, self.scope.app, self.scope.launch,
+                        self.pid, self.birth).ok_or_else(invalid)?;
+                    if watch.limit() != limit { return Err(invalid()); }
+                    Some(watch)
+                } else { None };
+                let request = {
+                    let mut gate = self.shared.gate.lock().map_err(|_| invalid())?;
+                    if !self.shared.available() { return Err(invalid()); }
+                    let root = NativeForegroundProof::new(self.scope, self.generation, target, self.pid, self.birth)
+                        .ok_or_else(invalid)?;
+                    if !gate.seal_ready(root, target) { return Err(invalid()); }
+                    observer.as_ref().map(|w| gate.begin_limit(self.generation, w.limit(), now))
+                        .transpose().map_err(|_| invalid())?
+                };
+                if let (Some(observer), Some(q)) = (observer, request) {
+                    if !self.shared.begin_resolution(observer, q.ticket) { return Err(invalid()); }
+                    proxy.send_request(WireRequest::SetLimit {
+                        epoch: q.ticket.resource_generation, output_generation: q.ticket.output_generation,
+                        seq: q.ticket.seq, width: q.limit.width, height: q.limit.height,
+                        allow_internal: u32::from(q.limit.allow_internal),
+                    }).map_err(|_| invalid())?;
+                    self.limit_pending = Some(q);
                 }
             }
+            if let Some((result, refresh)) = self.limit_result.take() {
+                {
+                    let mut gate = self.shared.gate.lock().map_err(|_| invalid())?;
+                    if !self.shared.available() || !gate.confirm_limit(result, refresh, now) {
+                        return Err(invalid());
+                    }
+                }
+                if !self.shared.publish_resolution(result) { return Err(invalid()); }
+            }
             if let Some(r) = self.applied.take() {
-                if !gate.confirm(r, now) { return Err(invalid()); }
+                let mut gate = self.shared.gate.lock().map_err(|_| invalid())?;
+                if !self.shared.available() || !gate.confirm(r, now) { return Err(invalid()); }
             }
         }
+        if !self.shared.touch_resolution() { return Err(invalid()); }
         Ok(())
     }
 
     fn submit(&mut self, q:Command) -> io::Result<()> {
         let t = self.target.ok_or_else(invalid)?;
-        if !self.shared.available() || self.pending.is_some() || Instant::now() >= q.deadline ||
+        if !self.shared.available() || self.pending.is_some() || self.limit_pending.is_some()
+            || !self.limit_checked || Instant::now() >= q.deadline ||
             q.ticket.connection_generation != self.generation || q.ticket.output_generation != t.output ||
             q.ticket.resource_generation != t.epoch || q.ticket.seq == 0 {
             return Err(invalid());
@@ -562,7 +703,9 @@ fn run(scope:Scope, generation:u64, shared:&Arc<Shared>, commands:mpsc::Receiver
     let _registry = conn.display().get_registry(&q,());
     conn.display().sync(&q,());
     let mut wire = Wire { shared:shared.clone(), scope, pid, birth:candidate.scene.started, instance, generation, registry_done:false,
-        global:None, proxy:None, observing:false, target:None, pending:None, last_commit:0, applied:None };
+        global:None, proxy:None, observing:false, target:None, pending:None,
+        limit_checked:false, limit_pending:None, resize_ready:None, limit_result:None,
+        last_commit:0, applied:None };
     let setup = Instant::now() + SETUP_TTL;
     while !wire.registry_done {
         if Instant::now() >= setup { return Err(invalid()); }
@@ -724,6 +867,41 @@ mod tests {
         assert!(!gate.confirm(Receipt { commit:10, ..good },now));
         assert!(!gate.confirm(receipt(q,9),now));
         assert!(!gate.confirm(good,newer.deadline));
+    }
+
+    #[test]
+    fn w23_v2_limit_gates_scale_and_requires_same_ticket_refreshed_target() {
+        let now = Instant::now();
+        let mut gate = Gate::default();
+        assert!(gate.ready(target()));
+        let cap = ManagedResolutionLimit { width: 480, height: 360, allow_internal: false };
+        let q = gate.begin_limit(5, cap, now).unwrap();
+        assert_eq!(q.ticket.seq, 1);
+        assert_eq!(gate.begin(5, Mode::Fit, now), Err(Blocked::Busy));
+        let next = Target { source: (480,360), ..target() };
+        let r = LimitResult { ticket: q.ticket, status: 0, width: 480, height: 360, commit: 12 };
+        assert!(!gate.confirm_limit(r, None, now));
+        assert!(!gate.confirm_limit(LimitResult { width: 481, ..r }, Some(next), now));
+        assert!(!gate.confirm_limit(r, Some(Target { output: 9, ..next }), now));
+        assert!(!gate.confirm_limit(r, Some(next), q.deadline));
+        assert!(gate.confirm_limit(r, Some(next), now));
+        assert_eq!(gate.target, Some(next));
+        assert!(gate.begin_limit(5, cap, now).is_err());
+        let scale = gate.begin(5, Mode::Fit, now).unwrap();
+        assert_eq!(scale.ticket.seq, 2);
+        let ok = Receipt { source: Rect { x:0,y:0,width:480,height:360 },
+            destination: Rect { x:160,y:0,width:960,height:720 }, ..receipt(scale,13) };
+        assert!(!gate.confirm(Receipt { commit:12, ..ok }, now));
+        assert!(gate.confirm(ok, now));
+
+        let mut refused = Gate::default();
+        assert!(refused.ready(target()));
+        let q = refused.begin_limit(8, cap, now).unwrap();
+        let no = LimitResult { ticket:q.ticket, status:1, width:0, height:0, commit:0 };
+        assert!(!refused.confirm_limit(LimitResult { width: 1, ..no }, None, now));
+        assert!(refused.confirm_limit(no, None, now));
+        assert_eq!(refused.target, Some(target()));
+        assert_eq!(refused.begin(8, Mode::Fit, now).unwrap().ticket.seq, 2);
     }
 
     #[test]
