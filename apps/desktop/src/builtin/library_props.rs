@@ -317,47 +317,10 @@ fn custom_art_kind_id(kind: &str) -> Option<u8> {
     }
 }
 
-const CUSTOM_ART_REVALIDATE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-
-static CUSTOM_ART_CACHE: std::sync::LazyLock<
-    Mutex<std::collections::HashMap<(AppId, u8), (Option<String>, std::time::Instant)>>,
-> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
-
-fn invalidate_custom_art(app: AppId, kind: &str) {
-    if let Some(k) = custom_art_kind_id(kind) {
-        crate::local_art::revoke(app, kind);
-        if let Ok(mut map) = CUSTOM_ART_CACHE.lock() {
-            map.remove(&(app, k));
-        }
-    }
-}
-
-fn probe_custom_art(app: AppId, kind: &str) -> Option<String> {
-    // Aurora MIT rc8 527a93d8: register only the app-owned slot, never raw URLs.
-    let root = client::store::config_dir().join("custom-art");
-    ["png", "jpg", "jpeg", "webp"].iter()
-        .find_map(|ext| crate::local_art::uri(&root, app, kind, ext))
-}
-
-/// Custom art the user picked for a game (capsule, hero, logo).
-/// Cached in memory per `(AppId, kind)` with a short revalidation TTL and
-/// invalidated immediately on Change/Reset to eliminate per-frame `stat()` calls
-/// while still picking up edits made from another Aurora instance.
+/// Published custom art only. Cold or expired probes enqueue through the local
+/// source worker; even the path lookup and metadata checks stay off the frame.
 pub fn custom_art(app: AppId, kind: &str) -> Option<String> {
-    let k = custom_art_kind_id(kind)?;
-    if app == 0 { return None; }
-    if let Ok(map) = CUSTOM_ART_CACHE.lock() {
-        if let Some((cached, at)) = map.get(&(app, k))
-            && at.elapsed() < CUSTOM_ART_REVALIDATE_TTL
-        {
-            return cached.clone();
-        }
-    }
-    let found = probe_custom_art(app, kind);
-    if let Ok(mut map) = CUSTOM_ART_CACHE.lock() {
-        map.insert((app, k), (found.clone(), std::time::Instant::now()));
-    }
-    found
+    crate::local_art::lookup(app, kind)
 }
 
 pub fn capsule(app: AppId) -> String {
@@ -380,11 +343,8 @@ pub(crate) fn choose_custom_art(ctx: &egui::Context, app: AppId, kind: &'static 
     else {
         return;
     };
-    let ctx = ctx.clone();
-    std::thread::spawn(move || {
-        if install_custom_art(&src, app, kind).is_ok() {
-            refresh_custom_art(&ctx, app, kind);
-        }
+    crate::local_art::change(ctx, app, kind, move || {
+        let _ = install_custom_art(&src, app, kind);
     });
 }
 
@@ -392,17 +352,7 @@ pub(crate) fn clear_custom_art(ctx: &egui::Context, app: AppId, kind: &'static s
     if app == 0 || custom_art_kind_id(kind).is_none() {
         return;
     }
-    let ctx = ctx.clone();
-    std::thread::spawn(move || {
-        reset_custom_art(app, kind);
-        refresh_custom_art(&ctx, app, kind);
-    });
-}
-
-fn refresh_custom_art(ctx: &egui::Context, app: AppId, kind: &str) {
-    invalidate_custom_art(app, kind);
-    ctx.forget_all_images();
-    ctx.request_repaint();
+    crate::local_art::change(ctx, app, kind, move || reset_custom_art(app, kind));
 }
 
 /// A sync report measures usage before any uploads in that sync.

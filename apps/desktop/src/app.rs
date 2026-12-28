@@ -1703,6 +1703,7 @@ mod voice_root_ptt {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(super) struct Scope {
         pub(super) call: model::voice::VoiceCallScope,
+        pub(super) capture_revision: u64,
         pub(super) binding: Binding,
     }
 
@@ -1870,7 +1871,7 @@ mod voice_root_ptt {
             Scope { call: model::voice::VoiceCallScope {
                 session: model::voice::VoiceSessionScope { account: owner, epoch: 1 },
                 generation: 1, target: model::voice::CallTarget::Friend(42),
-            }, binding: Binding::from_name(name).unwrap() }
+            }, capture_revision: 1, binding: Binding::from_name(name).unwrap() }
         }
 
         fn key(key: Key, physical_key: Option<Key>, pressed: bool, repeat: bool) -> Event {
@@ -1888,6 +1889,34 @@ mod voice_root_ptt {
             let mut out = Vec::new();
             ptt.before_navigation(&mut raw, Some(binding), scope, |e, _| { out.push(e); true });
             (raw.events, out)
+        }
+
+        #[test]
+        fn w28_root_regrant_requires_fresh_release_press_and_same_scope_holds() {
+            let first = scope("V",7);
+            let mut ptt = RootPtt::default();
+            let down = key(Key::V,Some(Key::V),true,false);
+            let up = key(Key::V,Some(Key::V),false,false);
+            // Before an explicit grant a held root press passes through. The
+            // fresh authority scope must not claim that old physical hold.
+            let (_, out) = frame(&mut ptt,None,first.binding,true,vec![down.clone()]);
+            assert!(out.is_empty());
+            let (_, out) = frame(&mut ptt,Some(first),first.binding,true,vec![down.clone()]);
+            assert_eq!(out,vec![Change::Reset]);
+            let (_, out) = frame(&mut ptt,Some(first),first.binding,true,vec![up.clone(),down.clone()]);
+            assert_eq!(out,vec![Change::Key("V",true)]);
+            // Actual fault recovery leaves the authority scope identical, so
+            // the hold is not reset; no extra down is published.
+            let (_, out) = frame(&mut ptt,Some(first),first.binding,true,vec![down.clone()]);
+            assert!(out.is_empty());
+            // Same call and binding, but revoked/regranted capture generation.
+            let new = Scope { capture_revision: first.capture_revision+1, ..first };
+            let (_, out) = frame(&mut ptt,Some(new),new.binding,true,vec![down.clone()]);
+            assert_eq!(out,vec![Change::Reset]);
+            let (_, out) = frame(&mut ptt,Some(new),new.binding,true,vec![up,down]);
+            assert_eq!(out,vec![Change::Key("V",true)]);
+            let (_, out) = frame(&mut ptt,None,new.binding,false,vec![]);
+            assert_eq!(out,vec![Change::Reset]);
         }
 
         #[test]
@@ -3376,9 +3405,7 @@ impl SteamApp {
             let resumed_play = window_start == crate::launch_popup::StartReceipt::TransportResumed;
             let voice_projection_before=crate::bigpicture::steam_ui::voice_projection(&self.state);
             #[cfg(target_os="linux")]
-            let voice_before=(self.state.voice_session_scope,self.state.voice_call_scope,
-                self.state.voice_settings.push_to_talk,self.state.voice_settings.push_to_talk_key.clone(),
-                self.state.voice.call.as_ref().map(|c|(c.phase,c.muted,c.mic_problem.is_some())));
+            let voice_before = crate::bigpicture::input::VoicePttFence::observe(&self.state);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let confirmed_render_start = match &e {
                 Event::GameStarted { app_id } => {
@@ -3436,13 +3463,7 @@ impl SteamApp {
                 self.client_lifecycle_session = self.client_lifecycle_session.saturating_add(1);
             }
             #[cfg(target_os = "linux")]
-            if voice_before != (
-                self.state.voice_session_scope,
-                self.state.voice_call_scope,
-                self.state.voice_settings.push_to_talk,
-                self.state.voice_settings.push_to_talk_key.clone(),
-                self.state.voice.call.as_ref().map(|c| (c.phase, c.muted, c.mic_problem.is_some())),
-            ) {
+            if voice_before.retires(&crate::bigpicture::input::VoicePttFence::observe(&self.state)) {
                 self.reset_voice_ptt();
                 crate::bigpicture::input::revoke_voice_input(ctx);
             }
@@ -6330,12 +6351,13 @@ impl SteamApp {
         {
             return None;
         }
-        let call = self.state.voice.call.as_ref()?;
-        let session = self.state.voice_session_scope.filter(|s| s.account == self.state.steam_id && s.epoch != 0)?;
-        let call_scope = self.state.voice_call_scope.filter(|s|
-            s.session == session && s.generation != 0 && s.target == call.target)?;
-        (call.phase == model::voice::CallPhase::InCall && !call.muted && call.mic_problem.is_none())
-            .then_some(voice_root_ptt::Scope { call: call_scope, binding })
+        let grant = crate::bigpicture::input::live_ptt_call(&self.state)?;
+        // Recheck the caller's observed binding rather than reusing a stale
+        // raw-key projection from a different preference/authorization.
+        if voice_root_ptt::Binding::from_name(&self.state.voice_settings.push_to_talk_key) != Some(binding) {
+            return None;
+        }
+        Some(voice_root_ptt::Scope { call: grant.call, capture_revision: grant.capture_revision, binding })
     }
 
     fn voice_root_context_open(&self, ctx: &egui::Context, attached: bool) -> bool {

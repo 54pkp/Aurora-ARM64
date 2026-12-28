@@ -420,6 +420,12 @@ struct CustomGame {
     /// Optional collection names configured in Aurora (preserved on idempotent re-import).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     collections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shortcut_entity: Option<String>,
+    #[serde(default)]
+    shortcut_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shortcut_compat: Option<String>,
 }
 
 impl CustomGame {
@@ -451,6 +457,182 @@ impl CustomGame {
         self.exe = strip_balanced_quotes(&self.exe);
         self.start_dir = strip_balanced_quotes(&self.start_dir);
         self.name = self.name.trim().to_owned();
+    }
+}
+
+/// Properties are Aurora metadata, not Steam VDF or plugin publisher data.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ShortcutPropertyValues {
+    pub(crate) name: String,
+    pub(crate) exe: String,
+    pub(crate) start_dir: String,
+    pub(crate) args: String,
+    pub(crate) pin: Option<String>,
+    // None is the publisher's default; Some(None) explicitly clears a cover.
+    pub(crate) cover: Option<Option<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShortcutPropertyDraft {
+    pub(crate) owner: SteamId,
+    pub(crate) key: egui::Id,
+    pub(crate) plugin: bool,
+    entity: String,
+    fingerprint: String,
+    revision: u64,
+    pub(crate) values: ShortcutPropertyValues,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShortcutPropertyRecord {
+    owner: SteamId,
+    plugin: bool,
+    revision: u64,
+    anchors: Vec<String>,
+    values: ShortcutPropertyValues,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShortcutPropertyBook {
+    records: BTreeMap<String, ShortcutPropertyRecord>,
+}
+
+fn shortcut_property_digest(value: &impl Serialize) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"aurora.shortcut.properties.v1\0");
+    digest.update(serde_json::to_vec(value).expect("serializable shortcut metadata"));
+    format!("{:x}", digest.finalize())
+}
+
+impl ShortcutPropertyBook {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    fn read(dir: &std::path::Path) -> std::io::Result<Self> {
+        use std::io::{self, Read};
+        let root = std::fs::symlink_metadata(dir)?;
+        if !dir.is_absolute() || !root.is_dir() || local::is_symlink_or_reparse(&root) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if root.uid() != unsafe { libc::geteuid() } || root.mode() & 0o077 != 0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        let path = dir.join("shortcut-properties-v1.json");
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err),
+        };
+        if !meta.is_file() || local::is_symlink_or_reparse(&meta) || meta.len() > Self::LIMIT {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        }
+        let file = options.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > Self::LIMIT {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        let mut bytes = Vec::new();
+        file.take(Self::LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > Self::LIMIT { return Err(io::ErrorKind::InvalidData.into()); }
+        serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+
+    /// Compare the actual file, replace atomically, and verify the exact readback
+    /// before publishing the new key or any success toast. Never rewrite a
+    /// corrupt/unrecognized file or an already changed revision.
+    fn commit(&self, dir: &std::path::Path, next: &Self) -> std::io::Result<()> {
+        use std::io::{self, Write};
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _guard = LOCK.lock().map_err(|_| io::ErrorKind::Other)?;
+        Self::read(dir)?;
+        let lock_path = dir.join("shortcut-properties-v1.lock");
+        if std::fs::symlink_metadata(&lock_path).is_ok_and(|meta|
+            !meta.is_file() || local::is_symlink_or_reparse(&meta)) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)] {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).mode(0o600);
+        }
+        let lock = options.open(lock_path)?;
+        let metadata = lock.metadata()?;
+        if !metadata.is_file() { return Err(io::ErrorKind::PermissionDenied.into()); }
+        #[cfg(unix)] {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.uid() != unsafe { libc::geteuid() } || metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        if lock.try_lock().is_err() { return Err(io::ErrorKind::WouldBlock.into()); }
+        if &Self::read(dir)? != self { return Err(io::ErrorKind::AlreadyExists.into()); }
+        let bytes = serde_json::to_vec(next).map_err(|_| io::ErrorKind::InvalidData)?;
+        if bytes.len() as u64 > Self::LIMIT { return Err(io::ErrorKind::InvalidData.into()); }
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        if &Self::read(dir)? != self { return Err(io::ErrorKind::AlreadyExists.into()); }
+        tmp.persist(dir.join("shortcut-properties-v1.json")).map_err(|err| err.error)?;
+        if &Self::read(dir)? != next { return Err(io::ErrorKind::InvalidData.into()); }
+        Ok(())
+    }
+}
+
+impl CustomGame {
+    fn property_values(&self) -> ShortcutPropertyValues {
+        ShortcutPropertyValues {
+            name: self.name.clone(), exe: self.exe.clone(), start_dir: self.start_dir.clone(),
+            args: self.args.clone(), pin: self.shortcut_compat.clone(), cover: Some(self.custom_cover.clone()),
+        }
+    }
+    fn property_fingerprint(&self) -> String {
+        shortcut_property_digest(&(self.owner_account_id, self.steam_app_id, &self.property_values(),
+            self.shortcut_revision, &self.shortcut_entity))
+    }
+    fn property_draft(&self, owner: SteamId) -> ShortcutPropertyDraft {
+        let fingerprint = self.property_fingerprint();
+        ShortcutPropertyDraft {
+            owner, key: self.key(), plugin: false,
+            entity: self.shortcut_entity.clone().unwrap_or_else(|| fingerprint.clone()),
+            fingerprint, revision: self.shortcut_revision, values: self.property_values(),
+        }
+    }
+    fn apply_properties(&mut self, entity: String, revision: u64, values: ShortcutPropertyValues) {
+        if self.name != values.name {
+            if client::STANDALONE_ARM && self.steam_app_id.is_some() {
+                self.prefix_owner = self.prefix_owner.or(self.visible_import_owner);
+            }
+            self.visible_import_owner = None;
+        }
+        self.name = values.name;
+        self.exe = values.exe;
+        self.start_dir = values.start_dir;
+        self.args = values.args;
+        self.shortcut_compat = values.pin;
+        self.custom_cover = values.cover.flatten();
+        self.shortcut_entity = Some(entity);
+        self.shortcut_revision = revision;
     }
 }
 
@@ -1361,6 +1543,7 @@ pub struct Library {
     soundtracks_only: bool,
     news_view: bool,
     custom: Vec<CustomGame>,
+    shortcut_property_book: ShortcutPropertyBook,
     plugin_shortcuts: PluginShortcutCache,
     running_shortcuts: Arc<Mutex<ShortcutLaunches>>,
     /// Index into `custom` when a non-Steam game is open.
@@ -2134,6 +2317,14 @@ impl Extension for Library {
             Ok(Some(prefs)) => prefs.restore(self),
             Ok(None) => {}
             Err(err) => tracing::warn!(kind = ?err.kind(), "Could not load private game wrapper choices"),
+        }
+        #[cfg(not(test))]
+        match ShortcutPropertyBook::read(&client::store::config_dir()) {
+            Ok(book) => {
+                self.shortcut_property_book = book;
+                self.restore_shortcut_properties();
+            }
+            Err(err) => tracing::warn!(kind = ?err.kind(), "Could not load shortcut properties"),
         }
         self.adding = None;
         self.editing_shortcut = None;
@@ -3960,6 +4151,9 @@ impl Library {
                 custom_cover: (!s.icon.trim().is_empty()).then_some(s.icon),
                 tags: Vec::new(),
                 collections: Vec::new(),
+                shortcut_entity: None,
+                shortcut_revision: 0,
+                shortcut_compat: None,
             });
         }
         self.custom.len() - before
@@ -4687,11 +4881,7 @@ impl Library {
     }
 
     fn plugin_shortcut_cover_url(&self, entry: &PluginShortcutEntry) -> Option<String> {
-        if let Some(override_path) = self
-            .plugin_shortcuts
-            .custom_covers
-            .get(&(entry.owner, entry.shortcut.app_id))
-        {
+        if let Some(override_path) = self.plugin_property_record(entry).and_then(|record| record.values.cover.as_ref()) {
             return local::shortcuts::resolve_cover_url(override_path.as_deref());
         }
         let from_icon = local::shortcuts::resolve_cover_url(
@@ -4705,25 +4895,14 @@ impl Library {
                 .filter(|_| self.plugin_shortcuts.vdf_owner == Some(entry.owner))?;
             local::shortcuts::resolve_grid_cover_url(root, entry.owner as u32, entry.shortcut.app_id)
         });
-        #[cfg(not(test))]
-        {
-            from_grid.or_else(|| props::custom_art(entry.shortcut.app_id, "capsule"))
-        }
-        #[cfg(test)]
-        {
-            from_grid
-        }
+        // No unscoped numeric app-ID custom-art fallback.
+        from_grid
     }
 
     fn effective_plugin_launch_options(&self, entry: &PluginShortcutEntry) -> String {
-        if !entry.shortcut.launch_options.is_empty() {
-            entry.shortcut.launch_options.clone()
-        } else {
-            self.games
-                .get(&entry.shortcut.app_id)
-                .map(|g| g.args.clone())
-                .unwrap_or_default()
-        }
+        // An empty publisher value is an empty value, not another account's
+        // store-game options. No numeric-ID preference is authoritative here.
+        entry.shortcut.launch_options.clone()
     }
 
     fn resolve_custom_shortcut_launch(&self, game: &CustomGame) -> ResolvedShortcutLaunch {
@@ -4734,7 +4913,7 @@ impl Library {
             launch_options: game.args.clone(),
             start_dir: game.start_dir.clone(),
             steam_app_id,
-            compat_tool: steam_app_id.and_then(client::app_proton),
+            compat_tool: game.shortcut_compat.clone(),
             is_plugin: false,
             source_plugin: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4750,12 +4929,155 @@ impl Library {
             launch_options: self.effective_plugin_launch_options(entry),
             start_dir: entry.shortcut.start_dir.clone(),
             steam_app_id: Some(app_id),
-            compat_tool: client::app_proton(app_id),
+            compat_tool: self.plugin_property_record(entry).and_then(|record| record.values.pin.clone()),
             is_plugin: true,
             source_plugin: entry.source_plugin().map(str::to_owned),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            plugin_wrappers: self.game_plugin_wrappers(app_id),
+            plugin_wrappers: PluginWrapperChoices::default(),
         }
+    }
+
+    fn plugin_property_identity(entry: &PluginShortcutEntry) -> (String, String) {
+        let source = match &entry.origin {
+            local::shortcuts::ShortcutOrigin::Plugin { source_plugin, desktop_entry } =>
+                (source_plugin.as_str(), desktop_entry.as_str()),
+            _ => ("", ""),
+        };
+        let entity = shortcut_property_digest(&("plugin", entry.owner, entry.shortcut.app_id, source));
+        let fingerprint = shortcut_property_digest(&(&entity, &entry.shortcut.name, &entry.shortcut.exe,
+            &entry.shortcut.start_dir, &entry.shortcut.launch_options, &entry.shortcut.icon));
+        (entity, fingerprint)
+    }
+
+    fn plugin_property_record(&self, entry: &PluginShortcutEntry) -> Option<&ShortcutPropertyRecord> {
+        let (entity, fingerprint) = Self::plugin_property_identity(entry);
+        self.shortcut_property_book.records.get(&entity).filter(|record|
+            record.plugin && record.owner == entry.owner && record.anchors.len() == 1 && record.anchors.first() == Some(&fingerprint))
+    }
+
+    fn restore_shortcut_properties(&mut self) {
+        for game in &mut self.custom {
+            let Some(owner) = game.owner_account_id.filter(|owner| *owner != 0) else { continue };
+            let draft = game.property_draft(owner);
+            let Some(record) = self.shortcut_property_book.records.get(&draft.entity) else { continue };
+            if record.plugin || record.owner != owner || record.revision <= draft.revision
+                || !record.anchors.contains(&draft.fingerprint) { continue; }
+            game.apply_properties(draft.entity, record.revision, record.values.clone());
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !game.plugin_wrappers.empty() {
+                self.wrappers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn shortcut_property_draft(&self, owner: SteamId, key: egui::Id) -> Option<ShortcutPropertyDraft> {
+        if owner == 0 || self.active_shortcut_owner() != Some(owner)
+            || self.running_shortcuts.lock().ok()?.entries.contains_key(&key) { return None; }
+        let mut rows = self.custom.iter().filter(|game| game.owner_account_id == Some(owner) && game.key() == key);
+        let local = rows.next();
+        if rows.next().is_some() { return None; }
+        let mut plugins = self.visible_plugin_shortcuts_for(Some(owner)).filter(|entry| entry.key() == key);
+        let plugin = plugins.next();
+        if plugins.next().is_some() || (local.is_some() && plugin.is_some()) { return None; }
+        if let Some(game) = local { return Some(game.property_draft(owner)); }
+        let entry = plugin?;
+        let (entity, fingerprint) = Self::plugin_property_identity(entry);
+        let record = self.plugin_property_record(entry);
+        Some(ShortcutPropertyDraft {
+            owner, key, plugin: true, entity, fingerprint,
+            revision: record.map_or(0, |record| record.revision),
+            values: ShortcutPropertyValues {
+                name: entry.display_name(), exe: entry.shortcut.exe.clone(),
+                start_dir: entry.shortcut.start_dir.clone(), args: entry.shortcut.launch_options.clone(),
+                pin: record.and_then(|record| record.values.pin.clone()),
+                cover: record.and_then(|record| record.values.cover.clone()),
+            },
+        })
+    }
+
+    /// Compare full owner/source/revision and old key. Publish only following
+    /// atomic storage and exact readback, so errors never re-anchor the UI.
+    pub(crate) fn commit_shortcut_properties(&mut self, expected: &ShortcutPropertyDraft,
+        values: ShortcutPropertyValues) -> Result<egui::Id, &'static str> {
+        self.commit_shortcut_properties_with(expected, values, |before, after| {
+            #[cfg(not(test))]
+            before.commit(&client::store::config_dir(), after).map_err(|_| "Could not save shortcut properties.")?;
+            #[cfg(test)]
+            let _ = (before, after);
+            Ok(())
+        })
+    }
+
+    fn commit_shortcut_properties_with(&mut self, expected: &ShortcutPropertyDraft,
+        mut values: ShortcutPropertyValues,
+        persist: impl FnOnce(&ShortcutPropertyBook, &ShortcutPropertyBook) -> Result<(), &'static str>,
+    ) -> Result<egui::Id, &'static str> {
+        if self.shortcut_property_draft(expected.owner, expected.key).as_ref() != Some(expected) {
+            return Err(t!("No matching games"));
+        }
+        if expected.plugin {
+            if values.name != expected.values.name || values.exe != expected.values.exe
+                || values.start_dir != expected.values.start_dir || values.args != expected.values.args {
+                return Err(t!("No matching games"));
+            }
+        } else {
+            let mut normalized = CustomGame { name: values.name, exe: values.exe, start_dir: values.start_dir,
+                args: values.args, ..Default::default() };
+            normalized.normalize();
+            values.name = normalized.name;
+            values.exe = normalized.exe;
+            values.start_dir = normalized.start_dir;
+            values.args = normalized.args;
+            if values.name.is_empty() || values.exe.trim().is_empty()
+                || client::LaunchArgs::validate_shortcut_properties(&values.exe, &values.start_dir, &values.args).is_err() {
+                return Err(t!("Choose a program and enter a name."));
+            }
+        }
+        if values.pin.as_ref().is_some_and(|pin| pin.is_empty() || pin.len() > 256
+            || pin.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'))) {
+            return Err(t!("No matching games"));
+        }
+        if values.cover != expected.values.cover {
+            if let Some(Some(raw)) = &values.cover {
+                values.cover = Some(local::shortcuts::validate_cover_path(raw)?.map(|p| p.to_string_lossy().into_owned()));
+            }
+        }
+        if values == expected.values { return Ok(expected.key); }
+        let revision = expected.revision.checked_add(1).ok_or(t!("No matching games"))?;
+        let mut next_book = self.shortcut_property_book.clone();
+        let mut anchors = if expected.plugin { Vec::new() } else {
+            next_book.records.get(&expected.entity).filter(|record| !record.plugin && record.owner == expected.owner)
+                .map(|record| record.anchors.clone()).unwrap_or_default()
+        };
+        if !anchors.contains(&expected.fingerprint) { anchors.push(expected.fingerprint.clone()); }
+        if anchors.len() > 128 { return Err(t!("No matching games")); }
+        let mut local_update = None;
+        let next_key = if expected.plugin { expected.key } else {
+            let index = self.custom.iter().position(|game| game.owner_account_id == Some(expected.owner)
+                && game.key() == expected.key).ok_or(t!("No matching games"))?;
+            let mut next = self.custom[index].clone();
+            next.apply_properties(expected.entity.clone(), revision, values.clone());
+            let key = next.key();
+            if self.custom.iter().enumerate().any(|(other, game)| other != index
+                && game.owner_account_id == Some(expected.owner) && game.key() == key) {
+                return Err(t!("Already imported"));
+            }
+            local_update = Some((index, next));
+            key
+        };
+        next_book.records.insert(expected.entity.clone(), ShortcutPropertyRecord {
+            owner: expected.owner, plugin: expected.plugin, revision, anchors, values,
+        });
+        persist(&self.shortcut_property_book, &next_book)?;
+        self.shortcut_property_book = next_book;
+        if let Some((index, next)) = local_update {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !next.plugin_wrappers.empty() {
+                self.wrappers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.custom[index] = next;
+        }
+        Ok(next_key)
     }
 
     pub(crate) fn resolve_shortcut_launch_by_key(&self, key: egui::Id) -> Option<ResolvedShortcutLaunch> {
@@ -4825,6 +5147,13 @@ impl Library {
                 .ok_or(t!("No matching games"))?;
             if self.running_shortcuts.lock().unwrap().entries.contains_key(&original) {
                 return Err(t!("Running"));
+            }
+            // Desktop edits must keep the established logical entity. A late
+            // older BP draft can no longer match this new revision.
+            if previous.shortcut_entity.is_some() {
+                game.shortcut_entity = previous.shortcut_entity.clone();
+                game.shortcut_revision = previous.shortcut_revision.checked_add(1).ok_or(t!("No matching games"))?;
+                game.shortcut_compat = previous.shortcut_compat.clone();
             }
             // A locally entered name has never been approved for plugin metadata.
             if previous.name != game.name {
@@ -4947,6 +5276,20 @@ impl Library {
     /// metadata; never mutates Steam's `shortcuts.vdf`.
     pub(crate) fn set_shortcut_cover(&mut self, key: egui::Id, raw_path: Option<&str>) -> Result<Option<String>, &'static str> {
         let owner = self.active_shortcut_owner();
+        if let Some(owner) = owner {
+            let expected = self.shortcut_property_draft(owner, key).ok_or(t!("No matching games"))?;
+            let mut values = expected.values.clone();
+            let next = match raw_path {
+                None => None,
+                Some(raw) => local::shortcuts::validate_cover_path(raw)?.map(|p| p.to_string_lossy().into_owned()),
+            };
+            values.cover = Some(next.clone());
+            self.commit_shortcut_properties(&expected, values)?;
+            return Ok(next);
+        }
+        if self.running_shortcuts.lock().unwrap().entries.contains_key(&key) {
+            return Err(t!("Running"));
+        }
         if let Some(index) = self.custom.iter().position(|g| {
             let owned = match owner {
                 Some(acct) => g.owner_account_id == Some(acct),
@@ -5076,16 +5419,11 @@ impl Library {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         crate::odin_session::game_focus_transition(false);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let child = resolved
-            .plugin_wrappers
-            .attach(client::LaunchArgs::user(&resolved.launch_options))
-            .start_non_steam_with_wrappers(&resolved.exe, resolved.steam_app_id, &resolved.start_dir)?;
+        let args = resolved.plugin_wrappers.attach(client::LaunchArgs::user(&resolved.launch_options));
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let child = client::spawn_non_steam(
-            &resolved.exe,
-            &resolved.launch_options,
-            resolved.steam_app_id,
-            &resolved.start_dir,
+        let args = client::LaunchArgs::user(&resolved.launch_options);
+        let child = args.start_scoped_non_steam(
+            &resolved.exe, resolved.steam_app_id, &resolved.start_dir, resolved.compat_tool.as_deref(),
         )?;
         let Some(child) = child else {
             return Ok(()); // Windows shell launches can have no process handle.
@@ -5240,6 +5578,19 @@ impl Library {
             if self.custom.get(i).is_some_and(|g| self.shortcut_belongs_to_active_account(g)) {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if !self.custom[i].plugin_wrappers.empty() { self.wrappers_dirty.store(true, std::sync::atomic::Ordering::Relaxed); }
+                if let Some(owner) = self.active_shortcut_owner() {
+                    let entity = self.custom[i].property_draft(owner).entity;
+                    if self.shortcut_property_book.records.contains_key(&entity) {
+                        let mut next = self.shortcut_property_book.clone();
+                        next.records.remove(&entity);
+                        #[cfg(not(test))]
+                        if self.shortcut_property_book.commit(&client::store::config_dir(), &next).is_err() {
+                            ctx.toast("Could not save shortcut properties.");
+                            return;
+                        }
+                        self.shortcut_property_book = next;
+                    }
+                }
                 self.custom.remove(i);
             }
             self.custom_selected = None;
@@ -9599,6 +9950,59 @@ mod themed_library_tests {
     }
 
     #[test]
+    fn w28_shortcut_properties_compare_revision_and_publish_only_after_commit() {
+        let mut library = Library::default();
+        library.account = Some(7);
+        let row = CustomGame { name: "Same title".into(), exe: "/synthetic/one.exe".into(),
+            args: "--old".into(), owner_account_id: Some(7), ..Default::default() };
+        let other = CustomGame { owner_account_id: Some(8), steam_app_id: Some(42), ..row.clone() };
+        library.custom.extend([row.clone(), other.clone()]);
+        let original = library.shortcut_property_draft(7, row.key()).unwrap();
+        let mut changed = original.values.clone();
+        changed.args.clear();
+        changed.pin = Some("fixture-tool".into());
+        assert!(library.commit_shortcut_properties_with(&original, changed.clone(), |_, _| Err("synthetic IO")).is_err());
+        assert_eq!(library.shortcut_property_draft(7, row.key()), Some(original.clone()));
+        assert_eq!(library.custom[1].property_values(), other.property_values());
+        let key = library.commit_shortcut_properties_with(&original, changed.clone(), |before, after| {
+            assert!(before.records.is_empty());
+            assert_eq!(after.records.len(), 1);
+            Ok(())
+        }).unwrap();
+        assert_ne!(key, row.key());
+        assert!(library.shortcut_property_draft(7, row.key()).is_none());
+        assert_eq!(library.shortcut_property_draft(7, key).unwrap().values, changed);
+        assert!(library.commit_shortcut_properties(&original, original.values.clone()).is_err());
+        library.account = Some(8);
+        assert!(library.shortcut_property_draft(7, key).is_none());
+        assert_eq!(library.resolve_shortcut_launch_by_key(other.key()).unwrap().launch_options, "--old");
+        assert_eq!(library.resolve_shortcut_launch_by_key(other.key()).unwrap().compat_tool, None);
+        // Simulate crash before deferred extension-state save: only a matching
+        // original entity and owner are recovered from the persisted book.
+        let mut recovered = Library::default();
+        recovered.custom.extend([row, other.clone()]);
+        recovered.shortcut_property_book = library.shortcut_property_book.clone();
+        recovered.restore_shortcut_properties();
+        assert_eq!(recovered.custom[0].key(), key);
+        assert_eq!(recovered.custom[1].property_values(), other.property_values());
+    }
+
+    #[test]
+    fn w28_property_book_compare_and_readback_uses_only_synthetic_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = ShortcutPropertyBook::read(dir.path()).unwrap();
+        let mut after = before.clone();
+        after.records.insert("synthetic".into(), ShortcutPropertyRecord {
+            owner: 7, plugin: false, revision: 1, anchors: vec!["synthetic".into()],
+            values: ShortcutPropertyValues { name: "fixture".into(), ..Default::default() },
+        });
+        before.commit(dir.path(), &after).unwrap();
+        assert_eq!(ShortcutPropertyBook::read(dir.path()).unwrap(), after);
+        assert!(before.commit(dir.path(), &before).is_err());
+        assert_eq!(ShortcutPropertyBook::read(dir.path()).unwrap(), after);
+    }
+
+    #[test]
     fn shortcut_edits_keep_profiles_and_filter_original_indices() {
         let mut library = Library::default();
         let first = CustomGame { name: "First".into(), exe: "/one".into(), ..Default::default() };
@@ -11789,10 +12193,7 @@ mod w93_a2_plugin_shortcut_tests {
         const LEPTON_APP_ID: u32 = 0x8200_1002;
         const FALLBACK_OPT_ID: u32 = 0x8200_1003;
 
-        // Clean any prior global compat pin for these synthetic appids.
-        client::set_app_proton(EMU_APP_ID, None);
-        client::set_app_proton(LEPTON_APP_ID, Some("lepton_armada".into()));
-        client::set_app_proton(FALLBACK_OPT_ID, Some("lepton_armada".into()));
+        // Numeric-ID global preferences are not shortcut authority.
 
         let mut library = Library::default();
         library.account = Some(OWNER);
@@ -11828,8 +12229,13 @@ mod w93_a2_plugin_shortcut_tests {
                 ),
             ],
         );
-        // Simulate SetAppLaunchOptions fallback when plugin shortcut had empty launch_options.
+        // A conflicting store-game value must not fill an empty plugin option.
         library.set_game_launch_options(FALLBACK_OPT_ID, "ENV_A=1 %command% --from-game-settings".into());
+        let key = library.resolve_shortcut_launch_by_app_id(LEPTON_APP_ID).unwrap().key;
+        let expected = library.shortcut_property_draft(OWNER, key).unwrap();
+        let mut values = expected.values.clone();
+        values.pin = Some("lepton_armada".into());
+        library.commit_shortcut_properties(&expected, values).unwrap();
 
         // 1. Verify %command% + compatTool ("lepton_armada") propagation into ResolvedShortcutLaunch.
         let emu = library.resolve_shortcut_launch_by_app_id(EMU_APP_ID).expect("emu shortcut resolved");
@@ -11851,8 +12257,8 @@ mod w93_a2_plugin_shortcut_tests {
         assert_eq!(lepton.compat_tool.as_deref(), Some("lepton_armada"));
 
         let fallback = library.resolve_shortcut_launch_by_app_id(FALLBACK_OPT_ID).expect("fallback shortcut resolved");
-        assert_eq!(fallback.launch_options, "ENV_A=1 %command% --from-game-settings");
-        assert_eq!(fallback.compat_tool.as_deref(), Some("lepton_armada"));
+        assert_eq!(fallback.launch_options, "");
+        assert_eq!(fallback.compat_tool, None);
 
         // 2. Verify RunGame entrypoint (`run_main_action`) routes plugin shortcuts through
         //    request_shortcut -> launch_shortcut -> spawn_non_steam (not Steam Command::Launch).
@@ -11889,8 +12295,7 @@ mod w93_a2_plugin_shortcut_tests {
         assert!(commands.try_recv().is_err());
 
         // Cleanup global compat pins.
-        client::set_app_proton(LEPTON_APP_ID, None);
-        client::set_app_proton(FALLBACK_OPT_ID, None);
+
     }
 
     #[test]
@@ -12275,7 +12680,7 @@ mod w95_a2_plugin_shortcut_hardening_tests {
         );
         assert_eq!(apk_v2.exe, "/synthetic-nonexistent/armada/com.example.agy_test/app-v2.apk");
         assert_eq!(apk_v2.launch_options, "LEPTON_RES=1440p %command% --android --v2");
-        assert_eq!(apk_v2.compat_tool.as_deref(), Some("lepton_armada"));
+        assert_eq!(apk_v2.compat_tool, None, "a changed publisher source needs fresh approval");
 
         // RunGame routes updated Android .apk shortcut through launch_shortcut (never Steam Command::Launch).
         {

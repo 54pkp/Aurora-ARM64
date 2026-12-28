@@ -1225,12 +1225,54 @@ pub(super) fn format_storage_detail(summary: local::ContentSummary, free_bytes: 
     format!("{installed} · {free_text}")
 }
 
-fn covering_mount<'a>(mounts: &'a str, path: &std::path::Path) -> Option<&'a str> {
-    let mut best = None;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MountCoverage<'a> {
+    Missing,
+    Unique(&'a str),
+    Ambiguous,
+    Unavailable,
+}
+
+impl<'a> MountCoverage<'a> {
+    fn unique(self) -> Option<&'a str> {
+        match self { Self::Unique(line) => Some(line), _ => None }
+    }
+}
+
+/// A readable table is not necessarily a trustworthy negative observation.
+/// Require the structure the kernel emits, a namespace root, and unique mount
+/// IDs; a malformed/truncated table cannot prove that a drive disappeared.
+fn mountinfo_record(line: &str) -> Option<(u64, (u32, u32), PathBuf)> {
+    let mut fields = line.split_ascii_whitespace();
+    let id = fields.next()?.parse::<u64>().ok()?;
+    let _parent = fields.next()?.parse::<u64>().ok()?;
+    let (major, minor) = fields.next()?.split_once(':')?;
+    let device = (major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?);
+    let root = fields.next()?;
+    let point = fields.next()?;
+    if id == 0 || !root.starts_with('/') || !point.starts_with('/') { return None; }
+    let _mount_options = fields.next()?;
+    fields.by_ref().find(|field| *field == "-")?;
+    let _filesystem = fields.next()?;
+    let _source = fields.next()?;
+    let _super_options = fields.next()?;
+    if fields.next().is_some() { return None; }
+    // Decode the kernel's four pathname escapes exactly once. Decode the
+    // escaped backslash last so a literal \040 remains literal.
+    let point = PathBuf::from(point.replace("\\040", " ").replace("\\011", "\t")
+        .replace("\\012", "\n").replace("\\134", "\\"));
+    Some((id, device, point))
+}
+
+fn covering_mount<'a>(mounts: Option<&'a str>, path: &std::path::Path) -> MountCoverage<'a> {
+    let Some(mounts) = mounts else { return MountCoverage::Unavailable; };
+    let mut best: Option<(usize, MountCoverage<'a>)> = None;
+    let mut seen = std::collections::HashSet::new();
+    let mut root_seen = false;
     for line in mounts.lines() {
-        let Some(point) = line.split_ascii_whitespace().nth(4) else { continue };
-        let point = PathBuf::from(point.replace("\\040", " ").replace("\\011", "\t")
-            .replace("\\012", "\n").replace("\\134", "\\"));
+        let Some((id, _, point)) = mountinfo_record(line) else { return MountCoverage::Unavailable; };
+        if !seen.insert(id) { return MountCoverage::Unavailable; }
+        root_seen |= point == std::path::Path::new("/");
         if !path.starts_with(&point) { continue; }
         let length = point.components().count();
         // Under /run/media the underlying system mount is not a substitute:
@@ -1239,13 +1281,61 @@ fn covering_mount<'a>(mounts: &'a str, path: &std::path::Path) -> Option<&'a str
             continue;
         }
         if best.is_none_or(|(size, _)| length > size) {
-            best = Some((length, line));
+            best = Some((length, MountCoverage::Unique(line)));
         } else if best.is_some_and(|(size, _)| length == size) {
-            // Overmounts at the same observable path are ambiguous.
-            best = Some((length, ""));
+            // Same-path overmounts at the deepest observable path are NOT
+            // absence. A strictly deeper unique mount can supersede them.
+            best = Some((length, MountCoverage::Ambiguous));
         }
     }
-    best.map(|(_, line)| line).filter(|line| !line.is_empty())
+    if !root_seen { return MountCoverage::Unavailable; }
+    best.map_or(MountCoverage::Missing, |(_, coverage)| coverage)
+}
+
+/// Eject authority is an exact mount point, not just a covering path. A
+/// merely covering ancestor (e.g. the system filesystem under /mnt) is
+/// never a replacement identity for the previously verified removable mount.
+fn eject_mount<'a>(mounts: Option<&'a str>, mount: &std::path::Path) -> MountCoverage<'a> {
+    match covering_mount(mounts, mount) {
+        MountCoverage::Unique(line) if mountinfo_record(line).is_some_and(|(_, _, point)| point != mount) =>
+            MountCoverage::Missing,
+        coverage => coverage,
+    }
+}
+
+fn require_eject_identity(mounts: Option<&str>, mount: &std::path::Path, identity: &str) -> std::io::Result<()> {
+    match eject_mount(mounts, mount) {
+        MountCoverage::Unique(line) if line == identity => Ok(()),
+        MountCoverage::Ambiguous => Err(std::io::Error::other("mount coverage ambiguous")),
+        MountCoverage::Unavailable => Err(std::io::Error::other("mount table unavailable")),
+        _ => Err(std::io::Error::other("mount changed")),
+    }
+}
+
+fn confirm_eject_absent(mounts: Option<&str>, mount: &std::path::Path, identity: &str) -> std::io::Result<()> {
+    let Some((prior_id, prior_device, point)) = mountinfo_record(identity) else {
+        return Err(std::io::Error::other("invalid original mount identity"));
+    };
+    if point != mount {
+        return Err(std::io::Error::other("invalid original mount point"));
+    }
+    match eject_mount(mounts, mount) {
+        MountCoverage::Missing => {
+            // Exact-path absence alone does not prove the reviewed device
+            // is no longer mounted. A moved mount, or a fresh mount of the
+            // same major:minor device elsewhere, stays unconfirmed.
+            let table = mounts.ok_or_else(|| std::io::Error::other("mount table unavailable"))?;
+            if table.lines().any(|line| mountinfo_record(line).is_some_and(|(id, device, _)|
+                id == prior_id || device == prior_device))
+            {
+                return Err(std::io::Error::other("original mount or device remains in namespace"));
+            }
+            Ok(())
+        }
+        MountCoverage::Unique(_) => Err(std::io::Error::other("target remains mounted or was replaced")),
+        MountCoverage::Ambiguous => Err(std::io::Error::other("mount coverage ambiguous")),
+        MountCoverage::Unavailable => Err(std::io::Error::other("mount table unavailable")),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1254,7 +1344,7 @@ fn storage_root_identity(path: &std::path::Path, mounts: &str) -> Option<(PathBu
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.is_dir() { return None; }
     let canonical = path.canonicalize().ok()?;
-    covering_mount(mounts, &canonical)?;
+    covering_mount(Some(mounts), &canonical).unique()?;
     Some((canonical, metadata.dev(), metadata.ino()))
 }
 
@@ -1323,7 +1413,7 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> mpsc:
                     detailed = Default::default();
                     total_bytes = 0;
                 } else if let Some((canonical, dev, inode)) = id
-                    && let Some(mount) = covering_mount(mounts, &canonical)
+                    && let Some(mount) = covering_mount(Some(mounts), &canonical).unique()
                 {
                     identities.insert(path.clone(), storage_details::MountInstance {
                         canonical, dev, inode, mount: mount.to_owned(),
@@ -1850,7 +1940,7 @@ fn poll_storage_jobs(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) {
             continue;
         }
         if name == EJECT_JOB {
-            reset_storage_probe(bp, ctx);
+            refresh_eject_probe(bp, ctx);
             if result.is_ok() {
                 f.actions.push(Action::ReloadLocal);
             }
@@ -1880,6 +1970,18 @@ fn start_picture_cache_clear(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context
     });
 }
 
+fn refresh_eject_probe(bp: &mut BigPicture, ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<(Instant, Option<Arc<str>>)>(Id::unique(STORAGE_MOUNTS)));
+    reset_storage_probe(bp, ctx);
+}
+
+fn eject_observation_failure(coverage: MountCoverage<'_>) -> String {
+    match coverage {
+        MountCoverage::Unavailable | MountCoverage::Ambiguous => t!("Unavailable").into(),
+        _ => t!("Storage changed").into(),
+    }
+}
+
 #[derive(Clone)]
 struct EjectReview {
     receipt: Instant,
@@ -1902,9 +2004,19 @@ fn append_eject_row(out: &mut Vec<Row>, receipt: Instant, entry: &StorageEntry, 
         key, icon: icons::DRIVES, label: format!("{} · {drive_label}", t!("Eject removable drive")),
         danger: true, checked: false,
         act: act(move |bp, f, ctx| {
-            if storage_job_active(ctx, EJECT_JOB) || !live_storage_receipt(bp, f, ctx, receipt, &root) { return; }
-            let Some(table) = read_storage_mounts() else { return };
-            let Some(identity) = covering_mount(&table, &mount) else { return };
+            if storage_job_active(ctx, EJECT_JOB) { return; }
+            let table = read_storage_mounts();
+            let coverage = eject_mount(table.as_deref(), &mount);
+            let MountCoverage::Unique(identity) = coverage else {
+                refresh_eject_probe(bp, ctx);
+                f.actions.push(Action::Toast(eject_observation_failure(coverage)));
+                return;
+            };
+            if !live_storage_receipt(bp, f, ctx, receipt, &root) {
+                refresh_eject_probe(bp, ctx);
+                f.actions.push(Action::Toast(t!("Storage changed").into()));
+                return;
+            }
             ctx.data_mut(|d| d.insert_temp(Id::unique(EJECT_TICKET), EjectReview {
                 receipt, root: root.clone(), mount: mount.clone(), identity: identity.to_owned(),
             }));
@@ -2010,13 +2122,23 @@ pub(super) fn show_eject_confirm_modal(
     if confirm_hit.activated {
         let ticket = ui.ctx().data(|d| d.get_temp::<EjectReview>(ticket_key));
         ui.ctx().data_mut(|d| d.remove::<EjectReview>(ticket_key));
-        let Some(ticket) = ticket.filter(|ticket| ticket.mount == modal.mount_point
-            && live_storage_receipt(bp, f, ui.ctx(), ticket.receipt, &ticket.root)
-            && read_storage_mounts().as_deref().and_then(|table| covering_mount(table, &ticket.mount))
-                .is_some_and(|identity| identity == ticket.identity)) else {
+        let Some(ticket) = ticket.filter(|ticket| ticket.mount == modal.mount_point) else {
+            refresh_eject_probe(bp, ui.ctx());
             f.actions.push(Action::Toast(t!("Storage changed").into()));
             return true;
         };
+        let table = read_storage_mounts();
+        let coverage = eject_mount(table.as_deref(), &ticket.mount);
+        if coverage != MountCoverage::Unique(ticket.identity.as_str()) {
+            refresh_eject_probe(bp, ui.ctx());
+            f.actions.push(Action::Toast(eject_observation_failure(coverage)));
+            return true;
+        }
+        if !live_storage_receipt(bp, f, ui.ctx(), ticket.receipt, &ticket.root) {
+            refresh_eject_probe(bp, ui.ctx());
+            f.actions.push(Action::Toast(t!("Storage changed").into()));
+            return true;
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let installed_games = &f.app.local.installations;
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -2061,26 +2183,29 @@ pub(super) fn show_eject_confirm_modal(
             is_symlink,
         ) {
             Ok(plan) => {
+                // /proc/mounts could have changed since the exact mountinfo
+                // review. Never let an ancestor returned by its planner
+                // stand in for the reviewed removable target.
+                if plan.mount_point != ticket.mount {
+                    refresh_eject_probe(bp, ui.ctx());
+                    f.actions.push(Action::Toast(t!("Storage changed").into()));
+                    return true;
+                }
                 #[cfg(target_os = "linux")]
                 {
                     let argv = plan.argv;
                     let mount = ticket.mount;
                     let identity = ticket.identity;
-                    reset_storage_probe(bp, ui.ctx());
+                    refresh_eject_probe(bp, ui.ctx());
                     start_storage_job(bp, f, ui.ctx(), EJECT_JOB, move || {
-                        let current = read_storage_mounts().ok_or_else(|| std::io::Error::other("mount table unavailable"))?;
-                        if covering_mount(&current, &mount) != Some(identity.as_str()) {
-                            return Err(std::io::Error::other("mount changed"));
-                        }
+                        let current = read_storage_mounts();
+                        require_eject_identity(current.as_deref(), &mount, &identity)?;
                         let (program, args) = argv.split_first().ok_or_else(|| std::io::Error::other("no eject command"))?;
                         if !std::process::Command::new(program).args(args).status()?.success() {
                             return Err(std::io::Error::other("eject failed"));
                         }
-                        let current = read_storage_mounts().ok_or_else(|| std::io::Error::other("mount table unavailable"))?;
-                        if covering_mount(&current, &mount).is_some() {
-                            return Err(std::io::Error::other("target remains mounted or was replaced"));
-                        }
-                        Ok(())
+                        let current = read_storage_mounts();
+                        confirm_eject_absent(current.as_deref(), &mount, &identity)
                     });
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -2492,19 +2617,113 @@ mod volume_snapshot_tests {
     }
 
     #[test]
+    fn w28_eject_same_path_overmount_never_means_absent_and_deeper_unique_wins() {
+        let root = "1 0 0:1 / / rw - ext4 /dev/root rw";
+        let first = "20 1 8:1 / /run/media/fixture/card rw - ext4 /dev/card rw";
+        let second = "21 1 8:2 / /run/media/fixture/card rw - ext4 /dev/replacement rw";
+        let deeper = "30 21 8:3 / /run/media/fixture/card/sub rw - ext4 /dev/sub rw";
+        let card = std::path::Path::new("/run/media/fixture/card");
+        let library = card.join("SteamLibrary");
+        let sub = card.join("sub").join("SteamLibrary");
+        for rows in [[first, second, deeper], [deeper, second, first]] {
+            let table = format!("{root}\n{}\n{}\n{}", rows[0], rows[1], rows[2]);
+            assert_eq!(covering_mount(Some(&table), &library), MountCoverage::Ambiguous);
+            assert_eq!(covering_mount(Some(&table), &sub), MountCoverage::Unique(deeper));
+            assert_eq!(eject_mount(Some(&table), card), MountCoverage::Ambiguous);
+            assert!(require_eject_identity(Some(&table), card, first).is_err());
+            assert!(confirm_eject_absent(Some(&table), card, first).is_err());
+        }
+        let nested_layer = "31 30 8:4 / /run/media/fixture/card/sub rw - ext4 /dev/sub2 rw";
+        let table = format!("{root}\n{first}\n{deeper}\n{nested_layer}");
+        assert_eq!(covering_mount(Some(&table), &sub), MountCoverage::Ambiguous);
+    }
+
+    #[test]
+    fn w28_eject_unavailable_or_incomplete_snapshot_cannot_prove_disappearance() {
+        let root = "1 0 0:1 / / rw - ext4 /dev/root rw";
+        let original = "20 1 8:1 / /run/media/fixture/card rw - ext4 /dev/card rw";
+        let card = std::path::Path::new("/run/media/fixture/card");
+        let malformed = format!("{root}\n20 1 8:1 / /run/media/fixture/card");
+        let no_root = "21 1 8:2 / /run/media/fixture/other rw - ext4 /dev/new rw";
+        let duplicated = format!("{root}\n{root}");
+        let fake_permission_error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let rejected: std::io::Result<&str> = Err(fake_permission_error);
+        for table in [rejected.ok(), Some(""), Some(malformed.as_str()), Some(no_root), Some(duplicated.as_str())] {
+            assert_eq!(covering_mount(table, card), MountCoverage::Unavailable);
+            assert!(require_eject_identity(table, card, original).is_err());
+            assert!(confirm_eject_absent(table, card, original).is_err());
+        }
+    }
+
+    #[test]
+    fn w28_eject_exact_original_disappearance_requires_identity_not_replacement_or_move() {
+        let root = "1 0 0:1 / / rw - ext4 /dev/root rw";
+        let original = "20 1 8:1 / /run/media/fixture/card rw - ext4 /dev/card rw";
+        let replacement = "21 1 8:1 / /run/media/fixture/card rw - ext4 /dev/card rw";
+        let moved = "20 1 8:1 / /run/media/fixture/other rw - ext4 /dev/card rw";
+        let card = std::path::Path::new("/run/media/fixture/card");
+        let initial = format!("{root}\n{original}");
+        assert!(require_eject_identity(Some(&initial), card, original).is_ok());
+        assert!(confirm_eject_absent(Some(&initial), card, original).is_err());
+        let replaced = format!("{root}\n{replacement}");
+        assert!(require_eject_identity(Some(&replaced), card, original).is_err());
+        assert!(confirm_eject_absent(Some(&replaced), card, original).is_err());
+        let moved_table = format!("{root}\n{moved}");
+        assert_eq!(eject_mount(Some(&moved_table), card), MountCoverage::Missing);
+        assert!(confirm_eject_absent(Some(&moved_table), card, original).is_err());
+        let remounted_elsewhere = format!("{root}\n31 1 8:1 / /run/media/fixture/elsewhere rw - ext4 /dev/card rw");
+        assert_eq!(eject_mount(Some(&remounted_elsewhere), card), MountCoverage::Missing);
+        assert!(confirm_eject_absent(Some(&remounted_elsewhere), card, original).is_err());
+        assert_eq!(covering_mount(Some(root), card), MountCoverage::Missing);
+        assert!(require_eject_identity(Some(root), card, original).is_err());
+        assert!(confirm_eject_absent(Some(root), card, original).is_ok());
+        assert!(confirm_eject_absent(Some(root), card, root).is_err());
+
+        // /mnt is also a removable candidate. Its system ancestor cannot
+        // stand in for the reviewed mount, nor may its metadata be used.
+        let external = std::path::Path::new("/mnt/card");
+        let mnt_mount = "25 1 8:1 / /mnt/card rw - ext4 /dev/card rw";
+        let nested = external.join("SteamLibrary");
+        assert_eq!(covering_mount(Some(root), &nested), MountCoverage::Unique(root));
+        assert_eq!(eject_mount(Some(root), external), MountCoverage::Missing);
+        assert!(require_eject_identity(Some(root), external, mnt_mount).is_err());
+        assert!(confirm_eject_absent(Some(root), external, mnt_mount).is_ok());
+        let run_media_parent = "4 1 0:5 / /run/media/fixture rw - tmpfs tmpfs rw";
+        let table = format!("{root}\n{run_media_parent}");
+        assert_eq!(covering_mount(Some(&table), card), MountCoverage::Missing);
+    }
+
+    #[test]
+    fn w28_eject_mountinfo_path_escapes_are_decoded_once_and_prefix_is_component_safe() {
+        let root = "1 0 0:1 / / rw - ext4 /dev/root rw";
+        let original = r"20 1 8:1 / /run/media/fixture/card\040space\011tab\012line\134040 rw shared:7 - ext4 /dev/card rw";
+        let card = PathBuf::from("/run/media/fixture/card space\ttab\nline\\040");
+        let table = format!("{root}\n{original}");
+        assert_eq!(mountinfo_record(original), Some((20, (8, 1), card.clone())));
+        assert_eq!(covering_mount(Some(&table), &card.join("SteamLibrary")), MountCoverage::Unique(original));
+        assert_eq!(eject_mount(Some(&table), &card), MountCoverage::Unique(original));
+        assert!(require_eject_identity(Some(&table), &card, original).is_ok());
+        let wrongly_decoded = PathBuf::from("/run/media/fixture/card space\ttab\nline ");
+        assert_eq!(covering_mount(Some(&table), &wrongly_decoded), MountCoverage::Missing);
+        let sibling = PathBuf::from("/run/media/fixture/card space\ttab\nline\\040extra");
+        assert_eq!(covering_mount(Some(&table), &sibling), MountCoverage::Missing);
+        assert!(confirm_eject_absent(Some(root), &card, original).is_ok());
+    }
+
+    #[test]
     fn w13_scan_ticket_rejects_unplug_remount_and_replaced_worker_before_accepting_retries() {
         let internal = PathBuf::from("/fixture/internal");
         let card = PathBuf::from("/run/media/fixture/card/SteamLibrary");
         let root = "1 0 0:1 / / rw - ext4 /dev/root rw";
         let removable = String::from(root) + "\n20 1 8:1 / /run/media/fixture/card rw - ext4 /dev/card rw";
         let remounted = String::from(root) + "\n21 1 8:1 / /run/media/fixture/card rw - ext4 /dev/card rw";
-        assert!(covering_mount(&removable, &card).unwrap().starts_with("20 "));
-        assert_eq!(covering_mount(root, &card), None, "leftover folder is not the removed drive");
-        assert!(covering_mount(&remounted, &card).unwrap().starts_with("21 "));
+        assert!(covering_mount(Some(&removable), &card).unique().unwrap().starts_with("20 "));
+        assert_eq!(covering_mount(Some(root), &card), MountCoverage::Missing, "leftover folder is not the removed drive");
+        assert!(covering_mount(Some(&remounted), &card).unique().unwrap().starts_with("21 "));
         let wrong_prefix = PathBuf::from("/run/media/fixture/card2/SteamLibrary");
-        assert_eq!(covering_mount(&removable, &wrong_prefix), None);
+        assert_eq!(covering_mount(Some(&removable), &wrong_prefix), MountCoverage::Missing);
         let layered = removable.clone() + "\n" + remounted.lines().last().unwrap();
-        assert_eq!(covering_mount(&layered, &card), None, "ambiguous overmount");
+        assert_eq!(covering_mount(Some(&layered), &card), MountCoverage::Ambiguous, "ambiguous overmount is not absence");
         let scope = ScanScope { visit: 11, owner: 7, inventory_rev: 1, libraries: vec![
             (internal, Default::default()), (card.clone(), Default::default()),
         ], mounts: Some(Arc::from(removable)) };
@@ -2538,7 +2757,8 @@ mod volume_snapshot_tests {
         assert!(stale_tx.send(Ok((vec![], Some(0), vec![], Default::default()))).is_err());
         assert!(fresh_tx.send(Ok((vec![entry(&card)], Some(7), vec![], Default::default()))).is_ok());
         let ProbePhase::Scanning(rx) = probe.phase else { panic!("retry mock worker"); };
-        let (entries, size, _) = rx.try_recv().unwrap().unwrap();
+        let (entries, size, _, identities) = rx.try_recv().unwrap().unwrap();
+        assert!(identities.is_empty());
         assert_eq!(entries[0].path, card);
         assert_eq!(size, Some(7));
     }

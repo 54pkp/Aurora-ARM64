@@ -386,6 +386,46 @@ fn channel_disabled_note(
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownloadPlayingPopupReason {
+    PolicyApplies, Quiet, SteamOff, PopupOff, WhilePlayingOff, ScanoutUnreachable,
+}
+
+fn download_playing_popup_reason(
+    policy: &notif_rules::NotificationPolicy, shared_quiet: bool, shared_steam: bool,
+    scanout_unreachable: bool,
+) -> DownloadPlayingPopupReason {
+    // Same policy precedence as PopupPolicy's independent download channel.
+    // A presentation route never upgrades saved permission or disables editing.
+    if shared_quiet || policy.effective_dnd(true) {
+        DownloadPlayingPopupReason::Quiet
+    } else if !shared_steam {
+        DownloadPlayingPopupReason::SteamOff
+    } else if policy.cell_value(EventCategory::DownloadComplete, Channel::Popup) != Some(true) {
+        DownloadPlayingPopupReason::PopupOff
+    } else if policy.cell_value(EventCategory::DownloadComplete, Channel::WhilePlaying) != Some(true) {
+        DownloadPlayingPopupReason::WhilePlayingOff
+    } else if scanout_unreachable {
+        DownloadPlayingPopupReason::ScanoutUnreachable
+    } else {
+        DownloadPlayingPopupReason::PolicyApplies
+    }
+}
+
+impl DownloadPlayingPopupReason {
+    fn note(self) -> String {
+        match self {
+            Self::PolicyApplies => t!("The pop-up and quiet-mode settings still apply.").into(),
+            Self::Quiet => format!("{}: {}", t!("Do Not Disturb"), t!("On")),
+            Self::SteamOff => format!("{}: {}", t!("Steam notifications"), t!("Off")),
+            Self::PopupOff => format!("{}: {}", t!("Download complete pop-ups"), t!("Off")),
+            Self::WhilePlayingOff => t!("The pop-up and quiet-mode settings still apply.").into(),
+            Self::ScanoutUnreachable => format!("{} / {}: {}", t!("Direct scanout"),
+                t!("In-game overlay"), t!("Notifications unavailable")),
+        }
+    }
+}
+
 // Every retained row is paired to a channel consumed by the live dispatcher.
 // Its ID and order do not depend on focus, DND, current event data or save outcome.
 fn local_notification_cell(
@@ -395,7 +435,7 @@ fn local_notification_cell(
     label: &'static str,
     category: EventCategory,
     channel: Channel,
-    note: &'static str,
+    note: &str,
 ) -> Row {
     let disabled = channel_disabled_note(policy, category, channel);
     // All callers are explicit provider-backed cells. Unsupported callers
@@ -408,7 +448,7 @@ fn local_notification_cell(
     };
     let observed = observation.cloned();
     toggle_enabled(
-        key, label, disabled.unwrap_or(note), on, disabled.is_none(),
+        key, label, disabled.map_or(note, |reason| reason), on, disabled.is_none(),
         act(move |bp, f, _| {
             // The intended target is the original rendered value, not a toggle
             // of an asynchronously replaced policy. Storage rechecks sound gates.
@@ -420,11 +460,12 @@ fn local_notification_cell(
 
 #[cfg(test)]
 fn local_notification_event_rows(policy: &notif_rules::NotificationPolicy) -> Vec<Row> {
-    local_notification_event_rows_observed(policy, None)
+    local_notification_event_rows_observed(policy, None, DownloadPlayingPopupReason::PolicyApplies)
 }
 
 fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPolicy,
-    observation: Option<&notif_rules::PolicyObservation>) -> Vec<Row> {
+    observation: Option<&notif_rules::PolicyObservation>,
+    download_playing_reason: DownloadPlayingPopupReason) -> Vec<Row> {
     let mut rows = Vec::new();
     rows.push(Row::Info {
         label: t!("Client notifications").into(),
@@ -448,7 +489,7 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
             t!("Play a sound for a completed download, even when its pop-up is off.")),
         local_notification_cell(policy, observation, "notif-downloads-ingame",
             t!("Download complete pop-ups while playing"), EventCategory::DownloadComplete, Channel::WhilePlaying,
-            t!("The pop-up and quiet-mode settings still apply.")),
+            &download_playing_reason.note()),
         local_notification_cell(policy, observation, "notif-screenshot",
             t!("Screenshot saved pop-ups"), EventCategory::ScreenshotSaved, Channel::Popup,
             t!("Show confirmation when a screenshot is saved.")),
@@ -477,7 +518,8 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
     rows
 }
 
-pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row> {
+pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags,
+    download_scanout_unreachable: bool) -> Vec<Row> {
     let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
     let path_changed = NOTIF_VIEW_PATH.with(|prior| {
         let changed = prior.borrow().as_ref() != Some(&path);
@@ -576,7 +618,9 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
             flag(|x| &mut x.toast_notifications),
         ),
     ];
-    rows.extend(local_notification_event_rows_observed(policy, observation.as_ref()));
+    let download_playing_reason = download_playing_popup_reason(policy, flags.do_not_disturb,
+        flags.toast_notifications, download_scanout_unreachable);
+    rows.extend(local_notification_event_rows_observed(policy, observation.as_ref(), download_playing_reason));
     rows.push(Row::Button {
         key: "notif-open-inbox".into(),
         icon: icons::BELL,
@@ -1022,6 +1066,51 @@ mod notif_persist_tests {
             .map(|(key, _, _)| key).collect::<Vec<_>>(), keys);
         assert!(policy.toggle_cell(EventCategory::DownloadComplete, Channel::Popup));
         assert!(read_sound(&local_notification_event_rows(&policy)).2);
+    }
+
+    #[test]
+    fn w28_download_playing_note_respects_policy_and_keeps_only_its_toggle_editable() {
+        use DownloadPlayingPopupReason::*;
+        let mut policy = notif_rules::NotificationPolicy::default();
+        let cells = |rows: &[Row]| rows.iter().filter_map(|row| match row {
+            Row::Toggle { key, note, on, enabled, .. } =>
+                Some((key.clone(), note.clone(), *on, *enabled)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(download_playing_popup_reason(&policy, false, true, false), PolicyApplies);
+        assert_eq!(download_playing_popup_reason(&policy, false, true, true), ScanoutUnreachable);
+        let before = cells(&local_notification_event_rows_observed(&policy, None, PolicyApplies));
+        for reason in [ScanoutUnreachable, Quiet, SteamOff, PopupOff] {
+            let affected = cells(&local_notification_event_rows_observed(&policy, None, reason));
+            assert_eq!(affected.len(), before.len());
+            let mut changed = 0;
+            for (old, new) in before.iter().zip(affected.iter()) {
+                assert_eq!((&old.0, old.2, old.3), (&new.0, new.2, new.3));
+                if old.0 == "notif-downloads-ingame" {
+                    assert_ne!(old.1, new.1);
+                    assert!(new.2 && new.3);
+                    changed += 1;
+                } else {
+                    assert_eq!(old.1, new.1);
+                }
+            }
+            assert_eq!(changed, 1);
+        }
+        assert_eq!(download_playing_popup_reason(&policy, true, false, true), Quiet);
+        assert_eq!(download_playing_popup_reason(&policy, false, false, true), SteamOff);
+        policy.do_not_disturb = true;
+        assert_eq!(download_playing_popup_reason(&policy, false, true, true), Quiet);
+        policy.do_not_disturb = false;
+        policy.auto_dnd_in_game = true;
+        assert_eq!(download_playing_popup_reason(&policy, false, true, true), Quiet);
+        policy.auto_dnd_in_game = false;
+        assert!(policy.toggle_cell(EventCategory::DownloadComplete, Channel::Popup));
+        assert_eq!(download_playing_popup_reason(&policy, false, true, true), PopupOff);
+        assert!(policy.toggle_cell(EventCategory::DownloadComplete, Channel::Popup));
+        assert!(policy.toggle_cell(EventCategory::DownloadComplete, Channel::WhilePlaying));
+        assert_eq!(download_playing_popup_reason(&policy, false, true, true), WhilePlayingOff);
+        assert!(policy.toggle_cell(EventCategory::DownloadComplete, Channel::WhilePlaying));
+        assert_eq!(download_playing_popup_reason(&policy, false, true, false), PolicyApplies);
     }
 
     #[test]

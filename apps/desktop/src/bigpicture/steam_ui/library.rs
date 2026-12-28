@@ -1395,13 +1395,96 @@ fn painted_options_card(model: &LibraryModel, focus: &Focus, clip: Rect) -> Opti
     rect.intersect(clip).is_positive().then(|| options_card(model, focus.current)).flatten()
 }
 
-// Per-paint handoff: the footer must not invent an app from an old grid, toolbar,
-// collection or offscreen card. An empty focus is a valid grid with no F9 slot.
-pub(super) fn gap6_footer_card(ui: &Ui, focus: Option<Id>) -> Option<Option<AppId>> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Gap6PaintedCard {
+    frame: u64,
+    focus: Id,
+    app: AppId,
+    rect: Rect,
+}
+
+impl Gap6PaintedCard {
+    fn current(self, frame: u64, model: &LibraryModel, focus: Option<Id>) -> Option<Self> {
+        (self.frame == frame && Some(self.focus) == focus
+            && options_card(model, focus) == Some(self.app)).then_some(self)
+    }
+
+    fn interaction_id(self) -> Id {
+        Id::new((self.focus, self.app, self.rect.min.x.to_bits(), self.rect.min.y.to_bits(),
+            self.rect.max.x.to_bits(), self.rect.max.y.to_bits()))
+    }
+}
+
+// A window/frame/tab observation, not a saved selection. Filter and Sort use
+// the existing X/Y routes, both of which require a live FilterScope.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Gap6LibraryFooter {
+    frame: u64,
+    tab: LibraryTab,
+    focus: Option<Id>,
+    scope: Id,
+    pub(super) filter_sort: bool,
+    card: Option<Gap6PaintedCard>,
+}
+
+impl Gap6LibraryFooter {
+    fn from_library(frame: u64, model: &LibraryModel, focus: Option<Id>, card: Option<Gap6PaintedCard>,
+        ready: bool) -> Option<Self>
+    {
+        if !ready || model.search_open || model.loading_library
+            || !ordinary_game_gallery(model.active_tab) || model.drilled_collection.is_some()
+        {
+            return None;
+        }
+        Some(Self { frame, tab: model.active_tab, focus,
+            scope: Id::new((model.active_tab, model.filter_scope, &model.search_query)),
+            filter_sort: model.filter_scope.is_some(),
+            card: card.and_then(|card| card.current(frame, model, focus)) })
+    }
+
+    pub(super) fn options(self) -> Option<AppId> {
+        self.card.map(|card| card.app)
+    }
+
+    pub(super) fn interaction_id(self, options: bool) -> Id {
+        if options {
+            self.scope.with(self.card.map(Gap6PaintedCard::interaction_id))
+        } else {
+            self.scope
+        }
+    }
+}
+
+fn gap6_library_paint_key(ui: &Ui) -> Id {
+    Id::unique(("w28-library-painted-card", ui.ctx().viewport_id()))
+}
+
+fn gap6_library_footer_key(ui: &Ui) -> Id {
+    Id::unique(("w195-gap6-grid", ui.ctx().viewport_id()))
+}
+
+fn publish_gap6_library_footer(ui: &Ui, keyboard: bool, footer: Option<Gap6LibraryFooter>) {
+    let key = gap6_library_footer_key(ui);
+    ui.data_mut(|d| match (keyboard, footer) {
+        (true, Some(footer)) => d.insert_temp(key, footer),
+        _ => d.remove::<Gap6LibraryFooter>(key),
+    });
+}
+
+pub(super) fn gap6_library_footer(ui: &Ui, tab: LibraryTab, focus: Option<Id>) -> Option<Gap6LibraryFooter> {
+    let key = gap6_library_footer_key(ui);
     let stamp = ui.ctx().cumulative_frame_nr();
-    ui.data(|d| d.get_temp::<(u64, Option<Id>, Option<AppId>)>(Id::unique("w195-gap6-grid")))
-        .filter(|(frame, owner, _)| *frame == stamp && *owner == focus)
-        .map(|(_, _, card)| card)
+    ui.data(|d| d.get_temp::<Gap6LibraryFooter>(key))
+        .filter(|grid| grid.frame == stamp && grid.tab == tab && grid.focus == focus)
+}
+
+fn gap6_keyboard_game_options(footer: Option<Gap6LibraryFooter>, admitted: bool,
+    initial_focus: Option<Id>, current_focus: Option<Id>) -> Option<LibraryAction>
+{
+    if !admitted || initial_focus != current_focus {
+        return None;
+    }
+    footer.and_then(Gap6LibraryFooter::options).map(LibraryAction::GameOptions)
 }
 
 
@@ -1566,6 +1649,13 @@ pub(crate) fn draw(
     top: f32,
     model: &LibraryModel,
 ) -> (f32, Option<LibraryAction>) {
+    let (paint_key, footer_key) = (gap6_library_paint_key(ui), gap6_library_footer_key(ui));
+    // egui can lay out the same frame more than once. Never reuse the result of
+    // an earlier pass when this pass does not draw a card at all.
+    ui.data_mut(|d| {
+        d.remove::<Gap6PaintedCard>(paint_key);
+        d.remove::<Gap6LibraryFooter>(footer_key);
+    });
     // Card order, GridAnchor and footer actions all consume the same immutable
     // projection. Aliases never cause a second sort during paint.
     // A disappearing host inventory withdraws the selection before painting.
@@ -1638,8 +1728,10 @@ pub(crate) fn draw(
         },
     });
     let options_available = !covered && !model.search_open && super::super::handoff::focused(ui.ctx());
-    let keyboard_options = options_available && super::super::input::take_footer_key(ui.ctx(), egui::Key::F9);
+    let keyboard_ready = options_available && ui.is_visible() && !chrome::footer_cover_owns_input(bp, ui.ctx());
+    let keyboard_options = keyboard_ready && super::super::input::take_footer_key(ui.ctx(), egui::Key::F9);
     let page_options = steam_layout && options_available && f.start;
+    let (before_grid, moving_before_grid) = (bp.focus.current, bp.focus.moved);
     if keyboard_options {
         bp.gap6_keyboard_edge();
     }
@@ -1694,26 +1786,24 @@ pub(crate) fn draw(
         super::super::shortcuts::open_create_program(bp, ui, f);
         return (height, None);
     }
-    if steam_layout && bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints) {
-        let key = Id::unique("w195-gap6-grid");
-        if !covered && !model.search_open && !model.loading_library
-            && model.active_tab == LibraryTab::AllGames && model.drilled_collection.is_none()
-            && super::super::handoff::focused(ui.ctx())
-        {
-            let owner = bp.focus.current;
-            let card = bp.focus.focused().filter(|(rect,_)| rect.intersect(ui.clip_rect()).is_positive())
-                .and_then(|_| options_card(model, owner));
-            let stamp = ui.ctx().cumulative_frame_nr();
-            ui.data_mut(|d| d.insert_temp(key,(stamp, owner, card)));
-        } else {
-            ui.data_mut(|d| d.remove::<(u64, Option<Id>, Option<AppId>)>(key));
-        }
-    }
-    // Focus::begin clears the current registrations; only this paint's visible
-    // cards (now registered by draw_inner) are valid targets for this F9 edge.
-    let options = if (page_options || keyboard_options) && !bp.focus.moved {
+    let footer = Gap6LibraryFooter::from_library(
+        ui.ctx().cumulative_frame_nr(), model, bp.focus.current,
+        ui.data(|d| d.get_temp::<Gap6PaintedCard>(paint_key)),
+        steam_layout && keyboard_ready && action.is_none(),
+    );
+    publish_gap6_library_footer(ui, bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints), footer);
+    // Physical Start and special Library views keep their existing handling.
+    // Ordinary keyboard F9 shares the exact projection used by the label
+    // and touch. Never reinterpret an edge after this paint changes focus.
+    let options = if page_options && !bp.focus.moved {
         painted_options_card(model, &bp.focus, ui.clip_rect()).map(LibraryAction::GameOptions)
-            .or_else(|| page_options.then_some(LibraryAction::LibraryOptions))
+            .or(Some(LibraryAction::LibraryOptions))
+    } else if keyboard_options && ordinary_game_gallery(model.active_tab) {
+        gap6_keyboard_game_options(footer,
+            !moving_before_grid && !bp.focus.moved && !ui.ctx().will_discard(),
+            before_grid, bp.focus.current)
+    } else if keyboard_options && !bp.focus.moved {
+        painted_options_card(model, &bp.focus, ui.clip_rect()).map(LibraryAction::GameOptions)
     } else { None };
     let mut action = options.or(action);
     if matches!(&action, Some(LibraryAction::ClearFilters)) && model.active_tab == LibraryTab::NonSteam {
@@ -2922,7 +3012,6 @@ fn draw_capsule_grid(
         }
     }
 
-    activation.finish(ui);
     // A simultaneous RT/LT keeps its navigation but did not authorize an OpenGame.
     if action.is_none() && let Some(target_id) = jump
         && bp.focus.exists(target_id)
@@ -2952,6 +3041,17 @@ fn draw_capsule_grid(
     // pointer takeover or a trigger page jump. Paint each card once, with the
     // final owner last. Keep the ordinary zoom fade on cards that lost focus.
     let paint_focus = bp.focus.current;
+    if ordinary_game_gallery(model.active_tab) && let Some(focus) = paint_focus
+        && let Some(app) = options_card(model, paint_focus)
+        && let Some(&rect) = activation.paint.current.complete.get(&focus.with(app))
+    {
+        // Only the live body clip, not the outer Library UI clip, knows about
+        // the sticky tab strip and actual scrolling card registration.
+        let key = gap6_library_paint_key(ui);
+        let frame = ui.ctx().cumulative_frame_nr();
+        ui.data_mut(|d| d.insert_temp(key, Gap6PaintedCard { frame, focus, app, rect }));
+    }
+    activation.finish(ui);
     let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
     for (idx, _, hit) in &mut visible_cells {
         hit.focused = paint_focus == Some(ids[*idx]);
@@ -7237,17 +7337,127 @@ mod tests {
         let other = Some(Id::unique("gap6-test-tab"));
         for step in 0..2 {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let tab = LibraryTab::Installed;
                 if step == 0 {
                     let frame = ui.ctx().cumulative_frame_nr();
-                    ui.data_mut(|d| d.insert_temp(Id::unique("w195-gap6-grid"),(frame, owner, Some(440_u32))));
-                    assert_eq!(gap6_footer_card(ui,owner),Some(Some(440)));
-                    assert_eq!(gap6_footer_card(ui,other),None);
+                    let key = gap6_library_footer_key(ui);
+                    let mut model = sample_model(tab);
+                    model.games[0].focus_id = owner.unwrap();
+                    let app = model.games[0].app_id;
+                    let card = Gap6PaintedCard { frame, focus: owner.unwrap(), app, rect: ui.clip_rect() };
+                    let footer = Gap6LibraryFooter::from_library(frame, &model, owner, Some(card), true).unwrap();
+                    ui.data_mut(|d| d.insert_temp(key, footer));
+                    assert_eq!(gap6_library_footer(ui, tab, owner).and_then(Gap6LibraryFooter::options),Some(app));
+                    assert_eq!(gap6_library_footer(ui, tab, other),None);
+                    assert_eq!(gap6_library_footer(ui, LibraryTab::Favorites, owner),None);
                 } else {
-                    assert_eq!(gap6_footer_card(ui,owner),None);
+                    assert_eq!(gap6_library_footer(ui, tab, owner),None);
                 }
             });
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn w28_library_keyboard_footer_ordinary_tabs_use_real_filter_scope_and_card() {
+        for tab in LibraryTab::ALL {
+            let mut model = sample_model(tab);
+            let frame = 3;
+            let focus = Some(model.games[0].focus_id);
+            let scoped = Gap6LibraryFooter::from_library(frame, &model, focus, None, true);
+            let expected = matches!(tab, LibraryTab::AllGames | LibraryTab::Installed
+                | LibraryTab::Favorites | LibraryTab::GreatOnDeck);
+            assert_eq!(scoped.is_some(), expected);
+            if let Some(footer) = scoped {
+                assert!(footer.filter_sort, "F3/F4 survive empty or unfocused visible results");
+                assert_eq!(footer.options(), None);
+                // A read-only guest surface cannot advertise scoped X/Y writes.
+                model.filter_scope = None;
+                let unscoped = Gap6LibraryFooter::from_library(frame, &model, focus, None, true).unwrap();
+                assert!(!unscoped.filter_sort);
+                assert_eq!(unscoped.options(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn w28_library_keyboard_footer_withdraws_offscreen_or_covered_capsule() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let model = sample_model(LibraryTab::GreatOnDeck);
+        let item = &model.games[0];
+        let theme = Theme::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        for (clip_y, focused, covered, expected) in [
+            (100.0, true, false, true),
+            (158.0, true, false, false), // focused first row partly clipped by pinned content
+            (400.0, true, false, false), // may be registered for navigation, fully offscreen
+            (100.0, false, false, false), // native window lost focus
+            (100.0, true, true, false), // Sort drawer owns this frame
+        ] {
+            bp.library_filter_drawer = covered.then(|| LibraryFilterDrawerState::sort_menu(1.0));
+            ctx.run_ui(egui::RawInput { focused, screen_rect: Some(view), ..Default::default() }, |ui| {
+                let clip = Rect::from_min_max(pos2(40.0, clip_y), pos2(1240.0, 660.0));
+                ui.set_clip_rect(clip);
+                bp.focus.current = Some(item.focus_id);
+                bp.focus.begin(ui, None, false);
+                let key = gap6_library_paint_key(ui);
+                ui.data_mut(|d| d.remove::<Gap6PaintedCard>(key));
+                let metrics = compute_library_grid_metrics(view, 1.0);
+                draw_capsule_grid(&mut bp, ui, 80.0, 140.0, 1120.0, clip,
+                    &base_draw_input(view, &theme), &metrics, &model, 1.0);
+                let card = ui.data(|d| d.get_temp::<Gap6PaintedCard>(key));
+                assert_eq!(card.map(|c| c.app), expected.then_some(item.app_id));
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w28_library_keyboard_footer_cannot_follow_stale_focus_or_rebound_app() {
+        let mut model = sample_model(LibraryTab::Favorites);
+        let frame = 31;
+        let focus = model.games[0].focus_id;
+        let before = Some(focus);
+        let other = Some(model.games[1].focus_id);
+        let app = model.games[0].app_id;
+        let card = Gap6PaintedCard { frame, focus, app,
+            rect: Rect::from_min_size(pos2(100.0, 120.0), vec2(160.0, 240.0)) };
+        let project = |m: &LibraryModel, f, c, allow| Gap6LibraryFooter::from_library(frame, m, f, c, allow);
+        let footer = project(&model, before, Some(card), true);
+        assert_eq!(gap6_keyboard_game_options(footer, true, before, before), Some(LibraryAction::GameOptions(app)));
+        assert_eq!(gap6_keyboard_game_options(footer, true, before, other), None);
+        assert_eq!(gap6_keyboard_game_options(footer, false, before, before), None);
+        assert_eq!(project(&model, before, Some(card), false), None);
+        let moved = Gap6PaintedCard { rect: card.rect.translate(vec2(0.0, 1.0)), ..card };
+        assert_ne!(footer.unwrap().interaction_id(true), project(&model, before, Some(moved), true).unwrap().interaction_id(true));
+        assert_eq!(project(&model, before, Some(Gap6PaintedCard { frame: frame - 1, ..card }), true)
+            .and_then(Gap6LibraryFooter::options), None);
+        model.search_query = "committed query".into();
+        model.games.remove(0); // old card was filtered out, although its logical focus is retained
+        assert_eq!(project(&model, before, Some(card), true).and_then(Gap6LibraryFooter::options), None);
+        model.games[0].focus_id = focus; // stable-looking identity is not authority for a changed app
+        assert_ne!(model.games[0].app_id, app);
+        assert_eq!(project(&model, before, Some(card), true).and_then(Gap6LibraryFooter::options), None);
+        model.search_open = true;
+        assert_eq!(project(&model, before, Some(card), true), None);
+    }
+
+    #[test]
+    fn w28_library_keyboard_footer_switch_to_controller_cannot_leave_keycaps() {
+        use super::super::super::ButtonHintMode;
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let model = sample_model(LibraryTab::Installed);
+        let focus = Some(model.games[0].focus_id);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let frame = ui.ctx().cumulative_frame_nr();
+            let footer = Gap6LibraryFooter::from_library(frame, &model, focus, None, true);
+            bp.gap6_keyboard_edge();
+            publish_gap6_library_footer(ui, bp.gap6_keyboard_hints(ButtonHintMode::Auto), footer);
+            assert_eq!(gap6_library_footer(ui, model.active_tab, focus), footer);
+            publish_gap6_library_footer(ui, bp.gap6_keyboard_hints(ButtonHintMode::Controller), footer);
+            assert_eq!(gap6_library_footer(ui, model.active_tab, focus), None);
+        }).textures_delta.clear();
     }
 
     #[test]

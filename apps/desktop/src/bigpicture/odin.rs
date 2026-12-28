@@ -1949,29 +1949,31 @@ impl Drawer {
             let instant_menus = super::paint::is_reduced_motion_ctx(ui.ctx()) || merged_rm;
             let was_open = bp.menu.is_some() || bp.quick_access.is_some();
             for (press, keyboard) in presses {
-                let opened = if bp.menu.is_none() && bp.quick_access.is_none() {
-                    let ts = drawer_open_timestamp(now, instant_menus);
-                    self.drawer_opened_at = Some(ts);
-                    ts
-                } else {
-                    self.drawer_opened_at.unwrap_or_else(|| {
-                        let ts = drawer_open_timestamp(now, instant_menus);
-                        self.drawer_opened_at = Some(ts);
-                        ts
-                    })
-                };
+                let before = native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some());
                 match press {
                     Press::Guide | Press::Start if bp.menu.is_none() => {
-                        play_drawer_cue_once(&mut open_cued, nav_sound::Cue::Confirm, policy, nav_sound::play_with_policy);
+                        let opened = drawer_open_timestamp(now, instant_menus);
                         bp.open_menu(opened);
+                        let after = native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some());
+                        if commit_drawer_open(&mut self.drawer_opened_at, before, after,
+                            NativeDrawerSide::Guide, opened)
+                        {
+                            play_drawer_cue_once(&mut open_cued, nav_sound::Cue::Confirm, policy, nav_sound::play_with_policy);
+                        }
                     }
                     Press::QuickAccess if bp.quick_access.is_none() => {
                         if prime_on_qam_frame(&mut self.levels_primed_on_open) {
                             // This is the root monitor swapped into the sheet above.
                             bp.system.prime_drawer_levels(ui.ctx());
                         }
-                        play_drawer_cue_once(&mut open_cued, nav_sound::Cue::Confirm, policy, nav_sound::play_with_policy);
+                        let opened = drawer_open_timestamp(now, instant_menus);
                         bp.open_quick_access(ui.ctx(), quick_access::Section::System, opened);
+                        let after = native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some());
+                        if commit_drawer_open(&mut self.drawer_opened_at, before, after,
+                            NativeDrawerSide::Qam, opened)
+                        {
+                            play_drawer_cue_once(&mut open_cued, nav_sound::Cue::Confirm, policy, nav_sound::play_with_policy);
+                        }
                     }
                     _ if bp.menu.is_some() => {
                         // Guide toggles this in-game layer. Never exit Big
@@ -2098,7 +2100,8 @@ impl Drawer {
                     paint_ingame_toasts_scoped(ui, screen, &notices, &app.prefs.theme,
                         app.prefs.hide_chat_previews, footer, corner, occupied, critical_rect, steam, merged_rm);
                 }
-            } else if was_open {
+            } else if was_open || self.drawer_opened_at.is_some() {
+                // Also retire a drawer opened and closed in the same input batch.
                 // Never sound a second Back on a later animation/layout pass.
                 self.drawer_opened_at = None;
                 nav_sound::clear_input_policy(ui.ctx());
@@ -2375,6 +2378,39 @@ fn format_overlay_panel_status_with_recording(
 fn direct_scanout_toast_suppressed() -> bool {
     crate::odin_session::is_drm_session()
         && std::env::var("AURORA_TOAST_ALLOW_COMPOSITION").as_deref() != Ok("1")
+}
+
+// The route is a read-only explanation, not evidence of presentation. Use
+// the very same dedicated-session policy as the real passive layer: a
+// connected Vulkan channel makes suppression inconclusive, not successful.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) struct DownloadPopupScanoutScope {
+    owner: model::SteamId,
+    login_epoch: u64,
+    app: model::AppId,
+    revision: u64,
+}
+
+fn download_popup_scanout_scope_for(
+    active: bool, playing: Playback, current: Option<DownloadPopupScanoutScope>,
+    ingame_connected: bool, dedicated: bool, suppressed: bool,
+) -> Option<DownloadPopupScanoutScope> {
+    current.filter(|game| active && dedicated && suppressed && !ingame_connected
+        && game.owner != 0 && game.login_epoch != 0 && game.app != 0 && game.revision != 0
+        && playing == Playback::Steam(game.app))
+}
+
+/// Recomputed on every settings render from the current sheet and live game.
+/// A stale sheet, absent game, uncertain identity, recovered channel or
+/// changed session cannot carry an old suppression reason forward.
+pub(in crate::bigpicture) fn download_popup_scanout_scope(
+    bp: &BigPicture, state: &client::State, active: bool, ingame_connected: bool,
+) -> Option<DownloadPopupScanoutScope> {
+    let current = state.playing.map(|app| DownloadPopupScanoutScope {
+        owner: state.steam_id, login_epoch: state.launch_epoch, app, revision: state.playing_revision,
+    });
+    download_popup_scanout_scope_for(active, bp.playback, current, ingame_connected,
+        odin_session_active(), direct_scanout_toast_suppressed())
 }
 
 fn sync_drawer_skin_and_decky_prefs(
@@ -3859,6 +3895,30 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeDrawerSide { Guide, Qam }
+
+fn native_drawer_side(has_menu: bool, has_qam: bool) -> Option<NativeDrawerSide> {
+    match (has_menu, has_qam) {
+        (true, false) => Some(NativeDrawerSide::Guide),
+        (false, true) => Some(NativeDrawerSide::Qam),
+        _ => None,
+    }
+}
+
+// A fresh timestamp belongs to an accepted new object, not to a press, a
+// repeated same-side input, or the previous side's animation.
+fn commit_drawer_open(
+    stored: &mut Option<f64>, before: Option<NativeDrawerSide>, after: Option<NativeDrawerSide>,
+    requested: NativeDrawerSide, opened: f64,
+) -> bool {
+    if before == Some(requested) || after != Some(requested) {
+        return false;
+    }
+    *stored = Some(opened);
+    true
+}
+
 fn drawer_open_timestamp(now: f64, instant_menus: bool) -> f64 {
     if instant_menus {
         (now - 1.0).min(0.0)
@@ -4581,6 +4641,57 @@ mod tests {
         assert_eq!(drawer_open_timestamp(now, false), now);
         let snapped = drawer_open_timestamp(now, true);
         assert!(now - snapped >= 1.0);
+    }
+
+    #[test]
+    fn w28_native_drawer_clock_changes_only_for_an_accepted_new_side() {
+        use NativeDrawerSide::{Guide, Qam};
+        let mut clock = None;
+        assert_eq!(native_drawer_side(false, false), None);
+        assert_eq!(native_drawer_side(true, true), None);
+        assert_eq!(native_drawer_side(true, false), Some(Guide));
+        assert_eq!(native_drawer_side(false, true), Some(Qam));
+        assert!(commit_drawer_open(&mut clock, None, Some(Guide), Guide,
+            drawer_open_timestamp(10.0, false)));
+        assert_eq!(clock, Some(10.0));
+        assert!(!commit_drawer_open(&mut clock, Some(Guide), Some(Guide), Guide, 11.0));
+        assert!(!commit_drawer_open(&mut clock, Some(Guide), Some(Guide), Qam, 11.0));
+        assert!(!commit_drawer_open(&mut clock, Some(Guide), None, Qam, 11.0));
+        assert_eq!(clock, Some(10.0));
+        assert!(commit_drawer_open(&mut clock, Some(Guide), Some(Qam), Qam, 11.0));
+        assert_eq!(clock, Some(11.0));
+        assert!(commit_drawer_open(&mut clock, Some(Qam), Some(Guide), Guide, 11.125));
+        assert_eq!(clock, Some(11.125));
+        let snapped = drawer_open_timestamp(12.0, true);
+        assert!(commit_drawer_open(&mut clock, Some(Guide), Some(Qam), Qam, snapped));
+        assert!(12.0 - clock.unwrap() >= 1.0);
+    }
+
+    #[test]
+    fn w28_download_popup_scanout_requires_current_verified_blocked_route() {
+        let game = DownloadPopupScanoutScope { owner: 7, login_epoch: 8, app: 100, revision: 9 };
+        let check = |active, playing, current, connected, dedicated, suppressed| {
+            download_popup_scanout_scope_for(active, playing, current, connected, dedicated, suppressed)
+        };
+        assert_eq!(check(true, Playback::Steam(100), Some(game), false, true, true), Some(game));
+        assert_eq!(check(false, Playback::Steam(100), Some(game), false, true, true), None);
+        assert_eq!(check(true, Playback::Steam(100), Some(game), true, true, true), None);
+        assert_eq!(check(true, Playback::Steam(100), Some(game), false, true, false), None);
+        assert_eq!(check(true, Playback::Steam(100), Some(game), false, false, true), None);
+        assert_eq!(check(true, Playback::Idle, Some(game), false, true, true), None);
+        assert_eq!(check(true, Playback::Multiple, Some(game), false, true, true), None);
+        assert_eq!(check(true, Playback::Steam(100), None, false, true, true), None);
+        assert_eq!(check(true, Playback::Steam(101), Some(game), false, true, true), None);
+        assert_eq!(check(true, Playback::Steam(100), Some(DownloadPopupScanoutScope { owner: 0, ..game }),
+            false, true, true), None);
+        assert_eq!(check(true, Playback::Steam(100), Some(DownloadPopupScanoutScope { login_epoch: 0, ..game }),
+            false, true, true), None);
+        assert_eq!(check(true, Playback::Steam(100), Some(DownloadPopupScanoutScope { revision: 0, ..game }),
+            false, true, true), None);
+        let new_game = DownloadPopupScanoutScope { revision: 10, ..game };
+        assert_eq!(check(true, Playback::Steam(100), Some(new_game), false, true, true), Some(new_game));
+        assert_ne!(new_game, game);
+        assert_eq!(check(true, Playback::Steam(100), Some(new_game), true, true, true), None);
     }
 
     fn w19_audible_drawer_policy() -> nav_sound::PlaybackPolicy {

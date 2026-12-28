@@ -2091,6 +2091,7 @@ fn steam_source_fingerprint(app: &SteamApp, folders: &FolderCheck) -> u64 {
         app.local.games.len(), app.local.steam_root.as_path()).hash(&mut h);
     folders.fingerprint.hash(&mut h);
     folders.ready.get().hash(&mut h);
+    folders.home_builds.get().is_some().hash(&mut h);
     for g in folder_rows(app) {
         (g.app_id, &g.name, g.last_updated, g.last_update_bytes, g.last_played, g.playtime_minutes,
             g.size_on_disk, std::mem::discriminant(&g.state)).hash(&mut h);
@@ -2108,6 +2109,14 @@ fn steam_source_fingerprint(app: &SteamApp, folders: &FolderCheck) -> u64 {
         state.personas.get(id).map(|p| (p.steam_id, &p.name, std::mem::discriminant(&p.state),
             p.game_app_id, &p.game_name, &p.avatar_hash, &p.rich_status, p.last_logoff)).hash(&mut h);
     }
+    state.launching.hash(&mut h);
+    for id in &state.cloud_syncing { id.hash(&mut h); }
+    for (id, p) in &state.moving { (id, (p.fraction() * 100.0) as u32).hash(&mut h); }
+    for (id, p) in &state.backing_up { (id, (p.fraction() * 100.0) as u32).hash(&mut h); }
+    for id in state.install_script.keys() { id.hash(&mut h); }
+    for id in state.shader_compiling.keys() { id.hash(&mut h); }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    for row in &state.held.rows { (row.request.app_id, std::mem::discriminant(&row.reason)).hash(&mut h); }
     state.download_queue.hash(&mut h);
     for (app, d) in &state.downloads {
         let (done, total) = d.shown();
@@ -2130,6 +2139,7 @@ fn home_model_fingerprint(
     bp: &BigPicture, app: &SteamApp, folders: &FolderCheck, recent: &[(AppId, String, u64)],
     hidden: &std::collections::BTreeSet<AppId>, news: &HomeNewsInputs, minute: u64,
     pinned: &[model::SteamId], activity: &super::steam_ui::home::HomeFriendActivity,
+    specials: &super::steam_ui::home::HomeSpecials,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2141,6 +2151,7 @@ fn home_model_fingerprint(
     hash_home_news(news, &mut h);
     pinned.hash(&mut h);
     activity.hash(&mut h);
+    specials.hash(&mut h);
     h.finish()
 }
 
@@ -2217,6 +2228,48 @@ fn home_friend_roster<'a>(
     roster
 }
 
+fn home_activity_objects(event: Id, post: &client::feed::Post) -> Vec<super::steam_ui::home::HomeActivityObject> {
+    use super::steam_ui::home::{HomeActivityObject, HomeActivityTarget};
+    let mut objects = Vec::new();
+    if post.app_id != 0 {
+        let label = if post.game.trim().is_empty() { format!("{} {}", t!("Game"), post.app_id) } else { post.game.clone() };
+        objects.push(HomeActivityObject { focus_id: Id::unique((event, "game", post.app_id)),
+            label, target: HomeActivityTarget::Game(post.app_id) });
+    }
+    if post.file_id != 0 {
+        let workshop = post.app_id != 0 && matches!(post.kind, client::feed::PostKind::Workshop);
+        let label = if workshop { t!("Workshop").to_string() } else { i18n::tr_dyn("Shared file") };
+        let target = if workshop { HomeActivityTarget::Workshop(post.app_id, post.file_id) }
+            else { HomeActivityTarget::File(post.file_id) };
+        objects.push(HomeActivityObject { focus_id: Id::unique((event, "file", post.file_id)),
+            label, target });
+    }
+    let mut seen = std::collections::HashSet::new();
+    for image in post.images.iter().filter(|url| !url.trim().is_empty()) {
+        if seen.insert(image) {
+            // No generic native friend-image viewer currently exists. Preserve
+            // the entity identity without loading external/private image data.
+            objects.push(HomeActivityObject { focus_id: Id::unique((event, "image", image)),
+                label: i18n::tr_dyn("Image"), target: HomeActivityTarget::Image });
+        }
+    }
+    objects
+}
+
+#[cfg(test)]
+#[test]
+fn home_activity_keeps_distinct_real_entities_without_fake_image_route() {
+    use super::steam_ui::home::HomeActivityTarget;
+    let post = client::feed::Post { app_id: 3, file_id: 7, kind: client::feed::PostKind::Workshop,
+        images: vec!["synthetic-1".into(), "synthetic-1".into(), "synthetic-2".into()], ..Default::default() };
+    let objects = home_activity_objects(Id::unique("fixture"), &post);
+    assert_eq!(objects.len(), 4);
+    assert_eq!(objects[0].target, HomeActivityTarget::Game(3));
+    assert_eq!(objects[1].target, HomeActivityTarget::Workshop(3, 7));
+    assert_ne!(objects[2].focus_id, objects[3].focus_id);
+    assert!(!objects[2].target.openable());
+}
+
 fn home_friends_activity(
     state: &client::State, owner: Option<model::SteamId>, language: &str,
 ) -> super::steam_ui::home::HomeFriendActivity {
@@ -2235,12 +2288,12 @@ fn home_friends_activity(
         {
             return None;
         }
-        // Prefer Steam's localized date. A real Unix timestamp is the only
-        // fallback; neither current presence nor today's date is an event.
+        // A real timestamp takes precedence over a server-local or relative
+        // label. The displayed calendar day is local; the event key is not.
         let date = match (post.when.trim(), post.time) {
             ("", 0) => return None,
-            ("", time) => ui::date(time),
-            (when, _) => when.to_owned(),
+            (when, 0) => when.to_owned(),
+            (_, time) => ui::date(news_local_wall_time(time).unwrap_or(time)),
         };
         let text = [&post.action, &post.title, &post.text]
             .into_iter().map(|s| s.trim()).find(|s| !s.is_empty())?;
@@ -2252,13 +2305,14 @@ fn home_friends_activity(
         // never assign order-derived identities that move after deletion.
         let focus_id = Id::unique((
             ("bp-home-activity-event", owner, language, post.author, post.app_id,
-                post.file_id, post.time, &date),
+                post.file_id, post.time, if post.time == 0 { post.when.trim() } else { "" }),
             (std::mem::discriminant(&post.kind), &post.url, &post.action,
                 &post.title, &post.text, &post.images),
         ));
         if !seen.insert(focus_id) { return None; }
         Some(HomeFriendActivityRow {
             focus_id, author: post.author, date, name: name.to_owned(), text: text.to_owned(),
+            objects: home_activity_objects(focus_id, post),
         })
     }).collect();
     HomeFriendActivity::Ready(rows)
@@ -2335,7 +2389,9 @@ fn steam_home_friends_activity_uses_real_dates_and_exact_owner_locale() {
     else { panic!("matching owner's real feed must be ready") };
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].date, "18 Nov");
-    assert_eq!(rows[1].date, ui::date(1_700_000_000));
+    assert_eq!(rows[1].date, ui::date(news_local_wall_time(1_700_000_000).unwrap_or(1_700_000_000)));
+    assert_eq!(rows[1].objects.len(), 2);
+    assert_ne!(rows[1].objects[0].focus_id, rows[1].objects[1].focus_id);
     assert_ne!(rows[0].focus_id, rows[1].focus_id);
     let retained = rows[1].focus_id;
     state.hub.apply(&client::hub::Response::HomeActivity {
@@ -2459,17 +2515,141 @@ fn news_date_label(event: u64, now: u64, local_now: Option<u64>) -> String {
     }
 }
 
+// Home never runs the action. The shared detail resolver supplies all live
+// transfer states without an installed-copy lookup. Exact-copy manifest
+// release metadata is prefetched on the folder worker, not in the paint path.
+fn home_carousel_action(f: &mut Frame, id: AppId, running: bool, soundtrack: bool,
+    copy: Option<&model::InstalledGame>, manifest: Option<model::InstallState>,
+    build: Option<&(u64, String)>) -> Option<MainAction> {
+    if running { return Some(MainAction::Running); }
+    let live = with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id,
+        copy.filter(|g| g.state == model::InstallState::UpdateRequired)))?;
+    if !matches!(live, MainAction::Install | MainAction::StorePage) { return Some(live); }
+    if soundtrack { return Some(MainAction::StorePage); }
+    let Some(game) = copy else {
+        return match manifest {
+            Some(model::InstallState::Downloading) => Some(MainAction::Busy { fraction: 0.0, verifying: false, paused: false }),
+            Some(_) => None, // no verified reachable copy
+            None => Some(live),
+        };
+    };
+    if f.app.state.launching == Some(id) { return Some(MainAction::Preparing); }
+    if game.state == model::InstallState::UpdateRequired { return Some(MainAction::Update); }
+    let offline_advisory = client::STANDALONE_ARM && !f.app.state.online()
+        && f.app.state.phase == client::state::Phase::LoggedIn && f.app.state.steam_id != 0
+        && f.app.state.account != "demo"
+        && f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)).is_some_and(|app| !app.is_dlc());
+    if !offline_advisory && !f.app.demo {
+        let (installed, branch) = build?;
+        let latest = f.app.state.apps.as_ref().and_then(|a| a.get(&id)).and_then(|app| {
+            if client::STANDALONE_ARM && (branch.is_empty() || branch.trim() != branch) { return None; }
+            let mut rows = app.branches.iter().filter(|b| b.name == *branch);
+            let b = rows.next()?;
+            (rows.next().is_none() && b.build_id != 0 && (!client::STANDALONE_ARM || !b.password)).then_some(b)
+        });
+        if *installed != 0 && latest.is_some_and(|b| b.build_id != *installed) {
+            return Some(MainAction::Update);
+        }
+    }
+    if f.app.state.cloud_syncing.contains(&id) { return Some(MainAction::Syncing); }
+    Some(MainAction::Play)
+}
+
+fn home_carousel_status(action: Option<MainAction>, last_played: u64) -> String {
+    match action {
+        Some(MainAction::Running) => t!("NOW PLAYING").to_string(),
+        Some(MainAction::Play) => if last_played > 0 { ui::ago(last_played) } else { t!("Installed").to_string() },
+        Some(MainAction::Busy { fraction, verifying, paused }) => {
+            if verifying && !paused {
+                return main_button(MainAction::Busy { fraction, verifying, paused }, GameButton::Normal, false).0;
+            }
+            let label = if paused { t!("Paused") } else { t!("Downloading") };
+            if fraction.is_finite() && fraction > 0.0 { format!("{} {}%", label, (fraction.clamp(0.0, 1.0) * 100.0) as u32) }
+            else { label.to_string() }
+        }
+        Some(MainAction::StorePage) => if last_played > 0 { ui::ago(last_played) } else { String::new() },
+        Some(a) => main_button(a, GameButton::Normal, false).0,
+        None => t!("Unknown").into(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn home_status_live_transfer_never_inherits_last_played() {
+    for action in [MainAction::Update, MainAction::Queued, MainAction::Preparing,
+        MainAction::DownloadIssue { paused: true, failed: true },
+        MainAction::Busy { fraction: 0.5, verifying: false, paused: true }] {
+        let value = home_carousel_status(Some(action), 1);
+        assert!(!value.is_empty() && value != ui::ago(1));
+    }
+    assert!(home_carousel_status(Some(MainAction::Busy { fraction: 0.5, verifying: true, paused: false }), 1).contains("50%"));
+}
+
+fn home_special_price(price: &store::Price) -> Option<String> {
+    let (initial, current) = (price.initial?, price.final_?);
+    if price.discount == 0 || price.discount > 100 || initial <= current || price.currency.trim().is_empty() { return None; }
+    let label = if current == 0 { t!("Free").to_string() } else { price.label() };
+    (!label.is_empty()).then(|| format!("-{}%  {}", price.discount, label))
+}
+
+fn home_specials(f: &mut Frame, tab: super::steam_ui::home::HomeTab,
+    hidden: &std::collections::BTreeSet<AppId>) -> super::steam_ui::home::HomeSpecials {
+    use super::steam_ui::home::{HomeRecommendedCard, HomeSpecials, HomeTab};
+    if tab != HomeTab::WhatsNew || f.app.demo || !f.app.prefs.bp_home_store_recommendations {
+        return HomeSpecials::Inactive;
+    }
+    if !f.app.state.online() || super::identity::viewer(&f.app.state).is_none() {
+        return HomeSpecials::Offline;
+    }
+    with_store(f.app, f.actions, |store, cx| match store.front_for(cx) {
+        None => HomeSpecials::Loading,
+        Some(Err(_)) => HomeSpecials::Unavailable,
+        Some(Ok(front)) => {
+            let mut pending = false;
+            let mut seen = std::collections::BTreeSet::new();
+            let mut cards = Vec::new();
+            for item in front.1.iter().filter(|s| s.id == "specials").flat_map(|s| &s.items) {
+                if item.app_id == 0 || item.name.trim().is_empty() || hidden.contains(&item.app_id)
+                    || !seen.insert(item.app_id) { continue; }
+                let Some(subtitle) = home_special_price(&item.price) else { continue; };
+                match store.shown(item.app_id) {
+                    Some(true) => cards.push(HomeRecommendedCard {
+                        app_id: item.app_id, title: item.name.clone(), subtitle, update_size: None, owned_play_next: false,
+                    }),
+                    Some(false) => (),
+                    None => pending = true,
+                }
+                if cards.len() >= 12 { break; }
+            }
+            if pending && cards.is_empty() { HomeSpecials::Loading } else { HomeSpecials::Ready(cards) }
+        },
+    }).unwrap_or(HomeSpecials::Unavailable)
+}
+
+#[cfg(test)]
+#[test]
+fn home_specials_reject_unpriced_or_false_discounts() {
+    let mut p = store::Price { initial: Some(100), final_: Some(50), discount: 50, currency: "USD".into() };
+    assert!(home_special_price(&p).unwrap().contains("-50%"));
+    p.final_ = None;
+    assert!(home_special_price(&p).is_none());
+    p.final_ = Some(100);
+    assert!(home_special_price(&p).is_none());
+}
+
 fn build_home_model(
     bp: &BigPicture,
     f: &mut Frame,
     updates_only: bool,
     news_inputs: HomeNewsInputs,
     installed: Option<&InstalledRows>,
+    home_builds: Option<&std::collections::BTreeMap<AppId, (u64, String)>>,
     recent: &[(AppId, String, u64)],
     hidden: &std::collections::BTreeSet<AppId>,
     friend_owner: Option<model::SteamId>,
     pinned: &[model::SteamId],
     friend_activity: super::steam_ui::home::HomeFriendActivity,
+    specials: super::steam_ui::home::HomeSpecials,
 ) -> super::steam_ui::home::HomeModel {
     use super::steam_ui::home::{
         HomeCarouselCard, HomeFriendCard, HomeFriendFavorite, HomeModel, HomeNewsCard, HomeRecommendedCard,
@@ -2538,24 +2718,23 @@ fn build_home_model(
             } else {
                 Id::unique(("bp-recent", app_id))
             };
-            let status_label = if running {
-                t!("NOW PLAYING").to_string()
-            } else if last_played > 0 {
-                ui::ago(last_played)
-            } else if is_inst {
-                t!("Installed").to_string()
-            } else {
-                String::new()
-            };
+            let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, app_id);
+            let copy = installed.and_then(|rows| rows.get(&app_id))
+                .and_then(|i| folder_rows(f.app).get(*i)).cloned();
+            let manifest_state = folder_rows(f.app).iter().find(|g| g.app_id == app_id).map(|g| g.state);
+            let action = home_carousel_action(f, app_id, running && !soundtrack, soundtrack,
+                copy.as_ref(), manifest_state, home_builds.and_then(|m| m.get(&app_id)));
+            let status_label = home_carousel_status(action, last_played);
             HomeCarouselCard {
                 app_id,
                 focus_id,
                 title,
                 status_label,
+                action,
                 recent_minutes: recent_activity.get(&app_id).copied(),
                 installed: is_inst,
                 running,
-                soundtrack: is_soundtrack_app(&f.app.state, &f.app.local, app_id),
+                soundtrack,
                 options_available: owned_game && !f.app.demo,
                 friends_playing: friends_playing_by_app.get(&app_id).copied().unwrap_or(0),
             }
@@ -2751,7 +2930,7 @@ fn build_home_model(
             HomeRecommendedCard {
                 app_id: game.app_id,
                 title: game.name.clone(),
-                subtitle: ui::date(date),
+                subtitle: news_date_label(date, now_unix(), news_local_wall_time(now_unix())),
                 update_size: game.last_update_bytes.filter(|bytes| *bytes > 0).map(ui::bytes),
                 owned_play_next: true,
             }
@@ -2778,6 +2957,7 @@ fn build_home_model(
     HomeModel {
         updates,
         popular,
+        specials,
         installed_ready: installed.is_some(),
         carousel,
         active_tab: bp.steam_home_tab,
@@ -2819,7 +2999,28 @@ fn apply_home_action(
         }
         HomeAction::OpenNews(id, idx) => open_news_from_intent(bp, ui, f, id, idx, news_intent_id()),
         HomeAction::OpenFriend(sid) => bp.open(Page::Friend(sid), f.now),
+        HomeAction::OpenActivityObject(owner, event, object) => {
+            use super::steam_ui::home::{HomeActivityTarget, HomeFriendActivity, HomeTab};
+            if bp.steam_home_tab != HomeTab::Friends || owner != home_friend_owner(f.app) { return; }
+            let HomeFriendActivity::Ready(rows) = home_friends_activity(&f.app.state, owner, i18n::language().steam_name()) else { return; };
+            let Some(target) = rows.iter().find(|row| row.focus_id == event)
+                .and_then(|row| row.objects.iter().find(|o| o.focus_id == object)).map(|o| o.target) else { return; };
+            match target {
+                HomeActivityTarget::Game(id) => open_game(bp, f, id),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                HomeActivityTarget::Workshop(app, file) => {
+                    if let Some(owner) = owner { bp.open(Page::Workshop(owner, app, Some(file)), f.now); }
+                }
+                _ => (),
+            }
+        },
         HomeAction::OpenStoreApp(id) => bp.open(Page::StoreApp(id), f.now),
+        HomeAction::OpenSpecial(id) => {
+            let hidden = with_library(f.app, f.actions, |lib, _| lib.hidden_set()).unwrap_or_default();
+            if home_specials(f, bp.steam_home_tab, &hidden).cards().iter().any(|c| c.app_id == id) {
+                bp.open(Page::StoreApp(id), f.now);
+            }
+        },
         HomeAction::OpenDiscoveryQueue => open_home_discovery_queue(bp, f.now),
         HomeAction::RefreshFriendActivity(owner, language) => {
             if f.app.demo || !f.app.state.online() || super::identity::viewer(&f.app.state)!=Some(owner)
@@ -2882,13 +3083,14 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             HomeFriendActivity::Inactive
         };
         let pinned = owner.and_then(|id| f.app.prefs.favorite_friends_by_account.get(&id)).cloned().unwrap_or_default();
-        let fp = home_model_fingerprint(bp, f.app, &folders, &recent, &hidden, &news, now_unix() / 60, &pinned, &activity);
+        let specials = home_specials(f, bp.steam_home_tab, &hidden);
+        let fp = home_model_fingerprint(bp, f.app, &folders, &recent, &hidden, &news, now_unix() / 60, &pinned, &activity, &specials);
         let key = Id::unique(("steam-home-model", bp.in_game()));
         let previous = ui.ctx().data(|d| d.get_temp::<HomeModelCache>(key));
         let model = previous.clone().and_then(|c| c.matching(fp))
             .unwrap_or_else(|| {
-                let model = std::sync::Arc::new(build_home_model(bp, f, updates_only, news, installed,
-                    &recent, &hidden, owner, &pinned, activity));
+                let model = std::sync::Arc::new(build_home_model(bp, f, updates_only, news, installed, folders.home_builds.get(),
+                    &recent, &hidden, owner, &pinned, activity, specials));
                 ui.ctx().data_mut(|d| d.insert_temp(key, HomeModelCache { fingerprint: fp, model: model.clone() }));
                 model
             });
@@ -3947,6 +4149,7 @@ struct FolderCheck {
     fingerprint: u64,
     ready: std::sync::Arc<std::sync::OnceLock<InstalledRows>>,
     all_ready: std::sync::Arc<std::sync::OnceLock<std::collections::BTreeSet<usize>>>,
+    home_builds: std::sync::Arc<std::sync::OnceLock<std::collections::BTreeMap<AppId, (u64, String)>>>,
 }
 
 fn complete_manifest(state: model::InstallState) -> bool {
@@ -4033,7 +4236,7 @@ fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
     {
         return check;
     }
-    let check = FolderCheck { fingerprint, ready: Default::default(), all_ready: Default::default() };
+    let check = FolderCheck { fingerprint, ready: Default::default(), all_ready: Default::default(), home_builds: Default::default() };
     let paths: Vec<_> = folder_rows(app)
         .iter()
         .enumerate()
@@ -4044,11 +4247,14 @@ fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
     let scanned_volumes:std::collections::HashMap<_,_>=folder_rows(app).iter().enumerate()
         .filter_map(|(i,g)|local::odin_storage::scanned_library(&g.library).ok().map(|v|(i,(v,g.install_dir.clone())))).collect();
     if paths.is_empty() || app.demo {
+        let _ = check.home_builds.set(Default::default());
         let _ = check.all_ready.set(paths.iter().map(|(_,i,_)|*i).collect());
         let _ = check.ready.set(paths.into_iter().map(|(id, i, _)| (id, i)).collect());
     } else {
         let ready = check.ready.clone();
         let all_ready=check.all_ready.clone();
+        let home_builds = check.home_builds.clone();
+        let manifests = folder_rows(app).to_vec();
         let ctx = ui.ctx().clone();
         let job = std::thread::Builder::new().name("library-folders".into()).spawn(move || {
             // One probe per exact row; retain every reachable copy for Ready
@@ -4063,11 +4269,18 @@ fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
             let rows = reachable_rows(valid, |_| true);
             // A new account or recheck uses a different cell. A late result
             // cannot overwrite it, even if the same app IDs are present.
-            let _ = ready.set(rows);
+            let _ = ready.set(rows.clone());
+            ctx.request_repaint();
+            // Exact reachable row metadata, on the existing worker. A late
+            // result remains attached to its old folder-check identity.
+            let builds = rows.into_iter().filter_map(|(id, i)| manifests.get(i)
+                .map(|g| (id, local::manage::installed_build(g)))).collect();
+            let _ = home_builds.set(builds);
             ctx.request_repaint();
         });
         if job.is_err() {
             let _ = check.ready.set(InstalledRows::new());
+            let _ = check.home_builds.set(Default::default());
         }
     }
     ui.ctx().data_mut(|data| data.insert_temp(key, check.clone()));

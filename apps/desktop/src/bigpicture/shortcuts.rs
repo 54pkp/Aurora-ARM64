@@ -349,6 +349,7 @@ fn list_cover_dir(dir: &Path, allowed_roots: &[PathBuf]) -> Result<Vec<CoverEntr
 struct CoverBrowser {
     target_key: Id,
     target_name: String,
+    expected: Option<crate::builtin::library::ShortcutPropertyDraft>,
     roots: Vec<CoverRoot>,
     active_root: usize,
     current_dir: PathBuf,
@@ -363,6 +364,7 @@ impl CoverBrowser {
         let mut browser = Self {
             target_key,
             target_name,
+            expected: None,
             roots,
             active_root: 0,
             current_dir,
@@ -1896,6 +1898,23 @@ fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
     if let Some(image_path) = picked_image {
         let allowed = browser.root_paths();
         let target_key = browser.target_key;
+        let Some(expected) = browser.expected.clone() else {
+            picker.cover_browser = Some(browser);
+            bp.shortcut_picker = Some(picker);
+            close_picker(bp);
+            return 0.0;
+        };
+        let still_current = with_library(f.app, f.actions, |lib, ctx| {
+            active_shortcut_count(lib, ctx.state, picker.owner).is_some()
+                && lib.shortcut_property_draft(picker.owner, target_key).as_ref() == Some(&expected)
+        }).unwrap_or(false);
+        if !still_current {
+            picker.cover_browser = Some(browser);
+            bp.shortcut_picker = Some(picker);
+            close_picker(bp);
+            f.actions.push(Action::Toast(t!("No matching games").into()));
+            return 0.0;
+        }
         let result = aurora_custom_covers_dir()
             .and_then(|root| owner_cover_store(&root, picker.owner))
             .ok_or("Invalid cover image path.")
@@ -1906,7 +1925,9 @@ fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
                 let mut ok = false;
                 with_library(f.app, f.actions, |lib, ctx| {
                     if active_shortcut_count(lib, ctx.state, picker.owner).is_none() { return; }
-                    match apply_cover_update(lib, target_key, Some(&raw)) {
+                    let mut next = expected.values.clone();
+                    next.cover = Some(Some(raw.clone()));
+                    match lib.commit_shortcut_properties(&expected, next) {
                         Ok(_) => {
                             ok = true;
                             ctx.toast(t!("Custom cover updated."));
@@ -2751,6 +2772,197 @@ pub(super) fn open_shortcut_detail(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, 
     true
 }
 
+#[derive(Clone)]
+struct ShortcutPropertiesEditor {
+    visit: ShortcutVisit,
+    page_epoch: u64,
+    expected: crate::builtin::library::ShortcutPropertyDraft,
+    values: crate::builtin::library::ShortcutPropertyValues,
+    keyboard: Option<usize>,
+    keyboard_started: u64,
+    compatible: Vec<(Option<String>, String)>,
+}
+
+fn shortcut_properties_editor_id() -> Id { Id::unique("bp-shortcut-property-editor") }
+
+fn shortcut_property_field(values: &mut crate::builtin::library::ShortcutPropertyValues, n: usize) -> &mut String {
+    match n { 0 => &mut values.name, 1 => &mut values.exe, 2 => &mut values.start_dir, _ => &mut values.args }
+}
+
+fn shortcut_properties_page(
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, mut y: f32,
+    visit: ShortcutVisit, row: &crate::builtin::library::ShortcutRow,
+) -> f32 {
+    use crate::builtin::library::{ShortcutPropertyDraft, ShortcutPropertyValues};
+    let s = f.s;
+    let left = f.view.left() + f.pad;
+    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+    let source = with_library(f.app, f.actions, |lib, ctx| {
+        active_shortcut_count(lib, ctx.state, visit.owner)?;
+        lib.shortcut_property_draft(visit.owner, visit.key)
+    }).flatten();
+    let old = ui.ctx().data(|d| d.get_temp::<ShortcutPropertiesEditor>(shortcut_properties_editor_id()))
+        .filter(|editor| editor.visit == visit && editor.page_epoch == bp.page_focus_epoch);
+    let stale = old.as_ref().is_some_and(|editor| source.as_ref() != Some(&editor.expected));
+    let mut editor = match (old, source) {
+        (Some(editor), Some(_)) if !stale => Some(editor),
+        (None, Some(expected)) => {
+            let mut compatible = vec![(None, t!("Default").to_owned())];
+            #[cfg(not(windows))]
+            {
+                compatible.push((Some(client::NATIVE.to_owned()), t!("Native").to_owned()));
+                compatible.push((Some(client::DEFAULT_PROTON.to_owned()), "Proton (Default)".to_owned()));
+                for (key, title) in client::proton_builds() {
+                    if !compatible.iter().any(|(pin, _)| pin.as_deref() == Some(key.as_str())) {
+                        compatible.push((Some(key), title));
+                    }
+                }
+            }
+            Some(ShortcutPropertiesEditor { visit: visit.clone(), page_epoch: bp.page_focus_epoch,
+                values: expected.values.clone(), expected, keyboard: None,
+                keyboard_started: 0, compatible })
+        }
+        _ => None,
+    };
+    let back_id = Id::unique(("shortcut-property-back", visit.owner, visit.key, visit.nonce));
+    let keyboard_open = editor.as_ref().is_some_and(|editor| editor.keyboard.is_some());
+    let (_, back) = button(bp, ui, f, back_id, pos2(left, y),
+        0.0, Some(icons::CARET_LEFT), t!("Cancel"), Kind::Secondary, None);
+    if back.activated && !keyboard_open && detail_input_allowed(bp, ui, f) {
+        ui.ctx().data_mut(|d| d.remove::<ShortcutPropertiesEditor>(shortcut_properties_editor_id()));
+        bp.back(f.now);
+        return y - top + 72.0 * s;
+    }
+    if bp.focus.current.is_none() { bp.preferred = Some(back_id); }
+    y += 85.0 * s;
+    let Some(mut editor) = editor.take() else {
+        ui.ctx().data_mut(|d| d.remove::<ShortcutPropertiesEditor>(shortcut_properties_editor_id()));
+        let msg = if stale { "Shortcut changed. Reopen Properties." } else { t!("Running") };
+        let r = paint::wrapped(ui.painter(), pos2(left, y), msg,
+            ui::widgets::font(18.0 * s), f.t.text_dim, width, 3);
+        return r.bottom() - top + 40.0 * s;
+    };
+    let editor_id = |slot: usize| Id::unique(("shortcut-property-field", visit.owner, visit.key, visit.nonce, slot));
+    let live = !keyboard_open && detail_input_allowed(bp, ui, f) && !row.running
+        && shortcut_action_scope_open(bp, ui, f, &visit, "properties");
+    let manual_scroll = f.stick_scroll != 0.0 || ui.input(|i|
+        i.smooth_scroll_delta != egui::Vec2::ZERO || i.raw_scroll_delta != egui::Vec2::ZERO);
+    let settled = { let scroll = bp.scroller("page"); !manual_scroll && (scroll.pos - scroll.target).abs() < 0.5 };
+    let mut requested = None;
+    for (slot, label) in [t!("Name"), t!("Target"), t!("Start in"), t!("Launch Options")].into_iter().enumerate() {
+        let r = paint::wrapped(ui.painter(), pos2(left, y), label,
+            ui::widgets::font_semibold(17.0 * s), f.t.text, width, 2);
+        y = r.bottom() + 6.0 * s;
+        let value = shortcut_property_field(&mut editor.values, slot);
+        if editor.expected.plugin {
+            let r = paint::wrapped(ui.painter(), pos2(left, y), if value.is_empty() { "—" } else { value },
+                ui::widgets::font(17.0 * s), f.t.text_dim, width, usize::MAX);
+            y = r.bottom() + 22.0 * s;
+        } else {
+            let id = editor_id(slot);
+            let rect = Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s));
+            let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
+            let stroke = if hit.focused { f.t.accent } else { f.t.text_dim };
+            ui.painter().rect_stroke(rect, paint::radius(6.0 * s), Stroke::new(s, stroke), StrokeKind::Inside);
+            let active = editor.keyboard == Some(slot);
+            super::osk::paint_single_line_field(ui.painter(), rect.shrink(9.0 * s), value,
+                "", ui::widgets::font(18.0 * s), &f.t, f.now, active, bp.osk.caret, active && bp.osk.selected_all);
+            if hit.activated && live && settled && super::recording_full_rect(rect, f.view.intersect(ui.clip_rect())) {
+                requested = Some(slot);
+            }
+            y += 72.0 * s;
+        }
+    }
+    let pin = editor.compatible.iter().position(|(pin, _)| pin == &editor.values.pin);
+    let pin_label = pin.map(|index| editor.compatible[index].1.as_str()).unwrap_or("Unavailable");
+    let label = format!("{}: {}", t!("Compatibility"), pin_label);
+    let pin_id = editor_id(4);
+    let (_, pick) = button(bp, ui, f, pin_id, pos2(left, y), 0.0, Some(icons::GEAR), &label,
+        if editor.compatible.len() > 1 { Kind::Secondary } else { Kind::Muted }, None);
+    if pick.activated && live && settled && editor.compatible.len() > 1 {
+        let index = pin.map_or(0, |i| (i + 1) % editor.compatible.len());
+        editor.values.pin = editor.compatible[index].0.clone();
+    }
+    y += 76.0 * s;
+    let id = editor_id(5);
+    let at = pos2(left, y);
+    let wanted = paint::pill_width(ui, true, t!("Save"), s);
+    let controller_before = bp.focus.controller_press_on(id);
+    let dirty = editor.values != editor.expected.values;
+    let (_, save) = button(bp, ui, f, id, at, 0.0, Some(icons::CHECK), t!("Save"),
+        if dirty { Kind::Primary } else { Kind::Muted }, None);
+    // The previous frame must have painted this exact complete draft. Input-only
+    // changes never commit on the same frame or via the OSK confirm key.
+    let stamp: ShortcutActionStamp<(ShortcutPropertyDraft, ShortcutPropertyValues)> = ShortcutActionStamp {
+        visit: visit.clone(), page_epoch: bp.page_focus_epoch, stage: "properties", action: "save",
+        control: id, online: f.app.state.online(), target: (editor.expected.clone(), editor.values.clone()),
+        name: row.name.clone(), cover: row.custom_cover.clone(),
+        rect: shortcut_button_hit_rect(at, wanted, s, paint::is_steam_skin_ctx(ui.ctx())),
+        clip: f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect()),
+    };
+    let apply = visible_shortcut_action(bp, ui, stamp, &save, controller_before, settled,
+        live && dirty && requested.is_none());
+    if apply {
+        let result = with_library(f.app, f.actions, |lib, ctx| {
+            active_shortcut_count(lib, ctx.state, visit.owner)?;
+            Some(lib.commit_shortcut_properties(&editor.expected, editor.values.clone()))
+        }).flatten();
+        match result {
+            Some(Ok(key)) => {
+                let mut next = visit.clone();
+                next.key = key;
+                for page in &mut bp.stack {
+                    for stage in ["detail", "manage"] {
+                        if *page == visit.route(stage) { *page = next.route(stage); }
+                    }
+                }
+                ui.ctx().data_mut(|d| {
+                    d.remove::<ShortcutPropertiesEditor>(shortcut_properties_editor_id());
+                    d.insert_temp(shortcut_visit_id(), next.clone());
+                });
+                bp.replace_top(next.route("properties"), f.now);
+                f.actions.push(Action::Toast(t!("Saved").into()));
+                ui.ctx().request_repaint();
+                return y - top + 76.0 * s;
+            }
+            Some(Err(error)) => f.actions.push(Action::Toast(crate::builtin::library::format_generic_io_error(error))),
+            None => f.actions.push(Action::Toast(t!("No matching games").into())),
+        }
+    }
+    if let Some(slot) = requested {
+        editor.keyboard = Some(slot);
+        editor.keyboard_started = ui.ctx().cumulative_frame_nr();
+        bp.osk.reset_focus();
+        bp.focus.pause_frame();
+    } else if let Some(slot) = editor.keyboard {
+        let field_id = editor_id(slot);
+        let ready = ui.ctx().cumulative_frame_nr() > editor.keyboard_started;
+        let nav = super::osk::OskInput { dir: bp.focus.last_dir, confirm: ready && bp.focus.take_press(),
+            x: f.x, y: f.y, lt: f.lt, rt: f.rt, lb: f.lb, rb: f.rb, ..Default::default() };
+        bp.focus.pause_frame();
+        let text = shortcut_property_field(&mut editor.values, slot);
+        bp.osk.sync_target(field_id, text);
+        if ready {
+            super::osk::edit_physical_segment(&mut bp.osk, text, ui.ctx(), true, false, true, false);
+            let screen = ui.ctx().content_rect();
+            let mut close = false;
+            for action in super::osk::draw_overlay(&mut bp.osk, ui, &f.t, s, screen, f.now, t!("Done"), nav) {
+                let result = super::osk::apply_overlay_action(&mut bp.osk, text, action, Some(4096), false);
+                if result.hide || result.submitted { close = true; break; }
+            }
+            if text.chars().count() > 4096 { *text = text.chars().take(4096).collect(); }
+            if close {
+                editor.keyboard = None;
+                bp.osk.reset_focus();
+                bp.focus.current = Some(field_id);
+            }
+        }
+        ui.ctx().request_repaint();
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(shortcut_properties_editor_id(), editor));
+    y - top + 105.0 * s
+}
+
 pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, arg: Option<&str>) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
@@ -2784,6 +2996,9 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
     let name = match stage { "manage" => t!("Manage"), "properties" => t!("Properties"), _ => t!("Non-Steam") };
     let r = paint::wrapped(&p, pos2(left, y), name, ui::widgets::font(18.0 * s), f.t.text_dim, width, 1);
     y = r.bottom() + 24.0 * s;
+    if stage == "properties" {
+        return shortcut_properties_page(bp, ui, f, top, y, visit, &row);
+    }
     let button_id = |name: &str| Id::unique(("bp-shortcut-detail-control", visit.owner, visit.key,
         visit.login, visit.nonce, stage, name));
     let manual_scroll = f.stick_scroll != 0.0 || ui.input(|i|
@@ -2802,7 +3017,7 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
         let at = pos2(x, y);
         let (rect, hit) = button(bp, ui, f, id, at, 0.0, Some(icon), label, kind, None);
         x = rect.right() + 12.0 * s;
-        let activated = if matches!(name, "play" | "clear") {
+        let activated = if matches!(name, "play" | "clear" | "cover") {
             let stamp = ShortcutLiveStamp {
                 visit: visit.clone(), page_epoch: bp.page_focus_epoch, stage, action: name, control: id,
                 online: f.app.state.online(), target: target.clone(), name: row.name.clone(),
@@ -2837,22 +3052,7 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
     drop(add);
     if bp.focus.current.is_none() { bp.preferred = Some(button_id("back")); }
     y += 92.0 * s;
-    if stage == "properties" {
-        // Authoritative readback only. This task has no public key-scoped
-        // property edit API; don't present a text field that falsely saves.
-        for (label, value) in [
-            (t!("Name"), row.name.as_str()),
-            (t!("Target"), target.exe.as_str()),
-            (t!("Start in"), target.start_dir.as_str()),
-            (t!("Launch Options"), target.launch_options.as_str()),
-        ] {
-            let r = paint::wrapped(&p, pos2(left, y), label, ui::widgets::font_semibold(17.0 * s), f.t.text, width, 2);
-            y = r.bottom() + 8.0 * s;
-            let r = paint::wrapped(&p, pos2(left, y), if value.is_empty() { "—" } else { value },
-                ui::widgets::font(17.0 * s), f.t.text_dim, width, usize::MAX);
-            y = r.bottom() + 26.0 * s;
-        }
-    } else {
+    {
         let rect = Rect::from_min_size(pos2(left, y), vec2((220.0 * s).min(width), (330.0 * s).min(width * 1.5)));
         if !row.custom_cover.as_deref().is_some_and(|uri| ui::widgets::paint_contain(ui, rect, uri, egui::Align2::CENTER_CENTER)) {
             ui.painter().rect_filled(rect, paint::radius(4.0 * s), SpPalette::GREYNEUTRAL_6);
@@ -2877,7 +3077,7 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
         match action {
             "play" if exact => launch_shortcut(bp, ui, f, &fresh),
             "manage" | "properties" => bp.open(visit.route(action), f.now),
-            "cover" if !fresh.running => { open_cover_browser(bp, ui, f, &fresh); }
+            "cover" if exact => { open_cover_browser(bp, ui, f, &fresh); }
             "clear" if exact && fresh.custom_cover.is_some() => clear_shortcut_cover(bp, ui, f, fresh.key),
             _ => {}
         }
@@ -2957,12 +3157,14 @@ pub(crate) fn open_cover_browser(
     if bp.in_game() || viewer == 0 {
         return false;
     }
-    bp.shortcut_picker = Some(Picker::cover_browser(
-        viewer,
-        row.key,
-        row.name.clone(),
-        std::mem::take(&mut bp.library_query),
-    ));
+    let Some(expected) = with_library(f.app, f.actions, |lib, ctx| {
+        active_shortcut_count(lib, ctx.state, viewer)?;
+        lib.shortcut_property_draft(viewer, row.key)
+    }).flatten() else { return false };
+    let mut picker = Picker::cover_browser(viewer, row.key, row.name.clone(),
+        std::mem::take(&mut bp.library_query));
+    if let Some(browser) = &mut picker.cover_browser { browser.expected = Some(expected); }
+    bp.shortcut_picker = Some(picker);
     bp.library_search_open = false;
     bp.focus.current = None;
     *bp.scroller("page") = Default::default();
