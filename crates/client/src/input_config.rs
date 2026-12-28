@@ -1963,16 +1963,44 @@ impl NativeTarget {
         Self::Lb=>0x0100,Self::Rb=>0x0200,Self::L3=>0x0040,Self::R3=>0x0080,Self::Start=>0x0010,Self::Back=>0x0020,
         Self::Up=>1,Self::Down=>2,Self::Left=>4,Self::Right=>8,_=>0}}
 }
+/// Virtual menu pages are input programs for one exact V2 controller/copy.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord,serde::Serialize,serde::Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum NativeMenuPage { Radial, Touch }
+
+impl NativeMenuPage {
+    pub fn sources(self)->&'static [NativeSource] {
+        use NativeSource::*;
+        match self {
+            Self::Radial=>&[LeftStickClick,RightStickClick,LeftPadTouch,RightPadTouch],
+            Self::Touch=>&[LeftPadTouch,RightPadTouch],
+        }
+    }
+}
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeMenuBinding {
+    pub source:Option<NativeSource>,
+    pub targets:Vec<NativeTarget>,
+}
+pub type NativeMenus=BTreeMap<NativeMenuPage,NativeMenuBinding>;
+
 #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 pub struct NativeBindingGroup {
     pub scope:serde_json::Value,
     pub entries:BTreeMap<NativeSource,NativeTarget>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub menus:NativeMenus,
 }
 impl NativeBindingGroup {
     pub fn validate(app: AppId, groups:&[Self])->bool {
         app != 0 && groups.len()<=128 && groups.iter().enumerate().all(|(i,g)| {
             let s=&g.scope;
-            !g.entries.is_empty() && g.entries.len()<=20 && !groups[..i].iter().any(|p|p.scope==*s)
+            (!g.entries.is_empty() || !g.menus.is_empty()) && g.entries.len()<=20
+                && (g.menus.is_empty() || (scoped_native_v2(app,s) && s.get("device").is_some_and(|d|d.get("gyro_source").is_none())))
+                && g.menus.iter().all(|(&page,menu)| (4..=8).contains(&menu.targets.len()) && menu.source.is_none_or(|src|
+                    page.sources().contains(&src) && !g.entries.contains_key(&src)
+                    && !g.menus.iter().any(|(&p,m)|p!=page && m.source==Some(src)))) && !groups[..i].iter().any(|p|p.scope==*s)
                 && s.get("game").and_then(|v|v.as_u64())==Some(u64::from(app))
                 && s.get("account").and_then(|v|v.as_u64()).is_some_and(|a|a>0 && a<=u64::from(u32::MAX))
                 && s.get("layout_sha256").and_then(|v|v.as_str()).is_some_and(|h|h.len()==64 && h.bytes().all(|b|b.is_ascii_hexdigit()))
@@ -1988,10 +2016,24 @@ impl NativeBindingGroup {
         let mut next=groups.clone();
         if let Some(pos)=next.iter().position(|group|&group.scope==scope) {
             if let Some(t)=target {next[pos].entries.insert(source,t);} else {next[pos].entries.remove(&source);}
-            if next[pos].entries.is_empty(){next.remove(pos);}
-        } else if let Some(t)=target {next.push(Self{scope:scope.clone(),entries:BTreeMap::from([(source,t)])});}
+            if next[pos].entries.is_empty() && next[pos].menus.is_empty(){next.remove(pos);}
+        } else if let Some(t)=target {next.push(Self{scope:scope.clone(),entries:BTreeMap::from([(source,t)]),menus:NativeMenus::new()});}
         if !Self::validate(app,&next){return false;}
         *groups=next; true
+    }
+    /// Mutate a copy: unsupported/duplicate triggers, invalid target lists or an
+    /// unverified legacy identity must never erase a previously valid record.
+    pub fn set_menu(app:AppId,groups:&mut Vec<Self>,scope:&serde_json::Value,page:NativeMenuPage,menu:Option<NativeMenuBinding>)->bool {
+        if !scoped_native_v2(app,scope) {return false;}
+        let mut next=groups.clone();
+        if let Some(g)=next.iter_mut().find(|g|&g.scope==scope) {
+            match menu {Some(m)=>{g.menus.insert(page,m);},None=>{g.menus.remove(&page);} }
+            next.retain(|g|!g.entries.is_empty() || !g.menus.is_empty());
+        }else if let Some(m)=menu{
+            next.push(Self{scope:scope.clone(),entries:BTreeMap::new(),menus:BTreeMap::from([(page,m)])});
+        }
+        if !Self::validate(app,&next){return false;}
+        *groups=next;true
     }
     pub fn readback(path:&Path,app:AppId,expected:&[Self])->bool {
         let Ok(raw)=storage::read_file(path) else{return false;};
@@ -2455,6 +2497,7 @@ pub(crate) struct NativeRoute {
     pub generation:(u64,u64,u64,u64),
     pub entries:BTreeMap<NativeSource,NativeTarget>,
     pub tuning:Option<ScopedAxisTuning>,
+    pub menus:NativeMenus,
 }
 struct NativeWriteReceipt {
     scope:serde_json::Value, target:NativeTarget, generation:(u64,u64,u64,u64),
@@ -2473,7 +2516,7 @@ impl NativeRoute {
     fn new(current:CurrentAction,scope:serde_json::Value,readback:u64,
         entries:BTreeMap<NativeSource,NativeTarget>,tuning:Option<ScopedAxisTuning>,device_generation:Option<u32>)->Self {
         let generation=(current.active_epoch,current.launch.key.instance,current.proof.revision,readback);
-        Self {current,scope,legacy_scope:None,legacy_sources:0,device_generation,generation,entries,tuning}
+        Self {current,scope,legacy_scope:None,legacy_sources:0,device_generation,generation,entries,tuning,menus:NativeMenus::new()}
     }
     fn device_id(&self)->Option<&str> {
         self.scope.get("device")?.get("id")?.as_str()
@@ -2588,7 +2631,7 @@ fn merge_native_sources_admitted(v2:Option<&NativeRoute>,legacy:Option<&NativeRo
             None=>new.clone(),
         }),
         None=>legacy.filter(|_|legacy_live).cloned(),
-    }.filter(|route|!route.entries.is_empty())
+    }.filter(|route|!route.entries.is_empty() || !route.menus.is_empty())
 }
 pub(crate) fn merge_native_sources(v2:Option<&NativeRoute>,legacy:Option<&NativeRoute>)->Option<NativeRoute>{
     let combined=merge_native_sources_admitted(v2,legacy,
@@ -2670,11 +2713,15 @@ pub(crate) fn scoped_native_route(app:AppId,device:&serde_json::Value)->Option<N
         selected
     };
     if let Some(candidate)=selected{scope=candidate;}
-    let entries=guard.native_groups.get(&app).and_then(|groups|groups.iter().find(|g|g.scope==scope)).map(|g|g.entries.clone()).unwrap_or_default();
+    let group=guard.native_groups.get(&app).and_then(|groups|groups.iter().find(|g|g.scope==scope));
+    let entries=group.map(|g|g.entries.clone()).unwrap_or_default();
+    let menus=group.map(|g|g.menus.clone()).unwrap_or_default();
     let tuning=guard.native_axes.get(&app).and_then(|groups|groups.iter().find(|g|g.scope==scope)).map(|g|g.tuning);
-    if entries.is_empty() && tuning.is_none(){return None;}
+    if entries.is_empty() && tuning.is_none() && menus.is_empty(){return None;}
     let device_generation=u32::try_from(device.get("generation")?.as_u64()?).ok()?;
-    Some(NativeRoute::new(current,scope,guard.readback_generation,entries,tuning,Some(device_generation)))
+    let mut route=NativeRoute::new(current,scope,guard.readback_generation,entries,tuning,Some(device_generation));
+    route.menus=menus;
+    Some(route)
 }
 /// Independent physical IMU setting lookup, before either native pad or
 /// companion relative output. Deliberately not an action-set/binding lookup.
@@ -2689,6 +2736,29 @@ pub(crate) fn scoped_gyro_route(app:AppId,device:&serde_json::Value)->Option<Nat
     let tuning=guard.native_axes.get(&app)?.iter().find(|g|g.scope==scope)?.tuning;
     if tuning.gyro_mode==GyroBehaviorMode::Inherit{return None;}
     Some(NativeRoute::new(current,scope,guard.readback_generation,BTreeMap::new(),Some(tuning),None))
+}
+
+#[test]
+fn w35_virtual_menus_legacy_roundtrip_and_invalid_edit_preserves_program(){
+    let device=serde_json::json!({"id":"fixture-2","backend":"SDL3","vendor":1,"product":2,"generation":7,"epoch":"fixture"});
+    let scope=scoped_native_base(76561197960265729,1,42,&BindingChoice::Auto,&"a".repeat(64),Path::new("fixture-copy"),&device).unwrap();
+    let legacy=serde_json::json!({"radial_menu":{"enabled":true,"slots":["Fire","1","A","B"]}});
+    assert!(NativeBindingGroup::from_entry(42,&legacy).unwrap().is_empty());
+    let mut groups=vec![];
+    assert!(NativeBindingGroup::set(42,&mut groups,&scope,NativeSource::LtSoft,Some(NativeTarget::X)));
+    let old=serde_json::to_value(&groups).unwrap();
+    assert!(old[0].get("menus").is_none());
+    let binding=NativeMenuBinding{source:Some(NativeSource::LeftPadTouch),targets:vec![NativeTarget::Unbound,NativeTarget::A,NativeTarget::Lt,NativeTarget::Right]};
+    assert!(NativeBindingGroup::set_menu(42,&mut groups,&scope,NativeMenuPage::Radial,Some(binding.clone())));
+    let wire=serde_json::to_value(&groups).unwrap();let saved=groups.clone();
+    assert_eq!(serde_json::from_value::<Vec<NativeBindingGroup>>(wire.clone()).unwrap(),saved);
+    let mut corrupt=wire.clone();corrupt[0]["menus"]["radial"]["targets"][1]="key-from-label".into();
+    assert!(NativeBindingGroup::from_entry(42,&serde_json::json!({"native_bindings":corrupt})).is_none());
+    assert!(!NativeBindingGroup::set_menu(42,&mut groups,&scope,NativeMenuPage::Touch,Some(binding.clone())));
+    assert!(!NativeBindingGroup::set_menu(42,&mut groups,&scope,NativeMenuPage::Radial,Some(NativeMenuBinding{targets:vec![],..binding})));
+    assert_eq!(groups,saved);
+    assert!(NativeBindingGroup::set_menu(42,&mut groups,&scope,NativeMenuPage::Radial,None));
+    assert_eq!(serde_json::to_value(&groups).unwrap(),old);
 }
 
 #[test]
