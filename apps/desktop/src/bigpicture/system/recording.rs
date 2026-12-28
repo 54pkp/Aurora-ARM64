@@ -5079,7 +5079,15 @@ fn tail_output_duration_ok(measured:u64, requested:u64)->bool{
 // re-encoded video packets. Container duration can be extended by AAC and
 // cannot stand in for the requested video interval.
 #[cfg(any(target_os="linux",test))]
-fn replay_output_video_duration_ms(text:&str,requested_ms:u64)->Option<u64>{
+#[derive(Clone, Copy, Debug)]
+struct ReplayVideoCoverage {
+    first_us:i64,
+    last_pts_us:i64,
+    end_us:i64,
+    duration_ms:u64,
+}
+#[cfg(any(target_os="linux",test))]
+fn replay_output_video_coverage(text:&str,requested_ms:u64)->Option<ReplayVideoCoverage>{
     let requested=i64::try_from(requested_ms).ok()?.checked_mul(1000)?;
     let slop=i64::try_from(MAX_CAPTURE_GAP_MS).ok()?.checked_mul(1000)?+2;
     let mut origin=None;
@@ -5119,19 +5127,105 @@ fn replay_output_video_duration_ms(text:&str,requested_ms:u64)->Option<u64>{
     let visible=end.checked_sub(first.max(0))?;
     // Re-encoding an unaligned VFR cut can start/end one admitted frame
     // away, but even a startup tail cannot pass on a token frame near its end.
-    (requested>0&&first>=-2&&first<=slop.min(requested/2)&&visible>=requested/2
-        &&end.abs_diff(requested)<=slop as u64&&visible.abs_diff(requested)<=slop as u64)
-        .then(||u64::try_from(visible).ok()?.checked_add(500).map(|us|us/1000))
-        .flatten().filter(|ms|*ms>0)
+    if !(requested>0&&first>=-2&&first<=slop.min(requested/2)&&visible>=requested/2
+        &&end.abs_diff(requested)<=slop as u64&&visible.abs_diff(requested)<=slop as u64){return None;}
+    let duration_ms=u64::try_from(visible).ok()?.checked_add(500)?/1000;
+    (duration_ms>0).then_some(ReplayVideoCoverage {
+        first_us:packets.first()?.0,last_pts_us:last,end_us:last.checked_add(duration)?,duration_ms
+    })
+}
+#[cfg(test)]
+fn replay_output_video_duration_ms(text:&str,requested_ms:u64)->Option<u64>{
+    replay_output_video_coverage(text,requested_ms).map(|coverage|coverage.duration_ms)
 }
 #[cfg(target_os="linux")]
-fn probe_replay_video_duration(probe:&Path,stage:&Path,length:u64,current:&impl Fn()->bool)->Option<u64>{
+fn probe_replay_video_duration(probe:&Path,stage:&Path,length:u64,current:&impl Fn()->bool)->Option<ReplayVideoCoverage>{
     let file=fs::File::open(stage).ok()?;
     let report=bounded_media_output_with_input(media_command(probe).args(["-v","error","-protocol_whitelist","file",
         "-format_whitelist",TRIM_FORMATS,"-select_streams","v:0","-show_packets",
         "-show_entries","packet=pts_time,duration_time,flags:format=start_time","-of","compact=p=1:nk=0",
         "-i","/proc/self/fd/0"]),Duration::from_secs(8),current,file.into(),512*1024)?;
-    replay_output_video_duration_ms(&report,length)
+    replay_output_video_coverage(&report,length)
+}
+// Audio proof for the finalized replay MP4. Both tracks use the same absolute
+// container clock. Keep exact 48kHz sample ticks; an AAC track label, packet
+// count, or container duration alone does not prove covered audio.
+#[cfg(any(target_os="linux",test))]
+fn replay_aac_coverage(text:&str,video:ReplayVideoCoverage)->Option<()> {
+    const RATE:i128=48_000;
+    const AAC_SAMPLES:i64=1024;
+    // Two bounded PCM blocks plus one AAC frame of boundary/encoder rounding.
+    // Compare the tail to the actual last video PTS, not a guessed frame rate.
+    const AAC_EDGE_US:i128=MAX_REPLAY_AAC_PREROLL_US as i128;
+    const EDGE_US:i128=40_000+AAC_EDGE_US;
+    let v:serde_json::Value=serde_json::from_str(text).ok()?;
+    let [stream]=v.get("streams")?.as_array()?.as_slice() else{return None;};
+    if stream.get("codec_name")?.as_str()!=Some("aac")
+        || stream.get("sample_rate")?.as_str()!=Some("48000")
+        || stream.get("channels")?.as_u64()!=Some(2){return None;}
+    let index=stream.get("index")?.as_u64()?;
+    let (num,den)=stream.get("time_base")?.as_str()?.split_once('/')?;
+    let num=i128::from(num.parse::<u32>().ok()?);
+    let den=i128::from(den.parse::<u32>().ok()?);
+    if num==0||den==0{return None;}
+    let samples=|tick:i64|->Option<i64>{
+        let scaled=i128::from(tick).checked_mul(num)?.checked_mul(RATE)?;
+        (scaled%den==0).then(||i64::try_from(scaled/den).ok()).flatten()
+    };
+    let packets=v.get("packets")?.as_array()?;
+    let mut raw_end=None::<i64>;
+    let mut first=None::<i64>;
+    let mut end=None::<i64>;
+    for (i,p) in packets.iter().enumerate(){
+        if p.get("stream_index")?.as_u64()!=Some(index){return None;}
+        let flags=p.get("flags")?.as_str()?;
+        if flags.contains('C'){return None;}
+        let pts=samples(p.get("pts")?.as_i64()?)?;
+        let duration=samples(p.get("duration")?.as_i64()?)?;
+        if !(1..=AAC_SAMPLES).contains(&duration)||raw_end.is_some_and(|prior|pts!=prior){return None;}
+        let next=pts.checked_add(duration)?;
+        raw_end=Some(next);
+        let (mut skip,mut discard)=(0i64,0i64);
+        if let Some(side)=p.get("side_data_list"){
+            match side.as_array()?.as_slice(){
+                []=>{},
+                [data] if data.get("side_data_type")?.as_str()==Some("Skip Samples")=>{
+                    skip=i64::try_from(data.get("skip_samples")?.as_u64()?).ok()?;
+                    discard=i64::try_from(data.get("discard_padding")?.as_u64()?).ok()?;
+                }
+                _=>return None,
+            }
+        }
+        if skip.checked_add(discard)?>duration || (skip!=0&&i!=0)
+            || (discard!=0&&i+1!=packets.len()){return None;}
+        let visible_start=pts.checked_add(skip)?;
+        let visible_end=next.checked_sub(discard)?;
+        if flags.contains('D')&&visible_start!=visible_end{return None;}
+        if visible_start==visible_end { continue; } // exact reported priming/padding, not content
+        if end.is_some_and(|prior|visible_start!=prior){return None;}
+        first.get_or_insert(visible_start);
+        end=Some(visible_end);
+    }
+    let first=i128::from(first?).checked_mul(1_000_000)?;
+    let end=i128::from(end?).checked_mul(1_000_000)?;
+    let vf=i128::from(video.first_us).checked_mul(RATE)?;
+    let vl=i128::from(video.last_pts_us).checked_mul(RATE)?;
+    let ve=i128::from(video.end_us).checked_mul(RATE)?;
+    (end>first && first>=vf-EDGE_US*RATE && first<=vf+EDGE_US*RATE
+        && end>=vl-EDGE_US*RATE && end<=ve+AAC_EDGE_US*RATE
+        && end-first>=(vl-vf-EDGE_US*RATE).max(0)).then_some(())
+}
+#[cfg(target_os="linux")]
+fn probe_replay_audio_coverage(probe:&Path,stage:&Path,video:ReplayVideoCoverage,current:&impl Fn()->bool)->Option<()>{
+    if !current(){return None;}
+    let stamp=TrimSourceStamp::read(stage).ok()?;
+    let file=fs::File::open(stage).ok()?;
+    let report=bounded_media_output_with_input(media_command(probe).args(["-v","error","-protocol_whitelist","file",
+        "-format_whitelist",TRIM_FORMATS,"-select_streams","a:0","-show_packets","-show_streams",
+        "-show_entries","packet=stream_index,pts,duration,flags:packet_side_data=side_data_type,skip_samples,discard_padding:stream=index,codec_name,sample_rate,channels,time_base",
+        "-of","json","-i","/proc/self/fd/0"]),Duration::from_secs(8),current,file.into(),512*1024)?;
+    replay_aac_coverage(&report,video)?;
+    (current()&&TrimSourceStamp::read(stage).ok()==Some(stamp)).then_some(())
 }
 // FFprobe prints PTS and format start as decimal seconds. Parse their
 // signed microsecond values without a floating-point or guessed origin.
@@ -5312,10 +5406,14 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
         let mux_duration=verified_video(ffmpeg,probe,&stage).ok_or("Replay output could not be decoded")?;
         if !current(){return Err("Recording publication authorization revoked");}
         if !tail_output_duration_ok(mux_duration,length){return Err("Replay mux duration differs from requested captured interval");}
-        let measured=probe_replay_video_duration(probe,&stage,length,&current)
+        let video=probe_replay_video_duration(probe,&stage,length,&current)
             .ok_or("Replay video does not cover the requested captured interval")?;
+        let measured=video.duration_ms;
         if !current(){return Err("Recording publication authorization revoked");}
-        if encoded_game_audio(probe,&stage)!=Some(expected_audio){return Err("Replay audio did not survive export");}
+        let audio_ok=encoded_game_audio(probe,&stage)==Some(expected_audio)
+            && (!expected_audio||probe_replay_audio_coverage(probe,&stage,video,&current).is_some());
+        if !current(){return Err("Recording publication authorization revoked");}
+        if !audio_ok{return Err("Replay audio did not survive export");}
         fs::File::open(&stage).and_then(|f|f.sync_all()).map_err(|_|"Replay writeback failed")?;
         if TrimSourceStamp::read(&stage)?!=stamp{return Err("Replay staging file changed during verification");}
         quota.publish(root,&stage,stamp,target,permit,|| {
@@ -7036,6 +7134,54 @@ mod ui_w09_k3_scope_tests{
         assert_eq!(replay_output_video_duration_ms(&short.replace("flags=K__","flags=K_C"),110),None);
         assert_eq!(replay_output_video_duration_ms(&format!("{short}{last}"),110),None);
     }
+    #[test]
+    fn w43_replay_aac_coverage_uses_real_sample_ticks_and_common_video_origin(){
+        use serde_json::json;
+        let stream=json!({"index":1,"codec_name":"aac","sample_rate":"48000","channels":2,"time_base":"1/48000"});
+        let make=|packets:Vec<serde_json::Value>|json!({"streams":[stream.clone()],"packets":packets}).to_string();
+        let packet=|pts:i64,duration:i64|json!({"stream_index":1,"pts":pts,"duration":duration,"flags":"K__"});
+        let mut initial=packet(-1024,1024);
+        initial["flags"]=json!("KD_");
+        initial["side_data_list"]=json!([{"side_data_type":"Skip Samples","skip_samples":1024,"discard_padding":0}]);
+        // 29.97, 60 and 120 FPS source presentations. AAC is one independent
+        // sample clock, with actual video first/last/end rather than frame count.
+        for (num,den) in [(30_000i64,1001i64),(60,1),(120,1)]{
+            let n=num/den;
+            let last=n*den*1_000_000/num;
+            let end=(n+1)*den*1_000_000/num;
+            let video=ReplayVideoCoverage{first_us:0,last_pts_us:last,end_us:end,duration_ms:(end/1000)as u64};
+            let mut good=vec![initial.clone()];
+            for i in 0..47 { good.push(packet(i*1024,1024)); }
+            assert_eq!(replay_aac_coverage(&make(good.clone()),video),Some(()));
+            let mut hole=good.clone(); hole.remove(12);
+            assert!(replay_aac_coverage(&make(hole),video).is_none());
+            let mut padded_hole=good.clone(); padded_hole.remove(12); padded_hole[11]["duration"]=json!(2048);
+            assert!(replay_aac_coverage(&make(padded_hole),video).is_none());
+            let mut overlap=good.clone(); overlap[10]["pts"]=json!(8*1024);
+            assert!(replay_aac_coverage(&make(overlap),video).is_none());
+            assert!(replay_aac_coverage(&make(good[..20].to_vec()),video).is_none()); // early audio tail
+            let mut wrong_clock=good.clone();
+            for p in &mut wrong_clock {p["pts"]=json!(p["pts"].as_i64().unwrap()+48_000);}
+            let shifted=ReplayVideoCoverage{first_us:video.first_us+1_000_000,last_pts_us:video.last_pts_us+1_000_000,
+                end_us:video.end_us+1_000_000,..video};
+            assert!(replay_aac_coverage(&make(wrong_clock.clone()),shifted).is_some());
+            assert!(replay_aac_coverage(&make(wrong_clock),video).is_none());
+            let mut extra=good.clone();
+            extra.push(packet(47*1024,1024)); extra.push(packet(48*1024,1024)); extra.push(packet(49*1024,1024));
+            assert!(replay_aac_coverage(&make(extra),video).is_none());
+            let mut corrupt=good.clone(); corrupt[5]["flags"]=json!("K_C");
+            assert!(replay_aac_coverage(&make(corrupt),video).is_none());
+            let mut unproven_trim=good.clone(); unproven_trim[0]["side_data_list"]=json!([]);
+            assert!(replay_aac_coverage(&make(unproven_trim),video).is_none());
+            // The final partial duration and actual discard are distinct, not
+            // inferred full AAC frames.
+            let mut partial=good.clone();
+            partial.last_mut().unwrap()["duration"]=json!(900);
+            partial.last_mut().unwrap()["side_data_list"]=json!([{"side_data_type":"Skip Samples","skip_samples":0,"discard_padding":100}]);
+            assert!(replay_aac_coverage(&make(partial),video).is_some());
+        }
+    }
+
     #[test]
     fn ui_w36_only_one_expected_pcm_derived_track_is_accepted(){
         let stereo=r#"{"channels":2,"sample_rate":"48000"}"#;
