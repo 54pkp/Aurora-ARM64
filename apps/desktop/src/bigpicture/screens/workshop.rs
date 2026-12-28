@@ -101,6 +101,15 @@ enum PendingChange {
     Keep,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DependencyCoverage {
+    #[default]
+    Unchecked,
+    Complete,
+    Empty,
+    Incomplete,
+}
+
 #[derive(Default)]
 struct Record {
     app: AppId,
@@ -108,6 +117,7 @@ struct Record {
     description: String,
     size: u64,
     related: Vec<(u64, String)>,
+    dependencies: DependencyCoverage,
     // A missing time_subscribed is not proof of an unsubscribe.
     detail_subscribed: bool,
     detail_cached: bool,
@@ -181,7 +191,7 @@ struct ListAnchor {
 
 // Remember only the edge we followed. The parent's title for a dependency
 // is not an independent Workshop record or evidence of a subscription.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct DependencyLink {
     app: AppId,
     parent: u64,
@@ -351,6 +361,7 @@ pub(crate) struct History {
     local_page: u32,
     dependency: Option<DependencyLink>,
     dependency_path: Vec<u64>,
+    dependency_activation: DependencyActivation,
     restore_on_list: bool,
     // Interactive catalog / search / action state (scoped to `catalog_app` and `owner`).
     active_tab: WorkshopTab,
@@ -889,7 +900,7 @@ impl History {
     }
 
     fn catalog_entry(&self, app: AppId, id: u64) -> Option<&WorkshopEntry> {
-        if self.catalog_app != app || id == 0 {
+        if self.catalog_app != app || id == 0 || self.blocked.contains_key(&(app, id)) {
             return None;
         }
         self.sub_items
@@ -902,7 +913,8 @@ impl History {
         if let Some(sub) = self.detail(app, id).and_then(Record::subscription) {
             return Some(sub);
         }
-        if self.catalog_app == app && self.sub_items.iter().any(|e| e.id == id) {
+        if self.catalog_app == app && !self.blocked.contains_key(&(app, id))
+            && self.sub_items.iter().any(|e| e.id == id) {
             return Some(true);
         }
         None
@@ -935,6 +947,10 @@ impl History {
 
     fn hide(&mut self, app: AppId, file: u64) {
         self.blocked.insert((app, file), ());
+        if self.catalog_app == app {
+            self.browse_items.retain(|row| row.id != file);
+            self.sub_items.retain(|row| row.id != file);
+        }
         self.items.retain(|id, row| *id != file || (row.app != 0 && row.app != app));
         // Remove the actual cached text. A later eviction from the bounded
         // visibility cache must not unmask an old parent's title.
@@ -1062,17 +1078,57 @@ impl History {
         };
         // A duplicate flagged later in this response must hide every copy,
         // even if the bounded visibility cache evicts the first one.
-        let hidden: BTreeSet<_> = item.required.iter().filter(same_app)
+        let mut hidden: BTreeSet<_> = item.required.iter().filter(same_app)
             .filter(|c| c.mature || c.spoiler).map(|c| c.id).collect();
-        for &id in &hidden { self.hide(e.app_id, id); }
+        if let Some(coverage) = &item.workshop_dependencies {
+            hidden.extend(coverage.hidden.iter().copied().filter(|&id| id != 0 && id != file_id));
+        }
+        for &id in &hidden { self.hide(app, id); }
+        let visible = |id| id != 0 && id != file_id && !hidden.contains(&id)
+            && !self.blocked.contains_key(&(app, id))
+            && !self.items.get(&id).is_some_and(|r| r.app != 0 && r.app != app);
         let mut related = Vec::<(u64, String)>::new();
         for child in item.required.iter().filter(same_app) {
-            if hidden.contains(&child.id) || self.blocked.contains_key(&(e.app_id, child.id))
-                || self.items.get(&child.id).is_some_and(|r| r.app != 0 && r.app != e.app_id) { continue; }
+            if !visible(child.id) { continue; }
             if let Some((_, name)) = related.iter_mut().find(|(id, _)| *id == child.id) {
                 if name.is_empty() { *name = title(&child.title); }
             } else if related.len() < client::workshop::MAX_DEPENDENCY_ITEMS {
                 related.push((child.id, title(&child.title)));
+            }
+        }
+        // The exact active reply is applied only after owner, account epoch,
+        // language, app, parent and attempt checks. Never source a fallback
+        // relation from another parent's cached row or the catalog.
+        let previous = self.items.get(&file_id)
+            .filter(|row| row.app == app && row.detail_cached)
+            .map_or(&[][..], |row| row.related.as_slice());
+        let dependencies = if let Some(coverage) = &item.workshop_dependencies {
+            let mut merged = Vec::new();
+            let mut seen = BTreeSet::new();
+            for id in coverage.order.iter().copied().take(client::workshop::MAX_DEPENDENCY_ITEMS) {
+                if !visible(id) || !seen.insert(id) { continue; }
+                if let Some((_, name)) = related.iter().find(|(child, _)| *child == id) {
+                    merged.push((id, name.clone()));
+                } else if coverage.unresolved.contains(&id)
+                    && let Some((_, name)) = previous.iter().find(|(child, _)| *child == id)
+                {
+                    merged.push((id, name.clone()));
+                }
+            }
+            related = merged;
+            if coverage.incomplete {
+                DependencyCoverage::Incomplete
+            } else if coverage.order.is_empty() && coverage.hidden.is_empty() {
+                DependencyCoverage::Empty
+            } else {
+                DependencyCoverage::Complete
+            }
+        } else {
+            DependencyCoverage::Unchecked
+        };
+        for (cid, name) in &mut related {
+            if name.is_empty() && let Some((_, prev)) = previous.iter().find(|(id, _)| *id == *cid) {
+                *name = prev.clone();
             }
         }
         let row = self.items.get_or_default(file_id);
@@ -1090,12 +1146,8 @@ impl History {
         }
         row.detail_cached = true;
         row.detail_subscribed = item.subscribed;
-        for (cid, name) in &mut related {
-            if name.is_empty() && let Some((_, prev)) = row.related.iter().find(|(id, _)| *id == *cid) {
-                *name = prev.clone();
-            }
-        }
         row.related = related;
+        row.dependencies = dependencies;
         Ok(())
     }
 
@@ -1172,10 +1224,14 @@ impl History {
             Event::WorkshopResults { request_id, total, items } if *request_id != 0 => {
                 if self.browse_receipt.finish(*request_id, true) {
                     self.browse_total = *total;
-                    self.browse_items = items.clone();
+                    self.browse_items = items.iter()
+                        .filter(|row| !self.blocked.contains_key(&(self.catalog_app, row.id)))
+                        .cloned().collect();
                 } else if self.sub_receipt.finish(*request_id, true) {
                     self.sub_total = *total;
-                    self.sub_items = items.clone();
+                    self.sub_items = items.iter()
+                        .filter(|row| !self.blocked.contains_key(&(self.catalog_app, row.id)))
+                        .cloned().collect();
                 }
             }
             Event::WorkshopQueryFailed { request_id, .. } => {
@@ -1371,12 +1427,16 @@ fn ws_row(
 ) -> super::Hit {
     if !f.is_steam_skin() {
         let hit = compact_row(bp, ui, f, id, rect, icon, label, hint);
-        qa_record(bp.workshop.qa_frame.as_mut(), ui, id, action, &hit);
+        if !matches!(action, QaAction::Dependency) {
+            qa_record(bp.workshop.qa_frame.as_mut(), ui, id, action, &hit);
+        }
         return hit;
     }
     let s = f.s;
     let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
-    qa_record(bp.workshop.qa_frame.as_mut(), ui, id, action, &hit);
+    if !matches!(action, QaAction::Dependency) {
+        qa_record(bp.workshop.qa_frame.as_mut(), ui, id, action, &hit);
+    }
     if hit.focused {
         bp.focus.hide_ring();
     }
@@ -1518,6 +1578,92 @@ fn sync_dependency_path(bp: &mut BigPicture, owner: SteamId, app: AppId) {
         _ => None,
     };
     bp.workshop.dependency_path = path;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct DependencyRowScope {
+    owner: SteamId,
+    launch_epoch: u64,
+    page_epoch: u64,
+    link: DependencyLink,
+    bounds: Rect,
+    clip: Rect,
+}
+
+#[derive(Clone, Copy)]
+struct DependencyRowObservation {
+    scope: DependencyRowScope,
+    contact_down: Option<super::super::RecordingContactDown>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DependencyIntent {
+    Ignore,
+    Reveal,
+    Open,
+}
+
+#[derive(Default)]
+struct DependencyActivation {
+    frame: Option<u64>,
+    previous: Vec<DependencyRowObservation>,
+    current: Vec<DependencyRowObservation>,
+    seen: BTreeSet<u64>,
+}
+
+impl DependencyActivation {
+    fn begin(&mut self, frame: u64, active: bool) {
+        if !active {
+            self.frame = None;
+            self.previous.clear();
+            self.current.clear();
+            self.seen.clear();
+        } else if self.frame != Some(frame) {
+            if self.frame.and_then(|last| last.checked_add(1)) == Some(frame) {
+                std::mem::swap(&mut self.previous, &mut self.current);
+            } else {
+                self.previous.clear();
+            }
+            self.current.clear();
+            self.seen.clear();
+            self.frame = Some(frame);
+        }
+    }
+
+    fn observe(
+        &mut self, scope: DependencyRowScope, full_response: bool, activated: bool,
+        fresh_a: bool, primary_click: bool, events: &[egui::Event],
+    ) -> (DependencyIntent, bool) {
+        if self.frame.is_none() || !self.seen.insert(scope.link.child) {
+            return (DependencyIntent::Ignore, false);
+        }
+        if !full_response {
+            return (if activated && (fresh_a || primary_click) {
+                DependencyIntent::Reveal
+            } else {
+                DependencyIntent::Ignore
+            }, false);
+        }
+        let previous = self.previous.iter().find(|row| row.scope == scope);
+        let stable = previous.is_some();
+        // Reuse ROOT's raw contact matcher: same pointer or touch ID, inside
+        // the same stable geometry, without substituting an egui release alone.
+        let (contact_down, release) = super::super::recording_contact_edges(
+            events, scope.bounds, previous.and_then(|row| row.contact_down), stable,
+        );
+        self.current.push(DependencyRowObservation { scope, contact_down });
+        let fresh_contact = primary_click && release;
+        let authorized = activated && stable && (fresh_contact || (fresh_a && !primary_click));
+        (if authorized { DependencyIntent::Open } else { DependencyIntent::Ignore }, stable)
+    }
+}
+
+fn dependency_full_response(scope: DependencyRowScope, hit: &super::Hit) -> bool {
+    scope.bounds.is_finite() && scope.bounds.is_positive()
+        && scope.clip.is_finite() && scope.clip.is_positive() && scope.clip.contains_rect(scope.bounds)
+        && hit.response.as_ref().is_some_and(|r| {
+            r.enabled() && r.rect == scope.bounds && r.interact_rect == scope.bounds
+        })
 }
 
 fn open_dependency(bp: &mut BigPicture, link: DependencyLink, now: f64) -> bool {
@@ -1929,9 +2075,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         toolbar.push((
             refresh_id,
             Some(icons::REFRESH),
-            if detail_visit.and_then(|v| bp.workshop.detail_failure(v))
-                .is_some_and(|reason| reason != WorkshopItemFailure::Hidden)
-            { t!("Retry") } else { t!("Refresh") },
+            if detail_visit.is_some_and(|visit| {
+                bp.workshop.detail_failure(visit).map_or_else(
+                    || bp.workshop.detail(visit.app, visit.item)
+                        .is_some_and(|row| row.dependencies == DependencyCoverage::Incomplete),
+                    |reason| reason != WorkshopItemFailure::Hidden,
+                )
+            }) { t!("Retry") } else { t!("Refresh") },
             if online || selected.is_some() { paint::Kind::Secondary } else { paint::Kind::Muted },
             QaAction::Refresh,
         ));
@@ -2000,19 +2150,29 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 f.app.client.send(Command::Hub(hub::Request::WorkshopItem { ticket }));
             }
             let previous_failure = bp.workshop.detail_failure(visit);
+            let previous_coverage = bp.workshop.detail(visit.app, visit.item).map(|row| row.dependencies);
             if let Some(remaining) = bp.workshop.poll_detail_read(visit, now) {
                 ui.ctx().request_repaint_after(remaining);
             }
             read_failure = bp.workshop.detail_failure(visit).or_else(|| {
                 bp.workshop.blocked.contains_key(&(visit.app, visit.item)).then_some(WorkshopItemFailure::Hidden)
             });
-            if bp.workshop.detail_failure(visit) != previous_failure {
+            if bp.workshop.detail_failure(visit) != previous_failure
+                || bp.workshop.detail(visit.app, visit.item).map(|row| row.dependencies) != previous_coverage
+            {
                 // Update the toolbar label after its current frame already rendered.
                 ui.ctx().request_repaint();
             }
             if let Some(reason) = read_failure {
                 caption(ui, f, &mut y, detail_failure_label(reason));
             }
+        }
+
+        if bp.workshop.blocked.contains_key(&(app, id)) {
+            if read_failure != Some(WorkshopItemFailure::Hidden) {
+                caption(ui, f, &mut y, detail_failure_label(WorkshopItemFailure::Hidden));
+            }
+            return y - top + 24.0 * s;
         }
 
         let dependency = bp
@@ -2138,14 +2298,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             if let Some(ok) = download {
                 caption(ui, f, &mut y, if ok { t!("Last download succeeded") } else { t!("Last download failed") });
             }
+            let dependencies_incomplete = item.dependencies == DependencyCoverage::Incomplete;
+            if dependencies_incomplete {
+                caption(ui, f, &mut y, t!("Some required items could not be verified."));
+            } else if item.dependencies == DependencyCoverage::Empty {
+                caption(ui, f, &mut y, t!("No required items."));
+            }
             if !related.is_empty() {
-                if missing_deps > 0 || unconfirmed > 0 {
-                    caption(
-                        ui,
-                        f,
-                        &mut y,
-                        &t!("Required items: {total} ({missing} missing, {unknown} unconfirmed).", total = related.len(), missing = missing_deps, unknown = unconfirmed),
-                    );
+                if dependencies_incomplete || missing_deps > 0 || unconfirmed > 0 {
+                    let summary = if dependencies_incomplete {
+                        t!("Known required items: {total} ({missing} missing, {unknown} unconfirmed).", total = related.len(), missing = missing_deps, unknown = unconfirmed)
+                    } else {
+                        t!("Required items: {total} ({missing} missing, {unknown} unconfirmed).", total = related.len(), missing = missing_deps, unknown = unconfirmed)
+                    };
+                    caption(ui, f, &mut y, &summary);
                     // Keep every bounded dependency ID accessible, without
                     // feeding an entire long list into one three-line caption.
                     let missing: Vec<_> = missing_ids.iter().map(u64::to_string).collect();
@@ -2160,6 +2326,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                         &t!("Required items: {total} (all subscribed and installed locally).", total = related.len()),
                     );
                 }
+                let epoch = f.app.state.launch_epoch;
+                let page_epoch = bp.page_focus_epoch;
+                let clear = active && epoch != 0 && epoch == bp.workshop.detail_launch_epoch
+                    && bp.page() == Page::Workshop(owner, app, Some(id))
+                    && !ui.ctx().will_discard() && !bp.osk_open() && !bp.pin_modal_open()
+                    && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
+                    && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+                    && !bp.is_lock_screen_active() && bp.manage.launch.is_none();
+                bp.workshop.dependency_activation.begin(ui.ctx().cumulative_frame_nr(), clear);
                 for (child, name, state) in related {
                     let bounds = rect(y);
                     let link = DependencyLink { app, parent: id, child };
@@ -2169,9 +2344,39 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                         caption(ui, f, &mut y, &row_text);
                         continue;
                     }
+                    let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+                    let scope = DependencyRowScope { owner, launch_epoch: epoch, page_epoch, link, bounds, clip };
+                    // Focus::item consumes it even when the row is clipped.
+                    // Capture the verified physical A/keyboard edge before that call.
+                    let controller = bp.recording_fresh_a && bp.focus.controller_press_on(key) && !bp.focus.moved;
                     let hit = ws_row(bp, ui, f, key, bounds, icons::CUBE, &row_text, state, QaAction::Dependency);
-                    if hit.activated && active && open_dependency(bp, link, f.now) {
-                        return y - top + row_h;
+                    if clear && !ui.ctx().will_discard() {
+                        let primary_click = hit.response.as_ref()
+                            .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+                        let full = dependency_full_response(scope, &hit);
+                        let (intent, stable) = ui.input(|input| {
+                            let pointer_edge = input.pointer.primary_down() || input.pointer.primary_released()
+                                || input.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+                            bp.workshop.dependency_activation.observe(
+                                scope, full, hit.activated, controller && !pointer_edge, primary_click, &input.events,
+                            )
+                        });
+                        if stable {
+                            qa_record(bp.workshop.qa_frame.as_mut(), ui, key, QaAction::Dependency, &hit);
+                        }
+                        if intent == DependencyIntent::Open && open_dependency(bp, link, f.now) {
+                            return y - top + row_h;
+                        }
+                        if intent == DependencyIntent::Reveal {
+                            // Do not navigate or replay the consumed input on
+                            // settle. A fresh edge/contact can open it later.
+                            let clip_offset = (clip.top() - f.view.top()).max(0.0);
+                            bp.scroller("page").reveal(y - top - clip_offset,
+                                y - top - clip_offset + bounds.height(), clip.height(), 12.0 * s);
+                            ui.ctx().request_repaint();
+                        } else if hit.activated && !stable && full {
+                            ui.ctx().request_repaint();
+                        }
                     }
                     y += row_h + (8.0 * s).max(6.0);
                 }
@@ -3051,6 +3256,161 @@ mod tests {
         h.set_language(visit.language);
         h.observe_detail_epoch(visit.owner, visit.launch_epoch);
         h
+    }
+
+    fn w34_dependency_row_scope() -> DependencyRowScope {
+        DependencyRowScope {
+            owner: 41,
+            launch_epoch: 3,
+            page_epoch: 10,
+            link: DependencyLink { app: 11, parent: 7, child: 8 },
+            bounds: Rect::from_min_max(pos2(10.0, 48.0), pos2(290.0, 90.0)),
+            clip: Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 100.0)),
+        }
+    }
+
+    #[test]
+    fn w34_workshop_dependency_cta_clipped_press_reveals_without_replaying() {
+        let mut gate = DependencyActivation::default();
+        let scope = w34_dependency_row_scope();
+        gate.begin(1, true);
+        assert_eq!(gate.observe(scope, false, true, true, false, &[]), (DependencyIntent::Reveal, false));
+        gate.begin(2, true);
+        // First fully revealed frame: the old press, or a new simultaneous
+        // edge during settle, cannot enter a row drawn at unstable geometry.
+        assert_eq!(gate.observe(scope, true, true, true, false, &[]), (DependencyIntent::Ignore, false));
+        gate.begin(3, true);
+        assert_eq!(gate.observe(scope, true, true, false, false, &[]), (DependencyIntent::Ignore, true));
+        gate.begin(4, true);
+        assert_eq!(gate.observe(scope, true, true, true, false, &[]), (DependencyIntent::Open, true));
+        assert_eq!(gate.observe(scope, true, true, true, false, &[]), (DependencyIntent::Ignore, false));
+        gate.begin(6, true);
+        assert_eq!(gate.observe(scope, true, true, true, false, &[]), (DependencyIntent::Ignore, false));
+        gate.begin(7, false);
+        assert_eq!(gate.observe(scope, true, true, true, false, &[]), (DependencyIntent::Ignore, false));
+    }
+
+    #[test]
+    fn w34_workshop_dependency_cta_requires_fresh_same_contact_in_stable_scope() {
+        let mut gate = DependencyActivation::default();
+        let scope = w34_dependency_row_scope();
+        let down = |id| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(3), id: egui::TouchId(id), phase: egui::TouchPhase::Start,
+            pos: scope.bounds.center(), force: None,
+        };
+        let up = |id| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(3), id: egui::TouchId(id), phase: egui::TouchPhase::End,
+            pos: scope.bounds.center(), force: None,
+        };
+        gate.begin(1, true);
+        gate.observe(scope, false, false, false, false, &[down(1)]);
+        gate.begin(2, true);
+        assert_eq!(gate.observe(scope, true, true, false, true, &[up(1)]), (DependencyIntent::Ignore, false));
+        gate.begin(3, true);
+        gate.observe(scope, true, false, false, false, &[down(2)]);
+        gate.begin(4, true);
+        assert_eq!(gate.observe(scope, true, true, false, true, &[up(3)]), (DependencyIntent::Ignore, true));
+        gate.begin(5, true);
+        gate.observe(scope, true, false, false, false, &[down(4)]);
+        gate.begin(6, true);
+        assert_eq!(gate.observe(scope, true, true, false, true, &[up(4)]), (DependencyIntent::Open, true));
+        gate.begin(7, true);
+        gate.observe(scope, true, false, false, false, &[down(5)]);
+        gate.begin(8, true);
+        let other_visit = DependencyRowScope { page_epoch: scope.page_epoch + 1, ..scope };
+        assert_eq!(gate.observe(other_visit, true, true, false, true, &[up(5)]), (DependencyIntent::Ignore, false));
+    }
+
+    #[test]
+    fn w34_workshop_dependency_cta_needs_actual_full_interact_rect() {
+        let scope = w34_dependency_row_scope();
+        let ctx = egui::Context::default();
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(scope.clip), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_clip_rect(scope.clip);
+                let hit = focus.item(ui, Id::new("w34-fixture-full"), scope.bounds, scope.clip, Place::Page);
+                assert!(dependency_full_response(scope, &hit));
+                let clip = Rect::from_min_max(scope.clip.min, pos2(scope.clip.right(), 70.0));
+                ui.set_clip_rect(clip);
+                let hit = focus.item(ui, Id::new("w34-fixture-clipped"), scope.bounds, clip, Place::Page);
+                assert!(hit.response.is_some());
+                assert!(!dependency_full_response(DependencyRowScope { clip, ..scope }, &hit));
+            });
+        });
+    }
+
+    fn w34_apply_signed_dependencies(
+        h: &mut History, visit: DetailVisit, required: Vec<FileEntry>, coverage: hub::WorkshopDependencies,
+        now: Instant,
+    ) {
+        // Retry retires the exact attempt without clearing same-generation evidence.
+        h.detail_read = None;
+        let ticket = h.start_detail_read(visit, now).unwrap();
+        let parent = Item {
+            entry: file(visit.item, visit.app), subscribed: true, required,
+            workshop_dependencies: Some(coverage), ..Default::default()
+        };
+        h.queue_detail_reply(&ticket, &Ok(parent), now);
+        assert!(h.poll_detail_read(visit, now).is_none());
+        assert!(matches!(h.detail_read.as_ref().map(|read| &read.state), Some(DetailReadState::Ready)));
+        assert_eq!(h.detail_failure(visit), None);
+    }
+
+    #[test]
+    fn w34_workshop_partial_child_read_keeps_parent_ready_and_same_parent_evidence() {
+        let visit = DetailVisit { parent: None, ..detail_visit(7) };
+        let now = Instant::now();
+        let mut h = detail_history(visit);
+        let complete = |order| hub::WorkshopDependencies { order, ..Default::default() };
+        let partial = |order, unresolved| hub::WorkshopDependencies {
+            order, unresolved, incomplete: true, ..Default::default()
+        };
+        w34_apply_signed_dependencies(&mut h, visit, vec![file(8, 11)], complete(vec![8]), now);
+        let ids = |h: &History, app, parent| h.visible_dependencies(app, parent).map(|(id, _)| id).collect::<Vec<_>>();
+
+        // Empty/error from child lookup with two declared IDs has no new
+        // authority. The provider fixture tests both replies separately.
+        for _ in 0..2 {
+            w34_apply_signed_dependencies(&mut h, visit, vec![], partial(vec![8, 9], vec![8, 9]), now);
+            assert_eq!(ids(&h, 11, 7), [8]);
+            assert_eq!(h.detail(11, 7).unwrap().dependencies, DependencyCoverage::Incomplete);
+            assert_eq!(h.detail(11, 7).unwrap().subscription(), Some(true));
+        }
+        w34_apply_signed_dependencies(&mut h, visit, vec![file(9, 11)], partial(vec![8, 9], vec![8]), now);
+        assert_eq!(ids(&h, 11, 7), [8, 9]);
+
+        let other_parent = DetailVisit { item: 6, ..visit };
+        w34_apply_signed_dependencies(&mut h, other_parent, vec![], partial(vec![8, 9], vec![8, 9]), now);
+        assert!(ids(&h, 11, 6).is_empty());
+        let other_app = DetailVisit { app: 12, item: 16, ..visit };
+        w34_apply_signed_dependencies(&mut h, other_app, vec![], partial(vec![8, 9], vec![8, 9]), now);
+        assert!(ids(&h, 12, 16).is_empty());
+
+        h.catalog_app = 11;
+        let cached = WorkshopEntry { id: 8, title: "old title".into(), ..Default::default() };
+        h.browse_items.push(cached.clone());
+        h.sub_items.push(cached);
+        let redacted = hub::WorkshopDependencies { hidden: vec![8], ..partial(vec![8, 9], vec![8, 9]) };
+        w34_apply_signed_dependencies(&mut h, visit, vec![file(8, 11)], redacted, now);
+        assert_eq!(ids(&h, 11, 7), [9]);
+        assert!(h.catalog_entry(11, 8).is_none() && h.browse_items.is_empty() && h.sub_items.is_empty());
+        w34_apply_signed_dependencies(&mut h, visit, vec![], partial(vec![8, 9], vec![8, 9]), now);
+        assert_eq!(ids(&h, 11, 7), [9]);
+        w34_apply_signed_dependencies(&mut h, visit, vec![], complete(vec![]), now);
+        assert!(ids(&h, 11, 7).is_empty());
+        assert_eq!(h.detail(11, 7).unwrap().dependencies, DependencyCoverage::Empty);
+
+        w34_apply_signed_dependencies(&mut h, visit, vec![file(9, 11)], complete(vec![9]), now);
+        h.observe_detail_epoch(visit.owner, visit.launch_epoch + 1);
+        let next_epoch = DetailVisit { launch_epoch: visit.launch_epoch + 1, ..visit };
+        w34_apply_signed_dependencies(&mut h, next_epoch, vec![], partial(vec![9], vec![9]), now);
+        assert!(ids(&h, 11, 7).is_empty());
+        h.bind(42);
+        h.observe_detail_epoch(42, 1);
+        let next_owner = DetailVisit { owner: 42, launch_epoch: 1, ..visit };
+        w34_apply_signed_dependencies(&mut h, next_owner, vec![], partial(vec![9], vec![9]), now);
+        assert!(ids(&h, 11, 7).is_empty());
     }
 
     #[test]
