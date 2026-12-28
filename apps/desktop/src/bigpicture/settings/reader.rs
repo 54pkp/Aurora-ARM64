@@ -1,7 +1,7 @@
 //! Reader preference controls and public, same-pass focus label data.
 //! This panel never speaks directly or consumes private/raw UI strings.
 use super::*;
-use crate::bigpicture::system::accessibility::{AccessibilityConfig, ReaderSettings, reader};
+use crate::bigpicture::system::accessibility::{AccessibilityConfig, ReaderLanguage, ReaderSettings, reader};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Slider { Volume, Rate, Pitch }
@@ -35,6 +35,39 @@ impl Slider {
 fn enable_label()->String{i18n::steam_loc_or("#Settings_ScreenReader_Enabled","Enable Screen Reader")}
 fn heading()->String{i18n::steam_loc_or("#Settings_ScreenReader_Section","Screen Reader")}
 fn on_off(value:bool)->&'static str{if value{t!("On")}else{t!("Off")}}
+
+const LANGUAGE_ROW: &str = "disp-reader-language";
+
+fn language_label()->String {
+    i18n::steam_loc_or("#Settings_ScreenReader_Locale",t!("Reader Language"))
+}
+
+// Auto names the actual current interface language. Manual entries are the
+// five fixed language autonyms, never arbitrary persisted/provider strings.
+fn language_caption(language:ReaderLanguage, interface:i18n::Lang)->String {
+    let name=language.resolve(interface).native_name();
+    if language==ReaderLanguage::Auto {
+        format!("{} ({name})",t!("Automatic"))
+    }else{
+        name.into()
+    }
+}
+
+fn choose_language(mut current:ReaderSettings,change:ChoiceChange)->Option<ReaderSettings>{
+    // This is a standard dropdown; movement, dismissal and an invalid
+    // index cannot change the preference before a distinct selection.
+    let ChoiceChange::Pick(index)=change else{return None;};
+    current.language=*ReaderLanguage::ALL.get(index)?;
+    Some(current)
+}
+
+fn revoke_reader(ctx:&egui::Context) {
+    // Clear the arbiter's last label as well as the audio ticket. A later
+    // retained pass must establish fresh visible focus, including when a
+    // change selects a voice with the same current resolved language.
+    let _=crate::bigpicture::focus::reader::retire(ctx);
+    reader::cancel();
+}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct Scope {viewport:egui::ViewportId,visit:u64,since:u64,in_game:bool}
@@ -75,7 +108,7 @@ fn refresh(bp:&mut BigPicture,ctx:&egui::Context,scope:Scope)->bool{
         Ok(confirmed)=>{
             let current=confirmed.reader_settings();
             if !current.enabled || current!=bp.settings.accessibility_cfg.reader_settings(){
-                reader::cancel();
+                revoke_reader(ctx);
             }
             bp.settings.accessibility_cfg=confirmed;
             // Only the authenticated/root presentation wrapper publishes the
@@ -83,7 +116,7 @@ fn refresh(bp:&mut BigPicture,ctx:&egui::Context,scope:Scope)->bool{
             set_status(ctx,scope,true);true
         }
         Err(_)=>{
-            reader::cancel();set_status(ctx,scope,false);false
+            revoke_reader(ctx);set_status(ctx,scope,false);false
         }
     }
 }
@@ -123,7 +156,7 @@ fn save_with(
 }
 fn apply(scope:Scope,before:ReaderSettings,next:ReaderSettings,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context){
     if !scope.current(bp,f,ctx)||!read_known(ctx,scope)||next==before{return;}
-    if before.enabled&&!next.enabled{reader::cancel();}
+    if before.enabled&&(!next.enabled||before.language!=next.language){revoke_reader(ctx);}
     let outcome=(||{
         let cached=&bp.settings.accessibility_cfg;
         let mut current=display_ergonomics::read_scale_preferences()?;
@@ -139,14 +172,14 @@ fn apply(scope:Scope,before:ReaderSettings,next:ReaderSettings,bp:&mut BigPictur
         Ok(_verified)=>{
             // Revoke the old voice/selection immediately. The retained ROOT
             // wrapper publishes the confirmed new setting after this draw.
-            reader::cancel();
+            revoke_reader(ctx);
             set_status(ctx,scope,true);
         }
         Err(error)=>{
             // Reconcile real persisted values; never publish an optimistic
             // preference or forward the raw failure as speech.
             refresh(bp,ctx,scope);
-            reader::cancel();
+            revoke_reader(ctx);
             display_save_error(f.actions,t!("Could not save accessibility settings."),error);
         }
     }
@@ -154,16 +187,30 @@ fn apply(scope:Scope,before:ReaderSettings,next:ReaderSettings,bp:&mut BigPictur
 }
 fn slider_row(which:Slider,current:ReaderSettings,scope:Scope)->Row{
     let shown=which.get(current);
-    // Existing right-hand compact geometry handles real pointer Pick and
-    // direction Step. ColorTemperature only supplies geometry and a value
-    // caption; exact Reader-specific 48 CSS card is a separate visual OPEN.
+    // Dedicated 48 CSS Reader geometry shares the real pointer Pick and
+    // direction Step path; the disabled rail keeps its confirmed value.
     let step=StepAct{menu:None,run:Box::new(move|bp,f,ctx,change|{
         if let Some(next)=which.next(current,change){apply(scope,current,next,bp,f,ctx);}
     })};
     use_wide_slider(choice(which.key(),&which.label(),"",format!("{shown}%"),shown==0,shown==100,step),
-        WideSlider{kind:WideSliderKind::ColorTemperature,steps:101,enabled:current.enabled},
+        WideSlider{kind:WideSliderKind::Reader,steps:101,enabled:current.enabled},
         f32::from(shown)/100.0)
 }
+fn language_row(current:ReaderSettings,scope:Scope)->Row{
+    let interface=i18n::language();
+    let selected=ReaderLanguage::ALL.iter().position(|v|*v==current.language).unwrap_or(0);
+    let options=ReaderLanguage::ALL.into_iter().map(|v|(
+        v.wire().to_owned(),language_caption(v,interface)
+    ));
+    choice(LANGUAGE_ROW,&language_label(),"",language_caption(current.language,interface),
+        selected==0,selected+1==ReaderLanguage::ALL.len(),
+        keyed_menu_step(options,Some(selected),move|bp,f,ctx,change|{
+            if let Some(next)=choose_language(current,change){
+                apply(scope,current,next,bp,f,ctx);
+            }
+        }))
+}
+
 pub(super) fn rows(bp:&BigPicture,ctx:&egui::Context)->Vec<Row>{
     let Some(scope)=Scope::capture(bp,ctx) else {return Vec::new();};
     if !read_known(ctx,scope){
@@ -171,6 +218,7 @@ pub(super) fn rows(bp:&BigPicture,ctx:&egui::Context)->Vec<Row>{
         let mut out=vec![Row::Info{label:heading(),value:t!("Screen reader settings unavailable.").into()},
             Row::Info{label:enable_label(),value:t!("Unknown").into()}];
         out.extend(Slider::ALL.into_iter().map(|which|Row::Info{label:which.label(),value:t!("Unknown").into()}));
+        out.push(Row::Info{label:language_label(),value:t!("Unknown").into()});
         out.push(action_row("disp-reader-retry",icons::REFRESH,t!("Retry"),act(move|bp,f,ctx|{
             if scope.current(bp,f,ctx){refresh(bp,ctx,scope);ctx.request_repaint();}
         })));
@@ -186,7 +234,11 @@ pub(super) fn rows(bp:&BigPicture,ctx:&egui::Context)->Vec<Row>{
         toggle("disp-reader-enabled",&enable_label(),note,current.enabled,act(move|bp,f,ctx|{
             let mut next=current;next.enabled=!next.enabled;apply(scope,current,next,bp,f,ctx);
         }))];
-    out.extend(Slider::ALL.into_iter().map(|which|slider_row(which,current,scope)));out
+    out.extend(Slider::ALL.into_iter().map(|which|slider_row(which,current,scope)));
+    // Unlike the three disabled rails, language remains selectable while
+    // speech is off. Selection alone never grants permission or starts audio.
+    out.push(language_row(current,scope));
+    out
 }
 
 // Explicit public-only mapping. Never derive speech from arbitrary Row labels,
@@ -202,6 +254,7 @@ fn label_for_key(key:&str,cfg:&AccessibilityConfig,reduced_motion:bool,shown_tex
         "disp-scale-cancel"=>t!("Cancel preview").into(),
         "disp-reader-enabled"=>format!("{} {}",enable_label(),on_off(prefs.enabled)),
         "disp-reader-retry"=>t!("Retry").into(),
+        LANGUAGE_ROW=>format!("{} {}",language_label(),language_caption(prefs.language,i18n::language())),
         key=>{let which=Slider::ALL.into_iter().find(|which|which.key()==key)?;
             format!("{} {}%",which.label(),which.get(prefs))}
     })
@@ -232,7 +285,8 @@ mod tests{
     #[test]
     fn w50_reader_sliders_bound_and_disable_without_modifying_other_fields(){
         let mut p=ReaderSettings::default();
-        assert_eq!((p.enabled,p.volume,p.rate,p.pitch),(false,80,50,50));
+        assert_eq!((p.enabled,p.volume,p.rate,p.pitch),(false,100,50,50));
+        assert_eq!(p.language,ReaderLanguage::Auto);
         assert!(Slider::Rate.next(p,ChoiceChange::Pick(70)).is_none());
         p.enabled=true;
         let next=Slider::Volume.next(p,ChoiceChange::Step(999)).unwrap();
@@ -241,6 +295,41 @@ mod tests{
         assert_eq!((next.volume,next.rate,next.pitch),(100,50,17));
         assert!(Slider::Rate.next(next,ChoiceChange::Pick(101)).is_none());
         assert_eq!(Slider::Rate.next(next,ChoiceChange::Step(i32::MIN)).unwrap().rate,0);
+    }
+    #[test]
+    fn w50_reader_language_dropdown_is_separate_and_selectable_when_off(){
+        let ctx=egui::Context::default();
+        let scope=Scope{viewport:ctx.viewport_id(),visit:1,since:2,in_game:false};
+        let mut current=ReaderSettings::default();current.volume=80;
+        let old_locale=i18n::language();
+        for (index,expected) in ReaderLanguage::ALL.into_iter().enumerate(){
+            let next=choose_language(current,ChoiceChange::Pick(index)).unwrap();
+            assert_eq!(next.language,expected);
+            assert!(!next.enabled);
+            assert_eq!((next.volume,next.rate,next.pitch),(80,50,50));
+            let Row::Choice{key,step,wide_slider,..}=language_row(next,scope) else{panic!("language dropdown")};
+            assert_eq!(key,LANGUAGE_ROW);
+            assert!(wide_slider.is_none());
+            let menu=step.menu.unwrap();
+            assert_eq!(menu.selected,Some(index));
+            assert_eq!(menu.entries.iter().map(|(key,_)|key.as_str()).collect::<Vec<_>>(),
+                ReaderLanguage::ALL.map(ReaderLanguage::wire).to_vec());
+        }
+        assert!(choose_language(current,ChoiceChange::Step(1)).is_none());
+        assert!(choose_language(current,ChoiceChange::Pick(6)).is_none());
+        assert_eq!(i18n::language(),old_locale);
+        let mut cfg=AccessibilityConfig::default();
+        let before=cfg.reader_settings();
+        let desired=choose_language(before,ChoiceChange::Pick(3)).unwrap();
+        let original=cfg.clone();
+        assert!(save_with(&mut cfg,before,desired,|old,_|Ok(old.clone())).is_err());
+        assert_eq!(cfg,original);
+        assert!(save_with(&mut cfg,before,desired,|_,_|Err(std::io::Error::other("synthetic"))).is_err());
+        assert_eq!(cfg,original);
+        assert_eq!(save_with(&mut cfg,before,desired,|_,wanted|Ok(wanted.clone())).unwrap(),desired);
+        assert_eq!(cfg.reader_settings().language,ReaderLanguage::French);
+        assert!(!cfg.reader_settings().enabled);
+        assert_eq!(i18n::language(),old_locale);
     }
     #[test]
     fn w50_reader_save_receipt_preserves_appearance_and_rolls_back_on_failure(){
@@ -297,11 +386,12 @@ mod tests{
     fn w50_reader_public_keys_are_explicit_and_never_accept_private_strings(){
         let cfg=AccessibilityConfig::default();
         for key in ["disp-acc-text-scale","disp-acc-high-contrast","disp-acc-reduced-motion","disp-acc-colorblind",
-            "disp-scale-save","disp-scale-cancel","disp-reader-enabled","disp-reader-volume","disp-reader-rate","disp-reader-pitch"]{
+            "disp-scale-save","disp-scale-cancel","disp-reader-enabled","disp-reader-volume","disp-reader-rate","disp-reader-pitch",
+            LANGUAGE_ROW]{
             assert!(label_for_key(key,&cfg,false,125).is_some());
         }
         for key in ["account-name","chat-message","osk-input","pin","password","game-title","disp-reader-private",
-            "disp-reader-volume-secret","arbitrary text"]{
+            "disp-reader-volume-secret","disp-reader-language-secret","arbitrary text"]{
             assert!(label_for_key(key,&cfg,false,125).is_none());
         }
     }

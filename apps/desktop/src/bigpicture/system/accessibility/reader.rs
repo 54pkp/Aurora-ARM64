@@ -69,14 +69,14 @@ impl Mailbox {
         if self.settings == settings && self.language == language {
             return false;
         }
-        let was_enabled = self.settings.enabled;
         self.retire();
         self.settings = settings;
         self.language = language;
         self.probe_pending = settings.enabled;
-        if !settings.enabled || !was_enabled {
-            self.failed = false;
-        }
+        // An explicitly changed voice/setting is a fresh attempt. Do not
+        // let an old voice's failure suppress the new one indefinitely.
+        // Identical frame publication still preserves the failure receipt.
+        self.failed = false;
         if !settings.enabled {
             self.start_attempted = false;
         }
@@ -101,7 +101,7 @@ impl Mailbox {
             generation: self.generation,
             text: text.to_owned(),
             settings: self.settings,
-            language: self.language,
+            language: self.settings.language.resolve(self.language),
         });
         true
     }
@@ -201,8 +201,8 @@ pub(crate) fn speak(text: &str) {
         let changed = {
             let mut state = engine.lock();
             if state.language != i18n::language() {
-                // A language switch not yet published by the UI cannot
-                // submit a label paired with the old voice setting.
+                // Even for a manual voice, a UI-language switch not yet
+                // published cannot submit text from the old interface.
                 state.revoke_if_live()
             } else if state.worker_started {
                 state.offer(text)
@@ -522,16 +522,53 @@ mod tests {
     }
 
     #[test]
+    fn w50_reader_manual_voice_is_fresh_even_when_interface_is_unchanged() {
+        use super::super::ReaderLanguage;
+        let mut state = Mailbox::default();
+        state.configure(on(), i18n::Lang::English);
+        state.offer("Public control");
+        let automatic = state.take_speech().unwrap();
+        assert_eq!(automatic.language, i18n::Lang::English);
+        let manual = ReaderSettings { language: ReaderLanguage::French, ..on() };
+        assert!(state.configure(manual, i18n::Lang::English));
+        assert!(!state.current(automatic.generation));
+        state.finish(automatic.generation, Some(false));
+        assert!(!state.failed);
+        state.offer("Public control");
+        let french = state.take_speech().unwrap();
+        assert_eq!(french.language, i18n::Lang::French);
+        state.finish(french.generation, Some(false));
+        assert!(state.failed);
+        assert!(!state.configure(manual, i18n::Lang::English));
+        assert!(state.failed);
+        let spanish = ReaderSettings { language: ReaderLanguage::Spanish, ..manual };
+        state.configure(spanish, i18n::Lang::English);
+        assert!(!state.failed); // new explicit voice may retry
+        state.offer("Public control");
+        let old_spanish = state.take_speech().unwrap();
+        assert!(state.configure(spanish, i18n::Lang::Russian)); // UI text changed
+        assert!(!state.current(old_spanish.generation));
+        state.finish(old_spanish.generation, None);
+        state.offer("Public control");
+        let new_spanish = state.take_speech().unwrap();
+        assert_eq!(new_spanish.language, i18n::Lang::Spanish);
+        state.finish(new_spanish.generation, Some(true));
+        assert!(state.configure(on(), i18n::Lang::Russian));
+        state.offer("Public control");
+        assert_eq!(state.take_speech().unwrap().language, i18n::Lang::Russian);
+    }
+
+    #[test]
     fn w50_reader_parameters_are_bounded_literal_voices_not_option_text() {
         assert_eq!(speech_params(on(), i18n::Lang::English, false), SpeechParams {
-            amplitude: 80, speed: 170, pitch: 50, voice: "en"
+            amplitude: 100, speed: 170, pitch: 50, voice: "en"
         });
-        let high = ReaderSettings { enabled: true, volume: 255, rate: 255, pitch: 255 };
+        let high = ReaderSettings { enabled: true, volume: 255, rate: 255, pitch: 255, ..on() };
         assert_eq!(speech_params(high, i18n::Lang::SimplifiedChinese, false), SpeechParams {
             amplitude: 100, speed: 260, pitch: 99, voice: "cmn"
         });
         assert_eq!(speech_params(high, i18n::Lang::SimplifiedChinese, true).voice, "zh");
-        let low = ReaderSettings { enabled: true, volume: 0, rate: 0, pitch: 0 };
+        let low = ReaderSettings { enabled: true, volume: 0, rate: 0, pitch: 0, ..on() };
         assert_eq!(speech_params(low, i18n::Lang::Russian, false), SpeechParams {
             amplitude: 0, speed: 80, pitch: 0, voice: "ru"
         });
