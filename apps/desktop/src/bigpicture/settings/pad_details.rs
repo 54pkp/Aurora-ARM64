@@ -457,12 +457,18 @@ impl ControllerInstance {
 
     pub(super) fn observe(&mut self, pads: &[DetectedController]) -> Option<usize> {
         let index = self.index(pads);
-        if index.is_none() { self.disconnected = true; }
+        if index.is_none() { self.retire(); }
         index
     }
 
+    pub(super) fn retire(&mut self) { self.disconnected = true; }
+
     pub(super) fn row_key(&self) -> String {
         format!("ctrl-w13-device-{}", self.id.trim())
+    }
+
+    pub(super) fn input_key(&self) -> String {
+        format!("ctrl-test-{}", self.id.trim())
     }
 }
 
