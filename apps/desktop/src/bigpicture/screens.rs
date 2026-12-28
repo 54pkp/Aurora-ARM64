@@ -5410,6 +5410,7 @@ struct SteamLibrarySources {
     discovered: std::sync::Arc<Vec<super::shortcuts::DiscoveredImport>>,
     shortcut_rows: Vec<crate::builtin::library::ShortcutRow>,
     shortcut_stops: Vec<(Id, super::steam_ui::library::ShortcutStop)>,
+    shortcut_history: std::collections::HashMap<Id,super::shortcuts::NonSteamLaunchHistory>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     collection_catalog: Option<Vec<super::collections::CollectionCatalogRow>>,
 }
@@ -5720,7 +5721,11 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrar
     } else { Vec::new() };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let shortcut_stops = Vec::new();
-    SteamLibrarySources { favorites, hidden, collections, collection_rev, imported, discovered, shortcut_rows, shortcut_stops,
+    // One account/session-scoped snapshot for the whole model; no per-row reads.
+    let shortcut_history = if shortcut_rows.is_empty() { Default::default() } else {
+        super::shortcuts::nonsteam_launch_history(f,ui.ctx(),&shortcut_rows)
+    };
+    SteamLibrarySources { favorites, hidden, collections, collection_rev, imported, discovered, shortcut_rows, shortcut_stops,shortcut_history,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog }
 }
@@ -5914,6 +5919,23 @@ fn hash_library_search_sort(
     (login, mode.as_ref().map(std::mem::discriminant)).hash(h);
 }
 
+fn w35_history_stamp(value: Option<&super::shortcuts::NonSteamLaunchHistory>) -> (u8,u64) {
+    match value {
+        None => (0,0),
+        Some(super::shortcuts::NonSteamLaunchHistory::Unrecorded) => (1,0),
+        Some(super::shortcuts::NonSteamLaunchHistory::LastLaunch(time)) => (2,*time),
+    }
+}
+
+#[test]
+fn w35_shortcut_history_cache_distinguishes_unknown_unrecorded_and_epoch() {
+    use super::shortcuts::NonSteamLaunchHistory::*;
+    let stamp=|h|w35_history_stamp(h);
+    assert_ne!(stamp(None),stamp(Some(&Unrecorded)));
+    assert_ne!(stamp(Some(&Unrecorded)),stamp(Some(&LastLaunch(0))));
+    assert_ne!(stamp(Some(&LastLaunch(7))),stamp(Some(&LastLaunch(9))));
+}
+
 fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryInputs, collect_languages: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -5926,7 +5948,9 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
     let sources = &inputs.sources;
     (sources.collection_rev, &sources.favorites, &sources.hidden, &sources.collections,
         sources.imported, sources.discovered.as_ref()).hash(&mut h);
-    for row in &sources.shortcut_rows { (row.key, &row.name, &row.custom_cover).hash(&mut h); }
+    for row in &sources.shortcut_rows {
+        (row.key, &row.name, &row.custom_cover, w35_history_stamp(sources.shortcut_history.get(&row.key))).hash(&mut h);
+    }
     sources.shortcut_stops.hash(&mut h);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] {
         (client::collections::local::revision(), bp.local_groups.revision(),
@@ -6096,7 +6120,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     let SteamLibraryInputs { folders, draw_deck_badges, steam_filter, explicit_search_sort, sources,ready_apps,shortcut_view,shortcut_revision } = inputs;
     let installed_map = folders.ready.get();
     let SteamLibrarySources { favorites, hidden, collections: steam_collections, imported,
-        discovered, shortcut_rows, shortcut_stops, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic,
+        discovered, shortcut_rows, shortcut_stops, shortcut_history, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog,
         collection_rev: _ } = sources;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6152,7 +6176,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     if imported.is_some() && active_tab == LibraryTab::NonSteam {
         shortcuts = shortcut_rows.iter().enumerate().map(|(index,row)| LibraryShortcutItem {
             index, owner: super::identity::viewer(&f.app.state).unwrap_or(0), needs_import: false,
-            import_source: None, focus_id: row.key, name: row.name.clone(),
+            import_source: None, focus_id: row.key, name: row.name.clone(), history:shortcut_history.get(&row.key).copied(),
             stop: shortcut_stops.iter().find_map(|&(key, stop)| (key == row.key).then_some(stop)),
             has_custom_cover: row.custom_cover.is_some(), cover_path: row.custom_cover.clone(),
         }).collect();
@@ -6161,7 +6185,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         shortcuts.extend(discovered.iter().enumerate()
             .filter(|(_, row)| query.matches(&row.name))
             .map(|(index, row)| LibraryShortcutItem {
-                index, owner, needs_import: true, import_source: Some(row.key),
+                index, owner, needs_import: true, import_source: Some(row.key), history:None,
                 focus_id: super::shortcuts::ImportOrigin::Card(row.key).opener(owner),
                 name: row.name.clone(), has_custom_cover: false, cover_path: None, stop: None,
             }));
@@ -6388,7 +6412,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                             shortcuts.push(LibraryShortcutItem {
                                 index: shortcuts.len(), owner, needs_import:false, import_source:None,
                                 focus_id:id, name:row.title.clone(), has_custom_cover:cover.is_some(),
-                                cover_path:cover, stop:None,
+                                cover_path:cover, stop:None, history:shortcut_history.get(&id).copied(),
                             });
                         }
                         _ => (),
