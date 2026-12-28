@@ -39,6 +39,27 @@ fn discovery_frame_contiguous(previous: Option<u64>, frame: u64) -> bool {
     previous.is_some_and(|last| frame >= last && frame <= last.saturating_add(1))
 }
 
+fn queue_scope(state:&client::State)->Option<(u64,u64)> {
+    (state.account!="demo" && queue_live(state) && state.launch_epoch!=0)
+        .then_some((state.steam_id,state.launch_epoch))
+}
+
+pub(super) struct QueueRequest {
+    owner:u64,
+    epoch:u64,
+    native:bool,
+    token:std::sync::Arc<()>,
+    reply:Option<Result<Vec<AppId>,String>>,
+}
+
+impl QueueRequest {
+    fn matches(&self, owner:u64, epoch:u64, request:&std::sync::Weak<()>, state:&client::State)->bool {
+        queue_scope(state)==Some((self.owner,self.epoch))
+            && (self.owner,self.epoch)==(owner,epoch)
+            && request.ptr_eq(&std::sync::Arc::downgrade(&self.token))
+    }
+}
+
 impl Store {
     pub(crate) fn discovery_next_label(pos: usize, len: usize) -> &'static str {
         if pos + 1 >= len {
@@ -48,6 +69,12 @@ impl Store {
         }
     }
     pub(super) fn ask_queue(&mut self, ctx: &Ctx, rebuild: bool) {
+        self.ask_queue_for(ctx,rebuild,false);
+    }
+
+    fn ask_queue_for(&mut self,ctx:&Ctx,rebuild:bool,native:bool) {
+        self.touch_queue_presentation(native);
+        self.retire_discovery_read();
         self.discovery_skip = None;
         self.discovery_bp_pending = None;
         self.discovery_bp_ready = None;
@@ -72,27 +99,96 @@ impl Store {
         } else {
             StoreManagementAction::LoadDiscoveryQueue
         };
-        let Ok(command) = prepare_store_management(ctx.state, action) else {
+        let (Some((owner,epoch)), Ok(client::Command::LoadDiscoveryQueue {country,rebuild}))=
+            (queue_scope(ctx.state),prepare_store_management(ctx.state,action)) else {
             self.discovery_wait = false;
             self.discovery_late = false;
             self.discovery_asked = None;
-            self.discovery = Some(Err(t!("Offline. Connect to load your discovery queue.").into()));
+            self.discovery=None;
+            self.discovery_cache_scope=None;
             return;
         };
+        // A replacement invalidates the old loader and displayed data.
+        self.discovery=None;
+        self.discovery_cache_scope=None;
+        let token=std::sync::Arc::new(());
+        let request=std::sync::Arc::downgrade(&token);
+        self.discovery_request=Some(QueueRequest{owner,epoch,native,token,reply:None});
         self.discovery_wait = true;
         self.discovery_late = false;
         self.discovery_asked = Some(std::time::Instant::now());
-        ctx.send(command);
+        ctx.send(client::Command::LoadDiscoveryQueueScoped{country,rebuild,owner,launch_epoch:epoch,request});
     }
 
-    fn queue_state(&mut self, ctx: &Ctx) -> Option<Result<Vec<AppId>, String>> {
-        if ctx.state.account != "demo" && !queue_live(ctx.state) {
+    // Independent of the step/route state machine.
+    pub(super) fn retire_discovery_read(&mut self) {
+        self.discovery_request=None;
+        self.discovery_wait=false;
+        self.discovery_late=false;
+        self.discovery_asked=None;
+    }
+
+    fn touch_queue_presentation(&mut self,native:bool) {
+        let contiguous=self.discovery_queue_frame.is_some_and(|(frame,route)|
+            route==native && discovery_frame_contiguous(Some(frame),self.frames));
+        if !contiguous { self.retire_discovery_read(); }
+        self.discovery_queue_frame=Some((self.frames,native));
+    }
+
+    // Registry tick follows both desktop and native drawing. No other Store
+    // page can renew the pending read, even when it renews shared drawn_frame.
+    pub(super) fn tick_queue_read(&mut self) {
+        if self.discovery_request.as_ref().is_some_and(|read|
+            self.discovery_queue_frame!=Some((self.frames,read.native))) {
+            self.retire_discovery_read();
+        }
+    }
+
+    pub(super) fn finish_queue_read(&mut self,ctx:&Ctx,owner:u64,epoch:u64,request:&std::sync::Weak<()>,
+        result:&Result<Vec<AppId>,String>) -> bool {
+        if !self.discovery_wait || self.discovery_asked.is_none_or(|at|at.elapsed()>=QUEUE_WAIT) {return false;}
+        let Some(read)=self.discovery_request.as_mut() else {return false;};
+        if !read.matches(owner,epoch,request,ctx.state) || read.reply.is_some() {return false;}
+        // Stage only. Actual next same-route drawing commits the read.
+        read.reply=Some(result.clone());
+        self.egui.request_repaint();
+        true
+    }
+
+    pub(super) fn reconcile_discovery_scope(&mut self,state:&client::State) {
+        let scope=queue_scope(state);
+        if self.discovery_cache_scope.is_some_and(|old|Some(old)!=scope) {
+            self.discovery=None;
+            self.discovery_cache_scope=None;
+        }
+        if self.discovery_request.as_ref().is_some_and(|r|Some((r.owner,r.epoch))!=scope) {
+            self.retire_discovery_read();
+        }
+    }
+
+    pub(super) fn queue_state_for(&mut self, ctx: &Ctx, native:bool) -> Option<Result<Vec<AppId>, String>> {
+        self.touch_queue_presentation(native);
+        self.reconcile_discovery_scope(ctx.state);
+        let scope=queue_scope(ctx.state);
+        if ctx.state.account != "demo" && scope.is_none() {
             // Retire the wait immediately; a late reply must not advance a page on reconnect.
             self.bp_discovery_cancel();
             return Some(Err(t!("Offline. Connect to load your discovery queue.").into()));
         }
+        if self.discovery_wait
+            && self.discovery_asked.is_some_and(|at|at.elapsed()<QUEUE_WAIT)
+            && let Some(read)=self.discovery_request.as_mut()
+            && let Some(result)=read.reply.take()
+        {
+            self.discovery_wait=false;
+            self.discovery_late=false;
+            self.discovery_asked=None;
+            self.discovery_cache_scope=scope;
+            self.discovery=Some(result.map(sanitize_queue));
+            self.cancel_discovery_step();
+        }
         if self.discovery.is_none() && !self.discovery_wait && !self.discovery_late {
-            self.ask_queue(ctx, false);
+            self.ask_queue_for(ctx,false,native);
         }
         if self.discovery_wait {
             let asked = self.discovery_asked.get_or_insert_with(std::time::Instant::now);
@@ -101,8 +197,7 @@ impl Store {
                 self.egui.request_repaint_after(QUEUE_WAIT.saturating_sub(elapsed));
                 return None;
             }
-            self.discovery_wait = false;
-            self.discovery_asked = None;
+            self.retire_discovery_read();
             self.discovery_late = true;
         }
         if self.discovery_late {
@@ -182,13 +277,13 @@ impl Store {
     /// Big Picture: current discovery queue state (requests the queue if not loaded).
     pub(crate) fn bp_discovery_state(&mut self, ctx: &Ctx) -> Option<Result<Vec<AppId>, String>> {
         self.touch_bp_discovery();
-        self.queue_state(ctx)
+        self.queue_state_for(ctx,true)
     }
 
     /// Big Picture: request or rebuild the discovery queue.
     pub(crate) fn bp_discovery_ask(&mut self, ctx: &Ctx, rebuild: bool) {
         self.touch_bp_discovery();
-        self.ask_queue(ctx, rebuild);
+        self.ask_queue_for(ctx,rebuild,true);
     }
 
     /// Big Picture: whether a step-advance request is currently in flight.
@@ -206,9 +301,7 @@ impl Store {
     /// Big Picture: clear any pending step-advance and wait state when exiting the queue.
     pub(crate) fn bp_discovery_cancel(&mut self) {
         self.cancel_discovery_step();
-        self.discovery_wait = false;
-        self.discovery_asked = None;
-        self.discovery_late = false;
+        self.retire_discovery_read();
     }
 
     /// Big Picture: advance one item forward in the discovery queue.
@@ -336,7 +429,7 @@ impl Store {
 
     /// Walkthrough bar at `pos` above the game's store page, or the end card.
     pub(super) fn discovery_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, pos: usize) {
-        let queue: Vec<AppId> = match self.queue_state(ctx) {
+        let queue: Vec<AppId> = match self.queue_state_for(ctx,false) {
             Some(Ok(q)) => q,
             Some(Err(e)) => {
                 self.discovery_skip = None;
