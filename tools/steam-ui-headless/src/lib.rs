@@ -36,6 +36,15 @@ mod steam_skin;
 
 use atlas::TexturePixels;
 
+// The shared motion tests exercise the desktop's real pacing state.
+#[cfg(test)]
+#[path = "../../../apps/desktop/src/bigpicture/frame_pacer.rs"]
+pub(crate) mod desktop_frame_pacer;
+#[cfg(test)]
+mod bigpicture {
+    pub(crate) use crate::desktop_frame_pacer as frame_pacer;
+}
+
 #[path = "../../../apps/desktop/src/bigpicture/ui_motion.rs"]
 #[allow(dead_code)]
 mod ui_motion;
