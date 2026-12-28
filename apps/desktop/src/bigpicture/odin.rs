@@ -3452,7 +3452,7 @@ impl ToastOverlay {
                 // Presented event can reach note_managed_game_hud_layer_presented.
                 // The output/generation gate above and each painter's current
                 // lease/visibility check must both succeed before this cache read.
-                let temperatures = |at, visible| app.bigpicture.sys_status.cached_host_temperatures(at, visible);
+                let temperatures = |at, visible| crate::bigpicture::system::SystemStatus::cached_host_temperatures(at, visible);
                 let painted = match key {
                     ManagedHudTarget::Steam(key) => app.overlay.paint_managed_game_hud_layer(
                         key, ui.ctx(), &app._rt, battery, temperatures),

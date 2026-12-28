@@ -6785,7 +6785,7 @@ fn fps_hud(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<A
             measured,
         );
         let snapshot = with_visible_host_temperatures(snapshot, level.is_visible(),
-            |now, visible| app.bigpicture.sys_status.cached_host_temperatures(now, visible));
+            |now, visible| crate::bigpicture::system::SystemStatus::cached_host_temperatures(now, visible));
         crate::bigpicture::quick_access::framegen_status::with_standalone_snapshot(ctx, || {
             let _ = perf_hud_layout::paint_perf_hud_for_managed_game(
                 ctx, level, &snapshot, HudCorner::from_fps_corner(corner).unwrap_or(HudCorner::TopLeft),
