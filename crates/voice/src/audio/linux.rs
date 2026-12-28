@@ -245,6 +245,7 @@ fn client(direction: Direction, serial: u64) -> Command {
             "--channels=1", "--channel-map=mono", "--format=s16",
             "--latency=20ms", "--media-role=Communication",
             "--properties={ node.dont-reconnect = true node.dont-fallback = true }",
+            "--raw",
             "-",
         ])
         .stderr(Stdio::null());
@@ -560,6 +561,14 @@ mod tests {
                 assert!(args.contains(&arg), "{arg}");
             }
             assert_eq!(args.last(), Some(&"-"));
+            let properties = "--properties={ node.dont-reconnect = true node.dont-fallback = true }";
+            assert_eq!(args.iter().filter(|arg| **arg == "--raw").count(), 1);
+            assert!(args.ends_with(&[properties, "--raw", "-"]));
+            // Exact shared PCM contract in both directions: no file header,
+            // alternate endpoint, format change, fallback or reconnect.
+            assert_eq!(args.as_slice(), &[mode, target, "--rate=48000",
+                "--channels=1", "--channel-map=mono", "--format=s16",
+                "--latency=20ms", "--media-role=Communication", properties, "--raw", "-"]);
         }
     }
 
