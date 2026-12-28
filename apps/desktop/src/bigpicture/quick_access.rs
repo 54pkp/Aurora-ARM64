@@ -1219,6 +1219,19 @@ fn take_steam_sticky_header(ctx: &egui::Context) -> Option<StickyDeckyHeader> {
 }
 
 impl SectionState {
+    fn reveal_pending_steam_row(&mut self, viewport: Rect, height: f32, scale: f32, row: Rect) -> bool {
+        let view = viewport.height();
+        if !viewport.is_finite() || !viewport.is_positive() || !height.is_finite()
+            || !row.is_finite() || !row.is_positive() || row.top() < 0.0
+            || row.bottom() > height || row.height() > view
+        {
+            return false;
+        }
+        self.scroll.reveal(row.top(), row.bottom(), view, STEAM_QAM_REVEAL_MARGIN * scale);
+        self.scroll.clamp(height, view);
+        true
+    }
+
     fn reveal_steam_row(&mut self, viewport: Rect, content_height: f32, scale: f32, manual: bool, footer: Option<(Id, f32)>) {
         self.reveal_steam_row_with_sticky_header(viewport, content_height, scale, manual, footer, None);
     }
@@ -3099,11 +3112,152 @@ fn qam_instant_motion(instant_menus: bool, reduced_motion: bool) -> bool {
     instant_menus || reduced_motion
 }
 
-pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
-    quick_settings::clear_painted_levels(ui.ctx());
-    let Some(mut drawer) = bp.quick_access.take() else {
-        return;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NativeQamPaintScope {
+    viewport: egui::ViewportId,
+    pass: u64,
+    instance: u64,
+    visit: u64,
+    page: u64,
+    tab: SteamRailTab,
+}
+
+impl NativeQamPaintScope {
+    fn of(ctx: &egui::Context, bp: &BigPicture, drawer: &QuickAccess) -> Self {
+        Self {
+            viewport: ctx.viewport_id(),
+            pass: ctx.cumulative_pass_nr(),
+            instance: drawer.instance,
+            visit: drawer.visit,
+            page: bp.page_focus_epoch,
+            tab: drawer.active_steam_tab(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NativeQamPaint {
+    scope: NativeQamPaintScope,
+    pub(super) picture_scale: f32,
+    pub(super) text_scale_pct: u8,
+    pub(super) control_scale: f32,
+    body: Rect,
+    footer: Rect,
+    readback: bool,
+}
+
+impl NativeQamPaint {
+    pub(super) fn footer_for(self, ctx: &egui::Context) -> Option<(Rect, f32)> {
+        // Animation may still need the shared footer even after the drawer
+        // has begun closing. Never carry this geometry into another pass.
+        (self.scope.viewport == ctx.viewport_id() && self.scope.pass == ctx.cumulative_pass_nr())
+            .then_some((self.footer, self.control_scale))
+    }
+
+    pub(super) fn can_publish(self, ctx: &egui::Context, bp: &BigPicture) -> bool {
+        self.readback && self.body.is_positive() && !ctx.will_discard()
+            && bp.active && bp.surface == super::PictureSurface::Drawer
+            && native_qam_uncovered(bp, ctx)
+            && bp.quick_access.as_ref().is_some_and(|drawer| {
+                drawer.closing.is_none() && self.scope == NativeQamPaintScope::of(ctx, bp, drawer)
+            })
+    }
+}
+
+fn native_qam_uncovered(bp: &BigPicture, ctx: &egui::Context) -> bool {
+    !bp.osk_open() && super::osk::painted_keyboard_rect(ctx).is_none()
+        && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none()
+        && bp.game_gear_menu.is_none() && bp.shortcut_picker.is_none()
+}
+
+fn native_qam_footer_bounds(screen: Rect, panel: Rect) -> Option<Rect> {
+    if !screen.is_finite() || !screen.is_positive() || !panel.is_finite()
+        || !panel.is_positive() || panel.bottom() < screen.top() || panel.bottom() >= screen.bottom()
+    {
+        return None;
+    }
+    // The rail already reserved the retail footer height (including its
+    // compact-output clamp). Use that same edge, not a second height formula.
+    Some(Rect::from_min_max(pos2(screen.left(), panel.bottom()), screen.max))
+}
+
+#[test]
+fn w21_native_qam_footer_uses_calibrated_panel_edge() {
+    for (width, height, ppp, raw, text, expected) in [
+        (1920.0, 1080.0, 1.0, 1.90, 100, 1.42),
+        (1920.0, 1080.0, 1.0, 1.42, 100, 1.42),
+        (1920.0, 1080.0, 1.0, 1.90, 130, 1.846),
+        (1920.0, 1080.0, 1.0, 1.90, 150, 2.13),
+        (960.0, 540.0, 2.0, 1.90, 130, 0.923),
+    ] {
+        let screen = Rect::from_min_size(pos2(10.0, 20.0), vec2(width, height));
+        let (layout, scale) = rail::compute_calibrated_qam_layout(screen, raw, ppp, text, false, 1.0, true);
+        let footer = native_qam_footer_bounds(screen, layout.panel_rect).unwrap();
+        assert!((scale - expected).abs() < 0.001);
+        assert_eq!(footer.top(), layout.panel_rect.bottom());
+        assert_eq!(footer.bottom(), screen.bottom());
+        assert!(layout.viewport.bottom() <= footer.top());
+        assert!((footer.height() - 40.0 * scale).abs() < 0.001);
+        if text == 130 {
+            assert!((footer.height() * ppp - 73.84).abs() < 0.002);
+        }
+    }
+
+    let short = Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 100.0));
+    let (layout, _) = rail::compute_calibrated_qam_layout(short, 1.9, 1.0, 150, true, 0.25, true);
+    let footer = native_qam_footer_bounds(short, layout.panel_rect).unwrap();
+    assert_eq!(footer.top(), layout.panel_rect.bottom());
+    assert_eq!(footer.height(), 25.0);
+    assert!(native_qam_footer_bounds(short, short).is_none());
+}
+
+#[test]
+fn w21_native_qam_footer_witness_rejects_another_pass_or_viewport() {
+    let ctx = egui::Context::default();
+    let footer = Rect::from_min_max(pos2(0.0, 1006.16), pos2(1920.0, 1080.0));
+    let mut paint = NativeQamPaint {
+        scope: NativeQamPaintScope {
+            viewport: ctx.viewport_id(), pass: ctx.cumulative_pass_nr(),
+            instance: 41, visit: 3, page: 2, tab: SteamRailTab::Settings,
+        },
+        picture_scale: 1.90, control_scale: 1.846, text_scale_pct: 130,
+        body: Rect::from_min_max(pos2(1260.0, 80.0), pos2(1920.0, 980.0)),
+        footer, readback: true,
     };
+    assert_eq!(paint.footer_for(&ctx), Some((footer, 1.846)));
+    paint.scope.pass = paint.scope.pass.wrapping_add(1);
+    assert!(paint.footer_for(&ctx).is_none());
+    paint.scope.pass = ctx.cumulative_pass_nr();
+    paint.scope.viewport = egui::ViewportId::from_hash_of("other native QAM output");
+    assert!(paint.footer_for(&ctx).is_none());
+}
+
+#[test]
+fn w21_qam_reveal_uses_content_coords_and_stays_clamped() {
+    let mut section = SectionState::default();
+    let view = Rect::from_min_max(pos2(1260.0, 500.0), pos2(1910.0, 600.0));
+    let row = Rect::from_min_max(pos2(1270.0, 180.0), pos2(1900.0, 212.0));
+    assert!(section.reveal_pending_steam_row(view, 300.0, 1.0, row));
+    assert_eq!(section.scroll.target, 140.0);
+    let last = row.translate(vec2(0.0, 88.0));
+    assert!(section.reveal_pending_steam_row(view, 300.0, 1.0, last));
+    assert_eq!(section.scroll.target, 200.0);
+    assert!(!section.reveal_pending_steam_row(view, 300.0, 1.0, row.translate(vec2(0.0, 500.0))));
+    assert!(!section.reveal_pending_steam_row(view, 300.0, 1.0, Rect::NOTHING));
+    assert_eq!(section.scroll.target, 200.0);
+}
+
+pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
+    let _ = show_with_native_paint(bp, ui, f, screen);
+}
+
+pub(super) fn show_with_native_paint(
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect,
+) -> Option<NativeQamPaint> {
+    quick_settings::clear_painted_levels(ui.ctx());
+    let mut drawer = bp.quick_access.take()?;
     // Focus::item otherwise emits a pointer-click cue before QAM applies DND.
     // Drawer actions own their cues and must use the current input stamp.
     let _owned_cue = nav_sound::mute_generic_focus_cues(ui.ctx());
@@ -3141,11 +3295,13 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         if let Some(wait) = qam_close_settle_delay(drawer.closing.is_some(), bp.surface == super::PictureSurface::Drawer) {
             ui.ctx().request_repaint_after(wait);
         }
-        return;
+        return None;
     };
     // Pages may also be "in game" for backdrop policy, but only this host
     // has the measured native game drawer geometry.
     let drawer_surface = bp.surface == super::PictureSurface::Drawer;
+    let painted_scope = (steam_skin && drawer_surface)
+        .then(|| NativeQamPaintScope::of(ui.ctx(), bp, &drawer));
     let ppp = ui.ctx().pixels_per_point();
     let qam_screen = if steam_skin {
         calibrated_launcher_qam_screen(
@@ -3188,7 +3344,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             |layout| steam_qam_retracted(closing, layout, ppp),
         );
         if retracted {
-            return;
+            return None;
         }
     }
     if let Some(wait) = qam_wake_delay(animating, false) { ui.ctx().request_repaint_after(wait); }
@@ -3256,7 +3412,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             .map(|preset| preset.label(i18n::language()));
         if drawer.paint_preset_frame(ui, screen, s, labels) {
             bp.quick_access = Some(drawer);
-            return;
+            return None;
         }
     }
     let (panel, outside, content_pane) = if let Some(layout) = steam_layout {
@@ -3506,6 +3662,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let body_top = viewport.top();
     let body_clip = viewport.intersect(outer_clip);
     let mut body_ui = clipped_child(ui, viewport, body_clip);
+    let wheel_in_body = body_ui.rect_contains_pointer(viewport.intersect(body_ui.clip_rect()))
+        && body_ui.input(|i| i.smooth_scroll_delta.y != 0.0);
+    let manual_scroll = input.stick != 0.0 || wheel_in_body;
+    let mut pending_row_reveal = None;
+    let mut revealed_row_focused = false;
     let body_active = qam_body_input_active(&mut body_ui, active, body_input_blocked);
     let mut close = header_close;
     let mut voice_origin = None;
@@ -3673,6 +3834,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                         }
                         ready
                     };
+                    quick_settings::begin_row_reveal_pass(rows.ui.ctx(), section.scroll.pos, manual_scroll);
                     let mut system_action_admitted = false;
                     let navigate = steam_quick_settings_rows(
                         &mut rows,
@@ -3692,6 +3854,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                         drawer.instance, drawer.visit, login,
                         input_clear,
                         &mut system_action_admitted,
+                        &mut pending_row_reveal,
+                        &mut revealed_row_focused,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         &mut drawer.controls,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3919,6 +4083,15 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             section.focus.focused(),
         );
     }
+    let did_reveal = steam_skin && body_active && !close && !manual_scroll && !ui.ctx().will_discard()
+        && pending_row_reveal.is_some_and(|(_id, row)| {
+            let target = section.scroll.target;
+            let accepted = section.reveal_pending_steam_row(viewport, height, s, row);
+            if accepted && section.scroll.target != target {
+                ui.ctx().request_repaint();
+            }
+            accepted
+        });
     #[cfg(target_os = "linux")]
     let fallback_focus = if decky_subpage {
         drawer.decky.subpage_default_focus()
@@ -3927,7 +4100,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     };
     #[cfg(not(target_os = "linux"))]
     let fallback_focus: Option<Id> = None;
-    let initial_assigned = if let Some(target) = fallback_focus.or(help_focus) {
+    let initial_assigned = if did_reveal {
+        // The old row can scroll out before the next usable row is fully
+        // visible. Preserve its logical identity, not a fallback rail/mixer.
+        false
+    } else if let Some(target) = fallback_focus.or(help_focus) {
         section.focus.end(&[target], target)
     } else if let Some(assigned) = finish_decky_rail_entry(
         &mut section.focus, active_steam_tab, decky_rail_focus.filter(|_| active && !close),
@@ -3947,7 +4124,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     };
     if initial_assigned {
         ui.ctx().request_repaint();
-    } else if prev_focus.is_some() && section.focus.current != prev_focus && input.dir.is_some() {
+    } else if prev_focus.is_some() && section.focus.current != prev_focus
+        && (input.dir.is_some() || revealed_row_focused)
+    {
         play_sound(body_ui.ctx(), bp, f, Cue::FocusMove);
     }
     if !steam_skin
@@ -3957,14 +4136,12 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     let footer = take_steam_footer(body_ui.ctx());
     let sticky_header = take_steam_sticky_header(body_ui.ctx());
-    if steam_skin && body_active && !close {
-        let wheel = body_ui.rect_contains_pointer(viewport.intersect(body_ui.clip_rect()))
-            && body_ui.input(|i| i.smooth_scroll_delta.y != 0.0);
+    if steam_skin && body_active && !close && !did_reveal {
         section.reveal_steam_row_with_sticky_header(
             viewport,
             height,
             s,
-            input.stick != 0.0 || wheel,
+            manual_scroll,
             footer,
             sticky_header.as_ref(),
         );
@@ -3977,7 +4154,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         height,
         input.stick * 44.0 * s,
         body_active && !close,
-        !(steam_skin && sticky_header.is_some()),
+        !did_reveal && !(steam_skin && sticky_header.is_some()),
     );
     // In Steam Game Mode, rows render white-fill/dark-ink focus directly; suppress Aurora's accent ring.
     if !steam_skin {
@@ -4006,7 +4183,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         ui.ctx().request_repaint();
     }
     if !bp.active {
-        return;
+        return None;
     }
     if body_input_blocked {
         // This paint itself was inert. Release only for a subsequent input
@@ -4099,11 +4276,31 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if let Some(scope) = report_scope.filter(|scope| drawer.report.owner() == Some((scope.account, scope.login))) {
         f.app.set_qam_report_draft(scope.account, scope.login, drawer.report.draft());
     }
+    let native_paint = painted_scope.zip(steam_layout).and_then(|(scope, layout)| {
+        let visible = layout.visible_panel().intersect(ui.clip_rect());
+        if voice_origin.is_some() || bp.surface != super::PictureSurface::Drawer
+            || !visible.is_positive() || !ui.is_rect_visible(visible)
+        {
+            return None;
+        }
+        let footer = native_qam_footer_bounds(qam_screen, layout.panel_rect)?;
+        let body = body_clip.intersect(ui.clip_rect());
+        Some(NativeQamPaint {
+            scope, picture_scale: f.s, text_scale_pct: ui_text_scale_pct, control_scale: s,
+            body, footer,
+            readback: focused && modal_clear && !animating && !editing && !close && !f.app.exiting
+                && !drawer.preset_owns_input() && !drawer.report.owns_input()
+                && !drawer.body_input_gate.blocked() && !ui.is_sizing_pass() && ui.opacity() >= 0.99
+                && body.is_finite() && body.is_positive() && body_ui.is_rect_visible(body)
+                && ui.is_rect_visible(footer),
+        })
+    });
     if let Some(origin) = voice_origin {
         bp.qam_voice_return = Some(super::QamVoiceReturn { drawer, origin });
     } else {
         bp.quick_access = Some(drawer);
     }
+    native_paint
 }
 
 fn qam_voice_row(
@@ -6479,6 +6676,8 @@ fn steam_quick_settings_rows(
     login: u64,
     input_clear: bool,
     action_admitted: &mut bool,
+    pending_row_reveal: &mut Option<(Id, Rect)>,
+    revealed_row_focused: &mut bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] controls: &mut host_controls::Panel,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] recording: &mut SteamQamRecording,
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))] palette: &SteamSkinPalette,
@@ -6702,6 +6901,13 @@ fn steam_quick_settings_rows(
         drag,
     );
     rows.y = end_y;
+    // Consume exactly this native Quick Settings pass's row reveal once,
+    // before any following host/audio/recording rows can consume the same A.
+    // The outer scroller receives the already-content-relative rectangle.
+    *revealed_row_focused=quick_settings::row_reveal_focus_committed(&ctx);
+    *pending_row_reveal=quick_settings::take_row_reveal(&ctx);
+    let revealing=pending_row_reveal.is_some() || *revealed_row_focused;
+    if revealing { rows.focus.take_press(); }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         if !f.app.demo && !sys.controls.pending_light && sys.controls.light_error {
@@ -6722,24 +6928,32 @@ fn steam_quick_settings_rows(
                 if notice.is_some() || receipt.confirmed_levels().is_some() { *mic_gain_request = None; }
             }
         }
-        let mut free = action.is_none() && accepts_quick_writes && !*action_admitted;
+        let mut free = action.is_none() && accepts_quick_writes && !*action_admitted && !revealing;
         // All native audio child panels must share the same eligibility;
         // a child must not republish an invocation on a blocked QAM frame.
+        // Still paint each current child exactly once on a reveal, inert.
         let rows_were_active = rows.active;
-        rows.active = rows_were_active && audio_ready && input_clear;
+        rows.active = rows_were_active && audio_ready && input_clear && !revealing;
         free &= !controls.show_game_volume(rows, bp, f, step, free && audio_ready);
         free &= !controls.show_mic_mute(rows, bp, f, step, free && audio_ready);
         free &= !controls.show_mixer(rows, bp, f, step, free && audio_ready);
-        rows.active = rows_were_active;
+        rows.active = rows_were_active && !revealing;
         free &= !recording.show(rows, bp, f, free);
-        if action.is_none() && accepts_quick_writes && !free { *action_admitted = true; }
+        if action.is_none() && accepts_quick_writes && !free && !revealing { *action_admitted = true; }
         draw_offline_switch(rows, bp, f, free);
+        rows.active = rows_were_active;
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     {
-        let free = action.is_none() && accepts_quick_writes;
+        let free = action.is_none() && accepts_quick_writes && !revealing;
+        let rows_were_active=rows.active;
+        rows.active=rows_were_active && !revealing;
         draw_offline_switch(rows, bp, f, free);
-        if free && recording_rows(rows, bp, f, palette, true, recording_notice) {
+        // Preserve the row geometry during the reveal but no activation.
+        let recording_navigate=(free || revealing)
+            && recording_rows(rows, bp, f, palette, true, recording_notice);
+        rows.active=rows_were_active;
+        if free && recording_navigate {
             *action_admitted = true;
             return true;
         }
