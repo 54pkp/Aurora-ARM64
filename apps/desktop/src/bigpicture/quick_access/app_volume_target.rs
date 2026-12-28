@@ -536,12 +536,13 @@ pub(in crate::bigpicture) fn observe_pulse_tracks(
     command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
     only_pid: Option<u32>,
 ) -> Option<Vec<AppAudioStream>> {
-    Some(sample_pulse_tracks(command, only_pid)?.streams)
+    Some(sample_pulse_tracks(command, only_pid, false)?.streams)
 }
 
 fn sample_pulse_tracks(
     command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
     only_pid: Option<u32>,
+    confirm_inventory: bool,
 ) -> Option<PulseStreamSample> {
     let before = command("pactl", &["info"]).as_deref().and_then(server_cookie);
     let mut sample = parse_pulse_stream_sample(&command("pactl", &["list", "sink-inputs"])?);
@@ -565,12 +566,50 @@ fn sample_pulse_tracks(
             });
         }
     }
+    if confirm_inventory {
+        // Route and process probes can outlive the initial list. Re-read the
+        // native rows before admission/readback and use their current levels,
+        // never the old list's gain or mute. Passive mixer polling is unchanged.
+        let mut latest = parse_pulse_stream_sample(&command("pactl", &["list", "sink-inputs"])?);
+        retain_unchanged_track_owners(&sample.streams, &mut latest.streams);
+        sample = latest;
+    }
     if command("pactl", &["info"]).as_deref().and_then(server_cookie) != Some(cookie) {
         for receipt in sample.streams.iter_mut().filter_map(|s| s.pulse_receipt.as_mut()) {
             receipt.track_owner = None;
         }
     }
     Some(sample)
+}
+
+/// Attach the probes only to the same unambiguous row in both inventories.
+fn retain_unchanged_track_owners(earlier: &[AppAudioStream], latest: &mut [AppAudioStream]) {
+    let mut by_id: BTreeMap<u32, Option<&AppAudioStream>> = BTreeMap::new();
+    for row in earlier {
+        if let Some(id) = numeric_id(&row.stream_id) {
+            by_id.entry(id).and_modify(|prior| *prior = None).or_insert(Some(row));
+        }
+    }
+    for row in latest {
+        let owner = (|| {
+            let prior = by_id.get(&numeric_id(&row.stream_id)?)?.as_ref()?;
+            let prior_receipt = prior.pulse_receipt?;
+            let observed = row.pulse_receipt?;
+            let identity = PulseStreamReceipt { track_owner: None, ..prior_receipt };
+            if prior.stream_id != row.stream_id
+                || prior.app_id != row.app_id
+                || prior.app_name != row.app_name
+                || prior.binary_name != row.binary_name
+                || !identity.same_track(observed)
+            {
+                return None;
+            }
+            prior_receipt.track_owner
+        })();
+        if let Some(receipt) = row.pulse_receipt.as_mut() {
+            receipt.track_owner = owner;
+        }
+    }
 }
 
 /// The same runner is used by the worker and fake command sink. Pulse CLI
@@ -590,7 +629,7 @@ pub(in crate::bigpicture) fn execute_pulse(
             return command("pactl", &["list", "sink-inputs"])
                 .as_deref().map(parse_pulse_stream_sample);
         }
-        sample_pulse_tracks(command, intent.binding.receipt.process_pid)
+        sample_pulse_tracks(command, intent.binding.receipt.process_pid, true)
     }
     fn publication(owner: Option<AudioScope>, streams: &[AppAudioStream]) -> Publication<'_> {
         Publication { backend: StreamBackend::ObservedPulseSinkInput, owner, streams }
@@ -720,6 +759,7 @@ pub(super) struct Gate {
     mute_visible: Option<Arc<AtomicBool>>,
     gain_rect: Option<egui::Rect>,
     mute_rect: Option<egui::Rect>,
+    surface: Option<TrackSurface>,
     last_frame: Option<u64>,
     visit: Option<Arc<AtomicBool>>,
     // A proved same-process group has one independently revocable gate per
@@ -757,6 +797,7 @@ impl Gate {
         revoke(&mut self.mute_visible);
         self.gain_rect = None;
         self.mute_rect = None;
+        self.surface = None;
     }
 
     /// A receipt belongs to the exact observed row and the uninterrupted
@@ -832,8 +873,9 @@ impl Gate {
         let mut intent = None;
         let total = bindings.len();
         for (index, (stream, binding)) in tracks.into_iter().zip(bindings).enumerate() {
-            let name = format!("{} · {} ({}/{total})", super::t!("Per-app volume"),
-                stream.app_name, index + 1);
+            let name = numbered_track_label(
+                Some(super::t!("Per-app volume")), &stream.app_name, index + 1, total,
+            );
             let gate = self.group_rows.entry(binding.numeric_id).or_default();
             gate.group_member = true;
             let bound = (usable && rows.active).then_some(binding);
@@ -1092,6 +1134,9 @@ impl Gate {
             step
         };
         let steam_skin = super::is_steam_skin(&ctx);
+        let surface = TrackSurface::current(rows);
+        let same_surface = self.surface == Some(surface);
+        let label_overflows = track_label_overflows(rows, name, steam_skin);
         let gain_geometry = control_geometry(rows, if steam_skin { 64.0 } else { 80.0 });
         let dedicated_shortcut = binding.as_ref().is_some_and(|b| matches!(&b.kind, BindingKind::Shortcut(_)) || self.group_member);
         let shortcut_visible = !dedicated_shortcut || gain_geometry.is_some();
@@ -1114,6 +1159,9 @@ impl Gate {
         let gain_response = gain_enabled.then(|| ctx.read_response(qa_id(&key))).flatten();
         let gain_rect = gain_geometry.filter(|_| gain_response.is_some());
         let gain_visible = gain_rect.is_some();
+        if label_overflows {
+            draw_track_overflow(rows, name);
+        }
         let mute = stream.observed_pulse_mute().filter(|_| backend.is_pulse());
         let mute_id = qa_id(&format!("{key}:mute"));
         let mute_label = super::t!("Muted");
@@ -1141,18 +1189,21 @@ impl Gate {
         // Egui interaction can be awarded using the preceding pass. A row
         // reflow (including a different same-name stream retiring above it)
         // must end capture rather than apply an old press to the moved track.
-        let gain_same = gain_visible && self.gain_rect == gain_rect;
-        let mute_same = mute_visible && self.mute_rect == mute_rect;
+        let gain_same = same_surface && gain_visible && self.gain_rect == gain_rect;
+        let mute_same = same_surface && mute_visible && self.mute_rect == mute_rect;
         if !gain_same {
             self.pointer_owner = false;
             // A dedicated group child may still be visible after a reflow.
             // Do not let its old geometry keep a presentation/write lease.
-            if self.group_member {
+            if self.group_member || !same_surface {
                 revoke(&mut self.gain_visible);
             }
         }
         if !mute_same {
             self.mute_pointer_owner = false;
+            if !same_surface {
+                revoke(&mut self.mute_visible);
+            }
         }
         let in_gain = pointer.zip(gain_rect).is_some_and(|(pos, rect)| rect.contains(pos));
         let in_mute = pointer.zip(mute_rect).is_some_and(|(pos, rect)| rect.contains(pos));
@@ -1174,8 +1225,12 @@ impl Gate {
         };
         let leased = binding.as_ref().filter(|_| gain_visible || mute_visible);
         let pointer_frame = pressed || down || released;
+        // A stable logical track can keep focus through a list reorder, but
+        // a new scale or viewport must paint before it accepts a fresh step.
         let mut volume = self.reduce(frame, leased, gesture, pending,
-            proposed.filter(|_| gain_visible && (!pointer_frame || (gain_same && in_gain))));
+            proposed.filter(|_| gain_visible && same_surface
+                && (!pointer_frame || (gain_same && in_gain))));
+        self.surface = Some(surface);
         self.gain_rect = gain_rect;
         self.mute_rect = mute_rect;
         if !gain_visible {
@@ -1195,7 +1250,7 @@ impl Gate {
         let pointer_mute = mute_same && in_mute && released
             && (had_mute_pointer || self.mute_pointer_owner)
             && mute_response.is_some_and(|r| r.clicked());
-        let pad_mute = !pressed && !down && !released
+        let pad_mute = same_surface && !pressed && !down && !released
             && step.item == Some(mute_id) && rows.focus.current == Some(mute_id);
         if !mute_visible || released || !down {
             self.mute_pointer_owner = false;
@@ -1220,6 +1275,69 @@ fn revoke(lease: &mut Option<Arc<AtomicBool>>) {
     if let Some(lease) = lease.take() {
         lease.store(false, Ordering::Release);
     }
+}
+
+/// Presentation facts, not track authority. Inventory can change vertical
+/// positions without moving the current track to a different surface.
+#[derive(Clone, Copy, PartialEq)]
+struct TrackSurface {
+    viewport: egui::ViewportId,
+    pixels_per_point: u32,
+    content: egui::Rect,
+    scale: u32,
+    width: u32,
+}
+
+impl TrackSurface {
+    fn current(rows: &DrawerRows<'_>) -> Self {
+        let ctx = rows.ui.ctx();
+        Self {
+            viewport: ctx.viewport_id(),
+            pixels_per_point: ctx.pixels_per_point().to_bits(),
+            content: ctx.content_rect(),
+            scale: rows.s.to_bits(),
+            width: rows.span.span().to_bits(),
+        }
+    }
+}
+
+fn numbered_track_label(role: Option<&str>, name: &str, ordinal: usize, total: usize) -> String {
+    // The common name may be elided; the distinction must not live at its end.
+    // The number stays presentation-only. Binding continues to own the ID.
+    match role {
+        Some(role) => format!("{ordinal}/{total} \u{00b7} {role} \u{00b7} {name}"),
+        None => format!("{ordinal}/{total} \u{00b7} {name}"),
+    }
+}
+
+fn track_label_overflows(rows: &DrawerRows<'_>, name: &str, steam_skin: bool) -> bool {
+    let s = rows.s;
+    // Match the existing level header in each skin, including Steam's bleed
+    // and the fixed space reserved for the current readback.
+    let (width, font) = if steam_skin {
+        let bleed = super::steam_skin_panels::QAM_CONTENT_PAD_X * s;
+        ((rows.span.span() + 2.0 * bleed - 104.0 * s).max(24.0),
+            super::w::font_semibold(16.0 * s))
+    } else {
+        ((rows.span.span() - 120.0 * s).max(1.0), super::w::font_semibold(20.5 * s))
+    };
+    super::paint::text_width(rows.ui.painter(), name, font) > width
+}
+
+fn draw_track_overflow(rows: &mut DrawerRows<'_>, name: &str) {
+    // A passive, scrollable continuation: no added focus target or exported
+    // metadata, no conditional geometry based on which control has focus.
+    let s = rows.s;
+    let p = rows.ui.painter().with_clip_rect(rows.clip.intersect(rows.ui.clip_rect()));
+    let mut job = egui::text::LayoutJob::simple(name.to_owned(), super::w::font(17.5 * s),
+        rows.theme.text_dim, (rows.span.span() - 8.0 * s).max(1.0));
+    job.wrap.max_rows = 4;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    let galley = p.layout_job(job);
+    let pos = egui::pos2(rows.span.min + 4.0 * s, rows.y);
+    rows.y += galley.size().y + 16.0 * s;
+    p.galley(pos, galley, rows.theme.text_dim);
 }
 
 fn control_geometry(rows: &DrawerRows<'_>, height: f32) -> Option<egui::Rect> {
@@ -1310,7 +1428,7 @@ impl Mixer {
             } else if let Some(total) = duplicates.get(stream.app_name.as_str()).filter(|n| **n > 1) {
                 let ordinal = ordinals.entry(stream.app_name.as_str()).or_insert(0_usize);
                 *ordinal += 1;
-                std::borrow::Cow::Owned(format!("{} ({ordinal}/{total})", stream.app_name))
+                std::borrow::Cow::Owned(numbered_track_label(None, &stream.app_name, *ordinal, *total))
             } else {
                 std::borrow::Cow::Borrowed(stream.app_name.as_str())
             };
@@ -1801,6 +1919,76 @@ mod tests {
         assert!(sent.authorize(latest).is_none());
         assert!(frame(100.0, 600.0, 0, vec![]).is_none());
         assert_eq!(frame(100.0, 600.0, 1, vec![]).unwrap().authorize(latest),
+            Some(("41", TrackChange::Volume(31))));
+    }
+
+    #[test]
+    fn w44_qam_long_duplicate_track_keeps_its_number_before_elision() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let theme = Theme::default();
+        let mut focus = Focus::default();
+        let long = "Shared application prefix ".repeat(9);
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), ..Default::default()
+        }, |ui| {
+            for s in [1.0, 1.25, 1.50] {
+                let rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: Rangef::new(160.0, 460.0), y: 90.0, s,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                for role in [None, Some("Per-app volume")] {
+                    let first = numbered_track_label(role, &long, 1, 2);
+                    let second = numbered_track_label(role, &long, 2, 2);
+                    assert!(first.starts_with("1/2 ") && second.starts_with("2/2 "));
+                    assert!(first.ends_with(&long) && second.ends_with(&long));
+                    for steam_skin in [false, true] {
+                        assert!(track_label_overflows(&rows, &first, steam_skin));
+                        assert!(track_label_overflows(&rows, &second, steam_skin));
+                        assert!(!track_label_overflows(&rows, "Mix", steam_skin));
+                    }
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w44_qam_resize_preserves_track_focus_but_needs_a_fresh_step() {
+        let tracks = [stream("41", "Fixture", Some(42), 26)];
+        let latest = pulse(&tracks);
+        let selected = select(Some(42), latest).unwrap().row_id();
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        focus.current = Some(selected);
+        let theme = Theme::default();
+        let mut gate = Gate::default();
+        let mut frame = |width: f32, s: f32, delta: i32| {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 600.0));
+            let mut result = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: Rangef::new(100.0, width - 60.0), y: 90.0, s,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                result = gate.draw(&mut rows, Step { item: Some(selected), delta },
+                    Some(42), Some(latest), true, false);
+                assert_eq!(rows.focus.current, Some(selected));
+            });
+            output.textures_delta.clear();
+            result
+        };
+        assert!(frame(800.0, 1.0, 0).is_none());
+        let old = frame(800.0, 1.0, 1).expect("same visible track");
+        assert!(old.authorize(latest).is_some());
+        assert!(frame(640.0, 1.5, 1).is_none(), "old step is not a new-surface input");
+        assert!(old.authorize(latest).is_none());
+        assert_eq!(frame(640.0, 1.5, 1).unwrap().authorize(latest),
             Some(("41", TrackChange::Volume(31))));
     }
 
@@ -2390,6 +2578,93 @@ mod tests {
     }
 
 
+    #[test]
+    fn w43_fresh_inventory_cannot_write_a_reused_or_rerouted_track() {
+        let picked = w15_stream(41, 74, 19, Some(38), "no");
+        let twin = w15_stream(42, 75, 19, Some(62), "no");
+        let old = format!("{picked}{twin}");
+        let intent = w15_intent(&old, TrackChange::Volume(45));
+        let moved = picked.replace("Sink: 9\n", "Sink: 10\n");
+        let renamed = picked.replace("\"Twin\"", "\"Renamed\"");
+        let recycled = w15_stream(41, 81, 19, Some(38), "no");
+        let reused = twin.replacen("Input #42", "Input #41", 1);
+        let new_index = picked.replacen("Input #41", "Input #43", 1);
+        let sinks = format!("{W15_SINK}Sink #10\nProperties:\nobject.serial = \"501\"\n");
+
+        for (label, refreshed) in [
+            ("Bluetooth fallback", Some(format!("{moved}{twin}"))),
+            ("old label replaced", Some(format!("{renamed}{twin}"))),
+            ("recycled id", Some(format!("{recycled}{twin}"))),
+            ("twin takes old id", Some(format!("{new_index}{reused}"))),
+            ("delayed list failed", None),
+        ] {
+            let mut reads = 0;
+            let mut writes = 0;
+            assert!(!execute_pulse(&intent, 80, || true, |tool, args| match (tool, args) {
+                ("pactl", ["info"]) => Some(W15_INFO.into()),
+                ("pactl", ["list", "sinks"]) => Some(sinks.clone()),
+                ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+                ("pactl", ["list", "sink-inputs"]) => {
+                    reads += 1;
+                    match reads {
+                        1 => Some(old.clone()),
+                        2 => refreshed.clone(),
+                        _ => panic!("unexpected retry after {label}"),
+                    }
+                }
+                ("pactl", ["set-sink-input-volume", ..]) => {
+                    writes += 1;
+                    None
+                }
+                _ => panic!("unexpected fake call {tool} {args:?}"),
+            }), "{label}");
+            assert_eq!((reads, writes), (2, 0), "{label}");
+        }
+    }
+
+    #[test]
+    fn w43_mute_readback_never_uses_a_retired_same_game_input() {
+        let twin = w15_stream(42, 75, 19, Some(62), "no");
+        let unmuted = format!("{}{twin}", w15_stream(41, 74, 19, Some(38), "no"));
+        let muted = format!("{}{twin}", w15_stream(41, 74, 19, Some(38), "yes"));
+        let recycled = format!("{}{twin}", w15_stream(41, 81, 19, Some(38), "yes"));
+        let intent = w15_intent(&unmuted, TrackChange::Mute { was: false, set: true });
+
+        for (last, parked, success) in [(&muted, false, true), (&recycled, false, false), (&muted, true, false)] {
+            let queued = intent.clone();
+            // Each case gets its own visit; closing the drawer after the real
+            // simulated write stops the old callback without unmuting a track.
+            let visit = Arc::new(AtomicBool::new(true));
+            let queued = Intent { visit: Arc::clone(&visit), ..queued };
+            let mut reads = 0;
+            let mut writes = 0;
+            let accepted = execute_pulse(&queued, 80, || true, |tool, args| match (tool, args) {
+                ("pactl", ["info"]) => Some(W15_INFO.into()),
+                ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+                ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+                ("pactl", ["list", "sink-inputs"]) => {
+                    reads += 1;
+                    Some(match reads {
+                        1 | 2 => unmuted.clone(),
+                        3 => {
+                            if parked { visit.store(false, Ordering::Release); }
+                            muted.clone()
+                        }
+                        4 => last.to_string(),
+                        _ => panic!("unexpected readback retry"),
+                    })
+                }
+                ("pactl", ["set-sink-input-mute", "41", "1"]) => {
+                    assert_eq!(reads, 2);
+                    writes += 1;
+                    Some(String::new())
+                }
+                _ => panic!("unexpected fake call {tool} {args:?}"),
+            });
+            assert_eq!((accepted, reads, writes), (success, 4, 1));
+        }
+    }
+
     fn w36_stereo(serial: u64, left: u32, right: u32) -> String {
         let percent = |gain: u32| (u64::from(gain) * 100 + 32768) / 65536;
         w15_stream(41, serial, 19, None, "no").replace(
@@ -2417,13 +2692,13 @@ mod tests {
         assert_eq!(observed(&unmapped), None);
 
         for (before, after, request, cap, expected_native, expected_reads, success) in [
-            (&input, Some(&exact), 60, 100, Some(("19661", "58983")), 2, true),
-            (&input, Some(&flat), 60, 100, Some(("19661", "58983")), 2, false),
-            (&input, Some(&reordered), 60, 100, Some(("19661", "58983")), 2, false),
-            (&input, Some(&capped), 100, 80, Some(("17476", "52428")), 2, true),
-            (&input, Some(&capped_one_unit_off), 100, 80, Some(("17476", "52428")), 2, false),
-            (&input, None, 60, 100, Some(("19661", "58983")), 1, false),
-            (&unmapped, Some(&exact), 60, 100, None, 1, false),
+            (&input, Some(&exact), 60, 100, Some(("19661", "58983")), 4, true),
+            (&input, Some(&flat), 60, 100, Some(("19661", "58983")), 4, false),
+            (&input, Some(&reordered), 60, 100, Some(("19661", "58983")), 4, false),
+            (&input, Some(&capped), 100, 80, Some(("17476", "52428")), 4, true),
+            (&input, Some(&capped_one_unit_off), 100, 80, Some(("17476", "52428")), 4, false),
+            (&input, None, 60, 100, Some(("19661", "58983")), 2, false),
+            (&unmapped, Some(&exact), 60, 100, None, 2, false),
         ] {
             let intent = w15_intent(&input, TrackChange::Volume(request));
             let mut reads = 0;
@@ -2434,7 +2709,7 @@ mod tests {
                 ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
                 ("pactl", ["list", "sink-inputs"]) => {
                     reads += 1;
-                    if reads == 1 { Some(before.to_string()) } else { after.cloned() }
+                    if writes == 0 { Some(before.to_string()) } else { after.cloned() }
                 }
                 ("pactl", ["set-sink-input-volume", "41", left, right]) => {
                     writes += 1;
