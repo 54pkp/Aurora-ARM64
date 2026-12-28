@@ -7690,6 +7690,38 @@ impl BigPicture {
                 },
             )
         };
+        // The shortcut editor is a ROOT-only Settings visit. Quick-chat's
+        // actual private-surface/closed-input fence, PIN, OSK, existing text
+        // owners and game/launch state win over all launcher hotkeys.
+        use input::menu_chords as menu_keys;
+        #[cfg(target_os = "linux")]
+        let menu_web_normal = matches!(&web_route, quick_access::web_input_guard::KeyboardRouteMode::Normal);
+        #[cfg(not(target_os = "linux"))]
+        let menu_web_normal = true;
+        let menu_owner = (self.active && self.is_steam_skin() && !self.in_game()
+            && !app.demo && !app.exiting && app.state.playing.is_none() && app.state.launching.is_none()
+            && handoff::focused(&ctx) && ctx.viewport_id() == egui::ViewportId::ROOT
+            && !pin_open && !conflict_open && !activate_open && !self.launch_dialog
+            && !self.is_lock_screen_active() && !self.guide_chord_sheet
+            && !quick_chat_owned && !settings::quick_chat_host::private_surface(self,&ctx)
+            && !private_beta_fenced && !private_beta_owned && !family_owns_input
+            && !embedded_typing && !typing && !self.osk_open()
+            && !restoring_running_controller && menu_web_normal)
+            .then(|| crate::app::ScreenshotUiScope::current(&app.state)).flatten();
+        let menu_edit_scope = menu_owner.filter(|_| !drawer_open && page == Page::Settings
+            && self.settings.section == settings::OVERLAY)
+            .map(|owner| menu_keys::EditScope {owner,visit:self.page_focus_epoch,
+                opened:self.page_since.to_bits(),viewport:ctx.viewport_id()});
+        let menu_editor = menu_keys::retain_draft(&ctx,menu_edit_scope);
+        let menu_fenced = menu_keys::modal_fenced(&ctx);
+        let menu_shortcut = if !menu_fenced && !ctx.egui_wants_keyboard_input()
+            && ctx.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{pressed:true,..})))
+            && let Some(owner) = menu_owner
+        {
+            let view = app.prefs.menu_chord_view(Some(owner));
+            menu_keys::take_press(&ctx,&view.pair,true)
+                .filter(|_|self.queued.is_empty() && self.pointer_hint.is_none())
+        } else { None };
         // Capture provenance before drain_presses appends synthesized footer
         // pointer_hint. An aged/held Enter, footer click, multi-edge batch
         // or newly navigated row cannot become a fresh controller consent.
@@ -7700,11 +7732,27 @@ impl BigPicture {
         // Require a B already in the real pad queue, not a synthesized hint.
         let physical_note_back = self.queued.iter().any(|p| *p == Press::B);
         let raw_recording_a = raw_a_count == 1 && self.pointer_hint.is_none()
-            && !typing && !private_beta_fenced && !embedded_typing && !family_owns_input;
+            && !typing && !private_beta_fenced && !embedded_typing && !family_owns_input && !menu_fenced;
         let mut presses = if pin_open {
             // A new mandatory challenge covers the old launch/editor as well:
             // its keyboard confirm and Back are routed solely to the PIN.
             self.drain_pad_and_keys(&ctx, false)
+        } else if menu_fenced && !quick_chat_owned && !settings::quick_chat_host::private_surface(self,&ctx)
+            && !family_owns_input && !embedded_typing && !self.launch_dialog
+        {
+            if menu_editor {
+                if self.queued.iter().any(|p|*p==Press::B) {
+                    menu_keys::queue_draft_pad(&ctx,menu_keys::DraftEdge::Cancel);
+                } else if self.queued.as_slice()==[Press::A] && self.pointer_hint.is_none() {
+                    menu_keys::queue_draft_pad(&ctx,menu_keys::DraftEdge::Confirm);
+                }
+            }
+            // The modal consumes raw keyboard locally on its actual draw.
+            // Do not convert an editor's input/pointer hint into a lower page action.
+            self.queued.clear();
+            self.pointer_hint=None;
+            self.focus.pause_frame();
+            Vec::new()
         } else if family_owns_input || embedded_typing || self.launch_dialog {
             self.drain_presses(Vec::new(), now)
         } else {
@@ -7728,6 +7776,11 @@ impl BigPicture {
             let presses = self.drain_pad_and_keys(&ctx, typing || private_beta_owned || quick_chat_owned);
             presses
         };
+        if let Some(shortcut)=menu_shortcut {
+            presses.insert(0,(shortcut,true));
+            self.device=Device::Keyboard;
+            self.flash=Some((shortcut,now));
+        }
         settings::quick_chat_host::route_root(self,&ctx,&mut presses);
         if settings::quick_chat_host::private_surface(self,&ctx) {
             presses.retain(|(press,_)|!matches!(press,Press::Screenshot|Press::SaveClip));

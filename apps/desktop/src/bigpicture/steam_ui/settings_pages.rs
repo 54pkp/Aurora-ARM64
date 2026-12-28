@@ -3750,6 +3750,44 @@ mod row_renderer {
                         if next_step.is_some() { picked_step = next_step; }
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
+                        if steam_skin && steam_launcher && section == OVERLAY
+                            && let Some((caption,available))=super::in_game::hotkey_card_value(f.app,&key)
+                        {
+                            let u=control_scale;
+                            let inset=(12.0*u).min(width*0.12);
+                            let provisional=Rect::from_min_size(pos2(x,y),vec2(width,64.0*u));
+                            let Some((text,_))=super::in_game::hotkey_card_geometry(provisional,u) else {continue;};
+                            let ink=if available {SpPalette::HIGH_EMPHASIS}else{SpPalette::GREYNEUTRAL_11};
+                            let galley=layout_wrapped(&q,&label,field_label_font.clone(),ink,text.width(),usize::MAX);
+                            let h=(galley.size().y+2.0*inset).max(64.0*u).max(paint::MIN_HIT_TARGET_PX);
+                            let r=column.next(&mut y,h,row_gap);
+                            let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,&mut first_row,
+                                &mut reveal,&key,r,&label);
+                            if let Some(response)=&hit.response {
+                                let accessibility=format!("{} · {}", label, caption);
+                                response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,
+                                    available && !skin_overlay && child.is_enabled(),&accessibility));
+                            }
+                            steam_skin_settings::paint_settings_field_card(&q,shown,hit.focused,row_scale);
+                            if let Some((text,button))=super::in_game::hotkey_card_geometry(shown,u) {
+                                let p=q.with_clip_rect(shown.intersect(row_clip));
+                                p.with_clip_rect(text.intersect(row_clip)).galley(
+                                    pos2(text.left(),text.center().y-galley.size().y*0.5),galley,ink);
+                                let button_ink=if available {
+                                    settings_paint::paint_action_button_face(&p,button,hit.focused && !skin_overlay,u)
+                                } else {
+                                    p.rect_filled(button,paint::radius(2.0*u),Color32::from_rgb(30,33,38));
+                                    SpPalette::GREYNEUTRAL_11
+                                };
+                                paint::line(&p.with_clip_rect(button.intersect(row_clip)),button.center(),
+                                    Align2::CENTER_CENTER,&caption,field_label_font.clone(),button_ink,
+                                    (button.width()-12.0*u).max(1.0));
+                                dispatch_body(&child,&mut picked,f.actions,id,&hit,shown,Some(button),
+                                    available && !skin_overlay && child.is_enabled()
+                                        && !child.ctx().will_discard() && row_clip.contains_rect(button),None,act);
+                            }
+                            continue;
+                        }
                         if steam_skin && steam_launcher && section==KEYBOARD && quick_chat::is_field_key(&key) {
                             let h=quick_chat_host::row_height(control_scale,field_label_font.size);
                             let r=column.next(&mut y,h,row_gap);
@@ -5364,7 +5402,8 @@ mod columns {
             let is_tab = |id: Option<Id>| crate::bigpicture::TABS.iter().any(|tab| id == Some(crate::bigpicture::tab_id(*tab)));
             let dir = if restoring_color_focus { None } else { bp.focus.last_dir };
             let skin_overlay = settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ui.ctx())
-                || quick_chat::is_editing(bp,ctx) || quick_chat_host::fenced(ctx);
+                || quick_chat::is_editing(bp,ctx) || quick_chat_host::fenced(ctx)
+                || (section == OVERLAY && crate::bigpicture::input::menu_chords::modal_fenced(ctx));
 
             let root_owns_input = steam_skin && !skin_overlay
                 && !bp.settings.steam_theme_nav.is_open() && bp.settings.controller_hub.is_none()

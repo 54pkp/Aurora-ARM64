@@ -170,7 +170,21 @@ pub(crate) fn draft(ctx: &Context) -> Option<Draft> {
 }
 pub(crate) fn store_draft(ctx: &Context, draft: Option<Draft>) {
     let id = draft_id(ctx);
-    ctx.data_mut(|d| { if let Some(draft) = draft { d.insert_temp(id, draft); } else { d.remove::<Draft>(id); } });
+    let closed = id.with("closed-frame");
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        if let Some(draft) = draft { d.insert_temp(id, draft); }
+        else {
+            if d.get_temp::<Draft>(id).is_some() { d.insert_temp(closed,frame); }
+            d.remove::<Draft>(id);
+        }
+    });
+}
+pub(crate) fn modal_fenced(ctx:&Context)->bool {
+    let id=draft_id(ctx);
+    let closed=id.with("closed-frame");
+    let frame=ctx.cumulative_frame_nr();
+    ctx.data(|d|d.get_temp::<Draft>(id).is_some() || d.get_temp::<u64>(closed)==Some(frame))
 }
 
 /// True only while the real settings visit still owns this modal. The ROOT
@@ -190,7 +204,7 @@ pub(crate) fn retain_draft(ctx: &Context, expected: Option<EditScope>) -> bool {
 
 fn retire_draft_keys(ctx:&Context) {
     if ctx.viewport_id()!=ViewportId::ROOT { return; }
-    ctx.input_mut(|i|i.events.retain(|e| !matches!(e,Event::Key{..}|Event::Text(_)|Event::Ime(_))));
+    ctx.input_mut(|i|i.events.retain(|e| !matches!(e,Event::Key{..}|Event::Text(_)|Event::Ime(_)|Event::Paste(_)|Event::Copy|Event::Cut)));
 }
 
 /// ROOT calls this only for a fresh real A/B from its current modal-owned pad
@@ -215,7 +229,7 @@ pub(crate) fn take_draft_edge(ctx: &Context, draft: &mut Draft) -> DraftEdge {
             if *pressed && !*repeat { edges.push((*key, *modifiers)); }
             false
         }
-        Event::Text(_) | Event::Ime(_) => false,
+        Event::Text(_) | Event::Ime(_) | Event::Paste(_) | Event::Copy | Event::Cut => false,
         _ => true,
     }));
     let pad = draft.pad.take().filter(|(at,_)|*at==frame).map(|(_,e)|e);
@@ -275,6 +289,28 @@ mod tests {
             assert_eq!(take_press(ui.ctx(),&pair,true),None);
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w50_menu_modal_close_fences_the_same_root_frame() {
+        let ctx=Context::default();
+        let mut first=ctx.run_ui(egui::RawInput::default(),|ui|{
+            if ui.ctx().current_pass_index()!=0 { return; }
+            assert!(!modal_fenced(ui.ctx()));
+            let opened_draft=Draft::new(EditScope{owner:ScreenshotUiScope::synthetic(11,12,Some(13)),
+                visit:14,opened:15,viewport:ViewportId::ROOT},Which::Guide,MenuChords::default(),
+                ui.ctx().cumulative_frame_nr());
+            store_draft(ui.ctx(),Some(opened_draft));
+            assert!(modal_fenced(ui.ctx()));
+            store_draft(ui.ctx(),None);
+            assert!(modal_fenced(ui.ctx())); // same-frame Back/click cannot reach lower rail/card
+            assert!(draft(ui.ctx()).is_none());
+        });
+        first.textures_delta.clear();
+        let mut next=ctx.run_ui(egui::RawInput::default(),|ui|{
+            assert!(!modal_fenced(ui.ctx()));
+        });
+        next.textures_delta.clear();
     }
 
     #[test]
