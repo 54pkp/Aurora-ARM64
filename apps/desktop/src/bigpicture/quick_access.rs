@@ -76,19 +76,57 @@ const STOP_CONFIRM_SECS: f64 = 4.0;
 // Nothing writes preference, radio or Steam from the initial row activation.
 pub(super) mod steam_offline_switch {
     use super::*;
+    use std::sync::{Arc, Weak, atomic::AtomicBool};
+    use std::time::Instant;
+
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Surface { Account, Internet, QuickAccess }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct Scope {
+    #[derive(Clone, Debug)]
+    struct Login {
         owner: SteamId,
+        // State replaces this allocation on logout/failure/cancellation. Use
+        // only its identity, not the profile-write bit, and do not keep it alive.
+        lifetime: Weak<AtomicBool>,
+        transport: u64,
+        play_revision: u64,
+    }
+
+    impl Login {
+        fn from_state(state: &client::State) -> Option<Self> {
+            Some(Self {
+                owner: crate::offline_ui::session_owner(state)?,
+                lifetime: Arc::downgrade(&state.profile_write),
+                transport: state.launch_epoch,
+                play_revision: state.playing_revision,
+            })
+        }
+
+        fn same_login(&self, current: &Self) -> bool {
+            self.owner == current.owner && self.lifetime.ptr_eq(&current.lifetime)
+        }
+
+        fn current_for(&self, live: &Self, target: bool, actual: Option<bool>) -> bool {
+            self.same_login(live) && (self.transport == live.transport
+                // GoOnline's genuine Link::Online and new transport can drain
+                // in one frame. An identity/play revision change in that batch
+                // makes it unsafe to attribute the observation to this ticket.
+                || (!target && actual == Some(false) && live.transport > self.transport
+                    && self.play_revision == live.play_revision))
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct Scope {
+        login: Login,
         page: u64,
         visit: u64,
         surface: Surface,
     }
 
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Debug)]
     struct Review {
         scope: Scope,
         offline: bool,
@@ -96,23 +134,29 @@ pub(super) mod steam_offline_switch {
         last_seen: f64,
     }
 
-    #[derive(Clone, Copy, Debug)]
-    struct Pending {
-        owner: SteamId,
-        visit: u64,
+    #[derive(Debug)]
+    struct Request {
+        login: Login,
+        id: u64,
         offline: bool,
-        deadline: f64,
+    }
+
+    #[derive(Debug)]
+    struct Pending {
+        request: Request,
+        deadline: Instant,
     }
 
     #[derive(Default)]
     struct Transition {
         review: Option<Review>,
         pending: Option<Pending>,
-        unconfirmed: Option<(SteamId, u64, bool)>,
+        unconfirmed: Option<Request>,
+        last_request: u64,
     }
 
-    // Settings account has no egui context at row construction. This ephemeral
-    // UI-thread state is never serialized and scopes cohere on all three surfaces.
+    // Shared by these UI-thread surfaces, never serialized. A missing window
+    // removes no request; only a login boundary, genuine observation or deadline does.
     thread_local! {
         static SWITCH: std::cell::RefCell<Transition> = Default::default();
     }
@@ -126,17 +170,26 @@ pub(super) mod steam_offline_switch {
     }
 
     impl Review {
-        fn current(self, scope: Scope, actual: Option<bool>, now: f64) -> bool {
-            self.scope == scope && actual == Some(!self.offline) && now.is_finite()
-                && now >= self.opened && now - self.opened <= 12.0
+        fn current(&self, scope: &Scope, actual: Option<bool>, now: f64) -> bool {
+            self.scope.login.same_login(&scope.login) && self.scope.login.transport == scope.login.transport
+                && self.scope.page == scope.page && self.scope.visit == scope.visit
+                && self.scope.surface == scope.surface && actual == Some(!self.offline)
+                && now.is_finite() && now >= self.opened && now - self.opened <= 12.0
                 && now >= self.last_seen && now - self.last_seen <= 0.75
         }
     }
 
-    fn live_scope(bp: &BigPicture, f: &Frame<'_>, surface: Surface) -> Option<Scope> {
-        let owner = crate::offline_ui::session_owner(&f.app.state)?;
-        (!f.app.demo && !f.app.exiting && bp.active && !bp.is_lock_screen_active()).then_some(Scope {
-            owner,
+    fn live_login(f: &Frame<'_>) -> Option<Login> {
+        if f.app.demo || f.app.exiting {
+            return None;
+        }
+        Login::from_state(&f.app.state)
+    }
+
+    fn live_scope(bp: &BigPicture, login: Option<&Login>, surface: Surface) -> Option<Scope> {
+        (bp.active && !bp.is_lock_screen_active()).then_some(())?;
+        Some(Scope {
+            login: login?.clone(),
             page: bp.page_focus_epoch,
             visit: bp.entered_at.to_bits(),
             surface,
@@ -158,22 +211,22 @@ pub(super) mod steam_offline_switch {
     }
 
     impl Transition {
-        fn observe(&mut self, scope: Option<Scope>, actual: Option<bool>, now: f64) -> Option<bool> {
-            if self.unconfirmed.is_some_and(|(owner, visit, want)| {
-                !scope.is_some_and(|s| s.owner == owner && s.visit == visit) || actual == Some(want)
-            }) {
+        // actual comes only from client::Link. Review clocks are viewport-local;
+        // an in-flight request instead has a process-monotonic deadline.
+        fn observe(&mut self, live: Option<&Login>, actual: Option<bool>, now: Instant) -> Option<u64> {
+            if self.review.as_ref().is_some_and(|r| !live.is_some_and(|l| r.scope.login.same_login(l))) {
+                self.review = None;
+            }
+            if self.unconfirmed.as_ref().is_some_and(|r| !live.is_some_and(|l| r.login.same_login(l))) {
                 self.unconfirmed = None;
             }
-            if let Some(p) = self.pending {
-                if !scope.is_some_and(|s| s.owner == p.owner && s.visit == p.visit) {
-                    self.pending = None;
-                } else if actual == Some(p.offline) {
-                    self.pending = None;
-                    return Some(p.offline);
-                } else if !now.is_finite() || now >= p.deadline {
-                    self.pending = None;
-                    self.unconfirmed = Some((p.owner, p.visit, p.offline));
-                }
+            let p = self.pending.as_ref()?;
+            if !live.is_some_and(|l| p.request.login.current_for(l, p.request.offline, actual)) {
+                self.pending = None;
+            } else if now >= p.deadline {
+                self.unconfirmed = self.pending.take().map(|p| p.request);
+            } else if actual == Some(p.request.offline) {
+                return self.pending.take().map(|p| p.request.id);
             }
             None
         }
@@ -186,67 +239,76 @@ pub(super) mod steam_offline_switch {
             true
         }
 
-        fn take(&mut self, scope: Scope, actual: Option<bool>, now: f64, confirm: bool) -> Option<bool> {
-            let r = self.review?;
+        fn take(&mut self, scope: &Scope, actual: Option<bool>, now: f64, sent_at: Instant, confirm: bool) -> Option<u64> {
+            let r = self.review.as_ref()?;
             if r.scope.surface != scope.surface { return None; }
             if !confirm || !r.current(scope, actual, now) {
                 self.review = None;
                 return None;
             }
             if now <= r.opened || self.pending.is_some() { return None; }
+            let id = self.last_request.checked_add(1)?;
+            let deadline = sent_at.checked_add(REQUEST_TIMEOUT)?;
+            let request = Request { login: scope.login.clone(), id, offline: r.offline };
+            self.last_request = id;
             self.review = None;
             self.unconfirmed = None;
-            self.pending = Some(Pending {
-                owner: scope.owner, visit: scope.visit, offline: r.offline, deadline: now + 20.0,
-            });
-            Some(r.offline)
+            self.pending = Some(Pending { request, deadline });
+            Some(id)
         }
     }
 
     pub(crate) fn view(bp: &BigPicture, f: &mut Frame<'_>, surface: Surface, active: bool) -> View {
-        let scope = live_scope(bp, f, surface);
+        let login = live_login(f);
+        let scope = live_scope(bp, login.as_ref(), surface);
         let actual = known(f.app.state.link);
         let owns_input = active && scope_input(bp, surface);
         let now = f.now;
-        let (view, observed) = SWITCH.with(|slot| {
+        SWITCH.with(|slot| {
             let mut switch = slot.borrow_mut();
-            let observed = switch.observe(scope, actual, now);
-            let review = switch.review.and_then(|r| {
+            // offline_ui::on_event is the single preference writer on a real
+            // Link event, even when none of these surfaces is visible. A UI
+            // request (or a late observation from one) must not write it again.
+            let _ = switch.observe(login.as_ref(), actual, Instant::now());
+            let review = switch.review.as_mut().and_then(|r| {
                 // Passive paint of a sibling surface cannot discard a visible review.
                 if r.scope.surface != surface { return None; }
-                if owns_input && scope.is_some_and(|s| r.current(s, actual, now)) {
-                    switch.review = Some(Review { last_seen: now, ..r });
+                if owns_input && scope.as_ref().is_some_and(|s| r.current(s, actual, now)) {
+                    r.last_seen = now;
                     Some(r.offline)
                 } else {
-                    switch.review = None;
                     None
                 }
             });
+            if review.is_none() && switch.review.as_ref().is_some_and(|r| r.scope.surface == surface) {
+                switch.review = None;
+            }
             let note = if scope.is_none() {
                 t!("Unavailable")
-            } else if switch.pending.is_some() || matches!(f.app.state.link, client::Link::Reconnecting { .. }) {
+            } else if switch.pending.is_some() {
                 t!("Reconnecting…")
             } else if switch.unconfirmed.is_some() {
                 t!("Unknown")
-            } else if actual.is_none() {
-                t!("Unavailable")
+            } else if matches!(f.app.state.link, client::Link::Reconnecting { .. }) {
+                t!("Reconnecting…")
             } else {
                 ""
             };
-            (View {offline: actual.filter(|_| scope.is_some()), available: owns_input && scope.is_some()
-                && actual.is_some() && switch.pending.is_none(), review, note}, observed)
-        });
-        if let Some(offline) = observed && !f.app.login.offline_once.protected() {
-            f.app.prefs.wants_offline = offline;
-        }
-        view
+            View {
+                offline: actual.filter(|_| scope.is_some()),
+                available: owns_input && scope.is_some() && actual.is_some() && switch.pending.is_none(),
+                review,
+                note,
+            }
+        })
     }
 
     pub(crate) fn begin(
         bp: &BigPicture, f: &Frame<'_>, ctx: &egui::Context, surface: Surface, painted: Option<bool>,
     ) -> bool {
         if !super::super::handoff::focused(ctx) || !scope_input(bp, surface) { return false; }
-        let Some(scope) = live_scope(bp, f, surface) else { return false; };
+        let login = live_login(f);
+        let Some(scope) = live_scope(bp, login.as_ref(), surface) else { return false; };
         let actual = known(f.app.state.link);
         if painted != actual { return false; }
         let armed = SWITCH.with(|slot| slot.borrow_mut().arm(scope, actual, f.now));
@@ -259,17 +321,22 @@ pub(super) mod steam_offline_switch {
     ) -> bool {
         let safe = super::super::handoff::focused(ctx) && scope_input(bp, surface)
             && !ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let scope = live_scope(bp, f, surface);
+        let login = live_login(f);
+        let scope = live_scope(bp, login.as_ref(), surface);
         let decision = SWITCH.with(|slot| {
             let mut switch = slot.borrow_mut();
-            match scope {
-                Some(scope) => switch.take(scope, known(f.app.state.link), f.now, confirm && safe),
-                None => { switch.review = None; None }
-            }
+            let Some(scope) = scope.as_ref() else {
+                switch.review = None;
+                return None;
+            };
+            let id = switch.take(scope, known(f.app.state.link), f.now, Instant::now(), confirm && safe)?;
+            let ticket = &switch.pending.as_ref()?.request;
+            (ticket.id == id).then_some(ticket.offline)
         });
         ctx.request_repaint();
         if let Some(offline) = decision {
             f.app.client.send(if offline { Command::GoOffline } else { Command::GoOnline });
+            ctx.request_repaint_after(REQUEST_TIMEOUT);
             true
         } else {
             false
@@ -279,7 +346,7 @@ pub(super) mod steam_offline_switch {
     pub(crate) fn cancel_surface(surface: Surface) -> bool {
         SWITCH.with(|slot| {
             let mut switch = slot.borrow_mut();
-            if switch.review.is_some_and(|r| r.scope.surface == surface) {
+            if switch.review.as_ref().is_some_and(|r| r.scope.surface == surface) {
                 switch.review = None;
                 true
             } else {
@@ -292,9 +359,9 @@ pub(super) mod steam_offline_switch {
     /// body/rail fallback, never when a higher-priority modal owns the input.
     pub(crate) fn cancel_settings_review(bp: &mut BigPicture) -> bool {
         let source = SWITCH.with(|slot| {
-            let r = slot.borrow().review?;
-            (r.scope.page == bp.page_focus_epoch && r.scope.visit == bp.entered_at.to_bits())
-                .then_some(r.scope.surface)
+            let r = slot.borrow().review.as_ref()?.scope.clone();
+            (r.page == bp.page_focus_epoch && r.visit == bp.entered_at.to_bits())
+                .then_some(r.surface)
         });
         let (surface, page, key) = match source {
             Some(Surface::Account) => (Surface::Account, settings::ACCOUNT, "acct-offline"),
@@ -314,57 +381,171 @@ pub(super) mod steam_offline_switch {
     }
 
     #[cfg(test)]
-    #[test]
-    fn w11_settings_back_cancels_exact_offline_review_before_root_navigation() {
-        for (surface, page, origin, confirm) in [
-            (Surface::Account, settings::ACCOUNT, "acct-offline", "acct-offline-confirm"),
-            (Surface::Internet, settings::INTERNET, "net-offline-mode", "net-offline-confirm"),
-        ] {
-            let mut bp = BigPicture { active: true, ..Default::default() };
-            bp.open(Page::Settings, 1.0);
-            let scope = Scope { owner: 7, page: bp.page_focus_epoch, visit: bp.entered_at.to_bits(), surface };
-            SWITCH.with(|slot| {
-                *slot.borrow_mut() = Transition { review: Some(Review { scope, offline: true, opened: 1.0, last_seen: 1.0 }), ..Default::default() };
-            });
-            bp.focus.current = Some(Id::unique(("bp-set-row", page, confirm)));
-            assert!(settings::consume_active_settings_back(&mut bp));
-            assert_eq!(bp.page(), Page::Settings);
-            assert_eq!(bp.focus.current, Some(Id::unique(("bp-set-row", page, origin))));
-            SWITCH.with(|slot| {
-                let mut tx = slot.borrow_mut();
-                assert!(tx.review.is_none());
-                assert_eq!(tx.take(scope, Some(false), 2.0, true), None);
-                *tx = Transition::default();
-            });
+    mod tests {
+        use super::*;
+        use client::{Event, Link};
+
+        fn state(owner: SteamId, link: Link, epoch: u64) -> client::State {
+            let mut state = client::State::default();
+            state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+            state.apply(&Event::LaunchEpoch { owner, epoch });
+            state.apply(&Event::Link(link));
+            state
+        }
+
+        fn scope(state: &client::State, surface: Surface, page: u64, visit: u64) -> Scope {
+            Scope { login: Login::from_state(state).unwrap(), page, visit, surface }
+        }
+
+        fn issue(tx: &mut Transition, scope: &Scope, link: Link, now: Instant) -> u64 {
+            assert!(tx.arm(scope.clone(), known(link), 1.0));
+            tx.take(scope, known(link), 1.1, now, true).unwrap()
+        }
+
+        #[test]
+        fn w11_settings_back_cancels_exact_offline_review_before_root_navigation() {
+            for (surface, page, origin, confirm) in [
+                (Surface::Account, settings::ACCOUNT, "acct-offline", "acct-offline-confirm"),
+                (Surface::Internet, settings::INTERNET, "net-offline-mode", "net-offline-confirm"),
+            ] {
+                let mut bp = BigPicture { active: true, ..Default::default() };
+                bp.open(Page::Settings, 1.0);
+                let s = scope(&state(7, Link::Online, 1), surface, bp.page_focus_epoch, bp.entered_at.to_bits());
+                SWITCH.with(|slot| {
+                    *slot.borrow_mut() = Transition { review: Some(Review {
+                        scope: s.clone(), offline: true, opened: 1.0, last_seen: 1.0
+                    }), ..Default::default() };
+                });
+                bp.focus.current = Some(Id::unique(("bp-set-row", page, confirm)));
+                assert!(settings::consume_active_settings_back(&mut bp));
+                assert_eq!(bp.page(), Page::Settings);
+                assert_eq!(bp.focus.current, Some(Id::unique(("bp-set-row", page, origin))));
+                SWITCH.with(|slot| {
+                    let mut tx = slot.borrow_mut();
+                    assert!(tx.review.is_none());
+                    assert_eq!(tx.take(&s, Some(false), 1.1, Instant::now(), true), None);
+                    *tx = Transition::default();
+                });
+            }
+        }
+
+        #[test]
+        fn w11_offline_switch_admits_only_later_explicit_confirm_and_observed_link() {
+            let s = scope(&state(7, Link::Online, 1), Surface::Account, 2, 1);
+            let mut tx = Transition::default();
+            let now = Instant::now();
+            assert!(tx.arm(s.clone(), Some(false), 10.0));
+            assert_eq!(tx.take(&s, Some(false), 10.0, now, true), None);
+            assert_eq!(tx.take(&s, Some(false), 10.1, now, false), None);
+            assert_eq!(tx.take(&s, Some(false), 10.2, now, true), None);
+            assert!(tx.arm(s.clone(), Some(false), 11.0));
+            let other = Scope { surface: Surface::Internet, ..s.clone() };
+            assert_eq!(tx.take(&other, Some(false), 11.1, now, true), None);
+            let other = Scope { page: 3, ..s.clone() };
+            assert_eq!(tx.take(&other, Some(false), 11.2, now, true), None);
+            assert!(tx.arm(s.clone(), Some(false), 12.0));
+            let other = Scope { visit: 2, ..s.clone() };
+            assert_eq!(tx.take(&other, Some(false), 12.1, now, true), None);
+            assert!(tx.arm(s.clone(), Some(false), 13.0));
+            let id = tx.take(&s, Some(false), 13.1, now, true).unwrap();
+            assert_eq!(tx.take(&s, Some(false), 13.2, now, true), None);
+            assert!(!tx.arm(s.clone(), Some(false), 13.3));
+            assert_eq!(tx.observe(Some(&s.login), Some(false), now), None);
+            assert_eq!(tx.observe(Some(&s.login), known(Link::Reconnecting { attempt: 1, retry_in: 3 }), now), None);
+            assert_eq!(tx.observe(Some(&s.login), Some(true), now), Some(id));
+            assert_eq!(tx.observe(Some(&s.login), Some(true), now), None);
+        }
+
+        #[test]
+        fn w20_offline_switch_survives_all_surfaces_and_both_directions() {
+            let mut state = state(7, Link::Online, 10);
+            let mut tx = Transition::default();
+            let start = Instant::now();
+            let account = scope(&state, Surface::Account, 1, 10);
+            let offline = issue(&mut tx, &account, Link::Online, start);
+            // No UI draws while hidden. The subsequent surfaces have unrelated
+            // page/visit values (and may have reset their Local frame clocks).
+            let internet = scope(&state, Surface::Internet, 2, 20);
+            assert_eq!(tx.observe(Some(&internet.login), known(state.link), start + Duration::from_secs(5)), None);
+            assert!(!tx.arm(internet, Some(false), 0.1));
+            state.apply(&Event::Link(Link::Offline));
+            let qam = scope(&state, Surface::QuickAccess, 3, 30);
+            assert_eq!(tx.observe(Some(&qam.login), known(state.link), start + Duration::from_secs(9)), Some(offline));
+            let online_at = start + Duration::from_secs(10);
+            let online = issue(&mut tx, &qam, Link::Offline, online_at);
+            assert_ne!(offline, online);
+            state.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 2 }));
+            assert_eq!(tx.observe(Some(&qam.login), known(state.link), online_at), None);
+            state.apply(&Event::Link(Link::Online));
+            state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+            state.apply(&Event::LaunchEpoch { owner: 7, epoch: 11 });
+            let reopened = scope(&state, Surface::Account, 4, 40);
+            assert_eq!(tx.observe(Some(&reopened.login), known(state.link), online_at + Duration::from_secs(19)), Some(online));
+            assert_eq!(tx.observe(Some(&reopened.login), known(state.link), online_at + Duration::from_secs(19)), None);
+        }
+
+        #[test]
+        fn w20_offline_switch_deadline_wins_even_when_target_first_appears_on_reopen() {
+            for (source, target) in [(Link::Online, Link::Offline), (Link::Offline, Link::Online)] {
+                let mut state = state(7, source, 20);
+                let mut tx = Transition::default();
+                let start = Instant::now();
+                let s = scope(&state, Surface::Account, 1, 1);
+                let id = issue(&mut tx, &s, source, start);
+                state.apply(&Event::Link(target));
+                if target == Link::Online {
+                    state.apply(&Event::LaunchEpoch { owner: 7, epoch: 21 });
+                }
+                let reopened = scope(&state, Surface::QuickAccess, 5, 5);
+                assert_eq!(tx.observe(Some(&reopened.login), known(state.link), start + REQUEST_TIMEOUT), None);
+                assert!(tx.pending.is_none());
+                assert_eq!(tx.unconfirmed.as_ref().map(|r| (r.id, r.offline)), Some((id, target == Link::Offline)));
+                assert_eq!(tx.observe(Some(&reopened.login), known(state.link), start + REQUEST_TIMEOUT + Duration::from_secs(1)), None);
+                assert_eq!(tx.unconfirmed.as_ref().map(|r| r.id), Some(id));
+            }
+        }
+
+        #[test]
+        fn w20_offline_switch_retires_old_request_on_owner_or_login_change() {
+            for next_owner in [7, 8] {
+                let mut state = state(7, Link::Offline, 30);
+                let mut tx = Transition::default();
+                let s = scope(&state, Surface::Account, 1, 1);
+                let start = Instant::now();
+                let old = issue(&mut tx, &s, Link::Offline, start);
+                // Logout and new login are both drained before the UI paints.
+                state.apply(&Event::LoggedOut { reason: "fixture".into() });
+                state.apply(&Event::LoggedIn { steam_id: next_owner, account: "fixture".into() });
+                state.apply(&Event::Link(Link::Online));
+                state.apply(&Event::LaunchEpoch { owner: next_owner, epoch: 31 });
+                let live = scope(&state, Surface::Internet, 2, 2);
+                assert_eq!(tx.observe(Some(&live.login), known(state.link), start + Duration::from_secs(1)), None);
+                assert!(tx.pending.is_none() && tx.unconfirmed.is_none());
+                let fresh = issue(&mut tx, &live, Link::Online, start + Duration::from_secs(2));
+                assert_ne!(old, fresh);
+                assert_eq!(tx.observe(Some(&live.login), Some(false), start + Duration::from_secs(3)), None);
+            }
+        }
+
+        #[test]
+        fn w20_offline_switch_does_not_claim_after_a_b_a_owner_replacement() {
+            let mut state = state(7, Link::Offline, 30);
+            let mut tx = Transition::default();
+            let s = scope(&state, Surface::Account, 1, 1);
+            let start = Instant::now();
+            issue(&mut tx, &s, Link::Offline, start);
+            state.apply(&Event::LoggedIn { steam_id: 8, account: "fixture-b".into() });
+            state.apply(&Event::LaunchEpoch { owner: 8, epoch: 31 });
+            state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture-a".into() });
+            state.apply(&Event::LaunchEpoch { owner: 7, epoch: 32 });
+            state.apply(&Event::Link(Link::Online));
+            let live = scope(&state, Surface::Internet, 2, 2);
+            assert_eq!(tx.observe(Some(&live.login), known(state.link), start + Duration::from_secs(1)), None);
+            assert!(tx.pending.is_none() && tx.unconfirmed.is_none());
         }
     }
-
-    #[cfg(test)]
-    #[test]
-    fn w11_offline_switch_admits_only_later_explicit_confirm_and_observed_link() {
-        use client::Link::{Offline, Online, Reconnecting};
-        let mut tx = Transition::default();
-        let scope = Scope { owner: 7, page: 2, visit: 1, surface: Surface::Account };
-        assert!(tx.arm(scope, known(Online), 10.0));
-        assert_eq!(tx.take(scope, known(Online), 10.0, true), None);
-        assert_eq!(tx.take(scope, known(Online), 10.1, false), None);
-        assert_eq!(tx.take(scope, known(Online), 10.2, true), None);
-        assert!(tx.arm(scope, known(Online), 11.0));
-        assert_eq!(tx.take(Scope { page: 3, ..scope }, known(Online), 11.1, true), None);
-        assert!(tx.arm(scope, known(Online), 12.0));
-        assert_eq!(tx.take(scope, known(Online), 12.1, true), Some(true));
-        assert!(!tx.arm(scope, known(Online), 12.2));
-        assert_eq!(tx.observe(Some(scope), known(Online), 12.2), None);
-        assert_eq!(tx.observe(Some(scope), known(Reconnecting { attempt: 1, retry_in: 3 }), 12.3), None);
-        assert_eq!(tx.observe(Some(scope), known(Offline), 12.4), Some(true));
-        assert!(tx.arm(scope, known(Offline), 13.0));
-        assert_eq!(tx.take(scope, known(Offline), 13.1, true), Some(false));
-        assert_eq!(tx.observe(Some(scope), known(Offline), 33.2), None);
-        assert_eq!(tx.unconfirmed, Some((7, 1, false)));
-        assert_eq!(tx.observe(Some(Scope { owner: 9, ..scope }), known(Online), 34.0), None);
-        assert!(tx.unconfirmed.is_none());
-    }
 }
+
 const SECTIONS: &[Section] = &[
     Section::System,
     Section::Performance,
@@ -800,16 +981,29 @@ fn toggle_night_mode(cfg: &mut NightModeConfig) {
 
 pub(super) use crate::bigpicture::steam_skin_switch::is_steam_skin_ctx as is_steam_skin;
 
-pub(super) fn play_sound(bp: &BigPicture, f: &Frame<'_>, cue: Cue) {
-    nav_sound::play_with_policy(
-        cue,
-        nav_sound::PlaybackPolicy {
-            ui_nav_sounds: f.app.prefs.ui_nav_sounds,
-            do_not_disturb: f.app.prefs.do_not_disturb,
-            system_muted: bp.sys_status.volume_muted,
-            volume_percent: bp.sys_status.volume_percent,
-        },
-    );
+fn play_qam_input_cue(ctx: &egui::Context, cue: Cue, latest: nav_sound::PlaybackPolicy) -> bool {
+    // Only the current context's frame/viewport/pass stamp grants playback.
+    // The latest preferences and sink state can veto, never grant.
+    !ctx.will_discard() && nav_sound::play_input_cue(ctx, cue, latest.allows_playback())
+}
+
+pub(super) fn play_sound(ctx: &egui::Context, bp: &BigPicture, f: &Frame<'_>, cue: Cue) {
+    if bp.chat_input_blocked || !super::handoff::focused(ctx) {
+        return;
+    }
+    let mut latest = bp.nav_sound_policy(f.app);
+    // A controller may update the shared authority before prefs catch up.
+    // Release the guard before routing; poison is not an audible grant.
+    let flags = f.app.shared_flags();
+    latest.do_not_disturb |= flags.lock().map_or(true, |flags| flags.do_not_disturb);
+    play_qam_input_cue(ctx, cue, latest);
+}
+
+fn finish_qam_popup_change(ctx: &egui::Context, bp: &BigPicture, f: &mut Frame<'_>) {
+    // All notification preference writers release the shared guard first.
+    f.app.refresh_popups();
+    play_sound(ctx, bp, f, Cue::Confirm);
+    ctx.request_repaint();
 }
 
 fn hdr_env_active() -> bool {
@@ -2857,6 +3051,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let Some(mut drawer) = bp.quick_access.take() else {
         return;
     };
+    // Focus::item otherwise emits a pointer-click cue before QAM applies DND.
+    // Drawer actions own their cues and must use the current input stamp.
+    let _owned_cue = nav_sound::mute_generic_focus_cues(ui.ctx());
     let now = f.now;
     let steam_skin = is_steam_skin(ui.ctx());
     drawer.steam_mode = steam_skin;
@@ -2868,7 +3065,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.help_active = false;
     }
     if let Some(cue) = drawer.pending_sound.take() {
-        play_sound(bp, f, cue);
+        play_sound(ui.ctx(), bp, f, cue);
     }
     if let Some(cfg) = ui.ctx().data(|d| d.get_temp::<NightModeConfig>(Id::unique("aurora_night_mode_config"))) {
         drawer.night_mode = cfg;
@@ -3027,7 +3224,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let preset_owns_frame = drawer.preset_owns_input();
     if outside && !preset_owns_frame && drawer.dismiss_outside(now, focused, editing) {
         if let Some(cue) = drawer.pending_sound.take() {
-            play_sound(bp, f, cue);
+            play_sound(ui.ctx(), bp, f, cue);
         }
         ui.ctx().request_repaint();
     }
@@ -3390,7 +3587,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             // This page is local. Its existing external Steam Support action
             // has a separate consent surface; Help never opens a browser.
             help_nav = None;
-            play_sound(bp, f, Cue::Confirm);
+            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             bp.open(Page::Support(owner, None), f.now);
             true
         } else {
@@ -3539,7 +3736,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                 let browse_id = qa_id("browse-soundtracks");
                 let open = help_action(&mut rows, browse_id, browse, true, gap12).0;
                 if open {
-                    play_sound(bp, f, Cue::Confirm);
+                    play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
                     bp.switch_tab(Tab::Library, f.now, true);
                     bp.steam_library_tab = super::steam_ui::library::LibraryTab::Soundtracks;
                     bp.steam_library_collection = None;
@@ -3696,7 +3893,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if initial_assigned {
         ui.ctx().request_repaint();
     } else if prev_focus.is_some() && section.focus.current != prev_focus && input.dir.is_some() {
-        play_sound(bp, f, Cue::FocusMove);
+        play_sound(body_ui.ctx(), bp, f, Cue::FocusMove);
     }
     if !steam_skin
         && let Some((rect, Place::Page)) = section.focus.focused()
@@ -3750,7 +3947,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             enter_help_view(section, scoped_help_report_focus(&drawer.report));
         }
         if steam_skin { drawer.body_input_gate.selected(SteamRailTab::Help); }
-        play_sound(bp, f, if nav == HelpNav::Back { Cue::Back } else { Cue::Confirm });
+        play_sound(ui.ctx(), bp, f, if nav == HelpNav::Back { Cue::Back } else { Cue::Confirm });
         ui.ctx().request_repaint();
     }
     if !bp.active {
@@ -3782,20 +3979,20 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if close {
         drawer.close(now);
         if let Some(cue) = drawer.pending_sound.take() {
-            play_sound(bp, f, cue);
+            play_sound(ui.ctx(), bp, f, cue);
         }
         ui.ctx().request_repaint();
     } else if let Some(action) = steam_tab_clicked {
         let changed = drawer.apply_steam_rail_selection(action);
         if let Some(cue) = drawer.pending_sound.take() {
-            play_sound(bp, f, cue);
+            play_sound(ui.ctx(), bp, f, cue);
         }
         if changed { ui.ctx().request_repaint(); }
     } else if let Some(tab) = tab_clicked {
         let changed = drawer.help_active || drawer.section != tab || drawer.sections[tab.index()].focus.current != Some(qa_tab_id(tab));
         drawer.select(tab);
         if let Some(cue) = drawer.pending_sound.take() {
-            play_sound(bp, f, cue);
+            play_sound(ui.ctx(), bp, f, cue);
         }
         let focus = &mut drawer.sections[tab.index()].focus;
         let pointer_changed = focus.by_pointer;
@@ -6105,14 +6302,14 @@ fn legacy_device_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &Frame<
     if sys.can_set_volume || sys.volume_percent.is_some() {
         let icon = if sys.volume_muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH };
         if let Some(pct) = level(rows, step, "volume", icon, t!("Volume"), sys.volume_percent, 0, sys.can_set_volume) {
-            play_sound(bp, f, Cue::FocusMove);
+            play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
             bp.system.set_volume(pct, Some(rows.ui.ctx().clone()));
             rows.ui.ctx().request_repaint();
         }
         let (icon, label) =
             if sys.volume_muted { (icons::SPEAKER_X, t!("Unmute")) } else { (icons::SPEAKER_HIGH, t!("Mute")) };
         if sys.can_set_volume && rows.button(qa_id("mute"), icon, label, "", false) {
-            play_sound(bp, f, Cue::Confirm);
+            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             bp.system.toggle_mute(Some(rows.ui.ctx().clone()));
             rows.ui.ctx().request_repaint();
         }
@@ -6121,7 +6318,7 @@ fn legacy_device_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &Frame<
         && let Some(pct) =
             level(rows, step, "brightness", icons::SPARKLE, t!("Brightness"), Some(brightness), 5, sys.can_set_brightness)
     {
-        play_sound(bp, f, Cue::FocusMove);
+        play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
         bp.system.set_brightness(pct, Some(rows.ui.ctx().clone()));
         rows.ui.ctx().request_repaint();
     }
@@ -6505,7 +6702,7 @@ fn steam_quick_settings_rows(
                 let current = brightness_pct;
                 let pointer_active = ctx.input(|i| i.pointer.primary_clicked() || i.pointer.primary_down());
                 if let Some(target) = key.level_target(current, pct, pointer_active).filter(|target| Some(*target) != current) {
-                    play_sound(bp, f, Cue::FocusMove);
+                    play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                     bp.system.set_light(&key, target.clamp(5, 100), &ctx);
                     ctx.request_repaint();
                 }
@@ -6514,7 +6711,7 @@ fn steam_quick_settings_rows(
             if can_set_brightness && accepts_quick_writes
                 && bp.sys_status.brightness_percent.is_some_and(|current| current != pct)
             {
-                play_sound(bp, f, Cue::FocusMove);
+                play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 bp.system.set_brightness(pct.clamp(5, 100), Some(ctx.clone()));
                 ctx.request_repaint();
             }
@@ -6526,13 +6723,13 @@ fn steam_quick_settings_rows(
                     bp.sys_status.controls.qam_audio_endpoint() == Some(&out.target)
                 }).cloned()
             {
-                play_sound(bp, f, Cue::FocusMove);
+                play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 bp.system.set_levels(&output, Some(pct.min(100)), false, &ctx);
                 ctx.request_repaint();
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if can_set_volume && accepts_quick_writes {
-                play_sound(bp, f, Cue::FocusMove);
+                play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 bp.system.set_volume(pct.min(100), Some(ctx.clone()));
                 ctx.request_repaint();
             }
@@ -6550,7 +6747,7 @@ fn steam_quick_settings_rows(
                 if let Some(request_id) = result.accepted_request_id() {
                     *mic_gain_request = Some(request_id);
                     *action_admitted = true;
-                    play_sound(bp, f, Cue::FocusMove);
+                    play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 } else {
                     rows.note(if result.is_busy() { t!("Audio change pending.") }
                         else { t!("Audio source changed.") });
@@ -6560,7 +6757,7 @@ fn steam_quick_settings_rows(
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if can_set_mic && accepts_quick_writes {
                 *action_admitted = true;
-                play_sound(bp, f, Cue::FocusMove);
+                play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 bp.system.set_mic_volume(clamped, Some(ctx.clone()));
                 ctx.request_repaint();
             }
@@ -6571,7 +6768,7 @@ fn steam_quick_settings_rows(
                 let controls = &bp.sys_status.controls;
                 if !steam_radio_toggle_allowed(desired, controls.radios.ssh_active) {
                     // Preserve strict SSH radio safety silently without cluttering the Steam QAM body.
-                    play_sound(bp, f, Cue::Back);
+                    play_sound(rows.ui.ctx(), bp, f, Cue::Back);
                     ctx.request_repaint();
                 } else if !f.app.demo
                     && !controls.unavailable
@@ -6582,7 +6779,7 @@ fn steam_quick_settings_rows(
                     && availability.airplane_disabled.is_none()
                     && bp.sys_status.airplane_mode_is_on() == Some(!desired)
                 {
-                    play_sound(bp, f, Cue::Confirm);
+                    play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
                     bp.system.set_airplane_mode(desired, &ctx);
                     ctx.request_repaint();
                 }
@@ -6605,7 +6802,7 @@ fn steam_quick_settings_rows(
                     && controls.wifi_toggle_target() == Some(desired)
                 {
                     bp.system.set_wifi(desired, &ctx);
-                    play_sound(bp, f, Cue::Confirm);
+                    play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
                     ctx.request_repaint();
                 }
             }
@@ -6620,7 +6817,7 @@ fn steam_quick_settings_rows(
                     && availability.bluetooth_disabled.is_none()
                     && bp.sys_status.bluetooth_toggle_target() == Some(desired)
                 {
-                    play_sound(bp, f, Cue::Confirm);
+                    play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
                     bp.system.set_bluetooth(desired, &ctx);
                     ctx.request_repaint();
                 }
@@ -6639,7 +6836,7 @@ fn steam_quick_settings_rows(
                 .map(|e| e.settings)
                 .unwrap_or_else(|| bp.settings.color_settings());
             settings::report_display_color_save(settings::persist_display_color_parts(color_settings, cfg), f.actions);
-            play_sound(bp, f, Cue::Confirm);
+            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             ctx.request_repaint();
         }
         QuickSettingsSectionIntent::ToggleAutoScaleUi => {
@@ -6653,9 +6850,9 @@ fn steam_quick_settings_rows(
                 // A rejected write is never retried or published optimistically.
                 if apply_view_scale_preference(bp, f, &ctx, expected, next) {
                     ctx.data_mut(|d| d.remove::<(u64, u64)>(unavailable_scale));
-                    play_sound(bp, f, Cue::Confirm);
+                    play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
                 } else {
-                    play_sound(bp, f, Cue::Back);
+                    play_sound(rows.ui.ctx(), bp, f, Cue::Back);
                     match super::system::display_ergonomics::read_qam_view_scale_after_conflict(
                         f.app.prefs.bigpicture_scale,
                     ) {
@@ -6742,7 +6939,7 @@ fn draw_offline_switch(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut F
         let confirmed = offline_switch_button(rows, confirm_id, icons::CHECK, t!("Confirm"), "", active && action_free);
         if cancelled || confirmed {
             if transition::finish(bp, f, &ctx, Surface::QuickAccess, confirmed && !cancelled) {
-                play_sound(bp, f, Cue::Confirm);
+                play_sound(&ctx, bp, f, Cue::Confirm);
             }
             rows.focus.current = Some(id);
         }
@@ -6879,7 +7076,7 @@ impl SteamQamRecording {
                         target.map(|scope| SteamQamRecordingReview { scope, page_epoch, frame, deadline: now + 10.0 })
                     } else { None };
                     self.notice = None;
-                    play_sound(bp, f, Cue::Confirm);
+                    play_sound(&ctx, bp, f, Cue::Confirm);
                 }
                 Err(reason) => self.notice = target.map(|scope| (scope, reason)),
             }
@@ -6986,7 +7183,7 @@ fn recording_rows(
     };
     if let Some(intent) = intent {
         let result = request_recording_control(f.app, surface, intent);
-        play_sound(bp, f, if result.is_ok() { Cue::Confirm } else { Cue::Back });
+        play_sound(rows.ui.ctx(), bp, f, if result.is_ok() { Cue::Confirm } else { Cue::Back });
         *recording_notice = result.err().map(|reason| i18n::tr(reason).to_owned());
         rows.ui.ctx().request_repaint();
     }
@@ -6995,7 +7192,7 @@ fn recording_rows(
     }
     if qa_button(rows, qa_id("recording-settings"), icons::GEAR, t!("Game Recording settings"), "", false) {
         f.app.recording_ui.cancel_unconfirmed();
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         bp.open_settings_from_qam(super::settings::GAME_RECORDING, Section::System, f.now);
         return true;
     }
@@ -7017,12 +7214,10 @@ fn system_rows(
     legacy_device_rows(rows, bp, f, step);
     let shared = f.app.shared_flags();
     if render_do_not_disturb(rows, palette, &shared) {
-        play_sound(bp, f, Cue::Confirm);
-        f.app.refresh_popups();
-        rows.ui.ctx().request_repaint();
+        finish_qam_popup_change(rows.ui.ctx(), bp, f);
     }
     if let Some(destination) = quick_settings_navigation(rows, QuickSettingsNavigation::OpenControllerSettings) {
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         rows.ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("bp_qam_reorder_focus"), true));
         bp.open_settings_from_qam(destination, Section::System, f.now);
         return true;
@@ -7058,7 +7253,7 @@ fn system_rows(
             .map(|e| e.settings)
             .unwrap_or_else(|| bp.settings.color_settings());
         settings::report_display_color_save(settings::persist_display_color_parts(color_settings, cfg), f.actions);
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         rows.ui.ctx().request_repaint();
     }
     if toggle_row(
@@ -7080,7 +7275,7 @@ fn system_rows(
             .map(|e| e.settings)
             .unwrap_or_else(|| bp.settings.color_settings());
         settings::report_display_color_save(settings::persist_display_color_parts(color_settings, cfg), f.actions);
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         rows.ui.ctx().request_repaint();
     }
     if nm_eval.is_hdr_bypassed() {
@@ -7100,12 +7295,12 @@ fn system_rows(
     if !bp.in_game()
         && toggle_row(rows, steam_skin, palette, qa_id("fullscreen"), icons::MONITOR, t!("Fullscreen"), !bp.is_windowed())
     {
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         bp.toggle_fullscreen(rows.ui.ctx());
     }
     let (icon, label) = if bp.in_game() { (icons::PLAY, t!("Return to game")) } else { (icons::DESKTOP, t!("Exit Big Picture")) };
     if qa_button(rows, qa_id("leave"), icon, label, "", false) {
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         bp.leave(rows.ui.ctx());
         return true;
     }
@@ -7116,7 +7311,7 @@ fn system_rows(
     if delta != 0 {
         let next = stepped(&STATUSES, status, delta);
         if next != status {
-            play_sound(bp, f, Cue::Confirm);
+            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             f.app.client.send(Command::SetPersonaState(next));
         }
     }
@@ -7124,12 +7319,12 @@ fn system_rows(
     if f.app.state.steam_id != 0
         && qa_button(rows, qa_id("profile"), icons::USER_CIRCLE, t!("Profile"), icons::CARET_RIGHT, false)
     {
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         bp.open(Page::Profile(f.app.state.steam_id), f.now);
         return true;
     }
     if let Some(destination) = quick_settings_navigation(rows, QuickSettingsNavigation::OpenGeneralSettings) {
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         bp.open_settings_at(destination, f.now);
         return true;
     }
@@ -7399,7 +7594,7 @@ fn performance_rows(
         flags.overlay_enabled,
     ) {
         shared.lock().unwrap_or_else(|e| e.into_inner()).overlay_enabled = !flags.overlay_enabled;
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         rows.ui.ctx().request_repaint();
     }
     rows.note(t!("Open in supported games with Shift+Tab or Guide. Applies on the next game launch."));
@@ -7409,7 +7604,7 @@ fn performance_rows(
         let next = stepped(&FpsCorner::ALL, flags.fps_counter, delta);
         if next != flags.fps_counter {
             shared.lock().unwrap_or_else(|e| e.into_inner()).fps_counter = next;
-            play_sound(bp, f, Cue::Confirm);
+            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             rows.ui.ctx().request_repaint();
         }
     }
@@ -7425,7 +7620,7 @@ fn performance_rows(
         )
     {
         shared.lock().unwrap_or_else(|e| e.into_inner()).fps_high_contrast = !flags.fps_high_contrast;
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         rows.ui.ctx().request_repaint();
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7451,7 +7646,7 @@ fn performance_rows(
         if let Some(label) = label
             && qa_button(rows, qa_id("preview"), icons::EYE, label, "", false)
         {
-            play_sound(bp, f, Cue::Confirm);
+            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             if route == OverlayMenu::Window {
                 f.app.overlay.toggle_window(rows.ui.ctx(), flags.overlay_enabled);
                 return true;
@@ -7462,7 +7657,7 @@ fn performance_rows(
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     if qa_button(rows, qa_id("preview"), icons::EYE, t!("Preview overlay"), "", false) {
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         f.actions.push(Action::ToggleOverlay);
         return true;
     }
@@ -7491,7 +7686,7 @@ fn performance_rows(
                 .data(|d| d.get_temp::<NightModeConfig>(Id::unique("aurora_night_mode_config")))
                 .unwrap_or_else(|| bp.settings.night_mode_config());
             settings::report_display_color_save(settings::persist_display_color_parts(eng.settings, nm), f.actions);
-            play_sound(bp, f, Cue::Confirm);
+            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             rows.ui.ctx().request_repaint();
         }
     }
@@ -7523,7 +7718,7 @@ fn performance_rows(
             .data(|d| d.get_temp::<NightModeConfig>(Id::unique("aurora_night_mode_config")))
             .unwrap_or_else(|| bp.settings.night_mode_config());
         settings::report_display_color_save(settings::persist_display_color_parts(eng.settings, nm), f.actions);
-        play_sound(bp, f, Cue::FocusMove);
+        play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
         rows.ui.ctx().request_repaint();
     }
     // 14 notches aligned with Settings: 2700K .. 9300K.
@@ -7556,7 +7751,7 @@ fn performance_rows(
             .data(|d| d.get_temp::<NightModeConfig>(Id::unique("aurora_night_mode_config")))
             .unwrap_or_else(|| bp.settings.night_mode_config());
         settings::report_display_color_save(settings::persist_display_color_parts(eng.settings, nm), f.actions);
-        play_sound(bp, f, Cue::FocusMove);
+        play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
         rows.ui.ctx().request_repaint();
     }
     if let Some(notice) = hdr_notice {
@@ -7577,7 +7772,7 @@ fn performance_rows(
         ) {
             client::shaders::set_precompile(!precompile);
             let _ = f.app._rt.spawn_blocking(client::apply_steam_prefs);
-            play_sound(bp, f, Cue::Confirm);
+            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             rows.ui.ctx().request_repaint();
         }
     }
@@ -7587,7 +7782,7 @@ fn performance_rows(
         ("overlay-settings", t!("In-game overlay"), icons::MONITOR, settings::OVERLAY),
     ] {
         if qa_button(rows, qa_id(key), icon, label, icons::CARET_RIGHT, false) {
-            play_sound(bp, f, Cue::Confirm);
+            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             bp.open_settings_at(section, f.now);
             return true;
         }
@@ -7810,13 +8005,13 @@ fn steam_notification_rows(
             // Disclosure only: this is drawer-local and never stores a
             // preference, marks a notification or dispatches a client command.
             *preferences_open = !*preferences_open;
-            play_sound(bp, f, Cue::Confirm);
+            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             rows.ui.ctx().request_repaint();
             false
         }
         QamNoticeEffect::MarkAll => {
             if qam_request_notification_read(f, rows.ui.ctx(), read_scope, None) {
-                play_sound(bp, f, Cue::Confirm);
+                play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
                 rows.ui.ctx().request_repaint();
             }
             false
@@ -7836,13 +8031,11 @@ fn steam_notification_rows(
                     _ => unreachable!(),
                 }
             }
-            play_sound(bp, f, Cue::Confirm);
-            f.app.refresh_popups();
-            rows.ui.ctx().request_repaint();
+            finish_qam_popup_change(rows.ui.ctx(), bp, f);
             false
         }
         QamNoticeEffect::NotificationsPage => {
-            play_sound(bp, f, Cue::Confirm);
+            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             bp.open(Page::Notifications, f.now);
             true
         }
@@ -7980,7 +8173,7 @@ fn notification_rows(
         && qa_button(rows, qa_id("mark-all"), icons::CHECK, t!("Mark all as read"), "", false)
         && qam_request_notification_read(f, rows.ui.ctx(), read_scope, None)
     {
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         rows.ui.ctx().request_repaint();
     }
     let shared = f.app.shared_flags();
@@ -7996,9 +8189,7 @@ fn notification_rows(
         flags.do_not_disturb,
     ) {
         shared.lock().unwrap_or_else(|e| e.into_inner()).do_not_disturb = !flags.do_not_disturb;
-        play_sound(bp, f, Cue::Confirm);
-        f.app.refresh_popups();
-        rows.ui.ctx().request_repaint();
+        finish_qam_popup_change(rows.ui.ctx(), bp, f);
     }
     if toggle_row(
         rows,
@@ -8010,7 +8201,7 @@ fn notification_rows(
         flags.toast_messages,
     ) {
         shared.lock().unwrap_or_else(|e| e.into_inner()).toast_messages = !flags.toast_messages;
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         f.app.refresh_popups();
         rows.ui.ctx().request_repaint();
     }
@@ -8029,7 +8220,7 @@ fn notification_rows(
             current.hide_chat_previews
         };
         privacy = QamChatPrivacy::current(requested);
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         f.app.refresh_popups();
         rows.ui.ctx().request_repaint();
     }
@@ -8037,7 +8228,7 @@ fn notification_rows(
         rows.note(t!("Chat previews are hidden by notification settings."));
     }
     if qa_button(rows, qa_id("notifications-page"), icons::BELL, t!("Notifications"), icons::CARET_RIGHT, false) {
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         bp.open(Page::Notifications, f.now);
         return true;
     }
@@ -8208,12 +8399,12 @@ fn steam_friend_rows(
     rows.y = y;
     match intent.and_then(|intent| qam_friend_destination(actor, &f.app.state, intent)) {
         Some(QamFriendDestination::FriendsPage) => {
-            play_sound(bp, f, Cue::Confirm);
+            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             bp.switch_tab(Tab::Friends, f.now, true);
             true
         }
         Some(QamFriendDestination::FriendChat(id)) => {
-            play_sound(bp, f, Cue::Confirm);
+            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
             true
         }
@@ -8254,7 +8445,7 @@ fn friend_rows(
         return steam_friend_rows(rows, bp, f, cache, gap12);
     }
     if qa_button(rows, qa_id("friends-page"), icons::USERS, t!("Friends"), icons::CARET_RIGHT, false) {
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         bp.switch_tab(Tab::Friends, f.now, true);
         return true;
     }
@@ -8310,7 +8501,7 @@ fn friend_rows(
         }
     }
     if let Some(id) = selected {
-        play_sound(bp, f, Cue::Confirm);
+        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
         return true;
     }
@@ -9307,6 +9498,97 @@ fn reduced_motion_qam_collapses_animation_without_skipping_focus_restoration() {
 
 
 #[cfg(test)]
+#[cfg(test)]
+fn w20_qam_audio_stamp_policy() -> nav_sound::PlaybackPolicy {
+    nav_sound::PlaybackPolicy {
+        ui_nav_sounds: true,
+        do_not_disturb: false,
+        system_muted: false,
+        volume_percent: Some(37),
+    }
+}
+
+#[test]
+fn w20_qam_audio_dnd_update_can_only_deny_in_the_current_input() {
+    let on = w20_qam_audio_stamp_policy();
+    let dnd = nav_sound::PlaybackPolicy { do_not_disturb: true, ..on };
+    let ctx = egui::Context::default();
+    let (_, cues) = nav_sound::record_test_cues(|| {
+        // The three real DND handlers refresh their shared snapshot before
+        // this gate. Changing DND cannot widen an existing stamp either.
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let _frame = nav_sound::input_frame(ctx);
+            nav_sound::set_input_policy(ctx, on);
+            let _owned_cue = nav_sound::mute_generic_focus_cues(ctx);
+            assert!(!play_qam_input_cue(ctx, Cue::Confirm, dnd));
+            assert!(!play_qam_input_cue(ctx, Cue::FocusMove, dnd));
+        });
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let _frame = nav_sound::input_frame(ctx);
+            nav_sound::set_input_policy(ctx, dnd);
+            assert!(!play_qam_input_cue(ctx, Cue::Confirm, on));
+        });
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let _frame = nav_sound::input_frame(ctx);
+            nav_sound::set_input_policy(ctx, on);
+            assert!(play_qam_input_cue(ctx, Cue::Confirm, on));
+            assert!(!play_qam_input_cue(ctx, Cue::Confirm, on));
+        });
+    });
+    assert_eq!(cues, vec![Cue::Confirm]);
+}
+
+#[test]
+fn w20_qam_audio_rejects_unknown_old_private_muted_and_repeated_passes() {
+    let on = w20_qam_audio_stamp_policy();
+    let root = egui::Context::default();
+    let drawer = egui::Context::default();
+    let (_, cues) = nav_sound::record_test_cues(|| {
+        let _ = root.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            nav_sound::set_input_policy(ctx, on);
+            let _ = drawer.run_ui(Default::default(), |ui| {
+                let drawer_ctx = ui.ctx();
+                assert!(!play_qam_input_cue(drawer_ctx, Cue::Confirm, on));
+                let _private = nav_sound::mute_input_scope(drawer_ctx);
+                nav_sound::set_input_policy(drawer_ctx, on);
+                assert!(!play_qam_input_cue(drawer_ctx, Cue::Back, on));
+            });
+            for veto in [
+                nav_sound::PlaybackPolicy { ui_nav_sounds: false, ..on },
+                nav_sound::PlaybackPolicy { system_muted: true, ..on },
+                nav_sound::PlaybackPolicy { volume_percent: Some(0), ..on },
+            ] {
+                assert!(!play_qam_input_cue(ctx, Cue::Confirm, veto));
+                nav_sound::set_input_policy(ctx, veto);
+                assert!(!play_qam_input_cue(ctx, Cue::Confirm, on));
+                nav_sound::set_input_policy(ctx, on);
+            }
+        });
+        let _ = root.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            assert!(!play_qam_input_cue(ctx, Cue::Confirm, on));
+        });
+
+        root.options_mut(|options| options.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let mut passes = 0;
+        let _ = root.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            passes += 1;
+            if ctx.current_pass_index() == 0 {
+                nav_sound::set_input_policy(ctx, on);
+                ctx.request_discard("synthetic W20 QAM repeat");
+            }
+            assert!(!play_qam_input_cue(ctx, Cue::Confirm, on));
+        });
+        assert_eq!(passes, 2);
+    });
+    assert!(cues.is_empty());
+}
+
 #[test]
 fn m4_qam_dnd_live_path_toggles_only_shared_flag_in_both_skins() {
     use super::steam_skin_switch::ActiveSkin;

@@ -302,7 +302,7 @@ pub enum Command {
     CloudDelete { app_id: AppId, install_dir: PathBuf, names: Vec<String> },
     /// Cancel this preparation only. Never turn a late click into a game stop.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    CancelLaunch { app_id: AppId },
+    CancelLaunch { scope: LaunchScope },
     CancelHeldCloudLaunch { scope: LaunchScope },
     ReviewCloudChoice { ticket: CloudChoiceTicket, install_dir: PathBuf, keep_local: Vec<String>, keep_cloud: Vec<String>, then_launch: Option<LaunchArgs> },
     CancelCloudChoice { ticket: CloudChoiceTicket },
@@ -310,7 +310,7 @@ pub enum Command {
     PlayWithoutCloudChoice { ticket: CloudChoiceTicket, install_dir: PathBuf },
     /// Explicit Abort Game on the currently displayed local launch stage.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    AbortPendingLaunch(LaunchAbortTicket),
+    AbortPendingLaunch { scope: LaunchScope, ticket: LaunchAbortTicket },
     /// Close a running game (and the processes it started).
     StopGame { app_id: AppId },
     /// For developers: let a game started by hand (a debugger, a test probe)
@@ -614,6 +614,8 @@ pub enum Command {
     CartRemove { line_item_id: u64, ticket: Arc<()> },
     /// Community pages: Workshop items, guides, discussions, hub, achievements.
     LoadFriendsGameplayInfo { app_id: AppId },
+    /// Read-only verification of the requested copy (no write or launch arguments).
+    CheckCloudCopy { source: CloudReportSource, request: u64 },
     LoadAppUserNews { app_id: AppId, language: String },
     PostStatusToFriends { app_id: AppId, status_text: String, language: String },
     Hub(hub::Request),
@@ -643,13 +645,114 @@ pub enum Command {
     LogOut,
 }
 
+/// Identity of the actual installed directory observed by a cloud read.
+/// This is neither a right to change saves nor a launch continuation ticket.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CloudReportSource {
+    owner: SteamId,
+    login_epoch: u64,
+    app_id: AppId,
+    dir: PathBuf,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    library: local::odin_storage::LibraryId,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    mount: u64,
+    #[cfg(unix)]
+    directory: (u64, u64),
+    #[cfg(not(unix))]
+    directory: (PathBuf, std::time::SystemTime),
+}
+impl std::fmt::Debug for CloudReportSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudReportSource").field("app_id", &self.app_id).finish_non_exhaustive()
+    }
+}
+impl CloudReportSource {
+    pub fn capture(owner: SteamId, login_epoch: u64, app_id: AppId, dir: &std::path::Path) -> Option<Self> {
+        if owner == 0 || login_epoch == 0 || app_id == 0 || !dir.is_absolute()
+            || dir.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+            return None;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let library = {
+            let common = dir.parent()?;
+            let apps = common.parent()?;
+            if common.file_name()? != "common" || apps.file_name()? != "steamapps" { return None; }
+            local::odin_storage::scanned_library(apps.parent()?).ok()?
+        };
+        let meta = std::fs::symlink_metadata(dir).ok()?;
+        if !meta.is_dir() || meta.file_type().is_symlink() { return None; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mount = {
+            use std::os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}};
+            let pin = std::fs::OpenOptions::new().read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(dir).ok()?;
+            let current = pin.metadata().ok()?;
+            if (meta.dev(), meta.ino()) != (current.dev(), current.ino()) { return None; }
+            let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pin.as_raw_fd())).ok()?;
+            let mut ids = info.lines().filter_map(|line| line.strip_prefix("mnt_id:"));
+            let id: u64 = ids.next()?.trim().parse().ok()?;
+            if id == 0 || ids.next().is_some() { return None; }
+            id
+        };
+        #[cfg(unix)]
+        let directory = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let directory = (std::fs::canonicalize(dir).ok()?, meta.created().ok()?);
+        Some(Self { owner, login_epoch, app_id, dir: dir.to_owned(), directory,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            library,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            mount,
+        })
+    }
+    pub fn app_id(&self) -> AppId { self.app_id }
+    pub fn install_dir(&self) -> &std::path::Path { &self.dir }
+    pub(crate) fn is_owner(&self, owner: SteamId, epoch: u64) -> bool {
+        self.owner != 0 && self.owner == owner && self.login_epoch != 0 && self.login_epoch == epoch
+    }
+    pub fn still_current(&self) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use std::{io::Read, os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}}};
+            let Ok(pin) = local::odin_storage::recheck(self.library.root(), Some(&self.library)) else { return false; };
+            let Some(common) = pin.common() else { return false; };
+            let Some(name) = self.dir.file_name().and_then(|name| name.to_str())
+                .filter(|name| local::is_valid_folder_name(name)) else { return false; };
+            // The selected folder must actually belong to this AppID, not
+            // just exist on a registered volume. Read only the pinned ACF.
+            let manifest = PathBuf::from(format!("/proc/self/fd/{}", pin.steamapps().as_raw_fd()))
+                .join(format!("appmanifest_{}.acf", self.app_id));
+            let Ok(acf) = std::fs::OpenOptions::new().read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(manifest)
+                else { return false; };
+            const MANIFEST_MAX: u64 = 1024 * 1024;
+            if !acf.metadata().is_ok_and(|m| m.is_file() && m.len() <= MANIFEST_MAX) { return false; }
+            let mut txt = String::new();
+            if !acf.take(MANIFEST_MAX + 1).read_to_string(&mut txt)
+                .is_ok_and(|n| n as u64 <= MANIFEST_MAX) { return false; }
+            let Ok(doc) = vdf::parse(txt.trim_start_matches('\u{feff}')) else { return false; };
+            let Some(app) = doc.obj("AppState") else { return false; };
+            if app.str("appid").and_then(|v| v.parse::<AppId>().ok()) != Some(self.app_id)
+                || app.str("installdir") != Some(name) { return false; }
+            // Check relative to the mounted common directory just opened by recheck.
+            let p = PathBuf::from(format!("/proc/self/fd/{}", common.as_raw_fd())).join(name);
+            if !std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == self.directory) {
+                return false;
+            }
+        }
+        Self::capture(self.owner, self.login_epoch, self.app_id, &self.dir).as_ref() == Some(self)
+    }
+}
+
 impl Command {
     /// A click made while preparing is never consent to stop a newly running game.
-    pub fn cancel_launch(app_id: AppId) -> Self {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { Self::CancelLaunch { app_id } }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        { Self::StopGame { app_id } }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn cancel_launch(scope: LaunchScope) -> Self {
+        Self::CancelLaunch { scope }
     }
 }
 
@@ -678,6 +781,7 @@ impl std::fmt::Debug for Command {
             Command::SkipShaderCompileScoped { ticket } => f.debug_struct("SkipShaderCompileScoped").field("ticket", ticket).finish(),
             Command::CloudPreferences { enabled, disabled, .. } => f.debug_struct("CloudPreferences").field("enabled", enabled).field("excluded", &disabled.len()).finish(),
             Command::CloudSettings { steam_root, disabled } => f.debug_struct("CloudSettings").field("steam_root", steam_root).field("disabled", disabled).finish(),
+            Command::CheckCloudCopy { source, request } => f.debug_struct("CheckCloudCopy").field("source", source).field("request", request).finish(),
             Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch } => f.debug_struct("CloudSync").field("app_id", app_id).field("install_dir", install_dir).field("mode", mode).field("keep_local", keep_local).field("keep_cloud", keep_cloud).field("then_launch", then_launch).finish(),
             Command::CloudDelete { app_id, install_dir, names } => f.debug_struct("CloudDelete").field("app_id", app_id).field("install_dir", install_dir).field("names", names).finish(),
             Command::CancelHeldCloudLaunch { .. } => f.write_str("CancelHeldCloudLaunch"),
@@ -685,9 +789,9 @@ impl std::fmt::Debug for Command {
             Command::PlayWithoutCloudChoice { ticket, .. } => f.debug_tuple("PlayWithoutCloudChoice").field(ticket).finish(),
             Command::CancelCloudChoice { ticket } => f.debug_tuple("CancelCloudChoice").field(ticket).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Command::CancelLaunch { app_id } => f.debug_struct("CancelLaunch").field("app_id", app_id).finish(),
+            Command::CancelLaunch { scope } => f.debug_struct("CancelLaunch").field("app_id", &scope.app_id).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Command::AbortPendingLaunch(_) => f.write_str("AbortPendingLaunch"),
+            Command::AbortPendingLaunch { .. } => f.write_str("AbortPendingLaunch"),
             Command::StopGame { app_id } => f.debug_struct("StopGame").field("app_id", app_id).finish(),
             Command::AttachGame { app_id, install_dir } => f.debug_struct("AttachGame").field("app_id", app_id).field("install_dir", install_dir).finish(),
             Command::JoinRunningGame { app_id, friend, connect } => f.debug_struct("JoinRunningGame").field("app_id", app_id).field("friend", friend).field("connect", connect).finish(),
@@ -982,9 +1086,13 @@ pub struct LaunchScope {
     pub phase: LaunchPhase,
 }
 impl LaunchScope {
+    /// Stable input identity while preparation advances through Cloud and Spawn.
+    pub fn turn_key(self) -> (SteamId, u64, AppId, u64) {
+        (self.owner, self.login_epoch, self.app_id, self.turn)
+    }
+
     pub fn same_turn(&self, other: &Self) -> bool {
-        self.owner == other.owner && self.login_epoch == other.login_epoch
-            && self.app_id == other.app_id && self.turn == other.turn
+        self.turn_key() == other.turn_key()
     }
 }
 
@@ -1071,6 +1179,28 @@ impl LaunchCopyTicket {
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 mod launch_copy_tests {
     use super::*;
+    #[test]
+    fn w20_cancel_copy_only_admits_the_original_installed_row_and_attempt() {
+        let ticket = fixture(1, 2);
+        let scope = LaunchScope { owner: 7, login_epoch: 11, app_id: 42, turn: 3, phase: LaunchPhase::Prepare };
+        let mut state = State::default();
+        state.phase = state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 11;
+        state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::Begun });
+        state.launch_copy_receipt = Some(LaunchCopyReceipt { ticket: ticket.clone(), status: LaunchCopyStatus::Accepted(scope) });
+        assert_eq!(state.pending_launch_cancel_for_copy(&ticket.game), Some(scope));
+        let mut wrong_volume = ticket.game.clone();
+        wrong_volume.library = PathBuf::from("/fixture/A");
+        wrong_volume.install_dir = PathBuf::from("/fixture/A/steamapps/common/Play");
+        assert_eq!(state.pending_launch_cancel_for_copy(&wrong_volume), None);
+        // Both checks short-circuit before any mount/canonical path probes.
+        assert!(!state.accepts_pending_launch_cancel_from_ticket(&scope, &fixture(2, 2)));
+        assert!(!state.accepts_pending_launch_cancel_from_ticket(&scope, &fixture(1, 3)));
+        state.apply(&Event::LaunchScoped { scope: LaunchScope { turn: 4, ..scope }, outcome: LaunchOutcome::Begun });
+        assert_eq!(state.pending_launch_cancel_for_copy(&ticket.game), None);
+    }
+
     fn fixture(attempt: u64, mount: u64) -> LaunchCopyTicket {
         // Synthetic identity only: do not probe a device, filesystem or login.
         let volume = serde_json::from_value(serde_json::json!({
@@ -1295,6 +1425,10 @@ pub enum Event {
     /// Result of a Steam Cloud sync. `held_launch` is set when the game
     /// wasn't started because of conflicts (its launch arguments).
     CloudReport { report: model::CloudReport, held_launch: Option<LaunchArgs> },
+    /// Independently signed worker result, including an empty successful list.
+    CloudSourceRead { source: CloudReportSource, read: u64, request: Option<u64>, report: model::CloudReport },
+    /// The selected read did not yield a verified result for this copy.
+    CloudSourceReadRejected { source: CloudReportSource, request: u64, busy: bool },
     /// Same actor read as CloudSyncing / CloudReport; optional quota is not a sentinel.
     CloudQuotaReadStarted { owner: SteamId, epoch: u64, app_id: AppId, read: u64 },
     CloudQuotaReadFinished { owner: SteamId, epoch: u64, app_id: AppId, read: u64, limit: Option<u64> },
@@ -1805,9 +1939,18 @@ impl Client {
     /// True means the explicit abort ticket was enqueued to the real engine,
     /// not that the worker accepted it or that a game stopped.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub fn try_cancel_pending_launch(&self, ticket: LaunchAbortTicket) -> bool {
+    pub fn try_cancel_pending_launch(&self, scope: LaunchScope, ticket: LaunchAbortTicket) -> bool {
         matches!(&self.tx, ClientTx::Engine(..))
-            && self.send_with_review(Command::AbortPendingLaunch(ticket), None)
+            && self.send_with_review(Command::AbortPendingLaunch { scope, ticket }, None)
+    }
+
+    /// Only enqueues the exact preparation turn. The actor rechecks the scope,
+    /// generation and original preparation; await its typed terminal receipt.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn try_cancel_launch_scope(&self, scope: LaunchScope) -> bool {
+        scope.owner != 0 && scope.login_epoch != 0 && scope.app_id != 0 && scope.turn != 0
+            && matches!(&self.tx, ClientTx::Engine(..))
+            && self.send_with_review(Command::cancel_launch(scope), None)
     }
 
     /// True only for admission into the real worker channel, not effect.
@@ -2010,6 +2153,15 @@ impl Client {
     pub fn try_launch_selected(&self, ticket: LaunchCopyTicket, args: LaunchArgs) -> bool {
         !ticket.expired() && matches!(&self.tx, ClientTx::Engine(..))
             && self.send_with_review(Command::LaunchSelected { ticket, args }, None)
+    }
+
+    pub fn try_check_cloud_copy(&self, source: CloudReportSource) -> Option<u64> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static REQUESTS: AtomicU64 = AtomicU64::new(1);
+        if !matches!(&self.tx, ClientTx::Engine(..)) { return None; }
+        let request = REQUESTS.fetch_add(1, Ordering::Relaxed);
+        (request != 0 && self.send_with_review(Command::CheckCloudCopy { source, request }, None))
+            .then_some(request)
     }
 
     fn send_with_review(&self, mut cmd: Command, review: Option<Arc<()>>) -> bool {
