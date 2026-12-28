@@ -536,12 +536,19 @@ pub(super) fn inventory_card(pad: &DetectedController, pads: &[DetectedControlle
     }))
 }
 
-pub(super) fn steam_device_summary(pad: &DetectedController, families: &FamilyToggles) -> [Row; 2] {
-    let connection = match pad.connection {
+fn detail_connection_label(pad: &DetectedController) -> &'static str {
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        return super::controller::inventory_transport_label(pad);
+    }
+    match pad.connection {
         ConnectionKind::Wired => t!("Wired"),
         ConnectionKind::Wireless => t!("Wireless"),
         ConnectionKind::Unknown => t!("Unknown"),
-    };
+    }
+}
+
+pub(super) fn steam_device_summary(pad: &DetectedController, families: &FamilyToggles) -> [Row; 2] {
+    let connection = detail_connection_label(pad);
     let connection = match pad.battery_percent {
         Some(percent @ 0..=100) => format!("{connection} · {percent}%"),
         _ => connection.into(),
@@ -1189,11 +1196,7 @@ pub(super) fn device(ctx: &Context, index: usize, pads: &[DetectedController], f
     };
     let family = family_label(pad);
     let unique = addressable(pads, pad);
-    let connection = match pad.connection {
-        ConnectionKind::Wired => t!("Wired"),
-        ConnectionKind::Wireless => t!("Wireless"),
-        ConnectionKind::Unknown => t!("Unknown"),
-    };
+    let connection = detail_connection_label(pad);
     let status = if !unique {
         t!("Input unavailable")
     } else if families.is_enabled(pad.family) {
@@ -1376,7 +1379,13 @@ mod tests {
         let [Row::Info { label, value }, _] = steam_device_summary(&current[0], &FamilyToggles::default())
             else { panic!("device summary changed") };
         assert_eq!(label.len(), 80);
-        assert_eq!(value, format!("{} · 0%", t!("Wireless")));
+        let expected_wireless = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            // Synthetic controller only has a generic bus report; the card
+            // and details must agree on unknown origin without a live receipt.
+            assert_eq!(detail_connection_label(&current[0]), super::super::controller::inventory_transport_label(&current[0]));
+            t!("Unknown")
+        } else { t!("Wireless") };
+        assert_eq!(value, format!("{} · 0%", expected_wireless));
 
         current[0].connection = ConnectionKind::Wired;
         current[0].battery_percent = None;
@@ -1389,7 +1398,11 @@ mod tests {
         assert_eq!(next.row_key(), DetailEndpoint::select(&current, &current[0]).unwrap().card_key());
         let [Row::Info { value, .. }, _] = steam_device_summary(&current[0], &FamilyToggles::default())
             else { panic!("device summary changed") };
-        assert_eq!(value, t!("Wired"));
+        let expected_wired = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            assert_eq!(detail_connection_label(&current[0]), super::super::controller::inventory_transport_label(&current[0]));
+            t!("Unknown")
+        } else { t!("Wired") };
+        assert_eq!(value, expected_wired);
 
         // Re-pair starts a separate native reader even when the model and
         // displayed name are identical. It cannot resurrect the old view.

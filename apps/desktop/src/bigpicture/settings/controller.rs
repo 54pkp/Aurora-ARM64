@@ -716,13 +716,24 @@ struct AliasDraft {
 
 fn alias_draft_id() -> Id { Id::unique("bp-controller-alias-draft") }
 
-/// The inventory's existing observation is the only transport evidence. SDL
-/// publishes a coarse wired/wireless state, unlike the native evdev/js input
-/// path whose ConnectionKind comes from the reported Linux input bus type.
-/// Neither a marketing name, family, battery nor backend alone proves a bus
-/// or that the device is integrated. In particular, a QA virtual gamepad may
-/// report a bus/type without being a physical device.
-fn inventory_transport_label(pad: &client::DetectedController) -> &'static str {
+/// Exact source provenance is independent of the existing ConnectionKind
+/// used by controller identity/binding. On Odin the reported bus or name
+/// alone never proves a physical connection.
+fn origin_label(origin: client::pads::transport_origin::TransportOrigin) -> &'static str {
+    use client::pads::transport_origin::TransportOrigin::*;
+    match origin {
+        Virtual => t!("Virtual"),
+        Usb => "USB",
+        Bluetooth => t!("Bluetooth"),
+        Unknown => t!("Unknown"),
+    }
+}
+
+pub(super) fn inventory_transport_label(pad: &client::DetectedController) -> &'static str {
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        return origin_label(pad.observed_transport_origin());
+    }
+    // Preserve the established non-Odin presentation.
     use client::ConnectionKind::*;
     match (pad.backend, pad.connection) {
         ("evdev" | "js", Wired) => "USB",
@@ -767,14 +778,24 @@ fn w49_inventory_transport_uses_observed_bus_not_names_or_old_keys() {
     let pads = vec![usb.clone(), bt.clone(), generic.clone(), wireless.clone(), unknown.clone()];
     for (device, expected) in [(&usb, "USB"), (&bt, t!("Bluetooth")),
         (&generic, t!("Wired")), (&wireless,t!("Wireless")), (&unknown,t!("Unknown"))] {
-        assert_eq!(inventory_transport_label(device), expected);
+        // Odin fixtures have no live sysfs provenance. A synthetic USB
+        // bustype/name can no longer establish USB, Bluetooth or Virtual.
+        let displayed = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            t!("Unknown")
+        } else { expected };
+        assert_eq!(inventory_transport_label(device), displayed);
         let key = pad_details::ControllerInstance::current(&pads, device).expect("addressable synthetic pad").row_key();
-        assert_eq!(inventory_transport_for_key(&pads, &key), Some(expected));
+        assert_eq!(inventory_transport_for_key(&pads, &key), Some(displayed));
         assert_eq!(inventory_transport_for_key(&[], &key), None);
     }
     let old = pad_details::ControllerInstance::current(&pads, &usb).unwrap().row_key();
     let replacement = pad("synthetic-usb", "evdev", Wireless);
     assert_eq!(inventory_transport_for_key(&[replacement], &old), None);
+    use client::pads::transport_origin::TransportOrigin;
+    assert_eq!(origin_label(TransportOrigin::Virtual), t!("Virtual"));
+    assert_eq!(origin_label(TransportOrigin::Usb), "USB");
+    assert_eq!(origin_label(TransportOrigin::Bluetooth), t!("Bluetooth"));
+    assert_eq!(origin_label(TransportOrigin::Unknown), t!("Unknown"));
 }
 
 fn personalized_inventory_card(ctx: &egui::Context, pad: &client::DetectedController, pads: &[client::DetectedController]) -> Row {
