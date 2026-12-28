@@ -1,10 +1,14 @@
 //! Steam Workshop browser, per game (native, via PublishedFile.QueryFiles).
 
-use client::{Command, Event};
+use client::{Command, Event, hub, state::State};
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Ui, vec2};
 use extensions::{Ctx, Extension, Manifest, PageSpec};
 use i18n::t;
-use model::{AppId, WorkshopEntry, art};
+use model::{AppId, SteamId, WorkshopEntry, art};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
 use ui::{Theme, icons, widgets as w};
 
 /// Sort orders, as Steam's Workshop offers them (EPublishedFileQueryType).
@@ -32,9 +36,30 @@ impl Tab {
     }
 }
 
+// WorkshopResults carries a request and rows, not the rows' consumer AppIDs.
+// Capture a page's scope when sending the query, and separately prove the
+// selected file's consumer game via the exact WorkshopItem read before a write.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct CatalogScope {
+    owner: SteamId,
+    launch_epoch: u64,
+    app: AppId,
+    request: u64,
+    language: &'static str,
+}
+
+struct SubscriptionCheck {
+    catalog: CatalogScope,
+    ticket: hub::WorkshopItemTicket,
+    deadline: Instant,
+    verdict: Option<Result<(), hub::WorkshopItemFailure>>,
+}
+
+static NEXT_SUBSCRIPTION_CHECK: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Default)]
 pub struct Workshop {
-    owner: Option<model::SteamId>,
+    owner: Option<SteamId>,
     app: Option<AppId>,
     tab: Tab,
     page: u32,
@@ -43,6 +68,10 @@ pub struct Workshop {
     request: u64,
     loading: bool,
     disconnected: bool,
+    issued_catalog: Option<CatalogScope>,
+    result_catalog: Option<CatalogScope>,
+    subscription_check: Option<SubscriptionCheck>,
+    last_page_frame: Option<u64>,
     items: Vec<WorkshopEntry>,
     total: u64,
     /// Trending period in days.
@@ -58,7 +87,14 @@ pub struct Workshop {
 }
 
 impl Workshop {
-    fn reset_session(&mut self, next_owner: Option<model::SteamId>) {
+    fn retire_catalog_actions(&mut self) {
+        self.issued_catalog = None;
+        self.result_catalog = None;
+        self.subscription_check = None;
+    }
+
+    fn reset_session(&mut self, next_owner: Option<SteamId>) {
+        self.retire_catalog_actions();
         self.owner = next_owner;
         self.request = self.request.wrapping_add(1);
         self.loading = false;
@@ -74,6 +110,7 @@ impl Workshop {
         let offline = !matches!(link, client::Link::Online);
         if offline == self.disconnected { return; }
         self.disconnected = offline;
+        self.retire_catalog_actions();
         // Retain the visible offline page. Its requests cannot complete on a
         // later transport, even if the same Steam ID and language return.
         self.request = self.request.wrapping_add(1);
@@ -87,6 +124,7 @@ impl Workshop {
             self.request = self.request.wrapping_add(1);
             self.loading = false;
         }
+        self.retire_catalog_actions();
         self.language = language;
         self.items.clear();
         self.total = 0;
@@ -110,11 +148,106 @@ impl Workshop {
         self.accepts_tags(app, request) && self.language == current_language
     }
 
+    fn catalog_scope(&self, state: &State, language: &'static str) -> Option<CatalogScope> {
+        let app = self.app?;
+        let owner = super::hub::active_workshop_owner(self.owner, state)?;
+        if self.disconnected || self.language != language || state.launch_epoch == 0
+            || !super::hub::workshop_ready(state, app)
+        {
+            return None;
+        }
+        Some(CatalogScope { owner, launch_epoch: state.launch_epoch, app, request: self.request, language })
+    }
+
+    fn actionable_catalog(&self, scope: Option<CatalogScope>) -> Option<CatalogScope> {
+        let scope = scope?;
+        (!self.loading && !self.disconnected && self.result_catalog == Some(scope)
+            && self.app == Some(scope.app) && self.owner == Some(scope.owner)
+            && self.request == scope.request && self.language == scope.language)
+            .then_some(scope)
+    }
+
+    fn observe_page_frame(&mut self, frame: u64) {
+        if !self.last_page_frame.replace(frame).is_some_and(|last|
+            frame.checked_sub(last).is_some_and(|gap| gap <= 1))
+        {
+            self.subscription_check = None;
+        }
+    }
+
+    fn start_subscription_check(
+        &mut self, scope: Option<CatalogScope>, file_id: u64, now: Instant,
+    ) -> Option<hub::WorkshopItemTicket> {
+        let catalog = self.actionable_catalog(scope)?;
+        if file_id == 0 || !self.items.iter().any(|entry| entry.id == file_id)
+            || self.subscription_check.as_ref().is_some_and(|check|
+                check.catalog == catalog && check.ticket.file_id == file_id)
+        {
+            return None;
+        }
+        // Native Workshop detail uses the high-bit range. Keep this independent
+        // selection's ticket distinct from both native detail and earlier cards.
+        let attempt = NEXT_SUBSCRIPTION_CHECK.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |next| (next < crate::app::NATIVE_WORKSHOP_REQUEST_BASE).then(|| next + 1)).ok()?;
+        let ticket = hub::WorkshopItemTicket {
+            owner: catalog.owner,
+            launch_epoch: catalog.launch_epoch,
+            app_id: catalog.app,
+            file_id,
+            language: catalog.language.to_owned(),
+            attempt,
+        };
+        self.subscription_check = Some(SubscriptionCheck {
+            catalog, ticket: ticket.clone(), verdict: None,
+            deadline: now + hub::WORKSHOP_ITEM_READ_TIMEOUT + Duration::from_secs(3),
+        });
+        Some(ticket)
+    }
+
+    fn stage_subscription_proof(
+        &mut self, scope: Option<CatalogScope>, ticket: &hub::WorkshopItemTicket,
+        result: &Result<hub::Item, hub::WorkshopItemFailure>, now: Instant,
+    ) {
+        let scope = self.actionable_catalog(scope);
+        if let Some(check) = self.subscription_check.as_mut()
+            && Some(check.catalog) == scope && check.ticket == *ticket
+            && check.verdict.is_none() && now < check.deadline
+        {
+            check.verdict = Some(result.as_ref().map_err(|why| *why).and_then(|item| {
+                if item.entry.id == ticket.file_id && item.entry.app_id == ticket.app_id
+                    && item.file_type == 0 && !item.banned && !item.entry.mature && !item.entry.spoiler
+                {
+                    Ok(())
+                } else {
+                    Err(hub::WorkshopItemFailure::Rejected)
+                }
+            }));
+        }
+    }
+
+    // Event delivery alone cannot authorize a mutation. The same catalog and
+    // selected card must still belong to the currently rendered page.
+    fn take_subscription_proof(
+        &mut self, scope: Option<CatalogScope>, now: Instant,
+    ) -> Option<Result<hub::WorkshopItemTicket, hub::WorkshopItemFailure>> {
+        let scope = self.actionable_catalog(scope);
+        let check = self.subscription_check.as_ref()?;
+        if Some(check.catalog) != scope || !self.items.iter().any(|entry| entry.id == check.ticket.file_id) {
+            self.subscription_check = None;
+            return None;
+        }
+        let verdict = if now >= check.deadline { Err(hub::WorkshopItemFailure::TimedOut) } else { check.verdict? };
+        let check = self.subscription_check.take()?;
+        Some(verdict.map(|()| check.ticket))
+    }
+
     fn query(&mut self, ctx: &Ctx) {
         let Some(app) = self.app else { return };
         if self.disconnected || !ctx.state.online() { return; }
+        self.retire_catalog_actions();
         self.request += 1;
         self.loading = true;
+        self.issued_catalog = self.catalog_scope(ctx.state, i18n::language().steam_name());
         let (q, days) = self.tab.query();
         let days = if self.tab == Tab::Trending && self.period > 0 { self.period } else { days };
         let tags = self.tags.iter().cloned().collect();
@@ -132,8 +265,11 @@ impl Extension for Workshop {
     }
 
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
+        self.subscription_check = None;
+        self.last_page_frame = None;
         let app = arg.and_then(|a| a.parse().ok());
         if app != self.app {
+            self.retire_catalog_actions();
             self.app = app;
             self.page = 1;
             self.items.clear();
@@ -172,10 +308,16 @@ impl Extension for Workshop {
         let current_language = i18n::language().steam_name();
         match event {
             Event::WorkshopResults { request_id, total, items } if self.accepts_results(*request_id, current_language) => {
+                let scope = self.catalog_scope(ctx.state, current_language);
+                self.result_catalog = self.issued_catalog.take().filter(|sent| Some(*sent) == scope);
                 self.items = items.clone();
                 self.total = *total;
 
                 self.loading = false;
+            }
+            Event::Hub(hub::Response::WorkshopItem { ticket, result }) => {
+                let scope = self.catalog_scope(ctx.state, current_language);
+                self.stage_subscription_proof(scope, ticket, result, Instant::now());
             }
             // Downloads of subscribed items (after subscribing, or before a launch).
             Event::WorkshopSync { result, .. } if super::hub::active_workshop_owner(self.owner, ctx.state).is_some() => match result {
@@ -201,6 +343,7 @@ impl Extension for Workshop {
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
+        self.observe_page_frame(ui.ctx().cumulative_frame_nr());
         let t = ctx.theme.clone();
         let Some(app) = self.app else {
             w::empty(ui, &t, icons::CUBE, t!("Workshop"), t!("Open a game's Workshop from its library page."));
@@ -304,11 +447,12 @@ impl Extension for Workshop {
                 let cols = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
                 let cw = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
                 let items: Vec<WorkshopEntry> = self.items.iter().filter(|i| !self.hide_subscribed || super::hub::scoped_subscription(ctx.state.steam_id, app, i.id) != Some(true)).cloned().collect();
-                for row in items.chunks(cols) {
+                for (row_index, row) in items.chunks(cols).enumerate() {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        for it in row {
-                            self.card(ui, &t, ctx, app, it, cw);
+                        for (column, it) in row.iter().enumerate() {
+                            let identity = (app, self.result_catalog, it.id, row_index * cols + column);
+                            ui.push_id(identity, |ui| self.card(ui, &t, ctx, app, it, cw));
                         }
                     });
                     ui.add_space(gap);
@@ -333,6 +477,30 @@ impl Extension for Workshop {
                 ui.add_space(30.0);
             });
         });
+        if !ui.is_enabled() {
+            self.subscription_check = None;
+        } else if !ui.ctx().will_discard() {
+            let now = Instant::now();
+            let scope = self.catalog_scope(ctx.state, i18n::language().steam_name());
+            match self.take_subscription_proof(scope, now) {
+                Some(Ok(ticket)) if super::hub::scoped_subscription(ticket.owner, ticket.app_id, ticket.file_id) != Some(true) => {
+                    if let Some(command) = super::hub::begin_workshop_change(ticket.owner, ticket.app_id, ticket.file_id, true) {
+                        ctx.send(command);
+                    }
+                }
+                Some(Err(why)) => {
+                    let reason = match why {
+                        hub::WorkshopItemFailure::TimedOut => t!("request timed out"),
+                        _ => t!("Unavailable"),
+                    };
+                    ctx.toast(t!("Couldn't check Workshop items: {e}", e = reason));
+                }
+                _ => {}
+            }
+        }
+        if let Some(check) = &self.subscription_check {
+            ui.ctx().request_repaint_after(check.deadline.saturating_duration_since(Instant::now()));
+        }
     }
 }
 
@@ -367,23 +535,25 @@ impl Workshop {
             ui.horizontal(|ui| {
                 ui.label(w::text(ui::bytes(it.size), 11.5, t.text_faint));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if super::hub::workshop_change_pending(ctx.state.steam_id, app, it.id) {
+                    let scope = self.catalog_scope(ctx.state, i18n::language().steam_name());
+                    let checking = self.subscription_check.as_ref().is_some_and(|check|
+                        Some(check.catalog) == self.actionable_catalog(scope) && check.ticket.file_id == it.id);
+                    if checking || super::hub::workshop_change_pending(ctx.state.steam_id, app, it.id) {
                         w::pill(ui, t!("Checking subscription…"), t.text_dim, t.border);
                     } else if super::hub::scoped_subscription(ctx.state.steam_id, app, it.id) == Some(true) {
                         w::pill(ui, t!("Subscribed"), t.play, t.play.gamma_multiply(0.15));
-                    } else if it.id != 0 && it.app_id == app && !self.disconnected
-                        && super::hub::active_workshop_owner(self.owner, ctx.state).is_some()
-                        && super::hub::workshop_ready(ctx.state, app)
+                    } else if it.id != 0 && self.actionable_catalog(scope).is_some()
                         && w::button(ui, t, Some(icons::PLUS), t!("Subscribe"), w::Kind::Primary, w::Size::Sm).clicked()
                         && !ui.ctx().will_discard()
-                        && let Some(command) = super::hub::begin_workshop_change(ctx.state.steam_id, app, it.id, true)
+                        && let Some(ticket) = self.start_subscription_check(scope, it.id, Instant::now())
                     {
-                        ctx.send(command);
+                        ctx.send(Command::Hub(hub::Request::WorkshopItem { ticket }));
                     }
                 });
             });
             let r = resp.on_hover_text(&it.description);
-            if r.clicked() {
+            if r.clicked() && it.id != 0 && !ui.ctx().will_discard() {
+                self.subscription_check = None;
                 ctx.navigate("workshop_item", Some(it.id.to_string()));
             }
             let _ = Rect::NOTHING;
@@ -640,6 +810,95 @@ fn workshop_old_catalog_receipts_cannot_reenter_after_same_owner_reconnect() {
     assert!(view.accepts_results(view.request, "english") && view.accepts_tags(440, view.request));
     view.loading = false;
     assert!(!view.accepts_results(view.request, "english"));
+}
+
+#[cfg(test)]
+fn subscription_fixture() -> (Workshop, CatalogScope) {
+    let scope = CatalogScope { owner: 3, launch_epoch: 9, app: 42, request: 7, language: "english" };
+    let view = Workshop {
+        owner: Some(scope.owner), app: Some(scope.app), language: scope.language,
+        request: scope.request, result_catalog: Some(scope),
+        items: [101, 102].into_iter().map(|id| WorkshopEntry { id, ..Default::default() }).collect(),
+        ..Default::default()
+    };
+    (view, scope)
+}
+
+#[cfg(test)]
+fn subscription_item(app: AppId, id: u64) -> Result<hub::Item, hub::WorkshopItemFailure> {
+    Ok(hub::Item { entry: hub::FileEntry { app_id: app, id, ..Default::default() }, ..Default::default() })
+}
+
+#[test]
+fn workshop_subscription_requires_actual_consumer_game_and_exact_item() {
+    let (mut view, scope) = subscription_fixture();
+    let now = Instant::now();
+    assert!(view.start_subscription_check(Some(scope), 0, now).is_none());
+    assert!(view.start_subscription_check(Some(scope), 999, now).is_none());
+
+    for (app, file, allowed) in [(43, 101, false), (42, 102, false), (42, 101, true)] {
+        let ticket = view.start_subscription_check(Some(scope), 101, now).unwrap();
+        assert_eq!((ticket.owner, ticket.launch_epoch, ticket.app_id, ticket.file_id), (3, 9, 42, 101));
+        assert_eq!(view.take_subscription_proof(Some(scope), now), None);
+        view.stage_subscription_proof(Some(scope), &ticket, &subscription_item(app, file), now);
+        let expected = if allowed { Ok(ticket) } else { Err(hub::WorkshopItemFailure::Rejected) };
+        assert_eq!(view.take_subscription_proof(Some(scope), now), Some(expected));
+        assert_eq!(view.take_subscription_proof(Some(scope), now), None);
+    }
+}
+
+#[test]
+fn workshop_subscription_cannot_use_an_older_same_page_selection() {
+    let (mut view, scope) = subscription_fixture();
+    let now = Instant::now();
+    let old = view.start_subscription_check(Some(scope), 101, now).unwrap();
+    let current = view.start_subscription_check(Some(scope), 102, now).unwrap();
+    assert_ne!(old.attempt, current.attempt);
+    view.stage_subscription_proof(Some(scope), &old, &subscription_item(42, 101), now);
+    assert_eq!(view.take_subscription_proof(Some(scope), now), None);
+    view.stage_subscription_proof(Some(scope), &current, &subscription_item(42, 102), now);
+    assert_eq!(view.take_subscription_proof(Some(scope), now), Some(Ok(current)));
+}
+
+#[test]
+fn workshop_subscription_revokes_verified_receipts_on_scope_change_or_hidden_frame() {
+    let (mut view, scope) = subscription_fixture();
+    let now = Instant::now();
+    for moved in [
+        CatalogScope { owner: 4, ..scope },
+        CatalogScope { launch_epoch: 10, ..scope },
+        CatalogScope { app: 43, ..scope },
+        CatalogScope { request: 8, ..scope },
+        CatalogScope { language: "french", ..scope },
+    ] {
+        let ticket = view.start_subscription_check(Some(scope), 101, now).unwrap();
+        view.stage_subscription_proof(Some(scope), &ticket, &subscription_item(42, 101), now);
+        assert_eq!(view.take_subscription_proof(Some(moved), now), None);
+        assert_eq!(view.take_subscription_proof(Some(scope), now), None);
+    }
+
+    view.observe_page_frame(5);
+    let ticket = view.start_subscription_check(Some(scope), 101, now).unwrap();
+    view.stage_subscription_proof(Some(scope), &ticket, &subscription_item(42, 101), now);
+    view.observe_page_frame(7);
+    assert_eq!(view.take_subscription_proof(Some(scope), now), None);
+}
+
+#[test]
+fn workshop_subscription_cannot_reenter_after_transport_restart_or_timeout() {
+    let (mut view, scope) = subscription_fixture();
+    let now = Instant::now();
+    let ticket = view.start_subscription_check(Some(scope), 101, now).unwrap();
+    let deadline = view.subscription_check.as_ref().unwrap().deadline;
+    view.stage_subscription_proof(Some(scope), &ticket, &subscription_item(42, 101), deadline);
+    assert_eq!(view.take_subscription_proof(Some(scope), deadline), Some(Err(hub::WorkshopItemFailure::TimedOut)));
+
+    let ticket = view.start_subscription_check(Some(scope), 101, now).unwrap();
+    view.observe_link(&client::Link::Offline);
+    view.observe_link(&client::Link::Online);
+    view.stage_subscription_proof(Some(scope), &ticket, &subscription_item(42, 101), now);
+    assert_eq!(view.take_subscription_proof(Some(scope), now), None);
+    assert!(view.start_subscription_check(Some(scope), 101, now).is_none());
 }
 
 #[test]
