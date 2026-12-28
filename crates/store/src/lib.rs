@@ -1390,7 +1390,7 @@ mod tests {
         assert_eq!(sp.initial, 499);
         assert_eq!(sp.final_, 374);
         assert_eq!(search.items[0].platforms.windows, None);
-        let flags: RawPlatforms = serde_json::from_str(r#"{"windows":true,"mac":false}"#).unwrap();
+        let flags: super::RawPlatforms = serde_json::from_str(r#"{"windows":true,"mac":false}"#).unwrap();
         assert_eq!(flags.evidence().positive(), (true, false, false));
         assert_eq!(flags.evidence().mac, Some(false));
         assert_eq!(flags.evidence().linux, None);
