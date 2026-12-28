@@ -94,13 +94,11 @@ struct DocumentView {
 }
 
 fn binding_caption(value: &str) -> String {
-    value.chars().filter(|c| !c.is_control()
-        && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-        .collect::<String>().trim().to_owned()
+    super::summary_caption(value).trim().to_owned()
 }
 
 fn binding_label(command: &str) -> String {
-    Output::parse(command).map_or_else(|| binding_caption(command), |output| output.display_label())
+    Output::parse(command).map_or_else(|| binding_caption(command), |output| binding_caption(&output.display_label()))
 }
 
 impl DocumentView {
@@ -358,9 +356,7 @@ impl ViewLayoutSnapshot {
 }
 
 fn metadata_caption(value: &str) -> Option<String> {
-    let text = value.chars().filter(|c| !c.is_control()
-        && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-        .take(128).collect::<String>();
+    let text = super::summary_caption(value);
     let trimmed = text.trim();
     (!trimmed.is_empty() && !trimmed.starts_with('#')).then(|| trimmed.to_owned())
 }
@@ -442,8 +438,8 @@ fn diagram_icon(binding: &DocumentBinding, device: SummaryDeviceKind) -> Option<
     Some(side)
 }
 
-fn paint_document_diagram(ui: &Ui, rect: Rect, scale: f32, device: SummaryDeviceKind, group: &DocumentGroup) {
-    let mut labels: Vec<(usize, ConfiguratorIcon, String)> = Vec::new();
+fn document_callouts(group: &DocumentGroup, device: SummaryDeviceKind) -> [Vec<(ConfiguratorIcon, String)>; 6] {
+    let mut labels: [Vec<_>; 6] = std::array::from_fn(|_| Vec::new());
     for binding in &group.bindings {
         if let Some((bucket, glyph)) = diagram_icon(binding, device) {
             // The raw input may borrow the document; only canonical names are static.
@@ -451,12 +447,16 @@ fn paint_document_diagram(ui: &Ui, rect: Rect, scale: f32, device: SummaryDevice
                 Some(control) => control.name(),
                 None => binding.input.as_str(),
             };
-            labels.push((bucket, glyph, format!("{source} · {}", binding.label)));
+            labels[bucket].push((glyph, format!("{source} · {}", binding.label)));
         }
     }
+    labels
+}
+
+fn paint_document_diagram(ui: &Ui, rect: Rect, scale: f32, device: SummaryDeviceKind, group: &DocumentGroup) -> f32 {
+    let labels = document_callouts(group, device);
     let rows: [Vec<SummaryCalloutRow<'_>>; 6] = std::array::from_fn(|bucket| {
-        labels.iter().filter(|(which, _, _)| *which == bucket).take(4)
-            .map(|(_, glyph, label)| SummaryCalloutRow {
+        labels[bucket].iter().map(|(glyph, label)| SummaryCalloutRow {
                 label: label.as_str(), glyph: *glyph, secondary_glyph: None, focused: false, tall: false,
             }).collect()
     });
@@ -465,9 +465,12 @@ fn paint_document_diagram(ui: &Ui, rect: Rect, scale: f32, device: SummaryDevice
     let ls = SummaryCalloutGroup { heading: t!("Left Stick"), mode_label: None, rows: ls };
     let rs = SummaryCalloutGroup { heading: t!("Right Stick"), mode_label: None, rows: rs };
     let face = SummaryCalloutGroup { heading: t!("Buttons"), mode_label: None, rows: face };
+    let gyro_commands = group.bindings.iter().filter(|b| b.control == Some(Control::Gyro))
+        .map(|b| if b.input.is_empty() { b.label.clone() } else { format!("{} · {}", b.input, b.label) })
+        .collect::<Vec<_>>().join(" / ");
     let gyro = SummaryCalloutGroup {
         heading: t!("Gyro"),
-        mode_label: group.bindings.iter().find(|b| b.control == Some(Control::Gyro)).map(|b| b.label.as_str()),
+        mode_label: (!gyro_commands.is_empty()).then_some(gyro_commands.as_str()),
         rows: &[],
     };
     let bottom = match device {
@@ -478,9 +481,11 @@ fn paint_document_diagram(ui: &Ui, rect: Rect, scale: f32, device: SummaryDevice
         SummaryDeviceKind::SteamDeck => paint::GlyphFamily::SteamDeck,
         SummaryDeviceKind::Xbox => paint::GlyphFamily::Xbox,
     };
-    // Existing Steam overview painter; its compact callouts are a summary,
-    // followed by the full wrapping document rows including unsupported controls.
-    cfg_paint::paint_summary_page(ui.painter(), rect, scale, device, None, family, left, right, &bottom);
+    // Flow the measured diagram before the complete mapping list, including
+    // bindings without a diagram icon. Neither presentation hides the tail.
+    cfg_paint::paint_summary_flow(ui.painter(), rect, scale, device, None, family, left, right, &bottom,
+        Some(cfg_paint::SummaryFlow { clip: ui.clip_rect(), right_header_space: 0.0, trackpads: None }))
+        .content_bottom.max(rect.bottom())
 }
 
 fn pill(
@@ -534,6 +539,16 @@ pub(super) fn draw_selected(
         return (0.0, None);
     }
     let s = crate::bigpicture::steam_ui::primitives::sanitize_scale(scale);
+    let clip = ui.clip_rect();
+    let column = Rect::from_min_max(pos2(left, clip.top()), pos2(left + width, clip.bottom()));
+    let drag_id = scope.back_id().with(("diagram-body", selection.group, selection.surface == ViewSurface::Desktop));
+    let dy = cfg_paint::summary_scroll_drag(ui, drag_id, column, armed);
+    if dy != 0.0 {
+        // Same host scrolling as the wheel, including below the diagram in
+        // the full mapping list; no second offset to lose on group changes.
+        ui.input_mut(|input| input.smooth_scroll_delta.y += dy);
+        ui.ctx().request_repaint();
+    }
     let mut y = top + 12.0 * s;
     let back = Rect::from_min_size(pos2(left, y), vec2(width.min(260.0 * s), (46.0 * s).max(44.0)));
     let hit = focus.item(ui, scope.back_id(), back, ui.clip_rect(), Place::Page);
@@ -593,13 +608,17 @@ pub(super) fn draw_selected(
                 }
             }
             let progress = format!("{} / {}  ·  {}", selection.group + 1, group_count, group.title);
-            paint::line(p, pos2(left + width * 0.5, y + h * 0.5), egui::Align2::CENTER_CENTER,
-                &progress, w::font(16.0 * s), SpPalette::HIGH_EMPHASIS, (if group_count > 1 { width - 2.0 * side - gap } else { width - gap }).max(1.0));
-            y += h + gap;
+            let title_w = (if group_count > 1 { width - 2.0 * side - gap } else { width - gap }).max(1.0);
+            let ink = SpPalette::HIGH_EMPHASIS;
+            let title = cfg_paint::summary_text(p, &progress, title_w, 16.0 * s, ink);
+            let title_h = h.max(title.size().y + 4.0 * s);
+            paint::line_galley(p, pos2(left + width * 0.5, y + title_h * 0.5), egui::Align2::CENTER_CENTER,
+                &progress, title, ink);
+            y += title_h + gap;
             if let Some(kind) = doc.kind {
                 let rect = Rect::from_min_size(pos2(left, y), vec2(width, (width * 468.5 / 833.0).min(460.0 * s)));
-                paint_document_diagram(ui, rect, s, kind, group);
-                y = rect.bottom() + gap;
+                let bottom = paint_document_diagram(ui, rect, s, kind, group);
+                y = bottom + gap;
             } else {
                 let notice = paint::wrapped(p, pos2(left, y), t!("Unavailable"), w::font(16.0 * s),
                     SpPalette::GREYNEUTRAL_12, width, usize::MAX);
@@ -622,7 +641,7 @@ pub(super) fn draw_selected(
         let size = (if row.section { 22.0 } else { 18.0 }) * s;
         let max_w = (width - 16.0 * s).max(1.0);
         let text_pos = pos2(left + 8.0 * s, y + 6.0 * s);
-        let galley = p.layout(row.text.clone(), w::font(size), Color32::WHITE, max_w);
+        let galley = cfg_paint::summary_text(p, &row.text, max_w, size, Color32::WHITE);
         let rect = Rect::from_min_max(
             pos2(left, y),
             pos2(left + width, (text_pos.y + galley.size().y + 6.0 * s).max(y + 44.0)),
@@ -649,7 +668,8 @@ pub(super) fn draw_selected(
         } else {
             SpPalette::GREYNEUTRAL_12
         };
-        paint::wrapped(p, text_pos, &row.text, w::font(size), color, max_w, usize::MAX);
+        let galley = cfg_paint::summary_text(p, &row.text, max_w, size, color);
+        paint::line_galley(p, text_pos, egui::Align2::LEFT_TOP, &row.text, galley, color);
         y = rect.bottom() + 4.0 * s;
     }
     (y - top, None)
@@ -700,7 +720,7 @@ mod tests {
         let diagram = Rect::from_min_size(pos2(10.0, 10.0), vec2(833.0, 468.5));
         let mut output = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-            |ui| paint_document_diagram(ui, diagram, 1.0, SummaryDeviceKind::SteamDeck, &group),
+            |ui| { paint_document_diagram(ui, diagram, 1.0, SummaryDeviceKind::SteamDeck, &group); },
         );
         output.textures_delta.clear();
         // The production diagram must prefer the canonical name when known and
@@ -711,6 +731,40 @@ mod tests {
                 egui::Shape::Text(text) if text.galley.text().contains(caption)
             )), "missing diagram caption {caption}");
         }
+    }
+
+    #[test]
+    fn w40_summary_read_only_diagram_keeps_all_same_group_commands_in_order() {
+        let group = DocumentGroup {
+            title: "Selected only".into(),
+            bindings: (0..7).map(|index| DocumentBinding {
+                source: "button_diamond".into(),
+                input: "button_a".into(),
+                label: format!("command {index} {} END{index}", "e\u{301} ".repeat(160)),
+                control: Some(Control::A),
+            }).collect(),
+        };
+        let other = DocumentGroup { title: "Other".into(), bindings: Vec::new() };
+        let buckets = document_callouts(&group, SummaryDeviceKind::Xbox);
+        assert_eq!(buckets[5].len(), 7);
+        for (index, (glyph, label)) in buckets[5].iter().enumerate() {
+            assert_eq!(*glyph, ConfiguratorIcon::Glyph(SteamGlyph::FaceConfirm));
+            assert!(label.starts_with(&format!("A · command {index} ")));
+            assert!(label.ends_with(&format!("END{index}")));
+            assert_eq!(label.matches("e\u{301}").count(), 160);
+        }
+        assert!(document_callouts(&other, SummaryDeviceKind::Xbox)[5].is_empty());
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 520.0));
+        let nominal = Rect::from_min_size(pos2(10.0, 10.0), vec2(833.0, 468.5));
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let bottom = paint_document_diagram(ui, nominal, 1.5, SummaryDeviceKind::Xbox, &group);
+            assert!(bottom > nominal.bottom());
+            let scroll_at_end = bottom - screen.bottom();
+            assert!(scroll_at_end > 0.0);
+            assert!((bottom - scroll_at_end - screen.bottom()).abs() < 0.01);
+        }).textures_delta.clear();
     }
 
     #[test]

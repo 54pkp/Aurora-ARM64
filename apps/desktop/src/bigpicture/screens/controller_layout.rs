@@ -4908,18 +4908,43 @@ fn draw_steam_choose_config(
 // Summary captions come from the already verified local document.
 // Explicit unassignment and absent/unparsed bindings remain distinct.
 fn summary_caption(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
-        .take(100).collect()
+    s.chars().filter(|c| (*c == '\n' || !c.is_control())
+        && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).collect()
 }
 fn summary_commands(labels: Vec<String>) -> String {
     if labels.is_empty() { return t!("Unknown").to_owned(); }
-    // Preserve command count even if a narrow column ellipsizes the names.
+    // Keep the source order and the complete action text in the wrapped callout.
     if labels.len()>1 { format!("{} · {}",labels.len(),labels.join(" / ")) } else { labels[0].clone() }
 }
-fn summary_group_command(set: Option<&client::ActionSetSummary>, source: &str) -> String {
-    summary_commands(set.into_iter().flat_map(|s|s.bindings.iter())
-        .filter(|(group,_,_)|group.eq_ignore_ascii_case(source))
-        .flat_map(|(_,_,actions)|actions.iter().map(|a|summary_caption(a))).collect())
+type SummaryRowData = (String, cfg_paint::ConfiguratorIcon, Option<cfg_paint::ConfiguratorIcon>, bool);
+
+fn summary_trackpad(set: Option<&client::ActionSetSummary>, left: bool) -> (String, Vec<SummaryRowData>) {
+    use cfg_paint::ConfiguratorIcon as I;
+    let source = if left { "left_trackpad" } else { "right_trackpad" };
+    let mut notes = Vec::new();
+    let mut rows = Vec::new();
+    for (_, input, actions) in set.into_iter().flat_map(|set| &set.bindings)
+        .filter(|(group, _, _)| group.eq_ignore_ascii_case(source))
+    {
+        let label = summary_commands(actions.iter().map(|action| summary_caption(action)).collect());
+        let icon = match input.to_ascii_lowercase().as_str() {
+            "click" => if left { I::TrackpadClickLeft } else { I::TrackpadClickRight },
+            "touch" => if left { I::TrackpadTouchLeft } else { I::TrackpadTouchRight },
+            "dpad_north" => I::TrackpadUp(left),
+            "dpad_south" => I::TrackpadDown(left),
+            "dpad_west" => I::TrackpadLeft(left),
+            "dpad_east" => I::TrackpadRight(left),
+            _ => {
+                notes.push(if input.is_empty() { label } else { format!("{}: {label}", summary_caption(input)) });
+                continue;
+            }
+        };
+        rows.push((label, icon, None, false));
+    }
+    if notes.is_empty() && rows.is_empty() {
+        notes.push(t!("Unknown").to_owned());
+    }
+    (notes.join(" / "), rows)
 }
 fn summary_control(doc: Option<&Preview>, set: Option<&client::ActionSetSummary>, c: client::Control) -> String {
     if let Some(set) = set {
@@ -4949,11 +4974,19 @@ fn summary_device(kind: Option<&str>, observed: paint::GlyphFamily) -> (cfg_pain
         _ => (if observed == F::SteamDeck {D::SteamDeck} else {D::Xbox},observed,true),
     }
 }
-fn summary_rows(data: &[(String,cfg_paint::ConfiguratorIcon,Option<cfg_paint::ConfiguratorIcon>,bool)])
+fn summary_rows(data: &[SummaryRowData])
     -> Vec<cfg_paint::SummaryCalloutRow<'_>> {
     data.iter().map(|(label,glyph,secondary,tall)|cfg_paint::SummaryCalloutRow {
         label,glyph:*glyph,secondary_glyph:*secondary,focused:false,tall:*tall
     }).collect()
+}
+
+fn summary_preview_extent(top: f32, end: f32, visible_h: f32, footer_h: f32, pad: f32) -> f32 {
+    (end - top + footer_h + pad).max(visible_h)
+}
+
+fn summary_reveal(bp: &mut BigPicture, rect: Rect, top: f32, body: Rect, scale: f32) {
+    bp.scroller("page").reveal(rect.top() - top, rect.bottom() - top, body.height(), 4.0 * scale);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4969,19 +5002,47 @@ fn draw_steam_summary_preview(
     saved: &BindingChoice,
 ) -> f32 {
     use cfg_paint::{
-        ConfiguratorIcon as Icon, SummaryCalloutGroup as Group, SummaryCalloutRow as Row,
-        SummaryDeviceKind as Device,
+        ConfiguratorIcon as Icon, SummaryCalloutGroup as Group, SummaryDeviceKind as Device,
+        SummaryFlow,
     };
     let cs = calibrated_controller_scale(bp, ui, f);
     let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
+    let viewport = f.view.intersect(ui.clip_rect());
+    if !viewport.is_positive() { return f.view.height(); }
+    let footer_scale = cs.min(viewport.height() / (cfg_paint::FOOTER_HEIGHT_CSS * 3.0));
+    let footer_h = cfg_paint::FOOTER_HEIGHT_CSS * footer_scale;
+    let body = Rect::from_min_max(viewport.min, pos2(viewport.right(), viewport.bottom() - footer_h));
+    let p = ui.painter().with_clip_rect(body);
     let observed_family = bp.active_glyph_family(bp.pads > 0);
     let (device,family,approximate) = summary_device(picker.document.as_ref().map(|d|d.controller_type.as_str()),observed_family);
     let confirm = picker.view == View::Confirm;
     let count = 1 + picker.document.as_ref().map_or(0,|d| d.action_sets.len());
     picker.summary_set = picker.summary_set.min(count.saturating_sub(1));
-    if ready && count > 1 {
-        if f.lb { picker.summary_set = (picker.summary_set + count - 1)%count; }
-        else if f.rb { picker.summary_set = (picker.summary_set+1)%count; }
+    let armed = ready && ui.is_enabled() && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    let shoulder = count > 1 && (f.lb || f.rb);
+    let mut change = if armed && count > 1 && f.lb != f.rb {
+        Some(if f.rb { (picker.summary_set + 1) % count } else { (picker.summary_set + count - 1) % count })
+    } else { None };
+    // Keep this frame on the original group. Its stale A/touch cannot
+    // confirm a different layout while focus and geometry are moving.
+    let drag = cfg_paint::summary_scroll_drag(ui,
+        Id::unique(("bp-summary-drag", scope.owner, id, picker.epoch, picker.summary_set)), body,
+        armed && !shoulder);
+    if drag != 0.0 {
+        let scroll = bp.scroller("page");
+        scroll.target = (scroll.pos - drag).max(0.0);
+        ui.ctx().request_repaint();
+    }
+    if armed && !shoulder {
+        let page = ui.input_mut(|i| {
+            let up = i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp);
+            let down = i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown);
+            down as i32 - up as i32
+        });
+        if page != 0 {
+            bp.scroller("page").target += page as f32 * body.height() * 0.85;
+            ui.ctx().request_repaint();
+        }
     }
     let set = picker.document.as_ref().and_then(|d|picker.summary_set.checked_sub(1).and_then(|i|d.action_sets.get(i)));
     let title_str = picker.selection.preview.as_ref().map(|item|describe_entry(&picker.selection,&item.choice))
@@ -4991,7 +5052,7 @@ fn draw_steam_summary_preview(
         format!("{}: {}",if set.is_layer {t!("Action layer")} else {t!("Action set")},title)
     } else if picker.document.is_some() { t!("Default preset").to_owned() }
     else { t!("Automatic mapping not resolved").to_owned() };
-    let title_str = format!("{title_str} · {mode}{}",if approximate {format!(" · {}",t!("Generic controller outline"))} else {String::new()});
+    let title_str = summary_caption(&format!("{title_str} · {mode}{}",if approximate {format!(" · {}",t!("Generic controller outline"))} else {String::new()}));
     let map = picker.document.as_ref();
     let label = |control| summary_control(map,set,control);
     use client::Control as C;
@@ -5028,26 +5089,49 @@ fn draw_steam_summary_preview(
     let bottom_cols = if deck {
         vec![dpad_group,left_group,Group {heading:t!("Gyro"),mode_label:Some(&gmode),rows:&[]},right_group,face_group]
     } else { vec![left_group,dpad_group,right_group,face_group] };
-    let layout = cfg_paint::paint_summary_page(ui.painter(),view,cs,device,Some(&title_str),family,&left_rows,&right_rows,&bottom_cols);
-    if deck {
-        let lp = summary_group_command(set,"left_trackpad");
-        let rp = summary_group_command(set,"right_trackpad");
-        let lpad_rows = [Row {label:lp.as_str(),glyph:Icon::TrackpadClickLeft,secondary_glyph:None,focused:false,tall:false}];
-        let rpad_rows = [Row {label:rp.as_str(),glyph:Icon::TrackpadClickRight,secondary_glyph:None,focused:false,tall:false}];
-        cfg_paint::paint_summary_side_group(ui.painter(),&layout,true,195.0,
-            Group {heading:t!("Left Trackpad"),mode_label:None,rows:&lpad_rows},false,family);
-        cfg_paint::paint_summary_side_group(ui.painter(),&layout,false,195.0,
-            Group {heading:t!("Right Trackpad"),mode_label:None,rows:&rpad_rows},false,family);
-    }
+    let (lp, lp_labels) = summary_trackpad(set, true);
+    let (rp, rp_labels) = summary_trackpad(set, false);
+    let lpad_rows = summary_rows(&lp_labels);
+    let rpad_rows = summary_rows(&rp_labels);
+    let trackpads = deck.then_some([
+        Group { heading: t!("Left Trackpad"), mode_label: (!lp.is_empty()).then_some(lp.as_str()), rows: &lpad_rows },
+        Group { heading: t!("Right Trackpad"), mode_label: (!rp.is_empty()).then_some(rp.as_str()), rows: &rpad_rows },
+    ]);
+    let content_pad = (22.0 * cs).min(view.width() * 0.10);
+    let selector_w = (238.0 * cs).min(view.width() - 2.0 * content_pad).max(1.0);
+    let group_id = Id::unique(("bp-summary-set", scope.owner, id, picker.epoch));
+    let selector = format!("{} {}/{}", t!("Action Sets"), picker.summary_set + 1, count);
+    let group_ink = egui::Color32::WHITE;
+    let group_font = 14.0 * cs;
+    let group_text_w = (selector_w - 12.0 * cs).max(1.0);
+    let group_height = if count > 1 {
+        (34.0 * cs).max(cfg_paint::summary_text(&p, &selector, group_text_w, group_font, group_ink).size().y + 8.0 * cs)
+    } else { 0.0 };
+    let layout = cfg_paint::paint_summary_flow(
+        &p, view, cs, device, Some(&title_str), family, &left_rows, &right_rows, &bottom_cols,
+        Some(SummaryFlow { clip: body, right_header_space: if count > 1 { group_height + 6.0 * cs } else { 0.0 }, trackpads }),
+    );
+    let mut tail = layout.content_bottom;
     if count > 1 {
-        let area = Rect::from_min_size(pos2(view.right()-260.0*cs,view.top()+42.0*cs),vec2(238.0*cs,34.0*cs));
-        let hit = bp.focus.item(ui,Id::unique(("bp-summary-set",scope.owner,id,picker.epoch)),area,ui.clip_rect(),Place::Page);
-        let state = if hit.focused {bp.focus.hide_ring();cfg_paint::ControlVisualState::Focused}
-            else {cfg_paint::ControlVisualState::Normal};
-        let ink = cfg_paint::paint_control_plate(ui.painter(),area,state,cs);
-        paint::line(ui.painter(),area.center(),egui::Align2::CENTER_CENTER,
-            &format!("{} {}/{}",t!("Action Sets"),picker.summary_set+1,count),w::font_semibold(14.0*cs),ink,(area.width()-12.0*cs).max(1.0));
-        if ready && hit.activated {picker.summary_set=(picker.summary_set+1)%count;ui.ctx().request_repaint();}
+        let area = Rect::from_min_size(pos2(view.right() - content_pad - selector_w, layout.header.bottom() + 2.0 * cs),
+            vec2(selector_w, group_height));
+        tail = tail.max(area.bottom());
+        let hit = bp.focus.item(ui, group_id, area, body, Place::Page);
+        let state = if hit.focused { bp.focus.hide_ring(); cfg_paint::ControlVisualState::Focused }
+            else { cfg_paint::ControlVisualState::Normal };
+        let ink = cfg_paint::paint_control_plate(&p, area, state, cs);
+        let galley = cfg_paint::summary_text(&p, &selector, group_text_w, group_font, ink);
+        paint::line_galley(&p, area.center(), egui::Align2::CENTER_CENTER, &selector, galley, ink);
+        if armed && !shoulder && drag == 0.0 && hit.activated {
+            if body.contains_rect(area) {
+                change = Some((picker.summary_set + 1) % count);
+            } else {
+                summary_reveal(bp, area, top, body, cs);
+            }
+        }
+        if hit.focused && bp.focus.moved && !body.contains_rect(area) {
+            summary_reveal(bp, area, top, body, cs);
+        }
     }
 
     let can_apply = picker
@@ -5055,15 +5139,21 @@ fn draw_steam_summary_preview(
         .preview
         .as_ref()
         .is_some_and(|item| item.choice != *saved);
+    let mut apply_visible = false;
     if can_apply {
-        let btn_w = (220.0 * cs).min(view.width() - 64.0 * cs);
-        let btn_h = (cfg_paint::CONTROL_H_CSS * cs).max(paint::MIN_HIT_TARGET_PX);
-        let btn_rect = Rect::from_center_size(
-            pos2(view.center().x, view.bottom() - (cfg_paint::FOOTER_HEIGHT_CSS + 34.0) * cs),
-            vec2(btn_w, btn_h),
-        );
-        let apply_id = Id::unique(("bp-steam-summary-apply", scope.owner, id, picker.epoch));
-        let hit = bp.focus.item(ui, apply_id, btn_rect, ui.clip_rect(), Place::Page);
+        let btn_w = (220.0 * cs).min(view.width() - 2.0 * content_pad).max(1.0);
+        let label = if confirm { t!("Confirm layout change") } else { t!("Apply") };
+        let label_w = (btn_w - 16.0 * cs).max(1.0);
+        let label_font = 16.0 * cs;
+        let label_h = cfg_paint::summary_text(&p, label, label_w, label_font, egui::Color32::WHITE).size().y;
+        let btn_h = (cfg_paint::CONTROL_H_CSS * cs).max(paint::MIN_HIT_TARGET_PX).max(label_h + 8.0 * cs);
+        let old_anchor = view.bottom() - footer_h - 34.0 * cs - btn_h * 0.5;
+        let action_top = old_anchor.max(tail + 8.0 * cs);
+        let btn_rect = Rect::from_min_size(pos2(view.center().x - 0.5 * btn_w, action_top), vec2(btn_w, btn_h));
+        tail = btn_rect.bottom();
+        let apply_id = Id::unique(("bp-steam-summary-apply", scope.owner, id, picker.epoch, picker.summary_set));
+        let hit = bp.focus.item(ui, apply_id, btn_rect, body, Place::Page);
+        apply_visible = body.contains_rect(btn_rect);
         if hit.focused {
             bp.focus.hide_ring();
         }
@@ -5072,18 +5162,13 @@ fn draw_steam_summary_preview(
         } else {
             cfg_paint::ControlVisualState::Normal
         };
-        let ink = cfg_paint::paint_control_plate(ui.painter(), btn_rect, state, cs);
-        let label = if confirm { t!("Confirm layout change") } else { t!("Apply") };
-        paint::line(
-            ui.painter(),
-            btn_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
-            w::font_semibold(16.0 * cs),
-            ink,
-            (btn_rect.width() - 16.0 * cs).max(1.0),
-        );
-        if ready && hit.activated {
+        let ink = cfg_paint::paint_control_plate(&p, btn_rect, state, cs);
+        let galley = cfg_paint::summary_text(&p, label, label_w, label_font, ink);
+        paint::line_galley(&p, btn_rect.center(), egui::Align2::CENTER_CENTER, label, galley, ink);
+        if !apply_visible && hit.focused && (bp.focus.moved || hit.activated) {
+            summary_reveal(bp, btn_rect, top, body, cs);
+        }
+        if armed && !shoulder && change.is_none() && drag == 0.0 && apply_visible && hit.activated {
             if confirm {
                 picker.preview(ui, f, scope);
             } else {
@@ -5093,17 +5178,21 @@ fn draw_steam_summary_preview(
         }
     }
 
+    if let Some(next) = change {
+        picker.summary_set = next;
+        picker.displayed = None;
+        *bp.scroller("page") = Default::default();
+        restore_template_focus(bp, group_id);
+        ui.ctx().request_repaint();
+    }
     let action_prompt = if confirm { t!("Confirm") } else { t!("Apply") };
     let hints = [(SteamGlyph::FaceConfirm, action_prompt), (SteamGlyph::FaceBack, t!("Back"))];
     cfg_paint::paint_controller_footer_bar(
-        ui.painter(),
-        layout.view,
-        cs,
-        family,
-        t!("Menu"),
-        if can_apply { &hints[..] } else { &hints[1..] },
+        ui.painter(), viewport, footer_scale, family, t!("Menu"),
+        if apply_visible { &hints[..] } else { &hints[1..] },
     );
-    view.height()
+    // The scroller needs the actual content end plus the fixed footer occlusion.
+    summary_preview_extent(top, tail, f.view.height(), footer_h, 4.0 * cs)
 }
 
 fn show_document(
@@ -5141,8 +5230,8 @@ fn show_document(
             &label,
             w::font(18.0 * f.s),
             f.t.text_dim,
-            (width - 2.0 * pad_x).max(60.0 * f.s),
-            6,
+            (width - 2.0 * pad_x).max(1.0),
+            usize::MAX,
         );
         let row = Rect::from_min_size(
             pos2(left, top),
@@ -6363,10 +6452,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 heading(ui, f, &mut y, t!("Cached community layout (read-only)"));
                 if let Some(item) = picker.selection.preview.as_ref() { note(ui, f, &mut y, &item.label()); }
                 if let Some(preview) = picker.document.as_ref() {
-                    for (control, values) in preview.rows.iter().take(LONG_PREVIEW_ROWS) {
-                        let labels: Vec<_> = values.iter().map(|v| v.as_deref().unwrap_or(t!("Game actions"))).collect();
-                        note(ui, f, &mut y, &format!("{}: {}", control, labels.join(", ")));
-                    }
+                    show_document(preview, bp, ui, f, &mut y, |index| key(20_000 + index), ready, key(0));
                     if preview.rows.is_empty() { note(ui, f, &mut y, t!("No legacy button mappings in this layout.")); }
                     let compatible = picker.personal_proof.as_ref().is_some_and(|source|
                         source.document.mappings().str("controller_type").is_some()
@@ -7898,6 +7984,47 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn w40_summary_caption_keeps_all_unicode_and_trackpad_bindings() {
+        use super::*;
+        let long = format!("{}e\u{301}\nlast 👩‍💻", "界".repeat(100));
+        assert_eq!(summary_caption(&format!("\u{202e}{long}\u{2069}\u{0000}")), long);
+        let fixture = client::ActionSetSummary {
+            bindings: vec![
+                ("left_trackpad".into(), "click".into(), (0..6).map(|i| format!("{i}:{long}")).collect()),
+                ("right_trackpad".into(), "click".into(), vec!["other side".into()]),
+                ("left_trackpad".into(), "touch".into(), vec!["touch only".into()]),
+                ("left_trackpad".into(), "absolute_mouse".into(), vec!["position".into()]),
+            ],
+            ..Default::default()
+        };
+        let (mode, rows) = summary_trackpad(Some(&fixture), true);
+        assert_eq!(mode, "absolute_mouse: position");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1, cfg_paint::ConfiguratorIcon::TrackpadClickLeft);
+        assert_eq!(rows[1].1, cfg_paint::ConfiguratorIcon::TrackpadTouchLeft);
+        assert_eq!(rows[1].0, "touch only");
+        for i in 0..6 { assert!(rows[0].0.contains(&format!("{i}:{long}"))); }
+        assert!(!rows[0].0.contains("other side"));
+    }
+
+    #[test]
+    fn w40_summary_scroll_extent_keeps_final_content_above_stationary_footer() {
+        use super::*;
+        for height in [180.0_f32, 540.0, 820.0] {
+            for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+                let footer = cfg_paint::FOOTER_HEIGHT_CSS * scale;
+                let padding = 4.0 * scale;
+                for start in [0.0_f32, -800.0] {
+                    let tail = start + 1600.0 * scale;
+                    let last_scroll = summary_preview_extent(start, tail, height, footer, padding) - height;
+                    assert!(last_scroll > 0.0);
+                    assert!((tail - start - last_scroll - (height - footer - padding)).abs() < 0.001);
+                }
+            }
+        }
+    }
 
     #[test]
     fn w31_personal_cancel_retires_confirm_and_delete_without_materializing() {
