@@ -1146,6 +1146,70 @@ mod tests {
     }
 
     #[test]
+    fn w49_display_scale_follow_reveals_the_same_target_as_a() {
+        use crate::bigpicture::focus::{Hit, Scroller};
+        use host::dropdowns::{W21BodyActivation as A, W21BodyInput};
+        let rect = |x, y, w, h| Rect::from_min_size(pos2(x, y), vec2(w, h));
+        let id = Id::unique(("bp-set-row", DISPLAY, "disp-auto-ui-scale"));
+        let fresh_a = Hit { focused: true, activated: true, glow: 1.0, response: None };
+        for s in [1.0, 1.25, 1.50, 1.42] {
+            for height in [60.0, 190.0] {
+                let area = rect(0.0, 30.0 * s, 300.0 * s, height * s);
+                let clip = rect(0.0, 36.0 * s, 300.0 * s, (height - 10.0) * s);
+                let row = rect(10.0 * s, 280.0 * s, 280.0 * s, 146.0 * s);
+                let track = rect(232.0 * s, 352.0 * s, 48.0 * s, 22.0 * s);
+                let input = |scrolling, direction| W21BodyInput {
+                    native: true, active: true, scrolling, direction, clip,
+                    reveal: std::cell::Cell::new(None),
+                };
+                let target = input(false, None).display_reveal_target(row, Some(track)).unwrap();
+                assert_eq!(target, if height == 60.0 { track } else { row });
+                assert!(!input(false, None).visible(row, Some(track)));
+
+                let (start, end) = SettingsPageLayout::display_scale_reveal_span(target, area, clip, 0.0).unwrap();
+                let mut scroll = Scroller::default();
+                scroll.reveal(start, end, area.height(), 20.0 * s);
+                scroll.clamp(600.0 * s, area.height());
+                let delta = vec2(0.0, -scroll.target);
+                let shown_row = row.translate(delta);
+                let shown_track = track.translate(delta);
+                assert!(input(false, None).visible(shown_row, Some(shown_track)));
+
+                let ctx = egui::Context::default();
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let scrolling = input(true, None);
+                    assert!(scrolling.activate(ui, id, &fresh_a, shown_row, Some(shown_track)) == A::None);
+                    assert!(input(false, None).activate(ui, id, &fresh_a, shown_row, Some(shown_track)) == A::None);
+                });
+                out.textures_delta.clear();
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    assert!(input(false, Some(Dir::Down))
+                        .activate(ui, id, &fresh_a, shown_row, Some(shown_track)) == A::None);
+                });
+                out.textures_delta.clear();
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let ready = input(false, None);
+                    assert!(ready.activate(ui, id, &fresh_a, shown_row, Some(shown_track)) == A::Confirm);
+                    assert!(ready.activate(ui, id, &fresh_a, shown_row, Some(shown_track)) == A::None);
+                });
+                out.textures_delta.clear();
+
+                let too_short = rect(0.0, 36.0 * s, 300.0 * s, 12.0 * s);
+                assert!(SettingsPageLayout::display_scale_reveal_span(track, area, too_short, 0.0).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn w49_display_repaints_after_snap_but_not_when_already_settled() {
+        let repaint = SettingsPageLayout::display_needs_final_scroll_paint;
+        assert!(repaint(0.0, 145.0, false)); // reduced motion
+        assert!(repaint(144.75, 145.0, false)); // eased terminal snap
+        assert!(!repaint(120.0, 130.0, true)); // Scroller already requested it
+        assert!(!repaint(145.0, 145.0, false)); // no idle repaint loop
+    }
+
+    #[test]
     fn w27_recording_w21_real_confirm_requires_visible_target_and_new_edge() {
         use host::dropdowns::{W21BodyActivation as A, W21BodyInput};
         use egui::{pos2, vec2, Rect, Id};
@@ -1652,6 +1716,28 @@ impl SettingsPageLayout {
             *paused = Some(id);
         }
         paused.is_none().then_some((top, bottom))
+    }
+
+    /// Use the displayed Auto toggle's actual W21 target. The scroll
+    /// coordinates are relative to the pane, but activation uses its clipped
+    /// aperture; reserve the same clipped top and bottom in the reveal span.
+    fn display_scale_reveal_span(target: Rect, area: Rect, clip: Rect, pos: f32) -> Option<(f32, f32)> {
+        if !target.is_finite() || !target.is_positive() || !clip.is_finite() || !clip.is_positive()
+            || !area.is_finite() || !area.contains_rect(clip) || !pos.is_finite()
+            || target.left() < clip.left() || target.right() > clip.right()
+            || target.height() > clip.height()
+        {
+            return None;
+        }
+        let start = target.top() - clip.top() + pos;
+        let end = target.bottom() - clip.bottom() + pos + area.height();
+        Some((start, end))
+    }
+
+    /// Settings row geometry has already been painted using the old position.
+    /// Scroller::step wakes while moving, but not for a snap or a last step.
+    fn display_needs_final_scroll_paint(painted: f32, next: f32, animating: bool) -> bool {
+        !animating && next.is_finite() && painted != next
     }
 
     /// When focus returns to the first actionable row, extend the reveal span to
@@ -3081,6 +3167,15 @@ mod row_renderer {
                         }
                         let primary = steam_skin.then(|| steam_skin_settings::settings_toggle_geometry(
                             shown, control_scale, note_geometry).track);
+                        if steam_skin && steam_launcher && section == DISPLAY && key == "disp-auto-ui-scale"
+                            && hit.focused && enabled
+                            && let Some(target) = body_input.display_reveal_target(r, primary)
+                            && let Some((a, b)) = SettingsPageLayout::display_scale_reveal_span(target, area, row_clip, pos)
+                        {
+                            // Keep the same measured action in view even when the
+                            // whole wrapped row cannot fit in a short aperture.
+                            reveal = Some((id, a, b));
+                        }
                         dispatch_body(&child, &mut picked, f.actions, id, &hit, r, primary, true,
                             (!enabled).then_some(note.as_str()), act);
                     }
@@ -4950,8 +5045,14 @@ mod columns {
             }
             let reveal_only = body_input.reveal.get();
             if let Some((id, target)) = reveal_only {
-                let origin = if header_scrolls { area.top() } else { rows_top } - bp.scroller("rows").pos;
-                reveal = Some((id, target.top() - origin, target.bottom() - origin));
+                let pos = bp.scroller("rows").pos;
+                let origin = if header_scrolls { area.top() } else { rows_top } - pos;
+                let (a, b) = if display_pane && id == Id::unique(("bp-set-row", DISPLAY, "disp-auto-ui-scale")) {
+                    Self::display_scale_reveal_span(target, area, body_input.clip, pos)
+                } else {
+                    None
+                }.unwrap_or((target.top() - origin, target.bottom() - origin));
+                reveal = Some((id, a, b));
             }
             if let Some((rail, pane)) = footer_backdrop_columns {
                 super::settings_paint::paint_footer_backdrop(&p, screen, rail, pane);
@@ -5025,6 +5126,7 @@ mod columns {
             let reveal = if reveal_only.is_some() { reveal }
                 else { Self::adjust_first_row_reveal(reveal, bp.focus.current, first_row, view) };
             let sc = bp.scroller("rows");
+            let painted_scroll_pos = sc.pos;
             sc.target -= wheel;
             if f.stick_scroll != 0.0 {
                 sc.target += f.stick_scroll;
@@ -5045,7 +5147,10 @@ mod columns {
             if reduced_motion {
                 sc.pos = sc.target;
             }
-            sc.step(ui);
+            let animating = sc.step(ui);
+            if display_pane && Self::display_needs_final_scroll_paint(painted_scroll_pos, sc.pos, animating) {
+                ui.ctx().request_repaint();
+            }
             let ctx = ui.ctx().clone();
             // Cancellation/normal row selection, scroll reveal, a mixed
             // input batch and focus boundary win over X/Y. Only a fresh

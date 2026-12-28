@@ -1848,6 +1848,11 @@ impl W21BodyInput {
         focus.item(ui, id, rect, if accept_pointer { clip } else { Rect::NOTHING }, Place::Bar)
     }
 
+    pub(super) fn display_reveal_target(&self, row: Rect, control: Option<Rect>) -> Option<Rect> {
+        if !self.native || !self.active { return None; }
+        w21_body_target(row, control, self.clip)
+    }
+
     fn first_edge(&self, ctx: &egui::Context) -> bool {
         let frame = ctx.cumulative_frame_nr();
         let key = Id::unique(("w21-settings-body-edge", ctx.viewport_id()));
