@@ -85,6 +85,7 @@ mod layer {
         width: u32,
         height: u32,
         renderer: Option<OverlayRenderer>,
+        ordinary_seed_pending: bool,
         init_failed: bool,
     }
     unsafe impl Send for SwapchainState {}
@@ -93,6 +94,7 @@ mod layer {
     struct Entry {
         surface: SurfaceKey,
         present_source: u64,
+        public_source: bool,
         fixed_mode: wayland_tearing::FixedMode,
         last_tear_local: AtomicU64,
         retired: AtomicBool,
@@ -109,6 +111,11 @@ mod layer {
     }
 
     impl Swapchains {
+        fn unique_public_entry(&self,key:ChainKey,entry:&Arc<Entry>)->bool{
+            self.live.len()==1 && entry.public_source && !entry.retired.load(Ordering::Acquire)
+                && self.live.get(&key).is_some_and(|current|Arc::ptr_eq(current,entry))
+        }
+
         fn release_input(&mut self, key: ChainKey) {
             if self.input_owner == Some(key) {
                 self.input_owner = None;
@@ -133,6 +140,9 @@ mod layer {
             self.release_input(key);
             let entry = self.live.remove(&key)?;
             entry.retired.store(true, Ordering::Release);
+            // An owned candidate or in-flight public ticket never crosses a
+            // retired native chain. This only invalidates the new lane.
+            if entry.public_source {net::shared().invalidate_public_shot();}
             frame_pacing::retire(entry.present_source);
             wayland_tearing::retire_chain(entry.present_source);
             self.retired.insert(key, Arc::clone(&entry));
@@ -143,6 +153,9 @@ mod layer {
             self.release_input(key);
             let entry = self.live.remove(&key).or_else(|| self.retired.remove(&key))?;
             entry.retired.store(true, Ordering::Release);
+            // An owned candidate or in-flight public ticket never crosses a
+            // retired native chain. This only invalidates the new lane.
+            if entry.public_source {net::shared().invalidate_public_shot();}
             frame_pacing::retire(entry.present_source);
             wayland_tearing::retire_chain(entry.present_source);
             Some(entry)
@@ -668,9 +681,18 @@ mod layer {
                     .get(&surface).is_some_and(|kind| matches!(kind, SurfaceKind::Wayland));
                 {
                     let mut chains = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner());
+                    // This may be a second live window. Invalidate before making
+                    // it visible to concurrent present selection.
+                    net::shared().invalidate_public_shot();
                     chains.live.insert((dev_key, sw), Arc::new(Entry {
                         surface,
                         present_source,
+                        // Known single-layer native game color surface only.
+                        // Protected/extension/unknown swapchains stay on their
+                        // existing legacy path; never guess readback support.
+                        public_source: native && ci.flags == 0 && ci.pNext.is_null()
+                            && ci.imageArrayLayers == 1
+                            && orig_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT != 0,
                         fixed_mode: wayland_tearing::FixedMode::new(ci.presentMode, native && ci.pNext.is_null()
                             && ci.imageExtent.width >= 128 && ci.imageExtent.height >= 128),
                         last_tear_local: AtomicU64::new(0),
@@ -679,7 +701,7 @@ mod layer {
                             device, device_key: dev_key, format: ci.imageFormat,
                             can_copy_src: (ci.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0,
                             width: ci.imageExtent.width, height: ci.imageExtent.height,
-                            renderer: None, init_failed: !can_color_att,
+                            renderer: None, ordinary_seed_pending: true, init_failed: !can_color_att,
                         }),
                     }));
                     // Pacing is independent of overlay rendering usage, the
@@ -830,12 +852,27 @@ mod layer {
             });
             (chains.live.get(&(dev_key, sw_handle)).cloned(), mixed)
         };
-        let Some(sw_entry) = entry else { return passthrough(); };
+        let Some(sw_entry) = entry else {
+            net::shared().invalidate_public_shot();
+            return passthrough();
+        };
         let native_pacing = pi.swapchainCount == 1
             && SURFACES.lock().unwrap_or_else(|e| e.into_inner())
                 .get(&sw_entry.surface).is_some_and(|kind| matches!(kind, SurfaceKind::Wayland))
             && QUEUES.lock().unwrap_or_else(|e| e.into_inner())
                 .get(&(queue as usize)).is_some_and(|q| q.device_key == dev_key);
+        // This proof is rechecked under the actual registry lock immediately
+        // before a single-use public dispatch, and again after native Present.
+        let public_candidate = || {
+            if !native_pacing || !sw_entry.public_source || !pi.pNext.is_null()
+                || (pi.waitSemaphoreCount != 0 && pi.pWaitSemaphores.is_null())
+                || sw_entry.retired.load(Ordering::Acquire)
+            { return None; }
+            let chains=SWAPCHAINS.lock().ok()?;
+            if !chains.unique_public_entry((dev_key,sw_handle),&sw_entry) { return None; }
+            Some(net::shared().public_present_epoch())
+        };
+        if public_candidate().is_none() {net::shared().invalidate_public_shot();}
         let _unattributed = (!native_pacing && pi.swapchainCount == 1)
             .then(|| frame_pacing::ambiguous([sw_entry.present_source]));
         let pace = native_pacing.then(|| {
@@ -851,6 +888,9 @@ mod layer {
         let mut sw = sw_entry.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut native_present = None;
         let mut drew_overlay = false;
+        let mut public_present = None;
+        let mut public_ticket = None;
+        let mut public_result = None;
         let done_sem = catch_unwind(AssertUnwindSafe(|| unsafe {
             if sw_entry.retired.load(Ordering::Acquire) {
                 return None;
@@ -905,7 +945,66 @@ mod layer {
                 }
             }
 
+            // Capture eligibility follows the real game image, not the most
+            // recent ordinary overlay frame or any terminal's last receipt.
+            if let Some(epoch)=public_candidate() {
+                if sw.can_copy_src && !sw.init_failed
+                    && crate::renderer::vk_pixel_kind(sw.format).is_some()
+                    && sw.width<=3840 && sw.height<=2160
+                {
+                    public_present=native_present.map(|local|(local,(sw.width,sw.height),epoch));
+                } else {
+                    net::shared().invalidate_public_shot();
+                }
+            }
             let take_shot = net::shared().take_screenshot_request();
+            // Keep legacy F12 untouched and never consume the same waits twice.
+            // A simultaneous legacy request takes its normal path; the scoped
+            // public ticket may only use a later eligible, still-live present.
+            let public=(!take_shot).then(||{
+                let (local,size,epoch)=public_present?;
+                if epoch!=net::shared().public_present_epoch(){return None;}
+                net::shared().take_public_shot(local,sw_entry.present_source,size)
+            }).flatten();
+            if let Some(public)=public {
+                let ticket=public.ticket;
+                public_ticket=Some(ticket);
+                if !net::shared().public_shot_current(ticket) {
+                    public_result=Some(Err(()));
+                    return None;
+                }
+                if sw.renderer.is_none() && !sw.init_failed {
+                    let dev_info={
+                        let g=DEVICES.lock().unwrap_or_else(|e|e.into_inner());
+                        g.get(&sw.device_key).map(|d|(d.dd.clone(),d.mem_props))
+                    };
+                    if let Some((dd,mem_props))=dev_info {
+                        sw.renderer=OverlayRenderer::new(sw.device,dd,mem_props,queue_family,
+                            sw_handle,sw.format,sw.can_copy_src,sw.width,sw.height);
+                        if sw.renderer.is_none(){ sw.init_failed=true; }
+                    }
+                }
+                let Some(renderer)=sw.renderer.as_mut() else {
+                    public_result=Some(Err(()));
+                    return None;
+                };
+                // No ordinary atlas seed/drain, private Frame, cursor or legacy
+                // screenshot is passed into the signed isolated renderer.
+                // It consumes these waits at most once and owns fence cleanup.
+                let (sem,result)=with_queue(queue,||{
+                    if !net::shared().public_shot_current(ticket) {
+                        return (None,Some(Err(())));
+                    }
+                    renderer.process_public_shot_present(queue,img_idx,wait_sems,
+                        Some(&public.frame),public.tex_ops)
+                });
+                drew_overlay=sem.is_some() && renderer.submitted_overlay_draw();
+                public_result=Some(if drew_overlay {result.unwrap_or(Err(()))} else {Err(())});
+                // Even a failed readback may have submitted and consumed waits.
+                // Always honor the returned semaphore, never retry old waits.
+                return sem;
+            }
+
             let frame = net::shared().current_frame();
             let mut tex_ops = net::shared().drain_tex_ops();
             if frame.is_none() && tex_ops.is_empty() && !take_shot {
@@ -919,18 +1018,21 @@ mod layer {
                 };
                 if let Some((dd, mem_props)) = dev_info {
                     sw.renderer = OverlayRenderer::new(sw.device, dd, mem_props, queue_family, sw_handle, sw.format, sw.can_copy_src, sw.width, sw.height);
-                    if sw.renderer.is_some() {
-                        // Seed the freshly created swapchain renderer with every live
-                        // texture (especially egui's font atlas id=0) before applying deltas.
-                        let mut seeded = net::shared().snapshot_tex_ops();
-                        seeded.append(&mut tex_ops);
-                        tex_ops = seeded;
-                    } else {
+                    if sw.renderer.is_none() {
                         sw.init_failed = true;
                     }
                 }
             }
 
+            if sw.renderer.is_some() && sw.ordinary_seed_pending {
+                // The renderer may first have been created for an isolated
+                // public frame. Its normal namespace still needs the exact
+                // ordinary texture snapshot on the next ordinary render.
+                let mut seeded=net::shared().snapshot_tex_ops();
+                seeded.append(&mut tex_ops);
+                tex_ops=seeded;
+                sw.ordinary_seed_pending=false;
+            }
             let Some(renderer) = sw.renderer.as_mut() else {
                 if take_shot {
                     net::shared().send(FromGame::Screenshot(false));
@@ -957,11 +1059,13 @@ mod layer {
         } else {
             forward(p_present_info, true, pace, native_present)
         };
+        let mut accepted_native=false;
         if let Some(generation) = native_present && accepted_present(res, None)
             && !sw_entry.retired.load(Ordering::Acquire)
         {
             let per_chain = (!pi.pResults.is_null()).then(|| unsafe { *pi.pResults });
             if accepted_present(res, per_chain) {
+                accepted_native=true;
                 net::shared().accepted_wayland_present(generation, sw_entry.present_source,
                     done_sem.is_some() && drew_overlay);
             }
@@ -971,6 +1075,24 @@ mod layer {
             sw_entry.last_tear_local.store(proof.local, Ordering::Release);
         }
         drop(sw);
+        // Do not publish while entry/queue/registry locks or Vulkan waits are
+        // held. A different/failed Present, new chain or resize retires this
+        // exact epoch and cannot produce even a scoped success receipt.
+        let public_accepted=public_present.filter(|&(local,_,epoch)|accepted_native
+            && local!=0 && local==net::shared().connection_generation()
+            && public_candidate()==Some(epoch));
+        if let Some((local,size,epoch))=public_accepted {
+            net::shared().observe_public_present(local,sw_entry.present_source,size,epoch);
+        } else {
+            net::shared().invalidate_public_shot();
+        }
+        if let Some(ticket)=public_ticket {
+            if public_accepted.is_some() {
+                net::shared().finish_public_shot(ticket,public_result.unwrap_or(Err(())));
+            } else {
+                net::shared().retire_public_ticket(ticket);
+            }
+        }
         if let Some(proof) = observed_mode
             && !sw_entry.retired.load(Ordering::Acquire)
             && wayland_tearing::native_mode_readback(proof.local, proof.chain) == Some(proof)
@@ -1043,6 +1165,36 @@ mod layer {
         }
 
         #[test]
+        fn w50_public_shot_selection_requires_one_exact_live_native_entry(){
+            let mut chains=Swapchains::default();
+            let make=|public_source|Arc::new(Entry{
+                surface:(1,99),retired:AtomicBool::new(false),
+                last_tear_local:AtomicU64::new(0),
+                fixed_mode:wayland_tearing::FixedMode::new(-1,false),
+                present_source:11,public_source,
+                state:Mutex::new(SwapchainState{
+                    device:ptr::null_mut(),device_key:7,format:0,can_copy_src:false,
+                    width:0,height:0,renderer:None,ordinary_seed_pending:true,init_failed:false,
+                }),
+            });
+            let a=make(true);
+            let foreign=make(false);
+            let recycled=make(true);
+            chains.live.insert((7,10),a.clone());
+            assert!(chains.unique_public_entry((7,10),&a));
+            assert!(!chains.unique_public_entry((7,10),&recycled),"same numeric handle is not the same entry");
+            chains.live.insert((8,10),foreign.clone());
+            assert!(!chains.unique_public_entry((7,10),&a),"second live chain must not capture");
+            chains.live.remove(&(8,10));
+            a.retired.store(true,Ordering::Release);
+            assert!(!chains.unique_public_entry((7,10),&a));
+            chains.live.insert((7,10),foreign.clone());
+            assert!(!chains.unique_public_entry((7,10),&foreign));
+            assert!(!accepted_present(VK_SUCCESS,Some(VK_ERROR_SURFACE_LOST_KHR)));
+            assert!(!accepted_present(VK_ERROR_OUT_OF_DATE_KHR,None));
+        }
+
+        #[test]
         fn surface_retirement_is_instance_scoped_and_device_drain_is_idempotent() {
             let mut chains = Swapchains::default();
             let make = |instance| Arc::new(Entry {
@@ -1050,9 +1202,10 @@ mod layer {
                 last_tear_local: AtomicU64::new(0),
                 fixed_mode: wayland_tearing::FixedMode::new(-1, false),
                 present_source: NEXT_PRESENT_SOURCE.fetch_add(1, Ordering::Relaxed),
+                public_source: false,
                 state: Mutex::new(SwapchainState {
                     device: ptr::null_mut(), device_key: 7, format: 0, can_copy_src: false,
-                    width: 0, height: 0, renderer: None, init_failed: false,
+                    width: 0, height: 0, renderer: None, ordinary_seed_pending: true, init_failed: false,
                 }),
             });
             let a = make(1);
