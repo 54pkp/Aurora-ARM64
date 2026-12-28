@@ -55,7 +55,9 @@ impl CloudCapacity {
         let fresh = report.filter(|r| r.app_id != 0 && r.finished != 0 && r.errors.is_empty()
             && !r.review_changed && r.uploaded == 0 && r.downloaded == 0
             && r.cloud_files as usize == r.files.len());
-        let used = fresh.map(|r| r.cloud_bytes);
+        let used = fresh
+            .filter(|r| !r.cloud_list_size_incomplete)
+            .map(|r| r.cloud_bytes);
         // CloudReport's legacy integer cannot express an explicit zero limit
         // versus an absent RPC field. Positive server limits are authoritative;
         // in the ambiguous case label positive PICS fallback as configured.
@@ -72,7 +74,10 @@ impl CloudCapacity {
 fn apply_quota_readout(report: &mut CloudReport, q: CCloudClientGetAppQuotaUsageResponse) -> Option<u64> {
     if let Some(limit) = q.max_num_bytes { report.quota_bytes = limit; }
     // Presence matters: explicit zero overrides the list total; absent retains it.
-    if let Some(used) = q.existing_bytes { report.cloud_bytes = used; }
+    if let Some(used) = q.existing_bytes {
+        report.cloud_bytes = used;
+        report.cloud_list_size_incomplete = false;
+    }
     q.max_num_bytes
 }
 
@@ -90,6 +95,33 @@ mod w13_capacity_tests {
         assert_eq!(CloudIssue::from_report(&report),Some(CloudIssue::Failed));
         assert_eq!(CloudIssue::from_choice_failure("synthetic cancelled"),CloudIssue::Failed);
     }
+    #[test]
+    fn w43_partial_listing_usage_is_unknown_until_quota_reports_usage() {
+        let mut report = CloudReport {
+            app_id: 9, finished: 1, cloud_files: 2, cloud_bytes: 17,
+            cloud_list_size_incomplete: true,
+            files: vec![
+                model::CloudFile { name: "absent".into(), ..Default::default() },
+                model::CloudFile { name: "known".into(), size: 17, size_reported: true, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let limit = apply_quota_readout(&mut report, CCloudClientGetAppQuotaUsageResponse {
+            max_num_bytes: Some(40), ..Default::default()
+        });
+        let partial = CloudCapacity::from_fresh_report_with_quota(None, Some(&report), limit);
+        assert_eq!((partial.used, partial.used_source), (None, CloudCapacitySource::Unknown));
+        assert_eq!(partial.limit, Some(40));
+        assert_eq!(report.cloud_bytes, 17, "the legacy numeric path is unchanged");
+
+        let limit = apply_quota_readout(&mut report, CCloudClientGetAppQuotaUsageResponse {
+            max_num_bytes: Some(40), existing_bytes: Some(0), ..Default::default()
+        });
+        let measured = CloudCapacity::from_fresh_report_with_quota(None, Some(&report), limit);
+        assert_eq!((measured.used, measured.used_source), (Some(0), CloudCapacitySource::Measured));
+        assert_eq!(report.files[0].reported_size(), None, "quota usage is not a per-file proof");
+    }
+
     #[test]
     fn explicit_zero_usage_overrides_file_list_and_absence_keeps_measured_list() {
         let mut report = CloudReport { app_id: 9, finished: 1, cloud_bytes: 17,
@@ -1401,6 +1433,29 @@ struct RemoteFile {
     sha: String,
     time: u64,
     size: u64,
+    size_reported: bool,
+}
+
+impl RemoteFile {
+    fn from_changelist(raw: String, file: &CCloudAppFileInfo) -> Self {
+        Self {
+            raw,
+            sha: hex(file.sha_file()),
+            time: file.time_stamp(),
+            size: u64::from(file.raw_file_size()),
+            size_reported: file.raw_file_size.is_some(),
+        }
+    }
+
+    fn report_file(&self, name: &str) -> model::CloudFile {
+        model::CloudFile {
+            raw: self.raw.clone(),
+            name: name.to_owned(),
+            size: self.size,
+            size_reported: self.size_reported,
+            time: self.time,
+        }
+    }
 }
 
 // Prefer the canonical spelling, then the lexically first raw name. The
@@ -1944,17 +1999,19 @@ async fn sync_reviewed_inner_with_quota(
                     });
                     continue;
                 }
-                let file = RemoteFile { raw: name, sha: hex(f.sha_file()), time: f.time_stamp(), size: f.raw_file_size() as u64 };
+                let file = RemoteFile::from_changelist(name, f);
+                let size = file.size;
+                report.cloud_list_size_incomplete |= !file.size_reported;
                 if let Err(reason) = insert_remote(&mut remote, key, file) {
                     return ownership::pause(report, reason);
                 }
-                let Some(total) = report.cloud_bytes.checked_add(f.raw_file_size() as u64) else {
+                let Some(total) = report.cloud_bytes.checked_add(size) else {
                     return ownership::pause(report, "Invalid Steam Cloud byte count.");
                 };
                 report.cloud_bytes = total;
             }
             report.cloud_files = remote.len() as u32;
-            report.files = remote.iter().map(|(name, r)| model::CloudFile { raw: r.raw.clone(), name: name.clone(), size: r.size, time: r.time }).collect();
+            report.files = remote.iter().map(|(name, r)| r.report_file(name)).collect();
             report.files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
             if revoked(&mut report, valid) {
                 return report;
@@ -1982,7 +2039,7 @@ async fn sync_reviewed_inner_with_quota(
             let is_empty = entries.is_empty();
             for entry in entries {
                 let key = clean_name(&entry.raw);
-                let file = RemoteFile { raw: entry.raw, sha: entry.sha, time: entry.time, size: entry.size };
+                let file = RemoteFile { raw: entry.raw, sha: entry.sha, time: entry.time, size: entry.size, size_reported: true };
                 if let Err(reason) = insert_remote(&mut remote, key, file) {
                     return ownership::pause(report, reason);
                 }
@@ -1992,7 +2049,7 @@ async fn sync_reviewed_inner_with_quota(
                 report.cloud_bytes = total;
             }
             report.cloud_files = remote.len() as u32;
-            report.files = remote.iter().map(|(name, r)| model::CloudFile { raw: r.raw.clone(), name: name.clone(), size: r.size, time: r.time }).collect();
+            report.files = remote.iter().map(|(name, r)| r.report_file(name)).collect();
             report.files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
             is_empty
         }
@@ -5146,8 +5203,8 @@ mod tests {
 
     #[test]
     fn later_invalid_slot_blocks_index_before_any_download() {
-        let index = RemoteFile { raw: "index".into(), sha: "a".repeat(40), time: 3, size: 4 };
-        let mut slot = RemoteFile { raw: "slot".into(), sha: String::new(), time: 4, size: 8 };
+        let index = RemoteFile { raw: "index".into(), sha: "a".repeat(40), time: 3, size: 4, size_reported: true };
+        let mut slot = RemoteFile { raw: "slot".into(), sha: String::new(), time: 4, size: 8, size_reported: true };
         let plan = |slot: &RemoteFile| download_issue([("index", &index), ("slot", slot)]);
         assert_eq!(plan(&slot).unwrap().0, "slot");
         slot.sha = "b".repeat(40);
@@ -5179,11 +5236,38 @@ mod tests {
         let mut remote: HashMap<String, RemoteFile> = HashMap::new();
         for (known, missing) in [(rule, api), (api, rule)] {
             remote.clear();
-            remote.insert(known.into(), RemoteFile { raw: known.into(), sha: "a".repeat(40), time: 5, size: 1 });
+            remote.insert(known.into(), RemoteFile { raw: known.into(), sha: "a".repeat(40), time: 5, size: 1, size_reported: true });
             assert!(documents_twin(missing, path, &local, |k| remote.contains_key(k)));
             assert!(!documents_twin(known, path, &local, |k| remote.contains_key(k)));
             assert!(!documents_twin(missing, Path::new("remote/Slot"), &local, |k| remote.contains_key(k)));
             assert!(!documents_twin(missing, path, &BTreeMap::new(), |k| remote.contains_key(k)));
+        }
+    }
+
+    #[test]
+    fn w43_changelist_size_presence_preserves_legacy_numbers_and_canonical_target() {
+        let candidates = [None, Some(0), Some(17)];
+        for raw_file_size in candidates {
+            let wire = CCloudAppFileInfo { raw_file_size, ..Default::default() };
+            let remote = RemoteFile::from_changelist("fixture.sav".into(), &wire);
+            assert_eq!(remote.size, u64::from(wire.raw_file_size()));
+            assert_eq!(remote.report_file("fixture.sav").reported_size(), raw_file_size.map(u64::from));
+        }
+        for names in [["save/slot", "save//slot"], ["save//slot", "save/slot"]] {
+            let mut files = HashMap::new();
+            for raw in names {
+                let wire = CCloudAppFileInfo {
+                    raw_file_size: (raw != "save/slot").then_some(0),
+                    ..Default::default()
+                };
+                let remote = RemoteFile::from_changelist(raw.into(), &wire);
+                assert_eq!(remote.size, 0);
+                assert!(insert_remote(&mut files, clean_name(raw), remote).is_ok());
+            }
+            assert_eq!(upload_name("save/slot", files.get("save/slot")), "save/slot");
+            let projected = files["save/slot"].report_file("save/slot");
+            assert_eq!(projected.raw, "save/slot");
+            assert_eq!(projected.reported_size(), None, "an alias cannot lend its size proof");
         }
     }
 
@@ -5193,7 +5277,7 @@ mod tests {
         let first = "save//slot";
         let second = r"save\slot";
         let file = |raw: &str, sha: &str| RemoteFile {
-            raw: raw.into(), sha: sha.repeat(40), time: 3, size: 4,
+            raw: raw.into(), sha: sha.repeat(40), time: 3, size: 4, size_reported: true,
         };
         for names in [
             vec![first, second], vec![second, first],
@@ -5212,7 +5296,7 @@ mod tests {
 
     #[test]
     fn ordinary_upload_updates_the_existing_legacy_slot() {
-        let old = RemoteFile { raw: "save//slot".into(), sha: "base".into(), time: 3, size: 4 };
+        let old = RemoteFile { raw: "save//slot".into(), sha: "base".into(), time: 3, size: 4, size_reported: true };
         let key = clean_name(&old.raw);
         assert_eq!(decide(Some("new"), Some(&old.sha), Some("base")), Plan::Upload);
         let mut files = BTreeMap::from([(old.raw.clone(), "base")]);
@@ -5233,7 +5317,7 @@ mod tests {
 
     #[test]
     fn windows_cloud_keys_match_the_local_scan_without_renaming_the_remote() {
-        let old = RemoteFile { raw: r"save\slot".into(), sha: "base".into(), time: 3, size: 4 };
+        let old = RemoteFile { raw: r"save\slot".into(), sha: "base".into(), time: 3, size: 4, size_reported: true };
         let local = "save/slot";
         let remote = BTreeMap::from([(clean_name(&old.raw), old)]);
         assert_eq!(decide(Some("base"), remote.get(local).map(|r| r.sha.as_str()), None), Plan::Same);
@@ -5396,7 +5480,7 @@ mod tests {
         let rec = std::sync::Arc::new(review::create_atomic_backup(&temp.path().join("bk"),
             t.steam_id, t.app_id, 1, [(name, dst.as_path())]).unwrap().unwrap());
         let payload = rec.backup_dir.join(&rec.entries[0].backup_rel_path);
-        let remote = RemoteFile { raw: name.into(), sha: hex(&sha1(b"cloud")), size: 5, time: 0 };
+        let remote = RemoteFile { raw: name.into(), sha: hex(&sha1(b"cloud")), size: 5, time: 0, size_reported: true };
         let stage = || stage_download(&t, &dst, name, b"cloud", 0, &|| true, &store).unwrap();
         let tmp = stage();
         let staging_path = tmp.to_path_buf();
