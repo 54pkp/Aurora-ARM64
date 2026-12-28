@@ -2386,6 +2386,112 @@ fn steam_home_friends_activity_uses_real_dates_and_exact_owner_locale() {
     assert!(matches!(home_friends_activity(&state, Some(41), "english"), HomeFriendActivity::Offline));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewsCalendarLabel {
+    Today,
+    Yesterday,
+    Absolute,
+}
+
+fn news_calendar_label(
+    event: u64,
+    now: u64,
+    local_event: Option<u64>,
+    local_now: Option<u64>,
+) -> NewsCalendarLabel {
+    // A future post is never a relative past label, even on today's date.
+    if event > now {
+        return NewsCalendarLabel::Absolute;
+    }
+    let (Some(event), Some(now)) = (local_event, local_now) else {
+        return NewsCalendarLabel::Absolute;
+    };
+    match (now / 86_400).checked_sub(event / 86_400) {
+        Some(0) => NewsCalendarLabel::Today,
+        Some(1) => NewsCalendarLabel::Yesterday,
+        _ => NewsCalendarLabel::Absolute,
+    }
+}
+
+// UTC-shaped seconds for the actual local wall date. Convert both timestamps
+// separately: a daylight-saving boundary can give them different offsets.
+fn news_local_wall_time(unix: u64) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let clock = libc::time_t::try_from(unix).ok()?;
+        let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+        // SAFETY: clock is initialized and localtime_r writes the caller's
+        // private tm only; use it only when the conversion succeeds.
+        let offset = unsafe {
+            if libc::localtime_r(&clock, local.as_mut_ptr()).is_null() {
+                return None;
+            }
+            local.assume_init().tm_gmtoff as i64
+        };
+        unix.checked_add_signed(offset)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SystemTimeToTzSpecificLocalTimeEx(
+                zone: *const std::ffi::c_void,
+                utc: *const SYSTEMTIME,
+                local: *mut SYSTEMTIME,
+            ) -> i32;
+        }
+        let (year, month, day) = ui::calendar_date(unix);
+        let wall = unix % 86_400;
+        let utc = SYSTEMTIME {
+            wYear: u16::try_from(year).ok()?,
+            wMonth: month as u16,
+            wDay: day as u16,
+            wDayOfWeek: 0,
+            wHour: (wall / 3_600) as u16,
+            wMinute: (wall / 60 % 60) as u16,
+            wSecond: (wall % 60) as u16,
+            wMilliseconds: 0,
+        };
+        let mut local = std::mem::MaybeUninit::<SYSTEMTIME>::uninit();
+        // SAFETY: UTC is initialized; the output is initialized on success.
+        let local = unsafe {
+            if SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, local.as_mut_ptr()) == 0 {
+                return None;
+            }
+            local.assume_init()
+        };
+        for delta in [-86_400_i64, 0, 86_400] {
+            let Some(day) = (unix - wall).checked_add_signed(delta) else {
+                continue;
+            };
+            if ui::calendar_date(day)
+                == (i64::from(local.wYear), u32::from(local.wMonth), u32::from(local.wDay))
+            {
+                return day.checked_add(
+                    u64::from(local.wHour) * 3_600 + u64::from(local.wMinute) * 60
+                        + u64::from(local.wSecond),
+                );
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = unix;
+        None
+    }
+}
+
+fn news_date_label(event: u64, now: u64, local_now: Option<u64>) -> String {
+    let local_event = news_local_wall_time(event);
+    match news_calendar_label(event, now, local_event, local_now) {
+        NewsCalendarLabel::Today => t!("Today").to_owned(),
+        NewsCalendarLabel::Yesterday => t!("Yesterday").to_owned(),
+        NewsCalendarLabel::Absolute => ui::date(local_event.unwrap_or(event)),
+    }
+}
+
 fn build_home_model(
     bp: &BigPicture,
     f: &mut Frame,
@@ -2493,16 +2599,12 @@ fn build_home_model(
     let HomeNewsInputs { enabled: show_whats_new, loading, posts } = news_inputs;
     let (news_loading, news) = if show_whats_new {
         let now_ts = now_unix();
+        let local_now = news_local_wall_time(now_ts);
         let cards = super::settings::gap7::visible_news(posts, updates_only, |(_, _, e)| e.kind.is_update())
             .take(12)
             .map(|(app_id, post_index, e)| {
                 let game = f.app.state.app_name(app_id).unwrap_or_default().to_string();
-                let age = now_ts.saturating_sub(e.time) / 86_400;
-                let when = match age {
-                    0 => t!("Today").to_string(),
-                    1 => t!("Yesterday").to_string(),
-                    _ => ui::date(e.time),
-                };
+                let when = news_date_label(e.time, now_ts, local_now);
                 let source_meta = if game.is_empty() {
                     when
                 } else {
@@ -3090,17 +3192,14 @@ fn whats_new(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: &mut f32, first
     } else {
         let posts: Vec<_> = posts.into_iter().take(12).collect();
         let tiles = shelf(bp, ui, f, y, "news", posts.len(), tile, |i| Id::unique(("bp-news", posts[i].0, posts[i].1)));
+        let now = now_unix();
+        let local_now = news_local_wall_time(now);
         for (i, r, hit) in tiles {
             let (id, idx, e) = &posts[i];
             let game = f.app.state.app_name(*id).unwrap_or_default().to_string();
             let header = art::header(*id);
             let urls: Vec<&str> = e.capsule.as_deref().into_iter().chain(e.header.as_deref()).chain(std::iter::once(header.as_str())).collect();
-            let age = now_unix().saturating_sub(e.time) / 86_400;
-            let when = match age {
-                0 => t!("Today").to_string(),
-                1 => t!("Yesterday").to_string(),
-                _ => ui::date(e.time),
-            };
+            let when = news_date_label(e.time, now, local_now);
             wide(bp, ui, f, r, &hit, i + 2, &urls, &e.title, &format!("{game} · {when}"), f.t.text_faint);
             if hit.focused {
                 bp.bg_want = Some(*id);
@@ -3114,7 +3213,7 @@ fn whats_new(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: &mut f32, first
 }
 
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct NewsScope {
     owner: u64,
     login_epoch: u64,
@@ -3441,6 +3540,306 @@ mod w20_news_visits {
 }
 
 /// Inline What's New article reader (scrolls with up/down or right stick).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum NewsVideoAction {
+    Copy,
+    Open,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewsVideoResult {
+    CopyRequested,
+    BrowserRequested,
+    BrowserBlocked,
+    BrowserFailed,
+}
+
+fn news_video_id(raw: &str) -> Option<&str> {
+    // The store parser already produces a canonical ID. Revalidate the
+    // exact token here: a URL, query, controls or padded input isn't an ID.
+    store::html::valid_youtube_id(raw).filter(|id| *id == raw)
+}
+
+fn news_video_request(
+    raw: &str,
+    press: Option<NewsVideoAction>,
+    browser_blocked: bool,
+    copy: impl FnOnce(String),
+    open: impl FnOnce(&str) -> bool,
+) -> Option<NewsVideoResult> {
+    let action = press?;
+    let id = news_video_id(raw)?;
+    Some(match action {
+        NewsVideoAction::Copy => {
+            copy(format!("https://www.youtube.com/watch?v={id}"));
+            NewsVideoResult::CopyRequested
+        }
+        NewsVideoAction::Open => {
+            if browser_blocked {
+                NewsVideoResult::BrowserBlocked
+            } else if open(id) {
+                NewsVideoResult::BrowserRequested
+            } else {
+                NewsVideoResult::BrowserFailed
+            }
+        }
+    })
+}
+
+#[derive(Clone)]
+struct NewsVideoFrame {
+    visit: Id,
+    frame: u64,
+    visible: Vec<(Id, Rect)>,
+    notice: Option<(Id, &'static str)>,
+    issued: bool,
+}
+
+impl NewsVideoFrame {
+    fn immediately_before(&self, current: &Self) -> bool {
+        self.visit == current.visit && self.frame.checked_add(1) == Some(current.frame)
+    }
+
+    fn approve(
+        &mut self,
+        previous: Option<&Self>,
+        id: Id,
+        rect: Rect,
+        visible: bool,
+        ready: bool,
+        pressed: bool,
+    ) -> bool {
+        if !visible {
+            return false;
+        }
+        self.visible.push((id, rect));
+        if ready && pressed && !self.issued
+            && previous.is_some_and(|old| {
+                old.immediately_before(self) && old.visible.contains(&(id, rect))
+            })
+        {
+            self.issued = true;
+            return true;
+        }
+        false
+    }
+}
+
+fn news_video_frame_store() -> Id {
+    Id::unique("bp-news-video-last-paint")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn news_video_card(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &Frame,
+    bounds: Rect,
+    steam_skin: bool,
+    ordinal: usize,
+    source: &str,
+    previous: Option<&NewsVideoFrame>,
+    current: &mut NewsVideoFrame,
+) -> f32 {
+    let Some(id) = news_video_id(source) else { return bounds.top(); };
+    let s = f.s;
+    let width = bounds.width().max(1.0);
+    let left = bounds.left();
+    let y = bounds.top();
+    let card = current.visit.with((ordinal, id));
+    let blocked = crate::links::external_browser_blocked_in_session();
+    let row_h = (52.0 * s).max(44.0).max(paint::MIN_HIT_TARGET_PX);
+    let inset = (14.0 * s).min(width * 0.15);
+    let inner = (width - 2.0 * inset).max(1.0);
+    let row = |top| Rect::from_min_size(pos2(left + inset, top), vec2(inner, row_h));
+    let copy_row = row(y + 52.0 * s);
+    let open_row = row(copy_row.bottom() + 6.0 * s);
+    let card_r = Rect::from_min_max(
+        pos2(left, y),
+        pos2(left + width, open_row.bottom() + 49.0 * s),
+    );
+    let (bg, border, title, muted) = if steam_skin {
+        use super::steam_skin::SpPalette;
+        (SpPalette::GREYNEUTRAL_6, SpPalette::FIELD_SEPARATOR,
+            SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_11)
+    } else {
+        (f.t.surface, f.t.border, f.t.text, f.t.text_dim)
+    };
+    let p = ui.painter();
+    let rad = paint::radius(if steam_skin { 4.0 * s } else { 12.0 * s });
+    p.rect_filled(card_r, rad, bg);
+    p.rect_stroke(card_r, rad, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    paint::line(
+        p, pos2(left + inset, y + 12.0 * s), Align2::LEFT_TOP,
+        &format!("{} · YouTube", t!("Video")), w::font_semibold(22.0 * s), title, inner,
+    );
+
+    let copy_id = card.with(NewsVideoAction::Copy);
+    let open_id = card.with(NewsVideoAction::Open);
+    let copy = compact_row(bp, ui, f, copy_id, copy_row, icons::COPY, t!("Copy link"), "");
+    // Keep the control shape and short reason in the controller-only session,
+    // but don't register a misleading action or launch anything.
+    let open = if blocked {
+        p.rect_filled(open_row, rad, bg);
+        p.rect_stroke(open_row, rad, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+        p.text(pos2(open_row.left() + 23.0 * s, open_row.center().y), Align2::CENTER_CENTER,
+            icons::EXTERNAL, w::font(21.0 * s), muted);
+        paint::line(p, pos2(open_row.left() + 49.0 * s, open_row.center().y), Align2::LEFT_CENTER,
+            t!("Watch on YouTube"), w::font_semibold(21.0 * s), muted, (inner - 65.0 * s).max(1.0));
+        if bp.focus.current == Some(open_id) {
+            bp.focus.current = Some(copy_id);
+            bp.focus.by_pointer = false;
+        }
+        false
+    } else {
+        compact_row(bp, ui, f, open_id, open_row, icons::EXTERNAL, t!("Watch on YouTube"), "").activated
+    };
+
+    let clip = ui.clip_rect().intersect(f.view);
+    let owns_input = ui.is_enabled() && ui.is_visible() && ui.ctx().current_pass_index() == 0
+        && !f.app.demo && !f.app.exiting && !bp.launch_dialog && bp.menu.is_none()
+        && bp.quick_access.is_none() && super::handoff::focused(ui.ctx());
+    let ready = owns_input && !bp.focus.moved;
+    let shown = |rect: Rect| owns_input && rect.is_positive() && clip.contains_rect(rect);
+    let action = if current.approve(previous, copy_id, copy_row, shown(copy_row), ready, copy.activated) {
+        if !blocked {
+            // Register the sibling even when Copy wins the frame.
+            current.approve(previous, open_id, open_row, shown(open_row), false, false);
+        }
+        Some(NewsVideoAction::Copy)
+    } else if !blocked
+        && current.approve(previous, open_id, open_row, shown(open_row), ready, open)
+    {
+        Some(NewsVideoAction::Open)
+    } else {
+        None
+    };
+    if let Some(result) = news_video_request(
+        id, action, crate::links::external_browser_blocked_in_session(),
+        |url| ui.ctx().copy_text(url), crate::links::open_youtube,
+    ) {
+        let notice = match result {
+            NewsVideoResult::BrowserBlocked => Some(t!("Not available in Aurora")),
+            NewsVideoResult::BrowserFailed => Some(t!("Couldn't open the browser. Check your default browser and try again.")),
+            _ => None,
+        };
+        current.notice = notice.map(|message| (card, message));
+        // Preserve the actual trigger on failure; B still follows the normal
+        // article stack route. No success claim for a detached browser launch.
+        if notice.is_some() {
+            bp.focus.current = Some(open_id);
+            bp.focus.by_pointer = false;
+        }
+        ui.ctx().request_repaint();
+    }
+    let note = current.notice
+        .filter(|(source, _)| *source == card)
+        .map(|(_, note)| note)
+        .unwrap_or_else(|| if blocked { t!("Not available in Aurora") } else { t!("Opens in your browser") });
+    paint::wrapped(p, pos2(left + inset, open_row.bottom() + 7.0 * s),
+        note, w::font(16.0 * s), muted, inner, 2);
+    card_r.bottom() + 20.0 * s
+}
+
+#[cfg(test)]
+mod w26_news_sources {
+    use super::*;
+    use std::cell::Cell;
+
+    fn frame(visit: Id, frame: u64) -> NewsVideoFrame {
+        NewsVideoFrame { visit, frame, visible: Vec::new(), notice: None, issued: false }
+    }
+
+    #[test]
+    fn w26_card_requires_exact_painted_source_on_same_visit_and_new_press() {
+        let same_gid = "post-a";
+        let first = Id::unique(("fixture-news", 1, same_gid));
+        let reopened = Id::unique(("fixture-news", 2, same_gid));
+        let rect = Rect::from_min_size(pos2(20.0, 60.0), vec2(300.0, 64.0));
+        let copy = first.with((0, "A-b_1")).with(NewsVideoAction::Copy);
+        let open = first.with((0, "A-b_1")).with(NewsVideoAction::Open);
+        let mut before = frame(first, 12);
+        assert!(!before.approve(None, copy, rect, true, true, true));
+        assert!(!before.approve(None, open, rect, true, true, false));
+
+        let mut next = frame(first, 13);
+        assert!(!next.approve(Some(&before), copy, rect, true, true, false));
+        assert!(!next.approve(Some(&before), copy, rect, false, true, true));
+        assert!(!next.approve(Some(&before), copy, rect, true, false, true));
+        assert!(!next.approve(Some(&before), copy, rect.translate(vec2(0.0, 1.0)), true, true, true));
+        assert!(!next.approve(Some(&before), first.with((0, "B-b_1")).with(NewsVideoAction::Copy),
+            rect, true, true, true));
+        // Even a recycled input ID cannot use the same GID from an old visit.
+        assert!(!frame(reopened, 13).approve(Some(&before), copy, rect, true, true, true));
+        assert!(!frame(first, 14).approve(Some(&before), copy, rect, true, true, true));
+        assert!(next.approve(Some(&before), copy, rect, true, true, true));
+        assert!(!next.approve(Some(&before), open, rect, true, true, true));
+    }
+
+    #[test]
+    fn w26_untrusted_or_unactivated_video_has_no_side_effects() {
+        let copies = Cell::new(0);
+        let opens = Cell::new(0);
+        let copy = |_: String| copies.set(copies.get() + 1);
+        let open = |_: &str| { opens.set(opens.get() + 1); true };
+        for bad in ["", "https://www.youtube.com/watch?v=A-b_1", "A-b_1&list=Other",
+            " A-b_1", "A-b_1\n", "../something", "A-b_1?x=y", "你好"]
+        {
+            assert_eq!(news_video_request(bad, Some(NewsVideoAction::Copy), false, copy, open), None);
+            assert_eq!(news_video_request(bad, Some(NewsVideoAction::Open), false, copy, open), None);
+        }
+        assert_eq!(news_video_request("A-b_1", None, false, copy, open), None);
+        assert_eq!((copies.get(), opens.get()), (0, 0));
+    }
+
+    #[test]
+    fn w26_browser_policy_does_not_break_copy_and_failure_is_not_success() {
+        let copies = Cell::new(0);
+        let opens = Cell::new(0);
+        let copy = |url: String| {
+            assert_eq!(url, "https://www.youtube.com/watch?v=A-b_1");
+            copies.set(copies.get() + 1);
+        };
+        let failed_opener = |id: &str| {
+            assert_eq!(id, "A-b_1");
+            opens.set(opens.get() + 1);
+            false
+        };
+        assert_eq!(news_video_request("A-b_1", Some(NewsVideoAction::Open), true, copy, failed_opener),
+            Some(NewsVideoResult::BrowserBlocked));
+        assert_eq!((copies.get(), opens.get()), (0, 0));
+        assert_eq!(news_video_request("A-b_1", Some(NewsVideoAction::Copy), true, copy, failed_opener),
+            Some(NewsVideoResult::CopyRequested));
+        assert_eq!((copies.get(), opens.get()), (1, 0));
+        assert_eq!(news_video_request("A-b_1", Some(NewsVideoAction::Open), false, copy, failed_opener),
+            Some(NewsVideoResult::BrowserFailed));
+        assert_eq!((copies.get(), opens.get()), (1, 1));
+        assert_eq!(news_video_request("A-b_1", Some(NewsVideoAction::Open), false, copy, |_| true),
+            Some(NewsVideoResult::BrowserRequested));
+    }
+
+    #[test]
+    fn w26_relative_news_date_uses_local_midnight_not_age_buckets() {
+        use NewsCalendarLabel::*;
+        let midnight = 1_767_225_600;
+        // UTC+08: both UTC timestamps fall on Dec 31, local dates straddle New Year.
+        let event = midnight - 28_800 - 1;
+        let now = event + 2;
+        assert_eq!(news_calendar_label(event, now, Some(event + 28_800), Some(now + 28_800)), Yesterday);
+        assert_eq!(news_calendar_label(event + 2, now + 2, Some(now + 28_800), Some(now + 28_802)), Today);
+        assert_eq!(news_calendar_label(now + 1, now, Some(now + 28_801), Some(now + 28_800)), Absolute);
+        // Fall-back day: 25 elapsed hours can still be yesterday. Two
+        // event/current offsets are used rather than the current offset twice.
+        let local_event = midnight + 1_800;
+        let local_now = local_event + 86_400;
+        let utc_event = local_event + 14_400;
+        let utc_now = local_now + 18_000;
+        assert_eq!(utc_now - utc_event, 90_000);
+        assert_eq!(news_calendar_label(utc_event, utc_now, Some(local_event), Some(local_now)), Yesterday);
+        assert_eq!(news_calendar_label(event, now, None, Some(now + 28_800)), Absolute);
+    }
+}
+
 fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, index: usize) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
@@ -3482,11 +3881,29 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     }
     let _ = r;
     y += 92.0 * s;
+    if bp.page() != Page::News(id, index) {
+        return y - top;
+    }
+
+    let mut video = NewsVideoFrame {
+        visit: private_ui_id(("bp-news-video", bp.page_state_key(), bp.page_focus_epoch,
+            &scope, id, event.gid.as_str(), event.time)),
+        frame: ui.ctx().cumulative_frame_nr(),
+        visible: Vec::new(),
+        notice: None,
+        issued: false,
+    };
+    let last = ui.ctx().data(|data| data.get_temp::<NewsVideoFrame>(news_video_frame_store()));
+    video.notice = last.as_ref()
+        .filter(|old| old.immediately_before(&video)
+            || (old.visit == video.visit && old.frame == video.frame))
+        .and_then(|old| old.notice);
+    let previous = last.filter(|old| old.immediately_before(&video));
 
     let p = ui.painter().clone();
     let title_r = paint::wrapped(&p, pos2(left, y), &event.title, w::font_bold(38.0 * s), f.t.text, width, 3);
     y = title_r.bottom() + 10.0 * s;
-    p.text(pos2(left, y), Align2::LEFT_TOP, ui::date(event.time), w::font_medium(19.0 * s), f.t.text_dim);
+    p.text(pos2(left, y), Align2::LEFT_TOP, ui::date(news_local_wall_time(event.time).unwrap_or(event.time)), w::font_medium(19.0 * s), f.t.text_dim);
     y += 38.0 * s;
 
     if let Some(url) = event.header.as_deref().and_then(store::html::valid_http_url)
@@ -3498,7 +3915,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         let r = paint::wrapped(&p, pos2(left, y), &event.summary, w::font(22.0 * s), f.t.text, width, usize::MAX);
         y = r.bottom() + 20.0 * s;
     } else {
-        for block in &event.body {
+        for (ordinal, block) in event.body.iter().enumerate() {
             match block {
                 store::html::Block::Heading(h) => {
                     y += 10.0 * s;
@@ -3524,9 +3941,16 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                         y = news_image(ui, f, left, y, width, &url, steam_skin);
                     }
                 }
-                store::html::Block::Video(_) => {}
+                store::html::Block::Video(id) => {
+                    let box_head = Rect::from_min_size(pos2(left, y), vec2(width, 0.0));
+                    y = news_video_card(bp, ui, f, box_head, steam_skin, ordinal, id,
+                        previous.as_ref(), &mut video);
+                }
             }
         }
+    }
+    if ui.ctx().current_pass_index() == 0 {
+        ui.ctx().data_mut(|data| data.insert_temp(news_video_frame_store(), video));
     }
     y - top + 40.0 * s
 }

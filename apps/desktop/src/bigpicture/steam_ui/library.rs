@@ -1741,6 +1741,14 @@ pub(crate) fn draw(
     (height, action)
 }
 
+// Guard activation even if another widget already consumed this frame's smooth delta.
+fn library_vertical_wheel_active(i: &egui::InputState) -> bool {
+    i.smooth_scroll_delta.y != 0.0
+        || i.raw.events.iter().any(|event| matches!(event,
+            egui::Event::MouseWheel { delta, phase: egui::TouchPhase::Move, .. }
+            if delta.y != 0.0))
+}
+
 fn draw_inner(
     bp: &mut BigPicture,
     ui: &mut Ui,
@@ -2021,8 +2029,11 @@ fn draw_inner(
                 (bottom, crumb_action.or(grid_action))
             } else {
                 let ordered = root_collection_view(ui.ctx(), model);
+                let source = if collection_reference.is_some() { "responsive-collections" } else { "collections" };
+                let mut activation = LibraryCardActivation::begin(bp, ui, &input, &ordered, source, false);
                 let result = if let Some(u) = collection_reference {
-                    super::gap14::collections(bp, ui, view, super::gap14::collection_body_top(top, tab_bar_h, u), clip, &ordered, u, s)
+                    super::gap14::collections(bp, ui, view, super::gap14::collection_body_top(top, tab_bar_h, u),
+                        clip, &ordered, &mut activation, u, s)
                 } else {
                     draw_collections_grid(
                         bp,
@@ -2033,11 +2044,13 @@ fn draw_inner(
                         content_w,
                         clip,
                         &ordered,
+                        &mut activation,
                         input.reduced_motion,
                         s,
                         None,
                     )
                 };
+                activation.finish(ui);
                 follow_root_collection_order(bp, ui, &ordered, clip.intersect(view));
                 result
             }
@@ -2459,6 +2472,182 @@ fn paint_remote_play_notice(
     rect.bottom() + 14.0 * s
 }
 
+
+// Focus deliberately registers virtual items for navigation. Only this local
+// presentation receipt can turn an A/Enter or a genuine pointer click into a
+// Library action. Never queue an intent to replay when the card is revealed.
+#[derive(Clone, Default)]
+struct CardPaintFrame {
+    epoch: Option<(u64, Id)>,
+    complete: std::collections::HashMap<Id, Rect>,
+}
+
+#[derive(Clone, Default)]
+struct CardPaintHistory {
+    previous: CardPaintFrame,
+    current: CardPaintFrame,
+    pointer: Option<(Id, Rect)>,
+    consumed: Option<u64>,
+}
+
+impl CardPaintHistory {
+    fn begin(&mut self, frame: u64, scope: Id) {
+        let epoch = Some((frame, scope));
+        if self.current.epoch == epoch {
+            // Multiple layout passes are still only one presentation frame.
+            self.current.complete.clear();
+            return;
+        }
+        if self.current.epoch == frame.checked_sub(1).map(|before| (before, scope)) {
+            self.previous = std::mem::take(&mut self.current);
+        } else {
+            self.previous = CardPaintFrame::default();
+            self.pointer = None;
+        }
+        self.current = CardPaintFrame { epoch, ..Default::default() };
+    }
+
+    fn visible(&mut self, key: Id, rect: Rect, fully_settled: bool) -> bool {
+        if !fully_settled {
+            if self.pointer.is_some_and(|(id, _)| id == key) {
+                self.pointer = None;
+            }
+            return false;
+        }
+        self.current.complete.insert(key, rect);
+        self.previous.complete.get(&key) == Some(&rect)
+    }
+}
+
+/// Shared by ordinary Library cards and both root collection painters.
+pub(super) struct LibraryCardActivation {
+    key: Id,
+    frame: u64,
+    owner: Option<u64>,
+    active: bool,
+    manual: bool,
+    paging: bool,
+    resting: bool,
+    press: Option<Pos2>,
+    release: Option<Pos2>,
+    down: bool,
+    pointer_busy: bool,
+    paint: CardPaintHistory,
+}
+
+impl LibraryCardActivation {
+    fn begin(
+        bp: &mut BigPicture, ui: &Ui, input: &LibraryDrawInput<'_>,
+        model: &LibraryModel, source: &'static str, paging: bool,
+    ) -> Self {
+        let key = Id::unique(("bp-library-card-input", bp.in_game(), ui.ctx().viewport_id()));
+        let scope = Id::new((
+            source, model.filter_scope, bp.page_since.to_bits(), bp.page_focus_epoch,
+            (model.active_tab, input.shelf.is_some()), model.drilled_collection.as_ref().map(|(key, _)| key),
+            (&model.search_query, model.search_open), model.shortcut_revision,
+            model.import_scope.map(|scope| (scope.parent, scope.login, scope.viewport)),
+            input.family_state.map(|state| state.launch_epoch),
+        ));
+        let frame = ui.ctx().cumulative_frame_nr();
+        let mut history = ui.data(|d| d.get_temp::<CardPaintHistory>(key)).unwrap_or_default();
+        history.begin(frame, scope);
+
+        let (press, release, down, pointer_busy, wheel, ambiguous) = ui.input(|i| {
+            let (mut press, mut release) = (None, None);
+            let mut ambiguous = false;
+            for event in &i.raw.events {
+                if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } = event {
+                    if *pressed {
+                        ambiguous |= press.replace(*pos).is_some() || release.is_some();
+                    } else {
+                        ambiguous |= release.replace(*pos).is_some();
+                    }
+                }
+            }
+            let down = i.pointer.primary_down();
+            let busy = down || i.pointer.primary_pressed() || i.pointer.primary_released()
+                || press.is_some() || release.is_some();
+            let wheel = library_vertical_wheel_active(i);
+            if ambiguous {
+                (None, None, down, busy, wheel, true)
+            } else {
+                (press, release, down, busy, wheel, false)
+            }
+        });
+        let manual = input.stick_scroll != 0.0 || (wheel && ui.rect_contains_pointer(input.view));
+        let scrolling = {
+            let sc = bp.scroller("page");
+            (sc.pos - sc.target).abs()
+        };
+        let active = ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+            && super::super::handoff::focused(ui.ctx()) && bp.library_filter_drawer.is_none();
+        let resting = scrolling < 0.5 && !manual && !paging;
+        if !active || !resting || ambiguous || press.is_some() {
+            history.pointer = None;
+        }
+        Self { key, frame, owner: model.filter_scope.map(|scope| scope.owner), active, manual,
+            paging, resting, press, release, down, pointer_busy, paint: history }
+    }
+
+    pub(super) fn accepts_owner(&self, owner: u64) -> bool {
+        self.owner.unwrap_or(0) == owner
+    }
+
+    pub(super) fn allow(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id,
+        rect: Rect, clip: Rect, hit: &Hit) -> bool
+    {
+        let full = primitives::rect_is_finite(rect) && rect.is_positive() && clip.contains_rect(rect);
+        let ready = self.paint.visible(id, rect, self.active && self.resting && full);
+        if ready && self.press.is_some_and(|p| rect.contains(p))
+            && hit.response.as_ref().is_some_and(|r| r.enabled())
+        {
+            self.paint.pointer = Some((id, rect));
+        }
+        if !hit.activated {
+            return false;
+        }
+        let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
+        let pointer = self.release.is_some_and(|p| rect.contains(p))
+            && self.paint.pointer == Some((id, rect))
+            && hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        let controller = !clicked && !self.pointer_busy && hit.focused;
+        if ready && (pointer || controller) && self.paint.consumed != Some(self.frame) {
+            self.paint.consumed = Some(self.frame);
+            self.paint.pointer = None;
+            return true;
+        }
+
+        // First A on a hidden card only reveals it using this body's actual
+        // clip (including its pinned strip). Manual input and RT/LT still own
+        // scrolling. A release never causes a reveal or invokes the old row.
+        if self.active && !clicked && hit.focused && !full && !self.paging {
+            if !self.manual && !self.pointer_busy && clip.is_positive() && rect.is_positive()
+                && primitives::rect_is_finite(rect)
+            {
+                let sc = bp.scroller("page");
+                let y = rect.top() - clip.top() + sc.pos;
+                sc.reveal(y, y + rect.height(), clip.height(), 1.0);
+                ui.ctx().request_repaint();
+            }
+            bp.focus.moved = false;
+        } else if self.active && full && !ready && !self.manual {
+            // An input on the first settled frame was consumed. Show the next
+            // stable frame without replaying that input.
+            ui.ctx().request_repaint();
+        }
+        false
+    }
+
+    fn finish(mut self, ui: &Ui) {
+        if self.release.is_some() || !self.down
+            || self.paint.pointer.is_some_and(|(id, rect)| self.paint.current.complete.get(&id) != Some(&rect))
+        {
+            self.paint.pointer = None;
+        }
+        ui.data_mut(|d| d.insert_temp(self.key, self.paint));
+    }
+}
+
 // ---------- Two-Pass 2:3 Game & Soundtrack Cover Grid ----------
 
 fn trigger_page_target(
@@ -2702,6 +2891,7 @@ fn draw_capsule_grid(
         bp.preferred = Some(model.games[0].focus_id);
     }
 
+    let mut activation = LibraryCardActivation::begin(bp, ui, input, model, "capsules", jump.is_some());
     // Registration pass (register visible rows + 1 neighbor row + row 0 + jump target for D-pad).
     let mut visible_cells: Vec<(usize, Rect, Hit)> = Vec::new();
     let mut action = None;
@@ -2734,9 +2924,9 @@ fn draw_capsule_grid(
             // generic focus reveal undo the manual-scroll priority either.
             bp.focus.moved = false;
         }
-        if hit.activated && action.is_none() && recovering != Some(item.focus_id)
-            && (reference.is_none() || hit_rect.intersect(clip).is_positive())
-        {
+        let allowed = activation.allow(bp, ui, item.focus_id.with(item.app_id), hit_rect,
+            clip.intersect(input.view), &hit);
+        if allowed && action.is_none() && recovering != Some(item.focus_id) {
             action = Some(LibraryAction::OpenGame(item.app_id));
         }
         if near {
@@ -2744,8 +2934,8 @@ fn draw_capsule_grid(
         }
     }
 
-    // The host remembers the current focus when OpenGame leaves this page.
-    // A simultaneous RT/LT must not replace the card that was just opened.
+    activation.finish(ui);
+    // A simultaneous RT/LT keeps its navigation but did not authorize an OpenGame.
     if action.is_none() && let Some(target_id) = jump
         && bp.focus.exists(target_id)
     {
@@ -3523,6 +3713,7 @@ fn draw_collections_grid(
     width: f32,
     clip: Rect,
     model: &LibraryModel,
+    activation: &mut LibraryCardActivation,
     reduced_motion: bool,
     s: f32,
     reference: Option<CollectionGrid>,
@@ -3594,7 +3785,9 @@ fn draw_collections_grid(
         if qa_rect.is_positive() {
             super::super::qa_state::record_focus_label(id, qa_rect, &col_card.name);
         }
-        if hit.activated && action.is_none() {
+        if activation.accepts_owner(col_card.key.owner())
+            && activation.allow(bp, ui, id, rect, clip.intersect(view), &hit) && action.is_none()
+        {
             action = Some(LibraryAction::OpenCollection(
                 col_card.key.clone(),
                 col_card.name.clone(),
@@ -3823,6 +4016,8 @@ fn draw_non_steam_grid(
 
     use super::super::shortcuts::{ImportOrigin, steam_import_id};
 
+    let body_clip = clip.intersect(input.view);
+    let mut activation = LibraryCardActivation::begin(bp, ui, input, model, "non-steam", false);
     let import_action = |source| library_import_action(model, source);
 
     // Clean SteamOS `Import from Steam` CTA.
@@ -3844,7 +4039,7 @@ fn draw_non_steam_grid(
         None,
         s,
     );
-    if import_hit.activated {
+    if activation.allow(bp, ui, steam_import_id(), import_rect, body_clip, &import_hit) {
         action = import_action(ImportOrigin::Toolbar);
     }
     let add_label = t!("Add a non-Steam game");
@@ -3853,12 +4048,16 @@ fn draw_non_steam_grid(
     let origin = if import_w + gap + add_w <= width { pos2(import_rect.right() + gap, y) }
         else { pos2(left, import_rect.bottom() + gap) };
     let add_rect = Rect::from_min_size(origin, vec2(add_w, import_h));
-    let add_hit = primitives::sp_button(ui, &mut bp.focus, super::super::shortcuts::add_program_id(),
+    let add_id = super::super::shortcuts::add_program_id();
+    let add_hit = primitives::sp_button(ui, &mut bp.focus, add_id,
         add_rect, clip, Some(icons::PLUS), add_label, SpButtonKind::Neutral, None, s);
-    if action.is_none() && add_hit.activated && let Some(request) = input.create_program { request.set(true); }
+    if activation.allow(bp, ui, add_id, add_rect, body_clip, &add_hit)
+        && action.is_none() && let Some(request) = input.create_program
+    { request.set(true); }
     y = add_rect.bottom() + 16.0 * s;
 
     if model.shortcuts.is_empty() {
+        activation.finish(ui);
         let (bottom, empty_action) = draw_empty_state(bp, ui, left, y, width, clip, model, s);
         return (bottom, action.or(empty_action));
     }
@@ -3891,7 +4090,13 @@ fn draw_non_steam_grid(
         if qa_rect.is_positive() {
             super::super::qa_state::record_focus_label(sc.focus_id, qa_rect, &sc.name);
         }
-        let select_card = hit.activated && action.is_none();
+        let owner = activation.accepts_owner(sc.owner);
+        let show = sc.stop.map(|stop| match stop {
+            ShortcutStop::Ready { owner, launch_id } => (owner, Some(launch_id)),
+            ShortcutStop::Pending => (sc.owner, None),
+        });
+        let select_card = owner && activation.allow(bp, ui, sc.focus_id.with((sc.owner, show)),
+            cover_rect, body_clip, &hit) && action.is_none();
         if select_card && sc.stop.is_none() {
             action = if sc.needs_import {
                 sc.import_source
@@ -3902,20 +4107,32 @@ fn draw_non_steam_grid(
             };
         }
 
-        if cell_y + row_h > clip.top() && cell_y - row_h < clip.bottom() {
-            visible_cards.push((idx, cover_rect, hit));
-
+        let near = cell_y + row_h > clip.top() && cell_y - row_h < clip.bottom();
+        let cover_id = Id::unique(("bp-steam-lib-shortcut-cover", sc.owner, sc.focus_id));
+        let clear_id = Id::unique(("bp-steam-lib-shortcut-clear", sc.owner, sc.focus_id));
+        let footer_focused = match sc.stop {
+            Some(ShortcutStop::Ready { owner, launch_id }) => {
+                bp.focus.current == Some(Id::unique(("bp-steam-lib-shortcut-stop", sc.focus_id, owner, launch_id)))
+            }
+            Some(ShortcutStop::Pending) => false,
+            None => bp.focus.current == Some(cover_id)
+                || (sc.has_custom_cover && bp.focus.current == Some(clear_id)),
+        };
+        if near || footer_focused {
             // Strictly BELOW the 2:3 cover rect: shortcut title + compact cover actions.
             let label_y = cover_rect.bottom() + 8.0 * s;
-            paint::line(
-                ui.painter(),
-                pos2(cover_rect.left(), label_y),
-                Align2::LEFT_TOP,
-                &sc.name,
-                w::font_semibold(SpTypography::ACTIVITY_META * s),
-                SpPalette::HIGH_EMPHASIS,
-                card_w,
-            );
+            if near {
+                visible_cards.push((idx, cover_rect, hit));
+                paint::line(
+                    ui.painter(),
+                    pos2(cover_rect.left(), label_y),
+                    Align2::LEFT_TOP,
+                    &sc.name,
+                    w::font_semibold(SpTypography::ACTIVITY_META * s),
+                    SpPalette::HIGH_EMPHASIS,
+                    card_w,
+                );
+            }
 
             // Discovery never launches or changes covers before explicit import.
             if sc.needs_import { continue; }
@@ -3940,7 +4157,9 @@ fn draw_non_steam_grid(
                         if select_card {
                             bp.focus.redirect_direction(id);
                             ui.ctx().request_repaint();
-                        } else if button.activated && action.is_none() && rect.intersect(clip).is_positive() {
+                        } else if activation.accepts_owner(owner)
+                            && activation.allow(bp, ui, id, rect, body_clip, &button) && action.is_none()
+                        {
                             action = Some(LibraryAction::StopShortcut { key, owner, launch_id });
                             bp.focus.redirect_direction(key);
                         }
@@ -3971,7 +4190,7 @@ fn draw_non_steam_grid(
             let cover_hit = primitives::sp_button(
                 ui,
                 &mut bp.focus,
-                Id::unique(("bp-steam-lib-shortcut-cover", sc.owner, sc.focus_id)),
+                cover_id,
                 cover_btn_rect,
                 clip,
                 None,
@@ -3980,7 +4199,9 @@ fn draw_non_steam_grid(
                 None,
                 s,
             );
-            if cover_hit.activated && action.is_none() {
+            if owner && activation.allow(bp, ui, cover_id.with(sc.has_custom_cover), cover_btn_rect,
+                body_clip, &cover_hit) && action.is_none()
+            {
                 action = Some(LibraryAction::SetShortcutCover { owner: sc.owner, key: sc.focus_id });
             }
 
@@ -3992,7 +4213,7 @@ fn draw_non_steam_grid(
                 let clear_hit = primitives::sp_button(
                     ui,
                     &mut bp.focus,
-                    Id::unique(("bp-steam-lib-shortcut-clear", sc.owner, sc.focus_id)),
+                    clear_id,
                     clear_rect,
                     clip,
                     None,
@@ -4001,7 +4222,9 @@ fn draw_non_steam_grid(
                     None,
                     s,
                 );
-                if clear_hit.activated && action.is_none() {
+                if owner && activation.allow(bp, ui, clear_id, clear_rect, body_clip, &clear_hit)
+                    && action.is_none()
+                {
                     action = Some(LibraryAction::ClearShortcutCover { owner: sc.owner, key: sc.focus_id });
                 }
             }
@@ -4057,6 +4280,7 @@ fn draw_non_steam_grid(
         bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
     }
 
+    activation.finish(ui);
     let rows = model.shortcuts.len().div_ceil(cols);
     (y + rows as f32 * row_h, action)
 }
@@ -5228,6 +5452,31 @@ fn draw_filter_drawer(state:&mut LibraryFilterDrawerState,ui:&mut Ui,screen:Rect
 #[cfg(test)]
 mod tests {
     #[test]
+    fn w33_library_vertical_wheel_guard_accepts_raw_or_smooth_without_consuming() {
+        let wheel = |delta, phase| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line, delta, phase,
+            source: egui::MouseWheelSource::Unknown, modifiers: egui::Modifiers::NONE,
+        };
+        let mut input = egui::InputState::default();
+        assert!(!library_vertical_wheel_active(&input));
+        input.raw.events.extend([
+            wheel(vec2(1.0, 0.0), egui::TouchPhase::Move),
+            wheel(vec2(0.0, 0.0), egui::TouchPhase::Move),
+            wheel(vec2(0.0, -1.0), egui::TouchPhase::Cancel),
+        ]);
+        assert!(!library_vertical_wheel_active(&input));
+        input.raw.events.push(wheel(vec2(0.0, -1.0), egui::TouchPhase::Move));
+        assert!(library_vertical_wheel_active(&input));
+        assert_eq!(input.smooth_scroll_delta, egui::Vec2::ZERO);
+        assert_eq!(input.raw.events.len(), 4);
+
+        input.raw.events.clear();
+        input.smooth_scroll_delta = vec2(0.0, 0.5);
+        assert!(library_vertical_wheel_active(&input));
+        assert_eq!(input.smooth_scroll_delta, vec2(0.0, 0.5));
+    }
+
+    #[test]
     fn w32_section_header_elides_long_names_before_the_right_gutter() {
         for (physical, density) in [(vec2(1280.0, 720.0), 1.0), (vec2(1920.0, 1080.0), 1.5)] {
             let screen = Rect::from_min_size(Pos2::ZERO, physical / density);
@@ -5517,6 +5766,8 @@ mod tests {
             assert_eq!(count, taps);
             assert!((aggregate_alpha - fade * 0.5).abs() < 0.012);
         }
+        let (first, _, _, _) = frame(&mut bp, 0, true, false, 1.0, false);
+        assert_eq!(first, None, "the first exposed frame cannot use covered input");
         let (action, target, taps, _) = frame(&mut bp, 0, true, false, 1.0, false);
         assert_eq!(action, Some(LibraryAction::OpenGame(game.app_id)));
         assert_eq!((target, taps), (reference, 1));
@@ -5908,20 +6159,21 @@ mod tests {
             let (_art, _) = install_fixture_covers(&ctx, &covers);
             let mut bp = BigPicture::default();
             let mut result = None;
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
-                child.set_clip_rect(view);
-                bp.focus.current = Some(item.focus_id);
-                bp.focus.begin(&child, None, true);
-                let mut input = base_draw_input(view, &theme);
-                input.scale = 1.8;
-                input.wall_unix = Some(now);
-                input.gallery_contrast = actual;
-                let (height, action) = draw_inner(&mut bp, &mut child, input, &model);
-                let tile = ctx.read_response(item.focus_id).expect("same registered tile").interact_rect;
-                result = Some((height, action, tile));
-            });
-            out.textures_delta.clear();
+            for press in [false, true] {
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                    child.set_clip_rect(view);
+                    bp.focus.current = Some(item.focus_id);
+                    bp.focus.begin(&child, None, press);
+                    let mut input = base_draw_input(view, &theme);
+                    input.scale = 1.8;
+                    input.wall_unix = Some(now);
+                    input.gallery_contrast = actual;
+                    let (height, action) = draw_inner(&mut bp, &mut child, input, &model);
+                    let tile = ctx.read_response(item.focus_id).expect("same registered tile").interact_rect;
+                    result = Some((height, action, tile));
+                }).textures_delta.clear();
+            }
             result.unwrap()
         };
         let old = frame(None);
@@ -6605,9 +6857,9 @@ mod tests {
             } else {
                 // A direction changes the logical owner even while the view is still at the bottom.
                 let next = &model.games[cols];
-                assert_eq!(frame(&mut bp, 2.0, Some(Dir::Down), true, vec![]), Some(LibraryAction::OpenGame(next.app_id)));
+                assert_eq!(frame(&mut bp, 2.0, Some(Dir::Down), true, vec![]), None);
                 assert_eq!(bp.focus.current, Some(next.focus_id));
-                assert!(bp.focus.moved, "the host still sees the direction's scroll-into-view signal");
+                assert!(bp.scroller("page").target < bottom, "a hidden confirm reveals the new focus");
             }
         }
     }
@@ -6650,7 +6902,7 @@ mod tests {
     }
 
     #[test]
-    fn steam_library_multirow_confirm_and_page_jump_remember_the_opened_card() {
+    fn steam_library_multirow_confirm_during_page_jump_cannot_open_and_fresh_a_can() {
         use super::super::super::{Page, Tab};
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
@@ -6666,6 +6918,7 @@ mod tests {
         bp.scroller("page").target = offset;
         multirow_frame(&ctx, &mut bp, screen, view, &model, false);
         let theme = Theme::default();
+        let mut page_target = None;
         let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
             child.set_clip_rect(view);
@@ -6677,15 +6930,24 @@ mod tests {
             let jump = trigger_page_target(&bp, &input, false, cols, stride, &ids).unwrap();
             assert_ne!(jump, picked.focus_id);
             let (_, action) = draw_inner(&mut bp, &mut child, input, &model);
-            assert_eq!(action, Some(LibraryAction::OpenGame(picked.app_id)));
-            assert!(bp.focus.exists(jump), "the other row was a real pagination target");
+            assert_eq!(action, None, "RT navigation cannot open either row");
+            assert_eq!(bp.focus.current, Some(jump));
+            page_target = Some(jump);
         });
-        bp.open(Page::Game(picked.app_id), 2.0);
+        let page_target = page_target.unwrap();
+        let app = model.games.iter().find(|game| game.focus_id == page_target).unwrap().app_id;
+        assert!(multirow_frame(&ctx, &mut bp, screen, view, &model, true).2.is_none());
+        let target = bp.scroller("page").target;
+        bp.scroller("page").pos = target;
+        assert!(multirow_frame(&ctx, &mut bp, screen, view, &model, false).2.is_none());
+        let (_, _, action) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
+        assert_eq!(action, Some(LibraryAction::OpenGame(app)));
+        bp.open(Page::Game(app), 2.0);
         bp.back(3.0);
         assert_eq!(bp.page(), Page::Tab(Tab::Library));
         let (returned, _, _) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
-        assert_eq!(returned, offset);
-        assert_eq!(bp.focus.current, Some(picked.focus_id));
+        assert_eq!(returned, target);
+        assert_eq!(bp.focus.current, Some(page_target));
     }
 
     #[test]
@@ -7324,6 +7586,155 @@ mod tests {
     }
 
     #[test]
+    fn w26_card_activation_150_percent_keeps_a_and_touch_scoped_one_shot() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.5);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+        let view = Rect::from_min_max(pos2(24.0, 108.0), pos2(900.0, 650.0));
+        let screen = Rect::from_min_max(Pos2::ZERO, pos2(960.0, 720.0));
+        let painted = Rect::from_min_size(pos2(140.0, 180.0), vec2(120.0, 180.0) * 1.5);
+        let clipped = painted.translate(vec2(0.0, -80.0));
+        let id = Id::new("w26-synthetic-logical-capsule");
+        let theme = Theme::default();
+        let mut model = sample_model(LibraryTab::Installed);
+        let mut bp = BigPicture::default();
+        let frame = |bp: &mut BigPicture, model: &LibraryModel, source, rect, press, paging, events| {
+            let mut accepted = false;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.current = Some(id);
+                bp.focus.begin(ui, None, press);
+                let mut input = base_draw_input(view, &theme);
+                input.scale = 1.5;
+                let mut gate = LibraryCardActivation::begin(bp, ui, &input, model, source, paging);
+                let hit = bp.focus.item(ui, id, rect, view, Place::Page);
+                accepted = gate.allow(bp, ui, id, rect, view, &hit);
+                if accepted {
+                    assert!(!gate.allow(bp, ui, id, rect, view, &hit), "one event cannot dispatch twice");
+                }
+                gate.finish(ui);
+            }).textures_delta.clear();
+            accepted
+        };
+        let tap = |pressed| egui::Event::PointerButton {
+            pos: painted.center(), button: egui::PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE,
+        };
+        {
+            let sc = bp.scroller("page");
+            sc.pos = 80.0;
+            sc.target = 80.0;
+        }
+        assert!(!frame(&mut bp, &model, "library", clipped, true, false, vec![]));
+        let revealed = bp.scroller("page").target;
+        assert!(revealed < 80.0, "even a partially visible card must first reveal");
+        bp.scroller("page").pos = revealed;
+        assert!(!frame(&mut bp, &model, "library", painted, false, false, vec![]));
+        assert!(frame(&mut bp, &model, "library", painted, true, false, vec![]));
+        assert!(!frame(&mut bp, &model, "library", painted, true, true, vec![]));
+        assert!(!frame(&mut bp, &model, "library", painted, false, false, vec![]));
+        assert!(!frame(&mut bp, &model, "library", painted, false, false, vec![tap(true)]));
+        model.filter_scope = Some(FilterScope { owner: 8, visit: 2, epoch: 2 });
+        assert!(!frame(&mut bp, &model, "library", painted, false, false, vec![tap(false)]),
+            "a release from the prior owner/visit cannot dispatch even the same ID and geometry");
+        assert!(!frame(&mut bp, &model, "collections", painted, true, false, vec![]),
+            "a different surface cannot spend the previous surface's paint stamp");
+        assert!(!frame(&mut bp, &model, "collections", painted, false, false, vec![tap(true)]));
+        assert!(frame(&mut bp, &model, "collections", painted, false, false, vec![tap(false)]));
+        assert!(!frame(&mut bp, &model, "collections", painted, false, false, vec![]));
+    }
+
+    #[test]
+    fn w26_nonsteam_offscreen_open_and_cover_actions_require_a_fresh_a() {
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1920.0, 1080.0));
+        let screen = Rect::from_min_max(Pos2::ZERO, view.max);
+        let theme = Theme::default();
+        let mut model = sample_model(LibraryTab::NonSteam);
+        let key = model.shortcuts[0].focus_id;
+        model.shortcuts[0].cover_path = None;
+        let scale = 1.5;
+        for (id, expected) in [
+            (key, LibraryAction::OpenShortcut { owner: 7, key }),
+            (Id::unique(("bp-steam-lib-shortcut-cover", 7_u64, key)),
+                LibraryAction::SetShortcutCover { owner: 7, key }),
+            (Id::unique(("bp-steam-lib-shortcut-clear", 7_u64, key)),
+                LibraryAction::ClearShortcutCover { owner: 7, key }),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(id);
+            let frame = |bp: &mut BigPicture, offset, press| {
+                let mut action = None;
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, press);
+                    let metrics = shortcut_grid_metrics(view, scale);
+                    let input = base_draw_input(view, &theme);
+                    action = draw_non_steam_grid(bp, ui, metrics.gutter, view.top() - offset,
+                        view.width() - 2.0 * metrics.gutter, view, &input, &metrics, &model, scale).1;
+                }).textures_delta.clear();
+                action
+            };
+            let offset = 2500.0;
+            bp.scroller("page").pos = offset;
+            bp.scroller("page").target = offset;
+            assert_eq!(frame(&mut bp, offset, false), None);
+            assert_eq!(frame(&mut bp, offset, true), None);
+            assert_eq!(bp.focus.current, Some(id));
+            let reveal = bp.scroller("page").target;
+            assert!(reveal < offset, "the virtual footer action keeps a reveal target");
+            bp.scroller("page").pos = reveal;
+            assert_eq!(frame(&mut bp, reveal, false), None);
+            assert!(view.contains_rect(bp.focus.focused().unwrap().0));
+            assert_eq!(frame(&mut bp, reveal, true), Some(expected));
+            assert_eq!(frame(&mut bp, reveal, false), None);
+        }
+    }
+
+    #[test]
+    fn w26_both_collection_painters_reveal_before_fresh_confirm() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = screen.shrink2(vec2(0.0, 32.0));
+        let theme = Theme::default();
+        let model = sample_model(LibraryTab::Collections);
+        let key = model.collections[0].key.clone();
+        for strip in [None, Some(1.0)] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(1.5);
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(collection_card_id(&key));
+            let frame = |bp: &mut BigPicture, offset, press| {
+                let mut action = None;
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, press);
+                    let mut input = base_draw_input(view, &theme);
+                    input.top = view.top() - offset;
+                    input.scale = 1.5;
+                    input.strip_unit = strip;
+                    action = draw_inner(bp, ui, input, &model).1;
+                }).textures_delta.clear();
+                action
+            };
+            let offset = 1600.0;
+            bp.scroller("page").pos = offset;
+            bp.scroller("page").target = offset;
+            assert_eq!(frame(&mut bp, offset, false), None);
+            assert_eq!(frame(&mut bp, offset, true), None);
+            assert_eq!(bp.focus.current, Some(collection_card_id(&key)));
+            assert!(bp.scroller("page").target < offset);
+            bp.scroller("page").pos = 0.0;
+            bp.scroller("page").target = 0.0;
+            assert_eq!(frame(&mut bp, 0.0, false), None);
+            assert_eq!(frame(&mut bp, 0.0, true), Some(LibraryAction::OpenCollection(key.clone(), model.collections[0].name.clone())));
+            assert_eq!(frame(&mut bp, 0.0, false), None);
+        }
+    }
+
+    #[test]
     fn w20_shortcut_import_painted_toolbar_and_card_carry_distinct_origins() {
         use crate::bigpicture::shortcuts::{ImportOrigin, LibraryImportScope, LibraryImportTicket,
             discover_library_imports, steam_import_id};
@@ -7347,6 +7758,7 @@ mod tests {
         model.shortcuts[0].needs_import = true;
         model.shortcuts[0].import_source = Some(row.key);
         model.shortcuts[0].focus_id = opener;
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, false, vec![]), None);
         for (focus, source) in [(opener, expected_card), (steam_import_id(), ImportOrigin::Toolbar)] {
             bp.focus.current = Some(focus);
             assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]),
@@ -7356,10 +7768,26 @@ mod tests {
         }
         model.filter_scope.as_mut().unwrap().visit += 1;
         bp.focus.current = Some(steam_import_id());
-        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, false, vec![]), None);
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None,
+            "a settled toolbar cannot issue a ticket for the stale parent");
+
+        let next_scope = LibraryImportScope { parent: model.filter_scope.unwrap(), ..scope };
+        model.import_scope = Some(next_scope);
+        bp.focus.current = Some(steam_import_id());
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None,
+            "the first frame of a new scope cannot spend the old visibility stamp");
+        bp.focus.current = Some(steam_import_id());
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]),
+            Some(LibraryAction::OpenImportShortcuts(LibraryImportTicket {
+                scope: next_scope, revision: model.shortcut_revision, source: ImportOrigin::Toolbar,
+            })));
+
         model.import_scope = None;
         bp.focus.current = Some(opener);
-        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, false, vec![]), None);
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None,
+            "a settled discovery card without import authority cannot launch or open an import");
     }
 
     #[test]
@@ -7405,6 +7833,7 @@ mod tests {
         let key = model.shortcuts[0].focus_id;
         model.shortcuts[0].stop = Some(ShortcutStop::Ready { owner: 7, launch_id: 42 });
         bp.focus.current = Some(key);
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, false, vec![]), None);
         assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
         assert_ne!(bp.focus.current, Some(key));
         let point = bp.focus.focused().expect("focused stop button").0.center();
@@ -7426,6 +7855,7 @@ mod tests {
         let key = model.shortcuts[0].focus_id;
         bp.focus.current = Some(key);
         model.shortcuts[0].stop = Some(ShortcutStop::Ready { owner: 7, launch_id: 42 });
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, false, vec![]), None);
         assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
         for (owner, launch_id) in [(7, 43), (8, 42)] {
             model.shortcuts[0].stop = Some(ShortcutStop::Ready { owner, launch_id });
@@ -7436,6 +7866,8 @@ mod tests {
         bp.focus.current = Some(key);
         assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
         model.shortcuts[0].stop = None;
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None,
+            "the new action role has not been stable across a paint");
         assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), Some(LibraryAction::OpenShortcut { owner: 7, key: model.shortcuts[0].focus_id }));
     }
 
@@ -7668,13 +8100,14 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen),..Default::default() },|ui| {
                 let mut child=ui.new_child(egui::UiBuilder::new().max_rect(view));
                 child.set_clip_rect(view);
-                bp.focus.begin(&child,None,true);
+                bp.focus.begin(&child,None,false);
                 let mut input=base_draw_input(view,&theme);
                 input.top=view.top()-8.0*grid.pitch();
                 input.scale=1.8;
                 input.shelf=Some(gap15::Reference { grid, steam_root:std::path::Path::new(""), runtime:rt.handle(), installed:&[] });
                 let (_,action)=draw_inner(&mut bp,&mut child,input,&model);
-                assert_eq!(action,Some(LibraryAction::OpenGame(chosen.app_id)));
+                assert_eq!(action,None);
+                assert_eq!(bp.focus.current,Some(chosen.focus_id));
                 let (bounds,_)=bp.focus.focused().unwrap();
                 let expected_top = grid.top(
                     view.top() + recent_rail_flow_height(view.width() / gallery_paint::RECENT_REFERENCE_WIDTH),
@@ -9600,10 +10033,15 @@ mod tests {
         assert!(blocked.is_none(), "never open a hidden/virtual card during reposition");
         for _ in 0..90 {
             let _ = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
-            if bp.focus.focused().is_some_and(|(rect, _)| rect.intersect(view).is_positive()) {
+            let at_rest = {
+                let sc = bp.scroller("page");
+                (sc.pos - sc.target).abs() < 0.01
+            };
+            if at_rest && bp.focus.focused().is_some_and(|(rect, _)| view.contains_rect(rect)) {
                 break;
             }
         }
+        let _ = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
         assert_eq!(bp.focus.current, Some(id));
         assert!(bp.focus.focused().is_some_and(|(rect, _)| rect.intersect(view).is_positive()));
         let (_, _, confirm) = multirow_frame(&ctx, &mut bp, screen, view, &model, true);
