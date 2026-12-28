@@ -1357,11 +1357,25 @@ fn draw_confirm_modal_with_style(
     // The host extent still owns the veil (including dismissal). The D01
     // content has its own bounded 500 ms entrance. Neither clock can arm a
     // positive action before the fully settled review has been presented.
+    // Include the real owner/copy/visit token, not merely the same title and
+    // display text. A newly reviewed target can have identical visible copy.
     let review_id = Id::new((spec.cancel_id, spec.confirm_id, spec.title.as_str(),
-        spec.body_lines.as_slice(), spec.warning_callout.as_deref(), spec.destructive, uninstall));
+        spec.body_lines.as_slice(), spec.warning_callout.as_deref(), spec.destructive, uninstall,
+        review_scope, spec.cancel_label.as_str(), spec.confirm_label.as_str(), spec.confirm_icon));
     let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(
         ui, screen, card, s, active, review_id, true, extent,
     );
+    // The host may still paint an exit frame. Unconditionally drain its
+    // foreground press before registering any outgoing controls as actionable.
+    let active = active && entrance.accepts_input();
+    let mut exit_ui;
+    let ui = if !active && ui.is_enabled() {
+        focus.take_press();
+        exit_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+        exit_ui.set_clip_rect(ui.clip_rect());
+        exit_ui.disable();
+        &mut exit_ui
+    } else { ui };
     let clip = card.intersect(screen);
     let (button_y, visible_button_h) = confirm_footer(card.top(), card.bottom(), pad_y, btn_h);
     let body_bottom = (button_y - button_gap_y).max(clip.top());
@@ -3643,6 +3657,95 @@ pub(crate) mod zoo {
         assert_eq!(entrance_visit(None,key,20,f64::NAN,true).1,1.0);
     }
 
+    #[test]
+    fn w42_d01_extent_reversal_and_exact_geometry_start_a_new_visit() {
+        let id=Id::new("synthetic-same-type");
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(960.0,540.0));
+        let card=Rect::from_center_size(screen.center(),vec2(500.0,200.0));
+        let a=d01_geometry_identity(id,screen,card,screen,1.0,1.0);
+        for changed in [
+            d01_geometry_identity(id,screen,card,screen,1.0,1.5),
+            d01_geometry_identity(id,screen,card,screen,1.5,1.0),
+            d01_geometry_identity(id,screen,card,screen.shrink(10.0),1.0,1.0),
+            d01_geometry_identity(id,screen,card.translate(vec2(5.0,0.0)),screen,1.0,1.0),
+        ] {
+            assert_ne!(a,changed);
+            let (visit,_)=entrance_visit(None,a,10,1.0,true);
+            let (settled,p)=entrance_visit(Some(visit),a,11,1.5,true);
+            assert_eq!(p,1.0);
+            assert_eq!(entrance_visit(Some(settled),changed,12,1.516,true).1,0.0);
+            let (mut review,_)=entrance_review(None,a,11,true,false,false);
+            review.presented_frame=Some(11);
+            assert!(!entrance_review(Some(review),changed,12,true,false,false).1);
+        }
+        let (open,_)=d01_extent(None,id,10,0.2);
+        let (opening,_)=d01_extent(Some(open),id,11,0.75);
+        assert!(!opening.closing);
+        let (full,_)=d01_extent(Some(opening),id,12,1.0);
+        let (closing,reopened)=d01_extent(Some(full),id,13,0.75);
+        assert!(closing.closing && !reopened);
+        let (still,reopened)=d01_extent(Some(closing),id,14,0.75);
+        assert!(still.closing && !reopened);
+        let (again,reopened)=d01_extent(Some(still),id,15,0.9);
+        assert!(!again.closing && reopened);
+        assert!(!d01_extent(Some(again),Id::new("different-target"),15,0.6).0.closing);
+    }
+
+    #[test]
+    fn w42_d01_only_last_active_modal_receives_completed_review() {
+        let ctx=egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(960.0,540.0));
+        let card=Rect::from_center_size(screen.center(),vec2(500.0,200.0));
+        let a=Id::new("synthetic-a");
+        let b=Id::new("synthetic-b");
+        let sample=|time,replace| {
+            let mut ready=false;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),
+                focused:true,..Default::default()},|ui| {
+                let (_,_,old)=paint_d01_entrance_gated(ui,screen,card,1.0,true,a,true,1.0);
+                ready=old.confirmation_allowed();
+                if replace {
+                    let (_,_,new)=paint_d01_entrance_gated(ui,screen,card,1.0,true,b,true,1.0);
+                    assert!(!new.confirmation_allowed());
+                    drop(new);
+                }
+                // Delayed old guard must not receive or displace the newer
+                // presentation's completed-frame stamp.
+                drop(old);
+            });
+            out.textures_delta.clear();
+            ready
+        };
+        assert!(!sample(1.0,true));
+        assert!(!sample(1.016,false));
+        assert!(sample(1.032,false));
+    }
+
+    #[test]
+    fn w42_d01_old_fade_guard_cannot_touch_new_modal_range() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(960.0,540.0));
+        let old_rect=Rect::from_min_size(pos2(10.0,10.0),vec2(25.0,25.0));
+        let new_rect=Rect::from_min_size(pos2(45.0,45.0),vec2(35.0,35.0));
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,
+            ..Default::default()},|ui| {
+            let end=begin_d01_shape_range(ui);
+            let start=ctx.graphics_mut(|g|g.entry(ui.layer_id()).next_idx());
+            ui.painter().rect_filled(old_rect,CornerRadius::ZERO,Color32::WHITE);
+            let old=D01EntrancePaint{fade:Some((ctx.clone(),ui.layer_id(),start,end,0.0,
+                ctx.viewport_id(),ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr())),
+                presentation:None,confirm_ready:false,input_owned:false};
+            let _new=begin_d01_shape_range(ui);
+            ui.painter().rect_filled(new_rect,CornerRadius::ZERO,Color32::WHITE);
+            drop(old);
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.iter().any(|entry|matches!(&entry.shape,Shape::Rect(r) if r.rect==old_rect)));
+        assert!(out.shapes.iter().any(|entry|matches!(&entry.shape,Shape::Rect(r)
+            if r.rect==new_rect && r.fill==Color32::WHITE)));
+    }
+
     /// A settled frame is only reviewable after that frame has ended. In
     /// particular, multiple egui passes in one frame must not arm confirmation.
     #[derive(Clone, Copy)]
@@ -3684,7 +3787,41 @@ pub(crate) mod zoo {
         (review, ready)
     }
 
+    // Separate the logical visit from the actual presentation mapping.
+    // The centered card may change while its title/target stays identical.
+    fn d01_geometry_identity(identity: Id, screen: Rect, card: Rect, clip: Rect,
+        scale: f32, ppp: f32) -> Id
+    {
+        fn bits(r: Rect) -> [u32; 4] {
+            [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()]
+        }
+        identity.with((bits(screen), bits(card), bits(clip), scale.to_bits(), ppp.to_bits()))
+    }
+
     #[derive(Clone, Copy)]
+    struct D01Extent {
+        identity: Id,
+        frame: u64,
+        extent: f32,
+        closing: bool,
+    }
+
+    // A partial opening may accept Cancel. A partial *exit* is visual-only,
+    // even when a legacy host continues to pass active=true. Reversal starts
+    // a fresh visit instead of borrowing settled review/entrance progress.
+    fn d01_extent(previous: Option<D01Extent>, identity: Id, frame: u64, extent: f32)
+        -> (D01Extent, bool)
+    {
+        let previous=previous.filter(|v| v.identity==identity && frame>=v.frame
+            && frame<=v.frame.saturating_add(1));
+        let valid=extent.is_finite() && extent>0.0;
+        let extent=if valid { extent.clamp(0.0,1.0) } else { 0.0 };
+        let reopened=valid && previous.is_some_and(|p| p.closing && extent>p.extent);
+        let closing=!valid || previous.is_some_and(|p| !reopened && (p.closing || extent<p.extent));
+        (D01Extent{identity,frame,extent,closing},reopened)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
     struct D01Presentation {
         review_key: Id,
         identity: Id,
@@ -3695,6 +3832,40 @@ pub(crate) mod zoo {
 
     fn presentation_queue_key() -> Id {
         Id::new("steam-d01-presentation-pending")
+    }
+
+    fn foreground_key(viewport: egui::ViewportId) -> Id {
+        Id::new(("steam-d01-current-foreground",viewport))
+    }
+
+    // A paint range is bounded at the next D01 shell on the same layer,
+    // even if the previous RAII guard is dropped after that shell. The old
+    // card's fade never changes the new modal's backdrop or foreground ink.
+    type ShapeEnd = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+    #[derive(Clone)]
+    struct D01ShapeFence {
+        frame: u64,
+        pass: u64,
+        end: ShapeEnd,
+    }
+
+    fn begin_d01_shape_range(ui: &Ui) -> ShapeEnd {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ctx=ui.ctx();
+        let key=Id::new(("steam-d01-shape-fence",ctx.viewport_id(),ui.layer_id()));
+        let frame=ctx.cumulative_frame_nr();
+        let pass=ctx.cumulative_pass_nr();
+        let start=ctx.graphics_mut(|g|g.entry(ui.layer_id()).next_idx().0);
+        let end=std::sync::Arc::new(AtomicUsize::new(usize::MAX));
+        ctx.data_mut(|d| {
+            if let Some(previous)=d.get_temp::<D01ShapeFence>(key)
+                && previous.frame==frame && previous.pass==pass
+            {
+                previous.end.fetch_min(start,Ordering::Relaxed);
+            }
+            d.insert_temp(key,D01ShapeFence{frame,pass,end:end.clone()});
+        });
+        end
     }
 
     fn install_presentation_observer(ctx: &egui::Context) {
@@ -3713,6 +3884,7 @@ pub(crate) mod zoo {
                 pending.retain(|stamp| {
                     if stamp.viewport!=viewport { return true; }
                     if !discarded && stamp.frame==frame && stamp.pass==pass
+                        && d.get_temp::<D01Presentation>(foreground_key(viewport))==Some(*stamp)
                         && let Some(mut review)=d.get_temp::<EntranceReview>(stamp.review_key)
                         && review.identity==stamp.identity && review.frame==frame
                     {
@@ -3729,9 +3901,10 @@ pub(crate) mod zoo {
     // The guard dies in the caller's modal branch, after the actual card and
     // rows are painted. The underlying backdrop stays a single full D01 veil.
     pub(crate) struct D01EntrancePaint {
-        fade: Option<(egui::Context,egui::LayerId,egui::layers::ShapeIdx,f32)>,
+        fade: Option<(egui::Context,egui::LayerId,egui::layers::ShapeIdx,ShapeEnd,f32,egui::ViewportId,u64,u64)>,
         presentation: Option<(egui::Context,D01Presentation)>,
         confirm_ready: bool,
+        input_owned: bool,
     }
 
     impl D01EntrancePaint {
@@ -3739,13 +3912,17 @@ pub(crate) mod zoo {
         /// confirmation input, and check this before dispatching a positive
         /// action. Never delay/queue blocked input. Cancel is not gated here.
         pub(crate) fn confirmation_allowed(&self) -> bool { self.confirm_ready }
+        pub(super) fn accepts_input(&self) -> bool { self.input_owned }
     }
     impl Drop for D01EntrancePaint {
         fn drop(&mut self) {
-            if let Some((ctx,layer,start,alpha)) = self.fade.take() {
+            if let Some((ctx,layer,start,range_end,alpha,viewport,frame,pass)) = self.fade.take()
+                && ctx.viewport_id()==viewport && ctx.cumulative_frame_nr()==frame
+                && ctx.cumulative_pass_nr()==pass
+            {
                 ctx.graphics_mut(|graphics| {
                     let list=graphics.entry(layer);
-                    let end=list.next_idx().0;
+                    let end=list.next_idx().0.min(range_end.load(std::sync::atomic::Ordering::Relaxed));
                     for i in start.0..end {
                         list.mutate_shape(egui::layers::ShapeIdx(i),|entry| fade_native_shape(&mut entry.shape,alpha));
                     }
@@ -3753,6 +3930,9 @@ pub(crate) mod zoo {
             }
             if let Some((ctx,stamp))=self.presentation.take() {
                 ctx.data_mut(|d| {
+                    if d.get_temp::<D01Presentation>(foreground_key(stamp.viewport))!=Some(stamp) {
+                        return;
+                    }
                     let pending=d.get_temp_mut_or_default::<Vec<D01Presentation>>(presentation_queue_key());
                     pending.retain(|p| p.review_key!=stamp.review_key);
                     // Fail closed rather than retain an unbounded paint queue.
@@ -3773,7 +3953,7 @@ pub(crate) mod zoo {
         let (chrome,_)=paint_d01_shell_inner(ui,screen,card,1.0,scale,active,Some(identity));
         // No fade, presentation observer or animation wake on an unadapted
         // caller: the only safe behavior is the fully visible baseline.
-        (card,chrome,D01EntrancePaint{fade:None,presentation:None,confirm_ready:false})
+        (card,chrome,D01EntrancePaint{fade:None,presentation:None,confirm_ready:false,input_owned:active})
     }
 
     /// Animated entry with an explicit affirmative-action contract. Callers
@@ -3787,24 +3967,45 @@ pub(crate) mod zoo {
         let location=std::panic::Location::caller();
         let ctx=ui.ctx();
         let clock=Id::new(("d01-entrance", location.file(), location.line(), ctx.viewport_id(), ui.layer_id()));
-        let presentable=active && ui.is_enabled() && ui.is_visible() && ui.is_rect_visible(card)
-            && primitives::rect_is_finite(card) && card.intersect(screen).is_positive()
-            && ui.opacity()>=0.99 && crate::bigpicture::handoff::focused(ctx);
+        let frame=ctx.cumulative_frame_nr();
+        let pass=ctx.cumulative_pass_nr();
+        let viewport=ctx.viewport_id();
+        let extent_key=clock.with("host-extent");
+        let (extent,reopened)=ctx.data_mut(|d| {
+            let next=d01_extent(d.get_temp(extent_key),identity,frame,backdrop_extent);
+            d.insert_temp(extent_key,next.0);
+            next
+        });
+        let identity=d01_geometry_identity(identity,screen,card,ui.clip_rect(),scale,ctx.pixels_per_point());
+        let input_owned=active && !extent.closing && ui.is_enabled() && ui.is_visible()
+            && crate::bigpicture::handoff::focused(ctx);
+        let presentable=input_owned && ui.is_rect_visible(card)
+            && primitives::rect_is_finite(screen) && screen.is_positive()
+            && primitives::rect_is_finite(card) && card.intersect(screen).intersect(ui.clip_rect()).is_positive()
+            && ui.opacity()>=0.99;
         let enabled=allow_motion && presentable
             && !crate::bigpicture::paint::is_reduced_motion_ctx(ctx) && !super::contrast_buttons(ui)
             && !motion_low_power();
-        let frame=ctx.cumulative_frame_nr();
         let (now,pointer_down,pointer_released)=ctx.input(|i|
             (i.time,i.pointer.any_down(),i.pointer.any_released()));
         install_presentation_observer(ctx);
         let review_key=clock.with("confirmed-presentation");
+        let stamp=D01Presentation{review_key,identity,viewport,frame,pass};
         let (visit,alpha,confirm_ready,presented)=ctx.data_mut(|d| {
-            let next=entrance_visit(d.get_temp(clock),identity,frame,now,enabled);
+            // Never credit a covered old callsite merely because its guard
+            // survived to end-pass. A true foreground replacement gets a fresh
+            // local clock and review, even when its callsite painted last frame.
+            let owner=d.get_temp::<D01Presentation>(foreground_key(viewport));
+            let replaced=presentable && owner.is_some_and(|old|
+                old.review_key!=review_key || old.identity!=identity);
+            if presentable { d.insert_temp(foreground_key(viewport),stamp); }
+            let reset=reopened || replaced;
+            let next=entrance_visit(if reset { None } else { d.get_temp(clock) },identity,frame,now,enabled);
             d.insert_temp(clock,next.0);
             let presented=presentable && next.0.settled && backdrop_extent.is_finite()
                 && backdrop_extent>=1.0 && now.is_finite();
-            let (review,ready)=entrance_review(d.get_temp(review_key),identity,frame,
-                presented,pointer_down,pointer_released);
+            let (review,ready)=entrance_review(if reset { None } else { d.get_temp(review_key) },
+                identity,frame,presented,pointer_down,pointer_released);
             d.insert_temp(review_key,review);
             (next.0,next.1,ready,presented)
         });
@@ -3812,22 +4013,21 @@ pub(crate) mod zoo {
         // registration follow its visual position; do not re-run the modal.
         let dy=(50.0*primitives::sanitize_scale(scale)*(1.0-alpha)).min((screen.bottom()-card.bottom()).max(0.0));
         let card=card.translate(vec2(0.0,dy));
-        let (chrome,card_start)=paint_d01_shell_inner(ui,screen,card,backdrop_extent,scale,active,Some(identity));
+        let (chrome,card_start)=paint_d01_shell_inner(ui,screen,card,backdrop_extent,scale,input_owned,Some(identity));
+        let has_card=card_start.is_some();
         let fade=if !visit.settled {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(
                 (D01_ENTRANCE_SECS - visit.elapsed()).clamp(0.0, 1.0 / 60.0),
             ));
-            card_start.map(|start|(ctx.clone(),ui.layer_id(),start,alpha))
+            card_start.map(|(start,end)|(ctx.clone(),ui.layer_id(),start,end,alpha,viewport,frame,pass))
         } else { None };
         // The first completely presented frame must be followed by a frame
         // before arming. Bounded single wake, including the static fallback.
         if presented && !confirm_ready && !pointer_down && !pointer_released {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
-        let presentation=(presented && card_start.is_some()).then(|| (ctx.clone(),D01Presentation{
-            review_key,identity,viewport:ctx.viewport_id(),frame,pass:ctx.cumulative_pass_nr(),
-        }));
-        (card,chrome,D01EntrancePaint{fade,presentation,confirm_ready})
+        let presentation=(presented && has_card).then(|| (ctx.clone(),stamp));
+        (card,chrome,D01EntrancePaint{fade,presentation,confirm_ready,input_owned})
     }
 
     pub(crate) fn paint_d01_modal_shell(
@@ -3843,13 +4043,14 @@ pub(crate) mod zoo {
 
     fn paint_d01_shell_inner(
         ui: &Ui, screen: Rect, card: Rect, extent: f32, scale: f32, active: bool, outside_identity: Option<Id>,
-    ) -> (primitives::SpModalChrome,Option<egui::layers::ShapeIdx>) {
+    ) -> (primitives::SpModalChrome,Option<(egui::layers::ShapeIdx,ShapeEnd)>) {
         if !primitives::rect_is_finite(screen) || !primitives::rect_is_finite(card) {
             return (primitives::SpModalChrome {
                 content_rect: Rect::ZERO,
                 dismissed_outside: false,
             },None);
         }
+        let range_end=begin_d01_shape_range(ui);
         let s = primitives::sanitize_scale(scale);
         let e = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
         let p = ui.painter().with_clip_rect(screen);
@@ -3910,7 +4111,7 @@ pub(crate) mod zoo {
         (primitives::SpModalChrome {
             content_rect: card,
             dismissed_outside,
-        },Some(card_start))
+        },Some((card_start,range_end)))
     }
 
     /// Paint a single line of text with one of the official `/zoo/type` styles.
@@ -5528,6 +5729,40 @@ mod tests {
         assert!(!run(1.5,1.0,true,false).confirm_activated,"first fully painted frame is not yet a review");
         assert!(!run(1.516,1.0,false,false).confirm_activated,"no blocked input replay");
         assert!(run(1.533,1.0,true,false).confirm_activated,"fresh input after completed review");
+    }
+
+    #[test]
+    fn w42_d01_scoped_same_copy_text_new_target_and_exit_never_confirm_stale() {
+        let ctx=egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
+        let spec=uninstall_confirm_spec(42,"Synthetic","72 MB","fixture-copy".to_owned(),false);
+        let mut focus=Focus::default();
+        let mut scroll=Scroller::default();
+        let a=Id::new("synthetic-reviewed-copy-a");
+        let b=Id::new("synthetic-reviewed-copy-b");
+        let mut run=|now,scope,extent,press,cancel,scale| {
+            let mut result=None;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen()),time:Some(now),
+                focused:true,..Default::default()},|ui| {
+                focus.current=Some(if cancel {spec.cancel_id} else {spec.confirm_id});
+                focus.begin(ui,None,press);
+                result=Some(draw_scoped_uninstall_confirm_modal(ui,&mut focus,&mut scroll,screen(),
+                    scale,extent,0.0,true,&spec,scope));
+                assert!(!focus.take_press(),"never replay the opener/exit press");
+            });
+            out.textures_delta.clear();
+            result.unwrap()
+        };
+        assert!(!run(1.0,a,1.0,true,false,1.0).confirm_activated);
+        assert!(run(1.016,a,1.0,true,false,1.0).confirm_activated);
+        assert!(!run(1.032,b,1.0,true,false,1.0).confirm_activated);
+        assert!(run(1.048,b,1.0,true,false,1.0).confirm_activated);
+        assert!(!run(1.064,b,1.0,true,false,1.5).confirm_activated);
+        assert!(run(1.080,b,1.0,true,false,1.5).confirm_activated);
+        let exiting=run(1.096,b,0.75,true,true,1.5);
+        assert!(!exiting.cancel_activated && !exiting.confirm_activated);
+        assert!(!run(1.112,b,1.0,true,false,1.5).confirm_activated);
+        assert!(run(1.128,b,1.0,true,false,1.5).confirm_activated);
     }
 
     #[test]
