@@ -92,6 +92,178 @@ fn w34_device_witness_admits_only_exact_prewrite_and_same_object_readback() {
     assert!(before.select_current(vec![after], false).is_none());
 }
 
+/// One ObjectManager observation from the currently owned BlueZ service. A
+/// partial list can still be useful to draw rows, but cannot prove removal.
+#[cfg(any(test, target_os = "linux"))]
+struct BtForgetObservation {
+    owner: String,
+    adapter: String,
+    adapter_address: Option<String>,
+    powered: bool,
+    complete: bool,
+    target_path_present: bool,
+    witnesses: Vec<BtDeviceWitness>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl BtForgetObservation {
+    fn same_complete_controller(&self, expected: &BtDeviceWitness) -> bool {
+        self.complete && self.powered && self.owner == expected.owner
+            && self.adapter == expected.adapter
+            && self.adapter_address.as_deref() == Some(expected.adapter_address.as_str())
+    }
+
+    fn permits_remove(&self, expected: &BtDeviceWitness) -> bool {
+        let mut matching = self.witnesses.iter().filter(|w| w.mac == expected.mac);
+        expected.paired && self.same_complete_controller(expected) && self.target_path_present
+            && matching.next() == Some(expected) && matching.next().is_none()
+    }
+
+    fn confirms_remove(&self, expected: &BtDeviceWitness) -> bool {
+        self.same_complete_controller(expected) && !self.target_path_present
+            && !self.witnesses.iter().any(|w| w.path == expected.path || w.mac == expected.mac)
+    }
+}
+
+/// Before and after observations are made on the same pinned connection.
+/// An ambiguous write/readback has no fallback sender or second mutation.
+#[cfg(any(test, target_os = "linux"))]
+async fn drive_bound_forget<O, OF, W, WF>(
+    expected: &BtDeviceWitness,
+    expires: Instant,
+    mut observe: O,
+    remove: W,
+) -> Result<(), String>
+where
+    O: FnMut() -> OF,
+    OF: std::future::Future<Output = Result<BtForgetObservation, String>>,
+    W: FnOnce() -> WF,
+    WF: std::future::Future<Output = Result<(), String>>,
+{
+    let before = observe().await?;
+    if Instant::now() >= expires || !before.permits_remove(expected) {
+        return Err("Bluetooth forget target changed, expired or unavailable".into());
+    }
+    remove().await?;
+    let after = observe().await.map_err(|_| "Bluetooth device removal could not be confirmed")?;
+    if !after.confirms_remove(expected) {
+        return Err("Bluetooth device removal could not be confirmed".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod w41_bound_forget_tests {
+    use super::*;
+    use std::{cell::Cell, future::ready};
+
+    fn device() -> BtDeviceWitness {
+        BtDeviceWitness {
+            owner: ":1.7".into(),
+            adapter: "hci0".into(),
+            adapter_address: "02:00:00:00:00:01".into(),
+            path: "/org/bluez/hci0/dev_02_00_00_00_00_02".into(),
+            mac: "02:00:00:00:00:02".into(),
+            address_type: "public".into(),
+            paired: true,
+            connected: false,
+        }
+    }
+
+    fn sample(target: &BtDeviceWitness, present: bool) -> BtForgetObservation {
+        BtForgetObservation {
+            owner: target.owner.clone(),
+            adapter: target.adapter.clone(),
+            adapter_address: Some(target.adapter_address.clone()),
+            powered: true,
+            complete: true,
+            target_path_present: present,
+            witnesses: present.then(|| target.clone()).into_iter().collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn w41_forget_foreign_reused_or_stale_target_never_sends_remove() {
+        let expected = device();
+        let mut wrong_owner = sample(&expected, true);
+        wrong_owner.owner = ":1.8".into();
+        let mut wrong_adapter = sample(&expected, true);
+        wrong_adapter.adapter_address = Some("02:00:00:00:00:03".into());
+        let mut wrong_path = sample(&expected, true);
+        wrong_path.witnesses[0].path = "/org/bluez/hci0/dev_OTHER".into();
+        let mut reused_mac = sample(&expected, true);
+        reused_mac.witnesses[0].address_type = "random".into();
+        let mut different_state = sample(&expected, true);
+        different_state.witnesses[0].connected = true;
+        let mut unpaired = sample(&expected, true);
+        unpaired.witnesses[0].paired = false;
+        let mut duplicate = sample(&expected, true);
+        duplicate.witnesses.push(expected.clone());
+        let mut incomplete = sample(&expected, true);
+        incomplete.complete = false;
+
+        for first in [wrong_owner, wrong_adapter, wrong_path, reused_mac, different_state,
+            unpaired, duplicate, incomplete, sample(&expected, false)] {
+            let mut before = Some(first);
+            assert!(drive_bound_forget(&expected, Instant::now() + Duration::from_secs(2),
+                || ready(Ok(before.take().expect("preflight only"))),
+                || -> std::future::Ready<Result<(), String>> { panic!("uncertain target must not send RemoveDevice") },
+            ).await.is_err());
+        }
+        let mut before = Some(sample(&expected, true));
+        assert!(drive_bound_forget(&expected, Instant::now(),
+            || ready(Ok(before.take().expect("preflight only"))),
+            || -> std::future::Ready<Result<(), String>> { panic!("expired target must not send RemoveDevice") },
+        ).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn w41_forget_only_ack_and_complete_same_owner_original_absence_succeed() {
+        let expected = device();
+        let mut foreign = sample(&expected, false);
+        foreign.owner = ":1.8".into();
+        let mut replaced_adapter = sample(&expected, false);
+        replaced_adapter.adapter_address = Some("02:00:00:00:00:03".into());
+        let mut read_failed = sample(&expected, false);
+        read_failed.complete = false;
+        let mut path_without_interface = sample(&expected, false);
+        path_without_interface.target_path_present = true;
+        let mut powered_off = sample(&expected, false);
+        powered_off.powered = false;
+        let mut stale_mapped_mac = sample(&expected, false);
+        stale_mapped_mac.witnesses.push(expected.clone());
+        for (after, write_ok, success, observations) in [
+            (Ok(sample(&expected, false)), true, true, 2),
+            (Ok(sample(&expected, false)), false, false, 1),
+            (Ok(sample(&expected, true)), true, false, 2),
+            (Ok(foreign), true, false, 2),
+            (Ok(replaced_adapter), true, false, 2),
+            (Ok(read_failed), true, false, 2),
+            (Ok(path_without_interface), true, false, 2),
+            (Ok(powered_off), true, false, 2),
+            (Ok(stale_mapped_mac), true, false, 2),
+            (Err("synthetic inventory error".into()), true, false, 2),
+        ] {
+            let mut before = Some(sample(&expected, true));
+            let mut after = Some(after);
+            let reads = Cell::new(0);
+            let writes = Cell::new(0);
+            let result = drive_bound_forget(&expected, Instant::now() + Duration::from_secs(2),
+                || {
+                    reads.set(reads.get() + 1);
+                    ready(before.take().map(Ok).unwrap_or_else(|| after.take().expect("no retry")))
+                },
+                || {
+                    writes.set(writes.get() + 1);
+                    ready(if write_ok { Ok(()) } else { Err("synthetic write rejection".into()) })
+                },
+            ).await;
+            assert_eq!(result.is_ok(), success);
+            assert_eq!((reads.get(), writes.get()), (observations, 1));
+        }
+    }
+}
+
 /// Read-only snapshot of the local Bluetooth adapter (`hci0`) and its rfkill state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BluetoothAdapterState {
@@ -1414,10 +1586,6 @@ pub(crate) mod native {
     const DEVICE: &str = "org.bluez.Device1";
     const PROPS: &str = "org.freedesktop.DBus.Properties";
 
-    async fn objects(bus: &Connection) -> Result<Objects, String> {
-        objects_from(bus, SERVICE).await
-    }
-
     async fn objects_from(bus: &Connection, owner: &str) -> Result<Objects, String> {
         let reply = bus.call_method(Some(owner), "/", Some("org.freedesktop.DBus.ObjectManager"),
             "GetManagedObjects", &()).await.map_err(|e| e.to_string())?;
@@ -1444,9 +1612,21 @@ pub(crate) mod native {
     pub(crate) async fn bound_snapshot(bus: &Connection, name: &str)
         -> Result<(BluetoothAdapterState, Vec<BluetoothDeviceInfo>, Vec<BtDeviceWitness>), String>
     {
+        let (adapter, devices, observations) = observe_inventory(bus, name, None).await?;
+        Ok((adapter, devices, observations.witnesses))
+    }
+
+    async fn observe_inventory(bus: &Connection, name: &str, expected: Option<&BtDeviceWitness>)
+        -> Result<(BluetoothAdapterState, Vec<BluetoothDeviceInfo>, BtForgetObservation), String>
+    {
         let adapter = hci_path(name)?;
         let owner = bluez_owner(bus).await.map_err(|_| "Bluetooth daemon unavailable")?;
+        if expected.is_some_and(|w| w.owner != owner.as_str() || w.adapter != name) {
+            return Err("Bluetooth daemon or controller changed".into());
+        }
         let all = objects_from(bus, owner.as_str()).await?;
+        let target_path_present = expected.is_some_and(|w|
+            all.keys().any(|path| path.as_str() == w.path.as_str()));
         let adapter_props = all.iter().find(|(path, _)| path.as_str() == adapter.as_str())
             .and_then(|(_, interfaces)| interfaces.get(ADAPTER)).ok_or("Bluetooth controller unavailable")?;
         let flag = |p: &Properties, k: &str| p.get(k).and_then(|v| bool::try_from(v).ok());
@@ -1455,6 +1635,7 @@ pub(crate) mod native {
             .and_then(|mac| normalize_mac(mac).ok());
         let mut devices = Vec::new();
         let mut witnesses = Vec::new();
+        let mut complete = adapter_address.is_some();
         for (path, interfaces) in &all {
             let Some(p) = interfaces.get(DEVICE) else { continue };
             let reported_adapter = p.get("Adapter").and_then(|v| <&zbus::zvariant::ObjectPath<'_>>::try_from(v).ok())
@@ -1462,7 +1643,16 @@ pub(crate) mod native {
             let Some((mac, paired, connected)) = checked_native_device_state(
                 &adapter, path.as_str(), p.get("Address").and_then(|v| <&str>::try_from(v).ok()),
                 flag(p, "Paired"), flag(p, "Connected"), reported_adapter,
-            )? else { continue };
+            )? else {
+                // An unexpected Device1 claiming this exact controller (or
+                // under its subtree) makes an absence readback inconclusive.
+                if reported_adapter == Some(adapter.as_str())
+                    || path.as_str().strip_prefix(adapter.as_str()).is_some_and(|tail| tail.starts_with('/'))
+                {
+                    complete = false;
+                }
+                continue;
+            };
             // Preserve read-only device visibility even if identity metadata is
             // incomplete, but don't issue a write ticket for that device.
             let address_type = p.get("AddressType").and_then(|v| <&str>::try_from(v).ok())
@@ -1472,6 +1662,8 @@ pub(crate) mod native {
                 witnesses.push(BtDeviceWitness { owner: owner.as_str().into(), adapter: name.into(),
                     adapter_address: adapter_address.clone(), path: path.as_str().into(),
                     mac: mac.to_ascii_uppercase(), address_type: address_type.into(), paired, connected });
+            } else {
+                complete = false;
             }
             let text = |key| p.get(key).and_then(|v| <&str>::try_from(v).ok());
             let name = native_device_name(text("Alias"), text("Name"), &mac);
@@ -1484,7 +1676,11 @@ pub(crate) mod native {
         if bluez_owner(bus).await.ok().as_ref().map(|current| current.as_str()) != Some(owner.as_str()) {
             return Err("Bluetooth daemon changed during observation".into());
         }
-        Ok((BluetoothAdapterState { powered, ..Default::default() }, devices, witnesses))
+        let observation = BtForgetObservation {
+            owner: owner.as_str().into(), adapter: name.into(), adapter_address, powered,
+            complete, target_path_present, witnesses,
+        };
+        Ok((BluetoothAdapterState { powered, ..Default::default() }, devices, observation))
     }
 
     async fn check_prop(bus: &Connection, path: &str, intf: &str, key: &str, want: bool) -> Result<(), String> {
@@ -1701,6 +1897,26 @@ pub(crate) mod native {
         Ok(())
     }
 
+    /// Forget is separate from the compatibility dispatcher: an unbound
+    /// command can never reconstruct or redirect the selected object.
+    pub(crate) async fn bound_forget(
+        bus: &Connection, name: &str, expected: &BtDeviceWitness, expires: Instant,
+    ) -> Result<(), String> {
+        let adapter = hci_path(name)?;
+        let target = OwnedObjectPath::try_from(expected.path.as_str()).map_err(|e| e.to_string())?;
+        drive_bound_forget(expected, expires,
+            || async move {
+                let (_, _, readback) = observe_inventory(bus, name, Some(expected)).await?;
+                Ok(readback)
+            },
+            || async move {
+                bus.call_method(Some(expected.owner.as_str()), adapter.as_str(), Some(ADAPTER),
+                    "RemoveDevice", &(target,)).await.map_err(|e| e.to_string())?;
+                Ok(())
+            },
+        ).await
+    }
+
     // Strictly one validated write. Never fall back to a second writer on a D-Bus error.
     pub(crate) async fn device_action(bus: &Connection, name: &str, cmd: &ArgvCommand) -> Result<(), String> {
         validate_safe_radio_command(cmd, &[]).map_err(|e| e.to_string())?;
@@ -1713,15 +1929,8 @@ pub(crate) mod native {
                 .await.map_err(|e| e.to_string())?;
             return check_prop(bus, &adapter, ADAPTER, "Powered", enabled).await;
         }
+        if verb == "remove" { return Err("Bluetooth forget requires a current confirmation".into()); }
         let path = device_path(&adapter, arg)?;
-        if verb == "remove" {
-            let target = OwnedObjectPath::try_from(path.as_str()).map_err(|e| e.to_string())?;
-            bus.call_method(Some(SERVICE), adapter.as_str(), Some(ADAPTER), "RemoveDevice", &(target,))
-                .await.map_err(|e| e.to_string())?;
-            return if objects(bus).await?.keys().any(|p| p.as_str() == path.as_str()) {
-                Err("BlueZ has not confirmed device removal".into())
-            } else { Ok(()) };
-        }
         let (method, property, want) = match verb {
             "connect" => ("Connect", "Connected", true),
             "disconnect" => ("Disconnect", "Connected", false),
