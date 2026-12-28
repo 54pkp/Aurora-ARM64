@@ -3037,16 +3037,14 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             out.push(Row::Info { label: t!("Wi-Fi").into(), value: bp.sys_status.wifi_detail().into() });
         } else {
             let health = &bp.sys_status.health;
-            let unsettled = ctrl.wifi_busy || ctrl.pending_radio || ctrl.loading || ctrl.unavailable
-                || health.wifi_details.rfkill_blocked || health.wifi_details.airplane_mode;
-            // The W11-09 worker brackets both addresses and proxy profile mode
-            // with the same service/device/activation. The profile name never
-            // substitutes for the broadcast SSID.
-            let readback = (!f.app.demo && !f.app.exiting).then(|| ctrl.wifi_network_details()).flatten();
-            let projection = default_network_details::project_scoped(
-                health.wifi, health.wifi_details.ssid.as_deref(), unsettled, readback,
+            let unsettled = f.app.demo || f.app.exiting || ctrl.wifi_read_pending()
+                || ctrl.loading || ctrl.unavailable || health.wifi_details.rfkill_blocked
+                || health.wifi_details.airplane_mode;
+            let (projection, readback) = scoped_default_network(
+                health.wifi, unsettled, ctrl.scoped_wifi_readback(),
             );
-            out.extend(default_network_readout_rows(projection, health.wifi_details.signal));
+            let signal = readback.and_then(|group| group.ap.as_ref()).and_then(|ap| ap.signal);
+            out.extend(default_network_readout_rows(projection, signal));
         }
         if let Some(notice) = internet_wifi_notice(
             ctrl.radio_error == crate::bigpicture::system::RadioError::SshSessionActive,
@@ -5527,9 +5525,33 @@ pub(super) fn aurora_default_wifi_rows<'a>(
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn default_network_readout_rows(projection: default_network_details::RootWifiReadout<'_>, signal: Option<u8>) -> [Row; 2] {
+    let status = scoped_wifi_status(projection.link, projection.ssid, signal);
+    [
+        Row::Info { label: t!("Wi-Fi").into(), value: status },
+        Row::Info { label: t!("Network details").into(), value: projection.detail_value() },
+    ]
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn scoped_default_network(
+    link: default_network_details::Wifi,
+    unsettled: bool,
+    observed: Option<&net_diag::ScopedWifiReadback>,
+) -> (default_network_details::RootWifiReadout<'_>, Option<&net_diag::ScopedWifiReadback>) {
+    let observed = observed.filter(|_| !unsettled && link == default_network_details::Wifi::Connected);
+    // Neither a health SSID nor a saved profile is evidence of this particular AP.
+    let mut projection = default_network_details::project_scoped(
+        link, None, unsettled, observed.map(|sample| &sample.network),
+    );
+    projection.ssid = observed.and_then(|sample| sample.ap.as_ref()).map(|ap| ap.ssid.as_str());
+    (projection, observed)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn scoped_wifi_status(link: default_network_details::Wifi, ssid: Option<&str>, signal: Option<u8>) -> String {
     use default_network_details::Wifi;
-    let status: String = match projection.link {
-        Wifi::Connected => match (projection.ssid, signal.filter(|s| *s <= 100)) {
+    match link {
+        Wifi::Connected => match (ssid, signal.filter(|s| *s <= 100)) {
             (Some(ssid), Some(signal)) => format!("{} · {ssid} ({signal}%)", t!("Connected")),
             (Some(ssid), None) => format!("{} · {ssid}", t!("Connected")),
             // A strength alone is not useful evidence of a specifically named network.
@@ -5540,11 +5562,7 @@ fn default_network_readout_rows(projection: default_network_details::RootWifiRea
         Wifi::Blocked => t!("Off").into(),
         Wifi::Unavailable => t!("Adapter unavailable").into(),
         Wifi::Unknown => t!("Unknown").into(),
-    };
-    [
-        Row::Info { label: t!("Wi-Fi").into(), value: status },
-        Row::Info { label: t!("Network details").into(), value: projection.detail_value() },
-    ]
+    }
 }
 
 pub(super) fn cached_network_clock_status(bp: &BigPicture) -> Option<&'static str> {
@@ -5575,6 +5593,13 @@ pub(super) fn draw_cached_network_details(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     snapshot: &network_details::CachedNetwork<'_>,
 ) {
+    draw_cached_network_details_with_ipv6(bp, ui, view, pad, scale, snapshot, None);
+}
+
+fn draw_cached_network_details_with_ipv6(
+    bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
+    snapshot: &network_details::CachedNetwork<'_>, ipv6: Option<network_details::CachedIpv6>,
+) {
     let s = primitives::sanitize_scale(scale);
     let clip = view.intersect(ui.clip_rect());
     if !clip.is_positive() {
@@ -5595,8 +5620,8 @@ pub(super) fn draw_cached_network_details(
     bp.preferred = Some(network_details::back_id());
     let pos = bp.scroller("network-details").pos;
     let origin = body.top() - pos;
-    let body_result = network_details::draw(ui, &mut bp.focus, body,
-        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page, snapshot);
+    let body_result = network_details::draw_with_ipv6(ui, &mut bp.focus, body,
+        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page, snapshot, ipv6);
     if body_result.action == Some(network_details::DetailsAction::Back) {
         if close_network_details(bp) {
             ui.ctx().request_repaint();
@@ -5629,16 +5654,20 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
         let control = &bp.sys_status.controls;
         let health = &bp.sys_status.health;
         let unsettled = f.app.demo || f.app.exiting || control.unavailable || control.loading
-            || control.wifi_busy || control.pending_radio
-            || health.wifi_details.rfkill_blocked || health.wifi_details.airplane_mode;
-        let readback = (!unsettled).then(|| control.wifi_network_details()).flatten();
-        let projection = default_network_details::project_scoped(
-            health.wifi, health.wifi_details.ssid.as_deref(), unsettled, readback,
+            || control.wifi_read_pending() || health.wifi_details.rfkill_blocked
+            || health.wifi_details.airplane_mode;
+        let (projection, readback) = scoped_default_network(
+            health.wifi, unsettled, control.scoped_wifi_readback(),
         );
         let connected = projection.link == default_network_details::Wifi::Connected;
-        let status = bp.sys_status.wifi_detail();
-        let status = if let Some(receipt) = readback.filter(|_| connected) {
-            let proxy = match receipt.proxy {
+        let signal = readback.and_then(|group| group.ap.as_ref()).and_then(|ap| ap.signal);
+        let status = if unsettled && control.wifi_read_pending() {
+            t!("Wi-Fi operation pending").to_owned()
+        } else {
+            scoped_wifi_status(projection.link, projection.ssid, signal)
+        };
+        let status = if let Some(receipt) = readback {
+            let proxy = match receipt.network.proxy {
                 net_diag::HttpProxyState::Unknown => t!("Unknown"),
                 net_diag::HttpProxyState::NotConfigured => t!("None"),
                 net_diag::HttpProxyState::Automatic => t!("Automatic"),
@@ -5651,6 +5680,10 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
         let gateway = projection.gateway.unwrap_or_default().to_owned();
         let dns: Vec<String> = projection.dns.into_iter().map(str::to_owned).collect();
         let receipt_current = connected && readback.is_some();
+        let ipv6 = readback.map(|receipt| network_details::CachedIpv6 {
+            address: receipt.ipv6.address,
+            gateway: receipt.ipv6.gateway,
+        }).unwrap_or_default();
         let snapshot = network_details::CachedNetwork {
             link: if connected { network_details::Link::Connected } else { network_details::Link::Unknown },
             status_label: Some(&status),
@@ -5667,7 +5700,7 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
             }),
             clock_status: clock,
         };
-        draw_cached_network_details(bp, ui, f.view, f.pad, f.s, &snapshot);
+        draw_cached_network_details_with_ipv6(bp, ui, f.view, f.pad, f.s, &snapshot, Some(ipv6));
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     draw_cached_network_details(bp, ui, f.view, f.pad, f.s, &network_details::CachedNetwork {
@@ -5680,6 +5713,43 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
         addresses: None,
         clock_status: clock,
     });
+}
+
+#[cfg(test)]
+mod w41_network_settings_tests {
+    use super::*;
+    use default_network_details::Wifi;
+
+    #[test]
+    fn default_network_reads_name_and_signal_only_from_the_admitted_route_group() {
+        let mut sample = net_diag::ScopedWifiReadback {
+            network: net_diag::WifiNetworkDetails {
+                detail: net_diag::WifiConnectionDetail {
+                    device: "wlan-fixture".into(),
+                    ssid: "Profile Alias Must Not Leak".into(),
+                    ip4_address: "192.0.2.34/24".into(),
+                    ..Default::default()
+                },
+                proxy: net_diag::HttpProxyState::Unknown,
+            },
+            ap: Some(net_diag::WifiBroadcast { ssid: "Fixture Broadcast".into(), signal: Some(23) }),
+            ipv6: net_diag::WifiIpv6Readback::default(),
+        };
+        let (ready, group) = scoped_default_network(Wifi::Connected, false, Some(&sample));
+        let signal = group.unwrap().ap.as_ref().unwrap().signal;
+        assert_eq!(ready.ssid, Some("Fixture Broadcast"));
+        assert_eq!(ready.ipv4, Some("192.0.2.34/24"));
+        assert!(scoped_wifi_status(ready.link, ready.ssid, signal).contains("Fixture Broadcast (23%)"));
+        for (link, busy) in [(Wifi::Connected, true), (Wifi::Disconnected, false)] {
+            let (hidden, group) = scoped_default_network(link, busy, Some(&sample));
+            assert!(group.is_none() && hidden.ssid.is_none() && hidden.ipv4.is_none());
+        }
+        sample.ap = None;
+        let (anonymous, group) = scoped_default_network(Wifi::Connected, false, Some(&sample));
+        assert!(group.is_some() && anonymous.ssid.is_none());
+        assert_eq!(anonymous.ipv4, Some("192.0.2.34/24"));
+        assert!(!anonymous.detail_value().contains("Profile Alias"));
+    }
 }
 
 #[cfg(test)]
