@@ -1,3 +1,15 @@
+--- a/include/sway/ipc-json.h
++++ b/include/sway/ipc-json.h
+@@ -16,5 +16,9 @@
+ json_object *ipc_json_describe_input(struct sway_input_device *device);
+ json_object *ipc_json_describe_seat(struct sway_seat *seat);
+ json_object *ipc_json_describe_bar_config(struct bar_config *bar);
++
++// Optional native binding: only attribute a verified C17 flip, never create one.
++typedef uint64_t (*odin_tear_probe_fn)(struct sway_output *, uint32_t seq, uint64_t present_ns);
++void ipc_json_set_odin_tear_probe(odin_tear_probe_fn probe);
+ 
+ #endif
 --- a/include/sway/output.h
 +++ b/include/sway/output.h
 @@ -9,6 +9,7 @@
@@ -138,10 +150,16 @@
  }
  
  json_object *ipc_json_describe_disabled_output(struct sway_output *output) {
-@@ -1479,3 +1489,31 @@
+@@ -1479,3 +1489,43 @@
  			json_object_new_string(config->current_mode->name));
  	return current_mode;
  }
++
++static odin_tear_probe_fn odin_tear_probe;
++
++void ipc_json_set_odin_tear_probe(odin_tear_probe_fn probe) {
++	odin_tear_probe = probe;
++}
 +
 +/* Read-only. For pinned wlroots 0.20.2's native DRM page-flip completion
 + * (not arbitrary presentation feedback), VSYNC is set iff the submitted
@@ -168,5 +186,11 @@
 +	json_object_object_add(sample, "present_ns", json_object_new_uint64(ns));
 +	json_object_object_add(sample, "async",
 +			json_object_new_boolean(!(flip.flags & WLR_OUTPUT_PRESENT_VSYNC)));
++	// Optional attribution from the supervised native lease. The C17 event,
++	// not a preference or TEST_ONLY request, remains the sole source of async.
++	uint64_t ticket = odin_tear_probe ? odin_tear_probe(output, flip.seq, ns) : 0;
++	if (ticket) {
++		json_object_object_add(sample, "ticket", json_object_new_uint64(ticket));
++	}
 +	json_object_object_add(object, "aurora_drm_output_flip", sample);
 +}

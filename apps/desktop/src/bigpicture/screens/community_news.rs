@@ -35,8 +35,8 @@ impl View {
 
     fn article(app: AppId, gid: u64, news: &News, login: u64, news_scope: u64, language: &str) -> Self {
         let doc = rich::parse(bounded(&news.contents, 32 * 1024));
-        let (text, spoilers) = body(&doc.blocks, false);
-        let alternate = spoilers.then(|| Arc::from(body(&doc.blocks, true).0));
+        let (text, spoilers) = body(&doc.blocks, &doc.links, false);
+        let alternate = spoilers.then(|| Arc::from(body(&doc.blocks, &doc.links, true).0));
         Self::Article { app, gid, title: article_title(&news.title).into(), text: text.into(), alternate, revealed: false,
             login, news_scope, language: language.into() }
     }
@@ -204,8 +204,12 @@ fn region_denied(cached: Option<&Result<Vec<News>, String>>) -> bool {
 
 fn article_title(raw: &str) -> String {
     let src = bounded(raw, 1024);
-    if !src.contains(['<', '[']) { return sanitize_title(src); }
-    sanitize_title(&body(&rich::parse(src).blocks, false).0)
+    // The full reader scrolls. A row-preview character limit must not
+    // discard the end of the actual article title.
+    if !src.contains(['<', '[']) {
+        return clean_title(src, usize::MAX);
+    }
+    clean_title(&body(&rich::parse(src).blocks, &[], false).0, usize::MAX)
 }
 
 fn safe_body_char(c: char) -> bool {
@@ -214,6 +218,10 @@ fn safe_body_char(c: char) -> bool {
 }
 
 fn sanitize_title(raw: &str) -> String {
+    clean_title(raw, 96)
+}
+
+fn clean_title(raw: &str, max_chars: usize) -> String {
     let clean: String = raw
         .chars()
         .filter(|&c| {
@@ -224,7 +232,7 @@ fn sanitize_title(raw: &str) -> String {
                 )
         })
         .skip_while(|c| c.is_whitespace())
-        .take(96)
+        .take(max_chars)
         .collect();
     clean.trim().to_owned()
 }
@@ -263,8 +271,46 @@ fn request(f: &mut Frame, owner: SteamId, app: AppId, retry: bool) -> bool {
     }
 }
 
-// Only render the text. No link handlers, remote images or embedded players.
-fn body(blocks: &[Block], reveal: bool) -> (String, bool) {
+// These are reader text, not a navigation target. Reject URL forms which
+// could expose credentials or spoof the visible text, even if a URL parser
+// normalizes them. Keep the exact accepted URL (including path/query/fragment).
+fn inline_readout_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.chars().any(|c| c.is_whitespace() || !safe_body_char(c)) {
+        return None;
+    }
+    let checked = store::html::valid_http_url(raw)?;
+    let (_, rest) = checked.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    (!authority.contains('@')).then_some(checked)
+}
+
+// One parsed link ID can span multiple styled text runs or paragraphs. Do
+// not expose its destination if any of those runs are still behind a spoiler.
+fn concealed_links(blocks: &[Block]) -> std::collections::HashSet<usize> {
+    let mut ids = std::collections::HashSet::new();
+    let mut stack: Vec<_> = blocks.iter().collect();
+    while let Some(block) = stack.pop() {
+        match block {
+            Block::Para(spans) => ids.extend(
+                spans.iter().filter(|span| span.style.spoiler).filter_map(|span| span.style.link),
+            ),
+            Block::Quote(nested) => stack.extend(nested),
+            _ => {}
+        }
+    }
+    ids
+}
+
+// Only render the text, including validated inline destinations. No link
+// handlers, remote images or embedded players are created by this reader.
+fn body(blocks: &[Block], links: &[String], reveal: bool) -> (String, bool) {
+    let concealed = if !reveal && !links.is_empty() {
+        concealed_links(blocks)
+    } else {
+        Default::default()
+    };
+    let mut emitted = std::collections::HashSet::new();
     let mut spoilers = false;
     let mut result = String::new();
     let mut stack: Vec<_> = blocks.iter().rev().collect();
@@ -272,14 +318,30 @@ fn body(blocks: &[Block], reveal: bool) -> (String, bool) {
         match block {
             Block::Para(spans) => {
                 let mut hidden = false;
-                for span in spans {
-                    if reveal || !span.style.spoiler {
-                        result.extend(span.text.chars().filter(|&c| safe_body_char(c)));
-                    } else if !hidden {
-                        spoilers = true;
-                        result.push_str(&format!("[{}]", t!("Spoiler")));
+                for group in spans.chunk_by(|a, b| a.style.link == b.style.link) {
+                    let start = result.len();
+                    for span in group {
+                        if reveal || !span.style.spoiler {
+                            result.extend(span.text.chars().filter(|&c| safe_body_char(c)));
+                        } else if !hidden {
+                            spoilers = true;
+                            result.push_str(&format!("[{}]", t!("Spoiler")));
+                        }
+                        hidden = span.style.spoiler;
                     }
-                    hidden = span.style.spoiler;
+                    if let Some(id) = group[0].style.link
+                        && !concealed.contains(&id)
+                        && !result[start..].trim().is_empty()
+                        && !emitted.contains(&id)
+                        && let Some(url) = links.get(id).and_then(|raw| inline_readout_url(raw))
+                    {
+                        if result[start..].trim() != url {
+                            result.push_str(" (");
+                            result.push_str(&url);
+                            result.push(')');
+                        }
+                        emitted.insert(id);
+                    }
                 }
             }
             Block::Code(text) => result.extend(text.chars().filter(|&c| safe_body_char(c))),
@@ -349,6 +411,20 @@ fn suppress_outer_ring_if_steam(bp: &mut BigPicture, steam_skin: bool, focused: 
     }
 }
 
+// Layout width is tied to the actual reserved page viewport, not the
+// scrolling y origin or a transient clip. At very narrow widths give the
+// text priority over side padding, then clip paint to this same body lane.
+fn article_column(view: Rect, pad: f32, scale: f32) -> Option<Rect> {
+    if !view.is_finite() || !view.is_positive() || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let min_width = (120.0 * scale).min(view.width());
+    let inset = pad.max(0.0).min((view.width() - min_width) * 0.5);
+    let left = view.left() + inset;
+    let right = (left + (view.width() - inset * 2.0).min(1100.0 * scale)).min(view.right());
+    Some(Rect::from_min_max(pos2(left, view.top()), pos2(right, view.bottom())))
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, view: View) -> f32 {
     if f.app.demo || f.app.exiting || bp.in_game() || f.app.state.playing.is_some()
         || super::super::identity::viewer(&f.app.state) != Some(owner)
@@ -411,24 +487,31 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         // No selectable links in the text reader. Keep the fallback tab
         // from looking like the target of a controller press.
         bp.focus.hide_ring();
-        let width = width.min(1100.0 * s);
+        let Some(column) = article_column(f.view, f.pad, s) else {
+            return 0.0;
+        };
+        let left = column.left();
+        let width = column.width();
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(column));
         // Never keep painting a frozen article after an explicit regional denial.
         let read = f.app.state.hub.news_read(owner, *app, language, NEWS_LIST, false);
         if read.region || region_denied(read.result.as_deref()) {
-            return paint::wrapped(ui.painter(), pos2(left, y),
+            return paint::wrapped(&painter, pos2(left, y),
                 t!("Steam reports that this content is restricted in your region."),
                 w::font(22.0 * s), c_text, width, usize::MAX).bottom() - top + 36.0 * s;
         }
         let title = if title.is_empty() { t!("News") } else { title.as_ref() };
-        y = paint::wrapped(ui.painter(), pos2(left, y), title, w::font_bold(32.0 * s), c_text, width, usize::MAX)
+        y = paint::wrapped(&painter, pos2(left, y), title, w::font_bold(32.0 * s), c_text, width, usize::MAX)
             .bottom()
             + 24.0 * s;
         if !online {
-            y = paint::wrapped(ui.painter(), pos2(left, y), t!("Offline. Showing cached news only."),
+            y = paint::wrapped(&painter, pos2(left, y), t!("Offline. Showing cached news only."),
                 w::font(19.0 * s), c_dim, width, usize::MAX).bottom() + 10.0 * s;
         }
         let text = if text.is_empty() { t!("Article unavailable") } else { text.as_ref() };
-        y = paint::wrapped(ui.painter(), pos2(left, y), text, w::font(22.0 * s), c_dim, width, usize::MAX)
+        // The outer page scrolls by the full measured extent, not by the
+        // intersection with the visible clip or by a fixed line count.
+        y = paint::wrapped(&painter, pos2(left, y), text, w::font(22.0 * s), c_dim, width, usize::MAX)
             .bottom();
         return y - top + 36.0 * s;
     }
@@ -627,8 +710,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         reveal_return = true;
                     }
                     for (gid, post) in posts {
-                        let clean_title = article_title(&post.title);
-                        let title = if clean_title.is_empty() { t!("News") } else { &clean_title };
+                        let title_preview = sanitize_title(&article_title(&post.title));
+                        let title = if title_preview.is_empty() { t!("News") } else { &title_preview };
                         let date = if post.time == 0 { String::new() } else { ui::date(post.time) };
                         let (focused, activated) =
                             row(bp, post_row_id(owner, app, gid), title, &date, reveal_return);
@@ -757,20 +840,84 @@ mod tests {
             Block::Video("video-target".into()),
             Block::Para(vec![text("结尾", false)]),
         ];
-        let (article, hidden) = body(&blocks, false);
+        let (article, hidden) = body(&blocks, &[], false);
         assert!(hidden);
         let mut view = View::Article { app: 12, gid: 99, login: 1, news_scope: 2, language: "english".into(), title: "a".into(), text: article.clone().into(),
-            alternate: Some(body(&blocks, true).0.into()), revealed: false };
+            alternate: Some(body(&blocks, &[], true).0.into()), revealed: false };
         let anchor = view.key();
         view.toggle();
         assert_eq!(view.key(), anchor);
         view.toggle();
         assert!(matches!(view, View::Article { text, revealed: false, .. } if text.as_ref() == article));
-        assert!(body(&blocks, true).0.contains("privatehidden"));
+        assert!(body(&blocks, &[], true).0.contains("privatehidden"));
         assert!(article.ends_with("结尾"));
         assert!(article.contains(&"界".repeat(550)));
         assert_eq!(article.matches(t!("Spoiler")).count(), 1);
         assert!(!article.contains("private") && !article.contains("hidden") && !article.contains("target"));
+    }
+
+    #[test]
+    fn w39_community_reader_freezes_full_bounded_title_and_visible_inline_urls() {
+        let title = format!("{}End", "LongUnbroken".repeat(14));
+        let safe = "https://example.test/a-b?x=1#end";
+        let secret = "https://example.test/private";
+        let news = News {
+            title: title.clone(),
+            contents: format!(
+                concat!(
+                    "[url={safe}][b]read[/b] more[/url] [url=javascript:blocked]bad[/url] ",
+                    "[url={secret}]label[spoiler] hidden[/spoiler][/url] Tail"
+                ),
+                safe = safe,
+                secret = secret,
+            ),
+            ..Default::default()
+        };
+        let mut article = View::article(12, 99, &news, 1, 2, "english");
+        let View::Article { title: opened, text, .. } = &article else { panic!() };
+        assert_eq!(opened.as_ref(), title.as_str());
+        assert_eq!(sanitize_title(&title).chars().count(), 96);
+        let cjk = format!("{}尾", "界".repeat(340));
+        assert_eq!(article_title(&cjk), cjk);
+        assert!(bounded(&format!("{cjk}越界"), 1024).ends_with('尾'));
+        assert_eq!(text.matches(safe).count(), 1);
+        assert!(text.contains("read more"));
+        assert!(!text.contains("javascript:") && !text.contains(secret));
+        assert!(text.ends_with("Tail"));
+        article.toggle();
+        let View::Article { text, .. } = &article else { panic!() };
+        assert_eq!(text.matches(secret).count(), 1);
+        assert!(inline_readout_url("https://name:password@example.test/x").is_none());
+        assert!(inline_readout_url("https://example.test/a\u{202e}b").is_none());
+    }
+
+    #[test]
+    fn w39_community_reader_keeps_long_text_inside_chrome_at_150_percent() {
+        let ctx = egui::Context::default();
+        let ui_bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(280.0, 400.0));
+        let viewport = Rect::from_min_max(pos2(0.0, 60.0), pos2(280.0, 338.0));
+        let scroll = 324.0;
+        let content = "W".repeat(360) + "End";
+        let mut info = None;
+        let _ = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(ui_bounds), ..Default::default() },
+            |ui| {
+                let col = article_column(viewport, 100.0, 1.5).unwrap();
+                let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(col));
+                let origin = pos2(col.left(), col.top() - scroll);
+                let layout = p.layout(content.clone(), w::font(33.0), Color32::WHITE, col.width());
+                let text_rect = paint::wrapped(&p, origin, &content, w::font(33.0),
+                    Color32::WHITE, col.width(), usize::MAX);
+                info = Some((col, p.clip_rect(), text_rect, layout.rows.len(), layout.elided));
+            },
+        );
+        let (col, clip, text_rect, rows, elided) = info.unwrap();
+        assert!(viewport.contains_rect(col));
+        assert!(viewport.contains_rect(clip));
+        assert!(col.width() >= 180.0);
+        assert!(text_rect.min.y < viewport.min.y && text_rect.max.y > viewport.max.y);
+        assert!(rows > 4 && !elided);
+        assert!(article_column(Rect::NOTHING, 0.0, 1.5).is_none());
     }
 
     #[test]

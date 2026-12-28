@@ -974,12 +974,33 @@ pub(super) fn open_force_quit(bp: &mut BigPicture, ui: &Ui, app: &super::SteamAp
     true
 }
 
+/// Identity of the access to the currently running Steam card, not a
+/// recording or stop authorization. Includes the login even for the same app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RunningCardScope {
+    owner: SteamId,
+    login: u64,
+    app: AppId,
+    revision: u64,
+}
+
+impl RunningCardScope {
+    fn current(state: &client::State, app: AppId) -> Option<Self> {
+        (app != 0 && state.playing == Some(app)).then_some(Self {
+            owner: state.steam_id,
+            login: state.launch_epoch,
+            app,
+            revision: state.playing_revision,
+        })
+    }
+}
+
 pub struct Menu {
     force_quit_pad_confirm: bool,
     native_pad_hold: Option<NativePadHold>,
     native_pad_poisoned: bool,
     lifecycle_stamp: Option<(u64, u64, u64)>,
-    running_origin: Option<(SteamId, AppId, u64)>,
+    running_origin: Option<RunningCardScope>,
     running_recorder: RunningRecorder,
     running_notes: Option<RunningNotesEditor>,
     stop_review: Option<StopReview>,
@@ -1167,6 +1188,38 @@ impl Menu {
         self.stick = 0.0;
         self.main_menu_stick_input = false;
         self.main_menu_selection.clear();
+    }
+
+    fn restored_running_card(now: f64, scope: RunningCardScope, row: Id, parent_focus: Option<Id>) -> Self {
+        let mut menu = Self::new(now);
+        menu.set_view(View::RunningGame(scope.app));
+        menu.running_origin = Some(scope);
+        menu.parent_focus = parent_focus;
+        menu.focus.current = Some(row);
+        menu.focus.by_pointer = false;
+        // Consume input from the departed child; do not activate restored focus.
+        menu.wait_pointer_up = true;
+        menu.cancelled = true;
+        menu
+    }
+
+    fn running_card_current(&self, state: &client::State, app: AppId) -> bool {
+        self.running_origin.is_some_and(|scope| RunningCardScope::current(state, app) == Some(scope))
+    }
+
+    fn retire_stale_running_card(&mut self, state: &client::State, steam_skin: bool) -> bool {
+        let app = match self.view {
+            View::RunningGame(app) | View::RunningRecording(app) | View::RunningNotes(app) => app,
+            View::ConfirmStop(app) if self.stop_from_running_menu => app,
+            _ => return false,
+        };
+        if steam_skin && self.running_card_current(state, app) {
+            return false;
+        }
+        self.set_view(View::Main);
+        self.wait_pointer_up = true;
+        self.cancelled = true;
+        true
     }
 
     fn prepare_steam_power_focus(&mut self, model: &steam_ui::modals::PowerModalModel, dir: Option<Dir>, press: bool) {
@@ -1770,6 +1823,10 @@ impl RunningGuidesIdentity {
         Self::observed(state, app, crate::builtin::hub::native_reader_owner(state)?)
     }
 
+    fn card(self) -> RunningCardScope {
+        RunningCardScope { owner: self.owner, login: self.login, app: self.app, revision: self.playing_revision }
+    }
+
     fn observed(state: &client::State, app: AppId, (owner, generation): (SteamId, u64)) -> Option<Self> {
         if app == 0
             || owner == 0 || owner != state.steam_id || generation == 0
@@ -1840,15 +1897,7 @@ impl RunningGuidesOrigin {
     }
 
     fn restored_menu(self, now: f64) -> Menu {
-        let mut menu = Menu::new(now);
-        menu.set_view(View::RunningGame(self.app()));
-        menu.parent_focus = self.parent_focus;
-        menu.focus.current = Some(menu_id("running-guides"));
-        menu.focus.by_pointer = false;
-        // A held trigger or pointer cannot confirm on the returning layer.
-        menu.wait_pointer_up = true;
-        menu.cancelled = true;
-        menu
+        Menu::restored_running_card(now, self.session.card(), menu_id("running-guides"), self.parent_focus)
     }
 
     pub(super) fn restore(self, bp: &mut BigPicture, ui: &Ui, f: &Frame) {
@@ -1920,6 +1969,13 @@ mod running_guides_identity_tests {
         assert!(RunningGuidesIdentity::observed(&state, 42, (202, 9)).is_none());
         assert!(RunningGuidesIdentity::observed(&state, 42, (101, 0)).is_none());
         assert_ne!(RunningGuidesIdentity::observed(&state, 42, (101, 10)), Some(source));
+        // Model the menu restored by the reader's B path before its next paint.
+        let mut returned = Menu::restored_running_card(1.0, source.card(), menu_id("running-guides"), Some(menu_id("home")));
+        assert!(!returned.retire_stale_running_card(&state, true));
+        assert_eq!(returned.view, View::RunningGame(42));
+        assert_eq!(returned.focus.current, Some(menu_id("running-guides")));
+        assert_eq!(returned.parent_focus, Some(menu_id("home")));
+        assert!(returned.wait_pointer_up && returned.cancelled);
         state.playing_revision += 1;
         assert_ne!(RunningGuidesIdentity::observed(&state, 42, (101, 9)), Some(source));
         state.playing_revision -= 1;
@@ -1959,7 +2015,7 @@ impl RunningControllerOrigin {
             scroll:(menu.scroll.pos,menu.scroll.target),
         };
         (bp.active && bp.is_steam_skin() && menu.view==View::RunningGame(app)
-            && menu.running_origin==Some((origin.owner,app,origin.revision))
+            && menu.running_card_current(state, app)
             && menu.closing.is_none() && menu.focus.current==Some(row)
             && row==steam_ui::main_menu::main_menu_item_id("controller")
             && origin.scroll.0.is_finite() && origin.scroll.1.is_finite()
@@ -1999,20 +2055,10 @@ impl RunningControllerOrigin {
         bp.tab==self.source_tab && bp.surface==self.child_surface() && bp.stack==self.source_stack
     }
     fn make_menu(&self,now:f64)->Menu {
-        let mut menu=Menu::new(now);
-        menu.set_view(View::RunningGame(self.app));
-        menu.running_origin=Some((self.owner,self.app,self.revision));
-        menu.parent_focus=self.parent_focus;
-        menu.focus.current=Some(self.row);
-        menu.focus.by_pointer=false;
-        menu.scroll.pos=self.scroll.0;
-        menu.scroll.target=self.scroll.1;
-        // A new presentation must register before any confirm can re-enter.
-        menu.wait_pointer_up=true;
-        menu.cancelled=true;
-        menu.press=false;
-        menu.dir=None;
-        menu.pad_target=None;
+        let scope = RunningCardScope { owner: self.owner, login: self.login, app: self.app, revision: self.revision };
+        let mut menu = Menu::restored_running_card(now, scope, self.row, self.parent_focus);
+        menu.scroll.pos = self.scroll.0;
+        menu.scroll.target = self.scroll.1;
         menu
     }
     fn from_row(menu:&Menu,bp:&BigPicture,ui:&Ui,f:&Frame,app:AppId,active:bool)->Option<Self> {
@@ -2041,6 +2087,192 @@ fn running_controller_return_authorized(bp:&BigPicture,focused:bool)->bool {
         && !bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings)
 }
 
+#[derive(Clone, Copy)]
+enum RunningDrawerChild {
+    Details,
+    RecordingSettings,
+    #[cfg(target_os = "linux")]
+    CurrentGameMedia,
+    #[cfg(target_os = "linux")]
+    RecordingMedia,
+}
+
+impl RunningDrawerChild {
+    fn page(self, app: AppId) -> Page {
+        match self {
+            Self::Details => Page::Game(app),
+            Self::RecordingSettings => Page::Settings,
+            #[cfg(target_os = "linux")]
+            Self::CurrentGameMedia | Self::RecordingMedia => Page::Media(app),
+        }
+    }
+
+    fn source_view(self, app: AppId) -> View {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::CurrentGameMedia => View::Main,
+            _ => View::RunningGame(app),
+        }
+    }
+
+    fn row(self, _scope: RunningCardScope) -> Id {
+        match self {
+            Self::Details => menu_id("game"),
+            Self::RecordingSettings => menu_id("running-recording"),
+            #[cfg(target_os = "linux")]
+            Self::CurrentGameMedia => menu_id("media"),
+            #[cfg(target_os = "linux")]
+            Self::RecordingMedia => {
+                menu_id("running-recording-media").with((_scope.owner, _scope.app, _scope.revision))
+            }
+        }
+    }
+}
+
+/// Direct child of a verified right-column row. Other navigation or another
+/// drawer invalidates the bookmark; it is not a cross-page focus preference.
+#[derive(Clone)]
+struct RunningDrawerReturn {
+    scope: RunningCardScope,
+    epochs: (u64, u64),
+    surface: super::PictureSurface,
+    tab: Tab,
+    stack: Vec<Page>,
+    visit: u64,
+    child: RunningDrawerChild,
+    row: Id,
+    parent_focus: Option<Id>,
+    scroll: (f32, f32),
+}
+
+impl RunningDrawerReturn {
+    fn key(ctx: &egui::Context) -> Id {
+        Id::new(("running-drawer-child-return", ctx.viewport_id()))
+    }
+
+    fn child_surface(&self) -> super::PictureSurface {
+        if self.surface == super::PictureSurface::Drawer { super::PictureSurface::Pages } else { self.surface }
+    }
+
+    fn child_current(&self, bp: &BigPicture) -> bool {
+        bp.surface == self.child_surface()
+            && bp.tab == self.tab && bp.page_focus_epoch == self.visit.wrapping_add(1)
+            && bp.stack.len() == self.stack.len() + 1 && bp.stack.starts_with(&self.stack)
+            && bp.stack.last() == Some(&self.child.page(self.scope.app))
+    }
+
+    fn returned_to_source(&self, bp: &BigPicture) -> bool {
+        // Open/replace/Tab have their own direction and cannot consume this
+        // ticket. A nested page or another visit already retires this snapshot.
+        bp.slide < 0.0 && bp.surface == self.child_surface() && bp.tab == self.tab
+            && bp.page_focus_epoch == self.visit.wrapping_add(2) && bp.stack == self.stack
+    }
+
+    fn signed_scope_current(&self, state: &client::State) -> bool {
+        self.scope.owner != 0 && self.scope.login != 0 && self.scope.revision != 0
+            && state.phase == client::state::Phase::LoggedIn && state.launching.is_none()
+            && RunningCardScope::current(state, self.scope.app) == Some(self.scope)
+    }
+}
+
+fn open_running_drawer_child(
+    menu: &Menu, bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, child: RunningDrawerChild,
+) -> bool {
+    let source_view = child.source_view(app);
+    let scope = if source_view == View::Main {
+        RunningCardScope::current(&f.app.state, app)
+    } else {
+        menu.running_origin.filter(|_| menu.running_card_current(&f.app.state, app))
+    };
+    let Some(scope) = scope else { return false; };
+    if menu.view != source_view || menu.closing.is_some()
+        || !running_controller_input_live(bp, f.app, ui.ctx())
+        || !ui.is_enabled() || !ui.is_visible() || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
+    {
+        return false;
+    }
+    let origin = RunningDrawerReturn {
+        scope, epochs: f.app.qam_identity_epochs(), surface: bp.surface, tab: bp.tab,
+        stack: bp.stack.clone(), visit: bp.page_focus_epoch, child, row: child.row(scope),
+        parent_focus: menu.parent_focus, scroll: (menu.scroll.pos, menu.scroll.target),
+    };
+    let key = RunningDrawerReturn::key(ui.ctx());
+    ui.ctx().data_mut(|data| data.remove::<RunningDrawerReturn>(key));
+    if matches!(child, RunningDrawerChild::RecordingSettings) {
+        bp.open_settings_at(super::settings::GAME_RECORDING, f.now);
+    } else {
+        bp.open(child.page(app), f.now);
+    }
+    if !origin.child_current(bp) {
+        return false;
+    }
+    if origin.signed_scope_current(&f.app.state) {
+        ui.ctx().data_mut(|data| data.insert_temp(key, origin));
+    }
+    ui.ctx().request_repaint();
+    true
+}
+
+fn sync_running_drawer_child_return(bp: &mut BigPicture, app: &super::SteamApp, ctx: &egui::Context, now: f64) -> bool {
+    let key = RunningDrawerReturn::key(ctx);
+    let Some(origin) = ctx.data(|data| data.get_temp::<RunningDrawerReturn>(key)) else { return false; };
+    let valid = bp.active && bp.is_steam_skin() && !app.demo && !app.exiting
+        && super::handoff::focused(ctx) && bp.menu.is_none() && bp.quick_access.is_none()
+        && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && origin.epochs == app.qam_identity_epochs() && origin.signed_scope_current(&app.state);
+    if valid && origin.child_current(bp) {
+        return false;
+    }
+    if ctx.current_pass_index() != 0 || ctx.will_discard() {
+        ctx.request_repaint();
+        return false;
+    }
+    // Remove on every outcome; only the actual first direct pop can use it.
+    ctx.data_mut(|data| data.remove::<RunningDrawerReturn>(key));
+    if !valid || !origin.returned_to_source(bp) || !running_controller_input_live(bp, app, ctx)
+        || (matches!(origin.child, RunningDrawerChild::RecordingSettings)
+            && bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings))
+    {
+        return false;
+    }
+    let model = build_main_menu_model(bp, app, false);
+    let Some(game) = model.running_game.as_ref().filter(|game| game.app_id == origin.scope.app) else {
+        return false;
+    };
+    let source_view = origin.child.source_view(origin.scope.app);
+    let row = if source_view == View::Main {
+        if !steam_ui::main_menu::build_idle_menu_rows(&model).iter().any(|row| row.id == origin.row) {
+            return false;
+        }
+        origin.row
+    } else {
+        let rows = steam_ui::main_menu::build_running_game_rows(game);
+        let restore = rows.iter().find(|row| row.id == origin.row)
+            .or_else(|| rows.iter().find(|row| row.id == menu_id("running-recording")))
+            .or_else(|| rows.first());
+        let Some(row) = restore else { return false; };
+        row.id
+    };
+    let mut menu = Menu::restored_running_card(now, origin.scope, row, origin.parent_focus);
+    if source_view == View::Main {
+        // Media started at the root left row. Do not open the right pane on return.
+        menu.set_view(View::Main);
+        menu.focus.current = Some(row);
+    }
+    if row == origin.row {
+        (menu.scroll.pos, menu.scroll.target) = origin.scroll;
+    }
+    bp.surface = origin.surface;
+    bp.focus.current = origin.parent_focus;
+    bp.focus.by_pointer = false;
+    bp.queued.clear();
+    bp.handoff_tap = None;
+    bp.menu = Some(menu);
+    bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenLeftMenu);
+    ctx.request_repaint();
+    true
+}
+
 /// Called before page input on every frame, including while Controller has
 /// nested native views. Identity, focus loss and PIN revocation are terminal.
 pub(super) fn sync_running_controller_return(bp:&mut BigPicture,app:&super::SteamApp,
@@ -2063,7 +2295,9 @@ pub(super) fn sync_running_controller_return(bp:&mut BigPicture,app:&super::Stea
         if bp.running_controller_pending.is_some() { ctx.request_repaint(); }
         return false;
     }
-    let Some((origin,_))=bp.running_controller_pending.take() else {return false;};
+    let Some((origin,_))=bp.running_controller_pending.take() else {
+        return sync_running_drawer_child_return(bp, app, ctx, now);
+    };
     // Verify the original row remains in the actual current native menu model.
     let model=build_main_menu_model(bp,app,false);
     if !model.running_game.as_ref().filter(|game|game.app_id==origin.app)
@@ -2106,7 +2340,7 @@ impl RunningAchievementOrigin{
             && !bp.launch_dialog && !bp.launch_modal_owns_input() && !bp.guide_chord_sheet
             && bp.quick_access.is_none() && bp.shortcut_picker.is_none() && f.app.overlay.ingame.is_none()
             && menu.closing.is_none() && menu.view==View::RunningGame(app)
-            && menu.running_origin==Some((origin.owner,app,origin.revision))
+            && menu.running_card_current(state, app)
             && ui.is_enabled() && ui.is_visible() && super::handoff::focused(ui.ctx())
             && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard()
             && origin.identity_current(state,ui.ctx())).then_some(origin)
@@ -2131,13 +2365,8 @@ impl RunningAchievementOrigin{
         bp.back(now);
         if bp.stack.len()!=self.stack_depth{return;}
         bp.surface=self.surface;
-        let mut menu=Menu::new(now);
-        menu.set_view(View::RunningGame(self.app));
-        menu.running_origin=Some((self.owner,self.app,self.revision));
-        menu.parent_focus=self.parent_focus;
-        menu.focus.current=Some(menu_id("running-achievements"));menu.focus.by_pointer=false;
-        menu.wait_pointer_up=true;menu.cancelled=true;menu.press=false;menu.pad_target=None;
-        bp.menu=Some(menu);
+        let scope = RunningCardScope { owner: self.owner, login: self.login, app: self.app, revision: self.revision };
+        bp.menu = Some(Menu::restored_running_card(now, scope, menu_id("running-achievements"), self.parent_focus));
         bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenLeftMenu);
         ctx.request_repaint();
     }
@@ -2158,7 +2387,7 @@ fn w34_running_controller_exact_source_pop_bookmark_and_revocations() {
         let original=bp.page();
         let mut menu=Menu::new(1.0);
         menu.set_view(View::RunningGame(42));
-        menu.running_origin=Some((101,42,17));menu.focus.current=Some(row);
+        menu.running_origin=RunningCardScope::current(&state,42);menu.focus.current=Some(row);
         menu.parent_focus=Some(Id::new("source focus"));menu.scroll.pos=48.0;menu.scroll.target=52.0;
         let origin=RunningControllerOrigin::capture(&menu,&bp,&state,epochs,ctx.viewport_id(),42,row).unwrap();
         assert!(origin.identity_current(&state,epochs,ctx.viewport_id()));
@@ -2203,6 +2432,85 @@ fn w34_running_controller_exact_source_pop_bookmark_and_revocations() {
     }
     assert!(matches!(map_main_menu_target(steam_ui::main_menu::MainMenuTarget::ControllerSettings(42),&state),
         MenuAction::RunningController(42)));
+}
+
+#[cfg(test)]
+#[test]
+fn w38_running_child_return_distinguishes_the_direct_pop_from_new_navigation() {
+    let mut bp = BigPicture::default();
+    bp.active = true;
+    bp.surface = super::PictureSurface::Drawer;
+    let mut state = client::State::default();
+    state.phase = client::state::Phase::LoggedIn;
+    state.steam_id = 101;
+    state.launch_epoch = 9;
+    state.playing = Some(42);
+    state.playing_revision = 7;
+    let scope = RunningCardScope::current(&state, 42).unwrap();
+    let origin = RunningDrawerReturn {
+        scope, epochs: (0, 0), surface: bp.surface, tab: bp.tab,
+        stack: bp.stack.clone(), visit: bp.page_focus_epoch, child: RunningDrawerChild::Details,
+        row: menu_id("game"), parent_focus: Some(menu_id("home")), scroll: (2.0, 5.0),
+    };
+    bp.open(Page::Game(42), 1.0);
+    assert!(origin.child_current(&bp) && origin.signed_scope_current(&state));
+    assert!(!origin.returned_to_source(&bp));
+    bp.back(2.0);
+    assert!(origin.returned_to_source(&bp));
+    bp.slide = 1.0; // tab switch/replacement, even at the same depth/epoch
+    assert!(!origin.returned_to_source(&bp));
+    bp.slide = -1.0;
+    bp.page_focus_epoch += 1;
+    assert!(!origin.returned_to_source(&bp));
+    #[cfg(target_os = "linux")]
+    {
+        assert!(matches!(map_main_menu_target(steam_ui::main_menu::MainMenuTarget::Media, &state), MenuAction::CurrentGameMedia(42)));
+        assert_eq!(RunningDrawerChild::CurrentGameMedia.page(42), Page::Media(42));
+        assert_eq!(RunningDrawerChild::CurrentGameMedia.source_view(42), View::Main);
+        state.playing = None;
+        assert!(matches!(map_main_menu_target(steam_ui::main_menu::MainMenuTarget::Media, &state), MenuAction::Page(Page::Media(0))));
+        state.playing = Some(42);
+    }
+    state.launch_epoch += 1;
+    assert!(!origin.signed_scope_current(&state));
+}
+
+#[cfg(test)]
+#[test]
+fn w38_running_card_retires_children_on_exit_relaunch_and_same_account_relogin() {
+    let mut baseline = client::State::default();
+    baseline.steam_id = 101;
+    baseline.launch_epoch = 2;
+    baseline.playing = Some(42);
+    baseline.playing_revision = 17;
+    let scope = RunningCardScope::current(&baseline, 42).unwrap();
+    let row = menu_id("running-recording");
+    for view in [View::RunningGame(42), View::RunningRecording(42), View::RunningNotes(42), View::ConfirmStop(42)] {
+        for stale in 0..5 {
+            let mut state = baseline.clone();
+            match stale {
+                0 => state.playing = None,
+                1 => state.playing = Some(43),
+                2 => state.playing_revision += 1,
+                3 => state.launch_epoch += 1,
+                _ => state.steam_id = 102,
+            }
+            let mut restored = Menu::restored_running_card(1.0, scope, row, None);
+            restored.set_view(view);
+            assert!(!restored.retire_stale_running_card(&baseline, true));
+            restored.press = true;
+            restored.pad_target = Some(row);
+            assert!(restored.retire_stale_running_card(&state, true));
+            assert_eq!(restored.view, View::Main);
+            assert!(restored.running_origin.is_none() && restored.stop_review.is_none());
+            assert!(restored.wait_pointer_up && restored.cancelled);
+            assert!(!restored.press && restored.pad_target.is_none());
+        }
+    }
+    let mut direct = Menu::new(2.0);
+    direct.set_view(View::ConfirmStop(42));
+    assert!(!direct.retire_stale_running_card(&baseline, true));
+    assert_eq!(direct.view, View::ConfirmStop(42)); // independent detail/force review, not a child
 }
 
 #[cfg(test)]
@@ -2280,17 +2588,13 @@ pub(super) fn show_with_picture_scale(
     }
     menu.capture_parent_focus(bp.focus.current);
     let steam_skin = is_steam_skin(ui.ctx());
-    // Don't leave a Steam-only view (or its parent pointer) on AuroraDefault.
-    if !steam_skin {
-        if matches!(menu.view, View::RunningRecording(_)) { menu.set_view(View::Main); }
-        menu.stop_from_running_menu = false;
-        menu.steam_power_origin = SteamPowerOrigin::None;
+    // Expiry is checked before painting every child, including a running
+    // Stop review. The independent detail/force-quit reviews keep their gates.
+    if menu.retire_stale_running_card(&f.app.state, steam_skin) {
+        ui.ctx().request_repaint();
     }
-    if let View::RunningGame(id) = menu.view
-        && (!steam_skin || f.app.state.playing != Some(id)
-            || menu.running_origin != Some((f.app.state.steam_id, id, f.app.state.playing_revision)))
-    {
-        menu.set_view(View::Main);
+    if !steam_skin {
+        menu.steam_power_origin = SteamPowerOrigin::None;
     }
     // Read the live local running identity without taking a launch/exit event.
     // The Steam card remains the existing source if a Steam game owns playback.
@@ -2745,6 +3049,17 @@ pub(super) fn show_with_picture_scale(
                 return;
             }
         }
+        #[cfg(target_os = "linux")]
+        Some(MenuAction::CurrentGameMedia(id)) => {
+            if open_running_drawer_child(&menu, bp, ui, f, id, RunningDrawerChild::CurrentGameMedia) {
+                return;
+            }
+        }
+        Some(MenuAction::RunningDetails(id)) => {
+            if open_running_drawer_child(&menu, bp, ui, f, id, RunningDrawerChild::Details) {
+                return;
+            }
+        }
         Some(MenuAction::RunningController(id)) => {
             if let Some(origin)=RunningControllerOrigin::from_row(&menu,bp,ui,f,id,active) {
                 if bp.gate_pin_surface(super::system::family_pin::RestrictedSurface::Settings) {
@@ -2806,7 +3121,7 @@ pub(super) fn show_with_picture_scale(
             };
             menu.open_action_view(view, steam_skin);
             if let View::RunningGame(id) = view {
-                menu.running_origin = Some((f.app.state.steam_id, id, f.app.state.playing_revision));
+                menu.running_origin = RunningCardScope::current(&f.app.state, id);
             }
             if let View::ConfirmClient { restart } = view {
                 // Capture the opening frame too. A same-account relog or a start/stop
@@ -2910,7 +3225,7 @@ pub(super) fn show_with_picture_scale(
             let identity = (f.app.state.steam_id, id, f.app.state.playing_revision);
             if active && steam_skin && menu.closing.is_none()
                 && matches!(menu.view, View::RunningGame(current) if current == id)
-                && menu.running_origin == Some(identity)
+                && menu.running_card_current(&f.app.state, id)
                 && super::signed_recording_owner(f.app) == Some(identity.0)
                 && id != 0 && identity.2 != 0 && f.app.state.playing == Some(id)
                 && f.app.state.launching.is_none() && !bp.recording_drawer_blocked()
@@ -2925,9 +3240,9 @@ pub(super) fn show_with_picture_scale(
                         ui.ctx().request_repaint();
                         return;
                     }
-                    menu.navigated = true;
-                    bp.open_settings_at(super::settings::GAME_RECORDING, now);
-                    menu.closing = Some(now);
+                    if open_running_drawer_child(&menu, bp, ui, f, id, RunningDrawerChild::RecordingSettings) {
+                        return;
+                    }
                 } else if super::recording_identity(f.app) == Some(identity) {
                     // The managed native drawer's scope-bound review remains
                     // reachable without a live Vulkan overlay.
@@ -2960,9 +3275,9 @@ pub(super) fn show_with_picture_scale(
                 && matches!(super::recording_controls(f.app, RecordingSurface::RunningMenu).recent,
                     Some(RecentRecordingState::Saved { .. }))
             {
-                menu.navigated = true;
-                bp.open(Page::Media(launch.1), now);
-                menu.closing = Some(now);
+                if open_running_drawer_child(&menu, bp, ui, f, launch.1, RunningDrawerChild::RecordingMedia) {
+                    return;
+                }
             }
             ui.ctx().request_repaint();
         }
@@ -3115,6 +3430,9 @@ enum MenuAction {
     Page(Page),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     RunningGuides(AppId),
+    RunningDetails(AppId),
+    #[cfg(target_os = "linux")]
+    CurrentGameMedia(AppId),
     RunningController(AppId),
     RunningAchievements(AppId),
     RunningNotes(AppId),
@@ -3747,7 +4065,7 @@ fn build_main_menu_model(
         _ => MainMenuRoute::Other,
     };
 
-    let running_game = state.playing.map(|app_id| MainMenuRunningGame {
+    let running_game = state.playing.filter(|&app_id| app_id != 0).map(|app_id| MainMenuRunningGame {
         app_id,
         name: game_name(state, app_id),
         icon_uri: state.apps.as_ref()
@@ -3835,14 +4153,17 @@ fn map_main_menu_target(
         MainMenuTarget::RecordingMedia(launch) => MenuAction::OpenRunningRecordingMedia(launch),
         #[cfg(not(target_os = "linux"))]
         MainMenuTarget::RecordingMedia(_) => MenuAction::Tab(Tab::Library),
-        MainMenuTarget::GameDetails(id) => MenuAction::Page(Page::Game(id)),
+        MainMenuTarget::GameDetails(id) => MenuAction::RunningDetails(id),
         MainMenuTarget::SwitchWindows(id) => MenuAction::SwitchRunningWindow(id),
         MainMenuTarget::ExitGame(id) => MenuAction::View(View::ConfirmStop(id)),
         MainMenuTarget::Tab(tab) => MenuAction::Tab(tab),
         MainMenuTarget::Media => {
             #[cfg(target_os = "linux")]
             {
-                MenuAction::Page(Page::Media(state.playing.unwrap_or(0)))
+                match state.playing {
+                    Some(app @ 1..) => MenuAction::CurrentGameMedia(app),
+                    _ => MenuAction::Page(Page::Media(0)),
+                }
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -6267,7 +6588,7 @@ mod power_tests {
         assert_eq!(menu.focus.current, Some(menu_id("game")));
         let target = frame(&mut menu, Some(Press::A)).expect("Details row selected");
         assert_eq!(target, MainMenuTarget::GameDetails(app_id));
-        assert!(matches!(map_main_menu_target(target, &state), MenuAction::Page(Page::Game(id)) if id == app_id));
+        assert!(matches!(map_main_menu_target(target, &state), MenuAction::RunningDetails(id) if id == app_id));
 
         // Unavailable capabilities do not break the route down to Exit.
         for key in ["running-achievements", "running-guides", "stop"] {

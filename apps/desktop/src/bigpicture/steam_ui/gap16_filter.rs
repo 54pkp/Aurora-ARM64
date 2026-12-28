@@ -58,6 +58,112 @@ pub(super) struct Navigation {
     anchors: [Option<Id>; 6],
     layout_anchor: Option<(Id, f32)>,
     steamos_taps: [SteamosRadioTap; 3],
+    live_scope: Option<FilterDrawerScope>,
+    live_input: FilterDrawerInput,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FilterDrawerScope {
+    visit: Option<FilterScope>,
+    tab: LibraryTab,
+    collection: Option<CollectionKey>,
+    query: (bool, String),
+}
+
+impl FilterDrawerScope {
+    fn of(model: &LibraryModel) -> Self {
+        Self {
+            visit: model.filter_scope,
+            tab: model.active_tab,
+            collection: model.drilled_collection.as_ref().map(|(key, _)| key.clone()),
+            query: (model.search_open, model.search_query.clone()),
+        }
+    }
+}
+
+// Offscreen rows remain navigable for reveal, but only a currently visible
+// control from the preceding paint can authorize a new action.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FilterControlPaint {
+    rect: Rect,
+    clip: Rect,
+}
+
+impl FilterControlPaint {
+    fn visible(rect: Rect, clip: Rect) -> Option<Self> {
+        if !primitives::rect_is_finite(rect) || !primitives::rect_is_finite(clip)
+            || !rect.is_positive() || !clip.is_positive()
+        {
+            return None;
+        }
+        // A long translated row can be taller than the viewport. Its
+        // leading hit band remains usable; a clipped tail alone never is.
+        let leading_bottom = if rect.height() > clip.height() {
+            rect.top() + clip.height().min(paint::MIN_HIT_TARGET_PX)
+        } else { rect.bottom() };
+        let leading = Rect::from_min_max(rect.min, pos2(rect.right(), leading_bottom));
+        clip.contains_rect(leading).then_some(Self { rect, clip })
+    }
+
+    fn matches(self, other: Self) -> bool {
+        let near = |a: Rect, b: Rect| a.min.distance_sq(b.min) <= 0.25
+            && a.max.distance_sq(b.max) <= 0.25;
+        near(self.rect, other.rect) && near(self.clip, other.clip)
+    }
+}
+
+#[derive(Default)]
+struct FilterDrawerInput {
+    prior: std::collections::HashMap<Id, (FilterControlPaint, SteamosRadioTap)>,
+    painted: std::collections::HashMap<Id, (FilterControlPaint, SteamosRadioTap)>,
+    frame: Option<u64>,
+    selection: Option<FilterValues>,
+}
+
+impl FilterDrawerInput {
+    fn begin(&mut self, frame: u64, active: bool, selection: &FilterValues) {
+        if !active {
+            *self = Self::default();
+            return;
+        }
+        if self.frame == Some(frame) { return; }
+        if self.frame.is_some_and(|seen| seen.checked_add(1) == Some(frame)) {
+            std::mem::swap(&mut self.prior, &mut self.painted);
+        } else {
+            self.prior.clear();
+        }
+        self.painted.clear();
+        if self.selection.as_ref() != Some(selection) {
+            for (_, tap) in self.prior.values_mut() { tap.armed = false; }
+            self.selection = Some(selection.clone());
+        }
+        self.frame = Some(frame);
+    }
+
+    fn control(&mut self, ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
+        blocked: bool, draw: impl FnOnce(&mut Focus) -> Option<Hit>) -> (Option<Hit>, bool)
+    {
+        let previous_focus = (focus.current, focus.by_pointer);
+        let hit = draw(focus);
+        let active = self.frame == Some(ui.ctx().cumulative_frame_nr())
+            && ui.ctx().current_pass_index() == 0 && ui.is_enabled();
+        let old = if ui.ctx().current_pass_index() == 0 { self.prior.remove(&id) } else { None };
+        let paint = FilterControlPaint::visible(rect, clip.intersect(ui.clip_rect()));
+        let activated = if let (true, Some(paint), Some(hit)) = (active, paint, hit.as_ref()) {
+            let retained = old.filter(|(previous, _)| previous.matches(paint));
+            let stable = retained.is_some();
+            let mut tap = retained.map(|(_, tap)| tap).unwrap_or_default();
+            let activated = tap.accepts(ui, Some(hit), stable && !blocked && !focus.moved);
+            self.painted.insert(id, (paint, tap));
+            activated
+        } else { false };
+        if !activated && hit.as_ref().and_then(|h| h.response.as_ref())
+            .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary))
+        {
+            (focus.current, focus.by_pointer) = previous_focus;
+        }
+        (hit, activated)
+    }
 }
 
 pub(super) fn apply_id() -> Id {
@@ -222,6 +328,12 @@ struct Choice {
     // None means selected by the tab itself, not an editable stored facet.
     action: Option<LibraryAction>,
 }
+fn unique_language_choices(values: &[String]) -> impl Iterator<Item = &String> {
+    let mut identities = std::collections::HashSet::new();
+    values.iter().filter(move |lang| !lang.trim().is_empty()
+        && identities.insert(lang.to_ascii_lowercase()))
+}
+
 fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choice> {
     let mut rows = Vec::new();
     let mut add = |id: Id, label: &str, checked: bool, action| {
@@ -309,7 +421,7 @@ fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choi
             );
             let mut languages = m.gap16_languages.clone();
             super::retain_selected_facet(&mut languages, selection.language.as_deref());
-            for lang in &languages {
+            for lang in unique_language_choices(&languages) {
                 let chosen = selection.language.as_deref()
                     .is_some_and(|active| active.eq_ignore_ascii_case(lang));
                 let label = i18n::Lang::ALL
@@ -437,6 +549,11 @@ fn check(p: &Painter, r: Rect, on: bool, u: f32, focused: bool, enabled: bool) {
 pub(super) fn ready_choice(
     ui: &Ui, focus: &mut Focus, rect: Rect, clip: Rect, checked: bool, scale: f32,
 ) -> bool {
+    paint_ready_choice(ui, focus, rect, clip, checked, scale).activated
+        && rect.intersect(clip).is_positive()
+}
+
+fn paint_ready_choice(ui: &Ui, focus: &mut Focus, rect: Rect, clip: Rect, checked: bool, scale: f32) -> Hit {
     let label = t!("Ready to play");
     let hit = button(ui, focus, ready_id(), rect, clip, label);
     let p = ui.painter().with_clip_rect(rect.intersect(clip).intersect(ui.clip_rect()));
@@ -450,7 +567,7 @@ pub(super) fn ready_choice(
     let text_x = box_rect.right() + 10.0 * scale;
     line(&p, pos2(text_x, rect.center().y), rect.right() - text_x - 8.0 * scale, label,
         16.0 * scale, if hit.focused { SpPalette::FOCUS_INK } else { INK }, false);
-    hit.activated && rect.intersect(clip).is_positive()
+    hit
 }
 
 #[cfg(test)]
@@ -1109,7 +1226,7 @@ impl SteamosRadioTap {
 fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus,
     tap: &mut SteamosRadioTap, viewport: Rect,
     y: f32, row_h: f32, s: f32, normal: Color32, mode: SteamOsFilter, label: &str,
-    desc: &str, chosen: bool, blocked: bool) -> (Rect, bool) {
+    desc: &str, chosen: bool, blocked: bool, live_input: Option<&mut FilterDrawerInput>) -> (Rect, bool) {
     let columns = SteamosRowColumns::new(viewport.width(), s);
     let label_h = row_h.max(row_text_height(p, columns.text_width(), label, 17.0*s, 8.0*s));
     let desc_h = if chosen {
@@ -1121,16 +1238,21 @@ fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus,
     let clip = viewport.intersect(body.clip_rect()).intersect(p.clip_rect());
     let clipped_painter = p.with_clip_rect(clip);
     let p = &clipped_painter;
-    let previous_focus = (focus.current, focus.by_pointer);
-    let hit = facet_hit(body, focus, id, r, clip, label, egui::Role::RadioButton, chosen, true);
-    let eligible = !blocked && body.is_enabled() && actionable(r, clip);
-    let activated = tap.accepts(body, hit.as_ref(), eligible);
-    if !activated && hit.as_ref().and_then(|hit| hit.response.as_ref())
-        .is_some_and(|response| response.clicked_by(egui::PointerButton::Primary))
-    {
-        // A stale release must not steal the logical focus either.
-        (focus.current, focus.by_pointer) = previous_focus;
-    }
+    let activated = if let Some(input) = live_input {
+        input.control(body, focus, id, r, clip, blocked,
+            |focus| facet_hit(body, focus, id, r, clip, label, egui::Role::RadioButton, chosen, true)).1
+    } else {
+        let previous_focus = (focus.current, focus.by_pointer);
+        let hit = facet_hit(body, focus, id, r, clip, label, egui::Role::RadioButton, chosen, true);
+        let eligible = !blocked && body.is_enabled() && actionable(r, clip);
+        let activated = tap.accepts(body, hit.as_ref(), eligible);
+        if !activated && hit.as_ref().and_then(|hit| hit.response.as_ref())
+            .is_some_and(|response| response.clicked_by(egui::PointerButton::Primary))
+        {
+            (focus.current, focus.by_pointer) = previous_focus;
+        }
+        activated
+    };
     let focused = focus.current == Some(id);
     let bg = if focused { Color32::WHITE } else { SpPalette::GREYNEUTRAL_6 };
     p.rect_filled(r, CornerRadius::ZERO, bg);
@@ -1168,20 +1290,32 @@ fn draw_checkbox(state: &mut LibraryFilterDrawerState, body: &Ui, p: &Painter,
             | LibraryAction::SetFacetLanguage(_) | LibraryAction::ToggleTag(_) | LibraryAction::ToggleDeckFilter(_))) {
         egui::Role::RadioButton
     } else { egui::Role::CheckBox };
-    let hit=facet_hit(body,&mut state.focus,row.id,r,viewport,&row.label,role,row.checked,row.action.is_some());
-    let focused=hit.as_ref().is_some_and(|h|h.focused);
+    let (_, activated) = state.gap16.live_input.control(body, &mut state.focus, row.id, r, viewport,
+        blocked, |focus| facet_hit(body, focus, row.id, r, viewport, &row.label, role, row.checked, row.action.is_some()));
+    let focused=state.focus.current==Some(row.id) && row.action.is_some();
     if focused { p.rect_filled(r,CornerRadius::ZERO,Color32::WHITE); }
     let u=(s*0.72).min(r.height()/32.0);
     check(p,Rect::from_center_size(pos2(r.left()+15.0*s,r.center().y),vec2(30.0*u,30.0*u)),
         row.checked,u,focused,row.action.is_some());
     wrapped_row_text(p, Rect::from_min_max(pos2(r.left()+34.0*s,r.top()),pos2((r.right()-6.0*s).max(r.left()+35.0*s),r.bottom())),
         &row.label,15.0*s,if focused{FOCUS}else{normal});
-    !blocked && actionable(r, viewport) && hit.is_some_and(|h| h.activated)
+    activated
 }
 
 pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,screen:Rect,
     scale:f32,m:&LibraryModel)->(Option<LibraryAction>,bool) {
     if !primitives::rect_is_finite(screen){return (None,false);}
+    let scope = FilterDrawerScope::of(m);
+    if let Some(prior) = &state.gap16.live_scope {
+        if *prior != scope {
+            // A drill rebuild can replace one collection by another without
+            // changing the tab, page visit or committed facets.
+            state.gap16.live_input = FilterDrawerInput::default();
+            return state.finish_filter(false);
+        }
+    } else {
+        state.gap16.live_scope = Some(scope);
+    }
     let live=state.w08_controls.then(|| w08_live_view(ui,m)).flatten();
     let Some(draft) = state.draft_for_live(m, live) else { return state.finish_filter_live(ui,live,false); };
     let selection=FilterValues {
@@ -1221,8 +1355,14 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     if !viewport.is_positive(){return (None,false);}
     let body=menu::clipped_child(ui,viewport,viewport);
     let paintp=body.painter().with_clip_rect(viewport);
+    let first_pass = ui.ctx().current_pass_index() == 0;
+    let active = crate::bigpicture::collections::preview_ui_active(ui)
+        && ui.is_visible() && ui.opacity() >= 0.99;
+    if first_pass {
+        state.gap16.live_input.begin(ui.ctx().cumulative_frame_nr(), active, &selection);
+    }
     let suppress_input=std::mem::take(&mut state.gap16.suppress_input);
-    let mut blocked=opening || suppress_input || touch.blocks_tap;
+    let mut blocked=opening || suppress_input || touch.blocks_tap || !first_pass || !active;
 
     let groups: Vec<_> = Group::ALL.into_iter().map(|group| {
         let rows = choices(group,m,&selection).into_iter().filter(|row|
@@ -1293,7 +1433,8 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
             SteamOsFilter::All=>t!("Show all games, including those that may not run well on SteamOS."),
         };
         let (r, activated) = draw_steamos_filter_row(&body, &paintp, &mut state.focus,
-            &mut state.gap16.steamos_taps[index], viewport, y, row_h, s, normal, mode, label, desc, chosen, blocked);
+            &mut state.gap16.steamos_taps[index], viewport, y, row_h, s, normal, mode, label, desc, chosen,
+            blocked, Some(&mut state.gap16.live_input));
         if activated&&action.is_none(){
             action=Some(LibraryAction::SetSteamOsFilter(mode));
         }
@@ -1304,18 +1445,21 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     let dh1=(32.0*s).max(row_text_height(&paintp,viewport.width()-20.0*s,deck_label,16.0*s,8.0*s));
     let dh2=(row_h+22.0*s-dh1).max(row_text_height(&paintp,viewport.width()-20.0*s,deck_desc,13.0*s,6.0*s));
     let deck=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),dh1+dh2));
-    let hit=button(&body,&mut state.focus,deck_options_id(),deck,viewport,deck_label);
-    paintp.rect_filled(deck,CornerRadius::ZERO,if hit.focused{Color32::WHITE}else{SpPalette::GREYNEUTRAL_6});
-    wrapped_row_text(&paintp,Rect::from_min_max(deck.min+vec2(12.0*s,0.0),pos2((deck.right()-8.0*s).max(deck.left()+13.0*s),deck.top()+dh1)),deck_label,16.0*s,if hit.focused{FOCUS}else{normal});
-    wrapped_row_text(&paintp,Rect::from_min_max(pos2(deck.left()+12.0*s,deck.top()+dh1),pos2((deck.right()-8.0*s).max(deck.left()+13.0*s),deck.bottom())),deck_desc,13.0*s,if hit.focused{FOCUS}else{MUTED});
-    let toggle_advanced=!blocked&&actionable(deck,viewport)&&hit.activated;
+    let deck_id = deck_options_id();
+    let (_, toggle_advanced) = state.gap16.live_input.control(&body, &mut state.focus, deck_id,
+        deck, viewport, blocked, |focus| Some(button(&body, focus, deck_id, deck, viewport, deck_label)));
+    let deck_focused = state.focus.current == Some(deck_id);
+    paintp.rect_filled(deck,CornerRadius::ZERO,if deck_focused{Color32::WHITE}else{SpPalette::GREYNEUTRAL_6});
+    wrapped_row_text(&paintp,Rect::from_min_max(deck.min+vec2(12.0*s,0.0),pos2((deck.right()-8.0*s).max(deck.left()+13.0*s),deck.top()+dh1)),deck_label,16.0*s,if deck_focused{FOCUS}else{normal});
+    wrapped_row_text(&paintp,Rect::from_min_max(pos2(deck.left()+12.0*s,deck.top()+dh1),pos2((deck.right()-8.0*s).max(deck.left()+13.0*s),deck.bottom())),deck_desc,13.0*s,if deck_focused{FOCUS}else{MUTED});
     y=deck.bottom()+gap;
     let mut ready_change=None;
     if state.w08_controls {
         if let Some(checked)=selection.ready {
             let ready=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),row_h));
-            if ready_choice(&body,&mut state.focus,ready,viewport,checked,s)
-                && !blocked && actionable(ready,viewport) && action.is_none() && !toggle_advanced {
+            let (_, activate_ready) = state.gap16.live_input.control(&body, &mut state.focus, ready_id(),
+                ready, viewport, blocked, |focus| Some(paint_ready_choice(&body, focus, ready, viewport, checked, s)));
+            if activate_ready && action.is_none() && !toggle_advanced {
                 ready_change=Some(!checked);
             }
             y=ready.bottom()+gap;
@@ -1346,11 +1490,14 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         let panel_group=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),h));
         paintp.rect_filled(panel_group,CornerRadius::ZERO,SpPalette::GREYNEUTRAL_6);
         let heading=Rect::from_min_size(panel_group.min,vec2(panel_group.width(),header_h));
-        let hit=button(&body,&mut state.focus,group.id(),heading,viewport,group.title());
-        if hit.focused {paintp.rect_filled(heading,CornerRadius::ZERO,Color32::WHITE);}
+        let group_id = group.id();
+        let (_, activate_group) = state.gap16.live_input.control(&body, &mut state.focus, group_id,
+            heading, viewport, blocked, |focus| Some(button(&body, focus, group_id, heading, viewport, group.title())));
+        let group_focused = state.focus.current == Some(group_id);
+        if group_focused {paintp.rect_filled(heading,CornerRadius::ZERO,Color32::WHITE);}
         wrapped_row_text(&paintp,Rect::from_min_max(heading.min+vec2(12.0*s,0.0),pos2((heading.right()-12.0*s).max(heading.left()+13.0*s),heading.bottom())),
-            group.title(),17.0*s,if hit.focused{FOCUS}else{normal});
-        if !blocked&&actionable(heading,viewport)&&hit.activated&&enter_group.is_none() {
+            group.title(),17.0*s,if group_focused{FOCUS}else{normal});
+        if activate_group && enter_group.is_none() {
             enter_group=state.gap16.choice_anchor(*group,rows).map(|id|(*group,id));
         }
         y+=header_h;
@@ -1363,8 +1510,11 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         y=panel_group.bottom()+gap;
     }
     let clear=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),row_h));
-    let hit=primitives::sp_row_action(&body,&mut state.focus,drawer_clear_filters_id(),clear,viewport,t!("Clear filters"),None,None,false,s);
-    if !blocked&&actionable(clear,viewport)&&hit.activated&&action.is_none(){action=Some(LibraryAction::ClearFilters);}
+    let clear_id = drawer_clear_filters_id();
+    let (_, activate_clear) = state.gap16.live_input.control(&body, &mut state.focus, clear_id,
+        clear, viewport, blocked, |focus| Some(primitives::sp_row_action(&body, focus, clear_id,
+            clear, viewport, t!("Clear filters"), None, None, false, s)));
+    if activate_clear && action.is_none() { action = Some(LibraryAction::ClearFilters); }
     y=clear.bottom()+12.0*s;
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1382,9 +1532,10 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         let h = row_h.max(row_text_height(&paintp, viewport.width() - 28.0*s, label, 15.0*s, 8.0*s));
         let save = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), h));
         let id = Id::unique("bp-filter-save-dynamic");
-        let hit = facet_hit(&body, &mut state.focus, id, save, viewport,
-            label, egui::Role::Button, false, prepared.is_some());
-        let focused = hit.as_ref().is_some_and(|h| h.focused);
+        let (_, activated) = state.gap16.live_input.control(&body, &mut state.focus, id, save,
+            viewport, blocked, |focus| facet_hit(&body, focus, id, save, viewport,
+                label, egui::Role::Button, false, prepared.is_some()));
+        let focused = prepared.is_some() && state.focus.current == Some(id);
         paintp.rect_filled(save, CornerRadius::ZERO,
             if focused { Color32::WHITE } else { SpPalette::GREYNEUTRAL_6 });
         let text_rect = Rect::from_min_max(save.min + vec2(12.0*s, 0.0),
@@ -1392,9 +1543,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         wrapped_row_text(&paintp, text_rect, label, 15.0*s,
             if focused { FOCUS } else if prepared.is_some() { normal } else { MUTED });
         y = save.bottom() + 12.0*s;
-        if !blocked && !state.focus.moved && viewport.contains_rect(save)
-            && hit.is_some_and(|h| h.activated)
-        { prepared } else { None }
+        if activated { prepared } else { None }
     } else { None };
 
     // Fixed affirmative/Cancel row; a group edit never redirects to it.
@@ -1404,18 +1553,21 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     let apply=Rect::from_min_size(pos2(cancel.right()+gap,footer.top()),vec2(bw,footer.height()));
     let hit_cancel=primitives::sp_button(ui,&mut state.focus,cancel_id(),cancel,footer,None,t!("Cancel"),SpButtonKind::Neutral,None,s);
     let dirty=state.draft_dirty();
-    let hit_apply=if dirty {
-        Some(primitives::sp_button(ui,&mut state.focus,centered_apply_id(),apply,footer,None,t!("Apply"),SpButtonKind::Neutral,None,s))
+    let apply_id = centered_apply_id();
+    let activate_apply=if dirty {
+        state.gap16.live_input.control(ui, &mut state.focus, apply_id, apply, footer, blocked,
+            |focus| Some(primitives::sp_button(ui, focus, apply_id, apply, footer, None,
+                t!("Apply"), SpButtonKind::Neutral, None, s))).1
     } else {
         p.rect_filled(apply,CornerRadius::ZERO,SpPalette::GREYNEUTRAL_6);
         wrapped_row_text(&p,apply.shrink(8.0*s),t!("Apply"),16.0*s,MUTED);
         if apply.is_positive(){ui.interact(apply,centered_apply_id(),egui::Sense::hover()).widget_info(||
             egui::WidgetInfo::labeled(egui::Role::Button,false,t!("Apply")));}
-        None
+        false
     };
 
     if !blocked && actionable(cancel,footer) && hit_cancel.activated {return state.finish_filter_live(ui,live,false);}
-    if !blocked && actionable(apply,footer) && hit_apply.is_some_and(|h|h.activated) && action.is_none() && ready_change.is_none() && enter_group.is_none() && !toggle_advanced {
+    if activate_apply && action.is_none() && ready_change.is_none() && enter_group.is_none() && !toggle_advanced {
         return state.finish_filter_live(ui,live,true);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1470,11 +1622,17 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         state.scroll.clamp(content,viewport.height());
         ui.ctx().request_repaint();
     }
-    if !touch.blocks_tap && reveal.is_some() {
-        if let Some((r,_))=state.focus.focused() {
-            let top=r.top()-viewport.top()+scroll;
-            state.scroll.reveal(top,top+r.height(),viewport.height(),10.0);
-            state.scroll.clamp(content,viewport.height());
+    if !footer_focused && !touch.blocks_tap
+        && (reveal.is_some() || (!blocked && (press || state.focus.moved)))
+        && let Some((r, _)) = state.focus.focused()
+    {
+        let top = r.top() - viewport.top() + scroll;
+        let full_height = r.height() <= viewport.height();
+        let height = if full_height { r.height() }
+            else { viewport.height().min(paint::MIN_HIT_TARGET_PX) };
+        if reveal.is_some() || FilterControlPaint::visible(r, viewport).is_none() {
+            state.scroll.reveal(top, top + height, viewport.height(), if full_height { 10.0 } else { 0.0 });
+            state.scroll.clamp(content, viewport.height());
             ui.ctx().request_repaint();
         }
     }
@@ -1490,6 +1648,139 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     (None,false)
 }
 
+
+#[cfg(test)]
+mod w40_library_filter_tests {
+    use super::*;
+
+    fn model(tab: LibraryTab, id: &str) -> LibraryModel {
+        LibraryModel {
+            filter_scope: Some(FilterScope { owner: 41, visit: 11, epoch: 19 }),
+            ready_only: false, shortcut_view: Default::default(), shortcut_revision: 0,
+            import_scope: None, active_tab: tab, counts: Default::default(),
+            sort_mode: LibrarySortMode::Title, explicit_search_sort: None, active_filter_count: 0,
+            search_open: false, search_query: String::new(), deck_filter: DeckFilter::Any,
+            steamos_filter: SteamOsFilter::All, controller_full_only: false, install_scope: InstallScope::All,
+            selected_tag: None, gap16_facets: Default::default(), gap16_languages: Vec::new(),
+            available_tags: Vec::new(),
+            drilled_collection: (tab == LibraryTab::Collections).then(|| (
+                CollectionKey::AccountStatic { owner: 41, id: id.into() }, "Same title".into())),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            typed_members: Default::default(),
+            games: Vec::new(), collections: Vec::new(), shortcuts: Vec::new(),
+            can_manage_local_collections: false, remote_play_notice: None,
+            loading_library: false, offline_library_empty: false,
+        }
+    }
+
+    #[test]
+    fn w40_library_filter_discards_draft_on_true_route_rebuild_but_not_rename() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(1280., 720.));
+        let original = model(LibraryTab::Collections, "authoritative-key-A");
+        let mut drawer = LibraryFilterDrawerState::new(1.0);
+        drawer.bind_scope(original.filter_scope.unwrap());
+        let draw = |m: &LibraryModel, drawer: &mut LibraryFilterDrawerState| {
+            let mut output = (None, false);
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                output = draw_centered_live(drawer, ui, screen, 1.0, m);
+            });
+            output
+        };
+        assert_eq!(draw(&original, &mut drawer), (None, false));
+        drawer.stage_filter(LibraryAction::SetInstallScope(InstallScope::InstalledLocal));
+        assert!(drawer.draft_dirty());
+        let mut renamed = original.clone();
+        renamed.drilled_collection.as_mut().unwrap().1 = "Same real key, another display name".into();
+        assert_eq!(draw(&renamed, &mut drawer), (None, false));
+        assert!(drawer.draft_dirty());
+
+        drawer.gap16.edit = Some(Group::Language);
+        assert!(!drawer.handle_press(Press::B, 2.0));
+        assert_eq!(drawer.focus.current, Some(Group::Language.id()));
+        assert!(drawer.draft_dirty());
+        let _ = draw(&renamed, &mut drawer);
+        assert!(drawer.handle_press(Press::B, 2.1));
+        assert!(!drawer.draft_dirty(), "B does not publish the draft");
+        assert_eq!(original.install_scope, InstallScope::All);
+
+        for changed in [model(LibraryTab::Collections, "authoritative-key-B"), model(LibraryTab::Favorites, ""), {
+            let mut next = original.clone();
+            next.filter_scope = None;
+            next
+        }] {
+            let mut drawer = LibraryFilterDrawerState::new(3.0);
+            drawer.bind_scope(original.filter_scope.unwrap());
+            assert_eq!(draw(&original, &mut drawer), (None, false));
+            drawer.stage_filter(LibraryAction::SetInstallScope(InstallScope::InstalledLocal));
+            assert!(drawer.draft_dirty());
+            assert_eq!(draw(&changed, &mut drawer), (None, true));
+            assert!(!drawer.draft_dirty(), "same display text cannot inherit a retired draft");
+        }
+    }
+
+    #[test]
+    fn w40_library_filter_contact_and_controller_require_a_current_painted_target() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(640., 480.));
+        let clip = Rect::from_min_max(pos2(80., 80.), pos2(540., 390.));
+        let row = Rect::from_min_size(pos2(100., 130.), vec2(400., 60.));
+        let peer = row.translate(vec2(0., 12.));
+        let long = Rect::from_min_size(row.min, vec2(400., 500.));
+        let clipped_tail = row.translate(vec2(0., -71.));
+        let m = model(LibraryTab::Favorites, "");
+        let selection = FilterValues::from_model(&m, None);
+        let id = Id::unique(("gap16-language", "english"));
+        let point = row.center();
+        let edge = |pressed| vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+            pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        }];
+        assert!(FilterControlPaint::visible(long, clip).is_some());
+        assert!(FilterControlPaint::visible(clipped_tail, clip).is_none());
+        let mut guard = FilterDrawerInput::default();
+        let mut focus = Focus::default();
+        let mut draw = |now, row, controller_a, events| {
+            let mut did = false;
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), events,
+                focused: true, ..Default::default() }, |ui| {
+                let pass_zero = ui.ctx().current_pass_index() == 0;
+                if pass_zero {
+                    guard.begin(ui.ctx().cumulative_frame_nr(), true, &selection);
+                }
+                focus.current = Some(id);
+                focus.begin_drawer(ui, None, controller_a && pass_zero, |_| false, false);
+                let activate = guard.control(ui, &mut focus, id, row, clip, !pass_zero, |focus| {
+                    facet_hit(ui, focus, id, row, clip, "Long language text", egui::Role::RadioButton, false, true)
+                }).1;
+                if pass_zero { did = activate; }
+                focus.end(&[id], id);
+            });
+            did
+        };
+        assert!(!draw(1.0, row, false, vec![]));
+        assert!(!draw(1.1, row, false, edge(true)));
+        assert!(!draw(1.2, peer, false, edge(false)), "touch release cannot follow reflow");
+        assert!(!draw(1.3, clipped_tail, true, vec![]), "A on the clipped tail only reveals");
+        assert!(!draw(1.4, peer, true, vec![]), "first sight after reveal is not one paint old");
+        assert!(draw(1.5, peer, true, vec![]), "separate A on settled identity works");
+        assert!(!draw(1.6, peer, false, edge(true)));
+        assert!(draw(1.7, peer, false, edge(false)), "fresh touch on settled identity works");
+    }
+
+    #[test]
+    fn w40_language_receipts_keep_one_canonical_value_across_duplicate_labels() {
+        let mut m = model(LibraryTab::Favorites, "");
+        m.gap16_languages = vec!["English".into(), "english".into(), "  ".into(),
+            "Simplified Chinese".into(), "R".repeat(300)];
+        let selection = FilterValues::from_model(&m, None);
+        let rows = choices(Group::Language, &m, &selection);
+        let ids: std::collections::HashSet<_> = rows.iter().map(|row| row.id).collect();
+        assert_eq!(rows.len(), 4); // All + 3 distinct source values.
+        assert_eq!(ids.len(), rows.len());
+        assert!(ids.contains(&Id::unique(("gap16-language", "english"))));
+        assert!(rows.iter().any(|row| row.label.len() == 300));
+    }
+}
 
 #[cfg(test)]
 mod w34_steamos_status_tests {
@@ -1541,7 +1832,7 @@ mod w34_steamos_status_tests {
                         let p = body.painter().with_clip_rect(viewport);
                         (row, activated) = draw_steamos_filter_row(&body, &p, &mut focus, &mut tap, viewport,
                             viewport.top() + 8.0, 36.0 * scale, scale, INK, mode, label, description,
-                            true, false);
+                            true, false, None);
                         radio = body.ctx().read_response(id);
                         focus.end(&[id], id);
                     });
@@ -1615,7 +1906,7 @@ mod w34_steamos_status_tests {
                     // Force a tall row to cover both sides of the real hit threshold.
                     (row, activated) = draw_steamos_filter_row(&body, &p, focus, &mut tap, viewport, y,
                         3.0 * min_hit, scale, INK, mode, "Compatible and untested",
-                        "", false, false);
+                        "", false, false, None);
                     // end_pass swaps this/prev pass. A lookup after run_ui
                     // can return the previous row, even though this pass has
                     // already registered the new visible rectangle.
@@ -1701,7 +1992,7 @@ mod w34_steamos_status_tests {
                     let p = ui.painter().with_clip_rect(viewport);
                     let (r,a) = draw_steamos_filter_row(ui,&p,&mut focus,&mut tap,viewport,
                         viewport.top()+5.0,36.0,1.0,INK,mode,"Compatible and untested",
-                        "Show compatible and untested games.",chosen,blocked);
+                        "Show compatible and untested games.",chosen,blocked,None);
                     row = r;
                     activated = a;
                     response = ui.ctx().read_response(id);

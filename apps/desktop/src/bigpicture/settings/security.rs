@@ -40,23 +40,26 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
         bp.settings.family_readout.revoke();
         return vec![Row::Info { label: t!("Family data").into(), value: t!("Unavailable").into() }];
     }
+    let account = family_action_session(&f.app.state);
+    if account.is_none() {
+        bp.settings.family_readout.revoke();
+    }
     if bp.in_game() {
         return bp.settings.family_readout.rows(ctx, &f.app.state, now);
     }
-    let account = client::family::viewer(&f.app.state).filter(|_| f.app.state.online());
-    if bp.settings.family_readout.begin_refresh(&f.app.state, now, false) {
+    if account.is_some() && bp.settings.family_readout.begin_refresh(&f.app.state, now, false) {
         f.app.client.send(Command::LoadFamily { language: i18n::language().steam_name().to_owned() });
     }
     let mut rows = bp.settings.family_readout.rows(ctx, &f.app.state, now);
     // Neither navigation nor an explicit refresh is a management mutation.
-    if let Some(owner) = account {
+    if let Some(session) = account {
         // The management page owns its own fresh receipt and mutation/role
         // checks, including creation and invitation acceptance for non-members.
         // A stale action from another login cannot navigate into it.
         rows.insert(0, action_row("family-manage", icons::USERS, t!("Manage your Steam Family"),
             act(move |bp, f, _| {
-                if !bp.in_game() && !f.app.demo && f.app.state.online()
-                    && client::family::viewer(&f.app.state) == Some(owner)
+                if !bp.in_game() && !f.app.demo
+                    && family_action_session(&f.app.state) == Some(session)
                     && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings) {
                     remember_family_entry(bp);
                     bp.open(Page::Embedded("bp-family-management".into(), None), f.now);
@@ -66,8 +69,8 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
         rows.insert(0, Row::Info { label: t!("Manage your Steam Family").into(),
             value: t!("Connect to Steam to manage your family.").into() });
     }
-    if let Some(owner) = account {
-        if let Some(wait) = bp.settings.family_readout.manual_wait(owner, now) {
+    if let Some(session) = account {
+        if let Some(wait) = bp.settings.family_readout.manual_wait(session.0, now) {
             ctx.request_repaint_after(wait);
             rows.insert(1, Row::Info { label: t!("Refresh Steam Family").into(), value: t!("Refresh available shortly").into() });
             return rows;
@@ -75,13 +78,35 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
         rows.insert(1, action_row("family-refresh", icons::REFRESH, t!("Refresh Steam Family"),
             act(move |bp, f, _| {
                 if !bp.in_game() && !f.app.demo && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
-                    && client::family::viewer(&f.app.state) == Some(owner)
+                    && family_action_session(&f.app.state) == Some(session)
                     && bp.settings.family_readout.begin_refresh(&f.app.state, FamilyReceiptStamp::now(), true) {
                     f.app.client.send(Command::LoadFamily { language: i18n::language().steam_name().to_owned() });
                 }
             })));
     }
     rows
+}
+
+thread_local! {
+    // A presentation-only lease, separate from PIN verification and Family mutations.
+    static FAMILY_ACTION_LINK: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+fn retire_family_actions(event: &client::Event) {
+    use client::Event;
+    if matches!(event, Event::Link(_) | Event::Connecting | Event::LoggedIn { .. }
+        | Event::LoggedOut { .. } | Event::ConnectionError { .. } | Event::LoginFailed(_) | Event::LoginCancelled)
+    {
+        FAMILY_ACTION_LINK.with(|generation| generation.set(generation.get().saturating_add(1)));
+    }
+}
+
+// Online account actions must survive neither a relogin nor a reconnect with the same epoch.
+fn family_action_session(state: &client::State) -> Option<(model::SteamId, u64, u64)> {
+    let generation = FAMILY_ACTION_LINK.with(std::cell::Cell::get);
+    client::family::viewer(state)
+        .filter(|_| state.online() && state.launch_epoch != 0 && generation != u64::MAX)
+        .map(|owner| (owner, state.launch_epoch, generation))
 }
 
 #[derive(Clone, Copy)]
@@ -444,6 +469,33 @@ mod persistence_tests {
     }
 
     #[test]
+    fn online_family_action_rejects_old_epoch_and_other_account() {
+        let mut state = client::State::default();
+        let login = |state: &mut client::State, owner, epoch| {
+            state.apply(&client::Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+            state.apply(&client::Event::LaunchEpoch { owner, epoch });
+            state.apply(&client::Event::Link(client::Link::Online));
+        };
+        login(&mut state, 7, 3);
+        let old_action = family_action_session(&state);
+        assert_eq!(old_action.map(|(owner, epoch, _)| (owner, epoch)), Some((7, 3)));
+        let reconnecting = client::Event::Link(client::Link::Reconnecting { attempt: 1, retry_in: 0 });
+        state.apply(&reconnecting);
+        retire_family_actions(&reconnecting);
+        assert_eq!(family_action_session(&state), None);
+        let online = client::Event::Link(client::Link::Online);
+        state.apply(&online);
+        retire_family_actions(&online);
+        assert_ne!(family_action_session(&state), old_action);
+        assert_eq!(state.launch_epoch, 3);
+        let same_owner_new_link = family_action_session(&state);
+        login(&mut state, 7, 4);
+        assert_ne!(family_action_session(&state), same_owner_new_link);
+        login(&mut state, 8, 5);
+        assert_eq!(family_action_session(&state).map(|(owner, epoch, _)| (owner, epoch)), Some((8, 5)));
+    }
+
+    #[test]
     fn successful_writes_keep_the_existing_feedback() {
         let mut ctrl = family_pin::PinLockController::unconfigured();
         ctrl.set_pin(&family_pin::PinCode::from_digits("2468").unwrap());
@@ -560,6 +612,9 @@ impl SettingsState {
     pub(in crate::bigpicture) fn observe_family_event(
         &mut self, state: &client::State, event: &client::Event, received: Option<FamilyReceiptStamp>,
     ) {
+        // This existing Settings hook observes the same admitted event queue, after State.apply.
+        super::cloud_readout::observe_after_apply(state, event);
+        retire_family_actions(event);
         self.family_readout.observe(state, event, received, FamilyReceiptStamp::now());
     }
 }

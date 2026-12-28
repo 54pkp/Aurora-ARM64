@@ -1757,6 +1757,8 @@ pub fn managed_launch_frame_limit_source(
 // or evidence that DXVK, MangoHud, or the native layer acted on it.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct InjectedFrameLimit {
+    // Independent of FPS limiting. Frozen from this launch's resolved profile, not the environment.
+    pub(crate) allow_tearing: bool,
     pub(crate) dxvk: Option<u32>,
     pub(crate) mangohud: Option<u32>,
 }
@@ -1794,6 +1796,7 @@ pub(crate) fn apply_profile_to_command_recording_limit(
     let overrides = build_runtime_env_with_framegen(profile, existing, framegen_active, explicit_scaler);
     let fps = profile.fps_limit.as_u32();
     let injected = InjectedFrameLimit {
+        allow_tearing: profile.allow_tearing,
         dxvk: fps.filter(|_| overrides.contains_key("DXVK_FRAME_RATE")),
         mangohud: fps.filter(|fps| {
             !existing.get("MANGOHUD_CONFIG").is_some_and(|config| mangohud_has_external_cap(config))
@@ -1897,6 +1900,18 @@ pub(crate) fn apply_to_command_recording_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w37_tearing_snapshot_is_independent_of_an_absent_frame_limit() {
+        for allow_tearing in [false, true] {
+            let profile = PerformanceProfile { allow_tearing, ..Default::default() };
+            assert!(profile.fps_limit.as_u32().is_none());
+            let mut cmd = Command::new("synthetic-never-spawned");
+            let frozen = apply_profile_to_command_recording_limit(&mut cmd, &profile, &Default::default(), &[], None);
+            assert_eq!(frozen.allow_tearing, allow_tearing);
+            assert_eq!((frozen.dxvk, frozen.mangohud), (None, None));
+        }
+    }
 
     #[test]
     fn w16_persistence_coalesces_revisions_without_cross_game_receipts() {
