@@ -1,0 +1,276 @@
+//! Actual keyboard-settings host for the signed private quick-chat editor.
+//! This bridge receives only public layout labels and opaque editor input;
+//! the signed editor owns private values, validated CAS save and local OSK.
+use super::*;
+use crate::bigpicture::{input::Press, osk, steam_skin::SpPalette};
+use egui::FontId;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RootFence {
+    owned: bool,
+    neutral_required: bool,
+    draining: bool,
+    blocked_frame: Option<u64>,
+    nav: Option<(u64, u64, osk::OskInput)>,
+}
+impl RootFence {
+    fn observe(&mut self, frame: u64, owned: bool) {
+        if owned && !self.owned {
+            self.neutral_required = true;
+            self.draining = false;
+            self.nav = None;
+        } else if !owned && self.owned {
+            self.neutral_required = false;
+            self.draining = true;
+            self.nav = None;
+        }
+        self.owned = owned;
+        if owned || self.draining { self.blocked_frame = Some(frame); }
+    }
+    fn blocked(self, frame: u64) -> bool {
+        self.owned || self.draining || self.blocked_frame == Some(frame)
+    }
+    fn accept_local(&mut self, frame: u64, neutral: bool) -> bool {
+        if self.draining || self.neutral_required {
+            self.blocked_frame = Some(frame);
+            if neutral {
+                self.draining = false;
+                self.neutral_required = false;
+            }
+            self.nav = None;
+            return false;
+        }
+        self.owned
+    }
+}
+fn fence_key(ctx: &egui::Context) -> Id {
+    Id::unique(("w50-quick-chat-root-fence", ctx.viewport_id()))
+}
+fn fence(ctx: &egui::Context) -> RootFence {
+    let id=fence_key(ctx);
+    ctx.data(|d|d.get_temp::<RootFence>(id)).unwrap_or_default()
+}
+fn put_fence(ctx: &egui::Context, state: RootFence) {
+    let id=fence_key(ctx);
+    ctx.data_mut(|d|d.insert_temp(id,state));
+}
+pub(in crate::bigpicture) fn fenced(ctx: &egui::Context) -> bool {
+    let frame=ctx.cumulative_frame_nr();
+    fence(ctx).blocked(frame)
+}
+/// The visible saved private fields are themselves a protected capture
+/// surface, even before editing. No other Settings category is affected.
+pub(in crate::bigpicture) fn private_surface(bp:&BigPicture,ctx:&egui::Context)->bool {
+    fenced(ctx) || (bp.active && bp.is_steam_skin() && !bp.in_game()
+        && matches!(bp.page(),Page::Settings) && bp.settings.section==KEYBOARD)
+}
+fn wipe_event(event: &mut egui::Event) -> bool {
+    match event {
+        egui::Event::Text(s) | egui::Event::Paste(s) => {
+            std::mem::take(s).into_bytes().fill(0);
+            false
+        }
+        egui::Event::Ime(_) | egui::Event::Copy | egui::Event::Cut => false,
+        _ => true,
+    }
+}
+fn discard_private_events(ctx:&egui::Context) {
+    // Only after revocation. Never remove live editor text or IME.
+    ctx.input_mut(|input| {
+        input.events.retain_mut(wipe_event);
+        input.raw.events.retain_mut(wipe_event);
+    });
+}
+fn sync_fence(bp:&mut BigPicture,ctx:&egui::Context) -> bool {
+    let frame=ctx.cumulative_frame_nr();
+    let owned=quick_chat::is_editing(bp,ctx);
+    let mut guard=fence(ctx);
+    let retired=guard.owned && !owned;
+    guard.observe(frame,owned);
+    put_fence(ctx,guard);
+    bp.settings.quick_chat_owned=owned;
+    if retired { discard_private_events(ctx); }
+    owned
+}
+
+/// Called by the real launcher before processing any raw input, on every
+/// pass (including other pages), after authoritative owner/cover sync.
+pub(in crate::bigpicture) fn prepare_root(bp:&mut BigPicture,state:&client::State,
+    demo:bool,exiting:bool,ctx:&egui::Context) -> bool
+{
+    quick_chat::prepare_state(bp,state,demo,exiting,ctx);
+    if std::mem::take(&mut bp.settings.quick_chat_back_pending)
+        && quick_chat::is_editing(bp,ctx) {
+        quick_chat::consume_back(bp,ctx);
+    }
+    sync_fence(bp,ctx)
+}
+
+pub(in crate::bigpicture) fn consume_exit(bp:&mut BigPicture,ctx:&egui::Context) -> bool {
+    if quick_chat::consume_back(bp,ctx) {
+        sync_fence(bp,ctx);
+        bp.focus.pause_frame();
+        return true;
+    }
+    fenced(ctx)
+}
+
+pub(in crate::bigpicture) fn retire_for_cover(bp:&mut BigPicture,ctx:&egui::Context) {
+    if quick_chat::is_editing(bp,ctx) || fence(ctx).owned {
+        quick_chat::retire(ctx);
+        sync_fence(bp,ctx);
+        bp.focus.pause_frame();
+    }
+}
+
+fn neutral(ctx:&egui::Context,presses:&[(Press,bool)])->bool {
+    presses.is_empty() && ctx.input(|i| {
+        !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
+            && ![egui::Key::Enter,egui::Key::Escape,egui::Key::Space,
+                egui::Key::ArrowUp,egui::Key::ArrowDown,egui::Key::ArrowLeft,egui::Key::ArrowRight]
+                .into_iter().any(|key| i.key_down(key) || i.key_pressed(key) || i.key_released(key))
+    })
+}
+
+/// The only raw controller consumer. A direct local input receipt avoids
+/// routing through the paused root Focus (which deliberately retires A and
+/// directions). Normal keyboard Text/IME remain untouched while editing.
+pub(in crate::bigpicture) fn route_root(bp:&mut BigPicture,ctx:&egui::Context,
+    presses:&mut Vec<(Press,bool)>)
+{
+    let frame=ctx.cumulative_frame_nr();
+    let pass=ctx.cumulative_pass_nr();
+    let mut guard=fence(ctx);
+    if !guard.blocked(frame) { return; }
+    let escape=ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if guard.owned && (escape || presses.iter().any(|(key,_)|matches!(key,
+        Press::B | Press::Start | Press::Guide | Press::QuickAccess)))
+    {
+        quick_chat::consume_back(bp,ctx);
+        sync_fence(bp,ctx);
+    } else if ctx.current_pass_index()==0 && !ctx.will_discard()
+        && guard.accept_local(frame,neutral(ctx,presses))
+    {
+        let mut nav=osk::OskInput::default();
+        for &(press,from_keys) in presses.iter() {
+            nav.handle_press(press,from_keys);
+        }
+        // A simultaneous movement must never implicitly select the newly
+        // highlighted key. Other genuinely independent cursors remain.
+        if nav.dir.is_some() { nav.confirm=false; }
+        guard.nav=Some((frame,pass,nav));
+        put_fence(ctx,guard);
+    } else {
+        put_fence(ctx,guard);
+        if !guard.owned { discard_private_events(ctx); }
+    }
+    presses.clear();
+    bp.focus.pause_frame();
+    bp.pointer_hint=None;
+}
+
+/// Local host paint start. Always run signed same-pass validation first,
+/// then take at most one current ROOT-local controller input receipt.
+pub(super) fn take_keyboard(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context)->Option<osk::OskInput> {
+    quick_chat::prepare(bp,f,ctx);
+    sync_fence(bp,ctx);
+    let fallback=quick_chat::keyboard_input(bp,f,ctx)?;
+    let mut guard=fence(ctx);
+    let frame=ctx.cumulative_frame_nr();
+    let pass=ctx.cumulative_pass_nr();
+    let nav=guard.nav.take().filter(|(at,p,_)|*at==frame&&*p==pass).map(|(_,_,v)|v);
+    put_fence(ctx,guard);
+    // No ROOT receipt on the opening frame; never replay its old UI action.
+    let _=fallback; // signed validation/press drain only
+    Some(nav.unwrap_or_default())
+}
+pub(super) fn finish_editor(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,nav:osk::OskInput) {
+    quick_chat::draw_editor(bp,ui,f,nav);
+    sync_fence(bp,ui.ctx());
+    bp.focus.pause_frame();
+    bp.pointer_hint=None;
+}
+pub(super) fn heading(label:&str,value:&str)->bool {
+    value.is_empty() && (label==t!("Trackpad Input") || label==t!("Quick Chat Options"))
+}
+
+#[derive(Clone,Copy)]
+pub(super) struct FieldGeometry { pub(super) label:Rect,pub(super) field:Rect }
+pub(super) fn row_height(scale:f32,label_h:f32)->f32 {
+    (64.0*scale).max(label_h+24.0*scale).max(paint::MIN_HIT_TARGET_PX)
+}
+pub(super) fn field_geometry(row:Rect,scale:f32)->Option<FieldGeometry> {
+    if !row.is_positive() || !primitives::rect_is_finite(row) {return None;}
+    let s=primitives::sanitize_scale(scale);
+    let inset=(12.0*s).min(row.width()*0.08);
+    let w=(250.0*s).min((row.width()-2.0*inset).max(0.0)*0.58);
+    let h=(40.0*s).min(row.height());
+    let right=row.right()-inset;
+    let field=Rect::from_min_size(pos2(right-w,row.center().y-h*0.5),vec2(w,h));
+    let label=Rect::from_min_max(pos2(row.left()+inset,row.top()),
+        pos2(field.left()-12.0*s,row.bottom()));
+    (label.is_positive()&&field.is_positive()&&row.contains_rect(field)).then_some(FieldGeometry{label,field})
+}
+
+/// Only the private field's actual visible painter receives the phrase.
+/// No widget metadata, QA, logs, Reader or row title receives its content.
+pub(super) fn paint_field(p:&Painter,geometry:FieldGeometry,clip:Rect,label:&str,
+    value:Option<&str>,focused:bool,scale:f32,font:FontId)
+{
+    let label_p=p.with_clip_rect(geometry.label.intersect(clip));
+    let ink=if value.is_some(){SpPalette::HIGH_EMPHASIS}else{steam_skin_settings::COLOR_SETTING_SECONDARY};
+    paint::line(&label_p,pos2(geometry.label.left(),geometry.label.center().y),Align2::LEFT_CENTER,
+        label,font.clone(),ink,geometry.label.width());
+    let target=geometry.field;
+    let visible=target.intersect(clip);
+    if !visible.is_positive(){return;}
+    let field_p=p.with_clip_rect(visible);
+    field_p.rect_filled(target,paint::radius(2.0*scale),
+        if focused {Color32::from_rgb(64,68,76)} else {Color32::from_rgb(14,20,27)});
+    let inner=target.shrink2(vec2(12.0*scale,4.0*scale));
+    if !inner.is_positive(){return;}
+    let field_p=field_p.with_clip_rect(inner.intersect(visible));
+    let text=value.unwrap_or_else(||t!("Unavailable"));
+    let mut job=egui::text::LayoutJob::simple_singleline(text.to_owned(),font,ink);
+    job.wrap.max_width=inner.width();
+    job.wrap.max_rows=1;
+    job.wrap.break_anywhere=true;
+    let galley=field_p.layout_job(job);
+    field_p.galley(pos2(inner.left(),inner.center().y-galley.size().y*0.5),galley,ink);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn w50_quick_chat_fields_use_real_reference_width_and_fit_all_scales() {
+        for factor in [1.0,1.25,1.5] {
+            let s=1.42*factor;
+            let row=Rect::from_min_size(pos2(20.0,30.0),vec2(1429.0,row_height(s,28.0*s)));
+            let g=field_geometry(row,s).unwrap();
+            assert!((g.field.width()-250.0*s).abs()<0.01);
+            assert!((g.field.height()-40.0*s).abs()<0.01);
+            assert!(g.label.right()<g.field.left());
+            assert!(row.contains_rect(g.field)&&row.contains_rect(g.label));
+        }
+        let narrow=Rect::from_min_size(pos2(0.,0.),vec2(540.,96.));
+        let g=field_geometry(narrow,2.13).unwrap();
+        assert!(g.label.is_positive()&&g.field.is_positive()&&narrow.contains_rect(g.field));
+    }
+    #[test]
+    fn w50_quick_chat_root_open_and_close_require_neutral_before_new_edges() {
+        let mut fence=RootFence::default();
+        assert!(!fence.blocked(1));
+        fence.observe(1,true);
+        assert!(fence.blocked(1)&&!fence.accept_local(1,false));
+        fence.observe(2,true);
+        assert!(!fence.accept_local(2,true));
+        assert!(fence.accept_local(3,false));
+        fence.observe(3,false);
+        assert!(fence.blocked(3)&&!fence.accept_local(3,false));
+        assert!(!fence.accept_local(4,false));
+        assert!(!fence.accept_local(5,true)&&fence.blocked(5));
+        fence.observe(6,false);
+        assert!(!fence.blocked(6));
+    }
+}
