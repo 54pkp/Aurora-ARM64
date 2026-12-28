@@ -5538,7 +5538,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         }
         let mut notices = Vec::new();
         if timed_out && launch.is_some() {
-            notices.push((t!("Recording"), t!("Recording authorization cancelled or expired").to_owned()));
+            notices.push((t!("Recording"), t!("Recording authorization cancelled or expired").to_owned(), None));
         }
         let awaiting_return = app.recording_ui.awaiting_return();
         if !covered && !private && let Some((scope, mode)) = app.recording_ui.consume_return(observed.as_ref(), instant) {
@@ -5569,20 +5569,20 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 },
             };
             if let Err(reason) = result {
-                notices.push((t!("Recording"), i18n::tr(reason).to_owned()));
+                notices.push((t!("Recording"), i18n::tr(reason).to_owned(), None));
             }
         } else if observed.is_some() {
             // Leaving an unapproved review may never start. Do not retain it
             // when gameplay is already visible or a different surface opens.
             app.recording_ui.cancel_unconfirmed();
             if awaiting_return && !app.recording_ui.awaiting_return() {
-                notices.push((t!("Recording"), t!("Recording scope changed or expired").to_owned()));
+                notices.push((t!("Recording"), t!("Recording scope changed or expired").to_owned(), None));
             }
         }
         let active_scope = manager.active_scope().filter(|s| Some(recording_scope_identity(s)) == launch);
         if active_scope.is_some() && let Some(reason) = manager.reconcile_early_exit()
         {
-            notices.push((t!("Recording"), i18n::tr(reason).to_owned()));
+            notices.push((t!("Recording"), i18n::tr(reason).to_owned(), None));
         }
         let saving_before_drain = drain_recording_save_receipts(
             &mut *manager,
@@ -5614,8 +5614,14 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 }
                 if recording_notice_current(launch, recording_scope_identity(scope), private, admitted) {
                     match result {
-                        Ok(duration_ms) => notices.push((t!("Clip saved locally"), format!("{duration_ms} ms"))),
-                        Err(reason) => notices.push((t!("Recording"), reason.message().to_owned())),
+                        // Only the admitted, verified publication above mints a
+                        // replay key. Text-equivalent independent jobs are distinct.
+                        Ok(duration_ms) => {
+                            let key = crate::app::ReplayFeedbackKey::new(scope.account, scope.app_id,
+                                scope.session, app.state.launch_epoch, receipt.job_id);
+                            notices.push((t!("Clip saved locally"), format!("{duration_ms} ms"), Some(key)));
+                        }
+                        Err(reason) => notices.push((t!("Recording"), reason.message().to_owned(), None)),
                     }
                 }
             },
@@ -5635,8 +5641,12 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         }
         (notices, mode, saving_before_drain)
     };
-    for (title, body) in notices {
-        app.toast(now, title, body);
+    for (title, body, replay_key) in notices {
+        if let Some(key) = replay_key {
+            app.toast_verified_replay(now, key, title, body);
+        } else {
+            app.toast(now, title, body);
+        }
     }
     #[cfg(target_os = "linux")]
     screens::media::poll_recording_trim(app, current_owner, now);

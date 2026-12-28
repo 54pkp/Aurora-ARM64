@@ -1803,8 +1803,18 @@ pub(crate) fn coalesce_feedback(toasts: &mut Vec<crate::app::Toast>, now: f64) {
     // Prefer the first still-current deadline. Do not merge chat, downloads,
     // or inbox items merely because preview privacy renders the same text.
     let mut seen = std::collections::HashSet::new();
-    toasts.retain(|toast| toast.until.is_finite() && toast.until > now && (!toast.is_feedback()
-        || seen.insert((toast.title.clone(), toast.body.clone()))));
+    let mut replay_seen = std::collections::HashSet::new();
+    toasts.retain(|toast| {
+        if !(toast.until.is_finite() && toast.until > now) {
+            return false;
+        }
+        if let Some(key) = toast.replay_feedback_key() {
+            // Match the verified receipt, never localized text or duration.
+            replay_seen.insert(key)
+        } else {
+            !toast.is_feedback() || seen.insert((toast.title.clone(), toast.body.clone()))
+        }
+    });
 }
 
 fn preferred_notice_corner(
@@ -2309,6 +2319,37 @@ fn w12_feedback_duplicate_keeps_original_expiry_and_privacy_categories_separate(
     assert_eq!(steam_notice_elapsed_ms(&cards[0], 5.0), None);
     coalesce_feedback(&mut cards, 5.0);
     assert_eq!(cards.iter().map(|t| t.until).collect::<Vec<_>>(), [8.0, 9.0]);
+}
+
+#[cfg(test)]
+#[test]
+fn w49_same_text_verified_replays_are_distinct_by_scoped_job_only() {
+    use crate::app::{ReplayFeedbackKey, Toast};
+    let first = ReplayFeedbackKey::new(11, 22, 33, 44, 1);
+    let second = ReplayFeedbackKey::new(11, 22, 33, 44, 2);
+    let replay = |key, until| Toast::replay_feedback_for_test(key, "fixture saved", "30000 ms", until);
+    let mut cards = vec![
+        replay(first, 5.0),
+        replay(second, 6.0),
+        Toast::replay_feedback_for_test(first, "different text", "different duration", 8.0),
+        replay(ReplayFeedbackKey::new(12, 22, 33, 44, 1), 6.1),
+        replay(ReplayFeedbackKey::new(11, 23, 33, 44, 1), 6.2),
+        replay(ReplayFeedbackKey::new(11, 22, 34, 44, 1), 6.3),
+        replay(ReplayFeedbackKey::new(11, 22, 33, 45, 1), 6.4),
+        Toast::feedback_for_test("fixture saved", "30000 ms", 7.0),
+        Toast::feedback_for_test("fixture saved", "30000 ms", 8.0),
+        Toast::chat_for_test("fixture saved", "30000 ms", 8.0),
+        replay(second, f64::NAN),
+    ];
+    coalesce_feedback(&mut cards, 3.0);
+    assert_eq!(cards.iter().map(|t| t.until).collect::<Vec<_>>(), [5.0, 6.0, 6.1, 6.2, 6.3, 6.4, 7.0, 8.0]);
+    assert!(cards[0].replay_feedback_key() == Some(first));
+    assert!(cards[1].replay_feedback_key() == Some(second));
+    assert_eq!(cards[0].display_parts(true), cards[1].display_parts(true));
+    assert!(cards[6].is_feedback() && cards[6].replay_feedback_key().is_none());
+    assert!(!cards[7].is_feedback());
+    coalesce_feedback(&mut cards, 5.0);
+    assert_eq!(cards.iter().map(|t| t.until).collect::<Vec<_>>(), [6.0, 6.1, 6.2, 6.3, 6.4, 7.0, 8.0]);
 }
 
 #[cfg(test)]
