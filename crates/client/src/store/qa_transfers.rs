@@ -621,7 +621,8 @@ mod tests {
         const CHILD: &str = "AURORA_TEST_W121_PRIVATE_PARENT";
         const FILTER: &str = "store::qa_transfers::tests::w121_private_parent_live_routes_never_touch_disk_or_exported_overrides";
         let Some(home) = std::env::var_os(CHILD) else {
-            let isolated = tempfile::Builder::new().prefix("aurora-w121-fake-config-").tempdir_in("/tmp").unwrap();
+            let isolated = tempfile::Builder::new().prefix("aurora-w121-fake-config-")
+                .permissions(fs::Permissions::from_mode(0o700)).tempdir_in("/tmp").unwrap();
             fs::set_permissions(isolated.path(), fs::Permissions::from_mode(0o700)).unwrap();
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", FILTER, "--test-threads=1", "--nocapture"])
