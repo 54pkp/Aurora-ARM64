@@ -13,6 +13,7 @@ use client::perf_profile::{NativePerfContext, NativePerfFeedback, NativePerfPhas
 mod bridge;
 use bridge::{Bridge, CaptureEpoch};
 use quick_access::chord_bridge::{ChordDebouncer, ChordTrigger};
+use quick_access::web_input_guard::KeyboardRouteMode;
 pub(crate) use bridge::guard;
 pub(crate) mod controller_target;
 mod damage;
@@ -1249,6 +1250,8 @@ struct Drawer {
     last_notice_state: Option<(NativeToastSignature, super::system::notif_rules::ToastCorner, Option<u8>)>,
     events: Vec<egui::Event>,
     keys: Vec<Press>,
+    native_decky_input: input::NativeDeckyInputDrain,
+    native_web_exclusive: bool,
     // Owned by this particular drawer, never by a later game, panel or reader.
     unbridged_presses: Vec<Press>,
     native_instance: u64,
@@ -1419,6 +1422,23 @@ impl Drawer {
             nav_sound::clear_input_policy(&rt.ctx);
         }
         self.runtime.take()
+    }
+
+    fn shields_native_decky_edges(&mut self) -> bool {
+        self.native_decky_input.blocked() || self.native_web_exclusive
+            || self.sheet.quick_access.as_mut().is_some_and(quick_access::QuickAccess::native_web_input_present)
+    }
+
+    fn retire_decky_seat_epoch(&mut self, now: Instant) {
+        // The worker retires held contacts/keys at Configure. Their old
+        // releases cannot reach this drawer, so requiring them here can
+        // permanently hold the Decky drain. Keep an already protected
+        // handoff fenced for the new epoch, including its late Guide tail.
+        let protected = !self.native_decky_input.permits(Press::Guide, false, now);
+        self.native_decky_input = input::NativeDeckyInputDrain::default();
+        if protected {
+            self.native_decky_input.arm(now);
+        }
     }
 
     fn cancel_native_pad(&mut self) {
@@ -1792,6 +1812,8 @@ impl Drawer {
             trace,
             tcg,
             started,
+            native_decky_input: input::NativeDeckyInputDrain::default(),
+            native_web_exclusive: false,
             drawer_opened_at: None,
             last_label: None,
             damage: damage::Damage::default(),
@@ -1889,6 +1911,9 @@ impl Drawer {
                 Ok(Message::Configure(size,epoch)) => {
                     if self.trace { eprintln!("aurora-layer-step: configure"); }
                     let first=self.input_epoch==0 && self.size.is_none();
+                    if self.input_epoch != 0 && self.input_epoch != epoch {
+                        self.retire_decky_seat_epoch(Instant::now());
+                    }
                     self.input_epoch=epoch;
                     self.events.clear();
                     self.unbridged_presses.clear();
@@ -1985,7 +2010,8 @@ impl Drawer {
                     let battery_edge = matches!(&e, egui::Event::Key {
                         key: egui::Key::Enter | egui::Key::Escape, pressed: true, repeat: false, ..
                     });
-                    if battery_edge && self.native_battery_input_owner(Self::keyboard_epoch(app), app.state.playing.map_or(Playback::Idle, Playback::Steam))
+                    if battery_edge && !self.shields_native_decky_edges()
+                        && self.native_battery_input_owner(Self::keyboard_epoch(app), app.state.playing.map_or(Playback::Idle, Playback::Steam))
                         && app.cancel_critical_battery_countdown() {
                         self.dirty = true;
                         main.request_repaint();
@@ -2131,7 +2157,9 @@ impl Drawer {
         ctx.set_pixels_per_point(target_ppp);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32 / target_ppp, h as f32 / target_ppp));
         let now = self.started.elapsed().as_secs_f64();
-        let events = self.events.drain(..).map(|e| scale_input_event(e, target_ppp)).collect();
+        let shield_now = Instant::now();
+        let mut events = self.events.drain(..).map(|e| scale_input_event(e, target_ppp)).collect();
+        self.native_decky_input.prepare_raw(&mut events, shield_now);
         let mut raw = egui::RawInput {
             screen_rect: Some(screen),
             time: Some(now),
@@ -2265,21 +2293,41 @@ impl Drawer {
             let receipt_owner = (!bp.chat_input_blocked && bp.menu.is_none() && !bp.pin_modal_open()
                 && !bp.is_lock_screen_active() && app.state.phase == client::state::Phase::LoggedIn)
                 .then_some(app.state.steam_id);
-            let web_owns_enter = bp.quick_access.as_mut().is_some_and(|qa| {
+            let web_route = bp.quick_access.as_mut().map_or(KeyboardRouteMode::Normal, |qa| {
                 qa.capture_receipt_text(ui.ctx(), receipt_owner);
-                qa.owns_web_text(ui.ctx(), receipt_owner)
+                qa.sync_web_input_shield(ui.ctx(), shield_now)
             });
-            let owned = sound_front && drawer_focus && !web_owns_enter
+            let web_exclusive = web_route == KeyboardRouteMode::WebDraftExclusive;
+            if std::mem::replace(&mut self.native_web_exclusive, web_exclusive) && !web_exclusive
+                && !self.native_decky_input.blocked()
+            {
+                self.native_decky_input.arm(shield_now);
+            }
+            let shielded = web_route != KeyboardRouteMode::Normal || self.native_decky_input.blocked();
+            let owned = sound_front && drawer_focus && !shielded
                 && !bp.pin_modal_open() && !bp.is_lock_screen_active();
             let source = drawer_sound_policy(bp.nav_sound_policy(app), owned);
             let policy = nav_sound::set_input_policy(ui.ctx(), source);
-            let physical = if web_owns_enter {
-                input::keyboard_for_web_draft(ui.ctx())
-            } else {
-                input::keyboard(ui.ctx(), false)
+            let physical = match web_route {
+                _ if self.native_decky_input.blocked() => input::keyboard_post_close_drain(ui.ctx()),
+                KeyboardRouteMode::WebDraftExclusive => input::keyboard_for_web_draft(ui.ctx()),
+                KeyboardRouteMode::PostCloseDrain => input::keyboard_post_close_drain(ui.ctx()),
+                KeyboardRouteMode::Normal => input::keyboard(ui.ctx(), false),
             };
+            self.native_decky_input.observe_presses(&self.keys, shield_now);
+            let saw_input = !physical.is_empty()
+                || self.keys.iter().any(|&press| press != Press::QuickAccess);
             let mut presses: Vec<_> = physical.into_iter().map(|p| (p, true)).collect();
             presses.extend(self.keys.drain(..).map(|p| (p, false)));
+            if let Some(qa) = bp.quick_access.as_ref() {
+                qa.filter_web_shield_presses(ui.ctx(), shield_now, &mut presses);
+                if qa.native_decky_back_scope() && let Some(back) = presses.iter().position(|&(press, _)| press == Press::B) {
+                    // Keyboard and bridge inputs are separate drains. Back in
+                    // either drain retires the old page before any native suffix.
+                    presses[..=back].rotate_right(1);
+                }
+            }
+            presses.retain(|&(press, keyboard)| self.native_decky_input.permits(press, keyboard, shield_now));
             if let Some((_, from_keyboard)) = presses.last() {
                 bp.device = if *from_keyboard { Device::Keyboard } else { Device::Pad };
             }
@@ -2288,6 +2336,20 @@ impl Drawer {
             let instant_menus = super::paint::is_reduced_motion_ctx(ui.ctx()) || merged_rm;
             let was_open = bp.menu.is_some() || bp.quick_access.is_some();
             for (press, keyboard) in presses {
+                if !self.native_decky_input.permits(press, keyboard, shield_now) { continue; }
+                if web_exclusive && press != Press::QuickAccess {
+                    if drawer_focus && let Some(qa) = bp.quick_access.as_mut()
+                        && qa.owns_web_text(ui.ctx(), receipt_owner)
+                    {
+                        qa.input_native_web_draft(press);
+                    }
+                    continue;
+                }
+                if matches!(press, Press::Guide | Press::Start) && bp.quick_access.as_ref()
+                    .is_some_and(|qa| qa.blocks_menu_hijack(ui.ctx(), shield_now))
+                {
+                    continue;
+                }
                 let before = native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some());
                 match press {
                     Press::Guide | Press::Start if bp.menu.is_none() => {
@@ -2333,6 +2395,9 @@ impl Drawer {
                         if let Some(qa) = &mut bp.quick_access {
                             let before = qa.section;
                             qa.input(&[(press, keyboard)], now);
+                            if qa.take_native_decky_returned() {
+                                self.native_decky_input.arm(shield_now);
+                            }
                             // Body controls own their accepted A/Back/focus
                             // sound. Only a real rail switch needs our cue.
                             if qa.section != before {
@@ -2374,10 +2439,14 @@ impl Drawer {
                 }
             }
             let mut qam_footer = None;
-            if bp.quick_access.is_some() {
+            if let Some(qa) = &mut bp.quick_access {
+                qa.set_native_web_body_shield(shielded || self.native_decky_input.blocked());
                 let qa_labels = (bp.playback != Playback::Idle && qa_qam_frontmost(bp, self.keyboard_focus))
                     .then(|| qa_state::LayerLabels::begin(ui.ctx(), bp)).flatten();
                 let paint = quick_access::show_with_native_paint(bp, ui, &mut frame, screen);
+                if bp.quick_access.as_mut().is_some_and(quick_access::QuickAccess::take_native_decky_returned) {
+                    self.native_decky_input.arm(shield_now);
+                }
                 qam_footer = paint.and_then(|paint| paint.footer_for(ui.ctx()));
                 if sound_front && drawer_focus
                     && let Some(window) = qam_window
@@ -2396,6 +2465,9 @@ impl Drawer {
                     qa_candidate = qa_state::drawer_frame(qa_state::DrawerView::Qam, bp, &frame.app.state, ui.ctx());
                 }
                 drop(qa_labels);
+            }
+            if let Some(wait) = self.native_decky_input.finish_paint(shield_now, saw_input) {
+                ui.ctx().request_repaint_after(wait);
             }
             if bp.menu.is_some() || bp.quick_access.is_some() {
                 let (pinned, opacity) = app.overlay.active_panel_pin_opacity();
@@ -4229,9 +4301,17 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         if let Some(tl) = layer.toast_layer.as_mut().filter(|tl| tl.shortcut_visit.is_some()) { tl.close(); }
     }
     if buttons.iter().any(|(key, _, _, _)| *key == Press::B) {
-        if let Some(drawer) = layer.drawer.as_mut() { drawer.cancel_native_pad(); }
-        buttons.retain(|(key, _, _, _)| *key == Press::B);
-        buttons.truncate(1);
+        let keep_qam = layer.drawer.as_mut().is_some_and(|drawer| {
+            drawer.cancel_native_pad();
+            drawer.native_decky_input.blocked() || drawer.native_web_exclusive
+                || drawer.sheet.quick_access.as_ref().is_some_and(quick_access::QuickAccess::native_decky_back_scope)
+        });
+        let mut kept_back = false;
+        buttons.retain(|(key, _, _, _)| match key {
+            Press::B => !std::mem::replace(&mut kept_back, true),
+            Press::QuickAccess => keep_qam,
+            _ => false,
+        });
     }
     for (key, from_bridge, capture, replay) in buttons {
         let trigger = overlay_trigger(key);
@@ -4242,7 +4322,12 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         {
             continue;
         }
-        if from_bridge && matches!(key, Press::A | Press::B) && game_levels
+        let decky_owns_edge = matches!(key, Press::A | Press::B | Press::Guide | Press::Start | Press::ToggleOsk)
+            && layer.drawer.as_mut().is_some_and(|drawer| {
+                drawer.shields_native_decky_edges() || (key == Press::B && drawer.sheet.quick_access.as_ref()
+                    .is_some_and(quick_access::QuickAccess::native_decky_back_scope))
+            });
+        if !decky_owns_edge && from_bridge && matches!(key, Press::A | Press::B) && game_levels
             && let Some(bridge) = layer.controller.as_ref()
             && capture.as_ref().is_some_and(|epoch| bridge.accepts_capture(epoch))
             && let Some(drawer) = layer.drawer.as_mut()
@@ -4253,7 +4338,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             bridge_instant_action = true;
             continue;
         }
-        if from_bridge && matches!(key, Press::A | Press::B)
+        if !decky_owns_edge && from_bridge && matches!(key, Press::A | Press::B)
             && game_levels && layer.controller.is_some()
             && capture.as_ref().is_none_or(|epoch| {
                 layer.controller.as_ref().is_some_and(|bridge| bridge.accepts_capture(epoch))
@@ -4264,6 +4349,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             bridge_instant_action = true;
             if let Some(drawer) = layer.drawer.as_mut() { drawer.dirty = true; }
             main.request_repaint();
+            continue;
+        }
+        if matches!(key, Press::Guide | Press::Start | Press::ToggleOsk)
+            && (decky_owns_edge || (key == Press::Guide && layer.drawer.as_ref()
+                .is_some_and(|drawer| !drawer.native_decky_input.permits(key, false, Instant::now()))))
+        {
+            // No recording/OSK/menu side effect before the native Web shield.
+            bridge_instant_action |= from_bridge;
             continue;
         }
         if trigger.is_some_and(|trigger| !layer.overlay_debounce.try_accept(trigger, Instant::now())) {
@@ -4302,7 +4395,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             }
             continue;
         }
-        if key == Press::B { app.recording_ui.cancel_unconfirmed(); }
+        if key == Press::B && !decky_owns_edge { app.recording_ui.cancel_unconfirmed(); }
         if key == Press::SaveClip {
             // Never admit an edge in the same batch as a cover opener, even
             // if the SaveClip arrived before the opener in that drain.
@@ -5856,6 +5949,8 @@ mod tests {
             trace: false,
             tcg: false,
             started: Instant::now(),
+            native_decky_input: input::NativeDeckyInputDrain::default(),
+            native_web_exclusive: false,
             drawer_opened_at: None,
             last_label: None,
             damage: damage::Damage::default(),
@@ -6525,6 +6620,71 @@ mod tests {
         }).unwrap();
         assert!(next.is_none());
         assert_eq!(root.focus_arbitrator.active_game_for_focus_restore(), Some(70300));
+    }
+
+    #[test]
+    fn w41_decky_configure_retires_missing_old_releases_but_fences_the_new_seat() {
+        let mut drawer = test_drawer(None);
+        let base = Instant::now();
+        let enter = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let contact = |pressed| egui::Event::PointerButton {
+            pos: Pos2::new(30.0, 40.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        drawer.native_decky_input.prepare_raw(&mut vec![enter(true), contact(true)], base);
+        drawer.native_decky_input.arm(base);
+        let configure = base + Duration::from_millis(600);
+        let drain = &mut drawer.native_decky_input;
+        drain.prepare_raw(&mut Vec::new(), configure);
+        assert_eq!(drain.finish_paint(configure, false), None);
+        assert!(drain.blocked(), "the retiring seat never forwards these old releases");
+
+        drawer.retire_decky_seat_epoch(configure);
+        let drain = &mut drawer.native_decky_input;
+        assert!(!drain.permits(Press::A, false, configure));
+        assert!(drain.permits(Press::QuickAccess, false, configure));
+        let quiet = configure + Duration::from_millis(501);
+        drain.prepare_raw(&mut Vec::new(), quiet);
+        assert_eq!(drain.finish_paint(quiet, false), None);
+        assert!(!drain.blocked(), "old holds must not trap the returned drawer");
+        assert!(!drain.permits(Press::Guide, false, quiet));
+        assert!(drain.permits(Press::A, false, quiet));
+
+        // A subsequent Configure during only the Guide tail also cannot
+        // prematurely expose an ambiguous pad Guide to the new route.
+        drawer.retire_decky_seat_epoch(quiet);
+        let drain = &mut drawer.native_decky_input;
+        assert!(!drain.permits(Press::Guide, false, quiet));
+        let mut down = vec![enter(true)];
+        drain.prepare_raw(&mut down, quiet);
+        assert!(down.is_empty());
+        let released = quiet + Duration::from_millis(501);
+        drain.prepare_raw(&mut Vec::new(), released);
+        assert_eq!(drain.finish_paint(released, false), None);
+        assert!(drain.blocked(), "a real new-epoch hold still needs its own release");
+        drain.prepare_raw(&mut vec![enter(false)], released);
+        assert_eq!(drain.finish_paint(released, false), Some(Duration::ZERO));
+        assert!(drain.blocked(), "the release paint is still inert");
+        drain.prepare_raw(&mut Vec::new(), released);
+        assert_eq!(drain.finish_paint(released, false), None);
+        assert!(!drain.blocked());
+    }
+
+    #[test]
+    fn w41_decky_configure_without_an_active_gate_keeps_the_direct_route_open() {
+        let mut drawer = test_drawer(None);
+        let now = Instant::now();
+        drawer.retire_decky_seat_epoch(now);
+        assert!(!drawer.native_decky_input.blocked());
+        assert!(drawer.native_decky_input.permits(Press::Guide, false, now));
     }
 
     #[test]
