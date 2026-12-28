@@ -3531,25 +3531,43 @@ mod row_renderer {
                             None
                         };
                         let gap18_unit = reference.filter(|_| controller_inventory).map(|style| style.unit);
+                        // The qualified row identity is already captured by the
+                        // action. Resolve the passive caption from this frame's
+                        // existing inventory only (no second hardware probe).
+                        let transport = if controller_inventory && key.starts_with("ctrl-w13-device-") {
+                            Some(bp.settings.controller_cache.as_ref()
+                                .and_then(|(_, snapshot)| controller::inventory_transport_for_key(&snapshot.controllers, &key))
+                                .unwrap_or(t!("Unknown")))
+                        } else { None };
+                        let transport_font = w::font(16.0 * control_scale);
+                        let transport_width = transport.map(|caption| q.layout_no_wrap(caption.to_owned(), transport_font.clone(), c).size().x);
                         let action_field = |rect: Rect| {
                             let mut field = gap18_inventory_field(rect, control_scale, gap18_unit)?;
-                            if gap18_inventory && icon.is_empty() {
+                            if gap18_inventory && icon.is_empty() && transport.is_none() {
                                 field.title.min.x = rect.left() + steam_skin_settings::settings_field_inset(rect.width(), control_scale);
                             }
-                            Some(field)
+                            let connection = transport_width.map(|width| {
+                                let (split, connection) = gap3::inventory_transport_field(field, width, control_scale);
+                                field = split;
+                                connection
+                            });
+                            Some((field, connection))
                         };
                         if let Some((title, button)) = affordance
-                            && let Some(field) = action_field(Rect::from_min_size(
+                            && let Some((field, connection)) = action_field(Rect::from_min_size(
                                 pos2(x, y), vec2(width, settings_action_card_height(0.0, control_scale)),
                             ))
                         {
                             let mut label_g = layout_wrapped(&q, title, field_label_font.clone(), c, field.title.width(), 2);
-                            let h = settings_action_card_height(label_g.size().y, control_scale);
+                            let connection_height = connection.zip(transport).map_or(0.0, |(rect, caption)| {
+                                layout_wrapped(&q, caption, transport_font.clone(), c, rect.width().max(1.0), 2).size().y
+                            });
+                            let h = settings_action_card_height(label_g.size().y.max(connection_height), control_scale);
                             let r = column.next(&mut y, h, row_gap);
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                             let field = action_field(shown);
-                            let primary = field.as_ref().map(|field| field.button);
-                            if let Some(field) = field {
+                            let primary = field.as_ref().map(|(field, _)| field.button);
+                            if let Some((field, connection)) = field {
                                 let title_col = if steam_skin && !danger && hit.focused {
                                     label_g = layout_wrapped(&q, title, field_label_font.clone(), SpPalette::HIGH_EMPHASIS, field.title.width(), 2);
                                     SpPalette::HIGH_EMPHASIS
@@ -3563,6 +3581,13 @@ mod row_renderer {
                                 } else {
                                     SettingsPageLayout::paint_settings_action_field(
                                         &q, field, icon, &label_g, title_col, button, hit.focused, control_scale,
+                                    );
+                                }
+                                if let Some((rect, caption)) = connection.zip(transport) {
+                                    let galley = layout_wrapped(&q, caption, transport_font.clone(), title_col, rect.width().max(1.0), 2);
+                                    q.with_clip_rect(rect.intersect(q.clip_rect())).galley(
+                                        pos2((rect.right()-galley.size().x).max(rect.left()), rect.center().y-galley.size().y*0.5),
+                                        galley, title_col,
                                     );
                                 }
                             }
