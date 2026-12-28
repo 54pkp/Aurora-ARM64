@@ -3,6 +3,7 @@
 //! under the active Steam account. Cached misses also avoid per-frame I/O.
 use super::gap15;
 use egui::{Context, Id};
+use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     fs,
@@ -77,6 +78,7 @@ impl Paint {
 
 struct Asset {
     uri: String,
+    source_digest: [u8; 32],
     clip: Clip,
     phase: Phase,
     // A new CPU clip invalidates the uploaded frame index, not the handle.
@@ -90,7 +92,7 @@ enum State {
 fn replace_ready(slot: &mut State, mut ready: Option<Asset>) -> State {
     if let State::Ready(Some(old)) = slot
         && let Some(new) = ready.as_mut()
-        && old.uri == new.uri
+        && old.uri == new.uri && old.source_digest == new.source_digest
     {
         // A decoder completion never writes a GPU frame. Keep the shared
         // surface until the live painter samples the replacement. Its first
@@ -107,12 +109,29 @@ struct Entry {
     playback: bool,
     state: Arc<Mutex<State>>,
 }
-#[derive(Default)]
-struct Cache(VecDeque<Entry>);
+struct Cache(VecDeque<Entry>, bool);
+impl Default for Cache {
+    fn default() -> Self { Self(VecDeque::new(), true) }
+}
+
+pub(super) fn set_wake_allowed(ctx: &Context, allowed: bool) {
+    let cache = ctx.data_mut(|d| d.get_temp_mut_or_insert_with(
+        Id::unique("steam-home-owner-hero-cache"), || Arc::new(Mutex::new(Cache::default()))
+    ).clone());
+    if let Ok(mut c) = cache.lock() { c.1 = allowed; };
+}
+
+fn completion_wake_allowed(cache: &std::sync::Weak<Mutex<Cache>>) -> bool {
+    cache.upgrade().is_some_and(|cache| cache.lock().ok().is_some_and(|cache| cache.1))
+}
 
 /// Release the compressed/decompressed artwork and GPU handles when the stage disappears.
 pub(super) fn clear(ctx: &Context) {
-    ctx.data_mut(|d| d.remove::<Arc<Mutex<Cache>>>(Id::unique("steam-home-owner-hero-cache")));
+    if let Some(cache) = ctx.data_mut(|d| d.remove_temp::<Arc<Mutex<Cache>>>(Id::unique("steam-home-owner-hero-cache"))) {
+        // A worker may have just upgraded its weak cache reference. Retire
+        // that exact owner even if the last Arc has not been released yet.
+        if let Ok(mut cache) = cache.lock() { cache.1 = false; };
+    }
 }
 
 pub(super) fn frame(
@@ -202,8 +221,9 @@ fn frame_with_decoder_mode(
             // same-key poster, retry after capacity returns and never mark it upgraded here.
             let resident = previous.as_ref().map(|e| e.state.clone());
             if let Some(previous) = previous { c.0.push_back(previous); }
+            let wake = c.1;
             drop(c);
-            if !paint.is_preload() {
+            if wake && !paint.is_preload() {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
             if let Some(state) = resident { return render_state(ctx, &state, paint); }
@@ -235,6 +255,7 @@ fn frame_with_decoder_mode(
             state: entry.clone(),
         });
         let weak = Arc::downgrade(&entry);
+        let owner_cache = Arc::downgrade(&cache);
         let ctx = ctx.clone();
         spawn(Box::new(move || {
             // Do not keep the cache cell alive during I/O, decoding or resize.
@@ -256,7 +277,9 @@ fn frame_with_decoder_mode(
             // A later focus may have been throttled while both workers were
             // busy. One completion wake after returning the permit is enough.
             drop(permit);
-            ctx.request_repaint();
+            if completion_wake_allowed(&owner_cache) {
+                ctx.request_repaint();
+            }
         }));
         entry
     };
@@ -368,6 +391,7 @@ fn read(
             let uri = reqwest::Url::from_file_path(&path).ok()?.to_string();
             return Some(Asset {
                 uri,
+                source_digest: Sha256::digest(&bytes).into(),
                 clip,
                 phase: Phase::default(),
                 gpu: None,
@@ -667,6 +691,7 @@ mod tests {
                 stopped.send((app, advanced, clip.is_none())).ok()?;
                 clip.map(|clip| Asset {
                     uri: format!("fixture:{}", k.2),
+                    source_digest: [0; 32],
                     clip,
                     phase: Phase::default(),
                     gpu: None,
@@ -710,6 +735,7 @@ mod tests {
         let fresh = |k: &Key, play, live: &dyn Fn() -> bool| {
             Some(Asset {
                 uri: format!("fixture:{}", k.2),
+                source_digest: Sha256::digest(APNG).into(),
                 clip: decode(APNG, play, live)?,
                 phase: Phase::default(),
                 gpu: None,
@@ -739,6 +765,7 @@ mod tests {
         let decode_poster = |_: &Key, play, live: &dyn Fn() -> bool| {
             Some(Asset {
                 uri: "fixture:poster".into(),
+                source_digest: Sha256::digest(APNG).into(),
                 clip: decode(APNG, play, live)?,
                 phase: Phase::default(),
                 gpu: None,
@@ -802,6 +829,7 @@ mod tests {
                 |job| assert!(next.borrow_mut().replace(job).is_none()),
                 move |_, play, live| Some(Asset {
                     uri: "fixture:poster".into(),
+                    source_digest: Sha256::digest(bytes).into(),
                     clip: decode(bytes, play, live)?,
                     phase: Phase::default(),
                     gpu: None,
@@ -836,6 +864,7 @@ mod tests {
             |job| jobs.borrow_mut().push_back(job),
             move |k, play, live| Some(Asset {
                 uri: format!("fixture:{}", k.2),
+                source_digest: Sha256::digest(if app == 41 { APNG } else { WEBP }).into(),
                 clip: decode(if app == 41 { APNG } else { WEBP }, play, live)?,
                 phase: Phase::default(),
                 gpu: None,
@@ -912,6 +941,56 @@ mod tests {
     }
 
     #[test]
+    fn w47_same_path_new_bytes_retire_old_clip_without_touching_outgoing_gpu() {
+        let ctx = Context::default();
+        let make = |bytes: &[u8]| Asset {
+            uri: "fixture:same-path".into(), source_digest: Sha256::digest(bytes).into(),
+            clip: decode(bytes, true, &|| true).unwrap(), phase: Phase::default(), gpu: None,
+        };
+        let state = Arc::new(Mutex::new(State::Ready(Some(make(APNG)))));
+        render_state(&ctx, &state, Paint::Follow { elapsed: 0.0, continuing: false }).unwrap().unwrap();
+        let (_, old) = render_state(&ctx, &state, Paint::Follow { elapsed: 0.15, continuing: true }).unwrap().unwrap();
+        // Same source re-decoded may preserve the old texture and phase.
+        {
+            let mut slot = state.lock().unwrap();
+            let _ = replace_ready(&mut slot, Some(make(APNG)));
+        }
+        let (_, same) = render_state(&ctx, &state, Paint::Follow { elapsed: 20.0, continuing: true }).unwrap().unwrap();
+        assert_eq!(same.id(), old.id());
+        // Same path and app, but new encoded bytes are a new clip. Its
+        // first ready frame gets a fresh handle; the old drawn Art is intact.
+        {
+            let mut slot = state.lock().unwrap();
+            let _ = replace_ready(&mut slot, Some(make(WEBP)));
+        }
+        let (_, next) = render_state(&ctx, &state, Paint::Follow { elapsed: 40.0, continuing: true }).unwrap().unwrap();
+        assert_ne!(next.id(), old.id());
+        let slot = state.lock().unwrap();
+        let State::Ready(Some(asset)) = &*slot else { panic!("missing replacement") };
+        assert_eq!(asset.phase.played, 0.0);
+        assert_eq!(asset.gpu.as_ref().unwrap().0, Some(0));
+    }
+
+    #[test]
+    fn w47_worker_completion_wake_follows_current_cache_owner_and_visibility() {
+        let ctx = Context::default();
+        let id = Id::unique("steam-home-owner-hero-cache");
+        set_wake_allowed(&ctx, true);
+        let original = ctx.data(|d| d.get_temp::<Arc<Mutex<Cache>>>(id)).unwrap();
+        let weak = Arc::downgrade(&original);
+        assert!(completion_wake_allowed(&weak));
+        set_wake_allowed(&ctx, false);
+        assert!(!completion_wake_allowed(&weak));
+        set_wake_allowed(&ctx, true);
+        assert!(completion_wake_allowed(&weak));
+        clear(&ctx);
+        set_wake_allowed(&ctx, true);
+        assert!(!completion_wake_allowed(&weak), "retired worker cannot wake new owner");
+        let new = ctx.data(|d| d.get_temp::<Arc<Mutex<Cache>>>(id)).unwrap();
+        assert!(completion_wake_allowed(&Arc::downgrade(&new)));
+    }
+
+    #[test]
     fn w112_hero_custom_resolves_the_exact_owner_and_app_only() {
         let tmp = tempfile::tempdir().unwrap();
         let grid = tmp.path().join("userdata/7/config/grid");
@@ -931,6 +1010,7 @@ fn home_neighbor_warm_does_not_rewind_visible_shared_texture() {
     let ctx = Context::default();
     let asset = || Asset {
         uri: "fixture:hero".into(),
+        source_digest: [0; 32],
         clip: Clip { samples: vec![
             Sample { image: Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::RED)), delay: 100 },
             Sample { image: Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::GREEN)), delay: 100 },

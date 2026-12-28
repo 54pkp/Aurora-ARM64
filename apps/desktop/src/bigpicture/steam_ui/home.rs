@@ -2106,7 +2106,7 @@ fn draw_inner_with_open_scope(
         let animate = !input.reduced_motion && !hero_motion::power_saver();
         let mut shapes = Vec::with_capacity(3);
         let uri = hero_motion::paint(ui, hero, &model.carousel, selected_focus, portrait_art,
-            input.now, layout_css, visible, animate, bp.page_since.to_bits(), &mut shapes);
+            input.now, layout_css, visible, art_interactive, animate, bp.page_since.to_bits(), &mut shapes);
         if let Some((painter, slot)) = hero_slot {
             // Capsule glow remains a card-focus affordance, independent of the
             // persistent Hero. Do not render a glow under tab/header focus.
@@ -6513,7 +6513,7 @@ mod tests {
             let mut meshes=Vec::new();
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),time:Some(t),..Default::default()},|ui|{
                 ui.set_clip_rect(rect);let mut shapes=Vec::new();
-                let _=hero_motion::paint(ui,rect,&model.carousel,Some(i),None,t,1.0,true,moving,0,&mut shapes);
+                let _=hero_motion::paint(ui,rect,&model.carousel,Some(i),None,t,1.0,true,true,moving,0,&mut shapes);
                 for shape in shapes {if let egui::Shape::Mesh(m)=shape{meshes.push(m);}}
             });
             out.textures_delta.clear();
@@ -6555,7 +6555,7 @@ mod tests {
                 ui.set_clip_rect(rect);
                 let mut shapes = Vec::new();
                 let _ = hero_motion::paint(ui, rect, &model.carousel, Some(index), None, at, 1.0,
-                    true, true, 0, &mut shapes);
+                    true, true, true, 0, &mut shapes);
                 meshes = shapes.into_iter().filter_map(|s| match s { Shape::Mesh(m) => Some(m), _ => None }).collect();
             });
             out.textures_delta.clear();
@@ -6606,7 +6606,7 @@ mod tests {
                     ui.set_clip_rect(rect);
                     let mut shapes = Vec::new();
                     let uri = hero_motion::paint(ui, rect, &model.carousel, focus, None,
-                        now, 1.0, visible, false, 0, &mut shapes);
+                        now, 1.0, visible, true, false, 0, &mut shapes);
                     result = (uri, shapes.into_iter().filter_map(|s| match s {
                         Shape::Mesh(mesh) => Some(mesh.texture_id), _ => None,
                     }).collect());
@@ -6651,7 +6651,7 @@ mod tests {
                     ui.set_clip_rect(rect);
                     let mut shapes = Vec::new();
                     let uri = hero_motion::paint(ui, rect, &model.carousel, focus, None,
-                        now, 1.0, true, true, 0, &mut shapes);
+                        now, 1.0, true, true, true, 0, &mut shapes);
                     output = (uri, shapes.into_iter().filter_map(|shape| match shape {
                         Shape::Mesh(mesh) => Some(mesh), _ => None,
                     }).collect::<Vec<_>>());
@@ -6706,7 +6706,7 @@ mod tests {
                     let mut shapes = Vec::new();
                     let _ = hero_motion::paint(ui, rect, &model.carousel, focus,
                         Some((std::path::Path::new("fixture"), rt.handle(), owner)),
-                        t, 1.0, visible, true, visit, &mut shapes);
+                        t, 1.0, visible, true, true, visit, &mut shapes);
                     meshes = shapes.into_iter().filter_map(|s| match s {
                         Shape::Mesh(m) => Some(m), _ => None,
                     }).collect();
