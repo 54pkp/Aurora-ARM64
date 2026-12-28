@@ -2127,7 +2127,7 @@ mod tests {
         let (_,login,_tickets)=group_ticket_fixture();
         let mut form=ManageForm{kind:ManageKind::Voice(3),login,place:GroupManagePlace::Group(3),visit:5,
             name:"voice".into(),selected:vec![],page:0,keyboard:false,phase:ManagePhase::Edit,first:1,
-            armed:None,return_focus:Id::unique("fixture-entry"),status:None,refreshed_unknown:false};
+            armed:None,voice_layout:None,return_focus:Id::unique("fixture-entry"),status:None,refreshed_unknown:false};
         let before=form.intent().unwrap();
         let review=form.key("review",0);
         let confirm=form.key("confirm",1);
