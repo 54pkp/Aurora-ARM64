@@ -2653,6 +2653,10 @@ impl Cmds {
                             self.remember_login = remember;
                             continue;
                         }
+                        Command::PeerContentSettings(request) => {
+                            request.reject(crate::peer_content::PeerContentReason::SessionChanged);
+                            continue;
+                        }
                         Command::CheckAppBeta(request) => {
                             request.reject(crate::AppBetaResult::SessionChanged);
                             continue;
@@ -3654,6 +3658,10 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             // including device requests. A logged-in offline session handles
             // explicit account-independent device enumeration below.
             Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..) | Command::VoiceRoomJoinScoped(_) => continue,
+            Command::PeerContentSettings(request) => {
+                request.reject(crate::peer_content::PeerContentReason::SessionChanged);
+                continue;
+            }
             Command::CheckAppBeta(request) => {
                 request.reject(crate::AppBetaResult::SessionChanged);
                 continue;
@@ -5681,6 +5689,7 @@ struct Online {
     cloud_review_origins: HashMap<AppId, (std::sync::Arc<()>, Option<crate::LaunchScope>, std::path::PathBuf, Option<crate::LaunchArgs>)>,
     cloud_choices: HashMap<AppId, (crate::CloudChoiceTicket, Option<crate::LaunchScope>)>,
     download_settings_seen: [u64; 2],
+    peer_content_settings: crate::peer_content::Gate,
     cloud_runs: HashMap<AppId, crate::cloud::ownership::Run>,
     cloud_reviews: HashMap<AppId, crate::cloud::Review>,
     cloud_turn: u64,
@@ -8134,6 +8143,7 @@ async fn online(
         cloud_review_origins: HashMap::new(),
         cloud_choices: HashMap::new(),
         download_settings_seen: [0; 2],
+        peer_content_settings: Default::default(),
         cloud_runs: HashMap::new(),
         cloud_reviews: HashMap::new(),
         launch_epoch: next_launch_epoch(),
@@ -8828,6 +8838,10 @@ async fn online(
         let chat_sink = &transport_events;
         let mut cloud_review = None;
         tokio::select! {
+            result = st.peer_content_settings.next() => {
+                let live = st.live_social() && st.account != "demo";
+                st.peer_content_settings.complete(result, st.me, st.launch_epoch, st.generation, live);
+            }
             result = st.inbox.next() => st.inbox.finish(result, st.me, st.launch_epoch, sink),
             Some(receipt) = region_probe_rx.recv() => {
                 region_probes.finish(receipt, st.me, st.launch_epoch, sink);
@@ -10728,6 +10742,10 @@ async fn online(
                     st.queue = reorder(std::mem::take(&mut st.queue), &order);
                     st.save_downloads(sink);
                     sink(Event::DownloadQueue(st.queue.iter().map(|q| q.app_id).collect()));
+                }
+                Some(Command::PeerContentSettings(request)) => {
+                    let live = st.live_social() && st.account != "demo";
+                    st.peer_content_settings.submit(request, st.me, st.launch_epoch, st.generation, live);
                 }
                 Some(Command::ApplyDownloadSettings { owner, epoch, request_id, settings }) => {
                     let family = match &settings { crate::DownloadSettings::Limits { .. } => 0, crate::DownloadSettings::Region { .. } => 1 };
@@ -15580,6 +15598,7 @@ impl Online {
                 self.beta_access.retire();
                 self.retire_cloud_choices(sink);
                 self.download_settings_seen = [0; 2];
+                self.peer_content_settings.retire();
                 self.retire_manual_intent();
                 self.manual_catalog.retire();
                 self.apps_fresh=false;
@@ -15724,6 +15743,7 @@ impl Online {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.move_scope.bind(self.me, self.launch_epoch);
         self.download_settings_seen = [0; 2];
+        self.peer_content_settings.retire();
         self.cloud_review_origins.clear();
         sink(Event::LaunchEpoch { owner: self.me, epoch: self.launch_epoch });
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
