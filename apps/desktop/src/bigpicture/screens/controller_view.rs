@@ -83,7 +83,7 @@ struct ActiveView {
     choice: BindingChoice,
     snapshot: ViewLayoutSnapshot,
     selection: ViewSelection,
-    opened_frame: u64,
+    phase_frame: u64,
     context: Context,
     old_scroll: (f32, f32),
 }
@@ -171,7 +171,7 @@ pub(in crate::bigpicture) fn is_open(bp: &BigPicture) -> bool {
 pub(in crate::bigpicture) fn transition_frame(bp: &BigPicture, ctx: &Context) -> bool {
     let frame = ctx.cumulative_frame_nr();
     bp.settings.layout_view.closed_in_frame == Some(frame)
-        || bp.settings.layout_view.active.as_ref().is_some_and(|view| view.opened_frame == frame)
+        || bp.settings.layout_view.active.as_ref().is_some_and(|view| view.phase_frame == frame)
 }
 
 fn owner_is_foreground(bp: &BigPicture) -> bool {
@@ -207,7 +207,7 @@ fn begin(
     ) else { return false };
     state.active = Some(ActiveView {
         origin, scope, choice: choice.clone(), snapshot, selection: ViewSelection::default(),
-        opened_frame: ctx.cumulative_frame_nr(), context: ctx.clone(), old_scroll,
+        phase_frame: ctx.cumulative_frame_nr(), context: ctx.clone(), old_scroll,
     });
     state.generation = generation;
     state.return_to = None;
@@ -261,6 +261,9 @@ fn select_view(bp: &mut BigPicture, selection: ViewSelection, focus: Id) -> bool
         return false;
     }
     view.selection = selection;
+    // A group/surface change can happen in capture() before rendering. A
+    // pointer release over the old page must not activate its new controls.
+    view.phase_frame = view.context.cumulative_frame_nr();
     view.context.request_repaint();
     let scroll = bp.scroller("page");
     scroll.pos = 0.0;
@@ -291,11 +294,17 @@ pub(in crate::bigpicture) fn capture(
     {
         close(bp);
         presses.clear();
+    } else if bp.settings.layout_view.active.as_ref()
+        .is_some_and(|view| view.phase_frame == ctx.cumulative_frame_nr())
+    {
+        // There is no settled registration for this surface/group yet.
+        // A late second normalized batch cannot reach either page.
+        presses.clear();
     } else {
         let lb = presses.iter().any(|(press, _)| *press == Press::Lb);
         let rb = presses.iter().any(|(press, _)| *press == Press::Rb);
         let selected = bp.settings.layout_view.active.as_ref().and_then(|view| {
-            if lb == rb || ctx.cumulative_frame_nr() <= view.opened_frame
+            if lb == rb || ctx.cumulative_frame_nr() <= view.phase_frame
                 || ctx.current_pass_index() != 0 || !handoff::focused(ctx)
             { return None; }
             Some((view.snapshot.shoulder_target(view.selection, if rb { 1 } else { -1 }),
@@ -309,7 +318,7 @@ pub(in crate::bigpicture) fn capture(
             let left = presses.iter().any(|(press, _)| *press == Press::Move(Dir::Left));
             let right = presses.iter().any(|(press, _)| *press == Press::Move(Dir::Right));
             let lateral = bp.settings.layout_view.active.as_ref().and_then(|view| {
-                if left == right || ctx.cumulative_frame_nr() <= view.opened_frame
+                if left == right || ctx.cumulative_frame_nr() <= view.phase_frame
                     || ctx.current_pass_index() != 0 || !handoff::focused(ctx) { return None; }
                 let focused = bp.focus.current?;
                 if focused == view.scope.surface_id(ViewSurface::Gamepad) && right {
@@ -407,7 +416,7 @@ fn draw_active(
         bp.focus.current = Some(id);
     }
     bp.preferred = Some(id);
-    let armed = ui.ctx().cumulative_frame_nr() > view.opened_frame
+    let armed = ui.ctx().cumulative_frame_nr() > view.phase_frame
         && ui.ctx().current_pass_index() == 0 && ui.is_enabled()
         && owner_is_foreground(bp) && handoff::focused(ui.ctx());
     let Some((left, width)) = super::controller_templates_preview::preview_column(left, width, ui.clip_rect()) else {
@@ -541,6 +550,43 @@ mod tests {
         assert_eq!(state.assets.as_ref().unwrap().document.as_ref().unwrap().write(), original_doc);
         assert_eq!(state.assets.as_ref().unwrap().cfg.as_ref(), Some(&live_config));
         assert_eq!(bp.page(), Page::Controller(42));
+    }
+
+    #[test]
+    fn w39_view_layout_selection_arms_only_after_a_new_frame() {
+        let ctx = Context::default();
+        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        let choice = BindingChoice::Auto;
+        let doc = LayoutDocument::parse(r#""controller_mappings" {
+            "controller_type" "controller_xboxone"
+            "preset" { "id" "0" "name" "第一动作组 First" }
+            "preset" { "id" "1" "name" "第二动作组 Second" }
+        }"#).unwrap();
+        let frame = RawInput { screen_rect: Some(screen()), ..Default::default() };
+        let mut opened = ctx.run_ui(frame.clone(), |ui| {
+            assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
+        });
+        opened.textures_delta.clear();
+        let mut selected = ctx.run_ui(frame.clone(), |ui| {
+            let mut next = vec![(Press::Rb, false), (Press::A, false)];
+            assert!(capture(&mut bp, ui.ctx(), &mut next, true) && next.is_empty());
+            assert!(transition_frame(&bp, ui.ctx()));
+            let view = bp.settings.layout_view.active.as_ref().unwrap();
+            assert_eq!(view.selection.group, 1);
+            assert_eq!(bp.focus.current, Some(view.scope.group_button(true)));
+            let mut stale = vec![(Press::Lb, false), (Press::A, false)];
+            assert!(capture(&mut bp, ui.ctx(), &mut stale, true) && stale.is_empty());
+            assert_eq!(bp.settings.layout_view.active.as_ref().unwrap().selection.group, 1);
+        });
+        selected.textures_delta.clear();
+        let mut back = ctx.run_ui(frame, |ui| {
+            assert!(!transition_frame(&bp, ui.ctx()));
+            let mut presses = vec![(Press::B, false)];
+            assert!(capture(&mut bp, ui.ctx(), &mut presses, true));
+            assert_eq!(bp.focus.current, Some(opener_id(42)));
+            assert_eq!(bp.scroller("page").target, 40.0);
+        });
+        back.textures_delta.clear();
     }
 
     #[test]
