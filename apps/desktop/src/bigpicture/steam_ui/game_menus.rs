@@ -7514,14 +7514,41 @@ fn draw_properties_inner(
                     .as_ref()
                     .map(|r| ui::bytes(r.cloud_bytes))
                     .unwrap_or_else(|| "—".into());
+                let cloud_locked = !unchanged || checking || activity.locks_actions()
+                    || !live
+                    || launch_pending
+                    || syncing
+                    || op_busy
+                    || running
+                    || f.app.state.launching == Some(id)
+                    || f.app.state.restoring.is_some();
+                let cloud_locked_msg = || {
+                    if let Some(reason) = activity.message().filter(|_| activity.locks_actions()) {
+                        reason
+                    } else if running {
+                        t!("Close the game first.")
+                    } else if checking || syncing {
+                        t!("Syncing…")
+                    } else if !live {
+                        t!("Go online to sync Steam Cloud saves.")
+                    } else {
+                        manage::busy_message()
+                    }
+                };
                 let notice = crate::offline_ui::cloud_notice(live, if scoped_copy { checking } else { syncing }, pending, report.as_ref())
                     .or_else(|| activity.message().map(str::to_owned));
                 let summary = if let Some(reason) = activity.message().filter(|_| activity.locks_actions()) {
                     reason.to_owned()
-                } else if retry_failed {
-                    t!("Retry cloud verification").to_string()
                 } else if live && installed.is_some() && scoped_copy && bp.manage.cloud_selection.source().is_none() {
                     t!("The selected game installation is unavailable.").to_string()
+                } else if retry_failed {
+                    if cloud_locked {
+                        cloud_locked_msg().to_string()
+                    } else if compact {
+                        t!("Cloud not verified. Retry in More options.").to_string()
+                    } else {
+                        t!("Not verified").to_string()
+                    }
                 } else if let Some(msg) = notice {
                     msg
                 } else if !global_on {
@@ -7569,29 +7596,9 @@ fn draw_properties_inner(
 
                 if compact { form.text(ui, clip, Band::Quota, &summary, true, true); }
                 if !compact && let Some(g) = &installed {
-                    let cloud_locked = !unchanged || checking || activity.locks_actions()
-                        || !live
-                        || launch_pending
-                        || syncing
-                        || op_busy
-                        || running
-                        || f.app.state.launching == Some(id)
-                        || f.app.state.restoring.is_some();
-                    let cloud_locked_msg = || {
-                        if let Some(reason) = activity.message().filter(|_| activity.locks_actions()) {
-                            reason
-                        } else if running {
-                            t!("Close the game first.")
-                        } else if checking || syncing {
-                            t!("Syncing…")
-                        } else if !live {
-                            t!("Go online to sync Steam Cloud saves.")
-                        } else {
-                            manage::busy_message()
-                        }
-                    };
-
                     let refresh_id = cloud_row_id("bp-manage-cloud-check");
+                    let refresh_label = if retry_failed { t!("Retry cloud verification") } else { t!("Refresh cloud files") };
+                    let refresh_button = if retry_failed { t!("Retry") } else { t!("Refresh") };
                     if unfold_on_down && unfold_from == cloud_id {
                         // This branch actually draws Refresh. Select its registered
                         // geometry even if it needs scrolling; never transfer A.
@@ -7602,25 +7609,24 @@ fn draw_properties_inner(
                         let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
                         y += h + if odin_body { card_gap } else { 0.0 };
                         paint_locked_property(ui, &mut bp.focus, refresh_id, r, clip,
-                            t!("Refresh cloud files"), cloud_locked_msg(), odin_body, s);
+                            refresh_label, cloud_locked_msg(), odin_body, s);
                         false
                     } else if odin_body {
                         let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                         y += card_detail_h + card_gap;
                         paint_properties_card_action(
                             ui, &mut bp.focus, refresh_id, r, clip,
-                            t!("Refresh cloud files"), None,
-                            Some(if cloud_locked { t!("Busy") } else { t!("Refresh") }), false, s,
+                            refresh_label, None, Some(refresh_button), false, s,
                         )
                     } else {
                         let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
                         y += row_h;
                         let hit = primitives::sp_row_action(
                             ui, &mut bp.focus, refresh_id, r, clip,
-                            t!("Refresh cloud files"), None,
-                            if cloud_locked { Some(t!("Busy")) } else { None }, false, s,
+                            refresh_label, None,
+                            if retry_failed { Some(refresh_button) } else { None }, false, s,
                         );
-                        record_qa_focus_label(refresh_id, r, clip, hit.focused, t!("Refresh cloud files"));
+                        record_qa_focus_label(refresh_id, r, clip, hit.focused, refresh_label);
                         hit.activated
                     };
                     if refresh_act {
@@ -9056,7 +9062,7 @@ mod tests {
             let general = GamePropertiesTab::General;
             let compat = GamePropertiesTab::Compatibility;
             bp.focus.current = Some(general.id());
-            let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, scroll: Scroller::default() };
+            let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, scroll: Scroller::default(), last_labels: Vec::new() };
 
             // Reopened rail: no previous registered rectangle at all.
             let first = scene.enter(general, false, installed);
@@ -9384,6 +9390,7 @@ mod tests {
         bp: BigPicture,
         id: AppId,
         scroll: Scroller,
+        last_labels: Vec<String>,
     }
 
     impl PropertiesFrames<'_> {
@@ -9394,7 +9401,7 @@ mod tests {
             let view = Rect::from_min_max(pos2(0.0,76.0), pos2(screen.right(),screen.bottom()-72.0));
             let now = 1.0 + self.ctx.cumulative_frame_nr() as f64 / 60.0;
             let mut compact = false;
-            self.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+            let mut out = self.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
                 crate::bigpicture::qa_state::begin_explicit_labels(true);
                 self.bp.focus.begin(ui, dir, a);
                 let mut content = menu::clipped_child(ui, view, view);
@@ -9422,7 +9429,9 @@ mod tests {
                 self.scroll.clamp(height, view.height());
                 self.scroll.pos = self.scroll.target;
                 assert!(actions.is_empty(), "navigation must not submit any action");
-            }).textures_delta.clear();
+            });
+            self.last_labels = collect_text_strings(&out.shapes);
+            out.textures_delta.clear();
             compact
         }
 
@@ -9466,8 +9475,13 @@ mod tests {
             ]);
             let game = &self.app.state.apps.as_ref().expect("fixture apps")[&id].name;
             let compact_cloud = t!("Keep {game} saves in Steam Cloud", game = game);
+            let retry_failed = selection.failed_request(&self.app.state);
+            assert_eq!(retry_failed, client::STANDALONE_ARM,
+                "only the isolated native channel rejects the Engine-only copy check");
+            let retry_hint = t!("Cloud not verified. Retry in More options.");
+            let refresh_label = if retry_failed { t!("Retry cloud verification") } else { t!("Refresh cloud files") };
             rows.extend([(cloud, t!("Keep saves in sync with Steam Cloud")),
-                (refresh, t!("Refresh cloud files")), (sync, t!("Sync now"))]);
+                (refresh, refresh_label), (sync, t!("Sync now"))]);
             for &(row, label) in &rows {
                 let compact = self.frame(Some(Dir::Down), false, 0);
                 if row == refresh || row == sync {
@@ -9483,11 +9497,35 @@ mod tests {
                         let (rect, _) = self.bp.focus.focused().expect("revealed Refresh row");
                         assert!(rect.top() >= 76.0 && rect.bottom() <= 1008.0,
                             "Down must expose the whole real Refresh control: {rect:?}");
+                        assert!(!self.last_labels.iter().any(|text| text == retry_hint),
+                            "expanded General must not point back to More options");
+                        if retry_failed {
+                            // A real busy-state change retires the retry row, rather
+                            // than making the previous focused check actionable.
+                            assert!(self.app.state.cloud_syncing.insert(id));
+                            self.frame(None, false, 0);
+                            assert!(!self.bp.focus.exists(refresh) && !self.bp.focus.exists(sync));
+                            assert_ne!(self.bp.focus.current, Some(refresh));
+                            assert!(!self.last_labels.iter().any(|text| text == retry_hint));
+                            assert!(self.app.state.cloud_syncing.remove(&id));
+                            self.bp.focus.current = Some(refresh);
+                            self.frame(None, false, 0);
+                            self.w105_assert_row(refresh, refresh_label);
+                        }
                     }
                 } else {
                     assert!(compact, "inline controls must remain in the compact form");
                     self.w105_assert_row(row, if row == cloud { &compact_cloud } else { label });
                     assert!(!self.bp.focus.exists(refresh) && !self.bp.focus.exists(sync));
+                    if row == cloud {
+                        assert!(self.frame(None, false, 0));
+                        self.w105_assert_row(cloud, &compact_cloud);
+                        assert_eq!(self.last_labels.iter().any(|text| text == retry_hint), retry_failed,
+                            "only a real failed check paints the compact status/directions");
+                        assert!(!self.last_labels.iter().any(|text| text == t!("Retry cloud verification")),
+                            "compact quota is passive, not a painted retry action");
+                        assert!(!self.bp.focus.exists(refresh) && !self.bp.focus.exists(sync));
+                    }
                 }
                 assert!(self.ctx.data(|d| d.get_temp::<PropertiesDropdownSession>(properties_dropdown_key())).is_none(),
                     "navigation alone must not open a dropdown");
@@ -9586,6 +9624,10 @@ mod tests {
             assert_ne!(old_review,completed_review,"a new scoped report retires the old Review ticket");
             assert!(!self.bp.focus.exists(old_review) && !self.bp.focus.exists(completed_review),
                 "a conflict-free report must not register a Review action");
+            assert!(!self.bp.manage.cloud_selection.failed_request(&self.app.state));
+            self.bp.focus.current=Some(completed_refresh);
+            self.frame(None,false,0);
+            self.w105_assert_row(completed_refresh,t!("Refresh cloud files"));
             self.bp.focus.current=Some(completed_sync);
             self.frame(None,false,0);
             self.w105_assert_row(completed_sync,t!("Sync now"));
