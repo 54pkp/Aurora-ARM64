@@ -1,6 +1,8 @@
 //! Observe the official Linux client's reaper without treating prerequisites
 //! (or the registry's provisional Running flag) as a successfully started game.
-use std::io::Read;
+use super::{steam_terminal, steam_window};
+use std::io::{self, Read};
+use std::path::Path;
 use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, Instant};
 
@@ -136,8 +138,478 @@ fn merge(old: Option<Launch>, item: std::io::Result<Launch>) -> Option<Launch> {
     }
 }
 
-fn may_close(last: Option<Launch>, owner: Option<(u32, u64)>, live: Option<(u32, u64)>) -> bool {
-    last == Some(Launch::Other) && owner.is_some() && live == owner
+// Same-instance idle is necessary for an exit review, but does not prove
+// what happened to the game. The explicit shutdown path still rechecks it.
+type Instance = (u32, u64); // kernel PID and process birth tick
+
+fn valid_instance((pid, birth): Instance) -> bool {
+    pid != 0 && birth != 0
+}
+
+fn may_close(last: Option<Launch>, owner: Option<Instance>, live: Option<Instance>) -> bool {
+    last == Some(Launch::Other) && owner.is_some_and(valid_instance) && live == owner
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IdleClient(Instance);
+
+/// A candidate issued before delegation; ownership is not attested by the
+/// request sequence itself. The terminal provider must authenticate the
+/// original client and exactly one new, same-App reaper for this request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReviewRequest {
+    pub(super) app_id: model::AppId,
+    pub(super) launch: u64,
+    pub(super) client: Instance,
+}
+
+pub(super) fn new_review_request(app_id: model::AppId, client: Instance) -> Option<ReviewRequest> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    if app_id == 0 || !valid_instance(client) {
+        return None;
+    }
+    let launch = NEXT
+        .fetch_update(Relaxed, Relaxed, |n| n.checked_add(1))
+        .ok()?;
+    Some(ReviewRequest {
+        app_id,
+        launch,
+        client,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OfficialRun {
+    pub(super) app_id: model::AppId,
+    pub(super) launch: u64,
+    pub(super) client: Instance,
+    pub(super) reaper: Instance,
+}
+
+impl ReviewRequest {
+    fn candidate(self, reaper: Instance) -> Option<OfficialRun> {
+        (self.app_id != 0
+            && self.launch != 0
+            && valid_instance(self.client)
+            && valid_instance(reaper)
+            && reaper.0 != self.client.0)
+            .then_some(OfficialRun {
+                app_id: self.app_id,
+                launch: self.launch,
+                client: self.client,
+                reaper,
+            })
+    }
+}
+
+/// The provider must have verified the original native game surface and the
+/// exact host PID and birth tick. Metadata hints or launcher windows do not
+/// qualify. W21-05 supplies this proof with Matched(process, original_pin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct VerifiedWindow {
+    pub(super) run: OfficialRun,
+    pub(super) process: Instance,
+}
+
+/// Only the real game's wait status or a verified same-run pinned/managed
+/// lifetime may certify success. The Steam request/reaper status never may.
+#[derive(Debug)]
+#[allow(dead_code, reason = "W21-06 wires the real terminal providers")]
+pub(super) enum NormalEnd {
+    GameWait {
+        process: Instance,
+        status: std::process::ExitStatus,
+    },
+    PinnedNormal {
+        run: OfficialRun,
+        process: Instance,
+    },
+    ManagedNormal {
+        run: OfficialRun,
+        process: Instance,
+    },
+}
+
+#[derive(Debug)]
+#[allow(dead_code, reason = "W21-06 wires the real terminal providers")]
+pub(super) enum GameTerminal {
+    Unknown,
+    NoVerifiedWindow,
+    Abnormal,
+    Cancelled,
+    Trusted {
+        window: VerifiedWindow,
+        end: NormalEnd,
+    },
+}
+
+impl GameTerminal {
+    fn verifies_normal(&self, expected: OfficialRun) -> bool {
+        let Self::Trusted { window, end } = self else {
+            return false;
+        };
+        if window.run != expected
+            || !valid_instance(window.process)
+            || window.process.0 == expected.reaper.0
+            || window.process.0 == expected.client.0
+        {
+            return false;
+        }
+        match end {
+            NormalEnd::GameWait { process, status } => {
+                *process == window.process && status.success()
+            }
+            NormalEnd::PinnedNormal { run, process }
+            | NormalEnd::ManagedNormal { run, process } => {
+                *run == expected && *process == window.process
+            }
+        }
+    }
+}
+
+/// Observation, authenticated terminal, and later explicit authorization
+/// are separate. Consume this observation once; it is never a close grant.
+#[derive(Debug)]
+pub(super) struct FollowOutcome {
+    idle_client: Option<IdleClient>,
+    run: Option<OfficialRun>,
+    terminal: GameTerminal,
+}
+
+impl FollowOutcome {
+    pub(super) fn review_owner(
+        self,
+        request: Option<ReviewRequest>,
+        recheck_idle: impl FnOnce(Instance) -> bool,
+    ) -> Option<Instance> {
+        let request = request?;
+        let run = self.run?;
+        let owner = request.client;
+        if request.candidate(run.reaper) != Some(run)
+            || self.idle_client != Some(IdleClient(owner))
+            || !self.terminal.verifies_normal(run)
+            || !recheck_idle(owner)
+        {
+            return None;
+        }
+        Some(owner)
+    }
+}
+
+/// Only candidate attribution. Gaps, new activity, or uncertain identity
+/// permanently retire this review without changing ordinary launch tracking.
+#[derive(Default)]
+struct ReviewTrace {
+    reaper: Option<Instance>,
+    reaper_absent: bool,
+    retired: bool,
+}
+
+impl ReviewTrace {
+    fn observe(&mut self, observed: Option<Launch>, game: Option<Instance>, same_client: bool) {
+        if !same_client
+            || matches!(observed, None | Some(Launch::Busy))
+            || (self.reaper.is_some() && observed == Some(Launch::Installer))
+        {
+            self.retired = true;
+        }
+        if observed == Some(Launch::Other) && self.reaper.is_some() {
+            self.reaper_absent = true;
+        }
+        if observed == Some(Launch::Game) {
+            match game.filter(|&game| valid_instance(game)) {
+                Some(game) if self.reaper.is_none() => self.reaper = Some(game),
+                Some(game) if !self.reaper_absent && self.reaper == Some(game) => {}
+                _ => self.retired = true,
+            }
+        }
+    }
+
+    fn scope(&self, request: Option<ReviewRequest>) -> Option<OfficialRun> {
+        if self.retired {
+            return None;
+        }
+        request?.candidate(self.reaper?)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReviewAttempt {
+    request: ReviewRequest,
+    // Initially the empty, same-owner baseline; then the actual request-child
+    // birth tick. Equal-tick births cannot prove order and are ineligible.
+    after_tick: u64,
+}
+
+impl ReviewAttempt {
+    pub(super) fn request(self) -> ReviewRequest {
+        self.request
+    }
+
+    pub(super) fn delegated(self, birth: u64) -> Option<Self> {
+        (birth >= self.after_tick).then_some(Self { after_tick: birth, ..self })
+    }
+}
+
+impl From<OfficialRun> for steam_terminal::Run {
+    fn from(run: OfficialRun) -> Self {
+        Self { app: run.app_id, launch: run.launch, client: run.client, reaper: run.reaper }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcStamp {
+    instance: Instance,
+    parent: u32,
+    live: bool,
+}
+
+fn parse_stamp(pid: u32, stat: &str) -> Option<ProcStamp> {
+    let (head, rest) = stat.rsplit_once(") ")?;
+    if head.split_once(" (")?.0.parse::<u32>().ok()? != pid { return None; }
+    let mut fields = rest.split_ascii_whitespace();
+    let state = fields.next()?;
+    if state.len() != 1 { return None; }
+    let parent = fields.next()?.parse().ok()?;
+    let birth = fields.nth(17)?.parse().ok()?;
+    let instance = (pid, birth);
+    valid_instance(instance).then_some(ProcStamp {
+        instance, parent, live: !matches!(state, "Z" | "X" | "x"),
+    })
+}
+
+fn read_stamp(pid: u32, uid: u32) -> io::Result<ProcStamp> {
+    let dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+    let before = dir.metadata()?;
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "unverified Steam process identity");
+    if before.uid() != uid || !before.is_dir() { return Err(bad()); }
+    let mut stat = String::new();
+    std::fs::File::open(dir.join("stat"))?.take(4097).read_to_string(&mut stat)?;
+    let after = dir.metadata()?;
+    if stat.len() > 4096 || !stat.ends_with('\n') || after.uid() != uid
+        || (before.dev(), before.ino()) != (after.dev(), after.ino())
+    {
+        return Err(bad());
+    }
+    parse_stamp(pid, &stat).ok_or_else(bad)
+}
+
+pub(super) fn spawned_identity(pid: u32) -> Option<Instance> {
+    // Called only with the direct child's ID, before its waiter can reap it.
+    // SAFETY: no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let stamp = read_stamp(pid, uid).ok()?;
+    stamp.live.then_some(stamp.instance)
+}
+
+pub(super) fn delegation_birth(pid: u32) -> Option<u64> {
+    // The short-lived -applaunch child may already be a zombie, but the
+    // waiter has not yet reaped it. Its birth orders delegation; its exit
+    // code never says anything about the actual game.
+    // SAFETY: no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    Some(read_stamp(pid, uid).ok()?.instance.1)
+}
+
+fn owned_client(owner: Instance, uid: u32) -> bool {
+    client() == Some(owner) && read_stamp(owner.0, uid).is_ok_and(|s| s.live && s.instance == owner)
+}
+
+fn reaches_owner(
+    mut stamp: ProcStamp,
+    owner: Instance,
+    mut read: impl FnMut(u32) -> io::Result<ProcStamp>,
+) -> io::Result<bool> {
+    let mut seen = Vec::with_capacity(8);
+    for _ in 0..32 {
+        if !stamp.live || seen.contains(&stamp.instance.0) { return Ok(false); }
+        if stamp.instance.0 == owner.0 { return Ok(stamp.instance == owner); }
+        if stamp.parent <= 1 { return Ok(false); }
+        seen.push(stamp.instance.0);
+        let parent = read(stamp.parent)?;
+        if parent.instance.0 != stamp.parent || parent.instance.1 > stamp.instance.1 { return Ok(false); }
+        stamp = parent;
+    }
+    Ok(false)
+}
+
+pub(super) fn bind_startup_client(spawn: Instance) -> Option<Instance> {
+    // SAFETY: no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let owner = client()?;
+    let first = read_stamp(owner.0, uid).ok()?;
+    if !first.live || first.instance != owner || !owned_client(owner, uid) { return None; }
+    if !reaches_owner(first, spawn, |pid| read_stamp(pid, uid)).ok()? { return None; }
+    let last = read_stamp(owner.0, uid).ok()?;
+    (last == first && reaches_owner(last, spawn, |pid| read_stamp(pid, uid)).ok()?
+        && owned_client(owner, uid)).then_some(owner)
+}
+
+fn boot_ticks() -> Option<u64> {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: valid pointer and clock ID; sysconf has no pointer arguments.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 { return None; }
+    let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+    let sec = u64::try_from(now.tv_sec).ok()?;
+    let ns = u64::try_from(now.tv_nsec).ok()?;
+    if hz == 0 || ns >= 1_000_000_000 { return None; }
+    sec.checked_mul(hz)?.checked_add(ns.checked_mul(hz)? / 1_000_000_000)
+}
+
+fn disappeared(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewScan {
+    Empty,
+    Installer,
+    Game(Instance),
+    Contested,
+}
+
+impl ReviewScan {
+    fn add(self, item: Self) -> Self {
+        match (self, item) {
+            (Self::Empty, next) | (next, Self::Empty) => next,
+            // Even duplicate same-App wrappers are not a unique new game.
+            _ => Self::Contested,
+        }
+    }
+
+    fn activity(self) -> (Launch, Option<Instance>) {
+        match self {
+            Self::Empty => (Launch::Other, None),
+            Self::Installer => (Launch::Installer, None),
+            Self::Game(reaper) => (Launch::Game, Some(reaper)),
+            Self::Contested => (Launch::Busy, None),
+        }
+    }
+}
+
+fn fresh_birth(birth: u64, cutoff: Option<u64>) -> bool {
+    cutoff.is_some_and(|cut| birth > cut)
+}
+
+fn review_reaper(
+    path: &Path, pid: u32, uid: u32, app: &[u8], owner: Instance, after: Option<u64>,
+) -> io::Result<ReviewScan> {
+    let m = match path.metadata() {
+        Ok(m) => m,
+        Err(e) if disappeared(&e) => return Ok(ReviewScan::Empty),
+        Err(e) => return Err(e),
+    };
+    if m.uid() != uid { return Ok(ReviewScan::Empty); }
+    let mut comm = Vec::new();
+    match std::fs::File::open(path.join("comm")).and_then(|f| f.take(18).read_to_end(&mut comm)) {
+        Ok(_) if comm != b"reaper\n" => return Ok(ReviewScan::Empty),
+        Ok(_) => {}
+        Err(e) if disappeared(&e) => return Ok(ReviewScan::Empty),
+        Err(e) => return Err(e),
+    }
+    let stamp = read_stamp(pid, uid)?;
+    if !stamp.live { return Ok(ReviewScan::Empty); }
+    if !fresh_birth(stamp.instance.1, after)
+        || !reaches_owner(stamp, owner, |probe| read_stamp(probe, uid))?
+    {
+        // Never read a foreign or pre-delegation reaper's arguments.
+        return Ok(ReviewScan::Contested);
+    }
+    let mut head = Vec::new();
+    std::fs::File::open(path.join("cmdline"))?.take(2049).read_to_end(&mut head)?;
+    let last = path.metadata()?;
+    if last.uid() != uid || (m.dev(), m.ino()) != (last.dev(), last.ino())
+        || read_stamp(pid, uid)? != stamp || head.len() > 2048 || head.last() != Some(&0)
+    {
+        return Ok(ReviewScan::Contested);
+    }
+    Ok(match classify(&head, app) {
+        Launch::Game => ReviewScan::Game(stamp.instance),
+        Launch::Installer => ReviewScan::Installer,
+        _ => ReviewScan::Contested,
+    })
+}
+
+fn scan_review(app: &[u8], uid: u32, owner: Instance, after: Option<u64>) -> Option<ReviewScan> {
+    if !owned_client(owner, uid) { return None; }
+    let mut result = ReviewScan::Empty;
+    // Do not use observe()'s first live match or cached PID for ownership.
+    for (n, entry) in std::fs::read_dir("/proc").ok()?.enumerate() {
+        if n == 32_768 { return None; }
+        let entry = entry.ok()?;
+        let Some(pid) = entry.file_name().to_str().and_then(|p| p.parse().ok()) else { continue };
+        result = result.add(review_reaper(&entry.path(), pid, uid, app, owner, after).ok()?);
+        if result == ReviewScan::Contested { break; }
+    }
+    owned_client(owner, uid).then_some(result)
+}
+
+pub(super) fn prepare_review(app_id: model::AppId, owner: Instance) -> Option<ReviewAttempt> {
+    // SAFETY: no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let app = format!("AppId={app_id}");
+    if scan_review(app.as_bytes(), uid, owner, None)? != ReviewScan::Empty { return None; }
+    let after_tick = boot_ticks()?;
+    if after_tick < owner.1 || !owned_client(owner, uid) { return None; }
+    Some(ReviewAttempt { request: new_review_request(app_id, owner)?, after_tick })
+}
+
+enum WindowSample<P> {
+    Matched(Instance, P),
+    Absent,
+    Unknown,
+}
+
+struct ReviewWindow<P> {
+    proof: Option<(VerifiedWindow, P)>,
+    revoked: bool,
+}
+
+impl<P> ReviewWindow<P> {
+    fn new() -> Self { Self { proof: None, revoked: false } }
+
+    fn revoke(&mut self) {
+        self.revoked = true;
+        self.proof = None;
+    }
+
+    fn sample(&mut self, run: OfficialRun, sample: WindowSample<P>) {
+        if self.revoked { return; }
+        match sample {
+            WindowSample::Matched(process, pin) => {
+                if !valid_instance(process) || process.0 == run.client.0 || process.0 == run.reaper.0 {
+                    self.revoke();
+                    return;
+                }
+                let window = VerifiedWindow { run, process };
+                match self.proof.as_ref() {
+                    None => self.proof = Some((window, pin)),
+                    // Retain the first attested fd, rather than replacing it.
+                    Some((original, _)) if *original == window => {}
+                    Some(_) => self.revoke(),
+                }
+            }
+            // An authenticated loss of foreground focus is not an exit or
+            // loss of the already pinned process. Unknown evidence is.
+            WindowSample::Absent => {}
+            WindowSample::Unknown => self.revoke(),
+        }
+    }
+
+    fn terminal(&mut self, run: OfficialRun, finish: impl FnOnce(&P, OfficialRun) -> Option<bool>) -> GameTerminal {
+        if self.revoked { return GameTerminal::Unknown; }
+        let Some((window, pin)) = self.proof.take() else { return GameTerminal::NoVerifiedWindow };
+        if window.run != run { return GameTerminal::Unknown; }
+        match finish(&pin, run) {
+            Some(true) => GameTerminal::Trusted {
+                window,
+                end: NormalEnd::PinnedNormal { run, process: window.process },
+            },
+            Some(false) => GameTerminal::Abnormal,
+            None => GameTerminal::Unknown,
+        }
+    }
 }
 
 fn observe(app: &[u8], uid: u32, current: &mut Option<u32>) -> Option<Launch> {
@@ -169,33 +641,39 @@ pub(super) fn still_idle(app_id: model::AppId, owner: (u32, u64)) -> bool {
     may_close(observed, Some(owner), client())
 }
 
-/// An idle reaper snapshot only allows us to offer an exit review. It says
-/// nothing about pending uploads, conflicts or whether the title screen loaded.
-/// Return whether the same client instance is still present. The caller
-/// separately verifies that Aurora originally started it.
-pub(super) fn follow(app_id: model::AppId, owner: Option<(u32, u64)>, started: impl FnOnce()) -> Result<bool, String> {
+/// The ordinary launch watcher retains its existing timing and errors.
+/// A separate, fail-closed evidence path may invite an explicit exit review.
+pub(super) fn follow(
+    app_id: model::AppId,
+    original: Option<Instance>,
+    attempt: Option<ReviewAttempt>,
+    started: impl FnOnce(),
+) -> Result<FollowOutcome, String> {
     let app = format!("AppId={app_id}");
     let deadline = Instant::now() + Duration::from_secs(600);
     let mut watch = Watch::default();
+    let request = attempt.map(ReviewAttempt::request);
+    let mut review = ReviewTrace::default();
+    let mut window = ReviewWindow::<steam_terminal::Pin>::new();
     let mut current = None;
     let mut started = Some(started);
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let mut client_gone = None;
     // Identity for observation only; never grants permission to close Steam.
-    let watched_client = owner.or_else(client);
+    let watched_client = original.or_else(client);
     let mut last_game = None;
     let mut unreadable_since = None;
     let mut setup_reported = false;
     loop {
         let observed = observe(app.as_bytes(), uid, &mut current);
         let now = Instant::now();
-        if observed == Some(Launch::Game) {
-            if let Some(pid) = current
-                && last_game.is_none_or(|(last, _)| pid != last)
-            {
-                last_game = live_start(pid).map(|birth| (pid, birth));
-            }
+        if observed == Some(Launch::Game)
+            && let Some(pid) = current.filter(|&pid| last_game.is_none_or(|(last, _)| pid != last))
+        {
+            // Preserve ordinary disconnection tracking. Neither this cache
+            // nor observe()'s first matching PID grants review authority.
+            last_game = live_start(pid).map(|birth| (pid, birth));
         }
         if watch.seen && observed.is_none() {
             let since = *unreadable_since.get_or_insert(now);
@@ -214,15 +692,49 @@ pub(super) fn follow(app_id: model::AppId, owner: Option<(u32, u64)>, started: i
             tracing::info!("Steam is installing prerequisites; waiting for the game");
             setup_reported = true;
         }
-        match watch.sample(now, observed) {
-            Action::Started => {
-                tracing::info!("Steam game launch observed");
-                if let Some(notify) = started.take() {
-                    notify();
-                }
+        let action = watch.sample(now, observed);
+        if action == Action::Started {
+            tracing::info!("Steam game launch observed");
+            if let Some(notify) = started.take() { notify(); }
+        }
+        let review_started = Instant::now();
+        let mut scoped = None;
+        if let Some(ticket) = attempt.filter(|_| !review.retired && !window.revoked) {
+            let owner = ticket.request.client;
+            if !matches!(observed, None | Some(Launch::Busy)) {
+                scoped = scan_review(app.as_bytes(), uid, owner, Some(ticket.after_tick));
             }
-            Action::Finished => return Ok(may_close(observed, owner, client())),
-            Action::Wait => {}
+            let (activity, reaper) = scoped.map(ReviewScan::activity).unzip();
+            review.observe(activity, reaper.flatten(), scoped.is_some());
+            if review.retired {
+                window.revoke();
+            } else if watch.seen && matches!(scoped, Some(ReviewScan::Game(_)))
+                && action != Action::Finished
+                && let Some(run) = review.scope(request)
+            {
+                let sample = match steam_window::sample(run.into()) {
+                    steam_window::Sample::Matched(process, pin) => WindowSample::Matched(process, pin),
+                    steam_window::Sample::Absent => WindowSample::Absent,
+                    steam_window::Sample::Unknown => WindowSample::Unknown,
+                };
+                window.sample(run, sample);
+            }
+        }
+        if action == Action::Finished {
+            let run = review.scope(request);
+            let idle_client = run.and_then(|run| {
+                let owner = run.client;
+                let (pid, birth) = run.reaper;
+                (scoped == Some(ReviewScan::Empty)
+                    && may_close(observed, Some(owner), client())
+                    && instance_ended(birth, std::fs::read_to_string(format!("/proc/{pid}/stat")))
+                    && owned_client(owner, uid)).then_some(IdleClient(owner))
+            });
+            let terminal = match (idle_client, run) {
+                (Some(_), Some(run)) => window.terminal(run, |pin, run| pin.finish(run.into())),
+                _ => GameTerminal::Unknown,
+            };
+            return Ok(FollowOutcome { idle_client, run, terminal });
         }
         if !watch.seen {
             // Prefer the lightweight PID file over parsing registry.vdf every tick.
@@ -235,7 +747,8 @@ pub(super) fn follow(app_id: model::AppId, owner: Option<(u32, u64)>, started: i
                 return Err("Steam didn't start the game. Check the Steam window for a message.".into());
             }
         }
-        std::thread::sleep(Duration::from_millis(500));
+        let poll = Duration::from_millis(500);
+        std::thread::sleep(if attempt.is_some() { poll.saturating_sub(review_started.elapsed()) } else { poll });
     }
 }
 
@@ -265,6 +778,356 @@ mod tests {
         }
         assert_eq!(classify(b"/steam/reaper\0SteamLaunch\0AppId=42\0--\0run\0Install=1\0", id), Launch::Game);
         assert_eq!(classify(b"reaper\0SteamLaunch\0AppId=42\0Install=0\0--\0run\0", id), Launch::Game);
+    }
+
+    const OWNER: Instance = (12, 345);
+    const REAPER: Instance = (21, 346);
+    const GAME: Instance = (23, 456);
+
+    fn request_fixture() -> ReviewRequest {
+        ReviewRequest {
+            app_id: 42,
+            launch: 1,
+            client: OWNER,
+        }
+    }
+
+    fn normal_fixture(run: OfficialRun, raw_status: i32) -> GameTerminal {
+        use std::os::unix::process::ExitStatusExt;
+        GameTerminal::Trusted {
+            window: VerifiedWindow { run, process: GAME },
+            end: NormalEnd::GameWait {
+                process: GAME,
+                status: std::process::ExitStatus::from_raw(raw_status),
+            },
+        }
+    }
+
+    fn finish_fixture(run: Option<OfficialRun>, terminal: GameTerminal) -> FollowOutcome {
+        FollowOutcome {
+            idle_client: Some(IdleClient(OWNER)),
+            run,
+            terminal,
+        }
+    }
+
+    #[test]
+    fn w21_steam_exit_same_idle_sequence_needs_authentic_terminal() {
+        let request = request_fixture();
+        let now = Instant::now();
+        let mut watch = Watch::default();
+        let mut trace = ReviewTrace::default();
+        for (seconds, launch, process, expected) in [
+            (0, Launch::Game, Some(REAPER), Action::Started),
+            (1, Launch::Other, None, Action::Wait),
+            (3, Launch::Other, None, Action::Finished),
+        ] {
+            trace.observe(Some(launch), process, true);
+            assert_eq!(
+                watch.sample(now + Duration::from_secs(seconds), Some(launch)),
+                expected
+            );
+        }
+        let scope = trace.scope(Some(request));
+        let run = scope.unwrap();
+        let decide =
+            |terminal| finish_fixture(scope, terminal).review_owner(Some(request), |_| true);
+        for terminal in [
+            GameTerminal::Unknown,
+            GameTerminal::NoVerifiedWindow,
+            GameTerminal::Abnormal,
+            GameTerminal::Cancelled,
+            normal_fixture(run, 37 << 8),
+            normal_fixture(run, 9),
+        ] {
+            assert_eq!(decide(terminal), None);
+        }
+        assert_eq!(decide(normal_fixture(run, 0)), Some(OWNER));
+        let window = VerifiedWindow { run, process: GAME };
+        assert_eq!(
+            decide(GameTerminal::Trusted {
+                window,
+                end: NormalEnd::PinnedNormal { run, process: GAME }
+            }),
+            Some(OWNER)
+        );
+        assert_eq!(
+            decide(GameTerminal::Trusted {
+                window,
+                end: NormalEnd::ManagedNormal { run, process: GAME }
+            }),
+            Some(OWNER)
+        );
+        assert_eq!(
+            decide(GameTerminal::Trusted {
+                window,
+                end: NormalEnd::ManagedNormal {
+                    run,
+                    process: (GAME.0, GAME.1 + 1)
+                }
+            }),
+            None
+        );
+        assert_eq!(
+            decide(GameTerminal::Trusted {
+                window: VerifiedWindow {
+                    process: (REAPER.0, REAPER.1 + 1),
+                    ..window
+                },
+                end: NormalEnd::PinnedNormal {
+                    run,
+                    process: (REAPER.0, REAPER.1 + 1)
+                }
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn w21_steam_exit_stale_or_foreign_evidence_cannot_match_new_request() {
+        let request = request_fixture();
+        let run = request.candidate(REAPER).unwrap();
+        let next = ReviewRequest {
+            launch: request.launch + 1,
+            ..request
+        };
+        let new_scope = next.candidate(REAPER);
+        assert_eq!(
+            finish_fixture(Some(run), normal_fixture(run, 0)).review_owner(Some(next), |_| true),
+            None
+        );
+        assert_eq!(
+            finish_fixture(new_scope, normal_fixture(run, 0)).review_owner(Some(next), |_| true),
+            None
+        );
+        for other in [
+            OfficialRun { app_id: 99, ..run },
+            OfficialRun {
+                client: (OWNER.0, OWNER.1 + 1),
+                ..run
+            },
+            OfficialRun {
+                reaper: (REAPER.0, REAPER.1 + 1),
+                ..run
+            },
+        ] {
+            assert_eq!(
+                finish_fixture(Some(run), normal_fixture(other, 0))
+                    .review_owner(Some(request), |_| true),
+                None
+            );
+            let window = VerifiedWindow { run, process: GAME };
+            let terminal = GameTerminal::Trusted {
+                window,
+                end: NormalEnd::PinnedNormal {
+                    run: other,
+                    process: GAME,
+                },
+            };
+            assert_eq!(
+                finish_fixture(Some(run), terminal).review_owner(Some(request), |_| true),
+                None
+            );
+        }
+        assert!(request.candidate((OWNER.0, OWNER.1 + 1)).is_none());
+        assert!(new_review_request(0, OWNER).is_none());
+        assert!(new_review_request(42, (OWNER.0, 0)).is_none());
+        assert_ne!(new_review_request(42, OWNER), new_review_request(42, OWNER));
+    }
+
+    #[test]
+    fn w21_steam_exit_preexisting_busy_or_late_client_never_gets_review() {
+        let req = request_fixture();
+        let run = req.candidate(REAPER).unwrap();
+        assert_eq!(
+            finish_fixture(Some(run), normal_fixture(run, 0))
+                .review_owner(None, |_| panic!("pre-existing client must not be checked")),
+            None
+        );
+
+        let replaced_client = FollowOutcome {
+            idle_client: Some(IdleClient((OWNER.0, OWNER.1 + 1))),
+            ..finish_fixture(Some(run), normal_fixture(run, 0))
+        };
+        assert_eq!(
+            replaced_client.review_owner(Some(req), |_| panic!("replacement must not be checked")),
+            None
+        );
+
+        let busy = FollowOutcome {
+            idle_client: None,
+            ..finish_fixture(Some(run), normal_fixture(run, 0))
+        };
+        assert_eq!(
+            busy.review_owner(Some(req), |_| panic!("non-idle must not be checked")),
+            None
+        );
+
+        // Activity arriving after the first idle sample is vetoed by the
+        // boundary's final check. A positive match checks only once and the
+        // observation is moved, not reusable for a repeated invitation.
+        let mut checked = 0;
+        assert_eq!(
+            finish_fixture(Some(run), normal_fixture(run, 0)).review_owner(Some(req), |_| {
+                checked += 1;
+                false
+            }),
+            None
+        );
+        assert_eq!(checked, 1);
+        assert_eq!(
+            finish_fixture(Some(run), normal_fixture(run, 0)).review_owner(Some(req), |owner| {
+                assert_eq!(owner, OWNER);
+                checked += 1;
+                true
+            }),
+            Some(OWNER)
+        );
+        assert_eq!(checked, 2);
+    }
+
+    #[test]
+    fn w21_steam_exit_observation_loss_or_replacement_permanently_retires_scope() {
+        let req = Some(request_fixture());
+        let mut ordinary = ReviewTrace::default();
+        ordinary.observe(Some(Launch::Installer), None, true);
+        ordinary.observe(Some(Launch::Game), Some(REAPER), true);
+        ordinary.observe(Some(Launch::Other), None, true);
+        assert!(ordinary.scope(req).is_some());
+        for (activity, reaper, same_client) in [
+            (Some(Launch::Game), Some((REAPER.0, REAPER.1 + 1)), true),
+            (Some(Launch::Game), Some((REAPER.0 + 1, REAPER.1)), true),
+            (Some(Launch::Game), None, true),
+            (None, None, true),
+            (Some(Launch::Busy), None, true),
+            (Some(Launch::Installer), None, true),
+            (Some(Launch::Other), None, false),
+        ] {
+            let mut trace = ReviewTrace::default();
+            trace.observe(Some(Launch::Game), Some(REAPER), true);
+            trace.observe(activity, reaper, same_client);
+            trace.observe(Some(Launch::Other), None, true);
+            assert!(trace.scope(req).is_none());
+        }
+        let mut busy_before_launch = ReviewTrace::default();
+        busy_before_launch.observe(Some(Launch::Busy), None, true);
+        busy_before_launch.observe(Some(Launch::Game), Some(REAPER), true);
+        busy_before_launch.observe(Some(Launch::Other), None, true);
+        assert!(busy_before_launch.scope(req).is_none());
+    }
+
+    #[test]
+    fn w21_steam_live_handoff_requires_unique_fresh_owned_reaper() {
+        let req = request_fixture();
+        let boot = ReviewAttempt { request: req, after_tick: 347 };
+        assert!(boot.delegated(346).is_none());
+        let sent = boot.delegated(350).unwrap();
+        assert!(!fresh_birth(400, None)); // empty baseline may not adopt a reaper
+        for birth in [345, 349, 350] {
+            assert!(!fresh_birth(birth, Some(sent.after_tick)));
+        }
+        assert!(fresh_birth(351, Some(sent.after_tick)));
+        let reaper = ProcStamp { instance: (REAPER.0, 351), parent: 15, live: true };
+        let wrapper = ProcStamp { instance: (15, 349), parent: OWNER.0, live: true };
+        let owner = ProcStamp { instance: OWNER, parent: 1, live: true };
+        let lineage = |pid| match pid {
+            15 => Ok(wrapper),
+            12 => Ok(owner),
+            _ => Err(io::ErrorKind::NotFound.into()),
+        };
+        assert_eq!(reaches_owner(reaper, OWNER, lineage).unwrap(), true);
+        assert_eq!(reaches_owner(reaper, (OWNER.0, OWNER.1 + 1), lineage).unwrap(), false);
+        assert!(!reaches_owner(ProcStamp { parent: 1, ..reaper }, OWNER, lineage).unwrap());
+        assert!(reaches_owner(ProcStamp { parent: 99, ..reaper }, OWNER, lineage).is_err());
+        assert!(!reaches_owner(ProcStamp { live: false, ..reaper }, OWNER, lineage).unwrap());
+        let scan = ReviewScan::Empty.add(ReviewScan::Game(reaper.instance));
+        assert_eq!(scan, ReviewScan::Game(reaper.instance));
+        for duplicate in [ReviewScan::Game(reaper.instance), ReviewScan::Game((24, 352)), ReviewScan::Installer] {
+            assert_eq!(scan.add(duplicate), ReviewScan::Contested);
+        }
+    }
+
+    #[test]
+    fn w21_steam_live_handoff_keeps_first_pin_and_invites_once_for_raw_zero() {
+        use std::os::unix::process::ExitStatusExt;
+        let req = request_fixture();
+        let run = req.candidate(REAPER).unwrap();
+        for raw in [Some(0), Some(37 << 8), Some(9), None] {
+            let mut trace = ReviewTrace::default();
+            let mut window = ReviewWindow::new();
+            let mut watch = Watch::default();
+            let mut notifications = 0;
+            let now = Instant::now();
+            for (s, scan, sample) in [
+                (0, ReviewScan::Game(REAPER), Some(WindowSample::Matched(GAME, 1))),
+                (1, ReviewScan::Game(REAPER), Some(WindowSample::Absent)),
+                (2, ReviewScan::Game(REAPER), Some(WindowSample::Matched(GAME, 2))),
+                (3, ReviewScan::Empty, None),
+                (5, ReviewScan::Empty, None),
+            ] {
+                let (activity, observed) = scan.activity();
+                trace.observe(Some(activity), observed, true);
+                if let Some(sample) = sample { window.sample(trace.scope(Some(req)).unwrap(), sample); }
+                let action = watch.sample(now + Duration::from_secs(s), Some(activity));
+                if action == Action::Finished {
+                    let scope = trace.scope(Some(req)).unwrap();
+                    let end = window.terminal(scope, |pin, scoped| {
+                        assert_eq!((*pin, scoped), (1, run));
+                        raw.map(|status| std::process::ExitStatus::from_raw(status).success())
+                    });
+                    if finish_fixture(Some(scope), end).review_owner(Some(req), |who| who == OWNER).is_some() {
+                        notifications += 1;
+                    }
+                    let repeated = window.terminal(scope, |_, _| panic!("do not re-read a consumed pin"));
+                    assert!(finish_fixture(Some(scope), repeated).review_owner(Some(req), |_| true).is_none());
+                }
+            }
+            assert_eq!(notifications, if raw == Some(0) { 1 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn w21_steam_live_handoff_revokes_on_unknown_or_different_source() {
+        let req = request_fixture();
+        let run = req.candidate(REAPER).unwrap();
+        let next = OfficialRun { launch: run.launch + 1, ..run };
+        for fault in [WindowSample::Unknown, WindowSample::Matched((GAME.0, GAME.1 + 1), 2)] {
+            let mut evidence = ReviewWindow::new();
+            evidence.sample(run, WindowSample::Matched(GAME, 1));
+            evidence.sample(run, fault);
+            evidence.sample(run, WindowSample::Matched(GAME, 3));
+            let end = evidence.terminal(run, |_, _| panic!("revoked source"));
+            assert!(finish_fixture(Some(run), end).review_owner(Some(req), |_| true).is_none());
+        }
+        let mut old = ReviewWindow::new();
+        old.sample(run, WindowSample::Matched(GAME, 1));
+        assert!(matches!(old.terminal(next, |_, _| panic!("new launch cannot use old pin")), GameTerminal::Unknown));
+        let mut never = ReviewWindow::<u8>::new();
+        never.sample(run, WindowSample::Absent);
+        assert!(matches!(never.terminal(run, |_, _| panic!("no recorded window")), GameTerminal::NoVerifiedWindow));
+    }
+
+    #[test]
+    fn w21_steam_live_handoff_reaper_gap_or_replacement_cannot_restore_review() {
+        let req = Some(request_fixture());
+        let mut trace = ReviewTrace::default();
+        trace.observe(Some(Launch::Game), Some(REAPER), true);
+        trace.observe(Some(Launch::Other), None, true);
+        assert!(trace.scope(req).is_some());
+        trace.observe(Some(Launch::Game), Some(REAPER), true);
+        assert!(trace.scope(req).is_none());
+        for (scan, same_client) in [
+            (ReviewScan::Game((REAPER.0, REAPER.1 + 1)), true),
+            (ReviewScan::Contested, true),
+            (ReviewScan::Empty, false),
+        ] {
+            let mut trace = ReviewTrace::default();
+            trace.observe(Some(Launch::Game), Some(REAPER), true);
+            let (activity, game) = scan.activity();
+            trace.observe(Some(activity), game, same_client);
+            trace.observe(Some(Launch::Other), None, true);
+            assert!(trace.scope(req).is_none());
+        }
     }
 
     #[test]

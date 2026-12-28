@@ -1285,10 +1285,353 @@ fn w07_recording_radio_choice_maps_visual_rows_to_real_pick_indices() {
 }
 
 /// Returns the next layout cursor and only an explicitly selected preference effect.
+
+/// Settings body actions use the current paint clip, not the logically
+/// registered focus rect. Keep this separate from the shared Focus policy.
+pub(super) struct W21BodyInput {
+    pub(super) native: bool,
+    pub(super) active: bool,
+    pub(super) scrolling: bool,
+    pub(super) direction: Option<Dir>,
+    pub(super) clip: Rect,
+    pub(super) reveal: std::cell::Cell<Option<(Id, Rect)>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum W21BodyActivation { None, Pointer, Confirm }
+
+#[derive(Clone, Copy)]
+struct W21BodyPointer {
+    id: Id,
+    rect: Rect,
+    frame: u64,
+}
+
+fn w21_body_target(row: Rect, control: Option<Rect>, clip: Rect) -> Option<Rect> {
+    if !row.is_positive() || !clip.is_positive()
+        || ![row.min.x, row.min.y, row.max.x, row.max.y, clip.min.x, clip.min.y, clip.max.x, clip.max.y]
+            .into_iter().all(f32::is_finite) {
+        return None;
+    }
+    if row.height() <= clip.height() {
+        return Some(row);
+    }
+    control.filter(|r| r.is_positive() && row.contains_rect(*r))
+}
+
+fn w21_body_visible(row: Rect, control: Option<Rect>, clip: Rect) -> bool {
+    w21_body_target(row, control, clip).is_some_and(|target| clip.contains_rect(target))
+}
+
+fn w21_first_edge(slot: &mut Option<u64>, frame: u64) -> bool {
+    slot.replace(frame) != Some(frame)
+}
+
+impl W21BodyInput {
+    pub(super) fn visible(&self, row: Rect, control: Option<Rect>) -> bool {
+        !self.native || w21_body_visible(row, control, self.clip)
+    }
+
+    pub(super) fn focus_item(&self, focus: &mut Focus, ui: &Ui, id: Id, rect: Rect, clip: Rect) -> Hit {
+        if !self.native {
+            return focus.item(ui, id, rect, clip, Place::Bar);
+        }
+        // Focus owns logical registration, but its raw click feedback is
+        // too early here. Replay only the accepted Settings pointer cue.
+        let accept_pointer = self.active && !self.scrolling;
+        let sounds = ui.input(|i| i.pointer.primary_released() || i.key_pressed(egui::Key::Enter)
+            || i.key_pressed(egui::Key::Space));
+        let _mute_generic = sounds.then(|| crate::bigpicture::nav_sound::mute_generic_focus_cues(ui.ctx()));
+        focus.item(ui, id, rect, if accept_pointer { clip } else { Rect::NOTHING }, Place::Bar)
+    }
+
+    fn first_edge(&self, ctx: &egui::Context) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        let key = Id::unique(("w21-settings-body-edge", ctx.viewport_id()));
+        ctx.data_mut(|d| {
+            let mut old = d.get_temp::<u64>(key);
+            let first = w21_first_edge(&mut old, frame);
+            d.insert_temp(key, frame);
+            first
+        })
+    }
+
+    fn reveal(&self, id: Id, row: Rect, control: Option<Rect>) {
+        if self.active && let Some(target) = w21_body_target(row, control, self.clip) {
+            self.reveal.set(Some((id, target)));
+        }
+    }
+
+    pub(super) fn activate(&self, ui: &Ui, id: Id, hit: &Hit, row: Rect, control: Option<Rect>) -> W21BodyActivation {
+        let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        if !self.native {
+            return if !hit.activated { W21BodyActivation::None }
+                else if clicked { W21BodyActivation::Pointer } else { W21BodyActivation::Confirm };
+        }
+        let visible = w21_body_visible(row, control, self.clip);
+        let target = w21_body_target(row, control, self.clip).unwrap_or(Rect::NOTHING);
+        // Visit the pointer lease on press/down as well, not only on release.
+        let pointer = self.pointer(ui, id, target, hit.response.as_ref(), clicked && visible);
+        if clicked {
+            return if pointer { W21BodyActivation::Pointer } else { W21BodyActivation::None };
+        }
+        if !hit.activated {
+            return W21BodyActivation::None;
+        }
+        let first = self.first_edge(ui.ctx());
+        if self.active && first && !visible {
+            self.reveal(id, row, control);
+        }
+        if first && self.active && visible && !self.scrolling && self.direction.is_none()
+            && !ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down() || i.pointer.primary_released())
+        {
+            W21BodyActivation::Confirm
+        } else {
+            W21BodyActivation::None
+        }
+    }
+
+    pub(super) fn step(&self, ui: &Ui, id: Id, hit: &Hit, row: Rect, control: Option<Rect>, delta: Option<i32>) -> Option<i32> {
+        let delta = delta?;
+        if !self.native { return Some(delta); }
+        let visible = w21_body_visible(row, control, self.clip);
+        if !hit.focused || !self.first_edge(ui.ctx()) { return None; }
+        if self.active && !visible {
+            self.reveal(id, row, control);
+        }
+        (self.active && visible && !self.scrolling
+            && !ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down() || i.pointer.primary_released()))
+            .then_some(delta)
+    }
+
+    pub(super) fn pointer(
+        &self, ui: &Ui, id: Id, rect: Rect, response: Option<&egui::Response>, clicked: bool,
+    ) -> bool {
+        if !self.native { return clicked; }
+        let (pos, pressed, down, released) = ui.input(|i| (
+            i.pointer.interact_pos(), i.pointer.primary_pressed(),
+            i.pointer.primary_down(), i.pointer.primary_released(),
+        ));
+        if !(pressed || down || released) { return false; }
+        let ctx = ui.ctx();
+        let frame = ctx.cumulative_frame_nr();
+        let key = Id::unique(("w21-settings-body-pointer", ctx.viewport_id()));
+        let inside = self.active && !self.scrolling && rect.is_positive()
+            && self.clip.contains_rect(rect) && pos.is_some_and(|pos| rect.contains(pos));
+        let allow_press = inside && response.is_some_and(|r| r.contains_pointer());
+        let accepted = ctx.data_mut(|d| {
+            let mut lease = d.get_temp::<W21BodyPointer>(key);
+            if pressed && allow_press && lease.is_none_or(|old| old.frame != frame || old.id == id) {
+                lease = Some(W21BodyPointer { id, rect, frame });
+            }
+            let mut commit = false;
+            if let Some(old) = lease.filter(|old| old.id == id) {
+                let valid = inside && old.rect == rect && frame.wrapping_sub(old.frame) <= 1;
+                if !valid || released || !down {
+                    lease = None;
+                    commit = valid && released && clicked;
+                } else {
+                    lease = Some(W21BodyPointer { frame, ..old });
+                }
+            }
+            if let Some(lease) = lease { d.insert_temp(key, lease); }
+            else { d.remove::<W21BodyPointer>(key); }
+            commit
+        });
+        accepted && self.first_edge(ctx)
+    }
+
+    pub(super) fn confirm(&self, ctx: &egui::Context, activation: W21BodyActivation) {
+        if !self.native { return; }
+        match activation {
+            W21BodyActivation::Confirm => {
+                // data_mut holds the Context write lock. Resolve the real
+                // viewport/pass before entering it; reading Context here
+                // would deadlock the accepted A path on the same lock.
+                let stamp = (ctx.viewport_id(), ctx.cumulative_pass_nr());
+                ctx.data_mut(|d| d.insert_temp(Id::unique("w21-settings-body-confirm"), stamp));
+            }
+            W21BodyActivation::Pointer => {
+                use crate::bigpicture::nav_sound;
+                if let Some(policy) = ctx.data(|d| d.get_temp::<nav_sound::PlaybackPolicy>(
+                    Id::unique("aurora_nav_sound_policy"))) {
+                    nav_sound::play_with_policy(nav_sound::Cue::Confirm, policy);
+                }
+            }
+            W21BodyActivation::None => {}
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod w21_settings_body_tests {
+    use super::*;
+
+    fn r(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect::from_min_size(pos2(x, y), vec2(w, h))
+    }
+
+    fn input(clip: Rect, scrolling: bool, direction: Option<Dir>) -> W21BodyInput {
+        W21BodyInput { native: true, active: true, scrolling, direction, clip, reveal: std::cell::Cell::new(None) }
+    }
+
+    fn confirm_hit() -> Hit {
+        Hit { focused: true, activated: true, glow: 1.0, response: None }
+    }
+
+    #[test]
+    fn ordinary_rows_require_full_clip_at_all_settings_scales() {
+        for s in [1.0, 1.30, 1.50, 1.42, 1.90] {
+            let clip = r(0., 0., 240.*s, 100.*s);
+            let row = r(0., -10.*s, 240.*s, 40.*s);
+            let button = r(180.*s, 3.*s, 58.*s, 18.*s);
+            assert!(!w21_body_visible(row, Some(button), clip), "partially clipped at {s}");
+            assert!(w21_body_visible(row.translate(vec2(0., 10.*s)), None, clip));
+            assert!(!w21_body_visible(r(0., -50.*s, 240.*s, 40.*s), None, clip));
+        }
+    }
+
+    #[test]
+    fn oversized_rows_need_the_real_whole_control_not_visible_label() {
+        let clip = r(0., 0., 160., 68.);
+        let row = r(0., -104., 160., 230.);
+        let control = r(100., 13., 56., 22.);
+        assert!(!w21_body_visible(row, None, clip));
+        assert!(w21_body_visible(row, Some(control), clip));
+        assert!(!w21_body_visible(row, Some(control.translate(vec2(0., 42.))), clip));
+        assert!(!w21_body_visible(row, Some(r(150., 13., 40., 22.)), clip));
+        assert!(!w21_body_visible(row, Some(control), Rect::NOTHING));
+    }
+
+    #[test]
+    fn hidden_a_reveals_without_cue_and_cannot_replay_in_the_same_frame() {
+        let ctx = egui::Context::default();
+        let id = Id::new("anonymous-audio-toggle");
+        let cue = Id::unique("w21-settings-body-confirm");
+        let clip = r(0., 0., 200., 120.);
+        let hidden = r(0., 135., 200., 32.);
+        let visible = r(0., 35., 200., 32.);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let old = input(clip, false, None);
+            old.confirm(ui.ctx(), old.activate(ui, id, &confirm_hit(), hidden, None));
+            assert_eq!(old.reveal.get(), Some((id, hidden)));
+            old.confirm(ui.ctx(), old.activate(ui, id, &confirm_hit(), visible, None));
+            assert!(ui.ctx().data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let new = input(clip, false, None);
+            let expected = (ui.ctx().viewport_id(), ui.ctx().cumulative_pass_nr());
+            new.confirm(ui.ctx(), new.activate(ui, id, &confirm_hit(), visible, None));
+            let observed = ui.ctx().data_mut(|d| d.remove_temp::<(egui::ViewportId, u64)>(cue));
+            assert_eq!(observed, Some(expected));
+            new.confirm(ui.ctx(), new.activate(ui, id, &confirm_hit(), visible, None));
+            assert!(ui.ctx().data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w30_settings_confirm_records_current_pass_without_reentering_data_lock() {
+        let ctx = egui::Context::default();
+        let cue = Id::unique("w21-settings-body-confirm");
+        let body = input(r(0., 0., 200., 120.), false, None);
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx();
+                let stamp = (ctx.viewport_id(), ctx.cumulative_pass_nr());
+                body.confirm(ctx, W21BodyActivation::None);
+                assert!(ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
+                body.confirm(ctx, W21BodyActivation::Confirm);
+                let actual = ctx.data_mut(|d| d.remove_temp::<(egui::ViewportId, u64)>(cue));
+                assert_eq!(actual, Some(stamp));
+                assert!(ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
+                body.confirm(ctx, W21BodyActivation::Pointer);
+                assert!(ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn m5_05_settings_pointer_releases_once_without_fabricating_playback_policy() {
+        use crate::bigpicture::nav_sound::{self, Cue, PlaybackPolicy};
+
+        let policy = PlaybackPolicy {
+            ui_nav_sounds: true,
+            do_not_disturb: false,
+            system_muted: false,
+            volume_percent: Some(60),
+        };
+        let key = Id::unique("aurora_nav_sound_policy");
+        let id = Id::unique("m5-05-settings-pointer-confirm");
+        let clip = r(0., 0., 240., 160.);
+        let row = r(40., 35., 120., 36.);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: row.center(), button: egui::PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE,
+        };
+        for prior in [Some(policy), None] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let (_, cues) = nav_sound::record_test_cues(|| {
+                for (events, expected) in [
+                    (vec![egui::Event::PointerMoved(row.center())], false),
+                    (vec![button(true)], false),
+                    (vec![button(false)], true),
+                ] {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(clip), events, ..Default::default() },
+                        |ui| {
+                            let ctx = ui.ctx();
+                            ctx.data_mut(|data| {
+                                if let Some(prior) = prior { data.insert_temp(key, prior); }
+                            });
+                            let body = input(clip, false, None);
+                            focus.begin(ui, None, false);
+                            let hit = body.focus_item(&mut focus, ui, id, row, clip);
+                            assert_eq!(ctx.data(|data| data.get_temp::<PlaybackPolicy>(key)), prior);
+                            let response = hit.response.as_ref();
+                            let clicked = response.is_some_and(|r| r.clicked());
+                            let accepted = body.pointer(ui, id, row, response, clicked);
+                            assert_eq!(accepted, expected);
+                            if accepted {
+                                body.confirm(ctx, W21BodyActivation::Pointer);
+                                assert!(!body.pointer(ui, id, row, response, clicked));
+                            }
+                            focus.end(&[id], id);
+                        },
+                    );
+                    out.textures_delta.clear();
+                }
+            });
+            let expected = if prior.is_some() { &[Cue::Confirm][..] } else { &[][..] };
+            assert_eq!(cues.as_slice(), expected);
+        }
+    }
+
+    #[test]
+    fn direction_plus_a_and_moving_rows_cannot_commit_or_carry_a_step() {
+        let clip = r(0., 0., 200., 120.);
+        let row = r(0., 10., 200., 40.);
+        let id = Id::new("anonymous-choice");
+        for (moving, dir) in [(false, Some(Dir::Right)), (true, None)] {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let body = input(clip, moving, dir);
+                assert!(body.activate(ui, id, &confirm_hit(), row, None) == W21BodyActivation::None);
+                assert_eq!(body.step(ui, id, &confirm_hit(), row, None, Some(1)), None);
+            });
+            out.textures_delta.clear();
+        }
+    }
+}
+
 pub(super) fn draw_choice(
     bp: &mut BigPicture, f: &Frame, child: &Ui, mut y: f32,
     appearance: ChoicePresentation<'_>, entry: ChoiceEntry,
     field_height: impl Fn(f32, f32, bool) -> f32,
+    body_input: &W21BodyInput,
     mut register_row: impl FnMut(&mut BigPicture, &str, Rect) -> (Id, Hit, Rect),
 ) -> (f32, Option<(StepAct, ChoiceChange)>) {
     let ChoicePresentation { reference, gap_style, gap2_system, skin_overlay, steam_skin, steam_launcher,
@@ -1296,6 +1639,7 @@ pub(super) fn draw_choice(
     let ChoiceEntry { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } = entry;
     let q = child.painter();
     let mut picked_step = None;
+    use W21BodyActivation as Activation;
     // Steam launcher recording mode is a single mutually exclusive radio group,
     // not a dropdown plus a second set of choices. Preserve real option tokens.
     if steam_skin && section == GAME_RECORDING && key == "rec-mode"
@@ -1326,7 +1670,7 @@ pub(super) fn draw_choice(
             let h = (title_g.size().y + desc_g.size().y + 2.0*inset + 5.0*u).max(paint::MIN_HIT_TARGET_PX);
             let rect = Rect::from_min_size(pos2(x,y), vec2(width,h));
             let choice_key = format!("rec-mode-option-{token}");
-            let (_, hit, shown) = register_row(bp, &choice_key, rect);
+            let (id, hit, shown) = register_row(bp, &choice_key, rect);
             let p = q.with_clip_rect(shown.intersect(row_clip));
             let bg = if hit.focused || selected { Color32::from_rgb(47,52,61) } else { Color32::from_rgb(35,38,46) };
             p.rect_filled(shown, paint::radius(2.0*u), bg);
@@ -1340,8 +1684,12 @@ pub(super) fn draw_choice(
             p.galley(pos2(tx,ty+title_h+5.0*u), desc_g, SpPalette::GREYNEUTRAL_12);
             if hit.focused { bp.focus.ring_around_clipped(shown, 2.0*u, row_clip); }
             paint::qa_record_control(&p, shown.intersect(row_clip), title);
-            if hit.activated && !selected && !skin_overlay && child.is_enabled() && shown.intersects(row_clip) && !bp.focus.moved {
-                chosen.get_or_insert(index);
+            let radio = Rect::from_center_size(center, vec2(20.0*u, 20.0*u));
+            let activation = body_input.activate(child, id, &hit, rect, Some(radio));
+            if activation != Activation::None && !selected && !skin_overlay && child.is_enabled()
+                && shown.intersects(row_clip) && !bp.focus.moved && chosen.is_none() {
+                chosen = Some(index);
+                body_input.confirm(child.ctx(), activation);
             }
             y = rect.bottom()+row_gap;
         }
@@ -1376,6 +1724,7 @@ pub(super) fn draw_choice(
         let band = Rect::from_min_size(pos2(x, y), vec2(width, 74.0*u));
         let (id, hit, _) = register_row(bp, &key, band);
         let selected = menu.selected.unwrap_or(0).min(1);
+        let activation = body_input.activate(child, id, &hit, band, None);
         let mut pick = None;
         let chip_w = (band.width()*0.42).min(334.0*u);
         for (i, (_, label)) in menu.entries.iter().enumerate() {
@@ -1390,17 +1739,21 @@ pub(super) fn draw_choice(
                 label, w::font_semibold(27.0*u), ink, (chip.width()-20.0*u).max(1.0));
             if let Some(pos) = child.input(|input| input.pointer.primary_released()
                 .then(|| input.pointer.interact_pos()).flatten())
-                && chip.intersect(row_clip).contains(pos) && hit.activated { pick = Some(i); }
+                && chip.intersect(row_clip).contains(pos) && activation == Activation::Pointer { pick = Some(i); }
         }
         if !skin_overlay {
             bp.settings.choice_ids.insert(id);
             if selected > 0 { bp.settings.choice_can_step_left.insert(id); }
-            if let Some((target, delta)) = bp.settings.pending_step && target == id {
+            let pending = bp.settings.pending_step.filter(|(target, _)| *target == id).map(|(_, delta)| delta);
+            if let Some(delta) = body_input.step(child, id, &hit, band, None, pending) {
                 pick = Some(if delta > 0 { 1 } else { 0 });
-            } else if hit.activated && pick.is_none() && !child.input(|i| i.pointer.primary_released()) {
+            } else if activation == Activation::Confirm && pick.is_none() {
                 pick = Some(1-selected);
             }
-            if let Some(i) = pick && i != selected { picked_step = Some((step, ChoiceChange::Pick(i))); }
+            if let Some(i) = pick && i != selected {
+                picked_step = Some((step, ChoiceChange::Pick(i)));
+                body_input.confirm(child.ctx(), activation);
+            }
         }
         y = band.bottom() + row_gap;
         return (y, picked_step);
@@ -1424,27 +1777,35 @@ pub(super) fn draw_choice(
             }
             let touch = track.expand2(vec2(0.0, 10.0 * control_scale)).intersect(shown).intersect(row_clip);
             let pick = if touch.is_positive() {
-                let reply = child.interact(touch, id.with("settings-wide-range"), egui::Sense::click_and_drag());
-                if reply.clicked() || reply.drag_stopped() {
+                let range = id.with("settings-wide-range");
+                let reply = child.interact(touch, range, egui::Sense::click_and_drag());
+                let click = if body_input.native {
+                    let armed = body_input.visible(r, Some(track));
+                    body_input.pointer(child, range, if armed { touch } else { Rect::NOTHING }, Some(&reply),
+                        reply.clicked_by(egui::PointerButton::Primary) || reply.drag_stopped())
+                } else { reply.clicked() || reply.drag_stopped() };
+                if click {
                     reply.interact_pointer_pos().and_then(|pos| {
                         let line = primitives::compute_sp_slider_geometry(track, fraction, control_scale).track;
                         settings_wide_slider_index(pos.x, fraction, line, slider.steps)
                     })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+                } else { None }
+            } else { None };
+            // Keep A reveal-only for ranges, even when the clipped control is disabled.
+            body_input.activate(child, id, &hit, r, Some(track));
             // Apply once, on a directed click/release or a D-pad step.
             // A/Enter alone only gives row focus, never changes hardware.
             if let Some(index) = pick {
                 picked_step = Some((step, ChoiceChange::Pick(index)));
-            } else if let Some((target, delta)) = bp.settings.pending_step
-                && target == id && (delta < 0 || !at_end)
-            {
-                picked_step = Some((step, ChoiceChange::Step(delta)));
+            } else {
+                let pending = bp.settings.pending_step.filter(|(target, delta)| *target == id
+                    && (*delta < 0 || !at_end)).map(|(_, delta)| delta);
+                if let Some(delta) = body_input.step(child, id, &hit, r, Some(track), pending) {
+                    picked_step = Some((step, ChoiceChange::Step(delta)));
+                }
             }
+        } else {
+            body_input.activate(child, id, &hit, r, Some(track));
         }
         return (y, picked_step);
     }
@@ -1601,12 +1962,20 @@ pub(super) fn draw_choice(
             }
         }
         let visible = r.intersect(row_clip).is_positive();
+        let activation = body_input.activate(child, id, &hit, r, Some(selector));
+        let activated = activation != Activation::None;
+        let was_open = settings_dropdown_open(bp);
         if listed_row && !disabled_night_time {
-            route_listed_setting_row(bp, child.ctx(), id, &label, &value, visible, hit.activated, step);
+            // Keep refreshing the already-open picker on its existing
+            // origin; the new geometry gate controls opening only.
+            route_listed_setting_row(bp, child.ctx(), id, &label, &value, visible, activated, step);
         } else if theme_row {
-            try_open_osk_theme_row(bp, child.ctx(), &key, visible, hit.activated);
+            try_open_osk_theme_row(bp, child.ctx(), &key, visible, activated);
         } else if position_row {
-            try_open_osk_position_row(bp, child.ctx(), &key, visible, hit.activated);
+            try_open_osk_position_row(bp, child.ctx(), &key, visible, activated);
+        }
+        if !was_open && settings_dropdown_open(bp) {
+            body_input.confirm(child.ctx(), activation);
         }
         return (y, picked_step);
     }
@@ -1640,10 +2009,27 @@ pub(super) fn draw_choice(
     }
 
     // Pointer/touch clicks on the symmetric >= 46*s arrow targets step backward/forward directly.
-    let left_arrow_response = child
-        .interact(left_hit.intersect(row_clip), id.with("dec"), egui::Sense::click());
-    let right_arrow_response = child
-        .interact(right_hit.intersect(row_clip), id.with("inc"), egui::Sense::click());
+    let pointer_response = |key, rect: Rect| {
+        let visible = rect.intersect(row_clip);
+        visible.is_positive().then(|| child.interact(visible, key, egui::Sense::click()))
+    };
+    let left_id = id.with("dec");
+    let right_id = id.with("inc");
+    let left_arrow_response = pointer_response(left_id, left_hit);
+    let right_arrow_response = pointer_response(right_id, right_hit);
+    let clicked = |r: Option<&egui::Response>| r.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let left_click = if body_input.native {
+        let armed = !at_start && body_input.visible(r, Some(left_hit));
+        body_input.pointer(child, left_id, if armed { left_hit } else { Rect::NOTHING },
+            left_arrow_response.as_ref(), clicked(left_arrow_response.as_ref()))
+    } else { left_arrow_response.as_ref().is_some_and(|r| r.clicked()) };
+    let right_click = if body_input.native {
+        let armed = !at_end && body_input.visible(r, Some(right_hit));
+        body_input.pointer(child, right_id, if armed { right_hit } else { Rect::NOTHING },
+            right_arrow_response.as_ref(), clicked(right_arrow_response.as_ref()))
+    } else { right_arrow_response.as_ref().is_some_and(|r| r.clicked()) };
+    let controls = left_hit.union(right_hit).intersect(shown);
+    let activation = body_input.activate(child, id, &hit, r, Some(controls));
 
     let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| 6.0 * s + g.size().y);
     let label_y = shown.center().y - total_h * 0.5;
@@ -1655,27 +2041,30 @@ pub(super) fn draw_choice(
     let pending = bp.settings.pending_step
         .filter(|(target, _)| *target == id)
         .map(|(_, delta)| delta);
-    let delta = if section == GAME_RECORDING
-        && matches!(key.as_str(), "rec-buffer-min" | "rec-max-storage")
-    {
-        // Unlike clicked(), clicked_by() requires a real pointer/touch
-        // click; keyboard activation of the row or either arrow is inert.
-        recording_slider_input_delta(
-            dir, pending,
-            (left_arrow_response.clicked_by(egui::PointerButton::Primary),
-             right_arrow_response.clicked_by(egui::PointerButton::Primary)),
-            (at_start, at_end),
-        )
-    } else if left_arrow_response.clicked() {
+    let pending = body_input.step(child, id, &hit, r, Some(controls), pending);
+    let recording_range = section == GAME_RECORDING
+        && matches!(key.as_str(), "rec-buffer-min" | "rec-max-storage");
+    let delta = if recording_range {
+        // The recording range still only accepts matching physical arrows
+        // or the current directional step; A never changes it.
+        let pointer_clicks = if body_input.native { (left_click, right_click) }
+            else { (clicked(left_arrow_response.as_ref()), clicked(right_arrow_response.as_ref())) };
+        recording_slider_input_delta(dir, pending, pointer_clicks, (at_start, at_end))
+    } else if left_click {
         Some(-1)
-    } else if right_arrow_response.clicked() {
+    } else if right_click {
         Some(1)
     } else {
-        // Other inline choices retain their single-button cycling.
-        pending.or_else(|| hit.activated.then_some(2))
+        // Inline choices retain single-button cycling when an enabled
+        // current row (or an over-tall row's complete control) accepts it.
+        pending.or_else(|| (activation != Activation::None
+            && (!body_input.native || !(at_start && at_end))).then_some(2))
     };
     if let Some(delta) = delta {
         picked_step = Some((step, ChoiceChange::Step(delta)));
+        if !recording_range && !left_click && !right_click && pending.is_none() {
+            body_input.confirm(child.ctx(), activation);
+        }
     }
     (y, picked_step)
 }
