@@ -70,6 +70,7 @@ pub(crate) use account::{
     clamp_bp_scale, clamp_scroll_speed, step_bp_scale, step_scroll_speed, step_button_hints,
 };
 mod notifications;
+use notifications::notification_provider;
 use notifications::*;
 pub(crate) use notifications::{
     step_osk_theme, step_osk_position, step_osk_scale_pct, step_osk_opacity_pct,
