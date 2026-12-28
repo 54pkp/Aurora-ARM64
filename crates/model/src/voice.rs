@@ -160,15 +160,39 @@ pub struct VoiceSettingsReceipt {
     pub outcome: VoiceSettingsOutcome,
 }
 
+/// Volatile endpoint state, independent for each direction. A listed device
+/// is not evidence of an open playback stream or permission to capture.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VoiceDeviceReadback {
+    pub pending: Option<(VoiceSettingsTicket, Option<String>)>,
+    pub receipt: Option<VoiceSettingsReceipt>,
+    /// A current call's graph-confirmed endpoint, never a saved preference.
+    pub verified_route: Option<(VoiceCallScope, String)>,
+}
+
 /// Actor readback travels with the existing Settings event, never on disk.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VoiceSettingsReadback {
     pub session: Option<VoiceSessionScope>,
     pub revision: u64,
     pub receipt: Option<VoiceSettingsReceipt>,
+    /// Missing while a fresh enumeration is still in flight or unavailable.
+    pub inventory_revision: Option<u64>,
+    pub input_device: VoiceDeviceReadback,
+    pub output_device: VoiceDeviceReadback,
     /// Exact current call and synchronous capture revision. A confirmation
     /// displayed before loss, revoke or route changes may not grant later.
     pub capture: Option<(VoiceCallScope, u64)>,
+}
+
+impl VoiceSettingsReadback {
+    pub fn device(&self, input: bool) -> &VoiceDeviceReadback {
+        if input { &self.input_device } else { &self.output_device }
+    }
+
+    pub fn device_mut(&mut self, input: bool) -> &mut VoiceDeviceReadback {
+        if input { &mut self.input_device } else { &mut self.output_device }
+    }
 }
 
 /// Your voice chat settings. Saved on this computer, like Steam's.

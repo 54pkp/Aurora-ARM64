@@ -652,7 +652,7 @@ jobs:
           python3 -I -B -X utf8 -m unittest discover -s tools/odin3-bundle-check
           python3 -B tools/test_odin3_layer.py
       - name: Run platform-neutral tests
-        run: cargo test --locked -p vdf -p model -p i18n -p vk_overlay -p html_shim -p html_helper
+        run: cargo test --locked -p vdf -p model -p i18n -p vk_overlay -p html_shim -p html_helper -p voice
       - name: Verify and configure FFmpeg 8.1.4 SDK for native debug tests
         shell: bash
         run: |

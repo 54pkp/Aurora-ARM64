@@ -1574,25 +1574,27 @@ impl Drawer {
                         None=>voice,
                     });
                 }
-                if menu::is_steam_skin(ui.ctx())
+                let footer = if menu::is_steam_skin(ui.ctx())
                     && let Some(menu) = bp.menu.as_ref().filter(|menu| menu.on_running_game_stack())
                 {
                     let hints = menu.running_game_footer_hints();
                     let pad = bp.device != Device::Keyboard;
                     super::steam_ui::chrome::draw_footer_items(bp, ui, s, screen, pad, now, &hints);
+                    let h = super::steam_ui::chrome::footer_height(screen, s);
                     if let Some(status) = &overlay_status {
-                        let h = super::steam_ui::chrome::footer_height(screen, s);
                         super::paint::line(
                             ui.painter(), egui::pos2(screen.left() + 18.0 * s, screen.bottom() - h * 0.5),
                             egui::Align2::LEFT_CENTER, status, ui::widgets::font_medium(12.0 * s),
                             super::steam_skin::SpPalette::BLUE_8, (screen.width() * 0.45 - 18.0 * s).max(1.0),
                         );
                     }
+                    h
                 } else {
                     paint_ingame_footer_hint_strip(
-                        ui, screen, s, bp.device == Device::Keyboard, overlay_status.as_deref(),
-                    );
-                }
+                        ui, screen, s, bp.device == Device::Keyboard,
+                        bp.menu.is_none() && bp.quick_access.is_some(), overlay_status.as_deref(),
+                    )
+                };
                 let same_slider = root.level_hud.same_target_slider_visible(ui.ctx(),
                     bp.quick_access.as_ref(), &bp.sys_status);
                 let hidden = !show_hud || same_slider;
@@ -1601,7 +1603,7 @@ impl Drawer {
                     hud_now, merged_rm, hidden, bp.is_steam_skin());
                 if app.overlay.ingame.is_none() && !app.toasts.is_empty() {
                     let notices: Vec<_> = visible_notices(&app.toasts, notice_now, direct_scanout_toast_suppressed()).collect();
-                    let footer = 56.0_f32.max(super::steam_ui::chrome::footer_height(screen, s));
+                    let footer = footer.max(56.0);
                     paint_ingame_toasts_scoped(ui, screen, &notices, &app.prefs.theme,
                         app.prefs.hide_chat_previews, footer, corner, occupied, critical_rect, steam, merged_rm);
                 }
@@ -3348,16 +3350,32 @@ fn nav_cue_for_press(press: Press) -> Option<super::nav_sound::Cue> {
     }
 }
 
+fn ingame_keyboard_footer_hints(qam: bool) -> Vec<(&'static str, &'static str)> {
+    let mut hints = Vec::with_capacity(4);
+    // Tab is RB (next section), never the QAM toggle. Leave it leftmost,
+    // so a narrow footer keeps the three primary actions first.
+    if qam {
+        hints.push(("Tab", i18n::t!("Next")));
+    }
+    hints.extend([
+        ("Enter", i18n::t!("Select")),
+        ("Esc", i18n::t!("Back")),
+        ("F2", i18n::t!("Quick Access")),
+    ]);
+    hints
+}
+
 fn paint_ingame_footer_hint_strip(
     ui: &egui::Ui,
     screen: Rect,
     s: f32,
     keyboard_mode: bool,
+    qam: bool,
     overlay_status: Option<&str>,
-) {
+) -> f32 {
     let strip_h = (34.0 * s).clamp(28.0, 42.0);
     if screen.height() < strip_h * 4.0 || screen.width() < 240.0 {
-        return;
+        return 0.0;
     }
     let strip = Rect::from_min_max(
         egui::pos2(screen.left(), screen.bottom() - strip_h),
@@ -3374,19 +3392,13 @@ fn paint_ingame_footer_hint_strip(
         strip.top(),
         egui::Stroke::new(1.0, egui::Color32::from_rgb(0x3d, 0x44, 0x50)),
     );
-    let hints: [(&str, &str); 3] = if keyboard_mode {
-        [
-            ("Enter", i18n::t!("Select")),
-            ("Esc", i18n::t!("Back")),
-            ("Tab", i18n::t!("Quick Access")),
-        ]
-    } else {
-        [
-            ("A", i18n::t!("Select")),
-            ("B", i18n::t!("Back")),
-            ("STEAM", i18n::t!("Menu")),
-        ]
-    };
+    let pad = [
+        ("A", i18n::t!("Select")),
+        ("B", i18n::t!("Back")),
+        ("STEAM", i18n::t!("Menu")),
+    ];
+    let keyboard = keyboard_mode.then(|| ingame_keyboard_footer_hints(qam));
+    let hints = keyboard.as_deref().unwrap_or(&pad);
     let font = ui::widgets::font_medium((12.5 * s).clamp(11.0, 15.0));
     let badge_font = ui::widgets::font_bold((11.5 * s).clamp(10.0, 14.0));
     let mut x = strip.right() - 18.0 * s;
@@ -3450,6 +3462,108 @@ fn paint_ingame_footer_hint_strip(
             }
         }
     }
+    strip_h
+}
+
+fn ingame_notice_opacity(elapsed: u32, reduced: bool) -> f32 {
+    if reduced {
+        if elapsed < NOTICE_MS { 1.0 } else { 0.0 }
+    } else {
+        super::steam_skin_overlay::toast_opacity(elapsed, NOTICE_MS)
+    }
+}
+
+const INGAME_TOAST_PAD_Y: f32 = 12.0;
+const INGAME_TOAST_GAP: f32 = 10.0;
+
+type ToastGalley = std::sync::Arc<egui::Galley>;
+
+fn bounded_ingame_notice_text(
+    p: &egui::Painter, text: &str, font: egui::FontId, color: egui::Color32,
+    width: f32, rows: usize,
+) -> ToastGalley {
+    let mut chars = text.chars();
+    let mut preview: String = chars.by_ref().take(2048).collect();
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    let mut job = egui::text::LayoutJob::simple(preview, font, color, width);
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    p.layout_job(job)
+}
+
+struct IngameNoticeLayout {
+    title: [ToastGalley; 2],
+    body: Option<[ToastGalley; 3]>,
+}
+impl IngameNoticeLayout {
+    fn height(title: &ToastGalley, body: Option<&ToastGalley>) -> f32 {
+        (2.0 * INGAME_TOAST_PAD_Y + title.size().y + body.map_or(0.0, |g| 4.0 + g.size().y)).max(46.0)
+    }
+
+    fn minimum_height(&self) -> f32 {
+        Self::height(&self.title[0], None)
+    }
+
+    fn short_height(&self) -> Option<f32> {
+        let title = &self.title[0];
+        let body = self.body.as_ref().map(|g| &g[0]);
+        (!title.elided && !body.is_some_and(|g| g.elided)).then(|| Self::height(title, body))
+    }
+
+    fn fit(&self, height: f32) -> Option<(&ToastGalley, Option<&ToastGalley>, f32)> {
+        // Keep the source in the title. If possible retain a real body excerpt,
+        // favoring the full title; don't replace the source with the message.
+        if let Some(bodies) = &self.body {
+            for title in self.title.iter().rev() {
+                for body in bodies.iter().rev() {
+                    let h = Self::height(title, Some(body));
+                    if h <= height {
+                        return Some((title, Some(body), h));
+                    }
+                }
+            }
+        }
+        self.title.iter().rev().find_map(|title| {
+            let h = Self::height(title, None);
+            (h <= height).then_some((title, None, h))
+        })
+    }
+}
+
+fn ingame_notice_budget(
+    remaining: f32, current_minimum: f32, later: impl Iterator<Item = (f32, Option<f32>)>,
+) -> f32 {
+    let mut spare = (remaining - current_minimum).max(0.0);
+    let mut short_extras = 0.0;
+    for (minimum, short) in later {
+        let room = minimum + INGAME_TOAST_GAP;
+        if room <= spare {
+            spare -= room;
+            short_extras += (short.unwrap_or(minimum) - minimum).max(0.0);
+        }
+    }
+    // Never demote a fitting current title. Reserve minima first, then any
+    // room needed to keep the following one-line short notices intact.
+    remaining.min(current_minimum + (spare - short_extras).max(0.0))
+}
+
+fn ingame_notice_vertical_bounds(
+    screen: Rect, footer: f32, left: f32, width: f32, avoids: [Option<Rect>; 3],
+) -> (f32, f32) {
+    let (mut lo, mut hi) = (screen.top() + 20.0, screen.bottom() - footer.max(20.0));
+    for avoid in avoids.into_iter().flatten().filter(|r| {
+        r.is_finite() && r.is_positive() && left < r.right() && r.left() < left + width
+    }) {
+        if avoid.center().y <= screen.center().y {
+            lo = lo.max(avoid.bottom() + 8.0);
+        } else {
+            hi = hi.min(avoid.top() - 8.0);
+        }
+    }
+    (lo, hi)
 }
 
 #[cfg(test)]
@@ -3457,10 +3571,10 @@ fn paint_ingame_footer_hint_strip(
 fn paint_ingame_toasts(
     ui: &egui::Ui, screen: Rect, toasts: &[crate::app::Toast], t: &ui::Theme,
     hide_chat_previews: bool, footer: f32, corner: super::system::notif_rules::ToastCorner,
-    now: f64, occupied: Option<Rect>,
+    now: f64, occupied: Option<Rect>, reduced: bool,
 ) {
     let refs: Vec<_> = visible_notices(toasts, now, direct_scanout_toast_suppressed()).collect();
-    paint_ingame_toasts_refs(ui, screen, &refs, t, hide_chat_previews, footer, corner, occupied);
+    paint_ingame_toasts_refs(ui, screen, &refs, t, hide_chat_previews, footer, corner, occupied, reduced);
 }
 
 #[cfg(test)]
@@ -3468,10 +3582,10 @@ fn paint_ingame_toasts(
 fn paint_ingame_toasts_refs(
     ui: &egui::Ui, screen: Rect, toasts: &[(&crate::app::Toast,u32)], t: &ui::Theme,
     hide_chat_previews: bool, footer: f32, corner: super::system::notif_rules::ToastCorner,
-    occupied: Option<Rect>,
+    occupied: Option<Rect>, reduced: bool,
 ) {
     let steam = menu::is_steam_skin(ui.ctx());
-    let reduced = super::paint::is_reduced_motion_ctx(ui.ctx());
+    let reduced = reduced || super::paint::is_reduced_motion_ctx(ui.ctx());
     paint_ingame_toasts_scoped(ui, screen, toasts, t, hide_chat_previews, footer, corner, occupied, None, steam, reduced);
 }
 
@@ -3489,59 +3603,64 @@ fn paint_ingame_toasts_scoped(
     let left_x = if matches!(corner, ToastCorner::TopLeft | ToastCorner::BottomLeft) {
         screen.left() + 20.0
     } else { screen.right() - 20.0 - card_w };
-    let (mut lo, mut hi) = (screen.top() + 20.0, screen.bottom() - footer.max(20.0));
-    // An explicit native battery rect and the root's painted battery rect
-    // describe the same banner; prefer the rect painted in this pass.
+    // Use actual same-viewport/pass OSK and HUD geometry; the explicit
+    // native battery rect takes precedence over its ROOT counterpart.
     let critical = critical.or_else(|| super::system::power::critical_countdown_rect(ui.ctx()));
-    for blocker in [occupied, critical, super::osk::painted_keyboard_rect(ui.ctx())]
-        .into_iter()
-        .flatten()
-        .filter(|rect| rect.is_finite() && rect.is_positive() && left_x < rect.right() && rect.left() < left_x + card_w)
-    {
-        if blocker.center().y <= screen.center().y { lo = lo.max(blocker.bottom() + 8.0); }
-        else { hi = hi.min(blocker.top() - 8.0); }
+    let (lo, hi) = ingame_notice_vertical_bounds(screen, footer, left_x, card_w, [
+        occupied, critical, super::osk::painted_keyboard_rect(ui.ctx()),
+    ]);
+    if hi - lo < 46.0 {
+        return;
     }
     let clip = Rect::from_min_max(egui::pos2(screen.left(), lo), egui::pos2(screen.right(), hi)).intersect(ui.clip_rect());
     if !clip.is_positive() { return; }
     let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
     let pad_left = 22.0;
     let pad_right = 16.0;
-    let pad_y = 12.0;
+    let pad_y = INGAME_TOAST_PAD_Y;
     let inner_w = (card_w - pad_left - pad_right).max(80.0);
     let title_font = ui::widgets::font_semibold(15.0);
     let body_font = ui::widgets::font(13.5);
     let bg = egui::Color32::from_rgba_unmultiplied(t.raised.r(), t.raised.g(), t.raised.b(), 242);
-    let mut cursor_y = if matches!(corner, ToastCorner::TopRight | ToastCorner::TopLeft) { lo } else { hi };
-
-    for &(toast, elapsed) in toasts {
-        let Some((dx, alpha, _)) = native_notice_pose(ui.ctx(), elapsed, anchor, steam, reduced) else { continue };
-        let mut p = ui.painter().with_clip_rect(clip);
-        p.set_opacity(alpha);
+    let from_top = matches!(corner, ToastCorner::TopRight | ToastCorner::TopLeft);
+    let mut cursor_y = if from_top { lo } else { hi };
+    let painter = ui.painter();
+    // Redact before measurement so no private detail enters a galley/cache.
+    let layouts: Vec<_> = toasts.iter().map(|&(toast, _)| {
         let (title, body) = notice_copy(toast, hide_chat_previews);
-        let title_galley = p.layout(title, title_font.clone(), t.text, inner_w);
-        let body_galley = (!body.is_empty()).then(|| p.layout(body, body_font.clone(), t.text_dim, inner_w));
-        let body_h = body_galley.as_ref().map_or(0.0, |g| g.size().y + 4.0);
-        let card_h = (pad_y * 2.0 + title_galley.size().y + body_h).max(46.0);
-        let (top_y, bottom_y) = match corner {
-            ToastCorner::TopRight | ToastCorner::TopLeft => {
-                let top = cursor_y;
-                let bottom = top + card_h;
-                if bottom > hi {
-                    break;
-                }
-                cursor_y = bottom + 10.0;
-                (top, bottom)
-            }
-            ToastCorner::BottomRight | ToastCorner::BottomLeft => {
-                let bottom = cursor_y;
-                let top = bottom - card_h;
-                if top < lo {
-                    break;
-                }
-                cursor_y = top - 10.0;
-                (top, bottom)
-            }
+        IngameNoticeLayout {
+            title: std::array::from_fn(|n| bounded_ingame_notice_text(
+                painter, &title, title_font.clone(), t.text, inner_w, n + 1,
+            )),
+            body: (!body.is_empty()).then(|| std::array::from_fn(|n| bounded_ingame_notice_text(
+                painter, &body, body_font.clone(), t.text_dim, inner_w, n + 1,
+            ))),
+        }
+    }).collect();
+
+    for (i, (&(_, elapsed), layout)) in toasts.iter().zip(&layouts).enumerate() {
+        let Some((dx, alpha, delay)) = native_notice_pose(ui.ctx(), elapsed, anchor, steam, reduced) else { continue };
+        ui.ctx().request_repaint_after(delay);
+        let available = if from_top { hi - cursor_y } else { cursor_y - lo };
+        let budget = ingame_notice_budget(available, layout.minimum_height(),
+            layouts[i + 1..].iter().map(|l| (l.minimum_height(), l.short_height())));
+        let Some((title_galley, body_galley, card_h)) = layout.fit(budget) else {
+            // Skipping does not spend a slot of height or change expiry/order.
+            continue;
         };
+        let (top_y, bottom_y) = if from_top {
+            let bottom = cursor_y + card_h;
+            let top = cursor_y;
+            cursor_y = bottom + INGAME_TOAST_GAP;
+            (top, bottom)
+        } else {
+            let top = cursor_y - card_h;
+            let bottom = cursor_y;
+            cursor_y = top - INGAME_TOAST_GAP;
+            (top, bottom)
+        };
+        let mut p = painter.with_clip_rect(clip);
+        p.set_opacity(alpha);
         let right_x = left_x + card_w;
         let card_rect = Rect::from_min_max(
             egui::pos2(left_x, top_y),
@@ -3562,10 +3681,13 @@ fn paint_ingame_toasts_scoped(
         p.rect_filled(bar_rect, egui::CornerRadius::same(2), t.accent);
         let title_pos = egui::pos2(card_rect.left() + pad_left, card_rect.top() + pad_y);
         let title_h = title_galley.size().y;
-        p.galley(title_pos, title_galley, t.text);
+        let text_clip = Rect::from_min_max(title_pos,
+            egui::pos2(card_rect.right() - pad_right, card_rect.bottom() - pad_y));
+        let text_painter = p.with_clip_rect(text_clip);
+        text_painter.galley(title_pos, title_galley.clone(), t.text);
         if let Some(body_galley) = body_galley {
             let body_pos = egui::pos2(card_rect.left() + pad_left, title_pos.y + title_h + 4.0);
-            p.galley(body_pos, body_galley, t.text_dim);
+            text_painter.galley(body_pos, body_galley.clone(), t.text_dim);
         }
     }
 }
@@ -3587,7 +3709,7 @@ mod tests {
             crate::app::Toast::feedback_for_test("Three", "", 10.0),
         ];
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            paint_ingame_toasts(ui, screen, &toasts, &t, false, 95.0, ToastCorner::TopLeft, 7.0, None);
+            paint_ingame_toasts(ui, screen, &toasts, &t, false, 95.0, ToastCorner::TopLeft, 7.0, None, false);
         });
         output.textures_delta.clear();
         let fill = egui::Color32::from_rgba_unmultiplied(t.raised.r(), t.raised.g(), t.raised.b(), 242);
@@ -3619,7 +3741,7 @@ mod tests {
             let y = if matches!(corner, TopLeft | TopRight) { screen.top() + 14.0 } else { screen.bottom() - 58.0 };
             let hud = Rect::from_min_size(egui::pos2(screen.left() + 16.0, y), egui::vec2(260.0, 44.0));
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                paint_ingame_toasts_refs(ui, screen, &[(&toast, 500), (&toast, 500)], &theme, true, 0.0, corner, Some(hud));
+                paint_ingame_toasts_refs(ui, screen, &[(&toast, 500), (&toast, 500)], &theme, true, 0.0, corner, Some(hud), false);
             });
             out.textures_delta.clear();
             let bg = egui::Color32::from_rgba_unmultiplied(theme.raised.r(), theme.raised.g(), theme.raised.b(), 242);
@@ -3630,6 +3752,146 @@ mod tests {
             assert!(cards.iter().all(|r| screen.contains_rect(*r) && !r.intersects(hud)));
             assert!(cards.windows(2).all(|r| !r[0].intersects(r[1])));
         }
+    }
+
+    #[test]
+    fn w17_tall_ingame_notice_keeps_short_followers_at_both_anchors() {
+        use super::super::system::notif_rules::ToastCorner::*;
+        use crate::app::Toast;
+        let theme = ui::Theme::default();
+        let screen = Rect::from_min_size(egui::pos2(30.0, 40.0), egui::vec2(460.0, 365.0));
+        let hud = Rect::from_min_size(egui::pos2(48.0, 58.0), egui::vec2(425.0, 29.0));
+        let dock = Rect::from_min_max(egui::pos2(30.0, 345.0), screen.max);
+        let fill = egui::Color32::from_rgba_unmultiplied(theme.raised.r(), theme.raised.g(), theme.raised.b(), 242);
+        let tall = Toast::feedback_for_test(
+            format!("Source: {}", "verylongunbrokenword".repeat(200)),
+            "\n".repeat(80) + "正文正文正文".repeat(100).as_str(), 10.0,
+        );
+        let follow_a = Toast::feedback_for_test("Short A", "First", 10.0);
+        let follow_b = Toast::feedback_for_test("Short B", "Second", 10.0);
+        for (corner, left) in [(TopLeft, true), (BottomRight, false)] {
+            for scale in [1.0, 1.5] {
+                let ctx = Context::default();
+                ui::install_fonts(&ctx);
+                let mut countdown = None;
+                let mut out = None;
+                for _ in 0..2 {
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+                    out = Some(ctx.run_ui(raw, |ui| {
+                        egui::Area::new(egui::Id::unique("critical-battery-sleep-banner"))
+                            .order(egui::Order::Foreground).fade_in(false)
+                            .fixed_pos(egui::pos2(60.0, 92.0))
+                            .show(ui.ctx(), |ui| { ui.allocate_space(egui::vec2(360.0, 36.0)); });
+                        countdown = super::super::system::power::critical_countdown_rect(ui.ctx());
+                        ui.painter().rect_filled(dock, 0.0, egui::Color32::GRAY);
+                        crate::shell::reserve_keyboard_rect(ui.ctx(), dock);
+                        paint_ingame_toasts_refs(ui, screen, &[(&tall, 42), (&follow_a, 55), (&follow_b, 99)],
+                            &theme, false, 56.0, corner, Some(hud), true);
+                    }));
+                }
+                let out = out.unwrap();
+                let countdown = countdown.expect("synthetic countdown already painted");
+                assert_eq!(out.pixels_per_point, scale);
+                let cards: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
+                    _ => None,
+                }).collect();
+                assert_eq!(cards.len(), 3, "tall head must not starve two eligible short cards");
+                for r in &cards {
+                    assert!(screen.contains_rect(*r));
+                    assert!(r.bottom() <= screen.bottom() - 56.0);
+                    assert!(!r.intersects(countdown) && !r.intersects(dock) && !r.intersects(hud));
+                    assert!((r.left() - if left { screen.left() + 20.0 } else { screen.right() - 360.0 }).abs() < 0.1);
+                }
+                assert!(cards.windows(2).all(|pair| !pair[0].intersects(pair[1])));
+                assert_eq!(cards[0].center().y < cards[2].center().y, left);
+                let titles = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.job.text.starts_with("Source:")
+                        || t.galley.job.text.starts_with("Short ") => Some(t),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                assert_eq!(titles.len(), 3);
+                assert!(titles[0].galley.elided && titles[0].galley.rows.len() <= 2);
+                assert_eq!(titles[0].galley.job.wrap.overflow_character, Some('…'));
+                assert_eq!(titles[1].galley.job.text, "Short A");
+                assert_eq!(titles[2].galley.job.text, "Short B");
+                assert!(!titles[1].galley.elided && !titles[2].galley.elided);
+            }
+        }
+    }
+
+    #[test]
+    fn w17_ingame_notice_bounds_reject_no_room_instead_of_painting_over_footer() {
+        use super::super::system::notif_rules::ToastCorner;
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(300.0, 150.0));
+        let covers = Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(280.0, 122.0));
+        let toast = crate::app::Toast::feedback_for_test("Nothing should appear", "", 10.0);
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_ingame_toasts_refs(ui, screen, &[(&toast, 600)], &ui::Theme::default(),
+                false, 70.0, ToastCorner::BottomLeft, Some(covers), false);
+        });
+        assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.job.text == "Nothing should appear")));
+        let (lo, hi) = ingame_notice_vertical_bounds(screen, 70.0, 20.0, 260.0, [Some(covers), None, None]);
+        assert!(hi - lo < 46.0);
+    }
+
+    #[test]
+    fn w17_private_ingame_notice_is_redacted_before_shaping_and_keeps_deadline() {
+        use super::super::system::notif_rules::ToastCorner;
+        use crate::app::Toast;
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(460.0, 340.0));
+        let now = 7.0;
+        let entries = [
+            Toast::chat_for_test("Sealedsender123", "Sealedmessage456".repeat(50), 10.0),
+            Toast::feedback_for_test("New message", "Legacysealed789".repeat(50), 10.0),
+        ];
+        let refs = visible_notices(&entries, now, false).collect::<Vec<_>>();
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_ingame_toasts_refs(ui, screen, &refs, &ui::Theme::default(),
+                true, 50.0, ToastCorner::TopLeft, None, true);
+        });
+        let copy = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(copy, ["New message", i18n::tr_dyn("New chat messages").as_str()]);
+        assert!(copy.iter().all(|text| !text.to_lowercase().contains("sealed")));
+        assert_eq!((entries[0].until, entries[1].until), (10.0, 10.0));
+        assert_eq!(visible_notices(&entries, 10.0, false).count(), 0);
+        assert_eq!(ingame_notice_opacity(0, true), 1.0);
+        assert_eq!(ingame_notice_opacity(NOTICE_MS, true), 0.0);
+        assert!(ingame_notice_opacity(0, false) < 1.0);
+    }
+
+    #[test]
+    fn w17_footer_hints_follow_real_tab_and_f2_keyboard_edges() {
+        let qam_hints = ingame_keyboard_footer_hints(true);
+        assert!(qam_hints.contains(&("Tab", i18n::t!("Next"))));
+        assert!(qam_hints.contains(&("F2", i18n::t!("Quick Access"))));
+        assert!(!ingame_keyboard_footer_hints(false).iter().any(|&(key, _)| key == "Tab"));
+        for (key, expected) in [(egui::Key::Tab, Press::Rb), (egui::Key::F2, Press::QuickAccess)] {
+            let raw = egui::RawInput { events: vec![egui::Event::Key {
+                key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+            }], ..Default::default() };
+            let _ = Context::default().run_ui(raw, |ui| {
+                assert_eq!(input::keyboard(ui.ctx(), false), [expected]);
+            });
+        }
+    }
+
+    #[test]
+    fn w17_notice_budget_reserves_short_text_but_never_invents_room() {
+        assert_eq!(ingame_notice_budget(188.0, 46.0, [(46.0, Some(59.0)); 2].into_iter()), 50.0);
+        // A candidate that physically exceeds this budget must be skipped;
+        // the following minimum can still be placed against the unchanged cursor.
+        assert_eq!(ingame_notice_budget(70.0, 75.0, [(46.0, Some(59.0))].into_iter()), 70.0);
+        assert_eq!(ingame_notice_budget(70.0, 46.0, [].into_iter()), 70.0);
     }
 
     #[test]

@@ -2005,7 +2005,7 @@ impl Panel {
         if show_advanced {
             let scope = self.store.active_scope(active_app);
             if steam_skin {
-                qa_caption(rows, t!("Performance settings"));
+                performance_settings_title(rows);
                 rows.note(match scope {
                     ProfileScope::Global => t!("Using the default profile"),
                     ProfileScope::PerGame(_) => t!("Using the per-game profile"),
@@ -3267,17 +3267,99 @@ fn armada_power_choice(rows: &mut DrawerRows<'_>, step: Step, value: &str) -> (i
     }
 }
 
+// egui's nearby-widget click radius may select a button outside its face.
+// This mode switch requires the real primary-button origin and release in
+// the clipped face, still owned by the same mode/geometry. Keep controller
+// activation independent, and never replay the same input in a second pass.
+#[derive(Clone, Copy, PartialEq)]
+struct ViewModePointerBinding {
+    face: egui::Rect,
+    visible: egui::Rect,
+    mode: egui::Id,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ViewModeActivation {
+    frame: Option<u64>,
+    pointer: Option<ViewModePointerBinding>,
+}
+
+impl ViewModeActivation {
+    fn observe(&mut self, frame: u64, binding: Option<ViewModePointerBinding>,
+        events: &[egui::Event], primary_down: bool, clicked: bool, non_pointer: bool) -> bool {
+        if self.frame.is_none_or(|old| frame < old || frame > old.saturating_add(1))
+            || self.pointer != binding {
+            self.pointer = None;
+        }
+        if self.frame == Some(frame) { return false; }
+        self.frame = Some(frame);
+        let mut accepted = non_pointer;
+        for event in events {
+            match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                    if *pressed {
+                        self.pointer = binding.filter(|b| b.visible.contains(*pos));
+                    } else {
+                        accepted |= clicked && binding.is_some_and(|b|
+                            self.pointer == Some(b) && b.visible.contains(*pos));
+                        self.pointer = None;
+                    }
+                }
+                egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
+                    self.pointer = None;
+                }
+                _ => {}
+            }
+        }
+        if !primary_down || accepted { self.pointer = None; }
+        accepted
+    }
+}
+
 // Native Steam mode switch is a centered full-width button rather than
 // the icon/value action row used for unrelated QAM controls.
 fn view_mode_button(rows: &mut DrawerRows<'_>, label: &str) -> bool {
+    use super::super::steam_ui::qam::performance;
     let id = qa_id("perf-advanced-view");
-    let rect = rows.next_rect(48.0);
-    rows.y = rect.bottom();
-    let clip = if rows.active && rows.ui.is_enabled() { rows.clip } else { egui::Rect::NOTHING };
-    let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
-    super::super::steam_ui::qam::performance::draw_view_mode_button(
-        rows.ui, rect, rows.clip, rows.s, hit.focused, label);
-    rows.active && rows.ui.is_enabled() && hit.activated
+    let row = rows.next_rect(performance::VIEW_MODE_ROW_HEIGHT);
+    rows.y = row.bottom();
+    let ctx = rows.ui.ctx();
+    let key = egui::Id::unique(("perf-view-mode-activation", ctx.viewport_id(), rows.ui.layer_id(), rows.ui.id(), id));
+    let frame = ctx.cumulative_frame_nr();
+    let Some(face) = performance::view_mode_button_face(row, rows.s) else {
+        ctx.data_mut(|d| d.insert_temp(key, ViewModeActivation { frame: Some(frame), pointer: None }));
+        return false;
+    };
+    let visible_clip = rows.clip.intersect(rows.ui.clip_rect());
+    let active = rows.active && rows.ui.is_enabled();
+    let hit_clip = if active { visible_clip } else { egui::Rect::NOTHING };
+    let controller = rows.focus.controller_press_on(id);
+    let hit = rows.focus.item(rows.ui, id, face, hit_clip, rows.place);
+    performance::draw_view_mode_button(rows.ui, face, visible_clip, rows.s, hit.focused, label);
+    let pointer_click = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let non_pointer = active && hit.activated && (controller || !pointer_click);
+    let visible = face.intersect(hit_clip);
+    // Raw pointer event positions use global coordinates. The actual
+    // interacted face is local to this drawer's layer.
+    let transform = ctx.layer_transform_to_global(rows.ui.layer_id()).unwrap_or_default();
+    let face = transform * face;
+    let visible = transform * visible;
+    let binding = (active && rows.ui.is_visible() && hit.response.is_some()
+        && super::super::handoff::focused(ctx) && face.is_finite()
+        && visible.is_finite() && visible.is_positive())
+        .then_some(ViewModePointerBinding { face, visible, mode: egui::Id::unique(label) });
+    let mut gesture = ctx.data(|d| d.get_temp::<ViewModeActivation>(key)).unwrap_or_default();
+    let accepted = rows.ui.input(|i| gesture.observe(frame, binding, &i.events,
+        i.pointer.primary_down(), pointer_click, non_pointer));
+    ctx.data_mut(|d| d.insert_temp(key, gesture));
+    accepted
+}
+
+/// Preserve the production heading's layout and following scope/help notes.
+fn performance_settings_title(rows: &mut DrawerRows<'_>) {
+    let rect = rows.next_rect(26.0);
+    super::super::steam_ui::qam::performance::draw_performance_settings_title(
+        rows.ui, rect, rows.clip, rows.s, t!("Performance settings"));
 }
 
 fn profile_heading(rows: &mut DrawerRows<'_>, scope: ProfileScope, no_game: bool, state: &client::State) {
@@ -3286,6 +3368,114 @@ fn profile_heading(rows: &mut DrawerRows<'_>, scope: ProfileScope, no_game: bool
     if no_game {
         rows.note(t!("Launch a game to enable a per-game profile. Changes here apply to the global profile."));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w17_view_mode_real_focus_uses_face_and_consumes_one_activation() {
+    use super::super::{focus::Place, steam_ui::qam::performance};
+    for s in [0.85_f32, 1.0, 1.5] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(800., 600.));
+        let theme = ui::Theme::daylight();
+        let mut focus = super::super::focus::Focus::default();
+        let id = qa_id("perf-advanced-view");
+        focus.current = Some(id);
+        let row = egui::Rect::from_min_size(pos2(210., 160.), vec2(160., 48. * s));
+        let face = performance::view_mode_button_face(row, s).unwrap();
+        let mut basic = false;
+        let mut now = 0.0;
+        let mut frame = |press, clip, events| {
+            now += 0.05;
+            let mut activations = 0;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused: true, events, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, press);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip,
+                    span: egui::Rangef::new(row.left(), row.right()), y: row.top(),
+                    s, active: true, place: Place::Page, open_style: true,
+                };
+                activations += usize::from(view_mode_button(&mut rows, if basic { "Advanced View" } else { "Basic View" }));
+                assert!((rows.y - row.bottom()).abs() < 0.001); // allocation stays 48
+                let (registered, place) = rows.focus.focused().unwrap();
+                assert!((registered.top() - face.top()).abs() < 0.001);
+                assert!((registered.bottom() - face.bottom()).abs() < 0.001);
+                assert_eq!(place, Place::Page);
+                performance_settings_title(&mut rows);
+                assert_eq!(rows.focus.current, Some(id));
+                assert_eq!(rows.focus.focused(), Some((registered, place)));
+            });
+            out.textures_delta.clear();
+            assert!(activations <= 1, "a frame may toggle once, even if egui repaints it");
+            if activations == 1 { basic = !basic; }
+            activations == 1
+        };
+        assert!(!frame(false, screen, vec![]));
+        assert!(frame(true, screen, vec![]));
+        assert!(!frame(false, screen, vec![]));
+
+        let click = |p, pressed| vec![egui::Event::PointerMoved(p),
+            egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary,
+                pressed, modifiers: egui::Modifiers::NONE }];
+        let upper = pos2(face.center().x, row.top() + s);
+        let lower = pos2(face.center().x, row.bottom() - s);
+        for p in [upper, lower] {
+            assert!(!frame(false, screen, click(p, true)));
+            assert!(!frame(false, screen, click(p, false)));
+        }
+        // Crossing the edge within egui's fuzzy click distance cannot turn
+        // an outside origin or outside release into a real button click.
+        let near_inside = pos2(face.center().x, face.top() + 0.5 * s);
+        assert!(!frame(false, screen, click(upper, true)));
+        assert!(!frame(false, screen, click(near_inside, false)));
+        assert!(!frame(false, screen, click(near_inside, true)));
+        assert!(!frame(false, screen, click(upper, false)));
+        let clip = egui::Rect::from_min_max(screen.min, pos2(screen.right(), face.center().y));
+        // A clipped/redrawn owner retires an already-held pointer.
+        assert!(!frame(false, screen, click(near_inside, true)));
+        assert!(!frame(false, clip, click(near_inside, false)));
+        assert!(!frame(false, clip, vec![]));
+        let hidden = pos2(face.center().x, face.bottom() - s);
+        assert!(!frame(false, clip, click(hidden, true)));
+        assert!(!frame(false, clip, click(hidden, false)));
+        let visible = pos2(face.center().x, face.top() + 4. * s);
+        assert!(!frame(false, clip, click(visible, true)));
+        assert!(frame(false, clip, click(visible, false)));
+        assert!(!frame(false, clip, vec![]));
+        assert!(!basic); // exactly one A + one visible click, no blank/clipped clicks
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w17_view_mode_pointer_witness_is_single_use_and_mode_scoped() {
+    let face = egui::Rect::from_min_max(pos2(10., 10.), pos2(60., 50.));
+    let binding = ViewModePointerBinding {
+        face, visible: face, mode: egui::Id::unique("basic"),
+    };
+    let other = ViewModePointerBinding { mode: egui::Id::unique("advanced"), ..binding };
+    let primary = |pressed| egui::Event::PointerButton {
+        pos: binding.visible.center(), button: egui::PointerButton::Primary, pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut g = ViewModeActivation::default();
+    assert!(!g.observe(1, Some(binding), &[primary(true)], true, false, false));
+    assert!(!g.observe(2, Some(other), &[primary(false)], false, true, false));
+    assert!(!g.observe(3, Some(other), &[primary(true)], true, false, false));
+    assert!(g.observe(4, Some(other), &[primary(false)], false, true, true));
+    assert!(!g.observe(4, Some(other), &[primary(false)], false, true, true));
+    assert!(!g.observe(5, Some(other), &[primary(true)], true, false, false));
+    assert!(!g.observe(7, Some(other), &[primary(false)], false, true, false));
+    assert!(!g.observe(8, Some(other), &[primary(true)], true, false, false));
+    assert!(!g.observe(9, None, &[], true, false, false));
+    assert!(!g.observe(10, Some(other), &[primary(false)], false, true, false));
+    assert!(!g.observe(11, Some(other), &[primary(true)], true, false, false));
+    let moved = ViewModePointerBinding { face: other.face.translate(vec2(0., 1.)), ..other };
+    assert!(!g.observe(12, Some(moved), &[primary(false)], false, true, false));
 }
 
 #[cfg(test)]

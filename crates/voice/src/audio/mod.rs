@@ -60,10 +60,32 @@ pub type OnFrame = Box<dyn FnMut(&[f32]) + Send>;
 /// Fills the next 20 ms for the speakers. Must return promptly.
 pub type Pull = Box<dyn FnMut(&mut [f32]) + Send>;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(crate) fn output_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) {
+        Err("speaker selection superseded".into())
+    } else {
+        Ok(())
+    }
+}
+
 /// A running playback/capture stream; dropping it stops it.
 pub trait Stream: Send {
     /// A confirmed live service route, if the backend can prove one.
     fn route(&self) -> Option<DeviceRoute> { None }
+    /// Recheck the live output identity after the silent candidate is ready.
+    /// System uses a fresh PipeWire graph, not a writable pipe or cached name.
+    fn confirm_output_route(&self, cancelled: &AtomicBool) -> Result<DeviceRoute, String> {
+        output_cancelled(cancelled)?;
+        if let Some(error) = self.failure() {
+            return Err(error);
+        }
+        self.route().ok_or_else(|| "speaker route was not confirmed by the audio service".into())
+    }
+    /// Nonblocking invalidation of an old playback callback before publication
+    /// of its replacement. Drop still owns the actual teardown/reap.
+    fn retire_output(&self) {}
     /// Report a terminal backend failure. No capture is automatically reopened.
     /// Consumers should drop the stream and reacquire current consent before
     /// opening a fresh microphone after a routing change or session revocation.
@@ -73,7 +95,7 @@ pub trait Stream: Send {
 }
 
 /// Where audio comes from and goes to (tests use a stand-in).
-pub trait Backend: Send {
+pub trait Backend: Send + Sync {
     /// A device selection receipt opens no capture stream.
     fn resolve_input(&self, _device: Option<&str>) -> Result<Option<DeviceRoute>, String> { Ok(None) }
     /// Reopen only the service route previously validated for this consent.
@@ -84,6 +106,11 @@ pub trait Backend: Send {
     /// Only call from an engine with current explicit capture permission.
     fn open_input(&self, device: Option<&str>, on_frame: OnFrame) -> Result<Box<dyn Stream>, String>;
     fn open_output(&self, device: Option<&str>, pull: Pull) -> Result<Box<dyn Stream>, String>;
+    /// Open receive-only audio away from the transport/capture worker.
+    fn open_output_candidate(&self, device: Option<&str>, pull: Pull, cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
+        output_cancelled(cancelled)?;
+        self.open_output(device, pull)
+    }
 }
 
 /// The real devices. Holds neither preferences nor microphone consent.
@@ -110,5 +137,12 @@ impl Backend for System {
 
     fn open_output(&self, device: Option<&str>, pull: Pull) -> Result<Box<dyn Stream>, String> {
         platform::open_output(device, pull)
+    }
+
+    fn open_output_candidate(&self, device: Option<&str>, pull: Pull, cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
+        #[cfg(target_os = "linux")]
+        { platform::open_output_candidate(device, pull, cancelled) }
+        #[cfg(not(target_os = "linux"))]
+        { output_cancelled(cancelled)?; platform::open_output(device, pull) }
     }
 }
