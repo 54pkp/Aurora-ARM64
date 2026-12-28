@@ -223,6 +223,36 @@ impl LivePresentation {
     }
 }
 
+/// One completed native DRM flip on one output, not proof that a particular
+/// surface/swapchain requested it or that changing an Aurora preference worked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DrmOutputFlip {
+    pub output_node: u64,
+    pub activation: u64,
+    pub commit_seq: u32,
+    pub present_ns: u64,
+    pub asynchronous: bool,
+}
+
+impl DrmOutputFlip {
+    fn join(output_node: u64, scene: LivePresentation, seq: u32, at: u64, asynchronous: bool) -> Option<Self> {
+        // Zero is a valid wrapped commit serial; zero time or an uncompleted
+        // scene is not. Direct scanout by itself says nothing about tearing.
+        if output_node == 0 || scene.activation == 0 || scene.direct.is_none() || at == 0 ||
+            scene.commit_seq != seq || scene.present_ns != at { return None; }
+        Some(Self { output_node, activation: scene.activation, commit_seq: seq, present_ns: at, asynchronous })
+    }
+}
+
+fn drm_output_flip(outputs: &Value, observed: &DisplayObservation) -> Option<DrmOutputFlip> {
+    let out = outputs.as_array()?.iter().find(|o| o["name"].as_str() == Some(observed.target.mode.connector.as_str()))?;
+    let raw = out.get("aurora_drm_output_flip")?;
+    if raw.get("version")?.as_u64()? != 1 { return None; }
+    DrmOutputFlip::join(observed.target.node_id?, observed.live?,
+        u32::try_from(raw.get("commit_seq")?.as_u64()?).ok()?, raw.get("present_ns")?.as_u64()?,
+        raw.get("async")?.as_bool()?)
+}
+
 const DISPLAY_PRESENT_TTL: Duration = Duration::from_secs(1);
 
 fn monotonic_ns() -> Option<u64> {
@@ -245,6 +275,7 @@ struct DisplayObservation {
     target: DisplayTarget,
     hdr: Option<bool>,
     direct_scanout: Option<bool>,
+    output_flip: Option<DrmOutputFlip>,
     live: Option<LivePresentation>,
 }
 
@@ -262,6 +293,7 @@ fn display_observation(data: &Value) -> Option<DisplayObservation> {
         target: DisplayTarget { mode, node_id: out.get("id").and_then(Value::as_u64) },
         hdr: out.get("hdr").and_then(Value::as_bool),
         direct_scanout: None,
+        output_flip: None,
         live,
     })
 }
@@ -283,7 +315,8 @@ fn timed_display_observation(before: &Value, after: &Value, before_ns: u64, afte
     floor_ns: u64, received: std::time::Instant) -> Option<(DisplayObservation, Option<std::time::Instant>)> {
     if after_ns < before_ns { return None; }
     let mut joined = joined_display_observation(before, after)?;
-    if display_observation(before)?.live.is_some_and(|live| live.present_ns > before_ns)
+    let prior = display_observation(before)?;
+    if prior.live.is_some_and(|live| live.present_ns > before_ns)
         || joined.live.is_some_and(|live| live.present_ns > after_ns) { return None; }
     let expires = joined.live.and_then(|live| {
         let direct = live.direct?;
@@ -292,6 +325,13 @@ fn timed_display_observation(before: &Value, after: &Value, before_ns: u64, afte
         joined.direct_scanout = Some(direct);
         Some(expires)
     });
+    if expires.is_some() {
+        joined.output_flip = drm_output_flip(after, &joined).filter(|flip| {
+            // One completed serial cannot have two flip modes. Legacy, absent
+            // or contradictory secondary evidence must not erase HDR/direct.
+            prior.live != joined.live || drm_output_flip(before, &prior) == Some(*flip)
+        });
+    }
     Some((joined, expires))
 }
 
@@ -399,6 +439,8 @@ pub(crate) struct LiveDisplayFeedback {
     pub managed: bool,
     pub hdr: Option<bool>,
     pub direct_scanout: Option<bool>,
+    /// Read-only output evidence. Never use this as an application lease.
+    pub output_flip: Option<DrmOutputFlip>,
 }
 
 #[derive(Default)]
@@ -533,7 +575,7 @@ impl FeedbackCache {
     }
 
     fn snapshot(&self, scope: &DisplayScope, now: std::time::Instant) -> LiveDisplayFeedback {
-        let unknown = LiveDisplayFeedback { managed: true, hdr: None, direct_scanout: None };
+        let unknown = LiveDisplayFeedback { managed: true, ..Default::default() };
         let Some(accepted) = &self.accepted else { return unknown; };
         if self.scope.as_ref() != Some(scope) || &accepted.scope != scope
             || accepted.request != self.seq || accepted.observed_generation != self.observed_generation
@@ -542,7 +584,9 @@ impl FeedbackCache {
         { return unknown; }
         let direct_scanout = accepted.receipt.direct_expires.filter(|expires| now < *expires)
             .and(accepted.receipt.observation.direct_scanout);
-        LiveDisplayFeedback { managed: true, hdr: accepted.receipt.observation.hdr, direct_scanout }
+        let output_flip = accepted.receipt.direct_expires.filter(|expires| now < *expires)
+            .and(accepted.receipt.observation.output_flip);
+        LiveDisplayFeedback { managed: true, hdr: accepted.receipt.observation.hdr, direct_scanout, output_flip }
     }
 }
 
@@ -555,7 +599,7 @@ static DISPLAY_FEEDBACK: std::sync::LazyLock<std::sync::Mutex<FeedbackCache>> =
 pub(crate) fn live_display_feedback(wake: u64) -> LiveDisplayFeedback {
     let Some(scope) = display_scope(wake) else { return LiveDisplayFeedback::default(); };
     DISPLAY_FEEDBACK.try_lock().ok().map_or(LiveDisplayFeedback {
-        managed: true, hdr: None, direct_scanout: None,
+        managed: true, ..Default::default()
     }, |cache| cache.snapshot(&scope, std::time::Instant::now()))
 }
 
@@ -1002,6 +1046,49 @@ mod tests {
             "version":1,"activation":activation,"commit_seq":seq,"present_ns":at,"direct":direct
         });
         output
+    }
+
+    #[test]
+    fn w35_drm_flip_is_exact_output_evidence_not_game_policy() {
+        let now = std::time::Instant::now();
+        let scene = |seq, at| live_fixture(9, seq, at, Some(false));
+        let mut a = scene(7, 3_000_000_000);
+        a[0]["allow_tearing"] = json!(true);
+        let sample = |seq: u32, at: u64, asynchronous: bool|
+            json!({"version":1,"commit_seq":seq,"present_ns":at,"async":asynchronous});
+        let timed = |a: &Value, b: &Value, floor| timed_display_observation(
+            a, b, 3_001_000_000, 3_020_000_000, floor, now).unwrap().0;
+        assert!(timed(&a, &a, 0).output_flip.is_none());
+        let mut b = scene(8, 3_010_000_000);
+        b[0]["aurora_drm_output_flip"] = sample(8, 3_010_000_000, true);
+        let flip = timed(&a, &b, 0).output_flip.unwrap();
+        assert_eq!((flip.output_node, flip.activation, flip.commit_seq, flip.present_ns, flip.asynchronous),
+            (17, 9, 8, 3_010_000_000, true));
+        assert!(timed(&a, &b, 3_011_000_000).output_flip.is_none(), "event/wake floor");
+        for wrong in [sample(7, 3_010_000_000, true), sample(8, 3_000_000_000, true),
+            json!({"version":1,"commit_seq":8,"present_ns":3_010_000_000u64}),
+            json!({"version":2,"commit_seq":8,"present_ns":3_010_000_000u64,"async":true})] {
+            let mut other = b.clone();
+            other[0]["aurora_drm_output_flip"] = wrong;
+            let seen = timed(&a, &other, 0);
+            assert!(seen.output_flip.is_none());
+            assert_eq!(seen.direct_scanout, Some(false), "orthogonal evidence is preserved");
+        }
+        let mut contradictory = a.clone();
+        a[0]["aurora_drm_output_flip"] = sample(7, 3_000_000_000, false);
+        contradictory[0]["aurora_drm_output_flip"] = sample(7, 3_000_000_000, true);
+        assert!(timed(&a, &contradictory, 0).output_flip.is_none());
+        b[0]["aurora_drm_output_flip"] = sample(8, 3_010_000_000, false);
+        assert!(!timed(&contradictory, &b, 0).output_flip.unwrap().asynchronous,
+            "a later synchronized output flip is not proof of an application's restore");
+        for (key, val) in [("name", json!("DP-2")), ("id", json!(23))] {
+            let mut moved = b.clone();
+            moved[0][key] = val;
+            assert!(timed_display_observation(&a, &moved, 3_001_000_000, 3_020_000_000, 0, now).is_none());
+        }
+        let mut new_activation = b.clone();
+        new_activation[0]["aurora_live_output"]["activation"] = json!(10);
+        assert!(timed_display_observation(&a, &new_activation, 3_001_000_000, 3_020_000_000, 0, now).is_none());
     }
 
     #[test]

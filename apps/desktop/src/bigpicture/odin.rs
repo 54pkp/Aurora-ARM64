@@ -373,11 +373,12 @@ pub(super) struct GameMenu {
     drawer: Option<Drawer>,
     toast_layer: Option<ToastOverlay>,
     notice_clock: Option<NoticeClock>,
-    managed_hud_context: Option<(u64, crate::odin_sway::game_input::ForegroundProof)>,
+    managed_hud_context: Option<(ManagedSteamHudOutput, crate::odin_sway::game_input::ForegroundProof)>,
     managed_hud_owner: Option<(u64, u64, u32, u64)>,
     managed_shortcut_context: Option<(ManagedShortcutHudKey, ShortcutRunLease, Instant)>,
     shortcut_hud_profile: ShortcutHudProfileRead,
     managed_probe_failed: bool,
+    managed_hook_bound: bool,
     gyro_observer: bool,
     game_scaling: game_scaling::Controller,
     native_scaling_context: Option<(u64, u64, u32, u64)>,
@@ -518,14 +519,97 @@ fn w29_native_scaling_one_shot_requires_current_ready_and_explicit_retry() {
     assert_eq!(native_scaling_delta(Some(ScalingMode::Fill), Some(ScalingMode::Fit), false), Some(ScalingMode::Fit));
 }
 
+// Keep the two genuine generation domains separate even if their integer
+// values coincide. An authenticated private game-output observation is not a
+// passive layer's presentation receipt, and vice versa.
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+enum ManagedSteamHudOutput {
+    Native(u64),
+    Hook {
+        connection: u64,
+        output: u32,
+        resource: u32,
+        peer: u32,
+        birth: u64,
+    },
+}
+
+impl ManagedSteamHudOutput {
+    fn from_hook(proof: game_scaling::NativeForegroundProof) -> Self {
+        Self::Hook {
+            connection: proof.connection_generation,
+            output: proof.output_generation,
+            resource: proof.resource_generation,
+            peer: proof.peer_pid,
+            birth: proof.peer_start_ticks,
+        }
+    }
+
+    fn path(self) -> crate::overlay::ManagedGameHudPath {
+        match self {
+            Self::Native(_) => crate::overlay::ManagedGameHudPath::NativeLayer,
+            Self::Hook { .. } => crate::overlay::ManagedGameHudPath::Hook,
+        }
+    }
+
+    fn generation(self) -> u64 {
+        match self {
+            Self::Native(output) => output,
+            Self::Hook { output, .. } => u64::from(output),
+        }
+    }
+}
+
+fn clear_steam_hud_binding(overlay: &mut crate::overlay::Overlay, main: &Context) {
+    overlay.set_managed_game_hud_path(main, None);
+    overlay.sync_managed_game_hud(main, None, None, false);
+}
+
+fn hook_hud_output(
+    bound: bool,
+    retiring_native: bool,
+    proof: Option<ManagedSteamHudOutput>,
+) -> Option<ManagedSteamHudOutput> {
+    // The retiring passive surface may still have a buffer on screen.
+    // Do not expose the hook HUD until that host reports Hidden/Closed.
+    proof.filter(|proof| bound && !retiring_native && matches!(proof,
+        ManagedSteamHudOutput::Hook { connection, output, resource, peer, birth }
+            if *connection != 0 && *output != 0 && *resource != 0 && *peer > 1 && *birth != 0))
+}
+
 impl GameMenu {
-    /// Actual selected single-output observation of our passive worker, not
-    /// an egui frame/scale or a guessed active connector name. None before
-    /// the compositor reports this mapped output, including the initial
-    /// no-toast/no-layer case; root must not synthesize a key in that case.
+    fn live_hook_hud_output(&self, (owner, login, app, launch): (u64, u64, u32, u64))
+        -> Option<ManagedSteamHudOutput>
+    {
+        let scope = game_scaling::Scope::new(owner, login, app, launch)?;
+        // Read the existing authenticated native foreground observer only.
+        // Do not create a surface, issue a scaling request, or use a cached
+        // Apply result; the sealed proof includes current output and peer.
+        self.game_scaling.native_foreground(scope).map(ManagedSteamHudOutput::from_hook)
+    }
+
+    /// Returns true when the source/generation changed, including transitions
+    /// between equal numeric keys. Fence the old overlay before publishing.
+    fn replace_managed_hud_context(
+        &mut self,
+        next: Option<(ManagedSteamHudOutput, crate::odin_sway::game_input::ForegroundProof)>,
+    ) -> bool {
+        let changed = self.managed_hud_context.as_ref().map(|(output, _)| *output)
+            != next.as_ref().map(|(output, _)| *output);
+        self.managed_hud_context = next;
+        changed
+    }
+
     pub(super) fn managed_game_hud_context(&self) -> Option<(u64, bool)> {
-        let (generation, proof) = self.managed_hud_context.as_ref()?;
-        Some((*generation, self.managed_hud_owner.is_some_and(|scope| proof.matches(scope))))
+        let (output, proof) = self.managed_hud_context.as_ref()?;
+        let permitted = self.managed_hud_owner.is_some_and(|scope| {
+            proof.matches(scope) && match output {
+                ManagedSteamHudOutput::Native(generation) => *generation != 0 && !self.managed_hook_bound,
+                ManagedSteamHudOutput::Hook { .. } => self.managed_hook_bound
+                    && self.live_hook_hud_output(scope) == Some(*output),
+            }
+        });
+        permitted.then_some((output.generation(), true))
     }
     /// The only public shortcut HUD context: exact same live launch and
     /// current passive-output readback. Never manufacture one from a profile.
@@ -2837,6 +2921,9 @@ struct ToastOverlay {
     managed_last: Option<(ManagedHudTarget, super::perf_hud_layout::PerfOverlayLevel)>,
     shortcut_visit: Option<ShortcutHudVisit>,
     managed_pending_sequence: Option<u64>,
+    // Sticky for this host: a queued or displayed Steam HUD needs actual
+    // surface retirement before a hook may take ownership.
+    steam_hud_submitted: bool,
     last_corner: Option<super::system::notif_rules::ToastCorner>,
     hud_timer: super::level_hud::LayerHudTimer,
     damage: damage::Damage,
@@ -2963,6 +3050,50 @@ fn managed_hud_output_for_publication(
 
 #[cfg(test)]
 #[test]
+fn w35_hook_first_needs_output_and_waits_for_native_retirement() {
+    // Pure synthetic events, not a compositor or frame proof.
+    let hook = ManagedSteamHudOutput::Hook {
+        connection: 3, output: 11, resource: 5, peer: 13, birth: 17,
+    };
+    assert_eq!(hook_hud_output(true, false, None), None);
+    assert_eq!(hook_hud_output(false, false, Some(hook)), None);
+    assert_eq!(hook_hud_output(true, true, Some(hook)), None);
+    assert_eq!(hook_hud_output(true, false, Some(hook)), Some(hook));
+    let native = ManagedSteamHudOutput::Native(11);
+    assert_eq!(hook.generation(), native.generation());
+    assert_ne!(hook, native);
+    assert_eq!(hook.path(), crate::overlay::ManagedGameHudPath::Hook);
+    assert_eq!(native.path(), crate::overlay::ManagedGameHudPath::NativeLayer);
+    assert_eq!(hook_hud_output(true, false, Some(native)), None);
+    let invalid = ManagedSteamHudOutput::Hook {
+        connection: 3, output: 0, resource: 5, peer: 13, birth: 17,
+    };
+    assert_eq!(hook_hud_output(true, false, Some(invalid)), None);
+    // First hook with no layer, native handoff, cover/loss and return. A
+    // retired draw sequence cannot acknowledge a new native visit even when
+    // the two output-generation domains happen to share the same number.
+    let mut pending = Some(21);
+    assert_eq!(hook_hud_output(true, true, Some(hook)), None);
+    assert!(!take_active_managed_hud_sequence(&mut pending, 20));
+    pending = None;
+    assert!(!take_active_managed_hud_sequence(&mut pending, 21));
+    assert_eq!(hook_hud_output(true, false, Some(hook)), Some(hook));
+    assert_eq!(hook_hud_output(false, false, Some(hook)), None);
+    pending = Some(22);
+    assert!(!take_active_managed_hud_sequence(&mut pending, 21));
+    assert!(take_active_managed_hud_sequence(&mut pending, 22));
+    for changed in [
+        ManagedSteamHudOutput::Hook { connection: 4, output: 11, resource: 5, peer: 13, birth: 17 },
+        ManagedSteamHudOutput::Hook { connection: 3, output: 12, resource: 5, peer: 13, birth: 17 },
+        ManagedSteamHudOutput::Hook { connection: 3, output: 11, resource: 6, peer: 13, birth: 17 },
+        ManagedSteamHudOutput::Hook { connection: 3, output: 11, resource: 5, peer: 13, birth: 18 },
+    ] {
+        assert_ne!(hook, changed);
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn w33_w22_managed_hud_publication_pairs_current_output_with_live_foreground() {
     let running = (7, 9, Some(42), 11);
     let changed = (7, 9, Some(42), 12);
@@ -3070,6 +3201,7 @@ impl ToastOverlay {
             managed_last: None,
             shortcut_visit: shortcut.map(ShortcutHudVisit::new),
             managed_pending_sequence: None,
+            steam_hud_submitted: false,
             hud_timer: Default::default(),
             last_corner: None,
             damage: damage::Damage::default(),
@@ -3093,7 +3225,7 @@ impl ToastOverlay {
 
     fn retire_managed_hud(&mut self, main: &Context, app: &mut SteamApp, revoke_binding: bool) {
         if self.managed_last.take().is_some() || revoke_binding {
-            app.overlay.sync_managed_game_hud(main, None, None, false);
+            clear_steam_hud_binding(&mut app.overlay, main);
             app.overlay.sync_managed_shortcut_hud(main, None, None, false);
         }
         self.managed_ack = None;
@@ -3189,7 +3321,9 @@ impl ToastOverlay {
         let lost_binding = binding_reset
             || managed_key.is_some_and(|key| self.managed_output != Some(key.output_generation()));
         if lost_binding || (self.managed_last.is_some() && managed_key.is_none()) {
-            self.retire_managed_hud(main, app, lost_binding);
+            // An unrelated passive feedback worker must not revoke a Hook
+            // scope merely because its own surface/output changed.
+            self.retire_managed_hud(main, app, lost_binding && managed_key.is_some());
         }
         let managed = managed_key.filter(|key| self.managed_output == Some(key.output_generation()))
             .and_then(|key| managed_target_level(&app.overlay, key).map(|level| (key, level)));
@@ -3314,6 +3448,8 @@ impl ToastOverlay {
         };
         self.slot = false;
         let candidate_sequence = managed_draw.as_ref().map(|draw| draw.sequence);
+        let steam_draw = managed_draw.as_ref().is_some_and(|draw|
+            matches!(draw.key, ManagedHudTarget::Steam(_)));
         let submitted = self.host.submit(odin_layer::Frame {
             navigation: None,
             shortcut_battery: None,
@@ -3327,6 +3463,7 @@ impl ToastOverlay {
             textures: out.textures_delta,
         });
         if submitted {
+            self.steam_hud_submitted |= steam_draw;
             self.managed_pending_sequence = candidate_sequence;
             if candidate_sequence.is_none() {
                 self.retire_managed_hud(main, app, false);
@@ -3511,23 +3648,30 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     };
     let foreground_live = || owned.is_some_and(|scope|
         hud_foreground.as_ref().is_some_and(|proof| proof.matches(scope)));
+    let hook_bound = owned.is_some_and(|(_, _, app_id, _)|
+        app.overlay.ingame.as_ref().is_some_and(|session| session.is_active_for(Some(app_id))));
     {
     let bp = &mut app.bigpicture;
     if bp.odin.managed_hud_owner!=owned {
         bp.odin.managed_hud_owner=owned;
         bp.odin.managed_probe_failed=false;
         bp.odin.managed_hud_context=None;
-        app.overlay.sync_managed_game_hud(main,None,None,false);
+        clear_steam_hud_binding(&mut app.overlay, main);
     }
-    // Only an output that was observed in THIS launch's passive worker can
-    // be used. No output at first map means OPEN; root cannot invent one.
+    if bp.odin.managed_hook_bound != hook_bound {
+        bp.odin.managed_hook_bound = hook_bound;
+        bp.odin.managed_probe_failed = false;
+    }
+    // Close the old native HUD before a hook starts painting. A feedback-only
+    // host has no competing HUD, so do not churn it on hook attachment.
     if let Some(layer)=bp.odin.toast_layer.as_mut() {
         let same_shortcut = match (&layer.shortcut_visit, shortcut_lease.as_ref().filter(|_| shortcut_probe)) {
             (None, None) => true,
             (Some(visit), Some(lease)) => same_shortcut_lease(&visit.lease, lease),
             _ => false,
         };
-        if layer.birth_owner!=running_owner || !same_shortcut {layer.close();}
+        if layer.birth_owner!=running_owner || !same_shortcut
+            || (hook_bound && layer.steam_hud_submitted) {layer.close();}
     }
     let live_owner = (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision);
     bp.odin.managed_shortcut_context = bp.odin.toast_layer.as_ref().filter(|tl| !tl.closing)
@@ -3539,14 +3683,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             let (key, at) = visit.key(Some(output))?;
             shortcut_lease.as_ref().is_some_and(|lease| key.matches_lease(lease)).then(|| (key, visit.lease.clone(), at))
         });
-    if let Some(layer)=bp.odin.toast_layer.as_ref().filter(|layer|owned.is_some()
-        && !layer.closing && layer.birth_owner==running_owner) {
-        bp.odin.managed_hud_context=layer.managed_output.zip(hud_foreground.clone());
-    } else {bp.odin.managed_hud_context=None;}
     }
-    let observed=app.bigpicture.odin.managed_game_hud_context();
-    let foreground=owned.zip(observed).map(|((_,_,id,revision),(output,_))|(id,revision,output));
-    super::sync_managed_game_hud(app,main,foreground,observed.is_some_and(|(_,permit)|permit));
     app.overlay.sync_managed_shortcut_hud(main, app.bigpicture.odin.managed_shortcut_hud_context(),
         shortcut_level, shortcut_live());
     // This only proposes an owner/launch. The private scaler must prove live
@@ -3567,17 +3704,47 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     if scaling_game.is_some() {
         crate::ingame::wake(main, Duration::from_millis(25));
     }
-    // Requested native level is resolved from C10/C08's actual read-only
-    // ProfileStore even before the output surface maps. Only a known, visible
-    // level and live compositor foreground permit a bounded transparent probe.
-    // The probe never paints a guessed HUD or acknowledges presentation.
-    let foreground_for_probe = foreground_live();
-    let requested=owned.filter(|_|foreground_for_probe && app.overlay.ingame.is_none())
+    // A bound hook must not depend on ever mapping the toast surface.
+    // Get the current sealed game-output observation from the already-running
+    // native readback, even when its scaling Apply result is absent. The
+    // passive native layer still uses its own compositor-entered output.
+    let foreground_for_probe = foreground_live() && odin_session_active();
+    let requested=owned.filter(|_|foreground_for_probe)
         .and_then(|(_,_,id,_)|app.bigpicture.managed_game_hud_profile.level(&app._rt,main,id));
-    if !foreground_for_probe || requested.is_some_and(|level|!level.is_visible()) {
+    let visible = requested.is_some_and(|level| level.is_visible());
+    let next_output = owned.filter(|_| foreground_for_probe && visible).and_then(|scope| {
+        let odin = &app.bigpicture.odin;
+        let retiring = odin.toast_layer.as_ref().is_some_and(|tl| tl.steam_hud_submitted);
+        if hook_bound {
+            hook_hud_output(hook_bound, retiring, odin.live_hook_hud_output(scope))
+        } else if app.overlay.ingame.is_none() {
+            odin.toast_layer.as_ref().filter(|tl| !tl.closing && tl.birth_owner == running_owner)
+                .and_then(|tl| tl.managed_output.filter(|g| *g != 0))
+                .map(ManagedSteamHudOutput::Native)
+        } else {
+            None
+        }
+    });
+    let changed = app.bigpicture.odin.replace_managed_hud_context(next_output.zip(hud_foreground.clone()));
+    if changed {
+        clear_steam_hud_binding(&mut app.overlay, main);
+    }
+    let observed = app.bigpicture.odin.managed_game_hud_context();
+    // Explicit route is a grant, not a prediction of whichever renderer
+    // happens to attach later in this root tick. Never resurrect a previous
+    // native key on a newly bound hook, or vice versa.
+    let path = observed.filter(|(_, permit)| *permit)
+        .and_then(|_| app.bigpicture.odin.managed_hud_context.as_ref())
+        .map(|(output, _)| output.path());
+    app.overlay.set_managed_game_hud_path(main, path);
+    let foreground = owned.zip(observed).map(|((_,_,id,revision),(output,_))|(id,revision,output));
+    super::sync_managed_game_hud(app, main, foreground, observed.is_some_and(|(_,permit)|permit));
+    if !foreground_for_probe || requested.is_some_and(|level| !level.is_visible()) || hook_bound {
         app.bigpicture.odin.managed_probe_failed=false;
     }
-    let managed_probe=(requested.is_some_and(|level|level.is_visible())
+    // Only native drawing needs a bounded transparent map. The hook uses no
+    // extra scene/layer/buffer and never fabricates a passive generation.
+    let managed_probe=(visible && app.overlay.ingame.is_none()
         && !app.bigpicture.odin.managed_probe_failed) || shortcut_probe;
     let bp = &mut app.bigpicture;
     if bp.odin.handoff_login.observe(&app.state) {
@@ -3922,7 +4089,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         layer.gyro_observer=false;
         layer.managed_hud_context=None;
         layer.managed_shortcut_context=None;
-        app.overlay.sync_managed_game_hud(main,None,None,false);
+        clear_steam_hud_binding(&mut app.overlay, main);
         app.overlay.sync_managed_shortcut_hud(main,None,None,false);
         if let Some(tl) = layer.toast_layer.as_mut().filter(|tl| tl.shortcut_visit.is_some()) { tl.close(); }
     }
@@ -4241,7 +4408,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let managed_foreground = game_levels && !opening && !layer.paused && layer.drawer.is_none()
         && app.overlay.ingame.is_none() && (foreground_live() || shortcut_live());
     if (managed_key.is_some() || managed_probe) && !managed_foreground {
-        app.overlay.sync_managed_game_hud(main, None, None, false);
+        clear_steam_hud_binding(&mut app.overlay, main);
         app.overlay.sync_managed_shortcut_hud(main, None, None, false);
         if let Some(tl) = layer.toast_layer.as_mut().filter(|tl| tl.shortcut_visit.is_some()) { tl.close(); }
     }
@@ -4295,7 +4462,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             && (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision)
                 == running_owner && !layer.paused && app.overlay.ingame.is_none();
         if (managed_key.is_some() || managed_probe) && !paint_foreground {
-            app.overlay.sync_managed_game_hud(main, None, None, false);
+            clear_steam_hud_binding(&mut app.overlay, main);
             app.overlay.sync_managed_shortcut_hud(main, None, None, false);
             if tl.shortcut_visit.is_some() { tl.close(); }
         }
@@ -4313,13 +4480,26 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     // Receive() may have changed the real output during this very logic
     // pass; the next root caller must see the new generation, not a stale one.
     let live_owner = (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision);
-    layer.managed_hud_context = layer.toast_layer.as_ref()
-        .filter(|tl| owned.is_some() && managed_foreground && !layer.paused
-            && layer.drawer.is_none() && app.overlay.ingame.is_none() && !tl.closing)
-        .and_then(|tl| managed_hud_output_for_publication(
-            tl.managed_output, running_owner, live_owner, tl.birth_owner, foreground_live(),
-        ))
-        .zip(hud_foreground);
+    let next_output = owned.filter(|_| visible && game_levels && !opening && !layer.paused
+        && layer.drawer.is_none() && live_owner == running_owner && foreground_live())
+        .and_then(|scope| {
+            if hook_bound {
+                let retiring = layer.toast_layer.as_ref().is_some_and(|tl| tl.steam_hud_submitted);
+                hook_hud_output(hook_bound, retiring, layer.live_hook_hud_output(scope))
+            } else if app.overlay.ingame.is_none() && managed_foreground {
+                layer.toast_layer.as_ref().filter(|tl| !tl.closing)
+                    .and_then(|tl| managed_hud_output_for_publication(
+                        tl.managed_output, running_owner, live_owner, tl.birth_owner, foreground_live()))
+                    .map(ManagedSteamHudOutput::Native)
+            } else {
+                None
+            }
+        });
+    if layer.replace_managed_hud_context(next_output.zip(hud_foreground)) {
+        // Do not publish a new source until the next root sync (after
+        // restoring BigPicture). But retire the prior scope immediately.
+        clear_steam_hud_binding(&mut app.overlay, main);
+    }
     // The two contexts cannot substitute for one another. A new output
     // requires this visit's matching Shortcut proof after Receive(), just
     // as Steam requires the live authenticated foreground and worker birth.

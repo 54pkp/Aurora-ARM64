@@ -881,7 +881,275 @@ impl HostLoad {
 
 static HOST_LOAD: Mutex<HostLoad> = Mutex::new(HostLoad { last: None, ticks: None, percent: (None, None) });
 
+const HOST_TEMPERATURE_MAX_AGE: Duration = Duration::from_secs(30);
+type HostTemperaturePair = (Option<f32>, Option<f32>);
+
+#[derive(Clone, Copy)]
+struct HostTemperatureSample {
+    started: Instant,
+    celsius: HostTemperaturePair,
+}
+
+impl HostTemperatureSample {
+    fn for_hud(self, now: Instant, managed_visible: bool) -> HostTemperaturePair {
+        match now.checked_duration_since(self.started) {
+            Some(age) if managed_visible && age <= HOST_TEMPERATURE_MAX_AGE => self.celsius,
+            _ => (None, None),
+        }
+    }
+}
+
+static HOST_TEMPERATURES: Mutex<Option<HostTemperatureSample>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+enum OdinThermalDomain {
+    Cpu,
+    Gpu,
+}
+
+fn ascii_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn odin_thermal_domain(kind: &str) -> Option<OdinThermalDomain> {
+    // These are kernel thermal zone types, not class device numbers. Deliberately
+    // exclude generic SoC, battery, shell, PMIC and untyped zones.
+    if kind == "cpu-thermal"
+        || kind.strip_prefix("cpuss-").is_some_and(ascii_digits)
+        || kind
+            .strip_prefix("cpu")
+            .and_then(|suffix| suffix.strip_suffix("-thermal"))
+            .is_some_and(ascii_digits)
+    {
+        Some(OdinThermalDomain::Cpu)
+    } else if kind == "gpu-thermal" || kind.strip_prefix("gpuss-").is_some_and(ascii_digits) {
+        Some(OdinThermalDomain::Gpu)
+    } else {
+        None
+    }
+}
+
+fn odin_temperature_board(compatible: &[u8]) -> bool {
+    // DT compatible is a NUL-terminated list, not a textual substring match.
+    compatible.last() == Some(&0)
+        && compatible.split(|byte| *byte == 0).any(|id| id == b"ayn,odin3")
+        && compatible.split(|byte| *byte == 0).any(|id| id == b"qcom,sm8750")
+}
+
+fn odin_temperature_sensor(binding: &[u8]) -> Option<[u8; 8]> {
+    // For SM8750, one thermal-sensors reference is a phandle and its sensor ID.
+    // Keep both to prevent two labels from representing the same physical sensor.
+    let key = <[u8; 8]>::try_from(binding).ok()?;
+    let phandle = u32::from_be_bytes(key[..4].try_into().ok()?);
+    (!matches!(phandle, 0 | u32::MAX)).then_some(key)
+}
+
+fn thermal_millidegrees(raw: &str) -> Option<i32> {
+    let raw = raw.trim().parse::<i32>().ok()?;
+    // Same plausible range as QAM's Linux mC collector; rejects zero and
+    // driver sentinels as well as values accidentally supplied in degrees.
+    (1_000..=150_000).contains(&raw).then_some(raw)
+}
+
+#[derive(Default)]
+struct ThermalDomainReadings {
+    kinds: std::collections::BTreeSet<String>,
+    sensors: std::collections::BTreeSet<[u8; 8]>,
+    peak_millidegrees: Option<i32>,
+    invalid: bool,
+}
+
+impl ThermalDomainReadings {
+    fn record(&mut self, kind: &str, binding: Option<&[u8]>, value: Option<&str>) {
+        let distinct_kind = self.kinds.insert(kind.to_owned());
+        let distinct_sensor = binding.and_then(odin_temperature_sensor)
+            .is_some_and(|sensor| self.sensors.insert(sensor));
+        match value.and_then(thermal_millidegrees) {
+            Some(value) if distinct_kind && distinct_sensor => {
+                // Explicitly combine the valid sensors in one domain, never across domains.
+                self.peak_millidegrees = Some(self.peak_millidegrees.map_or(value, |old| old.max(value)));
+            }
+            _ => self.invalid = true,
+        }
+    }
+
+    fn celsius(&self) -> Option<f32> {
+        if self.invalid {
+            return None;
+        }
+        self.peak_millidegrees.map(|value| value as f32 / 1_000.0)
+    }
+}
+
+#[derive(Default)]
+struct OdinThermalReadings {
+    cpu: ThermalDomainReadings,
+    gpu: ThermalDomainReadings,
+}
+
+impl OdinThermalReadings {
+    fn record(&mut self, kind: &str, binding: Option<&[u8]>, value: Option<&str>) {
+        match odin_thermal_domain(kind) {
+            Some(OdinThermalDomain::Cpu) => &mut self.cpu,
+            Some(OdinThermalDomain::Gpu) => &mut self.gpu,
+            None => return,
+        }
+        .record(kind, binding, value);
+    }
+
+    fn celsius(&self) -> HostTemperaturePair {
+        if !self.cpu.sensors.is_disjoint(&self.gpu.sensors) {
+            return (None, None);
+        }
+        (self.cpu.celsius(), self.gpu.celsius())
+    }
+}
+
+#[cfg(not(test))]
+fn read_odin_host_temperatures() -> Option<HostTemperaturePair> {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    // Called only by the physical Odin system worker. All reads are bounded,
+    // read-only sysfs attributes; there is no polling or I/O in the HUD.
+    fn read_attribute(path: &Path, cap: usize) -> Option<Vec<u8>> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take((cap + 1) as u64).read_to_end(&mut bytes).ok()?;
+        (!bytes.is_empty() && bytes.len() <= cap).then_some(bytes)
+    }
+
+    let tree = Path::new("/sys/firmware/devicetree/base");
+    if !odin_temperature_board(&read_attribute(&tree.join("compatible"), 512)?) {
+        return None;
+    }
+
+    let mut readings = OdinThermalReadings::default();
+    for (index, entry) in fs::read_dir("/sys/class/thermal").ok()?.take(513).enumerate() {
+        if index == 512 {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        if !name.to_str()?.strip_prefix("thermal_zone").is_some_and(ascii_digits) {
+            continue;
+        }
+        // Resolve exactly the kernel class link, not an unrelated filesystem.
+        let zone = Path::new("/sys/devices/virtual/thermal").join(&name);
+        if fs::canonicalize(entry.path()).ok()? != zone {
+            return None;
+        }
+        let before = fs::metadata(&zone).ok()?;
+        let type_path = zone.join("type");
+        let raw_kind = read_attribute(&type_path, 64)?;
+        let kind = std::str::from_utf8(&raw_kind).ok()?.trim_end_matches('\n');
+        if odin_thermal_domain(kind).is_none() {
+            continue;
+        }
+
+        let binding = read_attribute(&tree.join("thermal-zones").join(kind).join("thermal-sensors"), 8);
+        let raw = binding.as_deref().and_then(odin_temperature_sensor)
+            .and_then(|_| read_attribute(&zone.join("temp"), 24));
+        // Hotplug/registration changes must not relabel a temperature.
+        let unchanged = fs::canonicalize(entry.path()).ok().as_deref() == Some(zone.as_path())
+            && fs::metadata(&zone).ok().is_some_and(|after| {
+                (before.dev(), before.ino()) == (after.dev(), after.ino())
+            })
+            && read_attribute(&type_path, 64).as_deref() == Some(raw_kind.as_slice());
+        let raw = raw.as_deref().filter(|_| unchanged).and_then(|raw| std::str::from_utf8(raw).ok());
+        readings.record(kind, binding.as_deref(), raw);
+    }
+    Some(readings.celsius())
+}
+
+#[cfg(test)]
+mod host_temperature_tests {
+    use super::*;
+
+    const TSENS0: [u8; 8] = [0, 0, 0, 8, 0, 0, 0, 0];
+    const TSENS1: [u8; 8] = [0, 0, 0, 9, 0, 0, 0, 1];
+    const TSENS2: [u8; 8] = [0, 0, 0, 8, 0, 0, 0, 1];
+
+    #[test]
+    fn w35_host_temperature_uses_two_typed_sensors_with_millidegree_units() {
+        assert!(odin_temperature_board(b"ayn,odin3\0qcom,sm8750\0"));
+        assert!(!odin_temperature_board(b"ayn,odin30\0qcom,sm8750\0"));
+        assert!(!odin_temperature_board(b"ayn,odin3\0qcom,sm8650\0"));
+        assert!(!odin_temperature_board(b"ayn,odin3\0qcom,sm8750"));
+        assert_eq!(odin_temperature_sensor(&[0; 8]), None);
+        assert_eq!(odin_temperature_sensor(&[0, 0, 0, 8]), None);
+        let mut read = OdinThermalReadings::default();
+        read.record("cpuss-0", Some(&TSENS0), Some("61000\n"));
+        read.record("cpuss-1", Some(&TSENS2), Some("60000\n"));
+        read.record("gpuss-0", Some(&TSENS1), Some("72000\n"));
+        for kind in ["battery", "soc", "thermal_zone5", "cpu_load", "gpuss-fake"] {
+            read.record(kind, Some(&TSENS1), Some("99000\n"));
+        }
+        assert_eq!(read.celsius(), (Some(61.0), Some(72.0)));
+    }
+
+    #[test]
+    fn w35_host_temperature_unreadable_or_ambiguous_domains_fail_independently() {
+        let mut read = OdinThermalReadings::default();
+        read.record("cpuss-0", Some(&TSENS0), Some("61000"));
+        read.record("cpuss-0", Some(&TSENS0), Some("62000"));
+        read.record("gpuss-0", Some(&TSENS1), Some("72000"));
+        assert_eq!(read.celsius(), (None, Some(72.0)));
+
+        let mut read = OdinThermalReadings::default();
+        read.record("cpuss-0", Some(&TSENS0), Some("61000"));
+        read.record("gpuss-0", Some(&TSENS0), Some("72000"));
+        assert_eq!(read.celsius(), (None, None));
+
+        let mut read = OdinThermalReadings::default();
+        read.record("cpuss-0", Some(&TSENS0), None);
+        read.record("gpuss-0", None, Some("72000"));
+        assert_eq!(read.celsius(), (None, None));
+        for invalid in ["-273000", "0", "72", "NaN", "72000 73000", "150001"] {
+            assert_eq!(thermal_millidegrees(invalid), None);
+        }
+        assert_eq!(thermal_millidegrees("1000"), Some(1_000));
+        assert_eq!(thermal_millidegrees("150000"), Some(150_000));
+    }
+
+    #[test]
+    fn w35_host_temperature_new_source_expires_and_leaving_game_hides_both() {
+        let start = Instant::now();
+        let old = HostTemperatureSample { started: start, celsius: (Some(61.0), Some(72.0)) };
+        assert_eq!(old.for_hud(start, true), (Some(61.0), Some(72.0)));
+        assert_eq!(old.for_hud(start, false), (None, None));
+        assert_eq!(old.for_hud(start + HOST_TEMPERATURE_MAX_AGE, true), old.celsius);
+        let next = start + Duration::from_secs(15);
+        // A new scan replaces the whole sample. Unreadable CPU cannot borrow
+        // the preceding scan's 61 C; GPU comes from the new typed source.
+        let mut scan = OdinThermalReadings::default();
+        scan.record("gpuss-1", Some(&TSENS1), Some("65000"));
+        let replacement = HostTemperatureSample { started: next, celsius: scan.celsius() };
+        assert_eq!(replacement.for_hud(next, true), (None, Some(65.0)));
+        assert_eq!(replacement.for_hud(start, true), (None, None));
+        assert_eq!(replacement.for_hud(next + HOST_TEMPERATURE_MAX_AGE + Duration::from_nanos(1), true), (None, None));
+        assert_eq!(replacement.for_hud(next, false), (None, None));
+    }
+}
+
 impl SystemStatus {
+    /// CPU then GPU, in Celsius; copy only a fresh physical-host sample.
+    /// The caller must prove that the supported managed game is visible.
+    pub(crate) fn cached_host_temperatures(now: Instant, managed_visible: bool) -> (Option<f32>, Option<f32>) {
+        if !managed_visible {
+            return (None, None);
+        }
+        HOST_TEMPERATURES.try_lock().ok().and_then(|cached| *cached)
+            .map(|sample| sample.for_hud(now, managed_visible)).unwrap_or_default()
+    }
+
     /// Context only: stale, mixed-window or unknown host samples never certify a flip.
     pub(crate) fn cached_host_load() -> (Option<f64>, Option<f64>) {
         HOST_LOAD.try_lock().ok().and_then(|s| {
@@ -906,7 +1174,10 @@ fn update_host_load() {
     // Only our existing physical Odin system worker reads these fixed files.
     // No subprocess, sleep, extra polling, or UI-thread I/O.
     if std::env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1")
-        || crate::odin_sway::drm_probe::virtual_session() { return; }
+        || crate::odin_sway::drm_probe::virtual_session() {
+        *HOST_TEMPERATURES.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        return;
+    }
     let line = |path: &str| -> Option<String> {
         let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path).ok()?;
@@ -918,6 +1189,12 @@ fn update_host_load() {
     let cpu = line("/proc/stat").as_deref().and_then(cpu_ticks);
     let gpu = line("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage").as_deref().and_then(gpu_load);
     HOST_LOAD.lock().unwrap_or_else(|e| e.into_inner()).update(Instant::now(), cpu, gpu);
+
+    // Stamp before reading, never extend the lifetime of a slow or stale scan.
+    let started = Instant::now();
+    let sample = read_odin_host_temperatures()
+        .map(|celsius| HostTemperatureSample { started, celsius });
+    *HOST_TEMPERATURES.lock().unwrap_or_else(|error| error.into_inner()) = sample;
 }
 
 #[cfg(not(test))]
