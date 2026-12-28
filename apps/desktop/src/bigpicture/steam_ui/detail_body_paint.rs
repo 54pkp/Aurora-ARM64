@@ -591,36 +591,36 @@ pub(super) fn paint_detail_stock_friends_heading(p: &Painter, rect: Rect, label:
     p.with_clip_rect(clipped).galley(pos, galley, SpPalette::HIGH_EMPHASIS);
 }
 
-/// Inert source and occupancy lines. A label must never masquerade as a launch or copy-switch action.
+/// Paint only authoritative source and app-specific occupancy evidence. These
+/// are inert labels, never a launch/copy-switch action or inferred free copy.
 pub(super) fn paint_detail_family_evidence(p: &Painter, row: Rect, source: &str, occupancy: &str, s: f32) {
+    if !primitives::rect_is_finite(row) || !row.is_positive() || !s.is_finite() || s <= 0.0 { return; }
     let clipped = p.clip_rect().intersect(row);
     if !clipped.is_positive() { return; }
     let p = p.with_clip_rect(clipped);
-    let line = |y, text: &str, ink| {
-        paint::line(&p, pos2(row.left(), y), Align2::LEFT_CENTER, text, w::font(16.0 * s), ink, row.width());
-    };
-    line(row.center().y - 10.0 * s, source, SpPalette::GREYNEUTRAL_11);
-    line(row.center().y + 10.0 * s, occupancy, SpPalette::HIGH_EMPHASIS);
-}
-
-/// Official SteamOS Detail Activity date/section header (`scrolled1` Node 207:
-/// `14px` `#8b929a` label with a subtle bottom hairline).
-/// Paint only the authoritative copy source and app-specific evidence supplied
-/// by Detail. No geometry or label may manufacture a free copy.
-pub(super) fn paint_detail_family_evidence(
-    p: &Painter, rect: Rect, source: &str, occupancy: &str, s: f32,
-) {
-    if !rect.is_positive() { return; }
-    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
     let font = w::font(16.0 * s);
-    let occupancy_width = paint::text_width(&p, occupancy, font.clone()).min(rect.width() * 0.52);
-    let gap = (18.0 * s).min(rect.width() * 0.10);
-    let text_width = (rect.width() - occupancy_width - gap).max(0.0);
-    let ink = Color32::from_rgb(137, 149, 154);
-    paint::line(&p, rect.left_center(), Align2::LEFT_CENTER, source, font.clone(), ink, text_width);
-    paint::line(&p, rect.right_center(), Align2::RIGHT_CENTER, occupancy, font, ink, occupancy_width);
+    let source_width = paint::text_width(&p, source, font.clone());
+    let occupancy_width = paint::text_width(&p, occupancy, font.clone());
+    let gap = (18.0 * s).min(row.width() * 0.10);
+    if occupancy_width <= row.width() * 0.52 && source_width + occupancy_width + gap <= row.width() {
+        // The newer official row layout uses two independently bounded columns.
+        let source_limit = row.width() - occupancy_width - gap;
+        let ink = Color32::from_rgb(137, 149, 154);
+        paint::line(&p, row.left_center(), Align2::LEFT_CENTER, source, font.clone(), ink, source_limit);
+        paint::line(&p, row.right_center(), Align2::RIGHT_CENTER, occupancy, font, ink, occupancy_width);
+    } else {
+        // Retain the previous two-line evidence layout when scaling/localized
+        // labels do not fit as columns. Each gets full row width, without squeeze.
+        let offset = (10.0 * s).min(row.height() * 0.25);
+        paint::line(&p, pos2(row.left(), row.center().y - offset), Align2::LEFT_CENTER,
+            source, font.clone(), SpPalette::GREYNEUTRAL_11, row.width());
+        paint::line(&p, pos2(row.left(), row.center().y + offset), Align2::LEFT_CENTER,
+            occupancy, font, SpPalette::HIGH_EMPHASIS, row.width());
+    }
 }
 
+/// Official SteamOS Detail Activity date/section header (scrolled1 Node 207:
+/// 14px #8b929a label with a subtle bottom hairline).
 pub(super) fn paint_detail_activity_date_header(p: &Painter, rect: Rect, label: &str, s: f32) {
     if label.is_empty() || !primitives::rect_is_finite(rect) || !rect.is_positive() {
         return;
@@ -1387,6 +1387,44 @@ fn box_pass(src: &[[u8; 3]], dst: &mut [[u8; 3]], w: usize, h: usize, r: usize, 
 #[cfg(test)]
 mod detail_material_tests {
     use super::*;
+
+    #[test]
+    fn w14b_family_evidence_retains_both_labels_without_squeeze_at_scale() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let source = "Borrowed copy";
+        let occupancy = "In use by another owner";
+        for scale in [1.0, 1.42, 1.8] {
+            for stacked in [false, true] {
+                let mut row = Rect::NOTHING;
+                let mut expected_clip = Rect::NOTHING;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let font = w::font(16.0 * scale);
+                    let sw = paint::text_width(ui.painter(), source, font.clone());
+                    let ow = paint::text_width(ui.painter(), occupancy, font);
+                    let width = if stacked { sw.max(ow) + 4.0 * scale } else { sw + 3.0 * ow + 30.0 * scale };
+                    row = Rect::from_min_size(pos2(20.0, 50.0), vec2(width, 48.0 * scale));
+                    let painter = ui.painter().with_clip_rect(row);
+                    expected_clip = painter.clip_rect().intersect(row);
+                    paint_detail_family_evidence(&painter, row, source, occupancy, scale);
+                });
+                out.textures_delta.clear();
+                let centers: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == source || text.galley.job.text == occupancy => {
+                        assert_eq!(shape.clip_rect, expected_clip);
+                        Some((text.galley.job.text.clone(), text.visual_bounding_rect().center()))
+                    }
+                    _ => None,
+                }).collect();
+                assert_eq!(centers.len(), 2, "both actual evidence labels must remain visible");
+                let left = centers.iter().find(|(label, _)| label == source).unwrap().1;
+                let right = centers.iter().find(|(label, _)| label == occupancy).unwrap().1;
+                assert!(row.contains(left) && row.contains(right));
+                if stacked { assert!(right.y - left.y > 8.0 * scale); }
+                else { assert!(right.x > left.x && (right.y - left.y).abs() < 1.0 * scale); }
+            }
+        }
+    }
 
     #[test]
     fn qa113_detail_veil_uses_art_viewport_not_control_zoom() {
