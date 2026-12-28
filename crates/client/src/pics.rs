@@ -22,7 +22,8 @@ const LIBRARY_TYPES: &[&str] = &["game", "demo", "application", "tool", "music",
 /// fetched again in full instead of missing the new field.
 // Preserve the Linux/Windows split when migrating the old negative cache.
 const PREVIOUS_PARSE_VERSION: u32 = if cfg!(target_os = "linux") { 5 } else { 4 };
-const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 16;
+const PRE_STEAMOS_PROJECTION_VERSION: u32 = PREVIOUS_PARSE_VERSION + 16;
+const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 18;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -721,7 +722,21 @@ fn compatible_cache(mut cache: Cache) -> Option<Cache> {
         cache.package_changes.retain(|id, _| cache.packages.contains_key(id));
         cache.parse_version = PARSE_VERSION;
     }
-    (cache.parse_version == PARSE_VERSION).then_some(cache)
+    matches!(cache.parse_version, PARSE_VERSION | PRE_STEAMOS_PROJECTION_VERSION).then_some(cache)
+}
+
+// The previous version can contain projections written before SteamOS was
+// read, or before its category was validated before narrowing. Those rows
+// cannot be recovered from their cached numeric value alone (including 0).
+// Keep memberships, other classifications and the watermark. Re-read only
+// the previously resolved app bodies once within this refresh; an incomplete
+// result still cannot publish a new checkpoint over the saved library.
+fn take_legacy_steamos_projections(cache: &mut Cache) -> HashSet<AppId> {
+    if cache.parse_version != PRE_STEAMOS_PROJECTION_VERSION {
+        return HashSet::new();
+    }
+    cache.parse_version = PARSE_VERSION;
+    cache.apps.iter().map(|app| app.app_id).collect()
 }
 
 fn cache_path(steam_id: model::SteamId) -> std::path::PathBuf {
@@ -1063,12 +1078,13 @@ fn apply_app_metadata_sweep(
     cache.others.retain(|id| !previous.contains(id));
     cache.terminal_rejections.retain(|id| !previous.contains(id));
 
+    let legacy_steamos = take_legacy_steamos_projections(cache);
     let all_ids: BTreeSet<AppId> = cache.packages.values().flatten().copied().collect();
     let cached_visible: HashSet<AppId> = cache.apps.iter().map(|a| a.app_id).collect();
     let mut dirty = Vec::new();
     for &id in &all_ids {
         let covered = cached_visible.contains(&id) || cache.others.contains(&id);
-        let unchanged = covered
+        let unchanged = covered && !legacy_steamos.contains(&id)
             && cache.app_meta.get(&id).is_some_and(|local| sweep.observed.get(&id) == Some(local));
         if !unchanged {
             dirty.push(id);
@@ -1270,13 +1286,16 @@ fn stale_packages(cache: &mut Cache, licenses: &[(u32, u64)], changed: &HashSet<
 
 /// Forget apps no longer owned and changed ones; the apps to fetch (new or changed).
 fn apps_to_fetch(cache: &mut Cache, changed: &HashSet<AppId>) -> Vec<AppId> {
+    let legacy_steamos = take_legacy_steamos_projections(cache);
     let ids: BTreeSet<AppId> = cache.packages.values().flatten().copied().collect();
     let known: HashSet<AppId> = cache.apps.iter().map(|a| a.app_id)
         .chain(cache.others.iter().copied())
         .chain(cache.terminal_rejections.denied_missing_token.iter().copied())
         .chain(cache.terminal_rejections.inline_rejected.iter().copied())
         .collect();
-    let fetch: Vec<AppId> = ids.iter().copied().filter(|id| !known.contains(id) || changed.contains(id)).collect();
+    let fetch: Vec<AppId> = ids.iter().copied()
+        .filter(|id| !known.contains(id) || changed.contains(id) || legacy_steamos.contains(id))
+        .collect();
     let refetch: HashSet<AppId> = fetch.iter().copied().collect();
     cache.apps.retain(|a| ids.contains(&a.app_id) && !refetch.contains(&a.app_id));
     cache.others.retain(|id| ids.contains(id) && !refetch.contains(id));
@@ -3231,6 +3250,10 @@ fn parse_app_with_policy(id: AppId, text: &str, language: &str, for_catalog: boo
 
 fn classify_app_with_policy(id: AppId, text: &str, language: &str, for_catalog: bool) -> ParsedApp {
     let Ok(kv) = vdf::parse(text) else { return ParsedApp::Rejected };
+    classify_app_kv_with_policy(id, &kv, language, for_catalog)
+}
+
+fn classify_app_kv_with_policy(id: AppId, kv: &vdf::Obj, language: &str, for_catalog: bool) -> ParsedApp {
     let Some(info) = kv.obj("appinfo") else { return ParsedApp::Rejected };
     // Never relabel a verified body for a different app as the requested ID.
     if info.str("appid").is_some_and(|raw| raw.parse::<AppId>().ok() != Some(id)) {
@@ -4804,6 +4827,76 @@ mod tests {
     }
 
     #[test]
+    fn w49_steamos_binary_appinfo_fixture_and_text_project_identically() {
+        use super::{ParsedApp, classify_app_kv_with_policy};
+        // Local appinfo uses binary KeyValues. This is a decoder fixture, not
+        // a claim that the PICS inline/HTTP text transport sends binary bodies.
+        fn key(buf: &mut Vec<u8>, kind: u8, name: &str) {
+            buf.push(kind);
+            buf.extend_from_slice(name.as_bytes());
+            buf.push(0);
+        }
+        fn string(buf: &mut Vec<u8>, name: &str, value: &str) {
+            key(buf, 1, name);
+            buf.extend_from_slice(value.as_bytes());
+            buf.push(0);
+        }
+        fn fixture(category: Option<(u8, &str)>) -> Vec<u8> {
+            let mut buf = Vec::new();
+            key(&mut buf, 0, "appinfo");
+            key(&mut buf, 2, "appid");
+            buf.extend_from_slice(&42i32.to_le_bytes());
+            key(&mut buf, 0, "common");
+            string(&mut buf, "name", "Fixture");
+            string(&mut buf, "type", "Game");
+            key(&mut buf, 0, "steam_deck_compatibility");
+            key(&mut buf, 2, "category");
+            buf.extend_from_slice(&3i32.to_le_bytes());
+            buf.push(8);
+            if let Some((kind, raw)) = category {
+                key(&mut buf, 0, "steamos_compatibility");
+                match kind {
+                    1 => string(&mut buf, "category", raw),
+                    2 => {
+                        key(&mut buf, 2, "category");
+                        buf.extend_from_slice(&raw.parse::<i32>().unwrap().to_le_bytes());
+                    }
+                    7 => {
+                        key(&mut buf, 7, "category");
+                        buf.extend_from_slice(&raw.parse::<u64>().unwrap().to_le_bytes());
+                    }
+                    _ => unreachable!(),
+                }
+                buf.push(8);
+            }
+            buf.extend_from_slice(&[8, 8, 8]);
+            buf
+        }
+        for (category, expected) in [
+            (Some((2, "2")), 2), (Some((1, "2")), 2), (Some((7, "2")), 2),
+            (Some((2, "1")), 1), (Some((2, "0")), 0), (Some((2, "3")), 0),
+            (Some((1, "258")), 0), (Some((7, "258")), 0), (Some((2, "-1")), 0),
+            (Some((1, "n/a")), 0), (None, 0),
+        ] {
+            let kv = vdf::binary::parse(&fixture(category)).unwrap();
+            for for_catalog in [false, true] {
+                let ParsedApp::App(app) = classify_app_kv_with_policy(42, &kv, "english", for_catalog) else {
+                    panic!("expected the matching synthetic app");
+                };
+                let os = category.map_or_else(String::new, |(_, raw)| {
+                    format!(r#""steamos_compatibility" {{ "category" "{raw}" }}"#)
+                });
+                let text = format!(r#""appinfo" {{ "appid" "42" "common" {{ "name" "Fixture" "type" "Game"
+                    "steam_deck_compatibility" {{ "category" "3" }} {os} }} }}"#);
+                let from_text = super::parse_app_with_policy(42, &text, "english", for_catalog).unwrap();
+                assert_eq!((app.deck, app.steamos_compat), (3, expected));
+                assert_eq!((from_text.deck, from_text.steamos_compat), (3, expected));
+                assert!(matches!(classify_app_kv_with_policy(43, &kv, "english", for_catalog), ParsedApp::AppIdMismatch));
+            }
+        }
+    }
+
+    #[test]
     fn parses_launch_betakey() {
         let text = r#""appinfo" { "appid" "1281930" "common" { "name" "tModLoader" "type" "Game" }
             "config" { "launch" {
@@ -4944,6 +5037,78 @@ mod cache_tests {
         // Old Linux-only rules and Windows-only rules must never be mixed.
         for version in [0, PREVIOUS_PARSE_VERSION - 1, PREVIOUS_PARSE_VERSION + 1, PARSE_VERSION + 1] {
             assert!(compatible_cache(Cache { parse_version: version, ..Default::default() }).is_none());
+        }
+    }
+
+    #[test]
+    fn w49_steamos_pics_old_projection_refetched_once_without_losing_library_scope() {
+        use c_msg_client_pics_product_info_response::AppInfo;
+        let owner = (1u64 << 32) | 17;
+        let licenses = [(1, 0)];
+        let previous = HashSet::from([10, 11, 12, 13]);
+        let mut old = Cache {
+            owner, parse_version: PRE_STEAMOS_PROJECTION_VERSION, language: "english".into(),
+            full_at: 42, change_number: 100,
+            packages: BTreeMap::from([(1, vec![10, 11, 12, 14]), (2, vec![13])]),
+            package_changes: BTreeMap::from([(1, 141), (2, 152)]),
+            apps: vec![app(10), app(11), app(12), app(13)],
+            app_meta: [10, 11, 12, 13, 14].map(|id| (id, (70 + id, [id as u8; 20]))).into(),
+            others: BTreeSet::from([14]),
+            ..Default::default()
+        };
+        old.apps[0].deck = 3;
+        // Old code could have narrowed malformed 258 to 2. Re-prove even prior positives.
+        old.apps[1].steamos_compat = 2;
+        let mut wire = serde_json::to_value(&old).unwrap();
+        wire["apps"][0].as_object_mut().unwrap().remove("steamos_compat");
+        let prior = || serde_json::from_value::<Cache>(wire.clone()).unwrap();
+        assert_eq!((prior().apps[0].deck, prior().apps[0].steamos_compat), (3, 0));
+        assert!(cache_for_owner(owner ^ (1 << 32), prior()).is_none());
+
+        for incremental in [true, false] {
+            let mut cache = sweepable_cache(cache_for_owner(owner, prior()), "english").unwrap();
+            assert_eq!(cache.parse_version, PRE_STEAMOS_PROJECTION_VERSION);
+            assert!(stale_packages(&mut cache, &licenses, &HashSet::new()).is_empty());
+            // Meta-only responses have the same change numbers and hashes
+            // that would have suppressed rereading the old projection.
+            let same_meta = AppMetadataSweep { observed: old.app_meta.clone(), ..Default::default() };
+            let dirty = if incremental {
+                prepare_incremental_app_fetch(&mut cache, &HashSet::new(), &previous)
+            } else {
+                apply_app_metadata_sweep(&mut cache, &same_meta, &previous).0
+            };
+            assert_eq!(dirty, vec![10, 11, 12]);
+            assert_eq!((cache.change_number, cache.full_at), (100, 42));
+            assert_eq!(cache.package_changes.get(&1), Some(&141));
+            assert_eq!(cache.others, BTreeSet::from([14]));
+            assert!(!Gaps::from_cache(&cache, &licenses).is_empty());
+
+            let rows = [(10, Some("2")), (11, None), (12, Some("1"))].map(|(id, os)| {
+                let section = os.map_or_else(String::new, |n| format!(r#""steamos_compatibility" {{ "category" "{n}" }}"#));
+                let body = format!(r#""appinfo" {{ "appid" "{id}" "common" {{ "name" "Fixture" "type" "Game"
+                    "steam_deck_compatibility" {{ "category" "3" }} {section} }} }}"#);
+                AppInfo { appid: Some(id), change_number: Some(70 + id), sha: Some(vec![id as u8; 20]),
+                    buffer: Some(body.into_bytes()), ..Default::default() }
+            });
+            let (apps, remote, unknown, terminal, meta, _, _) = app_info_rows_with_policy(
+                vec![(dirty.iter().copied().collect(), vec![CMsgClientPicsProductInfoResponse {
+                    apps: rows.into(), ..Default::default()
+                }])], "english", true, &HashSet::new(), &HashSet::new(),
+            );
+            assert!(remote.is_empty());
+            record_catalog_apps_with_meta(&mut cache, apps, unknown, terminal, meta, &previous);
+            let withdrawn = withdrawn_apps(&old.packages, &cache.packages, &licenses);
+            assert_eq!(withdrawn, HashSet::from([13]));
+            assert!(Gaps::for_refresh(&cache, &licenses, &previous, &withdrawn).is_empty());
+            assert_eq!(cache.parse_version, PARSE_VERSION);
+            let saved = serde_json::to_vec(&cache).unwrap();
+            let mut reloaded = sweepable_cache(
+                cache_for_owner(owner, serde_json::from_slice(&saved).unwrap()), "english"
+            ).unwrap();
+            assert_eq!(reloaded.apps.iter().map(|a| (a.app_id, a.deck, a.steamos_compat))
+                .collect::<BTreeSet<_>>(), BTreeSet::from([(10, 3, 2), (11, 3, 0), (12, 3, 1)]));
+            assert!(prepare_incremental_app_fetch(&mut reloaded, &HashSet::new(), &previous).is_empty());
+            assert!(apply_app_metadata_sweep(&mut reloaded, &same_meta, &previous).0.is_empty());
         }
     }
 
