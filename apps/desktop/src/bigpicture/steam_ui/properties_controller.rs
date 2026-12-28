@@ -120,6 +120,86 @@
         property_input::property_input_connections(None)
     };
 
+
+    // The existing overview cache remains the source for the mapped rows.
+    // Only the new Steam row uses the passive producer witness; rereading the
+    // overview cache cannot extend the life of a physical connection report.
+    use crate::bigpicture::steam_ui::controller::controller_calibration_paint::controller_deep_bridge::{
+        PropertyControllerStatus, PropertySteamControllerSample, property_controller_status_rows,
+    };
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const STEAM_STATUS_LEASE: Duration = Duration::from_secs(2);
+    type StatusSubscription = Box<dyn Send + Sync>;
+    struct SteamStatusFeed {
+        visible_at: Instant,
+        retired: bool,
+        sample: Option<PropertySteamControllerSample>,
+    }
+    struct SteamStatusWatch {
+        scope: Id,
+        feed: Arc<Mutex<SteamStatusFeed>>,
+        _subscription: Arc<Mutex<Option<StatusSubscription>>>,
+    }
+    impl SteamStatusWatch {
+        fn new(scope: Id, now: Instant) -> Self {
+            let feed = Arc::new(Mutex::new(SteamStatusFeed { visible_at: now, retired: false, sample: None }));
+            let subscription = Arc::new(Mutex::new(None::<StatusSubscription>));
+            let stop = Arc::downgrade(&subscription);
+            let sink = Arc::clone(&feed);
+            let guard = client::DetectionSnapshot::observe_inputs(move |snapshot| {
+                let now = Instant::now();
+                let mut feed = sink.lock().unwrap_or_else(|e| e.into_inner());
+                if now.saturating_duration_since(feed.visible_at) >= STEAM_STATUS_LEASE {
+                    feed.retired = true;
+                    feed.sample = None;
+                    drop(feed);
+                    if let Some(stop) = stop.upgrade() {
+                        stop.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    }
+                    return;
+                }
+                if feed.sample.is_none_or(|sample| sample.refresh_due(now)) {
+                    feed.sample = Some(PropertySteamControllerSample::from_producer(snapshot, now));
+                }
+            });
+            *subscription.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(guard));
+            Self { scope, feed, _subscription: subscription }
+        }
+
+        fn visible_count(&self, now: Instant) -> Option<Option<usize>> {
+            let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+            if feed.retired || now.saturating_duration_since(feed.visible_at) >= STEAM_STATUS_LEASE {
+                return None;
+            }
+            feed.visible_at = now;
+            Some(feed.sample.and_then(|sample| sample.count_at(now)))
+        }
+    }
+
+    let steam_status_key = Id::unique("properties-steam-controller-status");
+    let steam_connection = if policy_access {
+        let scope = steam_status_key.with((properties_owner, f.app.state.launch_epoch, id,
+            bp.page_focus_epoch, bp.page_since.to_bits()));
+        let now = Instant::now();
+        let current = ui.ctx().data(|d| d.get_temp::<Arc<SteamStatusWatch>>(steam_status_key));
+        let result = current.as_ref().filter(|watch| watch.scope == scope)
+            .and_then(|watch| watch.visible_count(now));
+        let count = if let Some(count) = result {
+            count
+        } else {
+            let next = Arc::new(SteamStatusWatch::new(scope, now));
+            ui.ctx().data_mut(|d| d.insert_temp(steam_status_key, next));
+            None
+        };
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+        count
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<Arc<SteamStatusWatch>>(steam_status_key));
+        None
+    };
+
     // One status panel, separate configured policy and observed connection.
     // Scanned device names, paths and IDs are deliberately not UI data.
     let status_title = format!("{} · {}", t!("Steam Input"), t!("Status"));
@@ -136,9 +216,7 @@
             heading_text, SpPalette::GREYNEUTRAL_12);
     }
     y = heading.bottom();
-    let rows = [
-        t!("Xbox"), t!("PlayStation"), t!("Switch Pro"), t!("Generic"),
-    ];
+    let rows = property_controller_status_rows();
     let pad = (30.0 * s).min(matrix_w * 0.08);
     let family_x = left + indent + pad;
     let policy_x = left + indent + (178.0 * s).min(matrix_w * 0.38);
@@ -151,10 +229,23 @@
     ];
     // All three real status columns wrap independently. Reserve the maximum
     // measured line height per row before painting or positioning later fields.
-    let measured: Vec<_> = rows.into_iter()
-        .zip(property_input::PROPERTY_INPUT_FAMILIES).zip(connections)
-        .map(|((label, family), count)| {
-            let policy_label = policy.family_label(family, globals);
+    let counts = connections.into_iter().chain([steam_connection]);
+    let measured: Vec<_> = rows.into_iter().zip(counts)
+        .map(|(row, count)| {
+            use client::ControllerFamily::*;
+            use PropertyControllerStatus::*;
+            let (label, policy_label) = match row {
+                Mapped(family) => {
+                    let label = match family {
+                        Xbox => t!("Xbox"),
+                        PlayStation => t!("PlayStation"),
+                        SwitchPro => t!("Switch Pro"),
+                        Generic => t!("Generic"),
+                    };
+                    (label, policy.family_label(family, globals))
+                }
+                SteamController => (t!("Steam Controller"), t!("Not verified").to_owned()),
+            };
             let connection = match count {
                 Some(0) => t!("Disconnected").to_string(),
                 Some(1) => t!("Connected").to_string(),

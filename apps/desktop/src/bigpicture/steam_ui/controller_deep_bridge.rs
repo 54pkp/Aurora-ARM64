@@ -2,6 +2,127 @@
 //! and each snapshot is bound to its actual owner/context. No input, settings
 //! mutation, calibration start/save, or provider discovery lives here.
 
+
+use crate::bigpicture::settings::property_input;
+use std::time::{Duration, Instant};
+
+/// The extra row has no separate runtime family setting. Its connection
+/// evidence must not inherit an enablement claim from Generic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum PropertyControllerStatus {
+    Mapped(client::ControllerFamily),
+    SteamController,
+}
+
+pub(in crate::bigpicture) fn property_controller_status_rows()
+    -> [PropertyControllerStatus; property_input::PROPERTY_INPUT_STATUS_LEN]
+{
+    std::array::from_fn(|index| {
+        property_input::PROPERTY_INPUT_FAMILIES.get(index).copied()
+            .map(PropertyControllerStatus::Mapped)
+            .unwrap_or(PropertyControllerStatus::SteamController)
+    })
+}
+
+/// Built only inside a producer callback, not when the UI rereads its
+/// inspection cache. An absent or expired sample never means disconnected.
+#[derive(Clone, Copy)]
+pub(in crate::bigpicture) struct PropertySteamControllerSample {
+    observed_at: Instant,
+    count: Option<usize>,
+}
+
+impl PropertySteamControllerSample {
+    pub(in crate::bigpicture) fn from_producer(snapshot: &client::DetectionSnapshot, at: Instant) -> Self {
+        Self {
+            observed_at: at,
+            count: property_input::property_input_status_counts(Some(snapshot))
+                [property_input::PROPERTY_INPUT_STEAM_INDEX],
+        }
+    }
+
+    pub(in crate::bigpicture) fn refresh_due(self, now: Instant) -> bool {
+        now.saturating_duration_since(self.observed_at) >= Duration::from_millis(250)
+    }
+
+    pub(in crate::bigpicture) fn count_at(self, now: Instant) -> Option<usize> {
+        let age = now.checked_duration_since(self.observed_at)?;
+        (age < Duration::from_millis(900)).then_some(self.count).flatten()
+    }
+}
+
+#[cfg(test)]
+mod w42_steam_controller_status_tests {
+    use super::*;
+    use client::{ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot};
+
+    fn pad(id: &str, vendor_id: u16, product_id: u16) -> DetectedController {
+        DetectedController {
+            id: id.into(), name: "Steam Controller".into(), family: ControllerFamily::Generic,
+            vendor_id, product_id, connection: ConnectionKind::Unknown, slot: None,
+            battery_percent: None, backend: "SDL3", has_rumble: false,
+            has_gyro: false, live: Default::default(),
+        }
+    }
+
+    fn fixture(controllers: Vec<DetectedController>) -> DetectionSnapshot {
+        DetectionSnapshot { backend: "SDL3", controllers, note: None }
+    }
+
+    #[test]
+    fn w42_steam_controller_is_one_extra_read_only_family_not_generic_or_remote() {
+        use ControllerFamily::*;
+        use PropertyControllerStatus::*;
+        assert_eq!(property_controller_status_rows(),
+            [Mapped(Xbox), Mapped(PlayStation), Mapped(SwitchPro), Mapped(Generic), SteamController]);
+        let sample = fixture(vec![
+            pad("wired", 0x28de, 0x1102),
+            pad("wired", 0x28de, 0x1102),
+            pad("wireless", 0x28de, 0x1142),
+            pad("odin-deck-target", 0x28de, 0x12f0),
+            pad("stream-target", 0x28de, 0x11ff),
+            pad("same-name-other-vendor", 0x1234, 0x9999),
+        ]);
+        assert_eq!(property_input::property_input_status_counts(Some(&sample)),
+            [Some(0), Some(0), Some(0), Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn w42_steam_controller_unknown_conflict_and_unavailable_provider_are_not_absence() {
+        let bad = fixture(vec![
+            pad("same", 0x28de, 0x1102),
+            pad("same", 0x1234, 0x5678),
+            pad("unverified-valve", 0x28de, 0x9999),
+            pad("missing-vid-pid", 0, 0),
+            pad("", 0x28de, 0x1142),
+        ]);
+        assert_eq!(property_input::property_input_status_counts(Some(&bad)),
+            [Some(0), Some(0), Some(0), None, None]);
+        assert_eq!(property_input::property_input_status_counts(None), [None; 5]);
+        let off = DetectionSnapshot { backend: "XInput", ..Default::default() };
+        let now = Instant::now();
+        assert_eq!(PropertySteamControllerSample::from_producer(&off, now).count_at(now), None);
+        let partial = DetectionSnapshot { note: Some("access limited".into()), ..fixture(Vec::new()) };
+        assert_eq!(PropertySteamControllerSample::from_producer(&partial, now).count_at(now), None);
+    }
+
+    #[test]
+    fn w42_steam_controller_producer_age_is_never_refreshed_by_readback() {
+        let now = Instant::now();
+        let live = PropertySteamControllerSample::from_producer(
+            &fixture(vec![pad("real", 0x28de, 0x1102)]), now);
+        assert_eq!(live.count_at(now), Some(1));
+        assert!(!live.refresh_due(now + Duration::from_millis(249)));
+        assert!(live.refresh_due(now + Duration::from_millis(250)));
+        assert_eq!(live.count_at(now + Duration::from_millis(899)), Some(1));
+        assert_eq!(live.count_at(now + Duration::from_millis(900)), None);
+        assert_eq!(live.count_at(now - Duration::from_millis(1)), None);
+        let empty = PropertySteamControllerSample::from_producer(&fixture(Vec::new()), now);
+        assert_eq!(empty.count_at(now), Some(0));
+        assert_eq!(empty.count_at(now + Duration::from_secs(2)), None);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConfiguratorPage {
     Summary,
