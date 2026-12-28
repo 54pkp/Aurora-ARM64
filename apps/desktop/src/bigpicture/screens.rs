@@ -477,9 +477,69 @@ impl HiddenSort {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HiddenVisit { owner:u64, login:u64, ui_login:u64, visit:u64, epoch:u64 }
 #[derive(Clone, Debug)]
-struct HiddenView { scope:HiddenVisit, filter:HiddenFilter, sort:HiddenSort, menu:Option<(AppId,String)> }
+struct HiddenCardPaint {
+    frame: u64, clip: Rect, order: Vec<AppId>, focus: Option<Id>, cards: Vec<(AppId, Rect)>,
+}
+impl HiddenCardPaint {
+    fn admits(&self, frame: u64, clip: Rect, order: &[AppId], app: AppId, card: Rect, focus: Option<Id>) -> bool {
+        self.frame.checked_add(1) == Some(frame) && self.clip == clip && self.order.as_slice() == order
+            && focus.is_none_or(|id| self.focus == Some(id))
+            && card.is_positive() && card.intersect(clip) == card
+            && self.cards.contains(&(app, card))
+    }
+}
+#[derive(Clone, Debug)]
+struct HiddenPointerPaint {
+    app: AppId, card: Rect, clip: Rect, order: Vec<AppId>, button: egui::PointerButton,
+}
+impl HiddenPointerPaint {
+    fn matches(&self, app: AppId, card: Rect, clip: Rect, order: &[AppId]) -> bool {
+        self.app == app && self.card == card && self.clip == clip && self.order.as_slice() == order
+            && card.is_positive() && card.intersect(clip) == card
+    }
+}
+#[derive(Clone, Debug)]
+struct HiddenView {
+    scope: HiddenVisit, filter: HiddenFilter, sort: HiddenSort, menu: Option<(AppId,String)>,
+    paint: Option<HiddenCardPaint>, pointer: Option<HiddenPointerPaint>,
+    last_frame: Option<u64>, menu_neutral: bool,
+}
 impl HiddenView {
-    fn fresh(scope:HiddenVisit)->Self { Self { scope, filter:HiddenFilter::All, sort:HiddenSort::Recent, menu:None } }
+    fn fresh(scope:HiddenVisit)->Self {
+        Self { scope, filter:HiddenFilter::All, sort:HiddenSort::Recent, menu:None,
+            paint:None, pointer:None, last_frame:None, menu_neutral:false }
+    }
+}
+fn hidden_visit(bp: &BigPicture, app: &SteamApp, owner: model::SteamId) -> HiddenVisit {
+    HiddenVisit { owner, login:app.state.launch_epoch, ui_login:app.qam_identity_epochs().0,
+        visit:bp.page_since.to_bits(), epoch:bp.page_focus_epoch }
+}
+fn hidden_view_key(bp: &BigPicture, ctx: &egui::Context) -> Id { Id::unique(("bp-hidden-visit", bp.in_game(), ctx.viewport_id())) }
+
+pub(super) fn close_hidden_options_on_back(bp: &mut BigPicture, ctx: &egui::Context, app: &SteamApp) -> bool {
+    let Page::HiddenGames(owner) = bp.page() else { return false; };
+    if app.demo || app.exiting || !bp.is_steam_skin() || bp.in_game()
+        || owner == 0 || owner != app.state.steam_id || !super::handoff::focused(ctx) { return false; }
+    let scope = hidden_visit(bp, app, owner);
+    let key = hidden_view_key(bp, ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let target = ctx.data_mut(|data| {
+        let mut view = data.get_temp::<HiddenView>(key)?;
+        if view.scope != scope { return None; }
+        let (target, _) = view.menu.take()?;
+        view.paint = None;
+        view.pointer = None;
+        view.menu_neutral = false;
+        view.last_frame = Some(frame); // No old A/F9 or pointer replay into the exposed list.
+        data.insert_temp(key, view);
+        Some(target)
+    });
+    if let Some(target) = target {
+        bp.focus.current = Some(Id::unique(("bp-restore-hidden", owner, target)));
+        bp.focus.by_pointer = false;
+        ctx.request_repaint();
+        true
+    } else { false }
 }
 
 fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: model::SteamId) -> f32 {
@@ -518,8 +578,8 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
         // separator headers, pure 6-col `172×258` vertical covers (zero welded 46px Unhide block),
         // and `D01` Options context menu triggered by `A` / `Start` / F9 / right-click.
         let vs = steam_views_scale(bp, ui, f);
-        let view_key = Id::unique(("bp-hidden-visit", bp.in_game()));
-        let scope = HiddenVisit { owner, login:f.app.state.launch_epoch, ui_login:f.app.qam_identity_epochs().0, visit:bp.page_since.to_bits(), epoch:bp.page_focus_epoch };
+        let view_key = hidden_view_key(bp, ui.ctx());
+        let scope = hidden_visit(bp, f.app, owner);
         let mut view = ui.ctx().data(|d|d.get_temp::<HiddenView>(view_key))
             .filter(|old| old.scope==scope && rows.is_some()).unwrap_or_else(||HiddenView::fresh(scope));
         let mut menu_target = view.menu.take();
@@ -527,7 +587,26 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
             && !rows.as_ref().is_some_and(|list| list.iter().any(|(_, id)| id == tid))
         {
             menu_target = None;
+            view.menu_neutral = false;
+            view.paint = None;
         }
+        let frame = ui.ctx().cumulative_frame_nr();
+        let first_pass = view.last_frame != Some(frame);
+        let input_live = first_pass && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+            && super::handoff::focused(ui.ctx()) && !ui.ctx().will_discard()
+            && !super::reader_frame_marked(ui.ctx(), "covered")
+            && !f.app.demo && !f.app.exiting && bp.page() == Page::HiddenGames(owner);
+        let had_menu = menu_target.is_some();
+        let mut had_edge = f.start || f.x || f.y || f.lb || f.rb || f.stick_scroll != 0.0
+            || bp.focus.moved || ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed()
+                || i.pointer.any_released() || i.smooth_scroll_delta != Vec2::ZERO
+                || i.key_down(egui::Key::F9) || i.key_down(egui::Key::Enter));
+        let mut opened_menu = false;
+        let previous = if first_pass { view.paint.take() } else { None };
+        let old_pointer = if first_pass { view.pointer.take() } else { None };
+        let mut next_pointer = None;
+        if first_pass { view.last_frame = Some(frame); }
+        let mut paint_receipt = None;
         let browse = ui.is_enabled() && menu_target.is_none();
 
         let tab_bottom = draw_steam_library_collections_tab_bar(bp, ui, f, top, browse, vs);
@@ -581,12 +660,13 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                 (Id::unique(("bp-hidden-filter",owner)),filter_rect,format!("{}: {}",t!("Filter"),view.filter.title())),
                 (Id::unique(("bp-hidden-sort",owner)),sort_rect,format!("{}: {}",t!("Sort"),view.sort.title())),
             ];
-            let mut filter_pressed=browse && f.x && !bp.focus.moved;
-            let mut sort_pressed=browse && f.y && !bp.focus.moved;
+            let mut filter_pressed=input_live && browse && f.x && !bp.focus.moved;
+            let mut sort_pressed=input_live && browse && f.y && !bp.focus.moved;
             for (i,(key,rect,label)) in controls.into_iter().enumerate() {
                 let hit=if browse {sp_row_action(ui,&mut bp.focus,key,rect,clip,&label,None,None,false,vs)}
                     else {sp_row_info(ui.painter(),rect,&label,"",vs);shelf_hit(false,||unreachable!())};
-                if browse && hit.activated && !bp.focus.moved {
+                had_edge |= hit.activated;
+                if input_live && browse && hit.activated && !bp.focus.moved {
                     if i==0 {filter_pressed=true;} else {sort_pressed=true;}
                 }
             }
@@ -640,9 +720,11 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
             let art_h = card_w / SpMetrics::CAPSULE_PORTRAIT_ASPECT;
             let date_bar_h = 24.0 * vs;
             let mut first_set = false;
-            let open_opts_key = browse
-                && (f.start || ui.input(|i| i.key_pressed(egui::Key::F9)))
-                && !bp.focus.moved;
+            let open_opts_key = input_live && browse && f.start && !bp.focus.moved;
+            let visible_clip = clip.intersect(f.view);
+            let order: Vec<AppId> = groups.iter().flat_map(|(_, items)| items.iter().map(|(_, id, _)| *id)).collect();
+            let mut visible_cards = Vec::new();
+            let controls_changed = filter_pressed || sort_pressed;
 
             for (group_label, items) in groups {
                 // Crisp year-group separator header (`12px rgba(255,255,255,0.6)` + `1px` hairline).
@@ -693,10 +775,60 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                             .response
                             .as_ref()
                             .is_some_and(egui::Response::secondary_clicked);
-                    if browse && (hit.activated || right_clicked || (hit.focused && open_opts_key)) {
-                        menu_target = Some((id, name.clone()));
-                        bp.focus.current = Some(Id::unique(("bp-hidden-d01-opt", owner, id, 0usize)));
-                        bp.focus.by_pointer = false;
+                    let fully_visible = card.is_positive() && card.intersect(visible_clip) == card;
+                    if fully_visible { visible_cards.push((id, card)); }
+                    let pointer_click = right_clicked || hit.response.as_ref().is_some_and(egui::Response::clicked);
+                    let pointer_allowed = input_live && browse && !controls_changed && !bp.focus.moved
+                        && !f.start && !f.x && !f.y && !f.lb && !f.rb && f.stick_scroll == 0.0
+                        && fully_visible && bp.page() == Page::HiddenGames(owner);
+                    let mut pointer_admitted = false;
+                    if pointer_allowed {
+                        let (pressed, primary, secondary, over) = ui.input(|i| {
+                            let left = i.pointer.button_pressed(egui::PointerButton::Primary);
+                            let right = i.pointer.button_pressed(egui::PointerButton::Secondary);
+                            ((left ^ right).then_some(if left { egui::PointerButton::Primary } else { egui::PointerButton::Secondary }),
+                                i.pointer.button_down(egui::PointerButton::Primary),
+                                i.pointer.button_down(egui::PointerButton::Secondary),
+                                i.pointer.interact_pos().is_some_and(|p| card.contains(p)))
+                        });
+                        let candidate = if let Some(button) = pressed {
+                            (over && previous.as_ref().is_some_and(|paint|
+                                paint.admits(frame, visible_clip, &order, id, card, None))).then(||
+                                HiddenPointerPaint { app:id, card, clip:visible_clip, order:order.clone(), button })
+                        } else {
+                            old_pointer.as_ref().filter(|p| over && p.matches(id,card,visible_clip,&order)).cloned()
+                        };
+                        if let Some(candidate) = candidate {
+                            let is_left = candidate.button == egui::PointerButton::Primary;
+                            let matching_click = if is_left { hit.response.as_ref().is_some_and(egui::Response::clicked) } else { right_clicked };
+                            pointer_admitted = matching_click && ui.input(|i| i.pointer.button_released(candidate.button))
+                                && !(if is_left { secondary } else { primary });
+                            if !pointer_admitted && (if is_left { primary && !secondary } else { secondary && !primary }) {
+                                next_pointer = Some(candidate);
+                            }
+                        }
+                    }
+                    let requested = hit.activated || right_clicked || (hit.focused && open_opts_key);
+                    had_edge |= requested;
+                    if input_live && browse && !opened_menu && !controls_changed && requested
+                        && (hit.focused || pointer_click) && bp.page() == Page::HiddenGames(owner) {
+                        // Focus::item deliberately registers offscreen rows and consumes A.
+                        // Reveal a clipped target, but never turn that edge or a stale
+                        // previous layout into this card's Options/Unhide action.
+                        let admitted = !bp.focus.moved && if pointer_click { pointer_admitted }
+                            else { previous.as_ref().is_some_and(|paint|
+                                paint.admits(frame, visible_clip, &order, id, card, Some(focus_id))) };
+                        if admitted {
+                            menu_target = Some((id, name.clone()));
+                            opened_menu = true;
+                            view.menu_neutral = false;
+                            let _ = bp.focus.take_press();
+                            bp.focus.current = Some(Id::unique(("bp-hidden-d01-opt", owner, id, 0usize)));
+                            bp.focus.by_pointer = false;
+                        } else if !fully_visible && !pointer_click {
+                            bp.focus.moved = true; // Existing root scroller follows the registered card.
+                            bp.focus.by_pointer = false;
+                        }
                         ui.ctx().request_repaint();
                     }
                     if card.intersects(clip) {
@@ -740,6 +872,11 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                 }
                 y += count.div_ceil(cols) as f32 * (row_card_h + gap_y);
             }
+            if input_live && browse && !had_edge && !controls_changed && !opened_menu
+                && bp.page() == Page::HiddenGames(owner) {
+                paint_receipt = Some(HiddenCardPaint { frame, clip:visible_clip, order,
+                    focus:bp.focus.current, cards:visible_cards });
+            }
         }
 
         // Centered D01 context menu overlay for Unhide / View page / Cancel.
@@ -777,7 +914,9 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                 (2usize, t!("Cancel"), false),
             ];
             let mut my = head_r.bottom() + div_h;
-            let mut close_menu = chrome.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let modal_ready = input_live && had_menu && !opened_menu && view.menu_neutral;
+            let mut close_menu = modal_ready && chrome.dismissed_outside;
+            let mut modal_consumed = close_menu;
             for (idx, label, div_after) in opts {
                 let rid = Id::unique(("bp-hidden-d01-opt", owner, target_id, idx));
                 if idx == 0 {
@@ -789,7 +928,9 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                     bp.focus.hide_ring();
                 }
                 zoo::paint_context_menu_row(&mp, r, label, hit.focused, true, high_contrast, vs);
-                if hit.activated && !bp.focus.moved {
+                had_edge |= hit.activated;
+                if modal_ready && !modal_consumed && hit.activated && !bp.focus.moved {
+                    modal_consumed = true;
                     match idx {
                         0 => {
                             restore = Some(target_id);
@@ -798,6 +939,9 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                         1 => {
                             menu_target = None;
                             view.menu=menu_target;
+                            view.menu_neutral=false;
+                            view.paint=None;
+                            view.pointer=None;
                             ui.ctx().data_mut(|d| d.insert_temp(view_key,view));
                             bp.open(Page::Game(target_id), f.now);
                             return (y - top + 24.0 * vs).max(f.view.height());
@@ -819,9 +963,19 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
             }
             if close_menu {
                 menu_target = None;
+                view.menu_neutral = false;
                 bp.focus.current = Some(Id::unique(("bp-restore-hidden", owner, target_id)));
                 bp.focus.by_pointer = false;
                 ui.ctx().request_repaint();
+            }
+        }
+        if first_pass {
+            view.paint = if input_live && !had_menu && !opened_menu && !had_edge { paint_receipt } else { None };
+            view.pointer = if input_live && !had_menu && !opened_menu { next_pointer } else { None };
+            if menu_target.is_some() {
+                view.menu_neutral = input_live && had_menu && !opened_menu && (view.menu_neutral || !had_edge);
+            } else {
+                view.menu_neutral = false;
             }
         }
         view.menu=menu_target;
@@ -3266,6 +3420,43 @@ fn home_recs_status(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,top:f32,height:f32)->
         }
     }else{sp_row_info(ui.painter(),rect,t!("Store recommendations"),status,s);}
     height+rect.height()+8.0*s
+}
+
+#[test]
+fn w34_hidden_card_requires_fresh_neutral_complete_same_visit_geometry() {
+    let scope = HiddenVisit { owner:42, login:1, ui_login:2, visit:3, epoch:4 };
+    let clip = Rect::from_min_size(pos2(0.0,0.0),vec2(500.0,500.0));
+    let card = Rect::from_min_size(pos2(20.0,40.0),vec2(100.0,150.0));
+    let clipped = card.translate(vec2(0.0,400.0));
+    let offscreen = card.translate(vec2(0.0,600.0));
+    let focus = Id::unique(("bp-restore-hidden",42_u64,7_u32));
+    let receipt = HiddenCardPaint { frame:7, clip, order:vec![7,8], focus:Some(focus), cards:vec![(7,card)] };
+    assert!(receipt.admits(8,clip,&[7,8],7,card,Some(focus)));
+    assert!(!receipt.admits(7,clip,&[7,8],7,card,Some(focus))); // duplicate pass
+    assert!(!receipt.admits(9,clip,&[7,8],7,card,Some(focus))); // interrupted/covered
+    let after_reveal = HiddenCardPaint { frame:9, ..receipt.clone() };
+    assert!(after_reveal.admits(10,clip,&[7,8],7,card,Some(focus))); // later neutral registration then a new edge
+    for rect in [clipped, offscreen, card.translate(vec2(0.0,1.0))] {
+        assert!(!receipt.admits(8,clip,&[7,8],7,rect,Some(focus)));
+    }
+    assert!(!receipt.admits(8,clip,&[8,7],7,card,Some(focus))); // reorder
+    assert!(!receipt.admits(8,clip,&[8],7,card,Some(focus))); // hidden removed
+    assert!(!receipt.admits(8,clip,&[7,8],8,card,Some(focus)));
+    assert!(!receipt.admits(8,clip,&[7,8],7,card,Some(Id::new("new focus"))));
+    let resized = clip.shrink(1.0);
+    assert!(!receipt.admits(8,resized,&[7,8],7,card,Some(focus)));
+    let pointer = HiddenPointerPaint { app:7, card, clip, order:vec![7,8], button:egui::PointerButton::Secondary };
+    assert!(pointer.matches(7,card,clip,&[7,8]));
+    assert!(!pointer.matches(8,card,clip,&[7,8]));
+    assert!(!pointer.matches(7,clipped,clip,&[7,8]));
+    assert!(!pointer.matches(7,card,resized,&[7,8]));
+    assert!(!pointer.matches(7,card,clip,&[8,7]));
+    for changed in [HiddenVisit { owner:43,..scope }, HiddenVisit { login:5,..scope },
+        HiddenVisit { ui_login:5,..scope }, HiddenVisit { visit:5,..scope }, HiddenVisit { epoch:5,..scope }] {
+        assert_ne!(changed,scope);
+        let fresh = HiddenView::fresh(changed);
+        assert!(fresh.paint.is_none() && fresh.pointer.is_none() && fresh.menu.is_none() && !fresh.menu_neutral);
+    }
 }
 
 #[test]

@@ -1729,6 +1729,7 @@ pub struct QuickAccess {
     body_input_gate: QamBodyInputGate,
     pending_sound: Option<Cue>,
     friend_cache: FriendRowsCache,
+    voice_gesture: QamVoiceGesture,
     notification_preferences_open: bool,
     night_mode: NightModeConfig,
     display_color: DisplayColorEngine,
@@ -1846,6 +1847,7 @@ impl QuickAccess {
             body_input_gate: QamBodyInputGate::default(),
             pending_sound: None,
             friend_cache: FriendRowsCache::default(),
+            voice_gesture: QamVoiceGesture::default(),
             notification_preferences_open: false,
             night_mode: NightModeConfig::default(),
             display_color: DisplayColorEngine::default(),
@@ -4236,6 +4238,9 @@ pub(super) fn show_with_native_paint(
         })
     });
     let mut help_nav = None;
+    if help_active || active_section != Section::Friends {
+        drawer.voice_gesture.revoke();
+    }
     close |= if help_active {
         help_nav = if matches!(&drawer.help_visit, HelpVisit::Report { .. }) {
             draw_scoped_help_report(
@@ -4450,10 +4455,13 @@ pub(super) fn show_with_native_paint(
                 }
             }
             Section::Friends => {
-                if steam_skin && !f.app.demo && !f.app.exiting && !close && !animating && modal_clear
-                    && let Some(route) = qam_voice_row(&mut rows, bp, f, drawer.instance, drawer.visit)
-                {
-                    voice_origin = bp.begin_qam_voice(&f.app.state, rows.ui.ctx(), route, now);
+                if steam_skin && !f.app.demo && !f.app.exiting && !close && !animating && modal_clear {
+                    if let Some(route) = qam_voice_row(&mut rows, bp, f, drawer.instance, drawer.visit,
+                        &mut drawer.voice_gesture) {
+                        voice_origin = bp.begin_qam_voice(&f.app.state, rows.ui.ctx(), route, now);
+                    }
+                } else {
+                    drawer.voice_gesture.revoke();
                 }
                 if voice_origin.is_some() { true }
                 else { friend_rows(&mut rows, bp, f, &mut drawer.friend_cache, gap12) }
@@ -4792,36 +4800,237 @@ pub(super) fn show_with_native_paint(
     native_paint
 }
 
+// The route is a navigation destination, not a call/answer/join grant.
+// Group navigation alone does not identify a particular live room or call,
+// and Friends(None) can survive an incoming invitation replacement.
+#[derive(Clone, PartialEq, Eq)]
+struct QamVoiceTarget {
+    session: model::voice::VoiceSessionScope,
+    route: super::steam_ui::VoiceRoute,
+    call: Option<model::voice::VoiceCallScope>,
+    incoming: Vec<SteamId>,
+    invites: Vec<model::voice::VoiceInviteTicket>,
+}
+
+impl QamVoiceTarget {
+    fn current(state: &client::State) -> Option<Self> {
+        use super::steam_ui::{self, VoiceNoticeKey, VoiceRoute};
+        let session = steam_ui::voice_session(state)?;
+        let projection = steam_ui::voice_projection(state);
+        let route = projection.header_link().map_or(VoiceRoute::Friends(None), |link| link.route);
+        if !steam_ui::voice_route_available(state, route) { return None; }
+        let call = match projection.call {
+            Some(VoiceNoticeKey::Call(scope, ..)) => Some(scope),
+            _ => None,
+        };
+        let mut incoming: Vec<_> = state.voice.incoming.iter().copied()
+            .filter(|&peer| peer != 0 && peer != session.account).collect();
+        incoming.sort_unstable();
+        incoming.dedup();
+        let mut invites: Vec<_> = state.voice.incoming_tickets.iter().copied()
+            .filter(|ticket| ticket.identifies(session)).collect();
+        invites.sort_unstable_by_key(|ticket| (ticket.peer, ticket.voice_chat, ticket.generation));
+        invites.dedup();
+        Some(Self { session, route, call, incoming, invites })
+    }
+}
+
+#[derive(Default)]
+struct QamVoiceGesture {
+    presented: Option<(Id, QamVoiceTarget)>,
+    serial: u64,
+    first_frame: u64,
+    last_frame: u64,
+}
+
+impl QamVoiceGesture {
+    fn revoke(&mut self) {
+        self.presented = None;
+    }
+
+    fn observe(&mut self, frame: u64, owner: Id, target: QamVoiceTarget) -> Option<(Id, bool)> {
+        let stable_owner = self.presented.as_ref().is_some_and(|(previous, value)|
+            *previous == owner && *value == target
+                && frame >= self.last_frame && frame.saturating_sub(self.last_frame) <= 1);
+        if !stable_owner {
+            // Never recycle a press key, even if A→B→A happens within one
+            // egui frame or the row disappears and returns while held.
+            self.serial = self.serial.checked_add(1)?;
+            self.presented = Some((owner, target));
+            self.first_frame = frame;
+        }
+        self.last_frame = frame;
+        Some((owner.with(("qam-voice-target", self.serial)), frame > self.first_frame))
+    }
+}
+
+fn qam_voice_navigation(
+    ui: &Ui, gesture: &mut QamVoiceGesture, owner: Id, target: QamVoiceTarget,
+    rect: Rect, clip: Rect, visible: bool, hit: &Hit, direction: bool,
+) -> Option<super::steam_ui::VoiceRoute> {
+    if !visible {
+        gesture.revoke();
+        return None;
+    }
+    let route = target.route;
+    let (press_owner, previously_presented) =
+        gesture.observe(ui.ctx().cumulative_frame_nr(), owner, target)?;
+    let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
+    let primary = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let down = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
+    let (pointer_ok, _) = primitives::visible_selection_pointer(
+        ui, press_owner, rect, clip, previously_presented, primary, down,
+    );
+    let repeated = ui.input(|i| i.events.iter().any(|event| matches!(event,
+        egui::Event::Key { pressed: true, repeat: true, .. })));
+    (previously_presented && hit.activated && !repeated && !direction
+        && (!clicked || pointer_ok)).then_some(route)
+}
+
 fn qam_voice_row(
     rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>, instance: u64, visit: u64,
+    gesture: &mut QamVoiceGesture,
 ) -> Option<super::steam_ui::VoiceRoute> {
     let state = &f.app.state;
-    let scope = super::steam_ui::voice_session(state)?;
-    let route = super::steam_ui::voice_header_link(state)
-        .map_or(super::steam_ui::VoiceRoute::Friends(None), |link| link.route);
-    if !super::steam_ui::voice_route_available(state, route) || !rows.active
-        || !rows.ui.is_enabled() || rows.ui.ctx().will_discard() || !super::handoff::focused(rows.ui.ctx())
-    { return None; }
+    let Some(target) = QamVoiceTarget::current(state) else {
+        gesture.revoke();
+        return None;
+    };
+    if !rows.active || !rows.ui.is_enabled() || rows.ui.ctx().will_discard()
+        || !super::handoff::focused(rows.ui.ctx())
+    {
+        gesture.revoke();
+        return None;
+    }
     let rect = steam_qam_field_rect(rows, 48.0);
     let clip = rows.clip.intersect(rows.ui.clip_rect());
     let visible = super::recording_full_rect(rect, clip);
     let id = qa_id("friend-voice");
     let hit = rows.focus.item(rows.ui, id, rect, if visible { clip } else { Rect::NOTHING }, rows.place);
-    let prior_owner = rows.ui.id().with((id, instance, visit, scope.account, scope.epoch))
+    let owner = rows.ui.id().with((id, instance, visit, target.session.account, target.session.epoch))
         .with((state.launch_epoch, state.playing, state.playing_revision,
             super::qam_visible_configure_generation(rows.ui.ctx(), bp.in_game())));
-    let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
-    let primary = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-    let down = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
-    let (pointer_ok, _) = super::steam_ui::primitives::visible_selection_pointer(
-        rows.ui, prior_owner, rect, clip, visible, primary, down,
-    );
+    let route = qam_voice_navigation(rows.ui, gesture, owner, target, rect, clip, visible,
+        &hit, rows.focus.last_dir.is_some());
     steam_skin_panels::paint_qam_action_row(rows.ui.painter(), rect, icons::CHAT,
         t!("Voice chat"), "", hit.focused && visible, false, rows.s, &SteamSkinPalette::steam_deck_dark());
-    let repeated = rows.ui.input(|i| i.events.iter().any(|event| matches!(event,
-        egui::Event::Key { pressed: true, repeat: true, .. })));
-    (visible && hit.activated && !repeated && rows.focus.last_dir.is_none()
-        && (!clicked || pointer_ok)).then_some(route)
+    route
+}
+
+#[cfg(test)]
+#[test]
+fn w34_qam_voice_cross_frame_press_only_navigates_the_fresh_presented_target() {
+    use super::steam_ui::VoiceRoute;
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+    use model::voice::{Call, CallPhase, CallTarget, VoiceCallScope, VoiceInviteTicket, VoiceSessionScope};
+
+    fn state(target: Option<CallTarget>, generation: u64, invite: Option<u64>) -> client::State {
+        let mut state = client::State::default();
+        state.steam_id = model::account_to_steam_id(1);
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.launch_epoch = 3;
+        let session = VoiceSessionScope { account: state.steam_id, epoch: 7 };
+        state.voice_session_scope = Some(session);
+        if let Some(target) = target {
+            state.voice.call = Some(Call { target, phase: CallPhase::InCall, people: vec![],
+                muted: false, deaf: false, mic_problem: None, speaker_problem: None });
+            state.voice_call_scope = Some(VoiceCallScope { session, generation, target });
+        }
+        if let Some(generation) = invite {
+            let peer = model::account_to_steam_id(4);
+            state.voice.incoming = vec![peer];
+            state.voice.incoming_tickets = vec![VoiceInviteTicket { session, peer,
+                voice_chat: 99, generation }];
+        }
+        state
+    }
+
+    let ctx = egui::Context::default();
+    let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 240.0));
+    let rect = Rect::from_min_max(pos2(40.0, 60.0), pos2(280.0, 110.0));
+    let id = qa_id("friend-voice");
+    let pos = rect.center();
+    let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary,
+        pressed, modifiers: Modifiers::NONE };
+    let down = || vec![Event::PointerMoved(pos), button(true)];
+    let up = || vec![button(false)];
+    let idle = state(None, 0, None);
+    let peer = model::account_to_steam_id(2);
+    let friend = state(Some(CallTarget::Friend(peer)), 10, None);
+    let other = state(Some(CallTarget::Friend(model::account_to_steam_id(3))), 11, None);
+    let group = state(Some(CallTarget::Room { group: 20, room: 21 }), 12, None);
+    let new_room = state(Some(CallTarget::Room { group: 20, room: 22 }), 13, None);
+    let incoming = state(None, 0, Some(14));
+    let new_invite = state(None, 0, Some(15));
+
+    let mut gesture = QamVoiceGesture::default();
+    let mut frame = |state: &client::State, events, visible, a| {
+        let mut result = None;
+        let mut output = ctx.run_ui(RawInput { screen_rect: Some(bounds), focused: true,
+            events, ..Default::default() }, |ui| {
+            let mut focus = Focus::default();
+            focus.current = Some(id);
+            focus.begin(ui, None, a);
+            let hit = focus.item(ui, id, rect, if visible { bounds } else { Rect::NOTHING }, Place::Page);
+            if let Some(target) = QamVoiceTarget::current(state) {
+                result = qam_voice_navigation(ui, &mut gesture, ui.id().with(id),
+                    target, rect, bounds, visible, &hit, focus.last_dir.is_some());
+            } else {
+                gesture.revoke();
+            }
+        });
+        output.textures_delta.clear();
+        result
+    };
+
+    assert_eq!(frame(&idle, vec![], true, false), None);
+    assert_eq!(frame(&idle, down(), true, false), None);
+    assert_eq!(frame(&friend, up(), true, false), None, "the new friend cannot inherit the old gesture");
+    assert_eq!(frame(&friend, down(), true, false), None);
+    assert_eq!(frame(&friend, up(), true, false), Some(VoiceRoute::Friends(Some(peer))));
+    // ABA and actual same-group room replacement both require a new press.
+    assert_eq!(frame(&friend, down(), true, false), None);
+    assert_eq!(frame(&other, vec![], true, false), None);
+    assert_eq!(frame(&friend, up(), true, false), None, "A→B→A must not resurrect a held key");
+    assert_eq!(frame(&group, vec![], true, false), None);
+    assert_eq!(frame(&group, down(), true, false), None);
+    assert_eq!(frame(&new_room, up(), true, false), None, "same Group route, different actual call");
+    assert_eq!(frame(&new_room, down(), true, false), None);
+    let route = frame(&new_room, up(), true, false);
+    assert_eq!(route, Some(VoiceRoute::Group(20)));
+
+    // Friends(None) is also the incoming route: same peer but different
+    // invitation, or an ended invitation, must retire the contact.
+    assert_eq!(frame(&incoming, vec![], true, false), None);
+    assert_eq!(frame(&incoming, down(), true, false), None);
+    assert_eq!(frame(&new_invite, up(), true, false), None);
+    assert_eq!(frame(&new_invite, down(), true, false), None);
+    assert_eq!(frame(&idle, up(), true, false), None);
+    assert_eq!(frame(&idle, down(), true, false), None);
+    assert_eq!(frame(&idle, vec![], false, false), None);
+    assert_eq!(frame(&idle, up(), true, false), None, "hidden row cannot retain a press");
+    assert_eq!(frame(&idle, down(), true, false), None);
+    assert_eq!(frame(&idle, up(), true, false), Some(VoiceRoute::Friends(None)));
+    // A freshly changed route is not an already presented controller target.
+    assert_eq!(frame(&friend, vec![], true, true), None);
+    assert_eq!(frame(&friend, vec![], true, false), None);
+    assert_eq!(frame(&friend, vec![], true, true), Some(VoiceRoute::Friends(Some(peer))));
+    drop(frame);
+
+    // The actual production continuation accepts only State and changes the
+    // navigation page; the active call and invitation state stay untouched.
+    let before = new_room.voice.clone();
+    let mut bp = BigPicture::default();
+    bp.active = true;
+    let mut output = ctx.run_ui(RawInput { focused: true, screen_rect: Some(bounds),
+        ..Default::default() }, |ui| {
+        let opened = bp.begin_qam_voice(&new_room, ui.ctx(), route.unwrap(), 1.0);
+        assert!(opened.is_some());
+        assert_eq!(bp.page(), Page::Voice(new_room.voice_session_scope.unwrap(), VoiceRoute::Group(20)));
+    });
+    output.textures_delta.clear();
+    assert_eq!(new_room.voice, before);
 }
 
 fn draw_header(
