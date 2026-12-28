@@ -829,6 +829,21 @@ pub(super) struct ListedDropdown {
     pub(super) closed_frame: Option<u64>,
     pub(super) focus: crate::bigpicture::focus::Focus,
     pub(super) mode_preview: Option<ModePreviewUi>,
+    // The global game-cap catalog has nonpersistent More options. Keep the
+    // exact reviewed full origin while changing only the visible sheet.
+    pub(super) resolution_more: bool,
+}
+
+fn game_cap_menu(origin:&ListedChoiceOrigin) -> bool {
+    origin.section==DISPLAY && origin.row==Id::unique(("bp-set-row",DISPLAY,"disp-max-game-resolution"))
+        && !origin.options.entries.is_empty()
+        && origin.options.entries.iter().all(|(key,_)|key.starts_with("game-cap:"))
+}
+
+fn game_cap_visible_indices(origin:&ListedChoiceOrigin, expanded:bool) -> Option<Vec<usize>> {
+    game_cap_menu(origin).then(||origin.options.entries.iter().enumerate()
+        .filter(|(i,(key,_))|expanded || !key.starts_with("game-cap:extra:") || origin.options.selected==Some(*i))
+        .map(|(i,_)|i).collect())
 }
 
 impl ListedDropdown {
@@ -852,6 +867,8 @@ impl ListedDropdown {
             return;
         }
         self.focus = crate::bigpicture::focus::Focus::default();
+        self.resolution_more=game_cap_menu(&origin) && origin.options.selected.and_then(|i|origin.options.entries.get(i))
+            .is_some_and(|(key,_)|key.starts_with("game-cap:extra:"));
         self.context = Some(ctx.clone());
         self.opened = Some((origin, frame));
         self.fresh = Some((frame, step));
@@ -862,6 +879,7 @@ impl ListedDropdown {
         let (origin, _) = self.opened.take()?;
         self.context = None;
         self.fresh = None;
+        self.resolution_more=false;
         self.focus = crate::bigpicture::focus::Focus::default();
         self.closed_frame = Some(ctx.cumulative_frame_nr());
         ctx.request_repaint();
@@ -898,12 +916,37 @@ impl ListedDropdown {
             // Only explicit picks from the fresh authoritative option snapshot may reach the backend.
             // The final row is a dismissal, never an out-of-range display or language preference.
             let cancel = t!("Cancel");
-            let mut visible = names.clone();
+            let indices=game_cap_visible_indices(origin,self.resolution_more);
+            let mut visible:Vec<_>=indices.as_ref().map_or_else(||names.clone(),|indices|
+                indices.iter().map(|&i|names[i]).collect());
+            let actual_len=visible.len();
+            let more=indices.is_some() && actual_len<names.len();
+            let checked=indices.as_ref().map_or(origin.options.selected,|indices|
+                origin.options.selected.and_then(|selected|indices.iter().position(|i|*i==selected)));
+            if more {visible.push(t!("More options"));}
+            let cancel_index=visible.len();
             visible.push(&cancel);
             match crate::bigpicture::steam_ui::gap5_picker::show_with_title(ui, &mut self.focus, screen, sheet_id, menu,
-                &visible, origin.options.selected, unit, s, &origin.title) {
-                primitives::SpDropdownOutcome::Selected(index) if index == names.len() =>
+                &visible, checked, unit, s, &origin.title) {
+                primitives::SpDropdownOutcome::Selected(index) if index==cancel_index =>
                     primitives::SpDropdownOutcome::Cancelled,
+                primitives::SpDropdownOutcome::Selected(index) if more && index==actual_len => {
+                    // More is a navigation-only action. Leave the full origin
+                    // and same fresh source in place, but start a new sheet
+                    // pass so the old A/tap cannot select a different cap.
+                    self.resolution_more=true;
+                    self.focus=crate::bigpicture::focus::Focus::default();
+                    if let Some((_,opened))=self.opened.as_mut(){*opened=frame;}
+                    ctx.request_repaint();
+                    return None;
+                }
+                primitives::SpDropdownOutcome::Selected(index) => {
+                    match indices.as_ref() {
+                        Some(indices)=>indices.get(index).copied().map_or(primitives::SpDropdownOutcome::Cancelled,
+                            primitives::SpDropdownOutcome::Selected),
+                        None=>primitives::SpDropdownOutcome::Selected(index),
+                    }
+                }
                 outcome => outcome,
             }
         } else {

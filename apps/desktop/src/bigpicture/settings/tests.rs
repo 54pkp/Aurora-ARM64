@@ -4246,6 +4246,52 @@ mod w195_gap4_settings {
     }
 
     #[test]
+    fn w40_game_cap_more_is_navigation_only_and_cancel_keeps_original_index() {
+        use crate::app::{DisplayResolutionPrefs,ResolutionPreset};
+        use ResolutionPreset::*;
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1920.0,1080.0));
+        let row=Id::unique(("bp-set-row",DISPLAY,"disp-max-game-resolution"));
+        let mut sheet=ListedDropdown::default();
+        let drive=|sheet:&mut ListedDropdown,open,dir,confirm,current| {
+            let mut result=None;
+            let mut output=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),..Default::default()},|ui|{
+                let prefs=DisplayResolutionPrefs{game_max:current,..Default::default()};
+                let Row::Choice{label:title,value,step,..}=display::resolution_choice(prefs,true) else{panic!("real cap choice")};
+                let origin=ListedChoiceOrigin {section:DISPLAY,row,title,value,options:step.menu.clone().unwrap()};
+                sheet.route_row(&ctx,origin,step,open);
+                let input=SettingsDropdownFrame {dir,confirm,..Default::default()};
+                result=sheet.draw(ui,screen,1.8,&input,Some(1.0)).map(|(_,id,pick)|{
+                    assert_eq!(id,row);
+                    pick.map(|(_,index)|index) // never invoke production write in this fixture
+                });
+            });
+            output.textures_delta.clear();
+            result
+        };
+        assert_eq!(drive(&mut sheet,true,None,true,Default),None);
+        assert_eq!(drive(&mut sheet,false,None,false,Default),None);
+        // Primary seven rows, then More. This uses the actual sheet navigation.
+        for _ in 0..7 {assert_eq!(drive(&mut sheet,false,Some(Dir::Down),false,Default),None);}
+        assert_eq!(drive(&mut sheet,false,None,true,Default),None);
+        assert!(sheet.resolution_more && sheet.is_open());
+        assert_eq!(sheet.opened.as_ref().unwrap().0.options.entries.len(),10);
+        assert_eq!(sheet.opened.as_ref().unwrap().0.options.selected,Some(0));
+        assert_eq!(drive(&mut sheet,false,None,false,Default),None);
+        for _ in 0..7 {assert_eq!(drive(&mut sheet,false,Some(Dir::Down),false,Default),None);}
+        assert_eq!(drive(&mut sheet,false,None,true,Default),Some(Some(7))); // exact 1280x800 backing index
+        assert!(!sheet.is_open());
+        // An extra currently selected is immediately visible, not remapped to
+        // a primary row. Cancel in the expanded list must never return a StepAct.
+        assert_eq!(drive(&mut sheet,true,None,true,Wxga),None);
+        assert!(sheet.resolution_more);
+        assert_eq!(drive(&mut sheet,false,None,false,Wxga),None);
+        for _ in 0..3 {assert_eq!(drive(&mut sheet,false,Some(Dir::Down),false,Wxga),None);}
+        assert_eq!(drive(&mut sheet,false,None,true,Wxga),Some(None));
+        assert!(!sheet.is_open());
+    }
+
+    #[test]
     fn w195_gap4_sheet_exact_pick_cancel_and_changed_source() {
         let ctx=egui::Context::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1920.0,1080.0));
