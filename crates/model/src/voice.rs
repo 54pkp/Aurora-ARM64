@@ -26,6 +26,24 @@ pub struct VoiceSessionScope {
     pub epoch: u64,
 }
 
+/// The exact incoming private call observed by the user. Volatile and
+/// never reused, even for a second invitation from the same friend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VoiceInviteTicket {
+    pub session: VoiceSessionScope,
+    pub peer: SteamId,
+    pub voice_chat: u64,
+    pub generation: u64,
+}
+
+impl VoiceInviteTicket {
+    pub fn identifies(self, session: VoiceSessionScope) -> bool {
+        self.session == session && session.account != 0 && session.epoch != 0
+            && self.peer != 0 && self.peer != session.account
+            && self.voice_chat != 0 && self.generation != 0
+    }
+}
+
 /// A room admission observed at the explicit listening-consent UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VoiceRoomTicket {
@@ -103,6 +121,8 @@ pub struct VoiceState {
     pub call: Option<Call>,
     /// Friends calling you right now.
     pub incoming: Vec<SteamId>,
+    /// Authoritative invitation instances; bare friend IDs are display only.
+    pub incoming_tickets: Vec<VoiceInviteTicket>,
 }
 
 /// A microphone or speaker to choose from.
@@ -252,8 +272,8 @@ pub enum VoiceOp {
     CallFriend(SteamId),
     JoinRoom { group: u64, room: u64 },
     /// Pick up a friend's call.
-    Accept(SteamId),
-    Decline(SteamId),
+    Accept(VoiceInviteTicket),
+    Decline(VoiceInviteTicket),
     /// Hang up, or leave the channel.
     Leave,
     SetMuted(bool),

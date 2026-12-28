@@ -6097,7 +6097,7 @@
 "Report accepted" = "报告已受理"
 "From the global Downloads settings" = "来自全局下载设置"
 "Global setting unavailable" = "全局设置不可用"
-"Use global display setting ({width}×{height})" = "使用全局显示设置（{width}×{height}）"
+"Use global display setting ({width}×{height})" = "全局设置（{width}×{height}）"
 "Press Y or F4 to learn more" = "按 Y 或 F4 了解更多"
 "Could not confirm the display preference." = "无法确认显示偏好。"
 "Pause background downloads while playing" = "游戏时暂停后台下载"
@@ -6450,3 +6450,16 @@
 "Audio device" = "音频设备"
 "Confirmed device" = "已确认的设备"
 "Select device" = "选择设备"
+
+
+# W18 read-only controller template binding details
+"Xbox (ABXY)" = "Xbox (ABXY)"
+"Nintendo (BAYX)" = "Nintendo (BAYX)"
+"Left mouse button" = "鼠标左键"
+"Right mouse button" = "鼠标右键"
+"Camera reset" = "重置视角"
+"Left Shift" = "左 Shift 键"
+"Space / Enter / Esc / Tab" = "空格 / 回车 / Esc / Tab"
+"Enter / Back / Tab / Refresh" = "回车 / 返回 / Tab / 刷新"
+"Click action: {action}" = "按下动作：{action}"
+"Sensitivity: {percent}%" = "灵敏度：{percent}%"

@@ -1,4 +1,4 @@
-//! Read-only transfer summary. Only Downloads owns recovery and queue actions.
+//! Transfer summary. Only Downloads owns download recovery and queue actions.
 use client::download::held::Reason;
 use model::{DownloadPhase, DownloadStatus};
 
@@ -178,6 +178,8 @@ fn observe_lifecycle(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Summary {
     Moving((u64, u64)),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    MoveTerminal(local::manage::MovePhase),
     BackingUp((u64, u64)),
     Restoring((u64, u64)),
     Transfer(&'static str, (u64, u64)),
@@ -192,7 +194,17 @@ enum Summary {
 
 impl Summary {
     fn storage(state: &client::State, id: model::AppId) -> Option<Self> {
-        if let Some(p) = state.moving.get(&id) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let scoped = accepted_move(state, id);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(p) = scoped.filter(|p| !p.phase.is_terminal()) {
+            return Some(Self::Moving((p.done_bytes, p.total_bytes)));
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let use_legacy = true;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let use_legacy = scoped.is_none();
+        if let Some(p) = state.moving.get(&id).filter(|_| use_legacy) {
             return Some(Self::Moving((p.done_bytes, p.total_bytes)));
         }
         if let Some(p) = state.backing_up.get(&id) {
@@ -250,6 +262,8 @@ impl Summary {
     }
 
     fn opens_downloads(self) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if matches!(self, Self::MoveTerminal(_)) { return false; }
         !matches!(self, Self::Moving(_) | Self::BackingUp(_) | Self::Restoring(_))
     }
 }
@@ -315,7 +329,40 @@ pub(super) fn storage_row(
     true
 }
 
-/// Return true only when leaving Manage so the old page stops registering actions.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn accepted_move(state: &client::State, id: model::AppId) -> Option<&client::odin_storage::MoveSnapshot> {
+    state.move_status(id).filter(|snapshot| {
+        snapshot.ticket.app() == id && snapshot.ticket.matches_session(state.steam_id, state.launch_epoch)
+    })
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn move_phase_label(phase: local::manage::MovePhase) -> &'static str {
+    use i18n::t;
+    use local::manage::MovePhase::*;
+    match phase {
+        Preparing => t!("Preparing move…"),
+        Copying => t!("Moving game…"),
+        CopiedSourceRetained => t!("Verifying moved files…"),
+        Publishing | Committing => t!("Finishing move…"),
+        StopRequested => t!("Stopping move…"),
+        Cancelled => t!("Move canceled."),
+        CancelledSourceRetained => t!("Move canceled after copying. Check both libraries before trying again."),
+        Completed => t!("Move complete."),
+        Failed => t!("Move did not finish. Check both libraries before trying again."),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn move_status_distinguishes_stopping_publishing_and_terminal_outcomes() {
+    use local::manage::MovePhase::*;
+    assert_ne!(move_phase_label(StopRequested), move_phase_label(Publishing));
+    assert_ne!(move_phase_label(Cancelled), move_phase_label(CancelledSourceRetained));
+    assert_ne!(move_phase_label(Completed), move_phase_label(Failed));
+}
+
+/// Return true when opening a review or leaving Manage so the old page stops registering actions.
 pub(super) fn show(
     bp: &mut super::BigPicture,
     ui: &egui::Ui,
@@ -333,22 +380,36 @@ pub(super) fn show(
     let download = state.downloads.get(&id);
     let held = state.held.rows.iter().find(|row| row.request.app_id == id);
     let storage = Summary::storage(state, id);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let scoped_move = accepted_move(state, id);
     let queue_index = state.download_queue.iter().position(|app| *app == id);
     let worker = worker_active(state, id);
     let lifecycle = observe_lifecycle(ui.ctx(), state.steam_id, id, download, queue_index.is_some(), worker);
-    let Some(summary) = Summary::read(
+    let summary = Summary::read(
         storage,
         download,
         held.map(|row| (&row.reason, row.request.target.is_some())),
         queue_index,
-    ).or_else(|| worker.then_some(Summary::Transfer("Preparing…", (0, 0)))) else {
+    ).or_else(|| worker.then_some(Summary::Transfer("Preparing…", (0, 0))));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let summary = summary.or_else(|| {
+        let phase = scoped_move?.phase;
+        phase.is_terminal().then_some(Summary::MoveTerminal(phase))
+    });
+    let Some(summary) = summary else {
         return false;
     };
 
     let mut text = match summary {
         Summary::BackingUp(_) => t!("Backing up game files…").to_owned(),
         Summary::Restoring(_) => t!("Restoring game files…").to_owned(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Summary::Moving(_) => scoped_move.map(|snapshot| move_phase_label(snapshot.phase))
+            .unwrap_or_else(|| t!("Moving game…")).to_owned(),
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         Summary::Moving(_) => t!("Moving game…").to_owned(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Summary::MoveTerminal(phase) => move_phase_label(phase).to_owned(),
         Summary::Transfer(key, _) => download
             .filter(|d| d.paused && d.phase != DownloadPhase::Finishing)
             .and_then(|_| crate::builtin::downloads::held_ui::pause_error(&state.held, id))
@@ -423,6 +484,20 @@ pub(super) fn show(
             paint::bar(ui, &f.t, bar, frac, false);
         }
         *y = bar.bottom() + 12.0 * s;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if matches!(summary, Summary::Moving(_))
+        && let Some(snapshot) = super::move_ui::stoppable_move(bp, ui, f, id)
+    {
+        let row = Rect::from_min_size(pos2(left, *y), vec2(width, (58.0 * s).max(44.0)));
+        let hit = super::steam_or_aurora_row(
+            bp, ui, f, super::move_ui::stop_row_id(&snapshot.ticket), row,
+            icons::X, t!("Stop move"), "", false, false,
+        );
+        *y = row.bottom() + 14.0 * s;
+        if hit.activated && can_act(bp, ui, f, id) && super::move_ui::open_stop_review(bp, ui, f, id) {
+            return true;
+        }
     }
     if !summary.opens_downloads() {
         return false;

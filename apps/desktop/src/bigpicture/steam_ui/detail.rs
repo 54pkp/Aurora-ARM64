@@ -24,6 +24,7 @@
 use egui::{
     Align2, Color32, CornerRadius, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2,
 };
+use crate::builtin::store::{StoreShot, StoreShotFeed};
 use i18n::t;
 use model::{AppId, LibraryLogoAnchor, art};
 use std::{
@@ -520,7 +521,7 @@ pub(crate) struct GameDetailModel {
 }
 
 /// Pure user intent returned by [`draw`] and executed by `screens::apply_game_detail_action`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum GameDetailAction {
     PrimaryCta,
     StopRunning,
@@ -534,7 +535,7 @@ pub(crate) enum GameDetailAction {
     OpenFullGameStore,
     OpenSupport,
     OpenMedia,
-    OpenStoreShot(usize),
+    OpenStoreShot(StoreShot),
     OpenWorkshop,
     OpenCommunityNews,
     OpenNewsPost(usize),
@@ -622,7 +623,7 @@ struct DetailDrawInput<'a> {
     steam_launcher: bool,
     standard_text_scale: bool,
     steam_art: Option<DetailArtRoot<'a>>,
-    store_shots: Vec<(usize, String)>,
+    store_shots: Vec<StoreShot>,
     social: Option<&'a Re5Social>,
     share: Option<&'a mut bool>,
     family: Option<&'a FamilyDetail>,
@@ -763,11 +764,13 @@ pub(crate) fn draw(
     let store_shots = if model.active_tab == DetailTab::Community && steam_launcher
         && !model.is_soundtrack && !f.app.demo && model.app_id != 0
         && interface_high_contrast == Some(false) && super::gap2_wide(f.view, f.s) {
-        super::super::screens::with_store(f.app, f.actions, |st, cx| {
-            st.details_for(cx, model.app_id).map(|d| d.screenshots.iter().enumerate()
-                .filter(|(_, shot)| shot.thumb.starts_with("https://")).take(3)
-                .map(|(index, shot)| (index, shot.thumb.clone())).collect::<Vec<_>>())
-        }).flatten().unwrap_or_default()
+        match super::super::screens::store_shot_feed(bp, f, model.app_id) {
+            StoreShotFeed::Ready(mut shots) => {
+                shots.truncate(3);
+                shots
+            }
+            _ => Vec::new(),
+        }
     } else { Vec::new() };
     let logo_anchor = f.app.state.apps.as_ref()
         .and_then(|apps| apps.get(&model.app_id))
@@ -3602,7 +3605,7 @@ fn draw_community_tab(
     model: &GameDetailModel,
     s: f32,
     gap2: bool,
-    store_shots: &[(usize, String)],
+    store_shots: &[StoreShot],
     stock_heading: bool,
 ) -> (f32, Option<GameDetailAction>) {
     let left = area.left();
@@ -3653,11 +3656,11 @@ fn draw_community_tab(
             paint_detail_friends_heading(ui.painter(), Rect::from_min_size(pos2(left, y),
                 vec2(width, header_h)), title, s, stock_heading);
             let gallery = Rect::from_min_size(pos2(left, y + header_h + header_gap), vec2(width, 1.0));
-            for (i, (original, url)) in store_shots.iter().take(3).enumerate() {
+            for (i, shot) in store_shots.iter().take(3).enumerate() {
                 let rect = gap2_community_tile(gallery, i, s);
-                if gap2_card(bp, ui, rect, clip, Id::unique(("bp-steam-detail-store-shot", model.app_id, *original)),
-                    &format!("{} {}", title, original + 1), None, icons::CAMERA, Some(url), s) && action.is_none() {
-                    action = Some(GameDetailAction::OpenStoreShot(*original));
+                if gap2_card(bp, ui, rect, clip, Id::unique(("bp-steam-detail-store-shot", model.app_id, &shot.key)),
+                    &format!("{} {}", title, shot.ordinal + 1), None, icons::CAMERA, Some(&shot.key.thumb), s) && action.is_none() {
+                    action = Some(GameDetailAction::OpenStoreShot(shot.clone()));
                 }
                 y = rect.bottom() + 14.0*s;
             }
@@ -4420,7 +4423,9 @@ mod tests {
         }
 
         let model = sample_game_model(DetailTab::Community);
-        let shots = [(0, String::new())];
+        let shots = [StoreShot::fixture(model.app_id, 0, crate::builtin::store::StoreShotKey {
+            full: String::new(), thumb: String::new(),
+        })];
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         for lang in i18n::Lang::ALL {
             i18n::set_language(lang);
@@ -4448,18 +4453,22 @@ mod tests {
         let ctx = egui::Context::default();
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.0,1080.0));
         let model = sample_game_model(DetailTab::Community);
-        let sources = vec![(2usize, "https://example.invalid/2.png".into()),
-            (5, "https://example.invalid/5.png".into())];
+        let sources = [2, 5].map(|n| StoreShot::fixture(
+            model.app_id, n, crate::builtin::store::StoreShotKey {
+                full: format!("https://example.invalid/full/{n}.png"),
+                thumb: format!("https://example.invalid/thumb/{n}.png"),
+            },
+        ));
         let mut result = None;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
             let rect = Rect::from_min_size(pos2(54.0,200.0), vec2(1812.0,1.0));
-            bp.focus.current = Some(Id::unique(("bp-steam-detail-store-shot", model.app_id, 5usize)));
+            bp.focus.current = Some(Id::unique(("bp-steam-detail-store-shot", model.app_id, &sources[1].key)));
             bp.focus.begin(ui, None, true);
             // Offscreen target retains pad activation without initiating a fetch.
             result = draw_community_tab(&mut bp, ui, rect, Rect::NOTHING, &model, 1.8, true, &sources, false).1;
         });
         out.textures_delta.clear();
-        assert_eq!(result, Some(GameDetailAction::OpenStoreShot(5)));
+        assert_eq!(result, Some(GameDetailAction::OpenStoreShot(sources[1].clone())));
     }
 
     #[test]
