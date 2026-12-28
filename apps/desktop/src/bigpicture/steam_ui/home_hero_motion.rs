@@ -309,6 +309,23 @@ impl Scene {
         if self.sampled_motion { zoom(self.active_elapsed(now)) } else { 1.0 }
     }
 
+    fn custom_paint(&self, app: AppId, now: f64, moving: bool) -> custom::Paint {
+        if !moving {
+            return custom::Paint::Still;
+        }
+        let continuing = self.active.as_ref().is_some_and(|a| a.app == app);
+        let elapsed = if continuing {
+            self.active_elapsed(now).min(2.0 * PERIOD)
+        } else {
+            0.0
+        };
+        custom::Paint::Follow { elapsed, continuing }
+    }
+
+    fn custom_keep(&self) -> [Option<AppId>; 2] {
+        [self.active.as_ref().map(|a| a.app), self.inactive.as_ref().map(|a| a.app)]
+    }
+
     fn visible_active(&self, app: AppId, animate: bool) -> Option<&Art> {
         // Animated transitions may show outgoing art. A snap keeps it resident
         // for reuse, but neither its pixels nor its URI belong to the new focus.
@@ -430,11 +447,10 @@ fn poll(
     rect: Rect,
     art: Option<gap15::PortraitArt<'_>>,
     app: AppId,
-    elapsed: f64,
-    animate: bool,
-    prewarm: bool,
+    paint: custom::Paint,
+    keep: [Option<AppId>; 2],
 ) -> (Option<Art>, Option<String>, bool) {
-    match custom::frame(ui.ctx(), art, app, elapsed, animate, prewarm) {
+    match custom::frame(ui.ctx(), art, app, paint, keep) {
         Ok(Some((uri, handle))) => {
             let tex = SizedTexture::from_handle(&handle);
             return (
@@ -452,7 +468,7 @@ fn poll(
         Ok(None) => {}
     }
     let urls = gap15::hero_urls(ui, art.map(|(root, rt, _)| (root, rt)), app);
-    if prewarm {
+    if matches!(paint, custom::Paint::Preload { .. }) {
         // Decode only. TexturePoll would allocate a GPU handle for every
         // visited neighbor, even if it never becomes the selected Hero.
         // The image loader's LRU owns these canonical keys, which can be
@@ -612,7 +628,6 @@ pub(super) fn paint(
     // Non-card focus freezes the actually painted composition, even if the
     // last selected app is still pending behind a resident Hero.
     let selected_resident = scene.active.as_ref().is_some_and(|a| a.app == app);
-    let elapsed = if selected_resident { scene.active_elapsed(now) } else { 0.0 };
     let deferred = moving && scene.defers_retarget(now);
     let picked = if deferred {
         scene.clear_held_upgrade(ctx);
@@ -620,7 +635,10 @@ pub(super) fn paint(
         // poll writes into its retained frame's shared handle; postpone
         // that until this swap ends. Other candidates may decode only.
         if scene.inactive.as_ref().is_some_and(|a| a.app != app) {
-            let _ = poll(ui, rect, sources, app, 0.0, true, true);
+            let _ = poll(
+                ui, rect, sources, app, custom::Paint::Preload { animate: true },
+                scene.custom_keep(),
+            );
         }
         scene.active.as_ref().map(|a| a.uri.clone())
     } else if hold && scene.visible_active(app, animate).is_some() {
@@ -637,9 +655,8 @@ pub(super) fn paint(
             rect,
             sources,
             app,
-            elapsed.min(2.0 * PERIOD),
-            moving && elapsed < 2.0 * PERIOD,
-            false,
+            scene.custom_paint(app, now, moving),
+            scene.custom_keep(),
         );
         if !(hold && pending && current.is_none()) {
             scene.present(current, pending, now, moving);
@@ -721,7 +738,9 @@ pub(super) fn paint(
             ui.ctx().request_repaint_after(FRAME);
         }
     }
-    let neighbor = (moving && !deferred)
+    // Do not let speculative neighbors spend the decoder's free permit
+    // while the selected surface is still unavailable.
+    let neighbor = (moving && !deferred && active.is_some_and(|a| a.app == app))
         .then(|| index.checked_add_signed(isize::from(scene.direction)))
         .flatten()
         .and_then(|i| cards.get(i))
@@ -729,7 +748,12 @@ pub(super) fn paint(
         .filter(|&n| n != 0 && n != app
             && !scene.active.as_ref().is_some_and(|a| a.app == n)
             && !scene.inactive.as_ref().is_some_and(|a| a.app == n));
-    let preload = neighbor.and_then(|id| poll(ui, rect, sources, id, 0.0, false, true).1);
+    let preload = neighbor.and_then(|id| {
+        poll(
+            ui, rect, sources, id, custom::Paint::Preload { animate: false },
+            scene.custom_keep(),
+        ).1
+    });
     // Canonical preload identities may have consumers outside Home. The
     // shared loader owns their expiry; only Home's private candidate can be
     // explicitly forgotten before it ever becomes visible.

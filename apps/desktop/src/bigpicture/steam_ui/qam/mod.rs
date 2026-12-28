@@ -51,36 +51,22 @@ impl Gap12 {
     /// Direct actions use one button and one existing recipient. Label and hit
     /// geometry scroll together; no overlay with a second, stale hit target.
     pub(crate) fn action(self, rows: &mut DrawerRows<'_>, id: egui::Id, title: &str) -> bool {
-        use crate::bigpicture::{paint, steam_skin::SpPalette};
-        use egui::{Align2, Color32, Rect, pos2};
-        use ui::widgets as w;
-        let rect = Rect::from_min_max(pos2(rows.span.min, rows.y),
-            pos2(rows.span.max, rows.y + self.px(76.0)));
-        rows.y = rect.bottom() + self.px(38.0);
-        let clip = if rows.active { rows.clip } else { Rect::NOTHING };
-        let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
-        let p = rows.ui.painter().with_clip_rect(rows.clip.intersect(rect));
-        let (bg, fg) = if hit.focused {
-            (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
-        } else {
-            (Color32::from_rgb(50, 55, 61), SpPalette::FIELD_LABEL)
-        };
-        p.rect_filled(rect, 0.0, bg);
-        if hit.focused { rows.focus.hide_ring(); }
-        // dsh45 Soundtrack and Help: the 268x40 CSS-px direct actions
-        // use centered 16px regular captions. The existing reference-width
-        // scale maps that to ~30px, with zero layout or target changes.
-        let high_contrast = rows.ui.ctx().data(|d| {
-            d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
-        });
-        let font = if hit.focused || high_contrast {
-            w::font_medium(self.px(30.0))
-        } else {
-            w::font(self.px(30.0))
-        };
-        paint::line(&p, rect.center(), Align2::CENTER_CENTER, title,
-            font, fg, (rect.width() - self.px(24.0)).max(1.0));
-        rows.active && hit.activated
+        help::draw_action(
+            rows,
+            id,
+            title,
+            true,
+            help::ActionStyle {
+                min_height: self.px(76.0),
+                gap: self.px(38.0),
+                font: self.px(30.0),
+                pad_x: self.px(12.0),
+                pad_y: self.px(8.0),
+                radius: 0.0,
+                emphasize_focus: true,
+            },
+        )
+        .0
     }
 }
 
@@ -151,6 +137,90 @@ mod w194_gap12_tests {
             assert_eq!(format.color, if focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL });
             assert_eq!(clip, row);
             assert!(row.contains_rect(Rect::from_min_size(text.pos, text.galley.size())));
+        }
+    }
+
+    #[test]
+    fn w37_qam_help_action_wraps_full_label_and_only_activates_when_revealed() {
+        use crate::bigpicture::focus::{Focus, Place};
+        use ui::Theme;
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 720.0));
+        let id = egui::Id::unique(("bp-qa", "help-detail-back"));
+        let title = "Return to the previous page after reviewing every part of the feedback draft";
+        for (zoom, dpr) in [(1.0, 1.42), (1.25, 1.0), (1.5, 1.0)] {
+            let scale = 1.495 * zoom;
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut focus = Focus::default();
+            let theme = Theme::daylight();
+            let gap = Gap12::for_surface(screen, screen, dpr, scale, true).unwrap();
+            let span = egui::Rangef::new(240.0, 480.0);
+            let top = 35.0;
+            let mut frame = |clip: Rect, current, press, events| {
+                focus.current = Some(current);
+                let mut result = None;
+                let mut input = egui::RawInput {
+                    screen_rect: Some(screen), focused: true, events, ..Default::default()
+                };
+                input.viewports.entry(egui::ViewportId::ROOT)
+                    .or_default().native_pixels_per_point = Some(dpr);
+                let mut output = ctx.run_ui(input, |ui| {
+                    focus.begin(ui, None, press);
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus: &mut focus, clip, span, y: top,
+                        s: scale, active: true, place: Place::Page, open_style: true,
+                    };
+                    let activated = gap.action(&mut rows, id, title);
+                    result = Some((
+                        activated,
+                        rows.focus.exists(id),
+                        rows.focus.moved,
+                        Rect::from_min_max(
+                            pos2(span.min, top),
+                            pos2(span.max, rows.y - gap.px(38.0)),
+                        ),
+                    ));
+                });
+                output.textures_delta.clear();
+                (result.unwrap(), output.shapes)
+            };
+            let ((idle, registered, _, row), shapes) = frame(screen, id, false, vec![]);
+            assert!(!idle && registered);
+            assert!(row.height() > gap.px(76.0));
+            let (text, text_clip) = shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == title => Some((t, s.clip_rect)),
+                _ => None,
+            }).expect("the actual button paints its complete localized caption");
+            assert!(text.galley.rows.len() > 1 && !text.galley.elided);
+            assert!(row.expand(0.5).contains_rect(text.galley.rect.translate(text.pos.to_vec2())));
+            assert!(row.expand(0.01).contains_rect(text_clip)
+                && text_clip.expand(0.01).contains_rect(row));
+
+            let other = egui::Id::unique("w37-help-other-focus");
+            assert_eq!(frame(screen, other, false, vec![]).0.3, row);
+            let vertical = Rect::from_min_max(screen.min, pos2(screen.right(), row.bottom() - 4.0));
+            let horizontal = Rect::from_min_max(pos2(row.left() + 4.0, screen.top()), screen.max);
+            for clipped in [vertical, horizontal] {
+                let ((activated, registered, moved, after), _) = frame(clipped, id, true, vec![]);
+                assert!(!activated && registered && moved, "clipped A reveals but does not navigate");
+                assert_eq!(after, row);
+            }
+            let ((activated, _, _, after), _) = frame(screen, id, true, vec![]);
+            assert!(activated, "a new A on the fully measured button activates");
+            assert_eq!(after, row);
+
+            let p = row.center();
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos: p, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(screen, id, false, vec![egui::Event::PointerMoved(p)]);
+            assert!(!frame(screen, id, false, vec![pointer(true)]).0.0);
+            assert!(!frame(vertical, id, false, vec![pointer(false)]).0.0);
+            assert!(!frame(screen, id, false, vec![]).0.0);
+            assert!(!frame(screen, id, false, vec![pointer(true)]).0.0);
+            assert!(frame(screen, id, false, vec![pointer(false)]).0.0);
         }
     }
 

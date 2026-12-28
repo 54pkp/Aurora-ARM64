@@ -766,6 +766,7 @@ pub(crate) struct SummaryLayout {
     pub(crate) right_col_x: f32,
     pub(crate) row_w: f32,
     pub(crate) bottom_y: f32,
+    side_bottom: [f32; 2],
 }
 
 impl SummaryLayout {
@@ -803,6 +804,7 @@ impl SummaryLayout {
             right_col_x: stage_origin.x + 601.5 * stage_scale,
             row_w: SUMMARY_ROW_W_CSS * stage_scale,
             bottom_y: stage_origin.y + SUMMARY_BOTTOM_Y_CSS * stage_scale,
+            side_bottom: [stage_origin.y; 2],
         }
     }
 
@@ -824,22 +826,71 @@ impl SummaryLayout {
     }
 }
 
-fn paint_summary_heading(p: &Painter, anchor: Pos2, align: Align2, text: &str, stage_scale: f32) {
+// Summary text stays attached to its keycap and gets as many layout rows as
+// its lane needs. In particular, the slash-separated subcommands passed in by
+// the real layout preview must not be reduced to their first visible command.
+fn summary_galley(
+    p: &Painter, text: &str, width: f32, format: TextFormat,
+) -> std::sync::Arc<egui::Galley> {
     let mut job = LayoutJob::default();
-    job.append(
-        text,
-        0.0,
-        TextFormat {
-            font_id: w::font_bold(10.0 * stage_scale),
-            extra_letter_spacing: 0.5 * stage_scale,
-            color: SpPalette::GREYNEUTRAL_11,
-            ..Default::default()
-        },
-    );
-    job.wrap.max_rows = 1;
-    let galley = p.layout_job(job);
-    let pos = align.anchor_size(anchor, galley.size()).min;
-    p.galley(pos, galley, SpPalette::GREYNEUTRAL_11);
+    job.wrap.max_width = width.max(1.0);
+    job.wrap.overflow_character = None;
+    job.append(text, 0.0, format);
+    let galley = p.layout_job(job.clone());
+    // Prefer word boundaries; a single oversized token still needs to
+    // wrap within the lane rather than entering the neighbouring column.
+    if galley.size().x > job.wrap.max_width {
+        job.wrap.break_anywhere = true;
+        p.layout_job(job)
+    } else {
+        galley
+    }
+}
+
+fn summary_text(p: &Painter, text: &str, width: f32, size: f32, ink: Color32) -> std::sync::Arc<egui::Galley> {
+    summary_galley(p, text, width, TextFormat { font_id: w::font(size), color: ink, ..Default::default() })
+}
+
+fn summary_heading(p: &Painter, text: &str, width: f32, s: f32) -> std::sync::Arc<egui::Galley> {
+    summary_galley(p, text, width, TextFormat {
+        font_id: w::font_bold(10.0 * s), extra_letter_spacing: 0.5 * s,
+        color: SpPalette::GREYNEUTRAL_11, ..Default::default()
+    })
+}
+
+fn summary_row_ink(row: SummaryCalloutRow<'_>) -> Color32 {
+    if row.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL }
+}
+
+fn summary_side_text_lane(rect: Rect, row: SummaryCalloutRow<'_>, is_left: bool, s: f32) -> (f32, f32) {
+    let glyph_budget = (12.0 + SUMMARY_GLYPH_W_CSS + 8.5
+        + if row.secondary_glyph.is_some() { 16.0 + SUMMARY_GLYPH_W_CSS } else { 0.0 }) * s;
+    let outer = SUMMARY_ROW_PAD_CSS * s;
+    if is_left { (rect.left() + outer, rect.right() - glyph_budget) }
+    else { (rect.left() + glyph_budget, rect.right() - outer) }
+}
+
+fn summary_side_row_height(p: &Painter, rect: Rect, row: SummaryCalloutRow<'_>, is_left: bool, s: f32) -> f32 {
+    if row.label.is_empty() { return rect.height(); }
+    let (left, right) = summary_side_text_lane(rect, row, is_left, s);
+    let text = summary_text(p, row.label, right - left, 10.0 * s, summary_row_ink(row));
+    // Reserve enough for the retained keycap anchor as well as the full
+    // wrapped galley, even in the shorter trackpad group rows.
+    let h = text.size().y;
+    let base_center = if row.tall { 12.5 } else { (rect.height() / s * 0.5).min(12.5) };
+    let preferred = base_center + if row.secondary_glyph.is_some() { 2.2 } else { -0.6 };
+    let cy = summary_text_y(0.0, preferred * s, h, s);
+    summary_text_step(0.0, cy, h, rect.height(), s).max(h + 4.0 * s)
+}
+
+fn summary_text_y(top: f32, preferred: f32, text_height: f32, s: f32) -> f32 {
+    // Preserve the official one-line anchor; a wrapped label starts inside
+    // its row and the measured height advances the next keycap row.
+    preferred.max(top + text_height * 0.5 + s)
+}
+
+fn summary_text_step(top: f32, center: f32, text_height: f32, floor: f32, s: f32) -> f32 {
+    floor.max(center - top + text_height * 0.5 + s)
 }
 
 pub(crate) fn paint_summary_callout_row(
@@ -850,81 +901,38 @@ pub(crate) fn paint_summary_callout_row(
     family: paint::GlyphFamily,
     stage_scale: f32,
 ) {
-    if !primitives::rect_is_finite(rect) {
-        return;
-    }
-    let cr = primitives::corner_radius(SUMMARY_ROW_RADIUS_CSS * stage_scale);
+    if !primitives::rect_is_finite(rect) || !rect.is_positive() { return; }
+    let s = stage_scale;
     if row.focused {
-        p.rect_filled(rect, cr, SUMMARY_FOCUS_BG);
+        p.rect_filled(rect, primitives::corner_radius(SUMMARY_ROW_RADIUS_CSS * s), SUMMARY_FOCUS_BG);
     }
-    let inner_inset = 12.0 * stage_scale;
-    let outer_pad = SUMMARY_ROW_PAD_CSS * stage_scale;
-    let glyph_w = SUMMARY_GLYPH_W_CSS * stage_scale;
-    let glyph_h = SUMMARY_GLYPH_H_CSS * stage_scale;
-    let glyph_gap = 8.5 * stage_scale;
-    let ink = if row.focused {
-        SpPalette::HIGH_EMPHASIS
-    } else {
-        SpPalette::FIELD_LABEL
-    };
-    let font = w::font(10.0 * stage_scale);
-    // In SteamOS summary/preview rows, glyphs sit at top + 4.0 stage CSS (cy = top + 12.5)
-    // so tall trigger rows (29.5) keep primary glyph aligned top-left/right while secondary
-    // soft-pull glyph sits +2.2 stage CSS lower.
-    let cy = if row.tall {
-        rect.top() + 12.5 * stage_scale
-    } else {
-        rect.center().y
-    };
-    let text_cy = if row.secondary_glyph.is_some() {
-        cy + 2.2 * stage_scale
-    } else {
-        cy - 0.6 * stage_scale
-    };
-
-    if is_left {
-        let primary_rect = Rect::from_center_size(
-            pos2(rect.right() - inner_inset - glyph_w * 0.5, cy),
-            vec2(glyph_w, glyph_h),
-        );
-        paint_configurator_icon(p, primary_rect, row.glyph, family, true, stage_scale * 0.65);
-        let mut text_right = primary_rect.left() - glyph_gap;
-        if let Some(sec) = row.secondary_glyph {
-            let sec_rect = Rect::from_center_size(
-                pos2(primary_rect.left() - 16.0 * stage_scale - glyph_w * 0.5, cy + 2.2 * stage_scale),
-                vec2(glyph_w, glyph_h),
-            );
-            paint_configurator_icon(p, sec_rect, sec, family, true, stage_scale * 0.65);
-            text_right = sec_rect.left() - glyph_gap;
-        }
-        let max_w = (text_right - (rect.left() + outer_pad)).max(1.0);
-        if !row.label.is_empty() {
-            paint::line(p, pos2(text_right, text_cy), Align2::RIGHT_CENTER, row.label, font, ink, max_w);
-        }
-    } else {
-        let primary_rect = Rect::from_center_size(
-            pos2(rect.left() + inner_inset + glyph_w * 0.5, cy),
-            vec2(glyph_w, glyph_h),
-        );
-        paint_configurator_icon(p, primary_rect, row.glyph, family, true, stage_scale * 0.65);
-        let mut text_left = primary_rect.right() + glyph_gap;
-        if let Some(sec) = row.secondary_glyph {
-            let sec_rect = Rect::from_center_size(
-                pos2(primary_rect.right() + 16.0 * stage_scale + glyph_w * 0.5, cy + 2.2 * stage_scale),
-                vec2(glyph_w, glyph_h),
-            );
-            paint_configurator_icon(p, sec_rect, sec, family, true, stage_scale * 0.65);
-            text_left = sec_rect.right() + glyph_gap;
-        }
-        let max_w = ((rect.right() - outer_pad) - text_left).max(1.0);
-        if !row.label.is_empty() {
-            paint::line(p, pos2(text_left, text_cy), Align2::LEFT_CENTER, row.label, font, ink, max_w);
-        }
+    let glyph_w = SUMMARY_GLYPH_W_CSS * s;
+    let glyph_h = SUMMARY_GLYPH_H_CSS * s;
+    // The primary and soft-pull keycaps remain at the leading text line.
+    let from_top = if row.tall { 12.5 } else { (rect.height() / s * 0.5).min(12.5) };
+    let cy = rect.top() + from_top * s;
+    let text_cy = cy + (if row.secondary_glyph.is_some() { 2.2 } else { -0.6 }) * s;
+    let x = if is_left { rect.right() - 12.0 * s - glyph_w * 0.5 }
+        else { rect.left() + 12.0 * s + glyph_w * 0.5 };
+    let glyph = Rect::from_center_size(pos2(x, cy), vec2(glyph_w, glyph_h));
+    paint_configurator_icon(p, glyph, row.glyph, family, true, s * 0.65);
+    if let Some(sec) = row.secondary_glyph {
+        let dx = (16.0 + SUMMARY_GLYPH_W_CSS) * s;
+        let sec_rect = glyph.translate(vec2(if is_left { -dx } else { dx }, 2.2 * s));
+        paint_configurator_icon(p, sec_rect, sec, family, true, s * 0.65);
+    }
+    if !row.label.is_empty() {
+        let (left, right) = summary_side_text_lane(rect, row, is_left, s);
+        let ink = summary_row_ink(row);
+        let galley = summary_text(p, row.label, right - left, 10.0 * s, ink);
+        let h = galley.size().y;
+        let y = summary_text_y(rect.top(), text_cy, h, s).min(rect.bottom() - h * 0.5 - s);
+        let (x, align) = if is_left { (right, Align2::RIGHT_CENTER) } else { (left, Align2::LEFT_CENTER) };
+        paint::line_galley(p, pos2(x, y), align, row.label, galley, ink);
     }
 }
 
-/// Paint a side-column trackpad callout group (e.g., Steam Deck Left Trackpad / Right Trackpad
-/// block below Select/Start in `tb1d3.controller.cfg.summary.png`).
+/// Paint a side-column trackpad callout group below the measured side rows.
 pub(crate) fn paint_summary_side_group(
     p: &Painter,
     layout: &SummaryLayout,
@@ -936,33 +944,41 @@ pub(crate) fn paint_summary_side_group(
 ) -> Rect {
     let s = layout.stage_scale;
     let pad = SUMMARY_ROW_PAD_CSS * s;
-    let header_h = 20.0 * s;
-    let mode_h = if group.mode_label.is_some() { 15.5 * s } else { 0.0 };
-    let row_step = 17.0 * s;
-    let total_h = pad * 2.0 + header_h + mode_h + group.rows.len() as f32 * row_step;
     let x = if is_left { layout.left_col_x } else { layout.right_col_x };
-    let rect = Rect::from_min_size(
-        pos2(x, layout.stage_origin.y + stage_y * s),
-        vec2(layout.row_w, total_h),
-    );
+    let top = (layout.stage_origin.y + stage_y * s).max(layout.side_bottom[usize::from(!is_left)]);
+    // The original left heading aligns near its left-keycap gutter.
+    let heading_x = x + if is_left { 151.5 * s } else { pad };
+    let width = (x + layout.row_w - heading_x - pad).max(1.0);
+    let heading = summary_heading(p, group.heading, width, s);
+    let hy = summary_text_y(0.0, 8.7 * s, heading.size().y, s);
+    let heading_h = summary_text_step(0.0, hy, heading.size().y, 20.0 * s, s);
+    let ink = SpPalette::FIELD_LABEL;
+    let mode = group.mode_label.map(|text| (text, summary_text(p, text, width, 10.0 * s, ink)));
+    let mode_h = mode.as_ref().map_or(0.0, |(_, g)| {
+        let h = g.size().y;
+        summary_text_step(0.0, summary_text_y(0.0, 7.75 * s, h, s), h, 15.5 * s, s)
+    });
+    let row_step = 17.0 * s;
+    let mut y = top + pad + heading_h + mode_h;
+    let rows: Vec<_> = group.rows.iter().map(|&row| {
+        let mut rect = Rect::from_min_size(pos2(x, y), vec2(layout.row_w, row_step));
+        rect.max.y = y + summary_side_row_height(p, rect, row, is_left, s);
+        y = rect.bottom();
+        (row, rect)
+    }).collect();
+    let rect = Rect::from_min_max(pos2(x, top), pos2(x + layout.row_w, y + pad));
     if focused {
         p.rect_filled(rect, primitives::corner_radius(SUMMARY_ROW_RADIUS_CSS * s), SUMMARY_FOCUS_BG);
     }
-    // Left Trackpad heading starts at stage x=156.5 (rect.left + 151.5), Right Trackpad at rect.left + pad
-    let heading_x = if is_left { rect.left() + 151.5 * s } else { rect.left() + pad };
-    let max_w = (rect.right() - heading_x - pad).max(1.0);
-    let mut y = rect.top() + pad;
-    paint_summary_heading(p, pos2(heading_x, y + 8.7 * s), Align2::LEFT_CENTER, group.heading, s);
-    y += header_h;
-    if let Some(mode) = group.mode_label {
-        paint::line(p, pos2(heading_x, y + 7.75 * s), Align2::LEFT_CENTER, mode, w::font(10.0 * s), SpPalette::FIELD_LABEL, max_w);
-        y += mode_h;
+    let header_top = top + pad;
+    let yy = summary_text_y(header_top, header_top + 8.7 * s, heading.size().y, s);
+    paint::line_galley(p, pos2(heading_x, yy), Align2::LEFT_CENTER, group.heading, heading, SpPalette::GREYNEUTRAL_11);
+    if let Some((text, galley)) = mode {
+        let yy = header_top + heading_h;
+        let cy = summary_text_y(yy, yy + 7.75 * s, galley.size().y, s);
+        paint::line_galley(p, pos2(heading_x, cy), Align2::LEFT_CENTER, text, galley, ink);
     }
-    for &row in group.rows {
-        let row_rect = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), row_step));
-        paint_summary_callout_row(p, row_rect, row, is_left, family, s);
-        y += row_step;
-    }
+    for (row, rect) in rows { paint_summary_callout_row(p, rect, row, is_left, family, s); }
     rect
 }
 
@@ -1237,8 +1253,8 @@ pub(crate) fn paint_summary_page(
     bottom_columns: &[SummaryCalloutGroup<'_>],
 ) -> SummaryLayout {
     let s = primitives::sanitize_scale(scale);
-    let layout = SummaryLayout::compute(view, s);
-    if !primitives::rect_is_finite(view) {
+    let mut layout = SummaryLayout::compute(view, s);
+    if !primitives::rect_is_finite(view) || !view.is_positive() {
         return layout;
     }
     let clip = p.clip_rect().intersect(layout.view);
@@ -1265,17 +1281,19 @@ pub(crate) fn paint_summary_page(
         SummaryDeviceKind::SteamDeck => 62.0,
         SummaryDeviceKind::Xbox => 134.5,
     };
-    let mut ly = start_y;
-    for &row in left_rows {
-        let rect = layout.side_row_rect(true, ly, row.tall);
-        paint_summary_callout_row(&p, rect, row, true, family, layout.stage_scale);
-        ly += if row.tall { SUMMARY_ROW_TALL_H_CSS } else { SUMMARY_ROW_H_CSS };
-    }
-    let mut ry = if device == SummaryDeviceKind::SteamDeck { 79.0 } else { 134.5 };
-    for &row in right_rows {
-        let rect = layout.side_row_rect(false, ry, row.tall);
-        paint_summary_callout_row(&p, rect, row, false, family, layout.stage_scale);
-        ry += if row.tall { SUMMARY_ROW_TALL_H_CSS } else { SUMMARY_ROW_H_CSS };
+    for (index, (is_left, start, rows)) in [
+        (true, start_y, left_rows),
+        (false, if device == SummaryDeviceKind::SteamDeck { 79.0 } else { 134.5 }, right_rows),
+    ].into_iter().enumerate() {
+        let mut stage_y = start;
+        for &row in rows {
+            let mut rect = layout.side_row_rect(is_left, stage_y, row.tall);
+            let height = summary_side_row_height(&p, rect, row, is_left, layout.stage_scale);
+            rect.max.y = rect.top() + height;
+            paint_summary_callout_row(&p, rect, row, is_left, family, layout.stage_scale);
+            stage_y += height / layout.stage_scale;
+        }
+        layout.side_bottom[index] = layout.stage_origin.y + stage_y * layout.stage_scale;
     }
 
     if !bottom_columns.is_empty() {
@@ -1283,51 +1301,50 @@ pub(crate) fn paint_summary_page(
         let glyph_w = SUMMARY_GLYPH_W_CSS * ss;
         let glyph_h = SUMMARY_GLYPH_H_CSS * ss;
         let step = SUMMARY_BOTTOM_ROW_STEP_CSS * ss;
-        // Official SteamOS flex-space-around column anchors inside 833 CSS stage
+        let max_side = layout.side_bottom[0].max(layout.side_bottom[1]);
+        layout.bottom_y = layout.bottom_y.max(max_side + 4.0 * ss);
+        // Official flex-space-around anchors remain in place; each lane
+        // ends before the next anchor, even between gyro and right stick.
         const DECK_5_XS: [f32; 5] = [96.5, 248.0, 409.5, 533.0, 694.5];
         const XBOX_4_XS: [f32; 4] = [121.0, 307.5, 483.5, 670.0];
         let count = bottom_columns.len();
         let fallback_span = (SUMMARY_STAGE_W_CSS - 160.0) / count as f32;
+        let anchor = |idx| match count {
+            5 => DECK_5_XS[idx],
+            4 => XBOX_4_XS[idx],
+            _ => 80.0 + idx as f32 * fallback_span,
+        };
 
         for (idx, col) in bottom_columns.iter().enumerate() {
-            let x_stage = match count {
-                5 => DECK_5_XS[idx],
-                4 => XBOX_4_XS[idx],
-                _ => 80.0 + idx as f32 * fallback_span,
-            };
+            let x_stage = anchor(idx);
+            let right = if idx + 1 < count { anchor(idx + 1) } else { SUMMARY_STAGE_W_CSS };
             let x = layout.stage_origin.x + x_stage * ss;
-            let col_w = 135.0 * ss;
+            let col_w = (right - x_stage - 5.0).clamp(1.0, 135.0) * ss;
             let mut y = layout.bottom_y;
-            // SteamOS headings use font=[10, 700, line-height 20, letter-spacing 0.5]
-            paint_summary_heading(&p, pos2(x, y + 8.7 * ss), Align2::LEFT_CENTER, col.heading, ss);
-            y += 20.0 * ss;
+            let header = summary_heading(&p, col.heading, col_w, ss);
+            let h = header.size().y;
+            let cy = summary_text_y(y, y + 8.7 * ss, h, ss);
+            paint::line_galley(&p, pos2(x, cy), Align2::LEFT_CENTER, col.heading, header, SpPalette::GREYNEUTRAL_11);
+            y += summary_text_step(y, cy, h, 20.0 * ss, ss);
+            let ink = SpPalette::FIELD_LABEL;
             if let Some(mode) = col.mode_label {
-                paint::line(
-                    &p,
-                    pos2(x, y + 7.75 * ss),
-                    Align2::LEFT_CENTER,
-                    mode,
-                    w::font(10.0 * ss),
-                    SpPalette::FIELD_LABEL,
-                    col_w,
-                );
-                y += 17.5 * ss;
+                let galley = summary_text(&p, mode, col_w, 10.0 * ss, ink);
+                let h = galley.size().y;
+                let cy = summary_text_y(y, y + 7.75 * ss, h, ss);
+                paint::line_galley(&p, pos2(x, cy), Align2::LEFT_CENTER, mode, galley, ink);
+                y += summary_text_step(y, cy, h, 17.5 * ss, ss);
             } else {
                 y += 2.0 * ss;
             }
             for row in col.rows {
                 let g_rect = Rect::from_min_size(pos2(x, y), vec2(glyph_w, glyph_h));
                 paint_configurator_icon(&p, g_rect, row.glyph, family, true, ss * 0.65);
-                paint::line(
-                    &p,
-                    pos2(g_rect.right() + 5.0 * ss, g_rect.center().y - 0.95 * ss),
-                    Align2::LEFT_CENTER,
-                    row.label,
-                    w::font(10.0 * ss),
-                    SpPalette::FIELD_LABEL,
-                    (col_w - glyph_w - 5.0 * ss).max(1.0),
-                );
-                y += step;
+                let text_x = g_rect.right() + 5.0 * ss;
+                let galley = summary_text(&p, row.label, col_w - (text_x - x), 10.0 * ss, ink);
+                let h = galley.size().y;
+                let cy = summary_text_y(y, g_rect.center().y - 0.95 * ss, h, ss);
+                paint::line_galley(&p, pos2(text_x, cy), Align2::LEFT_CENTER, row.label, galley, ink);
+                y += summary_text_step(y, cy, h, step, ss);
             }
         }
     }
@@ -2804,6 +2821,42 @@ mod tests {
         // Verify selected card uses #3D4450 and focused card uses #FFFFFF
         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, Shape::Rect(r) if r.fill == SUMMARY_FOCUS_BG)));
         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG)));
+    }
+
+    #[test]
+    fn w39_summary_wraps_long_action_labels_without_overlapping_keys_or_next_rows() {
+        let ctx = egui::Context::default();
+        for (width, height, scale) in [(1920.0, 1080.0, 1.0), (1280.0, 720.0, 1.25),
+            (960.0, 540.0, 1.5), (852.0, 480.0, 852.0 / REF_VIEWPORT_W_CSS)]
+        {
+            let view = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                let p = ui.painter();
+                let device = SummaryDeviceKind::SteamDeck;
+                let f = paint::GlyphFamily::SteamDeck;
+                let layout = SummaryLayout::compute(view, scale);
+                let s = layout.stage_scale;
+                let label = "冲刺冲刺冲刺冲刺冲刺 / First long command / Second long command / Last command";
+                let row = SummaryCalloutRow { label, glyph: ConfiguratorIcon::Glyph(glyphs::SteamGlyph::Lt),
+                    secondary_glyph: Some(ConfiguratorIcon::TriggerSoftLeft), focused: false, tall: true };
+                for left in [true, false] {
+                    let rect = layout.side_row_rect(left, 79.0, true);
+                    let (x0, x1) = summary_side_text_lane(rect, row, left, s);
+                    assert!(rect.left() < x0 && x0 < x1 && x1 < rect.right());
+                    let galley = summary_text(p, label, x1 - x0, 10.0 * s, summary_row_ink(row));
+                    assert_eq!(galley.job.text, label);
+                    assert!(galley.rows.len() > 1 && !galley.elided);
+                    let measured = summary_side_row_height(p, rect, row, left, s);
+                    let cy = summary_text_y(rect.top(), rect.top() + 14.7 * s, galley.size().y, s);
+                    assert!(cy - galley.size().y * 0.5 >= rect.top());
+                    assert!(cy + galley.size().y * 0.5 <= rect.top() + measured + 0.01);
+                }
+                let rows = [row];
+                let groups = [SummaryCalloutGroup { heading: "Right stick", mode_label: None, rows: &rows }];
+                paint_summary_page(p, view, scale, device, None, f, &rows, &rows, &groups);
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]

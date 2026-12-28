@@ -11,10 +11,18 @@ use std::time::Instant;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
 use std::sync::atomic::AtomicU64;
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) use playback_process::PlaybackProcess;
+
 const SAMPLE_RATE: u64 = 48_000;
 const FRAME_BYTES: usize = 4; // stereo S16LE
 const CHUNK_BYTES: usize = 960 * FRAME_BYTES; // 20 ms
-const MAX_CLOCK_DRIFT_NS: u64 = 250_000_000;
+// The raw private receiver carries samples, not hardware timestamps. Do not
+// turn a long buffered read into newly captured audio. Initial drain-to-read
+// must be close; the steady stream can tolerate bounded scheduler/encoder
+// jitter inside the recording feed's 150ms freshness gate. Neither reanchors.
+const MAX_FIRST_CLOCK_DRIFT_NS:u64=40_000_000;
+const MAX_CLOCK_DRIFT_NS: u64 = 130_000_000;
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
 mod evidence {
@@ -58,6 +66,10 @@ mod evidence {
     impl Published {
         pub(super) fn load(&self) -> u64 {
             self.0.load(Ordering::Acquire)
+        }
+
+        pub(super) fn is_retired(&self) -> bool {
+            self.load() == RETIRED
         }
 
         pub(super) fn retire(&self) {
@@ -115,6 +127,52 @@ mod evidence {
     }
 }
 
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+mod delivery {
+    use super::{Admission, evidence, io};
+
+    pub(super) fn verify(
+        grant: &Admission,
+        verify_owner: impl FnOnce() -> io::Result<()>,
+        clock: impl FnOnce() -> io::Result<u64>,
+    ) -> io::Result<u64> {
+        if !grant.current(grant.epoch) {
+            return Err(grant.error());
+        }
+        verify_owner()?;
+        let sampled = grant.route_evidence.load();
+        let now = clock()?;
+        if !evidence::fresh(sampled, now) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "game audio graph observation expired",
+            ));
+        }
+        // Invalidation may race a read or the clock. Do not let that
+        // packet out even if the preceding process/graph check succeeded.
+        if !grant.current(grant.epoch) || grant.route_evidence.is_retired() {
+            return Err(grant.error());
+        }
+        Ok(now)
+    }
+
+    pub(super) fn validate_pcm<T>(
+        pcm: &mut [u8],
+        check: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        check().inspect_err(|_| pcm.fill(0))
+    }
+
+    pub(super) fn stop_reason(error: &io::Error) -> &'static str {
+        match error.kind() {
+            io::ErrorKind::TimedOut => "game audio graph observation expired",
+            io::ErrorKind::BrokenPipe => "isolated game audio receiver disappeared",
+            _ => "managed game audio owner or recording scope disappeared or changed",
+        }
+    }
+}
+
 /// Implemented by the recording manager's real, currently observed game scope.
 /// A browsing AppId or display label is not a recording scope.
 pub(crate) trait RecordingAudioScope {
@@ -165,6 +223,8 @@ pub(crate) struct GamePlaybackOwner {
     pid: u32,
     start_ticks: u64,
     cgroup: String,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    process: Option<PlaybackProcess>,
 }
 
 impl GamePlaybackOwner {
@@ -182,7 +242,125 @@ impl GamePlaybackOwner {
             pid,
             start_ticks,
             cgroup,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            process: None,
         })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn from_observed(
+        process: PlaybackProcess,
+        start_ticks: u64,
+        cgroup: String,
+    ) -> io::Result<Self> {
+        let mut owner = Self::new(process.pid, start_ticks, cgroup)?;
+        owner.process = Some(process);
+        owner.verify_live()?;
+        Ok(owner)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn verify_live(&self) -> io::Result<()> {
+        let process = self
+            .process
+            .as_ref()
+            .ok_or_else(|| denied("managed game process was not pinned"))?;
+        let birth = || process.stat().ok().and_then(|s| live_process_birth(&s, self.pid));
+        self.verify_observed(birth, || process.cgroup())
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn verify_observed(
+        &self,
+        birth: impl Fn() -> Option<u64>,
+        cgroup: impl FnOnce() -> io::Result<String>,
+    ) -> io::Result<()> {
+        if birth() != Some(self.start_ticks) {
+            return Err(denied("managed game process disappeared or changed"));
+        }
+        let cgroup = cgroup().map_err(|_| denied("managed game cgroup unavailable"))?;
+        let mut paths = cgroup.lines().filter_map(|line| line.strip_prefix("0::"));
+        if paths.next() != Some(self.cgroup.as_str())
+            || paths.next().is_some()
+            || birth() != Some(self.start_ticks)
+        {
+            return Err(denied("managed game process generation changed"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod playback_process {
+    use super::{Arc, denied, invalid, io};
+    use std::{
+        fs::File,
+        io::Read,
+        os::{fd::AsRawFd, unix::fs::MetadataExt},
+    };
+
+    /// Hold the original proc directory. Relative reads through this handle
+    /// are for that task or fail, rather than reopening a recycled PID. Keep
+    /// dev/inode in the scope comparison while the original handle pins it.
+    #[derive(Clone)]
+    pub(crate) struct PlaybackProcess {
+        dir: Arc<File>,
+        pub(super) pid: u32,
+        device: u64,
+        inode: u64,
+    }
+
+    impl PartialEq for PlaybackProcess {
+        fn eq(&self, other: &Self) -> bool {
+            (self.pid, self.device, self.inode) == (other.pid, other.device, other.inode)
+        }
+    }
+
+    impl Eq for PlaybackProcess {}
+
+    impl PlaybackProcess {
+        pub(crate) fn observe(pid: u32) -> io::Result<Self> {
+            if pid < 2 {
+                return Err(denied("managed game process unavailable"));
+            }
+            let dir = File::open(format!("/proc/{pid}"))?;
+            let metadata = dir.metadata()?;
+            // SAFETY: geteuid takes no arguments.
+            if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
+                return Err(denied("managed game process has a different owner"));
+            }
+            Ok(Self {
+                dir: Arc::new(dir),
+                pid,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            })
+        }
+
+        fn read(&self, name: &'static str) -> io::Result<String> {
+            const LIMIT: u64 = 16 * 1024;
+            // self.dir keeps this descriptor valid for the whole read.
+            let file = File::open(format!("/proc/self/fd/{}/{name}", self.dir.as_raw_fd()))?;
+            let mut value = String::new();
+            file.take(LIMIT + 1).read_to_string(&mut value)?;
+            if value.len() as u64 > LIMIT {
+                return Err(invalid("managed game process metadata exceeds limit"));
+            }
+            Ok(value)
+        }
+
+        pub(crate) fn stat(&self) -> io::Result<String> {
+            // The task can change credentials without changing its start time.
+            // SAFETY: geteuid takes no arguments.
+            if self.dir.metadata()?.uid() != unsafe { libc::geteuid() } {
+                return Err(denied("managed game process has a different owner"));
+            }
+            self.read("stat")
+        }
+
+        pub(crate) fn cgroup(&self) -> io::Result<String> {
+            self.read("cgroup")
+        }
     }
 }
 
@@ -289,7 +467,7 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn live_process_birth(stat: &str, pid: u32) -> Option<u64> {
     let (head, fields) = stat.rsplit_once(") ")?;
     if head.split_once(" (")?.0.parse::<u32>().ok()? != pid { return None; }
@@ -306,13 +484,24 @@ pub(crate) struct TimestampedPcm {
     pub(crate) pcm: Vec<u8>,
 }
 
+impl TimestampedPcm {
+    pub(crate) fn end_ns(&self)->Option<u64> {
+        if self.pcm.is_empty() || self.pcm.len()%FRAME_BYTES!=0 { return None; }
+        let samples=u64::try_from(self.pcm.len()/FRAME_BYTES).ok()?;
+        self.pts_ns.checked_add(samples.checked_mul(1_000_000_000)?/SAMPLE_RATE)
+    }
+}
+
 #[cfg(any(
     test,
     all(target_os = "linux", target_arch = "aarch64", target_endian = "little")
 ))]
-#[derive(Default)]
 struct SampleClock {
-    next_pts_ns: Option<u64>,
+    epoch: u64,
+    next_pts_ns: u64,
+    last_read_ns: u64,
+    first: bool,
+    retired: bool,
 }
 
 #[cfg(any(
@@ -320,21 +509,25 @@ struct SampleClock {
     all(target_os = "linux", target_arch = "aarch64", target_endian = "little")
 ))]
 impl SampleClock {
-    fn packet(&mut self, epoch: u64, now_ns: u64, pcm: Vec<u8>) -> io::Result<TimestampedPcm> {
-        if pcm.len() != CHUNK_BYTES || pcm.len() % FRAME_BYTES != 0 {
-            return Err(invalid("invalid stereo PCM block"));
+    fn after_drain(epoch:u64, at:u64)->io::Result<Self> {
+        if epoch==0 || at==0 { return Err(invalid("missing scoped PCM drain clock")); }
+        Ok(Self { epoch, next_pts_ns:at, last_read_ns:at, first:true, retired:false })
+    }
+
+    fn packet(&mut self, epoch: u64, now_ns: u64, mut pcm: Vec<u8>) -> io::Result<TimestampedPcm> {
+        let pts_ns=self.next_pts_ns;
+        let end=pts_ns.checked_add(CHUNK_BYTES as u64 / FRAME_BYTES as u64 * 1_000_000_000 / SAMPLE_RATE);
+        let drift=if self.first {MAX_FIRST_CLOCK_DRIFT_NS}else{MAX_CLOCK_DRIFT_NS};
+        if self.retired || epoch!=self.epoch || now_ns<self.last_read_ns
+            || pcm.len()!=CHUNK_BYTES || !end.is_some_and(|end| now_ns.abs_diff(end)<=drift)
+            || now_ns<pts_ns {
+            self.retired=true;
+            pcm.fill(0);
+            return Err(invalid("game audio clock discontinuity or invalid stereo PCM block"));
         }
-        let duration = (pcm.len() / FRAME_BYTES) as u64 * 1_000_000_000 / SAMPLE_RATE;
-        let pts_ns = self
-            .next_pts_ns
-            .unwrap_or_else(|| now_ns.saturating_sub(duration));
-        let end = pts_ns
-            .checked_add(duration)
-            .ok_or_else(|| invalid("PCM clock overflow"))?;
-        if now_ns.abs_diff(end) > MAX_CLOCK_DRIFT_NS {
-            return Err(invalid("game audio clock discontinuity"));
-        }
-        self.next_pts_ns = Some(end);
+        self.next_pts_ns=end.ok_or_else(||invalid("PCM clock overflow"))?;
+        self.last_read_ns=now_ns;
+        self.first=false;
         Ok(TimestampedPcm { epoch, pts_ns, pcm })
     }
 }
@@ -386,23 +579,20 @@ impl GameAudio {
             return false;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
-        if !linux::route_is_fresh(&self.grant) {
-            self.grant.stop("game audio graph observation expired");
+        if let Err(error) = linux::delivery_time(&self.grant) {
+            self.grant.stop(delivery::stop_reason(&error));
             return false;
         }
         true
     }
 
     pub(crate) fn next_pcm(&mut self, deadline: Instant) -> io::Result<Option<TimestampedPcm>> {
-        if !self.is_current(self.grant.epoch) {
-            return Err(self.grant.error());
-        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
         {
             match self.backend.next(&self.grant, deadline) {
                 Ok(packet) => Ok(packet),
                 Err(error) => {
-                    self.grant.stop("game audio stream invalidated");
+                    self.grant.stop(delivery::stop_reason(&error));
                     Err(error)
                 }
             }
@@ -410,6 +600,9 @@ impl GameAudio {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
         {
             let _ = deadline;
+            if !self.is_current(self.grant.epoch) {
+                return Err(self.grant.error());
+            }
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "isolated PipeWire capture unavailable",
@@ -630,8 +823,9 @@ mod graph {
             for link in self.0.iter().filter(|e| kind(e, "Link")) {
                 let info = &link["info"];
                 let input_port = id(&info["input-port-id"]);
+                let output_port = id(&info["output-port-id"]);
                 if id(&info["input-node-id"]) != Some(dest.node)
-                    && !dest.ids.iter().any(|port| Some(*port) == input_port)
+                    && !dest.ids.iter().any(|port| Some(*port) == input_port || Some(*port) == output_port)
                     && id(&info["output-node-id"]) != Some(dest.node)
                 {
                     continue;
@@ -645,7 +839,7 @@ mod graph {
                     || verified[index] != 0
                     || id(&info["input-node-id"]) != Some(dest.node)
                     || id(&info["output-node-id"]) != Some(source.node)
-                    || id(&info["output-port-id"]) != Some(source.ids[index])
+                    || output_port != Some(source.ids[index])
                     || serial(&props(link)["object.serial"]).is_none()
                     || !matches!(info["state"].as_str(), Some("active" | "paused"))
                 {
@@ -666,13 +860,47 @@ mod graph {
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+fn exact_pulse_hint(
+    streams: &[crate::bigpicture::system::audio_mixer::AppAudioStream],
+    app_id: u32,
+    pid: u32,
+) -> io::Result<crate::bigpicture::system::audio_mixer::GamePlaybackHint> {
+    use crate::bigpicture::system::audio_mixer::unique_game_playback_hint;
+
+    let hint = unique_game_playback_hint(streams, app_id)
+        .ok_or_else(|| denied("current game does not have one verified Pulse playback stream"))?;
+    let mut matching = streams
+        .iter()
+        .filter(|stream| stream.stream_id.parse::<u32>().ok() == Some(hint.stream));
+    let stream = matching
+        .next()
+        .ok_or_else(|| denied("verified game Pulse stream is missing"))?;
+    let receipt = stream
+        .pulse_receipt
+        .ok_or_else(|| denied("game Pulse stream lost its receipt"))?;
+    // The PipeWire server-stamped owner is authoritative. Pulse properties
+    // may omit the security PID, but cannot contradict it or alias this node.
+    if matching.next().is_some()
+        || receipt.serial != hint.serial
+        || stream.secure_pid.is_some_and(|seen| seen != pid)
+        || receipt.secure_pid.is_some_and(|seen| seen != pid)
+        || streams
+            .iter()
+            .filter(|stream| stream.pulse_receipt.is_some_and(|r| r.serial == hint.serial))
+            .count()
+            != 1
+    {
+        return Err(denied("game Pulse stream identity is ambiguous or changed"));
+    }
+    Ok(hint)
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
 mod linux {
     use super::graph::{Graph, MAX_DUMP, Ports};
     use super::*;
-    use crate::bigpicture::system::audio_mixer::{
-        GamePlaybackHint, parse_pactl_list_sink_inputs, unique_game_playback_hint,
-    };
+    use crate::bigpicture::system::audio_mixer::{GamePlaybackHint, parse_pactl_list_sink_inputs};
     use std::io::Read;
     use std::os::fd::AsRawFd;
     use std::process::{Child, ChildStdout, Command, Stdio};
@@ -778,28 +1006,9 @@ mod linux {
         if !grant.current(grant.epoch) {
             return Err(grant.error());
         }
-        let proc_path = format!("/proc/{}", grant.owner.pid);
-        let birth = || {
-            use std::os::unix::fs::MetadataExt;
-            // SAFETY: geteuid requires no preconditions. Never accept a
-            // recycled process from another user or an exited task.
-            if std::fs::metadata(&proc_path).ok()?.uid() != unsafe { libc::geteuid() } {
-                return None;
-            }
-            live_process_birth(&std::fs::read_to_string(format!("{proc_path}/stat")).ok()?, grant.owner.pid)
-        };
-        if birth() != Some(grant.owner.start_ticks) {
-            return Err(denied("managed game process disappeared or changed"));
-        }
-        let cgroup = std::fs::read_to_string(format!("{proc_path}/cgroup"))
-            .map_err(|_| denied("managed game cgroup unavailable"))?;
-        let mut paths = cgroup.lines().filter_map(|line| line.strip_prefix("0::"));
-        if paths.next() != Some(grant.owner.cgroup.as_str())
-            || paths.next().is_some()
-            || birth() != Some(grant.owner.start_ticks)
-            || !grant.current(grant.epoch)
-        {
-            return Err(denied("managed game process generation changed"));
+        grant.owner.verify_live()?;
+        if !grant.current(grant.epoch) {
+            return Err(grant.error());
         }
         Ok(())
     }
@@ -884,8 +1093,7 @@ mod linux {
         let raw = tool_output(grant, "pactl", &["list", "sink-inputs"], uid, MAX_DUMP)?;
         let text =
             std::str::from_utf8(&raw).map_err(|_| invalid("invalid local Pulse snapshot"))?;
-        unique_game_playback_hint(&parse_pactl_list_sink_inputs(text), grant.key.app_id)
-            .ok_or_else(|| denied("current game does not have one verified Pulse playback stream"))
+        exact_pulse_hint(&parse_pactl_list_sink_inputs(text), grant.key.app_id, grant.owner.pid)
     }
 
     struct Route {
@@ -953,6 +1161,11 @@ mod linux {
         // monitor, microphone, daemon config change or auto route.
         for index in 0..2 {
             authorized(grant)?;
+            if pulse(grant, uid)? != hint {
+                return Err(denied("game playback changed before linking"));
+            }
+            // Check the exact port generations as close as possible to linking.
+            // Do not resolve a new endpoint if this pinned route changed.
             let g = graph(grant, uid)?;
             if g.playback(grant.owner.pid, uid, hint.serial)? != source
                 || g.receiver(pid, uid, &name)? != dest
@@ -960,9 +1173,7 @@ mod linux {
                 return Err(denied("game audio ports changed before linking"));
             }
             g.check_links(source, dest, index)?;
-            if pulse(grant, uid)? != hint {
-                return Err(denied("game playback changed before linking"));
-            }
+            authorized(grant)?;
             let from = source.ids[index].to_string();
             let to = dest.ids[index].to_string();
             tool_output(grant, "pw-link", &["--linger", &from, &to], uid, 4096)?;
@@ -989,9 +1200,31 @@ mod linux {
         Ok((route, sample))
     }
 
-    pub(super) fn route_is_fresh(grant: &Admission) -> bool {
-        let sampled = grant.route_evidence.load();
-        mono_ns().is_ok_and(|now| evidence::fresh(sampled, now))
+    pub(super) fn delivery_time(grant: &Admission) -> io::Result<u64> {
+        delivery::verify(
+            grant,
+            || {
+                authorized(grant)?;
+                let mut slot = grant
+                    .child
+                    .lock()
+                    .map_err(|_| io::Error::other("isolated receiver slot unavailable"))?;
+                let ended = match slot.as_mut() {
+                    Some(child) => child.try_wait()?.is_some(),
+                    None => true,
+                };
+                if ended {
+                    // A closed producer can leave previously buffered PCM.
+                    // Never obtain or forward it after producer loss.
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "isolated game audio receiver disappeared",
+                    ));
+                }
+                Ok(())
+            },
+            mono_ns,
+        )
     }
 
     pub(super) struct Backend {
@@ -1103,6 +1336,9 @@ mod linux {
                     return Err(invalid("receiver setup had unaligned PCM"));
                 }
             }
+            // Anchor immediately after the verified setup drain. A delayed
+            // first read must not re-label pre-encoder buffered bytes as live.
+            let clock=SampleClock::after_drain(grant.epoch, mono_ns()?)?;
             authorized(&grant)?;
             // The PCM drain is part of the first proof's age, not a
             // reason to timestamp that proof again.
@@ -1126,9 +1362,7 @@ mod linux {
                     }
                     monitor_grant.stop("game audio no longer authorized");
                 })?;
-            Ok(Self {
-                clock: SampleClock::default(),
-            })
+            Ok(Self { clock })
         }
 
         pub(super) fn next(
@@ -1137,11 +1371,7 @@ mod linux {
             deadline: Instant,
         ) -> io::Result<Option<TimestampedPcm>> {
             loop {
-                authorized(grant)?;
-                let sampled = grant.route_evidence.load();
-                if !evidence::fresh(sampled, mono_ns()?) {
-                    return Err(denied("game audio graph observation expired"));
-                }
+                delivery_time(grant)?;
                 if Instant::now() >= deadline {
                     return Ok(None);
                 }
@@ -1151,22 +1381,7 @@ mod linux {
                     .map_err(|_| denied("receiver buffer unavailable"))?
                     .take_packet()?;
                 if let Some(mut pcm) = packet {
-                    if let Err(error) = authorized(grant) {
-                        pcm.fill(0);
-                        return Err(error);
-                    }
-                    let sampled = grant.route_evidence.load();
-                    let now = match mono_ns() {
-                        Ok(now) if evidence::fresh(sampled, now) => now,
-                        Ok(_) => {
-                            pcm.fill(0);
-                            return Err(denied("game audio graph observation expired"));
-                        }
-                        Err(error) => {
-                            pcm.fill(0);
-                            return Err(error);
-                        }
-                    };
+                    let now = delivery::validate_pcm(&mut pcm, || delivery_time(grant))?;
                     return self.clock.packet(grant.epoch, now, pcm).map(Some);
                 }
                 thread::sleep(
@@ -1349,6 +1564,94 @@ mod tests {
     }
 
     #[test]
+    fn w37_recording_audio_delivery_rejects_reused_pid_scope_and_missing_owner() {
+        use std::cell::Cell;
+
+        const START: u64 = 5_000_000_000;
+        let scope = Scope(1, 7, 8, "test-output");
+        for fault in ["reuse", "switch", "missing", "cgroup", "receiver", "expired", "retired"] {
+            let scope_live = Arc::new(AtomicBool::new(true));
+            let observed = scope_live.clone();
+            let receipt = RecordingAudioReceipt::confirm(
+                &scope,
+                2,
+                owner(),
+                true,
+                Arc::new(move || observed.load(Ordering::Acquire)),
+            )
+            .unwrap();
+            let grant = &receipt.0;
+            let sample = evidence::sample_route(|| Ok(START), || Ok(()), || Ok(())).unwrap();
+            evidence::publish(grant, sample, || Ok(START)).unwrap();
+            let birth = Cell::new(Some(678));
+            let cgroup = Cell::new("/user.slice/synthetic-game.scope");
+            let verify_owner = || {
+                grant.owner.verify_observed(
+                    || birth.get(),
+                    || Ok(format!("0::{}", cgroup.get())),
+                )
+            };
+            let mut synthetic_pcm = vec![0x37; CHUNK_BYTES];
+            let accepted = delivery::validate_pcm(&mut synthetic_pcm, || {
+                delivery::verify(grant, verify_owner, || Ok(START + 20_000_000))
+            });
+            assert_eq!(accepted.unwrap(), START + 20_000_000);
+            assert!(synthetic_pcm.iter().all(|byte| *byte == 0x37));
+
+            let rejected = delivery::validate_pcm(&mut synthetic_pcm, || {
+                delivery::verify(
+                    grant,
+                    || {
+                        match fault {
+                            "reuse" => birth.set(Some(679)), // same PID, different birth
+                            "switch" => scope_live.store(false, Ordering::Release),
+                            "missing" => birth.set(None),
+                            "cgroup" => cgroup.set("/user.slice/other-game.scope"),
+                            "receiver" => return Err(io::ErrorKind::BrokenPipe.into()),
+                            _ => {}
+                        }
+                        verify_owner()
+                    },
+                    || match fault {
+                        "expired" => Ok(START + 651_000_000),
+                        "retired" => {
+                            receipt.revoke(); // between route read and final handoff
+                            Ok(START + 30_000_000)
+                        }
+                        _ => Ok(START + 30_000_000),
+                    },
+                )
+            });
+            let error = rejected.expect_err(fault);
+            assert!(synthetic_pcm.iter().all(|byte| *byte == 0), "{fault}");
+            grant.stop(delivery::stop_reason(&error));
+            scope_live.store(true, Ordering::Release);
+            birth.set(Some(678));
+            assert!(!grant.current(2), "{fault} resumed the retired receipt");
+        }
+    }
+
+    #[test]
+    fn w37_recording_audio_requires_the_same_process_on_both_sides_of_cgroup_read() {
+        use std::cell::Cell;
+
+        let owner = owner();
+        let birth = Cell::new(Some(678));
+        let good_group = || Ok("0::/user.slice/synthetic-game.scope".to_owned());
+        assert!(owner.verify_observed(|| birth.get(), good_group).is_ok());
+        for after in [None, Some(679)] {
+            birth.set(Some(678));
+            assert!(owner.verify_observed(
+                || birth.get(),
+                || {
+                    birth.set(after);
+                    good_group()
+                },
+            ).is_err());
+        }
+    }
+
+    #[test]
     fn w12_recording_audio_consent_is_same_scope_and_revokes_all_clones() {
         let scope = Scope(1, 7, 8, "test-output");
         assert!(
@@ -1400,11 +1703,10 @@ mod tests {
 
     #[test]
     fn w12_recording_audio_pts_uses_exact_stereo_sample_count_and_rejects_backlog() {
-        let mut c = SampleClock::default();
-        assert!(
-            c.packet(2, 1_000_000_000, vec![0; CHUNK_BYTES - 2])
-                .is_err()
-        );
+        let mut bad=SampleClock::after_drain(2,980_000_000).unwrap();
+        assert!(bad.packet(2,1_000_000_000,vec![0;CHUNK_BYTES-2]).is_err());
+        assert!(bad.packet(2,1_000_000_000,vec![0;CHUNK_BYTES]).is_err());
+        let mut c=SampleClock::after_drain(2,980_000_000).unwrap();
         let a = c.packet(2, 1_000_000_000, vec![0; CHUNK_BYTES]).unwrap();
         let b = c.packet(2, 1_020_000_000, vec![0; CHUNK_BYTES]).unwrap();
         assert_eq!(
@@ -1413,6 +1715,21 @@ mod tests {
         );
         assert_eq!(b.pts_ns - a.pts_ns, 20_000_000);
         assert!(c.packet(2, 2_000_000_000, vec![0; CHUNK_BYTES]).is_err());
+    }
+
+    #[test]
+    fn w40_pcm_stale_initial_read_and_epoch_change_never_reanchor() {
+        let start=1_000_000_000;
+        for (epoch,read) in [(7,start+61_000_000),(8,start+20_000_000),(7,start-1)] {
+            let mut c=SampleClock::after_drain(7,start).unwrap();
+            assert!(c.packet(epoch,read,vec![0;CHUNK_BYTES]).is_err());
+            assert!(c.packet(7,start+20_000_000,vec![0;CHUNK_BYTES]).is_err());
+        }
+        let mut c=SampleClock::after_drain(7,start).unwrap();
+        let first=c.packet(7,start+20_000_000,vec![0;CHUNK_BYTES]).unwrap();
+        let next=c.packet(7,start+41_000_000,vec![0;CHUNK_BYTES]).unwrap();
+        assert_eq!((first.pts_ns,next.pts_ns),(start,start+20_000_000));
+        assert!(c.packet(7,start+40_000_000,vec![0;CHUNK_BYTES]).is_err());
     }
 
     fn fixture() -> Vec<Value> {
@@ -1532,6 +1849,17 @@ mod tests {
         let hint = unique_game_playback_hint(std::slice::from_ref(&stream), 7).unwrap();
         assert_eq!((hint.stream, hint.sink, hint.serial), (91, 99, 110));
         assert_eq!(stream.observed_pulse_mute(), Some(false));
+        assert_eq!(exact_pulse_hint(std::slice::from_ref(&stream), 7, 42).unwrap(), hint);
+        let mut foreign = stream.clone();
+        foreign.secure_pid = Some(43);
+        foreign.pulse_receipt.as_mut().unwrap().secure_pid = Some(43);
+        assert!(exact_pulse_hint(&[foreign], 7, 42).is_err());
+        let mut duplicate = stream.clone();
+        duplicate.app_id = Some(8);
+        duplicate.pulse_receipt.as_mut().unwrap().game = Some(8);
+        assert!(exact_pulse_hint(&[stream.clone(), duplicate.clone()], 7, 42).is_err());
+        duplicate.stream_id = "92".into();
+        assert!(exact_pulse_hint(&[stream.clone(), duplicate], 7, 42).is_err());
         let mut unobserved_mute = stream.clone();
         unobserved_mute.pulse_receipt.as_mut().unwrap().observed_mute = None;
         assert_eq!(unobserved_mute.observed_pulse_mute(), None);
