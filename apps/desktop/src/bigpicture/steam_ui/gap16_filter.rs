@@ -969,9 +969,11 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         if !opening&&hit.is_some_and(|h|h.activated)&&action.is_none(){action=row.action;}
         *y=r.bottom()+2.0*s;
     };
-    let installed=scope_hint(m)==Some(InstallScope::InstalledLocal);
+    // The centered sheet is a live memory-only view, not a staged draft.
+    let selection=FilterValues::from_model(m,None);
+    let installed=scope_hint_for(m.active_tab,selection.install)==Some(InstallScope::InstalledLocal);
     checkbox(state,&mut y,Choice{id:drawer_scope_id(InstallScope::InstalledLocal),label:InstallScope::InstalledLocal.localized_label().into(),
-        checked:installed,action:if m.active_tab==LibraryTab::Installed&&m.install_scope==InstallScope::All{None}
+        checked:installed,action:if m.active_tab==LibraryTab::Installed&&selection.install==InstallScope::All{None}
         else{Some(LibraryAction::SetInstallScope(if installed{InstallScope::All}else{InstallScope::InstalledLocal}))}});
     if state.gap16.advanced {
         for (mode,id,label) in [(DeckFilter::Verified,drawer_deck_verified_id(),t!("Deck Verified")),
@@ -980,7 +982,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         }
     }
     for group in Group::ALL {
-        let rows=choices(group,m);
+        let rows=choices(group,m,&selection);
         let rows:Vec<_>=rows.into_iter().filter(|row|row.id!=drawer_scope_id(InstallScope::InstalledLocal)
             && !matches!(&row.action,Some(LibraryAction::ToggleCategory(44)))).collect();
         if rows.is_empty(){continue;}
