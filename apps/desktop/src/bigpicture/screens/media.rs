@@ -5295,9 +5295,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let view = (source_current && !dismissed && rail_visible && pointer_live && !ui.ctx().will_discard())
                 .then(|| TimelineGeometry::new(rail, rail, ui.ctx().pixels_per_point(), s)).flatten()
                 .zip(draft_key.as_ref()).map(|(geometry,key)| TrimRailView {
-                    geometry,owner:f.app.state.steam_id,login_epoch:f.app.state.launch_epoch,
-                    visit:bp.page_focus_epoch,source_stamp:key.stamp,range,total,
-                    scope: Id::new((visit_identity, media_d01_identity(draft_instance,rail_id,rail,controls_clip)))
+                    geometry, owner: f.app.state.steam_id, login_epoch: f.app.state.launch_epoch,
+                    visit: bp.page_focus_epoch, source_stamp: key.stamp,
+                    scope: Id::new((visit_identity, media_d01_identity(draft_instance, rail_id, rail, controls_clip))),
+                    range, total,
                 });
             let rail_resp = view.map(|_| ui.interact(rail, rail_id, egui::Sense::click_and_drag()));
             let sample = TimelinePointerSample::read(ui, rail, controls_clip, rail_resp.as_ref());
@@ -9501,7 +9502,7 @@ mod tests {
         let source = dir.path().join("aurora_clip_42_10000.mp4");
         std::fs::write(&source, synthetic_movie_ms(10_000)).unwrap();
         let source_stamp = recording::TrimSourceStamp::read(&source).unwrap();
-        let range = ClipTrimRangeMs { start_ms: 0, end_ms: 10_000 };
+        let range = ClipTrimRangeMs::checked(0, 10_000, 10_000).unwrap();
         let view = |scope| Some(TrimRailView { geometry, owner: 42, login_epoch: 7, visit: 8,
             source_stamp, scope: Id::new(scope), range, total: 10_000 });
         let idle = TimelinePointerSample { live: true, ..Default::default() };
@@ -9579,7 +9580,7 @@ mod tests {
             assert_eq!(trim_track_ms(axis,end as f32,total),Some(end));
             let view=TrimRailView {geometry:TimelineGeometry::new(axis,axis,1.,1.).unwrap(),
                 owner:7,login_epoch:2,visit:3,source_stamp:draft.source_stamp.unwrap(),
-                scope:Id::new(draft.input_instance),range:draft.range,total};
+                scope:Id::new(("trim-precise-fixture",draft.input_instance)),range:draft.range,total};
             let idle=TimelinePointerSample{live:true,..Default::default()};
             draft.rail_pointer.observe(1,Some(view),idle);
             let drag=draft.rail_pointer.observe(2,Some(view),w40_c51_press(start as f32));
