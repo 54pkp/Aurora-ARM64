@@ -36,6 +36,8 @@ pub struct CloudReadoutStamp {
 
 #[derive(Debug, Clone, Default)]
 pub struct State {
+    #[doc(hidden)]
+    pub osk_inventory: crate::OskInventory,
     pub phase: Phase,
     /// Voice chat snapshot; never restored from an old authenticated transport.
     pub voice: model::voice::VoiceState,
@@ -321,6 +323,19 @@ fn now() -> u64 {
 }
 
 impl State {
+    /// The current login's confirmed inventory (emoticons, stickers), as bare names.
+    /// No reply, a failed read or a retired login is unknown, not an empty inventory.
+    pub fn owned_osk_assets(&self) -> Option<(&[String], &[String])> {
+        if self.phase != Phase::LoggedIn || !self.online() || self.account == "demo"
+            || self.steam_id == 0 || self.launch_epoch == 0
+            || self.osk_inventory.scope != Some((self.steam_id, self.launch_epoch))
+        {
+            return None;
+        }
+        let assets = self.osk_inventory.ready.as_ref()?;
+        Some((&assets.emoticons, &assets.stickers))
+    }
+
     /// Capture only when opening a review. Re-reading it on confirm would
     /// target a different same-AppId launch after a delayed UI update.
     pub fn stop_review_ticket(&self, app_id: AppId) -> Option<crate::StopReviewTicket> {
@@ -806,6 +821,7 @@ impl State {
             | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. })
             || matches!(e, Event::Link(link) if *link != crate::Link::Online)
         {
+            self.osk_inventory = Default::default();
             self.card_set_epoch = 0;
             self.card_sets.clear();
             self.retire_store_recs();
@@ -1720,6 +1736,10 @@ impl State {
             Event::LaunchEpoch { owner, epoch } => {
                 if self.phase == Phase::LoggedIn && self.steam_id == *owner && *epoch > self.launch_epoch {
                     self.launch_epoch = *epoch;
+                    self.osk_inventory = crate::OskInventory {
+                        scope: (*owner != 0 && self.account != "demo").then_some((*owner, *epoch)),
+                        ready: None,
+                    };
                     self.stop_review_binding = None;
                     self.retire_store_recs();
                     if *owner != 0 && self.account != "demo" {
@@ -1977,6 +1997,14 @@ impl State {
                 if self.phase == Phase::LoggedIn && self.steam_id != 0 && self.online() {
                     self.cart = Some(c.clone());
                     self.cart_status = Default::default();
+                }
+            }
+            Event::OwnedOskAssets { owner, epoch, assets } => {
+                if self.phase == Phase::LoggedIn && self.online() && self.account != "demo"
+                    && *owner != 0 && *owner == self.steam_id && *epoch != 0 && *epoch == self.launch_epoch
+                    && self.osk_inventory.scope == Some((*owner, *epoch)) && self.osk_inventory.ready.is_none()
+                {
+                    self.osk_inventory.ready = Some(assets.clone());
                 }
             }
             Event::InventoryAccess { owner, key } => {

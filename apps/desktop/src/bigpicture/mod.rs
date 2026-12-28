@@ -2035,6 +2035,47 @@ impl BigPicture {
                 && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
     }
 
+    /// Account assets belong to this native launcher chat visit, not to a
+    /// generic shared OSK, another recipient, or the game/text-injection layer.
+    fn chat_osk_asset_scope(
+        &self, state: &client::State, ctx: &egui::Context, page: &Page, visit: u64,
+    ) -> Option<Id> {
+        let Page::Chat(target) = *page else { return None; };
+        if self.in_game()
+            || !self.is_steam_skin()
+            || !self.chat_keys
+            || self.chat_for != Some(target)
+            || !self.chat_visible(target, ctx)
+            || self.page_focus_epoch != visit
+            || !handoff::focused(ctx)
+            || self.chat_emoticon_picker
+            || self.game_gear_menu.is_some()
+            || self.library_filter_drawer.is_some()
+            || self.cloud_conflict.is_open()
+            || self.guide_chord_sheet
+            || self.shortcut_picker.is_some()
+            || self.launch_modal_owns_input()
+            || self.is_lock_screen_active()
+            || state.phase != client::state::Phase::LoggedIn
+            || !state.online()
+            || state.steam_id == 0
+            || state.launch_epoch == 0
+            || !self.drafts.accepts_editor_input(state)
+        {
+            return None;
+        }
+        let eligible = match target {
+            ChatTarget::Friend(peer) => peer != 0 && peer != state.steam_id
+                && state.friends.get(&peer) == Some(&model::Relationship::Friend),
+            ChatTarget::Group(group, room) => state.chat_groups.get(&group)
+                .and_then(|g| g.channel(room)).is_some_and(|ch| !ch.voice_allowed),
+        };
+        let pending_link = ctx.data(|d| d.get_temp::<Option<String>>(
+            Id::unique(("bp-chat-pending-url", target)))).flatten().is_some();
+        (eligible && !pending_link).then(|| Id::unique(("bp-chat-osk-assets",
+            state.steam_id, state.launch_epoch, target, visit)))
+    }
+
     pub fn navigate(&mut self, ctx: &egui::Context, page: &str, arg: Option<&str>) -> bool {
         if !self.active {
             return false;
@@ -8468,7 +8509,27 @@ impl BigPicture {
                 osk::paint_single_line_field(&p,inner,&draft.text,t!("Write your status…"),w::font(18.0*s),
                     &t,now,true,self.osk.caret,self.osk.selected_all);
             }
-            for action in osk::draw_overlay(&mut self.osk, ui, &t, s, screen, now, go_label, osk_input) {
+            let chat_assets = (!f.app.demo && !f.app.exiting && !submit)
+                .then(|| self.chat_osk_asset_scope(&f.app.state, &ctx, &page, input_page_epoch))
+                .flatten()
+                .map(|scope| osk::ChatOskAssets { scope, inventory: f.app.state.owned_osk_assets() });
+            let (key_actions, owned_emoticon) = osk::draw_overlay_for_chat(
+                &mut self.osk, ui, &t, s, screen, now, go_label, osk_input, chat_assets,
+            );
+            if let (Some(assets), Some(name)) = (chat_assets, owned_emoticon)
+                && ctx.current_pass_index() == 0 && !ctx.will_discard()
+                && self.chat_osk_asset_scope(&f.app.state, &ctx, &page, input_page_epoch) == Some(assets.scope)
+            {
+                // This writes only to the current draft. It never passes
+                // through Action::Submit or the outbound chat request path.
+                if osk::insert_owned_emoticon(&mut self.osk, &mut self.drafts.text, name) {
+                    self.drafts.cancel_confirmation();
+                    ctx.request_repaint();
+                } else {
+                    f.actions.push(Action::Toast(t!("Character limit").to_owned()));
+                }
+            }
+            for action in key_actions {
                 ctx.request_repaint();
                 if matches!(page, Page::GameManage(_)) && !self.activate_product.is_open() {
                     let (owner, login_epoch) = (f.app.state.steam_id, f.app.state.launch_epoch);
@@ -8533,6 +8594,7 @@ impl BigPicture {
                 }
             }
         } else {
+            self.osk.sync_owned_asset_view(None);
             let mut hint_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
             if top_input.pointer || private_beta_fenced {
                 disable_top_level_ui(&mut hint_ui);
