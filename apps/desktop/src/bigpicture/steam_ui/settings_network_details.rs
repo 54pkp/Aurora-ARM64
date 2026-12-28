@@ -14,6 +14,7 @@ use ui::{icons, widgets as w};
 use super::super::focus::{Focus, Place};
 use super::super::paint;
 use super::super::steam_skin::{SpPalette, SpTypography};
+use super::super::system::net_diag::{EthernetReadback, EthernetStatus};
 use super::super::steam_ui::{primitives, settings_paint};
 use super::INTERNET;
 
@@ -240,6 +241,35 @@ fn project(input: &CachedNetwork<'_>) -> [Readout; 6] {
             input.clock_status.and_then(known_text),
         ),
     ]
+}
+
+pub(super) fn ethernet_status(status: EthernetStatus) -> &'static str {
+    match status {
+        EthernetStatus::Connected => t!("Connected"),
+        EthernetStatus::NoInternet => t!("Connected without Internet"),
+        EthernetStatus::Disconnected => t!("Disconnected"),
+        EthernetStatus::Connecting => t!("Connecting…"),
+        EthernetStatus::Unknown => t!("Unknown"),
+    }
+}
+
+fn ethernet_readouts(sample: &EthernetReadback) -> Vec<Readout> {
+    let mut rows = vec![readout("wired-status", t!("Ethernet"), Some(ethernet_status(sample.status)))];
+    if let Some(routes) = sample.routes.as_ref()
+        .filter(|_| matches!(sample.status, EthernetStatus::Connected | EthernetStatus::NoInternet))
+    {
+        let v6 = routes.ipv6.map(|(address, bits)| format!("{address}/{bits}"));
+        let gateway6 = routes.gateway6.map(|gateway| gateway.to_string());
+        let dns = (!routes.dns.is_empty()).then(|| routes.dns.join(", "));
+        rows.extend([
+            readout("wired-ipv4", "IPv4", ipv4(&routes.ipv4, true)),
+            readout("wired-gw4", "GW", ipv4(&routes.gateway4, false)),
+            readout("wired-ipv6", "IPv6", v6.as_deref()),
+            readout("wired-gw6", "IPv6 GW", gateway6.as_deref()),
+            readout("wired-dns", "DNS", dns.as_deref()),
+        ]);
+    }
+    rows
 }
 
 /// The same unelided galleys determine the focused row, scroll extent and
@@ -480,7 +510,7 @@ pub(super) fn draw(
     place: Place,
     snapshot: &CachedNetwork<'_>,
 ) -> BodyResult {
-    draw_with_ipv6(ui, focus, clip, span, start_y, scale, active, place, snapshot, None)
+    draw_with_ipv6(ui, focus, clip, span, start_y, scale, active, place, snapshot, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -495,6 +525,7 @@ pub(super) fn draw_with_ipv6(
     place: Place,
     snapshot: &CachedNetwork<'_>,
     ipv6: Option<CachedIpv6>,
+    ethernet: Option<&EthernetReadback>,
 ) -> BodyResult {
     let s = primitives::sanitize_scale(scale);
     let clip = clip.intersect(ui.clip_rect());
@@ -514,10 +545,11 @@ pub(super) fn draw_with_ipv6(
     let [status, ssid, ipv4, gateway, dns, clock] = project(snapshot);
     let extended = ipv6.map(|sample| project_ipv6(snapshot, sample));
     for readout in [status, ssid, ipv4, gateway].into_iter()
-        .chain(extended.into_iter().flatten()).chain([dns, clock])
+        .chain(extended.into_iter().flatten()).chain([dns])
+        .chain(ethernet.into_iter().flat_map(ethernet_readouts)).chain([clock])
     {
         let layout = ReadoutLayout::new(&p, span, s, readout.label, &readout.value);
-        let min_h = if matches!(readout.key, "dns" | "clock") { 76.0 } else { 60.0 };
+        let min_h = if matches!(readout.key, "dns" | "clock" | "wired-dns") { 76.0 } else { 60.0 };
         let rect = row(y, layout.row_height(min_h, s));
         y = rect.bottom();
         let id = info_id(readout.key);
@@ -678,6 +710,33 @@ mod tests {
 
     use super::super::super::{BigPicture, Page};
     use super::*;
+
+    #[test]
+    fn w49_wired_section_has_distinct_keys_and_never_uses_wireless_addresses() {
+        use crate::bigpicture::system::net_diag::EthernetRoutes;
+        let sample = EthernetReadback {
+            status: EthernetStatus::Connected,
+            routes: Some(EthernetRoutes {
+                ipv4: "198.51.100.14/24".into(),
+                gateway4: "198.51.100.1".into(),
+                dns: vec!["198.51.100.53".into()],
+                ..Default::default()
+            }),
+        };
+        let wired = ethernet_readouts(&sample);
+        assert_eq!(wired[0].key, "wired-status");
+        assert_eq!(wired[0].value, t!("Connected"));
+        assert_eq!(wired[1].value, "198.51.100.14/24");
+        let wifi_dns = vec!["203.0.113.53".to_owned()];
+        let wifi = project(&fixture(&wifi_dns));
+        assert!(wired.iter().all(|wired| wifi.iter().all(|wifi| wifi.key != wired.key)));
+        assert_eq!(wifi[4].value, "203.0.113.53");
+        assert_eq!(wired[5].value, "198.51.100.53");
+        let stale_input = EthernetReadback { status: EthernetStatus::Disconnected, ..sample };
+        let rows = ethernet_readouts(&stale_input);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, t!("Disconnected"));
+    }
 
     fn fixture(dns: &[String]) -> CachedNetwork<'_> {
         CachedNetwork {
@@ -900,7 +959,7 @@ mod tests {
             gateway: None,
         };
         check_long_cached_readout(info_id("ipv6"), "IPv6", value, 2, |ui, focus, pane, span, origin, s| {
-            let body = draw_with_ipv6(ui, focus, pane, span, origin, s, true, Place::Page, &input, Some(ip));
+            let body = draw_with_ipv6(ui, focus, pane, span, origin, s, true, Place::Page, &input, Some(ip), None);
             assert_eq!(body.action, None);
             body.next_y
         });
