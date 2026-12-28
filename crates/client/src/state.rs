@@ -199,6 +199,9 @@ pub struct State {
     pub group_messages: crate::read_cache::ReadCache<(GroupChatId, ChatRoomId), Vec<GroupMessage>, 128>,
     /// Whether older history pages exist for `(chat_group_id, chat_id)`.
     pub group_more_history: HashMap<(GroupChatId, ChatRoomId), bool>,
+    /// Oldest server-page boundary, distinct from the oldest live row.
+    #[doc(hidden)]
+    pub group_history_frontiers: HashMap<(GroupChatId, ChatRoomId), (u64, u32)>,
     /// Resolved group invite previews keyed by `GroupInviteRef::key()`.
     pub group_invite_previews: HashMap<String, Result<GroupInviteInfo, String>>,
     /// Active invite links per group.
@@ -432,6 +435,7 @@ impl State {
         self.chat_groups.clear();
         self.group_messages.clear();
         self.group_more_history.clear();
+        self.group_history_frontiers.clear();
         self.group_invite_previews.clear();
         self.group_invite_links.clear();
         self.group_bans.clear();
@@ -1570,31 +1574,42 @@ impl State {
                 self.group_member_search.remove(id);
                 self.group_messages.retain(|(gid, _), _| gid != id);
                 self.group_more_history.retain(|(gid, _), _| gid != id);
+                self.group_history_frontiers.retain(|(gid, _), _| gid != id);
             }
             Event::GroupJoined(_) => {}
             Event::GroupHistory { group_id, chat_id, prepend, more, messages } => {
-                self.group_more_history.insert((*group_id, *chat_id), *more);
-                let chat = self.group_messages.get_or_default((*group_id, *chat_id));
-                let mut merged = if *prepend {
-                    let mut all = messages.clone();
-                    for existing in chat.iter() {
-                        if !all.iter().any(|m| same_group_msg(m, existing, self.steam_id)) {
-                            all.push(existing.clone());
-                        }
+                let room = (*group_id, *chat_id);
+                if !self.group_messages.contains_key(&room) {
+                    self.group_more_history.remove(&room);
+                    self.group_history_frontiers.remove(&room);
+                }
+                let oldest = messages.iter().map(|m| (m.time, m.ordinal)).min();
+                match (oldest, self.group_history_frontiers.get(&room).copied()) {
+                    (Some(page), prior) if prior.is_none_or(|prior| page < prior) => {
+                        self.group_history_frontiers.insert(room, page);
+                        self.group_more_history.insert(room, *more);
                     }
-                    all
-                } else {
-                    let newest_loaded = messages.iter().map(|m| (m.time, m.ordinal)).max().unwrap_or((0, 0));
-                    let mut all = messages.clone();
-                    for existing in chat.iter() {
-                        if (existing.time, existing.ordinal) > newest_loaded && !all.iter().any(|m| same_group_msg(m, existing, self.steam_id)) {
-                            all.push(existing.clone());
-                        }
+                    (Some(page), Some(prior)) if page == prior && !more => {
+                        self.group_more_history.insert(room, false);
                     }
-                    all
-                };
-                merged.sort_by_key(|m| (m.time, m.ordinal));
-                *chat = merged;
+                    (None, _) if *prepend && !more => {
+                        // The server answered the older-page request at end of history.
+                        self.group_more_history.insert(room, false);
+                    }
+                    (None, None) => {
+                        self.group_more_history.entry(room).or_insert(*more);
+                    }
+                    _ => {} // A recent (or empty) refresh cannot move an older frontier forward.
+                }
+                let chat = self.group_messages.get_or_default(room);
+                merge_room_history(chat, messages, self.steam_id, *prepend);
+                // Mirror the bounded room cache when it evicts a room.
+                if self.group_more_history.len() > 128 {
+                    let cached: std::collections::HashSet<_> =
+                        self.group_messages.iter().map(|(room, _)| *room).collect();
+                    self.group_more_history.retain(|room, _| cached.contains(room));
+                    self.group_history_frontiers.retain(|room, _| cached.contains(room));
+                }
             }
             Event::GroupMessage(m) => {
                 let chat = self.group_messages.get_or_default((m.group_id, m.chat_id));
@@ -1951,7 +1966,7 @@ impl State {
             Event::ChatAttachmentFailed(_) | Event::ChatTextUnconfirmed => {}
             Event::Error(msg) => { self.last_error = Some(msg.clone()); }
             Event::StoreError(_) => {} // A store operation does not own a launch turn.
-            Event::KeyActivated(_) | Event::WorkshopUnsubscribed { .. } => {}
+            Event::KeyActivated(_) | Event::WorkshopUnsubscribed { .. } | Event::WorkshopMutationResult { .. } => {}
             Event::WorkshopResults { .. } | Event::WorkshopSubscribed { .. } | Event::WorkshopSync { .. } | Event::FreeLicense { .. } => {}
             // The requesting catalog owns its pending/displayed state. Do not
             // change unrelated launch state or a global error on a query failure.
@@ -2858,6 +2873,62 @@ fn hide_game(p: &mut Persona) {
     p.server = None;
     p.lobby = None;
     p.connect = None;
+}
+
+fn merge_room_history(chat: &mut Vec<GroupMessage>, messages: &[GroupMessage], owner: SteamId, prepend: bool) {
+    // A recent reply is a bounded page, not a complete room snapshot. Match
+    // each incoming row at most once, then keep all non-overlapping cache rows.
+    let mut page = Vec::<GroupMessage>::with_capacity(messages.len());
+    for message in messages {
+        if let Some(same) = page.iter_mut().find(|m| message.ordinal != 0 && (m.time, m.ordinal) == (message.time, message.ordinal)) {
+            same.deleted |= message.deleted;
+        } else {
+            page.push(message.clone());
+        }
+    }
+    let mut matched = vec![false; page.len()];
+    let mut unmatched = Vec::with_capacity(chat.len());
+    // Reserve canonical server identities before considering ordinal-less
+    // local echoes; a fuzzy match cannot steal a later row's exact match.
+    for existing in chat.drain(..) {
+        let exact = page.iter().enumerate().position(|(i, m)|
+            !matched[i] && m.ordinal != 0 && (m.time, m.ordinal) == (existing.time, existing.ordinal));
+        if let Some(i) = exact {
+            matched[i] = true;
+            reconcile_room_history_row(&mut page[i], existing, prepend);
+        } else {
+            unmatched.push(existing);
+        }
+    }
+    for existing in unmatched {
+        let echo = page.iter().enumerate()
+            .filter(|(i, m)| !matched[*i] && (existing.ordinal == 0 || m.ordinal == 0)
+                && same_group_msg(m, &existing, owner))
+            .min_by_key(|(_, m)| existing.time.abs_diff(m.time))
+            .map(|(i, _)| i);
+        if let Some(i) = echo {
+            matched[i] = true;
+            reconcile_room_history_row(&mut page[i], existing, prepend);
+        } else {
+            chat.push(existing);
+        }
+    }
+    chat.append(&mut page);
+    chat.sort_by_key(|m| (m.time, m.ordinal));
+}
+
+fn reconcile_room_history_row(received: &mut GroupMessage, mut existing: GroupMessage, prepend: bool) {
+    // Keep a confirmed server ordinal and a deletion already seen locally.
+    // A historical prepend does not roll back live metadata.
+    let deleted = received.deleted || existing.deleted;
+    if (prepend && (existing.ordinal != 0 || received.ordinal == 0))
+        || (existing.ordinal != 0 && received.ordinal == 0)
+    {
+        existing.deleted = deleted;
+        *received = existing;
+    } else {
+        received.deleted = deleted;
+    }
 }
 
 fn same_group_msg(a: &GroupMessage, b: &GroupMessage, me: SteamId) -> bool {
@@ -3994,6 +4065,38 @@ mod group_tests {
         assert!(s.chats.get(&12).is_none() && s.unread.is_empty());
         assert!(s.group_messages.get(&(8, 9)).is_none() && s.group_more_history.is_empty());
         assert!(s.notifications.is_none() && s.cloud_pending.is_empty());
+    }
+
+    #[test]
+    fn w40_recent_room_pages_do_not_replace_older_pages_or_local_deliveries() {
+        let mut s = State { steam_id: 11, ..Default::default() };
+        let message = |time, ordinal, from, text: &str| GroupMessage {
+            group_id: 8, chat_id: 9, from, time, ordinal, text: text.into(),
+            invite: None, group_invite: None, deleted: false, server_msg: None,
+            reactions: vec![], mentioned_me: false, media: vec![],
+        };
+        let page = |prepend, more, messages| Event::GroupHistory {
+            group_id: 8, chat_id: 9, prepend, more, messages,
+        };
+        let room = (8, 9);
+        // A locally accepted send precedes the newest item in the recent page,
+        // but isn't in that server reply. Its older timestamp is not a deletion.
+        s.apply(&Event::GroupMessage(message(35, 0, 11, "local")));
+        s.apply(&page(true, false, vec![message(10, 1, 12, "older"), message(20, 1, 12, "before")]));
+        s.apply(&Event::GroupMessageDeleted { group_id: 8, chat_id: 9, messages: vec![(20, 1)] });
+        s.apply(&page(false, true, vec![message(20, 1, 12, "before"), message(40, 1, 12, "recent")]));
+        assert_eq!(s.group_more_history.get(&room), Some(&false));
+        let rows = s.group_messages.get(&room).unwrap();
+        assert_eq!(rows.iter().map(|m| m.time).collect::<Vec<_>>(), vec![10, 20, 35, 40]);
+        assert!(rows[1].deleted);
+        s.apply(&page(false, true, vec![message(35, 3, 11, "local"), message(60, 1, 12, "new login")]));
+        s.apply(&page(false, true, vec![]));
+        let rows = s.group_messages.get(&room).unwrap();
+        assert_eq!(rows.iter().map(|m| (m.time, m.ordinal)).collect::<Vec<_>>(),
+            vec![(10, 1), (20, 1), (35, 3), (40, 1), (60, 1)]);
+        assert_eq!(s.group_more_history.get(&room), Some(&false));
+        s.apply(&Event::ChatGroupRemoved(8));
+        assert!(s.group_history_frontiers.is_empty() && s.group_more_history.is_empty());
     }
 
     #[test]

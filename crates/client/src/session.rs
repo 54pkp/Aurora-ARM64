@@ -1803,10 +1803,46 @@ fn download_action(command: &Command) -> bool {
         | Command::RestoreGame { .. } | Command::CancelRestore)
 }
 
+/// Bind precisely this worker, never look up the current ticket when its
+/// asynchronous reply arrives. Unrelated inventory observations stay distinct.
+fn workshop_mutation_sink(ticket: crate::WorkshopMutationTicket, output: &Sink) -> Sink {
+    let output = output.clone();
+    std::sync::Arc::new(move |event| match event {
+        Event::WorkshopSubscribed { file_id, result } if ticket.subscribe && ticket.file_id == file_id =>
+            output(Event::WorkshopMutationResult { ticket, result }),
+        Event::WorkshopUnsubscribed { file_id, result } if !ticket.subscribe && ticket.file_id == file_id =>
+            output(Event::WorkshopMutationResult { ticket, result }),
+        Event::WorkshopSubscribed { .. } | Event::WorkshopUnsubscribed { .. } => {}
+        other => output(other),
+    })
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn workshop_change(command: &Command) -> bool {
-    matches!(command, Command::WorkshopSubscribe { .. } | Command::UnsubscribeWorkshop { .. }
+    matches!(command, Command::WorkshopMutation(_) | Command::WorkshopSubscribe { .. } | Command::UnsubscribeWorkshop { .. }
         | Command::UnsubscribeWorkshopAndDeleteLocal { .. } | Command::SyncWorkshop { .. })
+}
+
+#[cfg(test)]
+#[test]
+fn w40_workshop_mutation_correlates_worker_reply_not_latest_attempt() {
+    use crate::WorkshopMutationTicket as Ticket;
+    let make = || Ticket::new(11, 42, 7, true).unwrap();
+    let (old, retry) = (make(), make());
+    assert_ne!(old, retry);
+    assert!(!old.may_dispatch(12, true));
+    assert!(!old.may_dispatch(11, false));
+    assert!(Ticket::new(0, 42, 7, true).is_none());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let out: Sink = std::sync::Arc::new(move |e| tx.send(e).unwrap());
+    let worker = workshop_mutation_sink(old, &out);
+    worker(Event::WorkshopUnsubscribed { file_id: 7, result: Ok(()) });
+    worker(Event::WorkshopSubscribed { file_id: 8, result: Ok(()) });
+    assert!(rx.try_recv().is_err());
+    worker(Event::WorkshopSubscribed { file_id: 7, result: Err("unconfirmed".into()) });
+    assert!(matches!(rx.try_recv(), Ok(Event::WorkshopMutationResult {ticket, result:Err(_ )}) if ticket == old && ticket != retry));
+    worker(Event::WorkshopSync { app_id: 42, result: Err("inventory offline".into()) });
+    assert!(matches!(rx.try_recv(), Ok(Event::WorkshopSync {app_id:42,result:Err(_)})));
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
@@ -1814,6 +1850,7 @@ fn workshop_change(command: &Command) -> bool {
 fn workshop_commands_and_replies_are_bound_to_the_connection() {
     let inbox = CloudInbox::default();
     for command in [
+        Command::WorkshopMutation(crate::WorkshopMutationTicket::new(77, 42, 7, true).unwrap()),
         Command::WorkshopSubscribe { app_id: 42, file_id: 7 },
         Command::UnsubscribeWorkshop { app_id: 42, file_id: 7 },
         Command::UnsubscribeWorkshopAndDeleteLocal { owner: 77, app_id: 42, file_id: 7 },
@@ -2161,7 +2198,7 @@ fn w39_legacy_mode_queue_never_rebinds_across_login_or_transport() {
 // Requests for public profiles and private community writes must not acquire
 // the viewer/session of a subsequent login while waiting in the command queue.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CommunityTarget { Viewer, Profile(SteamId) }
+enum CommunityTarget { Viewer, Profile(SteamId), Room(model::GroupChatId, model::ChatRoomId) }
 
 fn community_target(command: &Command) -> Option<CommunityTarget> {
     match command {
@@ -2170,6 +2207,8 @@ fn community_target(command: &Command) -> Option<CommunityTarget> {
         | Command::PostComment { steam_id, .. } | Command::DeleteComment { steam_id, .. }
         | Command::BlockFriend { steam_id, .. } | Command::SetNickname { steam_id, .. } =>
             Some(CommunityTarget::Profile(*steam_id)),
+        Command::LoadGroupHistory { group_id, chat_id, .. } =>
+            Some(CommunityTarget::Room(*group_id, *chat_id)),
         Command::ClearAliases | Command::ResolveProfileUrl { .. }
         | Command::LoadFriendsGameplayInfo { .. } | Command::LoadAppUserNews { .. }
         | Command::PostStatusToFriends { .. } | Command::PostStatusScoped(_)
@@ -2332,7 +2371,8 @@ fn community_order() -> u64 {
 }
 
 fn current_community_request(order: u64, floor: u64, live: bool, target: Option<CommunityTarget>) -> bool {
-    live && order > floor && matches!(target, Some(CommunityTarget::Viewer) | Some(CommunityTarget::Profile(1..)))
+    live && order > floor && matches!(target,
+        Some(CommunityTarget::Viewer | CommunityTarget::Profile(1..) | CommunityTarget::Room(1.., 1..)))
 }
 
 // MIT SteamInRust contributors (2026), integration adapted from
@@ -10207,7 +10247,16 @@ async fn online(
                 Some(Command::SendChatAttachment { recipient, attachment }) => st.send_chat_attachment(recipient, attachment, chat_sink),
                 Some(Command::LoadChatGroups) => crate::chat_groups::load_my_groups(st.conn.clone(), st.me, st.active_groups.clone(), chat_sink.clone()),
                 Some(Command::OpenChatGroup { group_id }) => crate::chat_groups::load_group_state(st.conn.clone(), st.me, group_id, st.active_groups.clone(), chat_sink.clone()),
-                Some(Command::LoadGroupHistory { group_id, chat_id, before }) => crate::chat_groups::load_history(st.conn.clone(), st.me, group_id, chat_id, before, chat_sink.clone()),
+                Some(Command::LoadGroupHistory { group_id, chat_id, before }) => {
+                    if let Some(order) = community_stamp
+                        && current_community_request(order, community_floor, st.live_social(),
+                            Some(CommunityTarget::Room(group_id, chat_id)))
+                        && let Some(page) = st.profile_events.group_history(
+                            st.me, st.launch_epoch, group_id, chat_id, before, order)
+                    {
+                        crate::chat_groups::load_history(st.conn.clone(), st.me, group_id, chat_id, before, page);
+                    }
+                }
                 Some(Command::SendGroupMessage { group_id, chat_id, text }) => {
                     if let Some(output) = chat_window.sink(chat_attempt.take(), st.me, st.live_social(), chat_sink) {
                         if st.may_deliver(crate::ChatRecipient::Group { group_id, chat_id }) {
@@ -11056,6 +11105,24 @@ async fn online(
                     st.concurrency = concurrency.clamp(1, 64);
                     if let Some((_, p)) = &st.active {
                         p.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
+                    }
+                }
+                Some(Command::WorkshopMutation(ticket)) => {
+                    if !ticket.may_dispatch(st.me, st.link == Link::Online) {
+                        // A queued command may arrive after switching accounts. Never
+                        // issue the write and never acknowledge it as successful.
+                        (st.workshop_events.chat)(Event::WorkshopMutationResult {
+                            ticket, result: Err("Workshop change not confirmed".into()),
+                        });
+                        continue;
+                    }
+                    // This is LoginEvents' unconditional source-gated sink (also
+                    // used by chat), not a fresh lease on the current account.
+                    let output = workshop_mutation_sink(ticket, &st.workshop_events.chat);
+                    if ticket.subscribe {
+                        st.workshop_subscribe(ticket.app_id, ticket.file_id, &output);
+                    } else {
+                        st.unsubscribe(ticket.app_id, ticket.file_id, crate::workshop::LocalDeleteConfirmation::KeepLocalFiles, &output);
                     }
                 }
                 Some(Command::UnsubscribeWorkshop { app_id, file_id }) => st.unsubscribe(
@@ -17219,6 +17286,14 @@ mod tests {
         assert!(!current_community_request(previous, floor, true, clear));
         assert!(!current_community_request(fresh, floor, false, clear));
         assert!(!current_community_request(fresh, floor, true, Some(CommunityTarget::Profile(0))));
+        let history = community_target(&crate::Command::LoadGroupHistory {
+            group_id: 8, chat_id: 9, before: Some((40, 3)),
+        });
+        assert!(matches!(history, Some(CommunityTarget::Room(8, 9))));
+        assert!(!current_community_request(previous, floor, true, history));
+        assert!(!current_community_request(fresh, floor, false, history));
+        assert!(!current_community_request(fresh, floor, true, Some(CommunityTarget::Room(8, 0))));
+        assert!(current_community_request(fresh, floor, true, history));
     }
 
     #[test]
