@@ -1693,7 +1693,7 @@ mod tests {
                 let mut aim = AimStream::default();
                 aim.configure(42, Some(mouse_cfg()), GyroBias::default());
                 let input = GyroTriggerState::default();
-                let sample = |ns, speed| motion(ns, clock, [0., -speed, 0.]);
+                let sample = |ns, speed: f32| motion(ns, clock, [0., -speed, 0.]);
                 let restart = 51_000_000 + gap_ns;
                 // Build a fraction in a previous pass, then build a whole
                 // count before a gap in this delivery. Both must be dropped.

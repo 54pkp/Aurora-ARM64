@@ -8486,7 +8486,7 @@ mod tests {
         assert_eq!(project(&mut aim,true,true,held),base);
         assert_eq!(project(&mut aim,true,true,held),rotating);
         // Profile/bias replacement cannot retain the old deflection.
-        aim.configure(42,Some(GyroConfig {behavior:gyro::GyroBehavior::AsLeftStick,..cfg}),
+        aim.configure(42,Some(gyro::GyroConfig {behavior:gyro::GyroBehavior::AsLeftStick,..cfg}),
             gyro::GyroBias {offset_deg_s:rate,calibrated:true});
         assert_eq!(project(&mut aim,true,true,held),base);
         assert_eq!(project(&mut aim,true,true,held),base); // actual stationary corrected sample
