@@ -1302,8 +1302,9 @@ mod tests {
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 200.0));
         let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 40.0));
         let theme = Theme::daylight();
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| skeleton(ui, &theme, rect, CornerRadius::same(10)));
+        out.textures_delta.clear();
         assert!(out.shapes.iter().any(|shape| match &shape.shape {
             egui::Shape::Rect(s) => s.rect == rect && s.fill == SpPalette::GREYNEUTRAL_5,
             _ => false,

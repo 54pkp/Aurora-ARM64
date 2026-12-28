@@ -1031,11 +1031,11 @@ mod tests {
         state.phase = client::state::Phase::LoggedIn;
         state.launch_epoch = 7;
         state.link = client::Link::Online;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(d.observe_reader(ui.ctx(), &state, 10, 3, target, true));
             assert!(d.pending.is_none());
-        });
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             d.render_connected(target, true);
             d.request(target);
             assert!(d.pending.is_some());
@@ -1046,14 +1046,14 @@ mod tests {
             d.request(target);
             assert!(d.take_send(1, target, true, false).is_none());
             assert_eq!(d.text, "  \u{4f60}\u{597d} A  ");
-        });
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             d.render_connected(target, true);
             assert!(!d.observe_reader(ui.ctx(), &state, 11, 3, target, true));
             d.request(target);
             let (command, _) = d.take_send(1, target, true, false).expect("fresh confirmation");
             assert!(matches!(command, client::Command::SendMessage { to: 2, .. }));
-        });
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -1068,11 +1068,11 @@ mod tests {
         d.bind(1);
         d.select(Some(target));
         d.text = "\u{7532}\u{4e59}".into();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             d.render_connected(target, false);
             assert!(d.observe_reader(ui.ctx(), &state, 5, 20, target, false));
-        });
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             d.render_connected(target, true);
             d.system_preedit(true);
             assert!(d.observe_reader(ui.ctx(), &state, 5, 21, target, true));
@@ -1080,8 +1080,8 @@ mod tests {
             assert!(d.pending.is_none());
             assert!(d.system_preedit);
             assert_eq!(d.text, "\u{7532}\u{4e59}");
-        });
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             d.render_connected(target, true);
             assert!(!d.observe_reader(ui.ctx(), &state, 5, 21, target, true));
             d.request(target);
@@ -1089,7 +1089,7 @@ mod tests {
             assert!(d.take_send(1, target, true, false).is_none());
             assert!(d.system_preedit);
             assert_eq!(d.text, "\u{7532}\u{4e59}");
-        });
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -1104,7 +1104,7 @@ mod tests {
         d.request(Friend(2));
         assert!(d.pending.is_some());
 
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             d.observe_emoticon_input(ui.ctx(), true);
             d.emoticon_search.query = "机甲 CAT".into();
             d.system_preedit(true);
@@ -1113,16 +1113,16 @@ mod tests {
             assert!(!d.accepts_editor_input(&state));
             assert!(d.take_send(1, Friend(2), true, false).is_none());
             assert_eq!(d.text, original);
-        });
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |_| {
             assert!(!d.accepts_editor_input(&state), "close edge still owns the old frame");
             d.request(Friend(2));
             assert!(d.take_send(1, Friend(2), true, false).is_none());
-        });
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |_| {
             assert!(d.accepts_editor_input(&state));
             assert_eq!(d.text, original);
-        });
+        }).textures_delta.clear();
     }
 
     #[test]
