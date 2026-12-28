@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "notification_provider.rs"]
+mod notification_provider;
+
 pub(super) const NOTIF_RULES_FILENAME: &str = "notif_rules.json";
 
 // One notification settings view is active on the UI thread. Reset this
@@ -594,6 +597,8 @@ pub(super) enum NotificationLayoutRow {
     Ordinary(Row),
     Heading { label: String, columns: bool },
     Pair { label: &'static str, popup: NotificationMatrixCell, sound: NotificationMatrixCell },
+    AccountHeading { label: String },
+    Account { label: &'static str, cells: [NotificationMatrixCell; 3] },
 }
 
 fn matrix_cell(row: Row) -> NotificationMatrixCell {
@@ -648,6 +653,72 @@ pub(super) fn notification_matrix_layout(rows: Vec<Row>, paired: bool) -> (Vec<N
     output.extend(rows[start + 20..].iter_mut().map(|r| Ordinary(r.take().unwrap())));
     debug_assert!(rows.into_iter().all(|r| r.is_none()));
     (output, true)
+}
+
+/// Move exact existing account actions into three columns. Unknown/missing
+/// keys, wrong groups and unsupported widths retain every ordinary row.
+pub(super) fn account_notification_layout(rows: Vec<NotificationLayoutRow>, enabled: bool)
+    -> Vec<NotificationLayoutRow>
+{
+    use NotificationLayoutRow::*;
+    if !enabled { return rows; }
+    let mut input: std::collections::VecDeque<_> = rows.into();
+    let mut output = Vec::new();
+    let mut group = None;
+    let triple = |input: &std::collections::VecDeque<NotificationLayoutRow>, offset: usize| {
+        let position = |i| match input.get(offset+i)? {
+            Ordinary(Row::Toggle {key,..}) => notification_provider::matrix_position(key),
+            _ => None,
+        };
+        let (row,0) = position(0)? else {return None;};
+        (position(1)==Some((row,1)) && position(2)==Some((row,2)))
+            .then(||notification_provider::matrix_labels(row)).flatten()
+    };
+    while let Some(front) = input.front() {
+        if let Ordinary(Row::Info {label,value}) = front
+            && value.is_empty() && triple(&input,1).is_some_and(|(_,g)| g==label.as_str())
+        {
+            let Ordinary(Row::Info {label,..})=input.pop_front().unwrap() else {unreachable!()};
+            group=triple(&input,0).map(|(_,g)|g);
+            output.push(AccountHeading{label});
+        } else if let Some((label,g))=triple(&input,0)
+            && group==Some(g)
+        {
+            let cells=std::array::from_fn(|_|{
+                let Ordinary(row)=input.pop_front().expect("validated three cells") else {unreachable!()};
+                matrix_cell(row)
+            });
+            output.push(Account{label,cells});
+        } else {
+            group=None;
+            output.push(input.pop_front().unwrap());
+        }
+    }
+    output
+}
+
+#[test]
+fn w48_account_notification_projection_moves_only_exact_three_channel_actions() {
+    use NotificationLayoutRow::*;
+    let row=|i,col|{
+        let key=notification_provider::matrix_key(i,col).unwrap();
+        Ordinary(toggle_enabled(key,"Synthetic","reason",col==0,col!=2,act(|_,_,_|{})))
+    };
+    let base=|| vec![Ordinary(Row::Info{label:notification_provider::matrix_labels(0).unwrap().1.into(),value:String::new()}),
+        row(0,0),row(0,1),row(0,2),Ordinary(Row::Info{label:"other".into(),value:"untouched".into()})];
+    let mut result=account_notification_layout(base(),true).into_iter();
+    assert!(matches!(result.next(),Some(AccountHeading{..})));
+    let Some(Account{cells,..})=result.next() else {panic!("real triple")};
+    for (i,cell) in cells.into_iter().enumerate(){
+        assert_eq!(cell.key,notification_provider::matrix_key(0,i).unwrap());
+        assert_eq!((cell.on,cell.enabled),(i==0,i!=2));
+        assert_eq!(cell.note,"reason");
+    }
+    assert!(matches!(result.next(),Some(Ordinary(Row::Info{..}))));
+    assert!(result.next().is_none());
+    let mut incomplete=base();incomplete.remove(2);
+    assert_eq!(account_notification_layout(incomplete,true).len(),4);
+    assert!(account_notification_layout(base(),false).into_iter().all(|r|matches!(r,Ordinary(_))));
 }
 
 fn persisted_notif_choice<T: Copy + PartialEq + 'static, const N: usize>(
@@ -775,8 +846,8 @@ fn shared_chat_privacy_row(requested: bool, policy_locked: bool, read: NotifRead
         requested || policy_locked, !policy_locked, action)
 }
 
-pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags,
-    download_scanout_unreachable: bool) -> Vec<Row> {
+pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
+    flags: AppFlags, download_scanout_unreachable: bool) -> Vec<Row> {
     let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
     let path_changed = NOTIF_VIEW_PATH.with(|prior| {
         let changed = prior.borrow().as_ref() != Some(&path);
@@ -841,12 +912,7 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags,
         checked: false,
         act: act(|bp, f, _| bp.open(Page::Notifications, f.now)),
     });
-    // These channels require account/provider read and write support. Do not
-    // manufacture local checkboxes whose value does not affect delivery.
-    rows.push(Row::Info {
-        label: t!("Account notification preferences").into(),
-        value: t!("Email, mobile and push notification preferences cannot be edited here.").into(),
-    });
+    notification_provider::append(&mut rows, bp, f, ctx);
     // The forced privacy fallback must not be attributed to a saved choice.
     // Diagnostic rows remain non-selectable, preserving cell indices.
     if read == NotifRead::Saved && policy.hide_chat_previews {

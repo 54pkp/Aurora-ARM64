@@ -27,6 +27,35 @@ pub struct NotificationPreference {
     pub notification_targets: u32,
 }
 
+/// Verified SteamNotification account delivery targets. "Feed" is the Steam
+/// notification inbox (shown as Push Notifications on some gamepad locales),
+/// not a mobile OS push permission. Email uses a different service and is
+/// intentionally not writable here, even if its bit appears in this mask.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum NotificationDelivery {
+    Feed = 0x01,
+    Mobile = 0x02,
+    Popup = 0x08,
+}
+
+impl NotificationDelivery {
+    pub fn enabled(self, mask: u32) -> bool { mask & self as u32 != 0 }
+
+    pub fn linked_feed(self, mask: u32) -> bool {
+        self == Self::Feed && (Self::Popup.enabled(mask) || Self::Mobile.enabled(mask))
+    }
+
+    fn from_bit(bit: u32) -> Option<Self> {
+        match bit {
+            0x01 => Some(Self::Feed),
+            0x02 => Some(Self::Mobile),
+            0x08 => Some(Self::Popup),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct NotificationPreferencesSnapshot {
     scope: Scope,
@@ -179,12 +208,18 @@ struct TargetEdit {
 
 impl TargetEdit {
     fn changed_mask(self, rows: &[NotificationPreference]) -> Option<u32> {
-        if !self.target_bit.is_power_of_two() {
+        let target = NotificationDelivery::from_bit(self.target_bit)?;
+        let current = self.mask(rows)?;
+        if target.enabled(current) == self.enabled || target.linked_feed(current) {
             return None;
         }
-        let current = self.mask(rows)?;
-        let next = if self.enabled { current | self.target_bit } else { current & !self.target_bit };
-        (next != current).then_some(next)
+        let mut next = if self.enabled { current | self.target_bit } else { current & !self.target_bit };
+        if self.enabled && matches!(target, NotificationDelivery::Popup | NotificationDelivery::Mobile) {
+            // Official Settings treats Feed as a prerequisite of Popup/Mobile.
+            // Do not touch delivery bits outside this explicit dependency.
+            next |= NotificationDelivery::Feed as u32;
+        }
+        Some(next)
     }
 
     fn mask(self, rows: &[NotificationPreference]) -> Option<u32> {
@@ -387,12 +422,12 @@ impl Gate {
                 let changed = rows.as_ref().ok()
                     .filter(|_| self.observing() && !self.dirty)
                     .and_then(|current| self.write.as_ref()?.read_for_write(current));
-                if let Some(changed) = changed {
+                if let (Some(changed), Some(view)) = (changed, self.view.clone()) {
                     let conn = conn.clone();
                     let send = Arc::new(AtomicBool::new(true));
                     self.unsent_write = Some(send.clone());
                     self.job = Some(Box::pin(async move {
-                        let sent = if send.load(Ordering::Acquire) {
+                        let sent = if send.load(Ordering::Acquire) && !view.is_closed() {
                             write(conn, scope, changed).await
                         } else {
                             Err(WriteUnconfirmed)
@@ -560,6 +595,26 @@ mod tests {
         assert!((TargetEdit { notification_type: 8, ..edit }).changed_mask(&before).is_none());
         drop(rx);
         assert!(pending.read_for_write(&before).is_none());
+    }
+
+    #[test]
+    fn preference_delivery_requires_feed_and_never_toggles_email_or_unknown_bits() {
+        let base = 0x8000_0004;
+        let edit = |mask, target_bit, enabled| TargetEdit { notification_type: 9, target_bit, enabled }
+            .changed_mask(&[NotificationPreference { notification_type: 9, notification_targets: mask }]);
+        assert_eq!(edit(base, 8, true), Some(base | 9));
+        assert_eq!(edit(base, 2, true), Some(base | 3));
+        assert_eq!(edit(base | 11, 8, false), Some(base | 3));
+        assert_eq!(edit(base | 3, 2, false), Some(base | 1));
+        assert_eq!(edit(base | 1, 1, false), Some(base));
+        assert_eq!(edit(base, 1, true), Some(base | 1));
+        assert_eq!(edit(base | 9, 1, false), None);
+        assert_eq!(edit(base | 3, 1, false), None);
+        assert_eq!(edit(base | 8, 1, true), None);
+        assert_eq!(edit(base, 0x04, false), None);
+        assert_eq!(edit(base, 0x10, true), None);
+        assert_eq!(edit(base, 0x8000_0000, false), None);
+        assert_eq!(edit(base, 0, true), None);
     }
 
     #[test]

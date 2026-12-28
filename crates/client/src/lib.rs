@@ -119,8 +119,8 @@ pub use session::beta_access::{AppBetaReceipt, AppBetaRequest, AppBetaResult};
 #[doc(hidden)]
 pub use session::notifications::NotificationPreferencesRequest;
 pub use session::notifications::{
-    NotificationPreference, NotificationPreferenceResult, NotificationPreferencesError,
-    NotificationPreferencesSnapshot, NotificationPreferencesState,
+    NotificationDelivery, NotificationPreference, NotificationPreferenceResult,
+    NotificationPreferencesError, NotificationPreferencesSnapshot, NotificationPreferencesState,
 };
 pub use store::SavedAccount;
 
@@ -3358,8 +3358,9 @@ impl Client {
         Some(rx)
     }
 
-    /// Set the caller's one explicitly selected, known Steam target bit. This
-    /// does not represent email opt-out. Await the scoped service readback;
+    /// Set an explicitly selected NotificationDelivery target, preserving all
+    /// other bits except the disclosed Feed prerequisite for Popup or Mobile.
+    /// This is not email opt-out. Await the scoped service readback;
     /// channel admission alone is not success. Never retry a write on timeout.
     pub fn try_set_notification_preference(
         &self, snapshot: &NotificationPreferencesSnapshot, notification_type: i32,
