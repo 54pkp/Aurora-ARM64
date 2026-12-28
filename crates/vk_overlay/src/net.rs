@@ -9,6 +9,131 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
+use crate::wire::{
+    RenderAdmission as Ack, RenderLane as Lane, RenderReply as Reply, RenderTicket as Ticket,
+};
+
+#[derive(Clone, Copy)]
+struct Installed {
+    wire: Ticket,
+    target: u32,
+    seen: Instant,
+}
+#[derive(Default)]
+struct NativeControl {
+    host: u64,
+    local: u64,
+    chain: u64,
+    half: bool,
+    pacing: bool,
+    slots: [Option<Installed>; 2],
+    high_water: [u64; 2],
+    last_offer: Option<Instant>,
+    retired_half_launch: Option<u64>,
+}
+
+// Never run Vulkan/procfs queries on the game's present thread. Native driver
+// data is sampled by the control worker, not from the HUD or a guessed ICD.
+// W18-04 and W19-01 are concrete providers merged with this change;
+// no local scheduler, stub, registration shim, or FPS-based fallback.
+fn pacing_proof(w: Ticket, local: u64, target: u32) -> Option<Reply> {
+    let e = crate::frame_pacing::drain_evidence(local)
+        .into_iter()
+        .filter(|e| {
+            let p = e.permit;
+            same_permit(
+                w,
+                local,
+                p.connection_generation,
+                p.launch_generation,
+                p.output_generation,
+                p.request_id,
+                p.chain_generation,
+            ) && p.target_fps == target
+                && e.present_sequence != 0
+                && e.waited_ns != 0
+                && e.interval_ns != 0
+                && matches!(e.result, 0 | 1000001003)
+                && e.per_chain_result
+                    .is_none_or(|r| matches!(r, 0 | 1000001003))
+        })
+        .max_by_key(|e| e.present_sequence)?;
+    Some(Reply::Paced {
+        present_sequence: e.present_sequence,
+        target_fps: target,
+        waited_ns: e.waited_ns,
+        interval_ns: e.interval_ns,
+        present_result: e.result,
+        call_duration_ns: e.call_duration_ns,
+        per_chain_result: e.per_chain_result,
+    })
+}
+fn release(lane: Lane, local: u64) {
+    match lane {
+        Lane::HalfRate => crate::half_rate::revoke_permit(local),
+        Lane::FramePacing => crate::frame_pacing::revoke_permit(local),
+    }
+}
+fn retire(s: &mut NativeControl, lane: Lane) {
+    if let Some(v) = s.slots[lane as usize].take() {
+        release(lane, s.local);
+        if lane == Lane::HalfRate {
+            s.retired_half_launch = Some(v.wire.launch_generation);
+        }
+    }
+}
+pub(crate) fn same_permit(
+    w: Ticket,
+    local: u64,
+    c: u64,
+    l: u64,
+    o: u64,
+    r: u64,
+    chain: u64,
+) -> bool {
+    (
+        local,
+        w.launch_generation,
+        w.output_generation,
+        w.request_id,
+        w.chain_generation,
+    ) == (c, l, o, r, chain)
+}
+fn install(lane: Lane, t: Ticket, local: u64, target: u32) -> Ack {
+    match lane {
+        Lane::HalfRate => {
+            use crate::half_rate::{HalfRateAdmission as A, HalfRatePermit as P, install_permit};
+            match install_permit(P {
+                connection_generation: local,
+                launch_generation: t.launch_generation,
+                output_generation: t.output_generation,
+                request_id: t.request_id,
+                chain_generation: t.chain_generation,
+            }) {
+                A::Armed => Ack::Armed,
+                A::NextLaunchRequired => Ack::NextLaunchRequired,
+                _ => Ack::Rejected,
+            }
+        }
+        Lane::FramePacing => {
+            use crate::frame_pacing::{
+                FramePacingAdmission as A, FramePacingPermit as P, install_permit,
+            };
+            match install_permit(P {
+                connection_generation: local,
+                launch_generation: t.launch_generation,
+                output_generation: t.output_generation,
+                request_id: t.request_id,
+                chain_generation: t.chain_generation,
+                target_fps: target,
+            }) {
+                A::Armed => Ack::Armed,
+                _ => Ack::Rejected,
+            }
+        }
+    }
+}
+
 const DEFAULT_OVERLAY_MODS: u8 = MOD_SHIFT;
 const DEFAULT_OVERLAY_VK: u32 = 0x09; // VK_TAB
 const DEFAULT_SHOT_MODS: u8 = 0;
@@ -49,6 +174,7 @@ struct AcceptedPresent {
 
 #[derive(Default)]
 struct PresentWindow {
+    ambiguous_until: Option<Instant>,
     source: Option<(u64, u64)>,
     start: Option<Instant>,
     frames: u32,
@@ -58,6 +184,14 @@ struct PresentWindow {
 impl PresentWindow {
     fn observe(&mut self, source: (u64, u64), at: Instant, drew_overlay: bool) -> Option<u32> {
         if self.source != Some(source) {
+            // A process can own multiple native windows. Alternating live
+            // chains aren't a single identifiable managed game root.
+            if self
+                .source
+                .is_some_and(|(g, c)| g == source.0 && c != source.1)
+            {
+                self.ambiguous_until = at.checked_add(Duration::from_millis(1500));
+            }
             self.source = Some(source);
             self.start = Some(at);
             self.frames = 0;
@@ -102,6 +236,7 @@ pub struct Shared {
     connection_generation: AtomicU64,
     present_connected: AtomicBool,
     present_window: Mutex<PresentWindow>,
+    control: Mutex<NativeControl>,
     started: AtomicBool,
     shutdown: AtomicBool,
 }
@@ -129,6 +264,7 @@ impl Shared {
             connection_generation: AtomicU64::new(0),
             present_connected: AtomicBool::new(false),
             present_window: Mutex::new(PresentWindow::default()),
+            control: Mutex::new(NativeControl::default()),
             started: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         }
@@ -225,6 +361,184 @@ impl Shared {
         (generation != 0 && generation == self.connection_generation()
             && window.source == Some((generation, chain)) && age < Duration::from_millis(1500))
             .then_some((last.sequence, age, last.included_overlay_draw))
+    }
+
+    fn retire_control(&self) {
+        let mut s = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        retire(&mut s, Lane::HalfRate);
+        retire(&mut s, Lane::FramePacing);
+        *s = NativeControl::default();
+    }
+    fn bind_control(&self, host: u64) -> Option<u64> {
+        let mut s = self.control.lock().ok()?;
+        let local = self.connection_generation();
+        if local == 0 || host == 0 || s.host != 0 {
+            return None;
+        }
+        s.host = host;
+        s.local = local;
+        Some(local)
+    }
+
+    fn request_control(&self, t: Ticket, lane: Lane, target: u32) {
+        let Ok(mut s) = self.control.lock() else {
+            return;
+        };
+        let i = lane as usize;
+        let now = Instant::now();
+        if s.local == 0
+            || s.local != self.connection_generation()
+            || s.host != t.connection_generation
+        {
+            return;
+        }
+        let advertised = match lane {
+            Lane::HalfRate => s.half,
+            Lane::FramePacing => s.pacing,
+        };
+        if let Some(old) = s.slots[i].as_mut() {
+            if old.wire == t && old.target == target && target != 0 {
+                old.seen = now;
+                return;
+            }
+        }
+        // Duplicated or older commands (including Off) never revoke a successor.
+        if t.request_id <= s.high_water[i] {
+            return;
+        }
+        s.high_water[i] = t.request_id;
+        if t.chain_generation != s.chain || (target != 0 && !advertised) {
+            self.send(FromGame::RenderReply(
+                t,
+                Reply::Admission(lane, Ack::Rejected),
+            ));
+            return;
+        }
+        retire(&mut s, lane);
+        let ack = if target == 0 {
+            // C04 cannot reverse command buffers already recorded for this launch.
+            if lane == Lane::HalfRate && s.retired_half_launch == Some(t.launch_generation) {
+                Ack::NextLaunchRequired
+            } else {
+                Ack::Released
+            }
+        } else {
+            install(lane, t, s.local, target)
+        };
+        if ack == Ack::Armed {
+            s.slots[i] = Some(Installed {
+                wire: t,
+                target,
+                seen: now,
+            });
+        }
+        self.send(FromGame::RenderReply(t, Reply::Admission(lane, ack)));
+    }
+
+    fn poll_control(&self, local: u64) -> bool {
+        let Ok(mut s) = self.control.lock() else {
+            return false;
+        };
+        if local == 0 || s.local != local || self.connection_generation() != local {
+            return false;
+        }
+        let now = Instant::now();
+        let chain = self
+            .present_window
+            .lock()
+            .ok()
+            .and_then(|w| {
+                let (g, c) = w.source?;
+                let last = w.last?;
+                (g == local
+                    && c != 0
+                    && w.ambiguous_until.is_none_or(|until| now >= until)
+                    && now.checked_duration_since(last.accepted_at)? < Duration::from_millis(1500))
+                .then_some(c)
+            })
+            .unwrap_or(0);
+        let caps = crate::half_rate::capabilities();
+        let half = chain != 0
+            && matches!(caps.as_slice(),[c] if c.chain_generation==chain && c.supported
+            && (c.reported_2x1_sample_mask|c.reported_1x2_sample_mask)&1!=0);
+
+        let pacing = chain != 0
+            && matches!(crate::frame_pacing::capabilities().as_slice(),[c] if c.chain_generation==chain && c.supported);
+        for (i, lane, available) in [(0, Lane::HalfRate, half), (1, Lane::FramePacing, pacing)] {
+            if let Some(v) = s.slots[i]
+                && (chain != v.wire.chain_generation
+                    || !available
+                    || v.seen.elapsed() > Duration::from_secs(2))
+            {
+                retire(&mut s, lane);
+                self.send(FromGame::RenderReply(
+                    v.wire,
+                    Reply::Admission(lane, Ack::Rejected),
+                ));
+            }
+        }
+        let changed = (s.chain, s.half, s.pacing) != (chain, half, pacing);
+        if changed && chain == 0 && s.chain != 0 {
+            self.send(FromGame::RenderOffer {
+                connection: s.host,
+                chain: s.chain,
+                half_rate: false,
+                pacing: false,
+            });
+        }
+        (s.chain, s.half, s.pacing) = (chain, half, pacing);
+        if chain != 0
+            && (changed
+                || s.last_offer
+                    .is_none_or(|v| v.elapsed() >= Duration::from_millis(500)))
+        {
+            self.send(FromGame::RenderOffer {
+                connection: s.host,
+                chain,
+                half_rate: half,
+                pacing,
+            });
+            s.last_offer = Some(now);
+        }
+        // Bound wire traffic: publish only the newest validated receipt per
+        // feature per poll. Distinct real sequence numbers survive coalescing.
+        if let Some(v) = s.slots[0] {
+            if let Some(e) = crate::half_rate::drain_evidence(local)
+                .into_iter()
+                .filter(|e| {
+                    let p = e.permit;
+                    same_permit(
+                        v.wire,
+                        local,
+                        p.connection_generation,
+                        p.launch_generation,
+                        p.output_generation,
+                        p.request_id,
+                        p.chain_generation,
+                    ) && e.submit_sequence != 0
+                        && e.covered_draws != 0
+                        && matches!((e.fragment_width, e.fragment_height), (2, 1) | (1, 2))
+                })
+                .max_by_key(|e| e.submit_sequence)
+            {
+                self.send(FromGame::RenderReply(
+                    v.wire,
+                    Reply::Shaded {
+                        submit_sequence: e.submit_sequence,
+                        image_index: e.image_index,
+                        fragment_width: e.fragment_width,
+                        fragment_height: e.fragment_height,
+                        covered_draws: e.covered_draws,
+                    },
+                ));
+            }
+        }
+        if let Some(v) = s.slots[1]
+            && let Some(reply) = pacing_proof(v.wire, local, v.target)
+        {
+            self.send(FromGame::RenderReply(v.wire, reply));
+        }
+        true
     }
 
     pub fn send_input(&self, modifiers: u8, events: Vec<Input>) {
@@ -402,6 +716,7 @@ impl Shared {
     /// or half-uploaded texture atlases.
     pub(crate) fn reset_connection_state(&self) {
         self.present_connected.store(false, Ordering::Release);
+        self.retire_control();
         self.connection_generation.fetch_add(1, Ordering::AcqRel);
         *self.present_window.lock().unwrap_or_else(|e| e.into_inner()) = PresentWindow::default();
         self.set_open_local(false);
@@ -424,6 +739,7 @@ impl Shared {
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.present_connected.store(false, Ordering::Release);
+        self.retire_control();
         self.connection_generation.fetch_add(1, Ordering::AcqRel);
         *self.present_window.lock().unwrap_or_else(|e| e.into_inner()) = PresentWindow::default();
         self.set_open_local(false);
@@ -521,7 +837,7 @@ fn start_client() {
 
             let (width, height) = *shared().size.lock().unwrap_or_else(|e| e.into_inner());
             let (tx, rx) = mpsc::channel::<FromGame>();
-            let hello = FromGame::Hello { token: token.clone(), pid: std::process::id(), width: width.max(128), height: height.max(128) };
+            let hello = FromGame::LayerHello { token: token.clone(), pid: std::process::id(), width: width.max(128), height: height.max(128) };
             if crate::wire::write_message(&mut writer, &hello.encode()).is_err() {
                 std::thread::sleep(Duration::from_secs(2));
                 continue;
@@ -545,6 +861,28 @@ fn start_client() {
                     break;
                 };
                 match msg {
+                    ToGame::RenderChallenge{host_pid,connection}=>{
+                        // The kernel supplies our identity without transmitting any payload.
+                        // An older host never sends this message.
+                        #[cfg(target_os="linux")]
+                        {
+                            use std::os::{linux::net::SocketAddrExt,unix::net::{SocketAddr,UnixStream}};
+                            if let Ok(addr)=SocketAddr::from_abstract_name(crate::wire::credential_socket(host_pid,connection)){
+                                let _=UnixStream::connect_addr(&addr);
+                            }
+                        }
+                        #[cfg(not(target_os="linux"))]let _=(host_pid,connection);
+                    }
+                    ToGame::RenderWelcome(host)=>{
+                        if let Some(local)=shared().bind_control(host){
+                            // Exactly one worker for the negotiated connection; a
+                            // reconnect invalidates it even if the old worker wakes late.
+                            let _=std::thread::Builder::new().name("aurora-vk-control".into()).spawn(move||{
+                                while shared().poll_control(local){std::thread::sleep(Duration::from_millis(150));}
+                            });
+                        }
+                    }
+                    ToGame::RenderRequest{ticket,lane,target}=>shared().request_control(ticket,lane,target),
                     ToGame::SetOpen(open) => {
                         shared().set_open_local(open);
                     }
