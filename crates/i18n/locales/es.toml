@@ -6695,3 +6695,8 @@
 "Steam chat assets are unavailable" = "Los elementos del chat de Steam no están disponibles"
 "Steam chat assets not loaded" = "Elementos del chat de Steam sin cargar"
 "Sticker preview only" = "Solo vista previa de la pegatina"
+"{used} in use by other family members" = "Copias en uso por otros miembros de la familia: {used}"
+"Family copy use changed. Review the copies again." = "Ha cambiado el uso de las copias familiares. Vuelve a revisarlas."
+"In use by another family member" = "En uso por otro miembro de la familia"
+"Not in use by another family member" = "Ningún otro miembro de la familia está usando esta copia"
+"Copy use not verified" = "No se ha verificado el uso de la copia"
