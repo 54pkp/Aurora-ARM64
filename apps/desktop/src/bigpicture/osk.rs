@@ -304,6 +304,48 @@ const fn extended_keys_for(base: char) -> Option<&'static [char]> {
 
 const LONG_PRESS_SECS: f64 = 0.38;
 const EXTENDED_KEY_LONG_PRESS_SECS: f64 = 0.42;
+const BACKSPACE_FIRST_REPEAT_SECS: f64 = 0.45;
+const BACKSPACE_REPEAT_SECS: f64 = 0.20;
+
+#[derive(Clone, Copy, PartialEq)]
+enum BackspaceOrigin {
+    Confirm,
+    Pointer,
+    Pad(usize),
+    LauncherX(Option<Id>),
+}
+
+/// One held, visible deletion cap. A repeat cannot transfer to a new
+/// geometry, owner, layout, preedit state or physical input stream.
+#[derive(Clone, Copy)]
+struct BackspaceRepeat {
+    origin: BackspaceOrigin,
+    id: Id,
+    rect: Rect,
+    composing: bool,
+    next_at: f64,
+    last_at: f64,
+}
+
+impl BackspaceRepeat {
+    fn new(origin: BackspaceOrigin, cap: &RenderedCap, composing: bool, now: f64) -> Self {
+        Self { origin, id: cap.id, rect: cap.rect, composing,
+            next_at: now + BACKSPACE_FIRST_REPEAT_SECS, last_at: now }
+    }
+
+    // One due deletion per sampled frame. Never burst/catch up after a stall.
+    fn tick(&mut self, now: f64) -> Option<bool> {
+        if !now.is_finite() || now < self.last_at {
+            return None;
+        }
+        self.last_at = now;
+        let due = now + 1e-9 >= self.next_at;
+        if due {
+            self.next_at = now + BACKSPACE_REPEAT_SECS;
+        }
+        Some(due)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct HoldState {
@@ -721,6 +763,12 @@ pub struct OskState {
     ignore_pointer_release: bool,
     confirm_hold: Option<HoldState>,
     confirm_down: bool,
+    launcher_x_down: bool,
+    launcher_x_fresh: bool,
+    backspace_repeat: Option<BackspaceRepeat>,
+    // A deletion pointer press already edited once: its eventual click must
+    // never delete again, even after the repeat itself was retired.
+    backspace_pointer_release: bool,
     extended_popup: Option<ExtendedKeysPopup>,
     extended_release_fence: bool,
     opened_at: Option<f64>,
@@ -801,6 +849,10 @@ impl Default for OskState {
             ignore_pointer_release: false,
             confirm_hold: None,
             confirm_down: false,
+            launcher_x_down: false,
+            launcher_x_fresh: false,
+            backspace_repeat: None,
+            backspace_pointer_release: false,
             extended_popup: None,
             extended_release_fence: false,
             opened_at: None,
@@ -866,6 +918,8 @@ impl OskState {
         self.owned_asset_drag = None;
         self.game_cancel_pointer_pending = false;
         self.confirm_hold = None;
+        self.set_launcher_osk_x_down(false);
+        self.backspace_repeat = None;
         self.extended_release_fence |= self.extended_popup.is_some();
         self.extended_popup = None;
         self.key_pop = None;
@@ -1004,9 +1058,12 @@ impl OskState {
         self.cancel_preedit();
     }
 
-    fn steam_extra_pages(&self, ctx: &egui::Context) -> bool {
+    fn steam_extra_layout(&self, ctx: &egui::Context) -> bool {
         is_steam_skin(ctx) && active_osk_theme(ctx, self) == OskThemePreset::SteamDeckDefault
-            && !self.composing()
+    }
+
+    fn steam_extra_pages(&self, ctx: &egui::Context) -> bool {
+        self.steam_extra_layout(ctx) && !self.composing()
     }
 
     fn set_steam_extra_page(&mut self, page: SteamExtraPage) {
@@ -1461,6 +1518,9 @@ impl OskState {
             self.pad_clicks.clear();
             self.pad_holds = [None; 2];
             self.last_hovered_key = [None; 2];
+            if self.backspace_repeat.is_some_and(|hold| matches!(hold.origin, BackspaceOrigin::Pad(_))) {
+                self.backspace_repeat = None;
+            }
         }
         self.touchpads = pads;
     }
@@ -1468,10 +1528,26 @@ impl OskState {
     pub(super) fn cancel_confirm(&mut self) {
         self.confirm_hold = None;
         self.confirm_down = false;
+        if self.backspace_repeat.is_some_and(|hold| hold.origin == BackspaceOrigin::Confirm) {
+            self.backspace_repeat = None;
+        }
     }
 
     pub fn set_confirm_down(&mut self, down: bool) {
         self.confirm_down = down;
+    }
+
+    /// A paired physical launcher edge, not a synthetic or keyboard X.
+    pub(super) fn set_launcher_osk_x_down(&mut self, down: bool) {
+        if down {
+            self.launcher_x_fresh = !self.launcher_x_down;
+        } else {
+            self.launcher_x_fresh = false;
+            if self.backspace_repeat.is_some_and(|hold| matches!(hold.origin, BackspaceOrigin::LauncherX(_))) {
+                self.backspace_repeat = None;
+            }
+        }
+        self.launcher_x_down = down;
     }
 
     pub fn take_field_reveal(&mut self) -> Option<Rect> {
@@ -2140,7 +2216,15 @@ pub(super) fn insert_owned_emoticon(state: &mut OskState, text: &mut String, nam
     insert_text_at_caret(state, text, &token, Some(LIMIT), false)
 }
 
-/// Delete one character (or one whitespace-delimited word if `word` is true) before `state.caret`.
+fn delete_caret_span(state: &mut OskState, text: &mut String, start: usize, end: usize) -> bool {
+    text.drain(char_to_byte(text, start)..char_to_byte(text, end));
+    // The adjoining text can now form a new cluster, e.g. a pictograph
+    // ending in ZWJ joins its suffix when the intervening scalar is removed.
+    state.caret = osk_snap_caret(text, start);
+    true
+}
+
+/// Delete one cluster (or one whitespace-delimited word if `word` is true) before `state.caret`.
 pub fn delete_before_caret(state: &mut OskState, text: &mut String, word: bool) -> bool {
     if state.selected_all {
         state.selected_all = false;
@@ -2161,9 +2245,7 @@ pub fn delete_before_caret(state: &mut OskState, text: &mut String, word: bool) 
         state.caret = osk_snap_caret(text, state.caret);
     }
     if !word && let Some((start, end)) = osk_cluster(text, state.caret, true) {
-        text.drain(char_to_byte(text, start)..char_to_byte(text, end));
-        state.caret = start;
-        return true;
+        return delete_caret_span(state, text, start, end);
     }
     let new_caret = if word {
         let chars: Vec<char> = text.chars().collect();
@@ -2181,14 +2263,11 @@ pub fn delete_before_caret(state: &mut OskState, text: &mut String, word: bool) 
     // A word boundary must not cut a joined sequence or CRLF.
     let new_caret = osk_cluster(text, new_caret, false)
         .filter(|&(start, _)| start < new_caret).map_or(new_caret, |(start, _)| start);
-    let start_b = char_to_byte(text, new_caret);
-    let end_b = char_to_byte(text, state.caret);
-    text.drain(start_b..end_b);
-    state.caret = new_caret;
-    true
+    let old_caret = state.caret;
+    delete_caret_span(state, text, new_caret, old_caret)
 }
 
-/// Delete the character immediately at `state.caret` (forward Delete).
+/// Delete the cluster at `state.caret` (forward Delete).
 pub fn delete_after_caret(state: &mut OskState, text: &mut String) -> bool {
     if state.selected_all {
         state.selected_all = false;
@@ -2205,14 +2284,9 @@ pub fn delete_after_caret(state: &mut OskState, text: &mut String) -> bool {
     if state.caret >= cur_chars {
         return false;
     }
-    if let Some((start, end)) = osk_cluster(text, state.caret, false) {
-        text.drain(char_to_byte(text, start)..char_to_byte(text, end));
-        state.caret = start;
-        return true;
-    }
-    let b = char_to_byte(text, state.caret);
-    text.remove(b);
-    true
+    let caret = state.caret;
+    let (start, end) = osk_cluster(text, caret, false).unwrap_or((caret, caret + 1));
+    delete_caret_span(state, text, start, end)
 }
 
 /// Apply an [`OverlayAction`] to `text` and `state`, returning high-level side effects.
@@ -4209,6 +4283,7 @@ fn draw_panel(
     };
     let next_lang_hint = state.next_layout_short_label();
     let multi_ime = state.allowed_layout_cycle().len() > 1;
+    let direct_steam_extra = state.steam_extra_layout(ui.ctx());
     let steam_backspace = i18n::steam_loc_or("#Key_Backspace", "Backspace");
     let steam_caps = i18n::steam_loc_or("#Key_Caps", "Caps");
     let steam_enter = i18n::steam_loc_or("#Key_Enter", "Enter");
@@ -4631,7 +4706,7 @@ fn draw_panel(
         let columns = row(y, key_h, &vec![1.0; if multi_ime { 7 } else { 6 }], &fixed);
         let space_idx = if multi_ime { 2 } else { 1 };
         let extra = if in_steam_extra { KeyOp::SteamPage(SteamExtraPage::Keyboard) }
-            else if steam_extra_pages { KeyOp::SteamPage(SteamExtraPage::Emoji) } else { KeyOp::ToggleEmoji };
+            else if direct_steam_extra { KeyOp::SteamPage(SteamExtraPage::Emoji) } else { KeyOp::ToggleEmoji };
         push_cap(SteamExtraPage::Emoji.entry_id(), columns[0], "", None, None,
             CapStyle::UtilityIcon(Icon::Emoji), extra, None, None);
         if multi_ime {
@@ -4752,11 +4827,14 @@ fn draw_panel(
     // Do not retain or dispatch a pointer/controller/trackpad event from an
     // unarmed frame. Rendering above stays live for the opening animation.
     if !armed {
+        state.backspace_repeat = None;
         state.last_caps.clear();
         state.focus.pause_frame();
         return Vec::new();
     }
     if passive_offset.is_some() {
+        state.set_launcher_osk_x_down(false);
+        state.backspace_repeat = None;
         // Retain actual moving layout for visual/position checks, but do not
         // project inputs or carry a clipped target into a live release.
         state.last_caps.clear();
@@ -4991,6 +5069,43 @@ fn draw_panel(
     state.game_cancel_pointer_pending = capture_cancel && down
         && (game_cancel_down || (previous_cancel && !pressed && !released));
 
+    // Official Backspace repeats independently of the accent/secondary
+    // hold machines. Only a fresh edge on the exact visible key arms it.
+    let can_repeat = steam_skin && !cancel_owner && !physical_draft
+        && !popup_at_start && !modifier_transition && !retired_popup_touch
+        && !pointer_scrolled && input.dir.is_none()
+        && !input.lt && !input.l3 && !input.y && !input.lb && !input.rb && !input.rt
+        && state.preedit_edit_frame != Some(ui.ctx().cumulative_frame_nr());
+    let can_repeat_backspace = can_repeat && !input.x;
+    let fresh_launcher_x = std::mem::take(&mut state.launcher_x_fresh);
+    let backspace_cap = |id| caps.iter().find(|c| c.id == id && matches!(c.op, KeyOp::Action(OverlayAction::Backspace)));
+    let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+    let mut repeat_start = None;
+    let mut repeat_conflict = false;
+    let mut offer_repeat = |hold| {
+        if repeat_start.replace(hold).is_some() { repeat_conflict = true; }
+    };
+    if pressed && !released {
+        state.backspace_pointer_release = false;
+    }
+    let suppress_backspace_release = state.backspace_pointer_release && released;
+    if !down { state.backspace_pointer_release = false; }
+    if suppress_backspace_release && !input.confirm
+        && op_triggered.is_some_and(|(_, op)| matches!(op, KeyOp::Action(OverlayAction::Backspace)))
+    {
+        op_triggered = None;
+    }
+    if can_repeat_backspace && pressed && down && !released && !stale_pointer
+        && let Some(cap) = pointer_down_cap.and_then(|id| backspace_cap(id))
+        && pointer_pos.is_some_and(|pos| cap.rect.contains(pos))
+    {
+        state.backspace_pointer_release = true;
+        operations.push((cap.id, cap.op));
+        // A pointer press commits now, not again on its eventual release.
+        if op_triggered.is_some_and(|(id, op)| id == cap.id && matches!(op, KeyOp::Action(OverlayAction::Backspace))) { op_triggered = None; }
+        offer_repeat(BackspaceRepeat::new(BackspaceOrigin::Pointer, cap, composing, now));
+    }
+
     // Pointer / touch long-press state machine.
     let mut suppress_pointer_click = false;
     if let Some(down_id) = pointer_down_cap {
@@ -5045,6 +5160,12 @@ fn draw_panel(
 
     // Controller A / pointer click activation.
     if let Some((id, op)) = op_triggered {
+        if can_repeat_backspace && input.confirm && state.confirm_down
+            && state.focus.current == Some(id)
+            && let Some(cap) = backspace_cap(id)
+        {
+            offer_repeat(BackspaceRepeat::new(BackspaceOrigin::Confirm, cap, composing, now));
+        }
         if input.confirm && state.confirm_down {
             if let Some(cap) = caps.iter().find(|c| c.id == id)
                 && let Some(sec) = cap.secondary_op.or_else(|| cap.extended_base.map(|_| op))
@@ -5138,6 +5259,11 @@ fn draw_panel(
                 // The pad is resolved after the cap paint; show the first sample next frame.
                 ui.ctx().request_repaint();
             }
+            if can_repeat_backspace && matches!(cap.op, KeyOp::Action(OverlayAction::Backspace))
+                && state.touchpads[index].click && state.touchpads[index].down
+            {
+                offer_repeat(BackspaceRepeat::new(BackspaceOrigin::Pad(index), cap, composing, now));
+            }
             if let Some(sec) = cap.secondary_op && state.touchpads[index].click {
                 // If an earlier hold was still pending, commit its primary before starting the new hold.
                 if let Some(prev) = state.pad_holds[index].take() && !prev.long_fired {
@@ -5181,6 +5307,60 @@ fn draw_panel(
                 }
             }
         }
+    }
+
+    let x_exclusive = can_repeat && state.launcher_x_down
+        && !input.confirm && !state.confirm_down && !pressed && !down && !released
+        && state.touchpads.iter().all(|finger| !finger.down && !finger.click);
+    if x_exclusive && fresh_launcher_x && input.x
+        && shortcut == Some(OverlayAction::Backspace) && operations.is_empty()
+        && let Some(cap) = caps.iter().find(|c| matches!(c.op, KeyOp::Action(OverlayAction::Backspace)))
+    {
+        // The existing X shortcut produces the first deletion; its physical
+        // witness admits only subsequent deletes on this layout and focus.
+        offer_repeat(BackspaceRepeat::new(BackspaceOrigin::LauncherX(state.focus.current), cap, composing, now));
+    }
+
+    // Only the same live release owner may produce subsequent operations.
+    // A different edit, input, focus, layout or preedit retires the hold.
+    let repeat_valid = |hold: BackspaceRepeat| {
+        hold.composing == composing
+            && backspace_cap(hold.id).is_some_and(|cap| cap.rect == hold.rect)
+            && match hold.origin {
+                BackspaceOrigin::LauncherX(focus) => x_exclusive && (!input.x || fresh_launcher_x)
+                    && state.focus.current == focus,
+                BackspaceOrigin::Confirm => can_repeat_backspace && state.confirm_down
+                    && state.focus.current == Some(hold.id),
+                BackspaceOrigin::Pointer => can_repeat_backspace && down && !released && !stale_pointer
+                    && pointer_down_cap == Some(hold.id)
+                    && pointer_pos.is_some_and(|pos| hold.rect.contains(pos)),
+                BackspaceOrigin::Pad(index) => {
+                    let finger = state.touchpads[index];
+                    can_repeat_backspace && finger.down && finger.click
+                        && hold.rect.contains(project_trackpad_pos_with_sensitivity(
+                            keys_rect, index, finger.x, finger.y, tp_sensitivity))
+                }
+            }
+    };
+    if repeat_conflict || !can_repeat
+        || operations.iter().any(|(_, op)| !matches!(op, KeyOp::Action(OverlayAction::Backspace)))
+    {
+        state.backspace_repeat = None;
+    } else if let Some(start) = repeat_start {
+        state.backspace_repeat = (now.is_finite() && repeat_valid(start)).then_some(start);
+    } else if let Some(mut hold) = state.backspace_repeat {
+        // A new deletion edge without the matching captured start is not
+        // permission to keep an old repeating gesture alive.
+        state.backspace_repeat = if operations.is_empty() && repeat_valid(hold) {
+            hold.tick(now).map(|due| {
+                if due { operations.push((hold.id, KeyOp::Action(OverlayAction::Backspace))); }
+                hold
+            })
+        } else { None };
+    }
+    if let Some(hold) = state.backspace_repeat {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
+            (hold.next_at - now).max(0.001)));
     }
 
     // Enter was consumed by edit_physical_segment, but RT, A and touch
@@ -5441,6 +5621,13 @@ fn draw_panel(
         KeyOp::SteamPage(page) => Some(page),
         _ => None,
     }) {
+        // The visible smiley can be selected directly from a Chinese
+        // candidate frame. Cancel the old spelling once, then bind the
+        // actual Steam page/focus rather than toggling the hidden legacy flag.
+        if page != SteamExtraPage::Keyboard && state.composing() {
+            state.cancel_preedit();
+            state.emoji_mode = false;
+        }
         state.set_steam_extra_page(page);
         ui.ctx().request_repaint();
         return actions;
@@ -5540,6 +5727,7 @@ fn draw_panel(
     let held_edit = pointer_down_cap.is_some_and(|id| id != submit_id)
         || state.confirm_hold.is_some() || state.pointer_hold.is_some()
         || state.pad_holds.iter().any(Option::is_some)
+        || state.backspace_repeat.is_some()
         || (stale_pointer && (down || released));
     if (held_edit || !caps.iter().any(|cap| cap.id == submit_id))
         && shortcut == Some(OverlayAction::Submit)
@@ -5566,7 +5754,16 @@ fn draw_panel(
         // A second activation was drawn for the previous candidate page.
         // It must not confirm an unseen word or submit after preedit ends.
         if composing || action == OverlayAction::Submit {
+            // Keep only this witnessed X hold if it is still editing the
+            // same preedit domain. No old candidate or release survives.
+            let held_x = if action == OverlayAction::Backspace && state.composing() {
+                state.backspace_repeat.filter(|hold| matches!(hold.origin, BackspaceOrigin::LauncherX(_)))
+            } else { None };
             state.discard_presses();
+            if let Some(hold) = held_x {
+                state.launcher_x_down = true;
+                state.backspace_repeat = Some(hold);
+            }
             return actions;
         }
     }
@@ -9347,6 +9544,171 @@ mod tests {
     }
 
     #[test]
+    fn w38_backspace_confirm_repeats_on_current_cap_and_releases_without_extra_delete() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockBottom, true);
+        let mut text = String::from("abcdef");
+        state.sync_target(Id::unique("w38-backspace-confirm"), &text);
+        let frame = |state: &mut OskState, now, input, events| {
+            w112_tail_frame(&ctx, state, now, input, events, true)
+        };
+        assert!(frame(&mut state, 1.0, OskInput::default(), vec![]).is_empty());
+        assert!(frame(&mut state, 1.1, OskInput::default(), vec![]).is_empty());
+        let backspace = Id::unique(("bp-osk-k", 0usize, 13usize));
+        assert!(state.last_caps.iter().any(|(id, _)| *id == backspace));
+        state.focus.current = Some(backspace);
+        state.set_confirm_down(true);
+        for (time, fresh, expected, remaining) in [
+            (2.0, true, true, "abcde"),
+            (2.449, false, false, "abcde"),
+            (2.45, false, true, "abcd"),
+            (2.649, false, false, "abcd"),
+            (2.65, false, true, "abc"),
+            (2.85, false, true, "ab"),
+        ] {
+            let actions = frame(&mut state, time, OskInput { confirm: fresh, ..Default::default() }, vec![]);
+            assert_eq!(actions, if expected { vec![OverlayAction::Backspace] } else { vec![] });
+            for action in actions { apply_overlay_action(&mut state, &mut text, action, None, false); }
+            assert_eq!(text, remaining);
+        }
+        state.set_confirm_down(false);
+        assert!(frame(&mut state, 3.05, OskInput::default(), vec![]).is_empty());
+        assert!(state.backspace_repeat.is_none());
+        // A press across a blur+refocus must not resume in a new frame.
+        state.focus.current = Some(backspace);
+        state.set_confirm_down(true);
+        assert_eq!(frame(&mut state, 3.1, OskInput { confirm: true, ..Default::default() }, vec![]),
+            [OverlayAction::Backspace]);
+        assert!(frame(&mut state, 3.55, OskInput::default(),
+            vec![egui::Event::WindowFocused(false), egui::Event::WindowFocused(true)]).is_empty());
+        assert!(state.backspace_repeat.is_none());
+        assert!(frame(&mut state, 3.75, OskInput::default(), vec![]).is_empty());
+    }
+
+    #[test]
+    fn w38_launcher_x_hold_needs_its_edge_and_stops_on_release_focus_or_target_change() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockBottom, true);
+        state.sync_target(Id::unique("w38-launcher-x"), "abcdef");
+        let frame = |state: &mut OskState, now, x, events| {
+            w112_tail_frame(&ctx, state, now, OskInput { x, ..Default::default() }, events, true)
+        };
+        assert!(frame(&mut state, 1.0, false, vec![]).is_empty());
+        assert!(frame(&mut state, 1.1, false, vec![]).is_empty());
+        let backspace = [OverlayAction::Backspace];
+        assert_eq!(frame(&mut state, 2.0, true, vec![]), backspace);
+        assert!(frame(&mut state, 2.6, false, vec![]).is_empty(), "unpaired X stays a short action");
+
+        state.set_launcher_osk_x_down(true);
+        assert_eq!(frame(&mut state, 3.0, true, vec![]), backspace);
+        assert!(frame(&mut state, 3.449, false, vec![]).is_empty());
+        assert_eq!(frame(&mut state, 3.45, false, vec![]), backspace);
+        assert!(frame(&mut state, 3.649, false, vec![]).is_empty());
+        assert_eq!(frame(&mut state, 3.65, false, vec![]), backspace);
+        assert_eq!(frame(&mut state, 4.3, false, vec![]), backspace, "no catch-up on a stalled frame");
+        state.set_launcher_osk_x_down(false);
+        assert!(frame(&mut state, 4.7, false, vec![]).is_empty());
+
+        state.set_launcher_osk_x_down(true);
+        assert_eq!(frame(&mut state, 5.0, true, vec![]), backspace);
+        assert!(frame(&mut state, 5.45, false,
+            vec![egui::Event::WindowFocused(false), egui::Event::WindowFocused(true)]).is_empty());
+        assert!(!state.launcher_x_down && state.backspace_repeat.is_none());
+
+        state.set_launcher_osk_x_down(true);
+        assert_eq!(frame(&mut state, 6.0, true, vec![]), backspace);
+        state.sync_target(Id::unique("w38-other-target"), "private");
+        assert!(frame(&mut state, 6.5, false, vec![]).is_empty());
+        assert!(!state.launcher_x_down && state.backspace_repeat.is_none());
+    }
+
+    #[test]
+    fn w38_launcher_x_repeat_cannot_cross_from_pinyin_into_the_committed_draft() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockBottom, true);
+        state.sync_target(Id::unique("w38-x-with-pinyin"), "keep suffix");
+        state.allow_pinyin(true);
+        let mut composed = Vec::new();
+        compose(&mut state, OverlayAction::Char('d'), &mut composed);
+        compose(&mut state, OverlayAction::Char('a'), &mut composed);
+        assert!(composed.is_empty() && state.composing());
+        let frame = |state: &mut OskState, now, x| {
+            w112_tail_frame(&ctx, state, now, OskInput { x, ..Default::default() }, vec![], true)
+        };
+        assert!(frame(&mut state, 1.0, false).is_empty());
+        assert!(frame(&mut state, 1.1, false).is_empty());
+        state.set_launcher_osk_x_down(true);
+        assert!(frame(&mut state, 2.0, true).is_empty(), "the first delete did not reach the draft");
+        assert!(state.composing());
+        assert!(frame(&mut state, 2.45, false).is_empty(), "the repeat only deletes the last preedit letter");
+        assert!(!state.composing());
+        assert!(frame(&mut state, 2.65, false).is_empty(), "preedit end must retire the hold");
+        assert!(state.backspace_repeat.is_none());
+    }
+
+    #[test]
+    fn w38_backspace_pointer_repeats_only_in_captured_rectangle_and_never_on_release() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockBottom, true);
+        state.sync_target(Id::unique("w38-backspace-pointer"), "abcdef");
+        let frame = |state: &mut OskState, now, events| {
+            w112_tail_frame(&ctx, state, now, OskInput::default(), events, true)
+        };
+        assert!(frame(&mut state, 1.0, vec![]).is_empty());
+        assert!(frame(&mut state, 1.1, vec![]).is_empty());
+        let id = Id::unique(("bp-osk-k", 0usize, 13usize));
+        let rect = state.last_caps.iter().find(|(key, _)| *key == id).unwrap().1;
+        let center = rect.center();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(&mut state, 2.0, vec![egui::Event::PointerMoved(center), button(center, true)]),
+            [OverlayAction::Backspace]);
+        assert!(frame(&mut state, 2.449, vec![]).is_empty());
+        assert_eq!(frame(&mut state, 2.45, vec![]), [OverlayAction::Backspace]);
+        assert_eq!(frame(&mut state, 2.65, vec![]), [OverlayAction::Backspace]);
+        let outside = pos2(rect.left() - 2.0, center.y);
+        assert!(frame(&mut state, 2.85, vec![egui::Event::PointerMoved(outside)]).is_empty());
+        assert!(state.backspace_repeat.is_none());
+        assert!(frame(&mut state, 3.05, vec![egui::Event::PointerMoved(center)]).is_empty());
+        assert!(frame(&mut state, 3.06, vec![button(center, false)]).is_empty());
+        assert_eq!(frame(&mut state, 3.2, vec![button(center, true)]), [OverlayAction::Backspace]);
+        assert!(frame(&mut state, 3.3, vec![button(center, false)]).is_empty());
+    }
+
+    #[test]
+    fn w38_first_emoji_selection_from_chinese_candidates_opens_real_rail_without_edit() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockBottom, true);
+        state.sync_target(Id::unique("w38-emoji-from-pinyin"), "fixed suffix");
+        state.allow_pinyin(true);
+        let mut composed = Vec::new();
+        compose(&mut state, OverlayAction::Char('d'), &mut composed);
+        compose(&mut state, OverlayAction::Char('a'), &mut composed);
+        assert!(composed.is_empty() && state.composing());
+        let frame = |state: &mut OskState, now, input|
+            w112_tail_frame(&ctx, state, now, input, vec![], true);
+        assert!(frame(&mut state, 1.0, OskInput::default()).is_empty());
+        assert!(frame(&mut state, 1.1, OskInput::default()).is_empty());
+        assert!((1usize..=7).any(|i| state.focus.exists(Id::unique(("bp-osk-pinyin", i)))));
+        let emoji = SteamExtraPage::Emoji.entry_id();
+        assert!(state.focus.exists(emoji));
+        state.focus.current = Some(emoji);
+        state.set_confirm_down(true);
+        assert!(frame(&mut state, 1.2, OskInput { confirm: true, rt: true, ..Default::default() }).is_empty());
+        assert_eq!(state.steam_extra_page, SteamExtraPage::Emoji);
+        assert!(!state.composing() && !state.emoji_mode);
+        state.set_confirm_down(false);
+        assert!(frame(&mut state, 1.3, OskInput::default()).is_empty());
+        assert!(state.focus.exists(emoji_category_id(0)));
+        assert_eq!(state.focus.current, Some(emoji_category_id(0)));
+        assert!(frame(&mut state, 1.4, OskInput { back: true, ..Default::default() }).is_empty());
+        assert_eq!(state.steam_extra_page, SteamExtraPage::Keyboard);
+        assert!(frame(&mut state, 1.5, OskInput::default()).is_empty());
+        assert_eq!(state.focus.current, Some(emoji));
+    }
+
+    #[test]
     fn w112_launcher_tail_physical_navigation_and_pointer_contact_settle_only_when_armed() {
         let ctx = m5_steam_context();
         let mut state = w112_tail_state(OskPositionMode::DockBottom, false);
@@ -10114,6 +10476,25 @@ mod tests {
         apply_overlay_action(&mut state, &mut value, OverlayAction::Backspace, None, false);
         assert_eq!(value, "xy");
         assert_eq!(state.caret, 1);
+    }
+
+    #[test]
+    fn w40_deleted_separator_resnaps_caret_after_joined_emoji() {
+        for (action, caret) in [(OverlayAction::Backspace, 4), (OverlayAction::ForwardDelete, 3)] {
+            let mut state = OskState::default();
+            let mut value = "甲\u{1f469}\u{200d}x\u{1f4bb}乙".to_owned();
+            assert_eq!(osk_cluster_spans(&value), [(0, 1), (1, 3), (3, 4), (4, 5), (5, 6)]);
+            state.caret = caret;
+            assert!(apply_overlay_action(&mut state, &mut value, action, None, false).changed);
+            assert_eq!(value, "甲\u{1f469}\u{200d}\u{1f4bb}乙");
+            assert_eq!(state.caret, 4);
+            apply_overlay_action(&mut state, &mut value, OverlayAction::CaretLeft, None, false);
+            assert_eq!(state.caret, 1);
+            apply_overlay_action(&mut state, &mut value, OverlayAction::CaretRight, None, false);
+            assert_eq!(state.caret, 4);
+            assert!(apply_overlay_action(&mut state, &mut value, OverlayAction::Backspace, None, false).changed);
+            assert_eq!((value.as_str(), state.caret), ("甲乙", 1));
+        }
     }
 
     #[test]
@@ -11372,6 +11753,79 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(actions, vec![OverlayAction::Hide]);
         assert!(state.extended_popup().is_none());
+    }
+
+    #[test]
+    fn w40_scaled_owned_draft_cancel_and_same_label_reopen() {
+        use OverlayAction::{Backspace, CaretLeft, CaretRight, Char, Hide};
+
+        for ppp in [1.0_f32, 1.25, 1.42, 1.5] {
+            let ctx = m5_steam_context();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0) / ppp);
+            let theme = Theme::default();
+            let mut state = OskState::owned_game_layer_draft();
+            state.nav_sounds = false;
+            let label = "名字";
+            let first = Id::unique(("w40-draft", 1, label));
+            let second = Id::unique(("w40-draft", 2, label));
+            assert_ne!(first, second);
+
+            let draw = |state: &mut OskState, now, input| {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
+                };
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+                let mut input = Some(input);
+                let mut actions = Vec::new();
+                let mut frame = ctx.run_ui(raw, |ui| {
+                    if let Some(input) = input.take() {
+                        actions = draw_overlay(state, ui, &theme, 1.0, screen, now, label, input);
+                    }
+                });
+                frame.textures_delta.clear();
+                actions
+            };
+
+            let mut first_draft = "原名".to_owned();
+            state.sync_target(first, &first_draft);
+            assert!(draw(&mut state, 1.0, OskInput::default()).is_empty());
+            assert!(draw(&mut state, 1.3, OskInput::default()).is_empty());
+            preedit(&mut state, "nihao");
+            assert!(state.composing());
+            assert!(draw(&mut state, 1.4, OskInput::default()).is_empty());
+            let back = OskInput { back: true, rt: true, confirm: true, ..Default::default() };
+            let cancelled = draw(&mut state, 1.5, back);
+            assert_eq!(cancelled, [Hide], "scale {ppp}: B must beat word selection and RT");
+            let result = apply_overlay_action(&mut state, &mut first_draft, cancelled[0], None, false);
+            assert!(result.hide && !result.submitted && !result.changed);
+            assert_no_pending_input(&state);
+            assert_eq!(first_draft, "原名");
+
+            // Another owner with the same label starts from its own text.
+            // The synthetic fixture puts the caret through both observable clusters.
+            let mut second_draft = "甲\u{1f469}\u{200d}\u{1f4bb}e\u{301}乙".to_owned();
+            state.sync_target(second, &second_draft);
+            assert_eq!(state.active_target, Some(second));
+            assert_eq!(state.caret, 7);
+            assert!(draw(&mut state, 2.0, OskInput::default()).is_empty());
+            assert!(draw(&mut state, 2.3, OskInput::default()).is_empty());
+            assert!(!state.last_caps.is_empty(), "scale {ppp}: use visible production caps");
+            let left = OskInput { lb: true, ..Default::default() };
+            let right = OskInput { rb: true, ..Default::default() };
+            let erase = OskInput { x: true, rt: true, ..Default::default() };
+            let space = OskInput { y: true, ..Default::default() };
+            for (i, (input, expected, caret)) in [
+                (left, CaretLeft, 6), (left, CaretLeft, 4), (erase, Backspace, 1),
+                (right, CaretRight, 3), (erase, Backspace, 1), (space, Char(' '), 2),
+            ].into_iter().enumerate() {
+                let actions = draw(&mut state, 2.4 + i as f64 * 0.1, input);
+                assert_eq!(actions, [expected], "scale {ppp}, input {i}");
+                let result = apply_overlay_action(&mut state, &mut second_draft, actions[0], None, false);
+                assert!(!result.submitted && !result.hide);
+                assert_eq!(state.caret, caret, "scale {ppp}, input {i}");
+            }
+            assert_eq!((first_draft.as_str(), second_draft.as_str()), ("原名", "甲 乙"));
+        }
     }
 
     #[test]
