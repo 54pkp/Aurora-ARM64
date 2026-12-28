@@ -6843,3 +6843,15 @@
 "Power limit unavailable. Try a performance profile instead." = "Лимит мощности недоступен. Попробуйте профиль производительности."
 "System power limit unavailable" = "Лимит мощности системы недоступен"
 "Clip is shorter than one second" = "Клип короче одной секунды"
+
+# UI-W42: Vulkan shader processing, Workshop subscriptions, and Night Mode.
+"Stopping Vulkan shader processing…" = "Остановка обработки шейдеров Vulkan…"
+"Vulkan shader processing stopped." = "Обработка шейдеров Vulkan остановлена."
+"Vulkan shaders processed." = "Обработка шейдеров Vulkan завершена."
+"Vulkan shader processing skipped." = "Обработка шейдеров Vulkan пропущена."
+"Vulkan shader processing could not be completed." = "Не удалось завершить обработку шейдеров Vulkan."
+"Vulkan shader processing did not start." = "Обработка шейдеров Vulkan не началась."
+"Subscribing…" = "Оформление подписки…"
+"Unsubscribing…" = "Отмена подписки…"
+"No subscribed Workshop items match your search." = "Среди ваших подписок в Мастерской ничего не найдено."
+"Enable Night Mode Until Morning" = "Включить ночной режим до утра"
