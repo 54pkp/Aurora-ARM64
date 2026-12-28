@@ -8,10 +8,112 @@ use std::sync::{
 };
 use std::time::Instant;
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+use std::sync::atomic::AtomicU64;
+
 const SAMPLE_RATE: u64 = 48_000;
 const FRAME_BYTES: usize = 4; // stereo S16LE
 const CHUNK_BYTES: usize = 960 * FRAME_BYTES; // 20 ms
 const MAX_CLOCK_DRIFT_NS: u64 = 250_000_000;
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+mod evidence {
+    use super::{Admission, AtomicU64, Ordering, denied, io};
+
+    const MAX_AGE_NS: u64 = 650_000_000;
+    const RETIRED: u64 = u64::MAX;
+
+    pub(super) fn fresh(sampled: u64, now: u64) -> bool {
+        sampled != 0
+            && sampled != RETIRED
+            && now
+                .checked_sub(sampled)
+                .is_some_and(|age| age <= MAX_AGE_NS)
+    }
+
+    pub(super) struct Sample(u64);
+
+    pub(super) fn sample_route(
+        clock: impl Fn() -> io::Result<u64>,
+        verify_pulse: impl FnOnce() -> io::Result<()>,
+        verify_graph: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Sample> {
+        // Timestamp before either probe. A fast final graph result cannot
+        // make an older Pulse observation fresh again.
+        let sampled = clock()?;
+        verify_pulse()?;
+        if !fresh(sampled, clock()?) {
+            return Err(denied("game audio graph observation expired"));
+        }
+        verify_graph()?;
+        if !fresh(sampled, clock()?) {
+            return Err(denied("game audio graph observation expired"));
+        }
+        Ok(Sample(sampled))
+    }
+
+    #[derive(Default)]
+    pub(super) struct Published(AtomicU64);
+
+    impl Published {
+        pub(super) fn load(&self) -> u64 {
+            self.0.load(Ordering::Acquire)
+        }
+
+        pub(super) fn retire(&self) {
+            self.0.store(RETIRED, Ordering::Release);
+        }
+
+        fn publish(&self, sample: Sample, now: u64) -> bool {
+            let previous = self.load();
+            // An expired previous proof cannot be bridged with buffered PCM.
+            // Reject stale replies and leave a concurrent retirement terminal.
+            if !fresh(sample.0, now)
+                || (previous != 0 && (sample.0 <= previous || !fresh(previous, now)))
+            {
+                return false;
+            }
+            self.0
+                .compare_exchange(
+                    previous,
+                    sample.0,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        }
+    }
+
+    pub(super) fn publish(
+        grant: &Admission,
+        sample: Sample,
+        clock: impl FnOnce() -> io::Result<u64>,
+    ) -> io::Result<()> {
+        if !grant.current(grant.epoch) {
+            return Err(grant.error());
+        }
+        if !grant.route_evidence.publish(sample, clock()?) {
+            return Err(denied("game audio graph observation expired or retired"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn refresh(
+        grant: &Admission,
+        check: impl FnOnce() -> io::Result<Sample>,
+        clock: impl FnOnce() -> io::Result<u64>,
+    ) -> bool {
+        if check()
+            .and_then(|sample| publish(grant, sample, clock))
+            .is_ok()
+        {
+            true
+        } else {
+            grant.stop("isolated game audio route changed, expired or went offline");
+            false
+        }
+    }
+}
 
 /// Implemented by the recording manager's real, currently observed game scope.
 /// A browsing AppId or display label is not a recording scope.
@@ -99,6 +201,8 @@ struct Admission {
     used: AtomicBool,
     stopped: AtomicBool,
     fault: Mutex<Option<&'static str>>,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+    route_evidence: evidence::Published,
     #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
     child: Mutex<Option<std::process::Child>>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
@@ -114,6 +218,8 @@ impl Admission {
     }
 
     fn stop(&self, reason: &'static str) {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+        self.route_evidence.retire();
         self.stopped.store(true, Ordering::Release);
         if let Ok(mut fault) = self.fault.lock() {
             fault.get_or_insert(reason);
@@ -161,6 +267,8 @@ impl RecordingAudioReceipt {
             used: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             fault: Mutex::new(None),
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+            route_evidence: evidence::Published::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
             child: Mutex::new(None),
             #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
@@ -278,7 +386,7 @@ impl GameAudio {
             return false;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
-        if !self.backend.fresh() {
+        if !linux::route_is_fresh(&self.grant) {
             self.grant.stop("game audio graph observation expired");
             return false;
         }
@@ -568,7 +676,6 @@ mod linux {
     use std::io::Read;
     use std::os::fd::AsRawFd;
     use std::process::{Child, ChildStdout, Command, Stdio};
-    use std::sync::atomic::AtomicU64;
     use std::thread;
     use std::time::Duration;
 
@@ -576,7 +683,6 @@ mod linux {
     const COMMAND_LIMIT: Duration = Duration::from_millis(800);
     const READY_LIMIT: Duration = Duration::from_millis(1600);
     const VERIFY_INTERVAL: Duration = Duration::from_millis(180);
-    const VERIFY_MAX_AGE_NS: u64 = 650_000_000;
     static NEXT_RECEIVER: AtomicU64 = AtomicU64::new(1);
 
     #[derive(Default)]
@@ -793,19 +899,27 @@ mod linux {
     }
 
     impl Route {
-        fn check(&self, grant: &Admission) -> io::Result<()> {
-            authorized(grant)?;
-            if pulse(grant, self.uid)? != self.pulse {
-                return Err(denied("game playback evidence changed"));
-            }
-            let g = graph(grant, self.uid)?;
-            if g.playback(grant.owner.pid, self.uid, self.pulse.serial)? != self.source
-                || g.receiver(self.pid, self.uid, &self.name)? != self.dest
-                || g.check_links(self.source, self.dest, 2)? != self.links
-            {
-                return Err(denied("game audio route generation changed"));
-            }
-            authorized(grant)
+        fn check(&self, grant: &Admission) -> io::Result<evidence::Sample> {
+            evidence::sample_route(
+                mono_ns,
+                || {
+                    authorized(grant)?;
+                    if pulse(grant, self.uid)? != self.pulse {
+                        return Err(denied("game playback evidence changed"));
+                    }
+                    Ok(())
+                },
+                || {
+                    let g = graph(grant, self.uid)?;
+                    if g.playback(grant.owner.pid, self.uid, self.pulse.serial)? != self.source
+                        || g.receiver(self.pid, self.uid, &self.name)? != self.dest
+                        || g.check_links(self.source, self.dest, 2)? != self.links
+                    {
+                        return Err(denied("game audio route generation changed"));
+                    }
+                    authorized(grant)
+                },
+            )
         }
     }
 
@@ -817,7 +931,7 @@ mod linux {
         hint: GamePlaybackHint,
         pid: u32,
         name: String,
-    ) -> io::Result<Route> {
+    ) -> io::Result<(Route, evidence::Sample)> {
         let dest = loop {
             authorized(grant)?;
             let g = graph(grant, uid)?;
@@ -869,23 +983,22 @@ mod linux {
             dest,
             links,
         };
-        route.check(grant)?;
-        Ok(route)
+        // Discovery and link installation alone do not grant a PCM proof.
+        // Start a complete, same-route check once both links exist.
+        let sample = route.check(grant)?;
+        Ok((route, sample))
+    }
+
+    pub(super) fn route_is_fresh(grant: &Admission) -> bool {
+        let sampled = grant.route_evidence.load();
+        mono_ns().is_ok_and(|now| evidence::fresh(sampled, now))
     }
 
     pub(super) struct Backend {
         clock: SampleClock,
-        last_verified_ns: Arc<AtomicU64>,
     }
 
     impl Backend {
-        pub(super) fn fresh(&self) -> bool {
-            mono_ns().is_ok_and(|now| {
-                now.saturating_sub(self.last_verified_ns.load(Ordering::Acquire))
-                    <= VERIFY_MAX_AGE_NS
-            })
-        }
-
         pub(super) fn open(grant: Arc<Admission>) -> io::Result<Self> {
             authorized(&grant)?;
             let uid = unsafe { libc::geteuid() };
@@ -950,7 +1063,7 @@ mod linux {
                 // Transfer the child to the shared synchronous revoke gate.
                 *child_slot = Some(private.into_inner());
             }
-            let route = setup(
+            let (route, sample) = setup(
                 &grant,
                 Instant::now() + READY_LIMIT,
                 uid,
@@ -991,8 +1104,9 @@ mod linux {
                 }
             }
             authorized(&grant)?;
-            let last_verified_ns = Arc::new(AtomicU64::new(mono_ns()?));
-            let published = last_verified_ns.clone();
+            // The PCM drain is part of the first proof's age, not a
+            // reason to timestamp that proof again.
+            evidence::publish(&grant, sample, mono_ns)?;
             let monitor_grant = grant.clone();
             thread::Builder::new()
                 .name("recording-game-audio-watch".into())
@@ -1002,20 +1116,18 @@ mod linux {
                         if !monitor_grant.current(monitor_grant.epoch) {
                             break;
                         }
-                        match route.check(&monitor_grant).and_then(|_| mono_ns()) {
-                            Ok(now) => published.store(now, Ordering::Release),
-                            Err(_) => {
-                                monitor_grant
-                                    .stop("isolated game audio route changed or went offline");
-                                return;
-                            }
+                        if !evidence::refresh(
+                            &monitor_grant,
+                            || route.check(&monitor_grant),
+                            mono_ns,
+                        ) {
+                            return;
                         }
                     }
                     monitor_grant.stop("game audio no longer authorized");
                 })?;
             Ok(Self {
                 clock: SampleClock::default(),
-                last_verified_ns,
             })
         }
 
@@ -1026,8 +1138,8 @@ mod linux {
         ) -> io::Result<Option<TimestampedPcm>> {
             loop {
                 authorized(grant)?;
-                let last_verified = self.last_verified_ns.load(Ordering::Acquire);
-                if mono_ns()?.saturating_sub(last_verified) > VERIFY_MAX_AGE_NS {
+                let sampled = grant.route_evidence.load();
+                if !evidence::fresh(sampled, mono_ns()?) {
                     return Err(denied("game audio graph observation expired"));
                 }
                 if Instant::now() >= deadline {
@@ -1043,13 +1155,18 @@ mod linux {
                         pcm.fill(0);
                         return Err(error);
                     }
-                    let now = mono_ns()?;
-                    if now.saturating_sub(self.last_verified_ns.load(Ordering::Acquire))
-                        > VERIFY_MAX_AGE_NS
-                    {
-                        pcm.fill(0);
-                        return Err(denied("game audio graph observation expired"));
-                    }
+                    let sampled = grant.route_evidence.load();
+                    let now = match mono_ns() {
+                        Ok(now) if evidence::fresh(sampled, now) => now,
+                        Ok(_) => {
+                            pcm.fill(0);
+                            return Err(denied("game audio graph observation expired"));
+                        }
+                        Err(error) => {
+                            pcm.fill(0);
+                            return Err(error);
+                        }
+                    };
                     return self.clock.packet(grant.epoch, now, pcm).map(Some);
                 }
                 thread::sleep(
@@ -1059,6 +1176,39 @@ mod linux {
                 );
             }
         }
+    }
+
+    #[test]
+    fn w34_recording_audio_changed_route_stops_and_purges_pending_pcm() {
+        struct Scope;
+
+        impl RecordingAudioScope for Scope {
+            fn recording_audio_key(&self) -> (u64, u32, u64, &str) {
+                (1, 7, 8, "test-output")
+            }
+        }
+
+        let owner = GamePlaybackOwner::new(42, 678, "/synthetic/game".to_owned()).unwrap();
+        let receipt = RecordingAudioReceipt::confirm(&Scope, 2, owner, true, Arc::new(|| true))
+            .unwrap();
+        let grant = &receipt.0;
+        let start = 5_000_000_000;
+        let clock = || Ok(start);
+        let sample = evidence::sample_route(clock, || Ok(()), || Ok(())).unwrap();
+        evidence::publish(grant, sample, clock).unwrap();
+        // No receiver, PCM device, or real data: seed only an in-memory block.
+        grant.pcm.lock().unwrap().bytes = vec![0x55; FRAME_BYTES * 2];
+        assert!(!evidence::refresh(
+            grant,
+            || Err(denied("game audio route generation changed")),
+            || Ok(start + 1),
+        ));
+        assert!(!grant.current(2));
+        assert!(grant.pcm.lock().unwrap().bytes.is_empty());
+        assert!(!evidence::fresh(grant.route_evidence.load(), start + 1));
+        let late = evidence::sample_route(|| Ok(start + 2), || Ok(()), || Ok(())).unwrap();
+        assert!(evidence::publish(grant, late, || Ok(start + 3)).is_err());
+        assert!(grant.pcm.lock().unwrap().bytes.is_empty());
     }
 }
 
@@ -1077,6 +1227,111 @@ mod tests {
 
     fn owner() -> GamePlaybackOwner {
         GamePlaybackOwner::new(42, 678, "/user.slice/synthetic-game.scope".to_string()).unwrap()
+    }
+
+    #[test]
+    fn w34_recording_audio_times_the_whole_probe_from_its_earliest_sample() {
+        use std::cell::Cell;
+
+        let start = 5_000_000_000;
+        for (pulse_ms, total_ms, expected) in [
+            (200, 649, true),
+            (200, 650, true),
+            (200, 651, false),
+            (200, 700, false),
+            (700, 700, false),
+        ] {
+            let now = Cell::new(start);
+            let graph_reads = Cell::new(0);
+            let sample = evidence::sample_route(
+                || Ok(now.get()),
+                || {
+                    now.set(start + pulse_ms * 1_000_000);
+                    Ok(())
+                },
+                || {
+                    graph_reads.set(graph_reads.get() + 1);
+                    now.set(start + total_ms * 1_000_000);
+                    Ok(())
+                },
+            );
+            assert_eq!(sample.is_ok(), expected, "probe total: {total_ms} ms");
+            assert_eq!(graph_reads.get(), if pulse_ms <= 650 { 1 } else { 0 });
+            if let Ok(sample) = sample {
+                let receipt = RecordingAudioReceipt::confirm(
+                    &Scope(1, 7, 8, "test-output"),
+                    2,
+                    owner(),
+                    true,
+                    Arc::new(|| true),
+                )
+                .unwrap();
+                evidence::publish(&receipt.0, sample, || Ok(now.get())).unwrap();
+                assert_eq!(receipt.0.route_evidence.load(), start);
+            }
+        }
+    }
+
+    #[test]
+    fn w34_recording_audio_rejects_expired_setup_and_late_refresh_after_clear() {
+        let start = 5_000_000_000;
+        let receipt = RecordingAudioReceipt::confirm(
+            &Scope(1, 7, 8, "test-output"),
+            2,
+            owner(),
+            true,
+            Arc::new(|| true),
+        )
+        .unwrap();
+        let sample = || evidence::sample_route(|| Ok(start), || Ok(()), || Ok(())).unwrap();
+        // The completed setup check was sound, but its proof aged during drain.
+        assert!(evidence::publish(&receipt.0, sample(), || Ok(start + 651_000_000)).is_err());
+        assert_eq!(receipt.0.route_evidence.load(), 0);
+        evidence::publish(&receipt.0, sample(), || Ok(start + 649_000_000)).unwrap();
+        let renewal = start + 100_000_000;
+        let sample_at = |t| evidence::sample_route(|| Ok(t), || Ok(()), || Ok(()));
+        assert!(evidence::refresh(
+            &receipt.0,
+            || sample_at(renewal),
+            || Ok(start + 650_000_000),
+        ));
+        assert_eq!(receipt.0.route_evidence.load(), renewal);
+        // A new round can itself still be fresh when the previous proof has
+        // already expired; it must not make that unverified gap feedable.
+        let late = renewal + 651_000_000;
+        assert!(!evidence::refresh(
+            &receipt.0,
+            || sample_at(renewal + 200_000_000),
+            || Ok(late),
+        ));
+        assert!(!receipt.0.current(2));
+        assert!(!evidence::fresh(receipt.0.route_evidence.load(), late));
+    }
+
+    #[test]
+    fn w34_recording_audio_revoke_during_publish_is_terminal() {
+        let start = 5_000_000_000;
+        let receipt = RecordingAudioReceipt::confirm(
+            &Scope(1, 7, 8, "test-output"),
+            2,
+            owner(),
+            true,
+            Arc::new(|| true),
+        )
+        .unwrap();
+        let sample = evidence::sample_route(|| Ok(start), || Ok(()), || Ok(())).unwrap();
+        // Revoke after the publication gate observed the grant as current.
+        assert!(
+            evidence::publish(&receipt.0, sample, || {
+                receipt.revoke();
+                Ok(start + 1)
+            })
+            .is_err()
+        );
+        assert!(!evidence::fresh(receipt.0.route_evidence.load(), start + 1));
+        assert!(!receipt.0.current(2));
+        assert!(!evidence::fresh(0, 1));
+        assert!(!evidence::fresh(start, start - 1));
     }
 
     #[test]
