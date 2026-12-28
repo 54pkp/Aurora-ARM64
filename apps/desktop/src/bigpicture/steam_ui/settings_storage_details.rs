@@ -200,6 +200,122 @@ pub(super) struct DetailView {
     pub games: Vec<GameLine>,
 }
 
+/// Presentation of one already-received exact copy. It cannot confer a
+/// Manage/Move/Uninstall permission; the original StorageCopyRow still does.
+#[derive(Clone, Debug)]
+pub(super) struct StorageCopyCard {
+    pub copy: StorageCopyRow,
+    pub title: String,
+    pub total: String,
+    pub details: String,
+}
+
+pub(super) fn storage_copy_card(entry: &StorageEntry, copy: &StorageCopyRow,
+    last_played: Option<u64>) -> Option<StorageCopyCard>
+{
+    if copy.volume.root() != entry.path || copy.volume.volume().is_none() || !entry_is_observed(entry) {
+        return None;
+    }
+    let cached = storage_top_apps::unambiguous_copy(entry, copy.app_id)
+        .filter(|candidate| candidate.install_dir == copy.install_dir)?;
+    let auxiliary = entry.per_game.get(&copy.app_id).filter(|a| a.app_id == copy.app_id);
+    let mut parts = Vec::new();
+    if let Some(a) = auxiliary {
+        for (label, bytes) in [(t!("Shader cache"), a.shader_cache_bytes),
+            (t!("Compatdata"), a.compatdata_bytes), (t!("Workshop"), a.workshop_bytes)]
+        {
+            if bytes > 0 { parts.push(format!("{label} {}", ui::bytes(bytes))); }
+        }
+    }
+    if let Some(date) = last_played.filter(|&date| date > 0) {
+        parts.push(format!("{} {}", t!("Last played"), ui::date(date)));
+    }
+    // A missing auxiliary observation cannot certify an exact measured total.
+    // Never substitute DLC, game/media or another volume for these categories.
+    let bytes = auxiliary.map_or(u128::from(cached.base_bytes), |a|
+        u128::from(cached.base_bytes) + u128::from(a.shader_cache_bytes)
+            + u128::from(a.compatdata_bytes) + u128::from(a.workshop_bytes));
+    let recorded = storage_top_apps::recorded_bytes_label(bytes);
+    let total = if auxiliary.is_none() { format!("≥ {recorded}") } else { recorded };
+    Some(StorageCopyCard { copy: copy.clone(), title: cached.name.clone(),
+        total, details: parts.join(" · ") })
+}
+
+/// Measure the real title and metadata before registering the one semantic
+/// row. Ordinary layout has the reference landscape header and trailing total;
+/// compact/large-text mode lets the total wrap below, never covering the name.
+pub(super) struct StorageCopyLayout {
+    pub height: f32,
+    art_size: egui::Vec2,
+    text_x: f32,
+    pad: f32,
+    title: Arc<Galley>,
+    details: Option<Arc<Galley>>,
+    total: Arc<Galley>,
+    inline: bool,
+    gap: f32,
+}
+
+impl StorageCopyLayout {
+    pub(super) fn new(p: &Painter, width: f32, scale: f32, title: &str,
+        detail: &str, total: &str, label_font: FontId, value_font: FontId) -> Self
+    {
+        let pad = (8.0 * scale).min(width * 0.06);
+        let inner = (width - 2.0 * pad).max(1.0);
+        let art_w = (98.0 * scale).min(inner * 0.28);
+        let art_size = egui::vec2(art_w, art_w * 46.0/98.0);
+        let gap = (16.0 * scale).min(inner * 0.06);
+        let text_x = pad + art_w + gap;
+        let available = (width - text_x - pad).max(1.0);
+        let natural_total = p.layout_no_wrap(total.to_owned(), value_font.clone(), Color32::PLACEHOLDER);
+        let inline = natural_total.size().x + gap + 80.0 * scale <= available;
+        let title_width = if inline { (available-natural_total.size().x-gap).max(1.0) } else { available };
+        let title = p.layout(title.to_owned(), label_font, Color32::PLACEHOLDER, title_width);
+        let details = (!detail.is_empty()).then(|| p.layout(detail.to_owned(), value_font.clone(),
+            Color32::PLACEHOLDER, title_width));
+        let total = if inline { natural_total } else {
+            p.layout(total.to_owned(), value_font, Color32::PLACEHOLDER, available)
+        };
+        let detail_h = details.as_ref().map_or(0.0, |g| g.size().y + 3.0*scale);
+        let text_h = title.size().y + detail_h;
+        let height = if inline { text_h.max(total.size().y) } else { text_h + 3.0*scale + total.size().y };
+        let height = (height + 6.0*scale).max(art_size.y + 6.0*scale)
+            .max(52.0*scale).max(paint::MIN_HIT_TARGET_PX);
+        Self { height, art_size, text_x, pad, title, details, total, inline, gap: 3.0*scale }
+    }
+
+    pub(super) fn art_rect(&self, row: Rect) -> Rect {
+        Rect::from_min_size(pos2(row.left()+self.pad, row.center().y-self.art_size.y*0.5), self.art_size)
+    }
+
+    fn text_rects(&self, row: Rect) -> (Rect, Option<Rect>, Rect) {
+        let detail_h = self.details.as_ref().map_or(0.0, |g| g.size().y + self.gap);
+        let text_h = self.title.size().y + detail_h;
+        let block_h = if self.inline { text_h } else { text_h + self.gap + self.total.size().y };
+        let top = row.center().y - block_h * 0.5;
+        let x = row.left()+self.text_x;
+        let title = Rect::from_min_size(pos2(x,top), self.title.size());
+        let details = self.details.as_ref().map(|g| Rect::from_min_size(
+            pos2(x,title.bottom()+self.gap), g.size()));
+        let total_y = if self.inline { row.center().y - self.total.size().y * 0.5 }
+            else { details.as_ref().map_or(title.bottom(), Rect::bottom) + self.gap };
+        let total = Rect::from_min_size(pos2(row.right()-self.pad-self.total.size().x,total_y), self.total.size());
+        (title, details, total)
+    }
+
+    pub(super) fn paint_text(&self, p: &Painter, row: Rect, focused: bool) {
+        let p = p.with_clip_rect(p.clip_rect().intersect(row));
+        let ink = SpPalette::HIGH_EMPHASIS;
+        let metadata = if focused { ink } else { SpPalette::FIELD_LABEL };
+        let (title, details, total) = self.text_rects(row);
+        p.galley(title.min, self.title.clone(), ink);
+        if let Some((rect,g)) = details.zip(self.details.as_ref()) {
+            p.galley(rect.min, g.clone(), metadata);
+        }
+        p.galley(total.min, self.total.clone(), ink);
+    }
+}
+
 pub(super) struct BodyResult {
     pub next_y: f32,
     pub back: bool,
@@ -1607,6 +1723,67 @@ mod tests {
             orphaned: Default::default(),
             mount_summary: Default::default(),
             verified_removable_mount: None,
+        }
+    }
+
+    #[test]
+    fn w48_storage_copy_card_uses_only_same_receipt_root_and_real_recorded_fields() {
+        let receipt = Instant::now();
+        let mut chosen = w37_observed_entry("/fixture/drive-a", 0, 42);
+        let other = w37_observed_entry("/fixture/drive-b", 500, 42);
+        let key = VolumeKey { root: chosen.path.clone(), receipt, mount: MountInstance {
+            canonical: chosen.path.clone(), dev: 1, inode: 2, mount: "fixture-a".into(),
+        }};
+        let copy = StorageCopyRow { volume: ReadOnlyLibrarySelection::from_volume(&key),
+            app_id: 42, install_dir: chosen.cached_copies[0].install_dir.clone() };
+        assert!(storage_copy_card(&other,&copy,None).is_none());
+        let bare = storage_copy_card(&chosen,&copy,None).unwrap();
+        assert_eq!(bare.title, chosen.cached_copies[0].name);
+        assert!(bare.details.is_empty());
+        assert_eq!(bare.total, format!("≥ {}", ui::bytes(13)));
+        chosen.per_game.insert(42, local::storage_breakdown::PerGameStorageBreakdown {
+            app_id: 42, shader_cache_bytes: 2048, compatdata_bytes: 0, workshop_bytes: 1024,
+        });
+        let card = storage_copy_card(&chosen,&copy,Some(1_582_934_400)).unwrap();
+        assert_eq!(card.copy,copy);
+        assert_eq!(card.total, ui::bytes(3085));
+        assert!(card.details.contains(&ui::bytes(2048)) && card.details.contains(&ui::bytes(1024)));
+        assert!(card.details.contains(&ui::date(1_582_934_400)));
+        assert!(!card.details.contains(t!("Compatdata")));
+        let mut ambiguous = chosen.cached_copies[0].clone();
+        ambiguous.install_dir = chosen.path.join("steamapps/common/other");
+        chosen.cached_copies.push(ambiguous);
+        assert!(storage_copy_card(&chosen,&copy,None).is_none());
+        chosen.cached_copies.pop();
+        chosen.breakdown.free_space_bytes = None;
+        assert!(storage_copy_card(&chosen,&copy,None).is_none());
+    }
+
+    #[test]
+    fn w48_storage_copy_layout_keeps_cover_title_details_and_total_disjoint() {
+        let ctx = egui::Context::default();
+        let title = "A synthetic storage title with many words ".repeat(10);
+        let details = "Shader cache 2 GiB · Workshop 1 GiB · Date 20 March 2026";
+        for scale in [1.0,1.25,1.5] {
+            for width in [984.0,320.0] {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let layout = StorageCopyLayout::new(ui.painter(),width,scale,&title,
+                        details,"184.39 GiB",FontId::proportional(16.0*scale),FontId::proportional(12.0*scale));
+                    let row = Rect::from_min_size(pos2(0.0,0.0),egui::vec2(width,layout.height));
+                    let art = layout.art_rect(row);
+                    let (name, meta, total) = layout.text_rects(row);
+                    let meta = meta.unwrap();
+                    assert!(row.contains_rect(art) && row.contains_rect(name) && row.contains_rect(meta)
+                        && row.contains_rect(total));
+                    assert!(art.right() < name.left() && name.bottom() < meta.top());
+                    assert!(!name.intersect(total).is_positive() && !meta.intersect(total).is_positive());
+                    assert!((total.right()-(row.right()-layout.pad)).abs()<0.01);
+                    assert!(!layout.title.elided && !layout.details.as_ref().unwrap().elided);
+                    layout.paint_text(ui.painter(), row, false);
+                });
+                out.textures_delta.clear();
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text == "184.39 GiB")));
+            }
         }
     }
 
