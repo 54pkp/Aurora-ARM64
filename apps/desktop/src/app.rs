@@ -10063,7 +10063,7 @@ fn sync_texture(
 
 #[cfg(test)]
 mod tests {
-    use super::{Prefs, clamp_position_to_monitor, clamp_window_to_monitor, safe_work_area};
+    use super::{Prefs, ScreenshotUiScope, clamp_position_to_monitor, clamp_window_to_monitor, safe_work_area};
 
     #[test]
     fn steam_deck_1280x800_window_clamping_clears_kde_taskbar() {
