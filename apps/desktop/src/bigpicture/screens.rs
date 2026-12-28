@@ -4910,11 +4910,19 @@ fn news_visible_action(ids: &[Id], source: Id, dir: super::focus::Dir) -> Option
 
 fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, index: usize) -> f32 {
     let s = f.s;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let Some(column) = community_news::article_column(f.view, f.pad, s) else {
         return 0.0;
     };
-    let left = column.left();
-    let width = column.width();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (left, width) = (column.left(), column.width());
+    // Non-ARM News is a real, shared page; retain its original column
+    // geometry rather than importing the native-only community reader.
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (left, width) = (
+        f.view.left() + f.pad,
+        (f.view.width() - 2.0 * f.pad).clamp(1.0, (1100.0 * s).max(1.0)),
+    );
     let mut y = top + 20.0 * s;
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
     let scope = news_scope(f.app);
@@ -4987,8 +4995,11 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         .and_then(|old| old.link_review.clone());
     let previous = last.filter(|old| old.immediately_before(&video));
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut flow = community_news::ArticleFlow::new(video.visit, video.frame);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let flow_scope = video.visit;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let game_top = y;
     let game_name = f.app.state.app_name(id).unwrap_or_default().to_string();
     let game_id = Id::unique(("bp-news-open-game", id));
@@ -5009,6 +5020,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         open_game(bp, f, id);
     }
     y += (92.0 * s).max(r.height() + 12.0 * s);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     flow.extent(flow_scope.with("game"), game_top - top, y - top);
     if bp.page() != Page::News(id, index) {
         return y - top;
@@ -5023,6 +5035,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             let at = $at;
             let galley = p.layout_job($job);
             let rect = Rect::from_min_size(at, galley.size());
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             flow.text(flow_scope.with($key), at.y - top, galley.clone());
             if rect.intersect(p.clip_rect()).is_positive() { p.galley(at, galley, $ink); }
             rect
@@ -5036,8 +5049,10 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
 
     if let Some(url) = event.header.as_deref().and_then(store::html::valid_http_url)
         .or_else(|| event.capsule.as_deref().and_then(store::html::valid_http_url)) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let start = y;
         y = news_image(ui, &f.t, s, left, y, width, &url, steam_skin);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         flow.extent(flow_scope.with(("header", &url)), start - top, y - top);
     }
 
@@ -5064,24 +5079,30 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                 }
                 store::html::Block::Linked { kind, runs } => {
                     if *kind == store::html::ArticleTextKind::Heading { y += 10.0 * s; }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     let (job, _) = crate::builtin::store::article_link_job(
                         *kind, runs, width, 21.0 * s, 27.0 * s, f.t.text_dim, f.t.accent);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     flow.text(flow_scope.with(("linked", ordinal)), y - top, p.layout_job(job));
                     y = news_linked_paragraph(bp, ui, f, pos2(left, y), width, *kind, runs, ordinal,
                         focused_reader, previous.as_ref(), &mut video);
                 }
                 store::html::Block::Image(url) => {
                     if let Some(url) = store::html::valid_http_url(url) {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         let start = y;
                         y = news_image(ui, &f.t, s, left, y, width, &url, steam_skin);
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         flow.extent(flow_scope.with(("image", ordinal, &url)), start - top, y - top);
                     }
                 }
                 store::html::Block::Video(id) => {
                     let box_head = Rect::from_min_size(pos2(left, y), vec2(width, 0.0));
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     let start = y;
                     y = news_video_card(bp, ui, f, box_head, steam_skin, ordinal, id,
                         previous.as_ref(), &mut video);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     flow.extent(flow_scope.with(("video", ordinal, id)), start - top, y - top);
                 }
             }
@@ -5099,7 +5120,9 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             ui.ctx().request_repaint();
         }
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let same_reader = focused_reader && bp.page() == Page::News(id, index);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     flow.apply(bp, ui.ctx(), Id::new("bp-home-news-flow"), same_reader);
     if !video.review_seen { video.link_review = None; }
     if ui.ctx().current_pass_index() == 0 {
