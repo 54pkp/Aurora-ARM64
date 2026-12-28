@@ -27,6 +27,10 @@ use ui::{Theme, icons, widgets as w};
 
 mod achievement_notifications;
 mod screenshot_receipts;
+pub(crate) mod shot_route;
+
+/// Retire any previous request, including a same-frame preference off/on.
+pub(crate) fn revoke_pending_screenshot() { shot_route::revoke(); }
 mod session_isolation;
 
 /// The overlay's windows.
@@ -2052,7 +2056,7 @@ fn renderer_screenshot_vk(allowed: bool) -> u32 {
 
 impl Overlay {
     pub fn new(ctx: &egui::Context) -> Self {
-        if !client::ingame::parent_screenshot_allowed() {
+        if cfg!(all(target_os = "linux", target_arch = "aarch64")) || !client::ingame::parent_screenshot_allowed() {
             client::set_overlay_hotkeys(client::ingame::wire::MOD_SHIFT,0x09,0,renderer_screenshot_vk(false));
         }
         let pressed = Arc::new(AtomicBool::new(false));
@@ -2070,6 +2074,8 @@ impl Overlay {
                     repaint.request_repaint_of(egui::ViewportId::ROOT);
                     repaint.request_repaint_of(overlay_viewport());
                 } else if e.id == shot_hotkey_id && client::ingame::parent_screenshot_allowed() {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    shot_route::request(Instant::now());
                     shot_flag.store(true, Ordering::Release);
                     repaint.request_repaint_of(egui::ViewportId::ROOT);
                     repaint.request_repaint_of(overlay_viewport());
@@ -2178,9 +2184,13 @@ impl Overlay {
     /// (e.g. from F12, Guide+RB, or Sway IPC).
     pub fn request_screenshot(&mut self) {
         self.take_shot_requested = client::ingame::parent_screenshot_allowed();
+        // Generic asynchronous Press::Screenshot has no own request stamp.
+        // On managed Odin it preserves intent/feedback only, never grants a
+        // new game's permission at dequeue. Direct F12/Sway stamp at source.
     }
 
     fn discard_private_screenshots(&mut self) {
+        revoke_pending_screenshot();
         // Drop receivers (cancels queued workers), retire both pending and
         // ended launch receipts, never read/unlink their paths.
         self.screenshot_saves.clear();
@@ -2265,6 +2275,7 @@ impl Overlay {
     /// (see `sync_hotkey`), so it keeps working normally everywhere else
     /// and the overlay never pops up over other apps.
     pub fn game_started(&mut self, app_id: AppId, enabled: bool) {
+        revoke_pending_screenshot();
         self.managed_game_hud = ManagedGameHud::default();
         self.managed_shortcut_hud = Default::default();
         self.standalone_sample.hide();
@@ -2421,6 +2432,7 @@ impl Overlay {
     }
 
     pub fn game_stopped(&mut self, ctx: &egui::Context) {
+        revoke_pending_screenshot();
         self.managed_game_hud = ManagedGameHud::default();
         self.managed_shortcut_hud = Default::default();
         self.standalone_sample.hide();
@@ -2615,6 +2627,7 @@ impl Overlay {
                 tracing::debug!("overlay toggle ignored: {}", reason.message());
             }
             session_isolation::ToggleDecision::Allow => {
+                revoke_pending_screenshot();
                 self.confirm_stop = None;
                 self.open = true;
                 self.suspended = false;
@@ -2645,6 +2658,7 @@ impl Overlay {
         if !self.open {
             return;
         }
+        revoke_pending_screenshot();
         if let Some(session) = &self.ingame {
             release_overlay_focus(&session.ctx, true);
         }
@@ -3025,6 +3039,7 @@ impl Overlay {
     }
 
     fn renderer_boundary(&mut self) {
+        revoke_pending_screenshot();
         self.managed_shortcut_hud = Default::default();
         self.managed_game_hud = ManagedGameHud::default();
         self.standalone_sample.hide();
@@ -3491,6 +3506,8 @@ fn post_game_error_is_logged_but_not_announced() {
 
 /// Pick up games that draw the overlay themselves and read what they sent.
 fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    publish_screenshot_authority(app, ctx);
     if app.overlay.achievement_cues.take(app.overlay.game, Instant::now())
         && app.state.phase == client::state::Phase::LoggedIn && !app.demo
         && app.refresh_popups().steam
@@ -3613,7 +3630,8 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         // Shift+Tab still toggles overlay. Private QA assigns no mapped
         // screenshot key; incoming screenshot payloads are still rejected.
         session.send_config(client::ingame::wire::MOD_SHIFT, 0x09, 0,
-            renderer_screenshot_vk(client::ingame::parent_screenshot_allowed()));
+            renderer_screenshot_vk(!cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                && client::ingame::parent_screenshot_allowed()));
         // Before publishing even a same-AppID replacement, invalidate the old
         // native/hook grant. Only the next foreground/output sync may rebind.
         app.overlay.sync_managed_game_hud(ctx, None, None, false);
@@ -3629,11 +3647,20 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     // Consume global Sway screenshot binding/tick or direct F12 keypress in
     // both Big Picture and in-game modes.
     if app.overlay.shot_pressed.swap(false, Ordering::AcqRel) {
+        // The Sway/native hotkey producer already stamped its explicit request.
+        // Never retarget an old event to the account/game now in the foreground.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { app.overlay.take_shot_requested = client::ingame::parent_screenshot_allowed(); }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         app.overlay.request_screenshot();
     }
     if !ctx.egui_wants_keyboard_input()
         && ctx.input(|i| i.key_pressed(egui::Key::F12) && i.modifiers.is_none())
     {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if client::ingame::parent_screenshot_allowed() {
+            shot_route::request(Instant::now());
+        }
         app.overlay.request_screenshot();
     }
     process_screenshot_request(app, ctx, current);
@@ -3780,6 +3807,7 @@ fn renderer_session(app: &SteamApp, ctx: &egui::Context, conn: client::ingame::C
 
 // Start and stop can both arrive before the next frame polls for new connections.
 pub(crate) fn retire_game(app: &mut SteamApp, ctx: &egui::Context, id: AppId) {
+    revoke_pending_screenshot();
     if app.overlay.ingame.as_ref().is_some_and(|s| s.conn.app_id == id) {
         retire_ingame(app, ctx);
     }
@@ -3880,6 +3908,18 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
     deliver_capture_owned(app, ctx, key, res);
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn deliver_capture_owned(
+    _: &mut SteamApp, _: &egui::Context, _: screenshot_receipts::CaptureKey,
+    _: crate::ingame::PollResult,
+) {
+    // Current renderer wire has no request/session nonce (guest hotkeys also
+    // produce these messages). Even a current peer cannot prove that this
+    // payload belongs to our exact explicit request. Drop; never save or fall
+    // back to composed/fullscreen pixels.
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn deliver_capture_owned(
     app: &mut SteamApp, ctx: &egui::Context, key: screenshot_receipts::CaptureKey,
     res: crate::ingame::PollResult,
@@ -3955,7 +3995,7 @@ fn deliver_capture_owned(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 fn spawn_wayland_screenshot_capture(app: &mut SteamApp, ctx: &egui::Context, app_id: AppId) -> bool {
     if !client::ingame::parent_screenshot_allowed() { return false; }
     if !std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
@@ -3998,9 +4038,9 @@ fn spawn_wayland_screenshot_capture(app: &mut SteamApp, ctx: &egui::Context, app
     true
 }
 
-/// Dispatch a pending screenshot request via the in-process renderer when
-/// connected, or via Wayland compositor capture (`grim`) for Big Picture and
-/// SDL/OpenGL/Wayland games without an in-process overlay hook.
+/// Existing non-Odin platform screenshot path. Managed Odin uses the separate
+/// explicit, game-only native route below, never compositor output capture.
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_game: Option<AppId>) {
     if !std::mem::take(&mut app.overlay.take_shot_requested) {
         return;
@@ -4025,6 +4065,111 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
         t!("Couldn't save screenshot"),
         t!("Capture requires an in-game connection."),
     );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn publish_screenshot_authority(app: &SteamApp, ctx: &egui::Context) {
+    let now = Instant::now();
+    let candidate = crate::bigpicture::screenshot_route_identity(app, ctx.input(|i| i.time));
+    shot_route::publish(candidate, now);
+    if candidate.is_some() {
+        // A background global key can only stamp a recently witnessed ROOT.
+        // This is an ordinary repaint heartbeat, not a screenshot/read/IPC poll.
+        ctx.request_repaint_after_for(shot_route::ROOT_TICK, egui::ViewportId::ROOT);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn shot_unavailable(app: &mut SteamApp, ctx: &egui::Context) {
+    // Do not publish a guessed owner/app receipt. Visible overlay is still OPEN
+    // when no simultaneously authorized public overlay source exists.
+    if client::ingame::parent_screenshot_allowed() && !app.demo
+        && app.state.phase == client::state::Phase::LoggedIn
+    {
+        app.toast(ctx.input(|i| i.time), t!("Couldn't save screenshot"), t!("Capture unavailable."));
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_game: Option<AppId>) {
+    let requested = std::mem::take(&mut app.overlay.take_shot_requested);
+    let now = Instant::now();
+    // Re-evaluate after all renderer/session transitions above this call.
+    publish_screenshot_authority(app, ctx);
+    if shot_route::expire(now) { shot_unavailable(app, ctx); }
+    let pending = shot_route::pending(now);
+    let active = shot_route::active();
+    if pending.is_none() && active.is_none() {
+        if requested { shot_unavailable(app, ctx); }
+        return;
+    }
+    let Some(identity) = crate::bigpicture::screenshot_route_identity(app, ctx.input(|i| i.time)) else {
+        revoke_pending_screenshot();
+        if requested { shot_unavailable(app, ctx); }
+        return;
+    };
+    if active_game != Some(identity.app) {
+        revoke_pending_screenshot();
+        if requested { shot_unavailable(app, ctx); }
+        return;
+    }
+    // Only a scoped explicit request keeps this observer alive. The native
+    // worker independently attests the exact current exclusive scene; this
+    // metadata alone is never the authorization.
+    let scope = crate::bigpicture::screenshot_route_scope(app, ctx.input(|i| i.time), identity);
+    if let Some((ticket, original)) = active {
+        if ticket.identity != identity || scope.as_ref() != Some(&original) {
+            shot_route::finish(ticket);
+            shot_unavailable(app, ctx);
+        } else {
+            ctx.request_repaint_after_for(shot_route::ROOT_TICK, egui::ViewportId::ROOT);
+        }
+        return;
+    }
+    let Some(ticket) = pending.filter(|t| t.identity == identity) else { return; };
+    let Some(scope) = scope else {
+        // Wait only within the original request deadline; never retarget/repost.
+        ctx.request_repaint_after_for(shot_route::ROOT_TICK, egui::ViewportId::ROOT);
+        return;
+    };
+    let app_id = identity.app;
+    let account_id = model::account_id(identity.owner);
+    let Some(key) = screenshot_receipts::CaptureKey::for_game(app_id, account_id, app.overlay.game)
+        else { shot_route::finish(ticket); shot_unavailable(app, ctx); return; };
+    if !app.overlay.claim_capture(key, now) {
+        shot_route::finish(ticket);
+        return;
+    }
+    if !shot_route::begin(ticket, scope.clone(), now) {
+        shot_route::finish(ticket);
+        shot_unavailable(app, ctx);
+        return;
+    }
+    let steam_root = app.local.steam_root.clone();
+    let wake = LinuxWake::new(ctx);
+    let (job, tx) = screenshot_receipts::CaptureWorker::new(key, now);
+    let deadline = job.deadline;
+    app.overlay.screenshot_saves.push((job, ShotOrigin::NativeGameFrame));
+    ctx.request_repaint_after_for(shot_route::ROOT_TICK, egui::ViewportId::ROOT);
+    app._rt.spawn_blocking(move || {
+        let allowed = || !tx.is_closed() && Instant::now() < deadline
+            && client::ingame::parent_screenshot_allowed()
+            && shot_route::allowed(ticket, &scope, Instant::now());
+        let res = (|| {
+            if !allowed() { return Err(t!("Screenshot save worker stopped.").into()); }
+            screenshot_receipts::validate_local_target(&steam_root, account_id, app_id, true, false)
+                .map_err(|e| e.detail())?;
+            let png = screenshot_receipts::capture_game_only_png(&scope, &allowed)?;
+            // The native function revalidates its own scene around every frame
+            // and encode. Revalidate ROOT/parent/request again before any save.
+            if !allowed() { return Err(t!("Screenshot save worker stopped.").into()); }
+            screenshot_receipts::save_local_screenshot_png(&steam_root, account_id, app_id, true, false, &png)
+                .map_err(|e| e.detail())
+        })();
+        shot_route::finish(ticket);
+        let _ = tx.send(res);
+        wake.request();
+    });
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -4121,6 +4266,10 @@ fn handle_sway_ipc_event(
         _ => return,
     };
     let Some(action) = serde_json::from_slice(payload).ok().and_then(|event| parse(&event)) else { return };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if matches!(action, SwayIpcAction::Screenshot) && client::ingame::parent_screenshot_allowed() {
+        shot_route::request(Instant::now());
+    }
     if dispatch_sway_ipc_action(action, shot_flag, odin_presses) {
         // LinuxWake requests the Odin LogicWake and ROOT viewport repaint.
         // For CompositorRepaint this call is the entire observable action.
@@ -6614,12 +6763,13 @@ fn notes_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
 /// Describes the backend of a *completed* save, not a preference or a claim
 /// that the renderer excluded every UI layer. Never show source from a prior launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShotOrigin { RendererReceipt, RendererFrame, ComposedOutput }
+enum ShotOrigin { RendererReceipt, RendererFrame, ComposedOutput, NativeGameFrame }
 
 impl ShotOrigin {
     fn label(self) -> &'static str {
         match self {
             Self::ComposedOutput => t!("Display capture: visible interface elements may be included."),
+            Self::NativeGameFrame => t!("Game-only screenshot."),
             Self::RendererFrame => t!("Game renderer frame: overlay inclusion was not reported."),
             Self::RendererReceipt => t!("Game renderer confirmed a save; included layers were not reported."),
         }
@@ -6655,8 +6805,19 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, captur
         ui.horizontal_wrapped(|ui| {
             if selected && capture == Some(id) {
                 if w::button(ui, t, Some(icons::CAMERA), t!("Take screenshot (F12)"), w::Kind::Primary, w::Size::Sm).clicked() {
-                    app.overlay.request_screenshot();
-                    app.overlay.close();
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        // This button is presented inside a visible overlay.
+                        // Do not close it and launder a covered request into
+                        // an uncovered one; precise simultaneous source OPEN.
+                        revoke_pending_screenshot();
+                        shot_unavailable(app, ctx);
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    {
+                        app.overlay.request_screenshot();
+                        app.overlay.close();
+                    }
                 }
             } else {
                 ui.label(w::text(t!("Capture requires an in-game connection."), 13.0, t.text_dim));

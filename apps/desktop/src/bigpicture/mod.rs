@@ -1431,6 +1431,9 @@ impl BigPicture {
     ) -> focus_arbitrator::FocusTransitionEffect {
         let eff = self.focus_arbitrator.apply_event(ev);
         if eff.layer_changed || eff.routing_changed || eff.intercept_changed || eff.refocus_launcher_window {
+            // A cover then close in a single root pass must still retire the
+            // original one-shot screenshot request.
+            crate::overlay::revoke_pending_screenshot();
             tracing::debug!(
                 ?ev,
                 layer = ?eff.active_layer,
@@ -1458,7 +1461,11 @@ impl BigPicture {
         let osk_owns = self.osk_open() && !self.pin_modal_open() && !cloud && !launch
             && self.menu.is_none() && self.quick_access.is_none()
             && self.game_gear_menu.is_none() && self.library_filter_drawer.is_none();
+        let prior = self.focus_arbitrator.active_layer();
         self.focus_arbitrator.reconcile_modal_owner(modal, osk_owns);
+        if self.focus_arbitrator.active_layer() != prior {
+            crate::overlay::revoke_pending_screenshot();
+        }
     }
 
     /// The root app's launch progress/error renderer must use this final
@@ -4563,6 +4570,11 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 }
             }
             PadEvent::Press(Press::Screenshot) if playing => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if replay_cover_edge {
+                    crate::overlay::revoke_pending_screenshot();
+                    continue;
+                }
                 app.overlay.request_screenshot();
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5344,6 +5356,50 @@ fn recording_uncovered(app: &SteamApp, bp: &BigPicture, app_id: u32, now: f64) -
         && !bp.queued.iter().any(|p| matches!(p, Press::ToggleOsk))
 }
 
+/// Screenshot authorization is the actual current public game scene, never
+/// just an AppID or cached recording metadata. No desktop or guest fallback.
+pub(crate) fn screenshot_route_identity(app: &SteamApp, now: f64) -> Option<crate::overlay::shot_route::Identity> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let (owner, app_id, revision) = recording_identity(app)?;
+        if !client::ingame::parent_screenshot_allowed()
+            || !recording_uncovered(app, &app.bigpicture, app_id, now)
+            || app.recording_ui.has_review()
+            || app.recording_ui.awaiting_return()
+        { return None; }
+        let manager = RecordingManager::global().try_lock().ok()?;
+        // Never compete with a capture intention, pending recording startup or
+        // save. Unknown policy/cache is not authorization.
+        if !matches!(manager.state(), RecordingState::Idle)
+            || manager.is_saving() || manager.active_scope().is_some()
+            || !matches!(try_effective_recording_mode(Some((owner, app_id, revision)), manager.config().mode),
+                Some(RecordingMode::Off | RecordingMode::Manual))
+        { return None; }
+        drop(manager);
+        let (login_generation, game_instance) = app.qam_identity_epochs();
+        Some(crate::overlay::shot_route::Identity {
+            owner, app: app_id, revision, login: app.state.launch_epoch,
+            login_generation, game_instance,
+            include_ui: app.prefs.bp_screenshot_include_ui
+                && app.prefs.bp_screenshot_include_ui_owner == owner,
+        })
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (app, now); None }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn screenshot_route_scope(app: &SteamApp, now: f64,
+    expected: crate::overlay::shot_route::Identity) -> Option<RecordingScope> {
+    // Recheck actual ROOT authority (including current focus/private cover),
+    // and pass its uncovered predicate; never turn metadata into consent.
+    let uncovered = screenshot_route_identity(app, now) == Some(expected)
+        && recording_uncovered(app, &app.bigpicture, expected.app, now);
+    if !uncovered { return None; }
+    crate::odin_sway::recording_scope::poll(expected.owner, expected.app,
+        expected.revision, uncovered, &app._rt)
+}
+
 #[derive(Default)]
 struct RecordingBoundaryLatch {
     seen: Option<(Option<u64>, Option<RecordingIdentity>, bool)>,
@@ -5366,6 +5422,7 @@ fn hard_recording_boundary(owner: Option<u64>, launch: Option<RecordingIdentity>
 /// only do that once per actual transition, not on normal repeated frames.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn fence_recording_inactive(app: &mut SteamApp) {
+    crate::overlay::revoke_pending_screenshot();
     publish_replay_queue_target(None);
     let edge = hard_recording_boundary(signed_recording_owner(app), recording_identity(app), true);
     clear_property_recording_review();
@@ -5378,6 +5435,7 @@ pub(crate) fn fence_recording_inactive(app: &mut SteamApp) {
 /// Process boundary: immediately revoke grants, not just presentation state.
 /// Called for suspend, logout/game changes and exit, including no-draw paths.
 pub(crate) fn revoke_recording_ui(app: &mut SteamApp) {
+    crate::overlay::revoke_pending_screenshot();
     soundtrack::revoke();
     app.bigpicture.power.publish_review_scope(None);
     clear_property_recording_review();
@@ -5400,6 +5458,7 @@ pub(crate) fn revoke_capture_for_mode_change(app: &mut SteamApp) {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn fence_recording_cover(app: &mut SteamApp, ordinary_menu: bool) {
+    crate::overlay::revoke_pending_screenshot();
     publish_replay_queue_target(None);
     if app.demo || client::store::qa_transfers_active() { return; }
     let launch = recording_identity(app);
