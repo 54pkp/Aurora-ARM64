@@ -2662,7 +2662,7 @@ impl Queued {
             Command::CloudSettings { disabled, steam_root } => inbox.issue_at(None, true, disabled, steam_root.as_deref()),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::LaunchSelected { .. } => inbox.revision(),
-            Command::CloudSync { .. } | Command::CheckCloudCopy { .. } | Command::CloudDelete { .. } | Command::ReviewCloudChoice { .. } | Command::PlayWithoutCloudChoice { .. }
+            Command::ReadPropertiesQuota(_) | Command::CloudSync { .. } | Command::CheckCloudCopy { .. } | Command::CloudDelete { .. } | Command::ReviewCloudChoice { .. } | Command::PlayWithoutCloudChoice { .. }
             | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } => inbox.revision(),
             _ => 0,
         };
@@ -8484,6 +8484,10 @@ async fn online(
     let (cloud_tx, mut cloud_rx) = mpsc::unbounded_channel();
     let (region_probe_tx, mut region_probe_rx) = mpsc::unbounded_channel::<crate::RegionProbeReceipt>();
     let mut region_probes = RegionProbeGate::default();
+    let (quota_tx, mut quota_rx) = mpsc::unbounded_channel::<(
+        crate::cloud::PropertiesQuotaTicket, cloud_policy::Permit, u64, Option<crate::cloud::PropertiesQuota>
+    )>();
+    let mut last_quota: Option<crate::cloud::PropertiesQuotaTicket> = None;
     let (manual_app_tx,mut manual_app_rx)=mpsc::unbounded_channel::<ManualAppReceipt>();
     let (free_tool_tx,mut free_tool_rx)=mpsc::unbounded_channel::<FreeToolEvent>();
     let mut achievement_reads = achievement_reads::Reads::default();
@@ -9229,6 +9233,14 @@ async fn online(
                 st.peer_content_settings.complete(result, st.me, st.launch_epoch, st.generation, live);
             }
             result = st.inbox.next() => st.inbox.finish(result, st.me, st.launch_epoch, sink),
+            Some((ticket, permit, revision, result)) = quota_rx.recv() => {
+                if last_quota.as_ref().is_some_and(|latest| latest.same(&ticket))
+                    && ticket.current(st.me, st.launch_epoch)
+                {
+                    let valid = permit.valid() && st.properties_quota_authorized(&ticket, revision);
+                    sink(Event::PropertiesQuotaResult { ticket, result: result.filter(|_| valid) });
+                }
+            }
             Some(receipt) = region_probe_rx.recv() => {
                 region_probes.finish(receipt, st.me, st.launch_epoch, sink);
             }
@@ -10150,6 +10162,24 @@ async fn online(
                         st.steam_root = steam_root;
                         st.flush_cloud(sink);
                     }
+                }
+                Some(Command::ReadPropertiesQuota(ticket)) => {
+                    if !ticket.current(st.me, st.launch_epoch)
+                        || last_quota.as_ref().is_some_and(|old| old.same(&ticket)) { continue; }
+                    last_quota = Some(ticket.clone());
+                    let permit = st.properties_quota_authorized(&ticket, cloud_revision)
+                        .then(|| st.auto_cloud.preflight(ticket.app)).flatten().filter(|p| p.valid());
+                    let Some(permit) = permit else {
+                        sink(Event::PropertiesQuotaResult { ticket, result: None });
+                        continue;
+                    };
+                    let (conn, tx) = (st.conn.clone(), quota_tx.clone());
+                    tokio::spawn(async move {
+                        let result = if permit.valid() {
+                            crate::cloud::properties_quota_rpc(&conn, &ticket).await
+                        } else { None };
+                        let _ = tx.send((ticket, permit, cloud_revision, result));
+                    });
                 }
                 Some(Command::CheckCloudCopy { source, request }) => {
                     let app_id = source.app_id();
@@ -14571,6 +14601,15 @@ impl Online {
                 Err(e) => tracing::warn!("chat history: {e}"),
             }
         });
+    }
+
+    /// Pure metadata admission: do not construct a file target/Proton prefix.
+    fn properties_quota_authorized(&self, ticket: &crate::cloud::PropertiesQuotaTicket, revision: u64) -> bool {
+        ticket.current(self.me, self.launch_epoch) && self.account != "demo" && self.link == Link::Online
+            && self.conn.is_logged_on() && !self.conn.is_closed() && self.conn.steam_id() == self.me
+            && self.apps_fresh && !store::qa_transfers_active()
+            && crate::cloud::ownership::supports_cloud(self.apps.get(&ticket.app).and_then(|a| a.cloud.as_ref()))
+            && self.auto_cloud.current(revision, ticket.app)
     }
 
     /// What Steam Cloud needs for this game, if it uses the cloud and the

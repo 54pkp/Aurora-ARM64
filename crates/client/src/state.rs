@@ -34,6 +34,14 @@ pub struct CloudReadoutStamp {
     pub quota_limit: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+struct PropertiesQuotaObservation {
+    visit: (u64, u64),
+    live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ticket: crate::cloud::PropertiesQuotaTicket,
+    status: crate::cloud::PropertiesQuotaStatus,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct State {
     #[doc(hidden)]
@@ -85,6 +93,8 @@ pub struct State {
     pub cloud_readouts: HashMap<AppId, CloudReadoutStamp>,
     cloud_source_reads: HashMap<AppId, (crate::CloudReportSource, u64, Option<u64>, model::CloudReport)>,
     cloud_source_rejected: HashMap<AppId, (u64, bool)>,
+    properties_quota: Option<PropertiesQuotaObservation>,
+    properties_quota_epoch: Option<(SteamId, u64)>,
     /// Games whose shaders are compiling before launch: (done, total).
     pub shader_compiling: HashMap<AppId, (u32, u32)>,
     launch_preparation: Option<crate::LaunchPreparationReceipt>,
@@ -873,6 +883,8 @@ impl State {
             | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. })
             || matches!(e, Event::Link(link) if *link != crate::Link::Online)
         {
+            self.retire_properties_quota();
+            self.properties_quota_epoch = None;
             self.osk_inventory = Default::default();
             self.card_set_epoch = 0;
             self.card_sets.clear();
@@ -1245,6 +1257,9 @@ impl State {
                 {
                     self.cloud_source_reads.insert(app, (source.clone(), *read, *request, report.clone()));
                 }
+            }
+            Event::PropertiesQuotaResult { ticket, result } => {
+                self.finish_properties_quota(ticket, *result);
             }
             Event::CloudSourceReadRejected { source, request, busy } => {
                 if *request != 0 && source.is_owner(self.steam_id, self.launch_epoch)
@@ -1801,6 +1816,8 @@ impl State {
             | Event::GameTextInputDismiss { .. } => {}
             Event::LaunchEpoch { owner, epoch } => {
                 if self.phase == Phase::LoggedIn && self.steam_id == *owner && *epoch > self.launch_epoch {
+                    self.retire_properties_quota();
+                    self.properties_quota_epoch = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
                     self.launch_epoch = *epoch;
                     self.osk_inventory = crate::OskInventory {
                         scope: (*owner != 0 && self.account != "demo").then_some((*owner, *epoch)),
@@ -2330,6 +2347,64 @@ impl State {
         (source.install_dir() == dir && report.app_id == app
             && issued.review.as_ref().zip(report.review.as_ref()).is_some_and(|(a, b)| std::sync::Arc::ptr_eq(a, b)))
             .then(|| (source.clone(), *read))
+    }
+
+    pub fn retire_properties_quota(&mut self) {
+        if let Some(old) = self.properties_quota.take() {
+            old.live.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn properties_quota_allowed(&self, app: AppId) -> bool {
+        self.online() && self.phase == Phase::LoggedIn && self.steam_id != 0 && self.launch_epoch != 0
+            && self.account != "demo" && self.properties_quota_epoch == Some((self.steam_id, self.launch_epoch))
+            && app != 0 && crate::cloud::ownership::supports_cloud(
+                self.apps.as_ref().and_then(|apps| apps.get(&app)).and_then(|a| a.cloud.as_ref()))
+    }
+
+    pub fn properties_quota_status(&self, app: AppId, visit: (u64, u64))
+        -> Option<crate::cloud::PropertiesQuotaStatus>
+    {
+        let obs = self.properties_quota.as_ref()?;
+        (self.properties_quota_allowed(app) && obs.visit == visit && obs.ticket.app == app
+            && obs.ticket.current(self.steam_id, self.launch_epoch)).then_some(obs.status)
+    }
+
+    /// One initial request for this view; a retry requires the current incomplete/
+    /// failed result and replaces the old ticket before it can be observed again.
+    pub fn begin_properties_quota(&mut self, app: AppId, visit: (u64, u64), retry: bool)
+        -> Option<crate::cloud::PropertiesQuotaTicket>
+    {
+        use crate::cloud::PropertiesQuotaStatus::*;
+        if !self.properties_quota_allowed(app) { self.retire_properties_quota(); return None; }
+        let current = self.properties_quota_status(app, visit);
+        let admissible = match (retry, current) {
+            (false, None) | (true, Some(Failed)) => true,
+            (true, Some(Ready(q))) => q.used.is_none() || q.limit.is_none(),
+            _ => false,
+        };
+        if !admissible { return None; }
+        self.retire_properties_quota();
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ticket = crate::cloud::PropertiesQuotaTicket { owner: self.steam_id, epoch: self.launch_epoch,
+            app, lease: std::sync::Arc::downgrade(&live) };
+        self.properties_quota = Some(PropertiesQuotaObservation { ticket: ticket.clone(), live, visit, status: Pending });
+        Some(ticket)
+    }
+
+    /// A failed send may retire Pending as Failed, never manufacture capacity.
+    pub fn properties_quota_send_failed(&mut self, ticket: &crate::cloud::PropertiesQuotaTicket) {
+        self.finish_properties_quota(ticket, None);
+    }
+
+    fn finish_properties_quota(&mut self, ticket: &crate::cloud::PropertiesQuotaTicket,
+        result: Option<crate::cloud::PropertiesQuota>)
+    {
+        use crate::cloud::PropertiesQuotaStatus::*;
+        if !self.properties_quota_allowed(ticket.app) || !ticket.current(self.steam_id, self.launch_epoch) { return; }
+        if let Some(obs) = &mut self.properties_quota && obs.ticket.same(ticket) && obs.status == Pending {
+            obs.status = result.map_or(Failed, Ready);
+        }
     }
 
     pub fn cloud_capacity(&self, app: AppId) -> crate::cloud::CloudCapacity {
@@ -5319,4 +5394,62 @@ fn w39_legacy_connection_error_remains_available_only_for_unscoped_preauth() {
     state.apply(&error);
     assert_eq!(state.phase, Phase::Connecting);
     assert!(state.last_error.is_none());
+}
+
+#[cfg(test)]
+mod w44_properties_quota_tests {
+    use super::*;
+    use crate::{cloud::{PropertiesQuota as Q, PropertiesQuotaStatus::*}, Event};
+    fn fixture() -> State {
+        let mut s = State { phase: Phase::LoggedIn, account: "fixture".into(),
+            steam_id: 7, link: crate::Link::Online, ..Default::default() };
+        s.apps = Some([10, 11].map(|app_id| (app_id, model::OwnedApp { app_id,
+            cloud: Some(model::CloudConfig { quota: 999, ..Default::default() }), ..Default::default() })).into_iter().collect());
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 20 });
+        s
+    }
+    #[test]
+    fn w44_properties_quota_same_visit_exact_reply_and_explicit_zero() {
+        let mut s = fixture(); let v = (1, 5);
+        let t = s.begin_properties_quota(10, v, false).unwrap();
+        assert_eq!(s.properties_quota_status(10, v), Some(Pending));
+        assert!(s.begin_properties_quota(10, v, false).is_none());
+        assert!(s.begin_properties_quota(10, v, true).is_none());
+        let used_only = Q { used: Some(0), limit: None };
+        s.apply(&Event::PropertiesQuotaResult { ticket: t.clone(), result: Some(used_only) });
+        assert_eq!(s.properties_quota_status(10, v), Some(Ready(used_only)));
+        assert_eq!(used_only.available(), None);
+        let retry = s.begin_properties_quota(10, v, true).unwrap();
+        let zero = Q { used: Some(0), limit: Some(0) };
+        s.finish_properties_quota(&t, Some(zero));
+        assert_eq!(s.properties_quota_status(10, v), Some(Pending));
+        s.finish_properties_quota(&retry, Some(zero)); s.finish_properties_quota(&retry, None);
+        assert_eq!(s.properties_quota_status(10, v), Some(Ready(zero)));
+        assert_eq!(zero.available(), Some(0));
+        assert!(s.begin_properties_quota(10, v, true).is_none());
+    }
+
+    #[test]
+    fn w44_properties_quota_stale_game_visit_login_and_offline_never_revive() {
+        let mut s = fixture(); let old = s.begin_properties_quota(10, (1, 2), false).unwrap();
+        let new = s.begin_properties_quota(11, (1, 2), false).unwrap();
+        s.finish_properties_quota(&old, None); assert!(!old.current(7,20));
+        assert_eq!(s.properties_quota_status(11, (1, 2)), Some(Pending));
+        assert_eq!(s.properties_quota_status(10, (1, 2)), None);
+        let revisited = s.begin_properties_quota(11, (1, 3), false).unwrap();
+        s.finish_properties_quota(&new, None);
+        assert_eq!(s.properties_quota_status(11, (1, 3)), Some(Pending));
+        s.finish_properties_quota(&revisited, None);
+        assert_eq!(s.properties_quota_status(11, (1, 3)), Some(Failed));
+        let retry = s.begin_properties_quota(11, (1, 3), true).unwrap();
+        s.apply(&Event::Link(crate::Link::Offline));
+        s.apply(&Event::Link(crate::Link::Online));
+        s.finish_properties_quota(&retry, Some(Q { used: Some(1), limit: Some(5) }));
+        assert!(s.properties_quota_status(11, (1, 3)).is_none());
+        assert!(s.begin_properties_quota(11, (1, 3), false).is_none());
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 21 });
+        let next = s.begin_properties_quota(11, (1, 3), false).unwrap(); assert!(!retry.same(&next));
+        s.steam_id = 8; s.finish_properties_quota(&next, None);
+        assert!(s.properties_quota_status(11, (1, 3)).is_none());
+    }
 }
