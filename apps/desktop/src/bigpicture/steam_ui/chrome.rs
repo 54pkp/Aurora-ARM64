@@ -794,7 +794,7 @@ fn launcher_footer_rect(viewport: Rect, height: f32) -> Rect {
     Rect::from_min_max(pos2(viewport.left(), viewport.bottom() - height), viewport.max)
 }
 
-fn footer_cover_owns_input(bp: &BigPicture, ctx: &egui::Context) -> bool {
+pub(in crate::bigpicture) fn footer_cover_owns_input(bp: &BigPicture, ctx: &egui::Context) -> bool {
     bp.osk_open() || bp.guide_chord_sheet || bp.is_lock_screen_active()
         || super::super::system::power::critical_countdown_rect(ctx).is_some()
 }
@@ -2033,6 +2033,13 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     true
 }
 
+fn editor_footer_keycap(page: &Page, press: Press, keyboard: bool) -> Option<&'static str> {
+    if !keyboard { return None; }
+    BigPicture::editor_footer_bindings(page)
+        .iter()
+        .find_map(|&(_, keycap, action)| (action == press).then_some(keycap))
+}
+
 /// Stateful Bottom Action Bar entry point called from `BigPicture::hint_bar()` when `self.is_steam_skin()`.
 /// Builds contextual prompts per screen (ignoring Aurora raw text `left` strings so 0 keyboard strings leak).
 fn add_launcher_guide_prompt(hints: &mut Vec<(Press, String)>, visible: bool) {
@@ -2042,7 +2049,7 @@ fn add_launcher_guide_prompt(hints: &mut Vec<(Press, String)>, visible: bool) {
 }
 
 pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, screen: Rect) {
-    let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
+    let hints_mode = f.app.prefs.bigpicture_hints;
     let drawer_open =
         bp.menu.is_some() || bp.quick_access.is_some() || bp.library_filter_drawer.is_some();
     let conflict_open = bp.cloud_conflict.is_open();
@@ -2077,6 +2084,12 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     };
 
     let page = bp.page();
+    // On handheld Auto, a real contextual keyboard edge selects the keyboard
+    // legend just as it does for the existing gap6 pages. Pad input restores it.
+    let editor_keyboard = !BigPicture::editor_footer_bindings(&page).is_empty()
+        && !drawer_open && !modal_open && !footer_cover_owns_input(bp, ui.ctx())
+        && !bp.launch_dialog && bp.shortcut_picker.is_none() && bp.gap6_keyboard_hints(hints_mode);
+    let pad_mode = bp.effective_pad_mode(hints_mode) && !editor_keyboard;
     // This is the Power menu itself, not a confirmation or a retiring
     // drawer. Only this foreground menu receives the Guide dismissal hint.
     let power_guide = !bp.in_game() && !modal_open && !osk_open
@@ -2090,7 +2103,7 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         drawer_open,
         modal_open,
         bp.shortcut_picker.is_some(),
-        (screens::x_hint(bp), screens::y_hint(bp)),
+        (screens::x_hint(bp), screens::y_hint(bp).or_else(|| screens::search_y_hint(bp, ui))),
         back,
         bp.is_steam_home_page().then(|| bp.steam_home_navigation.footer(&bp.focus)),
     );
@@ -2174,8 +2187,7 @@ pub(crate) fn draw_footer_items(
     let swap_face_ink = pad_mode && super::super::input::active_pad_glyph_family().is_some()
         && super::super::input::swapped_ab();
     let page = bp.page();
-    let keyboard_delete = matches!(page, Page::Search | Page::Chat(_))
-        || (page.library_field() && bp.library_search_open)
+    let keyboard_delete = (page.library_field() && bp.library_search_open)
         || bp.profile.active_text_mut(&page).is_some();
     let flash_press = bp
         .flash
@@ -2187,7 +2199,9 @@ pub(crate) fn draw_footer_items(
         .iter()
         .enumerate()
         .map(|(idx, (press, label))| {
-            let glyph = if !pad_mode && *press == Press::X && keyboard_delete {
+            let glyph = if let Some(keycap) = editor_footer_keycap(&page, *press, steam_skin && !pad_mode) {
+                SteamGlyph::KeyCap(keycap)
+            } else if !pad_mode && *press == Press::X && keyboard_delete {
                 SteamGlyph::KeyCap("Backspace")
             } else {
                 let display = match (*press, swap_face_ink) {
@@ -2281,6 +2295,30 @@ pub(crate) fn draw_footer_items(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w25_steam_editor_footer_keycaps_are_page_local_and_keep_pointer_press() {
+        let search = Page::Search;
+        let chat = Page::Chat(crate::bigpicture::ChatTarget::Friend(42));
+        assert_eq!(editor_footer_keycap(&search, Press::X, true), Some("F3"));
+        assert_eq!(editor_footer_keycap(&search, Press::Y, true), None);
+        assert_eq!(editor_footer_keycap(&chat, Press::X, true), Some("F3"));
+        assert_eq!(editor_footer_keycap(&chat, Press::Y, true), Some("F4"));
+        assert_eq!(editor_footer_keycap(&chat, Press::X, false), None);
+        assert_eq!(editor_footer_keycap(&chat, Press::Y, false), None);
+        assert_eq!(editor_footer_keycap(&Page::Tab(Tab::Library), Press::Y, true), None);
+
+        let hints = steam_page_footer_prompts(
+            &chat, false, false, false, (Some("Keyboard".into()), Some("Insert emoticon".into())),
+            "Back", None,
+        );
+        assert!(hints.iter().any(|(press, _)| *press == Press::X));
+        assert!(hints.iter().any(|(press, _)| *press == Press::Y));
+        assert!(!steam_page_footer_prompts(
+            &chat, false, true, false, (Some("Keyboard".into()), Some("Insert emoticon".into())),
+            "Cancel", None,
+        ).iter().any(|(press, _)| matches!(*press, Press::X | Press::Y)));
+    }
+
     #[test]
     fn scrolled_detail_frost_draws_only_the_intersected_hero_with_cover_uvs() {
         let ctx = egui::Context::default();

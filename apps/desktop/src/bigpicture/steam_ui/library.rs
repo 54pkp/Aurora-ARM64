@@ -253,6 +253,21 @@ impl CollectionKey {
         }
     }
 
+    // Keep the persistent id's native ordering within each source (especially
+    // numeric LocalGroup ids), without ordering or comparing names as identity.
+    fn sort_identity(&self) -> (u8, model::SteamId, Option<u64>, Option<&str>) {
+        match self {
+            Self::AccountStatic { owner, id } => (0, *owner, None, Some(id.as_str())),
+            Self::LocalStaticSnapshot { owner, id } => (1, *owner, None, Some(id.as_str())),
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            Self::LocalGroup { owner, id } => (2, *owner, Some(*id), None),
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            Self::AccountDynamic { owner, id } => (3, *owner, None, Some(id.as_str())),
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            Self::DeviceDynamic { owner, id } => (4, *owner, None, Some(id.as_str())),
+        }
+    }
+
     fn supports_edits(&self) -> bool {
         match self {
             Self::AccountStatic { .. } | Self::LocalStaticSnapshot { .. } => false,
@@ -433,6 +448,131 @@ pub(crate) struct LibraryModel {
 impl LibraryModel {
     fn current_sort(&self) -> LibrarySortMode {
         effective_sort(self.explicit_search_sort.unwrap_or(self.sort_mode))
+    }
+
+    fn root_collection_sort_scope(&self) -> Option<FilterScope> {
+        if self.active_tab == LibraryTab::Collections && self.drilled_collection.is_none() {
+            self.filter_scope
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CollectionSort {
+    #[default]
+    NameAscending,
+    NameDescending,
+    CountDescending,
+    CountAscending,
+}
+
+impl CollectionSort {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NameAscending => t!("Name (A to Z)"),
+            Self::NameDescending => t!("Name (Z to A)"),
+            Self::CountDescending => t!("Member count (most first)"),
+            Self::CountAscending => t!("Member count (fewest first)"),
+        }
+    }
+}
+
+fn root_collection_sort_id(owner: model::SteamId) -> Id {
+    Id::unique(("bp-root-collection-sort", owner))
+}
+
+fn root_collection_sort(ctx: &egui::Context, owner: model::SteamId) -> CollectionSort {
+    ctx.data(|d| d.get_temp(root_collection_sort_id(owner))).unwrap_or_default()
+}
+
+fn set_root_collection_sort(ctx: &egui::Context, owner: model::SteamId, sort: CollectionSort) {
+    ctx.data_mut(|d| d.insert_temp(root_collection_sort_id(owner), sort));
+}
+
+fn root_collection_order(cards: &[LibraryCollectionCard], sort: CollectionSort) -> Vec<usize> {
+    let mut order: Vec<_> = cards.iter().enumerate()
+        .map(|(index, card)| (index, card.name.to_lowercase()))
+        .collect();
+    order.sort_unstable_by(|(a_index, a_name), (b_index, b_name)| {
+        let (a, b) = (&cards[*a_index], &cards[*b_index]);
+        let primary = match sort {
+            CollectionSort::NameAscending => a_name.cmp(b_name),
+            CollectionSort::NameDescending => b_name.cmp(a_name),
+            // The card count includes all displayed members, not the sampled covers.
+            CollectionSort::CountDescending => b.count.cmp(&a.count),
+            CollectionSort::CountAscending => a.count.cmp(&b.count),
+        };
+        primary
+            .then_with(|| a_name.cmp(b_name))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.key.sort_identity().cmp(&b.key.sort_identity()))
+    });
+    order.into_iter().map(|(index, _)| index).collect()
+}
+
+fn root_collection_view<'a>(ctx: &egui::Context, model: &'a LibraryModel) -> std::borrow::Cow<'a, LibraryModel> {
+    let Some(scope) = model.root_collection_sort_scope() else {
+        return std::borrow::Cow::Borrowed(model);
+    };
+    let order = root_collection_order(&model.collections, root_collection_sort(ctx, scope.owner));
+    if order.iter().copied().eq(0..model.collections.len()) {
+        return std::borrow::Cow::Borrowed(model);
+    }
+    // Both existing card layouts consume the same ordered projection. Their
+    // registered hit boxes, preferred key, paint and open action cannot diverge.
+    let mut ordered = (*model).clone();
+    for (card, index) in ordered.collections.iter_mut().zip(order) {
+        card.clone_from(&model.collections[index]);
+    }
+    std::borrow::Cow::Owned(ordered)
+}
+
+#[derive(Clone, Copy)]
+struct RootCollectionAnchor {
+    scope: FilterScope,
+    id: Id,
+    index: usize,
+}
+
+fn reveal_reordered_root_collection(
+    scroll: &mut Scroller,
+    previous: Option<RootCollectionAnchor>,
+    current: RootCollectionAnchor,
+    rect: Rect,
+    clip: Rect,
+) -> bool {
+    let moved = previous.is_some_and(|old| {
+        old.scope == current.scope && old.id == current.id && old.index != current.index
+    });
+    if !moved || !clip.is_positive() || !rect.is_positive()
+        || (rect.top() >= clip.top() && rect.bottom() <= clip.bottom())
+    {
+        return false;
+    }
+    let old_target = scroll.target;
+    let start = scroll.pos + rect.top() - clip.top();
+    scroll.reveal(start, start + rect.height(), clip.height(), 0.0);
+    scroll.target != old_target
+}
+
+fn follow_root_collection_order(bp: &mut BigPicture, ui: &Ui, model: &LibraryModel, clip: Rect) {
+    if !ui.is_enabled() || !ui.is_visible() || ui.opacity() < 0.99 { return; }
+    let (Some(scope), Some(id), Some((rect, Place::Page))) =
+        (model.root_collection_sort_scope(), bp.focus.current, bp.focus.focused())
+    else { return; };
+    let Some(index) = model.collections.iter().position(|card| collection_card_id(&card.key) == id)
+    else { return; };
+    let anchor = RootCollectionAnchor { scope, id, index };
+    let slot = Id::unique(("bp-root-collection-focus-order", bp.in_game()));
+    let previous = ui.data_mut(|d| {
+        let previous = d.get_temp::<RootCollectionAnchor>(slot);
+        d.insert_temp(slot, anchor);
+        previous
+    });
+    if reveal_reordered_root_collection(bp.scroller("page"), previous, anchor, rect, clip) {
+        ui.ctx().request_repaint();
     }
 }
 
@@ -1812,6 +1952,12 @@ fn draw_inner(
         let order=if model.shortcut_view.alphabetical {t!("Alphabetical")} else {t!("Library order")};
         let status=if model.shortcut_view.active_count()>0 {format!("{order} · {}",model.shortcut_view.scope.label())} else {order.to_string()};
         paint_filter_header(ui.painter(),filter_header_rect,&status,model.shortcut_view.active_count()>0,s);
+    } else if let Some(scope) = model.root_collection_sort_scope() {
+        if collection_reference.is_none() {
+            let mode = root_collection_sort(ui.ctx(), scope.owner).label();
+            let status = t!("Sorted by {mode}", mode = mode).to_uppercase();
+            paint_filter_header(ui.painter(), filter_header_rect, &status, false, s);
+        }
     } else if collection_reference.is_none() && uses_steam_facets(model.active_tab)
         && (!ordinary_game_gallery(model.active_tab) || model.active_filter_count != 0 || sort != LibrarySortMode::Title) {
         let status_text = format_filter_header_status(sort, model.active_filter_count);
@@ -1873,22 +2019,27 @@ fn draw_inner(
                     s,
                 );
                 (bottom, crumb_action.or(grid_action))
-            } else if let Some(u) = collection_reference {
-                super::gap14::collections(bp, ui, view, super::gap14::collection_body_top(top, tab_bar_h, u), clip, model, u, s)
             } else {
-                draw_collections_grid(
-                    bp,
-                    ui,
-                    view,
-                    content_left,
-                    y,
-                    content_w,
-                    clip,
-                    model,
-                    input.reduced_motion,
-                    s,
-                    None,
-                )
+                let ordered = root_collection_view(ui.ctx(), model);
+                let result = if let Some(u) = collection_reference {
+                    super::gap14::collections(bp, ui, view, super::gap14::collection_body_top(top, tab_bar_h, u), clip, &ordered, u, s)
+                } else {
+                    draw_collections_grid(
+                        bp,
+                        ui,
+                        view,
+                        content_left,
+                        y,
+                        content_w,
+                        clip,
+                        &ordered,
+                        input.reduced_motion,
+                        s,
+                        None,
+                    )
+                };
+                follow_root_collection_order(bp, ui, &ordered, clip.intersect(view));
+                result
             }
         }
         LibraryTab::NonSteam => draw_non_steam_grid(
@@ -4003,7 +4154,15 @@ fn draw_empty_state(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SortMenuEntry {
     Mode(LibrarySortMode),
+    Collection(CollectionSort),
 }
+
+const COLLECTION_SORT_MENU_ENTRIES: [SortMenuEntry; 4] = [
+    SortMenuEntry::Collection(CollectionSort::NameAscending),
+    SortMenuEntry::Collection(CollectionSort::NameDescending),
+    SortMenuEntry::Collection(CollectionSort::CountDescending),
+    SortMenuEntry::Collection(CollectionSort::CountAscending),
+];
 
 const SORT_MENU_ENTRIES: [SortMenuEntry; 10] = [
     SortMenuEntry::Mode(LibrarySortMode::Title),
@@ -4019,8 +4178,13 @@ const SORT_MENU_ENTRIES: [SortMenuEntry; 10] = [
 ];
 
 impl SortMenuEntry {
+    fn enabled(self) -> bool {
+        matches!(self, Self::Collection(_)) || self.selectable().is_some()
+    }
+
     fn label(self) -> &'static str {
         match self {
+            Self::Collection(sort) => sort.label(),
             Self::Mode(LibrarySortMode::Title) => t!("Alphabetical"),
             Self::Mode(LibrarySortMode::Playtime) => t!("Play time"),
             Self::Mode(LibrarySortMode::Recent) => t!("Last played date|library-sort"),
@@ -4037,6 +4201,7 @@ impl SortMenuEntry {
     fn id(self) -> Id {
         match self {
             Self::Mode(mode) => sort_menu_id(mode),
+            Self::Collection(sort) => Id::unique(("bp-root-collection-sort-row", sort as u8)),
         }
     }
 
@@ -4473,13 +4638,13 @@ fn draw_reference_sort_picker_shell(ui: &Ui, bounds: Rect, card: Rect) -> bool {
 
 fn draw_sort_picker_row(
     ui: &Ui, focus: &mut Focus, entry: SortMenuEntry, row: SortPickerRow, viewport: Rect,
-    current: LibrarySortMode, text: SortPickerText,
-) -> Option<LibraryAction> {
+    current: SortMenuEntry, text: SortPickerText,
+) -> Option<SortMenuEntry> {
     let rect = row.rect;
-    let selectable = entry.selectable();
+    let selectable = entry.enabled();
     // Presentation-only entries may have stable IDs (for assertions), but
     // never register a hit area, focus target, click sound, or preference writer.
-    let hit = selectable.map(|_| focus.item(ui, entry.id(), rect, viewport, Place::Page));
+    let hit = selectable.then(|| focus.item(ui, entry.id(), rect, viewport, Place::Page));
     let focused = hit.as_ref().is_some_and(|h| h.focused);
     let label = entry.label();
     if let Some(resp) = hit.as_ref().and_then(|h| h.response.as_ref()) {
@@ -4500,12 +4665,12 @@ fn draw_sort_picker_row(
     let side = text.side;
     let max_text_w = text.max_label_width(row);
     let cy = text.center_y(row);
-    let right = if selectable.is_none() { Some(t!("Unavailable")) }
-        else if selectable == Some(current) && !focused { Some(icons::CHECK) }
+    let right = if !selectable { Some(t!("Unavailable")) }
+        else if entry == current && !focused { Some(icons::CHECK) }
         else { None };
     let mut available = max_text_w;
     if let Some(badge) = right {
-        let color = if selectable.is_some() { ink } else if text.high_contrast {
+        let color = if selectable { ink } else if text.high_contrast {
             SpPalette::GREYNEUTRAL_12
         } else {
             SpPalette::GREYNEUTRAL_11
@@ -4516,11 +4681,8 @@ fn draw_sort_picker_row(
     }
     let (label_pos, galley) = text.layout_label(&p, entry, label, row, available, ink);
     p.galley(label_pos, galley, ink);
-    if let Some(mode) = selectable
-        && hit.is_some_and(|h| h.activated)
-        && rect.intersect(viewport).is_positive()
-    {
-        return Some(LibraryAction::SetSort(mode));
+    if hit.is_some_and(|h| h.activated) && rect.intersect(viewport).is_positive() {
+        return Some(entry);
     }
     None
 }
@@ -4572,6 +4734,23 @@ fn draw_sort_menu(
     current: LibrarySortMode,
     steam_layout: bool,
 ) -> (Option<LibraryAction>, bool) {
+    let (picked, close) = draw_sort_picker(
+        state, ui, screen, scale, SortMenuEntry::Mode(effective_sort(current)),
+        &SORT_MENU_ENTRIES, steam_layout,
+    );
+    (picked.and_then(SortMenuEntry::selectable).map(LibraryAction::SetSort), close)
+}
+
+fn draw_sort_picker(
+    state: &mut LibraryFilterDrawerState,
+    ui: &mut Ui,
+    screen: Rect,
+    scale: f32,
+    current: SortMenuEntry,
+    entries: &[SortMenuEntry],
+    steam_layout: bool,
+) -> (Option<SortMenuEntry>, bool) {
+    let game_sort = matches!(current, SortMenuEntry::Mode(_));
     let was_painted = state.sort_cancel_painted.take();
     let mut pointer = state.sort_cancel_pointer.take();
     if !primitives::rect_is_finite(screen) {
@@ -4588,13 +4767,19 @@ fn draw_sort_menu(
 
     let high_contrast = steam_layout.then(|| w201_sort_host_contrast(ui.ctx())).flatten()
         .unwrap_or_else(|| is_high_contrast_ctx(ui.ctx()));
-    let reference = if steam_layout && !high_contrast {
+    let reference = if game_sort && steam_layout && !high_contrast {
         sort_picker_reference(bounds, screen, s, ui.ctx().pixels_per_point())
     } else {
         None
     };
-    let (card, row_h) = if let Some(r) = reference { (r.card, r.row_h) }
+    let (mut card, row_h) = if let Some(r) = reference { (r.card, r.row_h) }
         else { sort_menu_viewport(bounds, screen, s) };
+    let cancel_h = paint::row_height(44.0, s);
+    if !game_sort {
+        // The shorter list uses the ordinary shell and scrolling controls,
+        // never the ten-row game picker's reference artwork/geometry.
+        card.max.y = card.bottom().min(card.top() + row_h * entries.len() as f32 + cancel_h + 24.0 * s);
+    }
     if !card.is_positive() {
         return (None, false);
     }
@@ -4617,9 +4802,12 @@ fn draw_sort_menu(
     // Cancel is an ordinary trailing scroll row, not an overlay stealing
     // the hit area from the final supported sort. Preserve touch/controller reach.
     let list = viewport;
-    let rows_height = sort_picker_scroll_height(ui, list, row_h, text)
-        .max(row_h * SORT_MENU_ENTRIES.len() as f32);
-    let cancel_h = paint::row_height(44.0, s);
+    let content_rows = row_h * entries.len() as f32;
+    let rows_height = if game_sort {
+        sort_picker_scroll_height(ui, list, row_h, text).max(content_rows)
+    } else {
+        content_rows
+    };
     let height = rows_height + cancel_h;
     let touch = if state.w08_controls { state.w08_touch.read(ui, list) } else { W08TouchSample::default() };
     touch.apply(&mut state.scroll);
@@ -4627,13 +4815,12 @@ fn draw_sort_menu(
     // Flat titleless picker, unlike the other titled modal shells.
     ui.painter().with_clip_rect(viewport).rect_filled(viewport, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
     // Keep the stored selection unchanged on open, cancel, and navigation.
-    let current = effective_sort(current);
-    let active_id = sort_menu_id(current);
+    let active_id = current.id();
     let opening = state.focus.current.is_none();
     if opening {
         // First paint exposes the checked choice even on short screens.
         state.focus.current = Some(active_id);
-        let idx = SORT_MENU_ENTRIES.iter().position(|&entry| entry.selectable() == Some(current)).unwrap_or(0);
+        let idx = entries.iter().position(|&entry| entry == current).unwrap_or(0);
         let top = idx as f32 * row_h;
         state.scroll.reveal(top, top + row_h, list.height(), 0.0);
         state.scroll.clamp(height, list.height());
@@ -4668,7 +4855,7 @@ fn draw_sort_menu(
     });
 
     let mut action = None;
-    for (i, entry) in SORT_MENU_ENTRIES.into_iter().enumerate() {
+    for (i, &entry) in entries.iter().enumerate() {
         let row = SortPickerRow::new(list, i, row_h, state.scroll.pos, reference);
         action = action.or(draw_sort_picker_row(&body, &mut state.focus, entry, row, list, current, text));
     }
@@ -4996,7 +5183,20 @@ pub(crate) fn draw_library_overlay(
     } else if !steam_facets {
         return state.finish_filter(false);
     } else if state.is_sort_menu() {
-        draw_sort_menu(state, ui, screen, scale, model.current_sort(), true)
+        if let Some(root_scope) = model.root_collection_sort_scope() {
+            let current = SortMenuEntry::Collection(root_collection_sort(ui.ctx(), root_scope.owner));
+            let (picked, close) = draw_sort_picker(
+                state, ui, screen, scale, current, &COLLECTION_SORT_MENU_ENTRIES, true,
+            );
+            if let Some(SortMenuEntry::Collection(sort)) = picked {
+                // This preference belongs to the active account's root card
+                // shelf only; do not emit the host's game SetSort action.
+                set_root_collection_sort(ui.ctx(), root_scope.owner, sort);
+            }
+            (None, close)
+        } else {
+            draw_sort_menu(state, ui, screen, scale, model.current_sort(), true)
+        }
     } else {
         // Single centered host-owned editor; touch/cancel/focus stay on the same shared route.
         draw_filter_drawer(state, ui, screen, scale, now, 0.0, model)
@@ -9546,6 +9746,140 @@ mod tests {
     }
 
     #[test]
+    fn ui_w25_root_collection_order_uses_displayed_names_counts_and_durable_keys() {
+        let mut index = CollectionIndex::default();
+        let alpha = CollectionKey::LocalGroup { owner: 7, id: 7 };
+        let zulu = CollectionKey::AccountStatic { owner: 7, id: "z".into() };
+        let steam_tie = CollectionKey::AccountStatic { owner: 7, id: "same".into() };
+        let snapshot_tie = CollectionKey::LocalStaticSnapshot { owner: 7, id: "same".into() };
+        index.insert(zulu.clone(), "Zulu".into(), (1..=5).collect(), true);
+        index.insert(snapshot_tie.clone(), "Same".into(), Default::default(), false);
+        index.insert(alpha.clone(), "alpha".into(), (1..=9).collect(), true);
+        index.insert(steam_tie.clone(), "Same".into(), Default::default(), false);
+        assert_eq!(index.cards[0].collage_apps.len(), 4);
+        assert_eq!(index.cards[2].collage_apps.len(), 4);
+
+        for (sort, expected) in [
+            (CollectionSort::NameAscending, [&alpha, &steam_tie, &snapshot_tie, &zulu]),
+            (CollectionSort::NameDescending, [&zulu, &steam_tie, &snapshot_tie, &alpha]),
+            (CollectionSort::CountDescending, [&alpha, &zulu, &steam_tie, &snapshot_tie]),
+            (CollectionSort::CountAscending, [&steam_tie, &snapshot_tie, &zulu, &alpha]),
+        ] {
+            let keys = |cards: &[LibraryCollectionCard]| {
+                root_collection_order(cards, sort).into_iter().map(|i| cards[i].key.clone()).collect::<Vec<_>>()
+            };
+            let expected = expected.map(|key| (*key).clone());
+            assert_eq!(keys(&index.cards), expected);
+            let mut reversed = index.cards.clone();
+            reversed.reverse();
+            assert_eq!(keys(&reversed), expected);
+            assert!(root_collection_order(&[], sort).is_empty());
+        }
+    }
+
+    #[test]
+    fn ui_w25_root_collection_menu_is_account_scoped_and_never_writes_game_sort() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+        let mut root = sample_model(LibraryTab::Collections);
+        root.sort_mode = LibrarySortMode::Recent;
+        let mut menu = LibraryFilterDrawerState::sort_menu(0.0);
+        let desired = SortMenuEntry::Collection(CollectionSort::CountDescending);
+        let paint = |menu: &mut LibraryFilterDrawerState, model: &LibraryModel| {
+            let mut result = (None, false);
+            let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                result = draw_library_overlay(menu, ui, screen, 1.0, 0.5, model, false);
+            });
+            rendered.textures_delta.clear();
+            result
+        };
+
+        assert_eq!(paint(&mut menu, &root), (None, false));
+        assert_eq!(menu.focus.current, Some(SortMenuEntry::Collection(CollectionSort::NameAscending).id()));
+        assert!(COLLECTION_SORT_MENU_ENTRIES.iter().all(|entry| menu.focus.exists(entry.id())));
+        assert!(SORT_MENU_ENTRIES.iter().all(|entry| !menu.focus.exists(entry.id())));
+        menu.focus.current = Some(desired.id());
+        assert!(!menu.handle_press(Press::A, 0.2));
+        assert_eq!(paint(&mut menu, &root), (None, true));
+        assert_eq!(root_collection_sort(&ctx, 7), CollectionSort::CountDescending);
+        assert_eq!(root_collection_sort(&ctx, 71), CollectionSort::NameAscending);
+        assert_eq!(root.current_sort(), LibrarySortMode::Recent);
+
+        let mut reopen = LibraryFilterDrawerState::sort_menu(1.0);
+        assert_eq!(paint(&mut reopen, &root), (None, false));
+        assert_eq!(reopen.focus.current, Some(desired.id()));
+        assert!(reopen.handle_press(Press::B, 1.2));
+        assert_eq!(root_collection_sort(&ctx, 7), CollectionSort::CountDescending);
+
+        root.drilled_collection = Some((root.collections[0].key.clone(), root.collections[0].name.clone()));
+        let mut child = LibraryFilterDrawerState::sort_menu(2.0);
+        assert_eq!(paint(&mut child, &root), (None, false));
+        assert_eq!(child.focus.current, Some(sort_menu_id(LibrarySortMode::Recent)));
+        assert!(!child.focus.exists(desired.id()));
+        assert!(!child.handle_press(Press::A, 2.2));
+        assert_eq!(paint(&mut child, &root), (Some(LibraryAction::ScopedFilter {
+            scope: root.filter_scope.unwrap(), change: Box::new(LibraryAction::SetSort(LibrarySortMode::Recent)),
+        }), true));
+        assert_eq!(root_collection_sort(&ctx, 7), CollectionSort::CountDescending);
+    }
+
+    #[test]
+    fn ui_w25_root_collection_key_moves_across_pages_and_remains_visible_after_filter_reorder() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1280.0, 660.0));
+        let theme = Theme::default();
+        let mut model = sample_model(LibraryTab::Collections);
+        model.games.clear();
+        model.can_manage_local_collections = false;
+        model.collections = (0..36).map(|n| LibraryCollectionCard {
+            key: CollectionKey::LocalGroup { owner: 7, id: n },
+            name: format!("Collection {n:02}"), count: n as usize, read_only_steam: false,
+            collage_apps: Vec::new(),
+        }).collect();
+        model.counts.collections = model.collections.len();
+        let key = model.collections[0].key.clone();
+        let id = collection_card_id(&key);
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(id);
+
+        let paint = |bp: &mut BigPicture, model: &LibraryModel| {
+            let pos = bp.scroller("page").pos;
+            let mut rect = Rect::NOTHING;
+            let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                let mut input = base_draw_input(view, &theme);
+                input.top = view.top() - pos;
+                assert!(draw_inner(bp, ui, input, model).1.is_none());
+                assert_eq!(bp.focus.current, Some(id));
+                rect = bp.focus.focused().expect("all keyed cards register even offscreen").0;
+            });
+            rendered.textures_delta.clear();
+            rect
+        };
+        let first = paint(&mut bp, &model);
+        assert!(view.contains_rect(first));
+        set_root_collection_sort(&ctx, 7, CollectionSort::NameDescending);
+        assert!(!view.intersects(paint(&mut bp, &model)), "same keyed card now beyond the initial page");
+        let reveal = bp.scroller("page").target;
+        assert!(reveal > view.height());
+        bp.scroller("page").pos = reveal;
+        let revealed = paint(&mut bp, &model);
+        assert!(view.expand(0.25).contains_rect(revealed));
+
+        // Filter projection keeps the same key but removes the higher cards.
+        model.collections.retain(|card| card.key == key || card.count == 1);
+        model.counts.collections = model.collections.len();
+        model.active_filter_count = 1;
+        paint(&mut bp, &model);
+        let filtered_reveal = bp.scroller("page").target;
+        assert!(filtered_reveal < reveal);
+        bp.scroller("page").pos = filtered_reveal;
+        assert!(view.expand(0.25).contains_rect(paint(&mut bp, &model)));
+        assert_eq!(bp.focus.current, Some(id));
+    }
+
+    #[test]
     fn responsive_collection_focus_and_extent_do_not_drift() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(1920.0, 1003.0));
@@ -9554,7 +9888,8 @@ mod tests {
         model.can_manage_local_collections = false;
         model.collections = (0..44).map(|n| LibraryCollectionCard {
             key: CollectionKey::AccountStatic { owner: 7, id: format!("w201-{n}") },
-            name: format!("Collection {n}"), count: n, read_only_steam: true,
+            // Keep this geometry fixture in lexical as well as numeric order.
+            name: format!("Collection {n:02}"), count: n, read_only_steam: true,
             collage_apps: Vec::new(),
         }).collect();
         model.counts.collections = model.collections.len();

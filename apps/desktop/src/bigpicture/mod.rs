@@ -615,7 +615,15 @@ impl Drop for DockWatch {
 }
 
 #[derive(Default)]
+struct EditorFooterIme {
+    visit: u64,
+    composing: bool,
+    event_frame: Option<u64>,
+}
+
+#[derive(Default)]
 pub struct BigPicture {
+    editor_footer_ime: EditorFooterIme,
     surface: PictureSurface,
     playback: Playback,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5194,6 +5202,88 @@ impl BigPicture {
         }
     }
 
+    /// The Steam Search/Chat keyboard legend and dispatch use the same page actions.
+    /// Keep these out of the global keyboard map, where X/Y must remain text.
+    fn editor_footer_bindings(page: &Page) -> &'static [(egui::Key, &'static str, Press)] {
+        use egui::Key;
+        match page {
+            Page::Search => &[(Key::F3, "F3", Press::X)],
+            Page::Chat(_) => &[(Key::F3, "F3", Press::X), (Key::F4, "F4", Press::Y)],
+            _ => &[],
+        }
+    }
+
+    fn observe_editor_footer_ime(&mut self, ctx: &egui::Context) -> bool {
+        let state = &mut self.editor_footer_ime;
+        if state.visit != self.page_focus_epoch {
+            *state = EditorFooterIme { visit: self.page_focus_epoch, ..Default::default() };
+        }
+        let frame = ctx.cumulative_frame_nr();
+        ctx.input(|input| {
+            if !input.raw.focused {
+                state.composing = false;
+            }
+            for event in &input.events {
+                match event {
+                    egui::Event::WindowFocused(false) => state.composing = false,
+                    egui::Event::Ime(ime) => {
+                        state.event_frame = Some(frame);
+                        match ime {
+                            egui::ImeEvent::Preedit { text, .. } => state.composing = !text.is_empty(),
+                            egui::ImeEvent::DeleteSurrounding { .. } => {}
+                            _ => state.composing = false,
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        // Preserve outstanding platform preedit between frames, and don't let
+        // a function key double as a launcher action on the commit/cancel frame.
+        state.composing || state.event_frame == Some(frame) || self.osk.composing()
+    }
+
+    fn take_editor_footer_presses(
+        &self,
+        ctx: &egui::Context,
+        page: &Page,
+        visit: u64,
+        ime_fenced: bool,
+    ) -> (bool, bool) {
+        let bindings = Self::editor_footer_bindings(page);
+        if bindings.is_empty() || ime_fenced || self.osk.composing()
+            || !self.is_steam_skin() || self.in_game() || !self.active
+            || !self.page_focus_frame_current(page, visit) || self.chat_input_blocked
+            || !handoff::focused(ctx) || ctx.egui_wants_keyboard_input()
+            || self.focus_arbitrator.active_layer() != focus_arbitrator::ForegroundLayer::LauncherBase
+            || self.menu.is_some() || self.quick_access.is_some() || self.game_gear_menu.is_some()
+            || self.library_filter_drawer.is_some() || settings::settings_dropdown_visible(self)
+            || self.cloud_conflict.is_open() || self.activate_product.is_open() || self.pin_modal_open()
+            || self.launch_dialog || self.shortcut_picker.is_some()
+            || steam_ui::chrome::footer_cover_owns_input(self, ctx)
+            || steam_ui::game_menus::private_beta_input_fenced(ctx)
+        {
+            return (false, false);
+        }
+        if let Page::Chat(target) = page
+            && ctx.data(|d| d.get_temp::<Option<String>>(Id::unique(("bp-chat-pending-url", *target))))
+                .flatten().is_some()
+        {
+            return (false, false);
+        }
+        let (mut x, mut y) = (false, false);
+        for &(key, _, press) in bindings {
+            if input::take_footer_key(ctx, key) {
+                match press {
+                    Press::X => x = true,
+                    Press::Y => y = true,
+                    _ => {}
+                }
+            }
+        }
+        (x, y)
+    }
+
     pub(crate) fn ensure_fullscreen(&mut self, ctx: &egui::Context, now: f64) {
         if self.in_game() {
             return;
@@ -5465,6 +5555,9 @@ impl BigPicture {
                 .map(|_| (app.state.steam_id, app.state.launch_epoch))
         } else { None };
         let chat = matches!(page, Page::Chat(_));
+        let editor_footer_ime_fenced = self.is_steam_skin()
+            && !Self::editor_footer_bindings(&page).is_empty()
+            && self.observe_editor_footer_ime(&ctx);
         let was_composing = chat && self.osk.composing();
         // The compositor need not repeat a preedit on the next frame. Never store IME text.
         let ime_changed = chat && ctx.input(|i| {
@@ -6415,6 +6508,22 @@ impl BigPicture {
         }
         let visible_h = page_view.height();
         let pad = side_pad(screen, s, self.deck_mode(), layout_zoom(ui.ctx()));
+        // Only project these edges into the existing page action frame, never
+        // into global shortcuts, a cover, or a new visit entered by this batch.
+        if typing && !private_beta_owned && !overlay_blocks_bg && !top_block_body
+            && content.is_enabled() && !had_user_input && !app.exiting
+            && (!chat || app.demo || self.drafts.accepts_editor_input(&app.state))
+        {
+            let (keyboard_x, keyboard_y) =
+                self.take_editor_footer_presses(&ctx, &page, input_page_epoch, editor_footer_ime_fenced);
+            if let Some(action) = keyboard_x.then_some(Press::X).or(keyboard_y.then_some(Press::Y)) {
+                self.gap6_keyboard_edge();
+                self.flash = Some((action, now));
+                nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+            }
+            x |= keyboard_x;
+            y |= keyboard_y;
+        }
         let mut f = Frame { app, actions, t: t.clone(), s, view: page_view, pad, now, x, y, lt, rt, lb, rb, start, stick_scroll };
 
         self.background(ui, &f);
@@ -8970,6 +9079,133 @@ mod guide_tests {
 
         assert!(!bp.handle_pad_press(&ctx, Press::Guide, true, true));
         assert_eq!(bp.queued, [Press::Guide]);
+    }
+}
+
+#[cfg(test)]
+mod w25_editor_footer_tests {
+    use super::*;
+    use egui::{Event, ImeEvent, Key, Modifiers};
+
+    fn key(key: Key, pressed: bool, repeat: bool, modifiers: Modifiers) -> Event {
+        Event::Key { key, physical_key: Some(key), pressed, repeat, modifiers }
+    }
+
+    fn launcher() -> BigPicture {
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp
+    }
+
+    #[test]
+    fn w25_search_chat_function_edges_project_once_without_rebinding_library() {
+        let mut bp = launcher();
+        let ctx = egui::Context::default();
+        for (i, (page, expected)) in [
+            (Page::Search, (true, false)),
+            (Page::Chat(ChatTarget::Friend(42)), (true, true)),
+        ].into_iter().enumerate() {
+            bp.open(page.clone(), 1.0 + i as f64);
+            bp.close_osk();
+            bp.sync_modal_focus_arbitration();
+            let visit = bp.page_focus_epoch;
+            let mut first_pass = true;
+            ctx.run_ui(Default::default(), |ui| {
+                if !std::mem::take(&mut first_pass) { return; }
+                let ctx = ui.ctx();
+                ctx.input_mut(|input| input.events.extend([
+                    key(Key::F3, true, false, Modifiers::NONE),
+                    key(Key::F4, true, false, Modifiers::NONE),
+                ]));
+                assert_eq!(bp.take_editor_footer_presses(ctx, &page, visit, false), expected);
+                assert_eq!(bp.take_editor_footer_presses(ctx, &page, visit, false), (false, false));
+
+                ctx.input_mut(|input| input.events.extend([
+                    key(Key::F3, true, true, Modifiers::NONE),
+                    key(Key::F4, true, true, Modifiers::NONE),
+                    key(Key::F4, false, false, Modifiers::NONE),
+                    key(Key::F3, true, false, Modifiers::CTRL),
+                ]));
+                assert_eq!(bp.take_editor_footer_presses(ctx, &page, visit, false), (false, false));
+            }).textures_delta.clear();
+        }
+        let library = Page::Tab(Tab::Library);
+        assert!(BigPicture::editor_footer_bindings(&library).is_empty());
+        assert_eq!(BigPicture::footer_bindings(&library), &[(Key::F3, Press::X), (Key::F4, Press::Start)]);
+        let typing = input::key_map(true);
+        assert!(!typing.iter().any(|&(k, _)| matches!(k, Key::X | Key::Y | Key::Backspace)));
+    }
+
+    #[test]
+    fn w25_editor_footer_preserves_backspace_letters_and_composition() {
+        let mut bp = launcher();
+        bp.open(Page::Search, 1.0);
+        bp.close_osk();
+        let ctx = egui::Context::default();
+        ctx.input_mut(|input| input.events.extend([
+            key(Key::X, true, false, Modifiers::NONE), Event::Text("x".into()),
+            key(Key::Y, true, false, Modifiers::NONE), Event::Text("y".into()),
+            key(Key::Backspace, true, false, Modifiers::NONE),
+        ]));
+        let mut text = String::from("原");
+        bp.osk.sync_target(screens::search_input_id(), &text);
+        assert!(osk::edit_physical_segment(&mut bp.osk, &mut text, &ctx, false, false, true, false).0);
+        assert_eq!(text, "原x"); // Backspace deletes one character, not the query.
+
+        let page = Page::Search;
+        let visit = bp.page_focus_epoch;
+        for (ime, fenced) in [
+            (Some(ImeEvent::Preedit { text: "ni".into(), active_range_chars: None }), true),
+            (None, true), // The compositor need not resend live preedit.
+            (Some(ImeEvent::Commit("你".into())), true),
+            (None, false),
+        ] {
+            let mut events: Vec<_> = ime.into_iter().map(Event::Ime).collect();
+            events.push(key(Key::F3, true, false, Modifiers::NONE));
+            let mut first_pass = true;
+            ctx.run_ui(Default::default(), |ui| {
+                if !std::mem::take(&mut first_pass) { return; }
+                let ctx = ui.ctx();
+                ctx.input_mut(|input| input.events.append(&mut events));
+                let actual_fence = bp.observe_editor_footer_ime(ctx);
+                assert_eq!(actual_fence, fenced);
+                assert_eq!(bp.take_editor_footer_presses(ctx, &page, visit, actual_fence), (!fenced, false));
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w25_editor_footer_rejects_osk_stale_visit_inactive_window_and_modal() {
+        let mut bp = launcher();
+        let target = ChatTarget::Friend(42);
+        let page = Page::Chat(target);
+        bp.open(page.clone(), 1.0);
+        let visit = bp.page_focus_epoch;
+        let ctx = egui::Context::default();
+        let mut first_pass = true;
+        ctx.run_ui(Default::default(), |ui| {
+            if !std::mem::take(&mut first_pass) { return; }
+            let ctx = ui.ctx();
+            ctx.input_mut(|i| i.events.push(key(Key::F4, true, false, Modifiers::NONE)));
+            bp.toggle_osk();
+            assert_eq!(bp.take_editor_footer_presses(ctx, &page, visit, false), (false, false));
+            bp.close_osk();
+            bp.sync_modal_focus_arbitration();
+            assert_eq!(bp.take_editor_footer_presses(ctx, &page, visit.wrapping_add(1), false), (false, false));
+
+            ctx.input_mut(|i| i.events.push(Event::WindowFocused(false)));
+            assert_eq!(bp.take_editor_footer_presses(ctx, &page, visit, false), (false, false));
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::WindowFocused(false))));
+
+            let pending = Id::unique(("bp-chat-pending-url", target));
+            ctx.data_mut(|d| d.insert_temp(pending, Some(String::new())));
+            assert_eq!(bp.take_editor_footer_presses(ctx, &page, visit, false), (false, false));
+            ctx.data_mut(|d| d.insert_temp(pending, None::<String>));
+            bp.open_activate_product(88, ctx.cumulative_frame_nr());
+            assert_eq!(bp.take_editor_footer_presses(ctx, &page, visit, false), (false, false));
+            // The rejected presses have not been consumed from the actual owners.
+            assert!(ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { key: Key::F4, .. }))));
+        }).textures_delta.clear();
     }
 }
 

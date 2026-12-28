@@ -1,12 +1,13 @@
 {
     use crate::bigpicture::settings::property_input::{self, PropertyInputPolicy};
 
-    let policy_access = has_manage_snapshot && dropdown_owner.is_some() && id != 0 && !f.app.demo;
+    let policy_access = has_manage_snapshot && id != 0 && !f.app.demo
+        && property_preference_epoch(properties_owner, f.app.state.steam_id, f.app.state.launch_epoch).is_some();
     let settings = policy_access.then(client::controller_settings);
     let override_mode = settings.as_ref().and_then(|config| {
         let mode = client::app_controller(id);
         let configured = config.app_overrides.get(&id).copied().unwrap_or(0);
-        (mode == configured).then_some(mode)
+        verified_steam_input_mode(configured, mode)
     });
     let policy = PropertyInputPolicy::from_raw(override_mode);
     let origin = Id::unique(("bp-manage-controller", id));
@@ -64,22 +65,34 @@
     let h = if odin_body { card_detail_h } else { row_h };
     let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
     y += h + if odin_body { card_gap } else { 0.0 };
-    let steam_input_act = if !policy_access || policy == PropertyInputPolicy::Unknown || !language_write_ready {
-        let reason = if !policy_access || policy == PropertyInputPolicy::Unknown {
-            t!("Not verified")
-        } else {
-            t!("Busy")
-        };
-        paint_locked_property(ui, &mut bp.focus, steam_input_id,
-            r, clip, &override_title, reason, odin_body, s);
-        false
-    } else if odin_body {
-        paint_properties_card_dropdown(ui, &mut bp.focus, steam_input_id, r, clip,
-            &override_title, Some(restart), ctrl_label, s)
+    let reason = if !policy_access || policy == PropertyInputPolicy::Unknown {
+        Some(t!("Not verified"))
+    } else if !language_write_ready {
+        Some(t!("Busy"))
+    } else if preference_key.is_none() {
+        Some(t!("Unavailable"))
     } else {
-        primitives::sp_row_action(ui, &mut bp.focus, steam_input_id, r, clip,
-            &override_title, Some(restart), Some(ctrl_label), false, s).activated
+        None
     };
+    let input_scope = preference_key.filter(|_| reason.is_none() && !focus_rebased
+        && !retired_dropdown && !controller_handoff && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y)
+        .map(|key| key.with(override_mode));
+    let steam_input_act = guarded_complete_property_row(ui, &mut bp.focus, steam_input_id,
+        r, clip, input_scope, |ui, focus| {
+        if let Some(reason) = reason {
+            paint_readonly_property_preference(ui, focus, steam_input_id, r, clip, false, |ui, focus| {
+                paint_properties_card_dropdown(ui, focus, steam_input_id, r, clip,
+                    &override_title, Some(reason), ctrl_label, s);
+            });
+            false
+        } else if odin_body {
+            paint_properties_card_dropdown(ui, focus, steam_input_id, r, clip,
+                &override_title, Some(restart), ctrl_label, s)
+        } else {
+            primitives::sp_row_action(ui, focus, steam_input_id, r, clip,
+                &override_title, Some(restart), Some(ctrl_label), false, s).activated
+        }
+    });
     if steam_input_act {
         active_dropdown = Some(PropertiesDropdownKind::SteamInput);
         ui.ctx().request_repaint();
