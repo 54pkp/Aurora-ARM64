@@ -632,20 +632,28 @@ mod tests {
         use client::{Event, State};
         use egui::{Id, Rect, pos2, vec2};
 
-        // Model a visible control on two frames: acquire focus, then press A.
+        // Real navigation retires old geometry. First register and choose
+        // the opener, then reveal it on a distinct neutral frame before a
+        // fresh A may activate. Never bypass Focus's restored-page fence.
         let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         let activate = |bp: &mut BigPicture, key: Id| {
             let rect = Rect::from_min_size(pos2(12.0, 12.0), vec2(120.0, 48.0));
-            for press in [false, true] {
+            let mut activated = 0;
+            for press in [false, false, true] {
                 let _ = ctx.run_ui(Default::default(), |ui| {
                     bp.focus.begin(ui, None, press);
                     let other = rect.translate(vec2(0.0, 64.0));
                     assert!(!bp.focus.item(ui, key.with("other"), other, ui.clip_rect(), Place::Page).activated);
                     let hit = bp.focus.item(ui, key, rect, ui.clip_rect(), Place::Page);
                     assert_eq!(hit.activated, press);
+                    activated += usize::from(hit.activated);
                     bp.focus.end(&[key], key);
+                    assert!(bp.focus.exists(key));
+                    assert_eq!(bp.focus.current, Some(key));
                 });
             }
+            assert_eq!(activated, 1, "one fresh press after actual opener reveal");
         };
         let mut bp = BigPicture { active: true, ..Default::default() };
         let mut state = State::default();
