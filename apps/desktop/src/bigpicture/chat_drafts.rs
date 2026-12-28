@@ -1144,7 +1144,7 @@ mod tests {
             let original = "长草稿：你好🎮\n第二行 ".repeat(48);
             let mut d = Drafts { owner: 1, target: Some(target), text: original.clone(),
                 ..Default::default() };
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
                 d.rendered(target);
                 d.request(target);
                 assert!(d.pending.is_some());
@@ -1154,18 +1154,18 @@ mod tests {
                 assert!(!d.emoticon_search.editing);
                 d.request(target);
                 assert!(d.take_send(1, target, true, false).is_none());
-            });
-            let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+            }).textures_delta.clear();
+            ctx.run_ui(egui::RawInput::default(), |_| {
                 d.rendered(target);
                 d.request(target);
                 assert!(d.take_send(1, target, true, false).is_none());
                 assert_eq!(d.text, original);
-            });
-            let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+            }).textures_delta.clear();
+            ctx.run_ui(egui::RawInput::default(), |_| {
                 d.rendered(target);
                 d.request(target);
                 assert!(d.take_send(1, target, true, false).is_some());
-            });
+            }).textures_delta.clear();
         }
     }
 
@@ -1184,17 +1184,17 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(rx);
         let closed = client::Client::from_sender(tx);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             d.observe_reader(ui.ctx(), &model, 1, 1, target, true);
-        });
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |_| {
             assert!(d.restore_unconfirmed(1, target, 9));
             d.rendered(target);
             d.request(target);
             assert!(d.take_send(1, target, true, false).is_none());
             assert_eq!(d.text, original);
-        });
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |_| {
             d.rendered(target);
             d.request(target);
             assert!(!d.queue_send(1, target, true, false, &closed));
@@ -1203,12 +1203,12 @@ mod tests {
             d.rendered(target);
             d.request(target);
             assert!(d.pending.is_none());
-        });
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |_| {
             d.rendered(target);
             d.request(target);
             assert!(d.take_send(1, target, true, false).is_some());
-        });
+        }).textures_delta.clear();
     }
 
     #[test]

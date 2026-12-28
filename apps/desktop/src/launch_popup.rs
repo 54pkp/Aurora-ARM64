@@ -2726,6 +2726,65 @@ fn preparation_detail(state: &client::State, app: AppId) -> Option<String> {
     state.cloud_syncing.contains(&app).then(|| t!("Syncing Steam Cloud…").to_owned())
 }
 
+// Steam Game Mode's otherwise spinner-only surface may show preparation
+// feedback only from the actor's current, applied turn. Legacy AppID tables
+// cannot distinguish a retired same-game Play from the next turn.
+fn scoped_launch_preparation_detail(
+    state: &client::State, progress: &LaunchProgress, popup: &LaunchPopup,
+    installations: &[model::InstalledGame],
+) -> Option<String> {
+    use client::{LaunchPhase, LaunchOutcome};
+    if !matches!(popup.stage, Stage::Launching) || state.playing.is_some() {
+        return None;
+    }
+    let scope = state.pending_launch_cancel_scope(popup.app_id)?;
+    if !progress.scoped_popup.is_some_and(|bound|
+        bound.matches(scope.owner, scope.login_epoch, scope.app_id, scope.turn, popup.instance)) {
+        return None;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if popup.copy_pending.is_some() || popup.copy_origin.as_ref().is_some_and(|(ticket, admitted)|
+        !copy_owner_valid(state, ticket) || !admitted.is_some_and(|s| s.same_turn(&scope))
+            || !state.launch_copy_receipt.as_ref().is_some_and(|receipt|
+                receipt.ticket.same_attempt(ticket) && matches!(receipt.status,
+                    client::LaunchCopyStatus::Accepted(s) if s.same_turn(&scope)))) {
+        return None;
+    }
+    // start_cloud_read emits Cloud/Advanced for the held launch before
+    // CloudSyncing. Unlike the AppID-only flag alone, that pair is a real
+    // current-turn observation. Do not label a manual cloud read or a held
+    // terminal review as continuing launch.
+    if scope.phase == LaunchPhase::Cloud
+        && state.online()
+        && state.matches_applied_launch_outcome(&scope, &LaunchOutcome::Advanced)
+        && state.cloud_syncing.contains(&scope.app_id) {
+        return Some(t!("Syncing Steam Cloud…").to_owned());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        if scope.phase != LaunchPhase::Prepare { return None; }
+        let (copy, _) = popup.copy_origin.as_ref()?;
+        // Existing in-memory selected rows only. The exact accepted copy
+        // and actor receipt carry path/turn identity; never probe the disk
+        // or pick a default installation to claim runtime preparation.
+        let mut rows = installations.iter().filter(|row| copy.matches_row(row));
+        let row = rows.next()?;
+        if rows.next().is_some() { return None; }
+        install_preparation_detail(state.launch_preparation_for(scope.app_id, &row.install_dir)?.stage)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = installations; None }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn install_preparation_detail(stage: client::LaunchPreparationStage) -> Option<String> {
+    // Terminal/partial install receipts are not success or a continuing
+    // worker. The existing launch outcome/failure card remains authoritative.
+    matches!(stage, client::LaunchPreparationStage::InstallPreparing)
+        .then(|| t!("Running install script…").to_owned())
+}
+
 // Project the shared submission only into the exact bound popup, never a
 // same-AppID replacement. It is a request status, not actor confirmation.
 fn sync_cancel_presentation(app: &mut SteamApp, now: f64) {
@@ -2748,7 +2807,11 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     if let Some(p) = app.launch_popup.as_mut() {
         p.cancel_request.expire(ctx.input(|i| i.time));
         p.shader_detail = popup_shader_detail(&app.state, &app.launch_progress, p);
-        p.preparation_detail = preparation_detail(&app.state, p.app_id);
+        p.preparation_detail = if crate::bigpicture::is_steam_skin_ctx(ctx) {
+            scoped_launch_preparation_detail(&app.state, &app.launch_progress, p, &app.local.installations)
+        } else {
+            preparation_detail(&app.state, p.app_id)
+        };
     }
     let Some(p) = &app.launch_popup else { return };
     if matches!(p.stage, Stage::Failed { .. }) {
@@ -3408,6 +3471,24 @@ fn paint_steamos_launch_spinner(
     motion == LaunchSpinner::Animated && now.is_finite()
 }
 
+// A localized status may wrap. Preserve the usual centered spinner if the
+// copy fits below it; otherwise reserve the status above the fixed footer
+// and center the spinner in the remaining stage, never behind the text.
+fn steam_progress_feedback_layout(stage: egui::Rect, size: egui::Vec2, css_s: f32)
+    -> (egui::Rect, egui::Pos2) {
+    let gap = (8.0 * css_s).min(stage.height().max(0.0) * 0.08);
+    let last_top = (stage.bottom() - gap - size.y).max(stage.top());
+    let preferred = (stage.center().y + 85.0 * css_s - size.y * 0.5)
+        .max(steam_launch_spinner_box(stage, css_s).map_or(stage.top(), |spinner| spinner.bottom() + gap))
+        .min(last_top).max(stage.top());
+    let spinner_stage = if steam_launch_spinner_box(stage, css_s)
+        .is_some_and(|spinner| spinner.bottom() + gap > preferred) {
+        egui::Rect::from_min_max(stage.min,
+            pos2(stage.right(), (preferred - gap).max(stage.top())))
+    } else { stage };
+    (spinner_stage, pos2(stage.center().x - size.x * 0.5, preferred))
+}
+
 /// Official `SteamGameMode` `MainPanelAppRunning` (`sp.js` `mod 23644` + `mod 76387`):
 /// Opaque full-screen `#000` launch stage covering the exact viewport (hiding top bar),
 /// centered smooth SteamOS spinner ring while `Stage::Launching` (zero Aurora triangle-`A`),
@@ -3490,16 +3571,20 @@ fn paint_steam_launch_stage(
                 let spinner = launch_spinner_policy(
                     preparing, presentation.reduced_motion, visible, focused, eco,
                 );
-                animate_visible_spinner = paint_steamos_launch_spinner(&p, stage_rect, css_s, now, spinner);
-                let shader = if preparing { popup.shader_detail.as_deref() } else { None };
-                if let Some(text) = popup.cancel_request.feedback(popup.cancel_unavailable).or(shader) {
-                    // Show only evidence owned by this card. The ordinary
-                    // spinner-only stage and cancellation precedence stay unchanged.
+                let stage_painter = p.with_clip_rect(stage_rect);
+                let evidence = if preparing {
+                    popup.shader_detail.as_deref().or(popup.preparation_detail.as_deref())
+                } else { None };
+                if let Some(text) = popup.cancel_request.feedback(popup.cancel_unavailable).or(evidence) {
+                    // Show only evidence owned by this card. Cancel feedback
+                    // still wins; ordinary unproven stages remain spinner-only.
                     let width = (stage_rect.width() - 32.0 * css_s).max(1.0);
                     let galley = p.layout(text.to_owned(), w::font(18.0 * css_s), SpPalette::GREYNEUTRAL_12, width);
-                    let center = pos2(stage_rect.center().x,
-                        (stage_rect.center().y + 85.0 * css_s).min(stage_rect.bottom() - galley.size().y * 0.5));
-                    p.galley(center - galley.size() * 0.5, galley, SpPalette::GREYNEUTRAL_12);
+                    let (spinner_stage, text_pos) = steam_progress_feedback_layout(stage_rect, galley.size(), css_s);
+                    animate_visible_spinner = paint_steamos_launch_spinner(&stage_painter, spinner_stage, css_s, now, spinner);
+                    stage_painter.galley(text_pos, galley, SpPalette::GREYNEUTRAL_12);
+                } else {
+                    animate_visible_spinner = paint_steamos_launch_spinner(&stage_painter, stage_rect, css_s, now, spinner);
                 }
                 // Official Um (mod 23644) invokes Hu.j (mod 76387) with
                 // showFooter/doneLoading ONLY: LoadingStatus renders the
@@ -3890,6 +3975,73 @@ mod tests {
         assert_eq!(preparation_detail(&state, 43), None); // legacy input cannot feed a native card
         assert!(preparation_detail(&state, 44).is_some());
         assert_eq!(preparation_detail(&state, 45), None);
+    }
+
+    #[test]
+    fn w47_scoped_cloud_progress_never_borrows_an_old_same_app_flag_or_turn() {
+        use client::{Event, LaunchOutcome as O, LaunchPhase as P, LaunchScope as S};
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.launch_epoch = 3;
+        state.account = "fixture".into();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        let popup = LaunchPopup::new(42, "Synthetic".into(), 1.0);
+        let mut progress = LaunchProgress::default();
+        let prepare = S { owner: 7, login_epoch: 3, app_id: 42, turn: 1, phase: P::Prepare };
+        let cloud = S { phase: P::Cloud, ..prepare };
+        let binding = ScopedPopup { owner: 7, epoch: 3, app: 42, turn: 1, instance: popup.instance };
+        progress.scoped_popup = Some(binding);
+        state.apply(&Event::LaunchScoped { scope: prepare, outcome: O::Begun });
+        state.cloud_syncing.insert(42); // same-AppID alone isn't a launch witness
+        assert!(scoped_launch_preparation_detail(&state, &progress, &popup, &[]).is_none());
+        state.apply(&Event::LaunchScoped { scope: cloud, outcome: O::Advanced });
+        assert_eq!(scoped_launch_preparation_detail(&state, &progress, &popup, &[]).as_deref(),
+            Some(t!("Syncing Steam Cloud…")));
+        let replacement = LaunchPopup::new(42, "Replacement".into(), 2.0);
+        assert!(scoped_launch_preparation_detail(&state, &progress, &replacement, &[]).is_none());
+        state.cloud_syncing.clear();
+        assert!(scoped_launch_preparation_detail(&state, &progress, &popup, &[]).is_none());
+        state.cloud_syncing.insert(42);
+        let newer = S { turn: 2, ..prepare };
+        state.apply(&Event::LaunchScoped { scope: newer, outcome: O::Begun });
+        state.apply(&Event::LaunchScoped { scope: S { phase: P::Cloud, ..newer }, outcome: O::Advanced });
+        assert!(scoped_launch_preparation_detail(&state, &progress, &popup, &[]).is_none());
+        progress.scoped_popup = Some(ScopedPopup { turn: 2, instance: replacement.instance, ..binding });
+        assert_eq!(scoped_launch_preparation_detail(&state, &progress, &replacement, &[]).as_deref(),
+            Some(t!("Syncing Steam Cloud…")));
+        state.apply(&Event::LaunchScoped { scope: S { phase: P::Cloud, ..newer }, outcome: O::HeldCloudReview });
+        assert!(scoped_launch_preparation_detail(&state, &progress, &replacement, &[]).is_none());
+        progress.scoped_popup = Some(ScopedPopup { owner: 8, ..binding });
+        assert!(scoped_launch_preparation_detail(&state, &progress, &popup, &[]).is_none());
+    }
+
+    #[test]
+    fn w47_install_preparation_is_only_live_worker_not_completion_or_failure() {
+        use client::LaunchPreparationStage::*;
+        assert_eq!(install_preparation_detail(InstallPreparing).as_deref(),
+            Some(t!("Running install script…")));
+        for stage in [InstallFailed, InstallCompleted, InstallPartial { completed: 1 },
+            InstallExecutedUnconfirmed { completed: 1 }, ShaderCompiled] {
+            assert!(install_preparation_detail(stage).is_none());
+        }
+    }
+
+    #[test]
+    fn w47_progress_feedback_reserves_short_stage_without_covering_footer() {
+        for scale in [1.0, 1.42, 1.5] {
+            let stage = egui::Rect::from_min_size(pos2(12.0, 18.0), vec2(320.0, 150.0));
+            let size = vec2(260.0, 64.0);
+            let (spinner_stage, text_pos) = steam_progress_feedback_layout(stage, size, scale);
+            let text = egui::Rect::from_min_size(text_pos, size);
+            assert!(stage.contains_rect(text));
+            if let Some(spinner) = steam_launch_spinner_box(spinner_stage, scale) {
+                assert!(stage.contains_rect(spinner) && spinner.bottom() <= text.top());
+            }
+            let wide = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+            let (spinner_stage, _) = steam_progress_feedback_layout(wide, vec2(220.0, 20.0), scale);
+            assert_eq!(spinner_stage, wide, "normal centered spinner stays in its original box");
+        }
     }
 
     #[test]
