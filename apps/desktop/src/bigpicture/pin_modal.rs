@@ -1437,9 +1437,8 @@ impl PinLockModal {
             presses.clear();
             armed = false;
         }
-        let full = ui.max_rect().intersect(ctx.content_rect());
         let s = sanitize_scale(f.s);
-        let (screen, footer) = clear_control_layout(full, s);
+        let (screen, footer) = pin_host_layout(ui.max_rect(), ctx.content_rect(), ui.clip_rect(), s);
         let primary_down = ctx.input(|i| i.pointer.primary_down());
         let pointer_blocked = self.clear_batch.blocks_pointer(frame_nr, primary_down);
         let pointer_armed = armed && !pointer_blocked;
@@ -2116,6 +2115,13 @@ fn pin_clear_requested(armed: bool, footer_clicked: bool, events: &[egui::Event]
     }))
 }
 
+/// Fit the host's recovery strip to the same visible surface as the Steam card.
+/// Keeping it against the uncut window bottom hid both touch targets whenever
+/// a shorter safe clip was active, even though the card had already refitted.
+fn pin_host_layout(host: Rect, viewport: Rect, clip: Rect, scale: f32) -> (Rect, Rect) {
+    clear_control_layout(host.intersect(viewport).intersect(clip), scale)
+}
+
 fn clear_control_layout(full: Rect, scale: f32) -> (Rect, Rect) {
     let available = full.height().max(0.0);
     // Reserve a whole Clear target on normal viewports without letting raw
@@ -2151,19 +2157,35 @@ fn pin_footer_clicked(ui: &Ui, rect: Rect, id: Id, armed: bool) -> bool {
 fn pin_footer_galley(
     p: &egui::Painter, rect: Rect, label: &str, hint: &str, scale: f32, ink: Color32,
 ) -> std::sync::Arc<egui::Galley> {
-    let mut size = (16.0 * scale).max(10.0);
-    loop {
+    let job = |text: &str, size: f32| {
         let mut job = egui::text::LayoutJob::simple(
-            format!("{label}\n{hint}"), w::font_semibold(size), ink, rect.width().max(1.0),
+            text.to_owned(), w::font_semibold(size), ink, rect.width().max(1.0),
         );
         job.wrap.break_anywhere = true;
         job.halign = egui::Align::Center;
-        let galley = p.layout_job(job);
-        if galley.size().y <= rect.height() || size <= 8.0 {
-            return galley;
+        job
+    };
+    let fit = |text: &str| {
+        let mut size = (16.0 * scale).max(10.0);
+        loop {
+            let galley = p.layout_job(job(text, size));
+            if galley.size().y <= rect.height() && galley.size().x <= rect.width() + 0.5 {
+                return Some(galley);
+            }
+            if size <= 8.0 {
+                return None;
+            }
+            size = (size * 0.88).max(8.0);
         }
-        size = (size * 0.88).max(8.0);
-    }
+    };
+    // The actionable label wins over a secondary shortcut in a compact strip.
+    fit(&format!("{label}\n{hint}"))
+        .or_else(|| fit(label))
+        .unwrap_or_else(|| {
+            let mut compact = job(label, 8.0);
+            compact.wrap.max_rows = 1;
+            p.layout_job(compact)
+        })
 }
 
 fn paint_pin_footer(ui: &Ui, rect: Rect, label: &str, hint: &str, scale: f32, ink: Color32) {
@@ -3167,6 +3189,68 @@ mod tests {
                 assert!(galley.size().y <= text.height() && galley.size().x <= text.width() + 1.0);
                 paint_pin_footer(ui, rect, label, hint, scale, Color32::WHITE);
             }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w44_pin_footer_fits_the_real_clip_without_rebinding_a_touch() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+        let clip = Rect::from_min_max(pos2(24.0, 12.0), pos2(828.0, 420.0));
+        for scale in [1.38, 1.725, 1.42, 2.07] {
+            let (_, old_footer) = clear_control_layout(screen, scale);
+            assert!(!clip.contains_rect(old_footer), "old host puts recovery below the clip");
+            let (body, footer) = pin_host_layout(screen, screen, clip, scale);
+            let (clear, back) = pin_footer_targets(footer, scale).unwrap();
+            assert!(clip.contains_rect(body) && clip.contains_rect(clear) && clip.contains_rect(back));
+            assert_eq!(footer.bottom(), clip.bottom());
+            assert!(body.bottom() <= footer.top() && clear.right() < back.left());
+
+            // Both clips contain the press position. A gesture that started on
+            // the prior geometry must never become a Back on the new geometry.
+            let before = clip.translate(vec2(0.0, 8.0));
+            let (_, prior_footer) = pin_host_layout(screen, screen, before, scale);
+            let (_, prior_back) = pin_footer_targets(prior_footer, scale).unwrap();
+            let pos = back.intersect(prior_back).center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            let ctx = egui::Context::default();
+            let frame = |visible, events| {
+                let mut hits = (false, false);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, events, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(visible);
+                    let (_, footer) = pin_host_layout(screen, screen, ui.clip_rect(), scale);
+                    let (clear, back) = pin_footer_targets(footer, scale).unwrap();
+                    hits = (
+                        pin_footer_clicked(ui, clear, Id::new("w44-pin-clear"), true),
+                        pin_footer_clicked(ui, back, Id::new("w44-pin-back"), true),
+                    );
+                });
+                out.textures_delta.clear();
+                hits
+            };
+            assert_eq!(frame(before, vec![]), (false, false));
+            assert_eq!(frame(before, vec![egui::Event::PointerMoved(pos), button(true)]), (false, false));
+            assert_eq!(frame(clip, vec![button(false)]), (false, false));
+            assert_eq!(frame(clip, vec![button(true)]), (false, false));
+            assert_eq!(frame(clip, vec![button(false)]), (false, true));
+        }
+    }
+
+    #[test]
+    fn w44_pin_compact_footer_prioritizes_its_action_label() {
+        let ctx = egui::Context::default();
+        let surface = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 180.0));
+        let text = Rect::from_min_size(surface.min, vec2(76.0, 24.0));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(surface), ..Default::default() }, |ui| {
+            let label = "Go back";
+            let hint = "A long synthetic key description that cannot fit inside this constrained strip";
+            let galley = pin_footer_galley(ui.painter(), text, label, hint, 2.07, Color32::WHITE);
+            assert_eq!(galley.text(), label);
+            assert!(galley.size().y <= text.height() && galley.size().x <= text.width());
         });
         output.textures_delta.clear();
     }
