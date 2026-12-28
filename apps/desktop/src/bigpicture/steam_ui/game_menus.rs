@@ -5465,6 +5465,82 @@ fn guarded_complete_property_row(ui:&mut Ui,focus:&mut Focus,row_id:Id,rect:Rect
     let activated = draw(ui, focus);
     gesture.accept(ui, row_id, activated)
 }
+#[derive(Clone, Copy)]
+enum GeneralCloudSwitchLayout { Compact, Odin, Classic }
+
+fn general_cloud_switch_lock(syncing: bool, activity: manage::PropertiesCloudActivity) -> Option<&'static str> {
+    if syncing || activity == manage::PropertiesCloudActivity::AppSyncing {
+        Some(t!("Syncing…"))
+    } else if activity.locks_actions() {
+        activity.message()
+    } else {
+        None
+    }
+}
+
+fn general_cloud_switch_ready(ui: &Ui, id: Id, rect: Rect, clip: Rect, scope: Option<Id>) -> bool {
+    let key = id.with("w41-cloud-toggle-painted");
+    let Some(scope) = scope.filter(|_| ui.is_enabled() && rect.is_finite()
+        && rect.intersect(clip).intersect(ui.clip_rect()).is_positive())
+    else {
+        ui.ctx().data_mut(|data| data.remove::<PropertiesInputShown>(key));
+        return false; // do not call Focus::item or consume a confirm while locked
+    };
+    let scope = scope.with((rect.min.x.to_bits(), rect.min.y.to_bits(), rect.max.x.to_bits(), rect.max.y.to_bits()));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let pointer_active = ui.input(|input| input.pointer.any_down() || input.pointer.any_released()
+        || input.events.iter().any(|event| matches!(event, egui::Event::Touch { .. })));
+    let shown = ui.ctx().data_mut(|data| {
+        let shown = PropertiesInputShown::observe(data.get_temp(key), scope, frame, pointer_active);
+        data.insert_temp(key, shown);
+        shown
+    });
+    // A sync receipt can arrive during a hold. Only an idle follow-up paint
+    // can re-enable the switch, never the release of that old gesture.
+    if !shown.ready || (shown.wait_pointer_up && !pointer_active) { ui.ctx().request_repaint(); }
+    shown.ready && !shown.wait_pointer_up
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_general_cloud_switch(
+    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
+    label: &str, note: Option<&str>, on: bool, layout: GeneralCloudSwitchLayout, s: f32,
+    scope: Option<Id>,
+) -> bool {
+    let enabled = general_cloud_switch_ready(ui, id, rect, clip, scope);
+    match layout {
+        GeneralCloudSwitchLayout::Compact => {
+            if enabled { general_fold::toggle(ui, focus, id, rect, clip, label, on, s) }
+            else { general_fold::cloud_toggle_readonly(ui, rect, clip, label, note, on, s); false }
+        }
+        GeneralCloudSwitchLayout::Odin => paint_properties_card_toggle_mode(
+            ui, focus, id, rect, clip, label, note, Some(on), enabled, s,
+        ),
+        GeneralCloudSwitchLayout::Classic => {
+            property_field_background(ui, rect, clip, s, SpPalette::GREYNEUTRAL_6);
+            if enabled {
+                primitives::sp_row_toggle(ui, focus, id, rect, clip, label, note, on, s).activated
+            } else {
+                let p = ui.painter().with_clip_rect(rect.intersect(clip));
+                let inner = rect.shrink2(vec2(14.0 * s, 0.0));
+                let track = primitives::toggle_track_rect(inner, s);
+                let width = (track.left() - inner.left() - 12.0 * s).max(1.0);
+                let mut switch = p.clone();
+                switch.multiply_opacity(0.52);
+                primitives::sp_toggle(&switch, track, on, false, if on { 1.0 } else { 0.0 }, s);
+                let label_y = rect.center().y - if note.is_some() { 8.0 * s } else { 0.0 };
+                paint::line(&p, pos2(inner.left(), label_y), Align2::LEFT_CENTER, label,
+                    w::font(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, width);
+                if let Some(note) = note {
+                    paint::line(&p, pos2(inner.left(), rect.center().y + 9.0 * s), Align2::LEFT_CENTER,
+                        note, w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_11, width);
+                }
+                false
+            }
+        }
+    }
+}
+
 fn property_language_shown_key() -> Id {
     Id::unique("properties-language-entrance-shown")
 }
@@ -7638,32 +7714,30 @@ fn draw_properties_inner(
                     || (can_auto_check && bp.manage.cloud_selection.waiting_for_busy_retry(&f.app.state))) {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                 }
-                let note = (cloud_on && !global_on).then(|| t!("On (global sync off)"));
+                let cloud_toggle_locked = general_cloud_switch_lock(syncing, activity);
+                let can_edit_cloud = !syncing && !activity.locks_actions();
+                let note = cloud_toggle_locked.or_else(|| (!compact && cloud_on && !global_on)
+                    .then(|| t!("On (global sync off)")));
                 let cloud_h = if !compact && odin_body {
                     if note.is_some() { card_detail_h } else { card_single_h }
                 } else {
                     row_h
                 };
                 let cloud_tile = Rect::from_min_size(pos2(left, y), vec2(width, cloud_h));
-                let cloud_hit = if compact {
-                    let label = t!("Keep {game} saves in Steam Cloud", game = name.clone());
-                    general_fold::toggle(ui, &mut bp.focus, cloud_id, form.rect(Band::Cloud), clip, &label, cloud_on, unit)
-                } else if odin_body {
-                    paint_properties_card_toggle(
-                        ui, &mut bp.focus, cloud_id, cloud_tile, clip,
-                        t!("Keep saves in sync with Steam Cloud"), note, cloud_on, s,
-                    )
-                } else {
-                    property_field_background(ui, cloud_tile, clip, s, SpPalette::GREYNEUTRAL_6);
-                    primitives::sp_row_toggle(
-                        ui, &mut bp.focus, cloud_id, cloud_tile, clip,
-                        t!("Keep saves in sync with Steam Cloud"), note, cloud_on, s,
-                    ).activated
-                };
                 let cloud_rect = if compact { form.rect(Band::Cloud) } else { cloud_tile };
                 let cloud_label = if compact { t!("Keep {game} saves in Steam Cloud", game = name.clone()) }
                     else { t!("Keep saves in sync with Steam Cloud").to_owned() };
-                record_qa_focus_label(cloud_id, cloud_rect, clip, bp.focus.current == Some(cloud_id), &cloud_label);
+                let cloud_layout = if compact { GeneralCloudSwitchLayout::Compact }
+                    else if odin_body { GeneralCloudSwitchLayout::Odin } else { GeneralCloudSwitchLayout::Classic };
+                let cloud_scope = can_edit_cloud.then(|| cloud_row_id("w41-cloud-toggle-lease").with((
+                    f.app.state.steam_id, f.app.state.launch_epoch, bp.page_focus_epoch,
+                    bp.page_since.to_bits(), ui.ctx().viewport_id(), cloud_on,
+                )));
+                let cloud_hit = paint_general_cloud_switch(ui, &mut bp.focus, cloud_id, cloud_rect, clip,
+                    &cloud_label, note, cloud_on, cloud_layout, if compact { unit } else { s }, cloud_scope);
+                record_qa_focus_label(cloud_id, cloud_rect, clip,
+                    can_edit_cloud && bp.focus.exists(cloud_id) && bp.focus.current == Some(cloud_id), &cloud_label);
+                // Keep the existing write path and final activity guard.
                 if cloud_hit && !activity.locks_actions() && !syncing {
                     with_library(f.app, f.actions, |lib, cx| {
                         lib.set_game_cloud(cx, id, !cloud_on)
@@ -13309,6 +13383,56 @@ mod tests {
             for band in [Band::Internal, Band::Cloud, Band::Launch] {
                 assert!((lower.rect(band).top() - form.rect(band).top() - dy).abs() < 0.01);
             }
+        }
+    }
+
+    #[test]
+    fn w41_general_cloud_switch_never_registers_or_eats_confirm_during_app_or_manual_sync() {
+        use manage::PropertiesCloudActivity::{AppSyncing, CopyUpdated, Idle, ManualRequested};
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+        let rect = Rect::from_min_size(pos2(90.0, 120.0), vec2(680.0, 62.0));
+        let row = Id::unique("w41-cloud-switch-fixture");
+        for layout in [GeneralCloudSwitchLayout::Compact, GeneralCloudSwitchLayout::Odin, GeneralCloudSwitchLayout::Classic] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let mut writes = 0;
+            let point = rect.center();
+            let down = egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary,
+                pressed: true, modifiers: egui::Modifiers::NONE };
+            let up = egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary,
+                pressed: false, modifiers: egui::Modifiers::NONE };
+            let states = [
+                (Idle, false, false, vec![]), // another AppID syncing is not this AppID
+                (AppSyncing, true, true, vec![]),
+                (ManualRequested, false, true, vec![down]),
+                (CopyUpdated, false, true, vec![up]), // old release with the unlock receipt
+                (CopyUpdated, false, false, vec![]),
+                (CopyUpdated, false, true, vec![]), // only this fresh confirm can write
+            ];
+            for (activity, syncing, press, events) in states {
+                let reason = general_cloud_switch_lock(syncing, activity);
+                let scope = reason.is_none().then(|| row.with("same-game-copy"));
+                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+                    focus.current = Some(row);
+                    focus.begin(ui, None, press);
+                    let had_confirm = focus.controller_press_on(row);
+                    if paint_general_cloud_switch(ui, &mut focus, row, rect, clip, "Fixture Cloud",
+                        reason, true, layout, 1.0, scope)
+                    {
+                        writes += 1;
+                    }
+                    if reason.is_some() {
+                        assert!(!focus.exists(row));
+                        assert_eq!(focus.controller_press_on(row), had_confirm);
+                    }
+                });
+                if let Some(reason) = reason {
+                    assert_eq!(writes, 0);
+                    let ink = collect_text_strings(&out.shapes);
+                    assert!(ink.iter().any(|line| line == reason));
+                }
+            }
+            assert_eq!(writes, 1);
         }
     }
 
