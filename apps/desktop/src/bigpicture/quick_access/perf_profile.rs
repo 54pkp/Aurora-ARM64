@@ -337,8 +337,12 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
     let interactive = enabled && rows.active && rows.ui.is_enabled();
     let focused = if enabled {
         rows.focus.mark_steppable(item);
-        rows.focus.item(rows.ui, item, rect,
-            if interactive { rows.clip } else { egui::Rect::NOTHING }, rows.place).focused
+        let hit = rows.focus.item(rows.ui, item, rect,
+            if interactive { rows.clip } else { egui::Rect::NOTHING }, rows.place);
+        if let Some(response) = hit.response {
+            response.on_hover_text(launch_control_help(LaunchHelpControl::FrameLimit, i18n::language()));
+        }
+        hit.focused
     } else { false };
     let mut painter = rows.ui.painter().clone();
     if !enabled { painter.set_opacity(rows.ui.opacity() * 0.55); }
@@ -364,6 +368,33 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
     let delta = step.for_item(item, false);
     (delta != 0).then(|| stepped(limits, selected, delta.signum()))
         .filter(|next| *next != selected)
+}
+
+// The real Steam tearing row has the same activation and step implementation
+// as qa_toggle. Attach the contextual reading help to that existing hit, not
+// a second or overlapping action. Controller users access the header info.
+fn tearing_with_help(rows: &mut DrawerRows<'_>, step: Step, on: bool) -> Option<bool> {
+    let item = qa_id("perf-profile-tearing");
+    if !super::is_steam_skin(rows.ui.ctx()) {
+        return qa_toggle(rows, step, item, icons::LIGHTNING, t!("Allow tearing"), on);
+    }
+    rows.focus.mark_steppable(item);
+    let rect = super::steam_qam_field_rect(rows, 48.0);
+    let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
+    let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
+    super::paint_steam_sp_toggle_row(rows.ui.painter(), rect, item, icons::LIGHTNING,
+        t!("Allow tearing"), on, hit.focused, rows.s, &SteamSkinPalette::steam_deck_dark());
+    let delta = super::qa_value_step(rows, step, item, rect, &hit);
+    if let Some(response) = hit.response {
+        response.on_hover_text(launch_control_help(LaunchHelpControl::Tearing, i18n::language()));
+    }
+    let next = match delta {
+        0 => return None,
+        d if d > 1 => !on,
+        d if d < 0 => false,
+        _ => true,
+    };
+    (on != next).then_some(next)
 }
 
 fn primary_filter_label(filter: ScalingFilter) -> &'static str {
@@ -2043,6 +2074,7 @@ pub(super) struct Panel {
     pub(super) preset_preview: PresetDropdown,
     steam_basic_view: bool,
     steam_diagnostics_open: bool,
+    launch_help: PerfLaunchHelp,
     last_limited_fps: BTreeMap<Option<AppId>, FpsLimit>,
     gpu_target_picker: GpuTargetPicker<(ArmadaView, armada_power::GpuGeneration)>,
     panel_mode: PanelModeReadback,
@@ -2950,6 +2982,7 @@ impl Panel {
             }))
             .flatten();
         if !self.store_ready() {
+            self.launch_help = PerfLaunchHelp::default();
             select_native_perf_scoped(rows.ui.ctx(), native_context, Some(f.app.state.launch_epoch), None);
             self.gpu_target_picker.clear();
             // The ordinary retry next tick remains the only path to a readable
@@ -3046,20 +3079,26 @@ impl Panel {
                 self.steam_basic_view, self.diagnostics_open());
         }
         let show_advanced = !steam_skin || !self.steam_basic_view;
+        if !steam_skin || !show_advanced { self.launch_help = PerfLaunchHelp::default(); }
         #[cfg(target_os = "linux")]
         let mut memory_only_reset = false;
         if show_advanced {
             let scope = self.store.active_scope(active_app);
             if steam_skin {
-                performance_settings_title(rows);
-                rows.note(match scope {
+                let running = f.app.state.playing.filter(|&id| id != 0);
+                let live_scope = running.is_some() && self.store.scope_applies_live(scope, running);
+                let help_scope = PerfLaunchHelpScope {
+                    owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
+                    app: active_app, running, revision: f.app.state.playing_revision,
+                    visit: native_perf_state(rows.ui.ctx()).drawer_visit, profile: scope,
+                };
+                performance_settings_info(rows, &mut self.launch_help, help_scope, live_scope);
+                compact_perf_note(rows, match scope {
                     ProfileScope::Global => t!("Using the default profile"),
                     ProfileScope::PerGame(_) => t!("Using the per-game profile"),
                 });
-                let running = f.app.state.playing.filter(|&id| id != 0);
-                rows.note(t!("Frame limit and tearing are launch preferences; renderer support is required."));
-                if running.is_some() && self.store.scope_applies_live(scope, running) {
-                    rows.note(t!("Launch-only preferences can change on the next game start."));
+                if self.launch_help.open {
+                    performance_launch_help_body(rows, live_scope);
                 }
                 let refresh = self.current_panel_mode(
                     isolated || !rows.active || pending_refresh_sync.is_some(), scope, running, f, rows.ui.ctx().clone(),
@@ -3090,9 +3129,9 @@ impl Panel {
                     // Keep configured cap, observed FPS and proof of an actual
                     // native limiter distinct even if they happen to agree.
                     if pacing != NativePerfPhase::Unavailable {
-                        rows.note(&t!("Native Vulkan frame limit: {status}", status = native_phase_caption(pacing)));
+                        compact_perf_note(rows, &format!("{} · {}", t!("FPS limit"), native_phase_caption(pacing)));
                     } else if target.as_u32().is_some() {
-                        rows.note(t!("Native Vulkan frame limit not independently confirmed."));
+                        compact_perf_note(rows, &format!("{} · {}", t!("FPS limit"), t!("Readback unavailable")));
                     }
                 }
             } else {
@@ -3104,10 +3143,7 @@ impl Panel {
                 }
             }
 
-            if let Some(next) = qa_toggle(
-                rows, step, qa_id("perf-profile-tearing"), icons::LIGHTNING,
-                t!("Allow tearing"), profile.allow_tearing,
-            ) {
+            if let Some(next) = tearing_with_help(rows, step, profile.allow_tearing) {
                 changed |= self.store.update_active(active_app, |p| p.allow_tearing = next);
             }
 
@@ -5119,7 +5155,145 @@ fn view_mode_button(rows: &mut DrawerRows<'_>, label: &str) -> bool {
     rows.active && rows.ui.is_enabled() && hit.activated
 }
 
-/// Preserve the production heading's layout and following scope/help notes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LaunchHelpControl { FrameLimit, Tearing }
+
+fn launch_control_help(control: LaunchHelpControl, lang: i18n::Lang) -> &'static str {
+    use LaunchHelpControl::*;
+    match (control, lang) {
+        (FrameLimit, i18n::Lang::SimplifiedChinese) =>
+            "帧率限制会保存为启动偏好，需要渲染器支持；当前游戏中的实际限制须另行确认。",
+        (Tearing, i18n::Lang::SimplifiedChinese) =>
+            "允许画面撕裂会保存为启动偏好，需要渲染器支持；开关状态不代表当前已经生效。",
+        (FrameLimit, i18n::Lang::Russian) =>
+            "Ограничение кадров сохраняется как настройка запуска. Нужна поддержка рендерера; фактическое ограничение в игре подтверждается отдельно.",
+        (Tearing, i18n::Lang::Russian) =>
+            "Разрешение разрывов сохраняется как настройка запуска. Нужна поддержка рендерера; положение переключателя не подтверждает применение.",
+        (FrameLimit, _) =>
+            "The frame limit is saved as a launch preference and requires renderer support. The actual in-game limit is confirmed separately.",
+        (Tearing, _) =>
+            "Allow tearing is saved as a launch preference and requires renderer support. The switch alone does not confirm a current effect.",
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PerfLaunchHelpScope {
+    owner: u64,
+    login: u64,
+    app: Option<AppId>,
+    running: Option<AppId>,
+    revision: u64,
+    visit: Option<u64>,
+    profile: ProfileScope,
+}
+
+#[derive(Default)]
+struct PerfLaunchHelp {
+    scope: Option<PerfLaunchHelpScope>,
+    frame: Option<u64>,
+    last_toggle: Option<u64>,
+    open: bool,
+}
+
+impl PerfLaunchHelp {
+    fn observe(&mut self, scope: PerfLaunchHelpScope, frame: u64, active: bool) {
+        if !active || self.scope != Some(scope)
+            || self.frame.is_none_or(|old| frame < old || frame.saturating_sub(old) > 1)
+        {
+            *self = Self::default();
+        }
+        if active {
+            self.scope = Some(scope);
+            self.frame = Some(frame);
+        }
+    }
+
+    fn toggle(&mut self, frame: u64) {
+        if self.frame == Some(frame) && self.last_toggle != Some(frame) {
+            self.open = !self.open;
+            self.last_toggle = Some(frame);
+        }
+    }
+}
+
+fn perf_note_galley(p: &egui::Painter, width: f32, s: f32, text: &str) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width.max(1.0);
+    job.wrap.break_anywhere = text.split_whitespace().any(|word|
+        paint::text_width(p, word, w::font(12.5 * s)) > job.wrap.max_width);
+    job.append(text, 0.0, egui::text::TextFormat {
+        font_id: w::font(12.5 * s),
+        color: super::super::steam_ui::qam::panel_paint::QamPalette::FIELD_SUBTEXT_INK,
+        ..Default::default()
+    });
+    p.layout_job(job)
+}
+
+// The reference scope caption is small secondary type, unlike the generic
+// 17.5pt four-line DrawerRows note. Reserve actual complete wrapped height
+// for the locale and scale; no ellipsis or hidden failure state.
+fn compact_perf_note(rows: &mut DrawerRows<'_>, text: &str) {
+    let inset = (4.0 * rows.s).min(rows.span.span() * 0.1);
+    let width = (rows.span.span() - 2.0 * inset).max(1.0);
+    let galley = perf_note_galley(rows.ui.painter(), width, rows.s, text);
+    let rect = egui::Rect::from_min_size(pos2(rows.span.min + inset, rows.y), vec2(width, galley.size().y));
+    let visible = rect.intersect(rows.clip).intersect(rows.ui.clip_rect());
+    if visible.is_positive() {
+        rows.ui.painter().with_clip_rect(visible).galley(rect.min, galley,
+            super::super::steam_ui::qam::panel_paint::QamPalette::FIELD_SUBTEXT_INK);
+    }
+    rows.y = rect.bottom() + 7.0 * rows.s;
+}
+
+fn performance_launch_help_body(rows: &mut DrawerRows<'_>, live_scope: bool) {
+    let lang = i18n::language();
+    for (label, control) in [(t!("FPS limit"), LaunchHelpControl::FrameLimit),
+        (t!("Allow tearing"), LaunchHelpControl::Tearing)]
+    {
+        compact_perf_note(rows, &format!("{label}: {}", launch_control_help(control, lang)));
+    }
+    if live_scope {
+        compact_perf_note(rows, t!("Launch-only preferences can change on the next game start."));
+    }
+}
+
+// Use the same existing 26px heading/reference info paint in the loaded
+// production body. Register one separate, full-visible header action, not a
+// hit over the slider or switch. A/tap deliberately expands the per-control
+// explanations; closed state occupies no body rows. New scope or hidden
+// visit retires the disclosure, without preference/runtime side-effects.
+fn performance_settings_info(rows: &mut DrawerRows<'_>, help: &mut PerfLaunchHelp,
+    scope: PerfLaunchHelpScope, live_scope: bool) {
+    let rect = rows.next_rect(26.0);
+    let frame = rows.ui.ctx().cumulative_frame_nr();
+    let active = rows.active && rows.ui.is_enabled() && rows.ui.is_visible() && !rows.ui.ctx().will_discard();
+    help.observe(scope, frame, active);
+    super::super::steam_ui::qam::performance::draw_performance_settings_title(
+        rows.ui, rect, rows.clip, rows.s, t!("Performance settings"));
+    let clip = rows.clip.intersect(rows.ui.clip_rect());
+    if !active || !clip.contains_rect(rect) || !rect.is_positive() { return; }
+    let hit = rows.focus.item(rows.ui, qa_id("perf-launch-conditions-info"), rect, clip, rows.place);
+    if hit.focused {
+        rows.focus.ring_around_clipped(rect, (2.0 * rows.s).max(1.0), clip);
+    }
+    if let Some(response) = hit.response {
+        let lang = i18n::language();
+        let mut detail = format!("{}: {}\n{}: {}", t!("FPS limit"),
+            launch_control_help(LaunchHelpControl::FrameLimit, lang), t!("Allow tearing"),
+            launch_control_help(LaunchHelpControl::Tearing, lang));
+        if live_scope {
+            detail.push('\n');
+            detail.push_str(t!("Launch-only preferences can change on the next game start."));
+        }
+        response.on_hover_text(detail);
+    }
+    if hit.activated && !rows.ui.ctx().will_discard() {
+        help.toggle(frame);
+        rows.ui.ctx().request_repaint();
+    }
+}
+
+/// Retain the passive reference heading for unread/profile-loading surfaces.
 fn performance_settings_title(rows: &mut DrawerRows<'_>) {
     let rect = rows.next_rect(26.0);
     super::super::steam_ui::qam::performance::draw_performance_settings_title(
@@ -5131,6 +5305,91 @@ fn profile_heading(rows: &mut DrawerRows<'_>, scope: ProfileScope, no_game: bool
     scope_row(rows, scope, state);
     if no_game {
         rows.note(t!("Launch a game to enable a per-game profile. Changes here apply to the global profile."));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w30_perf_launch_help_is_explicit_complete_and_scope_bound() {
+    use super::super::focus::Place;
+    let scope = PerfLaunchHelpScope {
+        owner: 1, login: 2, app: Some(3), running: Some(3),
+        revision: 4, visit: Some(5), profile: ProfileScope::PerGame(3),
+    };
+    let mut policy = PerfLaunchHelp::default();
+    policy.observe(scope, 1, true);
+    assert!(!policy.open);
+    policy.toggle(1);
+    policy.toggle(1);
+    assert!(policy.open);
+    policy.observe(scope, 2, true);
+    assert!(policy.open);
+    policy.observe(PerfLaunchHelpScope { login: 3, ..scope }, 3, true);
+    assert!(!policy.open);
+    policy.toggle(3);
+    policy.observe(PerfLaunchHelpScope { login: 3, ..scope }, 5, true);
+    assert!(!policy.open); // rail/tab departure
+    policy.toggle(5);
+    policy.observe(scope, 6, false);
+    assert!(!policy.open); // cover/disabled surface
+
+    for s in [1.0_f32, 1.42, 1.5] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(1920., 1080.));
+        let header = egui::Rect::from_min_size(pos2(100., 100.), vec2(250. * s, 26. * s));
+        let theme = ui::Theme::daylight();
+        let id = qa_id("perf-launch-conditions-info");
+        let mut focus = Focus::default();
+        let mut help = PerfLaunchHelp::default();
+        let mut frame = |press, clip, events| {
+            let mut height = 0.0;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events,
+                ..Default::default() }, |ui| {
+                focus.current = Some(id);
+                focus.begin(ui, None, press);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip,
+                    span: egui::Rangef::new(header.left(), header.right()), y: header.top(),
+                    s, active: true, place: Place::Page, open_style: true,
+                };
+                let before = rows.y;
+                performance_settings_info(&mut rows, &mut help, scope, true);
+                assert!((rows.y - before - 36. * s).abs() < 0.01);
+                compact_perf_note(&mut rows, t!("Using the per-game profile"));
+                if help.open { performance_launch_help_body(&mut rows, true); }
+                height = rows.y - before;
+                for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese, i18n::Lang::Russian] {
+                    for control in [LaunchHelpControl::FrameLimit, LaunchHelpControl::Tearing] {
+                        let text = launch_control_help(control, lang);
+                        let galley = perf_note_galley(ui.painter(), header.width() - 8. * s, s, text);
+                        assert_eq!(galley.text(), text);
+                        assert!(galley.size().x <= header.width() - 8. * s + 1.0);
+                        assert!(!galley.text().is_empty());
+                    }
+                }
+            });
+            out.textures_delta.clear();
+            (help.open, height, focus.exists(id))
+        };
+        let (closed, baseline, exists) = frame(false, screen, vec![]);
+        assert!(!closed && exists);
+        let (open, expanded, _) = frame(true, screen, vec![]);
+        assert!(open && expanded > baseline);
+        let _ = frame(false, screen, vec![]);
+        let click = |pressed| vec![egui::Event::PointerMoved(header.center()),
+            egui::Event::PointerButton { pos: header.center(), button: egui::PointerButton::Primary,
+                pressed, modifiers: egui::Modifiers::NONE }];
+        assert!(frame(false, screen, click(true)).0);
+        let (closed, collapsed, _) = frame(false, screen, click(false));
+        assert!(!closed && (collapsed - baseline).abs() < 0.01);
+        let clip = egui::Rect::from_min_max(screen.min, pos2(screen.right(), header.center().y));
+        let (_, _, exists) = frame(false, clip, vec![]);
+        assert!(!exists);
+        assert!(!frame(true, clip, vec![]).0);
+        assert!(!frame(false, clip, click(true)).0);
+        assert!(!frame(false, clip, click(false)).0);
     }
 }
 

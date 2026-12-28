@@ -162,6 +162,147 @@ impl WrapperFile {
     }
 }
 
+/// An edit token is never just an AppID or its current text: the saved
+/// revision seals even an A -> B -> A edit, and owner/app bind the token.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct LaunchOptionsSnapshot {
+    owner: SteamId,
+    app: AppId,
+    pub text: String,
+    pub revision: u64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchOptionsBook {
+    accounts: BTreeMap<SteamId, BTreeMap<AppId, LaunchOptionsRecord>>,
+}
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchOptionsRecord { text: String, revision: u64 }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl LaunchOptionsBook {
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    fn snapshot(&self, owner: SteamId, app: AppId) -> LaunchOptionsSnapshot {
+        let row = self.accounts.get(&owner).and_then(|rows| rows.get(&app));
+        LaunchOptionsSnapshot {
+            owner, app,
+            text: row.map(|r| r.text.clone()).unwrap_or_default(),
+            revision: row.map_or(0, |r| r.revision),
+        }
+    }
+
+    fn text(&self, owner: SteamId, app: AppId) -> &str {
+        self.accounts.get(&owner).and_then(|rows| rows.get(&app))
+            .map_or("", |record| record.text.as_str())
+    }
+
+    fn valid(&self) -> bool {
+        self.accounts.iter().all(|(&owner, rows)| owner != 0 &&
+            rows.iter().all(|(&app, r)| app != 0 && r.revision != 0
+                && r.text.len() <= 64 * 1024))
+    }
+
+    fn compared(&self, owner: SteamId, app: AppId, expected: &LaunchOptionsSnapshot,
+                next: &str) -> Option<Self> {
+        if owner == 0 || app == 0 || self.snapshot(owner, app) != *expected
+            || next.len() > 64 * 1024 { return None; }
+        if next == expected.text { return Some(self.clone()); }
+        let revision = expected.revision.checked_add(1)?;
+        let mut candidate = self.clone();
+        candidate.accounts.entry(owner).or_default().insert(app,
+            LaunchOptionsRecord { text: next.to_owned(), revision });
+        Some(candidate)
+    }
+}
+
+/// Only this private native file is authoritative; the former app-only args
+/// remain in generic extension settings for compatibility, never inherited.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl LaunchOptionsBook {
+    const FILE: &'static str = "steam-launch-options-v1.json";
+
+    fn locked_dir(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+        use std::{fs, io, os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}}};
+        let fd = fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(dir)?;
+        let meta = fd.metadata()?;
+        if !dir.is_absolute() || !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o077 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        // One writer to this private config directory at a time. Do not wait
+        // in the input thread: a busy writer is a failed save, not success.
+        if unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(fd)
+    }
+
+    fn read(dir: &std::path::Path) -> std::io::Result<Self> {
+        use std::{fs, io::{self, Read}, os::unix::fs::{MetadataExt, OpenOptionsExt}};
+        let meta = fs::symlink_metadata(dir)?;
+        let uid = unsafe { libc::geteuid() };
+        if !dir.is_absolute() || !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let file = match fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(dir.join(Self::FILE)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 || meta.mode() & 0o077 != 0
+            || meta.len() > Self::LIMIT { return Err(io::ErrorKind::InvalidData.into()); }
+        let mut bytes = Vec::new();
+        file.take(Self::LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > Self::LIMIT { return Err(io::ErrorKind::InvalidData.into()); }
+        let book: Self = serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+        if !book.valid() { return Err(io::ErrorKind::InvalidData.into()); }
+        Ok(book)
+    }
+
+    fn store_compared(dir: &std::path::Path, owner: SteamId, app: AppId,
+        expected: &LaunchOptionsSnapshot, next: &str) -> std::io::Result<Self> {
+        use std::io::{self, Write};
+        let lock = Self::locked_dir(dir)?;
+        let before = Self::read(dir)?;
+        let candidate = before.compared(owner, app, expected, next)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        if candidate != before {
+            let bytes = serde_json::to_vec(&candidate).map_err(|_| io::ErrorKind::InvalidData)?;
+            if bytes.len() as u64 > Self::LIMIT { return Err(io::ErrorKind::InvalidData.into()); }
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            tmp.write_all(&bytes)?;
+            tmp.as_file().sync_all()?;
+            // Recheck persisted state under the held lock before replacement.
+            if Self::read(dir)? != before { return Err(io::ErrorKind::InvalidData.into()); }
+            tmp.persist(dir.join(Self::FILE)).map_err(|e| e.error)?;
+            lock.sync_all()?;
+        }
+        let actual = Self::read(dir)?;
+        if actual != candidate { return Err(io::ErrorKind::InvalidData.into()); }
+        Ok(actual)
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn exact_legacy_verify_copy(copies: &[InstalledGame], roots: &[PathBuf], selected: &InstalledGame) -> bool {
+    if selected.app_id == 0 || !matches!(selected.state, model::InstallState::Installed | model::InstallState::UpdateRequired)
+        || !roots.contains(&selected.library) { return false; }
+    let mut current = copies.iter().filter(|row| row.app_id == selected.app_id
+        || row.install_dir == selected.install_dir);
+    current.next().is_some_and(|row| row.app_id == selected.app_id
+        && row.library == selected.library && row.install_dir == selected.install_dir
+        && row.state == selected.state && row.last_updated == selected.last_updated
+        && row.size_on_disk == selected.size_on_disk) && current.next().is_none()
+}
+
 /// Drafts live solely in the current Properties visit, never in Library's
 /// saved preference map (which is read by AutoInstall).
 #[derive(Clone, PartialEq, Eq)]
@@ -1590,6 +1731,10 @@ pub struct Library {
     tile: f32,
     games: HashMap<AppId, GameSettings>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    launch_options_book: Option<LaunchOptionsBook>,
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    launch_options_revisions: HashMap<(SteamId, AppId), u64>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     wrappers_dirty: std::sync::atomic::AtomicBool,
     dialog: Option<Dialog>,
     /// Games being uninstalled in the background: (name, progress, result).
@@ -1601,6 +1746,8 @@ pub struct Library {
     qa_verify_request: QaCheckRequest,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     qa_verify_epoch: Option<client::VerifyQaEpoch>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pending_integrity_verify: HashMap<AppId, client::IntegrityVerifyRequest>,
     pending: Option<String>,
     events: HashMap<AppId, news::EventsSlot>,
     news_language: &'static str,
@@ -1765,6 +1912,30 @@ impl Extension for Library {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            self.pending_integrity_verify.retain(|_, request|
+                request.matches_context(ctx.state.steam_id, ctx.state.launch_epoch)
+                    && crate::offline_ui::session_owner(ctx.state) == Some(request.owner()));
+            if let client::Event::IntegrityVerify(event) = event {
+                use client::IntegrityVerifyEvent as E;
+                let (request, accepted) = match event {
+                    E::Accepted(snapshot) => (Some(snapshot.ticket.request()), Some(true)),
+                    E::Rejected { request, .. } => (Some(request), Some(false)),
+                    E::Terminal(snapshot) => (Some(snapshot.ticket.request()), None),
+                    E::Progress(_) => (None, None),
+                };
+                if let Some(request) = request
+                    && self.pending_integrity_verify.get(&request.app_id()) == Some(request) {
+                    self.pending_integrity_verify.remove(&request.app_id());
+                    if accepted == Some(true) {
+                        ctx.toast(t!("Verifying files…"));
+                    } else if accepted == Some(false) {
+                        ctx.toast(t!("The request could not be sent. Review the changes and try again."));
+                    }
+                }
+            }
+        }
         self.pending_dlc.retain(|_,d|d.scope.owner==ctx.state.steam_id&&d.scope.epoch==ctx.state.launch_epoch);
         if let client::Event::DlcPlanReceipt{owner,login_epoch,app_id,ticket,accepted}=event {
             let exact=self.pending_dlc.get(ticket).is_some_and(|d|d.scope.owner==*owner
@@ -1926,6 +2097,12 @@ impl Extension for Library {
                     self.plugin_selected = None;
                 }
                 self.account = Some(*steam_id);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+                if *steam_id != 0 && ctx.state.account != "demo" {
+                    // Restore a trusted current cache after restart/relogin;
+                    // never try to adopt the former unowned extension field.
+                    self.launch_options_book = LaunchOptionsBook::read(&client::store::config_dir()).ok();
+                }
                 if *steam_id != 0 && ctx.state.account != "demo" {
                     self.migrate_legacy_shortcuts(*steam_id);
                     self.sync_plugin_shortcuts_live(*steam_id, true);
@@ -2336,6 +2513,8 @@ impl Extension for Library {
         let saved: Saved = serde_json::from_str(data).unwrap_or_default();
         self.tile = if saved.tile > 0.0 { saved.tile } else { 160.0 };
         self.games = saved.games;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+        { self.launch_options_book = LaunchOptionsBook::read(&client::store::config_dir()).ok(); }
         self.favorites = saved.favorites;
         self.hidden = saved.hidden;
         self.custom = saved.custom;
@@ -2413,10 +2592,21 @@ impl Library {
                 self.reviews = Some(super::reviews::ReviewWindow::new(id, &name, true, false));
             }
             ("resetargs", _) => {
-                if let Some(s) = self.games.get_mut(&id) {
-                    s.args.clear();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    let owner = ctx.state.steam_id;
+                    if let Some(expected) = self.launch_options_snapshot(owner, id)
+                        && self.try_save_launch_options(owner, id, &expected, "").is_ok() {
+                        ctx.toast(t!("Launch options cleared"));
+                    } else {
+                        ctx.toast(t!("Launch options could not be saved; try again."));
+                    }
                 }
-                ctx.toast(t!("Launch options cleared"));
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                {
+                    self.set_game_launch_options(id, String::new());
+                    ctx.toast(t!("Launch options cleared"));
+                }
             }
             _ => {}
         }
@@ -5268,7 +5458,7 @@ impl Library {
     /// Never return the string itself, even for an active game.
     #[cfg(test)]
     pub(crate) fn empty_user_launch_options(&self, id: AppId) -> bool {
-        self.visible_to_plugins(id) && self.games.get(&id).is_none_or(|settings| settings.args.is_empty())
+        self.visible_to_plugins(id) && self.game_launch_options(id).is_empty()
     }
 
     /// Cached root-monitor size, not the page rectangle or a game override.
@@ -6622,14 +6812,9 @@ impl Library {
             return;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { self.invalidate_qa_check(g.app_id); self.reports.remove(&g.app_id); }
-        ctx.send(Command::VerifyGame {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            selection: local::odin_storage::scanned_library(&g.library),
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            qa_request: None,
-            game: g.clone(), steam_root: ctx.local.steam_root.clone(),
-        });
+        if !self.send_native_integrity_verify(ctx, g, None) { return; }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        ctx.send(Command::VerifyGame { game: g.clone(), steam_root: ctx.local.steam_root.clone() });
         ctx.navigate("downloads", None);
     }
 
@@ -7428,7 +7613,7 @@ impl Library {
 
     pub(crate) fn launch_args_for(&self, id: AppId) -> client::LaunchArgs {
         let s = self.games.get(&id);
-        let args = client::LaunchArgs::user(s.map(|x| x.args.clone()).unwrap_or_default())
+        let args = client::LaunchArgs::user(self.game_launch_options(id).to_owned())
             .with_controller(s.map(|x| x.controller).unwrap_or(0));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let args = self.game_plugin_wrappers(id).attach(args);
@@ -9872,6 +10057,83 @@ mod themed_library_tests {
     }
 
     #[test]
+    fn w30_legacy_verify_admission_rejects_first_row_guess_and_stale_copy() {
+        let root = PathBuf::from("fixture/library");
+        let game = InstalledGame { app_id: 42, name: "Game".into(),
+            install_dir: root.join("steamapps/common/game"), library: root.clone(),
+            size_on_disk: 100, last_updated: Some(1), last_update_bytes: None,
+            last_played: None, playtime_minutes: None, state: model::InstallState::Installed };
+        assert!(exact_legacy_verify_copy(&[game.clone()], &[root.clone()], &game));
+        assert!(!exact_legacy_verify_copy(&[game.clone()], &[], &game));
+        assert!(!exact_legacy_verify_copy(&[game.clone(), game.clone()], &[root.clone()], &game));
+        let other_root = PathBuf::from("fixture/removable");
+        let other = InstalledGame { library: other_root.clone(), install_dir: other_root.join("steamapps/common/game"), ..game.clone() };
+        assert!(!exact_legacy_verify_copy(&[game.clone(), other], &[root.clone(), other_root], &game));
+        let changed = InstalledGame { last_updated: Some(2), ..game.clone() };
+        assert!(!exact_legacy_verify_copy(&[changed], &[root.clone()], &game));
+        let alias = InstalledGame { app_id: 43, ..game.clone() };
+        assert!(!exact_legacy_verify_copy(&[game.clone(), alias], &[root], &game));
+    }
+
+    #[test]
+    fn w30_native_launch_options_owner_restart_and_aba_compare() {
+        let app = 42;
+        let user_a = 1001;
+        let user_b = 1002;
+        // Generic saved settings can contain an obsolete unowned value;
+        // the private file never reads or adopts it.
+        let old: Saved = serde_json::from_str(r#"{"games":{"42":{"args":"legacy"}}}"#).unwrap();
+        let empty = LaunchOptionsBook::default();
+        let a0 = empty.snapshot(user_a, app);
+        assert_eq!(old.games[&app].args, "legacy");
+        assert_eq!(a0.text, "");
+        let a1 = empty.compared(user_a, app, &a0, "first").unwrap();
+        let b0 = a1.snapshot(user_b, app);
+        assert_eq!(b0.text, "");
+        assert!(a1.compared(user_b, app, &a0, "wrong owner").is_none());
+        assert!(a1.compared(user_b, app + 1, &b0, "wrong app").is_none());
+        let b1 = a1.compared(user_b, app, &b0, "second").unwrap();
+        let restarted: LaunchOptionsBook = serde_json::from_slice(&serde_json::to_vec(&b1).unwrap()).unwrap();
+        assert!(restarted.valid());
+        assert_eq!(restarted.text(user_a, app), "first");
+        assert_eq!(restarted.text(user_b, app), "second");
+        let a_saved = restarted.snapshot(user_a, app);
+        let replaced = restarted.compared(user_a, app, &a_saved, "new").unwrap();
+        let restored = replaced.compared(user_a, app, &replaced.snapshot(user_a, app), "first").unwrap();
+        assert!(restored.compared(user_a, app, &a_saved, "late old draft").is_none());
+        assert_eq!(restored.text(user_b, app), "second");
+        assert_eq!(restored.snapshot(user_a, app).revision, 3);
+        // A staged in-memory candidate is not an acknowledged save.
+        let earlier = restored.snapshot(user_a, app);
+        let candidate = restored.compared(user_a, app, &earlier, "failed store").unwrap();
+        assert_eq!(restored.snapshot(user_a, app).text, "first");
+        assert_eq!(candidate.snapshot(user_a, app).text, "failed store");
+        assert!(restored.compared(user_a, app, &earlier, &"x".repeat(65537)).is_none());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w30_native_launch_options_real_private_file_rejects_stale_lock_and_untrusted_store() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let before = LaunchOptionsBook::read(dir.path()).unwrap();
+        let expected = before.snapshot(17, 42);
+        let saved = LaunchOptionsBook::store_compared(dir.path(), 17, 42, &expected, "alpha").unwrap();
+        assert_eq!(LaunchOptionsBook::read(dir.path()).unwrap().text(17, 42), "alpha");
+        assert!(LaunchOptionsBook::store_compared(dir.path(), 17, 42, &expected, "stale").is_err());
+        let expected = saved.snapshot(17, 42);
+        let lock = LaunchOptionsBook::locked_dir(dir.path()).unwrap();
+        assert!(LaunchOptionsBook::store_compared(dir.path(), 17, 42, &expected, "busy").is_err());
+        drop(lock);
+        assert_eq!(LaunchOptionsBook::read(dir.path()).unwrap().text(17, 42), "alpha");
+        let path = dir.path().join(LaunchOptionsBook::FILE);
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(LaunchOptionsBook::store_compared(dir.path(), 17, 42, &expected, "recovery").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
+    }
+
+    #[test]
     fn plugin_metadata_empty_options_match_aurora_without_reading_steam_config() {
         let mut library = Library::default();
         assert!(library.empty_user_launch_options(42));
@@ -11437,11 +11699,84 @@ impl Library {
     }
 
     pub(crate) fn game_launch_options(&self, id: AppId) -> &str {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            // Legacy native fixture setup is never a production authority.
+            #[cfg(test)]
+            if self.account.is_none() && self.launch_options_book.is_none() {
+                return self.games.get(&id).map_or("", |g| g.args.as_str());
+            }
+            if self.collection_demo { return ""; }
+            return self.account.filter(|owner| *owner != 0)
+                .and_then(|owner| self.launch_options_book.as_ref().map(|book| book.text(owner, id)))
+                .unwrap_or("");
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         self.games.get(&id).map_or("", |game| game.args.as_str())
     }
 
+    pub(crate) fn launch_options_snapshot(&self, owner: SteamId, id: AppId) -> Option<LaunchOptionsSnapshot> {
+        if owner == 0 || id == 0 || self.account != Some(owner) { return None; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            if self.collection_demo { return None; }
+            Some(self.launch_options_book.as_ref()?.snapshot(owner, id))
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        Some(LaunchOptionsSnapshot { owner, app: id,
+            text: self.game_launch_options(id).to_owned(),
+            revision: self.launch_options_revisions.get(&(owner, id)).copied().unwrap_or(0) })
+    }
+
+    pub(crate) fn try_save_launch_options(&mut self, owner: SteamId, id: AppId,
+        expected: &LaunchOptionsSnapshot, next: &str) -> Result<(), String> {
+        let failed = || t!("Launch options could not be saved; try again.").to_owned();
+        if self.launch_options_snapshot(owner, id).as_ref() != Some(expected) {
+            return Err(failed());
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let dir = client::store::config_dir();
+            match LaunchOptionsBook::store_compared(&dir, owner, id, expected, next) {
+                Ok(actual) => { self.launch_options_book = Some(actual); Ok(()) }
+                Err(_) => {
+                    // Keep the caller's draft and original token. A changed
+                    // disk revision must never silently rebase it.
+                    self.launch_options_book = LaunchOptionsBook::read(&dir).ok();
+                    Err(failed())
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            if expected.text != next {
+                let rev = expected.revision.checked_add(1).ok_or_else(failed)?;
+                self.games.entry(id).or_default().args = next.to_owned();
+                self.launch_options_revisions.insert((owner, id), rev);
+            }
+            Ok(())
+        }
+    }
+
+    // Existing desktop compatibility and synthetic fixture setter. Native
+    // production callers must use the explicit frozen-token transaction.
     pub(crate) fn set_game_launch_options(&mut self, id: AppId, args: String) {
-        self.games.entry(id).or_default().args = args;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+        {
+            if let Some(owner) = self.account
+                && let Some(expected) = self.launch_options_snapshot(owner, id) {
+                let _ = self.try_save_launch_options(owner, id, &expected, &args);
+            }
+        }
+        #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+        {
+            self.games.entry(id).or_default().args = args;
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            if let Some(owner) = self.account {
+                let rev = self.launch_options_revisions.entry((owner,id)).or_default();
+                *rev = rev.saturating_add(1);
+            }
+        }
     }
 
     pub(crate) fn set_game_auto_update(&mut self, id: AppId, mode: u8) {
@@ -11608,22 +11943,67 @@ impl Library {
             return;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let qa_request = {
-            self.invalidate_qa_check(g.app_id);
-            self.reports.remove(&g.app_id);
-            self.arm_qa_check(ctx, g, qa_pass)
+        { self.send_native_integrity_verify(ctx, g, qa_pass); }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            ctx.send(Command::VerifyGame { game: g.clone(), steam_root: ctx.local.steam_root.clone() });
+            ctx.toast(t!("Verifying files…"));
+        }
+    }
+
+    /// These older entry points have no explicit copy-selection ticket. They
+    /// must not silently promote the first AppID row to a chosen volume. A
+    /// genuinely explicit multi-copy route uses its own scoped UI admission.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn send_native_integrity_verify(&mut self, ctx: &mut Ctx, g: &InstalledGame,
+                                    controlled_pass: Option<u64>) -> bool {
+        let owner = crate::offline_ui::session_owner(ctx.state);
+        if owner.is_none() || owner != self.account || ctx.state.launch_epoch == 0
+            || !ctx.local.incomplete_scans.is_empty()
+            || !exact_legacy_verify_copy(&ctx.local.installations, &ctx.local.libraries, g) {
+            ctx.toast(t!("The library changed. Review your selection and try again."));
+            return false;
+        }
+        let Ok(volume) = local::odin_storage::scanned_library(&g.library) else {
+            ctx.toast(t!("Drive unavailable"));
+            return false;
         };
-        ctx.send(Command::VerifyGame {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            selection: local::odin_storage::scanned_library(&g.library),
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            qa_request,
-            game: g.clone(), steam_root: ctx.local.steam_root.clone(),
-        });
-        ctx.toast(t!("Verifying files…"));
+        let Some(request) = ctx.state.integrity_verify_request(g, ctx.local.steam_root.clone(), volume.clone()) else {
+            ctx.toast(t!("The request could not be sent. Review the changes and try again."));
+            return false;
+        };
+        if self.is_app_busy(ctx, g.app_id) {
+            ctx.toast(t!("Busy"));
+            return false;
+        }
+        self.invalidate_qa_check(g.app_id);
+        self.reports.remove(&g.app_id);
+        if controlled_pass.is_some() {
+            // Existing isolated Tool QA may use its independently authenticated
+            // pass/epoch receipt, never an ordinary UI fallback. Failed token
+            // admission is a rejection, not an unscoped command or retry.
+            let Some(qa_request) = self.arm_qa_check(ctx, g, controlled_pass) else {
+                ctx.toast(t!("The request could not be sent. Review the changes and try again."));
+                return false;
+            };
+            ctx.send(Command::VerifyGame { selection: Ok(volume), qa_request: Some(qa_request),
+                game: g.clone(), steam_root: ctx.local.steam_root.clone() });
+            return true;
+        }
+        self.pending_integrity_verify.insert(g.app_id, request.clone());
+        ctx.send(Command::VerifyGameScoped { request });
+        // Running toast only on matching worker acceptance, not dispatch.
+        true
     }
 
     pub(crate) fn is_app_busy(&self, ctx: &Ctx, id: AppId) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.pending_integrity_verify.get(&id).is_some_and(|r|
+                r.matches_context(ctx.state.steam_id, ctx.state.launch_epoch))
+            || ctx.state.integrity_verifies.get(&id).is_some_and(|s|
+                s.ticket.matches_context(ctx.state.steam_id, ctx.state.launch_epoch) && s.phase.active()) {
+            return true;
+        }
         ctx.state.playing == Some(id)
             || ctx.state.launching == Some(id)
             || self.uninstalling.contains_key(&id)

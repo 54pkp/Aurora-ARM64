@@ -1652,6 +1652,19 @@ impl W21BodyInput {
         }
     }
 
+    /// Native ranges have no A/Select action or confirm cue. Consume the
+    /// controller edge solely to reveal an offscreen real control; the
+    /// range's separately scoped pointer/step handler owns adjustments.
+    pub(super) fn reveal_range(&self, ui: &Ui, id: Id, hit: &Hit, row: Rect, track: Rect) {
+        if !self.native || !hit.activated
+            || ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down() || i.pointer.primary_released()) {
+            return;
+        }
+        if self.first_edge(ui.ctx()) && self.active && !self.visible(row, Some(track)) {
+            self.reveal(id, row, Some(track));
+        }
+    }
+
     pub(super) fn step(&self, ui: &Ui, id: Id, hit: &Hit, row: Rect, control: Option<Rect>, delta: Option<i32>) -> Option<i32> {
         let delta = delta?;
         if !self.native { return Some(delta); }
@@ -1812,6 +1825,39 @@ mod w21_settings_body_tests {
                 assert!(ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
             }).textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn w30_audio_range_a_reveal_only_never_selects_or_cues_and_direction_is_separate() {
+        let ctx = egui::Context::default();
+        let id = Id::new("synthetic-audio-range");
+        let cue = Id::unique("w21-settings-body-confirm");
+        let clip = r(0., 0., 200., 120.);
+        let hidden = r(0., 110., 200., 35.);
+        let hidden_track = r(40., 110., 160., 35.);
+        let row = r(0., 20., 200., 35.);
+        let track = r(40., 20., 160., 35.);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let body = input(clip, false, None);
+            body.reveal_range(ui, id, &confirm_hit(), hidden, hidden_track);
+            assert_eq!(body.reveal.get(), Some((id, hidden)));
+            body.reveal_range(ui, id, &confirm_hit(), row, track);
+            assert_eq!(body.step(ui, id, &confirm_hit(), row, Some(track), Some(1)), None,
+                "reveal A cannot leak a same-frame adjustment");
+            assert!(ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let body = input(clip, false, None);
+            body.reveal_range(ui, id, &confirm_hit(), row, track);
+            assert!(body.reveal.get().is_none());
+            assert_eq!(body.step(ui, id, &confirm_hit(), row, Some(track), Some(-1)), None);
+            assert!(ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let body = input(clip, false, Some(Dir::Right));
+            assert_eq!(body.step(ui, id, &confirm_hit(), row, Some(track), Some(1)), Some(1));
+            assert!(ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
+        }).textures_delta.clear();
     }
 
     #[test]

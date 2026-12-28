@@ -1,7 +1,48 @@
 {
         let back_key = installed_back_key(ui.ctx());
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if manage::progress_show(bp, ui, f, id, &mut y, width) {
+            let qa_legacy = installed.as_ref().is_some_and(|g|
+                qa_tool_properties::enabled(id) && properties_owner.is_some() && has_manage_snapshot
+                && active_tab == GamePropertiesTab::InstalledFiles && qa_tool_properties::clear(bp, ui)
+                && property_view_clear(bp, ui, id, has_inline_confirm)
+                && !f.app.exiting && !f.app.demo && qa_tool_properties::selected(id, g, &f.app.local).is_some());
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let qa_legacy = true;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let scoped = if qa_legacy { None } else {
+                installed.as_ref().and_then(|g| manage::install::properties_integrity_view(bp, f, g))
+            };
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let scoped_blocking = !qa_legacy && (scoped.as_ref().is_some_and(|v| !v.can_start && !running && f.app.state.launching != Some(id))
+                || f.app.state.integrity_verifies.get(&id).is_some_and(|snap|
+                    snap.ticket.matches_context(f.app.state.steam_id, f.app.state.launch_epoch) && snap.phase.active()));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let scoped_review = installed.as_ref().and_then(|g|
+                manage::install::properties_integrity_review(&f.app.state, g, scoped.as_ref()));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            manage::install::retire_properties_integrity_repair(bp, ui.ctx(), qa_legacy, scoped_review.as_ref());
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let paint_scoped_readout = |ui: &Ui, y: &mut f32| {
+                // Exactly the same request/receipt projection as the Downloads
+                // page, including rejected, unknown-total, cancel and terminal.
+                // An old Library report is never consulted on this route.
+                if let Some(row) = scoped.as_ref().filter(|row| row.has_job) {
+                    let p = ui.painter().with_clip_rect(clip);
+                    *y = paint::wrapped(&p, pos2(left, *y + 4.0*s), &row.status,
+                        w::font(SpTypography::FIELD_LABEL*s), SpPalette::HIGH_EMPHASIS, width, 5).bottom() + 8.0*s;
+                    if let Some(fraction) = row.fraction {
+                        let track = Rect::from_min_size(pos2(left, *y), vec2(width, 6.0*s));
+                        p.rect_filled(track, paint::radius(2.0*s), SpPalette::GREYNEUTRAL_6);
+                        let fill = Rect::from_min_size(track.min, vec2(track.width()*fraction.clamp(0.0,1.0), track.height()));
+                        if fill.is_positive() { p.rect_filled(fill, paint::radius(2.0*s), SpPalette::PLAY_GREEN); }
+                        *y = track.bottom()+12.0*s;
+                    }
+                }
+            };
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !scoped_blocking
+                && manage::progress_show(bp, ui, f, id, &mut y, width) {
+                paint_scoped_readout(ui, &mut y);
                 ui.ctx().data_mut(|d| d.remove::<InstalledBackReceipt>(back_key));
                 f.view = orig_view;
                 f.pad = orig_pad;
@@ -9,16 +50,19 @@
                 return (y - top).max(orig_view.height());
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if manage::retry_show(
+            if !scoped_blocking
+                && manage::retry_show(
                 bp,
                 ui,
                 f,
                 id,
-                snap.verify_report.is_some_and(|(_, _, healthy)| !healthy),
+                scoped_review.is_some() || (qa_legacy && snap.qa_verify_seq.is_some()
+                    && snap.verify_report.is_some_and(|(_, _, healthy)| !healthy)),
                 op_busy,
                 &mut y,
                 width,
             ) {
+                paint_scoped_readout(ui, &mut y);
                 ui.ctx().data_mut(|d| d.remove::<InstalledBackReceipt>(back_key));
                 f.view = orig_view;
                 f.pad = orig_pad;
@@ -79,6 +123,8 @@
                 });
             let busy = !language_write_ready || f.app.state.moving.contains_key(&id)
                 || f.app.state.backing_up.contains_key(&id);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let busy = busy || scoped_blocking;
             let old = ui.ctx().data(|d| d.get_temp::<PanelVisit>(panel_key));
             let move_id = Id::unique(("bp-installed-move-picker", id));
             let manage_id = Id::unique(("bp-installed-manage-picker", id));
@@ -92,8 +138,12 @@
             let returning_move = false;
             let retired = ui.ctx().data_mut(|d| d.remove_temp::<InstalledBackReceipt>(back_key.with("retired")))
                 .is_some_and(|receipt| installed_back_current(receipt, copy.account, copy.app, copy.visit, frame));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let allow_scoped_panel = !scoped_blocking;
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let allow_scoped_panel = true;
             let visible = old.as_ref().filter(|v| {
-                !retired && base_enabled && copy_live && v.copy == copy
+                allow_scoped_panel && !retired && base_enabled && copy_live && v.copy == copy
                     && ((v.frame..=v.frame.saturating_add(1)).contains(&frame)
                         || (returning_move && matches!(&v.panel, FilePanel::Move))
                         || (returning_uninstall && matches!(&v.panel, FilePanel::Manage)))
@@ -204,7 +254,55 @@
             } else {
                 false
             };
-            if panel.is_none() && !switching {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if panel.is_none() && !switching && !qa_legacy {
+                use manage::install::PropertiesIntegrityIntent;
+                let verify_id = Id::unique(("bp-manage-verify", id));
+                let available = base_enabled && copy_live && has_manage_snapshot && !bp.pin_modal_open()
+                    && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open()
+                    && bp.shortcut_picker.is_none() && !bp.guide_chord_sheet;
+                let live = available && fresh && !ui.ctx().will_discard();
+                let intent = scoped.as_ref().and_then(|row| manage::install::properties_integrity_intent(row,
+                    available && !busy && !running && !op_busy, available));
+                let cancelling = matches!(intent.as_ref(), Some(PropertiesIntegrityIntent::Cancel(..)));
+                let caption = if cancelling { t!("Cancel verification") } else { t!("Verify integrity of game files") };
+                let h = if odin_body { card_detail_h } else { row_h };
+                let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
+                y += h + if odin_body { card_gap } else { 0.0 };
+                let controller_before = bp.focus.controller_press_on(verify_id);
+                let activated = if intent.is_none() {
+                    let reason = if !copy_live { t!("Drive unavailable") }
+                        else if running { t!("Available when no game is running") }
+                        else if scoped_blocking || op_busy { t!("Busy") }
+                        else if copy.account == 0 { t!("Sign in") }
+                        else { t!("Unavailable") };
+                    paint_locked_property_button(ui, &mut bp.focus, verify_id, r, clip,
+                        t!("Verify this game's files are installed correctly"), caption, reason, odin_body, s);
+                    false
+                } else if odin_body {
+                    paint_properties_card_action(ui, &mut bp.focus, verify_id, r, clip,
+                        t!("Verify this game's files are installed correctly"), None, Some(caption), false, s)
+                } else {
+                    primitives::sp_row_action(ui, &mut bp.focus, verify_id, r, clip, caption,
+                        None, None, false, s).activated
+                };
+                // Compact rows use the primitive's real minimum hit rectangle.
+                let target = if odin_body { r } else {
+                    Rect::from_center_size(r.center(), vec2(r.width().max(paint::MIN_HIT_TARGET_PX),
+                        r.height().max(paint::MIN_HIT_TARGET_PX)))
+                };
+                if manage::install::properties_integrity_permitted(bp, ui, intent.as_ref(), verify_id,
+                    target, clip, activated, controller_before, live)
+                    && let Some(ref request) = intent
+                {
+                    if !manage::install::submit_properties_integrity(bp, f, g, request) {
+                        f.actions.push(extensions::Action::Toast(t!("Unavailable").into()));
+                    }
+                    ui.ctx().request_repaint();
+                }
+                paint_scoped_readout(ui, &mut y);
+            }
+            if panel.is_none() && !switching && qa_legacy {
                 let verify_id = Id::unique(("bp-manage-verify", id));
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let tool_ink = qa_tool_properties::Cursor::start(ui, id, bp.focus.current == Some(verify_id));
@@ -266,14 +364,20 @@
                                 && bp.focus.current == Some(verify_id) && !f.app.exiting && !f.app.demo
                                 && qa_tool_properties::selected(id,g,&f.app.local).is_some())
                                 .then(|| ui.ctx().cumulative_pass_nr());
-                            with_library(f.app, f.actions, |lib, cx| lib.verify_game_properties(cx, g, pass));
+                            if pass.is_some() {
+                                with_library(f.app, f.actions, |lib, cx| lib.verify_game_properties(cx, g, pass));
+                            }
                         }
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         with_library(f.app, f.actions, |lib, cx| lib.verify_game_quiet(cx, g));
                     }
                 }
 
-                if let Some((ok, total, _healthy)) = snap.verify_report {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let legacy_report = snap.verify_report.filter(|_| snap.qa_verify_seq.is_some());
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let legacy_report = snap.verify_report;
+                if let Some((ok, total, _healthy)) = legacy_report {
                     let msg = t!("Last check: {ok} of {total} files OK", ok = ok, total = total);
                     let checked_row = Rect::from_min_size(pos2(left, y), vec2(width, if odin_body { card_single_h } else { row_h }));
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -304,7 +408,7 @@
                 manage::apply_uninstall_focus(&mut pending_focus, manage_id,
                     &mut bp.preferred, &mut bp.focus.current);
                 if action(ui, &mut bp.focus, &mut y, manage_id, t!("Manage installed files"),
-                          t!("Manage"), (!base_enabled || !copy_live).then(|| t!("Unavailable")))
+                          t!("Manage"), (!base_enabled || !copy_live || !allow_scoped_panel).then(|| if !allow_scoped_panel { t!("Busy") } else { t!("Unavailable") }))
                     && fresh
                 {
                     next_panel = Some(FilePanel::Manage);

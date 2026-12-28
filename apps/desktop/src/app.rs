@@ -19,6 +19,358 @@ mod odin_boot_net;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_boot_media;
 
+// Calibration is not an eframe preference receipt. Keep a small, versioned
+// authoritative file in Aurora's existing private configuration root; the
+// legacy prefs record is used only if this file has never existed.
+const CALIBRATION_FILE: &str = "controller-calibration-v1.json";
+const CALIBRATION_FORMAT: u32 = 1;
+const CALIBRATION_MAX_BYTES: u64 = 512 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedPadCalibration {
+    left_deadzone: f32,
+    right_deadzone: f32,
+    trigger_threshold: f32,
+    gyro_enabled: bool,
+    gyro_sensitivity: f32,
+    rumble_enabled: bool,
+    nintendo_layout: bool,
+}
+
+impl From<client::PadCalibration> for SavedPadCalibration {
+    fn from(c: client::PadCalibration) -> Self {
+        Self { left_deadzone: c.left_deadzone, right_deadzone: c.right_deadzone,
+            trigger_threshold: c.trigger_threshold, gyro_enabled: c.gyro_enabled,
+            gyro_sensitivity: c.gyro_sensitivity, rumble_enabled: c.rumble_enabled,
+            nintendo_layout: c.nintendo_layout }
+    }
+}
+
+impl From<SavedPadCalibration> for client::PadCalibration {
+    fn from(c: SavedPadCalibration) -> Self {
+        Self { left_deadzone: c.left_deadzone, right_deadzone: c.right_deadzone,
+            trigger_threshold: c.trigger_threshold, gyro_enabled: c.gyro_enabled,
+            gyro_sensitivity: c.gyro_sensitivity, rumble_enabled: c.rumble_enabled,
+            nintendo_layout: c.nintendo_layout }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CalibrationValues {
+    global: SavedPadCalibration,
+    devices: std::collections::BTreeMap<String, SavedPadCalibration>,
+}
+
+impl CalibrationValues {
+    fn from_settings(s: &client::ControllerSettings) -> Self {
+        Self { global: s.calibration.into(), devices: s.device_calibrations.iter()
+            .map(|(key, cal)| (key.clone(), (*cal).into())).collect() }
+    }
+
+    fn legacy(s: &client::ControllerSettings) -> Self {
+        Self { global: s.calibration.clamped().into(), devices: s.device_calibrations.iter()
+            .filter_map(|(key, cal)| {
+                let key = key.trim();
+                (!key.is_empty()).then(|| (key.to_owned(), cal.clamped().into()))
+            }).collect() }
+    }
+
+    fn apply(&self, s: &mut client::ControllerSettings) {
+        s.calibration = self.global.into();
+        s.device_calibrations = self.devices.iter().map(|(key, cal)| (key.clone(), (*cal).into())).collect();
+    }
+
+    fn valid(&self) -> bool {
+        let valid = |c: SavedPadCalibration| {
+            let cal = client::PadCalibration::from(c);
+            cal == cal.clamped()
+        };
+        valid(self.global) && self.devices.len() <= 1024
+            && self.devices.iter().all(|(key, cal)| !key.is_empty() && key.trim() == key
+                && key.len() <= 512 && !key.chars().any(char::is_control) && valid(*cal))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CalibrationRecord {
+    format: u32,
+    revision: u64,
+    values: CalibrationValues,
+}
+
+fn calibration_invalid() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, "Controller calibration record is unavailable or invalid")
+}
+
+fn calibration_changed() -> std::io::Error {
+    std::io::Error::other("Controller calibration settings or authorization changed")
+}
+
+fn calibration_private_root(root: &std::path::Path) -> std::io::Result<()> {
+    if !root.is_absolute() { return Err(calibration_invalid()); }
+    let meta = std::fs::symlink_metadata(root)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() { return Err(calibration_invalid()); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o077 != 0 {
+            return Err(calibration_invalid());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return Err(calibration_invalid()); } // reparse point
+    }
+    Ok(())
+}
+
+fn calibration_file_meta(meta: &std::fs::Metadata) -> bool {
+    if !meta.file_type().is_file() || meta.len() > CALIBRATION_MAX_BYTES { return false; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return false; }
+    }
+    true
+}
+
+fn read_calibration_record(root: &std::path::Path) -> std::io::Result<Option<CalibrationRecord>> {
+    use std::io::Read;
+    calibration_private_root(root)?;
+    let path = root.join(CALIBRATION_FILE);
+    let before = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !calibration_file_meta(&before) { return Err(calibration_invalid()); }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let mut file = opts.open(&path)?;
+    let opened = file.metadata()?;
+    if !calibration_file_meta(&opened) { return Err(calibration_invalid()); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (before.dev(), before.ino()) { return Err(calibration_changed()); }
+    }
+    let mut bytes = Vec::new();
+    (&mut file).take(CALIBRATION_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > CALIBRATION_MAX_BYTES || bytes.len() as u64 != opened.len() {
+        return Err(calibration_invalid());
+    }
+    let after = std::fs::symlink_metadata(path)?;
+    if !calibration_file_meta(&after) || after.len() != opened.len() { return Err(calibration_changed()); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (after.dev(), after.ino(), after.mtime(), after.mtime_nsec())
+            != (opened.dev(), opened.ino(), opened.mtime(), opened.mtime_nsec()) {
+            return Err(calibration_changed());
+        }
+    }
+    let record: CalibrationRecord = serde_json::from_slice(&bytes).map_err(|_| calibration_invalid())?;
+    if record.format != CALIBRATION_FORMAT || record.revision == 0 || !record.values.valid() {
+        return Err(calibration_invalid());
+    }
+    Ok(Some(record))
+}
+
+fn stage_calibration_record(root: &std::path::Path, record: &CalibrationRecord) -> std::io::Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    calibration_private_root(root)?;
+    if !record.values.valid() || record.revision == 0 || record.format != CALIBRATION_FORMAT {
+        return Err(calibration_invalid());
+    }
+    let bytes = serde_json::to_vec_pretty(record).map_err(|_| calibration_invalid())?;
+    if bytes.len() as u64 > CALIBRATION_MAX_BYTES { return Err(calibration_invalid()); }
+    let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
+}
+
+fn replace_calibration_record(
+    root: &std::path::Path, expected: &Option<CalibrationRecord>, next: &CalibrationRecord,
+    mut permitted: impl FnMut() -> bool,
+) -> std::io::Result<()> {
+    let tmp = stage_calibration_record(root, next)?;
+    // The expensive staging occurs with no input/watch lock; re-read and
+    // compare before the atomic replacement, then verify the durable record.
+    if read_calibration_record(root)? != *expected || !permitted() {
+        return Err(calibration_changed());
+    }
+    tmp.persist(root.join(CALIBRATION_FILE)).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(root)?.sync_all()?;
+    if read_calibration_record(root)?.as_ref() != Some(next) { return Err(calibration_changed()); }
+    Ok(())
+}
+
+struct CalibrationAuthority {
+    root: PathBuf,
+    confirmed: Option<CalibrationRecord>,
+    values: CalibrationValues,
+    blocked: bool,
+}
+
+impl CalibrationAuthority {
+    fn load(root: PathBuf, legacy: &client::ControllerSettings) -> Self {
+        let legacy = CalibrationValues::legacy(legacy);
+        match read_calibration_record(&root) {
+            Ok(confirmed) => {
+                let values = confirmed.as_ref().map_or(legacy, |record| record.values.clone());
+                Self { root, confirmed, values, blocked: false }
+            }
+            Err(_) => {
+                // A malformed/unreadable file is not a missing file. Keep it
+                // untouched, retain the legacy runtime fallback, refuse writes.
+                tracing::warn!("Controller calibration readback unavailable; refusing new calibration writes");
+                Self { root, confirmed: None, values: legacy, blocked: true }
+            }
+        }
+    }
+
+    fn recover_failed_write(&mut self, candidate: &CalibrationRecord) {
+        match read_calibration_record(&self.root) {
+            Ok(current) if current == self.confirmed => {}
+            Ok(current) if current.as_ref() == Some(candidate) => {
+                // Only roll back our own just-written revision; never replace
+                // an independently changed record or delete a previous file.
+                let Some(revision) = candidate.revision.checked_add(1) else {
+                    self.blocked = true; return;
+                };
+                let restored = CalibrationRecord { format: CALIBRATION_FORMAT, revision, values: self.values.clone() };
+                if replace_calibration_record(&self.root, &current, &restored, || true).is_ok() {
+                    self.confirmed = Some(restored);
+                } else {
+                    self.blocked = true;
+                }
+            }
+            _ => { self.blocked = true; }
+        }
+        if self.blocked {
+            tracing::warn!("Controller calibration could not verify rollback; further edits are blocked");
+        }
+    }
+
+    fn commit(
+        &mut self, before: &CalibrationValues, after: &CalibrationValues,
+        mut gate: impl FnMut() -> bool, mut publish: impl FnMut() -> bool,
+    ) -> std::io::Result<()> {
+        if self.blocked || before != &self.values || !after.valid() || !gate()
+            || read_calibration_record(&self.root)? != self.confirmed
+        { return Err(calibration_changed()); }
+        if before == after {
+            return if publish() { Ok(()) } else { Err(calibration_changed()) };
+        }
+        // Leave one revision reserved for rollback rather than wrapping.
+        let revision = self.confirmed.as_ref().map_or(0, |record| record.revision).checked_add(1)
+            .filter(|revision| *revision < u64::MAX).ok_or_else(calibration_invalid)?;
+        let candidate = CalibrationRecord { format: CALIBRATION_FORMAT, revision, values: after.clone() };
+        let stored = replace_calibration_record(&self.root, &self.confirmed, &candidate, &mut gate);
+        if stored.is_ok() && gate() && publish() {
+            self.values = after.clone();
+            self.confirmed = Some(candidate);
+            return Ok(());
+        }
+        self.recover_failed_write(&candidate);
+        Err(stored.err().unwrap_or_else(calibration_changed))
+    }
+}
+
+static CALIBRATION_AUTHORITY: std::sync::OnceLock<Mutex<CalibrationAuthority>> = std::sync::OnceLock::new();
+
+fn load_controller_preferences(root: &std::path::Path, legacy: &client::ControllerSettings) -> client::ControllerSettings {
+    let authority = CalibrationAuthority::load(root.to_path_buf(), legacy);
+    let mut settings = legacy.clone();
+    authority.values.apply(&mut settings);
+    let _ = CALIBRATION_AUTHORITY.set(Mutex::new(authority));
+    settings
+}
+
+fn controller_preferences_for_save() -> client::ControllerSettings {
+    let mut current = client::controller_settings();
+    if let Some(authority) = CALIBRATION_AUTHORITY.get() {
+        let authority = authority.lock().unwrap_or_else(|poison| poison.into_inner());
+        // eframe is only a compatibility mirror. It cannot replace a
+        // separately verified calibration revision on the next startup.
+        if authority.confirmed.is_some() { authority.values.apply(&mut current); }
+    }
+    current
+}
+
+/// Common transaction for calibration controls and resets; no producer or
+/// input lock is held while reading, staging, replacing or syncing the file.
+pub(crate) fn commit_controller_preferences(
+    expected: &client::ControllerSettings, next: client::ControllerSettings, gate: impl FnMut() -> bool,
+) -> std::io::Result<()> {
+    commit_controller_preferences_guarded(expected, next, gate, |apply| apply())
+}
+
+/// A visit-bound caller may additionally serialize just the final nonblocking
+/// memory publication with its input/wake lease. The guard cannot contain I/O.
+pub(crate) fn commit_controller_preferences_guarded(
+    expected: &client::ControllerSettings, next: client::ControllerSettings, mut gate: impl FnMut() -> bool,
+    mut publish_guard: impl FnMut(&mut dyn FnMut() -> bool) -> bool,
+) -> std::io::Result<()> {
+    let before = CalibrationValues::from_settings(expected);
+    let after = CalibrationValues::from_settings(&next);
+    let published = std::cell::Cell::new(false);
+    let mut apply = || {
+        if client::controller_settings() != *expected { return false; }
+        client::set_controller_settings(next.clone());
+        published.set(true);
+        client::controller_settings() == next
+    };
+    // Non-calibration settings retain their existing path and do not create
+    // or overwrite a calibration record; serialize publication via the guard.
+    if before == after {
+        return if gate() && publish_guard(&mut apply) { Ok(()) } else { Err(calibration_changed()) };
+    }
+    let authority = CALIBRATION_AUTHORITY.get().ok_or_else(calibration_changed)?;
+    let mut authority = authority.lock().unwrap_or_else(|p| p.into_inner());
+    let result = authority.commit(&before, &after,
+        || gate() && client::controller_settings() == *expected,
+        || publish_guard(&mut apply));
+    if result.is_err() && published.get() {
+        // No stale whole-settings restore. If a publication raced with an
+        // unrelated preference change, revert only the calibration we own.
+        let mut current = client::controller_settings();
+        if CalibrationValues::from_settings(&current) == after {
+            before.apply(&mut current);
+            client::set_controller_settings(current);
+        }
+    }
+    result
+}
+
 /// Only notifications are coalesced; all payloads still use the normal FIFO.
 #[derive(Default)]
 struct PassiveDeadline(std::sync::atomic::AtomicU64);
@@ -2590,9 +2942,10 @@ impl SteamApp {
         let startup_boot = std::time::Instant::now();
         let mut startup_scheduler = crate::bigpicture::startup_scheduler::StartupScheduler::new();
         let _ = startup_scheduler.poll_due_tasks(0);
-        let prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
+        let mut prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
         client::ipc::set_preferred_steam_ui_language(prefs.steam_ui_language.as_deref());
         let cfg_dir = client::store::config_dir();
+        prefs.controller = load_controller_preferences(&cfg_dir, &prefs.controller);
         // Defer synchronous bundled-theme sync and directory scanning to a background
         // task scheduled after first paint so frame 1 stays inside the 150ms boot budget.
         let theme_manager = themes::ThemeManager::new(cfg_dir.join("themes"), cfg_dir.join("theme-data"));
@@ -4702,7 +5055,7 @@ impl SteamApp {
             self.prefs.odin_display_per_app = client::odin_display::save();
         }
         self.prefs.gameplay_downloads = client::gameplay_downloads();
-        self.prefs.controller = client::controller_settings();
+        self.prefs.controller = controller_preferences_for_save();
         self.prefs.controller_bindings = client::app_bindings();
         self.preferences_revision = Some(revision);
     }
@@ -7524,6 +7877,110 @@ mod tests {
         assert_eq!(prefs.scroll_speed, 1.0);
         assert!(prefs.smooth_scroll && !prefs.cap_fps && !prefs.fps_high_contrast);
         assert!(!prefs.ask_account);
+    }
+
+    #[test]
+    fn w30_calibration_cold_restart_reads_durable_revision_not_stale_prefs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let mut legacy = client::ControllerSettings::default();
+        let key_a = "1234:0001";
+        let key_b = "1234:0002";
+        legacy.calibration.left_deadzone = 0.21;
+        legacy.set_device_calibration(key_b, client::PadCalibration { left_deadzone: 0.31, ..legacy.calibration });
+        let before = CalibrationValues::from_settings(&legacy);
+        let mut first = CalibrationAuthority::load(root.clone(), &legacy);
+        assert_eq!(first.values, before);
+        assert_eq!(first.confirmed, None);
+        let mut updated = legacy.clone();
+        updated.set_device_calibration(key_a, client::PadCalibration { left_deadzone: 0.29, ..legacy.calibration });
+        let after = CalibrationValues::from_settings(&updated);
+        let published = std::cell::Cell::new(false);
+        first.commit(&before, &after, || true, || { published.set(true); true }).unwrap();
+        assert!(published.get());
+        assert_eq!(first.confirmed.as_ref().unwrap().revision, 1);
+        let mut stale = legacy.clone();
+        stale.calibration.left_deadzone = 0.05;
+        stale.device_calibrations.clear();
+        stale.families.xbox = false;
+        let mut cold = CalibrationAuthority::load(root.clone(), &stale);
+        cold.values.apply(&mut stale);
+        assert_eq!(CalibrationValues::from_settings(&stale), after);
+        assert!(!stale.families.xbox); // unrelated preference survives
+        let mut reset = stale.clone();
+        reset.set_device_calibration(key_a, client::PadCalibration::default());
+        let reset_values = CalibrationValues::from_settings(&reset);
+        cold.commit(&after, &reset_values, || true, || true).unwrap();
+        assert_eq!(cold.confirmed.as_ref().unwrap().revision, 2);
+        assert_eq!(CalibrationAuthority::load(root, &legacy).values, reset_values);
+        assert_eq!(reset.calibration_for(key_b), updated.calibration_for(key_b));
+    }
+
+    #[test]
+    fn w30_calibration_write_denial_stale_revision_and_invalid_record_do_not_publish() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let legacy = client::ControllerSettings::default();
+        let before = CalibrationValues::from_settings(&legacy);
+        let mut changed = legacy.clone();
+        changed.set_device_calibration("1234:0001", client::PadCalibration { left_deadzone: 0.27, ..legacy.calibration });
+        let after = CalibrationValues::from_settings(&changed);
+        let mut store = CalibrationAuthority::load(root.clone(), &legacy);
+        let calls = std::cell::Cell::new(0);
+        let denied = store.commit(&before, &after, || {
+            calls.set(calls.get() + 1);
+            calls.get() == 1 // deny after temp staging but before replacement
+        }, || panic!("must not publish"));
+        assert!(denied.is_err());
+        assert_eq!(store.values, before);
+        assert!(read_calibration_record(&root).unwrap().is_none());
+        // A real file-system refusal on the isolated root must never publish.
+        let refused = tempfile::tempdir().unwrap();
+        let mut refused_store = CalibrationAuthority::load(refused.path().to_path_buf(), &legacy);
+        std::fs::create_dir(refused.path().join(CALIBRATION_FILE)).unwrap();
+        assert!(refused_store.commit(&before, &after, || true, || panic!("unwritable record")).is_err());
+        assert_eq!(refused_store.values,before);
+        // Invalid or unowned expected record is never reset/overwritten.
+        let rival = CalibrationRecord { format: CALIBRATION_FORMAT, revision: 41, values: after.clone() };
+        replace_calibration_record(&root, &None, &rival, || true).unwrap();
+        assert!(store.commit(&before, &after, || true, || panic!("stale CAS")).is_err());
+        assert_eq!(read_calibration_record(&root).unwrap(), Some(rival));
+        let mut cold = CalibrationAuthority::load(root.clone(), &legacy);
+        assert!(cold.commit(&before, &after, || true, || panic!("stale base")).is_err());
+        drop(cold);
+        // A separate private fixture with an incomplete schema is not absence.
+        let bad = tempfile::tempdir().unwrap();
+        let mut file = tempfile::NamedTempFile::new_in(bad.path()).unwrap();
+        use std::io::Write;
+        file.write_all(b"{\"format\":1,\"revision\":1,\"values\":{}}").unwrap();
+        file.persist(bad.path().join(CALIBRATION_FILE)).unwrap();
+        let mut invalid = CalibrationAuthority::load(bad.path().to_path_buf(), &legacy);
+        assert!(invalid.blocked);
+        assert!(invalid.commit(&before, &after, || true, || panic!("invalid record")).is_err());
+    }
+
+    #[test]
+    fn w30_calibration_loss_after_disk_readback_rolls_back_own_revision_before_cold_restart() {
+        for revoke in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().to_path_buf();
+            let legacy = client::ControllerSettings::default();
+            let before = CalibrationValues::from_settings(&legacy);
+            let mut changed = legacy.clone();
+            changed.set_device_calibration("1234:0001", client::PadCalibration { left_deadzone: 0.32, ..legacy.calibration });
+            let after = CalibrationValues::from_settings(&changed);
+            let mut store = CalibrationAuthority::load(root.clone(), &legacy);
+            let checks = std::cell::Cell::new(0);
+            let commits = std::cell::Cell::new(0);
+            assert!(store.commit(&before, &after, || {
+                checks.set(checks.get() + 1);
+                !revoke || checks.get() < 3
+            }, || { commits.set(commits.get() + 1); false }).is_err());
+            assert_eq!(commits.get(), if revoke { 0 } else { 1 });
+            assert_eq!(store.values, before);
+            assert_eq!(store.confirmed.as_ref().unwrap().revision, 2);
+            assert_eq!(CalibrationAuthority::load(root, &changed).values, before);
+        }
     }
 
     #[test]

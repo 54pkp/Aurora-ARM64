@@ -6356,8 +6356,16 @@ impl BigPicture {
             || self.library_filter_drawer.is_some();
         let page = self.page();
         let input_page_epoch = self.page_focus_epoch;
+        // Retire a previous account/login draft before it can be drawn or
+        // receive an input edge. Same-account revision conflicts keep the draft.
+        if self.manage.launch.as_ref().is_some_and(|edit| !matches!(page,
+            Page::GameManage(id) if edit.owns(app.state.steam_id, id, app.state.launch_epoch))) {
+            self.manage.launch = None;
+            self.osk.reset_focus();
+        }
         let launch_edit_scope = if let Page::GameManage(id) = page {
-            self.manage.launch.as_ref().filter(|edit| edit.app == id)
+            self.manage.launch.as_ref().filter(|edit| edit.owns(app.state.steam_id, id, app.state.launch_epoch)
+                && !edit.needs_snapshot())
                 .map(|_| (app.state.steam_id, app.state.launch_epoch))
         } else { None };
         let chat = matches!(page, Page::Chat(_));
@@ -7780,6 +7788,18 @@ impl BigPicture {
         if let Some(msg) = self.chat_navigation_notice.take() {
             f.actions.push(Action::Toast(msg));
         }
+        // Sealing is part of the actual opening frame, after either Properties
+        // layout created the draft, before any submit can be consumed.
+        if let Page::GameManage(id) = page
+            && self.page() == page
+            && self.manage.launch.as_ref().is_some_and(|edit| edit.needs_snapshot()) {
+            let (owner, epoch) = (f.app.state.steam_id, f.app.state.launch_epoch);
+            let saved = screens::with_library(f.app, f.actions, |lib, _|
+                lib.launch_options_snapshot(owner, id)).flatten();
+            if let Some(edit) = self.manage.launch.as_mut() {
+                edit.seal(owner, id, epoch, saved);
+            }
+        }
         let private_beta_fenced = steam_ui::game_menus::private_beta_input_fenced(&ctx);
         if !private_beta_fenced && !drawer_open && !self.cloud_conflict.is_open()
             && !self.pin_modal_open() && !self.launch_dialog && self.osk_open() {
@@ -7811,25 +7831,24 @@ impl BigPicture {
                 self.osk.queue_function_key(action);
                 if let Some(outcome) = apply_field_overlay_action(self, &page, action, &ctx, f.app.state.steam_id, &f.app.client, visible_h) {
                     if outcome.submitted && let Page::GameManage(id) = page && self.page() == page {
-                        let owner = f.app.state.steam_id;
-                        // A missing Library is a failed read, not an empty
-                        // original. Do not take the draft before acquisition;
-                        // keep the editor open on a failed memory readback.
+                        let (owner, epoch) = (f.app.state.steam_id, f.app.state.launch_epoch);
                         if owner != 0 {
-                            let submitted = screens::with_library(f.app, f.actions, |lib, _| {
-                                let before = lib.game_launch_options(id).to_owned();
-                                let Some(draft) = self.manage.launch.take() else { return true; };
-                                let Some(text) = draft.submitted(owner, id) else { return true; };
-                                lib.set_game_launch_options(id, text.clone());
-                                if lib.game_launch_options(id) == text.as_str() { return true; }
-                                let mut retained = manage::LaunchEdit::new(id, owner, before);
-                                retained.text = text;
-                                self.manage.launch = Some(retained);
-                                false
-                            });
-                            if submitted == Some(true) {
+                            let submitted = if let Some(draft) = self.manage.launch.as_ref() {
+                                if draft.unchanged(owner, id, epoch) {
+                                    true // no mutation requested
+                                } else if let Some((expected, text)) = draft.exact_submission(owner, id, epoch) {
+                                    screens::with_library(f.app, f.actions, |lib, _| {
+                                        lib.try_save_launch_options(owner, id, expected, text).is_ok()
+                                    }) == Some(true)
+                                } else { false }
+                            } else { false };
+                            if submitted {
+                                self.manage.launch = None;
                                 self.osk.reset_focus();
                             } else {
+                                // Keep both original revision and entered text.
+                                // In particular, don't rebase after a plugin
+                                // changed the value, or fake a persistent receipt.
                                 f.actions.push(Action::Toast(t!("Launch options could not be saved; try again.").to_owned()));
                                 ctx.request_repaint();
                             }

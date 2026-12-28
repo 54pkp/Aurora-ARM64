@@ -9,7 +9,8 @@ mod tests;
 use super::{Act, BigPicture, CONTROLLER, ChoiceChange, Page, Row, current_controller_panel, choice, keyed_menu_step, menu_step, step_act};
 use crate::bigpicture::{Playback, input::Press};
 use super::pad_details::{addressable, controller_label, is_sysfs};
-use client::pads::{apply_gyro_calibration, gyro_calibration_snapshot, GyroCalibrationScope};
+use client::pads::{apply_gyro_calibration, gyro_calibration_snapshot, GyroCalibrationScope,
+    GyroActivationCapabilities, GyroActivationCapability, GyroActivationReceipt};
 use client::pads::emulation::EmulatedDevice;
 use client::pads::gyro::{
     CalibrationSampleOutcome, CalibrationState, GyroActivation, GyroBias, GyroBehavior, GyroCalibrator, GyroConfig,
@@ -311,7 +312,7 @@ fn next_gyro_activation_button(config: GyroConfig, change: ChoiceChange) -> Opti
     choices.get(index).map(|(mask, _)| *mask)
 }
 
-fn gyro_activation_button_row(config: GyroConfig, save_failed: bool) -> Row {
+fn gyro_activation_button_row(config: GyroConfig, save_failed: bool, receipt:Option<GyroActivationReceipt>) -> Row {
     let choices = gyro_activation_button_choices();
     let selected = gyro_activation_button_index(&choices, config.activation_button_mask);
     let note = if save_failed {
@@ -327,8 +328,12 @@ fn gyro_activation_button_row(config: GyroConfig, save_failed: bool) -> Row {
         keyed_menu_step(
             choices.iter().map(|(mask, label)| (format!("{mask:04x}"), (*label).to_owned())),
             Some(selected),
-            |_, _, ctx, change| {
+            move |_, _, ctx, change| {
                 let mut config = client::pads::gyro_config();
+                if receipt.as_ref().is_some_and(|r|!r.allows_now(GyroActivation::ButtonHold)) {
+                    ctx.request_repaint();
+                    return;
+                }
                 if let Some(mask) = next_gyro_activation_button(config, change) {
                     // Read a fresh configuration at dispatch, and let the
                     // existing reload/save path publish the actual readback.
@@ -353,14 +358,61 @@ fn nearest_gyro_setting<const N: usize>(value: f32, choices: &[(f32, &'static st
     }).map_or(0, |(i, _)| i)
 }
 
-fn gyro_mapping_rows() -> Vec<Row> {
-    gyro_mapping_rows_for(
+fn gyro_activation_modes(current:GyroActivation,caps:GyroActivationCapabilities)->Vec<GyroActivation>{
+    // The current saved value must stay visible even if its physical source
+    // is missing/unknown. Other unavailable modes are not selectable entries.
+    GYRO_ACTIVATIONS.into_iter().filter(|mode|*mode==current
+        || caps.for_mode(*mode)==GyroActivationCapability::Supported).collect()
+}
+
+fn gyro_activation_pick(current:GyroActivation,shown:&[GyroActivation],change:ChoiceChange)->Option<GyroActivation>{
+    let from=shown.iter().position(|mode|*mode==current)?;
+    let index=match change {
+        ChoiceChange::Pick(i)=>i,
+        ChoiceChange::Step(_)=>change.index(shown.len(),from),
+    };
+    shown.get(index).copied().filter(|mode|*mode!=current)
+}
+
+fn gyro_activation_note(cfg:GyroConfig,save_failed:bool,caps:GyroActivationCapabilities)->String{
+    let mut note=if save_failed {
+        t!("Gyro mapping could not be saved.").to_owned()
+    } else if cfg.activation==GyroActivation::ButtonHold && cfg.activation_button_mask==0 {
+        t!("No activation button is assigned.").to_owned()
+    } else {String::new()};
+    for mode in [GyroActivation::StickTouch,GyroActivation::BackPaddle] {
+        let reason=match caps.for_mode(mode) {
+            GyroActivationCapability::Supported=>continue,
+            GyroActivationCapability::Missing=>t!("Not supported on this device"),
+            GyroActivationCapability::Unknown=>t!("Unknown"),
+        };
+        if !note.is_empty(){note.push_str(" · ");}
+        note.push_str(&format!("{}: {reason}",gyro_activation_name(mode)));
+    }
+    note
+}
+
+fn gyro_mapping_rows(pad:&DetectedController) -> Vec<Row> {
+    // Use the exact controller selected above, never a global/default SDL
+    // handle, model-key or the current state of a button/finger.
+    let receipt=client::pads::native_gyro_activation_receipt(pad);
+    let caps=receipt.as_ref().map_or_else(GyroActivationCapabilities::default,|r|r.capabilities());
+    gyro_mapping_rows_for_capabilities(
         client::pads::gyro_config(),
         gyro_mapping_save_failed().load(std::sync::atomic::Ordering::Relaxed),
+        caps,receipt,
     )
 }
 
-fn gyro_mapping_rows_for(cfg: GyroConfig, save_failed: bool) -> Vec<Row> {
+#[cfg(test)]
+fn gyro_mapping_rows_for(cfg:GyroConfig,save_failed:bool)->Vec<Row>{
+    gyro_mapping_rows_for_capabilities(cfg,save_failed,GyroActivationCapabilities{
+        trackpad_touch:GyroActivationCapability::Supported,back_paddle:GyroActivationCapability::Supported,
+    },None)
+}
+
+fn gyro_mapping_rows_for_capabilities(cfg: GyroConfig, save_failed: bool,
+    caps:GyroActivationCapabilities,receipt:Option<GyroActivationReceipt>) -> Vec<Row> {
     const SENSITIVITY: [(f32, &str); 11] = [
         (0.1, "0.1×"), (0.25, "0.25×"), (0.5, "0.5×"), (0.75, "0.75×"),
         (1.0, "1.0×"), (1.25, "1.25×"), (1.5, "1.5×"), (2.0, "2.0×"),
@@ -374,29 +426,40 @@ fn gyro_mapping_rows_for(cfg: GyroConfig, save_failed: bool) -> Vec<Row> {
     // Do not display a desired value optimistically. Render the active
     // configuration returned by gyro_config(), with the actual error state.
     let cfg = cfg.clamped();
-    let mode = GYRO_ACTIVATIONS.iter().position(|item| *item == cfg.activation);
-    let mode_note = if save_failed {
-        t!("Gyro mapping could not be saved.")
-    } else if cfg.activation == GyroActivation::ButtonHold && cfg.activation_button_mask == 0 {
-        t!("No activation button is assigned.")
-    } else {
-        ""
-    };
+    let modes=gyro_activation_modes(cfg.activation,caps);
+    let mode=modes.iter().position(|item|*item==cfg.activation);
+    let mode_note=gyro_activation_note(cfg,save_failed,caps);
+    let mode_entries=modes.iter().map(|item|{
+        let key=GYRO_ACTIVATIONS.iter().position(|m|m==item).unwrap_or(0);
+        (format!("gyro-activation-{key}"),gyro_activation_name(*item).to_owned())
+    }).collect::<Vec<_>>();
     let sensitivity = SENSITIVITY.iter().position(|(value, _)| *value == cfg.sensitivity);
     let deadzone = DEADZONE.iter().position(|(value, _)| *value == cfg.deadzone_deg_s);
+    let button_receipt=receipt.clone();
     let mut rows = vec![
-        choice("ctrl-gyro-activation", t!("Gyro activation"), mode_note,
-            gyro_activation_name(cfg.activation).to_owned(), mode == Some(0), mode == Some(GYRO_ACTIVATIONS.len() - 1),
-            menu_step(GYRO_ACTIVATIONS.into_iter().map(gyro_activation_name), mode, |_, _, ctx, change| {
-                update_gyro_mapping(|config| {
-                    let from = GYRO_ACTIVATIONS.iter().position(|item| *item == config.activation).unwrap_or(0);
-                    config.activation = GYRO_ACTIVATIONS[change.index(GYRO_ACTIVATIONS.len(), from)];
-                });
+        choice("ctrl-gyro-activation", t!("Gyro activation"), &mode_note,
+            gyro_activation_name(cfg.activation).to_owned(), mode == Some(0), mode == Some(modes.len() - 1),
+            keyed_menu_step(mode_entries, mode, move |_, _, ctx, change| {
+                let mut live=client::pads::gyro_config();
+                if live.activation==cfg.activation {
+                    if let Some(target)=gyro_activation_pick(live.activation,&modes,change) {
+                        // The receipt is for one connection generation. An
+                        // old popup cannot use a newly attached same-model
+                        // device. Unknown capability cannot authorize a new
+                        // hardware-specific global preference.
+                        let hardware_specific=matches!(target,GyroActivation::StickTouch|GyroActivation::BackPaddle);
+                        let allowed=receipt.as_ref().map_or(!hardware_specific,|r|r.allows_now(target));
+                        if allowed && caps.for_mode(target)==GyroActivationCapability::Supported {
+                            live.activation=target;
+                            save_gyro_mapping(live);
+                        }
+                    }
+                }
                 ctx.request_repaint();
             })),
     ];
     if cfg.activation == GyroActivation::ButtonHold {
-        rows.push(gyro_activation_button_row(cfg, save_failed));
+        rows.push(gyro_activation_button_row(cfg,save_failed,button_receipt));
     }
     rows.extend([
         choice("ctrl-gyro-sensitivity", t!("Gyro sensitivity"), "", format!("{}×", cfg.sensitivity),
@@ -1642,7 +1705,7 @@ fn rows_with_global_target(
         let active_targets = active_target_metadata(&addressable_pads, configured_global);
         out.push(gyro_calibration_row(primary, active_targets.as_deref()));
         if gyro_calibration_gate(primary, active_targets.as_deref()) == GyroCalibrationGate::Ready {
-            out.extend(gyro_mapping_rows());
+            out.extend(gyro_mapping_rows(primary));
         }
     }
     out
@@ -2508,6 +2571,36 @@ mod selection_tests {
             classify_motion_reason(&sysfs_xb, Some(&alt)),
             MotionReason::HardwareUnavailable
         );
+    }
+
+    #[test]
+    fn w30_gyro_activation_options_fail_closed_and_keep_saved_value() {
+        use GyroActivation::*;
+        use GyroActivationCapability::*;
+        let caps=GyroActivationCapabilities{trackpad_touch:Missing,back_paddle:Unknown};
+        let options=gyro_activation_modes(AlwaysOn,caps);
+        assert_eq!(options,[AlwaysOn,LeftTriggerPull,RightTriggerPull,ButtonHold]);
+        assert_eq!(gyro_activation_pick(RightTriggerPull,&options,ChoiceChange::Step(1)),Some(ButtonHold));
+        assert_eq!(gyro_activation_pick(AlwaysOn,&options,ChoiceChange::Pick(options.len())),None);
+        let retained=GyroConfig{activation:StickTouch,..GyroConfig::default()};
+        let options=gyro_activation_modes(retained.activation,caps);
+        assert_eq!(options,[AlwaysOn,LeftTriggerPull,RightTriggerPull,StickTouch,ButtonHold]);
+        assert_eq!(gyro_activation_pick(StickTouch,&options,ChoiceChange::Pick(3)),None);
+        assert_eq!(gyro_activation_pick(StickTouch,&options,ChoiceChange::Step(1)),Some(ButtonHold));
+        let rows=gyro_mapping_rows_for_capabilities(retained,false,caps,None);
+        let Row::Choice{value,note,step,..}=&rows[0] else{panic!("activation choice")};
+        assert_eq!(value,t!("Trackpad Touch"));
+        assert!(note.contains(t!("Not supported on this device")));
+        assert!(note.contains(t!("Unknown")));
+        let menu=step.menu.as_ref().unwrap();
+        assert_eq!(menu.selected,Some(3));
+        assert!(!menu.entries.iter().any(|(_,label)|label==t!("Back Grip Paddle")));
+        let available=GyroActivationCapabilities{trackpad_touch:Supported,back_paddle:Supported};
+        let all=gyro_activation_modes(AlwaysOn,available);
+        assert_eq!(all,GYRO_ACTIVATIONS);
+        let rows=gyro_mapping_rows_for_capabilities(retained,false,available,None);
+        let Row::Choice{note,..}=&rows[0] else{panic!("activation choice")};
+        assert!(note.is_empty());
     }
 
     #[test]

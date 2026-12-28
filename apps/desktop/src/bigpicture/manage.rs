@@ -323,15 +323,45 @@ pub(crate) struct LaunchEdit {
     owner: model::SteamId,
     pub(crate) text: String,
     original: String,
+    login_epoch: Option<u64>,
+    saved: Option<crate::builtin::library::LaunchOptionsSnapshot>,
 }
 
 impl LaunchEdit {
     pub(crate) fn new(app: AppId, owner: model::SteamId, text: String) -> Self {
-        Self { app, owner, original: text.clone(), text }
+        Self { app, owner, original: text.clone(), text, login_epoch: None, saved: None }
     }
 
     pub(super) fn submitted(self, owner: model::SteamId, app: AppId) -> Option<String> {
         (self.owner == owner && self.app == app && self.text != self.original).then_some(self.text)
+    }
+
+    pub(super) fn owns(&self, owner: model::SteamId, app: AppId, epoch: u64) -> bool {
+        owner != 0 && self.owner == owner && self.app == app
+            && self.login_epoch.is_none_or(|opened| opened == epoch)
+    }
+
+    pub(super) fn needs_snapshot(&self) -> bool { self.login_epoch.is_none() }
+
+    // Both Properties renderers use new(); the real frame immediately seals
+    // that opening with the cached revision. A failed acquisition is not
+    // retried/rebased on a later frame, even if the text happens to match.
+    pub(super) fn seal(&mut self, owner: model::SteamId, app: AppId, epoch: u64,
+        saved: Option<crate::builtin::library::LaunchOptionsSnapshot>) {
+        if self.needs_snapshot() && self.owns(owner, app, epoch) {
+            self.login_epoch = Some(epoch);
+            self.saved = saved.filter(|snapshot| snapshot.text == self.original);
+        }
+    }
+
+    pub(super) fn exact_submission(&self, owner: model::SteamId, app: AppId, epoch: u64)
+        -> Option<(&crate::builtin::library::LaunchOptionsSnapshot, &str)> {
+        if !self.owns(owner, app, epoch) || self.login_epoch != Some(epoch) { return None; }
+        Some((self.saved.as_ref()?, &self.text))
+    }
+
+    pub(super) fn unchanged(&self, owner: model::SteamId, app: AppId, epoch: u64) -> bool {
+        self.owns(owner, app, epoch) && self.login_epoch == Some(epoch) && self.text == self.original
     }
 }
 
@@ -345,6 +375,20 @@ mod launch_tests {
         assert_eq!(draft().submitted(7, 100).as_deref(), Some("-novid"));
         assert_eq!(draft().submitted(7, 200), None);
         assert_eq!(draft().submitted(8, 100), None);
+    }
+
+    #[test]
+    fn w30_launch_draft_failed_snapshot_never_rebinds_or_crosses_login() {
+        let mut draft = LaunchEdit::new(100, 7, "old".into());
+        assert!(draft.needs_snapshot());
+        draft.seal(7, 100, 45, None);
+        assert!(!draft.needs_snapshot());
+        draft.text = "new".into();
+        assert!(draft.exact_submission(7, 100, 45).is_none());
+        assert!(!draft.owns(7, 100, 46));
+        assert!(!draft.owns(8, 100, 45));
+        assert!(!draft.unchanged(7, 100, 45));
+        assert_eq!(draft.text, "new"); // failed save retains user's text
     }
 }
 
