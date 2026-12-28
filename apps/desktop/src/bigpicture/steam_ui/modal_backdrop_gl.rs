@@ -31,6 +31,8 @@ enum Pass {
     Vertical,
     Copied,
     Blitted,
+    Mapping,
+    SideSource,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,7 +308,7 @@ pub(crate) fn paint_power_backdrop(
 /// the root once before its veil, using the launcher's existing Glow cache.
 /// The separate Power opt-in and QAM diagnostic probes stay surface-specific.
 pub(crate) fn paint_dialog_backdrop(p: &Painter, rect: Rect, scale: f32, extent: f32) {
-    shared::paint_power_backdrop(p, rect, scale, extent, |blur| {
+    shared::paint_dialog_backdrop(p, rect, scale, extent, |blur| {
         same_frame_callback(p, Surface::Dialog, blur, false, SideCapture::Independent)
     });
 }
@@ -372,11 +374,43 @@ struct SideMarker {
     pair: Arc<AtomicBool>,
 }
 
-fn take_side_source(source_role: &SideCapture, saved_root: &mut Option<(Arc<AtomicBool>, bool)>) -> Option<bool> {
+/// Physical mapping is part of the sample receipt, not the texture
+/// allocation key. A scale change can keep the same physical texture size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RenderMapping {
+    size: [u32; 2],
+    ppp_bits: u32,
+    root_draw_buffer: u32,
+}
+
+impl RenderMapping {
+    fn new(size: [u32; 2], ppp: f32, root_draw_buffer: u32) -> Self {
+        Self { size, ppp_bits: ppp.to_bits(), root_draw_buffer }
+    }
+}
+
+struct SavedSideSource {
+    pair: Arc<AtomicBool>,
+    mapping: RenderMapping,
+    blitted: bool,
+}
+
+fn exact_callback_ppp(expected: f32, actual: f32) -> bool {
+    expected.is_finite() && expected > 0.0 && expected.to_bits() == actual.to_bits()
+}
+
+/// A confirmed paired footer cannot use an independent capture after its
+/// first marker: that root may already contain the body Gaussian. Missing,
+/// wrong mapping or consumed receipt means the existing dim-only fallback.
+fn take_side_source(
+    source_role: &SideCapture, mapping: RenderMapping, saved_root: &mut Option<SavedSideSource>,
+) -> Result<Option<bool>, ()> {
     let prior = saved_root.take();
     match source_role {
-        SideCapture::Footer(pair) => prior.filter(|(owner, _)| Arc::ptr_eq(owner, pair)).map(|(_, blitted)| blitted),
-        _ => None,
+        SideCapture::Footer(pair) => prior
+            .filter(|source| Arc::ptr_eq(&source.pair, pair) && source.mapping == mapping)
+            .map(|source| Some(source.blitted)).ok_or(()),
+        _ => Ok(None),
     }
 }
 
@@ -429,6 +463,7 @@ fn same_frame_callback(
     let qam = surface.qam();
     let launcher_capture = matches!(surface, Surface::BackgroundGlass | Surface::Dialog);
     let frame = qam.then(|| p.ctx().cumulative_frame_nr());
+    let expected_ppp = p.ctx().pixels_per_point();
     if p.ctx().viewport_id() != ViewportId::ROOT {
         if let Some(frame) = frame {
             qam_trace(Pass::NoRoot, frame, None);
@@ -454,13 +489,22 @@ fn same_frame_callback(
             stages_enabled: mode == TraceMode::StagesOnce, ..FrameProbe::default()
         });
         let radius = kernel.as_ref().map(|kernel| kernel.radius);
-        let pass = match (kernel, state.lock()) {
-            (Some(kernel), Ok(mut state)) => {
-                // Glow is drawing this window right now, before the veil/panel.
-                unsafe { state.paint(painter.gl(), info, &kernel, launcher_capture, &source_role, probe.as_mut()) }
+        let pass = match state.lock() {
+            Ok(mut state) if !exact_callback_ppp(expected_ppp, info.pixels_per_point) => {
+                let _ = state.retire_side_source();
+                Pass::Mapping
             }
-            (None, _) => Pass::Kernel,
-            (_, Err(_)) => Pass::Context,
+            Ok(mut state) => match kernel {
+                Some(kernel) => {
+                    // Only the actual, consistently mapped current draw.
+                    unsafe { state.paint(painter.gl(), info, &kernel, launcher_capture, &source_role, probe.as_mut()) }
+                }
+                None => {
+                    let _ = state.retire_side_source();
+                    Pass::Kernel
+                }
+            },
+            Err(_) => Pass::Context,
         };
         if let Some(frame) = frame {
             qam_trace(pass, frame, Some(metrics));
@@ -509,7 +553,7 @@ struct Resources {
     size: [i32; 2],
     // Only the matching second marker may consume this exact current-root
     // source. Independent captures invalidate it, including copy failures.
-    side_source: Option<(Arc<AtomicBool>, bool)>,
+    side_source: Option<SavedSideSource>,
 }
 impl Resources {
     unsafe fn create(gl: &glow::Context) -> Option<Self> {
@@ -788,9 +832,12 @@ impl Resources {
         kernel: &BlurKernel,
         qam: bool,
         source_role: &SideCapture,
+        mut saved_root: Option<SavedSideSource>,
         mut probe: Option<&mut FrameProbe>,
     ) -> Pass {
         unsafe {
+            let mapping = RenderMapping::new(info.screen_size_px, info.pixels_per_point,
+                gl.get_parameter_i32(glow::DRAW_BUFFER0) as u32);
             let [Ok(w), Ok(h)] = info.screen_size_px.map(i32::try_from) else {
                 return Pass::Bounds;
             };
@@ -820,7 +867,15 @@ impl Resources {
                 return Pass::Resources;
             };
             if self.size != [w, h] {
-                self.side_source = None;
+                // Reallocation invalidates all existing source bytes even
+                // if the receipt happens to carry the same pair identity.
+                saved_root = None;
+            }
+            let retained = match take_side_source(source_role, mapping, &mut saved_root) {
+                Ok(retained) => retained,
+                Err(()) => return Pass::SideSource,
+            };
+            if self.size != [w, h] {
                 for texture in [source, temp] {
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                     for param in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
@@ -867,7 +922,7 @@ impl Resources {
             let pad = kernel.radius as i32 + 1; // bilinear edge guard, including fractional DPR
             let [tx, ty, tw, th] = shared::expand_scissor(write, [w, h], 1, pad);
             let input = shared::expand_scissor([tx, ty, tw, th], [w, h], pad, 1);
-            let retained = take_side_source(source_role, &mut self.side_source);
+            let mut paired_capture = None;
             let blitted = if let Some(blitted) = retained {
                 // Exact adjacent pair, current frame, same owner and size. Do
                 // not resample the already blurred body across the footer halo.
@@ -884,7 +939,9 @@ impl Resources {
                     Ok(blitted) => blitted,
                     Err(pass) => return pass,
                 };
-                if let Some(pair) = paired { self.side_source = Some((pair.clone(), blitted)); }
+                if let Some(pair) = paired {
+                    paired_capture = Some(SavedSideSource { pair: pair.clone(), mapping, blitted });
+                }
                 blitted
             };
             if let Some(probe) = probe.as_deref_mut() {
@@ -933,6 +990,9 @@ impl Resources {
             gl.enable(glow::SCISSOR_TEST);
             gl.scissor(tx, ty, tw, th);
             gl.disable(glow::BLEND);
+            // The intermediate is freshly authored RGBA even if the previous
+            // final pass preserved window alpha.
+            gl.color_mask(true, true, true, true);
             gl.viewport(0, 0, w, h);
             gl.bind_texture(glow::TEXTURE_2D, Some(source));
             gl.bind_vertex_array(Some(vao));
@@ -972,11 +1032,10 @@ impl Resources {
                 clip.width_px,
                 clip.height_px,
             );
-            if qam || kernel.preserve_destination_alpha {
-                // Preserve destination/window alpha. eframe restores the
-                // painter's color mask before the sharp veil/foreground.
-                gl.color_mask(true, true, true, false);
-            }
+            // Capture-route permission must not silently alter the kernel
+            // compositing contract. D01 dialog and BackgroundGlass explicitly
+            // preserve destination/window alpha, while ordinary Power does not.
+            gl.color_mask(true, true, true, !kernel.preserve_destination_alpha);
             gl.bind_texture(glow::TEXTURE_2D, Some(temp));
             gl.uniform_2_f32(step.as_ref(), 0.0, 1.0 / h as f32);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
@@ -991,11 +1050,18 @@ impl Resources {
                         |gl| Self::read_roi(gl,rect)));
                 }
             }
+            // Only a successfully painted first marker may grant its paired
+            // footer a one-shot reuse of the complete pre-glass root.
+            self.side_source = paired_capture;
             if blitted { Pass::Blitted } else { Pass::Copied }
         }
     }
 }
 impl Cache {
+    fn retire_side_source(&mut self) -> Option<SavedSideSource> {
+        self.resources.as_mut().and_then(|r| r.side_source.take())
+    }
+
     unsafe fn paint(
         &mut self,
         gl: &glow::Context,
@@ -1006,6 +1072,10 @@ impl Cache {
         probe: Option<&mut FrameProbe>,
     ) -> Pass {
         unsafe {
+            // Consume before *any* early rejection, including target, owner,
+            // unsupported sample strategy, bounds or GL allocation failures.
+            // No stale receipt survives an intervening attempted callback.
+            let saved_root = self.retire_side_source();
             let owner = gl as *const _ as usize;
             if self.failed {
                 return Pass::Resources;
@@ -1031,7 +1101,7 @@ impl Cache {
             let unit = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
             gl.active_texture(glow::TEXTURE0);
             let bound_texture = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
-            let pass = r.draw(gl, info, kernel, qam, source_role, probe);
+            let pass = r.draw(gl, info, kernel, qam, source_role, saved_root, probe);
             // Restore framebuffer and texture state on early failures as well.
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, draw);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, read);
@@ -1199,15 +1269,44 @@ mod tests {
     fn w39_side_capture_source_is_single_use_and_cannot_cross_pair() {
         let a = Arc::new(AtomicBool::new(true));
         let b = Arc::new(AtomicBool::new(true));
-        let mut source = Some((a.clone(), false));
-        assert_eq!(take_side_source(&SideCapture::Footer(a.clone()), &mut source), Some(false));
-        assert_eq!(take_side_source(&SideCapture::Footer(a.clone()), &mut source), None);
-        source = Some((a.clone(), true));
-        assert_eq!(take_side_source(&SideCapture::Footer(b), &mut source), None);
+        let mapping = RenderMapping::new([1920, 1080], 1.0, glow::BACK);
+        let save = |pair: &Arc<AtomicBool>, blitted| Some(SavedSideSource { pair: pair.clone(), mapping, blitted });
+        let mut source = save(&a, false);
+        assert_eq!(take_side_source(&SideCapture::Footer(a.clone()), mapping, &mut source), Ok(Some(false)));
+        assert_eq!(take_side_source(&SideCapture::Footer(a.clone()), mapping, &mut source), Err(()));
+        source = save(&a, true);
+        assert_eq!(take_side_source(&SideCapture::Footer(b), mapping, &mut source), Err(()));
         assert!(source.is_none());
-        source = Some((a, true));
-        assert_eq!(take_side_source(&SideCapture::Independent, &mut source), None);
+        source = save(&a, true);
+        assert_eq!(take_side_source(&SideCapture::Independent, mapping, &mut source), Ok(None));
         assert!(source.is_none());
+    }
+
+    #[test]
+    fn w41_same_size_new_ppp_and_wrong_root_never_reuse_paired_capture() {
+        let pair = Arc::new(AtomicBool::new(true));
+        let original = RenderMapping::new([1920, 1080], 1.0, glow::BACK);
+        for mapping in [
+            RenderMapping::new([1920, 1080], 1.25, glow::BACK),
+            RenderMapping::new([1920, 1080], 1.0, glow::FRONT),
+            RenderMapping::new([1280, 720], 1.0, glow::BACK),
+        ] {
+            let mut source = Some(SavedSideSource { pair: pair.clone(), mapping: original, blitted: false });
+            assert_eq!(take_side_source(&SideCapture::Footer(pair.clone()), mapping, &mut source), Err(()));
+            assert!(source.is_none());
+        }
+        assert!(exact_callback_ppp(1.25, 1.25));
+        assert!(!exact_callback_ppp(1.0, 1.25));
+        assert!(!exact_callback_ppp(f32::NAN, f32::NAN));
+        let mut cache = Cache::default();
+        cache.resources = Some(Resources {
+            side_source: Some(SavedSideSource { pair: pair.clone(), mapping: original, blitted: true }),
+            ..Default::default()
+        });
+        assert!(cache.retire_side_source().is_some());
+        assert!(cache.retire_side_source().is_none());
+        assert_eq!(take_side_source(&SideCapture::Footer(pair), original,
+            &mut cache.resources.as_mut().unwrap().side_source), Err(()));
     }
 
     #[test]
