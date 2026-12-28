@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="aurora_game_scaling_v1">
   <copyright>Copyright (c) 2026 Aurora contributors; SPDX-License-Identifier: MIT</copyright>
-  <interface name="aurora_game_scaling_v1" version="1">
+  <interface name="aurora_game_scaling_v1" version="2">
     <description summary="independent managed native game content scaling">
       Only the compositor-authenticated Aurora launcher may bind. Observe
       pins the real owner and game processes, sole native fullscreen root
@@ -16,6 +16,17 @@
       necessarily presented physically. Commit is the real output commit_seq.
       Zero commit and empty rectangles are reserved for rejection. Destroy,
       release, owner loss and replacement restore the native scene geometry.
+      Version 2 adds a single shared-sequence render-size request. Width and
+      height are limits on the whole transformed client buffer in pixels,
+      not the source crop, destination, or physical output mode. Both zero
+      restore the original logical window configure. allow_internal is 0/1.
+      Only after the corresponding native configure is acknowledged and a
+      new attached buffer in range is sampled by an accepted commit of that
+      output may limit_result report applied and observed dimensions.
+      ready first refreshes the source geometry within the same epoch and
+      output_generation; subsequent apply may use the next shared seq.
+      A rejected limit_result has zero dimensions and commit, and a pending
+      or established size lease is restored when its scope is revoked.
     </description>
     <enum name="mode"><entry name="auto" value="0"/><entry name="integer" value="1"/><entry name="fit" value="2"/><entry name="stretch" value="3"/><entry name="fill" value="4"/></enum>
     <enum name="status"><entry name="applied" value="0"/><entry name="rejected" value="1"/></enum>
@@ -39,5 +50,13 @@
     </event>
     <event name="revoked"><arg name="epoch" type="uint"/><arg name="reason" type="uint"/></event>
     <event name="unavailable"><arg name="reason" type="uint"/></event>
+    <request name="set_limit" since="2">
+      <arg name="epoch" type="uint"/><arg name="output_generation" type="uint"/><arg name="seq" type="uint"/>
+      <arg name="width" type="uint"/><arg name="height" type="uint"/><arg name="allow_internal" type="uint"/>
+    </request>
+    <event name="limit_result" since="2">
+      <arg name="epoch" type="uint"/><arg name="output_generation" type="uint"/><arg name="seq" type="uint"/><arg name="status" type="uint"/>
+      <arg name="width" type="uint"/><arg name="height" type="uint"/><arg name="commit" type="uint"/>
+    </event>
   </interface>
 </protocol>

@@ -3722,24 +3722,117 @@ fn public_version_order_is_stable_across_input_orders() {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn resolution_hint(mode: &str, direct: bool) -> Option<&'static str> {
-    if !direct {
-        return Some(t!("Requires Gamescope at launch"));
+type PropertyResolutionLimit = (u32, u32, bool);
+
+// The managed launch freezes the same per-title cap and internal-output
+// authorization. Global Default means no cap, and Native explicitly bypasses
+// any inherited cap. Keep this value separate from the physical mode label.
+#[cfg(any(test, target_os = "linux"))]
+fn property_resolution_saved_limit(mode: &str, global: crate::app::ResolutionPreset, internal: bool)
+    -> Result<Option<PropertyResolutionLimit>, ()> {
+    use crate::app::ResolutionPreset::*;
+    let size = match mode {
+        "Native" => None,
+        "Default" => match global {
+            Default => None,
+            Hd => Some((1280, 720)),
+            Wxga => Some((1280, 800)),
+            FullHd => Some((1920, 1080)),
+            Qhd => Some((2560, 1440)),
+            Uhd => Some((3840, 2160)),
+        },
+        explicit => {
+            let (w, h) = explicit.split_once('x').ok_or(())?;
+            let dim = |s: &str| s.parse::<u32>().ok().filter(|n| (1..=16384).contains(n)
+                && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()));
+            Some((dim(w).ok_or(())?, dim(h).ok_or(())?))
+        }
+    };
+    Ok(size.map(|(width, height)| (width, height, internal)))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn property_resolution_scope(owner: u64, login: u64, selected: u32, playing: Option<u32>, revision: u64)
+    -> Option<(u64, u64, u32, u64)> {
+    (owner != 0 && login != 0 && selected != 0 && playing == Some(selected) && revision != 0)
+        .then_some((owner, login, selected, revision))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn property_managed_resolution_hint(saved: Result<Option<PropertyResolutionLimit>, ()>, running: bool,
+    frozen: Option<PropertyResolutionLimit>, status: Option<client::ManagedResolutionStatus>) -> String {
+    use client::ManagedResolutionStatus::*;
+    let Ok(expected) = saved else { return t!("Saved resolution is invalid.").to_owned(); };
+    let Some(expected) = expected else {
+        return if running && frozen.is_some() {
+            t!("No cap saved. Restart the game to apply.").to_owned()
+        } else { t!("No game resolution cap saved.").to_owned() };
+    };
+    if !running { return t!("Saved for next launch.").to_owned(); }
+    if frozen != Some(expected) {
+        return if frozen.is_some() { t!("Saved. Restart the game to apply.").to_owned() }
+        else { t!("Saved. No current game request.").to_owned() };
     }
-    // A matching launcher viewport or physical mode cannot observe the
-    // game's actual buffer and does not mean Aurora applied a title cap.
+    match status {
+        Some(Pending) => t!("Requesting game resolution...").to_owned(),
+        Some(Applied { width, height }) if width > 0 && height > 0 =>
+            t!("Game buffer: {width}x{height} (applied)", width = width, height = height),
+        Some(Rejected) => t!("Game resolution request rejected.").to_owned(),
+        _ => t!("Saved. No current game resolution receipt.").to_owned(),
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn resolution_hint(mode: &str, direct: bool) -> Option<&'static str> {
+    if !direct { return Some(t!("Requires Gamescope at launch")); }
     (!matches!(mode, "Default" | "Native")).then(|| t!("Saved, not applied. Adjust in-game."))
 }
 
 #[test]
 fn w11_odin_resolution_never_uses_launcher_mode_as_game_readback() {
-    for mode in ["Default", "Native"] {
-        assert_eq!(resolution_hint(mode, true), None);
-    }
-    for mode in ["1920x1080", "1280x720", "1280x800", "2560x1440", "1080x1920", "1680x1050"] {
-        assert_eq!(resolution_hint(mode, true), Some(t!("Saved, not applied. Adjust in-game.")));
-    }
+    use crate::app::ResolutionPreset::*;
+    let saved = property_resolution_saved_limit("1920x1080", Default, false);
+    assert_eq!(property_managed_resolution_hint(saved, false, Some((1920, 1080, false)),
+        Some(client::ManagedResolutionStatus::Applied { width: 1920, height: 1080 })), t!("Saved for next launch."));
+    assert_eq!(property_managed_resolution_hint(saved, true, None, None), t!("Saved. No current game request."));
     assert_eq!(resolution_hint("1280x720", false), Some(t!("Requires Gamescope at launch")));
+}
+
+#[test]
+fn w23_resolution_current_scope_pending_applied_rejected_and_preferences() {
+    use crate::app::ResolutionPreset::*;
+    use client::ManagedResolutionStatus::*;
+    assert_eq!(property_resolution_saved_limit("Default", Hd, true), Ok(Some((1280, 720, true))));
+    assert_eq!(property_resolution_saved_limit("Default", Hd, false), Ok(Some((1280, 720, false))));
+    assert_eq!(property_resolution_saved_limit("Native", FullHd, true), Ok(None));
+    assert_eq!(property_resolution_saved_limit("Default", Default, true), Ok(None));
+    assert_eq!(property_resolution_saved_limit("1280x800", FullHd, false), Ok(Some((1280, 800, false))));
+    for invalid in ["01280x720", "0x720", "16385x1", "800x0", "bad", "1280x720x1"] {
+        assert!(property_resolution_saved_limit(invalid, FullHd, true).is_err());
+    }
+    let saved = property_resolution_saved_limit("Default", Hd, true);
+    let frozen = Some((1280, 720, true));
+    assert_eq!(property_managed_resolution_hint(saved, true, frozen, Some(Pending)), t!("Requesting game resolution..."));
+    assert_eq!(property_managed_resolution_hint(saved, true, frozen, Some(Applied{width: 960, height: 540})),
+        t!("Game buffer: {width}x{height} (applied)", width = 960, height = 540));
+    assert_eq!(property_managed_resolution_hint(saved, true, frozen, Some(Rejected)), t!("Game resolution request rejected."));
+    for changed in [property_resolution_saved_limit("Default", Hd, false),
+        property_resolution_saved_limit("Default", FullHd, true),
+        property_resolution_saved_limit("1280x800", Hd, true)] {
+        assert_eq!(property_managed_resolution_hint(changed, true, frozen, Some(Applied{width: 960, height: 540})),
+            t!("Saved. Restart the game to apply."));
+    }
+    assert_eq!(property_managed_resolution_hint(Ok(None), true, frozen, Some(Applied{width: 960, height: 540})),
+        t!("No cap saved. Restart the game to apply."));
+    assert_eq!(property_managed_resolution_hint(saved, true, frozen, None), t!("Saved. No current game resolution receipt."));
+    // Re-entry recomputes from saved policy/current generation, not a prior UI visit.
+    assert_eq!(property_resolution_scope(7, 8, 42, Some(42), 9), Some((7, 8, 42, 9)));
+    assert_eq!(property_resolution_scope(7, 8, 42, Some(43), 9), None);
+    assert_eq!(property_resolution_scope(7, 8, 42, None, 9), None);
+    assert_eq!(property_resolution_scope(7, 8, 42, Some(42), 10), Some((7, 8, 42, 10)));
+    assert_eq!(property_resolution_scope(0, 8, 42, Some(42), 9), None);
+    assert_eq!(property_resolution_scope(7, 0, 42, Some(42), 9), None);
+    assert_eq!(property_resolution_scope(7, 8, 42, Some(42), 0), None);
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -6670,9 +6763,29 @@ fn draw_properties_inner(
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let physical_mode = None;
                 let value = property_resolution_readout(mode, physical_mode);
-                let hint = resolution_hint(mode, direct)
-                    .or_else(|| (direct && steam_launcher).then(|| t!("Press Y or F4 to learn more")))
-                    .or_else(|| direct.then(|| t!("Adjust resolution in-game.")));
+                let saved = property_resolution_saved_limit(mode, f.app.prefs.display_resolution.game_max,
+                    cfg.apply_resolution_to_internal);
+                let playing = f.app.state.playing;
+                let scope = property_resolution_scope(f.app.state.steam_id, f.app.state.launch_epoch,
+                    id, playing, f.app.state.playing_revision);
+                // Both root getters query the currently identified foreground
+                // publication. Compare current saved policy with the same launch's
+                // frozen request before displaying any pending/terminal receipt.
+                let frozen = if direct {
+                    scope.and_then(|(owner, login, app, revision)|
+                        client::managed_resolution_request(owner, login, app, revision))
+                        .map(|cap| (cap.width, cap.height, cap.allow_internal))
+                } else { None };
+                let managed = if direct && frozen.is_some() && saved.ok().flatten() == frozen {
+                    scope.and_then(|(owner, login, app, revision)|
+                        client::managed_resolution_status(owner, login, app, revision))
+                } else { None };
+                let managed_hint = direct.then(|| property_managed_resolution_hint(saved, playing == Some(id), frozen, managed));
+                let hint_text = managed_hint.as_ref().map(|status| {
+                    if steam_launcher { format!("{status} | {}", t!("Press Y or F4 to learn more")) }
+                    else { status.clone() }
+                }).or_else(|| resolution_hint(mode, direct).map(str::to_owned));
+                let hint = hint_text.as_deref();
                 let resolution_id = Id::unique(("bp-manage-resolution", id));
                 if !compact && odin_body {
                     y += 14.0 * s;
@@ -6695,9 +6808,15 @@ fn draw_properties_inner(
                     && (f.y || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F4)));
                 if resolution_help {
                     bp.focus.take_press();
-                    f.actions.push(extensions::Action::Toast(t!(
-                        "Global display resolution describes the active physical output. To change the game's render resolution, use the game's own options."
-                    ).to_owned()));
+                    let explanation = t!("The display mode is the physical output resolution, not the game's buffer. The game uses its saved cap or the global cap at launch. Internal display permission is per game.");
+                    let saved_description = match saved {
+                        Ok(Some((width, height, _))) if mode == "Default" => t!("Inherited global cap: {width}x{height}.", width = width, height = height),
+                        Ok(Some((width, height, _))) => t!("Saved game cap: {width}x{height}.", width = width, height = height),
+                        Ok(None) => t!("No cap saved.").to_owned(),
+                        Err(()) => t!("Saved resolution is invalid.").to_owned(),
+                    };
+                    let status = managed_hint.as_deref().unwrap_or("");
+                    f.actions.push(extensions::Action::Toast(format!("{explanation} {saved_description} {status}")));
                 }
                 let resolution_hit = if let Some(reason) = resolution_block {
                     let readback = format!("{value} · {reason}");
@@ -6734,17 +6853,19 @@ fn draw_properties_inner(
                         internal_rect, clip, cfg.apply_resolution_to_internal, s, compact, odin_body)
                 };
                 if internal_act {
-                    // The setter updates only the saved panel preference. Never materialize
-                    // a resolution override (or claim hardware changed) for global/default.
+                    // The setter only updates saved per-game output permission.
+                    // Do not materialize a cap or claim the active physical output changed.
                     let wanted = !cfg.apply_resolution_to_internal;
                     match client::runtime_config::set_apply_resolution_to_internal(id, wanted) {
                         Err(err) => f.actions.push(extensions::Action::Toast(t!("Display preference could not be saved: {err}", err = err.to_string()))),
                         Ok(_) if client::runtime_config::get(id).apply_resolution_to_internal != wanted => {
                             f.actions.push(extensions::Action::Toast(t!("Could not confirm the display preference.").to_owned()));
                         }
-                        Ok(_) if matches!(cfg.resolution_override.as_deref(), None | Some("Default")) => f.actions.push(extensions::Action::Toast(
-                            t!("Display preference saved. The global resolution is unchanged.").to_owned())),
-                        Ok(_) => {}
+                        Ok(_) if matches!(cfg.resolution_override.as_deref(), None | Some("Default")) => {
+                            f.actions.push(extensions::Action::Toast(t!("Internal display permission saved for this game. The global cap is unchanged.").to_owned()));
+                            ui.ctx().request_repaint();
+                        }
+                        Ok(_) => ui.ctx().request_repaint(),
                     }
                 }
                 y += int_h + if !compact && odin_body { card_gap } else { 0.0 };
