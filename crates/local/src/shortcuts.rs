@@ -897,9 +897,13 @@ fn merge_launch_options(inline: &str, options: &str) -> Option<String> {
 }
 
 fn parse_raw(data: &[u8]) -> Vec<Shortcut> {
-    let Ok(root) = vdf::binary::parse(data) else { return Vec::new() };
-    let Some(list) = root.obj("shortcuts") else { return Vec::new() };
-    list.iter()
+    parse_raw_checked(data).unwrap_or_default()
+}
+
+fn parse_raw_checked(data: &[u8]) -> Option<Vec<Shortcut>> {
+    let root = vdf::binary::parse(data).ok()?;
+    let list = root.obj("shortcuts")?;
+    Some(list.iter()
         .filter_map(|(_, v)| v.as_obj())
         .filter_map(|o| {
             // The VDF reader already matches key names case-insensitively.
@@ -946,7 +950,7 @@ fn parse_raw(data: &[u8]) -> Vec<Shortcut> {
                     .unwrap_or(0),
             })
         })
-        .collect()
+        .collect())
 }
 
 /// Parse a `shortcuts.vdf`.
@@ -1003,6 +1007,39 @@ pub fn files(steam_root: &Path, account_id: Option<u32>) -> Vec<PathBuf> {
             .is_ok_and(|meta| meta.is_file() && !crate::is_symlink_or_reparse(&meta)),
         |dir| std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default(),
     )
+}
+
+/// Read a *single* account's display discovery source. A genuinely absent
+/// file is an empty list; inaccessible, redirected, oversized or malformed
+/// data is a failed refresh, not evidence that the account has no shortcuts.
+/// The legacy import/launch readers keep their existing fail-closed behavior.
+pub fn load_account_discovery(steam_root: &Path, account_id: u32) -> Result<Vec<Shortcut>, ()> {
+    use std::io::ErrorKind;
+    if steam_root.as_os_str().is_empty() || account_id == 0 {
+        return Err(());
+    }
+    // The selected Steam root may itself be a trusted alias. Descendants may not.
+    if !std::fs::metadata(steam_root).map_err(|_| ())?.is_dir() {
+        return Err(());
+    }
+    let userdata = steam_root.join("userdata");
+    let account = userdata.join(account_id.to_string());
+    let config = account.join("config");
+    for dir in [&userdata, &account, &config] {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() && !crate::is_symlink_or_reparse(&meta) => (),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            _ => return Err(()),
+        }
+    }
+    let path = config.join("shortcuts.vdf");
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && !crate::is_symlink_or_reparse(&meta) => (),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        _ => return Err(()),
+    }
+    let data = read_shortcut_vdf(&path).ok_or(())?;
+    Ok(normalize_shortcuts(parse_raw_checked(&data).ok_or(())?))
 }
 
 /// Every non-Steam game in a Steam install (see [`files`]), without
@@ -2264,6 +2301,14 @@ mod tests {
         }
         assert_eq!(retain_after_plugin_removal(&mut rows, "Emulation", |(_, origin)| origin.clone()), 1);
         assert_eq!(rows, original);
+    }
+
+    #[test]
+    fn w27_checked_parse_retains_valid_empty_and_distinguishes_malformed() {
+        assert!(super::parse_raw_checked(b"\x00shortcuts\x00\x08\x08").unwrap().is_empty());
+        assert!(super::parse_raw_checked(b"\x00shortcuts\x00\x01").is_none());
+        assert_eq!(super::normalize_shortcuts(super::parse_raw_checked(&sample()).unwrap()),
+            super::parse(&sample()));
     }
 
     #[test]

@@ -1286,6 +1286,7 @@ fn accessibility_save_failure_warns_without_rolling_back_scale() {
 
 pub(super) fn ensure_display_color_loaded(settings: &mut SettingsState, ctx: &egui::Context) {
     if settings.color_loaded {
+        settings.night_mode = settings.night_mode_config();
         return;
     }
     settings.color_loaded = true;
@@ -1293,6 +1294,7 @@ pub(super) fn ensure_display_color_loaded(settings: &mut SettingsState, ctx: &eg
     let loaded = load_display_color_from_path(&path);
     settings.color_engine.settings = loaded.color_settings;
     settings.night_mode = loaded.night_mode;
+    settings.night_mode = settings.night_mode_config();
     let eng = settings.color_engine;
     let nm = settings.night_mode;
     ctx.data_mut(|d| {
@@ -1311,34 +1313,104 @@ fn commit_sdr_edit<T>(protected: bool, mut candidate: T, edit: impl FnOnce(&mut 
     Ok(true)
 }
 
-fn edit_display_color(settings: &mut SettingsState, ctx: &egui::Context, actions: &mut Vec<Action>,
-    edit: impl FnOnce(&mut color_pass::DisplayColorEngine, &mut display_ergonomics::NightModeConfig)) -> bool {
-    if settings.display_hdr_protected() { return false; }
-    let (mut engine, mut night) = (settings.color_engine, settings.night_mode);
+// Native drawer and launcher have separate SettingsState/egui contexts on
+// the UI thread. Share only the last committed night preference in this
+// profile, never an arbitrary viewport temp value or a draft.
+type NightPreferenceReceipt = (Option<&'static std::path::Path>, display_ergonomics::NightModeConfig);
+thread_local! {
+    static NIGHT_PREFERENCE_RECEIPT: std::cell::Cell<Option<NightPreferenceReceipt>>
+        = const { std::cell::Cell::new(None) };
+}
+
+fn commit_display_color_readback(
+    settings: &mut SettingsState,
+    ctx: &egui::Context,
+    edit: impl FnOnce(&mut color_pass::DisplayColorEngine, &mut display_ergonomics::NightModeConfig),
+    persist: impl FnOnce(&DisplayColorPersist, &DisplayColorPersist) -> std::io::Result<DisplayColorPersist>,
+) -> std::io::Result<bool> {
+    if settings.display_hdr_protected() { return Ok(false); }
+    let (mut engine, mut night) = (settings.color_engine, settings.night_mode_config());
     let expected = DisplayColorPersist { color_settings: engine.settings, night_mode: night };
     edit(&mut engine, &mut night);
     let desired = DisplayColorPersist {
         color_settings: engine.settings.sanitized(),
         night_mode: display_ergonomics::NightModeConfig { color_temp_kelvin: night.clamped_kelvin(), ..night },
     };
-    if desired == expected { return false; }
-    let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
-    match display_ergonomics::persist_preference_fields(&path, &expected, &desired, DisplayColorPersist::default()) {
-        Ok(observed) => {
-            // Preserve live HDR guard and unrelated fields while publishing the
-            // re-read persisted values. Failed persistence never updates them.
-            settings.color_engine.settings = observed.color_settings.sanitized();
-            settings.night_mode = observed.night_mode;
-            ctx.data_mut(|d| {
-                d.insert_temp(Id::unique("aurora_display_color_engine"), settings.color_engine);
-                d.insert_temp(Id::unique("aurora_night_mode_config"), settings.night_mode);
-            });
-            true
-        }
+    if desired == expected { return Ok(false); }
+    // The production writer serializes field deltas, replaces atomically
+    // and re-reads the exact bytes. Do not publish even a plausible draft.
+    let observed = persist(&expected, &desired)?;
+    settings.color_engine.settings = observed.color_settings.sanitized();
+    settings.night_mode = observed.night_mode;
+    NIGHT_PREFERENCE_RECEIPT.set(Some((client::store::preview_root(), observed.night_mode)));
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::unique("aurora_display_color_engine"), settings.color_engine);
+        d.insert_temp(Id::unique("aurora_night_mode_config"), observed.night_mode);
+    });
+    Ok(true)
+}
+
+fn edit_display_color(settings: &mut SettingsState, ctx: &egui::Context, actions: &mut Vec<Action>,
+    edit: impl FnOnce(&mut color_pass::DisplayColorEngine, &mut display_ergonomics::NightModeConfig)) -> bool {
+    match commit_display_color_readback(settings, ctx, edit, |expected, desired| {
+        let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
+        display_ergonomics::persist_preference_fields(&path, expected, desired, DisplayColorPersist::default())
+    }) {
+        Ok(wrote) => wrote,
         Err(error) => {
             display_save_error(actions, t!("Could not save display settings."), error);
             false
         }
+    }
+}
+
+// The same schedule/strength calculation feeds the launcher paint plan and
+// the QAM explanation; no estimated hardware or presentation success.
+fn night_mode_strength_at(cfg: display_ergonomics::NightModeConfig, minute: Option<u16>) -> Option<f32> {
+    if !cfg.enabled || (cfg.use_schedule && !minute.is_some_and(|m| cfg.schedule.is_active_at(m))) {
+        return None;
+    }
+    let k = f32::from(cfg.clamped_kelvin());
+    let span = (color_pass::TEMPERATURE_DEFAULT_K - color_pass::TEMPERATURE_MIN_K) as f32;
+    Some(((color_pass::TEMPERATURE_DEFAULT_K as f32 - k) / span).clamp(0.0, 1.0))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum QamNightRuntime {
+    Unavailable,
+    Off,
+    Hdr,
+    AwaitingClock,
+    OutsideSchedule,
+    DirectScanout,
+    NotProjected,
+    Neutral,
+    ViewportTint,
+}
+
+fn qam_night_runtime(cfg: display_ergonomics::NightModeConfig, minute: Option<u16>,
+    supported: bool, hdr: bool, ctm: bool, direct_scanout: bool, viewport_tint: bool) -> QamNightRuntime {
+    use color_pass::ColorPassPlan;
+    use QamNightRuntime::*;
+    if !supported { return Unavailable; }
+    if !cfg.enabled { return Off; }
+    let strength = night_mode_strength_at(cfg, minute);
+    let night_only = color_pass::DisplayColorParams {
+        night_mode_enabled: strength.is_some(),
+        night_mode_strength: strength.unwrap_or_default(),
+        ..Default::default()
+    };
+    let plan = color_pass::evaluate_color_pipeline_for_scanout(&night_only, hdr, ctm, direct_scanout);
+    if plan == ColorPassPlan::BypassedForHdr { return Hdr; }
+    if cfg.use_schedule && minute.is_none() { return AwaitingClock; }
+    if strength.is_none() { return OutsideSchedule; }
+    match plan {
+        ColorPassPlan::BypassedForDirectScanout => DirectScanout,
+        ColorPassPlan::Identity => Neutral,
+        ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, a], .. } if viewport_tint && a > 0 => ViewportTint,
+        // CTM capability/plan is not a CTM receipt. The native game drawer
+        // also does not run the launcher's viewport tint pass.
+        _ => NotProjected,
     }
 }
 
@@ -2415,7 +2487,68 @@ impl SettingsState {
     }
 
     pub(in crate::bigpicture) fn night_mode_config(&self) -> display_ergonomics::NightModeConfig {
-        self.night_mode
+        NIGHT_PREFERENCE_RECEIPT.get()
+            .filter(|(profile, _)| *profile == client::store::preview_root())
+            .map_or(self.night_mode, |(_, night)| night)
+    }
+
+    pub(in crate::bigpicture) fn qam_night_mode_preference(&mut self, ctx: &egui::Context)
+        -> display_ergonomics::NightModeConfig
+    {
+        ensure_display_color_loaded(self, ctx);
+        self.night_mode_config()
+    }
+
+    pub(in crate::bigpicture) fn edit_qam_night_mode(
+        &mut self, ctx: &egui::Context, actions: &mut Vec<Action>,
+        displayed: display_ergonomics::NightModeConfig, supported: bool,
+        edit: impl FnOnce(&mut display_ergonomics::NightModeConfig),
+    ) -> bool {
+        if !supported {
+            actions.push(Action::Toast(format!("{} · {}", t!("Night mode"), t!("Unavailable"))));
+            return false;
+        }
+        ensure_display_color_loaded(self, ctx);
+        if self.display_hdr_protected() {
+            actions.push(Action::Toast(t!("Night Mode paused while HDR is active.").into()));
+            return false;
+        }
+        if self.night_mode_config() != displayed {
+            actions.push(Action::Toast(t!("Could not save display settings.").into()));
+            return false;
+        }
+        edit_display_color(self, ctx, actions, |_, night| edit(night))
+    }
+
+    fn night_mode_minute(&self, clock_hm: &str, wake_epoch: u64) -> Option<u16> {
+        if wake_epoch != self.last_wake_epoch {
+            Some(crate::bigpicture::system::local_minute_of_day())
+        } else {
+            crate::bigpicture::system::parse_hm_to_minute_of_day(clock_hm)
+        }
+    }
+
+    pub(in crate::bigpicture) fn qam_night_mode_notice(&self, clock_hm: &str,
+        supported: bool, viewport_tint: bool,
+    ) -> Option<String> {
+        let cfg = self.night_mode_config();
+        let minute = (supported && cfg.enabled && cfg.use_schedule)
+            .then(|| self.night_mode_minute(clock_hm, current_wake_epoch())).flatten();
+        let runtime = qam_night_runtime(cfg, minute, supported, supported && cfg.enabled && self.display_hdr_protected(),
+            color_pass::live_compositor_supports_ctm(), color_pass::live_direct_scanout_active(), viewport_tint);
+        let label = t!("Night mode");
+        let paused = t!("Paused");
+        match runtime {
+            QamNightRuntime::Unavailable => Some(format!("{label} · {}", t!("Unavailable"))),
+            QamNightRuntime::Hdr => Some(t!("Night Mode paused while HDR is active.").into()),
+            QamNightRuntime::AwaitingClock => Some(format!("{} · {paused} · {}",
+                t!("Night Mode Schedule"), t!("Unknown"))),
+            QamNightRuntime::OutsideSchedule => Some(format!("{} · {paused} · {}",
+                t!("Night Mode Schedule"), cfg.schedule.format_window())),
+            QamNightRuntime::DirectScanout => Some(format!("{label} · {paused} · {}", t!("Hardware direct scanout"))),
+            QamNightRuntime::NotProjected => Some(t!("Night Mode has no confirmed effect on this screen.").into()),
+            QamNightRuntime::Off | QamNightRuntime::Neutral | QamNightRuntime::ViewportTint => None,
+        }
     }
 
     /// Lazily loads `accessibility.json` once without mutating `aurora_decky_live_*`
@@ -2457,8 +2590,8 @@ impl SettingsState {
         self.accessibility_cfg = cfg;
     }
 
-    /// Sync live Display Color & Night Mode state with `egui::Context` temp storage
-    /// (shared with Quick Access Menu) and evaluate the 2-Tier SDR color pipeline plan.
+    /// Use verified Night Mode preferences, not raw `egui::Context` temp storage
+    /// Night Mode values, when evaluating the 2-Tier SDR color pipeline plan.
     ///
     /// Strictly bypasses whenever native HDR or Auto-HDR is active (`BypassedForHdr`).
     pub(in crate::bigpicture) fn active_color_pass_plan(
@@ -2469,12 +2602,6 @@ impl SettingsState {
         ensure_display_color_loaded(self, ctx);
         let text_pct = self.ensure_accessibility_loaded().ui_text_scale_pct;
         super::super::steam_ui::settings_paint::publish_native_text_scale(ctx, text_pct);
-        if let Some(cfg) = ctx.data(|d| {
-            d.get_temp::<display_ergonomics::NightModeConfig>(Id::unique("aurora_night_mode_config"))
-        }) && cfg != self.night_mode
-        {
-            self.night_mode = cfg;
-        }
         if let Some(eng) = ctx.data(|d| {
             d.get_temp::<color_pass::DisplayColorEngine>(Id::unique("aurora_display_color_engine"))
         }) && eng != self.color_engine
@@ -2485,28 +2612,12 @@ impl SettingsState {
         let hdr_or_auto_hdr_active = self.display_hdr_protected();
 
         let wake_epoch = current_wake_epoch();
-        let woke_recently = wake_epoch != self.last_wake_epoch;
-        if woke_recently {
-            self.last_wake_epoch = wake_epoch;
-        }
-        let minute_of_day = if woke_recently {
-            Some(crate::bigpicture::system::local_minute_of_day())
-        } else {
-            crate::bigpicture::system::parse_hm_to_minute_of_day(clock_hm)
-        };
-        let night_active = self.night_mode.enabled
-            && (!self.night_mode.use_schedule
-                || minute_of_day.is_some_and(|m| self.night_mode.schedule.is_active_at(m)));
-        let night_mode_strength = if night_active {
-            let k = f32::from(self.night_mode.clamped_kelvin());
-            let span = (color_pass::TEMPERATURE_DEFAULT_K - color_pass::TEMPERATURE_MIN_K) as f32;
-            ((color_pass::TEMPERATURE_DEFAULT_K as f32 - k) / span).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let minute = self.night_mode_minute(clock_hm, wake_epoch);
+        self.last_wake_epoch = wake_epoch;
+        let strength = night_mode_strength_at(self.night_mode_config(), minute);
         let params = self
             .color_engine
-            .to_pass_params(night_active, night_mode_strength)
+            .to_pass_params(strength.is_some(), strength.unwrap_or_default())
             .with_colorblind(
                 self.accessibility_cfg.colorblind_mode,
                 self.accessibility_cfg.colorblind_strength,
@@ -2535,5 +2646,109 @@ mod wave32_sdr_tests {
     #[test]
     fn hdr_bypass_does_not_edit_persist_or_publish_sdr_override() {
         assert!(!commit_sdr_edit(true, 6500, |_| panic!("edit"), |_| panic!("save"), |_| panic!("publish")).unwrap());
+    }
+}
+
+
+#[cfg(test)]
+mod w27_night_mode_tests {
+    use super::*;
+    use QamNightRuntime::*;
+
+    #[test]
+    fn w27_night_mode_rejected_save_cannot_publish_or_drive_the_next_frame() {
+        let ctx = egui::Context::default();
+        let launcher_ctx = egui::Context::default();
+        let mut qam = SettingsState::default();
+        let mut launcher = SettingsState::default();
+        qam.color_loaded = true;
+        launcher.color_loaded = true;
+        let old = qam.night_mode;
+        assert!(!old.enabled);
+        let key = Id::unique("aurora_night_mode_config");
+        ctx.data_mut(|d| d.insert_temp(key, old));
+        for kind in [std::io::ErrorKind::PermissionDenied, std::io::ErrorKind::WouldBlock] {
+            let saved = commit_display_color_readback(&mut qam, &ctx, |_, cfg| cfg.enabled = true,
+                |expected, desired| {
+                    assert_eq!(expected.night_mode, old);
+                    assert!(desired.night_mode.enabled);
+                    Err(kind.into())
+                });
+            assert_eq!(saved.unwrap_err().kind(), kind);
+            assert_eq!(qam.night_mode_config(), old);
+            assert_eq!(ctx.data(|d| d.get_temp(key)), Some(old));
+            ensure_display_color_loaded(&mut launcher, &launcher_ctx);
+            assert_eq!(night_mode_strength_at(launcher.night_mode_config(), Some(0)), None);
+        }
+
+        // Untrusted viewport drafts can be observed by UI tests but are not
+        // persisted input for the runtime. A verified receipt is different.
+        let mut draft = old;
+        draft.enabled = true;
+        launcher_ctx.data_mut(|d| d.insert_temp(key, draft));
+        ensure_display_color_loaded(&mut launcher, &launcher_ctx);
+        assert_eq!(launcher.night_mode_config(), old);
+
+        let confirmed = commit_display_color_readback(&mut qam, &ctx, |_, cfg| cfg.enabled = true,
+            |expected, desired| {
+                assert_eq!(desired.color_settings, expected.color_settings);
+                assert_eq!(desired.night_mode.schedule, expected.night_mode.schedule);
+                assert_eq!(desired.night_mode.use_schedule, expected.night_mode.use_schedule);
+                let mut on_disk = *desired;
+                // A readback may contain an unrelated newer field. Publish
+                // that observed value, not the painted/requested candidate.
+                on_disk.night_mode.color_temp_kelvin = 4550;
+                Ok(on_disk)
+            }).unwrap();
+        assert!(confirmed);
+        assert_eq!(qam.night_mode_config().clamped_kelvin(), 4550);
+        assert_eq!(ctx.data(|d| d.get_temp(key)), Some(qam.night_mode_config()));
+        ensure_display_color_loaded(&mut launcher, &launcher_ctx);
+        assert_eq!(launcher.night_mode, qam.night_mode_config());
+    }
+
+    #[test]
+    fn w27_night_mode_requires_support_and_keeps_hdr_edits_read_only() {
+        let ctx = egui::Context::default();
+        let mut s = SettingsState::default();
+        s.color_loaded = true;
+        let mut actions = Vec::new();
+        let old = s.night_mode;
+        assert!(!s.edit_qam_night_mode(&ctx, &mut actions, old, false, |_| panic!("unsupported edit")));
+        assert_eq!(actions.len(), 1);
+        s.color_engine.hdr_guard = color_pass::HdrColorGuard::AUTO_HDR_ACTIVE;
+        assert!(!s.edit_qam_night_mode(&ctx, &mut actions, old, true, |_| panic!("HDR edit")));
+        assert_eq!(actions.len(), 2);
+        assert!(!commit_display_color_readback(&mut s, &ctx, |_, _| panic!("HDR edit"),
+            |_, _| panic!("HDR disk mutation")).unwrap());
+        assert_eq!(s.night_mode_config(), old);
+    }
+
+    #[test]
+    fn w27_night_mode_uses_real_hdr_schedule_and_scanout_bypass_precedence() {
+        let mut cfg = display_ergonomics::NightModeConfig {
+            enabled: true, use_schedule: true,
+            schedule: display_ergonomics::NightModeSchedule::new(22 * 60, 6 * 60),
+            color_temp_kelvin: 3400,
+        };
+        let at_midnight = Some(0);
+        for (minute, supported, hdr, ctm, direct, viewport, want) in [
+            (at_midnight, false, false, false, false, false, Unavailable),
+            (Some(6 * 60), true, true, false, true, false, Hdr),
+            (None, true, false, false, false, true, AwaitingClock),
+            (Some(6 * 60), true, false, false, true, true, OutsideSchedule),
+            (at_midnight, true, false, false, true, true, DirectScanout),
+            (at_midnight, true, false, true, true, true, NotProjected),
+            (at_midnight, true, false, false, false, false, NotProjected),
+            (at_midnight, true, false, false, false, true, ViewportTint),
+        ] {
+            assert_eq!(qam_night_runtime(cfg, minute, supported, hdr, ctm, direct, viewport), want);
+        }
+        cfg.use_schedule = false;
+        assert_eq!(qam_night_runtime(cfg, None, true, false, false, false, true), ViewportTint);
+        cfg.color_temp_kelvin = 6500;
+        assert_eq!(qam_night_runtime(cfg, None, true, false, false, true, true), Neutral);
+        cfg.enabled = false;
+        assert_eq!(qam_night_runtime(cfg, None, true, false, false, false, true), Off);
     }
 }

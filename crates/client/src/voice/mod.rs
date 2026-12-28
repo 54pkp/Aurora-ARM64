@@ -57,6 +57,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use voice::ring::Ringer;
 use voice::{Description, Engine, EngineConfig, Link};
+use voice::engine::{InputCaptureContext, InputCaptureProof};
 
 const RING_TIMEOUT: Duration = Duration::from_secs(300);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(25);
@@ -79,6 +80,7 @@ enum Msg {
     RevokeRoom(VoiceSessionScope, u64, Option<u64>),
     Notice(VoiceSessionScope, Wire),
     ForCall(VoiceCallScope, Input),
+    EngineEvent(VoiceCallScope, u64, voice::EngineEvent),
     // Room RPCs outlive the local call; only their originating scope may
     // settle the room fence, never the currently displayed call.
     FriendOpened(VoiceCallScope, FriendOpen, FriendResult),
@@ -733,6 +735,13 @@ struct SettingsEdits {
 }
 
 impl SettingsEdits {
+    /// Only input route and key/mode edits retire the input setting
+    /// generation. Independent speaker/gain/inventory changes remain valid.
+    fn capture_settings_revision(&self) -> u64 {
+        [SettingsField::Input, SettingsField::Ptt, SettingsField::PttKey].into_iter()
+            .filter_map(|field| self.fields.get(&field).copied()).max().unwrap_or(0)
+    }
+
     fn accepts(&mut self, ticket: VoiceSettingsTicket, field: SettingsField, revision: u64) -> bool {
         if ticket.request == 0 || ticket.request <= self.seen { return false; }
         self.seen = ticket.request;
@@ -1065,6 +1074,8 @@ struct Runner {
     generation: Arc<AtomicU64>,
     capture: Arc<CaptureControl>,
     capture_ticket: Option<(VoiceCallScope, u64)>,
+    capture_proof: Option<InputCaptureProof>,
+    engine_setup: u64,
     tx: mpsc::UnboundedSender<Msg>,
     sink: Sink,
     groups: Option<ActiveGroups>,
@@ -1377,6 +1388,20 @@ impl Runner {
         }
     }
 
+    fn pad_call(scope: VoiceCallScope) -> ptt::PadCall {
+        ptt::PadCall { owner: scope.session.account, epoch: scope.session.epoch,
+            generation: scope.generation, target: match scope.target {
+                CallTarget::Friend(id) => ptt::PadTarget::Friend(id),
+                CallTarget::Room { group, room } => ptt::PadTarget::Room { group, room },
+            } }
+    }
+
+    fn capture_context_matches(context: InputCaptureContext, call: VoiceCallScope,
+        setup: u64, settings_revision: u64, capture_revision: u64) -> bool {
+        context.call == Self::pad_call(call) && context.setup == setup
+            && context.settings_revision == settings_revision && context.capture_revision == capture_revision
+    }
+
     fn transmit(&self, on: bool, machine: &Machine) {
         if let Some((scope, engine)) = self.engine.as_ref() {
             let apply = || {
@@ -1392,14 +1417,11 @@ impl Runner {
                         .call
                         .is_some_and(|call| call.phase == CallPhase::InCall);
                 if allowed {
-                    engine.grant_microphone_scoped(ptt::PadCall {
-                        owner: scope.session.account,
-                        epoch: scope.session.epoch,
-                        generation: scope.generation,
-                        target: match scope.target {
-                            CallTarget::Friend(id) => ptt::PadTarget::Friend(id),
-                            CallTarget::Room { group, room } => ptt::PadTarget::Room { group, room },
-                        },
+                    engine.grant_microphone_with_proof(InputCaptureContext {
+                        call: Self::pad_call(*scope),
+                        setup: self.engine_setup,
+                        settings_revision: self.edits.capture_settings_revision(),
+                        capture_revision: self.capture.ticket(),
                     });
                     engine.set_muted(false);
                     engine.set_transmit(true);
@@ -1449,11 +1471,14 @@ impl Runner {
         };
         let tx = self.tx.clone();
         let callback = tx.clone();
+        let setup = self.engine_setup.checked_add(1).ok_or("Voice setup identity exhausted")?;
+        self.engine_setup = setup;
+        self.capture_proof = None;
         let engine = Arc::new(Engine::start(
             link,
             config,
             Box::new(move |event| {
-                let _ = callback.send(Msg::ForCall(call, Input::Engine(event)));
+                let _ = callback.send(Msg::EngineEvent(call, setup, event));
             }),
         ));
         *self.capture.current.lock().unwrap() = Some((call, Arc::downgrade(&engine)));
@@ -1498,6 +1523,7 @@ impl Runner {
             self.remember_retired(voice_chat);
         }
         self.capture_ticket = None;
+        self.capture_proof = None;
         if let Some((scope, engine)) = self.engine.take() {
             let mut slot = self.capture.current.lock().unwrap();
             if slot
@@ -1739,6 +1765,59 @@ impl Runner {
         }
     }
 
+    /// An engine event is asynchronous and may already have lost its key,
+    /// grant, selected endpoint, membership or actual engine. A stored route
+    /// is not authorization; only the live exact proof may publish it.
+    fn input_capture_origin_current(&self, machine: &Machine, call: VoiceCallScope, proof: &InputCaptureProof) -> bool {
+        let context = proof.context;
+        Self::capture_context_matches(context, call, self.engine_setup,
+            self.edits.capture_settings_revision(), self.capture.ticket())
+            && self.is_current(machine, call.session)
+            && machine.call_scope() == Some(call)
+            && self.capture_ticket == Some((call, context.capture_revision))
+            && machine.settings.readback.capture == Some((call, context.capture_revision))
+            && !self.edits.devices.contains_key(&SettingsField::Input)
+            && machine.microphone_authorized() && !machine.muted()
+            && machine.state().call.is_some_and(|c| c.phase == CallPhase::InCall)
+            && ptt_config_valid(&machine.settings)
+            && !proof.route.id.is_empty()
+            && machine.settings.input.as_deref().is_none_or(|id| id == proof.route.id.as_str())
+    }
+
+    // Same lock ordering as transmit: room lease -> synchronous capture
+    // revocation lock -> Engine gate -> key epoch. Only a pure local model
+    // update is allowed under these locks; publish and CM notifications follow.
+    fn with_live_input_capture<R>(&self, call: VoiceCallScope, proof: &InputCaptureProof, accept: impl FnOnce() -> R) -> Option<R> {
+        let apply = || {
+            let slot = self.capture.current.lock().unwrap();
+            let (live, engine) = self.engine.as_ref()?;
+            if *live != call || self.engine_setup != proof.context.setup
+                || self.epoch.load(Ordering::Acquire) != call.session.epoch
+                || self.capture.ticket() != proof.context.capture_revision
+                || !slot.as_ref().is_some_and(|(registered, weak)|
+                    *registered == call && weak.ptr_eq(&Arc::downgrade(engine)))
+            { return None; }
+            engine.with_current_input_capture(proof, accept)
+        };
+        if let CallTarget::Room { group, room } = call.target {
+            let mut result = None;
+            if self.room_lease.is_some_and(|(g, r, lease)| g == group && r == room
+                && self.groups.as_ref().is_some_and(|registry|
+                    registry.with_voice_lease(g, r, lease, || { result = apply(); })))
+            { result } else { None }
+        } else { apply() }
+    }
+
+    fn current_input_capture(&self, machine: &Machine, call: VoiceCallScope, proof: &InputCaptureProof) -> bool {
+        self.input_capture_origin_current(machine, call, proof)
+            && self.with_live_input_capture(call, proof, || ()).is_some()
+    }
+
+    fn clear_input_capture(&mut self, machine: &mut Machine) -> bool {
+        self.capture_proof = None;
+        machine.settings.readback.input_device.verified_route.take().is_some()
+    }
+
     fn publish(&mut self, machine: &mut Machine) {
         let scope = machine.call_scope();
         let state = machine.state();
@@ -1754,7 +1833,9 @@ impl Runner {
         }
         let capture = scope.filter(|s| self.engine.as_ref().is_some_and(|(c, _)| c == s))
             .map(|s| (s, self.capture.ticket()));
-        let mut route_changed = false;
+        let proof_current = self.capture_proof.as_ref().is_some_and(|proof|
+            scope.is_some_and(|call| self.current_input_capture(machine, call, proof)));
+        let mut route_changed = !proof_current && self.clear_input_capture(machine);
         for input in [true, false] {
             let device = machine.settings.readback.device_mut(input);
             if device.pending.as_ref().is_some_and(|(ticket, _)| ticket.call != scope) {
@@ -1896,7 +1977,7 @@ impl Runner {
                     if is_input {
                         self.capture.revoke(|scope| scope == call);
                         self.capture_ticket = None;
-                        machine.settings.readback.input_device.verified_route = None;
+                        self.clear_input_capture(machine);
                         let mute = machine.handle_session(session, machine::Input::Op(VoiceOp::SetMuted(true)));
                         self.actions(mute, machine);
                     }
@@ -1947,6 +2028,7 @@ impl Runner {
                 if let Some(call) = ticket.call {
                     self.capture.revoke(|scope| scope == call);
                     self.capture_ticket = None;
+                    self.clear_input_capture(machine);
                     let mute = machine.handle_session(session, machine::Input::Op(VoiceOp::SetMuted(true)));
                     self.actions(mute, machine);
                 }
@@ -1980,6 +2062,21 @@ impl Runner {
         self.accept_settings_field(machine, ticket, change, outcome, actions);
     }
 
+    fn apply_input_preference(machine: &mut Machine, call: Option<VoiceCallScope>,
+        selection: &Option<String>, available: bool, live_route: Option<&str>) -> VoiceSettingsOutcome {
+        machine.settings.readback.input_device.verified_route = None;
+        let available = match (call, live_route) {
+            (Some(_), Some(id)) => available && !id.is_empty()
+                && selection.as_deref().is_none_or(|wanted| wanted == id),
+            (None, None) => available,
+            _ => false,
+        };
+        if available {
+            machine.settings.input = selection.clone();
+            VoiceSettingsOutcome::Preference
+        } else { VoiceSettingsOutcome::Unavailable }
+    }
+
     fn finish_device(&mut self, machine: &mut Machine, call: Option<VoiceCallScope>, request: u64,
         input: bool, selection: &Option<String>, available: bool, live_route: Option<&str>) {
         let Some(session) = machine.session_scope().filter(|scope| self.is_current(machine, *scope))
@@ -1989,14 +2086,27 @@ impl Runner {
         let Some((ticket, change)) = self.edits.claim_device(field, session, call,
             machine.settings.readback.revision, request, selection) else { return };
 
-        // The W17-05 engine result is a graph receipt, not the enumerated
-        // target. Never clear a device fault / persist a preference on Err.
-        // In particular an output failure may leave the old stream running.
+        // Input selection pins a service endpoint but opens no microphone.
+        // Preserve previous preference on failure; only a separate live
+        // capture proof can clear no_mic or set verified_route.
+        if input {
+            self.capture_proof = None;
+            let outcome = Self::apply_input_preference(machine, call, selection, available, live_route);
+            if outcome == VoiceSettingsOutcome::Unavailable {
+                self.settings_receipt(machine, ticket, change, outcome);
+                return;
+            }
+            self.accept_settings_field(machine, ticket, change, outcome, Vec::new());
+            return;
+        }
+
+        // Output is an actual playback route receipt. On failure the old
+        // stream may remain running; never discard that verified readback.
         let verified = match (call, live_route) {
             (Some(call), Some(id)) if available && !id.is_empty()
                 && selection.as_deref().is_none_or(|wanted| wanted == id) => {
-                if !machine.confirmed_device(call, input) { false } else {
-                    machine.settings.readback.device_mut(input).verified_route = Some((call, id.to_owned()));
+                if !machine.confirmed_device(call, false) { false } else {
+                    machine.settings.readback.output_device.verified_route = Some((call, id.to_owned()));
                     true
                 }
             }
@@ -2008,7 +2118,6 @@ impl Runner {
             return;
         }
         match &change {
-            VoiceSettingsChange::Input(value) => machine.settings.input = value.clone(),
             VoiceSettingsChange::Output(value) => machine.settings.output = value.clone(),
             _ => unreachable!(),
         }
@@ -2233,7 +2342,7 @@ impl Runner {
             Input::Engine(voice::EngineEvent::MediaLost) => {
                 self.capture.revoke(|scope| scope == call);
                 self.capture_ticket = None;
-                machine.settings.readback.input_device.verified_route = None;
+                self.clear_input_capture(machine);
                 machine.settings.readback.output_device.verified_route = None;
                 voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
                 for field in [SettingsField::Input, SettingsField::Output] {
@@ -2252,13 +2361,54 @@ impl Runner {
                 self.finish_device(machine, Some(call), *request, false, selection,
                     route.is_some(), route.map(|route| route.id.as_str()));
             }
+            Input::Engine(voice::EngineEvent::InputCaptureOpened(proof)) => {
+                if self.input_capture_origin_current(machine, call, proof)
+                    && let Some(Some(actions)) = self.with_live_input_capture(call, proof, || {
+                        let actions = machine.confirmed_input_capture(call)?;
+                        machine.settings.readback.input_device.verified_route = Some((call, proof.route.id.clone()));
+                        Some(actions)
+                    })
+                {
+                    // The opened route is current even across a previous fault.
+                    // A selection/preference receipt never takes this path.
+                    self.capture_proof = Some(proof.clone());
+                    voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
+                    self.actions(actions, machine);
+                }
+                return;
+            }
+            Input::Engine(voice::EngineEvent::InputCaptureFault { context, reason }) => {
+                if Self::capture_context_matches(*context, call, self.engine_setup,
+                        self.edits.capture_settings_revision(), self.capture.ticket())
+                    && self.capture_ticket == Some((call, context.capture_revision))
+                    && self.is_current(machine, call.session)
+                {
+                    self.clear_input_capture(machine);
+                    self.capture.revoke(|live| live == call);
+                    self.capture_ticket = None;
+                    let mute = machine.handle_session(call.session, Input::Op(VoiceOp::SetMuted(true)));
+                    self.actions(mute, machine);
+                    let actions = machine.handle_call(call, Input::Engine(voice::EngineEvent::NoMic(reason.clone())));
+                    self.actions(actions, machine);
+                    voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
+                }
+                return;
+            }
+            Input::Engine(voice::EngineEvent::InputCaptureClosed(proof)) => {
+                // A delayed close from an old PTT epoch cannot erase a new
+                // accepted stream for the very same device/name/call.
+                if self.capture_proof.as_ref() == Some(proof) && self.clear_input_capture(machine) {
+                    voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
+                }
+                return;
+            }
             Input::Engine(voice::EngineEvent::NoSpeakers(_)) => {
                 if machine.settings.readback.output_device.verified_route.take().is_some() {
                     voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
                 }
             }
             Input::Engine(voice::EngineEvent::NoMic(_)) => {
-                if machine.settings.readback.input_device.verified_route.take().is_some() {
+                if self.clear_input_capture(machine) {
                     voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
                 }
                 if machine.microphone_authorized() {
@@ -2335,6 +2485,8 @@ async fn run(
         sink,
         capture,
         capture_ticket: None,
+        capture_proof: None,
+        engine_setup: 0,
         groups: None,
         room_lease: None,
         room_wire: RoomWire::default(),
@@ -2460,6 +2612,13 @@ async fn run(
             Msg::Notice(scope, notice) if runner.is_current(&machine, scope) => {
                 runner.end_unauthorized_room(&mut machine);
                 runner.notice(&mut machine, scope, notice);
+            }
+            Msg::EngineEvent(call, setup, event) if runner.is_current(&machine, call.session)
+                && runner.engine_setup == setup
+                && runner.engine.as_ref().is_some_and(|(live, _)| *live == call) =>
+            {
+                runner.end_unauthorized_room(&mut machine);
+                runner.deliver(&mut machine, call, Input::Engine(event));
             }
             Msg::ForCall(call, input) if runner.is_current(&machine, call.session) => {
                 runner.end_unauthorized_room(&mut machine);
@@ -2882,6 +3041,68 @@ mod tests {
             change: VoiceSettingsChange::Input(Some("c".into())), outcome: VoiceSettingsOutcome::Applied });
         assert_eq!(m.settings.readback.output_device.receipt.as_ref().map(|r| r.outcome),
             Some(VoiceSettingsOutcome::Unavailable));
+    }
+
+    #[test]
+    fn w27_input_selection_only_preference_retains_failure_and_output() {
+        let session = VoiceSessionScope { account: 7, epoch: 8 };
+        let call = VoiceCallScope { session, generation: 9, target: CallTarget::Friend(10) };
+        let mut m = Machine::new(7, VoiceSettings::default());
+        m.settings.input = Some("old".into());
+        m.settings.readback.input_device.verified_route = Some((call, "old".into()));
+        m.settings.readback.output_device.verified_route = Some((call, "speaker".into()));
+        let selected = Some("same-name".to_owned());
+        assert_eq!(Runner::apply_input_preference(&mut m, Some(call), &selected, true, Some("other")),
+            VoiceSettingsOutcome::Unavailable);
+        assert_eq!(m.settings.input.as_deref(), Some("old"));
+        assert!(m.settings.readback.input_device.verified_route.is_none());
+        assert_eq!(Runner::apply_input_preference(&mut m, Some(call), &selected, true, Some("same-name")),
+            VoiceSettingsOutcome::Preference);
+        assert_eq!(m.settings.input, selected);
+        assert!(m.settings.readback.input_device.verified_route.is_none());
+        assert_eq!(m.settings.readback.output_device.verified_route, Some((call, "speaker".into())));
+        assert!(!m.microphone_authorized());
+        assert_eq!(Runner::apply_input_preference(&mut m, Some(call), &None, false, None),
+            VoiceSettingsOutcome::Unavailable);
+        assert_eq!(m.settings.input, selected);
+        assert_eq!(Runner::apply_input_preference(&mut m, None, &None, true, None),
+            VoiceSettingsOutcome::Preference);
+        assert!(m.settings.input.is_none());
+    }
+
+    #[test]
+    fn w27_input_context_rejects_other_account_epoch_call_setup_or_revision() {
+        let session = VoiceSessionScope { account: 7, epoch: 8 };
+        let call = VoiceCallScope { session, generation: 9, target: CallTarget::Friend(10) };
+        let ctx = InputCaptureContext { call: Runner::pad_call(call), setup: 3, settings_revision: 5, capture_revision: 7 };
+        assert!(Runner::capture_context_matches(ctx, call, 3, 5, 7));
+        for other in [
+            VoiceCallScope { session: VoiceSessionScope { account: 9, ..session }, ..call },
+            VoiceCallScope { session: VoiceSessionScope { epoch: 12, ..session }, ..call },
+            VoiceCallScope { generation: 10, ..call },
+            VoiceCallScope { target: CallTarget::Friend(11), ..call },
+            VoiceCallScope { target: CallTarget::Room { group: 1, room: 2 }, ..call },
+        ] {
+            assert!(!Runner::capture_context_matches(ctx, other, 3, 5, 7));
+        }
+        assert!(!Runner::capture_context_matches(ctx, call, 4, 5, 7));
+        assert!(!Runner::capture_context_matches(ctx, call, 3, 6, 7));
+        assert!(!Runner::capture_context_matches(ctx, call, 3, 5, 8));
+    }
+
+    #[test]
+    fn w27_input_settings_generation_isolated_from_output_and_gain() {
+        let mut edits = SettingsEdits::default();
+        assert_eq!(edits.capture_settings_revision(), 0);
+        edits.fields.insert(SettingsField::Input, 3);
+        edits.fields.insert(SettingsField::Output, 4);
+        edits.fields.insert(SettingsField::InputGain, 5);
+        edits.fields.insert(SettingsField::OutputGain, 6);
+        assert_eq!(edits.capture_settings_revision(), 3);
+        edits.fields.insert(SettingsField::Ptt, 7);
+        assert_eq!(edits.capture_settings_revision(), 7);
+        edits.fields.insert(SettingsField::PttKey, 11);
+        assert_eq!(edits.capture_settings_revision(), 11);
     }
 
     #[test]

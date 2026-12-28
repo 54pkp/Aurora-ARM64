@@ -1163,6 +1163,61 @@ fn pause_or_wake_queued_before_a_same_app_replacement_is_stale() {
     }
 }
 
+// Attribute a busy denial only after every ordinary admission guard and
+// current-copy validation. A stale or invalid ticket cannot inherit a real
+// busy signal that happens to be present for another valid request.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectedCopyDecision { Rejected, OtherDeviceBusy, Admit }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn selected_copy_admission(fresh: bool, expired: bool, owner_matches: bool, online: bool,
+    current_copy_and_args: impl FnOnce() -> bool,
+    other_device_busy: impl FnOnce() -> bool,
+) -> SelectedCopyDecision {
+    if !fresh || expired || !owner_matches || !online || !current_copy_and_args() {
+        SelectedCopyDecision::Rejected
+    } else if other_device_busy() {
+        SelectedCopyDecision::OtherDeviceBusy
+    } else {
+        SelectedCopyDecision::Admit
+    }
+}
+
+// Read only the real same-account CM 9600 observation, at admission time.
+// An absent, false, stale, future, or offline sample is not a busy reason.
+fn other_device_blocks_play_at(link: Link, observation: Option<(bool, std::time::Instant)>,
+    now: std::time::Instant) -> bool {
+    link == Link::Online && observation.is_some_and(|(blocked, at)| blocked
+        && now.checked_duration_since(at).is_some_and(|age| age <= Duration::from_secs(60)))
+}
+
+#[test]
+fn w27_selected_copy_busy_is_only_last_valid_admission_gate() {
+    use SelectedCopyDecision::*;
+    for (fresh, expired, owner, online) in [
+        (false,false,true,true), (true,true,true,true),
+        (true,false,false,true), (true,false,true,false),
+    ] {
+        assert_eq!(selected_copy_admission(fresh,expired,owner,online,
+            || panic!("invalid ticket must not probe current copy"),
+            || panic!("invalid ticket must not claim busy")),Rejected);
+    }
+    assert_eq!(selected_copy_admission(true,false,true,true,||false,
+        || panic!("copy or args invalid; no busy reason")),Rejected);
+    assert_eq!(selected_copy_admission(true,false,true,true,||true,||true),OtherDeviceBusy);
+    assert_eq!(selected_copy_admission(true,false,true,true,||true,||false),Admit);
+    let now=std::time::Instant::now();
+    assert!(other_device_blocks_play_at(Link::Online,Some((true,now)),now));
+    assert!(other_device_blocks_play_at(Link::Online,Some((true,now-Duration::from_secs(60))),now));
+    for sample in [None,Some((false,now)),Some((true,now-Duration::from_secs(61))),
+        Some((true,now+Duration::from_secs(1)))] {
+        assert!(!other_device_blocks_play_at(Link::Online,sample,now));
+    }
+    assert!(!other_device_blocks_play_at(Link::Offline,Some((true,now)),now));
+    assert!(!other_device_blocks_play_at(Link::Reconnecting {attempt:1,retry_in:0},Some((true,now)),now));
+}
+
 // A dropped admission (including any existing busy/cloud guard above Play)
 // must not confirm a failure card or silently dispatch another copy.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1171,16 +1226,45 @@ struct CopyAdmission {
     sink: Sink,
     accepted: bool,
     fresh: bool,
+    other_device_busy: bool,
 }
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl Drop for CopyAdmission {
     fn drop(&mut self) {
         if !self.accepted {
             (self.sink)(Event::LaunchCopyReceipt(crate::LaunchCopyReceipt {
-                ticket: self.ticket.clone(), status: crate::LaunchCopyStatus::Rejected,
+                ticket: self.ticket.clone(),
+                status: if self.other_device_busy { crate::LaunchCopyStatus::RejectedOtherDeviceBusy }
+                    else { crate::LaunchCopyStatus::Rejected },
             }));
         }
     }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w27_copy_admission_drop_emits_one_exact_rejection_and_never_begins() {
+    use std::sync::{Arc,mpsc};
+    use crate::LaunchCopyStatus;
+    let (tx,rx)=mpsc::channel();
+    let sink: Sink=Arc::new(move |event| {let _=tx.send(event);});
+    let original=crate::launch_copy_tests::fixture(1,19);
+    drop(CopyAdmission {ticket:original.clone(),sink:sink.clone(),
+        accepted:false,fresh:true,other_device_busy:true});
+    let Ok(Event::LaunchCopyReceipt(receipt))=rx.try_recv() else {panic!("expected one exact refusal")};
+    assert!(receipt.ticket.same_attempt(&original));
+    assert!(matches!(receipt.status,LaunchCopyStatus::RejectedOtherDeviceBusy));
+    assert!(rx.try_recv().is_err());
+    let retry=crate::launch_copy_tests::fixture(2,19);
+    drop(CopyAdmission {ticket:retry.clone(),sink:sink.clone(),
+        accepted:false,fresh:true,other_device_busy:false});
+    let Ok(Event::LaunchCopyReceipt(receipt))=rx.try_recv() else {panic!("expected new generic refusal")};
+    assert!(receipt.ticket.same_attempt(&retry));
+    assert!(!receipt.ticket.same_attempt(&original));
+    assert!(matches!(receipt.status,LaunchCopyStatus::Rejected));
+    assert!(rx.try_recv().is_err());
+    drop(CopyAdmission {ticket:retry,sink,accepted:true,fresh:true,other_device_busy:false});
+    assert!(rx.try_recv().is_err());
 }
 
 // Stamp before enqueueing. A StopGame already waiting in the channel
@@ -7595,7 +7679,7 @@ async fn online(
                             args: args.with_selected_copy(&ticket.game, ticket.volume.clone()) };
                         let fresh = ticket.attempt() > last_copy_attempt;
                         if fresh { last_copy_attempt = ticket.attempt(); }
-                        copy_admission = Some(CopyAdmission { ticket, sink: sink.clone(), accepted: false, fresh });
+                        copy_admission = Some(CopyAdmission { ticket, sink: sink.clone(), accepted: false, fresh, other_device_busy: false });
                         command
                     }
                     other => other,
@@ -7867,13 +7951,23 @@ async fn online(
                 }
                 Some(Command::Launch { app_id, install_dir, args }) => {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if let Some(grant) = copy_admission.as_ref() {
+                    if let Some(grant) = copy_admission.as_mut() {
                         let ticket = &grant.ticket;
-                        if !grant.fresh || ticket.expired()
-                            || !ticket.matches_context(st.me, st.launch_epoch)
-                            || st.link != Link::Online || st.other_device_blocks_play()
-                            || !ticket.current_copy() || args.check_selected_copy(app_id, &install_dir).is_err()
-                        { continue; }
+                        match selected_copy_admission(grant.fresh, ticket.expired(),
+                            ticket.matches_context(st.me, st.launch_epoch), st.link == Link::Online,
+                            || ticket.current_copy() && args.check_selected_copy(app_id, &install_dir).is_ok()
+                                && !ticket.expired(),
+                            || st.other_device_blocks_play()) {
+                            SelectedCopyDecision::Rejected => continue,
+                            SelectedCopyDecision::OtherDeviceBusy => {
+                                // Preserve this exact original ticket on Drop.
+                                // Do not allocate a turn, emit Accepted/Begun,
+                                // take over a device or schedule a retry.
+                                grant.other_device_busy = true;
+                                continue;
+                            }
+                            SelectedCopyDecision::Admit => {}
+                        }
                     }
                     st.cloud_turn += 1;
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -12464,8 +12558,7 @@ impl Online {
     }
 
     fn other_device_blocks_play(&self) -> bool {
-        self.link == Link::Online && self.other_device_playing.is_some_and(|(blocked, at)|
-            blocked && at.elapsed() <= Duration::from_secs(60))
+        other_device_blocks_play_at(self.link, self.other_device_playing, std::time::Instant::now())
     }
 
     fn launch_scope(&self, app_id: AppId, phase: crate::LaunchPhase) -> crate::LaunchScope {

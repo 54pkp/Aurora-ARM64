@@ -66,6 +66,18 @@ pub struct GameEvent {
     pub comments: u32,
 }
 
+/// Feed metadata separate from GameEvent, preserving existing card constructors.
+#[derive(Debug, Clone, Default)]
+pub struct EventRead {
+    pub events: Vec<GameEvent>,
+    /// Hard visibility ends of currently visible rows (Unix seconds).
+    pub visibility_ends: Vec<(String, u64)>,
+    /// Next explicit visibility start or end after decoding.
+    pub next_boundary: Option<u64>,
+    /// False on an old disk fallback; never revalidates a GID.
+    pub verified: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct WorkshopItem {
     pub id: u64,
@@ -164,6 +176,21 @@ impl StoreClient {
             "events-v2", |resp| parse_events(resp, index)).await
     }
 
+    /// A scoped revalidated feed. The caller owns its bounded freshness;
+    /// a cache hit cannot keep renewing it.
+    pub async fn events_snapshot(&self, owner: u64, app: AppId, count: u32) -> Result<EventRead> {
+        let count = count.min(MAX_EVENTS_COUNT);
+        if app == 0 || count == 0 {
+            return Ok(EventRead { verified: true, ..Default::default() });
+        }
+        let (index, req) = self.events_request(app, count)?;
+        let namespace = format!("events-v3|{owner}|{}", self.language);
+        let (mut read, verified) = self.cached_json_checked_observed(req, None, &namespace,
+            |resp| parse_event_read(resp, index, event_unix_now(), true)).await?;
+        read.verified = verified;
+        Ok(read)
+    }
+
     /// Titles, previews and sizes for workshop items.
     pub async fn workshop_details(&self, ids: &[u64]) -> Result<Vec<WorkshopItem>> {
         let mut unique = Vec::with_capacity(ids.len());
@@ -212,37 +239,81 @@ fn event_payload_error(reason: &'static str) -> crate::Error {
     crate::Error::Json(<serde_json::Error as serde::de::Error>::custom(reason))
 }
 
+fn event_unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0)
+}
+
+// Proto bool/uint32; legacy JSON also sends number/string flags. Missing
+// optional public fields are compatible; explicit invalid flags are not.
+fn event_flag(raw: &serde_json::Value, key: &str, default: bool) -> Option<bool> {
+    let Some(value) = raw.get(key) else { return Some(default) };
+    if let Some(flag) = value.as_bool() { return Some(flag); }
+    match value.as_u64().or_else(|| value.as_str().and_then(|s| s.trim().parse().ok())) {
+        Some(0) => Some(false),
+        Some(1) => Some(true),
+        _ => match value.as_str().map(str::trim) {
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            _ => None,
+        },
+    }
+}
+
+fn event_boundary(raw: &serde_json::Value, key: &str) -> Option<u64> {
+    let Some(value) = raw.get(key) else { return Some(0) };
+    let n = value.as_u64().or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))?;
+    u32::try_from(n).ok().map(u64::from)
+}
+
 fn parse_events(resp: &serde_json::Value, language: usize) -> Result<Vec<GameEvent>> {
+    parse_event_read(resp, language, event_unix_now(), false).map(|read| read.events)
+}
+
+fn parse_event_read(resp: &serde_json::Value, language: usize, now: u64, strict: bool) -> Result<EventRead> {
     let events = resp.get("events").and_then(|e| e.as_array())
         .ok_or_else(|| event_payload_error("invalid or missing events array"))?;
-    let mut visible = Vec::new();
+    let mut read = EventRead::default();
     let mut invalid = 0usize;
+    let mut gids = std::collections::HashSet::new();
     for raw in events {
-        // Optional fields may be absent; invalid hidden flags and a
-        // non-numeric/zero identity cannot identify a public event.
-        let valid_hidden = raw.get("hidden").is_none_or(|v|
-            v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).is_some());
+        let (Some(published), Some(hidden), Some(start), Some(end)) = (
+            event_flag(raw, "published", true),
+            event_flag(raw, "hidden", false),
+            event_boundary(raw, "rtime32_visibility_start"),
+            event_boundary(raw, "rtime32_visibility_end"),
+        ) else { invalid += 1; continue };
         let Ok(event) = serde_json::from_value::<RawEvent>(raw.clone()) else {
             invalid += 1;
             continue;
         };
-        let content = !event.event_name.trim().is_empty()
-            || !event.announcement_body.headline.trim().is_empty()
-            || !event.announcement_body.body.trim().is_empty();
-        if !valid_hidden || !event.gid.trim().parse::<u64>().is_ok_and(|gid| gid != 0)
-            || (event.hidden == 0 && !content)
-        {
+        let Ok(gid) = event.gid.trim().parse::<u64>() else { invalid += 1; continue };
+        if gid == 0 || (end != 0 && start >= end) || (strict && !gids.insert(gid)) {
             invalid += 1;
             continue;
         }
-        if event.hidden == 0 { visible.push(GameEvent::localized(event, language)); }
+        // Explicit withdrawal and hard-end expiry do not require body content.
+        if !published || hidden || (end != 0 && end <= now) { continue; }
+        if start > now {
+            read.next_boundary = Some(read.next_boundary.map_or(start, |v| v.min(start)));
+            continue;
+        }
+        let content = !event.event_name.trim().is_empty()
+            || !event.announcement_body.headline.trim().is_empty()
+            || !event.announcement_body.body.trim().is_empty();
+        if !content { invalid += 1; continue; }
+        if end > now {
+            read.next_boundary = Some(read.next_boundary.map_or(end, |v| v.min(end)));
+            read.visibility_ends.push((event.gid.clone(), end));
+        }
+        read.events.push(GameEvent::localized(event, language));
     }
-    // Keep valid partial visible output, but do not certify observed-empty
-    // when malformed siblings remain.
-    if visible.is_empty() && invalid > 0 {
-        return Err(event_payload_error("no valid visible events in malformed response"));
+    // A live replacement must be complete: malformed siblings cannot erase
+    // a GID or renew a last trusted snapshot. Legacy callers keep partials.
+    if invalid > 0 && (strict || read.events.is_empty()) {
+        return Err(event_payload_error("incomplete or malformed events response"));
     }
-    Ok(visible)
+    Ok(read)
 }
 
 
@@ -458,8 +529,6 @@ struct RawEvent {
     #[serde(default, deserialize_with = "int_or_str")]
     clanid: u64,
     #[serde(default, deserialize_with = "int_or_str")]
-    hidden: u64,
-    #[serde(default, deserialize_with = "int_or_str")]
     votes_up: u64,
     #[serde(default, deserialize_with = "int_or_str")]
     comment_count: u64,
@@ -578,6 +647,48 @@ mod tests {
         assert_eq!(list[0].summary, "简体摘要");
         assert_eq!(list[1].title, "Live Event");
         assert_eq!(list[1].capsule, None);
+    }
+
+    #[test]
+    fn w27_event_visibility_uses_publication_window_not_event_time() {
+        use serde_json::json;
+        let payload = json!({"events":[
+            {"gid":"1","event_name":"future activity already public","published":true,"hidden":false,
+                "rtime32_start_time":90000,"rtime32_visibility_start":"80","rtime32_visibility_end":130},
+            {"gid":"2","event_name":"scheduled publication","published":"1","rtime32_visibility_start":110},
+            {"gid":"3","published":false},
+            {"gid":"4","hidden":true},
+            {"gid":"5","event_name":"already expired","rtime32_visibility_end":100},
+            {"gid":"6","event_name":"still public after activity end","rtime32_start_time":1,"rtime32_end_time":5}
+        ]});
+        let read = parse_event_read(&payload, 0, 100, true).unwrap();
+        assert_eq!(read.events.iter().map(|e| e.gid.as_str()).collect::<Vec<_>>(), vec!["1","6"]);
+        assert_eq!(read.events[0].time, 90000);
+        assert_eq!(read.next_boundary, Some(110));
+        assert_eq!(read.visibility_ends, vec![("1".into(), 130)]);
+        let at_start = parse_event_read(&payload, 0, 110, true).unwrap();
+        assert_eq!(at_start.events.iter().map(|e| e.gid.as_str()).collect::<Vec<_>>(), vec!["1","2","6"]);
+        assert_eq!(at_start.next_boundary, Some(130));
+        let at_end = parse_event_read(&payload, 0, 130, true).unwrap();
+        assert_eq!(at_end.events.iter().map(|e| e.gid.as_str()).collect::<Vec<_>>(), vec!["2","6"]);
+    }
+
+    #[test]
+    fn w27_event_strict_snapshot_does_not_certify_invalid_siblings_or_flags() {
+        use serde_json::json;
+        for bad in [
+            json!({"gid":"8","published":"unknown"}),
+            json!({"gid":"8","hidden":2}),
+            json!({"gid":"8","event_name":"bad","rtime32_visibility_start":"oops"}),
+            json!({"gid":"8","event_name":"bad","rtime32_visibility_start":120,"rtime32_visibility_end":110}),
+            json!({"gid":"0007","hidden":true}),
+        ] {
+            let payload = json!({"events":[{"gid":"7","event_name":"valid"},bad]});
+            assert!(parse_event_read(&payload, 0, 100, true).is_err());
+        }
+        assert!(parse_event_read(&json!({"events":[{"gid":"7","published":false}]}), 0, 100, true)
+            .unwrap().events.is_empty());
+        assert!(parse_event_read(&json!({"events":[]}), 0, 100, true).unwrap().events.is_empty());
     }
 
     #[test]
