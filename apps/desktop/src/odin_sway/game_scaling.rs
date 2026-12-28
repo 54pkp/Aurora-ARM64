@@ -92,9 +92,23 @@ pub(crate) struct Receipt {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FailureKind { Rejected, TimedOut, Unconfirmed }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Failure {
+    pub(crate) ticket: Ticket,
+    pub(crate) mode: Mode,
+    pub(crate) kind: FailureKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Status {
     NoManagedForeground, ProviderUnavailable, Checking, ResolutionPending, Ready(Ticket),
     Pending { ticket: Ticket, mode: Mode }, Applied(Receipt),
+    // Failure remains the most recent attempt, even after a new native
+    // lease reaches Ready. The optional ticket is current proof to retry,
+    // never evidence the failed request succeeded.
+    Failed { failure: Failure, retry_ready: Option<Ticket> },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -221,6 +235,7 @@ struct Gate {
     pending: Option<Command>,
     limit_pending: Option<LimitCommand>,
     applied: Option<Receipt>,
+    failure: Option<Failure>,
     seq: u32,
     last_commit: u32,
 }
@@ -294,7 +309,35 @@ impl Gate {
             resource_generation:target.epoch, seq:self.seq };
         let command = Command { ticket, mode, deadline:now.checked_add(REQUEST_TTL).ok_or(Blocked::TransportFailed)? };
         self.pending = Some(command);
+        self.failure = None;
         Ok(command)
+    }
+
+    fn failed(&mut self, request: Command, kind: FailureKind) -> bool {
+        if self.pending != Some(request) { return false; }
+        self.pending = None;
+        self.failure = Some(Failure { ticket: request.ticket, mode: request.mode, kind });
+        true
+    }
+
+    fn timeout(&mut self, request: Command, now: Instant) -> bool {
+        now >= request.deadline && self.failed(request, FailureKind::TimedOut)
+    }
+
+    fn retiring_failure(&self) -> Option<Failure> {
+        self.failure.or_else(|| self.pending.map(|q| Failure {
+            ticket: q.ticket, mode: q.mode, kind: FailureKind::Unconfirmed,
+        }))
+    }
+
+    fn ready_ticket(&self, generation: u64) -> Option<Ticket> {
+        let target = self.target?;
+        let root = self.root?;
+        (root.connection_generation == generation && root.matches_target(target)
+            && self.pending.is_none() && self.limit_pending.is_none()).then_some(Ticket {
+            connection_generation: generation, output_generation: target.output,
+            resource_generation: target.epoch, seq: 0,
+        })
     }
 
     fn confirm(&mut self, receipt:Receipt, now:Instant) -> bool {
@@ -304,8 +347,16 @@ impl Gate {
         self.pending = None;
         self.last_commit = receipt.commit;
         self.applied = Some(receipt);
+        self.failure = None;
         true
     }
+}
+
+fn valid_rejection(request: Command, receipt: Receipt, status: u32, now: Instant) -> bool {
+    let empty = Rect { x: 0, y: 0, width: 0, height: 0 };
+    status == 1 && receipt.ticket == request.ticket && receipt.mode == request.mode
+        && now < request.deadline && receipt.commit == 0
+        && receipt.source == empty && receipt.destination == empty
 }
 
 fn valid_receipt(request:Command, target:Target, last_commit:u32, receipt:Receipt, now:Instant) -> bool {
@@ -324,10 +375,12 @@ impl Shared {
         Self { live:AtomicBool::new(true), last_root:Mutex::new(now), gate:Mutex::default(), resolution: Mutex::new(None) }
     }
 
-    fn available(&self) -> bool {
+    fn available(&self) -> bool { self.available_at(Instant::now()) }
+
+    fn available_at(&self, now: Instant) -> bool {
         if !self.live.load(Acquire) { return false; }
         let recent = self.last_root.lock().ok()
-            .is_some_and(|at| Instant::now().saturating_duration_since(*at) < ROOT_TTL);
+            .is_some_and(|at| now.saturating_duration_since(*at) < ROOT_TTL);
         recent && self.live.load(Acquire)
     }
 
@@ -385,6 +438,7 @@ impl Worker {
 #[derive(Default)]
 pub(crate) struct Controller {
     scope:Option<Scope>, worker:Option<Worker>, generation:u64, next:Option<Instant>,
+    failure: Option<Failure>,
 }
 
 impl Controller {
@@ -393,15 +447,22 @@ impl Controller {
             self.worker = None;
             self.scope = scope;
             self.next = None;
+            self.failure = None;
         }
         let Some(scope) = scope else { return; };
         if let Some(w) = &self.worker {
             // Do not revive a root heartbeat after a pause or suspension.
-            if w.shared.available() {
+            if w.shared.available_at(now) {
                 w.shared.touch(now);
                 return;
             }
             w.shared.retire();
+            // A disconnected/revoked request is unconfirmed, not an invented
+            // rejection or timeout. Exact terminal evidence survives this
+            // same-scope lease replacement, but never crosses a new scope.
+            if let Ok(gate) = w.shared.gate.lock() {
+                self.failure = gate.retiring_failure().or(self.failure);
+            }
             self.worker = None;
             self.next = now.checked_add(RETRY);
         }
@@ -415,26 +476,34 @@ impl Controller {
     pub(crate) fn revoke(&mut self) { self.sync_foreground(None, Instant::now()); }
 
     pub(crate) fn status(&self, scope:Scope) -> Status {
+        self.status_at(scope, Instant::now())
+    }
+
+    fn status_at(&self, scope: Scope, now: Instant) -> Status {
         if self.scope != Some(scope) { return Status::NoManagedForeground; }
-        let Some(w) = self.worker.as_ref().filter(|w| w.shared.available()) else {
-            return Status::ProviderUnavailable;
+        let failed = |f: Failure| Status::Failed { failure: f, retry_ready: None };
+        let Some(w) = self.worker.as_ref() else {
+            return self.failure.map_or(Status::ProviderUnavailable, failed);
         };
         let Ok(gate) = w.shared.gate.try_lock() else { return Status::Checking; };
-        if !w.shared.available() { return Status::ProviderUnavailable; }
-        let Some(target) = gate.target else { return Status::Checking; };
-        if gate.limit_pending.is_some() { return Status::ResolutionPending; }
-        if let Some(p) = gate.pending {
-            return if Instant::now() < p.deadline { Status::Pending { ticket:p.ticket, mode:p.mode } }
-                else { Status::ProviderUnavailable };
+        if !w.shared.available_at(now) {
+            return gate.retiring_failure().or(self.failure)
+                .map_or(Status::ProviderUnavailable, failed);
         }
-        // Zero means no request has been sent, not a fake scope. C07 permits
-        // it only for non-applied readiness, after provider proof.
-        gate.applied.map_or(Status::Ready(Ticket {
-            connection_generation: self.generation,
-            output_generation: target.output,
-            resource_generation: target.epoch,
-            seq: 0,
-        }), Status::Applied)
+        if let Some(p) = gate.pending {
+            // Only the wire that actually sent this command may declare a
+            // response timeout. Until that disposition arrives, stay checking.
+            return if now < p.deadline { Status::Pending { ticket:p.ticket, mode:p.mode } }
+                else { Status::Checking };
+        }
+        let ready = gate.ready_ticket(self.generation);
+        if let Some(failure) = gate.failure.or(self.failure) {
+            return Status::Failed { failure, retry_ready: ready };
+        }
+        if gate.limit_pending.is_some() { return Status::ResolutionPending; }
+        let Some(ready) = ready else { return Status::Checking; };
+        // The zero-sequence ticket proves readiness only, not a submission.
+        gate.applied.map_or(Status::Ready(ready), Status::Applied)
     }
 
     // Only the current live worker can export its sealed foreground. This
@@ -465,19 +534,27 @@ impl Controller {
     }
 
     pub(crate) fn request(&mut self, scope:Scope, mode:Mode) -> Result<Submission, Blocked> {
+        self.request_at(scope, mode, Instant::now())
+    }
+
+    fn request_at(&mut self, scope: Scope, mode: Mode, now: Instant) -> Result<Submission, Blocked> {
         if self.scope != Some(scope) { return Err(Blocked::NotCurrent); }
-        let w = self.worker.as_ref().filter(|w| w.shared.available()).ok_or(Blocked::NoCurrentProof)?;
+        let w = self.worker.as_ref().filter(|w| w.shared.available_at(now)).ok_or(Blocked::NoCurrentProof)?;
         let mut gate = w.shared.gate.try_lock().map_err(|_| Blocked::Busy)?;
-        if gate.limit_pending.is_some() { return Err(Blocked::Busy); }
-        if gate.pending.is_none() {
+        if gate.pending.is_some() || gate.limit_pending.is_some() { return Err(Blocked::Busy); }
+        if gate.pending.is_none() && gate.failure.is_none() && self.failure.is_none() {
             if let Some(a) = gate.applied.filter(|a| a.mode == mode) {
-                return if w.shared.available() { Ok(Submission::AlreadyApplied(a)) }
+                return if w.shared.available_at(now) { Ok(Submission::AlreadyApplied(a)) }
                     else { Err(Blocked::NoCurrentProof) };
             }
         }
-        if !w.shared.available() { return Err(Blocked::NoCurrentProof); }
-        let request = gate.begin(self.generation, mode, Instant::now())?;
+        if !w.shared.available_at(now) || gate.ready_ticket(self.generation).is_none() {
+            return Err(Blocked::NoCurrentProof);
+        }
+        let request = gate.begin(self.generation, mode, now)?;
+        self.failure = None;
         if w.send.try_send(request).is_err() {
+            let _ = gate.failed(request, FailureKind::Unconfirmed);
             w.shared.retire();
             return Err(Blocked::TransportFailed);
         }
@@ -488,14 +565,14 @@ impl Controller {
 struct Wire {
     shared:Arc<Shared>, scope:Scope, pid:u32, birth:u64, instance:String, generation:u64,
     registry_done:bool, global:Option<u32>, proxy:Option<Scale>,
-    observing:bool, target:Option<Target>, pending:Option<Command>,
+    observing:bool, target:Option<Target>, pending:Option<Command>, pending_flushed: bool,
     limit_checked: bool, limit_pending: Option<LimitCommand>, resize_ready: Option<Target>,
     limit_result: Option<(LimitResult, Option<Target>)>,
-    last_commit:u32, applied:Option<Receipt>,
+    last_commit:u32, applied:Option<Receipt>, rejected:Option<Command>,
 }
 
 impl Drop for Wire {
-    fn drop(&mut self) { self.shared.retire(); }
+    fn drop(&mut self) { self.retire_wire(); }
 }
 
 impl Dispatch<wl_registry::WlRegistry,()> for Wire {
@@ -507,7 +584,7 @@ impl Dispatch<wl_registry::WlRegistry,()> for Wire {
                 s.global = Some(name);
                 s.proxy = Some(registry.bind(name,version.min(2),q,()));
             }
-            wl_registry::Event::GlobalRemove { name } if s.global == Some(name) => s.shared.retire(),
+            wl_registry::Event::GlobalRemove { name } if s.global == Some(name) => s.retire_wire(),
             _ => {}
         }
     }
@@ -522,14 +599,14 @@ impl Dispatch<wl_callback::WlCallback,()> for Wire {
 
 impl Dispatch<Scale,()> for Wire {
     fn event(s:&mut Self, proxy:&Scale, event:Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if !s.shared.available() || s.proxy.as_ref() != Some(proxy) { s.shared.retire(); return; }
+        if !s.shared.available() || s.proxy.as_ref() != Some(proxy) { s.retire_wire(); return; }
         match event {
             Event::Ready { epoch, output_generation, app_id, game_pid, launch_instance,
                 source_width, source_height, target_width, target_height } => {
                 let target = Target { epoch, output:output_generation,
                     source:(source_width,source_height), destination:(target_width,target_height) };
                 if !target.valid() || app_id != s.scope.app || game_pid != s.pid || launch_instance != s.instance {
-                    s.shared.retire(); return;
+                    s.retire_wire(); return;
                 }
                 if s.observing && s.target.is_none() {
                     s.observing = false;
@@ -541,7 +618,7 @@ impl Dispatch<Scale,()> for Wire {
                     // A successful v2 configure reports its refreshed source before its receipt.
                     s.resize_ready = Some(target);
                 } else {
-                    s.shared.retire(); return;
+                    s.retire_wire(); return;
                 }
             }
             Event::Result { epoch, output_generation, seq, mode, status, src_x, src_y, src_width, src_height,
@@ -550,27 +627,38 @@ impl Dispatch<Scale,()> for Wire {
                     resource_generation:epoch, seq };
                 let Some(request) = s.pending.filter(|q| q.ticket == ticket) else { return; };
                 let (Some(target), Some(mode)) = (s.target, Mode::from_wire(mode)) else {
-                    s.shared.retire(); return;
+                    s.retire_wire(); return;
                 };
                 let r = Receipt { ticket, mode, commit,
                     source:Rect { x:src_x, y:src_y, width:src_width, height:src_height },
                     destination:Rect { x:dst_x, y:dst_y, width:dst_width, height:dst_height } };
-                if status != 0 || !valid_receipt(request, target, s.last_commit, r, Instant::now()) {
-                    s.shared.retire(); return;
+                let now = Instant::now();
+                if now >= request.deadline {
+                    // The actual sent request has expired; settle it once,
+                    // regardless of a late positive or negative reply.
+                    return;
                 }
-                s.pending = None;
-                s.last_commit = commit;
-                s.applied = Some(r);
+                if valid_rejection(request, r, status, now) {
+                    s.pending = None;
+                    s.rejected = Some(request);
+                } else if status == 0 && valid_receipt(request, target, s.last_commit, r, now) {
+                    s.pending = None;
+                    s.last_commit = commit;
+                    s.applied = Some(r);
+                } else {
+                    // Malformed/unknown response: do not invent its reason.
+                    s.retire_wire();
+                }
             }
             Event::LimitResult { epoch, output_generation, seq, status, width, height, commit } => {
                 let ticket = Ticket { connection_generation: s.generation, output_generation,
                     resource_generation: epoch, seq };
                 let Some(request) = s.limit_pending.filter(|q| q.ticket == ticket) else { return; };
-                let Some(target) = s.target else { s.shared.retire(); return; };
+                let Some(target) = s.target else { s.retire_wire(); return; };
                 let result = LimitResult { ticket, status, width, height, commit };
                 let refresh = s.resize_ready.take();
                 if !valid_limit_result(request, target, refresh, result, s.last_commit, Instant::now()) {
-                    s.shared.retire(); return;
+                    s.retire_wire(); return;
                 }
                 s.limit_pending = None;
                 if status == 0 {
@@ -581,19 +669,57 @@ impl Dispatch<Scale,()> for Wire {
             }
             // This object never accepts a new scope. No global rollback, and
             // no regrant/repaint from old events after revoke/error.
-            Event::Revoked { .. } | Event::Unavailable { .. } => s.shared.retire(),
-            _ => s.shared.retire(),
+            Event::Revoked { .. } | Event::Unavailable { .. } => s.retire_wire(),
+            _ => s.retire_wire(),
         }
     }
 }
 
 impl Wire {
+    fn settle_rejection(&mut self) -> io::Result<()> {
+        if let Some(q) = self.rejected.take() {
+            let mut gate = self.shared.gate.lock().map_err(|_| invalid())?;
+            if !gate.failed(q, FailureKind::Rejected) { return Err(invalid()); }
+        }
+        Ok(())
+    }
+
+    fn retire_wire(&mut self) {
+        // Preserve only an already validated negative receipt before making
+        // the worker unavailable to the controller. Positive evidence still
+        // requires the whole live dispatch batch.
+        if let Some(q) = self.rejected.take() {
+            if let Ok(mut gate) = self.shared.gate.lock() {
+                let _ = gate.failed(q, FailureKind::Rejected);
+                // Never expose old Ready between recording this negative
+                // and retiring the lease. Both become visible with the lock.
+                self.shared.retire();
+                return;
+            }
+        }
+        self.shared.retire();
+    }
+
     fn settle(&mut self) -> io::Result<()> {
         // Call after dispatching the whole batch. In particular an Applied
         // followed by a revoke in the same batch must never reach the host.
         let now = Instant::now();
-        if !self.shared.available() || self.pending.is_some_and(|p| now >= p.deadline)
-            || self.limit_pending.is_some_and(|p| now >= p.deadline) {
+        // The server may explicitly reject and then revoke in the same
+        // dispatch batch. A validated negative receipt is still historical
+        // evidence of that attempt; it cannot confer retry readiness.
+        self.settle_rejection()?;
+        if self.shared.available() && let Some(q) = self.pending.filter(|p| now >= p.deadline) {
+            let mut gate = self.shared.gate.lock().map_err(|_| invalid())?;
+            // The local queue could have accepted this command without a
+            // successful transport flush. That is unconfirmed, not a runtime
+            // response timeout. Retire under the gate before exposing Ready.
+            let recorded = if self.pending_flushed { gate.timeout(q, now) }
+                else { gate.failed(q, FailureKind::Unconfirmed) };
+            self.shared.retire();
+            if !recorded { return Err(invalid()); }
+            return Err(invalid());
+        }
+        if !self.shared.available() || self.limit_pending.is_some_and(|p| now >= p.deadline) {
             return Err(invalid());
         }
         if let Some(target) = self.target {
@@ -660,6 +786,7 @@ impl Wire {
             epoch:t.epoch, output_generation:t.output, seq:q.ticket.seq, mode:q.mode as u32,
         }).map_err(|_| invalid())?;
         self.pending = Some(q);
+        self.pending_flushed = false;
         Ok(())
     }
 }
@@ -669,6 +796,7 @@ fn pump(conn:&Connection, queue:&mut EventQueue<Wire>, wire:&mut Wire) -> io::Re
     wire.settle()?;
     // No flush after expiry/revoke: the socket may hold an old command.
     queue.flush().map_err(|_| invalid())?;
+    if wire.pending.is_some() { wire.pending_flushed = true; }
     let Some(guard) = queue.prepare_read() else { return Ok(()); };
     let mut fd = libc::pollfd { fd:conn.as_fd().as_raw_fd(), events:libc::POLLIN, revents:0 };
     // SAFETY: live compositor socket; one pollfd; bounded 5ms wait.
@@ -703,9 +831,9 @@ fn run(scope:Scope, generation:u64, shared:&Arc<Shared>, commands:mpsc::Receiver
     let _registry = conn.display().get_registry(&q,());
     conn.display().sync(&q,());
     let mut wire = Wire { shared:shared.clone(), scope, pid, birth:candidate.scene.started, instance, generation, registry_done:false,
-        global:None, proxy:None, observing:false, target:None, pending:None,
+        global:None, proxy:None, observing:false, target:None, pending:None, pending_flushed:false,
         limit_checked:false, limit_pending:None, resize_ready:None, limit_result:None,
-        last_commit:0, applied:None };
+        last_commit:0, applied:None, rejected:None };
     let setup = Instant::now() + SETUP_TTL;
     while !wire.registry_done {
         if Instant::now() >= setup { return Err(invalid()); }
@@ -867,6 +995,100 @@ mod tests {
         assert!(!gate.confirm(Receipt { commit:10, ..good },now));
         assert!(!gate.confirm(receipt(q,9),now));
         assert!(!gate.confirm(good,newer.deadline));
+    }
+
+    fn rejection(q: Command) -> Receipt {
+        let empty = Rect { x: 0, y: 0, width: 0, height: 0 };
+        Receipt { ticket: q.ticket, mode: q.mode, source: empty, destination: empty, commit: 0 }
+    }
+
+    #[test]
+    fn w29_scale_exact_rejection_timeout_and_unknown_do_not_replace_last_success() {
+        let now = Instant::now();
+        let mut gate = Gate::default();
+        assert!(gate.ready(target()));
+        let a = gate.begin(4, Mode::Auto, now).unwrap();
+        let applied = receipt(a, 1);
+        assert!(gate.confirm(applied, now));
+        let b = gate.begin(4, Mode::Fill, now).unwrap();
+        let rejected = rejection(b);
+        assert!(valid_rejection(b, rejected, 1, now));
+        assert!(!valid_rejection(b, rejected, 2, now));
+        assert!(!valid_rejection(b, Receipt { commit: 1, ..rejected }, 1, now));
+        assert!(!valid_rejection(b, Receipt { mode: Mode::Fit, ..rejected }, 1, now));
+        assert!(!valid_rejection(b, Receipt { source: applied.source, ..rejected }, 1, now));
+        assert!(!valid_rejection(b, Receipt { ticket: a.ticket, ..rejected }, 1, now));
+        assert!(!valid_rejection(b, rejected, 1, b.deadline));
+        assert!(gate.failed(b, FailureKind::Rejected));
+        assert_eq!(gate.applied, Some(applied));
+        assert_eq!(gate.failure.unwrap().kind, FailureKind::Rejected);
+        assert!(!gate.confirm(receipt(b, 2), now));
+        let c = gate.begin(4, Mode::Auto, now).unwrap();
+        assert_ne!(c.ticket, a.ticket);
+        assert_eq!(gate.retiring_failure().unwrap().kind, FailureKind::Unconfirmed);
+        assert!(!gate.timeout(c, now));
+        assert!(gate.timeout(c, c.deadline));
+        assert_eq!(gate.failure.unwrap().kind, FailureKind::TimedOut);
+        assert!(!gate.confirm(receipt(c, 2), c.deadline));
+        let retried = gate.begin(4, Mode::Auto, c.deadline).unwrap();
+        assert!(gate.confirm(receipt(retried, 2), c.deadline));
+        assert!(gate.failure.is_none());
+        assert_eq!(gate.applied.unwrap().ticket, retried.ticket);
+    }
+
+    fn synthetic_worker(scope: Scope, generation: u64, target: Target, now: Instant)
+        -> (Worker, mpsc::Receiver<Command>) {
+        let shared = Arc::new(Shared::new(now));
+        assert!(shared.gate.lock().unwrap().seal_ready(
+            NativeForegroundProof::new(scope, generation, target, 71, 123).unwrap(), target));
+        let (send, recv) = mpsc::sync_channel(1);
+        (Worker { shared, send }, recv)
+    }
+
+    #[test]
+    fn w29_scale_failed_lease_reattach_keeps_failure_and_only_new_ticket_can_succeed() {
+        let now = Instant::now();
+        let scope = Scope::new(1, 2, 3, 4).unwrap();
+        let (worker, commands) = synthetic_worker(scope, 5, target(), now);
+        let mut c = Controller { scope: Some(scope), worker: Some(worker), generation: 5,
+            next: None, failure: None };
+        assert!(matches!(c.status_at(scope, now), Status::Ready(_)));
+        let issued = c.request_at(scope, Mode::Fit, now).unwrap();
+        let q = commands.try_recv().unwrap();
+        assert_eq!(issued, Submission::Sent(q.ticket));
+        {
+            let worker = c.worker.as_ref().unwrap();
+            assert!(worker.shared.gate.lock().unwrap().failed(q, FailureKind::Rejected));
+            worker.shared.retire();
+        }
+        assert!(matches!(c.status_at(scope, now), Status::Failed { retry_ready: None, .. }));
+        // Old worker retired and cooldown prevents spawning. Explicitly install
+        // a second synthetic worker to model authenticated Ready on new output.
+        c.sync_foreground(Some(scope), now);
+        let rotated = Target { output: 8, epoch: 24, ..target() };
+        let (worker, next_commands) = synthetic_worker(scope, 6, rotated, now);
+        c.generation = 6;
+        c.worker = Some(worker);
+        let Status::Failed { failure, retry_ready: Some(ready) } = c.status_at(scope, now) else { panic!("lost failure") };
+        assert_eq!(failure.ticket, q.ticket);
+        assert_eq!(failure.kind, FailureKind::Rejected);
+        assert_eq!((ready.connection_generation, ready.output_generation, ready.resource_generation, ready.seq),
+            (6, 8, 24, 0));
+        assert!(next_commands.try_recv().is_err());
+        assert_eq!(c.status_at(Scope::new(1, 3, 3, 4).unwrap(), now), Status::NoManagedForeground);
+        let issued = c.request_at(scope, Mode::Fit, now).unwrap();
+        let retried = next_commands.try_recv().unwrap();
+        assert_eq!(issued, Submission::Sent(retried.ticket));
+        assert_ne!(retried.ticket, q.ticket);
+        let worker = c.worker.as_ref().unwrap();
+        let mut gate = worker.shared.gate.lock().unwrap();
+        assert!(!gate.confirm(receipt(q, 2), now));
+        assert!(gate.confirm(receipt(retried, 1), now));
+        drop(gate);
+        assert_eq!(c.status_at(scope, now), Status::Applied(receipt(retried, 1)));
+        c.sync_foreground(None, now);
+        assert_eq!(c.status_at(scope, now), Status::NoManagedForeground);
+        assert!(c.failure.is_none());
     }
 
     #[test]

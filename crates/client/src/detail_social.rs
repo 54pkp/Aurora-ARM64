@@ -134,49 +134,230 @@ pub(crate) async fn load_news(conn:Connection, owner:SteamId, app_id:AppId, requ
     sink(Event::DetailUserNews { owner, app_id, language, result });
 }
 
-fn fallback_allowed(error:&net::Error)->bool {
-    // Only explicit server rejection; an ambiguous timeout is not permission
-    // to retry the side effect through another transport.
-    match error {
-        net::Error::EResult(code,detail) => *code==net::eresult::ACCESS_DENIED || *code==24
-            || (*code==net::eresult::FAIL && ["unsupported","not implemented","method not found","unknown method"].iter().any(|s|detail.trim().eq_ignore_ascii_case(s))),
-        _ => false,
+use crate::feed::StatusPostReceipt;
+
+fn fallback_allowed(error: &net::Error) -> bool {
+    // Only a proven unsupported method can choose the Web route. Access
+    // denied, lost session, generic failure, timeout and transport errors
+    // never become permission to post through another channel.
+    matches!(error, net::Error::EResult(code, detail)
+        if *code == net::eresult::FAIL
+            && ["unsupported", "not implemented", "method not found", "unknown method"]
+                .iter().any(|s| detail.trim().eq_ignore_ascii_case(s)))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NativePostReceipt {
+    Terminal(StatusPostReceipt),
+    MethodUnavailable,
+}
+
+fn native_post_receipt(result: Result<net::Packet, net::Error>) -> NativePostReceipt {
+    use NativePostReceipt as N;
+    use StatusPostReceipt as R;
+    let Ok(packet) = result else { return N::Terminal(R::unknown()); };
+    if packet.emsg != net::emsg::SERVICE_METHOD_RESPONSE {
+        return N::Terminal(R::unknown());
+    }
+    // PostStatusToFriends has an empty protobuf response. Its actual
+    // correlated CM job reply must contain an explicit EResult OK and
+    // successfully decode; a missing header default is not a receipt.
+    let Some(code) = packet.header.eresult else { return N::Terminal(R::unknown()); };
+    if code == net::eresult::OK {
+        return N::Terminal(if packet.body::<CPlayerPostStatusToFriendsResponse>().is_ok() {
+            R::Confirmed
+        } else { R::unknown() });
+    }
+    if fallback_allowed(&net::Error::EResult(code, packet.header.error_message().to_owned())) {
+        return N::MethodUnavailable;
+    }
+    match code {
+        net::eresult::ACCESS_DENIED | net::eresult::INVALID_PASSWORD | net::eresult::EXPIRED
+        | net::eresult::LOGGED_IN_ELSEWHERE | net::eresult::LOGON_SESSION_REPLACED
+        | net::eresult::ACCOUNT_LOGON_DENIED | net::eresult::INVALID_LOGIN_AUTH_CODE
+        | net::eresult::NEED_TWO_FACTOR | net::eresult::TWO_FACTOR_MISMATCH | 21 | 24 | 26 =>
+            N::Terminal(R::session_changed()),
+        net::eresult::RATE_LIMIT_EXCEEDED | net::eresult::LOGIN_THROTTLED =>
+            N::Terminal(R::rejected("Steam is limiting status updates.")),
+        8 | 17 | 25 => N::Terminal(R::rejected("Steam rejected the status update.")),
+        _ => N::Terminal(R::unknown()),
     }
 }
 
-pub(crate) async fn post_status(conn:Connection, owner:SteamId, app_id:AppId, status_text:String, requested:String,
-    refresh:String, web:crate::market::WebCache, sink:Sink) {
-    let language=language(&requested);
-    let text=status_text.trim();
-    let result=if app_id==0 || text.is_empty() || text.chars().count()>MAX_STATUS_CHARS || !authenticated(&conn,owner) {
-        Err("Status is empty, too long, or the session is unavailable".into())
-    } else {
-        let req=CPlayerPostStatusToFriendsRequest {appid:Some(app_id),status_text:Some(text.to_owned())};
-        match conn.call::<_,CPlayerPostStatusToFriendsResponse>("Player.PostStatusToFriends#1", &req).await {
-            Ok(_)=>Ok(()),
-            Err(e) if fallback_allowed(&e) && authenticated(&conn,owner) => match crate::market::web(&conn,owner,&refresh,&web).await {
-                Ok(web) if web.me==owner && authenticated(&conn,owner) => crate::feed::post_status(&web,owner,text,app_id).await,
-                _ => Err("Posting status updates is unavailable right now".into()),
-            },
-            Err(_) => Err("Posting status updates is unavailable right now".into()),
+// One CM attempt, one genuinely unavailable-method fallback, never
+// re-submit an unknown or authority-rejected post.
+async fn one_native_status<A, N, NF, W, WF>(authority: A, native: N, web: W) -> StatusPostReceipt
+where A: Fn() -> bool, N: FnOnce() -> NF,
+    NF: std::future::Future<Output = NativePostReceipt>,
+    W: FnOnce() -> WF, WF: std::future::Future<Output = StatusPostReceipt>,
+{
+    use StatusPostReceipt as R;
+    if !authority() { return R::session_changed(); }
+    let result = native().await;
+    match result {
+        NativePostReceipt::Terminal(receipt) => {
+            if authority() { receipt } else { R::unknown() }
         }
-    };
-    if !authenticated(&conn,owner) {return;}
-    let refresh_news=result.is_ok();
-    sink(Event::DetailStatusPosted {owner,app_id,result});
-    if refresh_news {load_news(conn,owner,app_id,language,sink).await;}
+        NativePostReceipt::MethodUnavailable => {
+            if !authority() { return R::session_changed(); }
+            let receipt = web().await;
+            if authority() { receipt } else { R::unknown() }
+        }
+    }
+}
+
+/// Typed result, available for the W30 actor/draft submission ticket.
+/// No event emission or cache refresh in this primitive.
+pub(crate) async fn post_status_receipt_with<A: Fn() -> bool>(
+    conn: &Connection, owner: SteamId, app_id: AppId, status_text: &str, refresh: &str,
+    web: &crate::market::WebCache, authority: A,
+) -> StatusPostReceipt
+{
+    use StatusPostReceipt as R;
+    let text = status_text.trim();
+    if app_id == 0 || text.is_empty() || text.chars().count() > MAX_STATUS_CHARS {
+        return R::rejected("Status is empty, too long, or the game is unavailable.");
+    }
+    let live = || authenticated(conn, owner) && authority();
+    one_native_status(
+        &live,
+        || async {
+            if !live() { return NativePostReceipt::Terminal(R::session_changed()); }
+            let req = CPlayerPostStatusToFriendsRequest { appid: Some(app_id), status_text: Some(text.to_owned()) };
+            let header = proto::CMsgProtoBufHeader {
+                target_job_name: Some("Player.PostStatusToFriends#1".into()), ..Default::default()
+            };
+            // Use the authenticated service message explicitly, never the
+            // NON_AUTHED route that call_packet can choose after logout.
+            native_post_receipt(conn.request_with(net::emsg::SERVICE_METHOD_CALL_FROM_CLIENT, header, &req).await)
+        },
+        || async {
+            if !live() { return R::session_changed(); }
+            // Cache acquisition may await; re-check current actual login
+            // and exact Web owner immediately before the sole POST.
+            match crate::market::web(conn, owner, refresh, web).await {
+                Ok(session) if live() && session.me == owner =>
+                    crate::feed::post_status_receipt_with(&session, owner, text, app_id, &live).await,
+                _ => R::session_changed(),
+            }
+        },
+    ).await
+}
+
+/// Compatibility worker uses its actual CM connection; W30's actor
+/// should additionally pass its exact revocable ticket to the above API.
+pub(crate) async fn post_status_receipt(conn: &Connection, owner: SteamId, app_id: AppId,
+    status_text: &str, refresh: &str, web: &crate::market::WebCache) -> StatusPostReceipt
+{
+    post_status_receipt_with(conn, owner, app_id, status_text, refresh, web, || true).await
+}
+
+pub(crate) async fn post_status(conn: Connection, owner: SteamId, app_id: AppId, status_text: String, requested: String,
+    refresh: String, web: crate::market::WebCache, sink: Sink)
+{
+    let language = language(&requested);
+    let receipt = post_status_receipt(&conn, owner, app_id, &status_text, &refresh, &web).await;
+    if !authenticated(&conn, owner) { return; }
+    let refresh_news = receipt.confirmed();
+    sink(Event::DetailStatusPosted { owner, app_id, result: receipt.into_legacy() });
+    if refresh_news { load_news(conn, owner, app_id, language, sink).await; }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test] fn w103_post_fallback_is_only_explicit_rejection() {
-        assert!(fallback_allowed(&net::Error::EResult(15,String::new())));
+        assert!(!fallback_allowed(&net::Error::EResult(15,String::new())));
+        assert!(!fallback_allowed(&net::Error::EResult(24,String::new())));
         assert!(fallback_allowed(&net::Error::EResult(2,"unsupported".into())));
         assert!(!fallback_allowed(&net::Error::Timeout));
         assert!(!fallback_allowed(&net::Error::Disconnected));
         assert!(!fallback_allowed(&net::Error::EResult(2,"unknown outcome".into())));
     }
+    fn w29_cm_packet(code: Option<i32>, detail: &str, body: Vec<u8>) -> net::Packet {
+        net::Packet { emsg: net::emsg::SERVICE_METHOD_RESPONSE,
+            header: proto::CMsgProtoBufHeader { eresult: code, error_message: Some(detail.into()), ..Default::default() },
+            body }
+    }
+
+    #[test]
+    fn w29_detail_status_native_requires_correlated_explicit_success_and_no_auth_fallback() {
+        use NativePostReceipt as N;
+        use StatusPostReceipt as R;
+        assert_eq!(native_post_receipt(Ok(w29_cm_packet(Some(1), "", vec![]))), N::Terminal(R::Confirmed));
+        assert!(matches!(native_post_receipt(Ok(w29_cm_packet(Some(1), "", vec![0x80]))), N::Terminal(R::Unknown { .. })));
+        assert!(matches!(native_post_receipt(Ok(w29_cm_packet(None, "unsupported", vec![]))), N::Terminal(R::Unknown { .. })));
+        assert_eq!(native_post_receipt(Ok(w29_cm_packet(Some(2), "unsupported", vec![]))), N::MethodUnavailable);
+        for code in [15, 24, 27, 34, 84] {
+            assert!(matches!(native_post_receipt(Ok(w29_cm_packet(Some(code), "unsupported", vec![]))),
+                N::Terminal(R::Rejected { .. })));
+        }
+        for code in [2, 16, 20, 48] {
+            assert!(matches!(native_post_receipt(Ok(w29_cm_packet(Some(code), "unknown outcome", vec![]))),
+                N::Terminal(R::Unknown { .. })));
+        }
+        let mut alien = w29_cm_packet(Some(1), "", vec![]);
+        alien.emsg = 0;
+        assert!(matches!(native_post_receipt(Ok(alien)), N::Terminal(R::Unknown { .. })));
+        for error in [net::Error::Timeout, net::Error::Disconnected] {
+            assert!(matches!(native_post_receipt(Err(error)), N::Terminal(R::Unknown { .. })));
+        }
+    }
+
+    #[tokio::test]
+    async fn w29_detail_status_only_explicit_method_unavailability_may_send_web_once() {
+        use NativePostReceipt as N;
+        use StatusPostReceipt as R;
+        use std::{cell::Cell, future::ready};
+        for native_result in [N::Terminal(R::Confirmed), N::Terminal(R::unknown()),
+            N::Terminal(R::session_changed()), N::MethodUnavailable]
+        {
+            let expected_web = if native_result == N::MethodUnavailable { 1 } else { 0 };
+            let native_calls = Cell::new(0usize);
+            let web_calls = Cell::new(0usize);
+            let expected = match &native_result {
+                N::Terminal(receipt) => receipt.clone(),
+                N::MethodUnavailable => R::unknown(),
+            };
+            let result = one_native_status(|| true, || {
+                native_calls.set(native_calls.get()+1); ready(native_result)
+            }, || {
+                web_calls.set(web_calls.get()+1); ready(R::unknown())
+            }).await;
+            assert_eq!(result, expected);
+            assert_eq!((native_calls.get(), web_calls.get()), (1, expected_web));
+        }
+
+        let supported_web = Cell::new(0usize);
+        assert_eq!(one_native_status(|| true, || ready(N::MethodUnavailable), || {
+            supported_web.set(supported_web.get()+1); ready(R::Confirmed)
+        }).await, R::Confirmed);
+        assert_eq!(supported_web.get(), 1);
+
+        let current = Cell::new(true);
+        let native_calls = Cell::new(0usize);
+        let web_calls = Cell::new(0usize);
+        let result = one_native_status(|| current.get(), || {
+            native_calls.set(native_calls.get()+1);
+            current.set(false); // old ticket revoked while CM in flight
+            ready(N::MethodUnavailable)
+        }, || { web_calls.set(web_calls.get()+1); ready(R::Confirmed) }).await;
+        assert!(matches!(result, R::Rejected { .. }));
+        assert_eq!((native_calls.get(), web_calls.get()), (1, 0));
+        let result = one_native_status(|| current.get(),
+            || { native_calls.set(native_calls.get()+1); ready(N::Terminal(R::Confirmed)) },
+            || { web_calls.set(web_calls.get()+1); ready(R::Confirmed) }).await;
+        assert!(matches!(result, R::Rejected { .. }));
+        assert_eq!((native_calls.get(), web_calls.get()), (1, 0), "retired ticket must not send again");
+
+        current.set(true);
+        let result = one_native_status(|| current.get(), || ready(N::MethodUnavailable), || {
+            web_calls.set(web_calls.get()+1); current.set(false); ready(R::Confirmed)
+        }).await;
+        assert!(matches!(result, R::Unknown { .. }));
+        assert_eq!(web_calls.get(), 1, "in-flight revocation cannot replay or confirm a new login");
+    }
+
     #[test]
     fn w118_detail_social_news_language_keeps_platform_scope_across_dispatch() {
         use crate::{Command, Event, State};

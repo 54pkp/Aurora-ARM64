@@ -12,7 +12,7 @@ use crate::codec::{FRAME, SAMPLE_RATE};
 use serde_json::Value;
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
@@ -351,9 +351,29 @@ fn client(direction: Direction, serial: u64) -> Command {
     cmd
 }
 
+// One irreversible admission state per pipe, never reused for a replacement.
+// The CAS into WRITING is the linearization point for exactly one Write call;
+// retirement does not wait for that already-admitted call or its pipe buffer.
+const WRITE_OPEN: u8 = 0;
+const WRITE_IN_FLIGHT: u8 = 1;
+const WRITE_RETIRED: u8 = 2;
+
+struct WriteAdmission<'a>(&'a AtomicU8);
+
+impl Drop for WriteAdmission<'_> {
+    fn drop(&mut self) {
+        // A concurrent retirement wins permanently; a completed call must
+        // never reopen the old pipe or authorize its next short-write suffix.
+        let _ = self.0.compare_exchange(
+            WRITE_IN_FLIGHT, WRITE_OPEN, Ordering::AcqRel, Ordering::Acquire,
+        );
+    }
+}
+
 #[derive(Default)]
 struct Signal {
     stop: AtomicBool,
+    write_admission: AtomicU8,
     pulse: AtomicU64,
     verified: AtomicBool,
     failure: Mutex<Option<String>>,
@@ -363,6 +383,25 @@ struct Signal {
 impl Signal {
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+            || self.write_admission.load(Ordering::Acquire) == WRITE_RETIRED
+    }
+
+    fn retire(&self) {
+        // Seal write admission before publishing cancellation, so an encoder
+        // that already pulled samples cannot acquire a fresh Write afterward.
+        // No Engine lock, pipe operation, or wait for I/O occurs here.
+        self.write_admission.swap(WRITE_RETIRED, Ordering::AcqRel);
+        self.stop.store(true, Ordering::Release);
+        self.verified.store(false, Ordering::Release);
+    }
+
+    fn admit_write(&self) -> Option<WriteAdmission<'_>> {
+        if self.stopping() {
+            return None;
+        }
+        self.write_admission.compare_exchange(
+            WRITE_OPEN, WRITE_IN_FLIGHT, Ordering::AcqRel, Ordering::Acquire,
+        ).ok().map(|_| WriteAdmission(&self.write_admission))
     }
 
     fn fail(&self, error: String) {
@@ -413,6 +452,31 @@ fn encode(samples: &[f32; FRAME], bytes: &mut [u8; FRAME_BYTES]) {
     }
 }
 
+// Do not use Write::write_all: its internal short-write and Interrupted loops
+// cannot see retirement. Every attempted syscall gets its own same-stream
+// permit, released immediately on return (including error and unwinding).
+fn write_playback_frame(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES], signal: &Signal) -> io::Result<bool> {
+    let mut written = 0;
+    while written < bytes.len() {
+        let result = {
+            let Some(_admission) = signal.admit_write() else { return Ok(false); };
+            pipe.write(&bytes[written..])
+        };
+        if signal.stopping() {
+            // In-flight bytes may have reached the consumer and hardware
+            // buffering; cancellation is not a claim they were flushed.
+            return Ok(false);
+        }
+        match result {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "PipeWire playback closed")),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
 fn playback(mut pipe: impl Write, mut pull: Pull, signal: &Signal) -> io::Result<()> {
     let mut bytes = [0; FRAME_BYTES];
     let mut frame = [0.0; FRAME];
@@ -425,7 +489,9 @@ fn playback(mut pipe: impl Write, mut pull: Pull, signal: &Signal) -> io::Result
             break;
         }
         encode(&frame, &mut bytes);
-        pipe.write_all(&bytes)?;
+        if !write_playback_frame(&mut pipe, &bytes, signal)? || signal.stopping() {
+            break;
+        }
         signal.pulse.fetch_add(1, Ordering::Relaxed);
         // Do not use a pipe's free capacity to drain the mixer ahead of time.
         // Missed ticks are discarded rather than replayed in a burst.
@@ -480,8 +546,7 @@ impl Stream for Running {
     }
 
     fn retire_output(&self) {
-        self.signal.verified.store(false, Ordering::Release);
-        self.signal.stop.store(true, Ordering::Release);
+        self.signal.retire();
         if let Some(thread) = &self.supervisor {
             thread.thread().unpark();
         }
@@ -490,7 +555,7 @@ impl Stream for Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.signal.stop.store(true, Ordering::Release);
+        self.signal.retire();
         if let Some(thread) = self.supervisor.take() {
             thread.thread().unpark();
             let from_io = *self.signal.io_thread.lock().unwrap_or_else(|e| e.into_inner())
@@ -626,8 +691,7 @@ fn supervise(
         thread::park_timeout(TICK);
     };
 
-    signal.verified.store(false, Ordering::Release);
-    signal.stop.store(true, Ordering::Release);
+    signal.retire();
     if let Some(error) = fault {
         signal.fail(error.clone());
         if let Some(tx) = ready.take() {
@@ -865,6 +929,153 @@ mod tests {
         capture(Cursor::new([0; FRAME_BYTES]), Box::new(|_| panic!("capture after revoke")), &signal).unwrap();
     }
 
+    fn synthetic_output(signal: Arc<Signal>, supervisor: Option<JoinHandle<()>>) -> Running {
+        let graph = Graph::parse(GRAPH).unwrap();
+        let chosen = graph.pick(Direction::Output, None).unwrap().clone();
+        let route = graph.route(&chosen).unwrap();
+        Running { route, chosen, follows_default: true, link: None, signal, supervisor }
+    }
+
+    #[test]
+    fn audio_pipewire_playback_rechecks_each_short_write_and_interrupted_retry() {
+        struct RetiringSink<'a> {
+            stream: &'a Running,
+            interrupted: bool,
+            calls: usize,
+            data: Vec<u8>,
+        }
+        impl Write for RetiringSink<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.calls += 1;
+                assert_eq!(self.calls, 1, "old pipe got another Write after retirement");
+                // Retire synchronously inside an admitted call. This must not
+                // wait on that call, nor require the caller's Engine lock.
+                self.stream.retire_output();
+                if self.interrupted {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                let n = bytes.len().min(71);
+                self.data.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> { panic!("retirement must not flush stale PCM") }
+        }
+        let bytes = [23; FRAME_BYTES];
+        for interrupted in [false, true] {
+            let signal = Arc::new(Signal::default());
+            signal.verified.store(true, Ordering::Release);
+            let old = synthetic_output(signal.clone(), None);
+            let mut sink = RetiringSink { stream: &old, interrupted, calls: 0, data: Vec::new() };
+            assert!(!write_playback_frame(&mut sink, &bytes, &signal).unwrap());
+            assert_eq!(sink.calls, 1);
+            assert_eq!(sink.data.len(), if interrupted { 0 } else { 71 });
+            assert!(sink.data.iter().all(|byte| *byte == 23));
+            assert!(!write_playback_frame(&mut sink, &bytes, &signal).unwrap());
+            assert_eq!(sink.calls, 1);
+            assert!(old.route().is_none());
+            assert!(signal.admit_write().is_none());
+        }
+    }
+
+    #[test]
+    fn audio_pipewire_playback_pull_retirement_cannot_admit_encoded_frame() {
+        let signal = Arc::new(Signal::default());
+        let cancel = signal.clone();
+        let mut sink = Vec::new();
+        playback(&mut sink, Box::new(move |pcm| {
+            pcm.fill(0.5);
+            cancel.retire();
+        }), &signal).unwrap();
+        assert!(sink.is_empty());
+        assert_eq!(signal.pulse.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn audio_pipewire_playback_live_short_writes_retry_and_finish_frame() {
+        struct RecoveringSink { interrupted: bool, data: Vec<u8> }
+        impl Write for RecoveringSink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                let n = bytes.len().min(17);
+                self.data.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let signal = Signal::default();
+        let mut sink = RecoveringSink { interrupted: false, data: Vec::new() };
+        let bytes = [17; FRAME_BYTES];
+        assert!(write_playback_frame(&mut sink, &bytes, &signal).unwrap());
+        assert!(sink.interrupted);
+        assert_eq!(sink.data.as_slice(), &bytes[..]);
+        // A normal finished frame returns its permit for the next frame.
+        assert!(write_playback_frame(&mut sink, &bytes, &signal).unwrap());
+        assert_eq!(sink.data.len(), FRAME_BYTES * 2);
+        assert!(signal.admit_write().is_some());
+    }
+
+    #[test]
+    fn audio_pipewire_retired_in_flight_permit_cannot_reopen_old_or_block_new_stream() {
+        let old_signal = Arc::new(Signal::default());
+        let state = old_signal.clone();
+        let (done, checked) = mpsc::sync_channel(1);
+        let supervisor = thread::spawn(move || {
+            // Synthetic worker: no processes, sockets, devices or audio.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !state.stopping() && Instant::now() < deadline {
+                thread::park_timeout(TICK);
+            }
+            done.send(state.stopping()).unwrap();
+        });
+        let old = synthetic_output(old_signal.clone(), Some(supervisor));
+        let admitted_before_retire = old_signal.admit_write().unwrap();
+        old.retire_output();
+        assert!(old_signal.admit_write().is_none());
+
+        // Reopening the same selected graph route creates an independent
+        // signal. Finishing or dropping the old stream cannot revoke it.
+        let new_signal = Arc::new(Signal::default());
+        let new = synthetic_output(new_signal.clone(), None);
+        assert_eq!(old.route, new.route);
+        let mut sink = Vec::new();
+        let bytes = [0; FRAME_BYTES];
+        assert!(write_playback_frame(&mut sink, &bytes, &new_signal).unwrap());
+        drop(old); // teardown/reap does not wait for admission release
+        assert!(checked.recv_timeout(Duration::from_secs(1)).unwrap());
+        drop(admitted_before_retire);
+        assert!(old_signal.admit_write().is_none());
+        assert!(write_playback_frame(&mut sink, &bytes, &new_signal).unwrap());
+        assert_eq!(sink.len(), FRAME_BYTES * 2);
+        assert!(!new_signal.stopping());
+    }
+
+    #[test]
+    fn audio_pipewire_drop_from_synthetic_io_thread_does_not_self_join() {
+        let signal = Arc::new(Signal::default());
+        *signal.io_thread.lock().unwrap() = Some(thread::current().id());
+        let state = signal.clone();
+        let (after_drop, wait) = mpsc::channel();
+        let (done, checked) = mpsc::sync_channel(1);
+        let supervisor = thread::spawn(move || {
+            // A real supervisor joins its I/O thread; modelling that
+            // dependency prevents an accidental join cycle in Running::drop.
+            let io_returned = wait.recv_timeout(Duration::from_secs(1)).is_ok();
+            done.send(io_returned && state.stopping()).unwrap();
+        });
+        let old = synthetic_output(signal.clone(), Some(supervisor));
+        let permit = signal.admit_write().unwrap();
+        drop(old);
+        assert!(signal.stopping());
+        assert!(signal.admit_write().is_none());
+        drop(permit);
+        after_drop.send(()).unwrap();
+        assert!(checked.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert!(signal.admit_write().is_none());
+    }
+
     #[test]
     fn audio_pipewire_playback_frames_sanitize_and_stop_before_write() {
         struct CancellingSink<'a> {
@@ -876,7 +1087,7 @@ mod tests {
                 let n = bytes.len().min(71);
                 self.bytes.extend_from_slice(&bytes[..n]);
                 if self.bytes.len() == FRAME_BYTES {
-                    self.signal.stop.store(true, Ordering::Release);
+                    self.signal.retire();
                 }
                 Ok(n)
             }
