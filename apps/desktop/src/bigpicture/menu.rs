@@ -809,22 +809,68 @@ struct StopScope {
     page: u64,
 }
 
-impl StopScope {
-    fn current(bp: &BigPicture, f: &Frame, id: AppId) -> Option<Self> {
-        let (login, instance) = f.app.qam_identity_epochs();
-        let st = &f.app.state;
-        (!f.app.demo && !f.app.exiting && st.steam_id != 0 && id != 0
+#[derive(Clone, Copy)]
+pub(super) struct ForceQuitIdentity {
+    owner: SteamId,
+    login: u64,
+    instance: u64,
+    app: AppId,
+    playing_revision: u64,
+}
+
+impl ForceQuitIdentity {
+    pub(super) fn current(app: &super::SteamApp) -> Option<Self> {
+        let (login, instance) = app.qam_identity_epochs();
+        let st = &app.state;
+        let id = st.playing?;
+        (!app.demo && !app.exiting && st.steam_id != 0 && id != 0
             && st.phase == client::state::Phase::LoggedIn
-            && !f.app.login.cancelling && f.app.login.signing_in.is_none()
-            && st.playing == Some(id) && st.playing_revision != 0 && st.launching.is_none()
-            && login != 0 && instance != 0
+            && !app.login.cancelling && app.login.signing_in.is_none()
+            && st.playing_revision != 0 && st.launching.is_none()
+            && login != 0 && instance != 0)
+            .then_some(Self { owner: st.steam_id, login, instance, app: id,
+                playing_revision: st.playing_revision })
+    }
+
+    fn scope(self, bp: &BigPicture) -> StopScope {
+        StopScope { owner: self.owner, login: self.login, instance: self.instance, app: self.app,
+            playing_revision: self.playing_revision, visit: bp.page_focus_epoch, page: bp.page_since.to_bits() }
+    }
+}
+
+impl StopScope {
+    fn current_for(bp: &BigPicture, app: &super::SteamApp, id: AppId) -> Option<Self> {
+        let identity = ForceQuitIdentity::current(app)?;
+        (identity.app == id
             && !bp.osk_open() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
             && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
             && !bp.launch_dialog && !bp.guide_chord_sheet
             && bp.game_gear_menu.is_none() && bp.quick_access.is_none())
-            .then_some(Self { owner: st.steam_id, login, instance, app: id,
-                playing_revision: st.playing_revision, visit: bp.page_focus_epoch,
-                page: bp.page_since.to_bits() })
+            .then(|| identity.scope(bp))
+    }
+
+    fn current(bp: &BigPicture, f: &Frame, id: AppId) -> Option<Self> {
+        Self::current_for(bp, f.app, id)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ForceQuitAdmission {
+    ticket: super::input::ForceQuitTicket,
+    scope: StopScope,
+    released: bool,
+    opened: bool,
+}
+
+impl ForceQuitAdmission {
+    pub(super) fn new(bp: &BigPicture, identity: ForceQuitIdentity, ticket: super::input::ForceQuitTicket) -> Self {
+        Self { ticket, scope: identity.scope(bp), released: false, opened: false }
+    }
+
+    pub(super) fn matches(&self, ticket: super::input::ForceQuitTicket) -> bool { self.ticket == ticket }
+
+    pub(super) fn release(&mut self, ticket: super::input::ForceQuitTicket) {
+        if self.matches(ticket) { self.released = true; }
     }
 }
 
@@ -832,12 +878,25 @@ impl StopScope {
 struct StopReview {
     scope: StopScope,
     from_detail: bool,
+    force_quit: Option<super::input::ForceQuitTicket>,
     opened: f64,
     opened_frame: u64,
     presented: Option<u64>,
 }
 
 impl StopReview {
+    fn source_current(&self, bp: &BigPicture) -> bool {
+        self.force_quit.is_none_or(|ticket| bp.active && !bp.chat_input_blocked
+            && !bp.launch_modal_owns_input() && bp.library_filter_drawer.is_none()
+            && bp.shortcut_picker.is_none()
+            && bp.force_quit.as_ref().is_some_and(|a| a.opened && a.matches(ticket) && a.scope == self.scope))
+    }
+
+    fn source_neutral(&self, bp: &BigPicture) -> bool {
+        self.force_quit.is_none_or(|ticket| self.source_current(bp)
+            && bp.force_quit.as_ref().is_some_and(|a| a.matches(ticket) && a.released))
+    }
+
     fn fresh(&self, scope: Option<StopScope>, frame: u64) -> bool {
         scope == Some(self.scope) && self.presented.is_some_and(|shown| frame > shown)
     }
@@ -867,7 +926,38 @@ pub(super) fn open_detail_stop(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppI
     if let Some(menu) = &mut bp.menu {
         menu.capture_parent_focus(origin);
         menu.set_view(View::ConfirmStop(id));
-        menu.stop_review = Some(StopReview { scope, from_detail: true, opened: f.now,
+        menu.stop_review = Some(StopReview { scope, from_detail: true, force_quit: None, opened: f.now,
+            opened_frame: ui.ctx().cumulative_frame_nr(), presented: None });
+        menu.wait_pointer_up = true;
+    }
+    bp.focus.pause_frame();
+    ui.ctx().request_repaint();
+    true
+}
+
+/// A producer-verified chord enters the existing Stop review at the real
+/// originating page. It cannot pretend to have come from a Game detail row.
+pub(super) fn open_force_quit(bp: &mut BigPicture, ui: &Ui, app: &super::SteamApp, now: f64) -> bool {
+    let Some(mut admission) = bp.force_quit.take() else { return false; };
+    let id = admission.scope.app;
+    if admission.opened || !bp.active || bp.menu.is_some()
+        || bp.chat_input_blocked || bp.launch_modal_owns_input()
+        || bp.library_filter_drawer.is_some() || bp.shortcut_picker.is_some()
+        || !ui.is_enabled() || !ui.is_visible() || !super::handoff::focused(ui.ctx())
+        || ui.ctx().current_pass_index() != 0
+        || StopScope::current_for(bp, app, id) != Some(admission.scope)
+    {
+        return false;
+    }
+    let origin = bp.focus.current;
+    bp.open_menu(now);
+    admission.opened = true;
+    bp.force_quit = Some(admission);
+    if let Some(menu) = &mut bp.menu {
+        menu.capture_parent_focus(origin);
+        menu.set_view(View::ConfirmStop(id));
+        menu.stop_review = Some(StopReview { scope: admission.scope, from_detail: false,
+            force_quit: Some(admission.ticket), opened: now,
             opened_frame: ui.ctx().cumulative_frame_nr(), presented: None });
         menu.wait_pointer_up = true;
     }
@@ -877,6 +967,7 @@ pub(super) fn open_detail_stop(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppI
 }
 
 pub struct Menu {
+    force_quit_pad_confirm: bool,
     native_pad_hold: Option<NativePadHold>,
     native_pad_poisoned: bool,
     lifecycle_stamp: Option<(u64, u64, u64)>,
@@ -939,6 +1030,7 @@ impl Menu {
             running_notes: None,
             running_recorder: RunningRecorder::default(),
             lifecycle_stamp: None,
+            force_quit_pad_confirm: false,
             native_pad_hold: None,
             native_pad_poisoned: false,
             running_origin: None,
@@ -1163,8 +1255,9 @@ impl Menu {
             notes.button = 0;
             return true;
         }
-        if self.stop_review.is_some_and(|r| r.from_detail) {
-            // A detail-owned confirmation returns directly to its original row.
+        if self.stop_review.is_some_and(|r| r.from_detail || r.force_quit.is_some()) {
+            // Detail and physical shortcut reviews return directly to their
+            // actual original page/focus, never to an invented RunningGame.
             self.stop_review = None;
             self.reviewed = None;
             self.cancel_native_pad();
@@ -1221,6 +1314,7 @@ impl Menu {
     fn native_confirm_target(&self) -> Option<Id> {
         if self.closing.is_some() || self.cancelled || self.wait_pointer_up { return None; }
         if let Some(id) = self.view.confirm_id() {
+            if self.force_quit_waits_for_presentation() { return None; }
             return (self.focus.current == Some(id) && self.reviewed.is_some()).then_some(id);
         }
         if matches!(self.view, View::RunningRecording(_)) && self.running_recorder.button == 1 {
@@ -1240,6 +1334,7 @@ impl Menu {
     }
 
     pub(super) fn cancel_native_pad(&mut self) {
+        self.force_quit_pad_confirm = false;
         // Invalidation while held requires neutrality before a new down;
         // retain no target and clear any already accepted queued activation.
         self.native_pad_poisoned |= self.native_pad_hold.take().is_some();
@@ -1300,14 +1395,34 @@ impl Menu {
     }
 
     pub(super) fn release_pad(&mut self, elapsed: Option<std::time::Duration>) -> bool {
-        self.pad_target.take().is_some_and(|id| Some(id) == self.focus.current)
+        let accepted = self.pad_target.take().is_some_and(|id| Some(id) == self.focus.current)
             && self.on_confirm()
-            && elapsed.is_some_and(|d| d <= std::time::Duration::from_millis(650))
+            && !self.force_quit_waits_for_presentation()
+            && elapsed.is_some_and(|d| d <= std::time::Duration::from_millis(650));
+        self.force_quit_pad_confirm = accepted && self.is_force_quit();
+        accepted
+    }
+
+    fn is_force_quit(&self) -> bool {
+        self.stop_review.is_some_and(|r| r.force_quit.is_some())
+    }
+
+    fn force_quit_waits_for_presentation(&self) -> bool {
+        self.is_force_quit() && (self.wait_pointer_up || self.stop_review.is_none_or(|r| r.presented.is_none()))
+    }
+
+    pub(super) fn revoke_force_quit(&mut self) -> bool {
+        if !self.is_force_quit() { return false; }
+        // A lost device/generation is not a Back at the same old page.
+        self.navigated = true;
+        self.parent_focus = None;
+        self.blur();
+        true
     }
 
     fn keyboard(&mut self, now: f64, events: &[egui::Event]) {
         let requested = std::mem::take(&mut self.key_requested);
-        if !self.on_confirm() || self.dir.is_some() || self.cancelled {
+        if !self.on_confirm() || self.dir.is_some() || self.cancelled || self.force_quit_waits_for_presentation() {
             self.key_down = None;
             return;
         }
@@ -1456,6 +1571,7 @@ impl Menu {
     }
 
     fn take_navigation(&mut self, active: bool) -> (Option<Dir>, bool) {
+        self.force_quit_pad_confirm = false;
         let dir = self.dir.take().filter(|_| active);
         // A separate input() call can still belong to the same rendered frame.
         let press = std::mem::take(&mut self.press) && active && dir.is_none();
@@ -1584,7 +1700,11 @@ impl Menu {
                     self.key_requested = true;
                 }
                 Press::A => {
-                    self.press = true;
+                    // A non-keyboard confirm must be a new producer-owned
+                    // accepted release, not a raw Press or pre-prompt edge.
+                    if !self.is_force_quit() || !self.on_confirm() || std::mem::take(&mut self.force_quit_pad_confirm) {
+                        self.press = true;
+                    }
                 }
                 Press::Scroll(delta) => self.stick += f32::from(*delta),
                 Press::Guide if guide_exit && self.view == View::Main && !self.cancelled
@@ -1980,8 +2100,8 @@ pub(super) fn show_with_picture_scale(
         .then(managed_desktop_switch_target).flatten();
     if let View::ConfirmStop(id) = menu.view && menu.closing.is_none() {
         let live = StopScope::current(bp, f, id);
-        if !menu.stop_review.is_some_and(|r| live == Some(r.scope)) {
-            menu.blur();
+        if !menu.stop_review.is_some_and(|r| live == Some(r.scope) && r.source_current(bp)) {
+            if menu.is_force_quit() { menu.revoke_force_quit(); } else { menu.blur(); }
         }
     }
     let was_power_review=matches!(menu.view,View::ConfirmSystem(_));
@@ -2158,6 +2278,12 @@ pub(super) fn show_with_picture_scale(
                 && menu.pad_target.is_none() && action.is_none()
                 && ui.input(|i| !i.pointer.any_down() && !i.pointer.any_released());
             if let Some(review) = &mut menu.stop_review {
+                let neutral = neutral && review.source_neutral(bp)
+                    && (review.force_quit.is_none() || ui.input(|i| {
+                        !i.key_down(egui::Key::Enter) && !i.key_down(egui::Key::Space)
+                            && !i.key_released(egui::Key::Enter) && !i.key_released(egui::Key::Space)
+                    }));
+                let live = live.filter(|_| review.source_current(bp));
                 review.observe(live, frame, now, full && now >= review.opened + 0.5, neutral);
                 if matches!(&action, Some(MenuAction::Stop(_))) && !review.fresh(live, frame) {
                     action = None;
@@ -2221,7 +2347,8 @@ pub(super) fn show_with_picture_scale(
         };
         let stop_ready = match expected {
             View::ConfirmStop(id) => menu.stop_review.is_some_and(|review| {
-                review.fresh(StopScope::current(bp, f, id), ui.ctx().cumulative_frame_nr())
+                review.source_neutral(bp)
+                    && review.fresh(StopScope::current(bp, f, id).filter(|_| review.source_current(bp)), ui.ctx().cumulative_frame_nr())
             }),
             _ => true,
         };
@@ -2323,7 +2450,7 @@ pub(super) fn show_with_picture_scale(
                 ticket.revoke();
             }
             if let Some(scope) = stop_scope {
-                menu.stop_review = Some(StopReview { scope, from_detail: false, opened: now,
+                menu.stop_review = Some(StopReview { scope, from_detail: false, force_quit: None, opened: now,
                     opened_frame: ui.ctx().cumulative_frame_nr(), presented: None });
             }
             if view == View::ConfirmDesktop {
@@ -3728,9 +3855,15 @@ fn show_steam_modal(
                     && !outcome.confirm_activated && !outcome.dismissed_outside
                     && ui.input(|i| !i.pointer.any_down() && !i.pointer.any_released());
                 if let Some(review) = &mut menu.stop_review {
+                    let neutral = neutral && review.source_neutral(bp)
+                        && (review.force_quit.is_none() || ui.input(|i| {
+                            !i.key_down(egui::Key::Enter) && !i.key_down(egui::Key::Space)
+                                && !i.key_released(egui::Key::Enter) && !i.key_released(egui::Key::Space)
+                        }));
+                    let live = live.filter(|_| review.source_current(bp));
                     review.observe(live, frame, now, complete && active && ready
                         && e >= 0.999 && now >= review.opened + 0.5, neutral);
-                    reviewed_ready &= review.fresh(live, frame);
+                    reviewed_ready &= review.source_neutral(bp) && review.fresh(live, frame);
                 } else {
                     reviewed_ready = false;
                 }
@@ -5851,7 +5984,7 @@ mod power_tests {
 fn detail_stop_requires_later_visible_neutral_frame_and_exact_instance() {
     let scope = StopScope { owner: 8, login: 2, instance: 6, app: 42,
         playing_revision: 7, visit: 10, page: 5 };
-    let mut review = StopReview { scope, from_detail: true, opened: 0.0,
+    let mut review = StopReview { scope, from_detail: true, force_quit: None, opened: 0.0,
         opened_frame: 10, presented: None };
     review.observe(Some(scope), 11, 0.6, true, false);
     assert!(!review.fresh(Some(scope), 12));
@@ -5875,11 +6008,64 @@ fn detail_stop_b_preempts_a_without_dispatch() {
     menu.set_view(View::ConfirmStop(42));
     let scope = StopScope { owner: 8, login: 2, instance: 6, app: 42,
         playing_revision: 7, visit: 10, page: 5 };
-    menu.stop_review = Some(StopReview { scope, from_detail: true, opened: 1.0,
+    menu.stop_review = Some(StopReview { scope, from_detail: true, force_quit: None, opened: 1.0,
         opened_frame: 10, presented: Some(12) });
     menu.focus.current = Some(Id::unique(("bp-stop", 42)));
     assert!(matches!(menu.input(&[(Press::A, false), (Press::B, false)], 2.0), Outcome::None));
     assert!(menu.closing.is_some() && menu.stop_review.is_none() && !menu.press);
+}
+
+#[cfg(test)]
+#[test]
+fn w24_force_quit_review_requires_matching_release_later_visible_and_fresh_confirm() {
+    use super::input::ForceQuitTicket;
+    let mut bp = BigPicture { active: true, ..Default::default() };
+    let scope = StopScope { owner: 8, login: 2, instance: 6, app: 42,
+        playing_revision: 7, visit: bp.page_focus_epoch, page: bp.page_since.to_bits() };
+    let ticket = ForceQuitTicket::fixture(9, 1);
+    let other = ForceQuitTicket::fixture(9, 2);
+    bp.force_quit = Some(ForceQuitAdmission { ticket, scope, released: false, opened: true });
+    let mut menu = Menu::new(0.0);
+    let origin = Id::unique("force-quit-original-row");
+    menu.capture_parent_focus(Some(origin));
+    menu.set_view(View::ConfirmStop(42));
+    menu.stop_review = Some(StopReview { scope, from_detail: false, force_quit: Some(ticket),
+        opened: 0.0, opened_frame: 10, presented: None });
+    menu.focus.current = menu.view.confirm_id();
+    menu.wait_pointer_up = true;
+    let mut state = client::State::default();
+    state.steam_id = 8;
+    state.playing = Some(42);
+    state.playing_revision = 7;
+    let review_state = review_snapshot(menu.view, &state, &PowerStatus::default()).0;
+    menu.reviewed = Some(review_state);
+    bp.force_quit.as_mut().unwrap().release(other);
+    let review = menu.stop_review.as_mut().unwrap();
+    assert!(!review.source_neutral(&bp));
+    review.observe(Some(scope), 11, 1.0, true, review.source_neutral(&bp));
+    assert!(!review.fresh(Some(scope), 12));
+    assert!(menu.capture_pad(Press::A));
+    assert!(!menu.release_pad(Some(std::time::Duration::from_millis(10))));
+    assert!(menu.pointer_quarantined(false, true)); // stale touch release
+    bp.force_quit.as_mut().unwrap().release(ticket);
+    assert!(!menu.pointer_quarantined(false, false));
+    let review = menu.stop_review.as_mut().unwrap();
+    assert!(review.source_neutral(&bp));
+    review.observe(Some(scope), 12, 1.1, true, review.source_neutral(&bp));
+    assert!(!review.fresh(Some(scope), 12));
+    assert!(review.fresh(Some(scope), 13));
+    assert!(!review.fresh(Some(StopScope { instance: 8, ..scope }), 13));
+    let _ = menu.input(&[(Press::A, false)], 1.2);
+    assert!(!menu.press); // naked/queued A is not a fresh producer release
+    assert!(menu.capture_pad(Press::A));
+    assert!(menu.release_pad(Some(std::time::Duration::from_millis(25))));
+    let _ = menu.input(&[(Press::A, false)], 1.3);
+    assert!(menu.press);
+    let _ = menu.input(&[(Press::A, false), (Press::B, false)], 1.4);
+    assert!(menu.closing.is_some() && menu.stop_review.is_none() && !menu.press);
+    let mut restored = None;
+    menu.restore_parent_focus(&mut restored);
+    assert_eq!(restored, Some(origin));
 }
 
 #[cfg(test)]

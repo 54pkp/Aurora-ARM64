@@ -1,7 +1,7 @@
 //! Only for the launcher's private Sway session. Run in the existing
 //! blocking game waiter, never on the session loop. No process-list scan.
 use super::{
-    AppId, LaunchTx, LaunchUpdate, odin_stop,
+    AppId, LaunchTx, LaunchUpdate, NativeLauncherTerminal, odin_stop,
     odin_start_proof::inspect_owned_snapshot,
     odin_tracking::{Change, ExitEvidence, FullscreenHints, Leader, Scope, State, Views, Windows, eligible_window_comm, owned_path, populated},
 };
@@ -67,7 +67,7 @@ enum Edge {
         hdr: Option<Box<hdr::Candidate>>,
         reply: std::sync::mpsc::Sender<Decision<odin_stop::Scope>>,
     },
-    Stopped,
+    Stopped(Option<NativeLauncherTerminal>),
     Clean,
     Failed(Cow<'static, str>),
 }
@@ -146,10 +146,24 @@ impl RunUpdate {
                 }, reply)?)
             }
             Edge::Start { .. } => return None,
-            Edge::Stopped => LaunchUpdate::Exited(None),
+            Edge::Stopped(Some(terminal)) if !pending && playing == Some(app)
+                && !current.load(Ordering::Acquire) => LaunchUpdate::NativeExited(terminal),
+            Edge::Stopped(_) => LaunchUpdate::Exited(None),
             Edge::Clean => LaunchUpdate::CleanExit,
             Edge::Failed(reason) => LaunchUpdate::Failed(reason),
         })
+    }
+}
+
+// Only a launcher proved alive *after* this window's Accepted response may
+// supply a subsequent real nonzero/signal exit. Early wrappers, unknown poll
+// and user stop never become a diagnosis of the game's own process.
+fn accepted_exit_reason(accepted_alive: bool, evidence: ExitEvidence) -> Option<crate::NativeLauncherReason> {
+    if !accepted_alive { return None; }
+    match evidence {
+        ExitEvidence::Code(code) if code != 0 => Some(crate::NativeLauncherReason::Code(code)),
+        ExitEvidence::Signal(signal) if signal > 0 => Some(crate::NativeLauncherReason::Signal(signal)),
+        _ => None,
     }
 }
 
@@ -496,20 +510,28 @@ impl Probe {
         }))
     }
 
-    pub(super) fn wait(self, child: Child, stop: &Arc<AtomicBool>, tx: &LaunchTx) {
-        self.wait_with(child, stop, tx, |_, raw, unit| {
+    pub(super) fn wait(self, child: Child, stop: &Arc<AtomicBool>, tx: &LaunchTx, owner: model::SteamId, epoch: u64) {
+        self.wait_with_login(child, stop, tx, Some((owner, epoch)), |_, raw, unit| {
             observed_scope_root(raw, unit).map(|p| Path::new("/sys/fs/cgroup").join(p))
         });
     }
 
     // Only the procfs-to-cgroup mapping for a window is substituted in
     // tests. The process, IPC credentials, pinned identity and FIFO are real.
-    fn wait_with(mut self, mut child: Child, stop: &Arc<AtomicBool>, tx: &LaunchTx, group: impl Fn(u32, &str, &str) -> Option<PathBuf>) {
+    #[cfg(test)]
+    fn wait_with(self, child: Child, stop: &Arc<AtomicBool>, tx: &LaunchTx, group: impl Fn(u32, &str, &str) -> Option<PathBuf>) {
+        self.wait_with_login(child, stop, tx, None, group);
+    }
+
+    fn wait_with_login(mut self, mut child: Child, stop: &Arc<AtomicBool>, tx: &LaunchTx,
+        login: Option<(model::SteamId, u64)>, group: impl Fn(u32, &str, &str) -> Option<PathBuf>) {
         let start = Instant::now();
         let mut state = State::default();
         let mut warned = false;
         let mut leader = Leader::Live;
         let mut leader_signal = None;
+        let mut accepted_alive = false;
+        let mut exit_reason = None;
         let app_id = self.app_id;
         let send = |edge| tx.send((app_id, LaunchUpdate::Scoped(RunUpdate { run: Arc::downgrade(stop), edge })));
         let mut owned = None;
@@ -528,6 +550,8 @@ impl Probe {
                     Ok(Some(status)) => {
                         just_exited = true;
                         leader_signal = status.signal();
+                        exit_reason = accepted_exit_reason(accepted_alive, ExitEvidence::observed(
+                            Leader::Exited(status.code()), leader_signal, stop.load(Ordering::Acquire), true));
                         tracing::info!(app_id, code = ?status.code(), signal = ?leader_signal, success = status.success(), "private launcher exited");
                         if send(Edge::LeaderExited(child.id())).is_err() {
                             return;
@@ -596,6 +620,12 @@ impl Probe {
                     match decision.recv() {
                         Ok(Decision::Accepted) => {
                             drop(events.take());
+                            // The preceding live poll can race the decision. Prove that
+                            // the same Child is still alive after Accepted. If this poll
+                            // reaps it, the next normal wait still reports its cached exit
+                            // for cleanup, but it cannot supply an abnormal-exit marker.
+                            accepted_alive = !cancelled && !stop.load(Ordering::Acquire)
+                                && leader == Leader::Live && matches!(child.try_wait(), Ok(None));
                             if leader == Leader::Live { continue; }
                         }
                         Ok(Decision::Retry(target)) => {
@@ -608,7 +638,9 @@ impl Probe {
                 Some(Change::Stopped) => {
                     let evidence = ExitEvidence::observed(leader, leader_signal, cancelled, true);
                     tracing::info!(app_id, ?evidence, "verified game scope ended");
-                    let _ = send(Edge::Stopped);
+                    let terminal = exit_reason.filter(|_| !cancelled && !stop.load(Ordering::Acquire))
+                        .and_then(|reason| login.map(|(owner, epoch)| NativeLauncherTerminal { owner, epoch, app_id, reason }));
+                    let _ = send(Edge::Stopped(terminal));
                     return;
                 }
                 Some(Change::CleanExit) => {
@@ -890,7 +922,7 @@ mod waiter_receipts {
         use super::{Edge, RunUpdate};
         let old = Arc::new(AtomicBool::new(false));
         let next = Arc::new(AtomicBool::new(false));
-        let stop = || RunUpdate { run: Arc::downgrade(&old), edge: Edge::Stopped };
+        let stop = || RunUpdate { run: Arc::downgrade(&old), edge: Edge::Stopped(None) };
         assert!(stop().take_for(7, None, false, None).is_none());
         assert!(stop().take_for(7, Some(&next), true, None).is_none());
         let offer = || {
@@ -904,6 +936,32 @@ mod waiter_receipts {
         assert!(o.take_for(7, Some(&old), false, None).is_none()); // no longer pending
         assert!(rx.recv().is_err());
         assert!(matches!(stop().take_for(7, Some(&old), false, None), Some(LaunchUpdate::Exited(None))));
+    }
+
+    #[test]
+    fn w24_native_exit_reason_requires_accepted_live_and_exact_current_run() {
+        use super::{Edge, RunUpdate, NativeLauncherTerminal, accepted_exit_reason, ExitEvidence};
+        use crate::NativeLauncherReason::{Code, Signal};
+        use std::sync::atomic::Ordering;
+        assert_eq!(accepted_exit_reason(false, ExitEvidence::Code(137)), None);
+        assert_eq!(accepted_exit_reason(false, ExitEvidence::Signal(15)), None);
+        assert_eq!(accepted_exit_reason(true, ExitEvidence::Code(137)), Some(Code(137)));
+        assert_eq!(accepted_exit_reason(true, ExitEvidence::Signal(15)), Some(Signal(15)));
+        for evidence in [ExitEvidence::Code(0), ExitEvidence::Signal(0), ExitEvidence::Unknown,
+            ExitEvidence::UserStopped, ExitEvidence::NoVerifiedWindow] {
+            assert_eq!(accepted_exit_reason(true, evidence), None);
+        }
+        let old = Arc::new(AtomicBool::new(false));
+        let replacement = Arc::new(AtomicBool::new(false));
+        let terminal = NativeLauncherTerminal { owner: 7, epoch: 19, app_id: 41, reason: Code(137) };
+        let stop = || RunUpdate { run: Arc::downgrade(&old), edge: Edge::Stopped(Some(terminal)) };
+        assert!(stop().take_for(41, Some(&replacement), false, Some(41)).is_none());
+        assert!(stop().take_for(41, None, false, Some(41)).is_none());
+        assert!(matches!(stop().take_for(41, Some(&old), true, Some(41)), Some(LaunchUpdate::Exited(None))));
+        assert!(matches!(stop().take_for(41, Some(&old), false, Some(42)), Some(LaunchUpdate::Exited(None))));
+        assert!(matches!(stop().take_for(41, Some(&old), false, Some(41)), Some(LaunchUpdate::NativeExited(t)) if t == terminal));
+        old.store(true, Ordering::Release);
+        assert!(matches!(stop().take_for(41, Some(&old), false, Some(41)), Some(LaunchUpdate::Exited(None))));
     }
 
     #[test]

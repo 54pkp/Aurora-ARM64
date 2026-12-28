@@ -3,20 +3,98 @@
 use super::*;
 use super::system::{gap2_clock_at, gap2_system_clock_slot, gap2_timezone_row, system_update_summary_rows};
 
+fn w24_mode_snapshot(generation:u64, current:dock_profile::OutputMode, automatic:bool) -> dock_profile::ModeSnapshot {
+    use dock_profile::{ModePhase,OutputMode};
+    dock_profile::ModeSnapshot{generation, connector:"DP-1".into(),current:Some(current),
+        modes:vec![OutputMode{width:1280,height:720,mhz:60000},OutputMode{mhz:59940,..current},current,current],
+        automatic,ticket:None,phase:ModePhase::Idle,remaining_ms:0,detail:String::new()}
+}
+
 #[test]
 fn w181_display_resolution_rows_gate_manual_choice_but_keep_game_cap() {
     use crate::app::{DisplayResolutionPrefs, ResolutionPreset};
-    let automatic = DisplayResolutionPrefs::default();
-    let rows = display_resolution_rows(automatic);
-    assert!(matches!(&rows[0], Row::Toggle { key, on: true, .. } if key == "disp-auto-resolution"));
-    assert!(matches!(&rows[1], Row::Info { value, .. } if value == t!("Automatic")));
-    assert!(matches!(&rows[2], Row::Choice { key, step, .. }
-        if key == "disp-max-game-resolution" && step.menu.as_ref().unwrap().selected == Some(0)));
-    let manual = DisplayResolutionPrefs { automatic: false, manual: ResolutionPreset::FullHd, ..automatic };
-    let rows = display_resolution_rows(manual);
-    assert!(matches!(&rows[1], Row::Choice { key, value, step, .. }
-        if key == "disp-resolution" && value == "1920 × 1080"
-        && step.menu.as_ref().unwrap().selected == Some(3)));
+    let prefs=DisplayResolutionPrefs{automatic:false,manual:ResolutionPreset::Uhd,..Default::default()};
+    let current=dock_profile::OutputMode{width:1920,height:1080,mhz:60000};
+    let automatic=w24_mode_snapshot(7,current,true);
+    let rows=display_resolution_rows(prefs,&automatic,true);
+    assert!(matches!(&rows[0],Row::Toggle{key,on:true,enabled:true,..} if key=="disp-auto-resolution"));
+    assert!(matches!(&rows[1],Row::Choice{key,value,step,..} if key=="disp-resolution"
+        && value.contains("60.000 Hz") && step.menu.as_ref().unwrap().selected==Some(0)));
+    assert!(matches!(&rows[2],Row::Choice{key,step,..} if key=="disp-max-game-resolution" && step.menu.as_ref().unwrap().selected==Some(0)));
+    let manual=w24_mode_snapshot(7,current,false); let rows=display_resolution_rows(prefs,&manual,true);
+    assert!(matches!(&rows[0],Row::Toggle{key,on:false,enabled:true,..} if key=="disp-auto-resolution"));
+    assert!(matches!(&rows[1],Row::Choice{key,value,step,..} if key=="disp-resolution" && value.contains("60.000 Hz")
+        && step.menu.as_ref().unwrap().entries.len()==4 && step.menu.as_ref().unwrap().selected==Some(3)));
+    let unavailable=display::unavailable_display_modes(); let rows=display_resolution_rows(prefs,&unavailable,false);
+    assert!(matches!(&rows[0],Row::Toggle{enabled:false,..}));
+    assert!(matches!(&rows[1],Row::Choice{key,step,at_start:true,at_end:true,..} if key=="disp-resolution" && step.menu.is_none()));
+    assert!(matches!(&rows[2],Row::Choice{key,..} if key=="disp-max-game-resolution"));
+}
+
+#[test]
+fn w24_modes_are_exact_native_choices_and_old_generation_cannot_select() {
+    let high=dock_profile::OutputMode{width:1920,height:1080,mhz:60000};
+    let low=dock_profile::OutputMode{mhz:59940,..high};
+    let snap=w24_mode_snapshot(7,high,false);
+    let modes=display::exact_mode_choices(&snap);
+    assert_eq!(modes,[None,Some(dock_profile::OutputMode{width:1280,height:720,mhz:60000}),Some(low),Some(high)]);
+    assert_ne!(display::exact_mode_option_key(&snap,Some(low)),display::exact_mode_option_key(&snap,Some(high)));
+    assert!(display::exact_output_mode_label(low).contains("59.940 Hz"));
+    assert!(display::exact_output_mode_label(high).contains("60.000 Hz"));
+    assert_ne!(display::exact_mode_option_key(&snap,None),display::exact_mode_option_key(&w24_mode_snapshot(8,high,false),None));
+    assert!(!same_mode_selector_source(&snap,&w24_mode_snapshot(8,high,false)));
+    let mut invalid=snap.clone(); invalid.modes.retain(|m|*m!=high);
+    assert!(display::exact_mode_choices(&invalid).is_empty());
+    let mut preview=snap.clone(); preview.phase=dock_profile::ModePhase::Preview; preview.ticket=Some(5); preview.remaining_ms=2000;
+    assert!(display::exact_mode_choices(&preview).is_empty());
+}
+
+#[test]
+fn w24_preview_fake_clock_same_ticket_readback_and_finalized_only() {
+    use dock_profile::ModePhase::*;
+    let now=std::time::Instant::now();
+    let high=dock_profile::OutputMode{width:1920,height:1080,mhz:60000};
+    let low=dock_profile::OutputMode{mhz:59940,..high};
+    let idle=w24_mode_snapshot(7,high,false);
+    let mut preview=ModePreviewUi::new(&idle,Some(low),77,now,10).unwrap();
+    let mut observed=idle.clone(); observed.ticket=Some(77); observed.phase=Applying; observed.remaining_ms=13000;
+    assert!(!preview.can_keep(&observed,now));
+    observed.phase=Preview; assert!(!preview.can_keep(&observed,now));
+    observed.current=Some(low); assert!(preview.can_keep(&observed,now));
+    let mut wrong=observed.clone(); wrong.ticket=Some(78); assert!(!preview.can_keep(&wrong,now));
+    wrong=observed.clone();wrong.generation=8; assert_eq!(preview.terminal(&wrong,now),Some(ModePreviewTerminal::Replaced));
+    assert!(!preview.can_keep(&observed,now+std::time::Duration::from_secs(15)));
+    for (scope,focused,foreground,back) in [(false,true,true,false),(true,false,true,false),(true,true,false,false),(true,true,true,true)] {
+        assert!(preview.should_cancel(scope,focused,foreground,back,now));
+    }
+    assert!(!preview.should_cancel(true,true,true,false,now));
+    observed.phase=Confirmed; observed.remaining_ms=1000; preview.confirm_requested=true;
+    assert_eq!(preview.terminal(&observed,now),None);
+    observed.remaining_ms=0; assert_eq!(preview.terminal(&observed,now),Some(ModePreviewTerminal::Kept));
+    observed.phase=Reverted; observed.current=Some(high);
+    assert_eq!(preview.terminal(&observed,now),Some(ModePreviewTerminal::Restored));
+    observed.current=Some(low); assert_eq!(preview.terminal(&observed,now),Some(ModePreviewTerminal::Unverified));
+    observed.phase=Failed; assert_eq!(preview.terminal(&observed,now),Some(ModePreviewTerminal::Failed));
+    assert_eq!(preview.terminal(&display::unavailable_display_modes(),now+std::time::Duration::from_secs(17)),Some(ModePreviewTerminal::Unverified));
+    let auto=ModePreviewUi::new(&idle,None,9,now,10).unwrap();
+    observed.ticket=Some(9);observed.phase=Preview;observed.remaining_ms=5000;observed.automatic=true;observed.current=Some(low);
+    let saved=auto.saved_snapshot(&observed);
+    assert_eq!(saved.current,Some(high));assert!(!saved.automatic);assert_eq!(saved.phase,Applying);
+    let mut replacement=observed.clone();replacement.generation=99;
+    assert_eq!(auto.saved_snapshot(&replacement),replacement);
+    assert!(auto.can_keep(&observed,now)); observed.automatic=false;assert!(!auto.can_keep(&observed,now));
+}
+
+#[test]
+fn w24_preview_modal_geometry_remeasures_for_rotated_and_high_dpi_output() {
+    for (width,height,scale) in [(1920.0,1080.0,1.0),(1080.0,1920.0,2.0),(640.0,360.0,1.5)] {
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(width,height));
+        let g=mode_preview_geometry(screen,scale).unwrap();
+        assert!(screen.contains_rect(g.panel));
+        for rect in [g.title,g.body,g.restore,g.keep] {assert!(g.panel.contains_rect(rect) && rect.is_positive());}
+        assert!(!g.restore.intersects(g.keep)); assert!(g.restore.height()>=44.0*g.scale && g.keep.height()>=44.0*g.scale);
+    }
+    assert!(mode_preview_geometry(Rect::NOTHING,1.0).is_none());
 }
 
 #[test]
@@ -4138,6 +4216,7 @@ mod w195_gap4_settings {
         let id = |s, key| Id::unique(("bp-set-row", s, key));
         assert_eq!(gap4_menu(SYSTEM,id(SYSTEM,"gen-lang")),Some(Menu::Language));
         assert_eq!(gap4_menu(DISPLAY,id(DISPLAY,"disp-resolution")),Some(Menu::Resolution));
+        assert_eq!(gap4_menu(DISPLAY,id(DISPLAY,"disp-dock-mode")),Some(Menu::Resolution));
         assert_eq!(gap4_menu(DISPLAY,id(DISPLAY,"disp-max-game-resolution")),Some(Menu::Resolution));
         assert_eq!(gap4_menu(GENERAL,id(GENERAL,"gen-lang")),None);
         assert_eq!(gap4_menu(DISPLAY,id(SYSTEM,"gen-lang")),None);
@@ -4148,7 +4227,7 @@ mod w195_gap4_settings {
     fn w195_gap4_color_moves_as_a_group_without_unlocking_manual_resolution() {
         let mut rows: Vec<_> = display_resolution_rows(crate::app::DisplayResolutionPrefs {
             automatic:true,..Default::default()
-        }).into_iter().collect();
+        },&display::unavailable_display_modes(),false).into_iter().collect();
         rows.push(hub_button(DISPLAY_COLOR_DISCLOSURE,"Color",act(|_,_,_| {})));
         rows.push(hub_button("disp-color-reset","Reset",act(|_,_,_| {})));
         gap4_display_order(&mut rows);
@@ -4156,7 +4235,7 @@ mod w195_gap4_settings {
         assert!(matches!(&rows[0],Row::Button{key,..} if key==DISPLAY_COLOR_DISCLOSURE));
         assert!(matches!(&rows[1],Row::Button{key,..} if key=="disp-color-reset"));
         assert!(matches!(&rows[2],Row::Toggle{key,..} if key=="disp-auto-resolution"));
-        assert!(matches!(&rows[3],Row::Info{..}));
+        assert!(matches!(&rows[3],Row::Choice{key,at_start:true,at_end:true,..} if key=="disp-resolution"));
         assert!(matches!(&rows[4],Row::Choice{key,..} if key=="disp-max-game-resolution"));
     }
 

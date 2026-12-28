@@ -397,18 +397,28 @@ fn remember_wifi_card(bp: &mut BigPicture, origin: &WifiOrigin, scan_epoch: u64,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum WifiOrigin {
     Hidden,
     Scan,
     AccessPoint { bssid: String, ssid: String, security: net_diag::WifiSecurity },
     Forget(String),
+    Reconnect(String),
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-const WIFI_SCAN_ROWS: usize = 16;
+fn wifi_ap_rows(scan: &[net_diag::WifiNetwork], steam_launcher: bool) -> Vec<(usize, &net_diag::WifiNetwork)> {
+    // Preserve the original snapshot indices consumed by the native peer
+    // painter. Only presentation order changes; every entry remains scrollable.
+    let mut rows: Vec<_> = scan.iter().enumerate().collect();
+    if steam_launcher { rows.sort_by_key(|(_, ap)| !ap.in_use); }
+    rows
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-const WIFI_SAVED_ROWS: usize = 12;
+fn wifi_saved_rows(profiles: &[net_diag::SavedWifiNetwork]) -> impl Iterator<Item = (usize, &net_diag::SavedWifiNetwork)> {
+    profiles.iter().enumerate()
+}
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn wifi_row(key: &str) -> Id {
@@ -427,6 +437,11 @@ fn wifi_saved_forget_key(index: usize, uuid: &str) -> String {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_saved_connect_key(index: usize, uuid: &str) -> String {
+    format!("net-wifi-saved-conn-{index}-{uuid}")
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn unique_wifi_index<T>(rows: &[T], matches: impl Fn(&T) -> bool) -> Option<usize> {
     let mut hits = rows.iter().enumerate().filter(|(_, row)| matches(row));
     let first = hits.next()?.0;
@@ -436,46 +451,162 @@ fn unique_wifi_index<T>(rows: &[T], matches: impl Fn(&T) -> bool) -> Option<usiz
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl WifiOrigin {
     fn ap(net: &net_diag::WifiNetwork, scan: &[net_diag::WifiNetwork]) -> Self {
-        if !bluez_manager::is_valid_mac(&net.bssid) || net.bssid == "00:00:00:00:00:00"
-            || net.bssid.eq_ignore_ascii_case("ff:ff:ff:ff:ff:ff")
-            || unique_wifi_index(scan, |n| n.bssid.eq_ignore_ascii_case(&net.bssid)).is_none()
-        { return Self::Scan; }
-        Self::AccessPoint { bssid: net.bssid.clone(), ssid: net.ssid.clone(), security: net.security }
+        let origin = Self::AccessPoint { bssid: net.bssid.clone(), ssid: net.ssid.clone(), security: net.security };
+        if origin.ap_index(scan).is_some() { origin } else { Self::Scan }
+    }
+
+    fn ap_index(&self, scan: &[net_diag::WifiNetwork]) -> Option<usize> {
+        let Self::AccessPoint { bssid, ssid, security } = self else { return None; };
+        // Match the backend's unicast BSSID rule and uniqueness over the
+        // entire snapshot, not just the first matching SSID or visible rows.
+        if !bluez_manager::is_valid_mac(bssid) || bssid == "00:00:00:00:00:00"
+            || !u8::from_str_radix(&bssid[..2], 16).is_ok_and(|byte| byte & 1 == 0)
+        { return None; }
+        let index = unique_wifi_index(scan, |n| n.bssid.eq_ignore_ascii_case(bssid))?;
+        let row = &scan[index];
+        (row.ssid == *ssid && row.security == *security).then_some(index)
     }
 
     fn confirmed_active(&self, scan: &[net_diag::WifiNetwork]) -> bool {
-        let Self::AccessPoint { bssid, ssid, security } = self else { return false; };
-        let Some(exact) = unique_wifi_index(scan, |n| n.bssid.eq_ignore_ascii_case(bssid)) else {
-            return false;
-        };
-        let net = &scan[exact];
-        net.ssid == *ssid && net.security == *security
-            && unique_wifi_index(scan, |n| n.in_use) == Some(exact)
+        self.ap_index(scan).is_some_and(|exact| unique_wifi_index(scan, |n| n.in_use) == Some(exact))
     }
 
     fn forget(uuid: &str, profiles: &[net_diag::SavedWifiNetwork]) -> Self {
-        if net_diag::is_valid_nmcli_uuid(uuid)
-            && unique_wifi_index(profiles, |p| p.uuid.eq_ignore_ascii_case(uuid)).is_some()
-        { Self::Forget(uuid.to_owned()) } else { Self::Scan }
+        let origin = Self::Forget(uuid.to_owned());
+        if origin.profile_index(profiles).is_some() { origin } else { Self::Scan }
+    }
+
+    fn reconnect(uuid: &str, profiles: &[net_diag::SavedWifiNetwork]) -> Self {
+        let origin = Self::Reconnect(uuid.to_owned());
+        if origin.profile_index(profiles).is_some() { origin } else { Self::Scan }
+    }
+
+    fn profile_index(&self, profiles: &[net_diag::SavedWifiNetwork]) -> Option<usize> {
+        let (uuid, reconnect) = match self {
+            Self::Forget(uuid) => (uuid, false),
+            Self::Reconnect(uuid) => (uuid, true),
+            _ => return None,
+        };
+        if !net_diag::is_valid_nmcli_uuid(uuid) { return None; }
+        let index = unique_wifi_index(profiles, |p| p.uuid.eq_ignore_ascii_case(uuid))?;
+        (!reconnect || !profiles[index].active).then_some(index)
     }
 
     fn resolve(&self, scan: &[net_diag::WifiNetwork], profiles: &[net_diag::SavedWifiNetwork]) -> Id {
         match self {
-            Self::Hidden => return wifi_row("net-wifi-hidden"),
-            Self::AccessPoint { bssid, ssid, security } => {
-                if let Some(i) = unique_wifi_index(scan, |n| n.bssid.eq_ignore_ascii_case(bssid))
-                    && i < WIFI_SCAN_ROWS && scan[i].ssid == *ssid && scan[i].security == *security
-                { return wifi_row(&wifi_ap_key(i, &scan[i].bssid)); }
-            }
-            Self::Forget(uuid) => {
-                if let Some(i) = unique_wifi_index(profiles, |p| p.uuid.eq_ignore_ascii_case(uuid))
-                    && i < WIFI_SAVED_ROWS
-                { return wifi_row(&wifi_saved_forget_key(i, &profiles[i].uuid)); }
-            }
-            Self::Scan => {}
+            Self::Hidden => wifi_row("net-wifi-hidden"),
+            Self::AccessPoint { .. } => self.ap_index(scan)
+                .map(|i| wifi_row(&wifi_ap_key(i, &scan[i].bssid)))
+                .unwrap_or_else(|| wifi_row("net-wifi-scan")),
+            Self::Forget(_) => self.profile_index(profiles)
+                .map(|i| wifi_row(&wifi_saved_forget_key(i, &profiles[i].uuid)))
+                .unwrap_or_else(|| wifi_row("net-wifi-scan")),
+            Self::Reconnect(_) => self.profile_index(profiles)
+                .map(|i| wifi_row(&wifi_saved_connect_key(i, &profiles[i].uuid)))
+                .unwrap_or_else(|| wifi_row("net-wifi-scan")),
+            Self::Scan => wifi_row("net-wifi-scan"),
         }
-        wifi_row("net-wifi-scan")
     }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+type WifiInventory = Vec<(Id, WifiOrigin)>;
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_inventory(scan: &[net_diag::WifiNetwork], profiles: &[net_diag::SavedWifiNetwork]) -> WifiInventory {
+    let mut rows: WifiInventory = scan.iter().enumerate()
+        .map(|(i, n)| (wifi_row(&wifi_ap_key(i, &n.bssid)), WifiOrigin::ap(n, scan))).collect();
+    for (i, p) in wifi_saved_rows(profiles) {
+        if !p.active {
+            rows.push((wifi_row(&wifi_saved_connect_key(i, &p.uuid)), WifiOrigin::reconnect(&p.uuid, profiles)));
+        }
+        rows.push((wifi_row(&wifi_saved_forget_key(i, &p.uuid)), WifiOrigin::forget(&p.uuid, profiles)));
+    }
+    rows
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_refreshed_focus(
+    current: Id, previous: &WifiInventory, scan: &[net_diag::WifiNetwork], profiles: &[net_diag::SavedWifiNetwork],
+) -> Option<Id> {
+    // The previous logical row owns its identity, even if its hashed Id now
+    // belongs to a different network at the same index. Ambiguity goes to scan.
+    let i = unique_wifi_index(previous, |row| row.0 == current)?;
+    Some(previous[i].1.resolve(scan, profiles))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_pressed_matches(pressed: Option<&WifiInventory>, id: Id, origin: &WifiOrigin) -> bool {
+    pressed.is_some_and(|rows| unique_wifi_index(rows, |r| r.0 == id)
+        .is_some_and(|i| &rows[i].1 == origin && !matches!(origin, WifiOrigin::Scan)))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone)]
+struct WifiVisitInventory {
+    epoch: u64,
+    rows: WifiInventory,
+    pressed: Option<WifiInventory>,
+    pressed_frame: Option<u64>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn wifi_inventory_key(ctx: &egui::Context) -> Id {
+    Id::unique(("bp-wifi-visit-inventory", ctx.viewport_id()))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn reconcile_wifi_inventory(bp: &mut BigPicture, ctx: &egui::Context) {
+    let key = wifi_inventory_key(ctx);
+    let epoch = bp.page_focus_epoch;
+    let old = ctx.data(|d| d.get_temp::<WifiVisitInventory>(key)).filter(|v| v.epoch == epoch);
+    let live = &bp.sys_status.controls;
+    let rows = wifi_inventory(&live.wifi_networks, &live.saved_wifi);
+    let explicit_return = bp.settings.last_row_index.is_none() &&
+        bp.focus.current.is_some() && bp.preferred == bp.focus.current &&
+        bp.settings.last_focus == bp.focus.current;
+    let reconcile = |id: Id| old.as_ref().and_then(|v|
+        wifi_refreshed_focus(id, &v.rows, &live.wifi_networks, &live.saved_wifi));
+    let (target, last_target) = if bp.settings.wifi_modal.is_none() && !explicit_return {
+        (bp.focus.current.and_then(&reconcile), bp.settings.last_focus.and_then(&reconcile))
+    } else { (None, None) };
+    // When the rail owns input, retain the semantic return row as well.
+    if let Some(id) = last_target && bp.settings.last_focus != Some(id) {
+        bp.settings.last_focus = Some(id);
+        bp.settings.last_row_index = None;
+    }
+    if let Some(id) = target && bp.focus.current != Some(id) {
+        // A stale controller edge may not fall through to Scan or a new row.
+        // A subsequent A acts on the same identity after the normal reveal.
+        bp.focus.take_press();
+        bp.settings.last_row_index = None;
+        bp.settings.rows_paused = None;
+        restore_modal_origin(bp, id);
+    }
+    let (press, held, release) = ctx.input(|i| (
+        i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released()));
+    // A pointer pressed on the previously presented layout, not on new
+    // data fetched while processing this frame. Preserve the initial press
+    // across multi-pass frames and all later inventory refreshes.
+    let frame = ctx.cumulative_frame_nr();
+    let (pressed, pressed_frame) = if press {
+        if old.as_ref().is_some_and(|v| v.pressed_frame == Some(frame)) {
+            (old.and_then(|v| v.pressed), Some(frame))
+        } else {
+            (old.map(|v| v.rows), Some(frame))
+        }
+    } else if held || release {
+        old.map(|v| (v.pressed, v.pressed_frame)).unwrap_or((None, None))
+    } else { (None, None) };
+    // Temp data is per viewport/visit and never saved or sent.
+    ctx.data_mut(|d| d.insert_temp(key, WifiVisitInventory { epoch, rows, pressed, pressed_frame }));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn wifi_pointer_target(ctx: &egui::Context, id: Id, origin: &WifiOrigin) -> bool {
+    !ctx.input(|i| i.pointer.primary_released()) || ctx.data(|d|
+        d.get_temp::<WifiVisitInventory>(wifi_inventory_key(ctx)))
+        .is_some_and(|v| wifi_pressed_matches(v.pressed.as_ref(), id, origin))
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1896,6 +2027,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             bp.system.scan_wifi(ctx);
         }
         if !f.app.demo && !f.app.exiting { bp.system.refresh_network_details(ctx); }
+        reconcile_wifi_inventory(bp, ctx);
         let ctrl = &bp.sys_status.controls;
         let now = Instant::now();
         if let Some(attempt) = &bp.settings.wifi_card_attempt
@@ -2027,15 +2159,12 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             });
         }
         let inventory_start = out.len();
-        let mut access_points: Vec<_> = ctrl.wifi_networks.iter().take(WIFI_SCAN_ROWS).enumerate().collect();
-        if steam_launcher { access_points.sort_by_key(|(_, ap)| !ap.in_use); }
-        for (idx, net) in access_points {
+        for (idx, net) in wifi_ap_rows(&ctrl.wifi_networks, steam_launcher) {
             let ssid = net.ssid.clone();
             let sec = net.security;
-            let saved_uuid = net.saved_uuid.clone();
             let in_use = net.in_use;
             let origin = WifiOrigin::ap(net, &ctrl.wifi_networks);
-            let bssid = net.bssid.clone();
+            let row_id = wifi_row(&wifi_ap_key(idx, &net.bssid));
             let scan_epoch = ctrl.wifi_scan_epoch;
             let label = if steam_launcher {
                 let phase = bp.settings.wifi_card_attempt.as_ref().and_then(|attempt| {
@@ -2068,15 +2197,28 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                         && origin.confirmed_active(&ctrl.wifi_networks)
                 } else { in_use },
                 act: act(move |bp, f, ctx| {
-                    if in_use || f.app.demo { return; }
+                    if f.app.demo || f.app.exiting { return; }
+                    if !wifi_pointer_target(ctx, row_id, &origin) {
+                        restore_wifi_origin(bp, &WifiOrigin::Scan); return;
+                    }
                     let live = &bp.sys_status.controls;
-                    if live.wifi_busy || !live.wifi_scan_device_ready || live.wifi_scan_epoch != scan_epoch
-                        || !matches!(&origin, WifiOrigin::AccessPoint { .. })
-                    {
+                    let Some(index) = origin.ap_index(&live.wifi_networks) else {
+                        restore_wifi_origin(bp, &WifiOrigin::Scan);
+                        f.actions.push(Action::Toast(t!("Wi-Fi connection not confirmed.").into()));
+                        return;
+                    };
+                    if live.wifi_busy || live.unavailable || live.pending_radio || !live.wifi_scan_device_ready {
                         f.actions.push(Action::Toast(t!("Wi-Fi connection not confirmed.").into()));
                         return;
                     }
-                    if saved_uuid.is_some() || !sec.requires_password() {
+                    let net = &live.wifi_networks[index];
+                    if in_use || net.in_use { return; }
+                    // A refreshed/reordered snapshot can still contain the
+                    // unique same AP. Use its live epoch and profile binding.
+                    let (bssid, ssid, sec) = (net.bssid.clone(), net.ssid.clone(), net.security);
+                    let saved = net.saved_uuid.is_some();
+                    let scan_epoch = live.wifi_scan_epoch;
+                    if saved || !sec.requires_password() {
                         let before_receipt = live.wifi_receipt_epoch;
                         if bp.system.connect_wifi_ap(scan_epoch, &bssid, &ssid, sec, None, ctx) {
                             remember_wifi_card(bp, &origin, scan_epoch, before_receipt);
@@ -2109,37 +2251,51 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             let inventory_count = out.len() - inventory_start;
             out[actions..].rotate_right(inventory_count);
         }
-        for (idx, saved) in ctrl.saved_wifi.iter().take(WIFI_SAVED_ROWS).enumerate() {
-            let uuid_conn = saved.uuid.clone();
-            let uuid_forget = saved.uuid.clone();
-            let name_forget = saved.name.clone();
-            let origin = WifiOrigin::forget(&saved.uuid, &ctrl.saved_wifi);
+        for (idx, saved) in wifi_saved_rows(&ctrl.saved_wifi) {
             if !saved.active {
+                let origin = WifiOrigin::reconnect(&saved.uuid, &ctrl.saved_wifi);
+                let row_id = wifi_row(&wifi_saved_connect_key(idx, &saved.uuid));
                 out.push(Row::Button {
-                    key: format!("net-wifi-saved-conn-{idx}-{}", saved.uuid),
+                    key: wifi_saved_connect_key(idx, &saved.uuid),
                     icon: icons::LINK,
                     label: format!("{} · {}", t!("Connect"), saved.name),
                     danger: false,
                     checked: false,
-                    act: act(move |bp, _, ctx| {
-                        if !bp.sys_status.controls.wifi_busy {
-                            bp.settings.wifi_card_attempt = None;
-                            bp.system.reconnect_saved_wifi(uuid_conn.clone(), ctx);
-                        }
+                    act: act(move |bp, f, ctx| {
+                        if f.app.demo || f.app.exiting { return; }
+                        let live = &bp.sys_status.controls;
+                        let Some(index) = origin.profile_index(&live.saved_wifi)
+                            .filter(|_| wifi_pointer_target(ctx, row_id, &origin)) else {
+                            restore_wifi_origin(bp, &WifiOrigin::Scan); return;
+                        };
+                        if live.wifi_busy || live.unavailable || live.loading || live.pending_radio { return; }
+                        let uuid = live.saved_wifi[index].uuid.clone();
+                        bp.settings.wifi_card_attempt = None;
+                        bp.system.reconnect_saved_wifi(uuid, ctx);
                     }),
                 });
             }
+            let origin = WifiOrigin::forget(&saved.uuid, &ctrl.saved_wifi);
+            let row_id = wifi_row(&wifi_saved_forget_key(idx, &saved.uuid));
             out.push(Row::Button {
                 key: wifi_saved_forget_key(idx, &saved.uuid),
                 icon: icons::TRASH,
                 label: format!("{} · {}", t!("Forget"), saved.name),
                 danger: true,
                 checked: false,
-                act: act(move |bp, _, _| {
+                act: act(move |bp, f, ctx| {
+                    if f.app.demo || f.app.exiting { return; }
+                    let live = &bp.sys_status.controls;
+                    let Some(index) = origin.profile_index(&live.saved_wifi)
+                        .filter(|_| wifi_pointer_target(ctx, row_id, &origin)) else {
+                        restore_wifi_origin(bp, &WifiOrigin::Scan); return;
+                    };
+                    if live.wifi_busy || live.unavailable || live.loading || live.pending_radio { return; }
+                    let profile = &live.saved_wifi[index];
+                    let (name, uuid) = (profile.name.clone(), profile.uuid.clone());
                     bp.settings.wifi_card_attempt = None;
                     bp.settings.wifi_modal = Some(WifiModalState::ForgetConfirm {
-                        name: name_forget.clone(),
-                        uuid: uuid_forget.clone(),
+                        name, uuid,
                         origin: origin.clone(),
                         focus_confirm: false,
                     });
@@ -3631,6 +3787,7 @@ fn restore_wifi_origin(bp: &mut BigPicture, origin: &WifiOrigin) {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let target = origin.resolve(&[], &[]); // No NetworkManager controls on this host.
     bp.settings.last_row_index = None;
+    bp.settings.rows_paused = None;
     restore_modal_origin(bp, target);
 }
 
@@ -3677,6 +3834,18 @@ pub(super) fn show_wifi_modal(
 
     match &mut modal {
         WifiModalState::ForgetConfirm { name, uuid, focus_confirm, origin } => {
+            let live = &bp.sys_status.controls;
+            let Some(index) = origin.profile_index(&live.saved_wifi) else {
+                restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
+            };
+            let profile = &live.saved_wifi[index];
+            if !profile.uuid.eq_ignore_ascii_case(uuid) {
+                restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
+            }
+            // Same UUID may be presented under a renamed profile. The
+            // confirmation label and subsequent action use the live name/id.
+            *name = profile.name.clone();
+            *uuid = profile.uuid.clone();
             let card_w = (520.0 * s).min(screen.width() - 48.0 * s);
             let card_h = (220.0 * s).min(screen.height() - 48.0 * s);
             let card = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
@@ -3736,8 +3905,22 @@ pub(super) fn show_wifi_modal(
                 return true;
             }
             if forget_hit.activated {
+                let live = &bp.sys_status.controls;
+                let Some(index) = origin.profile_index(&live.saved_wifi) else {
+                    restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
+                };
+                let target = &live.saved_wifi[index];
+                if !target.uuid.eq_ignore_ascii_case(uuid) || f.app.demo || f.app.exiting {
+                    restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
+                }
+                if live.wifi_busy || live.unavailable || live.loading || live.pending_radio {
+                    f.actions.push(Action::Toast(t!("Another Wi-Fi change is pending.").into()));
+                    bp.settings.wifi_modal = Some(modal);
+                    return true;
+                }
+                let uuid = target.uuid.clone();
                 bp.settings.wifi_card_attempt = None;
-                bp.system.forget_saved_wifi(uuid.clone(), ui.ctx());
+                bp.system.forget_saved_wifi(uuid, ui.ctx());
                 // The worker removes the row asynchronously; do not leave a
                 // dangerous index-based fallback behind after explicit Forget.
                 restore_wifi_origin(bp, &WifiOrigin::Scan);
@@ -3780,6 +3963,19 @@ pub(super) fn show_wifi_modal(
                 ui.ctx().request_repaint_after(Duration::from_millis(150));
             }
             let waiting = submitted_at.is_some();
+            if !*hidden && !waiting {
+                let live = &bp.sys_status.controls;
+                let Some(index) = origin.ap_index(&live.wifi_networks) else {
+                    bp.osk.reset_focus(); restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
+                };
+                let target = &live.wifi_networks[index];
+                if target.ssid != *ssid || target.security != *security {
+                    bp.osk.reset_focus(); restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
+                }
+                // Preserve editor contents only for the same unique live AP.
+                // Bind to the current exact scan generation, never an index.
+                *scan_epoch = Some(live.wifi_scan_epoch);
+            }
             let was_open = *osk_open;
             let (osk_space, toggle_visibility) = wifi_y_route(was_open, f.y && !waiting);
             let toggle_visibility = toggle_visibility && (!*hidden || (!*open_network && *active_field == 1));
@@ -3978,17 +4174,29 @@ pub(super) fn show_wifi_modal(
                     bp.focus.current = Some(wifi_field(*active_field));
                 } else if bp.sys_status.controls.wifi_busy {
                     *error = Some(t!("Another Wi-Fi change is pending.").into());
-                } else if !f.app.demo {
+                } else if !f.app.demo && !f.app.exiting {
                     let before = bp.sys_status.controls.wifi_receipt_epoch;
                     let mode = if empty_hidden { net_diag::WifiSecurity::Open } else { *security };
                     let accepted = if *hidden {
                         bp.system.connect_wifi(ssid.clone(), needs_key.then(|| psk.clone()), mode, true, ui.ctx());
                         true
                     } else {
-                        match (*scan_epoch, &*origin) {
-                            (Some(epoch), WifiOrigin::AccessPoint { bssid, .. }) => bp.system.connect_wifi_ap(
-                                epoch, bssid, ssid, mode, needs_key.then(|| psk.clone()), ui.ctx()),
-                            _ => false,
+                        let live = &bp.sys_status.controls;
+                        let Some(index) = origin.ap_index(&live.wifi_networks) else {
+                            bp.osk.reset_focus(); restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
+                        };
+                        let target = &live.wifi_networks[index];
+                        if target.ssid != *ssid || target.security != mode || target.in_use {
+                            bp.osk.reset_focus(); restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
+                        }
+                        if live.unavailable || live.pending_radio || !live.wifi_scan_device_ready {
+                            false
+                        } else {
+                            let epoch = live.wifi_scan_epoch;
+                            let bssid = target.bssid.clone();
+                            *scan_epoch = Some(epoch);
+                            bp.system.connect_wifi_ap(epoch, &bssid, ssid, mode,
+                                needs_key.then(|| psk.clone()), ui.ctx())
                         }
                     };
                     *osk_open = false; *show_psk = false;
@@ -4641,13 +4849,35 @@ mod wave8_settings_tests {
             origin.resolve(&[net_diag::WifiNetwork { security: net_diag::WifiSecurity::Open, ..a.clone() }], &[]),
             safe,
         );
-        for invalid_bssid in ["--", "00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"] {
+        for invalid_bssid in ["--", "00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF", "03:00:00:00:00:01"] {
             let invalid = [ap("A", invalid_bssid)];
             assert_eq!(WifiOrigin::ap(&invalid[0], &invalid).resolve(&invalid, &[]), safe);
         }
-        let mut clipped = vec![b; WIFI_SCAN_ROWS];
-        clipped.push(a);
-        assert_eq!(origin.resolve(&clipped, &[]), safe);
+        let mut full = (0..16).map(|i| ap("same name", &format!("02:00:00:00:01:{i:02X}"))).collect::<Vec<_>>();
+        full.push(a.clone());
+        assert_eq!(wifi_ap_rows(&full, false).len(), 17);
+        assert_eq!(origin.resolve(&full, &[]), wifi_row(&wifi_ap_key(16, &a.bssid)));
+        assert_eq!(origin.ap_index(&full), Some(16));
+        full[15].in_use = true;
+        let sorted = wifi_ap_rows(&full, true);
+        assert_eq!(sorted[0].0, 15);
+        assert_eq!(sorted.last().unwrap().0, 16);
+        let prev = wifi_inventory(&full, &[]);
+        let old_id = wifi_row(&wifi_ap_key(16, &a.bssid));
+        let mut modified = full.clone();
+        modified[16].security = net_diag::WifiSecurity::Open;
+        // Same render key after a security change must not inherit the
+        // old pointer press, even if the new row is still uniquely identifiable.
+        let replacement_origin = WifiOrigin::ap(&modified[16], &modified);
+        assert!(!wifi_pressed_matches(Some(&prev), old_id, &replacement_origin));
+        assert_eq!(wifi_refreshed_focus(old_id, &prev, &modified, &[]), Some(safe));
+        assert!(wifi_pressed_matches(Some(&prev), old_id, &origin));
+        full.swap(0, 16);
+        assert_eq!(wifi_refreshed_focus(old_id, &prev, &full, &[]), Some(wifi_row(&wifi_ap_key(0, &a.bssid))));
+        assert!(!wifi_pressed_matches(Some(&prev), old_id, &WifiOrigin::ap(&full[16], &full)));
+        full[0].security = net_diag::WifiSecurity::Open;
+        assert_eq!(wifi_refreshed_focus(old_id, &prev, &full, &[]), Some(safe));
+        assert_eq!(origin.ap_index(&full), None);
 
         let profile = |uuid: &str| net_diag::SavedWifiNetwork { name: "same label".into(), uuid: uuid.into(), active: false };
         let a = profile("00000000-0000-4000-8000-000000000001");
@@ -4661,9 +4891,78 @@ mod wave8_settings_tests {
         assert_eq!(origin.resolve(&[], &[a.clone(), a.clone()]), safe);
         let invalid = [profile("not-a-connection-uuid")];
         assert_eq!(WifiOrigin::forget(&invalid[0].uuid, &invalid).resolve(&[], &invalid), safe);
-        let mut clipped = vec![b; WIFI_SAVED_ROWS];
-        clipped.push(a);
-        assert_eq!(origin.resolve(&[], &clipped), safe);
+        let mut full = (0..12).map(|i| profile(&format!("00000000-0000-4000-8000-000000001{i:03}"))).collect::<Vec<_>>();
+        full.push(a.clone());
+        assert_eq!(wifi_saved_rows(&full).count(), 13);
+        assert_eq!(origin.profile_index(&full), Some(12));
+        let forget = wifi_row(&wifi_saved_forget_key(12, &a.uuid));
+        let connect = wifi_row(&wifi_saved_connect_key(12, &a.uuid));
+        let reconnect = WifiOrigin::reconnect(&a.uuid, &full);
+        assert_eq!(origin.resolve(&[], &full), forget);
+        assert_eq!(reconnect.resolve(&[], &full), connect);
+        let prev = wifi_inventory(&[], &full);
+        full.swap(0, 12);
+        assert_eq!(wifi_refreshed_focus(forget, &prev, &[], &full), Some(wifi_row(&wifi_saved_forget_key(0, &a.uuid))));
+        assert_eq!(wifi_refreshed_focus(connect, &prev, &[], &full), Some(wifi_row(&wifi_saved_connect_key(0, &a.uuid))));
+        full[0].active = true;
+        assert_eq!(wifi_refreshed_focus(connect, &prev, &[], &full), Some(safe));
+        full.push(a);
+        assert_eq!(origin.resolve(&[], &full), safe);
+        assert_eq!(origin.profile_index(&full), None);
+    }
+
+    #[test]
+    fn wifi_offscreen_last_rows_reveal_before_a_and_use_exact_identity() {
+        use super::super::dropdowns::{W21BodyActivation, W21BodyInput};
+        let scan = (0..17).map(|i| net_diag::WifiNetwork {
+            ssid: "same name".into(), bssid: format!("02:00:00:00:02:{i:02X}"),
+            security: net_diag::WifiSecurity::Wpa2, signal: None, band: Default::default(),
+            in_use: false, saved: false, saved_uuid: None,
+        }).collect::<Vec<_>>();
+        let profiles = (0..13).map(|i| net_diag::SavedWifiNetwork {
+            name: "same name".into(), uuid: format!("00000000-0000-4000-8000-000000002{i:03}"), active: false,
+        }).collect::<Vec<_>>();
+        let rows = wifi_inventory(&scan, &profiles);
+        assert_eq!(rows.len(), 43);
+        for (id, expected) in [
+            (wifi_row(&wifi_ap_key(16, &scan[16].bssid)), WifiOrigin::ap(&scan[16], &scan)),
+            (wifi_row(&wifi_saved_connect_key(12, &profiles[12].uuid)), WifiOrigin::reconnect(&profiles[12].uuid, &profiles)),
+            (wifi_row(&wifi_saved_forget_key(12, &profiles[12].uuid)), WifiOrigin::forget(&profiles[12].uuid, &profiles)),
+        ] {
+            let ctx = egui::Context::default();
+            let clip = Rect::from_min_size(pos2(0.,0.), vec2(200.,120.));
+            let row = Rect::from_min_size(pos2(0.,640.), vec2(200.,40.));
+            let mut focus = Focus::default();
+            focus.redirect_direction(id);
+            let mut scroller = crate::bigpicture::focus::Scroller::default();
+            let mut actions = 0;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                focus.begin(ui, None, true);
+                let body = W21BodyInput { native: true, active: true, scrolling: false,
+                    direction: None, clip, reveal: std::cell::Cell::new(None) };
+                let hit = body.focus_item(&mut focus, ui, id, row, clip);
+                if body.activate(ui, id, &hit, row, None) == W21BodyActivation::Confirm { actions += 1; }
+                assert_eq!(body.reveal.get(), Some((id,row)));
+                scroller.reveal(row.top(), row.bottom(), clip.height(), 0.);
+                scroller.clamp(680., clip.height());
+            });
+            out.textures_delta.clear();
+            assert_eq!(actions, 0);
+            let visible = row.translate(vec2(0., -scroller.target));
+            assert!(clip.contains_rect(visible));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                focus.begin(ui, None, true);
+                let body = W21BodyInput { native: true, active: true, scrolling: false,
+                    direction: None, clip, reveal: std::cell::Cell::new(None) };
+                let hit = body.focus_item(&mut focus, ui, id, visible, clip);
+                if body.activate(ui, id, &hit, visible, None) == W21BodyActivation::Confirm {
+                    assert!(wifi_pressed_matches(Some(&rows), id, &expected));
+                    actions += 1; // Synthetic counter; never invoke any network backend.
+                }
+            });
+            out.textures_delta.clear();
+            assert_eq!(actions, 1);
+        }
     }
 
     #[test]
