@@ -66,7 +66,7 @@ use crate::app::SteamApp;
 use crate::builtin::{is_soundtrack_app, music_copy};
 #[cfg(test)]
 use crate::builtin::is_soundtrack_entry;
-use crate::builtin::library::{Library, MainAction};
+use crate::builtin::library::{Library, MainAction, download_status_for_copy};
 use crate::builtin::store::{Store, StoreShot, StoreShotFeed, StoreShotKey, StoreShotScope};
 use crate::builtin::inventory::{Inventory, InventoryTab, StripSale, StripSaleKind, inventory_tabs};
 use client::Command;
@@ -1556,110 +1556,27 @@ fn dynamic_collection_chip_copy(demo: bool, dynamic_count: usize) -> Option<(Str
     ))
 }
 
-fn is_cancelled_download_msg(error: Option<&str>) -> bool {
-    error.map(str::trim).is_some_and(|s| {
-        s.eq_ignore_ascii_case("cancelled")
-            || s.eq_ignore_ascii_case("canceled")
-            || s.eq_ignore_ascii_case("download canceled.")
-            || s.eq_ignore_ascii_case("download cancelled.")
-    })
-}
-
-/// Ensure Game Detail primary button NEVER reverts to a misleading `"Install"`
-/// CTA while a failed, paused, or held download job sits in `state` (`L08.06`).
+/// Resolve a copy's status through the same projection as the Library action,
+/// including when the Library surface is temporarily absent.
 fn reconcile_detail_download_action(
     action: MainAction,
     state: &client::State,
     id: AppId,
+    copy: Option<&model::InstalledGame>,
 ) -> MainAction {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let held_action = state
-        .held
-        .rows
-        .iter()
-        .find(|row| row.request.app_id == id)
-        .map(|row| match &row.reason {
-            client::download::held::Reason::Saved => MainAction::Queued,
-            client::download::held::Reason::Paused => MainAction::DownloadIssue {
-                paused: true,
-                failed: false,
-            },
-            client::download::held::Reason::PausedFailure(_) => MainAction::DownloadIssue {
-                paused: true,
-                failed: true,
-            },
-            _ => MainAction::DownloadIssue {
-                paused: false,
-                failed: true,
-            },
-        })
-        .or_else(|| {
-            state
-                .held
-                .paused
-                .as_ref()
-                .filter(|(app, _)| *app == id)
-                .map(|_| MainAction::DownloadIssue {
-                    paused: true,
-                    failed: true,
-                })
-        });
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let held_action: Option<MainAction> = None;
-
     match action {
-        MainAction::DownloadIssue { paused, failed } => {
-            if let Some(MainAction::DownloadIssue {
-                paused: h_paused,
-                failed: h_failed,
-            }) = held_action
-            {
-                MainAction::DownloadIssue {
-                    paused: paused || h_paused,
-                    failed: failed || h_failed,
-                }
-            } else {
-                MainAction::DownloadIssue { paused, failed }
-            }
-        }
-        MainAction::Install | MainAction::Update | MainAction::StorePage => {
-            if let Some(resolved) = held_action {
-                return resolved;
-            }
-            if state.download_queue.contains(&id) {
-                return MainAction::Queued;
-            }
-            if let Some(d) = state.downloads.get(&id)
-                && d.phase == model::DownloadPhase::Failed
-                && !is_cancelled_download_msg(d.error.as_deref())
-            {
-                return MainAction::DownloadIssue {
-                    paused: d.paused,
-                    failed: true,
-                };
-            }
-            action
-        }
-        other => other,
+        MainAction::Install | MainAction::Update | MainAction::StorePage =>
+            crate::builtin::library::download_action_for_copy(state, id, copy).unwrap_or(action),
+        _ => action,
     }
 }
 
-/// Localized subtitle for Game Detail mirroring the Downloads queue status
-/// whenever a download is paused after an error or failed (`L08.06`).
-fn detail_download_issue_subtitle(
-    action: MainAction,
-    state: &client::State,
-    id: AppId,
-) -> Option<&'static str> {
-    let resolved = reconcile_detail_download_action(action, state, id);
-    match resolved {
-        MainAction::DownloadIssue { failed: true, .. } => {
-            Some(t!("Download paused after an error. Resume or review in Downloads."))
-        }
-        MainAction::DownloadIssue {
-            paused: true,
-            failed: false,
-        } => Some(t!("Paused")),
+/// Subtitle for the already copy-scoped action. Do not resolve it again by AppID.
+fn detail_download_issue_subtitle(action: MainAction) -> Option<&'static str> {
+    match action {
+        MainAction::DownloadIssue { failed: true, .. } =>
+            Some(t!("Download paused after an error. Resume or review in Downloads.")),
+        MainAction::DownloadIssue { paused: true, failed: false } => Some(t!("Paused")),
         _ => None,
     }
 }
@@ -4374,12 +4291,6 @@ fn news_video_card(
     let inset = (14.0 * s).min(width * 0.15);
     let inner = (width - 2.0 * inset).max(1.0);
     let row = |top| Rect::from_min_size(pos2(left + inset, top), vec2(inner, row_h));
-    let copy_row = row(y + 52.0 * s);
-    let open_row = row(copy_row.bottom() + 6.0 * s);
-    let card_r = Rect::from_min_max(
-        pos2(left, y),
-        pos2(left + width, open_row.bottom() + 49.0 * s),
-    );
     let (bg, border, title, muted) = if steam_skin {
         use super::steam_skin::SpPalette;
         (SpPalette::GREYNEUTRAL_6, SpPalette::FIELD_SEPARATOR,
@@ -4388,13 +4299,26 @@ fn news_video_card(
         (f.t.surface, f.t.border, f.t.text, f.t.text_dim)
     };
     let p = ui.painter();
+    let brand = format!("{} · YouTube", t!("Video"));
+    let brand_at = pos2(left + inset, y + 12.0 * s);
+    let brand_job = news_reading_text(&brand, w::font_semibold(22.0 * s), title, inner);
+    let brand_galley = p.layout_job(brand_job);
+    let brand_bottom = (brand_at.y + brand_galley.size().y + 10.0 * s).max(y + 52.0 * s);
+    let copy_row = row(brand_bottom);
+    let open_row = row(copy_row.bottom() + 6.0 * s);
+    let note = current.notice
+        .filter(|(source, _)| *source == card)
+        .map(|(_, note)| note)
+        .unwrap_or_else(|| if blocked { t!("Not available in Aurora") } else { t!("Opens in your browser") });
+    let note_at = pos2(left + inset, open_row.bottom() + 7.0 * s);
+    let note_job = news_reading_text(note, w::font(16.0 * s), muted, inner);
+    let note_galley = p.layout_job(note_job);
+    let note_bottom = (note_at.y + note_galley.size().y + 10.0 * s).max(open_row.bottom() + 49.0 * s);
+    let card_r = Rect::from_min_max(pos2(left, y), pos2(left + width, note_bottom));
     let rad = paint::radius(if steam_skin { 4.0 * s } else { 12.0 * s });
     p.rect_filled(card_r, rad, bg);
     p.rect_stroke(card_r, rad, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
-    paint::line(
-        p, pos2(left + inset, y + 12.0 * s), Align2::LEFT_TOP,
-        &format!("{} · YouTube", t!("Video")), w::font_semibold(22.0 * s), title, inner,
-    );
+    p.galley(brand_at, brand_galley, title);
 
     let copy_id = card.with(NewsVideoAction::Copy);
     let open_id = card.with(NewsVideoAction::Open);
@@ -4421,7 +4345,7 @@ fn news_video_card(
     let owns_input = ui.is_enabled() && ui.is_visible() && ui.ctx().current_pass_index() == 0
         && !f.app.demo && !f.app.exiting && !bp.launch_dialog && bp.menu.is_none()
         && bp.quick_access.is_none() && super::handoff::focused(ui.ctx());
-    let ready = owns_input && !bp.focus.moved;
+    let ready = owns_input && !bp.focus.moved && bp.focus.last_dir.is_none();
     let shown = |rect: Rect| owns_input && rect.is_positive() && clip.contains_rect(rect);
     let action = if current.approve(previous, copy_id, copy_row, shown(copy_row), ready, copy.activated) {
         if !blocked {
@@ -4454,12 +4378,7 @@ fn news_video_card(
         }
         ui.ctx().request_repaint();
     }
-    let note = current.notice
-        .filter(|(source, _)| *source == card)
-        .map(|(_, note)| note)
-        .unwrap_or_else(|| if blocked { t!("Not available in Aurora") } else { t!("Opens in your browser") });
-    paint::wrapped(p, pos2(left + inset, open_row.bottom() + 7.0 * s),
-        note, w::font(16.0 * s), muted, inner, 2);
+    p.galley(note_at, note_galley, muted);
     card_r.bottom() + 20.0 * s
 }
 
@@ -4562,10 +4481,79 @@ mod w26_news_sources {
     }
 }
 
+// The article uses the measured height of every complete galley. Only the
+// paint/input region is clipped; clipped rows still count toward page scroll.
+fn news_reading_job(width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width.max(1.0);
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = None;
+    job
+}
+
+fn news_reading_text(
+    text: &str, font: egui::FontId, color: Color32, width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = news_reading_job(width);
+    job.append(text, 0.0, egui::TextFormat { font_id: font, color, ..Default::default() });
+    job
+}
+
+fn news_reading_runs(
+    runs: &[(String, bool)], bullet: bool, width: f32, scale: f32, color: Color32,
+) -> Option<egui::text::LayoutJob> {
+    let mut runs = runs.iter().filter_map(|(text, bold)| {
+        let text = text.trim();
+        (!text.is_empty()).then_some((text, *bold))
+    }).peekable();
+    runs.peek()?;
+    let mut job = news_reading_job(width);
+    let size = if bullet { 20.0 } else { 21.0 } * scale;
+    let format = |bold| egui::TextFormat {
+        font_id: if bold { w::font_semibold(size) } else { w::font(size) },
+        color,
+        ..Default::default()
+    };
+    if bullet {
+        job.append("•  ", 0.0, format(false));
+    }
+    for (i, (text, bold)) in runs.enumerate() {
+        // The BBCode decoder normalizes and trims each styled run separately.
+        // As with the existing summary projection, preserve its word boundaries
+        // instead of welding the end of one run onto the next.
+        if i != 0 {
+            job.append(" ", 0.0, format(false));
+        }
+        job.append(text, 0.0, format(bold));
+    }
+    Some(job)
+}
+
+fn news_reading_galley(p: &egui::Painter, at: egui::Pos2, job: egui::text::LayoutJob, ink: Color32) -> Rect {
+    let galley = p.layout_job(job);
+    let rect = Rect::from_min_size(at, galley.size());
+    if rect.intersect(p.clip_rect()).is_positive() {
+        p.galley(at, galley, ink);
+    }
+    rect
+}
+
+fn news_visible_action(ids: &[Id], source: Id, dir: super::focus::Dir) -> Option<Id> {
+    use super::focus::Dir;
+    match (ids.iter().position(|id| *id == source), dir) {
+        (Some(i), Dir::Left) => i.checked_sub(1).and_then(|i| ids.get(i)).copied(),
+        (Some(i), Dir::Right) => ids.get(i + 1).copied(),
+        (None, Dir::Left) => ids.last().copied(),
+        (None, Dir::Right) => ids.first().copied(),
+        _ => None,
+    }
+}
+
 fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, index: usize) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
-    let width = (f.view.width() - 2.0 * f.pad).min(1100.0 * s);
+    let width = (f.view.width() - 2.0 * f.pad).clamp(1.0, (1100.0 * s).max(1.0));
     let mut y = top + 20.0 * s;
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
     let scope = news_scope(f.app);
@@ -4595,18 +4583,6 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     }
     bp.bg_want = Some(id);
 
-    let game_name = f.app.state.app_name(id).unwrap_or_default().to_string();
-    let (r, open_hit) = button(bp, ui, f, Id::unique(("bp-news-open-game", id)), pos2(left, y), 0.0, Some(icons::CONTROLLER), &game_name, Kind::Secondary, None);
-    bp.preferred = Some(Id::unique(("bp-news-open-game", id)));
-    if open_hit.activated {
-        open_game(bp, f, id);
-    }
-    let _ = r;
-    y += 92.0 * s;
-    if bp.page() != Page::News(id, index) {
-        return y - top;
-    }
-
     let mut video = NewsVideoFrame {
         visit: private_ui_id(("bp-news-video", bp.page_state_key(), bp.page_focus_epoch,
             &scope, id, event.gid.as_str(), event.time)),
@@ -4615,6 +4591,48 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         notice: None,
         issued: false,
     };
+    let clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
+    let mut body = ui.new_child(egui::UiBuilder::new().max_rect(clip));
+    body.set_clip_rect(clip);
+    let ui = &mut body;
+    let focused_reader = clip.is_positive() && ui.is_enabled() && ui.is_visible()
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && !f.app.exiting && !bp.launch_dialog && bp.menu.is_none() && bp.quick_access.is_none()
+        && super::handoff::focused(ui.ctx()) && !super::reader_frame_marked(ui.ctx(), "covered");
+    // Register the drag behind the real buttons: a tap still goes to the
+    // existing control, while a content drag moves the same scroller as D-pad.
+    let drag = focused_reader.then(|| ui.interact(clip, video.visit.with("news-drag"), egui::Sense::drag()));
+    if let Some(drag) = drag.filter(|r| r.dragged_by(egui::PointerButton::Primary))
+        && !super::reader_frame_marked(ui.ctx(), "news-drag")
+        && ui.input(|input| input.smooth_scroll_delta.y == 0.0)
+    {
+        let dy = drag.drag_delta().y;
+        if dy.is_finite() && dy != 0.0 {
+            super::mark_reader_frame(ui.ctx(), "news-drag");
+            bp.scroller("page").target -= dy;
+            ui.ctx().request_repaint();
+        }
+    }
+    let game_name = f.app.state.app_name(id).unwrap_or_default().to_string();
+    let game_id = Id::unique(("bp-news-open-game", id));
+    let game_width = paint::pill_width(ui, true, &game_name, s);
+    let (r, open_hit) = if game_width > width {
+        let r = Rect::from_min_size(pos2(left, y), vec2(width, (72.0 * s).max(paint::MIN_HIT_TARGET_PX)));
+        (r, compact_row(bp, ui, f, game_id, r, icons::CONTROLLER, &game_name, ""))
+    } else {
+        button(bp, ui, f, game_id, pos2(left, y), 0.0, Some(icons::CONTROLLER), &game_name, Kind::Secondary, None)
+    };
+    bp.preferred = Some(game_id);
+    if open_hit.activated && focused_reader && !bp.focus.moved && bp.focus.last_dir.is_none()
+        && super::recording_full_rect(r, clip)
+    {
+        open_game(bp, f, id);
+    }
+    y += (92.0 * s).max(r.height() + 12.0 * s);
+    if bp.page() != Page::News(id, index) {
+        return y - top;
+    }
+
     let last = ui.ctx().data(|data| data.get_temp::<NewsVideoFrame>(news_video_frame_store()));
     video.notice = last.as_ref()
         .filter(|old| old.immediately_before(&video)
@@ -4623,7 +4641,8 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let previous = last.filter(|old| old.immediately_before(&video));
 
     let p = ui.painter().clone();
-    let title_r = paint::wrapped(&p, pos2(left, y), &event.title, w::font_bold(38.0 * s), f.t.text, width, 3);
+    let title_job = news_reading_text(&event.title, w::font_bold(38.0 * s), f.t.text, width);
+    let title_r = news_reading_galley(&p, pos2(left, y), title_job, f.t.text);
     y = title_r.bottom() + 10.0 * s;
     p.text(pos2(left, y), Align2::LEFT_TOP, ui::date(news_local_wall_time(event.time).unwrap_or(event.time)), w::font_medium(19.0 * s), f.t.text_dim);
     y += 38.0 * s;
@@ -4634,28 +4653,24 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     }
 
     if event.body.is_empty() && !event.summary.is_empty() {
-        let r = paint::wrapped(&p, pos2(left, y), &event.summary, w::font(22.0 * s), f.t.text, width, usize::MAX);
+        let job = news_reading_text(&event.summary, w::font(22.0 * s), f.t.text, width);
+        let r = news_reading_galley(&p, pos2(left, y), job, f.t.text);
         y = r.bottom() + 20.0 * s;
     } else {
         for (ordinal, block) in event.body.iter().enumerate() {
             match block {
                 store::html::Block::Heading(h) => {
                     y += 10.0 * s;
-                    let r = paint::wrapped(&p, pos2(left, y), h, w::font_bold(27.0 * s), f.t.text, width, 4);
+                    let job = news_reading_text(h, w::font_bold(27.0 * s), f.t.text, width);
+                    let r = news_reading_galley(&p, pos2(left, y), job, f.t.text);
                     y = r.bottom() + 14.0 * s;
                 }
-                store::html::Block::Paragraph(runs) => {
-                    let text: String = runs.iter().map(|(t, _)| t.as_str()).collect();
-                    if !text.trim().is_empty() {
-                        let r = paint::wrapped(&p, pos2(left, y), text.trim(), w::font(21.0 * s), f.t.text_dim, width, usize::MAX);
-                        y = r.bottom() + 16.0 * s;
-                    }
-                }
-                store::html::Block::Bullet(runs) => {
-                    let text: String = runs.iter().map(|(t, _)| t.as_str()).collect();
-                    if !text.trim().is_empty() {
-                        let r = paint::wrapped(&p, pos2(left + 20.0 * s, y), &format!("•  {}", text.trim()), w::font(20.0 * s), f.t.text_dim, width - 20.0 * s, usize::MAX);
-                        y = r.bottom() + 10.0 * s;
+                block @ (store::html::Block::Paragraph(runs) | store::html::Block::Bullet(runs)) => {
+                    let bullet = matches!(block, store::html::Block::Bullet(_));
+                    let indent = if bullet { (20.0 * s).min(width * 0.12) } else { 0.0 };
+                    if let Some(job) = news_reading_runs(runs, bullet, width - indent, s, f.t.text_dim) {
+                        let r = news_reading_galley(&p, pos2(left + indent, y), job, f.t.text_dim);
+                        y = r.bottom() + (if bullet { 10.0 } else { 16.0 }) * s;
                     }
                 }
                 store::html::Block::Image(url) => {
@@ -4671,10 +4686,56 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             }
         }
     }
+    // Up/Down keep their existing reading scroll. Left/Right can walk actual
+    // visible actions without an offscreen or disabled video taking focus.
+    if focused_reader && !bp.focus.by_pointer
+        && let Some(dir) = bp.focus.last_dir
+        && let Some((source, Place::Page)) = bp.focus.direction_source()
+    {
+        let mut actions = Vec::with_capacity(video.visible.len() + 1);
+        if super::recording_full_rect(r, clip) {
+            actions.push(game_id);
+        }
+        actions.extend(video.visible.iter().map(|(id, _)| *id));
+        if !video.visible.is_empty() && let Some(next) = news_visible_action(&actions, source, dir) {
+            bp.focus.redirect_direction(next);
+            ui.ctx().request_repaint();
+        }
+    }
     if ui.ctx().current_pass_index() == 0 {
         ui.ctx().data_mut(|data| data.insert_temp(news_video_frame_store(), video));
     }
     y - top + 40.0 * s
+}
+
+#[test]
+fn w40_native_news_preserves_long_tail_styled_runs_and_visible_actions() {
+    use super::focus::Dir;
+    let url = format!("https://example.invalid/{}#synthetic-tail", "x".repeat(180));
+    let long_title = format!("{} {}", "Long headline ".repeat(140), url);
+    let runs = vec![("Visible first".to_owned(), false), (url.clone(), true),
+        ("  ".to_owned(), true), ("last block".to_owned(), false)];
+    let media = [Id::unique(("fixture-action", "copy")), Id::unique(("fixture-action", "open"))];
+    let offscreen = Id::unique(("fixture-action", "not-in-view"));
+    for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+        let width = 94.0 * scale;
+        let title = news_reading_text(&long_title, w::font_bold(38.0 * scale), Color32::WHITE, width);
+        assert_eq!(title.text, long_title);
+        assert_eq!(title.wrap.max_rows, usize::MAX);
+        assert!(title.wrap.break_anywhere && title.wrap.overflow_character.is_none());
+        let para = news_reading_runs(&runs, false, width, scale, Color32::WHITE).unwrap();
+        assert_eq!(para.text, format!("Visible first {url} last block"));
+        assert_eq!(para.sections[2].format.font_id, w::font_semibold(21.0 * scale));
+        let bullet = news_reading_runs(&runs, true, width, scale, Color32::WHITE).unwrap();
+        assert!(bullet.text.starts_with("•  Visible first "));
+        assert!(bullet.text.ends_with("last block"));
+    }
+    assert_eq!(news_visible_action(&media, offscreen, Dir::Right), Some(media[0]));
+    assert_eq!(news_visible_action(&media, media[0], Dir::Right), Some(media[1]));
+    assert_eq!(news_visible_action(&media, media[1], Dir::Left), Some(media[0]));
+    assert_eq!(news_visible_action(&media, media[1], Dir::Right), None);
+    assert_eq!(news_visible_action(&media, media[0], Dir::Down), None);
+    assert_eq!(news_visible_action(&[], offscreen, Dir::Left), None);
 }
 
 // ---------- Library ----------
@@ -6042,7 +6103,7 @@ fn actual_ready_apps(bp:&BigPicture,f:&mut Frame,folders:&FolderCheck)->std::col
     with_library(f.app,f.actions,|lib,cx|{
         candidates.iter().filter_map(|copy|{
             let action=lib.action_for_copy(cx,copy.app_id,Some(copy));
-            (reconcile_detail_download_action(action,cx.state,copy.app_id)==MainAction::Play).then_some(copy.app_id)
+            (reconcile_detail_download_action(action,cx.state,copy.app_id,Some(copy))==MainAction::Play).then_some(copy.app_id)
         }).collect()
     }).unwrap_or_default()
 }
@@ -6245,6 +6306,53 @@ fn authorized_static_empty_cards_keep_exact_source_and_obey_filter() {
     assert!(removed.resolve(selected.as_ref(), 41).is_none());
 }
 
+/// The existing All/Installed choices remain library-wide. The two compact
+/// filter owners use genuine members of this visit, before the selected
+/// language/query can remove other choices from the catalog.
+fn steam_library_language_candidate(
+    tab: super::steam_ui::library::LibraryTab,
+    app: AppId,
+    favorite: bool,
+    collection: Option<&std::collections::BTreeSet<AppId>>,
+) -> bool {
+    use super::steam_ui::library::LibraryTab;
+    if tab.has_gap16_filter_sheet() {
+        return true;
+    }
+    match tab {
+        LibraryTab::Favorites => favorite,
+        LibraryTab::Collections => collection.is_some_and(|members| members.contains(&app)),
+        _ => false,
+    }
+}
+
+#[test]
+fn w40_library_language_candidates_use_real_favorite_and_collection_members() {
+    use super::steam_ui::library::LibraryTab;
+    use std::collections::BTreeSet;
+    let owned = [
+        (1, true, false, ["english", " "]),
+        (2, false, false, ["schinese", "english"]),
+        (3, true, true, ["hidden", "english"]),
+        (4, false, false, ["russian", ""]),
+        (5, false, false, ["only-outside", ""]),
+    ];
+    let root = BTreeSet::from([1, 2, 3, 4, 99]);
+    let drill = BTreeSet::from([2, 3, 99]);
+    let project = |tab, membership: Option<&BTreeSet<AppId>>| owned.iter()
+        .filter(|(app, favorite, hidden, _)| !*hidden
+            && steam_library_language_candidate(tab, *app, *favorite, membership))
+        .flat_map(|(_, _, _, names)| names.iter().copied())
+        .filter(|name| !name.trim().is_empty())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(project(LibraryTab::Favorites, None), BTreeSet::from(["english"]));
+    assert_eq!(project(LibraryTab::Collections, Some(&root)), BTreeSet::from(["english", "russian", "schinese"]));
+    assert_eq!(project(LibraryTab::Collections, Some(&drill)), BTreeSet::from(["english", "schinese"]));
+    assert!(project(LibraryTab::Collections, None).is_empty());
+    assert!(project(LibraryTab::NonSteam, Some(&root)).is_empty());
+    assert_eq!(project(LibraryTab::AllGames, None), project(LibraryTab::Installed, None));
+}
+
 fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool, inputs: SteamLibraryInputs)
     -> super::steam_ui::library::LibraryModel {
     use super::steam_ui::library::{
@@ -6370,6 +6478,14 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     let mut languages = BTreeSet::new();
     let mut raw_games = Vec::new();
     let collection_root = active_tab==LibraryTab::Collections && drilled.is_none();
+    let all_collection_language_members: Option<BTreeSet<AppId>> = (collect_languages && collection_root)
+        .then(|| collection_members.values().flat_map(|members| members.iter().copied()).collect());
+    let language_collection = if collect_languages && active_tab == LibraryTab::Collections {
+        drilled.as_ref().and_then(|(key, _)| collection_members.get(key))
+            .or(all_collection_language_members.as_ref())
+    } else {
+        None
+    };
     let filtered_collection_root=collection_root && (steam_filter.active_filter_count()>0 || !query.is_empty());
     let mut eligible_collection_members=BTreeSet::new();
 
@@ -6405,7 +6521,9 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                 counts.remote_play += 1;
             }
             if let Some(o) = e.owned {
-                if collect_languages && active_tab.has_gap16_filter_sheet() {
+                if collect_languages && steam_library_language_candidate(
+                    active_tab, e.app_id, favorites.contains(&e.app_id), language_collection,
+                ) {
                     languages.extend(o.supported_languages.iter().map(String::as_str).filter(|s| !s.trim().is_empty()));
                 }
                 for &gid in &o.genres {
@@ -8289,12 +8407,14 @@ pub(crate) fn build_game_detail_model(
         PrimaryCtaKind::SoundtrackBrowse {
             downloaded: soundtrack_copy.is_some(),
         }
+    } else if detail_copy_unavailable(bp, id, installed.as_ref()) {
+        PrimaryCtaKind::Status { label: t!("Unavailable").into(), icon: icons::INFO }
     } else {
         let action = with_library(f.app, f.actions, |lib, cx| {
             lib.action_for_copy(cx, id, installed.as_ref())
         })
         .unwrap_or(MainAction::StorePage);
-        let action = reconcile_detail_download_action(action, &f.app.state, id);
+        let action = reconcile_detail_download_action(action, &f.app.state, id, installed.as_ref());
         let target = game_button(bp.in_game(), f.app.state.playing, id, action);
         let preparation = f.app.launch_progress.for_app(id);
         let preparing = client::STANDALONE_ARM
@@ -8307,8 +8427,7 @@ pub(crate) fn build_game_detail_model(
             (t!("Cancel launch").to_owned(), icons::X, Kind::Secondary, None)
         } else {
             detail_transfer_button(
-                action, target, f.app.state.downloads.get(&id).filter(|d|
-                    installed.as_ref().is_none_or(|g| d.install_dir.as_ref()==Some(&g.install_dir))),
+                action, target, download_status_for_copy(&f.app.state, id, installed.as_ref()),
                 preparation == crate::launch_popup::Preparation::Steam,
             )
         };
@@ -8608,6 +8727,16 @@ pub(crate) fn build_game_detail_model(
     }
 }
 
+/// Losing a pinned installation is not the same as visiting a never-installed app.
+fn detail_copy_unavailable(_bp: &BigPicture, _id: AppId, copy: Option<&model::InstalledGame>) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if _bp.slot.active(_id) {
+        return copy.is_none();
+    }
+    let _ = copy;
+    false
+}
+
 fn detail_catalog_license(state:&client::State,id:AppId)->bool {
     super::identity::viewer(state).is_some() && state.apps.as_ref().is_some_and(|apps|apps.contains_key(&id))
 }
@@ -8644,15 +8773,13 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
         with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, copy.as_ref()))
             .unwrap_or(MainAction::StorePage)
     };
-    let action = reconcile_detail_download_action(action, &f.app.state, id);
+    let action = reconcile_detail_download_action(action, &f.app.state, id, copy.as_ref());
     let login_epoch = f.app.qam_identity_epochs().0;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let native_job = with_downloads(f.app, f.actions, |dl, cx| dl.native_queue_frame(cx.state)).flatten()
-        .and_then(|lease| {
-            let worker = lease.worker;
-            lease.current.as_ref().filter(|j| j.app == id && worker == Some((j.app, j.job)))
-                .map(|job| (job.owner, job.login_epoch, job.app, job.job))
-        });
+        .as_ref().zip(copy.as_ref())
+        .and_then(|(frame, copy)| DetailDownloadTarget::capture(&f.app.state, frame, id, copy))
+        .map(|job| (job.owner, job.login_epoch, job.app, job.job));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let native_job: Option<()> = None;
     let state = &f.app.state;
@@ -8672,22 +8799,23 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     };
     let licensed = detail_catalog_license(state, id);
     let owner = super::identity::viewer(state);
-    let allowed = soundtrack || shared_job || cancel || target != GameButton::Normal
-        || (!preparing && match action {
-            MainAction::Play | MainAction::Install | MainAction::Update => licensed,
-            MainAction::StorePage | MainAction::Queued | MainAction::Busy { .. }
-            | MainAction::DownloadIssue { .. } => true,
-            _ => false,
-        });
-    let download = state.downloads.get(&id).map(|d|
+    let allowed = !detail_copy_unavailable(bp, id, copy.as_ref())
+        && (soundtrack || shared_job || cancel || target != GameButton::Normal
+            || (!preparing && match action {
+                MainAction::Play | MainAction::Install | MainAction::Update => licensed,
+                MainAction::StorePage | MainAction::Queued | MainAction::Busy { .. }
+                | MainAction::DownloadIssue { .. } => true,
+                _ => false,
+            }));
+    let download = download_status_for_copy(state, id, copy.as_ref()).map(|d|
         (std::mem::discriminant(&d.phase), d.paused, d.verifying(), &d.install_dir, &d.error));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let worker = state.held.worker().filter(|(app, _)| *app == id);
+    let worker = download.as_ref().and(state.held.worker()).filter(|(app, _)| *app == id);
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let worker: Option<(AppId, u64)> = None;
     let key = Id::unique((
         ("bp-detail-primary", id, owner, state.steam_id, state.account.as_str(),
-            std::mem::discriminant(&state.phase), state.online(), f.app.demo, login_epoch),
+            std::mem::discriminant(&state.phase), state.online(), f.app.demo, login_epoch, state.launch_epoch),
         (bp.page_since.to_bits(), bp.page_focus_epoch, bp.in_game(), state.playing,
             state.playing_revision, state.launching, f.app.local_rev, f.app.apps_rev),
         (copy.as_ref().map(|g| (&g.install_dir, &g.library, g.last_updated,
@@ -8698,6 +8826,169 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
             cancel_scope.map(client::LaunchScope::turn_key)),
     ));
     DetailPrimaryScope { key, actionable: allowed, cancel_scope }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DetailDownloadTarget {
+    owner: model::SteamId,
+    login_epoch: u64,
+    app: AppId,
+    job: u64,
+    library: std::path::PathBuf,
+    install_dir: std::path::PathBuf,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl DetailDownloadTarget {
+    fn capture(
+        state: &client::State,
+        frame: &crate::builtin::downloads::NativeQueueFrame,
+        id: AppId,
+        copy: &model::InstalledGame,
+    ) -> Option<Self> {
+        let live = frame.current.as_ref()?;
+        let target = Self {
+            owner: live.owner,
+            login_epoch: live.login_epoch,
+            app: id,
+            job: live.job,
+            library: copy.library.clone(),
+            install_dir: copy.install_dir.clone(),
+        };
+        (copy.app_id == id && target.matches_live(state, frame)
+            && download_status_for_copy(state, id, Some(copy)).is_some()).then_some(target)
+    }
+
+    fn matches_live(&self, state: &client::State, frame: &crate::builtin::downloads::NativeQueueFrame) -> bool {
+        self.app != 0 && self.job != 0
+            && super::identity::viewer(state) == Some(self.owner)
+            && state.launch_epoch == self.login_epoch
+            && frame.worker == Some((self.app, self.job))
+            && frame.current.as_ref().is_some_and(|job| {
+                (job.owner, job.login_epoch, job.app, job.job)
+                    == (self.owner, self.login_epoch, self.app, self.job)
+            })
+            && state.downloads.get(&self.app).is_some_and(|d| {
+                d.app_id == self.app && d.install_dir.as_ref() == Some(&self.install_dir)
+            })
+    }
+
+    fn hero(
+        &self,
+        state: &client::State,
+        games: &[model::InstalledGame],
+        frame: &crate::builtin::downloads::NativeQueueFrame,
+        painted_app: Option<AppId>,
+    ) -> Option<Id> {
+        if painted_app != Some(self.app) || !self.matches_live(state, frame) {
+            return None;
+        }
+        let mut copies = games.iter().filter(|g| {
+            g.app_id == self.app && g.library == self.library && g.install_dir == self.install_dir
+        });
+        (copies.next().is_some() && copies.next().is_none())
+            .then(|| detail_download_hero_key(self.owner, self.app, self.login_epoch, self.job))
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn detail_download_hero_key(owner: model::SteamId, app: AppId, login: u64, job: u64) -> Id {
+    Id::unique(("bp-re5-dl-hero", owner, app, Some((login, job))))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug)]
+struct DetailDownloadsEntry {
+    visit: u64,
+    target: Option<DetailDownloadTarget>,
+    initial: bool,
+    auto_selected: Option<Id>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl DetailDownloadsEntry {
+    fn initial_focus(&mut self, live: Option<Id>, neutral: Id) -> Option<Id> {
+        if !self.initial { return None; }
+        self.initial = false;
+        self.auto_selected = live;
+        Some(live.unwrap_or(neutral))
+    }
+
+    fn retire_auto_focus(&mut self, current: Option<Id>, live: Option<Id>) -> bool {
+        let Some(original) = self.auto_selected else { return false; };
+        if (current.is_none() || current == Some(original)) && live == Some(original) {
+            return false;
+        }
+        self.auto_selected = None;
+        // A raced promotion/refresh must not hand a held confirm to its replacement.
+        current == Some(original)
+    }
+
+    fn bind_focus(
+        &mut self,
+        focus: &mut super::focus::Focus,
+        ui: &Ui,
+        neutral: Id,
+        top: Rect,
+        live: Option<Id>,
+    ) -> (Option<Id>, Option<Id>) {
+        let first = self.initial_focus(live, neutral);
+        if first.is_none() && self.retire_auto_focus(focus.current, live) {
+            focus.take_press();
+            focus.redirect_direction(neutral);
+            ui.ctx().request_repaint();
+        }
+        // A fresh paint may be followed by another pass before Focus::end.
+        // Keep the neutral entry available, not the next unrelated worker.
+        let preferred = first.or_else(|| focus.current.is_none().then_some(self.auto_selected.unwrap_or(neutral)));
+        let anchor = preferred == Some(neutral) || focus.current == Some(neutral);
+        if anchor {
+            // No pointer target or command. Ordinary rows remain reachable
+            // through explicit input, with the existing execution checks.
+            let rect = Rect::from_min_size(top.left_top(), vec2(1.0, 1.0));
+            focus.item(ui, neutral, rect, Rect::NOTHING, Place::Page);
+            if focus.current == Some(neutral) { focus.hide_ring(); }
+        }
+        (preferred, anchor.then_some(neutral))
+    }
+}
+
+fn open_detail_downloads(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &mut Frame,
+    id: AppId,
+    copy: Option<&model::InstalledGame>,
+) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let target = if f.app.demo {
+        None
+    } else {
+        let native = with_downloads(f.app, f.actions, |dl, cx| dl.native_queue_frame(cx.state)).flatten();
+        native.as_ref().zip(copy).and_then(|(frame, copy)| {
+            DetailDownloadTarget::capture(&f.app.state, frame, id, copy)
+        })
+    };
+    let visit = bp.page_focus_epoch;
+    bp.open(Page::Tab(Tab::Downloads), f.now);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if bp.page_focus_epoch != visit && bp.page() == Page::Tab(Tab::Downloads) {
+        let entry = DetailDownloadsEntry {
+            visit: bp.page_focus_epoch,
+            target,
+            initial: true,
+            auto_selected: None,
+        };
+        ui.data_mut(|d| d.insert_temp(detail_download_entry_key(bp, ui), entry));
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = (ui, id, copy, visit);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn detail_download_entry_key(bp: &BigPicture, ui: &Ui) -> Id {
+    Id::new(("bp-detail-download-entry", ui.ctx().viewport_id(), bp.in_game()))
 }
 
 pub(crate) fn apply_game_detail_action(
@@ -8750,11 +9041,12 @@ fn dispatch_game_detail_action(
                 }
                 return;
             }
+            if detail_copy_unavailable(bp, id, installed.as_ref()) { return; }
             let main_act = with_library(f.app, f.actions, |lib, cx| {
                 lib.action_for_copy(cx, id, installed.as_ref())
             })
             .unwrap_or(MainAction::StorePage);
-            let main_act = reconcile_detail_download_action(main_act, &f.app.state, id);
+            let main_act = reconcile_detail_download_action(main_act, &f.app.state, id, installed.as_ref());
             let target = game_button(bp.in_game(), f.app.state.playing, id, main_act);
             if target==GameButton::Normal && matches!(main_act,MainAction::Play|MainAction::Install|MainAction::Update)
                 && !detail_catalog_license(&f.app.state,id){
@@ -8771,7 +9063,7 @@ fn dispatch_game_detail_action(
                 && main_act == MainAction::Preparing
                 && target == GameButton::Normal;
             if shared_job {
-                bp.open(Page::Tab(Tab::Downloads), f.now);
+                open_detail_downloads(bp, ui, f, id, installed.as_ref());
             } else if preparing {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if !f.app.demo && preparation == crate::launch_popup::Preparation::Local
@@ -8788,7 +9080,7 @@ fn dispatch_game_detail_action(
                 main_act,
                 MainAction::DownloadIssue { .. } | MainAction::Busy { .. } | MainAction::Queued
             ) {
-                bp.open(Page::Tab(Tab::Downloads), f.now);
+                open_detail_downloads(bp, ui, f, id, installed.as_ref());
             } else if main_act == MainAction::StorePage {
                 bp.open(Page::StoreApp(id), f.now);
             } else if main_act == MainAction::Install {
@@ -9034,7 +9326,7 @@ pub(crate) fn gap6_can_play(bp: &mut BigPicture, f: &mut Frame, id: AppId) -> bo
     }
     let Some(copy) = bp.installation(f.app, id).cloned() else { return false; };
     with_library(f.app, f.actions, |lib,cx| lib.action_for_copy(cx,id,Some(&copy)))
-        .is_some_and(|action| reconcile_detail_download_action(action, &f.app.state, id) == MainAction::Play)
+        .is_some_and(|action| reconcile_detail_download_action(action, &f.app.state, id, Some(&copy)) == MainAction::Play)
 }
 
 pub(crate) fn apply_gear_menu_action(
@@ -9497,8 +9789,14 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         return y - top + 40.0 * s;
     }
 
-    let action = with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, installed.as_ref())).unwrap_or(MainAction::StorePage);
-    let action = reconcile_detail_download_action(action, &f.app.state, id);
+    let copy_unavailable = detail_copy_unavailable(bp, id, installed.as_ref());
+    let action = if copy_unavailable {
+        MainAction::StorePage
+    } else {
+        let action = with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, installed.as_ref()))
+            .unwrap_or(MainAction::StorePage);
+        reconcile_detail_download_action(action, &f.app.state, id, installed.as_ref())
+    };
     if f.y {
         bp.open(Page::GameManage(id), f.now);
     }
@@ -9512,7 +9810,9 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     let cancel_scope = detail_cancel_scope(&f.app.state, installed.as_ref(),
         preparing && preparation == crate::launch_popup::Preparation::Local && !f.app.demo);
     let cancel_launch = cancel_scope.is_some();
-    let (label, icon, kind, progress) = if cancel_launch {
+    let (label, icon, kind, progress) = if copy_unavailable {
+        (t!("Unavailable").to_owned(), icons::INFO, Kind::Muted, None)
+    } else if cancel_launch {
         (t!("Cancel launch").to_owned(), icons::X, Kind::Secondary, None)
     } else if shared_job {
         (t!("Downloads").to_owned(), icons::DOWNLOAD, Kind::Secondary, None)
@@ -9526,9 +9826,9 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     } else { main_id };
     bp.preferred = Some(main_id);
     let (b, main) = button(bp, ui, f, main_id, pos2(left, y), 260.0 * s, Some(icon), &label, kind, progress);
-    if main.activated && (!preparing || cancel_launch) {
+    if main.activated && !copy_unavailable && (!preparing || cancel_launch) {
         if shared_job {
-            bp.open(Page::Tab(Tab::Downloads), f.now);
+            open_detail_downloads(bp, ui, f, id, installed.as_ref());
             return y - top + 100.0 * s;
         }
         if cancel_launch {
@@ -9543,7 +9843,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         } else if target == GameButton::CurrentGameMenu {
             bp.open_menu(f.now);
         } else if matches!(action, MainAction::DownloadIssue { .. }) {
-            bp.open(Page::Tab(Tab::Downloads), f.now);
+            open_detail_downloads(bp, ui, f, id, installed.as_ref());
             return y - top + 100.0 * s;
         } else if action == MainAction::StorePage {
             bp.open(Page::StoreApp(id), f.now);
@@ -9646,7 +9946,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     }
     y += 72.0 * s + 44.0 * s;
 
-    if let Some(issue_sub) = detail_download_issue_subtitle(action, &f.app.state, id) {
+    if let Some(issue_sub) = detail_download_issue_subtitle(action) {
         let accent = if matches!(action, MainAction::DownloadIssue { failed: true, .. }) {
             f.t.away
         } else {
@@ -13748,6 +14048,54 @@ fn video_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, i: usi
 
 /// Before an install: the size, where it goes (with free space) and a
 /// desktop shortcut, like Steam's install dialog.
+pub(super) fn steam_install_modal_metrics(view_height: f32, s: f32) -> (f32, f32, f32, f32) {
+    let ms = s.min((view_height.max(1.0) / 560.0).max(0.75)).max(0.75);
+    let row_h = (46.0 * ms).max(paint::MIN_HIT_TARGET_PX);
+    let row_gap = (6.0 * ms).max(4.0);
+    let summary_h = (52.0 * ms).max(paint::MIN_HIT_TARGET_PX);
+    (ms, row_h, row_gap, summary_h)
+}
+
+fn steam_install_uses_outer_scroll(
+    height: f32, width: f32, pad: f32, vs: f32, scale: f32, warning: bool,
+    platform: bool, fallback_rows: Option<usize>,
+) -> bool {
+    let action = (46.0 * vs).max(paint::MIN_HIT_TARGET_PX);
+    let art = ((210.0 * vs).min(width * 0.34) * (215.0 / 460.0)).max(64.0 * vs);
+    let before_locations = pad + art + 52.0 * vs
+        + if warning { 58.0 * vs } else { 0.0 }
+        + if platform { action + 8.0 * vs } else { 0.0 };
+    let after_locations = 2.0 * action + 34.0 * vs;
+    let locations = if let Some(rows) = fallback_rows {
+        rows as f32 * (action + 4.0 * vs)
+    } else {
+        let (_, row, gap, summary) = steam_install_modal_metrics(height, scale);
+        row + 2.0 * gap + summary
+    };
+    height < before_locations + locations + after_locations
+        || width < 2.0 * paint::MIN_HIT_TARGET_PX + 12.0 * vs
+}
+
+#[test]
+fn w40_short_install_uses_a_single_scroll_owner_without_dropping_actions() {
+    for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+        for warning in [false, true] {
+            for platform in [false, true] {
+                for fallback in [None, Some(7)] {
+                    assert!(steam_install_uses_outer_scroll(160.0, 520.0, 24.0, scale, scale, warning, platform, fallback));
+                }
+            }
+        }
+        assert!(!steam_install_uses_outer_scroll(540.0 * scale, 680.0 * scale, 24.0 * scale, scale, scale, false, false, None));
+        assert!(steam_install_uses_outer_scroll(1000.0, 85.0, 8.0, scale, scale, false, false, None));
+        let (_, row, _, _) = steam_install_modal_metrics(160.0, scale);
+        let short_view = Rect::from_min_size(pos2(10.0, 30.0), vec2(520.0, 160.0));
+        let last = Rect::from_min_size(pos2(10.0, 460.0), vec2(520.0, row));
+        assert!(!super::recording_full_rect(last, short_view));
+        assert!(super::recording_full_rect(last.translate(vec2(0.0, short_view.bottom() - last.bottom())), short_view));
+    }
+}
+
 fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     let s = f.s;
     if is_soundtrack_app(&f.app.state, &f.app.local, id) {
@@ -13830,23 +14178,10 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
         ui.painter().rect_filled(screen, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 115));
         let chrome = sp_modal_dialog_shell(ui, screen, card_rect, 1.0, vs);
         let card = chrome.content_rect;
-        let clip = card.intersect(ui.clip_rect());
+        let card_clip = card.intersect(ui.clip_rect());
         let pad = (24.0 * vs).min(card.width() * 0.10);
         let left = card.left() + pad;
         let width = (card.width() - 2.0 * pad).max(1.0);
-        let mut y = card.top() + pad;
-        let p = ui.painter().with_clip_rect(clip);
-
-        // Modal title + game header art + size/free-space facts.
-        let art_w = (210.0 * vs).min(width * 0.34);
-        let art_h = (art_w * (215.0 / 460.0)).max(64.0 * vs);
-        let header = Rect::from_min_size(pos2(left, y), vec2(art_w, art_h));
-        if !w::paint_cover(ui, header, &art::header(id), egui::CornerRadius::ZERO) {
-            paint::skeleton(ui, &f.t, header, egui::CornerRadius::ZERO);
-        }
-        let tx = header.right() + 18.0 * vs;
-        let tw = (left + width - tx).max(1.0);
-        paint::wrapped(&p, pos2(tx, y), &t!("Install {game}", game = name), w::font_bold(SpTypography::PAGE_TITLE * vs), SpPalette::HIGH_EMPHASIS, tw, 2);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (enough, issue, facts) = {
             let check = plan.picker.checked(&chosen);
@@ -13864,167 +14199,235 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
             (t!("SIZE ON DISK"), if plan.size > 0 { ui::bytes(plan.size) } else { t!("Unknown").to_string() }),
             (t!("FREE SPACE THERE"), if free > 0 { ui::bytes(free) } else { "—".to_string() }),
         ];
-        let mut fx = tx;
-        let fact_y = (y + 52.0 * vs).min(header.bottom() - 36.0 * vs);
-        for (label, value) in facts {
-            p.text(pos2(fx, fact_y), Align2::LEFT_TOP, label, w::font_bold(11.5 * vs), SpPalette::GREYNEUTRAL_11);
-            let r = p.text(pos2(fx, fact_y + 16.0 * vs), Align2::LEFT_TOP, value, w::font_semibold(17.0 * vs), SpPalette::HIGH_EMPHASIS);
-            fx = r.right().max(fx + 130.0 * vs) + 28.0 * vs;
-        }
-        y = header.bottom() + 14.0 * vs;
-        p.line_segment(
-            [pos2(left, y), pos2(left + width, y)],
-            egui::Stroke::new((1.0 * vs).max(1.0), SpPalette::FIELD_SEPARATOR),
-        );
-        y += 12.0 * vs;
-
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if let Some(reason) = issue {
-            let warn_r = Rect::from_min_size(pos2(left, y), vec2(width, 48.0 * vs));
-            sp_warning_callout(&p, warn_r, reason, !chosen.as_os_str().is_empty(), vs);
-            y = warn_r.bottom() + 10.0 * vs;
-        }
+        let (warned, fallback_rows) = (issue.is_some(), None);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        if !enough {
-            let warn_r = Rect::from_min_size(pos2(left, y), vec2(width, 48.0 * vs));
-            sp_warning_callout(&p, warn_r, t!("There isn't enough free space on this drive."), true, vs);
-            y = warn_r.bottom() + 10.0 * vs;
-        }
+        let (warned, fallback_rows) = (!enough, Some(plan.libraries.len()));
+        let compact = steam_install_uses_outer_scroll(
+            card_clip.height(), width, pad, vs, s, warned, plan.choose_platform, fallback_rows,
+        );
+        let salt = ("bp-install-short", f.app.state.steam_id, f.app.state.launch_epoch, bp.page_focus_epoch, id);
+        let activate = |ui: &Ui, r: Rect, clip: Rect| {
+            ui.is_enabled() && (!compact || super::recording_full_rect(r, clip))
+        };
+        let dismiss_outside = chrome.dismissed_outside;
+        let mut draw = |ui: &mut Ui, top: f32| {
+            let clip = ui.clip_rect().intersect(card_clip);
+            let left = if compact { left.max(clip.left()) } else { left };
+            let width = if compact { width.min((clip.right() - left - pad).max(1.0)) } else { width };
+            let mut y = top + pad;
+            let p = ui.painter().with_clip_rect(clip);
+            // Modal title + game header art + size/free-space facts.
+            let art_w = (210.0 * vs).min(width * 0.34);
+            let art_h = (art_w * (215.0 / 460.0)).max(64.0 * vs);
+            let header = Rect::from_min_size(pos2(left, y), vec2(art_w, art_h));
+            if !w::paint_cover(ui, header, &art::header(id), egui::CornerRadius::ZERO) {
+                paint::skeleton(ui, &f.t, header, egui::CornerRadius::ZERO);
+            }
+            let tx = header.right() + 18.0 * vs;
+            let tw = (left + width - tx).max(1.0);
+            paint::wrapped(&p, pos2(tx, y), &t!("Install {game}", game = name), w::font_bold(SpTypography::PAGE_TITLE * vs), SpPalette::HIGH_EMPHASIS, tw, 2);
+            let mut fx = tx;
+            let fact_y = (y + 52.0 * vs).min(header.bottom() - 36.0 * vs);
+            for (label, value) in facts {
+                p.text(pos2(fx, fact_y), Align2::LEFT_TOP, label, w::font_bold(11.5 * vs), SpPalette::GREYNEUTRAL_11);
+                let r = p.text(pos2(fx, fact_y + 16.0 * vs), Align2::LEFT_TOP, value, w::font_semibold(17.0 * vs), SpPalette::HIGH_EMPHASIS);
+                fx = r.right().max(fx + 130.0 * vs) + 28.0 * vs;
+            }
+            y = header.bottom() + 14.0 * vs;
+            p.line_segment(
+                [pos2(left, y), pos2(left + width, y)],
+                egui::Stroke::new((1.0 * vs).max(1.0), SpPalette::FIELD_SEPARATOR),
+            );
+            y += 12.0 * vs;
 
-        let row_h = (46.0 * vs).max(paint::MIN_HIT_TARGET_PX);
-        if plan.choose_platform {
-            let version = if platform == "linux" { t!("Linux (native)") } else { t!("Windows (runs with Proton)") };
-            let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-            if sp_row_action(ui, &mut bp.focus, Id::unique("bp-install-platform"), r, clip, t!("Platform"), None, Some(version), false, vs).activated {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some(reason) = issue {
+                let warn_r = Rect::from_min_size(pos2(left, y), vec2(width, 48.0 * vs));
+                sp_warning_callout(&p, warn_r, reason, !chosen.as_os_str().is_empty(), vs);
+                y = warn_r.bottom() + 10.0 * vs;
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            if !enough {
+                let warn_r = Rect::from_min_size(pos2(left, y), vec2(width, 48.0 * vs));
+                sp_warning_callout(&p, warn_r, t!("There isn't enough free space on this drive."), true, vs);
+                y = warn_r.bottom() + 10.0 * vs;
+            }
+
+            let row_h = (46.0 * vs).min(if compact { clip.height() } else { f32::INFINITY })
+                .max(paint::MIN_HIT_TARGET_PX);
+            if plan.choose_platform {
+                let version = if platform == "linux" { t!("Linux (native)") } else { t!("Windows (runs with Proton)") };
+                let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                if sp_row_action(ui, &mut bp.focus, Id::unique("bp-install-platform"), r, clip, t!("Platform"), None, Some(version), false, vs).activated
+                    && activate(ui, r, clip) {
+                    if let Some(choice) = bp.install.as_mut() {
+                        choice.3 = if platform == "linux" { "windows" } else { "linux" };
+                    }
+                }
+                y = r.bottom() + 8.0 * vs;
+            }
+
+            sp_section_header(&p, Rect::from_min_size(pos2(left, y), vec2(width, 22.0 * vs)), t!("Install location"), vs);
+            y += 26.0 * vs;
+
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let (enough, go_id) = {
+                use super::manage::install::{locations, Location};
+                let saved_view = f.view;
+                let saved_pad = f.pad;
+                f.view = Rect::from_min_max(pos2(left, card_clip.top()), pos2(left + width, card_clip.bottom()));
+                f.pad = 0.0;
+                let result = locations(bp, ui, f, id, &mut y, &mut plan.picker, &chosen, compact);
+                f.view = saved_view;
+                f.pad = saved_pad;
+                if matches!(result, Location::Settings) {
+                    return;
+                }
+                bp.install_plan_cache = Some((id, platform, plan.clone()));
+                match result {
+                    Location::Stable(go) if enough => (true, go),
+                    _ => (false, Id::unique(("bp-install-muted", id))),
+                }
+            };
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            for (lib, free) in &plan.libraries {
+                let on = *lib == chosen;
+                let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                let val = if on {
+                    format!("{}  ·  {}", t!("{free} free", free = ui::bytes(*free)), icons::CHECK)
+                } else {
+                    t!("{free} free", free = ui::bytes(*free))
+                };
+                if sp_row_action(ui, &mut bp.focus, private_ui_id((salt, "location", lib)), r, clip, &lib.display().to_string(), None, Some(&val), false, vs).activated
+                    && activate(ui, r, clip) {
+                    if let Some(choice) = bp.install.as_mut() {
+                        choice.1 = lib.clone();
+                    }
+                }
+                y = r.bottom() + 4.0 * vs;
+            }
+
+            y += 8.0 * vs;
+            let sc_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+            if sp_row_toggle(ui, &mut bp.focus, Id::unique("bp-install-shortcut"), sc_rect, clip, t!("Desktop shortcut"), None, shortcut, vs).activated
+                && activate(ui, sc_rect, clip) {
                 if let Some(choice) = bp.install.as_mut() {
-                    choice.3 = if platform == "linux" { "windows" } else { "linux" };
+                    choice.2 = !choice.2;
                 }
             }
-            y = r.bottom() + 8.0 * vs;
-        }
+            y = sc_rect.bottom() + 18.0 * vs;
 
-        sp_section_header(&p, Rect::from_min_size(pos2(left, y), vec2(width, 22.0 * vs)), t!("Install location"), vs);
-        y += 26.0 * vs;
-
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let (enough, go_id) = {
-            use super::manage::install::{locations, Location};
-            let saved_view = f.view;
-            let saved_pad = f.pad;
-            f.view = Rect::from_min_max(pos2(left, card.top()), pos2(left + width, card.bottom()));
-            f.pad = 0.0;
-            let result = locations(bp, ui, f, id, &mut y, &mut plan.picker, &chosen);
-            f.view = saved_view;
-            f.pad = saved_pad;
-            if matches!(result, Location::Settings) {
-                return f.view.height();
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let go_id = private_ui_id((salt, "go", &chosen, shortcut, platform));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if enough {
+                bp.preferred = Some(go_id);
             }
-            bp.install_plan_cache = Some((id, platform, plan.clone()));
-            match result {
-                Location::Stable(go) if enough => (true, go),
-                _ => (false, Id::unique(("bp-install-muted", id))),
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            { bp.preferred = Some(go_id); }
+
+            let btn_h = row_h;
+            let btn_gap = 12.0 * vs;
+            let stack = compact && width < 2.0 * paint::MIN_HIT_TARGET_PX + btn_gap;
+            let btn_w = if stack { width } else { ((width - btn_gap) * 0.5).max(1.0) };
+            let btn_y = if compact { y } else {
+                y.max(card.bottom() - pad - btn_h).min(card.bottom() - btn_h - 8.0 * vs)
+            };
+            let go_rect = Rect::from_min_size(pos2(left, btn_y), vec2(btn_w, btn_h));
+            let cancel_at = if stack { pos2(left, go_rect.bottom() + btn_gap) }
+                else { pos2(go_rect.right() + btn_gap, btn_y) };
+            let cancel_rect = Rect::from_min_size(cancel_at, vec2(btn_w, btn_h));
+            let go = sp_button(
+                ui,
+                &mut bp.focus,
+                go_id,
+                go_rect,
+                clip,
+                Some(icons::DOWNLOAD),
+                t!("Install"),
+                if enough { SpButtonKind::InstallBlue } else { SpButtonKind::Neutral },
+                None,
+                vs,
+            );
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if go.activated && activate(ui, go_rect, clip) && enough && !f.x && !f.y && !bp.focus.moved
+                && bp.install.as_ref().is_some_and(|(app, path, link, os)| {
+                    *app == id && *path == chosen && *link == shortcut && *os == platform
+                })
+            {
+                if with_library(f.app, f.actions, |lib, cx| lib.install_selected(cx, id, chosen.clone(), shortcut, platform, &plan.picker)) == Some(true) {
+                    bp.install = None;
+                    bp.install_plan_cache = None;
+                    bp.back(f.now);
+                } else if let Some(choice) = bp.install.as_mut() {
+                    bp.focus.current = Some(Id::unique(("bp-install-refresh", id)));
+                    bp.focus.by_pointer = false;
+                    bp.focus.moved = true;
+                    ui.ctx().request_repaint();
+                    plan.picker.refresh(ui, f.app.state.steam_id, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
+                    bp.install_plan_cache = Some((id, platform, plan.clone()));
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            if go.activated && activate(ui, go_rect, clip) && enough && !f.x && !bp.focus.moved
+                && bp.install.as_ref().is_some_and(|(app, path, link, os)| {
+                    *app == id && *path == chosen && *link == shortcut && *os == platform
+                })
+            {
+                let fresh_free = local::manage::available_space(&chosen).unwrap_or(free);
+                if plan.size == 0 || fresh_free == 0 || fresh_free >= plan.size {
+                    with_library(f.app, f.actions, |lib, cx| lib.install_to(cx, id, chosen.clone(), shortcut, platform));
+                    bp.install = None;
+                    bp.install_plan_cache = None;
+                    bp.back(f.now);
+                } else {
+                    bp.install_plan_cache = None;
+                    f.actions.push(Action::Toast(t!("There isn't enough free space on this drive.").into()));
+                }
+            }
+            let cancel = sp_button(
+                ui,
+                &mut bp.focus,
+                Id::unique(("bp-install-cancel", id)),
+                cancel_rect,
+                clip,
+                Some(icons::X),
+                t!("Cancel"),
+                SpButtonKind::Neutral,
+                None,
+                vs,
+            );
+            if (cancel.activated && activate(ui, cancel_rect, clip)) || dismiss_outside {
+                bp.install = None;
+                bp.back(f.now);
+            }
+            if compact {
+                ui.set_min_height((cancel_rect.bottom() + pad - top).max(0.0));
+                if !bp.focus.by_pointer
+                    && (bp.focus.moved || bp.focus.last_dir.is_some() || bp.recording_fresh_a)
+                    && let Some((r, Place::Page)) = bp.focus.focused()
+                    && !super::recording_full_rect(r, clip)
+                {
+                    ui.scroll_to_rect(r, None);
+                }
             }
         };
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        for (k, (lib, free)) in plan.libraries.iter().enumerate() {
-            let on = *lib == chosen;
-            let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-            let val = if on {
-                format!("{}  ·  {}", t!("{free} free", free = ui::bytes(*free)), icons::CHECK)
-            } else {
-                t!("{free} free", free = ui::bytes(*free))
-            };
-            if sp_row_action(ui, &mut bp.focus, Id::unique(("bp-install-lib", k)), r, clip, &lib.display().to_string(), None, Some(&val), false, vs).activated {
-                if let Some(choice) = bp.install.as_mut() {
-                    choice.1 = lib.clone();
-                }
-            }
-            y = r.bottom() + 4.0 * vs;
-        }
-
-        y += 8.0 * vs;
-        let sc_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-        if sp_row_toggle(ui, &mut bp.focus, Id::unique("bp-install-shortcut"), sc_rect, clip, t!("Desktop shortcut"), None, shortcut, vs).activated {
-            if let Some(choice) = bp.install.as_mut() {
-                choice.2 = !choice.2;
-            }
-        }
-        y = sc_rect.bottom() + 18.0 * vs;
-
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let go_id = Id::unique(("bp-install-go", id));
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if enough {
-            bp.preferred = Some(go_id);
-        }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        { bp.preferred = Some(go_id); }
-
-        let btn_h = (46.0 * vs).max(paint::MIN_HIT_TARGET_PX);
-        let btn_gap = 12.0 * vs;
-        let btn_w = ((width - btn_gap) * 0.5).max(1.0);
-        let btn_y = y.max(card.bottom() - pad - btn_h).min(card.bottom() - btn_h - 8.0 * vs);
-        let go_rect = Rect::from_min_size(pos2(left, btn_y), vec2(btn_w, btn_h));
-        let cancel_rect = Rect::from_min_size(pos2(go_rect.right() + btn_gap, btn_y), vec2(btn_w, btn_h));
-        let go = sp_button(
-            ui,
-            &mut bp.focus,
-            go_id,
-            go_rect,
-            clip,
-            Some(icons::DOWNLOAD),
-            t!("Install"),
-            if enough { SpButtonKind::InstallBlue } else { SpButtonKind::Neutral },
-            None,
-            vs,
-        );
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if go.activated && enough && !f.x && !f.y && !bp.focus.moved
-            && bp.install.as_ref().is_some_and(|(app, path, link, os)| {
-                *app == id && *path == chosen && *link == shortcut && *os == platform
-            })
-        {
-            if with_library(f.app, f.actions, |lib, cx| lib.install_selected(cx, id, chosen, shortcut, platform, &plan.picker)) == Some(true) {
-                bp.install = None;
-                bp.install_plan_cache = None;
-                bp.back(f.now);
-            } else if let Some(choice) = bp.install.as_mut() {
-                bp.focus.current = Some(Id::unique(("bp-install-refresh", id)));
-                bp.focus.by_pointer = false;
-                bp.focus.moved = true;
-                ui.ctx().request_repaint();
-                plan.picker.refresh(ui, f.app.state.steam_id, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
-                bp.install_plan_cache = Some((id, platform, plan));
-            }
-        }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        if go.activated && enough {
-            let fresh_free = local::manage::available_space(&chosen).unwrap_or(free);
-            if plan.size == 0 || fresh_free == 0 || fresh_free >= plan.size {
-                with_library(f.app, f.actions, |lib, cx| lib.install_to(cx, id, chosen.clone(), shortcut, platform));
-                bp.install = None;
-                bp.install_plan_cache = None;
-                bp.back(f.now);
-            } else {
-                bp.install_plan_cache = None;
-                f.actions.push(Action::Toast(t!("There isn't enough free space on this drive.").into()));
-            }
-        }
-        let cancel = sp_button(
-            ui,
-            &mut bp.focus,
-            Id::unique(("bp-install-cancel", id)),
-            cancel_rect,
-            clip,
-            Some(icons::X),
-            t!("Cancel"),
-            SpButtonKind::Neutral,
-            None,
-            vs,
-        );
-        if cancel.activated || chrome.dismissed_outside {
-            bp.install = None;
-            bp.back(f.now);
+        if compact && card_clip.is_positive() {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(card_clip), |ui| {
+                ui.set_clip_rect(card_clip);
+                egui::ScrollArea::vertical()
+                    .id_salt(salt)
+                    .max_height(card_clip.height())
+                    .min_scrolled_height(0.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let scroll_top = ui.min_rect().top();
+                        draw(ui, scroll_top);
+                    });
+            });
+        } else {
+            draw(ui, card.top());
         }
         return f.view.height();
     }
@@ -14088,7 +14491,7 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (enough, go_id) = {
         use super::manage::install::{locations, Location};
-        let result = locations(bp, ui, f, id, &mut y, &mut plan.picker, &chosen);
+        let result = locations(bp, ui, f, id, &mut y, &mut plan.picker, &chosen, false);
         if matches!(result, Location::Settings) {
             return y - top;
         }
@@ -16638,12 +17041,23 @@ fn steam_downloads(
     });
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let native_status = native_current.and_then(|job| project_native_transfer(job.app, job.metrics));
+    // Keep the admitted raw phase/paused bit from this frame: projected
+    // Waiting/Offline/Paused labels do not identify the underlying depot phase.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let native_manual_frame = native_current.and_then(|job| {
+        use client::ManualDownloadDirection::{Pause, Resume};
+        let sample = f.app.state.downloads.get(&job.app)?;
+        let direction = if sample.paused { Resume } else { Pause };
+        (sample.app_id == job.app && client::ManualDownloadIntent::permits(sample, direction))
+            .then_some((sample.phase, sample.paused))
+    });
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let active = native_status.as_slice();
     let can_control = |d: &model::DownloadStatus| {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { native_current.is_some_and(|job| job.app == d.app_id
-            && if d.paused { job.resumable } else { job.pausable }) }
+        { native_manual_frame.is_some_and(|(_, paused)| paused == d.paused)
+            && native_current.is_some_and(|job| job.app == d.app_id
+                && if d.paused { job.resumable } else { job.pausable }) }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         { !matches!(d.phase, model::DownloadPhase::Queued | model::DownloadPhase::Finishing) }
     };
@@ -16735,6 +17149,29 @@ fn steam_downloads(
     let hero_top = paint_re5_download_top_base(&p, top_rect, top_item, s, i18n::language());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let (Some(probe), Some(start)) = (&mut extra, idle_start) { probe.base(start, &p, top_rect, false); }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (detail_entry_default, detail_entry_neutral) = if browse {
+        let key = detail_download_entry_key(bp, ui);
+        let entry = ui.data(|d| d.get_temp::<DetailDownloadsEntry>(key))
+            .filter(|entry| entry.visit == bp.page_focus_epoch);
+        if let Some(mut entry) = entry {
+            let neutral = key.with(("no-exact-job", entry.visit));
+            let painted_app = match hero_top {
+                Some(Re5DownloadHero::Transfer(d)) => Some(d.app_id),
+                _ => None,
+            };
+            let live = entry.target.as_ref().zip(native.as_ref()).and_then(|(target, frame)| {
+                target.hero(&f.app.state, &f.app.local.games, frame, painted_app)
+            });
+            let outcome = entry.bind_focus(&mut bp.focus, ui, neutral, top_rect, live);
+            ui.data_mut(|d| d.insert_temp(key, entry));
+            outcome
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
     if let Some(Re5DownloadHero::Transfer(d)) = hero_top {
         let id = d.app_id;
         let online = f.app.state.online();
@@ -16785,7 +17222,9 @@ fn steam_downloads(
             paused: d.paused,
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let hero_key = Id::unique(("bp-re5-dl-hero", owner, id, native_current.map(|j|(j.login_epoch,j.job))));
+        let hero_key = native_current
+            .map(|j| detail_download_hero_key(owner, id, j.login_epoch, j.job))
+            .unwrap_or_else(|| Id::unique(("bp-re5-dl-hero", owner, id, None::<(u64, u64)>)));
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let hero_key = Id::unique(("bp-re5-dl-hero", owner, id));
         let mut row = Re5DownloadRow::new(hero_key, Some(id), title.clone(), String::new());
@@ -17136,6 +17575,8 @@ fn steam_downloads(
     let has_remove_all = !groups[3].is_empty();
     if browse && menu.is_none() {
         let mut order: Vec<Id> = Vec::new();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        order.extend(detail_entry_neutral);
         if let Some(hk) = hero_key_opt { order.push(hk); }
         order.extend(integrity_ids.iter().copied());
         for (idx, rows) in groups.iter().enumerate() {
@@ -17278,6 +17719,10 @@ fn steam_downloads(
         }
         menu = None;
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(preferred) = detail_entry_default {
+        bp.preferred = Some(preferred);
+    }
     // At this point the page's own options menu has settled. Report from
     // the still-intact full groups, regardless of which rows were clipped.
     // Missing observation means unknown, not an empty model.
@@ -17360,7 +17805,22 @@ fn steam_downloads(
         match action {
             Re5DownloadAction::Details(id) => open_game(bp, f, id),
             Re5DownloadAction::Manage(id) => bp.open(Page::GameManage(id), f.now),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Re5DownloadAction::Pause(id) | Re5DownloadAction::Resume(id) => {
+                use client::ManualDownloadDirection::{Pause, Resume};
+                let direction = if matches!(action, Re5DownloadAction::Resume(_)) { Resume } else { Pause };
+                let intent = native_current.filter(|j| j.app == id).and_then(|j| {
+                    let d = f.app.state.downloads.get(&id)?;
+                    if Some((d.phase, d.paused)) != native_manual_frame { return None; }
+                    client::ManualDownloadIntent::capture(j.owner, j.login_epoch, (j.app, j.job), d, direction)
+                });
+                if !intent.is_some_and(|i| f.app.client.try_manual_download(i)) {
+                    f.actions.push(Action::Toast(t!("Unavailable").into()));
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             Re5DownloadAction::Pause(id) => f.app.client.send(Command::PauseDownload { app_id: id }),
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             Re5DownloadAction::Resume(id) => f.app.client.send(Command::ResumeDownload { app_id: id }),
             Re5DownloadAction::Move(from, to) if from < queue.len() && to < queue.len() && from != to => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -20021,9 +20481,104 @@ pub(super) fn friend_chat_id() -> Id {
     Id::unique(("bp-friend-act", "chat"))
 }
 
-/// Only static control IDs may leave private Friend/Chat pages. The invite
-/// producer has at most two options (lobby and connect, or Play fallback).
-/// Never consult dynamically generated button labels or the chat draft.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FriendInviteScope {
+    owner: model::SteamId,
+    login: u64,
+    launch: u64,
+    visit: u64,
+    recipient: model::SteamId,
+}
+
+impl FriendInviteScope {
+    // The source is private; never export identities, lobby IDs or connect
+    // strings to accessibility/debug readback through the widget ID.
+    fn action(self, input: &crate::shell::Invite) -> (u8, Id) {
+        use crate::shell::Invite;
+        let source = ("bp-friend-invite", self);
+        match input {
+            Invite::Lobby(app, lobby) => (0, private_ui_id((source, "lobby", app, lobby))),
+            Invite::Game(app, connect) => (1, private_ui_id((source, "game", app, connect))),
+            Invite::Play(app) => (2, private_ui_id((source, "play", app))),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct FriendInvitePresentation {
+    scope: FriendInviteScope,
+    action: crate::shell::Invite,
+    rect: Rect,
+    clip: Rect,
+}
+
+#[derive(Clone)]
+struct FriendInviteWitness {
+    shown: FriendInvitePresentation,
+    frame: u64,
+    focused: bool,
+    down: Option<super::RecordingContactDown>,
+}
+
+impl FriendInviteWitness {
+    fn continues(&self, shown: &FriendInvitePresentation, frame: u64) -> bool {
+        self.frame.checked_add(1) == Some(frame) && self.shown == *shown
+    }
+}
+
+fn friend_invite_accepts(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, shown: FriendInvitePresentation,
+    lane: u8, hit: &Hit, controller_before: bool,
+) -> bool {
+    if ui.ctx().current_pass_index() != 0 {
+        return false;
+    }
+    let state = &f.app.state;
+    let cache = Id::unique(("bp-friend-invite-witness", ui.ctx().viewport_id(), lane));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let prior = ui.ctx().data(|d| d.get_temp::<FriendInviteWitness>(cache));
+    let full = super::recording_full_rect(shown.rect, shown.clip);
+    let visible = full && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && super::handoff::focused(ui.ctx()) && !ui.ctx().will_discard()
+        && !f.app.demo && !f.app.exiting && state.online()
+        && state.phase == client::state::Phase::LoggedIn
+        && bp.page() == Page::Friend(shown.scope.recipient) && !bp.focus.moved
+        && hit.response.as_ref().is_some_and(|r| r.enabled() && r.interact_rect == shown.rect);
+    let prior = prior.filter(|w| visible && w.continues(&shown, frame));
+    let pointer_allowed = prior.is_some() && !controller_before && !bp.recording_fresh_a;
+    let (pointer_busy, down, released) = ui.input(|input| {
+        let busy = input.pointer.primary_down() || input.pointer.primary_pressed()
+            || input.pointer.primary_released()
+            || input.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+        let (down, released) = super::recording_contact_edges(
+            &input.events, shown.rect, prior.as_ref().and_then(|w| w.down), pointer_allowed,
+        );
+        (busy, down, released)
+    });
+    let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let pad = controller_before && bp.recording_fresh_a && !pointer_busy
+        && hit.focused && prior.as_ref().is_some_and(|w| w.focused);
+    let accept = prior.is_some() && hit.activated && ((!clicked && pad) || (clicked && released));
+    ui.ctx().data_mut(|d| {
+        if visible {
+            d.insert_temp(cache, FriendInviteWitness { shown, frame, focused: hit.focused, down });
+        } else {
+            d.remove::<FriendInviteWitness>(cache);
+        }
+    });
+    if !full && hit.focused && hit.activated {
+        bp.focus.moved = true; // First A on a clipped target only reveals it.
+        ui.ctx().request_repaint();
+    }
+    if hit.focused && visible && prior.is_none() {
+        ui.ctx().request_repaint(); // Establish the fresh frame without a second gesture.
+    }
+    accept
+}
+
+/// Only static control IDs may leave private Friend/Chat pages. The two
+/// historical anonymous invite slots remain readable in archived QA fixtures;
+/// the live, recipient/target-bound invite IDs intentionally aren't exported.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) fn qa_social_page_action_label(page: &Page, id: Id) -> Option<String> {
     match page {
@@ -20041,6 +20596,63 @@ pub(super) fn qa_social_page_action_label(page: &Page, id: Id) -> Option<String>
         Page::Chat(target) if id == chat_send_id(*target) => Some("send".into()),
         _ => None,
     }
+}
+
+fn friend_action_button_hit_rect(at: egui::Pos2, width: f32, scale: f32, steam: bool) -> Rect {
+    let slot_h = 72.0 * scale;
+    let height = if steam {
+        (50.0 * scale).max(paint::MIN_HIT_TARGET_PX).min(slot_h)
+    } else {
+        slot_h
+    };
+    Rect::from_min_size(pos2(at.x, at.y + (slot_h - height) * 0.5), vec2(width, height))
+}
+
+#[test]
+fn w40_friend_invite_ids_and_input_do_not_follow_ordinals() {
+    use crate::shell::Invite;
+    let a = FriendInviteScope { owner: 1, login: 2, launch: 3, visit: 4, recipient: 5 };
+    let r = Rect::from_min_size(pos2(20.0, 40.0), vec2(100.0, 50.0));
+    let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 160.0));
+    let lobby = Invite::Lobby(6, 7);
+    let game = Invite::Game(6, "synthetic-target-a".into());
+    let presentation = FriendInvitePresentation { scope: a, action: game.clone(), rect: r, clip };
+    let witness = FriendInviteWitness { shown: presentation.clone(), frame: 20, focused: true, down: None };
+    assert_ne!(a.action(&game), a.action(&lobby));
+    assert_ne!(a.action(&game), a.action(&Invite::Play(6)));
+    for target in [Invite::Game(6, "synthetic-target-b".into()), Invite::Game(9, "synthetic-target-a".into()), lobby] {
+        assert_ne!(a.action(&game), a.action(&target));
+        assert!(!witness.continues(&FriendInvitePresentation { action: target, ..presentation.clone() }, 21));
+    }
+    for scope in [
+        FriendInviteScope { owner: 42, ..a }, FriendInviteScope { recipient: 42, ..a },
+        FriendInviteScope { visit: 42, ..a }, FriendInviteScope { login: 42, ..a },
+        FriendInviteScope { launch: 42, ..a },
+    ] {
+        assert_ne!(a.action(&game), scope.action(&game));
+        assert!(!witness.continues(&FriendInvitePresentation { scope, ..presentation.clone() }, 21));
+    }
+    for at in [pos2(0.2, 56.5), pos2(130.8, 577.29), pos2(1200.7, 938.42)] {
+        for scale in [0.75, 1.0, 1.25, 1.42, 1.5, 2.07] {
+            let slot_h = 72.0_f32 * scale;
+            let h = (50.0 * scale).max(paint::MIN_HIT_TARGET_PX).min(slot_h);
+            let expected = Rect::from_min_size(pos2(at.x, at.y + (slot_h - h) * 0.5), vec2(165.2, h));
+            assert_eq!(friend_action_button_hit_rect(at, 165.2, scale, true), expected);
+            assert_eq!(friend_action_button_hit_rect(at, 165.2, scale, false), Rect::from_min_size(at, vec2(165.2, slot_h)));
+        }
+    }
+    assert!(witness.continues(&presentation, 21));
+    assert!(!witness.continues(&presentation, 20));
+    assert!(!witness.continues(&presentation, 22));
+    let moved = FriendInvitePresentation { rect: r.translate(vec2(0.0, 70.0)), ..presentation.clone() };
+    assert!(!witness.continues(&moved, 21));
+    assert!(!super::recording_full_rect(r.translate(vec2(0.0, 100.0)), clip));
+    let click = |pressed| egui::Event::PointerButton {
+        pos: r.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    let (down, _) = super::recording_contact_edges(&[click(true)], r, None, true);
+    assert!(super::recording_contact_edges(&[click(false)], r, down, true).1);
+    assert!(!super::recording_contact_edges(&[click(false)], moved.rect, down, false).1);
 }
 
 /// A friend: who they are, what they play, and what you can do together.
@@ -20091,8 +20703,7 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
     let right = f.view.right() - f.pad;
     let available = (right - left).max(1.0);
     let mut x = left;
-    let mut next = |bp: &mut BigPicture, ui: &mut Ui, f: &Frame, key: &str, icon: &str, label: &str, kind: Kind| {
-        let id = if key == "chat" { friend_chat_id() } else { Id::unique(("bp-friend-act", key)) };
+    let mut next = |bp: &mut BigPicture, ui: &mut Ui, f: &Frame, id: Id, icon: &str, label: &str, kind: Kind| {
         let width = paint::pill_width(ui, true, label, s).max(240.0 * s);
         if x > left && x + width > right {
             x = left;
@@ -20103,16 +20714,25 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
         if width > available {
             // An invite may contain an arbitrary game title. Elide it in a bounded row.
             let rect = Rect::from_min_size(at, vec2(available, 72.0 * s));
-            compact_row(bp, ui, f, id, rect, icon, label, "").activated
+            let hit_rect = if steam_skin && rect.height() < paint::MIN_HIT_TARGET_PX {
+                Rect::from_min_size(rect.min, vec2(rect.width(), paint::MIN_HIT_TARGET_PX))
+            } else {
+                rect
+            };
+            (hit_rect, compact_row(bp, ui, f, id, rect, icon, label, ""))
         } else {
-            button(bp, ui, f, id, at, width, Some(icon), label, kind, None).1.activated
+            let (_, hit) = button(bp, ui, f, id, at, width, Some(icon), label, kind, None);
+            // Use the actual painter's input geometry rather than subtracting
+            // and re-adding a placed slot; that rounds differently at zoom.
+            (friend_action_button_hit_rect(at, width, s, steam_skin), hit)
         }
     };
+    let static_action = |key: &'static str| Id::unique(("bp-friend-act", key));
     let game = fr.game_app_id.filter(|_| fr.in_game());
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let game_name = game.map(|g| f.app.state.app_name(g).map(String::from).unwrap_or_else(|| t!("the game").to_string()));
     if let (Some(g), Some(args)) = (game, fr.join_args()) {
-        if next(bp, ui, f, "join", icons::PLAY, t!("Join game"), Kind::Play) {
+        if next(bp, ui, f, static_action("join"), icons::PLAY, t!("Join game"), Kind::Play).1.activated {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             crate::shell::join_friend(f.app, &fr, g, args, f.actions);
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -20127,21 +20747,38 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
             }
         }
     }
-    if next(bp, ui, f, "chat", icons::CHAT, t!("Send a message"), if game.is_some() { Kind::Secondary } else { Kind::Primary }) {
+    if next(bp, ui, f, friend_chat_id(), icons::CHAT, t!("Send a message"), if game.is_some() { Kind::Secondary } else { Kind::Primary }).1.activated {
         open_chat_reviewed(bp,f,ChatTarget::Friend(id));
         return y + 112.0 * s - top;
     }
-    for (i, (invite, label)) in crate::shell::invite_options(&f.app.state).into_iter().enumerate() {
-        if next(bp, ui, f, &format!("invite{i}"), icons::USER_PLUS, &label, Kind::Secondary) {
+    let scope = FriendInviteScope {
+        owner: f.app.state.steam_id,
+        login: f.app.qam_identity_epochs().0,
+        launch: f.app.state.launch_epoch,
+        visit: bp.page_focus_epoch,
+        recipient: id,
+    };
+    let mut sent = false;
+    for (invite, label) in crate::shell::invite_options(&f.app.state) {
+        let (lane, action) = scope.action(&invite);
+        let controller_before = bp.focus.controller_press_on(action);
+        let (rect, hit) = next(bp, ui, f, action, icons::USER_PLUS, &label, Kind::Secondary);
+        let clip = ui.clip_rect().intersect(ui.ctx().content_rect()).intersect(f.view);
+        let shown = FriendInvitePresentation { scope, action: invite, rect, clip };
+        let invite = shown.action.clone();
+        if friend_invite_accepts(bp, ui, f, shown, lane, &hit, controller_before) && !sent {
+            // Leave final relationship, live options and transport checks with
+            // the existing sender. A revealed row alone never sends anything.
             crate::shell::send_invite(f.app, &fr, invite, f.actions);
+            sent = true;
         }
     }
     if let Some(g) = game {
-        if next(bp, ui, f, "game", icons::CONTROLLER, t!("Game details"), Kind::Secondary) {
+        if next(bp, ui, f, static_action("game"), icons::CONTROLLER, t!("Game details"), Kind::Secondary).1.activated {
             open_game(bp, f, g);
         }
     }
-    if next(bp, ui, f, "profile", icons::USER_CIRCLE, t!("View profile"), Kind::Secondary) {
+    if next(bp, ui, f, static_action("profile"), icons::USER_CIRCLE, t!("View profile"), Kind::Secondary).1.activated {
         bp.open(Page::Profile(id), f.now);
     }
     let mut bottom = y + 112.0 * s;
@@ -23131,6 +23768,129 @@ mod steam_skin_screens_tests {
     }
 
     #[test]
+    fn w38_detail_queue_focus_rechecks_copy_owner_login_and_worker() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer};
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 13;
+        let id = 426;
+        let fixture = |library: &str| model::InstalledGame {
+            app_id: id,
+            name: "Fixture".into(),
+            install_dir: std::path::Path::new(library).join("steamapps/common/Fixture"),
+            library: library.into(),
+            size_on_disk: 1,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        let a = fixture("/fixture/library-a");
+        let b = fixture("/fixture/library-b");
+        let status = model::DownloadStatus {
+            app_id: id,
+            install_dir: Some(a.install_dir.clone()),
+            phase: model::DownloadPhase::Downloading,
+            ..Default::default()
+        };
+        let current = NativeTransfer {
+            owner: 7,
+            login_epoch: 13,
+            app: id,
+            job: 20,
+            metrics: client::download::transfer_readback(&status, true, None),
+            cancellable: true,
+            pausable: true,
+            resumable: false,
+        };
+        state.downloads.insert(id, status);
+        let mut frame = NativeQueueFrame {
+            worker: Some((id, 20)),
+            current: Some(current),
+            upcoming: Vec::new(),
+            queue_published: true,
+            catalog_ready: true,
+            last_result: None,
+        };
+        let games = [a.clone(), b.clone()];
+        let old = detail_download_hero_key(7, id, 13, 20);
+        let safe = Id::new("w38-detail-download-neutral");
+        let target = DetailDownloadTarget::capture(&state, &frame, id, &a).unwrap();
+        assert_eq!(target.hero(&state, &games, &frame, Some(id)), Some(old));
+        assert_eq!(target.hero(&state, &games, &frame, None), None);
+        assert_eq!(target.hero(&state, &games[1..], &frame, Some(id)), None);
+        assert_eq!(target.hero(&state, &[a.clone(), a.clone()], &frame, Some(id)), None);
+        assert!(DetailDownloadTarget::capture(&state, &frame, id, &b).is_none());
+        let mut missed = DetailDownloadsEntry { visit: 1, target: None, initial: true, auto_selected: None };
+        assert_eq!(missed.initial_focus(None, safe), Some(safe));
+        assert_eq!(missed.initial_focus(Some(old), safe), None, "late workers must not grab focus");
+
+        let mut matching = DetailDownloadsEntry {
+            visit: 1, target: Some(target.clone()), initial: true, auto_selected: None,
+        };
+        assert_eq!(matching.initial_focus(Some(old), safe), Some(old));
+        assert!(!matching.retire_auto_focus(Some(old), Some(old)));
+
+        frame.current = Some(NativeTransfer { job: 21, ..current });
+        frame.worker = Some((id, 21));
+        assert_eq!(target.hero(&state, &games, &frame, Some(id)), None);
+        assert!(matching.retire_auto_focus(Some(old), None));
+        assert!(!matching.retire_auto_focus(Some(old), None));
+
+        frame.current = Some(current);
+        assert_eq!(target.hero(&state, &games, &frame, Some(id)), None);
+        frame.worker = Some((id, 20));
+        state.launch_epoch += 1;
+        assert_eq!(target.hero(&state, &games, &frame, Some(id)), None);
+        state.launch_epoch = 13;
+        state.steam_id += 1;
+        assert_eq!(target.hero(&state, &games, &frame, Some(id)), None);
+        state.steam_id = 7;
+        state.downloads.get_mut(&id).unwrap().install_dir = Some(b.install_dir);
+        assert_eq!(target.hero(&state, &games, &frame, Some(id)), None);
+    }
+
+    #[test]
+    fn w38_detail_queue_focus_never_sends_confirm_to_a_replacement_row() {
+        use super::super::focus::Focus;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 700.0));
+        let top = Rect::from_min_size(pos2(0.0, 48.0), vec2(1200.0, 240.0));
+        let exact = detail_download_hero_key(7, 426, 13, 20);
+        let replacement = detail_download_hero_key(7, 426, 13, 21);
+        let neutral = Id::new("fixture-navigation-only-anchor");
+        for starts_matching in [false, true] {
+            let mut entry = DetailDownloadsEntry { visit: 1, target: None, initial: true, auto_selected: None };
+            let mut focus = Focus::default();
+            let mut first = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let matches = starts_matching.then_some(exact);
+                let shown = matches.unwrap_or(replacement);
+                let (preferred, _) = entry.bind_focus(&mut focus, ui, neutral, top, matches);
+                let hit = downloads_focus_item(&mut focus, ui, shown, top, screen, "Fixture worker");
+                assert!(!hit.activated);
+                let preferred: Vec<_> = preferred.into_iter().collect();
+                assert!(focus.end(&preferred, Id::NULL));
+                assert_eq!(focus.current, Some(matches.unwrap_or(neutral)));
+            });
+            first.textures_delta.clear();
+            let mut next = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, true); // next synthetic A after open or a job replacement
+                let (preferred, safe) = entry.bind_focus(&mut focus, ui, neutral, top, None);
+                let hit = downloads_focus_item(&mut focus, ui, replacement, top, screen, "Replacement");
+                assert_eq!(safe, Some(neutral));
+                assert!(!hit.focused && !hit.activated);
+                let preferred: Vec<_> = preferred.into_iter().collect();
+                focus.end(&preferred, Id::NULL);
+                assert_eq!(focus.current, Some(neutral));
+            });
+            next.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn detail_download_parity_never_reverts_to_install_on_failed_paused_or_held() {
         let id = 420u32;
         let mut state = client::State::default();
@@ -23146,50 +23906,50 @@ mod steam_skin_screens_tests {
                 ..Default::default()
             },
         );
-        let resolved = reconcile_detail_download_action(MainAction::Install, &state, id);
+        let resolved = reconcile_detail_download_action(MainAction::Install, &state, id, None);
         assert_eq!(resolved, MainAction::DownloadIssue { paused: true, failed: true });
         let (btn_label, _, _, _) = main_button(resolved, GameButton::Normal, false);
         let (install_label, _, _, _) = main_button(MainAction::Install, GameButton::Normal, false);
         assert_ne!(btn_label, install_label);
-        assert!(detail_download_issue_subtitle(MainAction::Install, &state, id).is_some());
+        assert!(detail_download_issue_subtitle(reconcile_detail_download_action(MainAction::Install, &state, id, None)).is_some());
 
         // Failed unpaused download also stays DownloadIssue.
         state.downloads.get_mut(&id).unwrap().paused = false;
         assert_eq!(
-            reconcile_detail_download_action(MainAction::Install, &state, id),
+            reconcile_detail_download_action(MainAction::Install, &state, id, None),
             MainAction::DownloadIssue { paused: false, failed: true }
         );
-        assert!(detail_download_issue_subtitle(MainAction::Install, &state, id).is_some());
+        assert!(detail_download_issue_subtitle(reconcile_detail_download_action(MainAction::Install, &state, id, None)).is_some());
 
         // Explicit user cancellation does not trigger a failure issue.
         state.downloads.get_mut(&id).unwrap().error = Some("cancelled".into());
         assert_eq!(
-            reconcile_detail_download_action(MainAction::Install, &state, id),
+            reconcile_detail_download_action(MainAction::Install, &state, id, None),
             MainAction::Install
         );
-        assert_eq!(detail_download_issue_subtitle(MainAction::Install, &state, id), None);
+        assert_eq!(detail_download_issue_subtitle(reconcile_detail_download_action(MainAction::Install, &state, id, None)), None);
 
         // Queued job never reverts to Install.
         state.downloads.clear();
         state.download_queue.push(id);
         assert_eq!(
-            reconcile_detail_download_action(MainAction::Install, &state, id),
+            reconcile_detail_download_action(MainAction::Install, &state, id, None),
             MainAction::Queued
         );
 
         // Paused without failure shows paused subtitle.
         state.download_queue.clear();
         let paused_only = MainAction::DownloadIssue { paused: true, failed: false };
-        assert!(detail_download_issue_subtitle(paused_only, &state, id).is_some());
+        assert!(detail_download_issue_subtitle(paused_only).is_some());
 
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             state.held.paused = Some((id, local::odin_storage::StorageError::Unavailable));
             assert_eq!(
-                reconcile_detail_download_action(MainAction::Install, &state, id),
+                reconcile_detail_download_action(MainAction::Install, &state, id, None),
                 MainAction::DownloadIssue { paused: true, failed: true }
             );
-            assert!(detail_download_issue_subtitle(MainAction::Install, &state, id).is_some());
+            assert!(detail_download_issue_subtitle(reconcile_detail_download_action(MainAction::Install, &state, id, None)).is_some());
         }
     }
 
