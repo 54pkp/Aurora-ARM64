@@ -297,6 +297,38 @@
         }
     }
 
+    fn beta_table_layout(wide: bool, demo: bool, secondary: bool, has_catalog: bool,
+        top: f32, unit: f32) -> Option<WideBody> {
+        // Layout describes the pane, not whether any branch can mutate.
+        (wide && !demo && !secondary && has_catalog).then_some(WideBody { top, unit })
+    }
+
+    fn beta_row_focusable(signature: Option<Id>, reviewing: bool) -> bool {
+        signature.is_some() && !reviewing
+    }
+
+    fn beta_review_vertical_target(direction: Option<Dir>, cancel: Id, confirm: Id) -> Option<Id> {
+        match direction {
+            Some(Dir::Up) => Some(cancel),
+            Some(Dir::Down) => Some(confirm),
+            _ => None,
+        }
+    }
+
+    fn beta_private_hold_label(online: bool, busy: bool, eligible: bool, reviewing: bool)
+        -> Option<&'static str>
+    {
+        if busy {
+            Some(t!("Busy"))
+        } else if !online {
+            Some(t!("Go online"))
+        } else if !eligible && !reviewing {
+            Some(t!("Unavailable"))
+        } else {
+            None
+        }
+    }
+
     // Use the original official table for ordinary short rows. A long/locked
     // row gets measured galleys for the real name, selected/installed status
     // and description independently, so the status cannot be hidden behind it.
@@ -413,6 +445,54 @@
         painter.layout_job(job)
     }
 
+    fn beta_code_controls(
+        painter: &egui::Painter, x: f32, y: f32, width: f32,
+        unit: f32, hit_floor: f32, label: &str,
+    ) -> (Rect, Rect, Arc<egui::Galley>) {
+        let gap = 10.0 * unit;
+        let font = w::font_bold(SpTypography::FIELD_LABEL * unit);
+        let preferred = (160.0 * unit).max(paint::text_width(painter, label, font.clone()) + 28.0 * unit);
+        let stacked = width < 140.0 * unit + gap + preferred;
+        let button_w = if stacked { width } else { preferred };
+        let pad = (14.0 * unit).min(button_w * 0.16);
+        let caption = beta_wrapped_text(painter, label, font,
+            SpPalette::HIGH_EMPHASIS, button_w - 2.0 * pad);
+        let field_h = (40.0 * unit).max(hit_floor);
+        let button_h = field_h.max(caption.size().y + 12.0 * unit);
+        let field = Rect::from_min_size(pos2(x, y), vec2(
+            if stacked { width } else { width - gap - button_w },
+            if stacked { field_h } else { button_h },
+        ));
+        let check = Rect::from_min_size(
+            if stacked { pos2(x, field.bottom() + gap) } else { pos2(field.right() + gap, y) },
+            vec2(button_w, button_h),
+        );
+        (field, check, caption)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_wrapped_beta_check(
+        ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, label: &str,
+        caption: &Arc<egui::Galley>, enabled: bool,
+    ) -> bool {
+        let hit = enabled.then(|| focus.item(ui, id, rect, clip, Place::Page));
+        let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+        let activated = hit.as_ref().is_some_and(|hit| hit.activated);
+        if enabled { record_qa_focus_label(id, rect, clip, focused, label); }
+        if focused { focus.hide_ring(); }
+        if let Some(response) = hit.and_then(|hit| hit.response) {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        let fill = if focused { SpPalette::FOCUS_BG } else { Color32::from_rgb(59, 62, 67) };
+        let ink = if focused { SpPalette::FOCUS_INK }
+            else if enabled { SpPalette::HIGH_EMPHASIS }
+            else { Color32::from_rgb(139, 146, 154) };
+        let p = ui.painter().with_clip_rect(rect.intersect(clip));
+        p.rect_filled(rect, CornerRadius::same(2), fill);
+        paint::line_galley(&p, rect.center(), Align2::CENTER_CENTER, label, caption.clone(), ink);
+        activated
+    }
+
     #[derive(Clone, Copy)]
     struct PublicBetaReview {
         signature: Id,
@@ -524,6 +604,21 @@
                 assert_eq!(text.description.as_ref().unwrap().job.text,long.description);
                 assert!(text.height>58.0*scale);
                 assert!(text.name.size().x <= (480.0*0.71-48.0*scale)+2.0);
+                let label = "Synthetic access-code check label ".repeat(5);
+                let (field, check, caption) = beta_code_controls(
+                    ui.painter(), 5.0, 10.0, 250.0 * scale, scale, 44.0, &label,
+                );
+                assert!(check.top() > field.bottom());
+                assert_eq!(field.right(), check.right());
+                assert_eq!(caption.job.text, label);
+                assert!(!caption.elided && caption.rows.len() > 1);
+                assert!(check.height() >= caption.size().y + 11.0 * scale);
+                let (field, check, caption) = beta_code_controls(
+                    ui.painter(), 5.0, 10.0, 680.0 * scale, scale, 44.0, "Check Code",
+                );
+                assert_eq!(field.top(), check.top());
+                assert!((check.left() - field.right() - 10.0 * scale).abs() < 0.01);
+                assert_eq!(caption.rows.len(), 1);
             }
             owned.depots.push(owned.depots[0].clone());
             assert!(matches!(public_beta_manifest(&owned, 7, "preview"), Err(PublicBetaHold::Metadata)));
@@ -539,6 +634,21 @@
             let tab = Id::new("fixture-beta-rail");
             let selected = Id::new("fixture-beta-selected");
             let ticket = Some(PublicBetaReview { signature: scope, opened_frame: 1, opener });
+            for scale in [1.0, 1.5] {
+                let table = beta_table_layout(true, false, false, true, 40.0 * scale, scale).unwrap();
+                assert!((table.versions_start() - 231.5 * scale).abs() < 0.01);
+                assert!(beta_table_layout(true, false, true, true, 0.0, scale).is_none());
+            }
+            assert!(beta_row_focusable(Some(scope), false));
+            assert!(!beta_row_focusable(Some(scope), true));
+            assert!(!beta_row_focusable(None, false));
+            assert_eq!(beta_review_vertical_target(Some(Dir::Up), opener, selected), Some(opener));
+            assert_eq!(beta_review_vertical_target(Some(Dir::Down), opener, selected), Some(selected));
+            assert_eq!(beta_review_vertical_target(Some(Dir::Right), opener, selected), None);
+            assert_eq!(beta_private_hold_label(true, false, false, true), None);
+            assert_eq!(beta_private_hold_label(true, false, false, false), Some(t!("Unavailable")));
+            assert_eq!(beta_private_hold_label(false, false, false, false), Some(t!("Go online")));
+            assert_eq!(beta_private_hold_label(true, true, false, false), Some(t!("Busy")));
             assert_eq!(beta_focus_return(ticket, Some((opener, scope)), Some(selected), tab), opener);
             assert_eq!(beta_focus_return(ticket, Some((opener, scope.with("new-login"))), Some(selected), tab), selected);
             assert_eq!(beta_focus_return(ticket, None, None, tab), tab);
@@ -688,6 +798,11 @@
     let pass = ui.ctx().cumulative_pass_nr();
     let frame = ui.ctx().cumulative_frame_nr();
     let now = Instant::now();
+    // The shared Updates/Betas metrics deliberately disappear during a busy
+    // operation or inline confirmation. Keep the Betas table in place; only
+    // enablement changes. Other property tabs retain their original metrics.
+    let wide_fields = beta_table_layout(odin_body, f.app.demo, secondary, owned.is_some(),
+        top, props_rail_scale);
     let state = &f.app.state;
     let blocked_by_game = op_busy || running || launch_pending || state.launching == Some(id);
     let private_scope = properties_owner
@@ -873,6 +988,7 @@
         ready_switch.zip(live.map(|(_, signature)| *signature)),
         same_branch, GamePropertiesTab::Betas.id());
     let frozen = bp.manage.beta_preview.clone();
+    let reviewing = frozen.is_some();
     let review_current = frozen.as_ref().is_some_and(|preview| {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if frozen_volume != live_volume {
@@ -990,11 +1106,12 @@
         let is_installed=installed.is_some() && bp.manage.installed_build.0!=0 && branch.name==installed_branch;
         let status=if is_installed{Some(t!("Installed"))}else if selected{Some(t!("Selected"))}else{None};
         let signature=pick_signature(branch);
-        let enabled=signature.is_some();
-        let reason=(!enabled).then(||{
-            if !PUBLIC_BETA_MUTATION_AVAILABLE {public_beta_hold_label(PublicBetaHold::Unsupported)}
-            else if !online {public_beta_hold_label(PublicBetaHold::Offline)}
-            else if selection_scope.is_none(){public_beta_hold_label(PublicBetaHold::Busy)}
+        let enabled = beta_row_focusable(signature, reviewing || retire_preview);
+        let reason = (!enabled && !reviewing && !retire_preview).then(|| {
+            if !PUBLIC_BETA_MUTATION_AVAILABLE { public_beta_hold_label(PublicBetaHold::Unsupported) }
+            else if !online { public_beta_hold_label(PublicBetaHold::Offline) }
+            else if blocked_by_game || defer_copy { public_beta_hold_label(PublicBetaHold::Busy) }
+            else if selection_scope.is_none() { t!("Unavailable") }
             else {owned.as_ref().and_then(|o|public_beta_manifest(o,id,&branch.name).err())
                 .map(public_beta_hold_label).unwrap_or(t!("Unavailable"))}
         });
@@ -1042,7 +1159,7 @@
                 primitives::sp_row_action(ui,focus,branch_id,rect,clip,&label,None,status,false,s).activated
             }
         };
-        let permit=signature.filter(|_|!no_reuse&&!picked&&ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard())
+        let permit=signature.filter(|_|enabled&&!no_reuse&&!picked&&ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard())
             .zip(branch_view).map(|(sig,view)|sig.with(beta_branch_input_scope(view,branch)));
         let activated=guarded_complete_property_row(ui,&mut bp.focus,branch_id,target,clip,permit,draw);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -1118,11 +1235,20 @@
                 else { pos2(cancel_rect.right() + gap, y) }, vec2(btn_w, btn_h));
             let fresh = frame > receipt.opened_frame && ui.ctx().current_pass_index() == 0
                 && !ui.ctx().will_discard() && !no_reuse && public_switch_allowed;
+            let confirm_id = switch.with("confirm");
+            // The actions sit side by side when there is room, but the
+            // review still owns vertical gamepad navigation. A direction
+            // edge may never double as confirmation.
+            if fresh && let Some(target) = beta_review_vertical_target(
+                bp.focus.last_dir, cancel_id, confirm_id,
+            ) {
+                bp.focus.take_press();
+                bp.focus.redirect_direction(target);
+            }
             let cancel = guarded_complete_property_row(ui, &mut bp.focus, cancel_id, cancel_rect, clip,
                 fresh.then_some(scope.with(receipt.opened_frame)),
                 |ui, focus| primitives::sp_button(ui, focus, cancel_id, cancel_rect, clip, Some(icons::X),
                     t!("Cancel"), SpButtonKind::Neutral, None, s).activated);
-            let confirm_id = switch.with("confirm");
             let confirmed = guarded_complete_property_row(
                 ui, &mut bp.focus, confirm_id, confirm_rect, clip,
                 (fresh && !cancel && !picked).then_some(scope.with(receipt.opened_frame)),
@@ -1216,10 +1342,12 @@
                 p.galley(pos2(x, rect.center().y - icon.size().y * 0.5), icon, ink);
                 p.galley(pos2(label_x, rect.center().y - label.size().y * 0.5), label, ink);
                 let p = ui.painter().with_clip_rect(clip);
-                paint::line(&p, pos2(left, rect.bottom() + 6.0 * s), Align2::LEFT_TOP,
-                    reason, w::font(14.0 * s), SpPalette::FIELD_LABEL, width);
+                let text = beta_wrapped_text(&p, reason, w::font(14.0 * s), SpPalette::FIELD_LABEL, width);
+                let reason_rect = paint::line_galley(&p, pos2(left, rect.bottom() + 6.0 * s),
+                    Align2::LEFT_TOP, reason, text, SpPalette::FIELD_LABEL);
+                y = (rect.bottom() + 28.0 * s).max(reason_rect.bottom() + 6.0 * s);
             }
-            y = rect.bottom() + if live.is_some() { 14.0 * s } else { 28.0 * s };
+            if live.is_some() { y = rect.bottom() + 14.0 * s; }
         }
     }
     if ui.ctx().data(|d| d.get_temp::<(Option<model::SteamId>, u64, (u64, u64))>(branch_failure_key)) == Some(note_scope) {
@@ -1247,24 +1375,18 @@
         let help = i18n::steam_loc_or("#AppProperties_Beta_AccessCode", local(
             "Enter access code to unlock a private game version or beta:", "输入访问代码以解锁私密游戏版本或测试版："));
         let check_label = i18n::steam_loc_or("#AppProperties_Beta_CheckCode", local("Check Code", "检查代码"));
-        paint::line(&painter, pos2(left, y), Align2::LEFT_TOP, &title,
-            w::font(14.0 * unit), SpPalette::HIGH_EMPHASIS, width);
-        y += 21.0 * unit;
+        let title_galley = beta_wrapped_text(&painter, &title, w::font(14.0 * unit),
+            SpPalette::HIGH_EMPHASIS, width);
+        let title_rect = paint::line_galley(&painter, pos2(left, y), Align2::LEFT_TOP,
+            &title, title_galley, SpPalette::HIGH_EMPHASIS);
+        y += (21.0 * unit).max(title_rect.height() + 2.0 * unit);
         let help_ink = Color32::from_rgb(139, 146, 154);
         let help_galley = beta_wrapped_text(&painter, &help, w::font(14.0 * unit), help_ink, width);
         let help_rect = paint::line_galley(&painter, pos2(left, y), Align2::LEFT_TOP,
             &help, help_galley, help_ink);
         y += (26.0 * unit).max(help_rect.height() + 6.0 * unit);
-        let h = (40.0 * unit).max(hit_floor);
-        let gap = 10.0 * unit;
-        let stacked = width < 310.0 * unit;
-        let button_w = if stacked { width } else { 160.0 * unit };
-        let field = Rect::from_min_size(pos2(left, y),
-            vec2(if stacked { width } else { (width - button_w - gap).max(0.0) }, h));
-        let check = Rect::from_min_size(
-            if stacked { pos2(left, field.bottom() + gap) } else { pos2(field.right() + gap, y) },
-            vec2(button_w, h),
-        );
+        let (field, check, caption) =
+            beta_code_controls(&painter, left, y, width, unit, hit_floor, &check_label);
         let scope_focus = private_scope.map(|scope| Id::unique(("w13-private-beta", scope)));
         let field_id = scope_focus.unwrap_or(volatile_key).with("field");
         let check_id = scope_focus.unwrap_or(volatile_key).with("check");
@@ -1406,13 +1528,16 @@
         let requested = if check_focusable {
             guarded_complete_property_row(ui, &mut bp.focus, check_id, check, clip,
                 private_input.filter(|_| send_ready && !field_opened),
-                |ui, focus| primitives::sp_button(ui, focus, check_id, check, clip, None,
-                    &check_label, SpButtonKind::Neutral, None, unit).activated)
+                |ui, focus| {
+                    if caption.rows.len() > 1 || caption.size().x + 28.0 * unit > check.width() {
+                        paint_wrapped_beta_check(ui, focus, check_id, check, clip, &check_label, &caption, true)
+                    } else {
+                        primitives::sp_button(ui, focus, check_id, check, clip, None,
+                            &check_label, SpButtonKind::Neutral, None, unit).activated
+                    }
+                })
         } else {
-            painter.rect_filled(check, CornerRadius::same(2), Color32::from_rgb(59, 62, 67));
-            painter.text(check.center(), Align2::CENTER_CENTER, &check_label,
-                w::font(16.0 * unit), Color32::from_rgb(139, 146, 154));
-            false
+            paint_wrapped_beta_check(ui, &mut bp.focus, check_id, check, clip, &check_label, &caption, false)
         };
         if requested && let Some(visit) = private.as_mut() {
             visit.send_check(frame, now, |(owner, epoch, app_id, _, _), request, text| {
@@ -1421,11 +1546,8 @@
         }
         y = check.bottom() + 14.0 * unit;
         let note = private.as_ref().and_then(|v| v.note).map(Note::label).or_else(|| {
-            if blocked_by_game {
-                Some(t!("Busy").to_owned())
-            } else if private_scope.is_none() {
-                Some(t!("Go online").to_owned())
-            } else { None }
+            beta_private_hold_label(online, blocked_by_game, private_scope.is_some(), reviewing)
+                .map(str::to_owned)
         });
         if let Some(note) = note {
             let status_galley = beta_wrapped_text(&painter, &note, w::font(14.0 * unit),

@@ -840,8 +840,78 @@ fn launcher_footer_view_scale(
     bp: &BigPicture, ui: &Ui, screen: Rect, scale: f32, steam_skin: bool, high_contrast: bool,
 ) -> Option<f32> {
     (steam_skin && !high_contrast && !bp.in_game() && ui.ctx().viewport_id() == egui::ViewportId::ROOT)
-        .then(|| steam_launcher_css_scale(screen, scale, ui.ctx().pixels_per_point()))
+        .then(|| {
+            root_launcher_geometry_scale(ui.ctx())
+                .unwrap_or_else(|| steam_launcher_css_scale(screen, scale, ui.ctx().pixels_per_point()))
+        })
 }
+
+#[derive(Clone, Copy)]
+struct RootLauncherGeometry {
+    pass: u64,
+    scale: f32,
+}
+
+fn root_launcher_geometry_scale_value(
+    screen: Rect,
+    ppp: f32,
+    mode: super::super::system::display_ergonomics::ViewScalePreference,
+    picture: f32,
+) -> Option<f32> {
+    if !primitives::rect_is_finite(screen) || !ppp.is_finite() || ppp <= 0.0
+        || !picture.is_finite() || picture <= 0.0
+    {
+        return None;
+    }
+    // The full viewport is already in logical points. Auto uses the
+    // calibrated physical viewport reference, not the Home page's content
+    // multiplier or a second application of egui scale. Manual is the already
+    // resolved pre-page picture scale, not a cap or a second multiplier.
+    let scale = if mode.is_auto() {
+        let fitted = (screen.width() / 1920.0).min(screen.height() / 1080.0);
+        (1.42 * fitted).max(ppp.recip())
+    } else {
+        picture
+    };
+    scale.is_finite().then(|| primitives::sanitize_scale(scale))
+}
+
+fn root_launcher_geometry_id() -> Id {
+    Id::unique("root-launcher-chrome-geometry")
+}
+
+pub(in crate::bigpicture) fn publish_root_launcher_geometry(
+    ctx: &egui::Context,
+    screen: Rect,
+    mode: Option<super::super::system::display_ergonomics::ViewScalePreference>,
+    picture: f32,
+) {
+    if ctx.viewport_id() != egui::ViewportId::ROOT {
+        return;
+    }
+    let geometry = mode
+        .and_then(|mode| root_launcher_geometry_scale_value(screen, ctx.pixels_per_point(), mode, picture))
+        .map(|scale| RootLauncherGeometry { pass: ctx.cumulative_pass_nr(), scale });
+    ctx.data_mut(|d| {
+        let key = root_launcher_geometry_id();
+        if let Some(geometry) = geometry {
+            d.insert_temp(key, geometry);
+        } else {
+            d.remove::<RootLauncherGeometry>(key);
+        }
+    });
+}
+
+pub(in crate::bigpicture) fn root_launcher_geometry_scale(ctx: &egui::Context) -> Option<f32> {
+    if ctx.viewport_id() != egui::ViewportId::ROOT {
+        return None;
+    }
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<RootLauncherGeometry>(root_launcher_geometry_id()))
+        .filter(|geometry| geometry.pass == pass)
+        .map(|geometry| geometry.scale)
+}
+
 
 fn launcher_footer_rect(viewport: Rect, height: f32) -> Rect {
     Rect::from_min_max(pos2(viewport.left(), viewport.bottom() - height), viewport.max)
@@ -1322,7 +1392,10 @@ fn standard_launcher_chrome_scale(
         && !bp.in_game()
         && ui.ctx().viewport_id() == egui::ViewportId::ROOT
         && bp.settings.ensure_accessibility_loaded().ui_text_scale_pct == 100)
-        .then(|| steam_launcher_css_scale(screen, scale, ui.ctx().pixels_per_point()))
+        .then(|| {
+            root_launcher_geometry_scale(ui.ctx())
+                .unwrap_or_else(|| steam_launcher_css_scale(screen, scale, ui.ctx().pixels_per_point()))
+        })
 }
 
 fn overlay_shows_menu_prompt(bp: &BigPicture, group: SteamHeaderGroup, high_contrast: bool) -> bool {
@@ -5122,6 +5195,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w42_root_chrome_calibrates_full_output_once_and_preserves_manual_scale() {
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference::{Auto, Manual};
+        for ppp in [1.0, 1.25, 2.0] {
+            let screen = Rect::from_min_size(pos2(11.0, 19.0), vec2(1920.0 / ppp, 1080.0 / ppp));
+            let chrome = root_launcher_geometry_scale_value(screen, ppp, Auto { restore: 1.35 }, 1.38 / ppp)
+                .unwrap();
+            assert!((chrome * ppp - 1.42).abs() < 1e-5);
+            for multiplier in [1.0, 1.25, 1.5] {
+                let picture = 1.38 * multiplier / ppp;
+                assert_eq!(root_launcher_geometry_scale_value(screen, ppp, Manual(multiplier), picture),
+                    Some(picture));
+            }
+        }
+        let small = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let auto = Auto { restore: 1.0 };
+        assert_eq!(root_launcher_geometry_scale_value(small, 1.0, auto, 0.91), Some(1.0));
+        assert_eq!(root_launcher_geometry_scale_value(Rect::NOTHING, 1.0, auto, 1.38), None);
+        assert_eq!(root_launcher_geometry_scale_value(small, f32::NAN, auto, 1.38), None);
+    }
+
+    #[test]
+    fn w42_root_chrome_reserves_and_paints_same_pass_without_home_scale() {
+        use crate::bigpicture::{steam_skin_switch::ActiveSkin, system::display_ergonomics::ViewScalePreference};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.stack = vec![Page::Tab(Tab::Home)];
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            publish_root_launcher_geometry(ui.ctx(), screen, Some(ViewScalePreference::Auto { restore: 1.0 }), 1.38);
+            let chrome = standard_launcher_chrome_scale(&mut bp, ui, screen, 1.15, true, false).unwrap();
+            assert_eq!(launcher_footer_view_scale(&bp, ui, screen, 1.15, true, false), Some(chrome));
+            assert!((chrome - 1.42).abs() < 1e-5);
+            assert!((reserved_header_height(&mut bp, ui, screen, 1.15, false) - 56.8).abs() < 1e-3);
+            assert!((reserved_footer_height(&mut bp, ui, screen, 1.15) - 58.93).abs() < 1e-3);
+            assert_eq!(standard_launcher_chrome_scale(&mut bp, ui, screen, 1.15, true, true), None);
+            assert_eq!(launcher_footer_view_scale(&bp, ui, screen, 1.15, true, true), None);
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert_eq!(root_launcher_geometry_scale(ui.ctx()), None);
+            assert_eq!(standard_launcher_chrome_scale(&mut bp, ui, screen, 1.15, true, false), Some(1.15));
+        }).textures_delta.clear();
     }
 
     #[test]

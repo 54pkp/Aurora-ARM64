@@ -8317,6 +8317,17 @@ impl BigPicture {
         let s = self.launcher_page_scale(picture_scale);
         // ---- draw ----
         let steam_skin = self.is_steam_skin();
+        let chrome_mode = if steam_skin && !self.in_game() {
+            let acc = self.settings.ensure_accessibility_loaded();
+            if !acc.high_contrast && acc.ui_text_scale_pct == 100 {
+                root_view_scale.committed
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        steam_ui::chrome::publish_root_launcher_geometry(&ctx, screen, chrome_mode, picture_scale);
         let top_h = if steam_skin {
             steam_ui::chrome::reserved_header_height(self, ui, screen, s, view_layout_frame)
         } else {
@@ -8778,13 +8789,16 @@ impl BigPicture {
         let drawer_screen = Rect::from_min_max(screen.min, pos2(screen.right(), view.bottom().max(screen.top())));
         let modal_covers_drawers = self.pin_modal_open() || self.cloud_conflict.is_open() || self.launch_dialog || self.activate_product.is_open();
         if !modal_covers_drawers && self.menu.is_some() {
+            // Use the aperture reserved for the painted ROOT bars, not a
+            // second header calculation on the already shortened drawer rect.
+            let chrome_body = steam_ui::chrome::root_launcher_geometry_scale(&ctx).map(|_| view);
             if launch_menu_input.blocks_activation() {
                 ui.scope(|ui| {
                     disable_top_level_ui(ui);
-                    menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale);
+                    menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale, chrome_body);
                 });
             } else {
-                menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale);
+                menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale, chrome_body);
             }
         }
         if !modal_covers_drawers && self.quick_access.is_some() {
@@ -8810,13 +8824,21 @@ impl BigPicture {
                     native_qam, launcher_material, rail_right_px = ?Option::<f32>::None,
                     rail_source = "settings_renderer_only", eligibility_only = true, "tb0c_launcher_gates");
             }
+            // The launcher QAM is not page content. Pass the full output for
+            // scale and the same chrome-bounded view that ROOT just laid out.
+            let launcher_qam = quick_access::LauncherQamFrame {
+                full: screen,
+                body: view,
+                picture_scale,
+                auto_view: root_view_scale.committed.is_some_and(|view| view.is_auto()),
+            };
             if launch_menu_input.blocks_activation() {
                 ui.scope(|ui| {
                     disable_top_level_ui(ui);
-                    quick_access::show(self, ui, &mut f, drawer_screen);
+                    quick_access::show(self, ui, &mut f, drawer_screen, launcher_qam);
                 });
             } else {
-                quick_access::show(self, ui, &mut f, drawer_screen);
+                quick_access::show(self, ui, &mut f, drawer_screen, launcher_qam);
             }
         }
         if !modal_covers_drawers && let Some(mut gear) = self.game_gear_menu.take() {
