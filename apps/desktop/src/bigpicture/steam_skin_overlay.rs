@@ -981,6 +981,10 @@ pub(crate) fn handle_launcher_toast_overflow(
     if layer != ForegroundLayer::LauncherBase || bp.in_game() || bp.osk_open()
         || bp.level_hud.alive(bp.level_hud.presentation_time(now))
         || crate::shell::toast_top_inset(ctx).is_some() || crate::shell::painted_keyboard_rect(ctx).is_some()
+        // A B-close can restore the launcher focus layer before the drawer's
+        // final visible animation strip is gone. Let shell own that exact slot.
+        || crate::shell::painted_qam_panel_rect(ctx).is_some()
+        || crate::shell::painted_controller_notice_row(ctx).is_some()
     {
         return false;
     }

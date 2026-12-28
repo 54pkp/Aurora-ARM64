@@ -2034,6 +2034,73 @@ pub(crate) fn painted_keyboard_rect(ctx: &egui::Context) -> Option<Rect> {
         .map(|(_, rect)| rect)
 }
 
+/// Actual paint only. Viewport and both frame/pass counters prevent a
+/// previous surface or another native window from reserving ROOT space.
+#[derive(Clone, Copy)]
+struct ToastPaintFootprint {
+    frame: u64,
+    pass: u64,
+    rect: Rect,
+}
+
+fn qam_panel_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("w50-painted-qam-panel", ctx.viewport_id()))
+}
+
+fn reserve_toast_paint_rect(ctx: &egui::Context, key: egui::Id, rect: Rect) {
+    if !rect.is_finite() || !rect.is_positive() { return; }
+    let rect = rect.intersect(ctx.content_rect());
+    if !rect.is_finite() || !rect.is_positive() { return; }
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        let rect = d.get_temp::<ToastPaintFootprint>(key)
+            .filter(|previous| previous.frame == frame && previous.pass == pass)
+            .map_or(rect, |previous| previous.rect.union(rect));
+        d.insert_temp(key, ToastPaintFootprint { frame, pass, rect });
+    });
+}
+
+fn current_toast_paint_rect(ctx: &egui::Context, key: egui::Id) -> Option<Rect> {
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<ToastPaintFootprint>(key))
+        .filter(|stamp| stamp.frame == frame && stamp.pass == pass)
+        .map(|stamp| stamp.rect)
+}
+
+pub(crate) fn reserve_qam_panel_rect(ctx: &egui::Context, rect: Rect) {
+    reserve_toast_paint_rect(ctx, qam_panel_key(ctx), rect);
+}
+
+pub(crate) fn painted_qam_panel_rect(ctx: &egui::Context) -> Option<Rect> {
+    current_toast_paint_rect(ctx, qam_panel_key(ctx))
+}
+
+fn controller_notice_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("w50-protected-controller-row", ctx.viewport_id()))
+}
+
+/// Called by the actual visible controller row painter, including unavailable
+/// rows which must not fabricate a focus response merely to avoid a notice.
+pub(crate) fn protect_visible_controller_row(ctx: &egui::Context, clipped: egui::Rect) {
+    reserve_toast_paint_rect(ctx, controller_notice_key(ctx), clipped);
+}
+
+pub(crate) fn painted_controller_notice_row(ctx: &egui::Context) -> Option<Rect> {
+    current_toast_paint_rect(ctx, controller_notice_key(ctx))
+}
+
+pub(crate) fn qam_notice_left_region(viewport: Rect, panel: Rect, gap: f32) -> Option<Rect> {
+    if !viewport.is_finite() || !viewport.is_positive() || !panel.is_finite()
+        || !panel.is_positive() || !gap.is_finite() || gap < 0.0 { return None; }
+    let panel = panel.intersect(viewport);
+    if !panel.is_positive() { return None; }
+    let free = Rect::from_min_max(viewport.min,
+        egui::pos2((panel.left() - gap).min(viewport.right()), viewport.bottom()));
+    free.is_positive().then_some(free)
+}
+
 fn keyboard_notice_bounds(viewport: Rect, keyboard: Option<Rect>) -> (f32, f32) {
     let (mut top, mut bottom) = (viewport.top(), viewport.bottom());
     if let Some(keyboard) = keyboard {
@@ -2202,10 +2269,10 @@ fn render_toasts(
     // this pass. Never consult cached Areas or reserve an unpainted banner.
     let notice = notice_rect.filter(|rect| rect.is_finite()).map(|rect| rect.intersect(viewport))
         .filter(|rect| rect.is_finite() && rect.is_positive());
-    let scoped_slot = protected || notice.is_some() || keyboard.is_some();
-    let count = if scoped_slot { 1 } else { 4 };
-    let needs_geometry = scoped_slot || hud.is_some();
-    let moved = needs_geometry.then(|| {
+    let qam = steam_skin.then(|| painted_qam_panel_rect(ctx)).flatten();
+    let controller = steam_skin.then(|| painted_controller_notice_row(ctx)).flatten();
+    let base_scoped = protected || notice.is_some() || keyboard.is_some() || qam.is_some();
+    let preferred_stack = |count| {
         let height = ctx.fonts_mut(|fonts| {
             toasts.iter().rev().take(count).map(|toast| {
                 let (title, body) = toast.display_parts(hide_chat_previews);
@@ -2218,7 +2285,34 @@ fn render_toasts(
         });
         let outer_w = v.width + f32::from(v.margin.left) + f32::from(v.margin.right) + 4.0;
         let anchor = v.anchor.pos_in_rect(&viewport) + v.anchor_offset;
-        let preferred = v.anchor.anchor_size(anchor, vec2(outer_w, height));
+        v.anchor.anchor_size(anchor, vec2(outer_w, height))
+    };
+    let notice_pose = |toast: &crate::app::Toast| steam_notice_elapsed_ms(toast, now)
+        .and_then(|elapsed| crate::bigpicture::steam_skin_overlay::SteamToastPose::for_frame(
+            ctx, elapsed, crate::app::Toast::DURATION_MS, v.anchor, reduced));
+    // Do not globally relocate or reduce a normal controller-page stack:
+    // enter the protected slot policy only if the actual current stack (also
+    // after an existing HUD move) can intersect the painted protected row.
+    let row_collision = !base_scoped && controller.is_some_and(|row| {
+        let preferred = preferred_stack(4);
+        let limit = Rect::from_min_max(viewport.min, egui::pos2(viewport.right(), limit_bottom));
+        let placed = hud.and_then(|hud| avoid_level_hud(limit, preferred, hud, v.card_gap))
+            .unwrap_or(preferred);
+        let motion = toasts.iter().rev().take(4).filter_map(notice_pose)
+            .fold(placed, |bounds, pose| bounds.union(placed.translate(vec2(pose.dx, 0.0))));
+        motion.expand(v.card_gap).intersects(row)
+    });
+    let scoped_slot = base_scoped || row_collision;
+    let count = if scoped_slot { 1 } else { 4 };
+    // Constrained QAM or controller row: solve the actual animated X once.
+    // Original TTL/pose opacity still apply; a second paint transform cannot
+    // move an already-verified rectangle across an occupied edge.
+    let scoped_motion = scoped_slot && (qam.is_some() || controller.is_some());
+    let scoped_pose = scoped_motion.then(|| toasts.last()).flatten().and_then(notice_pose);
+    let needs_geometry = scoped_slot || hud.is_some();
+    let moved = needs_geometry.then(|| {
+        let preferred = preferred_stack(count)
+            .translate(vec2(scoped_pose.as_ref().map_or(0.0, |pose| pose.dx), 0.0));
         if scoped_slot {
             // The top chrome alone did not include the title and leading
             // controls. Keep that portion of the form out of the candidate
@@ -2226,9 +2320,15 @@ fn render_toasts(
             let leading_floor = leading.map_or(viewport.top() + 4.0, |header|
                 viewport.top() + (header + 100.0 * text_factor).max(viewport.height() * 0.42))
                 .max(keyboard_top_floor);
-            let focused = chrome.filter(|_| protected || notice.is_some()).and_then(|c| c.focused);
-            let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(keyboard).collect();
-            protected_notice_slot(viewport, limit_bottom, leading_floor, preferred, &blocked, v.card_gap)
+            let focused = chrome.filter(|_| protected || notice.is_some() || qam.is_some() || row_collision)
+                .and_then(|c| c.focused);
+            let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(keyboard)
+                .chain(qam).chain(controller).collect();
+            let slot_viewport = match qam {
+                Some(panel) => qam_notice_left_region(viewport, panel, v.card_gap)?,
+                None => viewport,
+            };
+            protected_notice_slot(slot_viewport, limit_bottom, leading_floor, preferred, &blocked, v.card_gap)
         } else {
             // HUD relocation must not undercut a real footer or OSK inset.
             let limit = egui::Rect::from_min_max(viewport.min, egui::pos2(viewport.right(), limit_bottom));
@@ -2283,11 +2383,17 @@ fn render_toasts(
                 };
                 if steam_skin {
                     use crate::bigpicture::steam_skin_overlay::SteamToastPose;
-                    if let Some(pose) = steam_notice_elapsed_ms(toast, now).and_then(|elapsed|
-                        SteamToastPose::for_frame(ctx, elapsed, crate::app::Toast::DURATION_MS, v.anchor, reduced)) {
-                        let tr = egui::emath::TSTransform::from_translation(vec2(pose.dx, 0.0));
+                    let pose = if scoped_motion {
+                        scoped_pose.as_ref().map(|pose| (0.0, pose.alpha))
+                    } else {
+                        steam_notice_elapsed_ms(toast, now).and_then(|elapsed|
+                            SteamToastPose::for_frame(ctx, elapsed, crate::app::Toast::DURATION_MS, v.anchor, reduced))
+                            .map(|pose| (pose.dx, pose.alpha))
+                    };
+                    if let Some((dx, alpha)) = pose {
+                        let tr = egui::emath::TSTransform::from_translation(vec2(dx, 0.0));
                         ui.with_visual_transform(tr, |ui| {
-                            ui.multiply_opacity(pose.alpha);
+                            ui.multiply_opacity(alpha);
                             paint_card(ui);
                         });
                     }
@@ -2301,6 +2407,153 @@ fn render_toasts(
         crate::perf_trace::wake(crate::perf_trace::Wake::Toast);
         ctx.request_repaint_after(delay);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w50_toast_paint_receipts_isolate_same_context_viewports_and_retire_after_pass() {
+    let ctx = egui::Context::default();
+    let root = egui::ViewportId::ROOT;
+    let other = egui::ViewportId::from_hash_of("w50-toast-another-viewport");
+    let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0));
+    let panel = Rect::from_min_max(egui::pos2(540.0, 0.0), egui::pos2(960.0, 500.0));
+    let row = Rect::from_min_max(egui::pos2(20.0, 350.0), egui::pos2(700.0, 430.0));
+    for (vp, now, qam, controller) in [
+        (root, 1.0, Some(panel), None),
+        (other, 1.0, None, Some(row)),
+        (root, 2.0, None, None),
+        (other, 2.0, None, None),
+    ] {
+        let mut raw = egui::RawInput { viewport_id: vp, screen_rect: Some(view),
+            time: Some(now), ..Default::default() };
+        if vp != root {
+            raw.viewports.insert(vp, egui::ViewportInfo { parent: Some(root), ..Default::default() });
+        }
+        let mut out = ctx.run_ui(raw, |ui| {
+            let ctx = ui.ctx();
+            assert_eq!(ctx.viewport_id(), vp);
+            assert!(painted_qam_panel_rect(ctx).is_none());
+            assert!(painted_controller_notice_row(ctx).is_none());
+            if let Some(panel) = qam { reserve_qam_panel_rect(ctx, panel); }
+            if let Some(row) = controller { protect_visible_controller_row(ctx, row); }
+            // Invalid/no visible pixels cannot publish or overwrite a valid receipt.
+            reserve_qam_panel_rect(ctx, Rect::NOTHING);
+            protect_visible_controller_row(ctx, Rect::NOTHING);
+            assert_eq!(painted_qam_panel_rect(ctx), qam);
+            assert_eq!(painted_controller_notice_row(ctx), controller);
+        });
+        out.textures_delta.clear();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w50_qam_toast_actual_slot_avoids_panel_motion_and_restores_corner_without_new_ttl() {
+    use crate::app::Toast;
+    use crate::bigpicture::system::notif_rules::ToastCorner;
+    let theme = Theme::default();
+    for (scale, width) in [(1.0, 1280.0), (1.3, 1600.0), (1.5, 1920.0), (1.42, 1920.0)] {
+        let ctx = egui::Context::default();
+        let other = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 980.0));
+        let footer = Rect::from_min_max(egui::pos2(0.0, 900.0), screen.max);
+        let slab = |left| Rect::from_min_max(egui::pos2(left, 0.0), egui::pos2(width + 200.0, 900.0));
+        let mut cards = vec![Toast::feedback_for_test("W50 QAM synthetic notice", "Original time", 5.0)];
+        let editor = egui::Id::unique("w50-toast-existing-focus");
+        let mut value = String::new();
+        let mut frame = |now, panel: Option<Rect>, reduced| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), ..Default::default()
+            }, |ui| {
+                let focus = ui.add(egui::TextEdit::singleline(&mut value).id(editor));
+                focus.request_focus();
+                if let Some(panel) = panel {
+                    reserve_qam_panel_rect(ui.ctx(), panel);
+                    assert_eq!(painted_qam_panel_rect(ui.ctx()), Some(panel.intersect(screen)));
+                } else {
+                    assert!(painted_qam_panel_rect(ui.ctx()).is_none());
+                }
+                assert!(painted_qam_panel_rect(&other).is_none());
+                set_steam_chrome_footprint(ui.ctx(), footer, scale, Some(focus.rect), false);
+                render_toasts(&mut cards, ui.ctx(), &theme, 48.0, scale, true,
+                    reduced, true, ToastCorner::BottomRight, now, None);
+                assert_eq!(ui.ctx().memory(|m| m.focused()), Some(editor));
+            });
+            let painted = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "W50 QAM synthetic notice" => {
+                    Some((text.pos.x, shape.clip_rect))
+                }
+                _ => None,
+            });
+            out.textures_delta.clear();
+            painted
+        };
+        let initial = slab(width * 0.85);
+        let _ = frame(0.10, Some(initial), false); // Area warm-up
+        for (now, panel) in [(0.15, initial), (0.5, slab(width * 0.60)), (1.0, slab(width * 0.82))] {
+            let (x, clip) = frame(now, Some(panel), false).expect("complete left slot must paint");
+            assert!(x < panel.left());
+            assert!(clip.right() < panel.left());
+            assert!(clip.bottom() <= footer.top() - 8.0);
+        }
+        assert!(frame(2.0, Some(slab(100.0)), true).is_none()); // too narrow: no painted card
+        let _ = frame(3.0, None, true); // close; normal anchor remeasures
+        let (x, _) = frame(4.0, None, true).expect("original corner restored before expiry");
+        assert!(x > width * 0.60);
+        assert!(frame(5.0, None, true).is_none());
+        assert!(cards.is_empty());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w50_controller_protected_painted_row_avoids_toast_without_focus_or_deadline_change() {
+    use crate::app::Toast;
+    use crate::bigpicture::system::notif_rules::ToastCorner;
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let theme = Theme::default();
+    let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1200.0, 900.0));
+    let row = Rect::from_min_max(egui::pos2(560.0, 760.0), egui::pos2(1040.0, 854.0));
+    let disjoint = row.translate(vec2(0.0, -600.0));
+    let mut cards = vec![Toast::feedback_for_test("W50 controller synthetic", "Unchanged deadline", 5.0)];
+    let mut frame = |now, protected_row: Option<Rect>| {
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(now), ..Default::default()
+        }, |ui| {
+            if let Some(row) = protected_row {
+                protect_visible_controller_row(ui.ctx(), row);
+                assert_eq!(painted_controller_notice_row(ui.ctx()), Some(row));
+            } else {
+                assert!(painted_controller_notice_row(ui.ctx()).is_none());
+            }
+            // Even the disabled gyro row owns no focus. Publishing its
+            // actual paint must not create a focusable widget/response.
+            let focus_before = ui.ctx().memory(|mem| mem.focused());
+            render_toasts(&mut cards, ui.ctx(), &theme, 48.0, 1.0, true,
+                true, true, ToastCorner::BottomRight, now, None);
+            assert_eq!(ui.ctx().memory(|mem| mem.focused()), focus_before);
+        });
+        let painted = out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "W50 controller synthetic" =>
+                Some((text.pos, shape.clip_rect)),
+            _ => None,
+        });
+        out.textures_delta.clear();
+        painted
+    };
+    let _ = frame(0.5, None);
+    let original = frame(1.0, None).expect("ordinary corner toast").0;
+    let unchanged = frame(1.5, Some(disjoint)).expect("disjoint row keeps toast").0;
+    assert_eq!(original, unchanged);
+    let (_, clip) = frame(2.0, Some(row)).expect("collision has complete clear slot");
+    assert!(!clip.shrink(0.01).intersects(row));
+    assert!(frame(3.0, Some(screen)).is_none());
+    let _ = frame(3.5, None);
+    assert_eq!(frame(4.0, None).expect("row gone restores original").0, original);
+    assert!(frame(5.0, None).is_none());
+    assert!(cards.is_empty());
 }
 
 #[cfg(test)]
