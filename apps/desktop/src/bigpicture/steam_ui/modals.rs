@@ -746,6 +746,33 @@ fn confirm_footer(card_top: f32, card_bottom: f32, padding: f32, button_h: f32) 
     (bottom - h, h)
 }
 
+// Preserve the full button row on compact viewports without spending the
+// whole remaining height on dialog padding. Only reduce spacing, never the
+// scale of the title, disclosure, or actions.
+fn standard_confirm_insets(
+    screen_height: f32,
+    scale: f32,
+    padding: f32,
+    footer_gap: f32,
+    button_height: f32,
+    line_height: f32,
+) -> (f32, f32) {
+    let max_card_height = (screen_height - 32.0 * scale).max(1.0);
+    let budget = (max_card_height - button_height - line_height).max(0.0);
+    let ideal = 2.0 * padding + footer_gap;
+    let fit = (budget / ideal.max(1.0)).min(1.0);
+    (padding * fit, footer_gap * fit)
+}
+
+fn standard_disclosure_replaced(ui: &Ui, disclosure: Id) -> bool {
+    let key = Id::new(("steam-standard-confirm-disclosure", ui.ctx().viewport_id(), ui.layer_id()));
+    ui.ctx().data_mut(|data| {
+        let previous = data.get_temp::<Id>(key);
+        data.insert_temp(key, disclosure);
+        previous.is_some_and(|old| old != disclosure)
+    })
+}
+
 // Keep the review copy verbatim and prefer normal word breaks. If a token
 // still overflows (a URL or path), fall back to glyph breaks rather than
 // horizontally clipping the tail or replacing it with an ellipsis.
@@ -1429,6 +1456,16 @@ fn draw_confirm_modal_with_style(
     } else {
         modal_button_height(s).max(48.0 * s)
     };
+    let (pad_y, button_gap_y) = if uninstall {
+        (pad_y, button_gap_y)
+    } else {
+        // A short card still needs one complete line above its fixed footer.
+        // Measure against the larger title font, not the total wrapped text.
+        let line_height = ui.fonts_mut(|fonts| {
+            fonts.row_height(&w::font_bold(SpTypography::PAGE_TITLE * s))
+        }).max(30.0 * s);
+        standard_confirm_insets(screen.height(), s, pad_y, button_gap_y, btn_h, line_height)
+    };
     let content_h = pad_y + title_h + 12.0 * s + body_h + warning_h + button_gap_y + btn_h + pad_y;
     let card = centered_card(screen, card_w, content_h, s);
 
@@ -1467,6 +1504,19 @@ fn draw_confirm_modal_with_style(
         0.0
     };
 
+    // The owner can change the visible disclosure without switching views
+    // (for example, Quit while a different download becomes active). Never
+    // open the new copy at the old copy's offset or replay its queued input.
+    let replaced = !uninstall && active && clip.is_positive()
+        && ui.opacity() >= 0.99 && standard_disclosure_replaced(ui, review_id);
+    if replaced {
+        scroll.pos = 0.0;
+        scroll.target = 0.0;
+        focus.current = Some(spec.cancel_id);
+        focus.by_pointer = false;
+        focus.take_press();
+    }
+
     if !uninstall && active && clip.is_positive() {
         // Register below the action widgets: inert card content owns its
         // click, so a tap on the disclosure cannot reach the obscured view.
@@ -1484,7 +1534,7 @@ fn draw_confirm_modal_with_style(
         let wheel = if !uninstall && super::super::handoff::focused(ui.ctx()) {
             take_confirm_wheel(ui, body_clip, s)
         } else { 0.0 };
-        stick_delta + touch.scroll + wheel
+        if replaced { 0.0 } else { stick_delta + touch.scroll + wheel }
     } else { 0.0 };
     // The clipped disclosure decides the actual limit, not the entire card;
     // only its text moves. Cancel/Confirm stay in the fixed action row.
@@ -1516,8 +1566,9 @@ fn draw_confirm_modal_with_style(
         }
     }
     let buttons = Rect::from_min_size(pos2(card.left() + pad_x, button_y), vec2(inner_w, visible_button_h));
-    // The emulated pointer cannot hit the footer while a body touch owns
-    // the frame. Keep drawing and registering its real controller geometry.
+    // A body touch or replaced disclosure owns its outgoing pointer frame.
+    // Keep drawing and registering the real controller geometry for next frame.
+    let input_blocked = touch.block_activation || replaced;
     let outcome = paint_cancel_confirm_pair(
         ui,
         focus,
@@ -1530,10 +1581,10 @@ fn draw_confirm_modal_with_style(
         &spec.confirm_label,
         spec.destructive,
         active,
-        entrance.confirmation_allowed() && !touch.block_activation,
+        entrance.confirmation_allowed() && !input_blocked,
         s,
         presentation,
-        touch.block_activation,
+        input_blocked,
     );
     if !active {
         // Keep this frame's button geometry for next-frame directional
@@ -1541,7 +1592,7 @@ fn draw_confirm_modal_with_style(
         // the next begin() does not discard the remembered rows.
         focus.pause_frame();
     }
-    if active && chrome.dismissed_outside && !touch.block_activation {
+    if active && chrome.dismissed_outside && !input_blocked {
         // Dismissal is not an approval, even if the controller activated
         // a focused confirm button in the same frame.
         SpConfirmOutcome::dismissed(true)
@@ -5533,6 +5584,96 @@ mod tests {
                 } else {
                     assert_eq!(scroll.pos, 0.0);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn w46_compact_exit_review_keeps_a_complete_line_and_fixed_actions() {
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+            // Keep room for the normal hit height plus one text row, not for
+            // both full-size padding margins and the original footer gap.
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(380.0, 116.0 * scale));
+            let mut spec = restart_confirm_spec();
+            spec.title = "Quit Aurora?".to_owned();
+            let heading = spec.title.to_uppercase();
+            let name = format!("{} LAST", "Very-long.synthetic-北站_".repeat(45));
+            spec.body_lines = vec![name.clone()];
+            spec.warning_callout = None;
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut footer = None;
+
+            for (frame, delta) in [0.0, 20_000.0, 0.0].into_iter().enumerate() {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, false);
+                    let outcome = draw_confirm_modal(
+                        ui, &mut focus, &mut scroll, screen, scale, 1.0, delta, true, &spec,
+                    );
+                    assert!(!outcome.cancel_activated && !outcome.confirm_activated);
+                    let cancel = ui.ctx().read_response(spec.cancel_id).expect("live Cancel");
+                    let confirm = ui.ctx().read_response(spec.confirm_id).expect("live action");
+                    assert!(screen.contains_rect(cancel.rect) && screen.contains_rect(confirm.rect));
+                    assert!(cancel.rect.right() < confirm.rect.left());
+                    assert_eq!(*footer.get_or_insert((cancel.rect, confirm.rect)), (cancel.rect, confirm.rect));
+                });
+                out.textures_delta.clear();
+                let sought = if frame == 0 { &heading } else { &name };
+                let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text.as_str() == sought.as_str() => {
+                        Some((text, shape.clip_rect))
+                    }
+                    _ => None,
+                }).expect("production disclosure paint");
+                let bottom = text.pos.y + text.galley.size().y;
+                assert!(clip.top() < bottom && bottom <= clip.bottom() + 1.0, "review endpoint at {scale}");
+                assert!(clip.bottom() <= footer.unwrap().0.top(), "text cannot overlay actions");
+                assert!(!text.galley.elided);
+                if frame > 0 {
+                    assert!(scroll.pos > 0.0 && scroll.target == scroll.pos);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w46_exit_review_replacement_discards_old_scroll_and_cancel_is_default() {
+        let ctx = egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(490.0, 286.0));
+        let mut original = restart_confirm_spec();
+        original.title = "A download is in progress".to_owned();
+        original.body_lines = Vec::new();
+        original.warning_callout = Some("First fixture download notice. ".repeat(150));
+        let mut next = original.clone();
+        next.warning_callout = Some("Other fixture download notice. ".repeat(150));
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+
+        for (frame, delta) in [0.0, 20_000.0, 50.0, 0.0, 80.0].into_iter().enumerate() {
+            let spec = if frame < 2 { &original } else { &next };
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                if frame == 2 { focus.current = Some(spec.confirm_id); }
+                focus.begin(ui, None, frame == 2);
+                let outcome = draw_confirm_modal(
+                    ui, &mut focus, &mut scroll, screen, 1.42, 1.0, delta, true, spec,
+                );
+                assert!(!outcome.cancel_activated && !outcome.confirm_activated);
+                assert_eq!(focus.current, Some(spec.cancel_id));
+                assert!(!focus.take_press(), "old press cannot survive a disclosure replacement");
+            });
+            out.textures_delta.clear();
+            if matches!(frame, 1 | 4) {
+                assert!(scroll.pos > 0.0, "body keeps normal scrolling");
+            } else {
+                assert_eq!(scroll.pos, 0.0, "new disclosure starts at the top");
+                assert_eq!(scroll.target, 0.0);
             }
         }
     }

@@ -85,9 +85,8 @@ mod w45_property_controller_layout_tests {
     fn compact_150_percent_keeps_long_title_note_and_value_in_same_card() {
         let ctx = Context::default();
         ctx.run_ui(RawInput::default(), |ui| {
-            let ctx = ui.ctx();
             let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 800.0));
-            let painter = Painter::new(ctx.clone(), LayerId::background(), rect);
+            let painter = Painter::new(ui.ctx().clone(), LayerId::background(), rect);
             let words = [
                 "A very long game title for a narrow handheld display · Steam Input",
                 "Изменения вступают в силу после перезапуска игры.",
@@ -119,8 +118,7 @@ mod w45_property_controller_layout_tests {
     fn ordinary_wide_card_retains_the_existing_presentation() {
         let ctx = Context::default();
         ctx.run_ui(RawInput::default(), |ui| {
-            let ctx = ui.ctx();
-            let painter = Painter::new(ctx.clone(), LayerId::background(), Rect::EVERYTHING);
+            let painter = Painter::new(ui.ctx().clone(), LayerId::background(), Rect::EVERYTHING);
             for odin in [false, true] {
                 assert!(stacked_property_controller(
                     &painter, ["Game · Steam Input", "Changes apply on restart.", "Use default"],
