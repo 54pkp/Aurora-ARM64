@@ -272,7 +272,7 @@ fn observe_notice_roster(ui: &Ui, focus: &mut Focus, active: bool, model: &Notif
     let viewport = ctx.viewport_id();
     let frame = ctx.cumulative_frame_nr();
     let key = ui.id().with(("w48-qam-notice-roster", viewport));
-    let press_key = ui.id().with(("qam-notice-press", viewport));
+    let press_key = activity_press_key(ui, ActivityPressDomain::Notice);
     let roster = NoticeRoster::from_model(model, ordered);
     let current = focus.current;
     let (retired, destination) = ctx.data_mut(|data| {
@@ -296,7 +296,7 @@ fn observe_notice_roster(ui: &Ui, focus: &mut Focus, active: bool, model: &Notif
         // A controller edge prepared on the previous roster and any old
         // pointer release are not permission for the newly painted list.
         focus.take_press();
-        focus.suppress_drawer_pointer();
+        focus.retire_drawer_pointer_for_repaint();
         if let Some(destination) = destination {
             focus.redirect_direction(destination);
         }
@@ -477,6 +477,10 @@ impl NoticeContact {
     }
 }
 
+fn activity_press_key(ui: &Ui, domain: ActivityPressDomain) -> Id {
+    ui.id().with(("qam-activity-press", domain, ui.ctx().viewport_id()))
+}
+
 /// Egui may attribute a release using the previous pass's widget bounds.
 /// The host still validates (index, id) for routing; this visual receipt
 /// additionally prevents an older press following the row through a relayout.
@@ -490,7 +494,7 @@ fn activity_pointer_allows(
 ) -> bool {
     let ctx = ui.ctx();
     let frame = ctx.cumulative_frame_nr();
-    let key = ui.id().with(("qam-activity-press", domain, ctx.viewport_id()));
+    let key = activity_press_key(ui, domain);
     let (input, down) =
         ui.input(|i| (NoticeContact::from_events(&i.events, rect), i.pointer.primary_down()));
     let clicked = response.is_some_and(|r| r.clicked());
@@ -1641,7 +1645,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn w46_notice_press_does_not_follow_relayout_or_replacement() {
         use egui::{Event, Modifiers, PointerButton};
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
@@ -1699,6 +1702,38 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn w50_notice_retirement_clears_the_actual_notice_domain_only() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        let rect = Rect::from_min_size(pos2(72.0, 120.0), vec2(356.0, 80.0));
+        let mut focus = Focus::default();
+        let mut model = w27_live_notice_fixture();
+        let notice = notice_id(42, 0);
+        let friend = Id::unique("w50-other-activity-domain");
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            observe_notice_roster(ui, &mut focus, true, &model,
+                &order_notice_rows(&model.items, notice_local_day));
+            let notice_key = activity_press_key(ui, ActivityPressDomain::Notice);
+            let friend_key = activity_press_key(ui, ActivityPressDomain::Friend);
+            let frame = ui.ctx().cumulative_frame_nr();
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(notice_key, NoticePress { id: notice, rect, frame, touch: None });
+                d.insert_temp(friend_key, NoticePress { id: friend, rect, frame, touch: None });
+            });
+            // A real roster refresh revokes the saved receipt even when
+            // the notice's identity and geometry do not change.
+            model.refresh += 1;
+            observe_notice_roster(ui, &mut focus, true, &model,
+                &order_notice_rows(&model.items, notice_local_day));
+            assert!(ui.ctx().data(|d| d.get_temp::<NoticePress>(notice_key)).is_none());
+            assert_eq!(ui.ctx().data(|d| d.get_temp::<NoticePress>(friend_key)).unwrap().id, friend);
+            let retired = focus.item(ui, notice, rect, screen, Place::Page);
+            assert!(!retired.activated && retired.response.is_none());
+        }).textures_delta.clear();
+    }
 
     #[test]
     fn w48_notice_reorder_restores_logical_row_without_replaying_controller_edge() {

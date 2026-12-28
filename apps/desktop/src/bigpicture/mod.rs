@@ -11295,6 +11295,20 @@ mod guide_tests {
         });
         out.textures_delta.clear();
 
+        // The fallback was assigned at end(), after Chat's previous item
+        // painted. Register the restored opener visibly as focused before a
+        // new directional edge can leave it (W47 return contract).
+        let mut out = ctx.run_ui(frame(), |ui| {
+            bp.focus.begin(ui, None, false);
+            assert!(!bp.focus.item(ui, join, join_rect, canvas, Place::Page).activated);
+            let reveal = bp.focus.item(ui, chat, chat_rect, canvas, Place::Page);
+            assert!(reveal.focused && !reveal.activated);
+            assert!(!bp.focus.item(ui, invite, invite_rect, canvas, Place::Page).activated);
+            assert!(!bp.focus.end(&[chat], tab_id(Tab::Friends)));
+            assert_eq!(bp.focus.current, Some(chat));
+        });
+        out.textures_delta.clear();
+
         // Explicit gamepad navigation still reaches the invite; no auto-send
         // or real friend/account is involved in this geometry-only fixture.
         let mut out = ctx.run_ui(frame(), |ui| {
