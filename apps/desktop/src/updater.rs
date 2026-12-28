@@ -98,8 +98,14 @@ fn settings_path() -> PathBuf {
     client::store::config_dir().join("updater.json")
 }
 
+// Pure derivation shared by the real updater and its owned-directory tests.
+// Only the production entry point resolves the application config root.
+fn updates_dir_in(config_root: &std::path::Path) -> PathBuf {
+    config_root.join("updates")
+}
+
 fn updates_dir() -> PathBuf {
-    client::store::config_dir().join("updates")
+    updates_dir_in(&client::store::config_dir())
 }
 
 pub(crate) fn is_safe_setup_name(name: &str) -> bool {
@@ -866,24 +872,33 @@ mod tests {
             assert!(!super::is_safe_setup_name(bad), "expected unsafe setup_name rejection for {bad:?}");
         }
 
-        // Updates dir lives under config_dir/updates, never std::env::temp_dir().
-        assert_eq!(super::updates_dir(), client::store::config_dir().join("updates"));
-
-        let base = std::env::temp_dir().join(format!("sir-upd-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let updates = base.join("cfg").join("updates");
+        // Exercise the production path derivation with an owned config root,
+        // without resolving (or creating) the ordinary user's config directory.
+        let temp = tempfile::Builder::new().prefix("sir-upd-test-").tempdir().unwrap();
+        let base = temp.path();
+        let config_root = base.join("cfg");
+        let updates = super::updates_dir_in(&config_root);
+        assert_eq!(updates, config_root.join("updates"));
+        assert_eq!(updates.parent(), Some(config_root.as_path()));
+        assert_ne!(updates, base.join("updates"));
+        assert!(!config_root.exists(), "deriving the path must not create the config root");
 
         let payload = b"MZ-fake-aurora-installer-binary";
         let want: String = Sha256::digest(payload).iter().map(|b| format!("{b:02x}")).collect();
 
         assert!(super::stage_installer_in(&updates, "../evil.exe", payload).is_err());
+        assert!(!config_root.exists(), "an unsafe filename must not create the staging root");
         let staged = super::stage_installer_in(&updates, "Aurora-Setup-0.9.1.exe", payload).unwrap();
+        assert_eq!(staged, updates.join("Aurora-Setup-0.9.1.exe"));
+        assert_eq!(std::fs::read(&staged).unwrap().as_slice(), &payload[..]);
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let cfg_mode = std::fs::metadata(&config_root).unwrap().permissions().mode() & 0o777;
             let d_mode = std::fs::metadata(&updates).unwrap().permissions().mode() & 0o777;
             let f_mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+            assert_eq!(cfg_mode, 0o700, "config parent must be 0700");
             assert_eq!(d_mode, 0o700, "updates staging dir must be 0700");
             assert_eq!(f_mode, 0o600, "staged setup file must be 0600");
         }
@@ -917,6 +932,7 @@ mod tests {
         assert!(!super::verify_staged_setup_in(&updates, &staged, &want));
         assert!(!staged.exists(), "tampered installer must be unlinked");
 
-        let _ = std::fs::remove_dir_all(&base);
+        // The uniquely created TempDir owns cleanup; never remove a
+        // predictable process-ID path that might predate this fixture.
     }
 }

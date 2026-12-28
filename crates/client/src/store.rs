@@ -218,11 +218,33 @@ fn resolve_local_data_dir(primary: Option<PathBuf>) -> PathBuf {
     dir
 }
 
-// Unit tests must never resolve a normal account's config/data directories.
+// The desktop test binary depends on a normal client library: cfg(test) does
+// not propagate. Only the dedicated Windows debug feature AND an explicit
+// process marker activate its disposable profile. A malformed marker fails
+// closed; it is never interpreted as a path or as permission to use real data.
+#[cfg(any(test, all(target_os = "windows", debug_assertions, feature = "windows-test-profile")))]
+fn windows_test_profile_marker(marker: Option<&std::ffi::OsStr>) -> Result<bool, &'static str> {
+    match marker {
+        None => Ok(false),
+        Some(value) if value == std::ffi::OsStr::new("1") => Ok(true),
+        Some(_) => Err("AURORA_WINDOWS_TEST_PROFILE must be exactly 1 or unset"),
+    }
+}
+
+#[cfg(all(not(test), target_os = "windows", debug_assertions, feature = "windows-test-profile"))]
+fn windows_test_profile_active() -> bool {
+    static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        windows_test_profile_marker(std::env::var_os("AURORA_WINDOWS_TEST_PROFILE").as_deref())
+            .expect("invalid managed Windows test profile marker")
+    })
+}
+
+// Unit and explicitly managed Windows tests must never resolve a normal account's config/data directories.
 // Keep one uniquely created directory for this whole libtest process (not a
 // thread-local root). A static retains the TempDir guard for every test; no
 // explicit cleanup of this root or any prior process's files is attempted.
-#[cfg(test)]
+#[cfg(any(test, all(target_os = "windows", debug_assertions, feature = "windows-test-profile")))]
 pub(crate) fn test_profile_root() -> &'static Path {
     static ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
@@ -233,7 +255,7 @@ pub(crate) fn test_profile_root() -> &'static Path {
     }).path()
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(target_os = "windows", debug_assertions, feature = "windows-test-profile")))]
 fn create_test_profile() -> std::io::Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("aurora-client-test-");
@@ -265,7 +287,7 @@ fn create_test_profile() -> std::io::Result<tempfile::TempDir> {
 
 // A read may initialize the private process root, but never creates or
 // changes permissions on the config child. A creating call fails closed.
-#[cfg(test)]
+#[cfg(any(test, all(target_os = "windows", debug_assertions, feature = "windows-test-profile")))]
 fn test_profile_dir(root: &Path, child: &str, create: bool) -> std::io::Result<PathBuf> {
     assert!(matches!(child, "config" | "data"));
     let dir = root.join(child);
@@ -336,6 +358,10 @@ pub(crate) fn config_dir_for_read() -> PathBuf {
     if let Some(root) = preview_root() {
         return root.to_path_buf();
     }
+    #[cfg(all(not(test), target_os = "windows", debug_assertions, feature = "windows-test-profile"))]
+    if windows_test_profile_active() {
+        return test_profile_dir(test_profile_root(), "config", false).expect("isolated test config read path");
+    }
     #[cfg(test)]
     { test_profile_dir(test_profile_root(), "config", false).expect("isolated test config read path") }
     #[cfg(not(test))]
@@ -345,6 +371,10 @@ pub(crate) fn config_dir_for_read() -> PathBuf {
 pub fn config_dir() -> PathBuf {
     if let Some(root) = preview_root() {
         return root.to_path_buf();
+    }
+    #[cfg(all(not(test), target_os = "windows", debug_assertions, feature = "windows-test-profile"))]
+    if windows_test_profile_active() {
+        return test_profile_dir(test_profile_root(), "config", true).expect("create isolated test config directory");
     }
     #[cfg(test)]
     { test_profile_dir(test_profile_root(), "config", true).expect("create isolated test config directory") }
@@ -360,6 +390,10 @@ pub fn local_data_dir() -> PathBuf {
         let _ = ensure_private_dir_at(&dir, Some(root));
         return dir;
     }
+    #[cfg(all(not(test), target_os = "windows", debug_assertions, feature = "windows-test-profile"))]
+    if windows_test_profile_active() {
+        return test_profile_dir(test_profile_root(), "data", true).expect("create isolated test data directory");
+    }
     #[cfg(test)]
     { test_profile_dir(test_profile_root(), "data", true).expect("create isolated test data directory") }
     #[cfg(not(test))]
@@ -370,16 +404,12 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     if let Some(root) = preview_root() {
         return ensure_private_dir_at(dir, Some(root));
     }
-    #[cfg(test)]
-    {
-        let root = test_profile_root();
-        if dir.starts_with(root) {
-            return ensure_private_dir_at(dir, Some(root));
-        }
-        // Explicit fixture paths (including the pinned QA scopes) retain
-        // their normal permissions checks. Never consult ProjectDirs here.
-        ensure_private_dir_at(dir, None)
+    #[cfg(all(not(test), target_os = "windows", debug_assertions, feature = "windows-test-profile"))]
+    if windows_test_profile_active() {
+        return ensure_test_private_dir(dir);
     }
+    #[cfg(test)]
+    { ensure_test_private_dir(dir) }
     #[cfg(not(test))]
     {
         let proj = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust");
@@ -399,6 +429,17 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
         }
         ensure_private_dir_at(dir, None)
     }
+}
+
+#[cfg(any(test, all(target_os = "windows", debug_assertions, feature = "windows-test-profile")))]
+fn ensure_test_private_dir(dir: &Path) -> std::io::Result<()> {
+    let root = test_profile_root();
+    if dir.starts_with(root) {
+        return ensure_private_dir_at(dir, Some(root));
+    }
+    // Explicit fixture paths (including the pinned QA scopes) retain
+    // their normal permissions checks. Never consult ProjectDirs here.
+    ensure_private_dir_at(dir, None)
 }
 
 fn ensure_private_dir_at(dir: &Path, base: Option<&Path>) -> std::io::Result<()> {
@@ -1042,6 +1083,16 @@ mod tests {
         assert_eq!(std::fs::metadata(&fb).unwrap().permissions().mode() & 0o777, 0o700);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w17_managed_windows_profile_marker_is_exact_and_never_a_path() {
+        use std::ffi::OsStr;
+        assert_eq!(windows_test_profile_marker(None), Ok(false));
+        assert_eq!(windows_test_profile_marker(Some(OsStr::new("1"))), Ok(true));
+        for invalid in ["", "0", "true", "01", " 1", "fixture/path"] {
+            assert!(windows_test_profile_marker(Some(OsStr::new(invalid))).is_err());
+        }
     }
 
     #[test]

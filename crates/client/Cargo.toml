@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Opt-in only for the managed Windows desktop test process.
+windows-test-profile = []
+
 [dependencies]
 tempfile = "3"
 net.workspace = true
