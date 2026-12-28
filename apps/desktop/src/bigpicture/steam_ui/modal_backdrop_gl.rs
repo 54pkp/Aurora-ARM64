@@ -314,9 +314,9 @@ pub(crate) fn paint_dialog_backdrop(p: &Painter, rect: Rect, scale: f32, extent:
 /// Unified outer `<BackgroundGlass>` `.darkblur` backdrop for launcher QAM
 /// across ALL 7 tabs (`Notifications`, `Friends`, `Settings`, `Performance`,
 /// `Media`, `Help`, `Decky`) and all Decky subpages (`sp.js` Mod 13434 / 70240).
-/// Emits ONE invariant Gaussian blur underlay (when `allow_blur` is true and
-/// Glow is available) followed by ONE pure-black `rgba(0,0,0,0.70)` dim veil
-/// strictly on the exposed left canvas.
+/// The exposed body keeps its existing blur and pure-black 0.70 veil. An
+/// ordinary full-width ROOT aperture also paints the disjoint launcher footer
+/// like Left Main Menu; both use the same current pre-glass sample.
 pub(crate) fn paint_launcher_qam_backdrop(
     p: &Painter,
     bounds: Rect,
@@ -325,11 +325,40 @@ pub(crate) fn paint_launcher_qam_backdrop(
     extent: f32,
     allow_blur: bool,
 ) {
-    shared::paint_launcher_qam_backdrop(p, bounds, panel_left, scale, extent, |blur| {
-        allow_blur
-            .then(|| same_frame_callback(p, Surface::BackgroundGlass, blur, extent >= 0.999, SideCapture::Independent))
-            .flatten()
-    });
+    // The contrast path's footer is opaque; do not introduce a new effect
+    // there, in a child viewport, or below a caller's cropped local canvas.
+    let footer = if allow_blur && p.ctx().viewport_id() == ViewportId::ROOT {
+        shared::launcher_qam_footer_band(bounds, p.ctx().content_rect(), p.clip_rect())
+    } else {
+        Rect::NOTHING
+    };
+    if !footer.is_positive() {
+        shared::paint_launcher_qam_backdrop(p, bounds, panel_left, scale, extent, |blur| {
+            allow_blur
+                .then(|| same_frame_callback(p, Surface::BackgroundGlass, blur, extent >= 0.999, SideCapture::Independent))
+                .flatten()
+        });
+        return;
+    }
+
+    let mut body_marker = false;
+    shared::paint_launcher_qam_backdrop_with_footer(
+        p, bounds, panel_left, footer, scale, extent, |rect, blur| {
+            let is_footer = rect == footer;
+            let role = side_capture_role(p, rect, blur.sigma_points());
+            // When an unexpected clip breaks adjacency, dim the footer but
+            // never convolve a halo over the already-filtered body.
+            if is_footer && body_marker && !matches!(&role, SideCapture::Footer(_)) {
+                return None;
+            }
+            let mark = same_frame_callback(p, Surface::BackgroundGlass, blur,
+                !is_footer && extent >= 0.999, role);
+            if !is_footer {
+                body_marker = mark.is_some();
+            }
+            mark
+        },
+    );
 }
 
 /// Shared outer `<BackgroundGlass>` same-frame Gaussian blur underlay for
@@ -1193,6 +1222,72 @@ mod tests {
         let dim_idx = menu_out.shapes.iter().position(|s| matches!(&s.shape,
             Shape::Rect(r) if r.rect == bounds && r.fill == veil)).unwrap();
         assert!(cb_idx < dim_idx);
+    }
+
+    #[test]
+    fn launcher_qam_footer_shares_current_glass_and_fades_without_accumulating() {
+        use egui::{Color32, RawInput, Shape, pos2};
+        let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(240.0, 180.0));
+        let aperture = Rect::from_min_max(pos2(0.0, 25.0), pos2(240.0, 160.0));
+        let footer = Rect::from_min_max(pos2(0.0, 160.0), full.max);
+        let chrome = Color32::from_rgba_unmultiplied(20, 34, 49, 127);
+        for (has_glow, ordinary) in [(true, true), (false, true), (true, false)] {
+            let ctx = Context::default();
+            let _owner = PowerBackdrop::new(&ctx, has_glow);
+            for (extent, base) in [
+                (0.0_f32, Color32::BLUE), (0.45, Color32::GREEN),
+                (1.0, Color32::BLUE), (0.35, Color32::GREEN),
+                (0.0, Color32::BLUE), (1.0, Color32::GREEN),
+            ] {
+                let left = full.right() - 70.0 * extent;
+                let body = Rect::from_min_max(aperture.min, pos2(left, aperture.bottom()));
+                let veil = Color32::from_black_alpha((255.0 * 0.70 * extent).round() as u8);
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                    let p = ui.painter().with_clip_rect(full);
+                    p.rect_filled(full, 0.0, base);
+                    paint_launcher_qam_backdrop(&p, aperture, left, 1.42, extent, ordinary);
+                    if has_glow && ordinary && extent > 0.0 {
+                        // The production adjacent marker path has consumed
+                        // the body's planning entry, not left a second root.
+                        let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), ctx.viewport_id()));
+                        assert!(ctx.data(|d| d.get_temp::<SideMarker>(key)).is_none());
+                    }
+                    p.rect_filled(footer, 0.0, chrome);
+                });
+                out.textures_delta.clear();
+                let expected = if extent <= 0.0 {
+                    vec![]
+                } else if ordinary {
+                    vec![body, footer]
+                } else {
+                    vec![body]
+                };
+                let masks: Vec<_> = out.shapes.iter().enumerate().filter_map(|(i, s)| match &s.shape {
+                    Shape::Rect(r) if r.fill == veil => Some((i, r.rect)),
+                    _ => None,
+                }).collect();
+                assert_eq!(masks.iter().map(|&(_, r)| r).collect::<Vec<_>>(), expected);
+                assert!(!body.intersect(footer).is_positive());
+                let markers: Vec<_> = out.shapes.iter().enumerate().filter_map(|(i, s)| match &s.shape {
+                    Shape::Callback(mark) => {
+                        assert!(mark.callback.is::<CallbackFn>());
+                        assert_eq!(s.clip_rect, mark.rect);
+                        Some((i, mark.rect))
+                    }
+                    _ => None,
+                }).collect();
+                if has_glow && ordinary && extent > 0.0 {
+                    assert_eq!(markers.iter().map(|&(_, r)| r).collect::<Vec<_>>(), expected);
+                    assert!(markers[0].0 < markers[1].0 && markers[1].0 < masks[0].0);
+                } else {
+                    assert!(markers.is_empty());
+                }
+                let chrome_index = out.shapes.iter().position(|s|
+                    matches!(&s.shape, Shape::Rect(r) if r.rect == footer && r.fill == chrome)
+                ).unwrap();
+                assert!(masks.iter().all(|&(i, _)| i < chrome_index));
+            }
+        }
     }
 
     #[test]
