@@ -6610,13 +6610,15 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         paint::qa_allow_game_title(title_id.filter(|id| *id > 0 && *id < 0x8000_0000).and_then(|id| app.state.app_name(id)));
     }
     let mut speech_settings = bp.settings.ensure_accessibility_loaded().reader_settings();
-    speech_settings.enabled &= bp.active && bp.is_steam_skin() && !app.demo && !app.exiting;
+    speech_settings.enabled &= bp.active && bp.is_steam_skin() && !app.demo && !app.exiting
+        && focus::reader::preference_read_known(ui.ctx());
     set_accessibility_reader(ui.ctx(), speech_settings);
     focus::reader::begin(ui.ctx(), speech_settings.enabled && !app.demo && !app.exiting);
     bp.frame(app, ui, actions);
     // Same-pass setting edits must retire an old queued utterance immediately.
     let mut speech_settings = bp.settings.ensure_accessibility_loaded().reader_settings();
-    speech_settings.enabled &= bp.active && bp.is_steam_skin() && !app.demo && !app.exiting;
+    speech_settings.enabled &= bp.active && bp.is_steam_skin() && !app.demo && !app.exiting
+        && focus::reader::preference_read_known(ui.ctx());
     set_accessibility_reader(ui.ctx(), speech_settings);
     if qa {
         qa_state::publish_frame(&bp, app, ui.ctx());
@@ -7415,6 +7417,7 @@ impl BigPicture {
         use focus_arbitrator::ForegroundLayer;
         if ctx.viewport_id() != egui::ViewportId::ROOT || !handoff::focused(ctx)
             || !self.active || !self.is_steam_skin() || app.demo || app.exiting
+            || !focus::reader::preference_read_known(ctx)
             || app.launch_popup.is_some() || self.reader_sensitive_cover(ctx)
         {
             return None;

@@ -102,6 +102,20 @@ impl Arbiter {
 
 fn key() -> Id { Id::new("w50-reader-focus-arbiter-root") }
 fn root(ctx: &Context) -> bool { ctx.viewport_id() == ViewportId::ROOT }
+
+// The ordinary initial configuration loader already fails closed. Once the
+// explicit settings reader reports an unknown read, a cached enabled value
+// is no longer permission. Only a confirmed read/save can re-admit it.
+fn preference_key() -> Id { Id::new("w50-reader-preference-read-known-root") }
+pub(crate) fn preference_read_known(ctx: &Context) -> bool {
+    root(ctx) && ctx.data(|d| d.get_temp::<bool>(preference_key())).unwrap_or(true)
+}
+pub(crate) fn set_preference_read_known(ctx: &Context, known: bool) {
+    if root(ctx) {
+        ctx.data_mut(|d| d.insert_temp(preference_key(), known));
+    }
+}
+
 pub(crate) fn begin(ctx: &Context, enabled: bool) {
     if !root(ctx) { return }
     let stamp = Stamp::now(ctx);

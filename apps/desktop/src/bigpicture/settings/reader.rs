@@ -40,7 +40,8 @@ fn on_off(value:bool)->&'static str{if value{t!("On")}else{t!("Off")}}
 struct Scope {viewport:egui::ViewportId,visit:u64,since:u64,in_game:bool}
 impl Scope {
     fn capture(bp:&BigPicture,ctx:&egui::Context)->Option<Self>{
-        (bp.active&&bp.is_steam_skin()&&bp.page()==Page::Settings
+        (ctx.viewport_id()==egui::ViewportId::ROOT
+            &&bp.active&&bp.is_steam_skin()&&bp.page()==Page::Settings
             &&bp.settings.section==ACCESSIBILITY&&listed_dropdown_root(bp)
             &&!bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings))
             .then_some(Self{viewport:ctx.viewport_id(),visit:bp.page_focus_epoch,
@@ -56,10 +57,16 @@ impl Scope {
 struct ReadStatus{scope:Scope,known:bool,frame:u64}
 fn status_id(ctx:&egui::Context)->Id{Id::new(("w50-reader-panel-status",ctx.viewport_id()))}
 fn set_status(ctx:&egui::Context,scope:Scope,known:bool){
-    ctx.data_mut(|d|d.insert_temp(status_id(ctx),ReadStatus{scope,known,frame:ctx.cumulative_frame_nr()}));
+    // Viewport and frame getters also lock the egui Context. Capture before
+    // borrowing its data so the actual panel cannot deadlock itself.
+    let id=status_id(ctx);
+    let frame=ctx.cumulative_frame_nr();
+    ctx.data_mut(|d|d.insert_temp(id,ReadStatus{scope,known,frame}));
+    crate::bigpicture::focus::reader::set_preference_read_known(ctx,known);
 }
 fn read_known(ctx:&egui::Context,scope:Scope)->bool{
-    ctx.data(|d|d.get_temp::<ReadStatus>(status_id(ctx))).is_some_and(|v|v.scope==scope&&v.known)
+    let id=status_id(ctx);
+    ctx.data(|d|d.get_temp::<ReadStatus>(id)).is_some_and(|v|v.scope==scope&&v.known)
 }
 // A failed read cannot manufacture a known default for an invalid file.
 // Refresh only for an actual new settings visit or explicit Retry.
@@ -67,9 +74,12 @@ fn refresh(bp:&mut BigPicture,ctx:&egui::Context,scope:Scope)->bool{
     match display_ergonomics::read_scale_preferences(){
         Ok(confirmed)=>{
             let current=confirmed.reader_settings();
+            if !current.enabled || current!=bp.settings.accessibility_cfg.reader_settings(){
+                reader::cancel();
+            }
             bp.settings.accessibility_cfg=confirmed;
-            reader::set_current(current);
-            if !current.enabled{reader::cancel();}
+            // Only the authenticated/root presentation wrapper publishes the
+            // effective setting. A panel construction is not permission.
             set_status(ctx,scope,true);true
         }
         Err(_)=>{
@@ -79,7 +89,8 @@ fn refresh(bp:&mut BigPicture,ctx:&egui::Context,scope:Scope)->bool{
 }
 pub(super) fn prepare(bp:&mut BigPicture,ctx:&egui::Context){
     let Some(scope)=Scope::capture(bp,ctx) else {return;};
-    let prior=ctx.data(|d|d.get_temp::<ReadStatus>(status_id(ctx)));
+    let id=status_id(ctx);
+    let prior=ctx.data(|d|d.get_temp::<ReadStatus>(id));
     let frame=ctx.cumulative_frame_nr();
     if let Some(previous)=prior.filter(|v|v.scope==scope&&
         frame.saturating_sub(v.frame)<=1) {
@@ -125,9 +136,10 @@ fn apply(scope:Scope,before:ReaderSettings,next:ReaderSettings,bp:&mut BigPictur
         Ok(verified)
     })();
     match outcome{
-        Ok(verified)=>{
-            reader::set_current(verified);
-            if !verified.enabled{reader::cancel();}
+        Ok(_verified)=>{
+            // Revoke the old voice/selection immediately. The retained ROOT
+            // wrapper publishes the confirmed new setting after this draw.
+            reader::cancel();
             set_status(ctx,scope,true);
         }
         Err(error)=>{
@@ -166,7 +178,7 @@ pub(super) fn rows(bp:&BigPicture,ctx:&egui::Context)->Vec<Row>{
     }
     let current=bp.settings.accessibility_cfg.reader_settings();
     // Same settings + locale publish is idempotent; engine owns dispatch.
-    reader::set_current(current);
+    // Reading/painting a row never starts the speech worker itself.
     let failed=current.enabled&&reader::failed();
     let note=if failed{t!("Screen reader unavailable. Change a setting or disable it to retry.")}
         else{t!("Read public focused controls aloud.")};
@@ -206,8 +218,13 @@ pub(super) fn publish_public_labels(bp:&BigPicture,ctx:&egui::Context,rows:&[Row
             label_for_key(key,cfg,reduced_motion,shown_text_pct).map(|label|(Id::unique(("bp-set-row",ACCESSIBILITY,key)),label))
         }).collect()
     }else{Vec::new()};
-    ctx.data_mut(|d|d.insert_temp(Id::new(("w50-reader-accessibility-labels",ctx.viewport_id())),
-        (ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr(),labels)));
+    publish_label_map(ctx,labels);
+}
+fn publish_label_map(ctx:&egui::Context,labels:Vec<(Id,String)>){
+    let key=Id::new(("w50-reader-accessibility-labels",ctx.viewport_id()));
+    let frame=ctx.cumulative_frame_nr();
+    let pass=ctx.cumulative_pass_nr();
+    ctx.data_mut(|d|d.insert_temp(key,(frame,pass,labels)));
 }
 #[cfg(test)]
 mod tests{
@@ -247,6 +264,34 @@ mod tests{
         assert_eq!(raw["future_reader_sibling"]["sentinel"],serde_json::json!(7));
         assert_eq!(raw["high_contrast"],serde_json::json!(true));
         assert_eq!(raw["ui_text_scale_pct"],serde_json::json!(125));
+    }
+    #[test]
+    fn w50_reader_panel_stamp_and_unknown_preference_revoke_root_permission(){
+        let ctx=egui::Context::default();
+        let scope=Scope{viewport:ctx.viewport_id(),visit:9,since:17,in_game:false};
+        let other=Scope{visit:10,..scope};
+        use crate::bigpicture::focus::reader::preference_read_known;
+        assert!(preference_read_known(&ctx));
+        set_status(&ctx,scope,true);
+        assert!(read_known(&ctx,scope));
+        assert!(!read_known(&ctx,other));
+        assert!(preference_read_known(&ctx));
+        set_status(&ctx,scope,false);
+        assert!(!read_known(&ctx,scope));
+        assert!(!preference_read_known(&ctx));
+        // A cached enabled preference or the next menu paint must not
+        // implicitly restore authority after failed explicit readback.
+        let mut cfg=AccessibilityConfig::default();
+        cfg.set_reader_settings(ReaderSettings{enabled:true,..Default::default()});
+        assert!(cfg.reader_settings().enabled && !preference_read_known(&ctx));
+        let id=Id::unique(("bp-set-row",ACCESSIBILITY,"disp-reader-enabled"));
+        publish_label_map(&ctx,vec![(id,"Public controls".into())]);
+        let map=Id::new(("w50-reader-accessibility-labels",ctx.viewport_id()));
+        let (frame,pass,rows)=ctx.data(|d|d.get_temp::<(u64,u64,Vec<(Id,String)>)>(map)).unwrap();
+        assert_eq!((frame,pass),(ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr()));
+        assert_eq!(rows,vec![(id,"Public controls".into())]);
+        set_status(&ctx,scope,true);
+        assert!(preference_read_known(&ctx));
     }
     #[test]
     fn w50_reader_public_keys_are_explicit_and_never_accept_private_strings(){
