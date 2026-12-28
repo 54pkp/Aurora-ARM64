@@ -4,7 +4,9 @@
 use super::platforms::{PlatformSelection, front_witness, query_witness, windows_confirmed};
 use model::AppId;
 use std::collections::{HashMap, HashSet};
-use store::{Item, Result, Section, StoreClient, query::{Filters, QueryItem, QueryPage, SearchPage}};
+use store::{Item, Result, Section, StoreClient, query::{Filters, PlatformEvidence, QueryItem, QueryPage, SearchPage, SearchPlatformEvidence}};
+use super::{Load, Shared};
+use std::time::{Duration, Instant};
 
 /// Page and suggestion fetches already cap their ranked windows; bound the
 /// additional Store item lookups even for Creator and front-page collections.
@@ -67,17 +69,37 @@ impl PlatformCatalog {
     }
 
     pub(super) async fn search_with_total(&self, term: &str) -> Result<SearchPage> {
-        self.filter_search(self.client.search_with_total(term).await?).await
+        self.filter_search(self.client.search_with_total_platforms(term).await?).await
     }
 
     pub(super) async fn search_suggestions(&self, term: &str, limit: u32, excluded: &[u32]) -> Result<SearchPage> {
-        self.filter_search(self.client.search_suggestions(term, limit, excluded).await?).await
+        self.filter_search(self.client.search_suggestions_with_platforms(term, limit, excluded).await?).await
     }
 
-    async fn filter_search(&self, mut page: SearchPage) -> Result<SearchPage> {
+    async fn filter_search(&self, (mut page, mut evidence): SearchPlatformEvidence) -> Result<SearchPage> {
         if self.selection.active() {
             page.store_total = projected_total(page.store_total, page.items.is_empty());
-            self.filter_items(&mut page.items).await?;
+            let pending: Vec<_> = page.items.iter().filter(|item|
+                self.selection.matches(evidence.get(&item.app_id).copied().unwrap_or_default()).is_none()
+            ).map(|item| item.app_id).take(MAX_PLATFORM_CARDS).collect();
+            // SearchSuggestions already supplied all positive platforms. Only
+            // hydrate unresolved rows using the same established GetItems call.
+            for batch in pending.chunks(50) {
+                match self.client.item_platform_evidence(batch).await {
+                    Ok(fresh) => {
+                        for (id, flags) in fresh { evidence.insert(id, flags); }
+                    }
+                    Err(error) if evidence.values().any(|p| self.selection.matches(*p) == Some(true)) => {
+                        tracing::warn!("store platform hydration: {error}");
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            page.items.retain_mut(|item| {
+                let proof = evidence.get(&item.app_id).copied().unwrap_or_default();
+                item.windows = proof.windows == Some(true);
+                self.selection.matches(proof) == Some(true)
+            });
         }
         Ok(page)
     }
@@ -95,9 +117,11 @@ impl PlatformCatalog {
         let ids: Vec<_> = ids.filter(|id| *id != 0 && seen.insert(*id)).take(MAX_PLATFORM_CARDS).collect();
         if ids.is_empty() { return Ok(HashMap::new()); }
         let mut evidence = HashMap::new();
-        for item in self.client.items(&ids).await? {
-            if seen.contains(&item.app_id) {
-                *evidence.entry(item.app_id).or_default() |= query_witness(item.platforms);
+        for batch in ids.chunks(50) {
+            for (id, proof) in self.client.item_platform_evidence(batch).await? {
+                if seen.contains(&id) {
+                    evidence.insert(id, query_witness(proof.positive()));
+                }
             }
         }
         Ok(evidence)
@@ -148,6 +172,102 @@ fn retain_query_items(items: &mut Vec<QueryItem>, selection: PlatformSelection) 
     }
 }
 
+pub(super) type HomeScope = (model::SteamId, u64, Option<u64>, String, &'static str);
+
+pub(super) fn home_scope(state: &client::State) -> Option<HomeScope> {
+    if !state.online() || state.steam_id == 0 || state.launch_epoch == 0 || state.account == "demo" {
+        return None;
+    }
+    let country = model::store_country(state.wallet.map(|w| w.1), state.country.trim())?;
+    Some((state.steam_id, state.launch_epoch, state.connection_attempt,
+        country.to_ascii_lowercase(), i18n::language().steam_name()))
+}
+
+const HOME_TTL: Duration = Duration::from_secs(60);
+const MAX_HOME_PENDING: usize = 100;
+const MAX_HOME_CACHED: usize = 256;
+
+type EvidenceBatch = (Instant, HashMap<AppId, PlatformEvidence>);
+
+/// One scoped, bounded batch at a time. Store::fetch owns repaint and weak
+/// output delivery. Dropping this cache also drops the old result slot.
+#[derive(Default)]
+pub(super) struct HomePlatformCache {
+    scope: Option<HomeScope>,
+    cached: HashMap<AppId, (Instant, std::result::Result<PlatformEvidence, String>)>,
+    pending: Vec<AppId>,
+    flight: Option<(Vec<AppId>, Shared<EvidenceBatch>)>,
+}
+
+impl HomePlatformCache {
+    pub(super) fn sync(&mut self, scope: Option<HomeScope>) {
+        if self.scope != scope {
+            *self = Self { scope, ..Default::default() };
+        }
+    }
+
+    fn settle(&mut self, now: Instant) {
+        self.cached.retain(|_, (at, _)| now.saturating_duration_since(*at) < HOME_TTL);
+        let snapshot = self.flight.as_ref().and_then(|(_, slot)| {
+            match &*slot.lock().unwrap() {
+                Load::Loading => None,
+                Load::Ready((at, rows)) => Some(Ok((*at, rows.clone()))),
+                Load::Failed(error) => Some(Err(error.clone())),
+            }
+        });
+        let Some(result) = snapshot else { return; };
+        let (ids, _) = self.flight.take().expect("snapshot had a flight");
+        for id in ids {
+            let (at, value) = match &result {
+                Ok((at, rows)) if now.saturating_duration_since(*at) < HOME_TTL =>
+                    (*at, Ok(rows.get(&id).copied().unwrap_or_default())),
+                Ok(_) => continue, // even a late-accepted result already expired
+                Err(error) => (now, Err(error.clone())),
+            };
+            self.cached.insert(id, (at, value));
+        }
+        while self.cached.len() > MAX_HOME_CACHED {
+            let oldest = self.cached.iter().min_by_key(|(id, (at, _))| (*at, **id)).map(|(id, _)| *id);
+            if let Some(id) = oldest { self.cached.remove(&id); } else { break; }
+        }
+    }
+
+    pub(super) fn read(&mut self, selection: PlatformSelection, id: AppId, now: Instant,
+        egui: &egui::Context) -> Option<std::result::Result<bool, String>>
+    {
+        if !selection.active() { return Some(Ok(true)); }
+        self.scope.as_ref()?;
+        if id == 0 { return Some(Ok(false)); }
+        self.settle(now);
+        if let Some((at, entry)) = self.cached.get(&id) {
+            // Wake at expiry rather than keep an old affirmative indefinitely.
+            egui.request_repaint_after(HOME_TTL.saturating_sub(now.saturating_duration_since(*at)));
+            return match entry {
+                Ok(proof) => selection.matches(*proof).map(Ok),
+                Err(error) => Some(Err(error.clone())),
+            };
+        }
+        if !self.pending.contains(&id)
+            && self.flight.as_ref().is_none_or(|(ids, _)| !ids.contains(&id))
+            && self.pending.len() < MAX_HOME_PENDING
+        {
+            self.pending.push(id);
+        }
+        None
+    }
+
+    pub(super) fn next_batch(&mut self, now: Instant) -> Option<Vec<AppId>> {
+        self.settle(now);
+        if self.scope.is_none() || self.flight.is_some() || self.pending.is_empty() { return None; }
+        let count = self.pending.len().min(50);
+        Some(self.pending.drain(..count).collect())
+    }
+
+    pub(super) fn attach(&mut self, ids: Vec<AppId>, output: Shared<EvidenceBatch>) {
+        self.flight = Some((ids, output));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +284,37 @@ mod tests {
         retain_items(&mut items, PlatformSelection::from_mask(0b101), &evidence);
         assert_eq!(items.iter().map(|row| row.app_id).collect::<Vec<_>>(), [5, 3, 2]);
         assert!(!items[0].windows && items[1].windows);
+    }
+
+    #[test]
+    fn home_platform_batch_is_bounded_scoped_expiring_and_clearable() {
+        let mut cache = HomePlatformCache::default();
+        let gui = egui::Context::default();
+        let now = Instant::now();
+        let windows = PlatformSelection::from_mask(1);
+        assert_eq!(cache.read(PlatformSelection::default(), 1, now, &gui), Some(Ok(true)));
+        let scope = (7, 1, Some(2), "us".to_owned(), "english");
+        cache.sync(Some(scope.clone()));
+        for id in 1..=120 {
+            assert!(cache.read(windows, id, now, &gui).is_none());
+        }
+        assert_eq!(cache.pending.len(), 100);
+        let ids = cache.next_batch(now).unwrap();
+        assert_eq!(ids.len(), 50);
+        let old = std::sync::Arc::new(std::sync::Mutex::new(Load::Loading));
+        cache.attach(ids, old.clone());
+        assert!(cache.next_batch(now).is_none());
+        let flags = PlatformEvidence { windows: Some(true), ..Default::default() };
+        *old.lock().unwrap() = Load::Ready((now, HashMap::from([(1, flags)])));
+        assert_eq!(cache.read(windows, 1, now, &gui), Some(Ok(true)));
+        assert!(cache.read(windows, 2, now, &gui).is_none());
+        assert!(cache.read(windows, 1, now + HOME_TTL, &gui).is_none());
+        cache.sync(Some((7, 2, Some(3), "us".to_owned(), "english")));
+        assert!(cache.cached.is_empty() && cache.pending.is_empty() && cache.flight.is_none());
+        assert!(cache.read(windows, 1, now, &gui).is_none());
+        let ids = cache.next_batch(now).unwrap();
+        cache.attach(ids, old);
+        assert!(cache.read(windows, 1, now + HOME_TTL, &gui).is_none());
     }
 
     #[test]
