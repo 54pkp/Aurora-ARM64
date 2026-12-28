@@ -12,7 +12,8 @@ const LIMIT: usize = 24;
 
 /// Keep the quantity that determines the rank visible before a long title.
 pub(super) fn rank_heading(name: &str, size: &str, qualifier: &str, steam: bool) -> String {
-    if steam { format!("{size} · {name} · {qualifier}") }
+    // Both amount and its recording scope must survive long-title elision.
+    if steam { format!("{size} · {qualifier} · {name}") }
     else { format!("{name} · {qualifier} {size}") }
 }
 
@@ -20,6 +21,7 @@ pub(super) fn rank_heading(name: &str, size: &str, qualifier: &str, steam: bool)
 fn rank_caption_preserves_default_and_prioritizes_size_on_steam() {
     let long = "遊戲".repeat(100);
     assert!(rank_heading(&long, "42 GiB", "recorded", true).starts_with("42 GiB · "));
+    assert!(rank_heading(&long, "42 GiB", "recorded", true).starts_with("42 GiB · recorded · "));
     assert_eq!(rank_heading(&long, "42 GiB", "recorded", false), format!("{long} · recorded 42 GiB"));
 }
 
@@ -37,6 +39,9 @@ pub(super) struct TopApp<'a> {
     pub shader_cache_bytes: u64,
     pub compatdata_bytes: u64,
     pub workshop_bytes: u64,
+    // Preserve exact ordering of the recorded inputs even if the legacy
+    // bounded presentation quantities reach their u64 ceiling.
+    wide: [u128; 4],
 }
 
 impl TopApp<'_> {
@@ -46,6 +51,21 @@ impl TopApp<'_> {
             .saturating_add(self.compatdata_bytes)
             .saturating_add(self.workshop_bytes)
     }
+
+    pub(super) fn measured_rank(self) -> u128 {
+        self.wide.into_iter().fold(0u128, u128::saturating_add)
+    }
+
+    pub(super) fn aux_rank(self) -> [u128; 3] {
+        [self.wide[1], self.wide[2], self.wide[3]]
+    }
+}
+
+/// The legacy byte formatter takes u64. Never wrap or print a saturated
+/// aggregate as an exact measurement; use the localized bounded lower limit.
+pub(super) fn recorded_bytes_label(bytes: u128) -> String {
+    u64::try_from(bytes).map(ui::bytes)
+        .unwrap_or_else(|_| format!("≥ {}", ui::bytes(u64::MAX)))
 }
 
 struct Aggregate<'a> {
@@ -105,10 +125,10 @@ pub(super) fn detail_games(entry: &StorageEntry) -> (Vec<super::storage_details:
     let omitted = entry.cached_copies.len().saturating_sub(copies.len());
     let games = copies.into_iter().map(|copy| {
         let aux = entry.per_game.get(&copy.app_id).filter(|value| value.app_id == copy.app_id);
-        let bytes = aux.map_or(copy.base_bytes, |a| copy.base_bytes
-            .saturating_add(a.shader_cache_bytes)
-            .saturating_add(a.compatdata_bytes)
-            .saturating_add(a.workshop_bytes));
+        let bytes = aux.map_or(u128::from(copy.base_bytes), |a| u128::from(copy.base_bytes)
+            + u128::from(a.shader_cache_bytes)
+            + u128::from(a.compatdata_bytes)
+            + u128::from(a.workshop_bytes));
         super::storage_details::GameLine { app_id: copy.app_id, name: copy.name.clone(), bytes }
     }).collect();
     (games, omitted)
@@ -173,6 +193,7 @@ pub(super) fn project(entries: &[StorageEntry]) -> Vec<TopApp<'_>> {
                     shader_cache_bytes: 0,
                     compatdata_bytes: 0,
                     workshop_bytes: 0,
+                    wide: [0; 4],
                 },
                 name_root: root,
             });
@@ -185,6 +206,7 @@ pub(super) fn project(entries: &[StorageEntry]) -> Vec<TopApp<'_>> {
             let app = &mut aggregate.app;
             app.copy_count = app.copy_count.saturating_add(1);
             app.base_bytes = app.base_bytes.saturating_add(copy.base_bytes);
+            app.wide[0] = app.wide[0].saturating_add(u128::from(copy.base_bytes));
             if let Some(aux) = entry
                 .per_game
                 .get(&app.app_id)
@@ -195,14 +217,17 @@ pub(super) fn project(entries: &[StorageEntry]) -> Vec<TopApp<'_>> {
                     .saturating_add(aux.shader_cache_bytes);
                 app.compatdata_bytes = app.compatdata_bytes.saturating_add(aux.compatdata_bytes);
                 app.workshop_bytes = app.workshop_bytes.saturating_add(aux.workshop_bytes);
+                for (n, bytes) in [aux.shader_cache_bytes, aux.compatdata_bytes, aux.workshop_bytes].into_iter().enumerate() {
+                    app.wide[n + 1] = app.wide[n + 1].saturating_add(u128::from(bytes));
+                }
             }
         }
     }
 
     let mut rows: Vec<_> = by_app.into_values().map(|entry| entry.app).collect();
     rows.sort_unstable_by(|a, b| {
-        b.measured_bytes()
-            .cmp(&a.measured_bytes())
+        b.measured_rank()
+            .cmp(&a.measured_rank())
             .then(a.app_id.cmp(&b.app_id))
     });
     rows.truncate(LIMIT);
@@ -407,6 +432,48 @@ mod tests {
             rows[2..].iter().map(|row| row.app_id).collect::<Vec<_>>(),
             (100..122).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn w45_rank_above_u64_limit_retains_real_order_and_labels_lower_bound() {
+        let roots = [
+            entry("/fixture/a/Steam", vec![copy(7, u64::MAX, "Exact"), copy(9, u64::MAX, "Larger")],
+                [(9, aux(9, 3, 0, 0))]),
+            entry("/fixture/b/Steam", vec![copy(7, 1, "Same app"), copy(9, 2, "Same app")], []),
+        ];
+        let rows = project(&roots);
+        assert_eq!(rows.iter().map(|row| row.app_id).collect::<Vec<_>>(), [9, 7]);
+        assert_eq!(rows[0].measured_rank(), u128::from(u64::MAX) + 5);
+        assert_eq!(rows[1].measured_rank(), u128::from(u64::MAX) + 1);
+        assert!(rows.iter().all(|row| row.measured_bytes() == u64::MAX));
+        assert!(recorded_bytes_label(rows[0].measured_rank()).starts_with("≥ "));
+        assert_eq!(recorded_bytes_label(u128::from(u64::MAX)), ui::bytes(u64::MAX));
+        let (mut games, omitted) = detail_games(&roots[0]);
+        assert_eq!(omitted, 0);
+        sort_volume_games(&mut games, RootOrder::Largest);
+        assert_eq!((games[0].app_id, games[0].bytes), (9, u128::from(u64::MAX) + 3));
+        sort_volume_games(&mut games, RootOrder::Smallest);
+        assert_eq!(games[0].app_id, 7);
+    }
+
+    #[test]
+    fn w45_same_display_name_scan_recovery_keeps_app_row_identity_and_distinct_roots() {
+        let mut scanning = entry("/fixture/a/Steam", vec![copy(42, 90, "Fixture")], []);
+        let ready = entry("/fixture/b/Steam", vec![copy(42, 10, "Fixture"), copy(8, 40, "Other")], []);
+        scanning.breakdown.free_space_bytes = None;
+        let mut roots = [scanning, ready];
+        let before = project(&roots);
+        let original = before.iter().find(|row| row.app_id == 42).unwrap();
+        let key = row_key(original.app_id);
+        assert_eq!((original.copy_count, original.measured_rank()), (1, 10));
+        assert_eq!(before[0].app_id, 8);
+        roots[0].breakdown.free_space_bytes = Some(0);
+        let after = project(&roots);
+        assert_eq!(row_key(after[0].app_id), key);
+        assert_eq!((after[0].copy_count, after[0].measured_rank()), (2, 100));
+        roots.reverse();
+        let reordered = project(&roots);
+        assert_eq!((reordered[0].app_id, reordered[0].measured_rank()), (42, 100));
     }
 
     #[test]

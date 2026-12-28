@@ -124,6 +124,8 @@ pub(in crate::bigpicture) mod property_readback {
             ]);
             assert_eq!(property_input::property_input_status_counts(Some(&sample)),
                 [Some(0), Some(0), Some(0), Some(1), Some(2)]);
+            assert_eq!(property_connection_status(Some((&sample, false))), [None; 4]);
+            assert_eq!(property_connection_status(Some((&sample, true))), [Some(0), Some(0), Some(0), Some(1)]);
         }
 
         #[test]
@@ -797,6 +799,7 @@ fn current_layout_card(
     let (focused, active) = if model.can_edit {
         let hit = primitives::sp_button(ui, focus, choose_layout_id(model.app_id), target, clip,
             None, "", SpButtonKind::Neutral, None, s);
+        if let Some(response)=hit.response { response.on_hover_text(model.layout_name); }
         (hit.focused, hit.activated)
     } else {
         overview_paint::paint_passive_layout_plate(&p, rect, s);
@@ -865,6 +868,36 @@ fn rear_card_height(card_w: f32, card_h: f32, gap: f32, s: f32) -> (f32, bool) {
     (if inline { card_h } else { card_h + gap + side }, inline)
 }
 
+// Width computation is shared by measured row height and the four real
+// L4/R4/L5/R5 paint/hit targets. Do not move a long chord into its gear.
+fn rear_binding_span(card_w:f32,s:f32,inline:bool)->(f32,f32,f32,f32,bool){
+    let side=(40.0*s).max(paint::MIN_HIT_TARGET_PX);
+    let inset=(12.0*s).min(card_w*0.11);
+    let key_r=card_w-inset-if inline{side+10.0*s}else{0.0};
+    let tag_room=(key_r-inset-6.0*s-paint::MIN_HIT_TARGET_PX).max(0.0);
+    let tag_size=(25.0*s).min(card_w*0.24).min(tag_room);
+    let show_tag=tag_size>=14.0*s;
+    let key_l=(key_r-(200.0*s).max(paint::MIN_HIT_TARGET_PX))
+        .max(inset+if show_tag{tag_size+6.0*s}else{0.0});
+    (inset,tag_size,key_l,key_r,show_tag)
+}
+
+fn measured_rear_grid(p:&egui::Painter,card_w:f32,card_h:f32,gap:f32,s:f32,
+    bindings:&[String;4])->(f32,f32,f32,bool) {
+    let (_,inline)=rear_card_height(card_w,card_h,gap,s);
+    let side=(40.0*s).max(paint::MIN_HIT_TARGET_PX);
+    let (_,_,key_l,key_r,show_tag)=rear_binding_span(card_w,s,inline);
+    let key_h=if key_r-key_l<paint::MIN_HIT_TARGET_PX{side}else{bindings.iter().zip(OVERVIEW_PADDLES).map(|(binding,tag)|{
+        let prefixed=(!show_tag).then(||format!("{tag} · {binding}"));
+        let text=prefixed.as_deref().unwrap_or(binding);
+        overview_paint::controller_label_galley(p,text,w::font(16.0*s),egui::Color32::WHITE,
+            (key_r-key_l-12.0*s).max(1.0),Align2::CENTER_CENTER).size().y+8.0*s
+    }).fold(side,f32::max)};
+    let card_h=card_h.max(key_h+24.0*s);
+    let total=if inline{card_h}else{card_h+gap+side};
+    (card_h,key_h,total,inline)
+}
+
 // Use the same card boundaries for the touch and directional-focus graph. Disabled
 // controls are drawn without adding any input item. Preserve a visible focus ring.
 #[allow(clippy::too_many_arguments)]
@@ -882,8 +915,13 @@ fn quick_control(
     p.rect_filled(rect, paint::radius(if pill { rect.height() / 2.0 } else { 2.0 * s }), fill);
     let ink = if enabled { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_11 };
     let font = if pill { w::font_bold(12.0 * s) } else { w::font(16.0 * s) };
-    paint::line(&p, rect.center(), Align2::CENTER_CENTER, label, font,
-        ink, (rect.width() - 12.0 * s).max(1.0));
+    let text_w=(rect.width()-12.0*s).max(1.0);
+    if !label.contains('\n') && paint::text_width(&p,label,font.clone())<=text_w {
+        paint::line(&p,rect.center(),Align2::CENTER_CENTER,label,font,ink,text_w);
+    }else{
+        let bounds=Rect::from_center_size(rect.center(),vec2(text_w,rect.height()));
+        overview_paint::paint_controller_label(&p,bounds,label,font,ink,Align2::CENTER_CENTER);
+    }
     if focused && visible.is_positive() {
         focus.ring_around_clipped(rect, if pill { rect.height() / 2.0 } else { 2.0 * s }, clip);
     }
@@ -1300,14 +1338,14 @@ fn draw_overview_quick(
 
     if quick.extended_buttons_enabled {
         let card_w = (width - gap * (cols - 1) as f32) / cols as f32;
-        let (rear_h, inline_gear) = rear_card_height(card_w, card_h, gap, s);
+        let (rear_card_h,key_h,rear_h,inline_gear)=measured_rear_grid(&p,card_w,card_h,gap,s,&quick.rear_bindings);
+        let (inset,tag_size,key_l,key_r,show_tag)=rear_binding_span(card_w,s,inline_gear);
         for (slot, &label) in OVERVIEW_PADDLES.iter().enumerate() {
             let x = left + (slot % cols) as f32 * (card_w + gap);
             let row_y = y + (slot / cols) as f32 * (rear_h + gap);
-            let card = Rect::from_min_size(pos2(x, row_y), vec2(card_w, card_h));
+            let card = Rect::from_min_size(pos2(x, row_y), vec2(card_w, rear_card_h));
             p.rect_filled(card, paint::radius(2.0 * s), bg);
             let side = (40.0 * s).max(paint::MIN_HIT_TARGET_PX);
-            let inset = (12.0 * s).min(card_w * 0.11);
             let gear_width = if inline_gear { side } else { 0.0 };
             let gear = if inline_gear {
                 Rect::from_center_size(pos2(card.right()-inset-gear_width/2.0, card.center().y),
@@ -1315,14 +1353,8 @@ fn draw_overview_quick(
             } else {
                 Rect::from_min_size(pos2(x+inset, card.bottom()+gap), vec2((card_w-2.0*inset).max(0.0), side))
             };
-            let key_r = card.right() - inset - if gear_width > 0.0 { gear_width + 10.0 * s } else { 0.0 };
-            let tag_room = (key_r - x - inset - 6.0 * s - paint::MIN_HIT_TARGET_PX).max(0.0);
-            let tag_size = (25.0 * s).min(card_w * 0.24).min(tag_room);
-            let show_tag = tag_size >= 14.0 * s;
-            let label_w = if show_tag { tag_size + 6.0 * s } else { 0.0 };
-            let key_l = (key_r - (200.0 * s).max(paint::MIN_HIT_TARGET_PX)).max(x + inset + label_w);
-            let key = Rect::from_min_max(pos2(key_l, card.center().y-side/2.0),
-                pos2(key_r, card.center().y+side/2.0));
+            let key = Rect::from_min_max(pos2(x+key_l,card.center().y-key_h/2.0),
+                pos2(x+key_r,card.center().y+key_h/2.0));
             if show_tag {
                 let tag = Rect::from_center_size(pos2(x + inset + tag_size / 2.0, card.center().y),
                     vec2(tag_size, tag_size));
@@ -1331,8 +1363,8 @@ fn draw_overview_quick(
                     SpPalette::FOCUS_INK, tag.width());
             }
             // At extreme widths the badge gives way to the real binding target.
-            let compact_label = (!show_tag).then(|| format!("{label} · {}", quick.rear_bindings[slot]));
-            let binding_label = compact_label.as_deref().unwrap_or(&quick.rear_bindings[slot]);
+            let tooltip=format!("{label} · {}",quick.rear_bindings[slot]);
+            let binding_label=if show_tag{&quick.rear_bindings[slot]}else{&tooltip};
             if quick_control(ui, focus, clip, overview_paddle_id(model.app_id, slot, false), key,
                 binding_label, Some(label), field, false,
                 model.can_edit && key.width() >= paint::MIN_HIT_TARGET_PX, s)
@@ -1424,7 +1456,8 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
     let s = controller_frame_scale(ui, view, scale, preference);
     let clip = view.intersect(ui.clip_rect());
     let p = ui.painter().with_clip_rect(clip);
-    let layout = overview_layout(view, top, s);
+    let layout = overview_paint::overview_layout_named(&p,view,top,s,t!("Current Layout"),
+        model.layout_name,model.can_edit);
     let (left, section_w) = (layout.left, layout.width);
     let right = left + section_w;
     let state = observation(model.observed);
@@ -1448,7 +1481,7 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
     let actual_quick_h = if let Some((quick, sets)) = model.quick.as_ref().zip(sets.as_ref()) {
         let (cols, gap, _, toggle_h, card_h) = quick_geometry(quick_width, s);
         let card_w = (quick_width - gap * (cols - 1) as f32) / cols as f32;
-        let (rear_card_h, _) = rear_card_height(card_w, card_h, gap, s);
+        let (_,_,rear_card_h,_)=measured_rear_grid(&p,card_w,card_h,gap,s,&quick.rear_bindings);
         let rear_h = if quick.extended_buttons_enabled {
             (4 / cols) as f32 * (rear_card_h + gap) + card_h + gap
         } else { 0.0 };
@@ -1919,6 +1952,66 @@ mod tests {
                 }
             }
             assert_eq!(actual, Some(expected));
+        }
+    }
+
+    #[test]
+    fn w45_long_overview_labels_keep_real_set_proofs_and_rear_order_at_150_percent() {
+        use ControllerOverviewAction as Action;
+        let view=Rect::from_min_size(pos2(0.0,0.0),vec2(720.0,2400.0));
+        let prefix="A very long synthetic action set caption with identical first words ";
+        let names=[format!("{prefix} alpha"),format!("{prefix} beta"),format!("{prefix} gamma")];
+        let proofs=[Id::new("fixture-a"),Id::new("fixture-b"),Id::new("fixture-c")];
+        let long="Synthetic current layout name with an exceptionally long distinct suffix ".repeat(3);
+        let chords=["L4 · Ctrl + Shift + Key F12 / command alpha",
+            "R4 · Ctrl + Shift + Key F11 / command beta",
+            "L5 · Alt + Meta + Key F10 / command gamma",
+            "R5 · Ctrl + Alt + Key F9 / command delta"].map(str::to_owned);
+        let model=ControllerOverviewModel{
+            app_id:42,game_title:"Synthetic game",steam_input_preference:ControllerInputPreference::Enabled,
+            virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,device_preset_label:None,observed:None,
+            layout_name:&long,can_edit:true,can_view:true,can_open_input:false,can_open_calibration:false,rumble_enabled:false,
+            quick:Some(ControllerQuickSummary{extended_buttons_enabled:true,rear_bindings:chords.clone(),gyro_mode:"Off",
+                action_sets:names.iter().zip(proofs).map(|(label,proof)|ActionSetPill{proof,label:label.clone()}).collect(),
+                active_action_set:Some(1),saved_layout:None,axes:None}),
+        };
+        for (id,want) in [
+            (overview_action_set_id(42,Some(proofs[1])),Action::SelectActionSet(Some(proofs[1]))),
+            (overview_paddle_id(42,3,false),Action::OpenPaddle(3,PaddleSource::Binding)),
+            (overview_paddle_id(42,3,true),Action::OpenPaddle(3,PaddleSource::Gear)),
+        ] {
+            let ctx=egui::Context::default();
+            let mut focus=Focus::default();
+            let mut target=None;
+            let mut action=None;
+            for (time,edge) in [(1.0,None),(1.1,Some(true)),(1.2,Some(false))] {
+                let events=if let Some(pressed)=edge{
+                    let pos=target.unwrap();
+                    vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
+                        pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}]
+                }else{vec![]};
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),time:Some(time),events,..Default::default()},|ui|{
+                    focus.begin(ui,None,false);
+                    action=draw_controller_overview_mode(ui,&mut focus,view,0.0,1.5,&model,None).1;
+                });
+                out.textures_delta.clear();
+                if edge.is_none(){
+                    let hit=|id|ctx.read_response(id).expect("registered production control").rect;
+                    let pills=proofs.map(|proof|hit(overview_action_set_id(42,Some(proof))));
+                    for (i,r) in pills.iter().enumerate(){assert!(view.contains_rect(*r));assert!(pills[i+1..].iter().all(|other|!r.intersect(*other).is_positive()));}
+                    let rear=std::array::from_fn::<_,8,_>(|i|hit(overview_paddle_id(42,i/2,i%2==1)));
+                    for(i,r)in rear.iter().enumerate(){assert!(view.contains_rect(*r));assert!(rear[i+1..].iter().all(|other|!r.intersect(*other).is_positive()));}
+                    assert!(rear[0].right()<rear[2].left() && rear[0].bottom()<rear[4].top());
+                    let labels=out.shapes.iter().filter_map(|s|match &s.shape{
+                        egui::Shape::Text(t)=>Some(t.galley.text()),_=>None
+                    }).collect::<Vec<_>>();
+                    assert!(labels.contains(&long.as_str()));
+                    for label in names.iter().chain(chords.iter()){assert!(labels.contains(&label.as_str()));}
+                    target=Some(hit(id).center());
+                }
+                if time<1.2{assert_eq!(action,None);}
+            }
+            assert_eq!(action,Some(want));
         }
     }
 

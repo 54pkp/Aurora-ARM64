@@ -44,6 +44,20 @@ impl Timeline {
         }
     }
 
+    // When policy forbids an outgoing snapshot (Home), exiting would only
+    // erase the actual incoming page. Keep the directional CSS entrance on
+    // live ink, fully readable from its first pass, without retaining a frame.
+    fn live_entry(start: f64, off: f32) -> Self {
+        Self {
+            start,
+            exit_secs: 0.0,
+            enter_secs: ENTER,
+            exit_from: (0.0, 1.0),
+            exit_to: 0.0,
+            enter_from: (off, 1.0),
+        }
+    }
+
     fn reverse(start: f64, off: f32, alpha: f32) -> Self {
         // Return only over the distance already travelled. Keep a t=0
         // sample even for an instantaneous A->B->A on the first frame.
@@ -214,7 +228,7 @@ impl BodyPaint {
                         Phase::Exit(off, alpha) if to == p.from => {
                             // A->B->A while A is still exiting. Reverse from
                             // the visible sample, not the invisible B layout.
-                            p.timeline = Timeline::reverse(now, off, if p.old.is_empty() { 0.0 } else { alpha });
+                            p.timeline = Timeline::reverse(now, off, alpha);
                             p.from = current;
                             p.to = to;
                             (p, false, true)
@@ -326,6 +340,15 @@ impl BodyPaint {
                     });
                 }
             }
+            if self.pending.old.is_empty() {
+                // The switch pass has already drawn only its authorized live
+                // outgoing range. The next pass has the real selected body;
+                // don't feed it through a fake 80 ms exit with no source ink.
+                self.pending.timeline = Timeline::live_entry(
+                    self.now,
+                    self.pending.timeline.enter_from.0,
+                );
+            }
         } else {
             let supported = ctx.graphics(|g| {
                 g.get(self.layer).is_none_or(|list| {
@@ -341,7 +364,7 @@ impl BodyPaint {
             let sample = self.pending.timeline.sample(self.now);
             match sample {
                 Phase::Exit(off, alpha) | Phase::Enter(off, alpha) if self.reverse_snapshot || matches!(sample, Phase::Exit(..)) => {
-                    if !replayable(ctx, &self.pending.old) {
+                    if self.pending.old.is_empty() || !replayable(ctx, &self.pending.old) {
                         return;
                     }
                     ctx.graphics_mut(|g| {
@@ -579,17 +602,25 @@ mod tests {
             frame
         };
         assert_sampled_ink(run(0.0, 0, Some((1, 1.0)), red).2, 0.0, 1.0, red);
-        assert!(run(0.04, 1, None, green).2.is_none());
-        let Phase::Enter(off, alpha) = phase(0.12, 1.0) else { panic!() };
-        assert_sampled_ink(run(0.12, 1, None, green).2, off, alpha, green);
-        let Phase::Enter(off, alpha) = phase(0.14, 1.0) else { panic!() };
-        assert_sampled_ink(run(0.14, 1, Some((0, -1.0)), green).2, off, alpha, green);
-        // A reversal can only replay an authorized retained body. For Home
-        // the outgoing range stays empty until the restored live tab draws.
-        assert!(run(0.16, 0, Some((1, 1.0)), red).2.is_none());
-        let restored = run(0.17, 1, None, green);
-        assert!(restored.0);
-        assert!(restored.2.is_some());
+        let Phase::Enter(off, alpha) = Timeline::live_entry(0.0, 0.1).sample(0.04) else { panic!() };
+        assert!(off > 0.0 && alpha == 1.0);
+        assert_sampled_ink(run(0.04, 1, None, green).2, off, alpha, green);
+
+        // Two reversals at controller speed, during the old exit window.
+        // The switch pass reuses the visible offset on fresh outgoing ink,
+        // never a replay of the other tab or an all-Noop frame.
+        let Phase::Enter(off, alpha) = Timeline::live_entry(0.0, 0.1).sample(0.05) else { panic!() };
+        assert_sampled_ink(run(0.05, 1, Some((0, -1.0)), green).2, off, alpha, green);
+        let Phase::Enter(off, alpha) = Timeline::live_entry(0.05, -0.1).sample(0.06) else { panic!() };
+        assert!(off < 0.0 && alpha == 1.0);
+        assert_sampled_ink(run(0.06, 0, Some((1, 1.0)), red).2, off, alpha, red);
+        let Phase::Enter(off, alpha) = Timeline::live_entry(0.06, 0.1).sample(0.07) else { panic!() };
+        assert!(off > 0.0 && alpha == 1.0);
+        assert_sampled_ink(run(0.07, 1, None, green).2, off, alpha, green);
+
+        let settled = run(0.4, 1, None, green);
+        assert!(!settled.0 && !settled.1);
+        assert_sampled_ink(settled.2, 0.0, 1.0, green);
     }
 
     #[test]

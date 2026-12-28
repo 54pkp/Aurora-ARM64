@@ -1424,17 +1424,8 @@ fn append_storage_volume(
         };
         let tabs = indexed.iter().map(|(i, key)| {
             let entry = &entries[*i];
-            let capacity = entry.breakdown.free_space_bytes.map_or_else(
-                || t!("Unknown").to_owned(),
-                |free| {
-                    let free = ui::bytes(free);
-                    if entry.mount_summary.total_bytes > 0 {
-                        format!("{} / {}", t!("{free} free", free = free), ui::bytes(entry.mount_summary.total_bytes))
-                    } else {
-                        t!("{free} free", free = free).to_string()
-                    }
-                },
-            );
+            let capacity = storage_details::volume_capacity_caption(entry)
+                .unwrap_or_else(|| t!("Unknown").to_owned());
             storage_details::VolumeTab {
                 key: key.clone(), title: options[*i].1.clone(), capacity,
                 preferred: default == Some(*i),
@@ -3089,16 +3080,14 @@ pub(super) fn storage_top_app_rows(entries: &[StorageEntry]) -> Vec<Row> {
 
 fn ranked_storage_rows(entries: &[StorageEntry], steam: bool) -> Vec<Row> {
     storage_top_apps::project(entries).into_iter().map(|app| {
-        let heading = storage_top_apps::rank_heading(app.name, &ui::bytes(app.measured_bytes()),
+        let heading = storage_top_apps::rank_heading(app.name, &storage_top_apps::recorded_bytes_label(app.measured_rank()),
             t!("Recorded across libraries").as_ref(), steam);
         let mut aux = Vec::new();
-        for (label, bytes) in [
-            (t!("Shader cache"), app.shader_cache_bytes),
-            (t!("Compatdata"), app.compatdata_bytes),
-            (t!("Workshop"), app.workshop_bytes),
-        ] {
+        for (label, bytes) in [t!("Shader cache"), t!("Compatdata"), t!("Workshop")]
+            .into_iter().zip(app.aux_rank())
+        {
             if bytes > 0 {
-                aux.push(format!("{label} {}", ui::bytes(bytes)));
+                aux.push(format!("{label} {}", storage_top_apps::recorded_bytes_label(bytes)));
             }
         }
         let aux = if aux.is_empty() { String::new() } else { format!(" · {}", aux.join(" / ")) };

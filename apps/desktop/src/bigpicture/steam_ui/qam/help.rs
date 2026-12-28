@@ -12,6 +12,13 @@ use super::super::super::steam_skin::{SpPalette, SpTypography};
 use super::super::glyphs::{self, GlyphStyle, SteamGlyph};
 use super::super::primitives;
 
+const SAVE_CLIP_CHORD: &str = "help-chord-3";
+const SAVE_CLIP_UNAVAILABLE: &str = "help-save-clip-unavailable";
+
+fn guide_row_id(key: &str) -> Id {
+    Id::unique(("bp-qa", key))
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct HelpModel {
     pub family: GlyphFamily,
@@ -25,6 +32,7 @@ pub(crate) struct HelpModel {
     pub save_clip: bool,
     pub brightness: bool,
     pub magnifier: bool,
+    /// Routing hint for the long hold that opens the force-quit confirmation.
     pub open_game_menu: bool,
 }
 
@@ -63,7 +71,7 @@ fn rows(model: &HelpModel) -> [Row; 7] {
     };
     // On the ARM64 physical override, swapped Cancel is the same South bit
     // consumed by Quick Access. Do not advertise an unreachable long hold.
-    let can_open_game_menu =
+    let can_review_force_quit =
         model.open_game_menu && !(model.swap_ab && model.physical_south_quick_access);
     [
         Row {
@@ -88,7 +96,7 @@ fn rows(model: &HelpModel) -> [Row; 7] {
             hold_ms: None,
         },
         Row {
-            key: "help-chord-3",
+            key: SAVE_CLIP_CHORD,
             glyph: SteamGlyph::View,
             label: t!("Save 30s clip"),
             enabled: model.save_clip,
@@ -111,8 +119,10 @@ fn rows(model: &HelpModel) -> [Row; 7] {
         Row {
             key: "help-chord-6",
             glyph: face_badge(back),
-            label: t!("Open in-game menu"),
-            enabled: can_open_game_menu,
+            // Guide+Back does not open the ordinary menu or quit immediately.
+            // Keep the already localized name used by the global chord sheet.
+            label: t!("Force quit current game"),
+            enabled: can_review_force_quit,
             hold_ms: Some(DEFAULT_FORCE_CLOSE_HOLD_MS),
         },
     ]
@@ -314,11 +324,54 @@ pub(crate) fn draw_help(
         s,
     );
     let mut y = start_y + header_h;
+    let width = end_x - span.min;
+    let pad = (10.0 * s).min(width * 0.08);
+    let inner_w = (width - 2.0 * pad).max(1.0);
+    let chord = guide_row_id(SAVE_CLIP_CHORD);
+    let unavailable = guide_row_id(SAVE_CLIP_UNAVAILABLE);
+    if active {
+        // The reason and chord describe the same logical position in the list.
+        // Keep controller scroll there if the real recording witness changes.
+        let (retired, next) = if model.save_clip {
+            (unavailable, chord)
+        } else {
+            (chord, unavailable)
+        };
+        if focus.current == Some(retired) {
+            focus.redirect_direction(next);
+        }
+    }
 
-    for row in rows(model).into_iter().filter(|row| row.enabled) {
-        let width = end_x - span.min;
-        let pad = (10.0 * s).min(width * 0.08);
-        let inner_w = (width - 2.0 * pad).max(1.0);
+    for row in rows(model) {
+        if !row.enabled {
+            if row.key == SAVE_CLIP_CHORD {
+                // This is a read-only status, not a disabled or pretend button.
+                // Give it its own controller scroll anchor so the short reason
+                // can be revealed when high scale pushes it below the fold.
+                let caption = super::super::super::save30_unavailable_caption();
+                let label = help_label(&body, &caption, inner_w, s);
+                let rect = Rect::from_min_size(
+                    pos2(span.min, y),
+                    vec2(width, label.size().y + 12.0 * s),
+                );
+                let focused = focus.item(ui, unavailable, rect, Rect::NOTHING, place).focused;
+                y = rect.bottom();
+                let visible = rect.intersect(clip);
+                if visible.is_positive() {
+                    let p = body.with_clip_rect(visible);
+                    let ink = if focused {
+                        focus.hide_ring();
+                        p.rect_filled(rect, CornerRadius::same(2), SpPalette::GREYNEUTRAL_8);
+                        SpPalette::HIGH_EMPHASIS
+                    } else {
+                        SpPalette::LABEL_SUBTEXT
+                    };
+                    let origin = pos2(rect.left() + pad, rect.top() + 6.0 * s);
+                    p.galley(origin - label.rect.min.to_vec2(), label, ink);
+                }
+            }
+            continue;
+        }
         let glyph_s = s.min(inner_w / 140.0);
         let badge_h = 23.0 * glyph_s;
         let guide_w = guide_width(&body, model.family, badge_h, glyph_s);
@@ -344,13 +397,10 @@ pub(crate) fn draw_help(
             else { group_h.max(label.size().y) };
         let row_h = paint::row_height(52.0, s).max(content_h + 12.0*s);
         let rect = Rect::from_min_max(pos2(span.min, y), pos2(end_x, y + row_h));
-        let hit = focus.item(
-            ui,
-            Id::unique(("bp-qa", row.key)),
-            rect,
-            if active { clip } else { Rect::NOTHING },
-            place,
-        );
+        // Keep D-pad registration/scroll but do not create an egui click
+        // response. A pointer click on an instruction must not give a Confirm
+        // cue or publish a footer Select for a non-action.
+        let hit = focus.item(ui, guide_row_id(row.key), rect, Rect::NOTHING, place);
         y = rect.bottom();
         // These rows are read-only. Keep the visible slice readable while scrolling.
         let visible = rect.intersect(clip);
@@ -401,21 +451,6 @@ pub(crate) fn draw_help(
         if label_clip.is_positive() {
             p.with_clip_rect(label_clip).galley(label_at, label, SpPalette::HIGH_EMPHASIS);
         }
-    }
-    if !model.save_clip {
-        // Plain information, not a chord badge or a focus/activation target.
-        let pad = (10.0 * s).min((end_x - span.min) * 0.08);
-        let width = (end_x - span.min - 2.0 * pad).max(1.0);
-        let caption = super::super::super::save30_unavailable_caption();
-        let label = help_label(&body, &caption, width, s);
-        let rect = Rect::from_min_size(pos2(span.min, y), vec2(end_x - span.min, label.size().y + 12.0 * s));
-        let visible = rect.intersect(clip);
-        if visible.is_positive() {
-            body.with_clip_rect(visible).galley(
-                pos2(rect.left() + pad, rect.top() + 6.0 * s), label, SpPalette::LABEL_SUBTEXT,
-            );
-        }
-        y = rect.bottom();
     }
     y
 }
@@ -480,7 +515,7 @@ mod tests {
         assert_eq!(actual[0].glyph, SteamGlyph::FaceConfirm);
         assert_eq!(actual[4].glyph, SteamGlyph::LStick);
         assert_eq!(actual[5].label, t!("Toggle magnifier"));
-        assert_eq!(actual[6].label, t!("Open in-game menu"));
+        assert_eq!(actual[6].label, t!("Force quit current game"));
         assert_eq!(actual[6].hold_ms, Some(DEFAULT_FORCE_CLOSE_HOLD_MS));
 
         m.swap_ab = true;
@@ -494,6 +529,75 @@ mod tests {
         assert!(!rows(&m)[6].enabled);
         m.swap_ab = false;
         assert!(rows(&m)[6].enabled);
+    }
+
+    #[test]
+    fn w44_help_guide_reason_reveals_by_pad_but_never_exposes_select() {
+        use super::super::super::super::focus::{Dir, Scroller};
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
+        let clip = Rect::from_min_size(pos2(400.0, 40.0), vec2(190.0, 130.0));
+        let span = Rangef::new(clip.left(), clip.right());
+        let reason = guide_row_id(SAVE_CLIP_UNAVAILABLE);
+        let chord = guide_row_id(SAVE_CLIP_CHORD);
+        let mut model = full();
+        model.keyboard = false;
+        model.screenshot = false;
+        model.brightness = false;
+        model.magnifier = false;
+        model.open_game_menu = false;
+
+        let frame = |focus: &mut Focus, dir, scroll, ready, press| {
+            let mut m = model;
+            m.save_clip = ready;
+            let mut bottom = 0.0;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                |ui| {
+                    focus.begin_drawer(ui, dir, press, |_| false, false);
+                    bottom = draw_help(
+                        ui, focus, clip, span, clip.top() - scroll, 1.5, true, Place::Page, &m,
+                    );
+                    focus.end(&[id(0)], id(0));
+                    for i in [id(0), reason, chord] {
+                        assert!(ui.ctx().read_response(i).is_none(), "static row offered Select");
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            (bottom, out)
+        };
+
+        let mut focus = Focus::default();
+        focus.current = Some(id(0));
+        frame(&mut focus, None, 0.0, false, false);
+        let (bottom, _) = frame(&mut focus, Some(Dir::Down), 0.0, false, false);
+        assert_eq!(focus.current, Some(reason));
+        assert!(!focus.exists(chord), "do not advertise an unsupported chord");
+        let (row, _) = focus.focused().unwrap();
+        assert!(!clip.contains_rect(row));
+
+        // Same reveal coordinates and margins as the production QAM host.
+        let mut scroll = Scroller::default();
+        scroll.reveal(row.top() - clip.top(), row.bottom() - clip.top(), clip.height(), 42.0);
+        scroll.clamp(bottom - clip.top(), clip.height());
+        assert!(scroll.target > 0.0);
+
+        let (_, out) = frame(&mut focus, None, scroll.target, false, true);
+        assert_eq!(focus.current, Some(reason));
+        assert!(clip.expand(0.5).contains_rect(focus.focused().unwrap().0));
+        let caption = super::super::super::super::save30_unavailable_caption();
+        assert!(out.shapes.iter().any(|s| has_text(&s.shape, &caption)));
+
+        frame(&mut focus, None, scroll.target, true, true);
+        assert_eq!(focus.current, Some(chord), "capability recovery keeps the same scroll position");
+        assert!(!focus.exists(reason));
+        frame(&mut focus, None, scroll.target, false, false);
+        assert_eq!(focus.current, Some(reason), "a lost witness restores the reason, not a stale chord");
+        frame(&mut focus, Some(Dir::Up), scroll.target, false, false);
+        assert_eq!(focus.current, Some(id(0)));
     }
 
     #[test]
@@ -529,6 +633,7 @@ mod tests {
         );
         assert!(focus.exists(id(0)) && focus.exists(id(1)) && focus.exists(id(2)));
         assert!(!focus.exists(id(3)) && !focus.exists(id(4)));
+        assert!(focus.exists(guide_row_id(SAVE_CLIP_UNAVAILABLE)));
         assert!(focus.exists(id(5)) && focus.exists(id(6)));
         assert!(y > 40.0 && y < screen.bottom());
         for label in [
