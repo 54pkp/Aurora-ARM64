@@ -39,28 +39,11 @@ const SPARKLINE_MAX_CEIL_MS: f32 = 100.0;
 /// Minimum upper bound for sparkline Y-axis scaling.
 const SPARKLINE_MIN_CEIL_MS: f32 = TARGET_30FPS_MS;
 
-/// SteamOS 5-state performance overlay level (0 = Off .. 4 = FullVertical).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[repr(u8)]
-pub(crate) enum PerfOverlayLevel {
-    #[default]
-    Off = 0,
-    FpsOnly = 1,
-    HorizontalBar = 2,
-    DetailVertical = 3,
-    FullVertical = 4,
-}
+#[path = "perf_hud_layout/level.rs"]
+mod level;
+pub(crate) use level::PerfOverlayLevel;
 
 impl PerfOverlayLevel {
-    #[cfg(test)]
-    pub(crate) const ALL: [Self; 5] = [
-        Self::Off,
-        Self::FpsOnly,
-        Self::HorizontalBar,
-        Self::DetailVertical,
-        Self::FullVertical,
-    ];
-
     pub(crate) fn from_profile_level(level: client::perf_profile::OverlayLevel) -> Self {
         match level {
             client::perf_profile::OverlayLevel::Off => Self::Off,
@@ -69,10 +52,6 @@ impl PerfOverlayLevel {
             client::perf_profile::OverlayLevel::Detailed => Self::DetailVertical,
             client::perf_profile::OverlayLevel::Full => Self::FullVertical,
         }
-    }
-
-    pub(crate) const fn is_visible(self) -> bool {
-        !matches!(self, Self::Off)
     }
 
     pub(crate) const fn label(self, locale: HudLocale) -> &'static str {
