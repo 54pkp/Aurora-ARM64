@@ -3564,7 +3564,8 @@ impl Gallery {
             } else {
                 crate::bigpicture::nav_sound::Cue::FocusMove
             };
-            crate::bigpicture::nav_sound::play(cue, app.prefs.ui_nav_sounds);
+            use crate::bigpicture::nav_sound;
+            nav_sound::play_input_cue(ctx, cue, true);
         }
         let refresh = std::mem::take(&mut self.refresh);
         if !fresh
