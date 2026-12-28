@@ -388,7 +388,7 @@ diff --git a/sway/game_scaling.c b/sway/game_scaling.c
 new file mode 100644
 --- /dev/null
 +++ b/sway/game_scaling.c
-@@ -0,0 +1,644 @@
+@@ -0,0 +1,645 @@
 +// Private independent native game scaling lease. No desktop/output mode mutation.
 +#ifndef _GNU_SOURCE
 +#define _GNU_SOURCE
@@ -404,6 +404,7 @@ new file mode 100644
 +#include <unistd.h>
 +#include <wayland-server-core.h>
 +#include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_cursor.h>
 +#include <wlr/types/wlr_scene.h>
 +#include <wlr/types/wlr_security_context_v1.h>
 +#include <wlr/types/wlr_seat.h>
@@ -441,7 +442,7 @@ new file mode 100644
 +		output_destroy, output_commit, seat_destroy, kfocus, sampled, configure_change;
 +	struct wl_event_source *timeout, *owner_watch, *game_watch;
 +	wlr_scene_buffer_point_accepts_input_func_t native_input;
-+	uint32_t epoch, generation, seq, mode, configure, last_commit;
++	uint32_t app, epoch, generation, seq, mode, configure, last_commit;
 +	pid_t owner, game;
 +	int owner_fd, game_fd;
 +	int sw, sh, tw, th, ox, oy, bw, bh, native_w, native_h;
@@ -767,7 +768,7 @@ new file mode 100644
 +	aurora_game_scaling_v1_send_result(resource, epoch, gen, seq, mode,
 +		REJECTED, 0,0,0,0, 0,0,0,0, 0);
 +}
-+static void revoke(struct scaling *in, uint32_t reason, bool notify) {
++static void scaling_revoke_lease(struct scaling *in, uint32_t reason, bool notify) {
 +	if (!in || !in->epoch || in->restoring) return;
 +	in->restoring = true;
 +	uint32_t epoch = in->epoch;
@@ -794,24 +795,24 @@ new file mode 100644
 +	in->restoring = false;
 +	if (notify) aurora_game_scaling_v1_send_revoked(in->resource, epoch, reason);
 +}
-+void odin_scaling_revoke(void) { revoke(active, SCOPE_LOST, true); }
++void odin_scaling_revoke(void) { scaling_revoke_lease(active, SCOPE_LOST, true); }
 +void odin_scaling_revalidate(void) {
 +	if (active && active->epoch && !active->restoring &&
 +			(!eligible(active) || !geometry_same(active))) odin_scaling_revoke();
 +}
 +static int process_lost(int fd, uint32_t mask, void *data) {
 +	(void)fd; (void)mask;
-+	revoke(data, SCOPE_LOST, true);
++	scaling_revoke_lease(data, SCOPE_LOST, true);
 +	return 0;
 +}
 +static int timeout(void *data) {
-+	revoke(data, UNAVAILABLE, true);
++	scaling_revoke_lease(data, UNAVAILABLE, true);
 +	return 0;
 +}
 +#define LOST(name, member) \
 +static void name(struct wl_listener *l, void *data) { \
 +	struct scaling *in = wl_container_of(l, in, member); \
-+	revoke(in, SCOPE_LOST, true); (void)data; \
++	scaling_revoke_lease(in, SCOPE_LOST, true); (void)data; \
 +}
 +LOST(lost_unmap, unmap)
 +LOST(lost_output, output_destroy)
@@ -821,12 +822,12 @@ new file mode 100644
 +static void lost_buffer(struct wl_listener *l, void *data) {
 +	struct scaling *in = wl_container_of(l, in, buffer_destroy);
 +	in->buffer = NULL; // dying scene node must never be restored
-+	revoke(in, SCOPE_LOST, true); (void)data;
++	scaling_revoke_lease(in, SCOPE_LOST, true); (void)data;
 +}
 +static void lost_surface(struct wl_listener *l, void *data) {
 +	struct scaling *in = wl_container_of(l, in, surface_destroy);
 +	in->buffer = NULL;
-+	revoke(in, SCOPE_LOST, true); (void)data;
++	scaling_revoke_lease(in, SCOPE_LOST, true); (void)data;
 +}
 +static void focus_change(struct wl_listener *l, void *data) {
 +	(void)l; (void)data;
@@ -860,14 +861,14 @@ new file mode 100644
 +void odin_scaling_commit(struct sway_output *output, bool committed) {
 +	struct scaling *in = active;
 +	if (!in || in->output != output || !in->pending) return;
-+	if (!committed) { revoke(in, UNAVAILABLE, true); return; }
++	if (!committed) { scaling_revoke_lease(in, UNAVAILABLE, true); return; }
 +	if (!in->sample || !eligible(in) || !geometry_same(in)) return;
 +	int lx, ly;
 +	if (!wlr_scene_node_coords(&in->buffer->node, &lx, &ly) ||
 +		lx != in->ox + in->dst.x || ly != in->oy + in->dst.y ||
 +		in->buffer->dst_width != in->dst.width || in->buffer->dst_height != in->dst.height ||
 +		!output->wlr_output->commit_seq || output->wlr_output->commit_seq <= in->last_commit) {
-+		revoke(in, GEOMETRY, true); return;
++		scaling_revoke_lease(in, GEOMETRY, true); return;
 +	}
 +	in->pending = false;
 +	in->last_commit = output->wlr_output->commit_seq;
@@ -889,7 +890,7 @@ new file mode 100644
 +	if (in->epoch && in->app == app && in->game == (pid_t)game_pid &&
 +			in->owner == peer(client) && !strcmp(in->instance, instance) &&
 +			eligible(in) && geometry_same(in)) { ready(in); return; }
-+	revoke(in, SCOPE_LOST, true);
++	scaling_revoke_lease(in, SCOPE_LOST, true);
 +	if (!server.input || wl_list_length(&server.input->seats) != 1 ||
 +			!root->outputs || root->outputs->length != 1 ||
 +			epoch_counter == UINT32_MAX || generation_counter == UINT32_MAX) goto reject;
@@ -946,7 +947,7 @@ new file mode 100644
 +	ready(in);
 +	return;
 +reject:
-+	revoke(in, SCOPE_LOST, true); close_pins(in);
++	scaling_revoke_lease(in, SCOPE_LOST, true); close_pins(in);
 +	in->surface = NULL; in->buffer = NULL; in->view = NULL; in->output = NULL; in->seat = NULL;
 +	aurora_game_scaling_v1_send_unavailable(resource, UNAVAILABLE);
 +}
@@ -956,9 +957,9 @@ new file mode 100644
 +	if (in != active || !epoch || epoch != in->epoch || generation != in->generation ||
 +			!seq || in->seq == UINT32_MAX || seq != in->seq + 1 ||
 +			!trusted(client) || peer(client) != in->owner) goto reject;
-+	if (in->pending) { revoke(in, BUSY, true); goto reject; }
++	if (in->pending) { scaling_revoke_lease(in, BUSY, true); goto reject; }
 +	in->seq = seq; // consume even refused valid attempts, never replay
-+	if (!eligible(in) || !geometry_same(in)) { revoke(in, SCOPE_LOST, true); goto reject; }
++	if (!eligible(in) || !geometry_same(in)) { scaling_revoke_lease(in, SCOPE_LOST, true); goto reject; }
 +	if (!quiet(in) || mode > 4) goto reject;
 +	struct wlr_box src, dst;
 +	if (mode && !calculate(in->sw, in->sh, in->tw, in->th, mode, &src, &dst)) goto reject;
@@ -985,7 +986,7 @@ new file mode 100644
 +	if (mode) { in->src = src; in->dst = dst; }
 +	in->pending = true;
 +	if (!install(in) || wl_event_source_timer_update(in->timeout, 2000) < 0) {
-+		revoke(in, GEOMETRY, true); return;
++		scaling_revoke_lease(in, GEOMETRY, true); return;
 +	}
 +	// Force a repaint even if the requested geometry is already equal.
 +	wlr_output_schedule_frame(in->output->wlr_output);
@@ -1001,7 +1002,7 @@ new file mode 100644
 +	struct scaling *in = wl_resource_get_user_data(resource);
 +	if (epoch && in->epoch == epoch && peer(client) == in->owner) {
 +		struct sway_seat *seat = in->seat;
-+		revoke(in, SCOPE_LOST, true);
++		scaling_revoke_lease(in, SCOPE_LOST, true);
 +		if (!seat->cursor->active_constraint) cursor_rebase(seat->cursor);
 +	}
 +}
@@ -1013,7 +1014,7 @@ new file mode 100644
 +};
 +static void unbind(struct wl_resource *resource) {
 +	struct scaling *in = wl_resource_get_user_data(resource);
-+	revoke(in, SCOPE_LOST, false); close_pins(in); free(in);
++	scaling_revoke_lease(in, SCOPE_LOST, false); close_pins(in); free(in);
 +}
 +static void bind_scaling(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
 +	(void)data;
