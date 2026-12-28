@@ -442,11 +442,18 @@ class NativeTearLeaseTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),
                          "ce99acaba09282e565313699636f767a62c4d6aa772c036b3dd26762be8e0676")
         initial = ("text-input", "presentation", "titleless-stack", "odin-menu")
-        tails = (("odin-native-color",), ("game-capture", "game-input", "game-scaling", "live-output"))
+        tails = (("odin-native-color",),
+                 ("game-capture", "game-input", "game-scaling", "live-output", "odin-sdr-tear"))
         with tarfile.open(archive, "r:gz") as tar:
             for tail in tails:
                 files = {}
                 for name in initial + tail:
+                    if name == "odin-sdr-tear":
+                        # No SDR IPC lease in the old eight-layer baseline.
+                        base_paint = b"".join(files["sway/desktop/output.c"])
+                        self.assertNotIn(b"ipc_odin_tear_candidate", base_paint)
+                        for call in (b"odin_queue(", b"odin_live_queue(", b"odin_scaling_prepare(output)"):
+                            self.assertIn(call, base_paint)
                     lines = (PATCH.parent / ("sway-1.12-" + name + ".patch")).read_bytes()
                     lines = lines.replace(b"\r\n", b"\n").splitlines(keepends=True)
                     i = 0
@@ -487,7 +494,142 @@ class NativeTearLeaseTests(unittest.TestCase):
                             pos = start + n
                         files[path] = post + orig[pos:]
                 paint = b"".join(files["sway/desktop/output.c"])
-                self.assertEqual(b"ipc_odin_tear_committed(output" in paint, tail[0] == "odin-native-color")
+                self.assertIn(b"ipc_odin_tear_committed(output", paint)
+                ipc = b"".join(files["sway/ipc-server.c"])
+                self.assertIn(b'"TEAR_OWNER1 "', ipc)
+                self.assertIn(b'"TEAR1 "', ipc)
+                self.assertEqual(b"odin_color.binding" in ipc, tail == ("odin-native-color",))
+                if tail[-1] == "odin-sdr-tear":
+                    # Both grant and fallback remain inside the same actual scene commit.
+                    submit = paint.split(b"static int output_repaint_timer_handler(void *data) {", 1)[1]
+                    steps = [b"odin_scaling_prepare(output)", b"wlr_scene_output_build_state",
+                             b"ipc_odin_tear_candidate(output, &pending)", b"wlr_output_test_state",
+                             b"output->live_submit_buffer = pending.buffer", b"if (tear_ticket &&",
+                             b"if (!wlr_output_commit_state", b"ipc_odin_tear_committed(output",
+                             b"odin_queue(&output->odin", b"odin_scaling_commit(output, true)",
+                             b"output->live_submit_buffer = NULL"]
+                    self.assertEqual(list(map(submit.index, steps)), sorted(map(submit.index, steps)))
+                    self.assertNotIn(b"ipc_odin_headroom", paint)
+
+
+
+class DefaultRotationTearTests(unittest.TestCase):
+    """The ninth layer is a native SDR lease, not the native-color experiment."""
+
+    @classmethod
+    def setUpClass(cls):
+        def parts(layer):
+            raw = (PATCH.parent / ("sway-1.12-" + layer + ".patch")).read_bytes()
+            return parse_patch(b"".join(line for line in raw.splitlines(True)
+                                        if not line.startswith(b"diff --git ")))
+        cls.default = parts("odin-sdr-tear")
+        cls.signed = parts("odin-native-color")["sway/ipc-server.c"]
+        cls.ipc = cls.default["sway/ipc-server.c"]
+
+    def body(self, source, name):
+        match = re.search(r"(?m)^(?:static )?(?:bool |void |uint64_t |struct wlr_surface \*)"
+                          + name + r"\([^;{}]*\) \{", source)
+        self.assertIsNotNone(match, name)
+        return compact_c(source[match.end():].split("\n}", 1)[0])
+
+    def test_same_peer_identity_pidfd_scope_and_real_present_witnesses(self):
+        # These shared signed checks must retain identical C tokens. In particular
+        # an owner ACK or a successful wl_output commit is not a presented flip.
+        for name in ("odin_watch_pid", "odin_alive", "odin_fields", "odin_scope_for",
+                     "odin_open", "odin_buffer", "odin_tear_live", "odin_tear_ns",
+                     "odin_tear_output_commit", "odin_tear_session_changed",
+                     "odin_tear_proof", "odin_sdr_surface_gone",
+                     "ipc_odin_tear_candidate", "ipc_odin_tear_committed", "ipc_odin_tear_present"):
+            with self.subTest(name=name):
+                self.assertEqual(self.body(self.ipc, name), self.body(self.signed, name))
+
+    def test_only_managed_sdr_parent_and_child_can_acquire(self):
+        init = self.body(self.ipc, "odin_init")
+        self.assertEqual(set(re.findall(r'getenv\("([^"]+)"\)', init)),
+                         {"AURORA_ODIN_MANAGED_TEARING", "WLR_ODIN_DSI_NATIVE_HDR", "WLR_ODIN_DSI_HDR"})
+        for gate in ('managed && !strcmp(managed, "1")', '(!gate || !strcmp(gate, "0"))',
+                     '!getenv("WLR_ODIN_DSI_HDR")', 'odin_sdr.supervisor > 1 && geteuid() != 0'):
+            self.assertIn(gate, init)
+        req = self.body(self.ipc, "odin_request")
+        owner, game = req.split('if (strncmp(buf, "TEAR1 ", 6)', 1)
+        for guard in ("size > 160 || strlen(buf) != size", "getppid() != odin_sdr.supervisor",
+                      "SO_PEERCRED", "length != sizeof(peer) || peer.uid != geteuid()",
+                      'if (!strncmp(buf, "TEAR_OWNER1 ", 12))', "!first || odin_sdr.control",
+                      "peer.pid != odin_sdr.supervisor || !odin_open(client)",
+                      "!odin_fields(buf + 12, 1, v)", "v[0] == (uint64_t)peer.pid",
+                      "!odin_watch_pid(&odin_sdr.owner_watch, v[0], client, peer.pid, 0)",
+                      "!odin_sdr.owner_watch.birth",
+                      "odin_sdr.owner_birth != odin_sdr.owner_watch.birth"):
+            self.assertIn(guard, owner)
+        self.assertNotIn("*granted_ticket =", owner)
+        for guard in ("!first || !odin_sdr.control", "peer.pid != odin_sdr.owner",
+                      "!odin_alive(&odin_sdr.owner_watch)", "!odin_open(odin_sdr.control)",
+                      "!odin_fields(buf + 6, 7, v)", "!odin_tear_grant(client, v)"):
+            self.assertIn(guard, game)
+        self.assertIn("*granted_ticket = v[6]", game)
+        text = compact_c(self.ipc)
+        self.assertIn("if (client->odin_private_only || (native && (!odin_sdr.enabled", text)
+        self.assertIn("client->odin_private_only = true;", text)
+        self.assertIn(r'"[{\"success\":true,\"ticket\":%" PRIu64 "}]"', text)
+
+    def test_fresh_game_single_native_root_and_atomic_revoke(self):
+        grant = self.body(self.ipc, "odin_tear_grant")
+        for guard in ("odin_tear.client || client == odin_sdr.control", "v[0] > UINT32_MAX",
+                      "v[1] <= 1 || v[1] > INT_MAX", "v[6] <= odin_sdr.last_ticket",
+                      "!odin_watch_pid(&odin_sdr.game_watch, v[1], client, 0, v[2])",
+                      "odin_sdr.app_id = v[0]", "odin_sdr.game = v[1]", "odin_sdr.dev = v[3]",
+                      "odin_sdr.ino = v[4]", "odin_sdr.view_id = v[5]",
+                      "odin_sdr.last_ticket = odin_tear.ticket = v[6]",
+                      "wl_signal_add(&surface->events.unmap", "wl_signal_add(&surface->events.destroy"):
+            self.assertIn(guard, grant)
+        self.assertLess(grant.index("if (!surface ||"), grant.index("odin_tear.client = client"))
+        self.assertLess(grant.index("odin_tear.client = client"), grant.index("ipc_json_set_odin_tear_probe"))
+        target = self.body(self.ipc, "odin_tear_target")
+        for token in ("!out->allow_tearing", "!server.session->active", "!wlr_output_is_drm",
+                      "!odin_open(odin_sdr.control)", "!odin_alive(&odin_sdr.owner_watch)",
+                      "!odin_alive(&odin_sdr.game_watch)", "odin_current_surface(out, odin_sdr.game",
+                      "v->type != SWAY_VIEW_XDG_SHELL", "v->surface != surface", "matches == 1"):
+            self.assertIn(token, target)
+        scene = self.body(self.ipc, "odin_current_surface")
+        for token in ("odin_menu_active()", "server.session_lock.lock", "root->outputs->length != 1",
+                      "seat_get_focus(seat)", "focused_surface != con->view->surface",
+                      "odin_scope_for(game, owner, app, dev, ino)", "visible.other"):
+            self.assertIn(token, scene)
+        self.assertIn("pid == game && uid == geteuid()", self.body(self.ipc, "odin_matches_view_for"))
+        revoke = self.body(self.ipc, "odin_tear_revoke")
+        for token in ("ipc_json_set_odin_tear_probe(NULL)", "odin_unwatch(&odin_sdr.game_watch)",
+                      "odin_sdr.unmap.link", "odin_sdr.destroy.link", "odin_tear.output_commit.link",
+                      "odin_tear.session_active.link", "odin_tear.session_destroy.link",
+                      "odin_tear.surface = NULL", "odin_tear.queued = false", "shutdown(client->fd, SHUT_RDWR)"):
+            self.assertIn(token, revoke)
+        self.assertNotIn("last_ticket =", revoke)
+        self.assertIn("odin_unwatch(&odin_sdr.owner_watch)", self.body(self.ipc, "odin_disconnect"))
+        for p, calls in (("sway/input/seat.c", 3), ("sway/odin_menu.c", 2),
+                         ("sway/tree/output.c", 2), ("sway/desktop/output.c", 1)):
+            self.assertEqual(compact_c(self.default[p]).count("ipc_odin_tear_invalidate();"), calls, p)
+
+    def test_rotation_applies_only_the_independent_layer_after_live_output(self):
+        self.assertEqual(set(self.default), {"include/sway/ipc-server.h", "sway/ipc-server.c",
+                         "sway/input/seat.c", "include/sway/odin_menu.h", "sway/odin_menu.c",
+                         "sway/tree/output.c", "sway/desktop/output.c"})
+        delta = compact_c(" ".join(self.default.values()))
+        for banned in ("odin_color.", "odin_headroom", "SWAY_VIEW_XWAYLAND", "ipc_odin_game_surface",
+                       "wlr_output_state_set_enabled", "wlr_output_state_set_mode", "setenv("):
+            self.assertNotIn(banned, delta)
+        self.assertNotRegex(delta, r"->(?:tearing_hint|tearing_mode|allow_tearing)\s*=(?!=)")
+        paint = compact_c(self.default["sway/desktop/output.c"])
+        self.assertIn("if (output_can_tear(output) || tear_ticket)", paint)
+        self.assertIn("if (tear_ticket && (!pending.tearing_page_flip || ipc_odin_tear_candidate(", paint)
+        self.assertIn("if (!output_can_tear(output)) { pending.tearing_page_flip = false; }", paint)
+        self.assertIn("ipc_odin_tear_present(output, output_event, physical)", paint)
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/odin3-rotation.yml").read_text()
+        self.assertNotIn("sway-1.12-odin-native-color.patch", workflow)
+        self.assertIn("      - packaging/odin3/experiments/sway-1.12-odin-sdr-tear.patch\n", workflow)
+        final_layer = 'patch --batch --forward --fuzz=0 -p1 -d "sway-$SWAY_REV" < "$sdr_tear_patch"'
+        self.assertEqual(workflow.count(final_layer), 1)
+        self.assertLess(workflow.index('tee live-output-apply.log'), workflow.index(final_layer))
+        self.assertLess(workflow.index('sdr-tear-apply.log; then exit 1'), workflow.index("meson setup sway-build"))
+        self.assertIn("grep -aFq 'AURORA_ODIN_MANAGED_TEARING' \"$name/sway\"", workflow)
 
 
 if __name__ == "__main__":
