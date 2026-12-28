@@ -7,6 +7,10 @@
 
 use std::time::Duration;
 
+/// Native 120 Hz presentation budget, only for a visible changing surface.
+/// Resident HUDs and a parked ROOT keep their independent sparse deadlines.
+pub(super) const NATIVE_120HZ_INTERVAL: Duration = Duration::from_nanos(8_333_333);
+
 /// A configuration budget, never a measurement of native/game/generated FPS.
 /// Prefer a sane measured panel rate to a requested rate; neither is a frame counter.
 pub(super) fn projected_output_excess(
@@ -445,6 +449,32 @@ mod tests {
                       (true,true,false,false), (true,true,true,true)] {
             assert_eq!(background_root_plan(state.0,state.1,state.2,state.3), None);
         }
+    }
+
+    #[test]
+    fn w45_last_drawer_close_parks_only_the_covered_game_root() {
+        // Exact predicates used by SteamApp::quiet_game_root after odin::logic.
+        // An independently displayed HUD is not a reason to spin the launcher.
+        let mut pacer = FramePacerState::new();
+        use crate::bigpicture::perf_hud_layout::PerfOverlayLevel;
+        for (index, level) in PerfOverlayLevel::ALL.into_iter().enumerate() {
+            // All four HUD layouts and Off keep the same underlying
+            // focus/ROOT predicate (not a render proof).
+            assert_eq!(level as usize, index);
+            assert_eq!(level.is_visible(), index != 0);
+            assert_eq!(background_root_plan(true, true, true, true), None);
+            assert_eq!(background_root_plan(true, true, true, false),
+                Some(RepaintPlan::WaitForEvent));
+            assert_eq!(background_root_plan(true, false, true, false), None);
+            assert_eq!(background_root_plan(true, true, false, false), None);
+        }
+        assert_eq!(pacer.plan_repaint_for(&[RepaintReason::ActiveAnimation], 0),
+            RepaintPlan::ImmediateNextFrame);
+        // When this really is the visible launcher again, plans are fresh,
+        // not a stale quiet-game plan surviving a return/focus event.
+        assert_eq!(pacer.plan_repaint_for(&[RepaintReason::UserInput], 9),
+            RepaintPlan::ImmediateNextFrame);
+        assert_eq!(pacer.plan_repaint_for(&[], 18), RepaintPlan::WaitForEvent);
     }
 
     #[test]

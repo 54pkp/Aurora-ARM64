@@ -1093,8 +1093,29 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                         sender.clear();
                     }
                     Err(e) => {
-                        mic_error = Some((gate.capture_context, e));
-                        gate.revoke(); shared.reset_key(); sender.clear();
+                        let context = gate.capture_context;
+                        let key = gate.key.clone();
+                        // The native open can finish after release or rapid
+                        // repress. Just like a late success, its failure does
+                        // not own the replacement PTT epoch. Retain only the
+                        // same pinned route: the next poll must prove it again
+                        // before a new press can open any microphone.
+                        let fault_current = ptt::with_key(key.as_deref(), |key| {
+                            if shared.retired.load(Ordering::Acquire) {
+                                return false;
+                            }
+                            if gate.permit(key) != Some(permit) && gate.input_route.is_some() {
+                                gate.input_checked = false;
+                                return false;
+                            }
+                            gate.revoke();
+                            true
+                        });
+                        if fault_current {
+                            mic_error = Some((context, e));
+                            shared.reset_key();
+                        }
+                        sender.clear();
                     }
                 }
             }
@@ -1342,6 +1363,7 @@ mod tests {
         block_input_open: AtomicBool,
         input_open_entered: AtomicBool,
         release_input_open: AtomicBool,
+        fail_released_input_open_once: AtomicBool,
         old_output_entered: AtomicBool,
         release_old_output: AtomicBool,
         events: Mutex<Vec<LinkEvent>>,
@@ -1403,6 +1425,9 @@ mod tests {
                 while !self.0.release_input_open.load(Ordering::SeqCst) {
                     if Instant::now() >= deadline { return Err("fake input open timed out".into()); }
                     std::thread::sleep(Duration::from_millis(1));
+                }
+                if self.0.fail_released_input_open_once.swap(false, Ordering::SeqCst) {
+                    return Err("fake delayed old capture open failure".into());
                 }
             }
             // Keep the callback so tests can deliberately deliver stale old-epoch PCM.
@@ -1650,6 +1675,79 @@ mod tests {
             assert_eq!(f.writes.load(Ordering::SeqCst), 0);
             assert_eq!(f.queue.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[test]
+    fn w43_stale_open_failure_cannot_revoke_new_ptt_on_same_route() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        for repress_before_error in [false, true] {
+            let (e, f, events) = engine(EngineConfig {
+                push_to_talk: Some("F20".into()), ..Default::default()
+            });
+            f.input_serial.store(77, Ordering::SeqCst);
+            f.block_input_open.store(true, Ordering::SeqCst);
+            f.fail_released_input_open_once.store(true, Ordering::SeqCst);
+            let context = proof_context(43);
+            authorize_proof(&e, context);
+            ptt::set_key("F20", true);
+            wait_for(|| f.input_open_entered.load(Ordering::SeqCst));
+            let old_epoch = ptt::with_key(Some("F20"), |key| key.epoch);
+            ptt::set_key("F20", false);
+            if repress_before_error { ptt::set_key("F20", true); }
+            f.release_input_open.store(true, Ordering::SeqCst);
+            if !repress_before_error {
+                e.barrier();
+                assert_eq!(f.opens.load(Ordering::SeqCst), 1, "no reopen on release");
+                ptt::set_key("F20", true);
+            }
+            let fresh = next_opened(&events);
+            assert_eq!(fresh.context, context);
+            assert_eq!(fresh.route.serial, 77);
+            assert_ne!(fresh.key_epoch, old_epoch);
+            assert!(e.input_capture_is_current(&fresh));
+            assert_eq!(f.opens.load(Ordering::SeqCst), 2);
+            assert_eq!(f.callbacks.lock().unwrap().len(), 1, "only the new pipe can deliver");
+            assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+            pending_frame(&f, 0);
+            e.revoke_microphone();
+            assert!(!e.input_capture_is_current(&fresh));
+            assert_eq!(f.queue.load(Ordering::SeqCst), 0);
+            assert_eq!(f.wire.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn w43_stale_open_failure_rechecks_pin_before_a_replacement_can_open() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (e, f, events) = engine(EngineConfig {
+            push_to_talk: Some("F20".into()), ..Default::default()
+        });
+        f.input_serial.store(77, Ordering::SeqCst);
+        f.block_input_open.store(true, Ordering::SeqCst);
+        f.fail_released_input_open_once.store(true, Ordering::SeqCst);
+        let context = proof_context(44);
+        authorize_proof(&e, context);
+        ptt::set_key("F20", true);
+        wait_for(|| f.input_open_entered.load(Ordering::SeqCst));
+        ptt::set_key("F20", false);
+        f.input_serial.store(78, Ordering::SeqCst); // same name, new service object
+        ptt::set_key("F20", true);
+        f.release_input_open.store(true, Ordering::SeqCst);
+        loop {
+            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                EngineEvent::InputCaptureOpened(_) => panic!("replacement inherited old consent"),
+                EngineEvent::InputCaptureFault { context: origin, reason } => {
+                    assert_eq!(origin, context);
+                    assert_eq!(reason, "The microphone route changed; select and authorize it again");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(f.opens.load(Ordering::SeqCst), 1);
+        assert!(f.callbacks.lock().unwrap().is_empty());
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+        assert_eq!(f.wire.load(Ordering::SeqCst), 0);
     }
 
     #[test]

@@ -20,6 +20,16 @@
             bp.preferred=Some(target);
             *pending=(target!=GamePropertiesTab::InstalledFiles.id()).then_some(target);
         }
+        // A new scan can reorder, add, or remove a destination while its
+        // row is focused or a touch is in flight. A picker/review owns the
+        // list it displayed, not just its source copy or a reused row ID.
+        fn installed_move_list_changed(previous: Option<&[std::path::PathBuf]>,
+            current: &[std::path::PathBuf]) -> bool {
+            previous.is_some_and(|paths| paths != current)
+        }
+        fn installed_panel_available(base_enabled: bool, copy_live: bool, busy: bool) -> bool {
+            base_enabled && copy_live && !busy
+        }
         #[cfg(test)]
         {
             let move_id=Id::new("w37-move");
@@ -31,6 +41,21 @@
             assert_eq!(installed_return_target(Some(move_id),move_id,verify_id,manage_id,false,false,true),manage_id);
             assert_eq!(installed_return_target(Some(manage_id),move_id,verify_id,manage_id,true,false,false),move_id);
             assert_eq!(installed_return_target(Some(move_id),move_id,verify_id,manage_id,false,false,false),GamePropertiesTab::InstalledFiles.id());
+            // Exact destination order and membership are the painted target;
+            // a Manage panel has no destination list to invalidate.
+            let p = std::path::PathBuf::from;
+            let a = p("/fixture/very-long-removable-library-name");
+            let b = p("/fixture/second-library");
+            let first = vec![a.clone(), b.clone()];
+            assert!(!installed_move_list_changed(Some(&first), &first));
+            assert!(installed_move_list_changed(Some(&first), &[b.clone(), a.clone()]));
+            assert!(installed_move_list_changed(Some(&first), &[a.clone()]));
+            assert!(installed_move_list_changed(Some(&first), &[a.clone(), b.clone(), p("/fixture/new")]));
+            assert!(!installed_move_list_changed(None, &[b]));
+            assert!(installed_panel_available(true, true, false));
+            assert!(!installed_panel_available(true, true, true));
+            assert!(!installed_panel_available(false, true, false));
+            assert!(!installed_panel_available(true, false, false));
         }
         let clip = clip.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
         let back_key = installed_back_key(ui.ctx());
@@ -141,6 +166,10 @@
             copy: InstalledCopy,
             panel: FilePanel,
             frame: u64,
+            // The non-native legacy picker/review has no live list witness.
+            // Native move_ui keeps missing rows visible, but retires its own
+            // readiness against the live list and mount receipts.
+            move_libraries: Option<Vec<std::path::PathBuf>>,
         }
         if let Some(g) = installed.as_ref() {
             let copy = InstalledCopy {
@@ -169,12 +198,20 @@
                         && found.size_on_disk == g.size_on_disk && found.last_updated == g.last_updated
                         && found.state == g.state
                 });
-            let busy = !language_write_ready || f.app.state.moving.contains_key(&id)
-                || f.app.state.backing_up.contains_key(&id);
+            // The same actual worker state used by Verify/Retry must also
+            // retire Move/Manage. Keep browsing while a game merely runs
+            // distinct from a conflicting file operation.
+            let conflicting_work = op_busy || f.app.state.moving.contains_key(&id)
+                || f.app.state.backing_up.contains_key(&id)
+                || f.app.state.restoring.as_ref().is_some_and(|job| job.app_id == id);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let busy = busy || scoped_blocking;
+            let conflicting_work = conflicting_work || scoped_blocking;
+            let busy = !language_write_ready || conflicting_work;
+            let move_libraries: Vec<_> = f.app.local.libraries.iter()
+                .filter(|path| *path != &g.library).cloned().collect();
             let old = ui.ctx().data(|d| d.get_temp::<PanelVisit>(panel_key));
-            let panel_scope_changed = old.as_ref().is_some_and(|v| v.copy != copy);
+            let panel_scope_changed = old.as_ref().is_some_and(|v| v.copy != copy
+                || installed_move_list_changed(v.move_libraries.as_deref(), &move_libraries));
             if panel_scope_changed {
                 // A same-account relog, changed installation or replacement
                 // drive can preserve widget IDs. Do not transfer focus/input
@@ -202,12 +239,9 @@
             let retired_receipt = take_installed_back_receipt(ui.ctx(), back_key.with("retired"))
                 .filter(|receipt| installed_back_current(*receipt,copy.account,copy.app,copy.visit,frame));
             let retired=retired_receipt.is_some();
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let allow_scoped_panel = !scoped_blocking;
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            let allow_scoped_panel = true;
+            let allow_scoped_panel = installed_panel_available(base_enabled, copy_live, conflicting_work);
             let visible = old.as_ref().filter(|v| {
-                allow_scoped_panel && !retired && base_enabled && copy_live && v.copy == copy
+                allow_scoped_panel && !retired && !panel_scope_changed && v.copy == copy
                     && ((v.frame..=v.frame.saturating_add(1)).contains(&frame)
                         || (returning_move && matches!(&v.panel, FilePanel::Move))
                         || (returning_uninstall && matches!(&v.panel, FilePanel::Manage)))
@@ -420,8 +454,7 @@
                 draw_action(ui, focus, y, row, title, caption, disabled).0
             };
 
-            let live_target = f.app.local.libraries.iter().any(|p| p != &g.library)
-                || bp.manage.move_targets.iter().any(|(p, _)| p != &g.library && f.app.local.libraries.contains(p));
+            let live_target = !move_libraries.is_empty();
             let move_block = if !copy_live {
                 Some(t!("Drive unavailable"))
             } else if running {
@@ -437,7 +470,7 @@
             } else {
                 None
             };
-            let manage_ready=base_enabled&&copy_live&&allow_scoped_panel;
+            let manage_ready = allow_scoped_panel;
             let verify_id=Id::unique(("bp-manage-verify",id));
             let legacy_verify_ready=has_manage_snapshot&&!busy&&!running&&copy_live&&base_enabled;
             #[cfg(all(target_os="linux",target_arch="aarch64"))]
@@ -631,7 +664,8 @@
                         &mut bp.preferred, &mut bp.focus.current);
                 }
                 if action(ui, &mut bp.focus, &mut y, manage_id, t!("Manage installed files"),
-                          t!("Manage"), (!manage_ready).then(|| if !allow_scoped_panel { t!("Busy") } else { t!("Unavailable") }))
+                          t!("Manage"), (!manage_ready).then(|| if conflicting_work { t!("Busy") }
+                              else if !copy_live { t!("Drive unavailable") } else { t!("Unavailable") }))
                     && fresh
                 {
                     next_panel = Some(FilePanel::Manage);
@@ -1063,7 +1097,9 @@
                         d.insert_temp(back_key, InstalledBackReceipt {
                             owner: copy.account, app: copy.app, visit: copy.visit, frame, opener,
                         });
-                        d.insert_temp(panel_key, PanelVisit { copy, panel, frame });
+                        let move_libraries = (!cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                            && !matches!(&panel, FilePanel::Manage)).then_some(move_libraries);
+                        d.insert_temp(panel_key, PanelVisit { copy, panel, frame, move_libraries });
                     } else {
                         d.remove::<PanelVisit>(panel_key);
                         d.remove::<InstalledBackReceipt>(back_key);

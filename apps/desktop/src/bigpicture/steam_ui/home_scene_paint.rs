@@ -256,6 +256,18 @@ fn paint_home_deck_verified_mark(p: &Painter, slot: Rect) {
     p.add(home_even_odd_mesh(square, 20.0, &contours, STEAMOS_COMPAT_BLUE));
 }
 
+// Both corners use the same scale: the widest pill (44.5 CSS) and count
+// circle (20 CSS), side insets (3.5 + 3 CSS) and a 2 CSS gap fit even when
+// the recents card narrows to its 64 CSS minimum. At normal size the scale
+// stays exactly as supplied, independent of which live badges happen to show.
+fn home_card_badge_scale(card: Rect, css: f32) -> Option<f32> {
+    if !card.is_finite() || !card.is_positive() || !css.is_finite() || css <= 0.0 {
+        return None;
+    }
+    let fitted = css.min(card.width() / 73.0).min(card.height() / 29.0);
+    (fitted > 0.0 && fitted.is_finite()).then_some(fitted)
+}
+
 /// Official bottom-right Home featured card compatibility pill
 /// (`home.topbar.default.layout.json` nodes 19–21: `[459, 605.5, 44.5, 21.5]` CSS
 /// inside `[26.5, 406, 480.5, 224.5]`, `rgba(0,0,0,0.7)`, radius `20px`).
@@ -267,14 +279,10 @@ pub(crate) fn paint_home_compat_badge(
     controller_full: bool,
     deck_verified: bool,
 ) -> Option<Rect> {
-    if (!controller_full && !deck_verified)
-        || !card.is_finite()
-        || !card.is_positive()
-        || !css.is_finite()
-        || css <= 0.0
-    {
+    if !controller_full && !deck_verified {
         return None;
     }
+    let css = home_card_badge_scale(card, css)?;
     let pill_h = 21.5 * css;
     let pill_w = if controller_full && deck_verified { 44.5 * css } else { 24.5 * css };
     let inset = 3.5 * css;
@@ -323,9 +331,10 @@ pub(crate) fn paint_home_card_count_badge_styled(
     count: usize,
     focused: bool,
 ) -> Option<Rect> {
-    if count == 0 || !card.is_finite() || !card.is_positive() || !css.is_finite() || css <= 0.0 {
+    if count == 0 {
         return None;
     }
+    let css = home_card_badge_scale(card, css)?;
     let diam = 20.0 * css;
     let rect = Rect::from_min_size(
         pos2(card.left() + 3.0 * css, card.bottom() - 3.5 * css - diam),
@@ -1013,6 +1022,39 @@ mod tests {
         // Dimmed unfocused count badge uses brightness(0.9) ink (#C6C8C9).
         assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c)
             if c.stroke.color == BADGE_RESTING_INK)));
+    }
+
+    #[test]
+    fn home_compact_portrait_keeps_the_two_live_corner_badges_apart() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
+        let frame = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                let p = ui.painter().with_clip_rect(screen);
+                for css in [1.0, 1.5] {
+                    for width in [64.0, 146.0] {
+                        let card = Rect::from_min_size(pos2(20.0, 30.0), vec2(width, width * 1.5) * css);
+                        assert!(paint_home_card_count_badge(&p, card, css, 0).is_none());
+                        let both = paint_home_compat_badge(&p, card, css, true, true).unwrap();
+                        let one = paint_home_card_count_badge(&p, card, css, 1).unwrap();
+                        let many = paint_home_card_count_badge(&p, card, css, 100).unwrap();
+                        let fitted = one.width() / 20.0;
+                        assert_eq!(one, many);
+                        assert!(card.contains_rect(both) && card.contains_rect(many));
+                        assert!(both.left() - many.right() >= 2.0 * fitted - 0.001);
+                        assert!((both.width() - 44.5 * fitted).abs() < 0.001);
+                        if width == 146.0 {
+                            assert!((fitted - css).abs() < 0.001);
+                        }
+                    }
+                }
+            },
+        );
+        for label in ["1", "99"] {
+            assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                if t.galley.job.text == label)));
+        }
     }
 
     #[test]

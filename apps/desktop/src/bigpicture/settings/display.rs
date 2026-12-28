@@ -606,9 +606,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             // actual sensor source is integrated and verified.
             out.push(toggle_enabled("disp-adaptive-brightness", t!("Enable Adaptive Brightness"),
                 t!("Ambient light sensor not verified"), false, false, act(|_, _, _| {})));
-            if let Some(row) = automatic_image_row(&plan, f, ctx) {
-                out.push(row);
-            }
+            out.push(automatic_image_row(&plan, f, ctx));
         }
     }
     if let Some(mode) = current_mode {
@@ -956,7 +954,7 @@ fn responsive_ui_row(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Row {
 }
 
 /// Project the launcher-only Display inventory. Keep the existing effects and
-/// saved values; unsupported hardware or automatic scaling is explicitly disabled.
+/// saved values; unavailable capabilities retain an explicit scoped reason.
 fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_editable: bool,
     displayed: DisplayColorPersist, vib_idx: usize, temp_idx: usize, night_temp_idx: usize) -> Vec<Row> {
     let mut brightness = Vec::new();
@@ -1057,9 +1055,11 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
         "disp-auto-ui-scale", t!("Automatically Scale User Interface"),
         unsupported, false, false, act(|_, _, _| {}),
     )));
-    brightness.push(auto_image.unwrap_or_else(|| toggle_enabled(
-        "disp-auto-image-scale", t!("Automatically Scale Image"),
-        unsupported, false, false, act(|_, _, _| {}),
+    // There is no managed independent internal image-margin operation.
+    // The existing external image policy is separate from the UI/text scale
+    // rows, and even without a live sample its scope must remain explicit.
+    brightness.push(auto_image.unwrap_or_else(|| unavailable_image_scale_row(
+        t!("External display scale not confirmed"),
     )));
     brightness.push(scale);
     night.sort_by_key(|row| match row {
@@ -1154,10 +1154,11 @@ mod w06_display_controls_tests {
         assert!(matches!(&rows[2], Row::Button { key, .. } if key == DISPLAY_COLOR_DISCLOSURE));
         assert!(matches!(&rows[3], Row::Toggle { key, .. } if key == "disp-auto-resolution"));
         assert!(matches!(&rows[4], Row::Choice { key, .. } if key == "disp-max-game-resolution"));
-        for (row, expected) in rows[5..7].iter().zip(["disp-auto-ui-scale", "disp-auto-image-scale"]) {
-            assert!(matches!(row, Row::Toggle { key, on: false, enabled: false, note, .. }
-                if key == expected && note == t!("Not supported on this device")));
-        }
+        assert!(matches!(&rows[5], Row::Toggle { key, on: false, enabled: false, note, .. }
+            if key == "disp-auto-ui-scale" && note == t!("Not supported on this device")));
+        assert!(matches!(&rows[6], Row::Toggle { key, label, on: false, enabled: false, note, .. }
+            if key == "disp-auto-image-scale" && label == t!("Automatically Scale Image (external display)")
+                && note == t!("External display scale not confirmed")));
         assert!(matches!(&rows[7], Row::Choice { key, .. } if key == "disp-acc-text-scale"));
         assert!(matches!(&rows[9], Row::Choice { key, wide_slider: Some(WideSlider { kind: WideSliderKind::NightWarmth, enabled: false, .. }), .. } if key == "disp-night-temp"));
         assert!(matches!(&rows[10], Row::Choice { key, .. } if key == "disp-refresh-rate"));
@@ -1914,8 +1915,14 @@ struct OutputObservation {
 #[cfg(any(test, target_os = "linux"))]
 impl OutputCache {
     fn observation(&self, now: Instant, wake_epoch: u64, readback_after: Option<Instant>) -> Option<OutputObservation> {
+        if self.pending { return None; }
+        self.last_completed_observation(now, wake_epoch, readback_after)
+    }
+
+    fn last_completed_observation(&self, now: Instant, wake_epoch: u64,
+        readback_after: Option<Instant>) -> Option<OutputObservation> {
         let (at, began) = (self.at?, self.began?);
-        (!self.pending && self.wake_epoch == wake_epoch && began <= at
+        (self.wake_epoch == wake_epoch && began <= at
             && now.checked_duration_since(at).is_some_and(|age| age <= Duration::from_secs(6))
             && readback_after.is_none_or(|after| began >= after))
             .then_some(OutputObservation { at, began, wake_epoch })
@@ -2087,40 +2094,86 @@ type ImageManualBaselines = Vec<(display_ergonomics::live_output::Identity, dock
 struct ImageModeEdit {
     previous: dock_profile::ActiveOutputPlan,
     observed: display_ergonomics::live_output::Output,
+    observation: OutputObservation,
+    readback_after: Option<Instant>,
+    receipt: dock_profile::DockReceipt,
     next: dock_profile::ScalingMode,
 }
 
-#[cfg(target_os = "linux")]
+fn image_scale_label() -> &'static str {
+    t!("Automatically Scale Image (external display)")
+}
+
+fn unavailable_image_scale_row(reason: &str) -> Row {
+    toggle_enabled("disp-auto-image-scale", image_scale_label(),
+        reason, false, false, act(|_, _, _| {}))
+}
+
+#[cfg(any(test, target_os = "linux"))]
 fn image_route_confirmed(plan: &dock_profile::ActiveOutputPlan, receipt: &dock_profile::DockReceipt) -> bool {
-    receipt.requested.as_ref() == Some(plan)
+    plan.managed_image_connector().is_some()
+        && receipt.requested.as_ref() == Some(plan)
         && receipt.detail.strip_prefix(plan.connector_id.as_str()).is_some_and(|tail| tail.starts_with(':'))
         && !saved_display::dock_save_failed(&receipt.detail)
 }
 
-#[cfg(target_os = "linux")]
-fn automatic_image_row(plan: &dock_profile::ActiveOutputPlan, f: &Frame, ctx: &egui::Context) -> Option<Row> {
-    use display_ergonomics::live_output::unique_image_output;
-    use dock_profile::ScalingMode;
-    if !matches!(plan.mode_state, dock_profile::DockMode::Docked { .. }) {
-        return None;
-    }
-    let snapshot = ctx.data(|d| d.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot")));
-    let busy = ctx.data(|d| d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY))) == Some(true)
-        || snapshot.as_ref().is_some_and(|cache| cache.pending);
-    let confirmed = snapshot
-        .filter(|cache| cache.at.is_some_and(|at| at.elapsed() <= Duration::from_secs(8)))
-        .filter(|_| image_route_confirmed(plan, &dock_profile::dock_receipt()))
-        .and_then(|cache| {
-            let id = &cache.outputs.iter().find(|out| out.id.0 == plan.connector_id)?.id;
-            let observed = unique_image_output(&cache.outputs, id)?;
-            Some((observed.clone(), observed.image_scale_for(plan)?))
-        });
-    let label = t!("Automatically Scale Image");
-    let key = "disp-auto-image-scale";
-    let Some((observed, scale)) = confirmed else {
-        return Some(toggle_enabled(key, label, &t!("External display scale not confirmed"),
-            false, false, act(|_, _, _| {})));
+#[cfg(any(test, target_os = "linux"))]
+fn verified_image_scale<'a>(
+    plan: &dock_profile::ActiveOutputPlan, receipt: &dock_profile::DockReceipt,
+    cache: &'a OutputCache, now: Instant, wake: u64, readback_after: Option<Instant>,
+    paint_last_completed: bool,
+) -> Option<(OutputObservation, &'a display_ergonomics::live_output::Output, f64)> {
+    if !image_route_confirmed(plan, receipt) || !receipt.same_image_scope(receipt) { return None; }
+    let connector = plan.managed_image_connector()?;
+    // A periodic read may retain the last verified paint value (disabled).
+    // Only the nonpending observation can admit an edit.
+    let observation = if paint_last_completed {
+        cache.last_completed_observation(now, wake, readback_after)?
+    } else {
+        cache.observation(now, wake, readback_after)?
     };
+    let id = &cache.outputs.iter().find(|out| out.id.0 == connector)?.id;
+    let output = cache.matching_output(id)?;
+    Some((observation, output, output.image_scale_for(plan)?))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn image_scale_unavailable_reason(
+    plan: &dock_profile::ActiveOutputPlan, cache: Option<&OutputCache>,
+    now: Instant, wake: u64, readback_after: Option<Instant>, busy: bool,
+) -> &'static str {
+    // A positively fresh active-output observation is needed before telling
+    // an undocked user to connect an external display. A cached dock plan
+    // or a failed/empty read is not proof that no monitor is connected.
+    if matches!(plan.mode_state, dock_profile::DockMode::Handheld)
+        && cache.is_some_and(|cache| cache.last_completed_observation(now, wake, readback_after).is_some()
+            && cache.outputs.iter().any(|o| o.id.0 == dock_profile::HANDHELD_CONNECTOR && o.mode.is_some())
+            && !cache.outputs.iter().any(|o| dock_profile::is_external_connector_name(&o.id.0)))
+    {
+        return t!("Connect or activate an external display.");
+    }
+    if busy { return t!("Display update in progress; try again."); }
+    t!("External display scale not confirmed")
+}
+
+#[cfg(target_os = "linux")]
+fn automatic_image_row(plan: &dock_profile::ActiveOutputPlan, f: &Frame, ctx: &egui::Context) -> Row {
+    use dock_profile::ScalingMode;
+    let snapshot = ctx.data(|d| d.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot")));
+    let (panel_request, readback_after) = panel_change_snapshot();
+    let now = Instant::now();
+    let wake = current_wake_epoch();
+    let busy = panel_request.is_some()
+        || ctx.data(|d| d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY))) == Some(true)
+        || snapshot.as_ref().is_some_and(|cache| cache.pending);
+    let receipt = dock_profile::dock_receipt();
+    let confirmed = snapshot.as_ref().and_then(|cache|
+        verified_image_scale(plan, &receipt, cache, now, wake, readback_after, busy));
+    let Some((observation, observed, scale)) = confirmed else {
+        return unavailable_image_scale_row(image_scale_unavailable_reason(
+            plan, snapshot.as_ref(), now, wake, readback_after, busy));
+    };
+    let observed = observed.clone();
     let automatic = plan.scaling == ScalingMode::Auto;
     let previous = plan.clone();
     let saved = ctx.data(|d| d.get_temp::<ImageManualBaselines>(Id::unique(IMAGE_MANUAL_BASELINES)))
@@ -2141,25 +2194,126 @@ fn automatic_image_row(plan: &dock_profile::ActiveOutputPlan, f: &Frame, ctx: &e
         }
         note
     };
-    Some(toggle_enabled(key, label, &note, automatic, !busy && !f.app.demo,
+    toggle_enabled("disp-auto-image-scale", image_scale_label(), &note, automatic, !busy && !f.app.demo,
         act(move |bp, f, ctx| {
-            if f.app.demo || bp.in_game() || !dock_profile::live_dock_session()
-                || !crate::bigpicture::handoff::focused(ctx)
+            if !display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(),
+                    crate::bigpicture::handoff::focused(ctx))
+                || bp.in_game() || bp.page() != Page::Settings || bp.settings.section != DISPLAY
+                || !dock_profile::live_dock_session() || display_mode_preview_pending(bp)
             {
                 return;
             }
-            if ctx.data(|d| d.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot")))
-                .is_none_or(|cache| cache.pending)
+            let current = dock_profile::dock_receipt();
+            let cache = ctx.data(|d| d.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot")));
+            if panel_change_snapshot() != (None, readback_after)
+                || !receipt.same_image_scope(&current)
+                || cache.as_ref().and_then(|cache| verified_image_scale(
+                    &previous, &current, cache, Instant::now(), current_wake_epoch(), readback_after, false))
+                    .is_none_or(|(sample, output, _)| sample != observation || !output.same_image_as(&observed))
             {
                 f_busy_notice(ctx);
                 return;
             }
             let edit = dock_profile::DockEdit::Scale(observed.id.0.clone(), next);
-            queue_external_edit_inner(bp, f, ctx, edit, Some(ImageModeEdit { previous, observed, next }));
-        })))
+            queue_external_edit_inner(bp, f, ctx, edit, Some(ImageModeEdit {
+                previous, observed, observation, readback_after, receipt, next,
+            }));
+        }))
 }
 
-#[cfg(target_os="linux")]
+#[cfg(test)]
+mod w43_image_scale_scope_tests {
+    use super::*;
+    use dock_profile::{ActiveOutputPlan, DockMode, DisplayMode, ScalingMode, DockReceipt, ModeSnapshot, ModePhase, OutputMode};
+
+    fn fixture_plan(connector: &str, docked: bool) -> ActiveOutputPlan {
+        ActiveOutputPlan {
+            mode_state: if docked { DockMode::Docked { connector_id: connector.into() } } else { DockMode::Handheld },
+            connector_id: connector.into(), display_mode: DisplayMode::new(3840, 2160, 60),
+            scaling: ScalingMode::Auto, audio_sink: String::new(), auto_hdr_preserved: true,
+        }
+    }
+
+    fn fixture_cache(now: Instant, name: &str) -> OutputCache {
+        let outputs = display_ergonomics::live_output::parse(&serde_json::json!([{
+            "name": name, "active": true, "serial": "synthetic-display-123",
+            "current_mode": {"width":3840,"height":2160,"refresh":60000},
+            "scale":2.0, "scale_filter":"nearest"
+        }]));
+        OutputCache { at: Some(now), began: Some(now), wake_epoch: 12, outputs, ..Default::default() }
+    }
+
+    fn fixture_receipt(plan: &ActiveOutputPlan) -> DockReceipt {
+        let mode = OutputMode { width: 3840, height: 2160, mhz: 60000 };
+        let source = ModeSnapshot {
+            generation: 8, connector: plan.connector_id.clone(), current: Some(mode),
+            modes: vec![mode], automatic: false, ticket: None, phase: ModePhase::Idle,
+            remaining_ms: 0, detail: String::new(),
+        };
+        let mut receipt = DockReceipt::for_source(&source);
+        receipt.requested = Some(plan.clone());
+        receipt.detail = format!("{}: confirmed", plan.connector_id);
+        receipt
+    }
+
+    #[test]
+    fn w43_image_scale_handheld_scope_has_a_truthful_external_only_reason() {
+        let now = Instant::now();
+        let plan = fixture_plan("DSI-1", false);
+        let cache = fixture_cache(now, "DSI-1");
+        let reason = image_scale_unavailable_reason(&plan, Some(&cache), now, 12, None, false);
+        assert_eq!(reason, t!("Connect or activate an external display."));
+        let mut refreshing = cache.clone();
+        refreshing.pending = true;
+        assert_eq!(image_scale_unavailable_reason(&plan,Some(&refreshing),now,12,None,true),reason);
+        assert!(matches!(unavailable_image_scale_row(reason), Row::Toggle {
+            key, label, note, enabled: false, on: false, ..
+        } if key == "disp-auto-image-scale" && label == image_scale_label() && note == reason));
+        let mut stale = cache.clone();
+        stale.at = None;
+        let unknown = t!("External display scale not confirmed");
+        assert_eq!(image_scale_unavailable_reason(&plan, Some(&stale), now, 12, None, false), unknown);
+        let mut external_present = cache.clone();
+        external_present.outputs.extend(fixture_cache(now, "DP-1").outputs);
+        assert_eq!(image_scale_unavailable_reason(&plan, Some(&external_present), now, 12, None, false), unknown);
+        assert_ne!(image_scale_unavailable_reason(&plan, None, now, 12, None, false),
+            t!("Not supported on this device"));
+        // Even a forged matching-looking internal plan cannot acquire the
+        // external control. Its logical scale is not image-margin readback.
+        assert!(verified_image_scale(&plan, &fixture_receipt(&plan), &cache, now, 12, None, false).is_none());
+    }
+
+    #[test]
+    fn w43_image_scale_requires_live_dock_receipt_and_fresh_same_wake_sample() {
+        let now = Instant::now();
+        let plan = fixture_plan("DP-1", true);
+        let receipt = fixture_receipt(&plan);
+        let cache = fixture_cache(now, "DP-1");
+        let read = |cache: &OutputCache, wake, after, allow_pending| {
+            verified_image_scale(&plan,&receipt,cache,now,wake,after,allow_pending).map(|(_,_,scale)|scale)
+        };
+        assert_eq!(read(&cache,12,None,false), Some(2.0));
+        assert_eq!(read(&cache,13,None,false), None);
+        assert_eq!(read(&cache,12,Some(now + Duration::from_secs(1)),false), None);
+        let mut busy = cache.clone();
+        busy.pending = true;
+        assert_eq!(read(&busy,12,None,false), None);
+        assert_eq!(read(&busy,12,None,true), Some(2.0)); // paint only, disabled
+        let mut old = cache.clone();
+        old.at = now.checked_sub(Duration::from_secs(7));
+        old.began = old.at;
+        assert_eq!(read(&old,12,None,true), None);
+        let mut duplicate = cache.clone();
+        duplicate.outputs.extend(cache.outputs.clone());
+        assert_eq!(read(&duplicate,12,None,false), None);
+        let mut missing_source = DockReceipt::default();
+        missing_source.requested = Some(plan.clone());
+        missing_source.detail = receipt.detail.clone(); // text alone is not a scope
+        assert!(verified_image_scale(&plan,&missing_source,&cache,now,12,None,false).is_none());
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn queue_external_edit(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, edit: dock_profile::DockEdit) {
     queue_external_edit_inner(bp, f, ctx, edit, None);
 }
@@ -2202,7 +2356,12 @@ fn queue_external_edit_inner(
             let mut result = (persisted, Vec::new());
             let old = unique_image_output(&outputs, &image.observed.id)
                 .filter(|out| out.same_image_as(&image.observed) && out.image_scale_for(&previous).is_some());
-            if previous != image.previous || old.is_none() || !image_route_confirmed(&previous, &dock_profile::dock_receipt()) {
+            let before_receipt = dock_profile::dock_receipt();
+            if previous != image.previous || old.is_none()
+                || current_wake_epoch() != image.observation.wake_epoch
+                || panel_change_snapshot() != (None, image.readback_after)
+                || !image.receipt.same_image_scope(&before_receipt)
+                || !image_route_confirmed(&previous, &before_receipt) {
                 notice = Some(t!("External display changed; no image scaling setting was applied.").to_owned());
             } else if let Some(old) = old {
                 let mut expected = previous.clone();
@@ -2212,7 +2371,11 @@ fn queue_external_edit_inner(
                 let receipt = dock_profile::dock_receipt();
                 let after = snapshot();
                 let seen = unique_image_output(&after, &old.id);
+                let same_turn = current_wake_epoch() == image.observation.wake_epoch
+                    && panel_change_snapshot() == (None, image.readback_after)
+                    && image.receipt.same_image_scope(&receipt);
                 if result.0.active_plan() == &expected && image_route_confirmed(&expected, &receipt)
+                    && same_turn
                     && seen.is_some_and(|out| out.mode == old.mode && out.image_scale_for(&expected).is_some())
                 {
                     if image.next == dock_profile::ScalingMode::Auto {
@@ -2229,13 +2392,18 @@ fn queue_external_edit_inner(
                     // value, don't restore a stale preference onto it.
                     let mut restored = false;
                     if seen.is_some_and(|out| out.may_restore_image(old, &expected))
+                        && same_turn
                         && receipt.requested.as_ref() == Some(&expected)
                     {
                         dock_profile::enqueue_dock_edit(dock_profile::DockEdit::Scale(id, previous.scaling));
                         result = dock_profile::refresh_dock_linux();
                         let rollback_outputs = snapshot();
                         restored = result.0.active_plan() == &previous
-                            && image_route_confirmed(&previous, &dock_profile::dock_receipt())
+                            && {
+                                let rollback_receipt = dock_profile::dock_receipt();
+                                image.receipt.same_image_scope(&rollback_receipt)
+                                    && image_route_confirmed(&previous, &rollback_receipt)
+                            }
                             && unique_image_output(&rollback_outputs, &old.id)
                                 .is_some_and(|out| out.same_image_as(old));
                     }

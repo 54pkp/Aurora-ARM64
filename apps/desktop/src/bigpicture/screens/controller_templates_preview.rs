@@ -17,6 +17,7 @@ use ui::{icons, widgets as w};
 struct Origin {
     owner: SteamId,
     ui_login: u64,
+    actor_login: u64,
     game: AppId,
     opened: u64,
     root: PathBuf,
@@ -39,7 +40,8 @@ fn live_origin(bp: &BigPicture, ui: &Ui, f: &Frame, game: AppId) -> Option<Origi
         return None;
     }
     Some(Origin {
-        owner, ui_login: f.app.qam_identity_epochs().0, game,
+        owner, ui_login: f.app.qam_identity_epochs().0,
+        actor_login: if f.app.state.online() { f.app.state.launch_epoch } else { 0 }, game,
         opened: bp.page_since.to_bits(), root: f.app.local.steam_root.clone(),
         wake, online: f.app.state.online(),
     })
@@ -66,7 +68,7 @@ pub(in crate::bigpicture) struct State {
     active: Option<Active>,
     closed_frame: Option<u64>,
     closed_context: Option<Context>,
-    return_to: Option<AppId>,
+    return_to: Option<Origin>,
 }
 
 fn opener_id(game: AppId) -> Id {
@@ -192,7 +194,7 @@ pub(in crate::bigpicture) fn invalidate(bp: &mut BigPicture) -> bool {
     let game = state.origin.game;
     if bp.page() == Page::Controller(game) {
         set_scroll(bp, state.old_scroll);
-        bp.settings.controller_templates.return_to = Some(game);
+        bp.settings.controller_templates.return_to = Some(state.origin.clone());
         focus_row(bp, opener_id(game));
     }
     state.context.request_repaint();
@@ -238,13 +240,18 @@ pub(in crate::bigpicture) fn capture(
     true
 }
 
+fn restore_opener(bp: &mut BigPicture, origin: &Origin) {
+    // A deferred opener restore belongs to the original visit, not merely
+    // another account/session that opens the same AppID before the next draw.
+    if bp.settings.controller_templates.return_to.take().as_ref() == Some(origin) {
+        focus_row(bp, opener_id(origin.game));
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn entry(bp: &mut BigPicture, ui: &Ui, f: &Frame, game: AppId, rect: Rect) {
     let Some(origin) = live_origin(bp, ui, f, game) else { return };
-    if bp.settings.controller_templates.return_to == Some(game) {
-        bp.settings.controller_templates.return_to = None;
-        focus_row(bp, opener_id(game));
-    }
+    restore_opener(bp, &origin);
     let hit = compact_row(bp, ui, f, opener_id(game), rect, icons::CONTROLLER,
         t!("Templates"), t!("Read-only"));
     open_from_hit(bp, ui, origin, rect, hit.activated);
@@ -399,7 +406,7 @@ mod tests {
     }
 
     fn origin(game: AppId) -> Origin {
-        Origin { owner: 76561197960265789, ui_login: 1, game, opened: 11, root: "fixture-library".into(),
+        Origin { owner: 76561197960265789, ui_login: 1, actor_login: 9, game, opened: 11, root: "fixture-library".into(),
             wake: None, online: true }
     }
 
@@ -581,6 +588,26 @@ mod tests {
     }
 
     #[test]
+    fn w45_template_return_does_not_replay_into_reconnected_same_app() {
+        let ctx = Context::default();
+        let current = origin(54321);
+        let mut bp = virtual_controller(&ctx, current.game);
+        frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
+        frame(&ctx, |_| assert!(invalidate(&mut bp)));
+        let other = Id::unique("synthetic-other-focus");
+        bp.focus.current = Some(other);
+        let newer = Origin { actor_login: current.actor_login + 1, ..current.clone() };
+        restore_opener(&mut bp, &newer);
+        assert_eq!(bp.focus.current, Some(other));
+        assert!(bp.settings.controller_templates.return_to.is_none());
+
+        bp.settings.controller_templates.return_to = Some(current.clone());
+        restore_opener(&mut bp, &current);
+        assert_eq!(bp.focus.current, Some(opener_id(current.game)));
+        assert!(bp.settings.controller_templates.return_to.is_none());
+    }
+
+    #[test]
     fn m5_templates_readonly_retires_wrong_owner_game_or_wake_without_opening_editor() {
         let ctx = Context::default();
         let first = origin(54321);
@@ -588,6 +615,7 @@ mod tests {
         for changed in [
             Origin { owner: first.owner + 1, ..first.clone() },
             Origin { ui_login: first.ui_login + 1, ..first.clone() },
+            Origin { actor_login: first.actor_login + 1, ..first.clone() },
             Origin { game: first.game + 1, ..first.clone() },
             { wake(crate::odin_resume::Action::Resume); Origin { wake: Some(source.stamp()), ..first.clone() } },
         ] {

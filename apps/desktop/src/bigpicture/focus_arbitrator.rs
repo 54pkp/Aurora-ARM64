@@ -297,7 +297,7 @@ impl FocusArbitratorState {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(ev, FocusEvent::GameStarted { .. } | FocusEvent::OpenLeftMenu
             | FocusEvent::OpenRightQam | FocusEvent::OpenModal | FocusEvent::OpenOsk
-            | FocusEvent::OpenInGameOverlay { .. } | FocusEvent::SystemWakeFromSleep)
+            | FocusEvent::SystemWakeFromSleep)
         {
             crate::odin_session::game_focus_transition(false);
         }
@@ -328,9 +328,14 @@ impl FocusArbitratorState {
                 self.promote_single(ForegroundLayer::OnScreenKeyboard);
             }
             FocusEvent::OpenInGameOverlay { app_id } => {
-                let target = ForegroundLayer::InGameOverlay { app_id };
-                if self.active_layer() != target {
-                    self.stack.push(target);
+                // The host has one game-overlay surface, not one per opening.
+                // A late open for another game must not bump this game's OSK
+                // or invalidate a pending foreground repair.
+                if app_id != 0 && self.active_game_app_id().is_none_or(|owner| owner == app_id) {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    crate::odin_session::game_focus_transition(false);
+                    self.stack.retain(|layer| !matches!(layer, ForegroundLayer::InGameOverlay { .. }));
+                    self.stack.push(ForegroundLayer::InGameOverlay { app_id });
                 }
             }
             FocusEvent::CloseTopOverlay => {
@@ -825,6 +830,30 @@ mod tests {
             ForegroundLayer::ModalDialog, ForegroundLayer::LeftSteamMenu]);
         assert_eq!(state.apply_event(FocusEvent::CloseTopOverlay).active_layer, ForegroundLayer::ModalDialog);
         assert_eq!(state.apply_event(FocusEvent::CloseTopOverlay).active_layer, ForegroundLayer::LauncherBase);
+    }
+
+    #[test]
+    fn w45_game_overlay_reopen_unwinds_once_and_stale_owner_cannot_steal_osk() {
+        let mut state = FocusArbitratorState::new();
+        state.apply_event(FocusEvent::GameStarted { app_id: 11 });
+        state.apply_event(FocusEvent::GameStarted { app_id: 22 });
+        state.apply_event(FocusEvent::OpenInGameOverlay { app_id: 22 });
+        state.apply_event(FocusEvent::OpenOsk);
+
+        let stale = state.apply_event(FocusEvent::OpenInGameOverlay { app_id: 11 });
+        assert_eq!(stale.routing_target, InputRoutingTarget::OskCapture);
+        assert!(!stale.layer_changed && !stale.routing_changed && !stale.intercept_changed);
+        let reopened = state.apply_event(FocusEvent::OpenInGameOverlay { app_id: 22 });
+        assert_eq!(reopened.active_layer, ForegroundLayer::InGameOverlay { app_id: 22 });
+        assert_eq!(reopened.intercept_desired, InterceptDesired::InterceptUi2);
+
+        let keyboard = state.apply_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(keyboard.routing_target, InputRoutingTarget::OskCapture);
+        assert_eq!(keyboard.intercept_desired, InterceptDesired::InterceptUi2);
+        let game = state.apply_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(game.routing_target, InputRoutingTarget::RunningGame);
+        assert_eq!(game.intercept_desired, InterceptDesired::Passthrough0);
+        assert_eq!(state.active_game_for_focus_restore(), Some(22));
     }
 
     #[test]

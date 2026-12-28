@@ -3,6 +3,9 @@
     use super::controller::property_readback::{
         property_connection_status, property_family_readout_policy,
     };
+    use super::controller::controller_calibration_paint::controller_deep_bridge::{
+        stacked_property_controller,
+    };
 
     let policy_access = has_manage_snapshot && id != 0 && !f.app.demo
         && property_preference_epoch(properties_owner, f.app.state.steam_id, f.app.state.launch_epoch).is_some();
@@ -21,7 +24,13 @@
         && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y;
     // A child navigation needs the same live parent that can issue its return
     // ticket. An unscoped open would enter the child without an exact B target.
-    let configurator_available = policy_access && live.is_some() && preference_key.is_some();
+    let parent_scroll = bp.scroll.get(&format!("{}/page", bp.page_state_key()))
+        .map_or((0.0_f32, 0.0_f32), |state| (state.pos, state.target));
+    let configurator_available = policy_access && live.is_some() && preference_key.is_some()
+        && bp.manage.app_id == Some(id) && bp.manage.property_tab == GamePropertiesTab::Controller
+        && !bp.stack.is_empty() && parent_scroll.0.is_finite() && parent_scroll.1.is_finite()
+        && parent_scroll.0 >= 0.0 && parent_scroll.1 >= 0.0;
+    let retire_link_focus = !configurator_available && bp.focus.current == Some(origin);
     let link_scope = preference_key.filter(|_| configurator_available && current_inputs
         && !ui.ctx().will_discard());
     let mut restoring_outer = false;
@@ -53,18 +62,29 @@
         // The exact same fully measured link rectangle is used for navigation,
         // B restoration and painting, including wrapped localized labels.
         let link = Rect::from_min_size(config_rect.min, vec2(link_w, link_h));
-        restoring_outer = bp.controller_property_link_geometry(live, id, origin, frame, link,
-            clip.intersect(ui.clip_rect()));
+        restoring_outer = configurator_available && bp.controller_property_link_geometry(
+            live, id, origin, frame, link, clip.intersect(ui.clip_rect()));
+        let active_link_scope = link_scope.filter(|_| !restoring_outer);
         configuration_activated = guarded_complete_property_row(
-            ui, &mut bp.focus, origin, link, clip,
-            link_scope.filter(|_| !restoring_outer),
+            ui, &mut bp.focus, origin, link, clip, active_link_scope,
             |ui, focus| {
-                let hit = focus.item(ui, origin, link, clip, Place::Page);
-                record_qa_focus_label(origin, link, clip, hit.focused, config_label);
+                // Keep the verified return anchor and directional reveal, but
+                // do not send a pointer confirmation on return or gated frames.
+                let hit = configurator_available.then(|| {
+                    if active_link_scope.is_some() {
+                        focus.item(ui, origin, link, clip, Place::Page)
+                    } else {
+                        let quiet = ui.new_child(egui::UiBuilder::new()
+                            .id_salt(("quiet-controller-link", origin)).max_rect(link).disabled());
+                        focus.item(&quiet, origin, link, clip, Place::Page)
+                    }
+                });
+                let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+                record_qa_focus_label(origin, link, clip, focused, &visible_config_label);
                 let link_clip = clip.intersect(link).intersect(ui.clip_rect());
                 if link_clip.is_positive() {
                     let painter = ui.painter().with_clip_rect(link_clip);
-                    let ink = if configurator_available && hit.focused { SpPalette::HIGH_EMPHASIS } else { body_ink };
+                    let ink = if focused { SpPalette::HIGH_EMPHASIS } else { body_ink };
                     let text = painter.layout(visible_config_label.clone(), link_font.clone(), ink, link_wrap);
                     let text_top = link.center().y - text.size().y * 0.5;
                     let underline = (text_top + text.size().y + 2.0 * s).min(link.bottom() - s);
@@ -76,10 +96,11 @@
                         );
                     }
                 }
-                if configurator_available && let Some(resp) = hit.response {
+                let activated = hit.as_ref().is_some_and(|hit| hit.activated);
+                if active_link_scope.is_some() && let Some(resp) = hit.and_then(|hit| hit.response) {
                     resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 }
-                hit.activated
+                activated
             },
         );
         y = config_rect.bottom();
@@ -97,10 +118,6 @@
         t!("Changes apply when the game restarts.")
     };
     let steam_input_id = Id::unique(("bp-props-steam-input", id));
-    bp.preferred = Some(steam_input_id);
-    let h = if odin_body { card_detail_h } else { row_h };
-    let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
-    y += h + if odin_body { card_gap } else { 0.0 };
     let reason = if !policy_access || policy == PropertyInputPolicy::Unknown {
         Some(t!("Not verified"))
     } else if !language_write_ready {
@@ -110,11 +127,84 @@
     } else {
         None
     };
+    if reason.is_none() {
+        bp.preferred = Some(steam_input_id);
+    } else if ui.is_enabled() && bp.focus.current == Some(steam_input_id) {
+        bp.focus.take_press();
+        bp.focus.current = Some(GamePropertiesTab::Controller.id());
+        bp.focus.by_pointer = false;
+        bp.focus.set_first_page_entry(false);
+    }
+    let note = reason.unwrap_or(restart);
+    let card_chrome = odin_body || reason.is_some();
+    let label_size = SpTypography::FIELD_LABEL * s;
+    let fonts = [
+        if card_chrome { w::font(label_size) } else { w::font_medium(label_size) },
+        w::font(SpTypography::FIELD_DESC * s),
+        w::font(if card_chrome { label_size } else { SpTypography::ACTIVITY_META * s }),
+    ];
+    let stacked = stacked_property_controller(ui.painter(), [&override_title, note, ctrl_label],
+        fonts, width, s, card_chrome);
+    let normal_h = if odin_body { card_detail_h } else { row_h };
+    let h = stacked.as_ref().map_or(normal_h, |layout| layout.height.max(normal_h));
+    let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
+    y += h + if odin_body { card_gap } else { 0.0 };
     let input_scope = preference_key.filter(|_| reason.is_none() && current_inputs && !restoring_outer)
         .map(|key| key.with(override_mode));
     let steam_input_act = guarded_complete_property_row(ui, &mut bp.focus, steam_input_id,
         r, clip, input_scope, |ui, focus| {
-        if let Some(reason) = reason {
+        if let Some(layout) = stacked {
+            let hit = reason.is_none().then(|| focus.item(ui, steam_input_id, r, clip, Place::Page));
+            let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+            let activated = hit.as_ref().is_some_and(|hit| hit.activated);
+            record_qa_focus_label(steam_input_id, r, clip, focused, &override_title);
+            if focused { focus.hide_ring(); }
+            if let Some(resp) = hit.and_then(|hit| hit.response) {
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
+            let visible = r.intersect(clip).intersect(ui.clip_rect());
+            if visible.is_positive() {
+                let p = ui.painter().with_clip_rect(visible);
+                let cr = primitives::corner_radius(2.0 * s);
+                let fill = match (card_chrome, focused) {
+                    (true, true) => SpPalette::SETTINGS_FOCUS_END,
+                    (true, false) => SpPalette::GREYNEUTRAL_6,
+                    (false, true) => SpPalette::GREYNEUTRAL_8,
+                    (false, false) => Color32::TRANSPARENT,
+                };
+                p.rect_filled(r, cr, fill);
+                if !card_chrome {
+                    p.line_segment([r.left_bottom(), r.right_bottom()],
+                        Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR));
+                }
+                let high_contrast = ui.ctx().data(|d|
+                    d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+                if focused && high_contrast {
+                    p.rect_stroke(r, cr, Stroke::new((2.0 * s).max(1.5), SpPalette::FOCUS_BG),
+                        egui::StrokeKind::Inside);
+                }
+                let well = layout.well.translate(r.min.to_vec2());
+                let well_fill = if focused { SpPalette::FOCUS_BG } else { Color32::from_rgb(0x44, 0x46, 0x4d) };
+                let well_ink = if focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
+                let title_ink = if focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
+                let note_ink = if focused { SpPalette::FIELD_LABEL } else { SpPalette::GREYNEUTRAL_12 };
+                p.rect_filled(well, cr, well_fill);
+                let [title, note, value] = layout.text;
+                p.galley(r.min + vec2(layout.x, layout.title_y), title, title_ink);
+                p.galley(r.min + vec2(layout.x, layout.note_y), note, note_ink);
+                p.galley(pos2(well.left() + layout.well_pad, well.center().y - value.size().y * 0.5),
+                    value, well_ink);
+                if reason.is_none() {
+                    let glyph = layout.chevron;
+                    let tip = pos2(well.right() - layout.well_pad - glyph, well.center().y);
+                    p.add(egui::Shape::convex_polygon(vec![
+                        tip + vec2(-glyph, -glyph * 0.45), tip + vec2(glyph, -glyph * 0.45),
+                        tip + vec2(0.0, glyph * 0.55),
+                    ], well_ink, Stroke::NONE));
+                }
+            }
+            activated
+        } else if let Some(reason) = reason {
             paint_readonly_property_preference(ui, focus, steam_input_id, r, clip, false, |ui, focus| {
                 paint_properties_card_dropdown(ui, focus, steam_input_id, r, clip,
                     &override_title, Some(reason), ctrl_label, s);
@@ -327,7 +417,10 @@
         let native_scope = preference_key.filter(|_| native_access && !focus_rebased
             && !retired_dropdown && !controller_handoff && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y);
         let target_id = Id::unique(("properties-controller-target", id));
-        let target_scope = native_scope.map(|key| key.with(("native-target", target_value, &target_detail)));
+        // Keep app/visit/geometry from the parent gesture, and distinguish
+        // inherit from an explicit target even if their rendered labels match.
+        let target_scope = native_scope.map(|key|
+            key.with(("native-target", before_target, target_value, &target_detail)));
         let target_act = if !native_access {
             let h = if odin_body { card_detail_h } else { row_h };
             let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
@@ -375,10 +468,12 @@
             ui.ctx().request_repaint();
         }
         let face = game_input::virtual_face_layout(id);
-        let override_face = client::device_emulation::effective_policy(id).face_layout.is_some();
+        let before_face_override = client::device_emulation::effective_policy(id).face_layout;
+        let override_face = before_face_override.is_some();
         let face_label = game_input::effective_game_face_label(id);
         let face_id = Id::unique(("properties-controller-face", id));
-        let face_scope = native_scope.map(|key| key.with(("native-face", face_label, override_face)));
+        let face_scope = native_scope.map(|key|
+            key.with(("native-face", face, before_face_override, face_label)));
         let face_act = if !native_access {
             let h = if odin_body { card_detail_h } else { row_h };
             let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
@@ -403,7 +498,7 @@
         };
         if face_act && !busy {
             if game_input::virtual_face_layout(id) != face
-                || client::device_emulation::effective_policy(id).face_layout.is_some() != override_face
+                || client::device_emulation::effective_policy(id).face_layout != before_face_override
                 || game_input::effective_game_face_label(id) != face_label {
                 f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));
             } else if override_face {
@@ -422,12 +517,24 @@
     if !odin_body {
         let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         y += row_h;
-        restoring_outer = bp.controller_property_link_geometry(live, id, origin, frame, r,
-            clip.intersect(ui.clip_rect()));
+        restoring_outer = configurator_available && bp.controller_property_link_geometry(
+            live, id, origin, frame, r, clip.intersect(ui.clip_rect()));
+        let active_link_scope = link_scope.filter(|_| !restoring_outer);
         configuration_activated = guarded_complete_property_row(
-            ui, &mut bp.focus, origin, r, clip, link_scope.filter(|_| !restoring_outer),
-            |ui, focus| primitives::sp_row_action(ui, focus, origin, r, clip, t!("Controller settings"),
-                (!configurator_available).then(|| t!("Not verified")), None, false, s).activated,
+            ui, &mut bp.focus, origin, r, clip, active_link_scope, |ui, focus| {
+                let caption = t!("Controller settings");
+                if active_link_scope.is_some() {
+                    primitives::sp_row_action(ui, focus, origin, r, clip, caption,
+                        None, None, false, s).activated
+                } else {
+                    paint_readonly_property_preference(ui, focus, origin, r, clip, configurator_available,
+                        |ui, focus| {
+                            primitives::sp_row_action(ui, focus, origin, r, clip, caption,
+                                (!configurator_available).then(|| t!("Not verified")), None, false, s);
+                        });
+                    false
+                }
+            },
         );
     }
     if restoring_outer {
@@ -437,5 +544,15 @@
         && let Some(live) = live.filter(|_| link_scope.is_some())
     {
         bp.open_controller_from_properties(id, Some(live), origin, f.now);
+    } else if retire_link_focus && ui.is_enabled()
+        && bp.focus.current.is_none_or(|current| current == origin)
+    {
+        let fallback = if reason.is_none() { steam_input_id } else { GamePropertiesTab::Controller.id() };
+        bp.focus.take_press();
+        bp.focus.current = Some(fallback);
+        bp.focus.by_pointer = false;
+        bp.focus.moved = true;
+        bp.focus.set_first_page_entry(false);
+        bp.preferred = Some(fallback);
     }
 }
