@@ -4459,6 +4459,8 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut replay_requests = Vec::new();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut screenshot_requests = Vec::new();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let replay_cover_edge = events.iter().any(|e| matches!(e,
         PadEvent::Press(Press::Guide | Press::QuickAccess | Press::ToggleOsk | Press::B | Press::ForceQuitPrompt)
         | PadEvent::ForceQuitWitness(input::ForceQuitEvent::Prompt(_))));
@@ -4582,6 +4584,10 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 if playing && !replay_cover_edge { replay_requests.push(queued); }
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            PadEvent::Screenshot(queued) => {
+                if playing && !replay_cover_edge { screenshot_requests.push(queued); }
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             PadEvent::Press(Press::SaveClip) => {} // no unscoped native fallback
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             PadEvent::Press(Press::SaveClip) if playing => {
@@ -4635,6 +4641,10 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         // opener from either source must win over a same-drain replay.
         app.bigpicture.odin.enqueue_scoped_replay(queued);
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    for queued in screenshot_requests {
+        app.bigpicture.odin.enqueue_scoped_screenshot(queued);
+    }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     if save_clip_requested {
         trigger_save_clip(app, ctx.input(|i| i.time));
@@ -4669,7 +4679,7 @@ fn background_drawer_press(playing: bool, focused: bool, drawer_owns_input: bool
 fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
     match event {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        PadEvent::Replay(_) => true,
+        PadEvent::Replay(_) | PadEvent::Screenshot(_) => true,
         PadEvent::Press(_) | PadEvent::QamFpsMove(..) | PadEvent::OskHeldXPress
             | PadEvent::ForceQuitWitness(input::ForceQuitEvent::Prompt(_)) => true,
         PadEvent::ConfirmDown(true, _, _) => true,

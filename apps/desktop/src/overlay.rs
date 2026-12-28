@@ -2189,6 +2189,14 @@ impl Overlay {
         // new game's permission at dequeue. Direct F12/Sway stamp at source.
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn request_stamped_screenshot(&mut self, stamp: Option<shot_route::PadStamp>) {
+        self.take_shot_requested = client::ingame::parent_screenshot_allowed();
+        if self.take_shot_requested {
+            if let Some(stamp) = stamp { shot_route::admit_pad_stamp(stamp, Instant::now()); }
+        }
+    }
+
     fn discard_private_screenshots(&mut self) {
         revoke_pending_screenshot();
         // Drop receivers (cancels queued workers), retire both pending and

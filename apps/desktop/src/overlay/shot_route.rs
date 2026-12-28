@@ -29,10 +29,16 @@ pub(super) struct Ticket {
     requested: Instant,
 }
 
+/// Opaque producer-bound physical pad edge. The consumer cannot construct or
+/// retarget it; a failed queue send never creates a pending capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PadStamp(Ticket);
+
 #[derive(Default)]
 struct Route {
     generation: u64,
     serial: u64,
+    admitted_serial: u64,
     current: Option<(Identity, Instant)>,
     pending: Option<Ticket>,
     active: Option<(Ticket, RecordingScope, Instant)>,
@@ -60,12 +66,28 @@ impl Route {
             .map(|(identity, _)| identity)
     }
 
-    fn request(&mut self, now: Instant) -> bool {
-        let Some(identity) = self.current_at(now) else { return false };
+    fn stamp(&mut self, now: Instant) -> Option<PadStamp> {
+        let identity = self.current_at(now)?;
+        self.serial = self.serial.checked_add(1)?;
+        Some(PadStamp(Ticket { identity, generation: self.generation, serial: self.serial, requested: now }))
+    }
+
+    fn admit(&mut self, stamp: PadStamp, now: Instant) -> bool {
+        let ticket = stamp.0;
+        if ticket.generation != self.generation || self.current_at(now) != Some(ticket.identity)
+            || now.checked_duration_since(ticket.requested).is_none_or(|age| age >= ROOT_TTL)
+            || ticket.serial <= self.admitted_serial || ticket.serial > self.serial
+        { return false; }
+        // Consume even when busy. Replaying the original edge after the
+        // earlier job finishes cannot produce another screenshot.
+        self.admitted_serial = ticket.serial;
         if self.pending.is_some() || self.active.is_some() { return false; }
-        self.serial = self.serial.wrapping_add(1);
-        self.pending = Some(Ticket { identity, generation: self.generation, serial: self.serial, requested: now });
+        self.pending = Some(ticket);
         true
+    }
+
+    fn request(&mut self, now: Instant) -> bool {
+        self.stamp(now).is_some_and(|stamp| self.admit(stamp, now))
     }
 
     fn pending(&self, now: Instant) -> Option<Ticket> {
@@ -112,6 +134,15 @@ pub(super) fn publish(identity: Option<Identity>, now: Instant) {
 pub(super) fn request(now: Instant) -> bool {
     route().lock().is_ok_and(|mut r| r.request(now))
 }
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn capture_pad_stamp() -> Option<PadStamp> {
+    if !client::ingame::parent_screenshot_allowed() { return None; }
+    route().lock().ok()?.stamp(Instant::now())
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn admit_pad_stamp(stamp: PadStamp, now: Instant) -> bool {
+    route().lock().is_ok_and(|mut r| r.admit(stamp, now))
+}
 pub(super) fn expire(now: Instant) -> bool {
     let Ok(mut r) = route().lock() else { return false };
     if let Some(ticket) = r.pending && r.pending(now).is_none() {
@@ -140,6 +171,16 @@ pub(super) fn allowed(ticket: Ticket, scope: &RecordingScope, now: Instant) -> b
 }
 pub(super) fn finish(ticket: Ticket) {
     if let Ok(mut r) = route().lock() { r.finish(ticket); }
+}
+
+#[cfg(test)]
+pub(crate) fn synthetic_pad_stamp(now: Instant) -> PadStamp {
+    let mut route = Route::default();
+    route.publish(Some(Identity {
+        owner: 11, login: 12, app: 13, revision: 14,
+        login_generation: 15, game_instance: 16, include_ui: false,
+    }), now);
+    route.stamp(now).unwrap()
 }
 
 #[cfg(test)]
@@ -191,6 +232,27 @@ mod tests {
             assert!(!route.allowed(ticket, &scope(), t));
             assert!(route.active.is_none());
         }
+    }
+
+    #[test]
+    fn pad_stamp_is_bound_at_enqueue_and_cannot_be_replayed_or_restamped() {
+        let t = Instant::now();
+        let mut route = Route::default();
+        route.publish(Some(identity()), t);
+        let old = route.stamp(t).unwrap();
+        assert!(route.pending(t).is_none()); // failed queue send is inert
+        route.revoke();
+        route.publish(Some(identity()), t);
+        assert!(!route.admit(old, t));
+        let fresh = route.stamp(t).unwrap();
+        assert!(route.admit(fresh, t));
+        let ticket = route.pending(t).unwrap();
+        route.finish(ticket);
+        assert!(!route.admit(fresh, t));
+        let delayed = route.stamp(t).unwrap();
+        route.publish(Some(identity()), t + ROOT_TTL / 2);
+        assert!(!route.admit(delayed, t + ROOT_TTL));
+        assert!(route.pending(t + ROOT_TTL).is_none());
     }
 
     #[test]
