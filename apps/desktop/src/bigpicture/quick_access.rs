@@ -1377,6 +1377,7 @@ struct SectionState {
     scroll: Scroller,
     // Once the user scrolls away, don't pull this row back until focus moves.
     steam_manual_row: Option<Id>,
+    soundtrack_presented: QamPresentedGate<QamSoundtrackPaintKey>,
 }
 
 // The renderer and the focus reveal use exactly the same complete card.
@@ -1888,6 +1889,174 @@ struct QamInputScope {
     native_drawer: bool,
     steam_skin: bool,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct QamSoundtrackScope {
+    owner: SteamId,
+    login: u64,
+    visit: u64,
+    page: u64,
+    wake: u64,
+    viewport: egui::ViewportId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QamSoundtrackWitness {
+    app_id: AppId,
+    generation: u64,
+    paused: bool,
+    can_previous: bool,
+    can_next: bool,
+}
+
+impl QamSoundtrackWitness {
+    fn from_snapshot(state: &super::soundtrack::Snapshot) -> Self {
+        Self {
+            app_id: state.app_id,
+            generation: state.generation,
+            paused: state.paused,
+            can_previous: state.can_previous,
+            can_next: state.can_next,
+        }
+    }
+
+    fn controls(self) -> [(qam::activity::SoundtrackAction, bool); 3] {
+        qam::activity::soundtrack_controls(self.paused, self.can_previous, self.can_next)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct QamSoundtrackPaintKey {
+    scope: QamSoundtrackScope,
+    shown: QamSoundtrackWitness,
+    card: Rect,
+}
+
+fn qam_soundtrack_command(
+    shown: QamSoundtrackWitness,
+    current: QamSoundtrackWitness,
+    action: qam::activity::SoundtrackAction,
+) -> Option<super::soundtrack::Transport> {
+    use qam::activity::SoundtrackAction as A;
+    use super::soundtrack::Transport as Command;
+    if shown != current || !shown.controls().contains(&(action, true)) {
+        return None;
+    }
+    Some(match action {
+        A::Previous => Command::Previous,
+        A::Pause => Command::Pause,
+        A::Resume => Command::Resume,
+        A::Next => Command::Next,
+    })
+}
+
+fn draw_qam_soundtrack(
+    rows: &mut DrawerRows<'_>,
+    app: &crate::app::SteamApp,
+    gate: &mut QamPresentedGate<QamSoundtrackPaintKey>,
+    scope: Option<QamSoundtrackScope>,
+    admit_input: bool,
+    input_neutral: bool,
+) {
+    let ctx = rows.ui.ctx().clone();
+    let frame = ctx.cumulative_frame_nr();
+    let Some(scope) = scope else {
+        gate.observe(None, frame);
+        return;
+    };
+    // A visible Linux drawer must pick up asynchronous native responses even
+    // if the renderer has no other animation or user input.
+    if cfg!(target_os = "linux") {
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+    let Some(snapshot) = super::soundtrack::snapshot(app) else {
+        gate.observe(None, frame);
+        return;
+    };
+    let shown = QamSoundtrackWitness::from_snapshot(&snapshot);
+    let card = rows.next_rect(90.0);
+    let Some(layout) = qam::panel_paint::SoundtrackCardLayout::new(card, rows.s) else {
+        gate.observe(None, frame);
+        return;
+    };
+    let viewport = rows.clip.intersect(rows.ui.clip_rect());
+    let full = layout.controls.into_iter().all(|rect| viewport.contains_rect(rect));
+    let visible = admit_input && full && rows.active && rows.ui.is_enabled()
+        && rows.ui.is_visible() && !ctx.will_discard();
+    let key = QamSoundtrackPaintKey { scope, shown, card };
+    let armed = gate.observe(visible.then_some(key), frame);
+    let identity = Id::unique(("bp-qa", "soundtrack-live", scope, shown.app_id, shown.generation));
+    let (intent, pressed) = qam::activity::soundtrack_card(
+        rows, card, layout, &snapshot.title, identity, shown.controls(), armed,
+    );
+    if let Some(action) = intent {
+        gate.spend(frame);
+        // Never reinterpret a pending toggle or skip using the replacement
+        // track/session. The backend checks this generation again at dispatch.
+        if let Some(current) = super::soundtrack::snapshot(app)
+            && let Some(command) = qam_soundtrack_command(
+                shown, QamSoundtrackWitness::from_snapshot(&current), action,
+            )
+        {
+            let _accepted = super::soundtrack::transport(app, shown.generation, command);
+        }
+        ctx.request_repaint();
+        return;
+    }
+    let pointer_neutral = rows.ui.input(|i| {
+        !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
+    });
+    if gate.presented(frame, visible, pointer_neutral && input_neutral && !pressed) {
+        ctx.request_repaint();
+    }
+}
+
+#[test]
+fn w44_qam_soundtrack_never_retargets_stale_or_unavailable_actions() {
+    use qam::activity::SoundtrackAction as A;
+    use super::soundtrack::Transport as T;
+    let current = QamSoundtrackWitness {
+        app_id: 1, generation: 17, paused: false, can_previous: false, can_next: true,
+    };
+    assert!(matches!(qam_soundtrack_command(current, current, A::Pause), Some(T::Pause)));
+    assert!(matches!(qam_soundtrack_command(current, current, A::Next), Some(T::Next)));
+    assert!(qam_soundtrack_command(current, current, A::Previous).is_none());
+    assert!(qam_soundtrack_command(current, current, A::Resume).is_none());
+    let replacement = QamSoundtrackWitness { generation: 18, ..current };
+    assert!(qam_soundtrack_command(current, replacement, A::Pause).is_none());
+    let paused = QamSoundtrackWitness { paused: true, ..current };
+    assert!(qam_soundtrack_command(current, paused, A::Next).is_none());
+    assert!(matches!(qam_soundtrack_command(paused, paused, A::Resume), Some(T::Resume)));
+}
+
+#[test]
+fn w44_qam_soundtrack_requires_current_neutral_paint_and_retires_covered_input() {
+    let scope = QamSoundtrackScope {
+        owner: 9, login: 1, visit: 2, page: 3, wake: 4, viewport: egui::ViewportId::ROOT,
+    };
+    let shown = QamSoundtrackWitness {
+        app_id: 1, generation: 7, paused: false, can_previous: true, can_next: true,
+    };
+    let card = Rect::from_min_size(pos2(10.0, 20.0), vec2(260.0, 90.0));
+    let key = QamSoundtrackPaintKey { scope, shown, card };
+    let mut gate = QamPresentedGate::default();
+    assert!(!gate.observe(Some(key), 30));
+    assert!(!gate.presented(30, true, false));
+    assert!(!gate.observe(Some(key), 31));
+    assert!(gate.presented(31, true, true));
+    assert!(!gate.observe(Some(key), 31));
+    assert!(gate.observe(Some(key), 32));
+    gate.spend(32);
+    assert!(!gate.observe(Some(key), 32));
+    assert!(!gate.observe(None, 33)); // clipped, covered or no longer authorised
+    assert!(!gate.observe(Some(key), 34));
+    assert!(gate.presented(34, true, true));
+    let replaced = QamSoundtrackPaintKey {
+        scope: QamSoundtrackScope { login: 2, ..scope }, ..key
+    };
+    assert!(!gate.observe(Some(replaced), 35));
+}
+
 
 // A queued input must not authorize a replacement game, account, or cover.
 // The new owner must paint a separate neutral frame before accepting input.
@@ -4830,10 +4999,21 @@ fn show_with_geometry(
                 let browse_id = qa_id("browse-soundtracks");
                 let open = help_action(&mut rows, browse_id, browse, true, gap12).0;
                 if open && bp.browse_soundtracks_from_qam(f.now) {
+                    section.soundtrack_presented = QamPresentedGate::default();
                     play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
                     true
                 } else {
                     if open { rows.ui.ctx().request_repaint(); }
+                    let scope = (steam_skin && modal_clear && bp.active && !close
+                        && logged_in && login != 0 && !f.app.demo && !f.app.exiting)
+                        .then(|| QamSoundtrackScope {
+                            owner: f.app.state.steam_id, login, visit: drawer.visit,
+                            page: bp.page_focus_epoch, wake: wake_epoch, viewport: rows.ui.ctx().viewport_id(),
+                        });
+                    let admit = !open && !animating && !body_input_blocked
+                        && !input.block_activate && native_qam_uncovered(bp, rows.ui.ctx());
+                    draw_qam_soundtrack(&mut rows, f.app, &mut section.soundtrack_presented, scope,
+                        admit, !input.press && input.dir.is_none() && input.stick == 0.0);
                     false
                 }
             }
