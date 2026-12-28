@@ -92,7 +92,7 @@ impl Fixture {
         ).unwrap()
     }
 
-    fn worker(&self, selection: Selection) -> Result<local::manage::MoveReport, String> {
+    fn worker(&self, selection: Selection) -> Result<local::manage::MoveReport, MoveFailure> {
         run(Ok(selection), &self.game, &self.to, &local::manage::Progress::default())
     }
 
@@ -153,7 +153,8 @@ fn move_prefix_worker_refuses_source_destination_both_and_unsafe_entries_without
         let selected = f.real_selection();
         let before = snapshot(f.root.path());
         let error = f.worker(selected).err().expect("the checked worker must refuse the move");
-        assert_eq!(error, expected, "{case}");
+        assert_eq!(error.storage, None, "{case}: prefix refusal is not a storage failure");
+        assert_eq!(error.into_message(), expected, "{case}");
         assert_eq!(snapshot(f.root.path()), before, "{case}: no changes to file bytes, links, manifests or staging");
     }
 }
