@@ -457,6 +457,7 @@ struct History {
     requested: Option<Instant>,
     initial: Option<Cursor>,
     older: Option<(Cursor, Instant)>,
+    interrupted_reading: bool,
 }
 
 type Cursor = (u32, u32);
@@ -521,6 +522,17 @@ enum Step {
 }
 
 impl History {
+    fn interrupt(&mut self, scope: Option<super::Id>, was_reading: bool) {
+        let interrupted_reading = scope.is_some() && self.scope == scope
+            && (self.interrupted_reading || was_reading);
+        // Retire in-flight paging, not the scroll intent of this exact visit.
+        *self = Self { scope, interrupted_reading, ..Self::default() };
+    }
+
+    fn take_reading_position(&mut self, scope: super::Id, opened: bool) -> bool {
+        opened && self.scope == Some(scope) && std::mem::take(&mut self.interrupted_reading)
+    }
+
     // Scope changes reset timing and cursors even if a caller misses `opened`.
     fn bind_scope(&mut self, scope: super::Id) -> bool {
         if self.scope == Some(scope) {
@@ -592,6 +604,20 @@ pub(super) fn unavailable(bp: &mut super::BigPicture, ui: &super::Ui, f: &super:
     if !f.app.demo {
         bind_draft_view(bp, &f.app.state);
     }
+    let state = &f.app.state;
+    let visit_scope = if !f.app.demo && is_signed_in(state) {
+        bp.page().chat_target().map(|target| {
+            let scope = reader_scope(state.steam_id, f.app.qam_identity_epochs().0, state.launch_epoch, target);
+            Id::unique((scope, bp.page_focus_epoch))
+        })
+    } else { None };
+    let was_reading = bp.chat_for.is_some() && bp.chat_for == bp.page().chat_target() && !bp.chat_follow;
+    let history_key = Id::unique(("bp-chat-history-request", bp.in_game()));
+    ui.ctx().data_mut(|d| {
+        let mut history = d.get_temp::<History>(history_key).unwrap_or_default();
+        history.interrupt(visit_scope, was_reading);
+        d.insert_temp(history_key, history);
+    });
     bp.chat_for = None;
     bp.chat_keys = false;
     bp.chat_emoticon_picker = false;
@@ -643,7 +669,6 @@ pub(super) fn unavailable(bp: &mut super::BigPicture, ui: &super::Ui, f: &super:
     } else {
         compact_row(bp, ui, f, id, rect, icons::CARET_LEFT, label, t!("Back"))
     };
-    ui.ctx().data_mut(|d| d.insert_temp(Id::unique(("bp-chat-history-request", bp.in_game())), History::default()));
     if hit.activated && !bp.focus.moved && ui.ctx().current_pass_index() == 0 {
         bp.back(f.now);
     } else if bp.focus.current == Some(super::chat_history_id()) {
@@ -739,7 +764,20 @@ fn enter_draft_target(bp: &mut super::BigPicture, target: super::ChatTarget) {
     bp.chat_keys = false;
     bp.chat_emoticon_picker = false;
     bp.osk.reset_focus();
-    bp.osk.caret = bp.drafts.text.chars().count();
+    if bp.drafts.observe_visible_target(target) {
+        let caret = bp.drafts.composer_caret(target);
+        bind_composer_caret(bp, target, caret);
+    }
+}
+
+fn bind_composer_caret(bp: &mut super::BigPicture, target: super::ChatTarget, caret: usize) {
+    // Bind the same field ID the root uses before restoring the offset, or
+    // the first physical/OSK edit would sync to this target and move to end.
+    let id = super::Id::unique(("bp-osk-chat", target));
+    if super::super::typing_target_id(bp, &super::Page::Chat(target)) == Some(id) {
+        bp.osk.sync_target(id, &bp.drafts.text);
+        bp.osk.caret = caret;
+    }
 }
 
 fn has_visible_messages(state: &client::State, target: super::ChatTarget) -> bool {
@@ -800,12 +838,19 @@ pub(super) fn header(
     }
     if bp.drafts.observe_visible_target(target) && let Some(caret) = bp.drafts.resume() {
         bp.osk.reset_focus();
-        bp.osk.caret = caret;
+        bind_composer_caret(bp, target, caret);
     }
     let signed_in = is_signed_in(state);
     let online = state.online() && signed_in;
     if bp.drafts.observe_reader(ui.ctx(), state, login, bp.page_focus_epoch, target, online) {
         bp.osk.cancel_confirm();
+    }
+    if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && bp.chat_visible(target, ui.ctx())
+        && super::super::typing_target_id(bp, &super::Page::Chat(target))
+            == Some(Id::unique(("bp-osk-chat", target)))
+    {
+        bp.drafts.remember_caret(target, bp.osk.caret);
     }
     let delivery = bp.drafts.delivery_status(target, online);
     let restore_offer = bp.drafts.restore_offer(target);
@@ -838,6 +883,11 @@ pub(super) fn header(
         // A stale account/room must never supply the next reader's URL prompt.
         ui.ctx().data_mut(|d| d.remove::<Option<String>>(Id::unique(("bp-chat-pending-url", target))));
         bp.drafts.cancel_confirmation();
+    }
+    if history.take_reading_position(visit_scope, opened) {
+        // chat_page marks every open as tail-following. A room that only
+        // disappeared temporarily on this visit still owns its scroller.
+        bp.chat_follow = false;
     }
     let fresh_view = changed_scope || opened;
     let mut step = history.step(now, fresh_view, online, false);
@@ -1150,6 +1200,37 @@ mod tests {
         assert_eq!(pane_surfaces(false),
             (egui::Color32::from_black_alpha(64), egui::Color32::from_black_alpha(90)));
         assert_eq!(pane_surfaces(true), (STEAM_ROSTER_BG, STEAM_TRANSCRIPT_BG));
+    }
+
+    #[test]
+    fn w47_same_visit_unavailability_preserves_reader_position_not_page_request() {
+        use super::super::ChatTarget;
+        let target = ChatTarget::Group(7, 8);
+        let visit = |login, epoch, target, generation|
+            super::super::Id::unique((reader_scope(1, login, epoch, target), generation));
+        let scope = visit(2, 3, target, 4);
+        let now = Instant::now();
+        let mut history = History { scope: Some(scope), requested: Some(now),
+            initial: Some((10, 2)), older: Some(((10, 2), now)), ..History::default() };
+        history.interrupt(Some(scope), true);
+        history.interrupt(Some(scope), false);
+        assert!(history.requested.is_none() && history.older.is_none() && history.initial.is_none());
+        assert!(!history.take_reading_position(scope, false));
+        assert!(history.take_reading_position(scope, true));
+        assert!(!history.take_reading_position(scope, true));
+
+        for other in [
+            visit(9, 3, target, 4), visit(2, 9, target, 4), visit(2, 3, target, 9),
+            visit(2, 3, ChatTarget::Group(7, 9), 4),
+        ] {
+            history.bind_scope(scope);
+            history.interrupt(Some(scope), true);
+            assert!(history.bind_scope(other));
+            assert!(!history.take_reading_position(other, true));
+        }
+        history.bind_scope(scope);
+        history.interrupt(Some(scope), false); // Was following the tail.
+        assert!(!history.take_reading_position(scope, true));
     }
 
     #[test]

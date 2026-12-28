@@ -111,6 +111,8 @@ struct Record {
     title: String,
     description: String,
     size: u64,
+    creator: SteamId,
+    rating: Option<u8>,
     related: Vec<(u64, String)>,
     dependencies: DependencyCoverage,
     // A missing time_subscribed is not proof of an unsubscribe.
@@ -300,7 +302,7 @@ impl LocalInventoryCache {
 
 /// The transport ticket deliberately has no UI bits. Keep the actual page
 /// visit and parent binding on this surface, where Back and re-entry are known.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct DetailVisit {
     owner: SteamId,
     launch_epoch: u64,
@@ -351,7 +353,7 @@ pub(crate) struct History {
     disconnected: bool,
     items: ReadCache<u64, Record, 96>,
     errors: ReadCache<AppId, bool, 32>,
-    blocked: ReadCache<(AppId, u64), (), 96>,
+    blocked: ReadCache<(AppId, u64), WorkshopItemFailure, 96>,
     list_anchor: Option<ListAnchor>,
     catalog_return: Option<(WorkshopTab, u32, ListAnchor)>,
     catalog_focus: Option<(WorkshopTab, u32, u64, ListAnchor)>,
@@ -382,6 +384,7 @@ pub(crate) struct History {
     sub_items: Vec<WorkshopEntry>,
     sub_receipt: CatalogReceipt,
     detail_read: Option<DetailRead>,
+    description_page: Option<(Id, usize)>,
     detail_launch_epoch: u64,
     confirm_unsubscribe: Option<UnsubscribeTarget>,
     sync_in_flight: BTreeSet<AppId>,
@@ -707,9 +710,63 @@ fn clean_description(s: &str) -> String {
                     '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
                 )
         })
-        .take(280)
+        .take(DESCRIPTION_LIMIT + 1)
         .collect();
-    clean.split_whitespace().collect::<Vec<_>>().join(" ")
+    let cut = clean.char_indices().nth(DESCRIPTION_LIMIT).map(|(index, _)| index);
+    let mut text = clean[..cut.unwrap_or(clean.len())].split_whitespace().collect::<Vec<_>>().join(" ");
+    if cut.is_some() && !text.is_empty() {
+        text.push('…');
+    }
+    text
+}
+
+const DESCRIPTION_LIMIT: usize = 4096;
+const DESCRIPTION_PAGE_CHARS: usize = 240;
+
+fn accepted_detail_description(item: &hub::Item) -> String {
+    use ui::steam_text::{Mode, Piece};
+    // Parse bounded signed markup for plain display only. Link targets,
+    // images, stickers and spoiler spans are never followed or painted.
+    let prefix: String = item.description.chars().take(DESCRIPTION_LIMIT + 1).collect();
+    if prefix.is_empty() {
+        return clean_description(&item.entry.description);
+    }
+    let truncated = prefix.chars().nth(DESCRIPTION_LIMIT).is_some();
+    let mut plain = String::new();
+    for piece in ui::steam_text::parse(&prefix, Mode::Markup) {
+        match piece {
+            Piece::Text(text, style) | Piece::Emoji(_, text, style)
+                if !style.spoiler && !style.faint => plain.push_str(&text),
+            Piece::Break | Piece::Rule => plain.push(' '),
+            _ => {}
+        }
+    }
+    let mut plain = clean_description(&plain);
+    if truncated && !plain.is_empty() && !plain.ends_with('…') {
+        plain.push('…');
+    }
+    plain
+}
+
+fn description_pages(mut text: &str) -> Vec<&str> {
+    let mut pages = Vec::new();
+    while !text.is_empty() {
+        let Some((limit, _)) = text.char_indices().nth(DESCRIPTION_PAGE_CHARS) else {
+            pages.push(text);
+            break;
+        };
+        // Prefer a word boundary, but always advance across unbroken CJK/URLs.
+        let cut = text[..limit].rfind(' ').filter(|&i| i >= limit / 2).unwrap_or(limit);
+        pages.push(&text[..cut]);
+        text = text[cut..].trim_start();
+    }
+    pages
+}
+
+fn observed_rating(up: u32, down: u32) -> Option<u8> {
+    let up = u64::from(up);
+    let total = up + u64::from(down);
+    (total >= 3).then(|| ((up * 5 + total / 2) / total).clamp(1, 5) as u8)
 }
 
 fn catalog_page_count(total: u64) -> u32 {
@@ -718,6 +775,11 @@ fn catalog_page_count(total: u64) -> u32 {
     } else {
         total.div_ceil(CATALOG_PAGE_SIZE).min(u32::MAX as u64) as u32
     }
+}
+
+fn shown_catalog_pager(shown_page: Option<u32>, total: u64) -> Option<u32> {
+    let pages = catalog_page_count(total);
+    shown_page.filter(|page| (1..=pages).contains(page) && pages > 1).map(|_| pages)
 }
 
 fn adjacent_neighbor(ids: &[u64], id: u64) -> Option<u64> {
@@ -979,7 +1041,19 @@ impl History {
     }
 
     fn hide(&mut self, app: AppId, file: u64) {
-        self.blocked.insert((app, file), ());
+        self.retire_item_visibility(app, file, WorkshopItemFailure::Hidden);
+    }
+
+    fn retire_item_visibility(&mut self, app: AppId, file: u64, reason: WorkshopItemFailure) {
+        let reason = if self.blocked.get(&(app, file)) == Some(&WorkshopItemFailure::Hidden) {
+            WorkshopItemFailure::Hidden
+        } else {
+            reason
+        };
+        self.blocked.insert((app, file), reason);
+        if self.confirm_unsubscribe.is_some_and(|target| (target.app, target.item) == (app, file)) {
+            self.confirm_unsubscribe = None;
+        }
         if self.catalog_app == app {
             self.browse_items.retain(|row| row.id != file);
             self.sub_items.retain(|row| row.id != file);
@@ -988,7 +1062,11 @@ impl History {
         // Remove the actual cached text. A later eviction from the bounded
         // visibility cache must not unmask an old parent's title.
         for parent in self.items.values_mut().filter(|row| row.app == app) {
+            let n = parent.related.len();
             parent.related.retain(|(child, _)| *child != file);
+            if parent.related.len() != n && reason != WorkshopItemFailure::Hidden {
+                parent.dependencies = DependencyCoverage::Incomplete;
+            }
         }
     }
 
@@ -1016,7 +1094,7 @@ impl History {
         if self.detail_read.is_some() || self.disconnected || self.owner == 0 || self.owner != visit.owner
             || self.detail_launch_epoch == 0 || self.detail_launch_epoch != visit.launch_epoch
             || self.language != visit.language || visit.app == 0 || visit.item == 0
-            || self.blocked.contains_key(&(visit.app, visit.item))
+            || self.blocked.get(&(visit.app, visit.item)) == Some(&WorkshopItemFailure::Hidden)
         {
             return None;
         }
@@ -1069,10 +1147,12 @@ impl History {
                         Err(reason) => DetailReadState::Failed(reason),
                     },
                     Err(reason) => {
-                        if reason == WorkshopItemFailure::Hidden
+                        // An exact authorization/absence reply revokes presentation, not
+                        // merely the latest read. Unavailable and timeout do not.
+                        if matches!(reason, WorkshopItemFailure::Private | WorkshopItemFailure::Missing | WorkshopItemFailure::Hidden)
                             && !self.items.get(&visit.item).is_some_and(|row| row.app != 0 && row.app != visit.app)
                         {
-                            self.hide(visit.app, visit.item);
+                            self.retire_item_visibility(visit.app, visit.item, reason);
                         }
                         DetailReadState::Failed(reason)
                     }
@@ -1088,7 +1168,7 @@ impl History {
         if self.disconnected || self.owner == 0 || self.owner != visit.owner
             || self.detail_launch_epoch == 0 || self.detail_launch_epoch != visit.launch_epoch
             || self.language != visit.language || visit.app == 0 || visit.item == 0
-            || self.blocked.contains_key(&(visit.app, visit.item))
+            || self.blocked.get(&(visit.app, visit.item)) == Some(&WorkshopItemFailure::Hidden)
         {
             return DetailRefresh::Blocked;
         }
@@ -1105,8 +1185,9 @@ impl History {
                 DetailReadState::Ready => {}
             }
         }
-        if self.detail(visit.app, visit.item)
-            .is_some_and(|row| row.dependencies == DependencyCoverage::Incomplete)
+        if self.blocked.contains_key(&(visit.app, visit.item))
+            || self.detail(visit.app, visit.item)
+                .is_some_and(|row| row.dependencies == DependencyCoverage::Incomplete)
         {
             DetailRefresh::Retry
         } else {
@@ -1141,9 +1222,12 @@ impl History {
             self.hide(app, file_id);
             return Err(WorkshopItemFailure::Hidden);
         }
-        if self.blocked.contains_key(&(app, file_id)) {
+        if self.blocked.get(&(app, file_id)) == Some(&WorkshopItemFailure::Hidden) {
             return Err(WorkshopItemFailure::Hidden);
         }
+        // Only a matching positive detail read may reopen a removed/private
+        // item. In-flight catalogue rows do not clear this suppression.
+        self.blocked.retain(|key, _| *key != (app, file_id));
         let same_app = |child: &&client::hub::FileEntry| {
             child.id != 0 && child.id != e.id && child.app_id == e.app_id
         };
@@ -1187,7 +1271,9 @@ impl History {
                 }
             }
             related = merged;
-            if coverage.incomplete {
+            if coverage.incomplete || coverage.order.iter().any(|id| {
+                self.blocked.get(&(app, *id)).is_some_and(|reason| *reason != WorkshopItemFailure::Hidden)
+            }) {
                 DependencyCoverage::Incomplete
             } else if coverage.order.is_empty() && coverage.hidden.is_empty() {
                 DependencyCoverage::Empty
@@ -1208,13 +1294,12 @@ impl History {
         if !fresh_title.is_empty() {
             row.title = fresh_title;
         }
-        let fresh_desc = clean_description(&e.description);
-        if !fresh_desc.is_empty() {
-            row.description = fresh_desc;
-        }
+        row.description = accepted_detail_description(item);
         if e.size > 0 {
             row.size = e.size;
         }
+        row.creator = e.creator;
+        row.rating = observed_rating(e.votes_up, e.votes_down);
         row.detail_cached = true;
         row.detail_subscribed = item.subscribed;
         row.related = related;
@@ -1962,16 +2047,39 @@ fn inert_workshop_hit() -> super::Hit {
 #[allow(clippy::too_many_arguments)]
 fn workshop_pill(
     bp: &mut BigPicture, ui: &Ui, theme: &ui::Theme, s: f32, id: Id,
-    at: egui::Pos2, icon: Option<&str>, label: &str, kind: paint::Kind, action: QaAction,
+    at: egui::Pos2, room: f32, icon: Option<&str>, label: &str, kind: paint::Kind, action: QaAction,
 ) -> (Rect, super::Hit) {
-    if kind != paint::Kind::Muted {
-        let (rect, hit) = super::button_with_theme(bp, ui, theme, s, id, at, 0.0, icon, label, kind, None);
-        qa_record(bp.workshop.qa_frame.as_mut(), ui, id, action, &hit);
-        return (rect, hit);
+    let preferred = paint::pill_width(ui, icon.is_some(), label, s);
+    let width = preferred.min(room.max(1.0));
+    let slot = Rect::from_min_size(at, vec2(width, 72.0 * s));
+    let steam = super::is_steam_skin(ui.ctx());
+    if kind != paint::Kind::Muted && width >= paint::MIN_HIT_TARGET_PX {
+        let hit = if width == preferred {
+            super::button_with_theme(bp, ui, theme, s, id, at, 0.0, icon, label, kind, None).1
+        } else if steam {
+            use crate::bigpicture::steam_ui::primitives::{SpButtonKind, sp_button};
+            let h = (50.0 * s).max(paint::MIN_HIT_TARGET_PX).min(slot.height());
+            let rect = Rect::from_center_size(slot.center(), vec2(width, h));
+            let kind = match kind {
+                paint::Kind::Primary => SpButtonKind::InstallBlue,
+                paint::Kind::Play => SpButtonKind::PlayGreen,
+                paint::Kind::Danger => SpButtonKind::Danger,
+                paint::Kind::Secondary | paint::Kind::Muted => SpButtonKind::Neutral,
+            };
+            sp_button(ui, &mut bp.focus, id, rect, ui.clip_rect(), icon, label, kind, None, s)
+        } else {
+            let hit = bp.focus.item(ui, id, slot, ui.clip_rect(), Place::Page);
+            let shown = paint::pill(ui, theme, slot, icon, label, kind, &hit, s, None);
+            if hit.focused { bp.focus.ring_around(shown, shown.height() / 2.0); }
+            hit
+        };
+        if full_workshop_pill(ui.clip_rect().intersect(ui.ctx().content_rect()), &hit) {
+            qa_record(bp.workshop.qa_frame.as_mut(), ui, id, action, &hit);
+        }
+        return (slot, hit);
     }
-    let slot = Rect::from_min_size(at, vec2(paint::pill_width(ui, icon.is_some(), label, s), 72.0 * s));
     let hit = inert_workshop_hit();
-    if super::is_steam_skin(ui.ctx()) {
+    if steam {
         use crate::bigpicture::steam_skin::{SpMetrics, SpTypography};
         let h = (50.0 * s).max(paint::MIN_HIT_TARGET_PX).min(slot.height());
         let rect = Rect::from_center_size(slot.center(), vec2(slot.width(), h));
@@ -1987,9 +2095,16 @@ fn workshop_pill(
         paint::line(p, rect.center(), Align2::CENTER_CENTER, &text, w::font_bold(SpTypography::FIELD_LABEL * s),
             SpPalette::GREYNEUTRAL_10, (rect.width() - 20.0 * s).max(1.0));
     } else {
-        paint::pill(ui, theme, slot, icon, label, kind, &hit, s, None);
+        paint::pill(ui, theme, slot, icon, label, paint::Kind::Muted, &hit, s, None);
     }
     (slot, hit)
+}
+
+fn full_workshop_pill(clip: Rect, hit: &super::Hit) -> bool {
+    hit.response.as_ref().is_some_and(|response| {
+        response.enabled() && response.rect.is_finite() && response.rect.is_positive()
+            && response.rect == response.interact_rect && clip.contains_rect(response.rect)
+    })
 }
 
 fn workshop_tab_id(owner: SteamId, app: AppId, tab: WorkshopTab) -> Id {
@@ -2026,13 +2141,14 @@ fn draw_pill_row(
     let mut cy = *y;
     let mut activated = None;
     for (idx, (id, icon, label, kind, action)) in items.iter().enumerate() {
-        let wdt = paint::pill_width(ui, icon.is_some(), label, s);
+        let wdt = paint::pill_width(ui, icon.is_some(), label, s).min(rw.max(1.0));
         if cx > x && cx + wdt > x + rw {
             cx = x;
             cy += pill_h + gap;
         }
-        let (r, hit) = workshop_pill(bp, ui, &f.t, s, *id, pos2(cx, cy), *icon, label, *kind, *action);
-        if hit.activated {
+        let (r, hit) = workshop_pill(bp, ui, &f.t, s, *id, pos2(cx, cy), rw - (cx - x), *icon, label, *kind, *action);
+        let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+        if hit.activated && full_workshop_pill(clip, &hit) {
             activated = Some(idx);
         }
         cx += r.width() + gap;
@@ -2280,10 +2396,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         && !bp.activate_product.is_open() && !bp.is_lock_screen_active() && bp.manage.launch.is_none();
     let language = i18n::language().steam_name();
     bp.workshop.set_language(language);
-    let detail_visit = selected.filter(|&id| id != 0 && id != UNSUBSCRIBE_REVIEW)
-        .filter(|&id| online && access == AccessState::Ready
-            && f.app.state.phase == client::state::Phase::LoggedIn && f.app.state.launch_epoch != 0
-            && bp.page() == Page::Workshop(owner, app, Some(id)))
+    let presentation_visit = selected.filter(|&id| id != 0 && id != UNSUBSCRIBE_REVIEW)
+        .filter(|&id| access == AccessState::Ready && bp.page() == Page::Workshop(owner, app, Some(id)))
         .map(|item| {
             sync_dependency_path(bp, owner, app);
             DetailVisit {
@@ -2292,7 +2406,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 parent: bp.workshop.dependency.map(|link| link.parent),
             }
         });
+    let detail_visit = presentation_visit.filter(|_| online
+        && f.app.state.phase == client::state::Phase::LoggedIn && f.app.state.launch_epoch != 0);
     bp.workshop.align_detail_visit(detail_visit);
+    if presentation_visit.is_none() {
+        bp.workshop.description_page = None;
+    }
     let s = f.s;
     let (x, rw) = (f.view.left() + f.pad, f.view.width() - 2.0 * f.pad);
     let mut y = top + 20.0 * s;
@@ -2425,7 +2544,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 ui.ctx().request_repaint_after(remaining);
             }
             read_failure = bp.workshop.detail_failure(visit).or_else(|| {
-                bp.workshop.blocked.contains_key(&(visit.app, visit.item)).then_some(WorkshopItemFailure::Hidden)
+                bp.workshop.blocked.get(&(visit.app, visit.item)).copied()
             });
             if bp.workshop.detail_failure(visit) != previous_failure
                 || bp.workshop.detail(visit.app, visit.item).map(|row| row.dependencies) != previous_coverage
@@ -2438,9 +2557,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             }
         }
 
-        if bp.workshop.blocked.contains_key(&(app, id)) {
-            if read_failure != Some(WorkshopItemFailure::Hidden) {
-                caption(ui, f, &mut y, detail_failure_label(WorkshopItemFailure::Hidden));
+        if let Some(&reason) = bp.workshop.blocked.get(&(app, id)) {
+            bp.workshop.description_page = None;
+            if read_failure != Some(reason) {
+                caption(ui, f, &mut y, detail_failure_label(reason));
             }
             return y - top + 24.0 * s;
         }
@@ -2474,11 +2594,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             .filter(|&sz| sz > 0)
             .or_else(|| catalog.as_ref().map(|c| c.size))
             .unwrap_or(0);
-        let desc_text = detail
+        let desc_text = detail.filter(|d| d.detail_cached)
             .map(|d| d.description.clone())
-            .filter(|d| !d.is_empty())
             .or_else(|| catalog.as_ref().map(|c| clean_description(&c.description)))
             .unwrap_or_default();
+        let creator = detail.filter(|d| d.detail_cached).map_or(0, |d| d.creator);
+        let rating = match detail.filter(|d| d.detail_cached) {
+            Some(row) => row.rating,
+            None => catalog.as_ref().and_then(|row| observed_rating(row.votes_up, row.votes_down)),
+        };
 
         let local_install = bp.workshop.detail_local_install(app, id);
         let has_item_details = detail.is_some() || catalog.is_some() || dependency.is_some();
@@ -2497,6 +2621,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 header.push_str(&format!(" · {size_str}"));
             }
             caption(ui, f, &mut y, &header);
+            // The native detail supplies an author ID, not a public name.
+            // Only project a matching persona already read for this login.
+            if creator != 0 {
+                let name = f.app.state.personas.get(&creator).filter(|p| p.steam_id == creator)
+                    .map(|p| title(&p.name)).unwrap_or_default();
+                if !name.is_empty() {
+                    caption(ui, f, &mut y, &t!("By {name}", name = name));
+                }
+            }
+            if let Some(stars) = rating {
+                caption(ui, f, &mut y, &t!("Workshop rating: {stars}/5", stars = stars));
+            }
             if let Some(parent) = bp.workshop.uncached_dependency_parent(app, id) {
                 caption(ui, f, &mut y, &t!("Required by item #{parent}. No other details are cached.", parent = parent));
             }
@@ -2505,21 +2641,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         // A matching ACF and folder are evidence of installation only.
         // Do not offer account mutations on a local-only observation.
         if !has_item_details {
+            bp.workshop.description_page = None;
             return y - top + 24.0 * s;
-        }
-
-        if !desc_text.is_empty() {
-            let desc_col = if f.is_steam_skin() { SpPalette::GREYNEUTRAL_11 } else { f.t.text };
-            let r = paint::wrapped(
-                ui.painter(),
-                pos2(x, y),
-                &desc_text,
-                w::font(17.0 * s),
-                desc_col,
-                rw,
-                4,
-            );
-            y += r.height() + 14.0 * s;
         }
 
         // Subscribe / Cancel-default Unsubscribe action controls.
@@ -2546,7 +2669,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             let qa_action = if is_unsub { QaAction::Unsubscribe } else { QaAction::Subscribe };
             let btn_label = if pending { if is_unsub { t!("Unsubscribing…") } else { t!("Subscribing…") } } else { btn_label };
             let controller = bp.recording_fresh_a && bp.focus.controller_press_on(sub_btn_id) && !bp.focus.moved;
-            let (slot, hit) = workshop_pill(bp, ui, &f.t, s, sub_btn_id, pos2(x, y), btn_icon, btn_label, btn_kind, qa_action);
+            let (slot, hit) = workshop_pill(bp, ui, &f.t, s, sub_btn_id, pos2(x, y), rw, btn_icon, btn_label, btn_kind, qa_action);
             y += slot.height() + (14.0 * s).max(8.0);
             let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
             let scope = hit.response.as_ref().filter(|r| mutation_active && available && r.enabled()
@@ -2663,6 +2786,44 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     }
                     y += row_h + (8.0 * s).max(6.0);
                 }
+            }
+        }
+        if let Some(visit) = presentation_visit {
+            let pages = description_pages(&desc_text);
+            if !pages.is_empty() {
+                // The page cursor and focus keys belong to this visit and exact
+                // description; a replaced response or re-entry starts at one.
+                let key = Id::unique(("ws-description", visit, &desc_text));
+                let mut index = bp.workshop.description_page.filter(|(old, _)| *old == key)
+                    .map_or(0, |(_, page)| page.min(pages.len() - 1));
+                if pages.len() > 1 {
+                    let page = index + 1;
+                    let count = pages.len();
+                    caption(ui, f, &mut y, &t!("Page {page} of {pages}", page = page, pages = count));
+                    let pager = [
+                        (key.with("previous"), Some(icons::CARET_LEFT), t!("Previous"),
+                         if index > 0 { paint::Kind::Secondary } else { paint::Kind::Muted }, QaAction::PreviousPage),
+                        (key.with("next"), Some(icons::CARET_RIGHT), t!("Next"),
+                         if index + 1 < count { paint::Kind::Secondary } else { paint::Kind::Muted }, QaAction::NextPage),
+                    ];
+                    if let Some(dir) = draw_pill_row(bp, ui, f, x, rw, &mut y, &pager)
+                        && active && !ui.ctx().will_discard() && chosen_dependency.is_none()
+                    {
+                        index = match dir { 0 => index.saturating_sub(1), _ => (index + 1).min(count - 1) };
+                        ui.ctx().request_repaint();
+                    }
+                }
+                bp.workshop.description_page = Some((key, index));
+                let ink = if f.is_steam_skin() { SpPalette::GREYNEUTRAL_11 } else { f.t.text };
+                let mut layout = egui::text::LayoutJob::simple(
+                    pages[index].to_owned(), w::font(17.0 * s), ink, rw.max(1.0));
+                layout.wrap.break_anywhere = true;
+                let galley = ui.painter().layout_job(layout);
+                let height = galley.size().y;
+                ui.painter().galley(pos2(x, y), galley, ink);
+                y += height + 14.0 * s;
+            } else {
+                bp.workshop.description_page = None;
             }
         }
         return finish_detail(bp, ui.ctx(), chosen_dependency, f.now, y - top + 24.0 * s);
@@ -2824,10 +2985,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             } else if loading {
                 caption(ui, f, &mut y, t!("Loading…"));
             }
-            if entries.is_empty() {
-                if loading || failed {
-                    return y - top + 24.0 * s;
-                }
+            if entries.is_empty() && !loading && !failed {
                 let empty_msg = if shown_page.is_none() {
                     if tab == WorkshopTab::Subscribed { t!("Subscription unknown") } else { t!("No cached Workshop records.") }
                 } else if total != 0 {
@@ -2840,7 +2998,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     t!("This game has no Workshop items that match.")
                 };
                 caption(ui, f, &mut y, empty_msg);
-            } else {
+            }
+            {
                 let mut activated_id = None;
                 for entry in &entries {
                     let clean_name = title(&entry.title);
@@ -2883,8 +3042,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 // The renderer still clamps the outgoing list, so include the
                 // pager in its full height before navigating to a detail.
 
-                let pages = catalog_page_count(total);
-                if pages > 1 {
+                // A valid receipt can contain no visible rows after removal
+                // or moderation. The pager still owns the way off that page.
+                if let Some(pages) = shown_catalog_pager(shown_page, total) {
                     let page_text = t!("Page {page} of {pages}", page = page_num, pages = pages);
                     caption(ui, f, &mut y, &page_text);
                     let prev_id = Id::unique(("ws-page-prev", owner, app, tab as u8));
@@ -3069,9 +3229,9 @@ mod tests {
                 }, |ui| {
                     bp.focus.begin(ui, dir, press);
                     let (_, _) = workshop_pill(bp, ui, &theme, 1.0, back, pos2(15.0, 20.0),
-                        None, "Back", paint::Kind::Secondary, QaAction::Back);
+                        f32::INFINITY, None, "Back", paint::Kind::Secondary, QaAction::Back);
                     let (sync_rect, hit) = workshop_pill(bp, ui, &theme, 1.0, sync, pos2(280.0, 20.0),
-                        None, "Sync now", if muted { paint::Kind::Muted } else { paint::Kind::Primary }, QaAction::Sync);
+                        f32::INFINITY, None, "Sync now", if muted { paint::Kind::Muted } else { paint::Kind::Primary }, QaAction::Sync);
                     assert_eq!(bp.focus.exists(sync), !muted);
                     if muted {
                         assert!(!hit.activated && hit.response.is_none());
@@ -3081,7 +3241,7 @@ mod tests {
                         assert_eq!(qa_state::lookup_explicit_label(Some(sync), sync_rect).as_deref(), Some("Sync now"));
                     }
                     let (_, _) = workshop_pill(bp, ui, &theme, 1.0, browse, pos2(570.0, 20.0),
-                        None, "Browse", paint::Kind::Secondary, QaAction::Browse);
+                        f32::INFINITY, None, "Browse", paint::Kind::Secondary, QaAction::Browse);
                     assert_eq!(bp.workshop.qa_focus_codes(&page, browse), Some(("workshop.tab.browse", "Browse")));
                     bp.focus.end(&[back], back);
                 });
@@ -3143,18 +3303,18 @@ mod tests {
             bp.focus.begin(ui,None,true);
             step_workshop_tab(&mut bp,41,11,true);
             let selected=workshop_tab_id(41,11,WorkshopTab::Subscribed);
-            let (_,hit)=workshop_pill(&mut bp,ui,&theme,1.0,selected,pos2(10.0,20.0),
+            let (_,hit)=workshop_pill(&mut bp,ui,&theme,1.0,selected,pos2(10.0,20.0),f32::INFINITY,
                 None,"Subscribed",paint::Kind::Primary,QaAction::Subscribed);
             assert_eq!(bp.focus.current,Some(selected));
             assert!(!hit.activated,"A must not replay on the newly selected tab");
             assert_eq!(bp.workshop.qa_focus_codes(&page,selected),Some(("workshop.tab.subscribed","Subscribed")));
             let id=subscription_row(target);
-            let (_,hit)=workshop_pill(&mut bp,ui,&theme,1.0,id,pos2(310.0,20.0),
+            let (_,hit)=workshop_pill(&mut bp,ui,&theme,1.0,id,pos2(310.0,20.0),f32::INFINITY,
                 None,"Subscribe",paint::Kind::Play,QaAction::Subscribe);
             assert!(!hit.activated);
             assert_eq!(bp.workshop.qa_focus_codes(&page,id),Some(("workshop.subscribe","Subscribe")));
             let other=Id::new("unsub");
-            workshop_pill(&mut bp,ui,&theme,1.0,other,pos2(560.0,20.0),None,"Unsubscribe",
+            workshop_pill(&mut bp,ui,&theme,1.0,other,pos2(560.0,20.0),f32::INFINITY,None,"Unsubscribe",
                 paint::Kind::Danger,QaAction::Unsubscribe);
             assert_eq!(bp.workshop.qa_focus_codes(&page,other),Some(("workshop.unsubscribe","Unsubscribe")));
         });
@@ -3864,6 +4024,108 @@ mod tests {
         let next_owner = DetailVisit { owner: 42, launch_epoch: 1, ..visit };
         w34_apply_signed_dependencies(&mut h, next_owner, vec![], partial(vec![9], vec![9]), now);
         assert!(ids(&h, 11, 7).is_empty());
+    }
+
+    #[test]
+    fn w47_workshop_exact_denial_retires_cached_metadata_but_accepts_a_new_exact_read() {
+        for reason in [WorkshopItemFailure::Private, WorkshopItemFailure::Missing] {
+            let visit = detail_visit(8);
+            let now = Instant::now();
+            let mut h = detail_history(visit);
+            h.reset_catalog_for_app(11);
+            h.fixture_item(&detail());
+            let mut entry = file(8, 11);
+            entry.creator = 99;
+            entry.votes_up = 4;
+            let item = Item { entry, subscribed: true, description: "Long item evidence".into(), ..Default::default() };
+            let ok = Ok(item);
+            let first = h.start_detail_read(visit, now).unwrap();
+            h.queue_detail_reply(&first, &ok, now);
+            assert!(h.poll_detail_read(visit, now).is_none());
+            assert!(h.actionable_item(11, 8));
+            assert_eq!(h.detail(11, 8).unwrap().rating, Some(5));
+            assert_eq!(h.detail(11, 8).unwrap().creator, 99);
+            assert!(h.rearm_detail_read(visit));
+            let retry = h.start_detail_read(visit, now).unwrap();
+            h.queue_detail_reply(&first, &Err(reason), now);
+            assert!(h.poll_detail_read(visit, now).is_some(), "old failure must not replace pending current attempt");
+
+            let Some(Command::QueryNativeWorkshop { request_id, .. }) =
+                h.build_query_command(11, WorkshopTab::Subscribed, "english") else { panic!("catalog request") };
+            let old_entry = WorkshopEntry { id: 8, title: "previously visible".into(), ..Default::default() };
+            h.queue_detail_reply(&retry, &Err(reason), now);
+            assert!(h.poll_detail_read(visit, now).is_none());
+            h.event(&Event::WorkshopResults { request_id, total: 1, items: vec![old_entry] });
+            assert_eq!(h.detail_failure(visit), Some(reason));
+            assert!(h.detail(11, 8).is_none() && h.catalog_entry(11, 8).is_none());
+            assert!(!h.actionable_item(11, 8) && h.is_subscribed_in_view(11, 8).is_none());
+            assert!(h.visible_dependencies(11, 7).next().is_none(), "old parent no longer leaks a child title");
+            assert_eq!(h.detail(11, 7).unwrap().dependencies, DependencyCoverage::Incomplete);
+            assert!(h.rearm_detail_read(visit));
+            let current = h.start_detail_read(visit, now).unwrap();
+            h.queue_detail_reply(&retry, &ok, now);
+            assert!(h.poll_detail_read(visit, now).is_some(), "stale success must not clear the denial");
+            assert!(h.detail(11, 8).is_none());
+            h.queue_detail_reply(&current, &ok, now);
+            assert!(h.poll_detail_read(visit, now).is_none());
+            assert!(h.actionable_item(11, 8));
+        }
+    }
+
+    #[test]
+    fn w47_workshop_description_pages_keep_bounded_unicode_and_do_not_follow_markup() {
+        let description = format!("[b]Visible[/b] [spoiler]private_fixture[/spoiler] {} trailing", "界".repeat(600));
+        let item = Item { description, ..Default::default() };
+        let text = accepted_detail_description(&item);
+        let pages = description_pages(&text);
+        assert!(text.starts_with("Visible") && text.ends_with("trailing"));
+        assert!(!text.contains("private_fixture") && !text.contains("[b]"));
+        assert!(pages.len() >= 3 && pages.iter().all(|p| p.chars().count() <= DESCRIPTION_PAGE_CHARS));
+        assert_eq!(pages.concat().split_whitespace().collect::<String>(),
+            text.split_whitespace().collect::<String>());
+        let bounded = clean_description(&"界".repeat(DESCRIPTION_LIMIT + 5));
+        assert!(bounded.ends_with('…') && bounded.chars().count() == DESCRIPTION_LIMIT + 1);
+        assert_eq!(observed_rating(2, 0), None);
+        assert_eq!(observed_rating(u32::MAX, u32::MAX), Some(3));
+    }
+
+    #[test]
+    fn w47_workshop_empty_proved_page_has_a_pager_but_unconfirmed_page_does_not() {
+        assert_eq!(shown_catalog_pager(None, 90), None);
+        assert_eq!(shown_catalog_pager(Some(1), 30), None);
+        assert_eq!(shown_catalog_pager(Some(3), 31), None);
+        assert_eq!(shown_catalog_pager(Some(2), 31), Some(2));
+    }
+
+    #[test]
+    fn w47_workshop_long_pill_fits_and_partial_hit_rejects_at_both_scales() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let mut bp = BigPicture::default();
+        let theme = ui::Theme::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 350.0));
+        for (n, scale) in [1.0, 1.5].into_iter().enumerate() {
+            let id = Id::new(("w47-readable-subscribe", n));
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(n as f64 + 1.0), ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, false);
+                let at = pos2(30.0, 28.0);
+                let label = "Review the very long current workshop subscription action";
+                assert!(paint::pill_width(ui, true, label, scale) > 180.0);
+                let (slot, hit) = workshop_pill(&mut bp, ui, &theme, scale, id, at, 180.0,
+                    Some(icons::PLUS), label, paint::Kind::Play, QaAction::Subscribe);
+                let rect = hit.response.as_ref().expect("real response").rect;
+                assert_eq!(slot.width(), 180.0);
+                assert!(slot.contains_rect(rect));
+                assert!(full_workshop_pill(slot, &hit));
+                let partial = Rect::from_min_max(slot.min, pos2(slot.center().x, slot.bottom()));
+                assert!(!full_workshop_pill(partial, &hit));
+                bp.focus.end(&[id], id);
+            });
+            output.textures_delta.clear();
+        }
     }
 
     #[test]

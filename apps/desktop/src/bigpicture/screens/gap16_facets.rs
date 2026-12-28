@@ -8,13 +8,15 @@ pub(crate) struct Extra {
 
 impl Extra {
     pub fn count(&self) -> usize {
-        self.categories.len()
-            + usize::from(self.language.is_some())
+        // The host draft compares a set; duplicated receipts must not add
+        // extra invisible checkboxes to the committed filter count.
+        self.categories.iter().copied().collect::<std::collections::BTreeSet<_>>().len()
+            + usize::from(self.language.as_deref().is_some_and(|v| !v.trim().is_empty()))
             + usize::from(self.played.is_some())
     }
     pub fn toggle_category(&mut self, id: u32) {
-        if let Some(i) = self.categories.iter().position(|&n| n == id) {
-            self.categories.remove(i);
+        if self.categories.contains(&id) {
+            self.categories.retain(|&n| n != id);
         } else {
             self.categories.push(id);
         }
@@ -24,7 +26,8 @@ impl Extra {
             && self
                 .language
                 .as_deref()
-                .is_none_or(|wanted| languages.iter().any(|v| v.eq_ignore_ascii_case(wanted)))
+                .map(str::trim).filter(|wanted| !wanted.is_empty())
+                .is_none_or(|wanted| languages.iter().any(|v| v.trim().eq_ignore_ascii_case(wanted)))
     }
     pub fn history_matches(&self, minutes: Option<u64>, last: Option<u64>, never: bool) -> bool {
         match self.played {
@@ -52,6 +55,28 @@ mod tests {
         f.toggle_category(2);
         assert_eq!(f.count(), 2);
         assert!(!f.catalog_matches(&[], &["schinese".into()]));
+    }
+    #[test]
+    fn w47_extra_count_and_match_share_canonical_categories_and_language() {
+        let mut f = Extra { categories: vec![2, 29, 2], language: Some("  ".into()), played: None };
+        assert_eq!(f.count(), 2);
+        assert!(f.catalog_matches(&[29, 2], &[]));
+        assert!(!f.catalog_matches(&[2], &[]));
+        f.toggle_category(2);
+        assert_eq!(f.categories, vec![29]);
+        assert_eq!(f.count(), 1);
+        f.language = Some("  schinese ".into());
+        assert_eq!(f.count(), 2);
+        assert!(f.catalog_matches(&[29], &["SCHINESE ".into()]));
+        assert!(!f.catalog_matches(&[29], &["english".into()]));
+        assert!(!f.catalog_matches(&[29], &[]), "unknown offline catalog never proves language");
+        f.played = Some(true);
+        assert_eq!(f.count(), 3);
+        assert!(!f.history_matches(None, None, false));
+        assert!(f.history_matches(Some(1), None, false));
+        f = Extra::default();
+        assert_eq!(f.count(), 0);
+        assert!(f.catalog_matches(&[], &[]));
     }
     #[test]
     fn w196_gap16_missing_history_is_not_unplayed() {
