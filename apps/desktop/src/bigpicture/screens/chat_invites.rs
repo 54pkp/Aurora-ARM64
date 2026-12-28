@@ -287,6 +287,7 @@ pub(super) struct GroupInviteUi {
     view: Option<(ChatTarget, bool, u64)>,
     frame: Option<u64>,
     presented: Option<(Id, u64)>,
+    tap: super::chat_emoticons::VisibleTap,
 }
 const GROUP_INVITE_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -311,6 +312,7 @@ impl GroupInviteUi {
             }
         }
         self.presented = None;
+        self.tap = super::chat_emoticons::VisibleTap::default();
     }
 
     fn bind_view(&mut self, view: (ChatTarget, bool, u64)) {
@@ -385,6 +387,7 @@ impl GroupInviteUi {
     pub(super) fn store(mut self, bp: &BigPicture, ui: &Ui) {
         if self.presented.is_some_and(|(id, _)| bp.focus.current != Some(id)) {
             self.presented = None;
+            self.tap = super::chat_emoticons::VisibleTap::default();
         }
         ui.ctx().data_mut(|d| d.insert_temp(Self::key(bp.in_game()), self));
     }
@@ -462,10 +465,24 @@ impl GroupInviteUi {
         ticket: &GroupInviteTicket, phase: u8, id: Id, focused: bool, hit: bool, active: bool)
     {
         let frame = ui.ctx().cumulative_frame_nr();
-        if !active || !self.new_operation(id, frame, focused, hit) || bp.focus.moved || ui.ctx().current_pass_index() != 0
-            || ui.ctx().will_discard() || !bp.chat_visible(ticket.target, ui.ctx())
+        if !active || !focused || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
+            || !bp.chat_visible(ticket.target, ui.ctx())
             || !ticket.live(&f.app.state, GroupInviteLogin::from_frame(f))
             || self.presentation(&f.app.state, ticket, active).0 != phase { return; }
+        // The caller just registered this bubble in this pass. A valid ticket
+        // alone does not prove it stayed beneath the held contact while scrolling.
+        let response = ui.ctx().read_response(id);
+        let released = if let Some(r) = response.as_ref().filter(|r| r.enabled()
+            && r.layer_id == ui.layer_id() && r.rect == r.interact_rect
+            && super::chat_emoticons::popup_fully_visible(r.interact_rect, ui.clip_rect().intersect(f.view))) {
+            self.tap.release(ui, &[(id, r.interact_rect)])
+        } else {
+            self.tap = super::chat_emoticons::VisibleTap::default();
+            None
+        };
+        if !self.new_operation(id, frame, focused, hit) || bp.focus.moved
+            || (response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary))
+                && released != Some(id)) { return; }
         match phase {
             1 => {
                 // A fresh explicit Resolve, including after an unknown write,
@@ -1207,7 +1224,7 @@ enum InviteDecision {
 // Track only opaque hashes per surface so a same-account reconnect cannot act
 // on an invite that was already at the tail before disconnecting, and
 // declined/dismissed invites stay hidden until a fresh invite or account switch.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct InviteGuard {
     scope: Option<Id>,
     session_scope: Option<Id>,
@@ -1217,7 +1234,8 @@ struct InviteGuard {
     // Bounded per-surface state contains only opaque IDs, never connect strings.
     decisions: [Option<(Id, InviteDecision)>; 16],
     focus_keys: Option<(Id, Id)>,
-    presented: Option<(Id, u64)>,
+    presented: Option<(Id, u64, u64)>,
+    tap: super::chat_emoticons::VisibleTap,
     history_focus: Option<Id>,
     feedback: Option<(Id, std::time::Instant)>,
 }
@@ -1232,7 +1250,7 @@ impl InviteGuard {
             // cached invitation, but all old input/presentation is retired.
             self.retired = self.last_online.or(self.retired);
             self.last_online = None;
-            self.presented = None;
+            self.reset_input();
             self.history_focus = None;
             self.feedback = None;
             self.session_scope = Some(session_scope);
@@ -1267,13 +1285,20 @@ impl InviteGuard {
     // A release from the previous card must not accept a different game/lobby
     // or a new action after ownership, account or live presence changed.
     fn already_presented(&mut self, action: Id, frame: u64) -> bool {
-        if let Some((previous, first_frame)) = self.presented
-            && previous == action && frame >= first_frame
+        if let Some((previous, first, last)) = self.presented
+            && previous == action && (frame == last || last.checked_add(1) == Some(frame))
         {
-            return frame > first_frame;
+            self.presented = Some((action, first, frame));
+            return frame > first;
         }
-        self.presented = Some((action, frame));
+        self.tap = super::chat_emoticons::VisibleTap::default();
+        self.presented = Some((action, frame, frame));
         false
+    }
+
+    fn reset_input(&mut self) {
+        self.presented = None;
+        self.tap = super::chat_emoticons::VisibleTap::default();
     }
 
     fn decision(&self, id: Id) -> InviteDecision {
@@ -1448,6 +1473,11 @@ fn invite_buttons(last_row: Rect, s: f32, preferred: f32) -> (Rect, Rect) {
     (main, secondary)
 }
 
+fn invite_action_layout(key: Id, main: Rect, secondary: Rect) -> Id {
+    let xy = |r: Rect| [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()];
+    Id::unique((key, xy(main), xy(secondary)))
+}
+
 // Between the input and history so a single Up reaches the row even in a long chat.
 pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarget, area: &mut Rect) -> bool {
     let s = f.s;
@@ -1463,10 +1493,16 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     let mut guard = ui.ctx().data(|d| d.get_temp::<InviteGuard>(guard_key(bp.in_game()))).unwrap_or_default();
     guard.bind_session(logical_scope, scope);
     let allowed = guard.allow(logical_scope, online, tail_id);
-    if online { remember_history_focus(bp, target, &mut guard); }
+    let steam_skin = super::chat_history::is_steam_skin(ui.ctx());
+    let url_open = steam_skin && ui.ctx().data(|d|
+        d.get_temp::<Option<String>>(Id::unique(("bp-chat-pending-url", target))).flatten().is_some());
+    let uncovered = ui.is_enabled() && ui.opacity() >= 0.99 && !url_open
+        && !bp.chat_keys && !bp.chat_emoticon_picker && bp.chat_visible(target, ui.ctx())
+        && super::super::handoff::focused(ui.ctx());
+    if online && uncovered { remember_history_focus(bp, target, &mut guard); }
     let has_history = area.height() >= 40.0 * s;
     let hide = |bp: &mut BigPicture, guard: &mut InviteGuard| {
-        guard.presented = None;
+        guard.reset_input();
         if guard.owns_focus(bp.focus.current) {
             guard.focus_keys = None;
             restore_focus_after_invite(bp, has_history, guard.history_focus);
@@ -1477,9 +1513,9 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
             }
         }
     };
-    if !allowed || f.app.demo || f.app.exiting || bp.chat_keys || area.height() < 180.0 * s {
+    if !allowed || f.app.demo || f.app.exiting || !uncovered || area.height() < 180.0 * s {
         hide(bp, &mut guard);
-        if online && !bp.chat_keys && !f.app.exiting && !f.app.demo && area.height() >= 80.0 * s
+        if online && uncovered && !f.app.exiting && !f.app.demo && area.height() >= 80.0 * s
             && let Some((text, remaining)) = guard.local_feedback(tail_id, std::time::Instant::now())
         {
             // Local acknowledgement only: declining never sends or launches anything.
@@ -1526,8 +1562,15 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     let secondary_label = secondary_action_label(status, decision);
     let preferred_w = super::paint::text_width(ui.painter(), secondary_label, super::w::font_semibold(21.0 * s)) + 72.0 * s;
     let (main_rect, secondary_rect) = invite_buttons(row_rect, s, preferred_w);
+    let clip = ui.clip_rect().intersect(f.view).intersect(*area);
+    if !super::chat_emoticons::popup_fully_visible(main_rect, clip)
+        || !super::chat_emoticons::popup_fully_visible(secondary_rect, clip)
+    {
+        hide(bp, &mut guard);
+        ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
+        return false;
+    }
     area.max.y = (main_rect.top() - 12.0 * s).max(area.top());
-    let steam_skin = super::chat_history::is_steam_skin(ui.ctx());
     let (hit, secondary_hit) = if steam_skin {
         let accent = match status {
             InviteStatus::Joinable => super::chat_history::STEAM_FRIEND_IN_GAME,
@@ -1587,13 +1630,17 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     if !bp.chat_follow && bp.focus.current.is_none() && area.height() >= 40.0 * s {
         bp.preferred = Some(super::chat_history_id());
     }
-    let stable = guard.already_presented(Id::unique((key, status as u8)), ui.ctx().cumulative_frame_nr());
-    let can_act = !bp.focus.moved
-        && !bp.osk.composing()
-        && ui.ctx().current_pass_index() == 0
-        && bp.chat_visible(target, ui.ctx())
-        && super::super::handoff::focused(ui.ctx());
-    if can_act && stable && secondary_rect.intersect(ui.clip_rect()) == secondary_rect && secondary_hit.activated {
+    let first_pass = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    let can_act = first_pass && !bp.focus.moved && !bp.osk.composing();
+    let stable = first_pass && guard.already_presented(
+        invite_action_layout(key, main_rect, secondary_rect), ui.ctx().cumulative_frame_nr());
+    let released = if can_act && stable {
+        guard.tap.release(ui, &[(key, main_rect), (secondary_key, secondary_rect)])
+    } else {
+        if first_pass { guard.tap = super::chat_emoticons::VisibleTap::default(); }
+        None
+    };
+    if can_act && stable && super::chat_emoticons::current_popup_activation(&secondary_hit, secondary_key, released) {
         let next_decision = if status == InviteStatus::Joinable && decision == InviteDecision::Pending {
             InviteDecision::Declined
         } else {
@@ -1607,7 +1654,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         ui.ctx().request_repaint();
         return false;
     }
-    if can_act && stable && main_rect.intersect(ui.clip_rect()) == main_rect && hit.activated {
+    if can_act && stable && super::chat_emoticons::current_popup_activation(&hit, key, released) {
         guard.record(id, InviteDecision::Accepted);
         ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
         bp.drafts.cancel_confirmation();
@@ -2268,6 +2315,26 @@ mod tests {
         assert_eq!(primary_action_label(InviteStatus::Joinable, InviteDecision::Accepted), t!("View friend"));
         assert_eq!(secondary_action_label(InviteStatus::Joinable, InviteDecision::Pending), t!("Decline"));
         assert_eq!(secondary_action_label(InviteStatus::Joinable, InviteDecision::Accepted), t!("Dismiss"));
+    }
+
+    #[test]
+    fn w39_invite_requires_a_fresh_frame_after_refresh_layout_and_frame_gap() {
+        let area = Rect::from_min_size(pos2(12.0, 155.0), vec2(380.0, 93.0));
+        let (main, dismiss) = invite_buttons(area, 1.5, 200.0);
+        let pending = Id::unique("pending-invite");
+        let owned = Id::unique("ownership-refreshed");
+        let layout = invite_action_layout(pending, main, dismiss);
+        let refreshed = invite_action_layout(owned, main, dismiss);
+        let shifted = invite_action_layout(owned, main.translate(vec2(0.0, 8.0)), dismiss);
+        let mut guard = InviteGuard::default();
+        assert!(!guard.already_presented(layout, 1));
+        assert!(guard.already_presented(layout, 2));
+        assert!(!guard.already_presented(refreshed, 3));
+        assert!(!guard.already_presented(shifted, 4));
+        assert!(guard.already_presented(shifted, 5));
+        assert!(!guard.already_presented(shifted, 7));
+        guard.reset_input();
+        assert!(!guard.already_presented(shifted, 7));
     }
 
     #[test]

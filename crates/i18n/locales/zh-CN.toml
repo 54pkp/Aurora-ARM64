@@ -6685,3 +6685,34 @@
 "In use by another family member" = "另一位家庭成员正在使用此副本"
 "Not in use by another family member" = "其他家庭成员未使用此副本"
 "Copy use not verified" = "未核实此副本的占用情况"
+
+# W39: persisted power preference readbacks (M38-TAIL).
+"Sleep preference could not be read" = "未能读取休眠偏好"
+"Charge limit preference could not be read" = "未能读取充电上限偏好"
+"Charge limit threshold" = "充电上限阈值"
+"Sleep preference write not confirmed" = "休眠偏好写入尚未确认"
+"Charge limit preference write not confirmed" = "充电上限偏好写入尚未确认"
+
+# W40: Native launch failure details (W38 C44).
+"Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed." = "游戏窗口就绪前，启动器以代码 126 退出。请检查启动器是否具有执行权限，并确认其运行时环境能否启动。"
+"Launcher exit code 127 before the game window was ready. Check that the launcher and its required runtime files are installed." = "游戏窗口就绪前，启动器以代码 127 退出。请确认启动器及其所需的运行时文件均已安装。"
+"Launcher exit code 255 before the game window was ready. Check the selected compatibility tool and the drive containing the game." = "游戏窗口就绪前，启动器以代码 255 退出。请检查所选兼容性工具和游戏所在的驱动器。"
+
+# W41: PIN, replay retention, achievements, QAM performance, and clip trim.
+"Release controls to continue." = "松开按住的控件后继续。"
+"Current retained replay" = "当前回放保留时长"
+"Background retention preference ({min} min)" = "后台录制保留时长偏好（{min} 分钟）"
+"Applies to the next authorization. It can shorten but cannot extend the current authorization." = "适用于下次授权。可缩短当前授权的保留时长，但不能延长。"
+"Achievement list has not been synced." = "成就列表尚未同步。"
+"Global unlock rate unavailable" = "全局解锁率不可用"
+"No cached achievements for this player." = "没有该玩家的成就缓存。"
+"No comparable achievements." = "没有可比较的成就。"
+"Previously loaded achievement results." = "此前加载的成就结果。"
+"Showing {shown} of {total} achievements" = "显示 {shown} 项成就，共 {total} 项"
+"Sign in to view achievements." = "请登录以查看成就。"
+"GPU settings unavailable" = "GPU 设置不可用"
+"GPU write access unavailable" = "GPU 设置无法写入"
+"Not available for this game" = "此功能在本游戏中不可用"
+"Power limit unavailable. Try a performance profile instead." = "功耗上限不可用。请尝试使用性能配置。"
+"System power limit unavailable" = "系统功耗上限不可用"
+"Clip is shorter than one second" = "片段不足 1 秒"

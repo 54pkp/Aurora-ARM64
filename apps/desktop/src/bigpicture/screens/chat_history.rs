@@ -461,9 +461,8 @@ struct History {
 
 type Cursor = (u32, u32);
 
-fn oldest_cursor(group: u64, room: u64, more: bool, first: Option<&model::GroupMessage>) -> Option<Cursor> {
-    let m = first?;
-    if !more || (m.group_id, m.chat_id) != (group, room) || m.time == 0 {
+fn oldest_cursor(group: u64, room: u64, m: &model::GroupMessage) -> Option<Cursor> {
+    if (m.group_id, m.chat_id) != (group, room) || m.time == 0 {
         return None;
     }
     Some((u32::try_from(m.time).ok()?, m.ordinal))
@@ -471,9 +470,9 @@ fn oldest_cursor(group: u64, room: u64, more: bool, first: Option<&model::GroupM
 
 // A refreshed list can contain overlap or an out-of-room first entry. Never
 // ask the service for a cursor belonging to another room or skip older rows.
-fn page_cursor(group: u64, room: u64, more: bool, items: &[model::GroupMessage]) -> Option<Cursor> {
-    if !more { return None; }
-    items.iter().filter_map(|m| oldest_cursor(group, room, true, Some(m))).min()
+fn page_cursor(group: u64, room: u64, items: &[model::GroupMessage]) -> Option<Cursor> {
+    // Keep this evidence even on the last page (server more=false).
+    items.iter().filter_map(|m| oldest_cursor(group, room, m)).min()
 }
 
 // A prepend or overlapping reply need not leave the newest room row last.
@@ -493,6 +492,17 @@ pub(super) fn reader_scope(owner: model::SteamId, login: u64, epoch: u64, target
 
 fn older_cursor_advanced(before: Cursor, cursor: Option<Cursor>) -> bool {
     cursor.is_some_and(|next| next < before)
+}
+
+fn hold_prepend_head(
+    fresh_view: bool,
+    online: bool,
+    at_head: bool,
+    requested: Option<(Cursor, Instant)>,
+    cursor: Option<Cursor>,
+) -> bool {
+    !fresh_view && online && at_head
+        && requested.is_some_and(|(before, _)| older_cursor_advanced(before, cursor))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -522,7 +532,7 @@ impl History {
 
     // Opening/reloading replaces the current page. Do not race a prepend
     // against it when we still see the same cached first message.
-    fn earlier(&mut self, now: Instant, step: &Step, cursor: Option<Cursor>) -> Earlier {
+    fn earlier(&mut self, now: Instant, step: &Step, cursor: Option<Cursor>, more: bool) -> Earlier {
         if matches!(step, Step::Offline | Step::Load) {
             self.initial = cursor;
             self.older = None;
@@ -532,7 +542,12 @@ impl History {
             let left = RETRY_AFTER.saturating_sub(now.saturating_duration_since(start));
             // An overlapping page or late refresh that moves the oldest
             // visible cursor forward is not evidence this prepend completed.
-            if cursor.is_some() && !older_cursor_advanced(before, cursor) && !left.is_zero() {
+            // No cursor, or a replacement whose first row moved forward,
+            // cannot complete the pending prepend. An explicitly exhausted
+            // list at the same cursor can have returned an empty final page.
+            if !older_cursor_advanced(before, cursor)
+                && (more || cursor != Some(before)) && !left.is_zero()
+            {
                 return Earlier::Pending(left);
             }
             self.older = None;
@@ -540,7 +555,7 @@ impl History {
         if matches!(step, Step::Wait(_)) && cursor == self.initial {
             return Earlier::Hidden;
         }
-        cursor.map_or(Earlier::Hidden, Earlier::Available)
+        if more { cursor.map_or(Earlier::Hidden, Earlier::Available) } else { Earlier::Hidden }
     }
 
     fn step(&mut self, now: Instant, opened: bool, online: bool, retry: bool) -> Step {
@@ -579,6 +594,7 @@ pub(super) fn unavailable(bp: &mut super::BigPicture, ui: &super::Ui, f: &super:
     }
     bp.chat_for = None;
     bp.chat_keys = false;
+    bp.chat_emoticon_picker = false;
     if !f.app.demo && bp.stack.last().is_some_and(|page| page.chat_target().is_some()) {
         bp.drafts.suspend(bp.osk.caret);
         bp.osk.reset_focus();
@@ -598,7 +614,9 @@ pub(super) fn unavailable(bp: &mut super::BigPicture, ui: &super::Ui, f: &super:
     }
     // A room and its parent group can disappear together. A release on the
     // old room's Back row must not also pop the group below it.
-    let id = Id::unique(("bp-chat-unavailable", f.app.state.steam_id, bp.page().key()));
+    let state = &f.app.state;
+    let id = Id::unique(("bp-chat-unavailable", state.steam_id, f.app.qam_identity_epochs().0,
+        state.launch_epoch, bp.page_focus_epoch, bp.page().key()));
     let group_id = match bp.page() {
         super::Page::Group(g) => Some(g),
         super::Page::Chat(super::ChatTarget::Group(g, r)) if f.app.state.chat_groups.get(&g)
@@ -715,8 +733,9 @@ fn bind_draft_view(bp: &mut super::BigPicture, state: &client::State) {
 // bind the actual recipient before resuming an editor after a late view change.
 // A stale Enter, preedit, picker, or confirmation is not a message to the new peer.
 fn enter_draft_target(bp: &mut super::BigPicture, target: super::ChatTarget) {
+    // Selection retires a different target's preedit. A redundant open of
+    // the current target must not clear native preedit observed before paint.
     bp.drafts.select(Some(target));
-    bp.drafts.system_preedit(false);
     bp.chat_keys = false;
     bp.chat_emoticon_picker = false;
     bp.osk.reset_focus();
@@ -771,7 +790,9 @@ pub(super) fn header(
     use i18n::t;
 
     let state = &f.app.state;
-    let scope = reader_scope(state.steam_id, f.app.qam_identity_epochs().0, state.launch_epoch, target);
+    let login = f.app.qam_identity_epochs().0;
+    let scope = reader_scope(state.steam_id, login, state.launch_epoch, target);
+    let visit_scope = Id::unique((scope, bp.page_focus_epoch));
     bind_draft_view(bp, state);
     if opened {
         enter_draft_target(bp, target);
@@ -783,14 +804,16 @@ pub(super) fn header(
     }
     let signed_in = is_signed_in(state);
     let online = state.online() && signed_in;
-    bp.drafts.set_send_wake(ui.ctx());
+    if bp.drafts.observe_reader(ui.ctx(), state, login, bp.page_focus_epoch, target, online) {
+        bp.osk.cancel_confirm();
+    }
     let delivery = bp.drafts.delivery_status(target, online);
     let restore_offer = bp.drafts.restore_offer(target);
     let draft_problem = bp.drafts.draft_problem(target);
     let send_guard = evaluate_send_guard(online, &bp.drafts.text);
     preserve_blocked_composer(bp, target, send_guard);
-    let (cached, cursor) = match target {
-        ChatTarget::Friend(id) => (state.chats.contains_key(&id), None),
+    let (cached, cursor, more) = match target {
+        ChatTarget::Friend(id) => (state.chats.contains_key(&id), None, false),
         ChatTarget::Group(group, room) => {
             let messages = state.group_messages.get(&(group, room));
             let channel = state.chat_groups.get(&group).and_then(|g| g.channel(room));
@@ -798,7 +821,7 @@ pub(super) fn header(
                 group_history_current(room_tail(group, room, messages), ch.time_last_message, ch.accountid_last_message)
             });
             let more = online && state.group_more_history.get(&(group, room)) == Some(&true);
-            (current, messages.and_then(|items| page_cursor(group, room, more, items)))
+            (current, messages.and_then(|items| page_cursor(group, room, items)), more)
         }
     };
     let key = Id::unique(("bp-chat-history-request", bp.in_game()));
@@ -809,7 +832,7 @@ pub(super) fn header(
         .ctx()
         .data(|d| d.get_temp::<History>(key))
         .unwrap_or_default();
-    let changed_scope = history.bind_scope(scope);
+    let changed_scope = history.bind_scope(visit_scope);
     if changed_scope {
         // The URL-confirmation overlay is keyed by target outside this module.
         // A stale account/room must never supply the next reader's URL prompt.
@@ -820,7 +843,7 @@ pub(super) fn header(
     let mut step = history.step(now, fresh_view, online, false);
     let rejected = bp.drafts.not_sent(target);
     let pending = history.older;
-    let earlier = history.earlier(now, &step, cursor);
+    let earlier = history.earlier(now, &step, cursor, more);
     let mut right = f.view.right() - f.pad;
     let s = f.s;
     let steam_skin = is_steam_skin(ui.ctx());
@@ -900,8 +923,7 @@ pub(super) fn header(
             right = bounds.left() - 16.0 * s;
         }
     } else {
-        if !fresh_view && online && bp.chat_edges.0
-            && pending.is_some_and(|(before, _)| older_cursor_advanced(before, cursor)) {
+        if hold_prepend_head(fresh_view, online, bp.chat_edges.0, pending, cursor) {
             // A short first page used to fit entirely. Keep the earlier
             // messages in view instead of following the newly extended tail.
             bp.chat_follow = false;
@@ -1136,20 +1158,19 @@ mod tests {
             invite: None, group_invite: None, deleted: true, server_msg: None,
             reactions: vec![], mentioned_me: false, media: vec![],
         };
-        assert_eq!(oldest_cursor(3, 4, true, Some(&first)), Some((7, 9)));
-        assert_eq!(oldest_cursor(3, 5, true, Some(&first)), None);
-        assert_eq!(oldest_cursor(3, 4, false, Some(&first)), None);
+        assert_eq!(oldest_cursor(3, 4, &first), Some((7, 9)));
+        assert_eq!(oldest_cursor(3, 5, &first), None);
         let mut older = first.clone();
         older.ordinal = 7;
         let mut foreign = older.clone();
         foreign.chat_id = 8;
         foreign.time = 2;
-        assert_eq!(page_cursor(3, 4, true, &[foreign, first.clone(), older]), Some((7, 7)));
-        assert_eq!(page_cursor(3, 4, false, std::slice::from_ref(&first)), None);
+        assert_eq!(page_cursor(3, 4, &[foreign, first.clone(), older]), Some((7, 7)));
+        assert_eq!(page_cursor(3, 4, std::slice::from_ref(&first)), Some((7, 9)));
         first.time = u64::from(u32::MAX) + 1;
-        assert_eq!(oldest_cursor(3, 4, true, Some(&first)), None);
+        assert_eq!(oldest_cursor(3, 4, &first), None);
         first.time = 0;
-        assert_eq!(oldest_cursor(3, 4, true, Some(&first)), None);
+        assert_eq!(oldest_cursor(3, 4, &first), None);
     }
 
     #[test]
@@ -1158,22 +1179,57 @@ mod tests {
         let t = Instant::now();
         let cursor = (20, 3);
         let wait = Step::Wait(RETRY_AFTER);
-        assert_eq!(h.earlier(t, &Step::Load, None), Earlier::Hidden);
-        assert_eq!(h.earlier(t, &wait, Some(cursor)), Earlier::Available(cursor));
+        assert_eq!(h.earlier(t, &Step::Load, None, true), Earlier::Hidden);
+        assert_eq!(h.earlier(t, &wait, Some(cursor), true), Earlier::Available(cursor));
         h.older = Some((cursor, t));
-        assert_eq!(h.earlier(t, &wait, Some(cursor)), Earlier::Pending(RETRY_AFTER));
-        assert_eq!(h.earlier(t, &wait, Some((20, 1))), Earlier::Available((20, 1)));
+        assert_eq!(h.earlier(t, &wait, Some(cursor), true), Earlier::Pending(RETRY_AFTER));
+        assert_eq!(h.earlier(t, &wait, Some((20, 1)), true), Earlier::Available((20, 1)));
         assert!(h.older.is_none());
         h.older = Some((cursor, t));
-        assert_eq!(h.earlier(t, &Step::Offline, None), Earlier::Hidden);
+        assert_eq!(h.earlier(t, &Step::Offline, None, true), Earlier::Hidden);
         assert!(h.older.is_none());
         h.older = Some((cursor, t));
-        assert_eq!(h.earlier(t, &Step::Load, Some(cursor)), Earlier::Hidden);
-        assert_eq!(h.earlier(t, &wait, Some(cursor)), Earlier::Hidden);
+        assert_eq!(h.earlier(t, &Step::Load, Some(cursor), true), Earlier::Hidden);
+        assert_eq!(h.earlier(t, &wait, Some(cursor), true), Earlier::Hidden);
         assert!(h.older.is_none());
         h.older = Some((cursor, t));
-        assert_eq!(h.earlier(t + RETRY_AFTER, &Step::Ready, Some(cursor)), Earlier::Available(cursor));
+        assert_eq!(h.earlier(t + RETRY_AFTER, &Step::Ready, Some(cursor), true), Earlier::Available(cursor));
         assert!(h.older.is_none());
+    }
+
+    #[test]
+    fn w39_final_prepend_keeps_the_head_without_exposing_another_load() {
+        let now = Instant::now();
+        let requested = (20, 5);
+        let final_cursor = Some((20, 4));
+        let mut history = History { older: Some((requested, now)), ..History::default() };
+        let pending = history.older;
+        assert_eq!(history.earlier(now, &Step::Ready, final_cursor, false), Earlier::Hidden);
+        assert!(history.older.is_none());
+        assert!(hold_prepend_head(false, true, true, pending, final_cursor));
+        assert!(!hold_prepend_head(true, true, true, pending, final_cursor));
+        assert!(!hold_prepend_head(false, false, true, pending, final_cursor));
+        assert!(!hold_prepend_head(false, true, false, pending, final_cursor));
+        assert!(!hold_prepend_head(false, true, true, pending, Some(requested)));
+        assert!(!hold_prepend_head(false, true, true, pending, None));
+    }
+
+    #[test]
+    fn w39_displaced_cursor_is_not_a_prepend_and_a_new_visit_retires_it() {
+        let now = Instant::now();
+        let target = super::super::ChatTarget::Group(3, 4);
+        let reader = reader_scope(1, 2, 3, target);
+        let mut history = History::default();
+        history.bind_scope(super::Id::unique((reader, 20)));
+        history.older = Some(((20, 5), now));
+        for cursor in [None, Some((20, 6)), Some((21, 0))] {
+            assert_eq!(history.earlier(now, &Step::Ready, cursor, false), Earlier::Pending(RETRY_AFTER));
+            assert!(!hold_prepend_head(false, true, true, history.older, cursor));
+        }
+        assert!(history.bind_scope(super::Id::unique((reader, 21))));
+        assert!(history.older.is_none());
+        assert_eq!(history.earlier(now, &Step::Ready, Some((20, 4)), false), Earlier::Hidden);
+        assert!(!hold_prepend_head(false, true, true, history.older, Some((20, 4))));
     }
 
     #[test]
@@ -1191,11 +1247,11 @@ mod tests {
         h.older = Some((old, now));
         for overlap in [old, (20, 4), (21, 1)] {
             assert!(!older_cursor_advanced(old, Some(overlap)));
-            assert_eq!(h.earlier(now, &Step::Ready, Some(overlap)), Earlier::Pending(RETRY_AFTER));
+            assert_eq!(h.earlier(now, &Step::Ready, Some(overlap), true), Earlier::Pending(RETRY_AFTER));
             assert_eq!(h.older, Some((old, now)));
         }
         assert!(!older_cursor_advanced(old, None));
-        assert_eq!(h.earlier(now, &Step::Ready, Some((20, 2))), Earlier::Available((20, 2)));
+        assert_eq!(h.earlier(now, &Step::Ready, Some((20, 2)), true), Earlier::Available((20, 2)));
         assert!(h.older.is_none());
         h.older = Some((old, now));
         assert!(h.bind_scope(reader_scope(7, 11, 21, target)));

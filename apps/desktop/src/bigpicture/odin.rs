@@ -1909,8 +1909,7 @@ impl Drawer {
                 }
                 Ok(Message::Redraw) => {
                     self.qa_qam.redraw(); // The worker did not present that candidate.
-                    self.slot = true;
-                    self.dirty = true;
+                    self.damage.retry_rejected(&mut self.slot, &mut self.dirty);
                 }
                 Ok(Message::Ready) => {
                     if self.trace { eprintln!("aurora-layer-step: ready"); }
@@ -2009,6 +2008,7 @@ impl Drawer {
         game_levels: bool,
         shortcut_scope: Option<odin_layer::ShortcutBatteryScope>,
         bridge: Option<&Bridge>,
+        qam_window: Option<quick_access::NativeQamWindowScope>,
     ) -> bool {
         // An account change invalidates a game keyboard even while awaiting
         // EGL or a text commit. Ordinary menus retain their own focus.
@@ -2155,6 +2155,12 @@ impl Drawer {
         std::mem::swap(&mut bp.system, &mut root.system);
         bp.pads = root.pads;
         bp.playback = root.playback;
+        let hud_editor_current = sound_front && drawer_focus
+            && self.native_perf_birth.is_some_and(|(owner, epoch, id, revision)| {
+                (owner, epoch, Some(id), revision)
+                    == (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision)
+            });
+        bp.managed_game_hud_profile.begin_sheet(&root.managed_game_hud_profile, hud_editor_current);
         bp.decky_pending = root.decky_pending;
         if probe && self.keys.is_empty() && self.events.is_empty() && let Some(key) = self.ime.before_frame(bp) {
             self.keys.push(key);
@@ -2293,6 +2299,12 @@ impl Drawer {
                         }
                         let opened = drawer_open_timestamp(now, instant_menus);
                         bp.open_quick_access(ui.ctx(), quick_access::Section::System, opened);
+                        if bp.is_steam_skin()
+                            && let Some(tab) = quick_access::NativeQamWindowScope::recall(main, qam_window)
+                            && let Some(drawer) = bp.quick_access.as_mut()
+                        {
+                            drawer.restore_native_tab(tab);
+                        }
                         let after = native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some());
                         if commit_drawer_open(&mut self.drawer_opened_at, before, after,
                             NativeDrawerSide::Qam, opened)
@@ -2359,6 +2371,12 @@ impl Drawer {
                     .then(|| qa_state::LayerLabels::begin(ui.ctx(), bp)).flatten();
                 let paint = quick_access::show_with_native_paint(bp, ui, &mut frame, screen);
                 qam_footer = paint.and_then(|paint| paint.footer_for(ui.ctx()));
+                if sound_front && drawer_focus
+                    && let Some(window) = qam_window
+                    && let Some(tab) = paint.and_then(|paint| paint.visible_tab(ui.ctx(), bp))
+                {
+                    window.remember(main, tab);
+                }
                 // A retired, covered or replaced drawer cannot publish the
                 // previous tab's witness or infer its page scale from picture s.
                 if qa_labels.is_some() && qa_qam_frontmost(bp, self.keyboard_focus) {
@@ -2417,12 +2435,16 @@ impl Drawer {
                 let occupied = root.level_hud.publish_exclusion(ui.ctx(), hud_now, hidden, bp.is_steam_skin());
                 root.level_hud.paint_frame(ui.ctx(), &overlay_hud_theme(&app.prefs.theme, drawer_skin),
                     hud_now, merged_rm, hidden, bp.is_steam_skin());
-                if app.overlay.ingame.is_none() && !app.toasts.is_empty() {
+                if app.overlay.ingame.is_none() && !app.toasts.is_empty()
+                    && let Some(notice_screen) = drawer_notice_screen(
+                        screen, bp.menu.is_some(), bp.quick_access.is_some(), qam_footer,
+                    )
+                {
                     let notices: Vec<_> = visible_notices(&app.toasts, notice_now, direct_scanout_toast_suppressed()).collect();
                     // The current QAM paint witness reserves exactly its own
                     // footer strip; no legacy 56px minimum on this path.
                     let footer = if bp.menu.is_none() && qam_footer.is_some() { footer } else { footer.max(56.0) };
-                    paint_ingame_toasts_scoped(ui, screen, &notices, &app.prefs.theme,
+                    paint_ingame_toasts_scoped(ui, notice_screen, &notices, &app.prefs.theme,
                         app.prefs.hide_chat_previews, footer, corner, occupied, critical_rect, steam, merged_rm);
                 }
             } else if was_open || self.drawer_opened_at.is_some() {
@@ -2452,6 +2474,7 @@ impl Drawer {
             }
         });
         std::mem::swap(&mut bp.system, &mut root.system);
+        root.managed_game_hud_profile.finish_sheet(&mut bp.managed_game_hud_profile);
         // A navigation/close/no-focus frame must not leave the last layer lease visible.
         if transitioned || qa_candidate.is_none() || !bp.active
             || bp.playback == Playback::Idle || self.keyboard_focus == Some(false) {
@@ -2867,8 +2890,10 @@ fn notice_copy(toast: &crate::app::Toast, private: bool) -> (String, String) {
 
 fn visible_notices(toasts: &[crate::app::Toast], now: f64, feedback_only: bool)
     -> impl Iterator<Item = (&crate::app::Toast, u32)> {
+    // Keep four simultaneous native receipts eligible; the geometry budget
+    // below still admits only cards that actually fit. Never extend expiry.
     toasts.iter().rev().filter(move |t| !feedback_only || t.is_feedback())
-        .filter_map(move |t| Some((t, crate::shell::steam_notice_elapsed_ms(t, now)?))).take(3)
+        .filter_map(move |t| Some((t, crate::shell::steam_notice_elapsed_ms(t, now)?))).take(4)
 }
 
 type NativeToastSignature = Vec<(String, String, u64, u32)>;
@@ -2896,6 +2921,44 @@ fn next_layer_wake(armed: &mut Option<Instant>, now: Instant, delay: Option<Dura
         *armed = Some(at);
         Some(at)
     } else { None }
+}
+
+const PASSIVE_HUD_SAMPLE: Duration = Duration::from_millis(250);
+
+// Root ticks, buffer callbacks and the passive worker's timer all reach the
+// same painter. Only the sampled deadline, not every visit to draw(), can
+// turn otherwise unchanged managed HUD telemetry into redraw work.
+fn passive_hud_sample(next: &mut Option<Instant>, now: Instant, active: bool)
+    -> (bool, Option<Duration>)
+{
+    if !active {
+        *next = None;
+        return (false, None);
+    }
+    let due = next.is_none_or(|at| now >= at);
+    if due {
+        // Do not replay missed sample intervals when the layer was occluded.
+        *next = now.checked_add(PASSIVE_HUD_SAMPLE);
+    }
+    (due, next.map(|at| at.saturating_duration_since(now)))
+}
+
+#[test]
+fn w40_passive_hud_ready_wakes_do_not_drive_a_render_loop() {
+    let now = Instant::now();
+    let mut next = None;
+    assert_eq!(passive_hud_sample(&mut next, now, false), (false, None));
+    assert_eq!(passive_hud_sample(&mut next, now, true), (true, Some(PASSIVE_HUD_SAMPLE)));
+    for ms in [0, 3, 8, 16, 48, 120, 249] {
+        let elapsed = Duration::from_millis(ms);
+        assert_eq!(passive_hud_sample(&mut next, now + elapsed, true),
+            (false, Some(PASSIVE_HUD_SAMPLE - elapsed)));
+    }
+    let late = now + Duration::from_secs(2);
+    assert_eq!(passive_hud_sample(&mut next, late, true), (true, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(passive_hud_sample(&mut next, late, true), (false, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(passive_hud_sample(&mut next, late, false), (false, None));
+    assert_eq!(passive_hud_sample(&mut next, late, true), (true, Some(PASSIVE_HUD_SAMPLE)));
 }
 
 fn overlay_hud_theme(base: &ui::Theme, skin: super::steam_skin_switch::ActiveSkin) -> ui::Theme {
@@ -2939,10 +3002,15 @@ struct ToastOverlay {
     dirty: bool,
     configure_deadline: Instant,
     next_wake: Option<Instant>,
+    next_managed_sample: Option<Instant>,
+    last_ppp: Option<u32>,
     last_signature: NativeToastSignature,
     last_critical: Option<u8>,
     managed_output: Option<u64>,
     birth_owner: (u64, u64, Option<u32>, u64),
+    // Unlike a numeric account/game tuple, this retires queued toast pixels
+    // even on same-account reauthentication.
+    birth_login: u64,
     managed_ack: Option<odin_layer::ManagedHudDraw>,
     managed_last: Option<(ManagedHudTarget, super::perf_hud_layout::PerfOverlayLevel)>,
     shortcut_visit: Option<ShortcutHudVisit>,
@@ -3219,10 +3287,13 @@ impl ToastOverlay {
             dirty: true,
             configure_deadline: opened + Duration::from_secs(4),
             next_wake: None,
+            next_managed_sample: None,
+            last_ppp: None,
             last_signature: Vec::new(),
             last_critical: None,
             managed_output: None,
             birth_owner: (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision),
+            birth_login: app.qam_identity_epochs().0,
             managed_ack: None,
             managed_last: None,
             shortcut_visit: shortcut.map(ShortcutHudVisit::new),
@@ -3277,8 +3348,9 @@ impl ToastOverlay {
                     self.dirty = true;
                 }
                 Ok(Message::Redraw) => {
-                    self.slot = true;
-                    self.dirty = true;
+                    self.managed_ack = None;
+                    self.managed_pending_sequence = None;
+                    self.damage.retry_rejected(&mut self.slot, &mut self.dirty);
                 }
                 Ok(Message::Ready) => {
                     self.slot = true;
@@ -3348,7 +3420,13 @@ impl ToastOverlay {
             || managed_key.is_some_and(|key| self.managed_output != Some(key.output_generation()));
         if lost_binding || (self.managed_last.is_some() && managed_key.is_none()) {
             // An unrelated passive feedback worker must not revoke a Hook
-            // scope merely because its own surface/output changed.
+            // scope merely because its own surface/output changed. If the old
+            // managed layer painted beside a live toast or warning, remove
+            // those old HUD pixels even when the periodic sampler is inactive.
+            if self.managed_last.is_some() {
+                self.dirty = true;
+                self.damage.reset();
+            }
             self.retire_managed_hud(main, app, lost_binding && managed_key.is_some());
         }
         let managed = managed_key.filter(|key| self.managed_output == Some(key.output_generation()))
@@ -3398,8 +3476,11 @@ impl ToastOverlay {
         }
         // The launcher's ROOT can be occluded: let the already-active worker
         // wake logic at the next fade/expiry, without forcing a surface swap.
-        let managed_delay = (managed.is_some() || probing).then_some(Duration::from_millis(250));
-        self.dirty |= managed_delay.is_some();
+        let (sample_due, managed_delay) = passive_hud_sample(
+            &mut self.next_managed_sample, now_instant, managed.is_some() || probing);
+        // A transparent probe still wakes logic for its proof/deadline; only
+        // live HUD samples need new meshes. Configure/output/retry stay dirty.
+        self.dirty |= sample_due && managed.is_some();
         let delay = [
             native_notice_wait(&toasts, steam, reduced),
             hud_delay,
@@ -3420,11 +3501,13 @@ impl ToastOverlay {
             }
             return true;
         };
+        let target_ppp = layer_pixels_per_point(main);
+        self.dirty |= self.last_ppp != Some(target_ppp.to_bits());
         if !self.slot || !self.dirty {
             return true;
         }
         self.dirty = false;
-        let target_ppp = layer_pixels_per_point(main);
+        self.last_ppp = Some(target_ppp.to_bits());
         self.ctx.set_pixels_per_point(target_ppp);
         let screen = Rect::from_min_size(
             Pos2::ZERO,
@@ -3654,6 +3737,15 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     // Keep the same actual owner/login/game/revision for both passive-layer
     // admission and publication after Receive() later in this logic pass.
     let running_owner=(owner,login_epoch,game,playing_revision);
+    let running_login = app.qam_identity_epochs().0;
+    let qam_active = app.bigpicture.active && !app.bigpicture.odin.paused
+        && !app.resume.as_ref().is_some_and(|m| m.has_pending());
+    let qam_window = quick_access::NativeQamWindowScope::current(main, app, qam_active);
+    // Retire across account/window/resume changes even if no drawer is opened.
+    let _ = quick_access::NativeQamWindowScope::recall(main, qam_window);
+    let hud_session = qam_active.then(||
+        quick_access::ManagedHudSession::current(app, app.bigpicture.playback)).flatten();
+    app.bigpicture.managed_game_hud_profile.begin_pass(hud_session);
     let bare=!app.demo && !app.exiting && app.bigpicture.active && app.state.online()
         && owner!=0 && login_epoch!=0 && playing_revision!=0
         && game.is_some_and(|id|app.bigpicture.playback==Playback::Steam(id))
@@ -3701,7 +3793,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             (Some(visit), Some(lease)) => same_shortcut_lease(&visit.lease, lease),
             _ => false,
         };
-        if layer.birth_owner!=running_owner || !same_shortcut
+        if layer.birth_owner!=running_owner || layer.birth_login != running_login || !same_shortcut
             || (hook_bound && layer.steam_hud_submitted) {layer.close();}
     }
     let live_owner = (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision);
@@ -4346,7 +4438,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         let missing_ticket = !probe && !drawer.submitted && !drawer.closing && drawer.editor.is_none()
             && drawer.navigation.is_none() && matches!(playing, Playback::Steam(id) if app.state.playing == Some(id));
         let live = wait_for_capture || drawer.draw(main, &mut bp, app, &mut actions, probe, notice_now, game_levels,
-            shortcut_scope, layer.controller.as_ref());
+            shortcut_scope, layer.controller.as_ref(), qam_window);
         if missing_ticket && drawer.submitted {
             eprintln!("aurora-layer: native menu navigation unavailable reason=ticket");
         }
@@ -4526,11 +4618,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 None
             }
         });
+    let mut wake_new_hud = false;
     if layer.replace_managed_hud_context(next_output.zip(hud_foreground)) {
         // Do not publish a new source until the next root sync (after
         // restoring BigPicture). But retire the prior scope immediately.
         clear_steam_hud_binding(&mut app.overlay, main);
+        wake_new_hud = next_output.is_some();
     }
+    let previous_shortcut = layer.managed_shortcut_context.as_ref().map(|(key, _, _)| *key);
     // The two contexts cannot substitute for one another. A new output
     // requires this visit's matching Shortcut proof after Receive(), just
     // as Steam requires the live authenticated foreground and worker birth.
@@ -4545,8 +4640,15 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             let (key, at) = visit.key(Some(output))?;
             shortcut_lease.as_ref().is_some_and(|lease| key.matches_lease(lease)).then(|| (key, visit.lease.clone(), at))
         });
-    if layer.managed_shortcut_context.is_none() {
+    if let Some((key, _, _)) = layer.managed_shortcut_context.as_ref() {
+        wake_new_hud |= previous_shortcut != Some(*key);
+    } else {
         app.overlay.sync_managed_shortcut_hud(main, None, None, false);
+    }
+    if wake_new_hud {
+        // A proof received on this pass needs a fresh root admission pass
+        // before its first paint, not a wait for the periodic sample clock.
+        crate::ingame::wake(main, Duration::ZERO);
     }
     release_idle_controller(target, &mut layer.controller, layer.drawer.as_mut());
     if target == Playback::Idle && layer.drawer.is_none() {
@@ -4832,6 +4934,23 @@ fn ingame_notice_budget(
     remaining.min(current_minimum + (spare - short_extras).max(0.0))
 }
 
+// In the native drawer, the actual QAM footer witness shares the panel's
+// horizontal extent. The painter-only toast cannot obscure actionable rows:
+// use the free shade column and clip animated entry/exit to that column.
+// Without a current QAM witness, no safe shade column is proven.
+fn drawer_notice_screen(screen: Rect, guide: bool, qam: bool, footer: Option<(Rect, f32)>) -> Option<Rect> {
+    if !qam { return Some(screen); }
+    if guide { return None; }
+    let (strip, _) = footer?;
+    if !strip.is_finite() || !strip.is_positive() || !screen.intersects(strip) {
+        return None;
+    }
+    let free = Rect::from_min_max(screen.min, egui::pos2(
+        (strip.left() - 8.0).min(screen.right()), screen.bottom(),
+    ));
+    (free.width() >= 220.0).then_some(free)
+}
+
 fn ingame_notice_vertical_bounds(
     screen: Rect, footer: f32, left: f32, width: f32, avoids: [Option<Rect>; 3],
 ) -> (f32, f32) {
@@ -5045,6 +5164,57 @@ mod tests {
         for pair in cards.windows(2) {
             assert_eq!(pair[1].top(), pair[0].bottom() + 10.0);
             assert!(!pair[1].intersects(pair[0]));
+        }
+    }
+
+    #[test]
+    fn w37_upper_right_four_receipts_stay_on_shade_and_clip_motion() {
+        use super::super::system::notif_rules::ToastCorner;
+        use crate::app::Toast;
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let t = ui::Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 540.0));
+        let strip = Rect::from_min_max(egui::pos2(600.0, 500.0), screen.max);
+        let free = drawer_notice_screen(screen, false, true, Some((strip, 1.0))).unwrap();
+        assert!(drawer_notice_screen(screen, false, true, None).is_none());
+        assert!(drawer_notice_screen(screen, true, true, Some((strip, 1.0))).is_none());
+        assert_eq!(drawer_notice_screen(screen, true, false, None), Some(screen));
+        let notices = [
+            Toast::feedback_for_test("Recording saved", "", 10.0),
+            Toast::feedback_for_test("Offline", "", 10.0),
+            Toast::feedback_for_test("Session expired", "", 10.0),
+            Toast::feedback_for_test("Group voice", "", 10.0),
+        ];
+        let refs = visible_notices(&notices, 7.0, false).collect::<Vec<_>>();
+        assert_eq!(refs.len(), 4);
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_ingame_toasts_refs(ui, free, &refs, &t, true, 40.0, ToastCorner::TopRight, None, true);
+        });
+        let fill = native_notice_visuals(&t, menu::is_steam_skin(&ctx)).fill;
+        let cards: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
+            _ => None,
+        }).collect();
+        assert_eq!(cards.len(), 4);
+        assert!(cards.iter().all(|r| free.contains_rect(*r) && r.right() < strip.left()));
+        assert!(cards.windows(2).all(|r| r[1].top() == r[0].bottom() + INGAME_TOAST_GAP));
+        assert_eq!(visible_notices(&notices, 10.0, false).count(), 0);
+
+        // Steam's entry/exit pose moves the card horizontally. Its clipped
+        // pixels must still stay outside the actionable QAM column.
+        for elapsed in [150, 4_850] {
+            let moving = notices.iter().map(|t| (t, elapsed)).collect::<Vec<_>>();
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_ingame_toasts_scoped(ui, free, &moving, &t, true, 40.0,
+                    ToastCorner::TopRight, None, None, true, false);
+            });
+            let clips = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.width() > 200.0 && r.rect.height() >= 46.0 => Some(s.clip_rect),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert!(!clips.is_empty());
+            assert!(clips.iter().all(|clip| clip.right() <= free.right()));
         }
     }
 
