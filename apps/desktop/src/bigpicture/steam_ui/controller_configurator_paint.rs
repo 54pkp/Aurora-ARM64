@@ -1857,6 +1857,50 @@ pub(crate) fn paint_binding_row_card(
     )
 }
 
+// Keep the standard one-line layout exactly when it fits. Longer labels may
+// use two lines within the existing control, never the adjoining chevron,
+// gear, or adjacent row. The read-only preview retains the full binding text.
+fn paint_binding_value(
+    p: &Painter,
+    control: Rect,
+    scale: f32,
+    label: &str,
+    ink: Color32,
+    dropdown: bool,
+) {
+    let s = primitives::sanitize_scale(scale);
+    let (left_pad, right_pad, align) = if dropdown {
+        (16.0 * s, 36.0 * s, Align2::LEFT_CENTER)
+    } else {
+        (12.0 * s, 12.0 * s, Align2::CENTER_CENTER)
+    };
+    let bounds = Rect::from_min_max(
+        pos2(control.left() + left_pad, control.top()),
+        pos2(control.right() - right_pad, control.bottom()),
+    );
+    if !bounds.is_positive() {
+        return;
+    }
+    let p = p.with_clip_rect(p.clip_rect().intersect(bounds));
+    let x = if dropdown { bounds.left() } else { bounds.center().x };
+    let font = w::font(16.0 * s);
+    let anchor = pos2(x, control.center().y - 1.4 * s);
+    if paint::text_width(&p, label, font.clone()) <= bounds.width() {
+        paint::line(&p, anchor, align, label, font, ink, bounds.width());
+        return;
+    }
+    let mut job = LayoutJob::simple(label.to_owned(), w::font(14.0 * s), ink, bounds.width());
+    job.wrap.max_rows = 2;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = p.layout_job(job);
+    if galley.size().y <= bounds.height() {
+        paint::line_galley(&p, pos2(x, bounds.center().y), align, label, galley, ink);
+    } else {
+        paint::line(&p, anchor, align, label, font, ink, bounds.width());
+    }
+}
+
 /// Paint one standard `1007 × 64 CSS` Configurator binding row accepting a rich
 /// `ConfiguratorIcon` (directional D-pad, trigger full/soft pull, stick touch, trackpad click/touch/dir).
 #[allow(clippy::too_many_arguments)]
@@ -1909,30 +1953,9 @@ pub(crate) fn paint_binding_row_card_icon(
 
     // Primary 200 × 40 CSS binding button or behavior dropdown
     let primary_ink = paint_control_plate(p, controls.primary_btn, primary_state, s);
+    paint_binding_value(p, controls.primary_btn, s, primary_label, primary_ink, is_dropdown);
     if is_dropdown {
-        let text_pad = 16.0 * s;
-        let text_w = (controls.primary_btn.width() - text_pad - 36.0 * s).max(1.0);
-        paint::line(
-            p,
-            pos2(controls.primary_btn.left() + text_pad, controls.primary_btn.center().y - 1.4 * s),
-            Align2::LEFT_CENTER,
-            primary_label,
-            w::font(16.0 * s),
-            primary_ink,
-            text_w,
-        );
         paint_down_chevron(p, controls.primary_btn, primary_ink, s);
-    } else {
-        let text_w = (controls.primary_btn.width() - 24.0 * s).max(1.0);
-        paint::line(
-            p,
-            controls.primary_btn.center() - vec2(0.0, 1.4 * s),
-            Align2::CENTER_CENTER,
-            primary_label,
-            w::font(16.0 * s),
-            primary_ink,
-            text_w,
-        );
     }
 
     // 40 × 40 CSS square gear button (10 CSS right of primary_btn) with solid 8-tooth cog
@@ -1981,16 +2004,7 @@ pub(crate) fn paint_standalone_dropdown_row(
     );
 
     let ink = paint_control_plate(p, controls.standalone_dropdown, dropdown_state, s);
-    let text_pad = 16.0 * s;
-    paint::line(
-        p,
-        pos2(controls.standalone_dropdown.left() + text_pad, controls.standalone_dropdown.center().y - 1.4 * s),
-        Align2::LEFT_CENTER,
-        dropdown_label,
-        w::font(16.0 * s),
-        ink,
-        (controls.standalone_dropdown.width() - text_pad - 36.0 * s).max(1.0),
-    );
+    paint_binding_value(p, controls.standalone_dropdown, s, dropdown_label, ink, true);
     paint_down_chevron(p, controls.standalone_dropdown, ink, s);
     controls
 }
@@ -2407,7 +2421,8 @@ pub(crate) fn paint_choose_config_page(
                 (CARD_IDLE_BG, SpPalette::FIELD_LABEL, SpPalette::GREYNEUTRAL_12)
             };
             p.rect_filled(rect, cr, bg);
-            if card.selected && !card.focused {
+            // Selection denotes the saved mapping, independent of navigation focus.
+            if card.selected {
                 let bar = Rect::from_min_size(rect.min, vec2((3.0 * s).max(2.0), rect.height()));
                 p.rect_filled(bar, CornerRadius::ZERO, SpPalette::BLUE_8);
             }
@@ -2445,6 +2460,101 @@ pub(crate) fn paint_choose_config_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w36_long_binding_uses_bounded_two_line_control_without_changing_hit_geometry() {
+        let screen = steamos_1080p_screen();
+        let ctx = egui::Context::default();
+        for (scale, dropdown) in [(1.0, false), (1.42, true)] {
+            let card = Rect::from_min_size(pos2(20.0, 100.0), vec2(400.0 * scale, 64.0 * scale));
+            let expected = BindingRowControlLayout::compute(card, scale);
+            let label = "MMMMMMMMMMMMMMMMMMMM";
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    let result = paint_binding_row_card_icon(
+                        ui.painter(), card, scale, false, None, paint::GlyphFamily::Xbox,
+                        "Fixture", label, dropdown, ControlVisualState::Focused, ControlVisualState::Normal,
+                    );
+                    assert_eq!(result.primary_btn, expected.primary_btn);
+                    assert_eq!(result.gear_btn, expected.gear_btn);
+                },
+            );
+            out.textures_delta.clear();
+            let (clip, text) = out.shapes.iter().find_map(|shape| {
+                match &shape.shape {
+                    Shape::Text(t) if t.galley.job.text == label => Some((shape.clip_rect, t)),
+                    _ => None,
+                }
+            }).expect("binding text");
+            assert_eq!(text.galley.rows.len(), 2);
+            assert!(!text.galley.elided);
+            assert!(expected.primary_btn.contains_rect(clip));
+            assert!(clip.right() <= expected.primary_btn.right() - (if dropdown { 36.0 * scale } else { 12.0 * scale }) + 0.1);
+            assert!(text.galley.size().y <= expected.primary_btn.height());
+        }
+    }
+
+    #[test]
+    fn w36_binding_value_short_and_extreme_labels_retain_bounded_paint() {
+        let screen = steamos_1080p_screen();
+        let ctx = egui::Context::default();
+        let short = "Jump";
+        let extreme = "X".repeat(256);
+        let first = Rect::from_min_size(pos2(40.0, 100.0), vec2(200.0, 40.0));
+        let second = first.translate(vec2(0.0, 50.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                paint_binding_value(ui.painter(), first, 1.0, short, SpPalette::HIGH_EMPHASIS, false);
+                paint_binding_value(ui.painter(), second, 1.0, &extreme, SpPalette::HIGH_EMPHASIS, true);
+            },
+        );
+        out.textures_delta.clear();
+        for (label, rect, is_long) in [(short, first, false), (extreme.as_str(), second, true)] {
+            let (clip, text) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.job.text == label => Some((shape.clip_rect, t)),
+                _ => None,
+            }).expect("binding label");
+            assert!(rect.contains_rect(clip));
+            assert_eq!(text.galley.elided, is_long);
+            if is_long {
+                assert!(text.galley.rows.len() <= 2);
+                assert!(clip.right() <= rect.right() - 36.0);
+            } else {
+                assert_eq!(text.galley.rows.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn w36_choose_card_selection_marker_survives_focus_without_marking_other_card() {
+        let screen = steamos_1080p_screen();
+        let ctx = egui::Context::default();
+        let cards = [
+            ChooseConfigCard { title: "Selected and focused", subtitle: "Fixture", author: None, selected: true, focused: true },
+            ChooseConfigCard { title: "Only focused", subtitle: "Fixture", author: None, selected: false, focused: true },
+        ];
+        let mut layout = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                layout = Some(paint_choose_config_page(
+                    ui.painter(), screen, 1.0, "Choose Layout", &["Templates", "Community"],
+                    0, None, paint::GlyphFamily::Xbox, "Templates", &cards, "Empty",
+                ));
+            },
+        );
+        out.textures_delta.clear();
+        let layout = layout.unwrap();
+        let markers: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            Shape::Rect(r) if r.fill == SpPalette::BLUE_8 && (r.rect.width() - 3.0).abs() < 0.1
+                && (r.rect.height() - EDITOR_CARD_H_CSS).abs() < 0.1 => Some(r.rect),
+            _ => None,
+        }).collect();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].min, pos2(layout.content_x, layout.body_y));
+    }
 
     #[test]
     fn ui_w05_c06_rail_focus_does_not_select_a_different_pane() {
