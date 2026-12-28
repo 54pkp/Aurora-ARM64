@@ -3044,7 +3044,10 @@ mod tests {
     fn w46_compare_fixture() -> CloudReport {
         let mut report = CloudReport { app_id: 440, review: Some(Arc::new(())), ..Default::default() };
         for i in 0..12 {
-            let name = format!("fixture/{}/保存-{i:02}.sav",
+            // The repeated synthetic directory already includes its separator.
+            // A second '/' would make the fixture fail closed on an empty
+            // component before exercising report replacement.
+            let name = format!("fixture/{}保存-{i:02}.sav",
                 "这是很长的合成用户路径-SyntheticUserWithLongDirectory/".repeat(3));
             let time = 1_716_400_000 + i;
             report.files.push(CloudFile { raw: format!("%WinMyDocuments%{name}"),
@@ -3061,6 +3064,18 @@ mod tests {
         use ReviewControl::{Action, Continue};
         let old = w46_compare_fixture();
         assert!(report_ready(&old));
+        // The previously malformed synthetic path must still be rejected:
+        // a valid display path cannot authorize a malformed remote object,
+        // nor can an exact remote/display pair authorize an empty component.
+        let mut invalid_raw = old.clone();
+        invalid_raw.files[0].raw = invalid_raw.files[0].raw.replacen("fixture/", "fixture//", 1);
+        assert!(!report_ready(&invalid_raw));
+        let mut invalid_pair = invalid_raw;
+        let invalid_name = invalid_pair.conflicts[0].name.replacen("fixture/", "fixture//", 1);
+        invalid_pair.conflicts[0].name = invalid_name.clone();
+        invalid_pair.files[0].name = invalid_name;
+        assert!(!report_ready(&invalid_pair));
+
         let mut session = ReviewSession::open(7, old.app_id, PathBuf::from("fixture/install"),
             old.clone(), None, DriveLocation::Internal, 10);
         session.login_epoch = 11;
