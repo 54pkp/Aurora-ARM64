@@ -6780,3 +6780,9 @@
 "Running shortcut; frame generation not measured" = "Запущен ярлык; генерация кадров не измерена"
 "No single game confirmed" = "Не удалось однозначно определить игру"
 "Text symbols" = "Текстовые символы"
+
+# --- W36 frame limit and discussion readback ---
+"Frame limit requested at launch: {fps} FPS" = "При запуске запрошено ограничение: {fps} FPS"
+"Restart the game to change the launch frame limit" = "Перезапустите игру, чтобы изменить лимит FPS при запуске"
+"In-game frame pacing released" = "Управление темпом кадров в игре прекращено"
+"Reply" = "Ответ"
