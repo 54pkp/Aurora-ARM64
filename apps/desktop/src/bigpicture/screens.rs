@@ -11509,7 +11509,7 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     bp.bg_want = Some(id);
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let (can_edit, can_view, target, quick) = {
+    let (can_edit, can_view, target) = {
         let can_view = controller_view::live_origin(bp, ui, f, id).is_some();
         let can_edit = controller_layout::overview_available(bp, ui, f, id);
         if can_edit {
@@ -11527,11 +11527,10 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 let face = game_input::effective_game_face_label(id);
                 (game_input::virtual_target_row_value(id), face, game_input::target_capability_hint(target))
             }),
-            can_edit.then(|| controller_layout::overview_summary_scoped(bp, ui, f, id)),
         )
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let (can_edit, can_view, target, quick) = (false, false, None::<(String, &str, &str)>, None);
+    let (can_edit, can_view, target) = (false, false, None::<(String, &str, &str)>);
     bp.preferred = bp.preferred.or(Some(controller::overview_entry_focus(id, can_edit, can_view)));
     let can_open_input = !f.app.demo && id != 0 && owner != 0;
     let calibration_owner = controller_calibration_owner(bp, f.app, id).or_else(|| {
@@ -11558,23 +11557,26 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         t!("Unavailable")
     };
 
-    // Copy the same-frame cached preference before the controller observer
-    // lends its snapshot from SettingsState. Keep the actual inventory
-    // borrowed through the renderer, without cloning or repolling it.
+    // One stable observer snapshot owns both the inventory and current gyro
+    // paint/activation projection. Copy the actual observation once so the
+    // scoped controller layout can borrow the page/account state too.
     let overview_mode = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
-    let observed = if f.app.demo {
+    let observed_snapshot = if f.app.demo {
         None
     } else {
         let (seen, stable) = bp.settings.observe_controllers(bp.pads, ui.ctx());
-        stable.then_some(seen)
+        stable.then(||(*seen).clone())
     };
+    let observed=observed_snapshot.as_ref();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let quick=can_edit.then(||controller_layout::overview_summary_scoped(bp,ui,f,id,observed));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let quick=None;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let device_preset_label = can_edit.then(|| runtime_choice::device_preset_label(
         client::device_emulation::effective_policy(id).preset));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let device_preset_label = None;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let gyro_available = controller::overview_has_gyro(observed);
     let model = ControllerOverviewModel {
         app_id: id,
         game_title: f.app.state.app_name(id).unwrap_or(t!("Controller")),
@@ -11644,8 +11646,8 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 Some(ControllerBindingSection::Buttons), false);
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        Some(Intent::OpenOverviewGyro) if can_edit && gyro_available => {
-            controller_layout::overview_control(bp, ui, f, id, Intent::OpenOverviewGyro);
+        Some(intent @ Intent::OpenOverviewGyro(_)) if can_edit => {
+            controller_layout::overview_control(bp, ui, f, id, intent);
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Some(intent @ (Intent::OpenOverviewHelp | Intent::SelectActionSet(_) | Intent::ToggleExtendedButtons(_) | Intent::OpenPaddle(..) | Intent::ReviewAxis { .. })) if can_edit => {
