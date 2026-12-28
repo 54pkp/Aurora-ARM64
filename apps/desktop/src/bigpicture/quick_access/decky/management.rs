@@ -6137,7 +6137,7 @@ mod health_and_rollback_tests {
                 let theme = ui::Theme::default();
                 let s = 1.42_f32;
                 let mut section = SectionState::default();
-                section.focus.current = Some(qa_id(BACK));
+                let mut plugin_search = controls::PluginSearch::default();
                 let mut time = 1.0_f64;
 
                 let expected_back = if lang == i18n::Lang::SimplifiedChinese { "返回" } else { t!("Back") };
@@ -6149,12 +6149,15 @@ mod health_and_rollback_tests {
                     (qa_id("decky-manage-install-store"), t!("Install plugin (Store)").to_owned()),
                     (qa_id("decky-manage-check-updates"), t!("Check updates").to_owned()),
                     (qa_id("decky-manage-sort"), t!("Plugin order").to_owned()),
+                    // The installed list now includes a real focusable search
+                    // editor. The empty persistent draft exposes every plugin.
+                    (qa_id("decky-manage-search"), t!("Search").to_owned()),
                 ];
                 for entry in catalog.entries() {
                     expected_stops.push((controls::selected_id(entry), entry.name.clone()));
                 }
 
-                let run_catalog_frame = |section: &mut SectionState, time: &mut f64, dir: Option<Dir>| -> Option<String> {
+                let mut run_catalog_frame = |section: &mut SectionState, time: &mut f64, dir: Option<Dir>| -> Option<String> {
                     *time += 0.05;
                     crate::bigpicture::qa_state::begin_explicit_labels(true);
                     bp_paint::qa_begin_frame(true);
@@ -6216,7 +6219,7 @@ mod health_and_rollback_tests {
                                             candidates: None,
                                         },
                                         controls::OverlapContext::default(),
-                                        &mut controls::PluginSearch::default(),
+                                        &mut plugin_search,
                                     )
                                 },
                             );
@@ -6256,7 +6259,10 @@ mod health_and_rollback_tests {
                     observed_label
                 };
 
-                // Frame 0: initial sticky header focus on BACK.
+                // First paint chooses the default through Focus::end. A
+                // subsequent neutral paint actually registers the BACK label.
+                run_catalog_frame(&mut section, &mut time, None);
+                assert_eq!(section.focus.current, Some(expected_stops[0].0));
                 let label0 = run_catalog_frame(&mut section, &mut time, None);
                 assert_eq!(section.focus.current, Some(expected_stops[0].0));
                 assert_eq!(label0.as_deref(), Some(expected_stops[0].1.as_str()));

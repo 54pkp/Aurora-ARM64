@@ -13114,7 +13114,10 @@ mod tests {
         model.loading_library = false;
         let scope = model.filter_scope.unwrap();
         let mut drawer = LibraryFilterDrawerState::new(0.0);
-        let frame = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel, time| {
+        let clock = std::cell::Cell::new(1.0_f64);
+        let frame = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel, advance: f64| {
+            let time = clock.get() + advance;
+            clock.set(time);
             let mut out = (None, false, vec![]);
             ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(time), ..Default::default()
@@ -13125,35 +13128,68 @@ mod tests {
             }).textures_delta.clear();
             out
         };
-        assert_eq!(frame(&mut drawer, &model, 1.0), (None, false, vec![]));
+        // Follow the actual controller row ordering. Repeated directions in
+        // an active, unchanged drawer are normal D-pad navigation; do not
+        // jump directly to an ID or force the scroll position.
+        let seek = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel, target, dir| {
+            for _ in 0..96 {
+                if drawer.focus.current == Some(target) { break; }
+                let previous = drawer.focus.current;
+                assert!(!drawer.handle_press(Press::Move(dir), clock.get()));
+                assert_eq!(frame(drawer, model, 0.005), (None, false, vec![]));
+                assert_ne!(drawer.focus.current, previous, "controller must walk to the next live row");
+            }
+            assert_eq!(drawer.focus.current, Some(target), "target must be reachable by controller");
+        };
+        // The first paint after scrolling settles still describes the prior
+        // geometry. Two subsequent stationary paints witness the current
+        // complete control and its current draft before a fresh A.
+        let settle = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel| {
+            let mut stable_paints = 0;
+            for _ in 0..96 {
+                let was_stable = (drawer.scroll.target - drawer.scroll.pos).abs() <= 0.5;
+                assert_eq!(frame(drawer, model, 0.05), (None, false, vec![]));
+                let stable = (drawer.scroll.target - drawer.scroll.pos).abs() <= 0.5;
+                stable_paints = if was_stable && stable { stable_paints + 1 } else { 0 };
+                if stable_paints >= 2 { break; }
+            }
+            assert!(stable_paints >= 2, "real scroll animation must settle");
+            let (rect, _) = drawer.focus.focused().expect("visible controller row");
+            let id = drawer.focus.current.unwrap();
+            assert!(ctx.read_response(id).is_some_and(|r| r.interact_rect.contains_rect(rect)),
+                "fresh confirmation requires the complete current control");
+        };
+        assert_eq!(frame(&mut drawer, &model, 0.05), (None, false, vec![]));
+        assert_eq!(drawer.focus.current, Some(steamos_filter_id(SteamOsFilter::All)));
+        settle(&mut drawer, &model);
         // Empty grids must still expose and activate both real centered rows;
         // W15b replaces each immediate intent with one explicit scoped Apply.
-        drawer.focus.current = Some(steamos_filter_id(SteamOsFilter::Compatible));
-        assert_eq!(frame(&mut drawer, &model, 1.1), (None, false, vec![]));
-        assert!(!drawer.handle_press(Press::A, 1.2));
-        assert_eq!(frame(&mut drawer, &model, 1.2), (None, false, vec![]));
+        seek(&mut drawer, &model, steamos_filter_id(SteamOsFilter::Compatible), Dir::Up);
+        settle(&mut drawer, &model);
+        assert!(!drawer.handle_press(Press::A, clock.get()));
+        assert_eq!(frame(&mut drawer, &model, 0.05), (None, false, vec![]));
         assert_eq!(model.steamos_filter, SteamOsFilter::All);
         assert_eq!(drawer.draft_for(&model).unwrap().steamos_filter, SteamOsFilter::Compatible);
-        assert_eq!(frame(&mut drawer, &model, 1.3), (None, false, vec![]));
-        drawer.focus.current = Some(drawer_scope_id(InstallScope::InstalledLocal));
-        assert_eq!(frame(&mut drawer, &model, 1.4), (None, false, vec![]));
-        drawer.scroll.pos = drawer.scroll.target;
-        assert_eq!(frame(&mut drawer, &model, 1.41), (None, false, vec![]));
-        assert_eq!(frame(&mut drawer, &model, 1.42), (None, false, vec![]));
-        assert!(!drawer.handle_press(Press::A, 1.5));
-        assert_eq!(frame(&mut drawer, &model, 1.5), (None, false, vec![]));
+        settle(&mut drawer, &model);
+        seek(&mut drawer, &model, drawer_scope_id(InstallScope::InstalledLocal), Dir::Down);
+        settle(&mut drawer, &model);
+        assert!(!drawer.handle_press(Press::A, clock.get()));
+        assert_eq!(frame(&mut drawer, &model, 0.05), (None, false, vec![]));
         assert_eq!(model.install_scope, InstallScope::All);
         assert_eq!(drawer.draft_for(&model).unwrap().install_scope, InstallScope::InstalledLocal);
-        drawer.focus.current = Some(Id::unique("bp-filter-apply"));
-        assert_eq!(frame(&mut drawer, &model, 1.6), (None, false, vec![]));
-        assert!(!drawer.handle_press(Press::A, 1.7));
-        assert_eq!(frame(&mut drawer, &model, 1.7), (None, false, vec![]));
+        settle(&mut drawer, &model);
+        seek(&mut drawer, &model, Id::unique("bp-filter-cancel"), Dir::Down);
+        assert!(!drawer.handle_press(Press::Move(Dir::Right), clock.get()));
+        assert_eq!(frame(&mut drawer, &model, 0.005), (None, false, vec![]));
+        assert_eq!(drawer.focus.current, Some(Id::unique("bp-filter-apply")));
+        assert!((drawer.scroll.pos - drawer.scroll.target).abs() > 0.5,
+            "rapid controller path reaches an Apply which is still being revealed");
+        assert!(!drawer.handle_press(Press::A, clock.get()));
+        assert_eq!(frame(&mut drawer, &model, 0.005), (None, false, vec![]));
         assert!(drawer.draft_dirty());
-        drawer.scroll.pos = drawer.scroll.target;
-        assert_eq!(frame(&mut drawer, &model, 1.71), (None, false, vec![]));
-        assert_eq!(frame(&mut drawer, &model, 1.72), (None, false, vec![]));
-        assert!(!drawer.handle_press(Press::A, 1.73));
-        let (action, close, batch) = frame(&mut drawer, &model, 1.73);
+        settle(&mut drawer, &model);
+        assert!(!drawer.handle_press(Press::A, clock.get()));
+        let (action, close, batch) = frame(&mut drawer, &model, 0.05);
         assert!(close && batch.is_empty());
         let Some(LibraryAction::ScopedFilter { scope: accepted_scope, change }) = action else {
             panic!("one scoped Apply expected even on an empty grid");
@@ -13167,13 +13203,13 @@ mod tests {
         assert!(drawer.filter_draft.as_ref().is_some_and(|session| session.consumed));
         model.steamos_filter = draft.steamos_filter;
         model.install_scope = draft.install_scope;
-        assert_eq!(frame(&mut drawer, &model, 1.8), (None, true, vec![]));
+        assert_eq!(frame(&mut drawer, &model, 0.05), (None, true, vec![]));
 
         let mut drawer = LibraryFilterDrawerState::new(0.0);
-        assert_eq!(frame(&mut drawer, &model, 1.9), (None, false, vec![]));
-        assert!(!drawer.handle_press(Press::A, 2.0));
+        assert_eq!(frame(&mut drawer, &model, 0.05), (None, false, vec![]));
+        assert!(!drawer.handle_press(Press::A, clock.get()));
         model.filter_scope = Some(FilterScope{owner:8,visit:1,epoch:1});
-        assert_eq!(frame(&mut drawer, &model, 2.0), (None, true, vec![]));
+        assert_eq!(frame(&mut drawer, &model, 0.05), (None, true, vec![]));
     }
 
     #[test]

@@ -9445,9 +9445,19 @@ mod tests {
         let mut local = rows[..2].to_vec();
         local[0].modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
         local[1].modified = SystemTime::UNIX_EPOCH + Duration::from_secs(3);
-        for (sort, ids) in [(SortOrder::Newest, [steam_tile_id(1), cloud_id, steam_tile_id(0)]),
-            (SortOrder::Oldest, [steam_tile_id(0), cloud_id, steam_tile_id(1)]),
-            (SortOrder::Name, [steam_tile_id(0), cloud_id, steam_tile_id(1)])] {
+        let local_first = album.tile_focus_id(0);
+        let local_second = album.tile_focus_id(1);
+        // The real scanned sources carry path + stamp identity, not their
+        // mutable display ordinal. Sorting must preserve those identities.
+        assert_ne!(local_first, steam_tile_id(0));
+        assert_ne!(local_second, steam_tile_id(1));
+        assert_ne!(local_first, local_second);
+        assert_ne!(local_first, cloud_id);
+        assert_ne!(local_second, cloud_id);
+        assert_eq!((local[0].focus_id(), local[1].focus_id()), (local_first, local_second));
+        for (sort, ids) in [(SortOrder::Newest, [local_second, cloud_id, local_first]),
+            (SortOrder::Oldest, [local_first, cloud_id, local_second]),
+            (SortOrder::Name, [local_first, cloud_id, local_second])] {
             let remote_only = std::slice::from_ref(&remote);
             let merged = ordered_steam_rows(&local, remote_only, Some(&album), sort);
             assert_eq!(merged.iter().map(|r| r.focus_id()).collect::<Vec<_>>(), ids);
@@ -9476,23 +9486,29 @@ mod tests {
         let height = official.last().unwrap().rect.bottom() - top;
         let ctx = egui::Context::default();
         let mut focus = Focus::default();
-        focus.current = Some(rows[0].focus_id());
         let mut offset = 0.0;
         // Drive the same focus graph and clipped rectangle window used by page_steam,
         // not a page counter. The second Down reaches index 8 beyond the old cut.
         for (dir, expected) in [(None, 0), (Some(Dir::Down), 4), (Some(Dir::Down), 8),
             (Some(Dir::Down), 12), (Some(Dir::Down), 16), (Some(Dir::Down), 20), (Some(Dir::Up), 16)] {
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, dir, false);
-                assert_eq!(focus.current, Some(rows[expected].focus_id()));
-                let rect = grid.tile(expected, 0.0).unwrap().rect;
+                // Let the initial registration choose the first row; each
+                // subsequent move must select its actual source identity.
+                let actual = if dir.is_some() {
+                    assert_eq!(focus.current, Some(rows[expected].focus_id()));
+                    rows.iter().position(|row| Some(row.focus_id()) == focus.current).unwrap()
+                } else { 0 };
+                let rect = grid.tile(actual, 0.0).unwrap().rect;
                 offset = steam_grid_scroll(offset, small.height(), height, 0.0, Some((rect.top() - top, rect.bottom() - top)));
-                assert!(grid.tile(expected, offset).unwrap().rect.intersect(small).is_positive());
-                for index in grid.indices(small, offset, Some(expected)) {
+                assert!(grid.tile(actual, offset).unwrap().rect.intersect(small).is_positive());
+                for index in grid.indices(small, offset, Some(actual)) {
                     focus.item(ui, rows[index].focus_id(), grid.tile(index, offset).unwrap().rect, small, Place::Page);
                 }
                 focus.end(&[rows[0].focus_id()], rows[0].focus_id());
+                assert_eq!(focus.current, Some(rows[expected].focus_id()));
             });
+            rendered.textures_delta.clear();
         }
         assert!(offset > grid.stride * 2.0);
         let big = SteamGridWindow::new(screen, 10_000, 1.0);
