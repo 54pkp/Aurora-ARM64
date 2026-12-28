@@ -1,0 +1,404 @@
+//! Owner-scoped private file format and atomic read/compare/replace.
+//! The native Linux backend pins the app-owned directory and file handles.
+//! No raw phrase, file path, account ID or parser error is emitted.
+use super::*;
+use serde_json::{Map, Value};
+
+const VERSION: u64 = 1;
+const MAX_FILE_BYTES: u64 = 64 * 1024;
+const OLD_KEYS: [&str; SLOT_COUNT] = [
+    "controller_chat_radial_menu_option_0",
+    "controller_chat_radial_menu_option_1",
+    "controller_chat_radial_menu_option_2",
+    "controller_chat_radial_menu_option_3",
+    "controller_chat_radial_menu_option_4",
+    "controller_chat_radial_menu_option_5",
+    "controller_chat_radial_menu_option_6",
+    "controller_chat_radial_menu_option_7",
+];
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Record {
+    pub(super) owner: u64,
+    revision: u64,
+    raw: [String; SLOT_COUNT],
+    wire: Map<String, Value>,
+}
+
+impl Record {
+    pub(super) fn blank(owner: u64) -> Self {
+        Self { owner, revision: 0, raw: std::array::from_fn(|_| String::new()), wire: Map::new() }
+    }
+
+    fn decode(owner: u64, bytes: &[u8]) -> io::Result<Self> {
+        let invalid = || denied(io::ErrorKind::InvalidData);
+        if owner == 0 || bytes.len() as u64 > MAX_FILE_BYTES { return Err(invalid()) }
+        let wire: Map<String, Value> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        // A record without an explicit matching owner is not migratable.
+        // Never read a shared unowned OSK or Steam config for this purpose.
+        if wire.get("owner").and_then(Value::as_u64) != Some(owner) { return Err(invalid()) }
+        let version = match wire.get("version") {
+            None => 0,
+            Some(v) => v.as_u64().ok_or_else(invalid)?,
+        };
+        if version > VERSION { return Err(invalid()) }
+        let revision = match wire.get("revision") {
+            None if version == 0 => 0,
+            Some(v) => v.as_u64().ok_or_else(invalid)?,
+            _ => return Err(invalid()),
+        };
+        if version == VERSION && revision == 0 { return Err(invalid()) }
+        let mut raw = std::array::from_fn(|_| String::new());
+        if let Some(values) = wire.get("slots") {
+            let values = values.as_array().filter(|v| v.len() == SLOT_COUNT).ok_or_else(invalid)?;
+            for (i, value) in values.iter().enumerate() {
+                let text = value.as_str().ok_or_else(invalid)?;
+                if !valid(text) { return Err(invalid()) }
+                raw[i] = if version == 0 && text == format!("#ChatRadialMenu_Option{i}") {
+                    String::new()
+                } else { text.to_owned() };
+            }
+        } else if version == 0 && OLD_KEYS.iter().any(|key| wire.contains_key(*key)) {
+            // Recognized old owner-bound per-index preferences; missing or
+            // explicit default sentinel becomes an empty localizable slot.
+            for (i, key) in OLD_KEYS.iter().enumerate() {
+                if let Some(value) = wire.get(*key) {
+                    let text = value.as_str().ok_or_else(invalid)?;
+                    if !valid(text) { return Err(invalid()) }
+                    if text != format!("#ChatRadialMenu_Option{i}") { raw[i] = text.to_owned(); }
+                }
+            }
+        } else {
+            return Err(invalid());
+        }
+        Ok(Self { owner, revision, raw, wire })
+    }
+
+    pub(super) fn snapshot(&self, epoch: u64, language: i18n::Lang) -> QuickSet {
+        let default = defaults(language);
+        QuickSet {
+            slots: std::array::from_fn(|i| {
+                if self.raw[i].trim().is_empty() { default[i].clone() } else { self.raw[i].clone() }
+            }),
+            stamp: Stamp { owner: self.owner, epoch, revision: self.revision, language },
+        }
+    }
+
+    pub(super) fn edited(&self, before: &QuickSet, after: &QuickSet) -> io::Result<Option<Self>> {
+        if self.owner == 0 || self.owner != before.stamp.owner || before.stamp != after.stamp
+            || self.snapshot(before.stamp.epoch, before.stamp.language) != *before
+        {
+            return Err(denied(io::ErrorKind::WouldBlock));
+        }
+        if !after.slots.iter().all(|text| valid(text)) {
+            return Err(denied(io::ErrorKind::InvalidInput));
+        }
+        let default = defaults(before.stamp.language);
+        let mut next = self.clone();
+        for i in 0..SLOT_COUNT {
+            if after.slots[i] != before.slots[i] {
+                next.raw[i] = if after.slots[i].trim().is_empty() || after.slots[i] == default[i] {
+                    String::new()
+                } else { after.slots[i].clone() };
+            }
+        }
+        if next.raw == self.raw { return Ok(None) }
+        next.revision = self.revision.checked_add(1).ok_or_else(|| denied(io::ErrorKind::InvalidData))?;
+        // Preserve unknown top-level keys. Remove only the recognized,
+        // migrated old per-slot keys so private phrases aren't duplicated.
+        for key in OLD_KEYS { next.wire.remove(key); }
+        next.wire.insert("version".into(), VERSION.into());
+        next.wire.insert("owner".into(), self.owner.into());
+        next.wire.insert("revision".into(), next.revision.into());
+        next.wire.insert("slots".into(), Value::Array(next.raw.iter().cloned().map(Value::String).collect()));
+        Ok(Some(next))
+    }
+
+    fn bytes(&self) -> io::Result<Vec<u8>> {
+        let data = serde_json::to_vec(&self.wire).map_err(|_| denied(io::ErrorKind::InvalidData))?;
+        if data.len() as u64 > MAX_FILE_BYTES || self.owner == 0 || self.revision == 0 {
+            return Err(denied(io::ErrorKind::InvalidData))
+        }
+        Ok(data)
+    }
+}
+
+pub(super) fn load(owner: u64) -> io::Result<Record> {
+    if owner == 0 { return Err(denied(io::ErrorKind::PermissionDenied)) }
+    #[cfg(target_os = "linux")]
+    { native::load(owner) }
+    #[cfg(not(target_os = "linux"))]
+    { Err(denied(io::ErrorKind::Unsupported)) }
+}
+
+pub(super) fn commit(owner: u64, before: &Record, after: &Record, engine: &Engine, epoch: u64) -> io::Result<Record> {
+    if owner == 0 || before.owner != owner || after.owner != owner {
+        return Err(denied(io::ErrorKind::PermissionDenied))
+    }
+    #[cfg(target_os = "linux")]
+    { native::commit(owner, before, after, engine, epoch) }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (engine, epoch);
+        Err(denied(io::ErrorKind::Unsupported))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod native {
+    use super::*;
+    use std::ffi::{CStr, CString};
+    use std::fs::{self, File};
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    use std::path::{Component, Path};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const DIR_FLAGS: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+    fn uid() -> u32 { unsafe { libc::geteuid() } }
+    fn invalid() -> io::Error { denied(io::ErrorKind::InvalidData) }
+    fn io_failed(error: io::Error) -> io::Error { denied(error.kind()) }
+
+    fn open_dir_at(parent: &File, name: &CStr) -> io::Result<Option<File>> {
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), DIR_FLAGS) };
+        if fd < 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::NotFound { Ok(None) } else { Err(io_failed(e)) };
+        }
+        Ok(Some(unsafe { File::from_raw_fd(fd) }))
+    }
+
+    fn owned_directory(dir: &File, private: bool) -> io::Result<()> {
+        let meta = dir.metadata().map_err(io_failed)?;
+        let mask = if private { 0o077 } else { 0o022 };
+        if !meta.is_dir() || meta.uid() != uid() || meta.mode() & mask != 0 {
+            return Err(invalid())
+        }
+        Ok(())
+    }
+
+    fn child_dir(parent: &File, name: &CStr, private: bool, create: bool) -> io::Result<Option<File>> {
+        if let Some(dir) = open_dir_at(parent, name)? {
+            owned_directory(&dir, private)?;
+            return Ok(Some(dir))
+        }
+        if !create { return Ok(None) }
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700 as libc::mode_t) } != 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::AlreadyExists { return Err(io_failed(e)) }
+        }
+        let dir = open_dir_at(parent, name)?.ok_or_else(invalid)?;
+        owned_directory(&dir, private)?;
+        Ok(Some(dir))
+    }
+
+    fn pinned_base(path: &Path, create: bool) -> io::Result<Option<File>> {
+        if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(invalid())
+        }
+        // The configured OS directory can legitimately be a distro symlink
+        // (e.g. /home). Resolve this configured root once, then walk the
+        // canonical absolute components without following links.
+        let canonical = match path.canonicalize() {
+            Ok(path) => path,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && create => {
+                fs::create_dir_all(path).map_err(io_failed)?;
+                path.canonicalize().map_err(io_failed)?
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_failed(e)),
+        };
+        let mut dir = File::open("/").map_err(io_failed)?;
+        for component in canonical.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(name) => {
+                    let name = CString::new(name.as_bytes()).map_err(|_| invalid())?;
+                    dir = open_dir_at(&dir, &name)?.ok_or_else(invalid)?;
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        owned_directory(&dir, false)?;
+        Ok(Some(dir))
+    }
+
+    fn locked(create: bool, exclusive: bool) -> io::Result<Option<File>> {
+        // Derive only the Aurora config directory, not the global OSK file;
+        // no Steam account data, per-owner paths from untrusted input, or
+        // migration of a shared root's quick-chat phrases.
+        let path = crate::bigpicture::osk_prefs::OskPreferences::default_store_path()
+            .ok_or_else(|| denied(io::ErrorKind::NotFound))?;
+        let base = path.parent().and_then(Path::parent).ok_or_else(invalid)?;
+        let Some(base) = pinned_base(base, create)? else { return Ok(None) };
+        let Some(app) = child_dir(&base, c"aurora", false, create)? else { return Ok(None) };
+        let Some(dir) = child_dir(&app, c"quick-chat", true, create)? else { return Ok(None) };
+        // A busy independent writer yields a bounded retry instead of
+        // blocking the renderer/save on an external lock.
+        let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+        if unsafe { libc::flock(dir.as_raw_fd(), op | libc::LOCK_NB) } != 0 {
+            return Err(io_failed(io::Error::last_os_error()))
+        }
+        Ok(Some(dir))
+    }
+
+    fn owner_name(owner: u64) -> CString {
+        // Formatting a nonzero u64 yields only ASCII digits and fixed suffix.
+        CString::new(format!("{owner}.json")).expect("numeric filename")
+    }
+
+    fn file_meta(meta: &fs::Metadata) -> bool {
+        meta.is_file() && meta.uid() == uid() && meta.mode() & 0o077 == 0
+            && meta.nlink() == 1 && meta.len() <= MAX_FILE_BYTES
+    }
+
+    fn read_at(dir: &File, owner: u64) -> io::Result<Record> {
+        let name = owner_name(owner);
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if fd < 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::NotFound { Ok(Record::blank(owner)) } else { Err(io_failed(e)) }
+        }
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        let before = file.metadata().map_err(io_failed)?;
+        if !file_meta(&before) { return Err(invalid()) }
+        let mut bytes = Vec::new();
+        (&mut file).take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(io_failed)?;
+        let after = file.metadata().map_err(io_failed)?;
+        if !file_meta(&after) || bytes.len() as u64 != before.len()
+            || (before.dev(), before.ino(), before.len(), before.mtime(), before.mtime_nsec())
+                != (after.dev(), after.ino(), after.len(), after.mtime(), after.mtime_nsec())
+        { return Err(invalid()) }
+        Record::decode(owner, &bytes)
+    }
+
+    pub(super) fn load(owner: u64) -> io::Result<Record> {
+        let Some(dir) = locked(false, false)? else { return Ok(Record::blank(owner)) };
+        read_at(&dir, owner)
+    }
+
+    // The exclusively created temporary belongs only to this operation.
+    // It is never a predictable overwrite target, never a user file.
+    struct Pending<'a> {
+        dir: &'a File,
+        name: CString,
+        kept: bool,
+    }
+
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            if !self.kept {
+                unsafe { libc::unlinkat(self.dir.as_raw_fd(), self.name.as_ptr(), 0); }
+            }
+        }
+    }
+
+    pub(super) fn commit(owner: u64, before: &Record, after: &Record, engine: &Engine, epoch: u64) -> io::Result<Record> {
+        let dir = locked(true, true)?.ok_or_else(invalid)?;
+        if read_at(&dir, owner)? != *before { return Err(denied(io::ErrorKind::WouldBlock)) }
+        let bytes = after.bytes()?;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let tmp = CString::new(format!(".owned-{}-{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)))
+            .expect("numeric filename");
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::mode_t) };
+        if fd < 0 { return Err(io_failed(io::Error::last_os_error())) }
+        let mut pending = Pending { dir: &dir, name: tmp, kept: false };
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.write_all(&bytes).map_err(io_failed)?;
+        file.sync_all().map_err(io_failed)?;
+        if !file_meta(&file.metadata().map_err(io_failed)?) { return Err(invalid()) }
+        drop(file);
+        // Re-read even under the cooperative directory lock before publishing.
+        // The cache lock is held only over the actual atomic rename, not IO
+        // preparation/readback; hot snapshot uses try_lock, never waits.
+        if read_at(&dir, owner)? != *before { return Err(denied(io::ErrorKind::WouldBlock)) }
+        let target = owner_name(owner);
+        {
+            let cache = engine.cache.lock().map_err(|_| denied(io::ErrorKind::Other))?;
+            if !cache.matches(owner, epoch) || !matches!(&cache.phase, Phase::Saving) {
+                return Err(denied(io::ErrorKind::WouldBlock))
+            }
+            if unsafe { libc::renameat(dir.as_raw_fd(), pending.name.as_ptr(), dir.as_raw_fd(), target.as_ptr()) } != 0 {
+                return Err(io_failed(io::Error::last_os_error()))
+            }
+            pending.kept = true;
+        }
+        dir.sync_all().map_err(io_failed)?;
+        let verified = read_at(&dir, owner)?;
+        if verified != *after { return Err(invalid()) }
+        Ok(verified)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn w50_quick_chat_private_schema_revision_owner_and_unknown_retention() {
+        let raw = json!({"owner":17,"controller_chat_radial_menu_option_0":"synthetic你好 👋",
+            "controller_chat_radial_menu_option_1":"#ChatRadialMenu_Option1","future":{"keep":7}});
+        let old = Record::decode(17, &serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(Record::decode(29, &serde_json::to_vec(&raw).unwrap()).is_err());
+        let unowned = json!({"controller_chat_radial_menu_option_0":"synthetic"});
+        assert!(Record::decode(17, &serde_json::to_vec(&unowned).unwrap()).is_err());
+        let before = old.snapshot(4, i18n::Lang::English);
+        assert_eq!(before.slots[0], "synthetic你好 👋");
+        assert_eq!(before.slots[1], default_for(1, i18n::Lang::English));
+        let mut edit = before.clone();
+        edit.slots[0].clear();
+        edit.slots[2] = "synthetic #literal".into();
+        let next = old.edited(&before, &edit).unwrap().unwrap();
+        let bytes = next.bytes().unwrap();
+        let wire: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(wire["future"]["keep"], 7);
+        assert_eq!(wire["slots"][0], "");
+        assert!(wire.get(OLD_KEYS[0]).is_none());
+        let again = Record::decode(17, &bytes).unwrap();
+        assert!(again == next);
+        let english = again.snapshot(4, i18n::Lang::English);
+        let chinese = again.snapshot(4, i18n::Lang::SimplifiedChinese);
+        assert_eq!(english.slots[0], default_for(0, i18n::Lang::English));
+        assert_eq!(chinese.slots[0], default_for(0, i18n::Lang::SimplifiedChinese));
+        assert_eq!(english.slots[2], "synthetic #literal");
+        assert_eq!(chinese.slots[2], english.slots[2]);
+        assert!(again.edited(&before, &edit).is_err());
+        let foreign = Record::blank(29).snapshot(4, i18n::Lang::English);
+        assert!(again.edited(&english, &foreign).is_err());
+        let mut third = english.clone();
+        third.slots[2] = "\ninvalid".into();
+        assert!(again.edited(&english, &third).is_err());
+        assert!(again.edited(&english, &english).unwrap().is_none());
+    }
+
+    #[test]
+    fn w50_quick_chat_invalid_record_never_becomes_a_default_write() {
+        for raw in [
+            json!({"owner":17,"version":2,"revision":1,"slots":["","","","","","","",""]}),
+            json!({"owner":17,"version":1,"revision":0,"slots":["","","","","","","",""]}),
+            json!({"owner":17,"version":1,"revision":1,"slots":["only one"]}),
+            json!({"owner":17,"version":1,"revision":1,"slots":["bad\nline","","","","","","",""]}),
+        ] {
+            assert!(Record::decode(17, &serde_json::to_vec(&raw).unwrap()).is_err());
+        }
+        let old = Record::blank(17);
+        let before = old.snapshot(1, i18n::Lang::English);
+        let mut modified = before.clone();
+        modified.slots[3] = "synthetic edit".into();
+        let next = old.edited(&before, &modified).unwrap().unwrap();
+        let changed = next.snapshot(1, i18n::Lang::English);
+        let mut reset = changed.clone();
+        reset.slots[3].clear();
+        let reset = next.edited(&changed, &reset).unwrap().unwrap();
+        let after = reset.snapshot(1, i18n::Lang::English);
+        assert_eq!(before.slots, after.slots);
+        assert_ne!(before, after); // value A→B→A is still a new revision
+        assert!(reset.edited(&before, &modified).is_err());
+    }
+}
