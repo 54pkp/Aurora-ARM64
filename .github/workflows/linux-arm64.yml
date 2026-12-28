@@ -608,7 +608,7 @@ jobs:
             cmake ninja-build lld pkg-config libssl-dev libgtk-3-dev libxdo-dev \
             libayatana-appindicator3-dev libxkbcommon-dev libwayland-dev libdrm-dev \
             libudev-dev libdbus-1-dev libx11-dev libgl1-mesa-dri libgl1 libegl1 \
-            dbus dbus-daemon libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1
+            dbus dbus-daemon libxkbcommon-x11-0 libxrandr2 libxi6 libxcursor1 ffmpeg
           rustup toolchain install stable --profile minimal
           rustc -vV | grep -Fx 'host: aarch64-unknown-linux-gnu'
       - uses: Swatinem/rust-cache@v2
@@ -677,6 +677,23 @@ jobs:
             test -f "$sdk/$header"
           done
           printf 'AURORA_FFMPEG_SDK=%s\n' "$sdk" >> "$GITHUB_ENV"
+      - name: Verify real FFmpeg tools for the recording publication fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The pinned 8.1.4 SDK above provides headers, not PATH executables.
+          # Exercise the same silent synthetic FFV1/Matroska source as the test.
+          command -v ffmpeg
+          command -v ffprobe
+          fixture_dir=$(mktemp -d "$RUNNER_TEMP/w15-ffmpeg-fixture.XXXXXX")
+          fixture="$fixture_dir/red.mkv"
+          ffmpeg -nostdin -v error -f lavfi -i 'color=c=red:s=16x16:r=10:d=1' \
+            -an -c:v ffv1 "$fixture"
+          codec=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name \
+            -of default=noprint_wrappers=1:nokey=1 "$fixture")
+          test "$codec" = ffv1
+          ffmpeg -nostdin -v error -xerror -i "$fixture" -map 0:v:0 -an -f null -
+          printf 'Verified real FFmpeg/ffprobe FFV1 fixture: %s\n' "$codec"
       - name: Check shortcut launch, controller UI and local metadata on ARM64
         env:
           ODIN3_TEST_PROFILE: debug

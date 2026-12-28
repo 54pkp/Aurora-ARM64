@@ -1343,10 +1343,14 @@ fn draw_inner_observed(
         Some(FamilyRemedy::NoAction) => 3,
         None => 0,
     })));
-    // A visually disabled CTA is not a focus candidate; use the actual
-    // available Manage square and do not consume A in the custom registry.
+    // A visually disabled CTA is not a focus candidate. Recover to Manage,
+    // but consume A belonging to the retired Play target before changing
+    // focus; otherwise the same edge becomes an unintended Gear invocation.
     bp.preferred = Some(if enabled { play_id } else { detail_gear_id(model.app_id) });
-    if !enabled && bp.focus.current == Some(play_id) { bp.focus.current = bp.preferred; }
+    if !enabled && bp.focus.current == Some(play_id) {
+        bp.focus.take_press();
+        bp.focus.current = bp.preferred;
+    }
     let mut inert_focus = super::super::focus::Focus::default();
     let focus = if enabled { &mut bp.focus } else { &mut inert_focus };
     let hit = ui.add_enabled_ui(enabled, |ui| {
@@ -6605,13 +6609,18 @@ mod tests {
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let mut bp = BigPicture::default();
         let model = sample_game_model(DetailTab::Activity);
+        use super::super::super::focus::Dir;
         let play = detail_play_id(model.app_id);
+        let gear = detail_gear_id(model.app_id);
+        let controller = detail_controller_id(model.app_id);
         bp.focus.current = Some(play);
-        let mut frame = |remedy, available, press, events| {
+        let mut frame = |remedy, available, press, events, selected: Option<Id>, dir: Option<Dir>| {
             let mut result = (None, None);
             let mut center = Pos2::ZERO;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
-                bp.focus.begin(ui, None, press);
+                if let Some(id) = selected { bp.focus.current = Some(id); }
+                bp.focus.begin(ui, dir, press);
+                let retired_play_focus = bp.focus.current == Some(play);
                 let evidence = FamilyDetail { source: "Family fixture".into(), occupancy: "Synthetic report".into(),
                     remedy, needs_family: true, review_available: available };
                 let (_, action, auxiliary) = draw_inner_observed(&mut bp, ui, DetailDrawInput {
@@ -6626,31 +6635,46 @@ mod tests {
                 if blocked {
                     assert!(!bp.focus.exists(play), "unavailable primary cannot register a focus/hit target");
                     assert_ne!(bp.preferred, Some(play));
+                    if retired_play_focus {
+                        assert_eq!(bp.focus.current, Some(gear));
+                        assert!(!bp.focus.take_press(), "retired Play A cannot survive focus recovery");
+                    }
                 } else {
                     center = ui.ctx().read_response(play).expect("available primary must publish a real hit target").interact_rect.center();
                 }
             });
             out.textures_delta.clear();
-            (result, center)
+            (result, center, bp.focus.current)
         };
         let review = Some(FamilyRemedy::ReviewCopies);
         let store = Some(FamilyRemedy::ViewStore);
-        let (_, at) = frame(review, true, false, vec![]);
-        assert_eq!(frame(review, true, true, vec![]).0, (None, Some(DetailAuxiliary::ReviewFamilyCopies)));
+        let (_, at, _) = frame(review, true, false, vec![], None, None);
+        assert_eq!(frame(review, true, true, vec![], None, None).0, (None, Some(DetailAuxiliary::ReviewFamilyCopies)));
         let pointer = |pressed| egui::Event::PointerButton {
             pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
         };
-        frame(store, true, false, vec![egui::Event::PointerMoved(at), pointer(true)]);
-        assert_eq!(frame(store, true, false, vec![pointer(false)]).0, (Some(GameDetailAction::OpenStorePage), None));
-        assert_eq!(frame(None, true, true, vec![]).0, (Some(GameDetailAction::PrimaryCta), None));
-        // A lost scope cannot make Play actionable or emit a review intent.
-        assert_eq!(frame(review, false, true, vec![]).0, (None, None));
-        frame(review, false, false, vec![egui::Event::PointerMoved(at), pointer(true)]);
-        assert_eq!(frame(review, false, false, vec![pointer(false)]).0, (None, None));
+        frame(store, true, false, vec![egui::Event::PointerMoved(at), pointer(true)], None, None);
+        assert_eq!(frame(store, true, false, vec![pointer(false)], None, None).0, (Some(GameDetailAction::OpenStorePage), None));
+        assert_eq!(frame(None, true, true, vec![], None, None).0, (Some(GameDetailAction::PrimaryCta), None));
+        // A lost scope cannot make Play actionable or emit a review intent,
+        // including the exact transition frame even though Gear now has focus.
+        let lost = frame(review, false, true, vec![], None, None);
+        assert_eq!(lost.0, (None, None));
+        assert_eq!(lost.2, Some(gear));
+        frame(review, false, false, vec![egui::Event::PointerMoved(at), pointer(true)], None, None);
+        assert_eq!(frame(review, false, false, vec![pointer(false)], None, None).0, (None, None));
         let no_action = Some(FamilyRemedy::NoAction);
-        assert_eq!(frame(no_action, true, true, vec![]).0, (None, None));
-        frame(no_action, true, false, vec![egui::Event::PointerMoved(at), pointer(true)]);
-        assert_eq!(frame(no_action, true, false, vec![pointer(false)]).0, (None, None));
+        // Simulate a separately restored stale Play focus for this independent
+        // blocked CTA case, rather than pressing the real, recovered Gear.
+        assert_eq!(frame(no_action, true, true, vec![], Some(play), None).0, (None, None));
+        frame(no_action, true, false, vec![egui::Event::PointerMoved(at), pointer(true)], None, None);
+        assert_eq!(frame(no_action, true, false, vec![pointer(false)], None, None).0, (None, None));
+        // A deliberate subsequent D-pad move from Controller to Gear, and a
+        // new A, must still work despite the primary remaining unavailable.
+        let moved = frame(no_action, true, false, vec![], Some(controller), Some(Dir::Right));
+        assert_eq!(moved.0, (None, None));
+        assert_eq!(moved.2, Some(gear));
+        assert_eq!(frame(no_action, true, true, vec![], None, None).0, (Some(GameDetailAction::OpenGearMenu), None));
     }
 
     #[test]

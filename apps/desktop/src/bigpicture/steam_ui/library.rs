@@ -7615,6 +7615,7 @@ mod tests {
         let fixture = |owners: Vec<u64>, excluded: bool| {
             let mut state = client::state::State::default();
             state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+            state.apply(&client::Event::Link(client::Link::Online));
             let family = model::FamilyStatus {
                 role: model::FamilyRole::Adult,
                 family: Some(model::Family {
@@ -7640,9 +7641,18 @@ mod tests {
             (vec![8, 9], true, None),
         ] {
             let mut state = fixture(owners, excluded);
-            // Membership/ownership alone and an omitted app in a same-family
-            // report cannot prove its availability. An explicit idle row can.
+            // Membership/ownership alone, missing connection identity, and an
+            // omitted app cannot prove availability. An authenticated idle row can.
             assert_eq!(live_card_badges(Some(&state), &game).group_count, None);
+            state.apply(&client::Event::FamilyRunningApps {
+                steam_id: 7, family_id: 42, apps: vec![model::FamilyRunningApp { app_id: app, playing_members: vec![] }],
+            });
+            assert_eq!(live_card_badges(Some(&state), &game).group_count, None,
+                "an unbound occupancy report cannot authorize a copy badge");
+            // Same synthetic public connection event as the client family fixtures.
+            state.apply(&client::Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+            assert_eq!(live_card_badges(Some(&state), &game).group_count, None,
+                "issuing a connection key cannot retroactively trust the old report");
             state.apply(&client::Event::FamilyRunningApps {
                 steam_id: 7, family_id: 43, apps: vec![model::FamilyRunningApp { app_id: app, playing_members: vec![] }],
             });
@@ -7683,6 +7693,13 @@ mod tests {
             assert_eq!(game.family_copy_count(Some(&state)), 0);
         }
         let mut state = fixture(vec![8, 9], false);
+        state.apply(&client::Event::InventoryAccess { owner: 8, key: std::sync::Arc::new(()) });
+        state.apply(&client::Event::FamilyRunningApps {
+            steam_id: 7, family_id: 42, apps: vec![model::FamilyRunningApp { app_id: app, playing_members: vec![] }],
+        });
+        assert_eq!(live_card_badges(Some(&state), &game).group_count, None,
+            "a different owner's connection cannot authorize a copy badge");
+        state.apply(&client::Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
         state.apply(&client::Event::FamilyRunningApps {
             steam_id: 7, family_id: 42, apps: vec![],
         });
@@ -7694,6 +7711,13 @@ mod tests {
         game.soundtrack = true;
         assert_eq!(live_card_badges(Some(&state), &game).group_count, None);
         game.soundtrack = false;
+        state.apply(&client::Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+        assert_eq!(live_card_badges(Some(&state), &game).group_count, None,
+            "a replaced live connection retires the previous occupancy badge");
+        state.apply(&client::Event::FamilyRunningApps {
+            steam_id: 7, family_id: 42, apps: vec![model::FamilyRunningApp { app_id: app, playing_members: vec![] }],
+        });
+        assert_eq!(live_card_badges(Some(&state), &game).group_count, Some(2));
         state.apply(&client::Event::LoggedIn { steam_id: 9, account: "other".into() });
         assert_eq!(game.family_copy_count(Some(&state)), 0);
     }
@@ -8790,6 +8814,12 @@ mod tests {
             output.unwrap()
         };
         assert_eq!(frame(&mut drawer), (None, false, vec![]));
+        drawer.focus.current = Some(Id::unique("bp-filter-cancel"));
+        assert!(!drawer.focus.exists(Id::unique("bp-filter-apply")));
+        assert!(!drawer.handle_press(Press::Move(Dir::Right), 0.5));
+        assert_eq!(frame(&mut drawer), (None, false, vec![]));
+        assert_eq!(drawer.focus.current, Some(Id::unique("bp-filter-cancel")),
+            "clean Apply is disabled, Right cannot escape into the body");
         drawer.stage_filter(LibraryAction::ToggleCategory(2));
         drawer.stage_filter(LibraryAction::SetPlayed(Some(true)));
         assert_eq!(frame(&mut drawer), (None, false, vec![]));
@@ -8798,6 +8828,18 @@ mod tests {
 
         drawer.focus.current = Some(Id::unique("bp-filter-cancel"));
         assert!(!drawer.handle_press(Press::Move(Dir::Right), 1.0));
+        assert_eq!(frame(&mut drawer), (None, false, vec![]));
+        assert_eq!(drawer.focus.current, Some(Id::unique("bp-filter-apply")));
+        assert!(!drawer.handle_press(Press::Move(Dir::Left), 1.1));
+        assert_eq!(frame(&mut drawer), (None, false, vec![]));
+        assert_eq!(drawer.focus.current, Some(Id::unique("bp-filter-cancel")));
+        assert!(!drawer.handle_press(Press::Move(Dir::Left), 1.2));
+        assert_eq!(frame(&mut drawer), (None, false, vec![]));
+        assert_eq!(drawer.focus.current, Some(Id::unique("bp-filter-cancel")));
+        assert!(!drawer.handle_press(Press::Move(Dir::Right), 1.3));
+        assert_eq!(frame(&mut drawer), (None, false, vec![]));
+        assert_eq!(drawer.focus.current, Some(Id::unique("bp-filter-apply")));
+        assert!(!drawer.handle_press(Press::Move(Dir::Right), 1.4));
         assert_eq!(frame(&mut drawer), (None, false, vec![]));
         assert_eq!(drawer.focus.current, Some(Id::unique("bp-filter-apply")));
         assert!(!drawer.handle_press(Press::A, 2.0));
@@ -9128,9 +9170,19 @@ mod tests {
         assert!(drawer.gap16.advanced);
         assert!(!drawer.draft_dirty());
         let verified = drawer_deck_verified_id();
-        assert!(drawer.focus.exists(verified));
-        drawer.focus.current = Some(verified);
+        // Expansion consumes A after this layout's rows have been registered.
+        // The real Verified row only belongs to the next completed draw.
+        assert_eq!(drawer.focus.current, Some(deck));
+        assert!(!drawer.focus.exists(verified));
         assert_eq!(frame(&mut drawer).0, (None, false));
+        assert!(drawer.focus.exists(verified));
+        assert!(!drawer.draft_dirty(), "expansion cannot stage a hidden row");
+        assert!(!drawer.handle_press(Press::Move(Dir::Down), 0.61));
+        assert_eq!(frame(&mut drawer).0, (None, false));
+        assert_eq!(drawer.focus.current, Some(drawer_scope_id(InstallScope::InstalledLocal)));
+        assert!(!drawer.handle_press(Press::Move(Dir::Down), 0.62));
+        assert_eq!(frame(&mut drawer).0, (None, false));
+        assert_eq!(drawer.focus.current, Some(verified));
         drawer.scroll.pos = drawer.scroll.target;
         assert_eq!(frame(&mut drawer).0, (None, false));
         assert_eq!(drawer.focus.current, Some(verified));

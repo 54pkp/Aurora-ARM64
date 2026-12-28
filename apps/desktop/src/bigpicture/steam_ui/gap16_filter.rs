@@ -1026,6 +1026,18 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     });
     let press=std::mem::take(&mut state.press);
     state.focus.begin_drawer(&body,dir.filter(|_|!blocked),!blocked&&raw_dir.is_none()&&press,|_|false,false);
+    // The fixed footer is a two-button row, not part of the scroll body's
+    // geometric left/right search. Override that tentative move before any
+    // item can consume input, including at narrow scales and scrolled rows.
+    if !blocked && in_footer && matches!(raw_dir, Some(Dir::Left | Dir::Right)) {
+        let target = match (current, raw_dir) {
+            (Some(id), Some(Dir::Right)) if id == cancel_id() && state.draft_dirty() => centered_apply_id(),
+            (Some(id), Some(Dir::Left)) if id == centered_apply_id() => cancel_id(),
+            (Some(id), _) if id == centered_apply_id() && state.draft_dirty() => centered_apply_id(),
+            _ => cancel_id(),
+        };
+        state.focus.redirect_direction(target);
+    }
     let scroll=state.scroll.pos.max(0.0);
     let start=viewport.top()-scroll;
     let mut y=start+8.0*s;
