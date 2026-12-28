@@ -652,7 +652,7 @@ fn inert_calibration_reader(request: TestRequest) -> Test {
     Test {
         pad: request.pad,
         shared: Arc::new(Mutex::new(View { selected_back_only: true,
-            details: Some(details::Tracking::default()), ..View::default() })),
+            details: Some(details::Tracking::default()), detail_visit: request.detail_visit, ..View::default() })),
         _subscription: None,
         leaving: false,
         quiet_since: None,
@@ -696,7 +696,7 @@ fn m5_calibration_test_routes_real_selected_row_through_hold_release_and_parent_
         let row = calibration_visit(&ctx, &mut bp, &pads);
         activate_real_calibration_row(&ctx, &mut bp, row, |bp, act| {
             let Act::TestController(request) = act else { panic!("device route is not typed") };
-            assert!(activate_with(bp, request, || pads, inert_calibration_reader));
+            assert!(activate_with(bp, &ctx, request, || pads, inert_calibration_reader));
         });
         assert!(!consume_active_settings_back(&mut bp), "global Back cannot pop an owned test");
 
@@ -760,7 +760,7 @@ fn calibration_details_show_only_the_selected_epochs_fresh_inputs() {
     let row = calibration_visit(&ctx, &mut bp, &pads);
     activate_real_calibration_row(&ctx, &mut bp, row, |bp, act| {
         let Act::TestController(request) = act else { panic!("expected selected request") };
-        assert!(activate_with(bp, request, || pads, inert_calibration_reader));
+        assert!(activate_with(bp, &ctx, request, || pads, inert_calibration_reader));
     });
     let now = Instant::now();
     let at = |ms| now + Duration::from_millis(ms);
@@ -987,7 +987,7 @@ fn calibration_frame_reads_publication_time_after_snapshot_acquisition() {
     let row = calibration_visit(&ctx, &mut bp, &pads);
     activate_real_calibration_row(&ctx, &mut bp, row, |bp, act| {
         let Act::TestController(request) = act else { panic!("expected selected request") };
-        assert!(activate_with(bp, request, || pads, inert_calibration_reader));
+        assert!(activate_with(bp, &ctx, request, || pads, inert_calibration_reader));
     });
     let frame_started = Instant::now();
     let published = frame_started + Duration::from_millis(20);
@@ -1018,7 +1018,7 @@ fn m5_calibration_test_rejects_recycled_row_and_returns_disconnected_test_to_ref
     let row = calibration_visit(&ctx, &mut stale, &initial());
     activate_real_calibration_row(&ctx, &mut stale, row, |bp, act| {
         let Act::TestController(request) = act else { panic!("expected selected request") };
-        assert!(activate_with(bp, request, || frame(vec![replacement.clone()]),
+        assert!(activate_with(bp, &ctx, request, || frame(vec![replacement.clone()]),
             |_| panic!("recycled identity must not start a reader")));
     });
     assert!(stale.settings.input_test.is_none());
@@ -1028,7 +1028,7 @@ fn m5_calibration_test_rejects_recycled_row_and_returns_disconnected_test_to_ref
     let row = calibration_visit(&ctx, &mut bp, &initial());
     activate_real_calibration_row(&ctx, &mut bp, row, |bp, act| {
         let Act::TestController(request) = act else { panic!("expected selected request") };
-        assert!(activate_with(bp, request, initial, inert_calibration_reader));
+        assert!(activate_with(bp, &ctx, request, initial, inert_calibration_reader));
     });
     let now = Instant::now();
     feed_calibration(&bp, [pad("selected", 0)], false, now);
@@ -1041,4 +1041,65 @@ fn m5_calibration_test_rejects_recycled_row_and_returns_disconnected_test_to_ref
     assert!(controller_calibration_active(&bp));
     assert_eq!(bp.focus.current, Some(controller_calibration_row_id("ctrl-refresh")));
     assert_eq!(bp.scroller("rows").target, 0.0);
+}
+
+#[test]
+fn details_read_only_retains_visit_and_back_restores_original_input_row() {
+    use super::super::{consume_active_settings_back, controller::detail_test_fixture,
+        controller_calibration_row_id};
+    let ctx = context();
+    let mut bp = calibration_root(&ctx);
+    let pads = frame(vec![pad("other", 0), pad("selected", 0)]);
+    let (request, visit) = detail_test_fixture(&mut bp, &ctx, &pads, &pads.controllers[1], None);
+    assert!(current_controller_panel(&bp).is_none(), "direct Details is not Tests");
+    assert!(activate_with(&mut bp, &ctx, request, || pads, inert_calibration_reader));
+    assert!(!consume_active_settings_back(&mut bp));
+    let now = Instant::now();
+    feed_calibration(&bp, [pad("selected", 0)], false, now);
+    calibration_modal(&ctx, &mut bp, &[], false, now);
+    assert!(bp.settings.input_test.is_some());
+    let press = now + Duration::from_millis(1);
+    feed_calibration(&bp, [pad("selected", 0x2000)], false, press);
+    calibration_modal(&ctx, &mut bp, &[(Press::B, false)], false, press);
+    assert!(!bp.settings.input_test.as_ref().unwrap().leaving);
+    let held = press + HOLD;
+    feed_calibration(&bp, [pad("selected", 0x2000)], false, held);
+    calibration_modal(&ctx, &mut bp, &[], false, held);
+    assert!(bp.settings.input_test.as_ref().unwrap().leaving);
+    let released = held + Duration::from_millis(1);
+    feed_calibration(&bp, [pad("selected", 0)], false, released);
+    calibration_modal(&ctx, &mut bp, &[], false, released);
+    calibration_modal(&ctx, &mut bp, &[], false, released + QUIET);
+    assert!(bp.settings.input_test.is_none());
+    assert!(visit.matches_host(&bp, &ctx));
+    assert_eq!(bp.focus.current, Some(controller_calibration_row_id("ctrl-test-selected")));
+}
+
+#[test]
+fn details_rejects_recycled_slot_generation_and_previous_visit() {
+    use super::super::{controller::detail_test_fixture, controller_calibration_row_id};
+    let ctx = context();
+    let mut bp = calibration_root(&ctx);
+    let roster = || frame(vec![pad("selected", 0)]);
+    let pads = roster();
+    let (stale, visit) = detail_test_fixture(&mut bp, &ctx, &pads, &pads.controllers[0], Some(7));
+    assert!(visit.resolve(&pads.controllers, |_| Some(7)).is_some());
+    assert!(visit.resolve(&pads.controllers, |_| Some(8)).is_none());
+    assert!(visit.resolve(&frame(vec![pad("other", 0)]).controllers, |_| Some(7)).is_none());
+    bp.settings.controller_hub = None;
+    let (current, current_visit) =
+        detail_test_fixture(&mut bp, &ctx, &pads, &pads.controllers[0], None);
+    assert!(!activate_with(&mut bp, &ctx, stale, roster, |_| panic!("old visit")));
+    assert!(activate_with(&mut bp, &ctx, current, roster, inert_calibration_reader));
+    let now = Instant::now();
+    feed_calibration(&bp, [pad("selected", 0)], false, now);
+    feed_calibration(&bp, [pad("other", 0)], false, now + Duration::from_millis(1));
+    let lost = now + Duration::from_millis(2);
+    // Even an apparently identical return publication cannot rearm this visit.
+    feed_calibration(&bp, [pad("selected", 0)], false, lost);
+    calibration_modal(&ctx, &mut bp, &[], false, lost);
+    calibration_modal(&ctx, &mut bp, &[], false, lost + QUIET);
+    assert!(bp.settings.input_test.is_none());
+    assert!(!current_visit.matches_host(&bp, &ctx));
+    assert_eq!(bp.focus.current, Some(controller_calibration_row_id("ctrl-w13-device-back")));
 }
