@@ -559,9 +559,12 @@ fn re5_header_layout_with_reason(
     let reason_desired = reason_width.filter(|w| w.is_finite() && *w > 0.0)
         .map_or(0.0, |w| w.clamp(32.0 * nominal, 320.0 * nominal));
     let reason_floor = reason_desired.min(84.0 * nominal);
-    let left_reserve = if reason_desired > 0.0
-        && matches!(left, Re5Left::Expanded | Re5Left::Title | Re5Left::Browser)
-    { (38.0 * nominal).min(space * 0.18) } else { 0.0 };
+    // The expanded field is an actual input, not leftover decoration.
+    // Without a floor, a full cluster could consume its entire rect even
+    // when there is no connection reason. Reserve ink beyond the magnifier
+    // in either case; wide, unconstrained cells keep their measured widths.
+    let left_reserve = if matches!(left, Re5Left::Expanded | Re5Left::Title | Re5Left::Browser)
+    { (96.0 * nominal).min(space * 0.20) } else { 0.0 };
     let allocation_space = (space - left_reserve).max(0.0);
     // Under pressure, decorative cells/i.e. text surrender width before
     // gamepad/touch targets. The same disjoint cells drive paint and hit testing.
@@ -684,6 +687,48 @@ fn re5_header_layout_with_reason(
         assert_eq!(expanded.search_rect.height(),40.0);
         assert!(!re5_header_layout(screen,1.0,Re5Left::Hidden,flags).search_rect.is_positive());
     }
+
+#[cfg(test)]
+#[test]
+fn w36_dense_native_header_keeps_search_ink_and_disjoint_status_cells() {
+    for width in [500.0, 720.0, 1280.0, 1920.0] {
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let view = Rect::from_min_size(pos2(13.0, 7.0), vec2(width, 720.0));
+            // Model current worker, Bluetooth and recording variants, not
+            // sticky UI memory. Use both absent and present transport text.
+            for (download, bluetooth, recording) in [
+                (Some(CapsulePhase::Network), HeaderBluetooth::Connected, HeaderRecording::Recording),
+                (Some(CapsulePhase::Failed), HeaderBluetooth::Powered, HeaderRecording::Checking),
+                (Some(CapsulePhase::Offline), HeaderBluetooth::Connected, HeaderRecording::Recording),
+                (None, HeaderBluetooth::Hidden, HeaderRecording::Stopped),
+            ] {
+                let flags = Re5Indicators {
+                    settings: true, bell: true, battery: true, avatar: true,
+                    controller: true, chat: true, support: true, party: true,
+                    download: download.is_some(), bluetooth: bluetooth.is_visible(),
+                    recording: recording.is_visible(),
+                };
+                for reason in [None, Some(320.0 * scale)] {
+                    let bar = re5_header_layout_with_reason(view, scale, Re5Left::Expanded, flags, true, reason);
+                    let live = bar.live.unwrap();
+                    assert!(bar.search_rect.width() > 50.0 * bar.status_unit);
+                    assert_eq!(live.reason.is_some(), reason.is_some());
+                    assert_eq!(bar.download_rect.is_some(), flags.download);
+                    assert_eq!(bar.bt_rect.is_some(), flags.bluetooth);
+                    assert_eq!(bar.recording_rect.is_some(), flags.recording);
+                    let cells: Vec<_> = [
+                        Some(bar.search_rect), live.reason, live.controller, bar.download_rect,
+                        live.settings, live.support, Some(bar.bell_rect), live.chat, bar.recording_rect,
+                        live.party, bar.bt_rect, Some(bar.wifi_rect), bar.battery_rect,
+                        Some(bar.clock_rect), live.avatar_hit,
+                    ].into_iter().flatten().collect();
+                    assert!(cells.iter().all(|r| r.is_positive() && bar.bar_rect.contains_rect(*r)));
+                    assert!(cells.windows(2).all(|r| r[0].right() <= r[1].left()));
+                }
+            }
+        }
+    }
+}
 
 // home.topbar.default.layout.json /nodes/13: avatar image 32 CSS px.
 // Keep the focus/hit slot and trailing reservation; every SteamGameMode route
@@ -915,17 +960,20 @@ fn paint_top_bar_with_home_marks(
     let home_marks = home_marks.filter(|_| is_home_header || appearance.launcher_main_menu);
     if let Some(live) = layout.live {
         match live.left {
-            Re5Left::Icon => {
-                if state.search_focused {
-                    p.rect_filled(layout.search_rect, CornerRadius::ZERO, SpPalette::FOCUS_BG);
-                }
+            Re5Left::Icon if layout.search_rect.is_positive() => {
                 let cell = layout.search_rect;
+                let p = p.with_clip_rect(cell);
+                let s = s.min(cell.width().min(cell.height()) / 18.0);
+                if state.search_focused {
+                    p.rect_filled(cell, CornerRadius::ZERO, SpPalette::FOCUS_BG);
+                }
                 let ink = if state.search_focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
                 let c = cell.center() - vec2(1.7, 1.7)*s;
                 let pen = Stroke::new(2.0*s, ink);
                 p.circle_stroke(c, 5.6*s, pen);
                 p.line_segment([c+vec2(3.9,3.9)*s,c+vec2(9.4,9.4)*s],pen);
             }
+            Re5Left::Icon => {}
             Re5Left::Expanded => {
                 // sp.css UniversalSearch has a transparent resting wrapper; the
                 // header owns the backdrop. Never composite a second black wash.
@@ -933,9 +981,11 @@ fn paint_top_bar_with_home_marks(
                     state.search_placeholder, None, s, false, appearance);
             }
             Re5Left::Title | Re5Left::Browser => {
-                if let Some(label) = state.page_title {
-                    paint::line(p,layout.search_rect.left_center()+vec2(16.0*s,0.0),Align2::LEFT_CENTER,
-                        label,w::font_medium(16.0*s),SpPalette::HIGH_EMPHASIS,(layout.search_rect.width()-16.0*s).max(1.0));
+                let r = layout.search_rect;
+                let inset = (16.0 * s).min(r.width() * 0.25);
+                if let Some(label) = state.page_title.filter(|_| r.is_positive()) {
+                    paint::line(&p.with_clip_rect(r),r.left_center()+vec2(inset,0.0),Align2::LEFT_CENTER,
+                        label,w::font_medium(16.0*s),SpPalette::HIGH_EMPHASIS,r.width()-inset);
                 }
             }
             Re5Left::Hidden => {}
@@ -945,16 +995,20 @@ fn paint_top_bar_with_home_marks(
                 p.with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, glyph, w::font(18.0*s), SpPalette::HIGH_EMPHASIS);
             }
         }
-        if let Some(r) = live.party {
+        if let Some(r) = live.party.filter(|r| r.is_positive()) {
             // Two distinct people; no private pictogram dependency in the modal renderer.
+            let p = p.with_clip_rect(r);
+            let s = s.min(r.width().min(r.height()) / 18.0);
             for (dx,dy) in [(-3.5_f32,0.0_f32),(3.5,1.0)] {
                 let c=r.center()+vec2(dx,dy)*s;
                 p.circle_filled(c-vec2(0.0,3.0)*s,2.7*s,SpPalette::HIGH_EMPHASIS);
                 p.rect_filled(Rect::from_center_size(c+vec2(0.0,3.0)*s,vec2(7.0,4.0)*s),2.0,SpPalette::HIGH_EMPHASIS);
             }
         }
-        if let Some(r) = live.settings {
-            paint_solid_top_gear(p, r.center(), s, SpPalette::HIGH_EMPHASIS);
+        if let Some(r) = live.settings.filter(|r| r.is_positive()) {
+            let p = p.with_clip_rect(r);
+            let s = s.min(r.width().min(r.height()) / 22.0);
+            paint_solid_top_gear(&p, r.center(), s, SpPalette::HIGH_EMPHASIS);
             p.circle_filled(r.center()+vec2(7.0,-7.0)*s, 2.5*s, SpPalette::BATTERY_LOW_YELLOW);
         }
     } else if let Some((marks, _)) = home_marks.filter(|_| !state.search_focused && state.page_title.is_none()) {
@@ -995,9 +1049,10 @@ fn paint_top_bar_with_home_marks(
         paint_download_capsule(&p.with_clip_rect(dl_rect), dl_rect, progress, state.download_focused, s);
     }
 
-    // 4. Notification bell cell (unconditionally solid 18px SteamOS silhouette).
+    // 4. The unread marker stays within the same cell as its bell and hit.
     if state.unread_notifications > 0 && layout.bell_rect.is_positive() {
-        paint_bell_cell(p, layout.bell_rect, state.unread_notifications, state.bell_focused, s);
+        paint_bell_cell(&p.with_clip_rect(layout.bell_rect), layout.bell_rect,
+            state.unread_notifications, state.bell_focused, s);
     }
 
     // 5. Optional Game Recording indicator.
@@ -1025,7 +1080,7 @@ fn paint_top_bar_with_home_marks(
 
     // 7. Wi-Fi quarter-circle fan signal icon (unconditionally single SteamOS engine).
     if layout.wifi_rect.is_positive() {
-        paint_status_wifi(p, layout.wifi_rect, state.wifi_strength, s);
+        paint_status_wifi(&p.with_clip_rect(layout.wifi_rect), layout.wifi_rect, state.wifi_strength, s);
     }
 
     // 8. Optional Host Battery (25.5×22 CSS SVG, 0 wattage / 0 % text).
@@ -1072,7 +1127,8 @@ fn paint_top_bar_with_home_marks(
     if layout.avatar_rect.is_positive() {
         let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
         if state.avatar_focused {
-            let focus_cell = layout.avatar_rect.expand(2.0 * s).intersect(layout.bar_rect);
+            let owner = layout.live.and_then(|c| c.avatar_hit).unwrap_or(layout.bar_rect);
+            let focus_cell = layout.avatar_rect.expand(2.0 * s).intersect(owner);
             p.rect_filled(focus_cell, r_sm, SpPalette::FOCUS_BG);
         }
         if !state.skip_avatar_fill {
@@ -1355,23 +1411,29 @@ fn paint_download_capsule(
         );
     }
 
+    // A shared status unit follows the cluster's Wi-Fi cell, not this
+    // capsule. Under compression fit the real percentage and its icon
+    // together before drawing: never crop a measured "99%" into "9…".
+    let number_size = SpTypography::BADGE_TINY + 1.5;
+    let measured = p.layout_no_wrap(label.to_owned(), w::font_bold(number_size * s), fg);
+    let ink_s = s.min(rect.width() / (30.0 + measured.size().x / s).max(1.0));
     let cy = rect.center().y;
     p.text(
-        pos2(rect.left() + 8.0 * s, cy),
+        pos2(rect.left() + 8.0 * ink_s, cy),
         Align2::LEFT_CENTER,
         icon,
-        w::font(13.0 * s),
+        w::font(13.0 * ink_s),
         if focused { fg } else { ink },
     );
-    paint::line(
-        p,
-        pos2(rect.left() + 24.0 * s, cy),
-        Align2::LEFT_CENTER,
-        label,
-        w::font_bold((SpTypography::BADGE_TINY + 1.5) * s),
-        fg,
-        (rect.width() - 30.0 * s).max(1.0),
-    );
+    let x = rect.left() + 24.0 * ink_s;
+    let galley = if ink_s < s {
+        p.layout_no_wrap(label.to_owned(), w::font_bold(number_size * ink_s), fg)
+    } else {
+        measured
+    };
+    let number_rect = Rect::from_min_max(pos2(x, rect.top()), rect.max);
+    let origin = Align2::LEFT_CENTER.anchor_size(pos2(x, cy), galley.size()).min;
+    p.with_clip_rect(number_rect).galley(origin, galley, fg);
 }
 
 fn paint_bell_cell(p: &Painter, rect: Rect, unread: usize, focused: bool, s: f32) {
@@ -1421,8 +1483,9 @@ fn paint_bell_cell(p: &Painter, rect: Rect, unread: usize, focused: bool, s: f32
     ));
 
     if unread > 0 {
-        let dot_pos = pos2(rect.center().x + 5.8 * s, rect.center().y - 5.8 * s);
-        let dot_r = (3.2 * s).clamp(2.2, 5.5);
+        let u = s.min(rect.width().min(rect.height()) / 18.0);
+        let dot_pos = pos2(rect.center().x + 5.8 * u, rect.center().y - 5.8 * u);
+        let dot_r = (3.2 * u).clamp(2.2, 5.5).min(3.2 * rect.width().min(rect.height()) / 18.0);
         p.circle_filled(dot_pos, dot_r, SpPalette::BLUE_8);
     }
 }
@@ -1854,6 +1917,17 @@ fn paint_footer_chrome_with_material(
         appearance, material, 1.0)
 }
 
+fn footer_label_job(label: &str, s: f32, text_factor: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&label.to_uppercase(), 0.0, egui::TextFormat {
+        font_id: w::font_bold(SpTypography::FOOTER_LABEL * s * text_factor),
+        extra_letter_spacing: 0.5 * s * text_factor,
+        color: SpPalette::HIGH_EMPHASIS,
+        ..Default::default()
+    });
+    job
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_footer_chrome_with_text(
     p: &Painter,
@@ -2000,15 +2074,8 @@ fn paint_footer_chrome_with_text(
     // Paint the exact galley used for the scaled width and height. At 100%
     // the native measured stock painter and its physical coordinates remain.
     let scaled_label = |label: &str| {
-        if text_factor <= 1.0 || label.is_empty() { return None; }
-        let mut job = egui::text::LayoutJob::default();
-        job.append(&label.to_uppercase(), 0.0, egui::TextFormat {
-            font_id: w::font_bold(SpTypography::FOOTER_LABEL * s * text_factor),
-            extra_letter_spacing: 0.5 * s * text_factor,
-            color: SpPalette::HIGH_EMPHASIS,
-            ..Default::default()
-        });
-        Some(p.layout_job(job))
+        (text_factor > 1.0 && !label.is_empty())
+            .then(|| p.layout_job(footer_label_job(label, s, text_factor)))
     };
     let label_galleys: Vec<_> = ordered.iter().map(|i| scaled_label(i.label)).collect();
     let measures: Vec<_> = ordered.iter().zip(&label_galleys).map(|(i, galley)| {
@@ -2016,49 +2083,64 @@ fn paint_footer_chrome_with_text(
             p, glyph_for(i), label, family, s, item_inset);
         let min = width("");
         let natural = galley.as_ref().map_or_else(|| width(i.label), |g| min + 8.0 * s + g.size().x);
-        (min, natural)
+        let face = matches!(glyph_for(i), SteamGlyph::FaceConfirm | SteamGlyph::FaceBack
+            | SteamGlyph::KeyCap("Enter" | "Esc" | "Escape" | "Return"));
+        (min, natural, face)
     }).collect();
     let slots = footer_flow::legend(inner.width(), item_gap, &measures, left_count);
-    for (((item, (min, natural)), (a,b)), galley) in ordered.into_iter().zip(measures).zip(slots).zip(label_galleys) {
+    for (((item, (min, natural, _)), (a,b)), galley) in ordered.into_iter().zip(measures).zip(slots).zip(label_galleys) {
         let slot = Rect::from_min_max(pos2(inner.left()+a,bar_rect.top()),
             pos2(inner.left()+b,bar_rect.bottom()));
         if !slot.is_positive() { continue; }
         let cell = clipped.with_clip_rect(clipped.clip_rect().intersect(slot));
         let style = style_for(item);
         let glyph = glyph_for(item);
-        let visual = if galley.is_none() && natural <= slot.width()+0.01 {
-            glyphs::paint_prompt_item_inset(&cell,pos2(slot.left(),cy),glyph,item.label,family,style,s,item_inset)
+        let (visual, legible) = if galley.is_none() && natural <= slot.width()+0.01 {
+            (glyphs::paint_prompt_item_inset(&cell,pos2(slot.left(),cy),glyph,item.label,family,style,s,item_inset), true)
         } else {
             let glyph_height = (SpMetrics::FOOTER_GLYPH_HEIGHT * s).min(slot.height());
             let width = glyphs::measure_glyph(&cell, glyph, family, glyph_height, s);
             let fit = (slot.width() / min.max(1.0)).min(1.0);
             let gr = Rect::from_min_size(pos2(slot.left() + item_inset * s * fit, cy - glyph_height * fit * 0.5),
                 vec2(width * fit, glyph_height * fit));
-            let visual = if let Some(g) = &galley {
-                let line_h = glyph_height.max(g.size().y) + 10.0 * s;
-                Rect::from_min_size(pos2(slot.left(), cy - line_h * 0.5),
-                    vec2(natural.min(slot.width()), line_h)).intersect(slot)
-            } else { slot };
+            let tx = gr.right() + 8.0 * s;
+            let label_room = slot.right() - item_inset * s - tx;
+            let galley = if item.label.is_empty() || label_room <= 0.0 {
+                None
+            } else if natural <= slot.width()+0.01 && galley.is_some() {
+                galley
+            } else {
+                let mut job = footer_label_job(item.label, s, text_factor.max(1.0));
+                job.wrap.max_width = label_room;
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                job.wrap.overflow_character = Some('…');
+                Some(cell.layout_job(job))
+            };
+            let label_rect = galley.as_ref().map(|g|
+                Align2::LEFT_CENTER.anchor_size(pos2(tx, cy), g.size()));
+            let ink = label_rect.map_or(gr, |r| gr.union(r));
+            let visual = ink.expand2(vec2(item_inset * s, 5.0 * s)).intersect(slot);
+            let clip = cell.clip_rect().expand(0.01);
+            let readable_prefix = galley.as_ref().is_some_and(|g| !g.elided
+                || g.rows.first().is_some_and(|row| row.row.glyphs.iter()
+                    .any(|letter| !letter.chr.is_whitespace() && letter.chr != '…')));
+            // Deliberate ellipsis with a real visible prefix is a complete
+            // compact legend. Glyph-only due to pressure or an actual clip
+            // is not a touch affordance. The gamepad and owner stay unchanged.
+            let legible = fit >= 0.99 && clip.contains_rect(gr)
+                && (item.label.is_empty() || (readable_prefix
+                    && label_rect.is_some_and(|r| r.is_positive() && clip.contains_rect(r))));
             if item.flashed { cell.rect_filled(visual, flash_radius, SpPalette::SURFACE_TRANSLUCENT_15); }
             glyphs::paint_glyph(&cell, gr, glyph, family, style, s);
-            let tx = gr.right() + 8.0 * s;
-            if tx < slot.right() {
-                if let Some(g) = galley.as_ref() {
-                    let left = Align2::LEFT_CENTER.anchor_size(pos2(tx, cy), g.size()).min;
-                    cell.galley(left, g.clone(), SpPalette::HIGH_EMPHASIS);
-                } else {
-                    paint::line(&cell,pos2(tx,cy),Align2::LEFT_CENTER,&item.label.to_uppercase(),
-                        w::font_bold(SpTypography::FOOTER_LABEL*s),SpPalette::HIGH_EMPHASIS,slot.right()-tx);
-                }
+            if let (Some(g), Some(r)) = (galley, label_rect) {
+                cell.galley(r.min, g, SpPalette::HIGH_EMPHASIS);
             }
-            visual
+            (visual, legible)
         };
-        // Keep the visual legend (including a constrained glyph), but a
-        // partially clipped caption is not an actionable touch target.
-        let complete = natural <= slot.width()+0.01
-            && cell.clip_rect().expand(0.01).contains_rect(visual)
-            && galley.as_ref().is_none_or(|g|g.size().y <= slot.height());
-        if complete { hit_rects.push((item.hint_index, visual.intersect(slot))); }
+        if legible && visual.is_positive() && cell.clip_rect().expand(0.01).contains_rect(visual) {
+            hit_rects.push((item.hint_index, visual.intersect(slot)));
+        }
     }
 
     hit_rects
@@ -2134,7 +2216,7 @@ mod footer_flow {
     pub(super) fn legend(
         w: f32,
         gap: f32,
-        measures: &[(f32, f32)],
+        measures: &[(f32, f32, bool)],
         left: usize,
     ) -> Vec<(f32, f32)> {
         let n = measures.len();
@@ -2144,13 +2226,30 @@ mod footer_flow {
         let gap = gap.max(0.0).min(w / (3.0 * n as f32));
         let room = w - gap * n.saturating_sub(1) as f32;
         let min_sum = measures.iter().map(|m| m.0).sum::<f32>();
-        let extra = measures.iter().map(|m| (m.1 - m.0).max(0.0)).sum::<f32>();
         let glyph_ratio = (room / min_sum.max(f32::EPSILON)).min(1.0);
-        let text_ratio = ((room - min_sum).max(0.0) / extra.max(f32::EPSILON)).min(1.0);
-        let widths: Vec<f32> = measures
-            .iter()
-            .map(|&(min, natural)| min * glyph_ratio + (natural - min).max(0.0) * text_ratio)
-            .collect();
+        let text_room = (room - min_sum).max(0.0);
+        let portions = |min: f32, natural: f32| {
+            let extra = (natural - min).max(0.0);
+            let prefix = extra.min(min * 1.25);
+            (prefix, extra - prefix)
+        };
+        let mut prefix_sum = 0.0;
+        let mut priority_sum = 0.0;
+        let mut other_sum = 0.0;
+        for &(min, natural, face) in measures {
+            let (prefix, rest) = portions(min, natural);
+            prefix_sum += prefix;
+            if face { priority_sum += rest; } else { other_sum += rest; }
+        }
+        let ratio = |room: f32, need: f32| (room / need.max(f32::EPSILON)).clamp(0.0, 1.0);
+        let prefix_fit = ratio(text_room, prefix_sum);
+        let after_prefix = (text_room - prefix_sum).max(0.0);
+        let priority_fit = ratio(after_prefix, priority_sum);
+        let other_fit = ratio((after_prefix - priority_sum).max(0.0), other_sum);
+        let widths: Vec<f32> = measures.iter().map(|&(min, natural, face)| {
+            let (prefix, rest) = portions(min, natural);
+            min * glyph_ratio + prefix * prefix_fit + rest * if face { priority_fit } else { other_fit }
+        }).collect();
         let left = left.min(n);
         let rw = widths[left..].iter().sum::<f32>() + gap * n.saturating_sub(left + 1) as f32;
         let mut x = 0.0_f32;
@@ -2195,11 +2294,11 @@ mod footer_flow {
         #[test]
         fn every_localized_hint_keeps_its_own_target_on_overflow() {
             let m = [
-                (32.0, 80.0),
-                (48.0, 400.0),
-                (55.0, 620.0),
-                (21.0, 84.0),
-                (32.0, 206.0),
+                (32.0, 80.0, false),
+                (48.0, 400.0, false),
+                (55.0, 620.0, false),
+                (21.0, 84.0, true),
+                (32.0, 206.0, true),
             ];
             for w in [90.0, 300.0, 853.0, 1280.0, 2000.0] {
                 for left in 0..=m.len() {
@@ -2258,6 +2357,54 @@ mod chrome_footer_material_tests {
                 assert_eq!(rendered.contains(&"42%"), shows_amount && supplied.is_some(),
                     "phase {phase:?} must never invent or retain an inappropriate amount");
             }
+        }
+    }
+
+    #[test]
+    fn w36_long_locale_keeps_face_keys_linked_to_their_own_visible_targets() {
+        let ctx = egui::Context::default();
+        super::install_chrome_footer_test_fonts(&ctx);
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(560.0, 320.0));
+        let bar = Rect::from_min_size(pos2(0.0, 250.0), vec2(560.0, 70.0));
+        let prompts = [
+            FooterPrompt { glyph: SteamGlyph::FaceConfirm, label: "Auswahl bestätigen",
+                align_left: false, flashed: false, hint_index: 11 },
+            FooterPrompt { glyph: SteamGlyph::Steam, label: "Systemeinstellungen und Bedienungshinweise öffnen",
+                align_left: true, flashed: false, hint_index: 29 },
+            FooterPrompt { glyph: SteamGlyph::Menu, label: "Erweiterte Sortieroptionen für diese Ansicht anzeigen",
+                align_left: false, flashed: false, hint_index: 3 },
+            FooterPrompt { glyph: SteamGlyph::FaceBack, label: "Zurück zur Übersicht",
+                align_left: false, flashed: false, hint_index: 19 },
+        ];
+        for pct in [100_u8, 125, 142, 150] {
+            let draw = |clip: Rect| {
+                let mut hits = Vec::new();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                    hits = paint_footer_chrome_with_text(
+                        &ui.painter().with_clip_rect(clip), bar, &prompts, GlyphFamily::Xbox,
+                        1.35, false, false, Some(PageChrome::Library), None, f32::from(pct) / 100.0,
+                    );
+                });
+                out.textures_delta.clear();
+                (hits, out.shapes)
+            };
+            let (hits, shapes) = draw(view);
+            let hit = |id| hits.iter().find(|(index, _)| *index == id).unwrap().1;
+            let select = hit(11);
+            let back = hit(19);
+            assert!(select.right() < back.left());
+            assert!(hits.iter().all(|(_, r)| bar.contains_rect(*r)));
+            assert!(hits.windows(2).all(|r| r[0].1.right() <= r[1].1.left()));
+            for (target, key) in [(select, "A"), (back, "B")] {
+                assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.job.text == key && target.contains(t.visual_bounding_rect().center()))));
+            }
+            assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.elided && t.galley.job.text.starts_with("SYSTEMEINSTELLUNGEN"))));
+            // Same physical slots, but a real root/viewport clip cannot make
+            // a partial-action release actionable.
+            let (clipped, _) = draw(view.with_max_x(select.center().x));
+            assert!(!clipped.iter().any(|(id, _)| *id == 11 || *id == 19));
         }
     }
 

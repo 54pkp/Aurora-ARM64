@@ -1652,7 +1652,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let mut layout = frame_layout(&route_page,initial_group);
     adjust_launcher_search_field(bp, &frame_ctx, screen, s, &route_page, initial_group, &mut layout);
     let mut search_focused = false;
-    let mut gear_focused = false;
+    let mut gear_focused = None;
     let mut dl_focused = false;
     let mut bell_focused = false;
     let mut avatar_focused = false;
@@ -1703,7 +1703,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             if hit.activated && bp.page() == route_page {
                 bp.open(Page::Settings, f.now);
             }
-            gear_focused = hit.focused;
+            gear_focused = hit.focused.then_some(rect);
         }
 
         let link = link.filter(|_| bp.page() == route_page);
@@ -1853,7 +1853,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     // active light field immediately; drawers keep the icon but register no hit.
 
     let focus_in_bar =
-        !suppressed && (search_active || gear_focused || dl_focused || bell_focused
+        !suppressed && (search_active || gear_focused.is_some() || dl_focused || bell_focused
             || avatar_focused || status_focus.is_some() || voice_focused.is_some());
     let raw_bg_opacity = if focus_in_bar {
         1.0
@@ -1998,7 +1998,9 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             paint_steam_connection(&p, &paint_layout, label);
         }
     }
-    if let Some(rect) = status_focus.or(voice_focused).filter(|_| !suppressed && page == route_page) {
+    if let Some(rect) = status_focus.or(voice_focused).or(gear_focused)
+        .filter(|_| !suppressed && page == route_page)
+    {
         let inset = (paint_layout.status_unit * 2.0).min(rect.width().min(rect.height()) * 0.15);
         p.with_clip_rect(rect).rect_stroke(
             rect.shrink(inset),
@@ -2011,8 +2013,9 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         && let Some(r) = paint_layout.live.and_then(|c| c.party)
     {
         // Static, non-identifying incoming marker. No caller name or avatar.
-        p.circle_filled(r.right_top() + vec2(-5.0, 5.0)*paint_layout.status_unit,
-            2.5*paint_layout.status_unit, SpPalette::BATTERY_LOW_YELLOW);
+        let u = paint_layout.status_unit.min(r.width().min(r.height()) / 15.0);
+        p.with_clip_rect(r).circle_filled(r.right_top() + vec2(-5.0, 5.0)*u,
+            2.5*u, SpPalette::BATTERY_LOW_YELLOW);
     }
     if let Some(r) = paint_layout.live.and_then(|c| c.chat) {
         let side = (24.0 * paint_layout.status_unit).min(r.height()).min(r.width());
@@ -2486,6 +2489,11 @@ pub(crate) fn draw_footer_items(
             Id::unique(("bp-steam-footer", &owner, hint_index, label)),
             Sense::click(),
         );
+        // Compact captions keep their actual localized semantics, never
+        // discover or infer a Press from the abbreviated ink.
+        if !label.is_empty() {
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+        }
         if footer_fresh_click(ui,&resp,&owner,Some(*press),hit) && bp.pointer_hint.is_none() {
             let edge=if bp.in_game() && *press == Press::Guide { Press::Start } else { *press };
             if !storage_page || !matches!(edge, Press::X | Press::Y)
@@ -2499,6 +2507,35 @@ pub(crate) fn draw_footer_items(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w36_conflict_cover_keeps_live_status_but_does_not_borrow_page_footer_actions() {
+        // A current cloud-review modal uses the same real OverlaySuppressed
+        // contract as active_overlay_kind, not an invented global cloud flag.
+        let page = Page::Tab(Tab::Library);
+        let group = SteamHeaderGroup::resolve(SteamHeaderContext {
+            page: &page, is_login: false, in_game_normal_play: false,
+            controller_view_fullscreen: false, overlay: SteamOverlayKind::Modal,
+        });
+        let left = re5_left(&page, group, true, false, None);
+        assert_eq!(left, Re5Left::Hidden);
+        let layout = re5_header_layout_with_reason(
+            Rect::from_min_size(pos2(13.0,7.0), vec2(560.0,360.0)),
+            1.5, left,
+            Re5Indicators { download: true, settings: true, battery: true,
+                bluetooth: true, recording: true, bell: true, ..Default::default() },
+            true, None,
+        );
+        assert!(!layout.search_rect.is_positive());
+        assert!([layout.download_rect, layout.battery_rect, layout.bt_rect, layout.recording_rect,
+            Some(layout.bell_rect)].into_iter().all(|r| r.is_some_and(|r| r.is_positive())));
+        let covered = steam_page_footer_prompts(
+            &page, false, true, false, (Some("Background filter".into()), Some("Background sort".into())),
+            "Cancel review", None,
+        );
+        assert_eq!(covered.iter().map(|(p, _)| *p).collect::<Vec<_>>(), [Press::A, Press::B]);
+        assert_eq!(covered[1].1, "Cancel review");
+    }
+
     #[test]
     fn w32_storage_footer_requires_current_ticket_and_distinct_uninstall_move() {
         let base = steam_page_footer_prompts(&Page::Settings, false, false, false,
