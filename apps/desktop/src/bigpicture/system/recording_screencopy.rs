@@ -20,6 +20,7 @@ const STARTUP: Duration = Duration::from_secs(14);
 const FRESH_NS: u64 = 150_000_000;
 const MAX_FRAME: usize = 128 * 1024 * 1024;
 const MAX_PCM_BYTES: usize = 48_000 * 4 / 10;
+const PCM_PRIME_NS:u64=20_000_000; // one real input block; only to start FFmpeg's second demuxer
 type Result<T> = io::Result<T>;
 
 pub(super) enum Target { Manual(PathBuf), Ring(PathBuf, Arc<ReplayLedger>) }
@@ -196,7 +197,8 @@ impl GameStream {
     }
 }
 fn input_current(game:&GameStream,grant:&CaptureGrant,stop:&AtomicBool,pts:u64)->Result<()>{
-    if stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live(){return Err(cancelled());}
+    if stop.load(Ordering::Acquire)||!grant.valid(){return Err(cancelled());}
+    if !game.is_live(){return stream_end(false,false);}
     if !now_monotonic_ns()?.checked_sub(pts).is_some_and(|age|age<=FRESH_NS) {
         return Err(io::ErrorKind::TimedOut.into());
     }
@@ -1002,7 +1004,12 @@ impl Drop for Encoder{fn drop(&mut self){self.finish();}}
 struct PcmVideoClock {
     origin: AtomicU64,
     latest: AtomicU64,
+    completed: AtomicU64,
+    pcm_end: AtomicU64,
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum PcmPlacement { BeforeOrigin, WaitForVideo, Packet(u64) }
 
 impl PcmVideoClock {
     fn origin(&self) -> u64 {
@@ -1021,16 +1028,40 @@ impl PcmVideoClock {
         }
     }
 
-    fn pcm_pts_ms(&self, pts: u64, previous: Option<u64>) -> Result<Option<u64>> {
-        let start = self.origin();
-        if start == 0 || pts < start {
-            return Ok(None);
+    // Steady-state PCM can only cover video actually written as a complete
+    // packet. A single bounded initial block can unblock FFmpeg's two inputs;
+    // it is not final support if the first video never finishes.
+    fn completed(&self)->u64 { self.completed.load(Ordering::Acquire) }
+    fn complete(&self, pts:u64) {
+        self.latest.store(pts,Ordering::Release);
+        self.completed.store(pts,Ordering::Release);
+    }
+    fn note_pcm(&self,end:u64) { self.pcm_end.store(end,Ordering::Release); }
+    fn audio_tail_proven(&self)->bool {
+        let end=self.pcm_end.load(Ordering::Acquire);
+        end!=0 && end<=self.completed()
+    }
+
+    fn pcm_placement(&self, pts:u64, end:u64, previous:Option<u64>, prime:bool)->Result<PcmPlacement> {
+        let start=self.origin();
+        if start==0 || pts<start { return Ok(PcmPlacement::BeforeOrigin); }
+        if end<=pts || end-pts>PCM_PRIME_NS { return Err(io::Error::other("invalid PCM duration")); }
+        let video=self.completed();
+        if video==0 {
+            // Do not await the second video packet while the initial FFmpeg
+            // demuxer needs its audio header. Permit at most one real block,
+            // within one block of the same first video origin. At finalize
+            // require actual completed video covering that PCM end.
+            if prime && pts-start<=PCM_PRIME_NS && end-start<=2*PCM_PRIME_NS {
+                return relative_pts(start,pts,previous).map(PcmPlacement::Packet);
+            }
+            return Ok(PcmPlacement::WaitForVideo);
         }
-        let video = self.latest.load(Ordering::Acquire);
-        if video == 0 || pts.abs_diff(video) > FRESH_NS {
+        if video.saturating_sub(pts)>FRESH_NS || end.saturating_sub(video)>FRESH_NS {
             return Err(io::Error::other("game audio/video phase diverged"));
         }
-        relative_pts(start, pts, previous).map(Some)
+        if end>video { return Ok(PcmPlacement::WaitForVideo); }
+        relative_pts(start,pts,previous).map(PcmPlacement::Packet)
     }
 }
 
@@ -1064,7 +1095,20 @@ impl PcmFeed {
                         return Err(io::Error::other("stale game PCM source"));
                     }
                     previous=packet.pts_ns;
-                    let Some(ms)=clock.pcm_pts_ms(packet.pts_ns,previous_ms)? else {continue;};
+                    let end=packet.end_ns().ok_or_else(||io::Error::other("invalid PCM end timestamp"))?;
+                    let placement=loop {
+                        if !current(&source){ return Err(cancelled()); }
+                        // Never wait on a stale or revoked audio packet, and
+                        // never compress a short video gap into repeated audio.
+                        if !now_monotonic_ns()?.checked_sub(packet.pts_ns).is_some_and(|age|age<=FRESH_NS){
+                            return Err(io::Error::other("stale game PCM while awaiting video"));
+                        }
+                        match clock.pcm_placement(packet.pts_ns,end,previous_ms,!sent_header)? {
+                            PcmPlacement::WaitForVideo=>thread::sleep(Duration::from_millis(2)),
+                            position=>break position,
+                        }
+                    };
+                    let PcmPlacement::Packet(ms)=placement else {continue;};
                     let prefix=packet_prefix(ms,packet.pcm.len());
                     let header=if sent_header{Vec::new()}else{packet_header(None)?};
                     let until=Instant::now()+Duration::from_nanos(FRESH_NS);
@@ -1092,6 +1136,7 @@ impl PcmFeed {
                         }
                     }
                     partial=false;sent_header=true;previous_ms=Some(ms);last_accepted=Instant::now();
+                    clock.note_pcm(end);
                     status.store(1,Ordering::Release);
                 }
                 Ok(())
@@ -1113,6 +1158,15 @@ impl PcmFeed {
     }
 }
 impl Drop for PcmFeed{fn drop(&mut self){let _=self.finish();}}
+
+fn source_gap_valid(previous:u64,next:u64)->bool {
+    next!=0 && (previous==0 || next.checked_sub(previous).is_some_and(|gap|gap>0&&gap<=FRESH_NS))
+}
+
+fn stream_end(requested:bool,stream_live:bool)->Result<()> {
+    if requested||stream_live {Ok(())} else {Err(io::Error::new(io::ErrorKind::UnexpectedEof,
+        "game capture disconnected before normal stop"))}
+}
 
 fn frame_wait_expired(now:Instant,ready:bool,startup:Instant,last_frame:Instant)->bool{
     if ready {now.saturating_duration_since(last_frame)>=TIMEOUT} else {now>=startup}
@@ -1155,7 +1209,12 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
             let frame=match game.next_frame(){
                 Ok(Some(frame))=>frame,
                 Ok(None)=>continue,
-                Err(e) if !game.is_live()=>{let _=e;break;},
+                Err(_) if !game.is_live()=>{
+                    // Latch the observed loss here; a later user Stop must
+                    // not turn this unexpected disconnect into success.
+                    stream_end(stop.load(Ordering::Acquire)||!grant.valid(),false)?;
+                    break;
+                },
                 Err(e)=>return Err(e),
             };
             if !order.accept(frame.epoch,frame.seq,frame.commit,frame.pts_ns){return Err(io::Error::other("game stream identity changed"));}
@@ -1182,7 +1241,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 input_current(&game,grant,&stop,frame.pts_ns)?;
                 let receipt=if let Some(intent)=grant.audio_intent.as_ref(){
                     let intent=intent.lock().map_err(|_|cancelled())?.take().ok_or_else(cancelled)?;
-                    let game=game.0.lock().map_err(|_|cancelled())?;
+                    let mut game=game.0.lock().map_err(|_|cancelled())?;
                     Some(game.confirm_game_audio(intent,&frame)?)
                 }else{grant.audio.clone()};
                 let audio_src=receipt.as_ref().map(|r|recording_audio::open(&grant.scope,epoch,r)).transpose()?;
@@ -1211,11 +1270,15 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
             let captured_at=Instant::now();
             let start=match clock.origin(){0=>frame.pts_ns,v=>v};
             let ms=relative_pts(start,frame.pts_ns,prior_ms)?;
-            if prior_ms.is_some_and(|last|ms-last>FRESH_NS/1_000_000){return Err(io::Error::other("source video timeline interrupted"));}
+            let prior_ns=clock.completed();
+            if !source_gap_valid(prior_ns,frame.pts_ns) {
+                return Err(io::Error::other("source video timeline interrupted"));
+            }
             let header=if frames==0{packet_header(Some(spec))?}else{Vec::new()};
             let prefix=packet_prefix(ms,spec.row()?.checked_mul(spec.height as usize).ok_or(io::ErrorKind::InvalidData)?);
-            // Let PCM establish its input stream while FFmpeg reads first video packet.
-            clock.publish(start,frame.pts_ns,||{});
+            // Only the initial candidate opens a bounded one-block PCM
+            // priming window. Later video watermarks advance after full writes.
+            if frames==0 { clock.publish(start,frame.pts_ns,||{}); }
             let out=encoder.as_mut().and_then(|e|e.children.video.stdin.as_mut())
                 .ok_or_else(||io::Error::other("encoder video pipe closed"))?;
             let fd=out.as_raw_fd();
@@ -1232,7 +1295,11 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                     let drain=accepted&&grant.ordinary_cover.load(Ordering::Acquire);
                     let wrote=if drain{out.write(bytes)}else{
                         input_current(&game,grant,&stop,frame.pts_ns).and_then(|()|
-                            grant.submit_if_current(||{if !game.is_live(){return Err(cancelled());}out.write(bytes)}))
+                            grant.submit_if_current(||{
+                                if !game.is_live(){return Err(io::Error::new(io::ErrorKind::UnexpectedEof,
+                                    "game capture disconnected during write"));}
+                                out.write(bytes)
+                            }))
                     };
                     match wrote{
                         Ok(0)=>return Err(io::ErrorKind::WriteZero.into()),
@@ -1247,6 +1314,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
             partial=false;
             input_current(&game,grant,&stop,frame.pts_ns)?;
             if let Some(ledger)=target.replay(){ledger.note_source_frame(captured_at,frame.pts_ns).map_err(io::Error::other)?;}
+            clock.complete(frame.pts_ns);
             prior_ms=Some(ms);
             drop(frame);
             frames=frames.saturating_add(1);last_frame=Instant::now();
@@ -1259,9 +1327,15 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
         }
         Ok(())
     })();
-    let expected=stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live();
+    // Unexpected transport death while authorization is still live is not
+    // ordinary Stop. Do not publish a purported successful final replay.
+    // Previously authorized ordinary fence/user stop remains separate.
+    let expected=stop.load(Ordering::Acquire)||!grant.valid();
+    let result=result.and_then(|()|stream_end(expected,game.is_live()));
     game.cancel();
-    let audio_ok=audio.as_mut().is_none_or(PcmFeed::finish);
+    let audio_ok=audio.as_mut().is_none_or(|feed|feed.finish()&&clock.audio_tail_proven());
+    // A successful audio packet cannot make an incomplete video start or a
+    // trailing stalled frame into a complete recording/replay interval.
     // On normal EOF or fenced ordinary stop, only complete admitted packets
     // may be flushed. Any failed/partial Iris pipeline is killed, not published.
     let clean_end=result.is_ok()||(expected&&result.as_ref()
@@ -1329,7 +1403,7 @@ mod tests{
 
         let clock = PcmVideoClock::default();
         let start = 9_000_000_000;
-        assert_eq!(clock.pcm_pts_ms(start,None).unwrap(), None);
+        assert_eq!(clock.pcm_placement(start,start+PCM_PRIME_NS,None,true).unwrap(),PcmPlacement::BeforeOrigin);
 
         let latest_staged = Barrier::new(2);
         let reader_done = Barrier::new(2);
@@ -1341,16 +1415,16 @@ mod tests{
             latest_staged.wait();
             let latest = clock.latest.load(Ordering::Acquire);
             let origin = clock.origin();
-            let pcm = clock.pcm_pts_ms(start,None);
+            let pcm = clock.pcm_placement(start,start+PCM_PRIME_NS,None,true);
             // Release the writer before asserting so a regression can't
             // strand the worker at the barrier.
             reader_done.wait();
             writer.join().unwrap();
             assert_eq!(latest,start);
             assert_eq!(origin,0);
-            assert_eq!(pcm.unwrap(),None);
+            assert_eq!(pcm.unwrap(),PcmPlacement::BeforeOrigin);
         });
-        assert_eq!(clock.pcm_pts_ms(start,None).unwrap(),Some(0));
+        assert_eq!(clock.pcm_placement(start,start+PCM_PRIME_NS,None,true).unwrap(),PcmPlacement::Packet(0));
     }
 
     #[test]
@@ -1359,14 +1433,49 @@ mod tests{
         let start = 9_000_000_000;
         let next = start+37_000_000;
         clock.publish(start,start,||{});
-        clock.publish(start,next,||panic!("origin was already published"));
+        clock.complete(next);
         assert_eq!(clock.origin(),start);
-        assert_eq!(clock.pcm_pts_ms(start-1,None).unwrap(),None);
-        assert_eq!(clock.pcm_pts_ms(next,Some(0)).unwrap(),Some(37));
-        assert_eq!(clock.pcm_pts_ms(next+FRESH_NS,Some(37)).unwrap(),Some(187));
-        assert_eq!(clock.pcm_pts_ms(next+FRESH_NS+1,None).unwrap_err().to_string(),
+        assert_eq!(clock.pcm_placement(start-1,start+PCM_PRIME_NS-1,None,false).unwrap(),PcmPlacement::BeforeOrigin);
+        assert_eq!(clock.pcm_placement(start+17_000_000,next,Some(0),false).unwrap(),PcmPlacement::Packet(17));
+        assert_eq!(clock.pcm_placement(next,next+PCM_PRIME_NS,Some(17),false).unwrap(),PcmPlacement::WaitForVideo);
+        assert_eq!(clock.pcm_placement(next+FRESH_NS,next+FRESH_NS+1,None,false).unwrap_err().to_string(),
             "game audio/video phase diverged");
-        assert!(clock.pcm_pts_ms(next+999_999,Some(37)).is_err());
+        assert!(clock.pcm_placement(start+17_999_999,start+18_000_000,Some(17),false).is_err());
+    }
+
+    #[test]
+    fn w40_video_gap_uses_original_nanoseconds_and_disconnect_is_not_success() {
+        let start=9_000_000_000;
+        assert!(source_gap_valid(0,start));
+        for off in [37_000_000,112_000_000,FRESH_NS] {
+            assert!(source_gap_valid(start,start+off));
+        }
+        assert!(!source_gap_valid(start,start));
+        assert!(!source_gap_valid(start,start-1));
+        assert!(!source_gap_valid(start,start+FRESH_NS+1));
+        assert!(stream_end(true,false).is_ok()); // authorized explicit stop
+        assert!(stream_end(false,true).is_ok()); // supported quota completion
+        assert_eq!(stream_end(false,false).unwrap_err().kind(),io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn w40_pcm_prime_is_not_complete_and_short_video_gap_does_not_extend_tail() {
+        let clock=PcmVideoClock::default();
+        let start=9_000_000_000;
+        clock.publish(start,start,||{});
+        assert_eq!(clock.pcm_placement(start,start+20_000_000,None,true).unwrap(),PcmPlacement::Packet(0));
+        clock.note_pcm(start+20_000_000);
+        assert_eq!(clock.pcm_placement(start+20_000_000,start+40_000_000,Some(0),false).unwrap(),PcmPlacement::WaitForVideo);
+        assert!(!clock.audio_tail_proven()); // no completed video, regardless of FFmpeg admission.
+        clock.complete(start);
+        assert!(!clock.audio_tail_proven());
+        clock.complete(start+37_000_000);
+        assert!(clock.audio_tail_proven());
+        assert_eq!(clock.pcm_placement(start+20_000_000,start+40_000_000,Some(0),false).unwrap(),PcmPlacement::WaitForVideo);
+        clock.complete(start+112_000_000); // genuine VFR gap; no duplicate pts/count fill
+        assert_eq!(clock.pcm_placement(start+20_000_000,start+40_000_000,Some(0),false).unwrap(),PcmPlacement::Packet(20));
+        clock.note_pcm(start+40_000_000);
+        assert!(clock.audio_tail_proven());
     }
 
     #[test]
@@ -1382,7 +1491,7 @@ mod tests{
             account: 1, app_id: 2, session: 3, output: "SYNTHETIC".into(),
         },Instant::now());
         grant.revoke();
-        assert_eq!(clock.pcm_pts_ms(packet.pts_ns,None).unwrap(),Some(0));
+        assert_eq!(clock.pcm_placement(packet.pts_ns,packet.end_ns().unwrap(),None,true).unwrap(),PcmPlacement::Packet(0));
         assert!(!grant.valid());
         assert_eq!(grant.submit_if_current::<()>(|| panic!("revoked PCM write")).unwrap_err().kind(),
             io::ErrorKind::Interrupted);

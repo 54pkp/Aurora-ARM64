@@ -1,8 +1,128 @@
 //! Cloud uses the existing launcher policy, not a new flag or account-wide sync.
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+
 use i18n::t;
 use client::cloud::{BackupInventory, CloudPendingKey, CloudPendingReadout, CloudRunResult, CloudRuntimeView};
+use client::{Event, State};
+use model::{AppId, SteamId};
 use super::super::Frame;
 use super::{Act, Row, Page, act, action_row, flag, toggle};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Owner {
+    id: SteamId,
+    epoch: u64,
+}
+
+impl Owner {
+    fn current(state: &State) -> Option<Self> {
+        let id = crate::offline_ui::session_owner(state)?;
+        (state.launch_epoch != 0).then_some(Self { id, epoch: state.launch_epoch })
+    }
+}
+
+#[derive(Clone)]
+struct Visit {
+    owner: Owner,
+    view: CloudRuntimeView,
+    // Rotated on a link boundary even if the account and login epoch stayed the same.
+    connection: Arc<()>,
+    online: bool,
+}
+
+#[derive(Clone, Default)]
+struct Receipts {
+    pending: CloudPendingReadout,
+    working: BTreeMap<AppId, u64>,
+    conflicts: BTreeMap<AppId, u64>,
+    last: Option<(AppId, u64, CloudRunResult)>,
+    last_transfer: Option<(AppId, u64)>,
+}
+
+impl Receipts {
+    fn observe(&mut self, state: &State, event: &Event) {
+        match event {
+            Event::CloudSyncing { app_id } => {
+                if let Some(begun) = state.cloud_pending_readout_stamp(*app_id) {
+                    self.working.insert(*app_id, begun.turn);
+                    self.conflicts.remove(app_id);
+                }
+            }
+            Event::CloudReport { report, .. } => {
+                let id = report.app_id;
+                let Some(turn) = self.working.get(&id).copied() else { return };
+                // The post-State reducer must have settled the same accepted begin.
+                // A rejected, unmatched or duplicate report cannot advance the page.
+                if !state.cloud_readout_stamp(id).is_some_and(|stamp| stamp.turn == turn) {
+                    return;
+                }
+                let Some(applied) = state.cloud.get(&id) else { return };
+                self.working.remove(&id);
+                let result = if !applied.errors.is_empty() {
+                    CloudRunResult::Failed
+                } else if applied.review_changed {
+                    CloudRunResult::Changed
+                } else if !applied.conflicts.is_empty() {
+                    self.conflicts.insert(id, turn);
+                    CloudRunResult::Conflicts
+                } else if applied.downloaded != 0 || applied.uploaded != 0 {
+                    CloudRunResult::Transferred
+                } else {
+                    CloudRunResult::Checked
+                };
+                self.last = Some((id, applied.finished, result));
+                if result == CloudRunResult::Transferred {
+                    self.last_transfer = Some((id, applied.finished));
+                }
+            }
+            _ => {}
+        }
+        // Use the State reducer's paired account/epoch/connection/read projection,
+        // not the handoff view's historical snapshot of the online queue.
+        self.pending = state.cloud_pending_readout().clone();
+    }
+}
+
+fn keeps_connection(prior: (Owner, bool), next: (Owner, bool), same_view: bool, logged_in: bool) -> bool {
+    prior == next && same_view && !logged_in
+}
+
+thread_local! {
+    static OVERVIEW: RefCell<Option<(Visit, Receipts)>> = const { RefCell::new(None) };
+}
+
+/// Called by the existing Settings observer *after* the admitted event is applied.
+/// Retain only this settings readout's scalar receipts, not a copy of CloudReport.
+pub(super) fn observe_after_apply(state: &State, event: &Event) {
+    if !matches!(event, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+        | Event::LoginFailed(_) | Event::LoginCancelled | Event::ConnectionError { .. }
+        | Event::Link(_) | Event::LaunchEpoch { .. } | Event::CloudPendingPaired(_)
+        | Event::CloudSyncing { .. } | Event::CloudReport { .. })
+    {
+        return;
+    }
+    OVERVIEW.with_borrow_mut(|slot| {
+        let candidate = Owner::current(state).zip(crate::offline_ui::cloud_view())
+            .filter(|(owner, view)| view.snapshot().is_some_and(|summary| summary.owner == owner.id));
+        let Some((owner, view)) = candidate else {
+            *slot = None;
+            return;
+        };
+        let online = state.online();
+        if !slot.as_ref().is_some_and(|(v, _)| keeps_connection(
+            (v.owner, v.online), (owner, online), v.view.same_login(&view),
+            matches!(event, Event::LoggedIn { .. }),
+        ))
+        {
+            *slot = Some((Visit { owner, view, connection: Arc::new(()), online }, Receipts::default()));
+        }
+        if let Some((_, receipts)) = slot {
+            if online {
+                receipts.observe(state, event);
+            }
+        }
+    });
+}
 
 pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
     let mut rows = vec![
@@ -15,23 +135,30 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
         action_row("cloud-screenshots", ui::icons::CAMERA, t!("Open screenshot manager"),
             act(|bp, f, _| bp.open(Page::Embedded("screenshots".into(), None), f.now))),
     ];
-    let Some(view) = crate::offline_ui::cloud_view() else {
+    let Some((visit, receipts)) = OVERVIEW.with_borrow(Clone::clone) else {
         rows.push(info(t!("Cloud activity"), t!("No current account data")));
         return rows;
     };
-    let Some(s) = view.snapshot() else {
+    let Some(s) = crate::offline_ui::cloud_view()
+        .filter(|live| live.same_login(&visit.view))
+        .and_then(|live| live.snapshot())
+        .filter(|s| s.owner == visit.owner.id)
+    else {
         rows.push(info(t!("Cloud activity"), t!("No current account data")));
         return rows;
     };
-    rows.push(info(t!("Cloud connection"), if s.online { t!("Online") } else { t!("Offline") }));
-    rows.push(info(t!("Games syncing"), s.active.len()));
-    rows.push(info(t!("Games with conflicts"), if s.online { s.conflicts.len().to_string() }
-        else { t!("Reconnect to review").into() }));
-    let (pending_count, check_rows) = pending_readout(s.online, &s.pending_readout, |key, id| {
-        game_action(&view, id, GameAction::Check(key))
+    rows.push(info(t!("Cloud connection"), if visit.online { t!("Online") } else { t!("Offline") }));
+    if visit.online {
+        rows.push(info(t!("Games syncing"), receipts.working.len()));
+        rows.push(info(t!("Games with conflicts"), receipts.conflicts.len()));
+    } else {
+        rows.push(info(t!("Cloud activity"), t!("Reconnect to review")));
+    }
+    let (pending_count, check_rows) = pending_readout(visit.online, &receipts.pending, |key, id| {
+        game_action(&visit, id, GameAction::Check(key))
     });
     if let Some(pending_count) = pending_count { rows.push(pending_count); }
-    let last = s.last.map(|(id, stamp, result)| {
+    let last = receipts.last.map(|(id, stamp, result)| {
         let outcome = match result {
             CloudRunResult::Checked => t!("Checked; no transfer"),
             CloudRunResult::Transferred => t!("Files transferred"),
@@ -39,10 +166,15 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
             CloudRunResult::Failed => t!("Check or sync failed"),
             CloudRunResult::Changed => t!("Files changed; review again"),
         };
-        t!("{result} · App {id} · {when}", result = outcome, id = id, when = ui::ago(stamp))
+        if stamp == 0 {
+            format!("{outcome} · {}", t!("App {id}", id = id))
+        } else {
+            t!("{result} · App {id} · {when}", result = outcome, id = id, when = ui::ago(stamp))
+        }
     }).unwrap_or_else(|| t!("No result in this session").into());
     rows.push(info(t!("Last cloud operation"), last));
-    let transferred = s.last_transfer.map(|(id, stamp)| t!("App {id} · {when}", id = id, when = ui::ago(stamp)))
+    let transferred = receipts.last_transfer.map(|(id, stamp)| if stamp == 0 { t!("App {id}", id = id) }
+        else { t!("App {id} · {when}", id = id, when = ui::ago(stamp)) })
         .unwrap_or_else(|| t!("No verified transfer in this session").into());
     rows.push(info(t!("Last successful file transfer"), transferred));
     rows.push(info(t!("Account cloud quota"), t!("Steam reports usage and limits per game; no account total is available here.")));
@@ -53,23 +185,23 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
         BackupInventory::Unavailable => t!("Could not verify local backups").into(),
     };
     rows.push(info(t!("Local rollback backups"), inventory));
-    let check = view.clone();
+    let check = visit.clone();
     rows.push(action_row("cloud-verify-backups", ui::icons::REFRESH, t!("Verify local rollback backups"),
         act(move |_, f, ctx| {
             if !current(&check, f) { unavailable(f); return }
             let repaint = ctx.clone();
-            check.refresh_backups(move || repaint.request_repaint());
+            check.view.refresh_backups(move || repaint.request_repaint());
         })));
     rows.extend(check_rows);
     let mut add_game = |id, action| {
-        rows.push(game_row(s.online, id, action, || game_action(&view, id, action)));
+        rows.push(game_row(visit.online, id, action, || game_action(&visit, id, action)));
     };
-    for &id in &s.conflicts {
-        add_game(id, GameAction::Review);
+    for (&id, &turn) in &receipts.conflicts {
+        add_game(id, GameAction::Review(turn));
     }
-    let mut browse = s.backup_apps.clone();
-    browse.extend(s.conflicts.iter().copied());
-    if let Some((id, _, _)) = s.last { browse.insert(id); }
+    let mut browse = s.backup_apps;
+    browse.extend(receipts.conflicts.keys().copied());
+    if let Some((id, _, _)) = receipts.last { browse.insert(id); }
     for id in browse { add_game(id, GameAction::Browse); }
     rows
 }
@@ -98,10 +230,12 @@ fn info(label: &str, value: impl ToString) -> Row {
     Row::Info { label: label.to_owned(), value: value.to_string() }
 }
 
-fn current(view: &CloudRuntimeView, f: &Frame<'_>) -> bool {
+fn current(visit: &Visit, f: &Frame<'_>) -> bool {
     let s = &f.app.state;
-    !f.app.demo && s.phase == client::state::Phase::LoggedIn && s.account != "demo"
-        && f.app.client.cloud_runtime_view(s.steam_id).is_some_and(|v| v.same_login(view))
+    !f.app.demo && Owner::current(s) == Some(visit.owner) && s.online() == visit.online
+        && f.app.client.cloud_runtime_view(s.steam_id).is_some_and(|v| v.same_login(&visit.view))
+        && OVERVIEW.with_borrow(|slot| slot.as_ref().is_some_and(|(now, _)|
+            Arc::ptr_eq(&now.connection, &visit.connection)))
 }
 
 fn unavailable(f: &mut Frame<'_>) {
@@ -109,24 +243,24 @@ fn unavailable(f: &mut Frame<'_>) {
 }
 
 #[derive(Clone, Copy)]
-enum GameAction { Check(CloudPendingKey), Review, Browse }
+enum GameAction { Check(CloudPendingKey), Review(u64), Browse }
 
 fn game_row(online: bool, id: model::AppId, action: GameAction, make_action: impl FnOnce() -> Act) -> Row {
-    if !online && matches!(action, GameAction::Check(_) | GameAction::Review) {
+    if !online && matches!(action, GameAction::Check(_) | GameAction::Review(_)) {
         return info(t!("Cloud action unavailable"), t!("Reconnect to review"));
     }
     let (key, icon, label) = match action {
         GameAction::Check(_) => ("check", ui::icons::REFRESH, t!("Check pending saves: App {id}", id = id)),
-        GameAction::Review => ("review", ui::icons::WARNING, t!("Review conflicts: App {id}", id = id)),
+        GameAction::Review(_) => ("review", ui::icons::WARNING, t!("Review conflicts: App {id}", id = id)),
         GameAction::Browse => ("browse", ui::icons::FOLDER, t!("Cloud files and backups: App {id}", id = id)),
     };
     action_row(&format!("cloud-{key}-{id}"), icon, &label, make_action())
 }
 
-fn game_action(view: &CloudRuntimeView, id: model::AppId, action: GameAction) -> Act {
-    let view = view.clone();
+fn game_action(visit: &Visit, id: AppId, action: GameAction) -> Act {
+    let visit = visit.clone();
     act(move |bp, f, ctx| {
-        if !current(&view, f) || bp.in_game() { unavailable(f); return }
+        if !current(&visit, f) || bp.in_game() { unavailable(f); return }
         let Some(dir) = crate::offline_ui::cloud_review_install(&f.app.state, &f.app.local, id)
             else { unavailable(f); return };
         // Browse delegates to the existing per-game UI. It never means "restore"
@@ -149,7 +283,11 @@ fn game_action(view: &CloudRuntimeView, id: model::AppId, action: GameAction) ->
                 f.app.client.send(client::Command::CloudSync { app_id: id, install_dir: dir,
                     mode: client::cloud::Mode::Check, keep_local: vec![], keep_cloud: vec![], then_launch: None });
             }
-            GameAction::Review => {
+            GameAction::Review(turn) => {
+                if !f.app.state.cloud_readout_stamp(id).is_some_and(|stamp| stamp.turn == turn) {
+                    unavailable(f);
+                    return;
+                }
                 // An ordinary failed launch Cloud operation is not a held save
                 // decision. Do not turn it into a manual conflict transaction.
                 let failed_launch = f.app.state.launch_scope.is_some_and(|scope| scope.app_id == id)
@@ -194,6 +332,67 @@ mod tests {
         });
         assert_eq!(built, [(key, 41), (key, 73)]);
         assert_eq!(buttons.len(), 2);
+    }
+
+    fn online_state(owner: SteamId, epoch: u64) -> State {
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner, epoch });
+        state.apply(&Event::Link(client::Link::Online));
+        state
+    }
+
+    fn apply(page: &mut Receipts, state: &mut State, event: Event) {
+        state.apply(&event);
+        page.observe(state, &event);
+    }
+
+    #[test]
+    fn overview_only_shows_a_transfer_with_the_paired_applied_turn() {
+        let mut page = Receipts::default();
+        let mut state = online_state(7, 8);
+        let result = |id, stamp, uploaded| Event::CloudReport {
+            held_launch: None,
+            report: model::CloudReport { app_id: id, finished: stamp, uploaded, ..Default::default() },
+        };
+        apply(&mut page, &mut state, result(41, 100, 3));
+        assert_eq!(page.last, None);
+        apply(&mut page, &mut state, Event::CloudSyncing { app_id: 41 });
+        apply(&mut page, &mut state, result(73, 101, 9));
+        assert_eq!(page.last, None);
+        apply(&mut page, &mut state, result(41, 102, 3));
+        assert_eq!(page.last, Some((41, 102, CloudRunResult::Transferred)));
+        apply(&mut page, &mut state, result(41, 999, 9));
+        assert_eq!(page.last_transfer, Some((41, 102)));
+        apply(&mut page, &mut state, Event::CloudSyncing { app_id: 41 });
+        apply(&mut page, &mut state, result(41, 103, 0));
+        assert_eq!(page.last, Some((41, 103, CloudRunResult::Checked)));
+        assert_eq!(page.last_transfer, Some((41, 102)));
+    }
+
+    #[test]
+    fn overview_retired_connection_cannot_reaccept_even_the_same_old_report() {
+        let mut first = Receipts::default();
+        let mut state = online_state(7, 8);
+        let report = Event::CloudReport { held_launch: None,
+            report: model::CloudReport { app_id: 41, finished: 100, uploaded: 1, ..Default::default() } };
+        apply(&mut first, &mut state, Event::CloudSyncing { app_id: 41 });
+        apply(&mut first, &mut state, report.clone());
+        assert!(first.last_transfer.is_some());
+        let owner = Owner::current(&state).unwrap();
+        assert!(keeps_connection((owner, true), (owner, true), true, false));
+        assert!(!keeps_connection((owner, true), (owner, false), true, false));
+        state.apply(&Event::Link(client::Link::Offline));
+        // The same login can be online again after the previous turn is retired.
+        state.apply(&Event::Link(client::Link::Online));
+        assert!(!keeps_connection((owner, false), (owner, true), true, false));
+        assert!(!keeps_connection((owner, true), (owner, true), false, false));
+        assert!(!keeps_connection((owner, true), (owner, true), true, true));
+        assert!(!keeps_connection((owner, true), (Owner { epoch: 9, ..owner }, true), true, false));
+        let mut current = Receipts::default();
+        apply(&mut current, &mut state, report);
+        assert_eq!(current.last, None);
+        assert_eq!(current.last_transfer, None);
     }
 
     #[test]

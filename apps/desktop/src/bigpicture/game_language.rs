@@ -2,6 +2,8 @@
 //! Only an explicit confirmation requests content. Reading this page never installs it.
 use super::paint;
 use super::screens::{compact_row, heading, with_library};
+use super::settings::property_input::{PropertyCommit, commit_property_value};
+use super::steam_ui::game_menus::begin_complete_property_row;
 use super::steam_skin::SpPalette;
 use super::{BigPicture, Frame, Page};
 use client::game_language::{choices, in_game_only};
@@ -201,6 +203,56 @@ fn suppress_outer_ring_if_steam(bp: &mut BigPicture, steam_skin: bool, focused: 
     }
 }
 
+// Keep focus and pointer bounds identical to the actual wrapped text row.
+// Status is a separate column only while there is room for both readings.
+#[derive(Clone, Copy, Debug)]
+struct LanguageColumns {
+    pad: f32,
+    icon_lane: f32,
+    title_w: f32,
+    status_w: f32,
+    stacked: bool,
+}
+
+fn language_columns(width: f32, s: f32, status_width: Option<f32>) -> LanguageColumns {
+    let pad = (16.0 * s).min(width * 0.10);
+    let icon_lane = (30.0 * s).min(width * 0.20);
+    let usable = (width - 2.0 * pad - icon_lane).max(1.0);
+    let Some(status_width) = status_width else {
+        return LanguageColumns { pad, icon_lane, title_w: usable, status_w: 0.0, stacked: false };
+    };
+    if usable < 220.0 * s {
+        LanguageColumns { pad, icon_lane, title_w: usable, status_w: usable, stacked: true }
+    } else {
+        let status_w = status_width.min(usable * 0.36).max(1.0);
+        let gap = (12.0 * s).min(usable * 0.08);
+        LanguageColumns { pad, icon_lane, title_w: (usable - status_w - gap).max(1.0),
+            status_w, stacked: false }
+    }
+}
+
+fn lang_row_columns(p: &egui::Painter, width: f32, s: f32, status: &str) -> LanguageColumns {
+    language_columns(width, s, (!status.is_empty()).then(||
+        paint::text_width(p, status, w::font_semibold(15.0 * s))))
+}
+
+fn language_text_extent(title_h: f32, status_h: f32, stacked: bool, s: f32) -> f32 {
+    if stacked && status_h > 0.0 { title_h + 5.0 * s + status_h }
+    else { title_h.max(status_h) }
+}
+
+fn lang_row_height(p: &egui::Painter, width: f32, s: f32, title: &str, status: &str) -> f32 {
+    let c = lang_row_columns(p, width, s, status);
+    let measure = |text: &str, font: egui::FontId, width: f32|
+        p.layout(text.to_owned(), font, egui::Color32::WHITE, width).size().y;
+    // Focus/selection changes the font weight, not the surrounding geometry.
+    let title_h = measure(title, w::font(17.0 * s), c.title_w)
+        .max(measure(title, w::font_semibold(17.0 * s), c.title_w));
+    let status_h = if status.is_empty() { 0.0 }
+        else { measure(status, w::font_semibold(15.0 * s), c.status_w) };
+    (language_text_extent(title_h, status_h, c.stacked, s) + 16.0 * s).max(54.0 * s).max(44.0)
+}
+
 fn lang_row(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -233,44 +285,29 @@ fn lang_row(
         );
         p.rect_filled(accent, egui::CornerRadius::ZERO, SpPalette::BLUE_8);
     }
+    let c = lang_row_columns(p, rect.width(), s, status);
+    let content = p.with_clip_rect(rect.intersect(ui.clip_rect()));
     let cy = rect.center().y;
-    let icon_x = rect.left() + 18.0 * s;
-    p.text(
-        pos2(icon_x, cy),
-        Align2::LEFT_CENTER,
-        icon,
-        w::font(18.0 * s),
-        icon_color,
+    let icon_x = rect.left() + c.pad;
+    content.text(
+        pos2(icon_x, cy), Align2::LEFT_CENTER, icon, w::font(18.0 * s), icon_color,
     );
-    let status_w = if status.is_empty() {
-        0.0
-    } else {
-        let sw = paint::text_width(p, status, w::font_semibold(15.0 * s));
-        paint::line(
-            p,
-            pos2(rect.right() - 16.0 * s, cy),
-            Align2::RIGHT_CENTER,
-            status,
-            w::font_semibold(15.0 * s),
-            sub_ink,
-            (rect.width() * 0.35).max(1.0),
-        );
-        sw + 24.0 * s
-    };
-    let text_x = icon_x + 28.0 * s;
-    paint::line(
-        p,
-        pos2(text_x, cy),
-        Align2::LEFT_CENTER,
-        label_text,
-        if hit.focused || selected {
-            w::font_semibold(17.0 * s)
-        } else {
-            w::font(17.0 * s)
-        },
-        ink,
-        (rect.right() - text_x - status_w - 16.0 * s).max(1.0),
-    );
+    let title = content.layout(label_text.to_owned(),
+        if hit.focused || selected { w::font_semibold(17.0 * s) } else { w::font(17.0 * s) },
+        ink, c.title_w);
+    let status = (!status.is_empty()).then(|| content.layout(status.to_owned(),
+        w::font_semibold(15.0 * s), sub_ink, c.status_w));
+    let status_h = status.as_ref().map_or(0.0, |g| g.size().y);
+    let title_h = title.size().y;
+    let text_x = icon_x + c.icon_lane;
+    let extent = language_text_extent(title_h, status_h, c.stacked, s);
+    let title_y = if c.stacked { cy - extent * 0.5 } else { cy - title_h * 0.5 };
+    content.galley(pos2(text_x, title_y), title, ink);
+    if let Some(status) = status {
+        let (x, y) = if c.stacked { (text_x, title_y + title_h + 5.0 * s) }
+            else { ((rect.right() - c.pad - status.size().x).max(text_x + c.title_w), cy - status_h * 0.5) };
+        content.galley(pos2(x, y), status, sub_ink);
+    }
     hit
 }
 
@@ -282,6 +319,53 @@ fn next_update(bp: &BigPicture, f: &Frame, id: AppId, language: &str, busy: bool
     let game = bp.installation(f.app, id)?;
     let app = f.app.state.apps.as_ref()?.get(&id)?;
     Update::plan(app, game, language, &bp.manage, owner)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PreferenceScope {
+    owner: model::SteamId,
+    login: u64,
+    app: AppId,
+}
+
+pub(super) fn preference_scope(f: &Frame<'_>, id: AppId) -> Option<PreferenceScope> {
+    let state = &f.app.state;
+    let owner = super::identity::viewer(state)?;
+    (!f.app.demo && state.launch_epoch != 0 && id != 0)
+        .then_some(PreferenceScope { owner, login: state.launch_epoch, app: id })
+}
+
+pub(super) fn save_preference(
+    f: &mut Frame<'_>, scope: PreferenceScope, displayed: &str, chosen: &str,
+) -> bool {
+    let expected = displayed.to_owned();
+    let result = if preference_scope(f, scope.app) != Some(scope) {
+        PropertyCommit::Stale
+    } else {
+        with_library(f.app, f.actions, |lib, cx| {
+            if lib.is_app_busy(cx, scope.app) || lib.launch_dialog_pending()
+                || cx.state.playing == Some(scope.app) || cx.state.launching == Some(scope.app)
+            {
+                return PropertyCommit::Stale;
+            }
+            let current = lib.game_manage_snapshot(scope.app).language;
+            commit_property_value(&expected, Some(current), chosen.to_owned(), |wanted| {
+                lib.commit_game_language(cx.state, scope.owner, scope.login, scope.app, &expected, wanted)
+            })
+        }).unwrap_or(PropertyCommit::Stale)
+    };
+    let notice = match result {
+        PropertyCommit::Verified => return true,
+        PropertyCommit::Unchanged => return false,
+        PropertyCommit::Stale => t!("The game or its installation has changed. Return to the game and try again."),
+        PropertyCommit::Failed(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            t!("Could not confirm the write. Check the saved value before trying again.")
+        }
+        PropertyCommit::Failed(_) => t!("Could not save the preference; previous preference retained"),
+        PropertyCommit::Unverified => t!("Could not confirm the write. Check the saved value before trying again."),
+    };
+    f.actions.push(extensions::Action::Toast(notice.to_owned()));
+    false
 }
 
 // Retain one presentation stamp, never the labels or another game's rows.
@@ -342,8 +426,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
 
     let s = f.s;
     let steam_skin = f.is_steam_skin();
-    let (current, busy) = with_library(f.app, f.actions, |lib, cx| {
-        (lib.game_manage_snapshot(id).language, lib.is_app_busy(cx, id))
+    let (saved, busy) = with_library(f.app, f.actions, |lib, cx| {
+        (lib.game_manage_snapshot(id).language, lib.is_app_busy(cx, id) || lib.launch_dialog_pending()
+            || cx.state.playing == Some(id) || cx.state.launching == Some(id))
     })
     .unwrap_or_else(|| (String::new(), true));
     let installed = bp.installation(f.app, id);
@@ -374,12 +459,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     let mut y = top + 20.0 * s;
     // Compare Steam keys even for older preferences/manifests stored as locale tags.
     // The empty follow-game choice is an intentional sentinel, not a UI locale.
-    let current = client::game_language::canonical_token(&current).unwrap_or(current);
+    let current = client::game_language::canonical_token(&saved).unwrap_or_else(|| saved.clone());
     let current_in_options = options.contains(&current);
     let update = next_update(bp, f, id, &current, busy);
-    let visit = Id::unique(("language-list", f.app.state.steam_id, id, bp.page_since.to_bits()));
+    let visit = Id::unique(("language-list", f.app.state.steam_id, f.app.state.launch_epoch,
+        id, bp.page_since.to_bits(), bp.page_focus_epoch, ui.ctx().viewport_id()));
+    let clip = ui.clip_rect();
+    let geometry = (left.to_bits(), width.to_bits(), s.to_bits(),
+        clip.left().to_bits(), clip.top().to_bits(), clip.right().to_bits(), clip.bottom().to_bits());
     let target = update.as_ref().map(|u| (&u.language, &u.library, &u.branch, u.installed_build, u.target_build));
-    let rows = visit.with((&options, &current, has_owned, target));
+    let rows = visit.with((&options, &saved, has_owned, target, geometry));
     let (ready, initial_load) = readiness(bp, ui, visit, rows, options.is_empty());
     if initial_load
         && current_in_options
@@ -412,7 +501,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         );
     }
     if let Some(update) = update {
-        let row_h = (54.0 * s).max(44.0);
+        let update_label = t!("Update to use {language}", language = label(&update.language));
+        let row_h = if steam_skin { lang_row_height(ui.painter(), width, s, &update_label, t!("Preview")) }
+            else { (54.0 * s).max(44.0) };
         let step = row_h + (10.0 * s).max(6.0);
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let update_id = Id::unique(("language-update", id, &update.language, update.target_build));
@@ -424,12 +515,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             update_id,
             rect,
             icons::DOWNLOAD,
-            &t!("Update to use {language}", language = label(&update.language)),
+            &update_label,
             t!("Preview"),
             true,
         );
         let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-        if deliberate_activate(ready, hit.activated, bp.focus.moved, already_focused, clicked) {
+        if presented_apply(ready, rect, ui.clip_rect(), hit.activated, bp.focus.moved, already_focused, clicked) {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let update = {
                 let mut selected = update;
@@ -451,6 +542,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     }
     let language_owner=super::identity::viewer(&f.app.state).filter(|_| !f.app.demo);
     let installed = bp.manage.proven_language(owned, bp.installation(f.app,id), language_owner);
+    let preference = preference_scope(f, id).filter(|_| {
+        !busy && has_owned && bp.page() == Page::GameLanguage(id) && ui.is_enabled()
+            && super::handoff::focused(ui.ctx()) && bp.menu.is_none() && bp.quick_access.is_none()
+            && bp.game_gear_menu.is_none() && !bp.launch_dialog && !bp.osk_open()
+    });
+    let mut consumed = false;
     for code in std::iter::once("").chain(options.iter().map(String::as_str)) {
         let row = Id::unique(("game-language", id, code));
         let selected = current.eq_ignore_ascii_case(code);
@@ -477,14 +574,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         } else {
             ""
         };
-        let row_h = (54.0 * s).max(44.0);
+        let row_h = if steam_skin { lang_row_height(ui.painter(), width, s, title, status) }
+            else { (54.0 * s).max(44.0) };
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let icon = if selected { icons::CHECK } else { icons::GLOBE };
-        let already_focused = bp.focus.current == Some(row);
+        let gesture = begin_complete_property_row(ui, &mut bp.focus, row, rect, clip,
+            preference.map(|scope| rows.with((scope, code))));
         let hit = lang_row(bp, ui, f, row, rect, icon, title, status, selected);
-        let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-        if deliberate_activate(ready, hit.activated, bp.focus.moved, already_focused, clicked) && !selected {
-            with_library(f.app, f.actions, |lib, _| lib.set_game_language(id, code));
+        if gesture.accept(ui, row, hit.activated) && ready && !selected && !consumed
+            && let Some(scope) = preference
+        {
+            consumed = true;
+            save_preference(f, scope, &saved, code);
+            ui.ctx().request_repaint();
         }
         y += row_h + (8.0 * s).max(6.0);
     }
@@ -649,7 +751,8 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     );
     let lib_line = update.library.display().to_string();
 
-    let visit = Id::unique(("language-review", f.app.state.steam_id, id, bp.page_since.to_bits()));
+    let visit = Id::unique(("language-review", f.app.state.steam_id, f.app.state.launch_epoch,
+        id, bp.page_since.to_bits(), bp.page_focus_epoch, ui.ctx().viewport_id()));
     let online = f.app.state.online();
     let current = current_review(bp, f, &update, false);
     let eligible = update.can_download(online, viewer, current.as_ref());
@@ -1114,6 +1217,44 @@ mod tests {
         assert!(!deliberate_activate(true, true, false, false, false));
         assert!(deliberate_activate(true, true, false, true, false));
         assert!(deliberate_activate(true, true, false, false, true));
+    }
+
+    #[test]
+    fn w36_language_row_columns_preserve_long_names_and_status_at_large_text_scale() {
+        for s in [1.20, 1.35, 1.50] {
+            let width = 440.0;
+            let c = language_columns(width, s, Some(3000.0));
+            let usable = width - 2.0 * c.pad - c.icon_lane;
+            assert!(c.title_w > usable * 0.5);
+            assert!(c.status_w <= usable * 0.36 + 0.01);
+            assert!(c.title_w + c.status_w <= usable + 0.01);
+            let narrow = language_columns(200.0, s, Some(2000.0));
+            assert!(narrow.stacked && narrow.title_w == narrow.status_w);
+            let full = language_columns(width, s, None);
+            assert_eq!(full.title_w, usable);
+            assert!(language_text_extent(48.0, 35.0, true, s) > 83.0);
+            assert_eq!(language_text_extent(48.0, 35.0, false, s), 48.0);
+        }
+    }
+
+    #[test]
+    fn w36_language_activation_rejects_replacement_scope_and_clipped_row() {
+        let row = Rect::from_min_size(pos2(10.0, 20.0), vec2(300.0, 120.0));
+        let visible = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 200.0));
+        let original = Id::unique(("lang", 1u64, 2u64, 9u32));
+        let old = Shown { frame: 10, visit: original, rows: Id::unique("rows"), empty: false };
+        let same = Shown { frame: 11, ..old };
+        for visit in [Id::unique(("lang", 1u64, 3u64, 9u32)),
+            Id::unique(("lang", 1u64, 2u64, 10u32))] {
+            let new = Shown { visit, ..same };
+            assert!(!new.follows(Some(old)).0);
+        }
+        assert!(same.follows(Some(old)).0);
+        let relayout = Shown { rows: Id::unique("different geometry"), ..same };
+        assert!(!relayout.follows(Some(old)).0);
+        assert!(!presented_apply(true, row, visible.shrink2(vec2(0.0, 70.0)), true, false, true, true));
+        assert!(!presented_apply(false, row, visible, true, false, true, true));
+        assert!(presented_apply(true, row, visible, true, false, true, true));
     }
 
     #[test]

@@ -498,7 +498,7 @@ pub(super) fn osk_position_dropdown_root(bp: &BigPicture) -> bool {
 pub(super) fn restore_osk_position_row_focus(bp: &mut BigPicture) {
     if matches!(bp.page(), Page::Settings) && bp.settings.section == KEYBOARD {
         let id = osk_position_dropdown::root_focus_id();
-        bp.focus.current = Some(id);
+        bp.focus.redirect_direction(id);
         bp.settings.last_focus = Some(id);
         bp.settings.pending_step = None;
     }
@@ -532,7 +532,7 @@ pub(super) fn consume_osk_position_back(bp: &mut BigPicture) -> bool {
 pub(super) fn restore_osk_theme_row_focus(bp: &mut BigPicture) {
     if matches!(bp.page(), Page::Settings) && bp.settings.section == KEYBOARD {
         let id = osk_position_dropdown::theme_root_focus_id();
-        bp.focus.current = Some(id);
+        bp.focus.redirect_direction(id);
         bp.settings.last_focus = Some(id);
         bp.settings.pending_step = None;
     }
@@ -821,6 +821,69 @@ fn service_mode_preview(bp: &mut BigPicture, ctx: &egui::Context, foreground: bo
     (!preview.detached && scope && foreground,false)
 }
 
+/// Use the delivered paint clip, not the bottom row's previous bounds. The
+/// measured compatibility sheet is centered above the footer and scrolls all
+/// options. Its card is capped at 85% of this viewport, with a 48s header plus
+/// 16s vertical padding. On short/Auto views the physical 44px row floor can
+/// exceed the remaining list even when the previous 135s fit gate passed.
+/// Keep the requested scale whenever it fits; shrink only the picker as far
+/// as necessary for one complete physical target. Never shrink that floor.
+pub(super) fn settings_compat_picker_surface(
+    screen: Rect, clip: Rect, scale: f32,
+) -> Option<(Rect, f32)> {
+    let viewport = screen.intersect(clip);
+    if !primitives::rect_is_finite(viewport) { return None; }
+    let requested = primitives::sanitize_scale(scale);
+    let room = viewport.height() * 0.85 - 0.5;
+    let header_and_padding = 64.0;
+    let natural_row = crate::bigpicture::steam_skin::SpMetrics::FIELD_ROW_HEIGHT;
+    let adapted = requested
+        .min((viewport.width() - 0.5) / 120.0)
+        .min((viewport.height() - 0.5) / 135.0)
+        .min(room / (header_and_padding + natural_row))
+        .min((room - paint::MIN_HIT_TARGET_PX) / header_and_padding);
+    if adapted < 0.5 || !settings_picker_fits(viewport, adapted) {
+        return None;
+    }
+    let list_h = viewport.height() * 0.85 - header_and_padding * adapted;
+    let row_h = paint::row_height(natural_row, adapted);
+    let narrowest_list_w = (crate::bigpicture::steam_skin::SpMetrics::CONTEXT_MENU_MIN_WIDTH * adapted)
+        .min(viewport.width() * 0.90) - 16.0 * adapted;
+    (list_h >= row_h && narrowest_list_w >= paint::MIN_HIT_TARGET_PX)
+        .then_some((viewport, adapted))
+}
+
+#[derive(Default)]
+pub(super) struct SettingsPickerGeometry {
+    last: Option<(Rect, f32, Option<f32>)>,
+    reflow_frame: Option<u64>,
+    retired_pointer: bool,
+}
+
+impl SettingsPickerGeometry {
+    pub(super) fn observe(
+        &mut self, frame: u64, viewport: Rect, scale: f32, unit: Option<f32>, pointer: bool,
+    ) -> (bool, bool) {
+        let next = (viewport, scale, unit);
+        if self.last.is_some_and(|old| old != next) {
+            self.reflow_frame = Some(frame);
+        }
+        self.last = Some(next);
+        let reflow = self.reflow_frame == Some(frame);
+        if !pointer {
+            self.retired_pointer = false;
+        } else if reflow {
+            self.retired_pointer = true;
+        }
+        (reflow, self.retired_pointer)
+    }
+}
+
+pub(super) fn picker_pointer_active(ui: &Ui) -> bool {
+    ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down() || i.pointer.primary_released()
+        || i.events.iter().any(|event| matches!(event, egui::Event::Touch { .. })))
+}
+
 #[derive(Default)]
 pub(super) struct ListedDropdown {
     pub(super) opened: Option<(ListedChoiceOrigin, u64)>,
@@ -828,6 +891,7 @@ pub(super) struct ListedDropdown {
     pub(super) context: Option<egui::Context>,
     pub(super) closed_frame: Option<u64>,
     pub(super) focus: crate::bigpicture::focus::Focus,
+    geometry: SettingsPickerGeometry,
     pub(super) mode_preview: Option<ModePreviewUi>,
 }
 
@@ -852,6 +916,7 @@ impl ListedDropdown {
             return;
         }
         self.focus = crate::bigpicture::focus::Focus::default();
+        self.geometry = SettingsPickerGeometry::default();
         self.context = Some(ctx.clone());
         self.opened = Some((origin, frame));
         self.fresh = Some((frame, step));
@@ -863,6 +928,7 @@ impl ListedDropdown {
         self.context = None;
         self.fresh = None;
         self.focus = crate::bigpicture::focus::Focus::default();
+        self.geometry = SettingsPickerGeometry::default();
         self.closed_frame = Some(ctx.cumulative_frame_nr());
         ctx.request_repaint();
         Some((origin.section, origin.row))
@@ -874,7 +940,7 @@ impl ListedDropdown {
         let (origin, opened_frame) = self.opened.as_ref()?;
         let ctx = ui.ctx();
         let frame = ctx.cumulative_frame_nr();
-        let screen = screen.intersect(ui.clip_rect());
+        let screen = screen.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
         let s = primitives::sanitize_scale(scale);
         let fresh = self.fresh.as_ref().is_some_and(|(at, _)| *at == frame);
         if !fresh || !crate::bigpicture::handoff::focused(ctx) || !ui.is_enabled()
@@ -887,14 +953,36 @@ impl ListedDropdown {
             ctx.request_repaint();
             return None; // the opening A or pointer click is never a selection
         }
-        let pointer = ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down() || i.pointer.primary_released());
-        let dir = input.dir.filter(|_| !pointer);
-        self.focus.begin_drawer(ui, dir, input.confirm && !pointer && dir.is_none(), |_| false, false);
+        let menu = gap4_menu(origin.section, origin.row);
+        let (screen, s) = if menu.is_some() {
+            (screen, s) // measured adaptive option sheets own their individual row sizes
+        } else {
+            let Some(surface) = settings_compat_picker_surface(screen, screen, s) else {
+                return self.close(ctx).map(|(section, row)| (section, row, None));
+            };
+            surface
+        };
+        let unit = menu.map(|_| gap4_unit.unwrap_or_else(||
+            crate::bigpicture::steam_ui::gap5_picker::adaptive_unit(screen, s)));
+        let pointer = picker_pointer_active(ui);
+        let (reflow, retired_pointer) = self.geometry.observe(frame, screen, s, unit, pointer);
+        let moved_in_batch = input.raw_move || input.dir.is_some();
+        let dir = input.dir.filter(|dir| !pointer && !reflow && matches!(dir, Dir::Up | Dir::Down));
+        self.focus.begin_drawer(ui, dir, input.confirm && !pointer && !moved_in_batch
+            && !reflow && !retired_pointer, |_| false, false);
+        if reflow {
+            // Keep the logical highlighted option; the shared renderer reveals
+            // it at the new geometry before any distinct confirm is accepted.
+            self.focus.moved = self.focus.current.is_some();
+            self.focus.by_pointer = false;
+            ctx.request_repaint();
+        }
+        let prior_focus = self.focus.current;
         let names: Vec<_> = origin.options.entries.iter().map(|(_, label)| label.as_str()).collect();
         let selected = origin.options.selected.unwrap_or(names.len());
         let sheet_id = origin.row.with(("listed-options", origin.section, *opened_frame));
-        let outcome = if let Some(menu) = gap4_menu(origin.section, origin.row) {
-            let unit = gap4_unit.unwrap_or_else(|| crate::bigpicture::steam_ui::gap5_picker::adaptive_unit(screen, s));
+        let outcome = if let Some(menu) = menu {
+            let unit = unit.expect("adaptive sheet unit");
             // Only explicit picks from the fresh authoritative option snapshot may reach the backend.
             // The final row is a dismissal, never an out-of-range display or language preference.
             let cancel = t!("Cancel");
@@ -914,6 +1002,12 @@ impl ListedDropdown {
             primitives::SpDropdownOutcome::Open => None,
             primitives::SpDropdownOutcome::Cancelled => self.close(ctx).map(|(section, row)| (section, row, None)),
             primitives::SpDropdownOutcome::Selected(index) => {
+                if moved_in_batch || reflow || retired_pointer {
+                    self.focus.current = prior_focus;
+                    self.focus.by_pointer = false;
+                    ctx.request_repaint();
+                    return None;
+                }
                 let valid = index < names.len() && Some(index) != origin.options.selected;
                 let pick = self.fresh.take().filter(|_| valid).map(|(_, step)| (step, index));
                 self.close(ctx).map(|(section, row)| (section, row, pick))
@@ -937,8 +1031,7 @@ pub(super) fn listed_dropdown_root(bp: &BigPicture) -> bool {
 
 pub(super) fn restore_listed_choice(bp: &mut BigPicture, section: usize, row: Id) {
     if matches!(bp.page(), Page::Settings) && bp.settings.section == section {
-        bp.focus.current = Some(row);
-        bp.focus.by_pointer = false;
+        bp.focus.redirect_direction(row);
         bp.settings.last_focus = Some(row);
         bp.settings.pending_step = None;
     }
@@ -1013,6 +1106,95 @@ pub(super) fn settings_dropdown_preferred_width(key: &str, value_width: f32, sca
     let ink = if value_width.is_finite() { value_width.max(0.0) / scale } else { 0.0 };
     // Same padding/caret as the standard box; long text still ellipsizes.
     (ink + 52.0).clamp(COMPACT_MIN, COMPACT_MAX)
+}
+
+#[test]
+fn w37_picker_short_and_auto_viewport_keeps_a_complete_physical_target() {
+    for scale in [0.67, 1.0, 1.25, 1.42, 1.5] {
+        let whole = Rect::from_min_size(pos2(33.0, 17.0), vec2(1280.0, 720.0));
+        assert_eq!(settings_compat_picker_surface(whole, whole, scale), Some((whole, scale)));
+        // The delivered bottom clip can be far shorter than its owner.
+        let clip = Rect::from_min_size(pos2(53.0, 400.0), vec2(300.0, 125.0));
+        let (view, fit) = settings_compat_picker_surface(whole, clip, scale).unwrap();
+        assert_eq!(view, clip);
+        assert!(fit <= scale && fit >= 0.5);
+        let row = paint::row_height(crate::bigpicture::steam_skin::SpMetrics::FIELD_ROW_HEIGHT, fit);
+        assert!(view.height() * 0.85 - 64.0 * fit >= row);
+        assert!(row >= paint::MIN_HIT_TARGET_PX);
+        assert!(view.height() * 0.075 >= 5.2 * fit, "entry animation stays inside the viewport");
+    }
+    let thin_auto = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 92.0));
+    assert!(settings_picker_fits(thin_auto, 0.67));
+    assert!(thin_auto.height() * 0.85 - 64.0 * 0.67 < paint::MIN_HIT_TARGET_PX);
+    let (_, scale) = settings_compat_picker_surface(thin_auto, thin_auto, 0.67).unwrap();
+    assert!(scale < 0.67);
+    assert!(thin_auto.height() * 0.85 - 64.0 * scale >= paint::MIN_HIT_TARGET_PX);
+    let impossible = Rect::from_min_size(pos2(0.0, 0.0), vec2(150.0, 80.0));
+    assert!(settings_compat_picker_surface(impossible, impossible, 1.5).is_none());
+}
+
+#[test]
+fn w37_picker_reflow_retires_pointer_until_release_and_rejects_same_frame_replay() {
+    let mut geometry = SettingsPickerGeometry::default();
+    let a = Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 500.0));
+    let b = Rect::from_min_size(pos2(0.0, 10.0), vec2(600.0, 200.0));
+    assert_eq!(geometry.observe(1, a, 1.0, None, true), (false, false));
+    assert_eq!(geometry.observe(2, b, 1.42, None, true), (true, true));
+    assert_eq!(geometry.observe(2, b, 1.42, None, true), (true, true));
+    assert_eq!(geometry.observe(3, b, 1.42, None, true), (false, true));
+    assert_eq!(geometry.observe(4, b, 1.42, None, false), (false, false));
+    assert_eq!(geometry.observe(5, b, 1.42, None, true), (false, false));
+}
+
+#[test]
+fn w37_listed_long_sheet_reveals_selected_after_shrinking_and_consumes_mixed_confirm() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+    let long = Rect::from_min_size(pos2(15.0, 4.0), vec2(720.0, 500.0));
+    let short = Rect::from_min_size(pos2(25.0, 420.0), vec2(340.0, 125.0));
+    let row = Id::unique(("bp-set-row", GENERAL, "w37-long-list"));
+    let mut sheet = ListedDropdown::default();
+    let mut time = 0.0;
+    let mut drive = |sheet: &mut ListedDropdown, viewport: Rect, scale: f32, open: bool,
+        dir: Option<Dir>, confirm: bool, raw_move: bool| {
+        time += 0.25;
+        let mut outcome = None;
+        let mut output = ctx.run_ui(egui::RawInput {
+            focused: true, screen_rect: Some(screen), time: Some(time), ..Default::default()
+        }, |ui| {
+            let step = keyed_menu_step((0..24).map(|i| (i.to_string(),
+                format!("Option {i}: long synthetic localized device description"))), Some(19),
+                |_,_,_,_| panic!("fixture must never write"));
+            let origin = ListedChoiceOrigin { section: GENERAL, row, title: "Fixture choices".into(),
+                value: "Option 19".into(), options: step.menu.clone().unwrap() };
+            sheet.route_row(&ctx, origin, step, open);
+            let input = SettingsDropdownFrame { dir, confirm, raw_move, ..Default::default() };
+            outcome = sheet.draw(ui, viewport, scale, &input, None)
+                .map(|(section, source, pick)| {
+                    assert_eq!((section, source), (GENERAL, row));
+                    pick.map(|(_, index)| index)
+                });
+        });
+        output.textures_delta.clear();
+        let focused = sheet.focus.current;
+        let hit = focused.and_then(|id| ctx.read_response(id)).map(|response| response.interact_rect);
+        (outcome, focused, hit)
+    };
+    assert_eq!(drive(&mut sheet, long, 1.0, true, None, true, false).0, None);
+    let (outcome, selected, hit) = drive(&mut sheet, long, 1.0, false, None, false, false);
+    assert!(outcome.is_none() && selected.is_some());
+    assert!(long.contains_rect(hit.unwrap()) && hit.unwrap().height() >= paint::MIN_HIT_TARGET_PX - 0.01);
+    let (outcome, after, hit) = drive(&mut sheet, short, 1.5, false, None, true, false);
+    assert!(outcome.is_none(), "a confirm during reflow cannot select");
+    assert_eq!(after, selected);
+    assert!(short.contains_rect(hit.unwrap()) && hit.unwrap().height() >= paint::MIN_HIT_TARGET_PX - 0.01);
+    let (outcome, after, _) = drive(&mut sheet, short, 1.5, false, None, true, true);
+    assert!(outcome.is_none(), "filtered horizontal Move + A cannot select");
+    assert_eq!(after, selected);
+    let (outcome, after, _) = drive(&mut sheet, short, 1.5, false, Some(Dir::Down), false, true);
+    assert!(outcome.is_none() && after != selected);
+    assert_eq!(drive(&mut sheet, short, 1.5, false, None, true, false).0, Some(Some(20)));
+    assert!(!sheet.is_open());
 }
 
 #[test]
@@ -1323,7 +1505,7 @@ pub(in crate::bigpicture) fn capture_settings_dropdown(
                 _ => {}
             }
         }
-        if is_position || is_theme {
+        if is_position || is_theme || is_listed {
             frame.confirm &= !frame.raw_move;
         }
     }

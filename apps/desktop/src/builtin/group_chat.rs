@@ -2,8 +2,9 @@
 //! reactions/mentions/invites, member sidebar, and group management dialogs.
 //! Reused across Community, the undocked Friends & Chat window, and the overlay.
 
-use super::community::{Sender, chat_attachment_menu, chat_message_continuation, chat_message_group, format_time, game_invite_card};
-use client::{ChatRecipient, Command, State};
+use super::chat_image_picker::{ImagePicker, PickerOutcome};
+use super::community::{AttachmentChoice, AttachmentReview, Sender, attachment_menu_choice, attachment_offline_reason, attachment_review, chat_message_continuation, chat_message_group, format_time, game_invite_card};
+use client::{ChatAttachment, ChatRecipient, Command, State};
 use egui::{Align, Align2, Color32, CornerRadius, Key, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
@@ -72,10 +73,142 @@ fn check_group_send(
     Ok(())
 }
 
+/// The current painted group conversation, not merely the room number.
+/// The generation also retires a same-room visit after leaving the view.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct AttachmentScope {
+    owner: SteamId,
+    login: u64,
+    group: GroupChatId,
+    room: ChatRoomId,
+    viewport: egui::ViewportId,
+}
+
+impl AttachmentScope {
+    fn current(state: &State, group: GroupChatId, room: ChatRoomId, viewport: egui::ViewportId) -> Option<Self> {
+        (state.steam_id != 0 && state.launch_epoch != 0 && group != 0 && room != 0)
+            .then_some(Self { owner: state.steam_id, login: state.launch_epoch, group, room, viewport })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct AttachmentVisit {
+    scope: AttachmentScope,
+    generation: u64,
+}
+
+enum AttachmentStage {
+    Picker(ImagePicker),
+    Preview { attachment: ChatAttachment, selected_frame: u64 },
+}
+
+#[derive(Default)]
+struct GroupAttachments {
+    visit: Option<AttachmentVisit>,
+    frame: Option<u64>,
+    generation: u64,
+    stage: Option<AttachmentStage>,
+}
+
+impl GroupAttachments {
+    fn observe(&mut self, scope: Option<AttachmentScope>, frame: u64) {
+        let continuous = self.frame.is_some_and(|old| old == frame || old.checked_add(1) == Some(frame));
+        if !continuous || self.visit.map(|visit| visit.scope) != scope || scope.is_none() {
+            self.stage = None;
+            self.visit = None;
+            if let Some(scope) = scope && let Some(generation) = self.generation.checked_add(1) {
+                self.generation = generation;
+                self.visit = Some(AttachmentVisit { scope, generation });
+            }
+        }
+        self.frame = Some(frame);
+    }
+
+    fn current(&self, visit: AttachmentVisit, frame: u64) -> bool {
+        self.visit == Some(visit) && self.frame == Some(frame)
+    }
+
+    fn opened(&self) -> bool { self.stage.is_some() }
+
+    /// File dialogs/pickers only stage a local candidate. Even a synchronous
+    /// dialog's delayed result must not acquire authority for a later visit.
+    fn stage_preview(&mut self, visit: AttachmentVisit, frame: u64, attachment: ChatAttachment) -> bool {
+        if !self.current(visit, frame) { return false; }
+        self.stage = Some(AttachmentStage::Preview { attachment, selected_frame: frame });
+        true
+    }
+
+    fn confirm(
+        &mut self, visit: AttachmentVisit, frame: u64,
+        online: bool, send: bool, dismiss: bool,
+    ) -> Option<ChatAttachment> {
+        if !self.current(visit, frame) { return None; }
+        if dismiss {
+            self.stage = None;
+            return None;
+        }
+        // Keep the candidate for a new explicit confirmation after reconnect
+        // within this same login/visit. Never use the selection frame as a send.
+        if !send || !online { return None; }
+        if matches!(&self.stage, Some(AttachmentStage::Preview { selected_frame, .. }) if frame > *selected_frame)
+            && let Some(AttachmentStage::Preview { attachment, .. }) = self.stage.take()
+        {
+            return Some(attachment);
+        }
+        None
+    }
+
+    /// Own the menu, picker and review within this group view. No global temp
+    /// attachment survives a target/visit change, and text drafts are separate.
+    fn show(&mut self, ui: &mut Ui, t: &Theme, scope: Option<AttachmentScope>, offline: Option<&'static str>, in_overlay: bool) -> Option<ChatAttachment> {
+        let frame = ui.ctx().cumulative_frame_nr();
+        let Some(visit) = self.visit.filter(|v| Some(v.scope) == scope && self.current(*v, frame)) else {
+            ui.add_enabled_ui(false, |ui| {
+                w::icon_button(ui, t, icons::PAPERCLIP, t!("Attachments"), false, 0)
+            }).inner.on_hover_text(t!("Chat unavailable"));
+            return None;
+        };
+        let id = ui.scope_id().with(("group-attachment", visit));
+        if self.opened() {
+            ui.add_enabled_ui(false, |ui| w::icon_button(ui, t, icons::PAPERCLIP, t!("Attachments"), false, 0));
+        }
+        if matches!(&self.stage, Some(AttachmentStage::Picker(_))) {
+            let Some(AttachmentStage::Picker(picker)) = self.stage.take() else { return None };
+            match picker.draw(ui, t, id.with("picker")) {
+                PickerOutcome::Pending(picker) => self.stage = Some(AttachmentStage::Picker(picker)),
+                PickerOutcome::Picked(path) => {
+                    self.stage_preview(visit, frame, ChatAttachment::Image(path));
+                    ui.ctx().request_repaint();
+                }
+                PickerOutcome::Canceled => {}
+            }
+            return None;
+        }
+        if let Some(AttachmentStage::Preview { attachment, selected_frame }) = &self.stage {
+            let enabled = offline.is_none() && frame > *selected_frame;
+            let review = attachment_review(ui, t, id.with("preview"), attachment, enabled, offline);
+            return self.confirm(visit, frame, enabled, review == AttachmentReview::Submit, review == AttachmentReview::Cancel);
+        }
+        match attachment_menu_choice(ui, t, in_overlay) {
+            Some(AttachmentChoice::Picker) => {
+                self.stage = Some(AttachmentStage::Picker(ImagePicker::new()));
+                ui.ctx().request_repaint();
+            }
+            Some(AttachmentChoice::Preview(attachment)) => {
+                self.stage_preview(visit, frame, attachment);
+                ui.ctx().request_repaint();
+            }
+            None => {}
+        }
+        None
+    }
+}
+
 pub struct GroupUiState {
     pub chat_id: Option<ChatRoomId>,
     view_owner: Option<SteamId>,
     input: super::community::ChatInputs<(GroupChatId, ChatRoomId)>,
+    attachments: GroupAttachments,
     pub show_members: bool,
     pub member_filter: String,
     loaded_groups: HashMap<GroupChatId, std::time::Instant>,
@@ -92,6 +225,7 @@ impl Default for GroupUiState {
             chat_id: None,
             view_owner: None,
             input: Default::default(),
+            attachments: GroupAttachments::default(),
             show_members: true,
             member_filter: String::new(),
             loaded_groups: HashMap::new(),
@@ -341,7 +475,9 @@ pub fn group_view(
     height: f32,
 ) {
     ui_state.bind_view_owner(state.steam_id);
+    let frame = ui.ctx().cumulative_frame_nr();
     let Some(g) = state.chat_groups.get(&group_id).cloned() else {
+        ui_state.attachments.observe(None, frame);
         w::empty(ui, t, icons::USERS_THREE, t!("Group chat closed"), t!("Pick a friend or group chat from the list."));
         return;
     };
@@ -355,6 +491,7 @@ pub fn group_view(
     let selected = selected_text_room(&g, ui_state.chat_id);
     ui_state.chat_id = selected;
     let Some(active_chat_id) = selected else {
+        ui_state.attachments.observe(None, frame);
         // A voice-only group is informational. Do not bind a text draft,
         // request history, or construct a composer for a voice destination.
         if let Some(summary) = voice_summary(&g) {
@@ -366,6 +503,20 @@ pub fn group_view(
         return;
     };
 
+    let perms = g.effective_permissions(steam_id_to_account(state.steam_id));
+    let total_h = height.max(80.0);
+    let top_y = ui.cursor().top();
+    // Channel strip.
+    channel_bar(ui, t, &g, active_chat_id, perms.can_create_rename_delete_channel, ui_state, client);
+    if ui_state.chat_id != Some(active_chat_id) {
+        // Selection changed earlier in this same UI pass. Do not paint or
+        // dispatch from the old composer. The next pass selects its own draft.
+        ui_state.attachments.observe(None, frame);
+        ui.ctx().request_repaint();
+        return;
+    }
+    let scope = perms.can_chat.then(|| AttachmentScope::current(state, group_id, active_chat_id, ui.ctx().viewport_id())).flatten();
+    ui_state.attachments.observe(scope, frame);
     let channel = (group_id, active_chat_id);
     if state.online() && active_chat_id != 0
         && (ui_state.loaded_channels.get(&channel).is_none_or(|at| {
@@ -375,12 +526,6 @@ pub fn group_view(
         ui_state.loaded_channels.insert(channel, std::time::Instant::now());
         client.send(Command::LoadGroupHistory { group_id, chat_id: active_chat_id, before: None });
     }
-
-    let perms = g.effective_permissions(steam_id_to_account(state.steam_id));
-    let total_h = height.max(80.0);
-    let top_y = ui.cursor().top();
-    // Channel strip.
-    channel_bar(ui, t, &g, active_chat_id, perms.can_create_rename_delete_channel, ui_state, client);
     ui.add_space(4.0);
     ui.separator();
     ui.add_space(4.0);
@@ -592,9 +737,13 @@ fn message_feed(
         .show(ui, |ui| {
             let active_chat = ui_state.chat_id;
             let send_feedback = &mut ui_state.send_feedback;
+            let attachments = &mut ui_state.attachments;
+            let attachment_was_open = attachments.opened();
             let input = ui_state.input.select(state.steam_id, (g.id, chat_id));
-            // Inline @mention suggestions while typing "@..."
-            mention_suggestions(ui, t, state, g, perms.can_mention_all, input);
+            // An attachment review never edits or dispatches the text draft.
+            if !attachment_was_open {
+                mention_suggestions(ui, t, state, g, perms.can_mention_all, input);
+            }
             let ch_name = g
                 .channel(chat_id)
                 .map(|c| c.name.trim())
@@ -609,7 +758,8 @@ fn message_feed(
                 ui.add_enabled_ui(perms.can_chat, |ui| {
                     let before_len = input.len();
                     let edit = ui
-                        .add(
+                        .add_enabled(
+                            !attachment_was_open,
                             egui::TextEdit::singleline(input)
                                 .id_salt(("room-input", state.steam_id, g.id, chat_id))
                                 .hint_text(w::text(hint, 14.0, t.text_faint))
@@ -623,10 +773,22 @@ fn message_feed(
                             *send_feedback = None;
                         }
                     }
-                    let send = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    chat_attachment_menu(ui, t, client, ChatRecipient::Group { group_id: g.id, chat_id }, in_overlay);
-                    let clicked = w::icon_button(ui, t, icons::SEND, t!("Send"), false, 0).clicked();
-                    if send || clicked {
+                    let send = !attachment_was_open && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let attachment_scope = (active_chat == Some(chat_id) && perms.can_chat
+                        && g.channel(chat_id).is_some_and(|ch| !ch.voice_allowed))
+                        .then(|| AttachmentScope::current(state, g.id, chat_id, ui.ctx().viewport_id())).flatten();
+                    if let Some(attachment) = attachments.show(ui, t, attachment_scope, attachment_offline_reason(state), in_overlay) {
+                        // This is the existing actor request, not a delivery
+                        // acknowledgement. Never dispatch after a stale review.
+                        client.send(Command::SendChatAttachment {
+                            recipient: ChatRecipient::Group { group_id: g.id, chat_id }, attachment,
+                        });
+                    }
+                    let text_enabled = !attachment_was_open && !attachments.opened();
+                    let clicked = ui.add_enabled_ui(text_enabled, |ui| {
+                        w::icon_button(ui, t, icons::SEND, t!("Send"), false, 0).clicked()
+                    }).inner;
+                    if text_enabled && (send || clicked) {
                         let is_text_channel = active_chat == Some(chat_id)
                             && g.channel(chat_id).is_some_and(|ch| !ch.voice_allowed);
                         match check_group_send(state, perms.can_chat, is_text_channel, input) {
@@ -1830,6 +1992,60 @@ mod tests {
         }
         let last = heights[heights.len() - 1];
         assert!((last - heights[5]).abs() < 0.5, "group window grew: {:?}", &heights[..]);
+    }
+
+    fn attachment_scope(group: GroupChatId, room: ChatRoomId, login: u64) -> AttachmentScope {
+        AttachmentScope { owner: 7, login, group, room, viewport: egui::ViewportId::ROOT }
+    }
+
+    #[test]
+    fn attachment_late_picker_cannot_cross_group_room_login_or_reopened_visit() {
+        let mut flow = GroupAttachments::default();
+        let a = attachment_scope(1, 2, 3);
+        flow.observe(Some(a), 10);
+        let old = flow.visit.unwrap();
+        assert!(flow.stage_preview(old, 10, ChatAttachment::LastScreenshot));
+        flow.observe(Some(attachment_scope(4, 2, 3)), 10);
+        assert!(!flow.opened());
+        assert!(!flow.stage_preview(old, 10, ChatAttachment::LastScreenshot));
+        flow.observe(Some(a), 11);
+        let reopened = flow.visit.unwrap();
+        assert!(reopened != old && !flow.opened());
+        assert!(!flow.stage_preview(old, 11, ChatAttachment::LastScreenshot));
+        assert!(flow.stage_preview(reopened, 11, ChatAttachment::TradeOfferUrl));
+        flow.observe(Some(attachment_scope(1, 8, 3)), 12);
+        assert!(!flow.opened());
+        flow.observe(Some(attachment_scope(1, 8, 4)), 13);
+        assert!(!flow.stage_preview(reopened, 13, ChatAttachment::LastScreenshot));
+        let current = flow.visit.unwrap();
+        assert!(flow.stage_preview(current, 13, ChatAttachment::LastScreenshot));
+        flow.observe(Some(attachment_scope(1, 8, 4)), 15); // left group view, then returned
+        assert!(!flow.opened() && flow.visit != Some(current));
+    }
+
+    #[test]
+    fn group_preview_cancel_wins_preserves_text_and_offline_requires_fresh_confirmation() {
+        let mut view = GroupUiState::default();
+        *view.input.select(7, (1, 2)) = "original draft".to_owned();
+        let scope = attachment_scope(1, 2, 3);
+        view.attachments.observe(Some(scope), 10);
+        let visit = view.attachments.visit.unwrap();
+        assert!(view.attachments.stage_preview(visit, 10, ChatAttachment::LastScreenshot));
+        assert!(view.attachments.confirm(visit, 10, true, true, false).is_none());
+        view.attachments.observe(Some(scope), 11);
+        assert!(view.attachments.confirm(visit, 11, false, true, false).is_none());
+        assert!(view.attachments.opened());
+        view.attachments.observe(Some(scope), 12);
+        assert!(view.attachments.confirm(visit, 12, true, true, true).is_none());
+        assert!(!view.attachments.opened());
+        assert_eq!(view.input.select(7, (1, 2)).as_str(), "original draft");
+        assert!(view.attachments.stage_preview(visit, 12, ChatAttachment::TradeOfferUrl));
+        view.attachments.observe(Some(scope), 13);
+        assert!(view.attachments.confirm(visit, 13, true, false, false).is_none());
+        assert!(view.attachments.opened());
+        assert!(matches!(view.attachments.confirm(visit, 13, true, true, false), Some(ChatAttachment::TradeOfferUrl)));
+        assert!(view.attachments.confirm(visit, 13, true, true, false).is_none());
+        assert_eq!(view.input.select(7, (1, 2)).as_str(), "original draft");
     }
 
     #[test]
