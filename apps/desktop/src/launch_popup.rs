@@ -5816,19 +5816,20 @@ mod tests {
             // real tessellated Close glyphs, not the placeholder layout sections
             // (nor unrelated text). This also detects wrong effective overrides.
             let mut label_shapes = Vec::new();
-            let mut stack: Vec<_> = out.shapes.iter().map(|c| (c.clip_rect, &c.shape)).collect();
-            while let Some((clip_rect, shape)) = stack.pop() {
+            // Carry the original clipped host through nested vectors, as the
+            // tessellator does: its clip is already in post-transform space.
+            let mut stack: Vec<_> = out.shapes.iter().map(|c| (c, &c.shape)).collect();
+            while let Some((source, shape)) = stack.pop() {
                 match shape {
                     egui::Shape::Rect(r) => rects.push(r.clone()),
                     egui::Shape::Text(t) if t.galley.job.text == "Close" => {
                         assert!(t.galley.rows.iter().any(|r| !r.visuals.glyph_vertex_range.is_empty()),
                             "the focused button must actually lay out visible label glyphs");
-                        label_shapes.push(egui::epaint::ClippedShape {
-                            clip_rect,
-                            shape: shape.clone(),
-                        });
+                        let mut clipped = (*source).clone();
+                        clipped.shape = shape.clone();
+                        label_shapes.push(clipped);
                     }
-                    egui::Shape::Vec(v) => stack.extend(v.iter().map(|s| (clip_rect, s))),
+                    egui::Shape::Vec(v) => stack.extend(v.iter().map(|s| (source, s))),
                     _ => {}
                 }
             }
