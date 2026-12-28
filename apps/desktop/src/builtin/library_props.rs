@@ -524,6 +524,10 @@ impl Library {
             return;
         }
         let report = Self::current_cloud_property_report(ctx.state, app, ctx.state.cloud.get(&app)).cloned();
+        let install_absent = installed.is_none();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let install_absent = install_absent && ctx.local.incomplete_scans.is_empty()
+            && !ctx.local.installations.iter().any(|g| g.app_id == app);
         let syncing = ctx.state.cloud_syncing.contains(&app);
         let live = crate::offline_ui::cloud_live(ctx.state);
         let pending = ctx.state.cloud_pending.contains(&app);
@@ -600,7 +604,7 @@ impl Library {
             } else {
                 ui.label(w::text(t!("Not verified"), 12.5, t.text_dim));
             }
-            if installed.is_none() {
+            if install_absent {
                 ui.label(w::text(t!("Not installed"), 12.5, t.text_dim));
             }
         });
