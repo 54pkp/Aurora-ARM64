@@ -239,20 +239,244 @@ fn next_root_ptt_key(current: &str) -> Option<&'static str> {
     first.filter(|key| *key != current)
 }
 
+// Focus can navigate to off-screen rows. Its activation is only a
+// candidate: a voice action also needs a witness from the painted viewport.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VoiceSurface {
+    view: View,
+    visit: u64,
+    session: Option<VoiceSessionScope>,
+    call: Option<VoiceCallScope>,
+    review: Option<(Confirm, u64)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct VoicePaint {
+    rect: Rect,
+    clip: Rect,
+    review: Option<Rect>,
+}
+
+impl VoicePaint {
+    fn fully_visible(self) -> bool {
+        let covered = |rect: Rect| rect.is_finite() && rect.is_positive() && self.clip.contains_rect(rect);
+        self.clip.is_finite() && self.clip.is_positive() && covered(self.rect)
+            && self.review.is_none_or(covered)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContactId {
+    Mouse,
+    Touch(egui::TouchDeviceId, egui::TouchId),
+}
+
+#[derive(Clone, Copy)]
+struct Contact {
+    row: Id,
+    id: ContactId,
+    origin: egui::Pos2,
+}
+
+// egui also synthesizes mouse events for touch. Use one stream, so a
+// different finger or the synthesized release cannot complete a transaction.
+fn voice_contact(events: &[egui::Event], row: Id, rect: Rect, mut down: Option<Contact>,
+    horizontal_drag: bool) -> (Option<Contact>, bool) {
+    use egui::{Event, PointerButton, TouchPhase};
+    let touch = down.is_some_and(|c| matches!(c.id, ContactId::Touch(..)))
+        || events.iter().any(|event| matches!(event, Event::Touch { .. }));
+    let inside = |c: Contact, id, pos: egui::Pos2| c.row == row && c.id == id && rect.contains(pos)
+        && if horizontal_drag { (c.origin.y - pos.y).abs() <= 12.0 }
+           else { c.origin.distance(pos) <= 12.0 };
+    let mut released = false;
+    for event in events {
+        let (id, phase, pos) = match *event {
+            Event::Touch { device_id, id, phase, pos, .. } =>
+                (ContactId::Touch(device_id, id), phase, pos),
+            Event::PointerButton { button: PointerButton::Primary, pressed, pos, .. } if !touch =>
+                (ContactId::Mouse, if pressed { TouchPhase::Start } else { TouchPhase::End }, pos),
+            Event::PointerMoved(pos) if !touch && down.is_some() =>
+                (ContactId::Mouse, TouchPhase::Move, pos),
+            Event::PointerGone if !touch && down.is_some() => return (None, false),
+            Event::WindowFocused(false) => return (None, false),
+            _ => continue,
+        };
+        match phase {
+            TouchPhase::Start if down.is_none() && !released && rect.contains(pos) =>
+                down = Some(Contact { row, id, origin: pos }),
+            TouchPhase::Move if down.is_some_and(|c| inside(c, id, pos)) => {}
+            TouchPhase::End if down.is_some_and(|c| inside(c, id, pos)) => {
+                down = None;
+                released = true;
+            }
+            _ => return (None, false),
+        }
+    }
+    (down, released)
+}
+
+#[derive(Clone)]
+struct VoicePaintFrame {
+    surface: VoiceSurface,
+    frame: u64,
+    rows: std::collections::HashMap<Id, VoicePaint>,
+    contact: Option<Contact>,
+}
+
+#[derive(Default)]
+struct VoiceWitness {
+    ready: bool,
+    held: bool,
+    released: bool,
+}
+
+impl VoiceWitness {
+    fn accepts(&self, pointer: bool, touch_scroll: bool) -> bool {
+        self.ready && if pointer { self.released } else { !touch_scroll }
+    }
+}
+
+struct VoiceGate {
+    old: Option<VoicePaintFrame>,
+    next: VoicePaintFrame,
+    first_pass: bool,
+    moving: bool,
+    spent: bool,
+}
+
+impl VoiceGate {
+    fn new(old: Option<VoicePaintFrame>, surface: VoiceSurface, frame: u64,
+        first_pass: bool, moving: bool) -> Self {
+        let old = old.filter(|p| p.surface == surface
+            && (p.frame == frame || p.frame.checked_add(1) == Some(frame)));
+        Self {
+            old, next: VoicePaintFrame { surface, frame, rows: Default::default(), contact: None },
+            first_pass, moving, spent: false,
+        }
+    }
+
+    fn observe(&mut self, row: Id, paint: VoicePaint, events: &[egui::Event],
+        horizontal_drag: bool) -> VoiceWitness {
+        if self.moving || !paint.fully_visible() {
+            return VoiceWitness::default();
+        }
+        self.next.rows.insert(row, paint);
+        let Some(old) = self.old.as_ref().filter(|p| p.rows.get(&row) == Some(&paint)) else {
+            return VoiceWitness::default();
+        };
+        let hold = old.contact.filter(|contact| contact.row == row);
+        if !self.first_pass || old.frame == self.next.frame {
+            // A later egui layout pass can invalidate a contact's geometry,
+            // but it must never reconsume the same input edges.
+            if old.frame == self.next.frame && hold.is_some() {
+                self.next.contact = hold;
+            }
+            return VoiceWitness::default();
+        }
+        let (contact, released) = voice_contact(events, row, paint.rect, hold, horizontal_drag);
+        if contact.is_some() {
+            self.next.contact = contact;
+        }
+        VoiceWitness { ready: true, held: contact.is_some(), released }
+    }
+
+    fn permit(&mut self, witness: VoiceWitness, pointer: bool, touch_scroll: bool) -> bool {
+        let permit = !self.spent && witness.accepts(pointer, touch_scroll);
+        self.spent |= permit;
+        permit
+    }
+}
+
+fn action_hit_rect(rect: Rect) -> Rect {
+    Rect::from_center_size(rect.center(),
+        vec2(rect.width().max(paint::MIN_HIT_TARGET_PX), rect.height().max(paint::MIN_HIT_TARGET_PX)))
+}
+
 struct Panel {
     left: f32,
     width: f32,
     y: f32,
     scale: f32,
     input_blocked: bool,
+    clip: Rect,
+    gate: VoiceGate,
+    touch_scroll: bool,
+    scroll_key: String,
 }
 
 impl Panel {
-    fn new(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32) -> Self {
+    fn new(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, controls: &Controls) -> Self {
         let scale = steam_views_scale(bp, ui, f);
         let pad = f.pad.min(f.view.width() * 0.08);
-        Self { left: f.view.left() + pad, width: (f.view.width() - 2.0 * pad).max(1.0),
-            y: top + 12.0 * scale, scale, input_blocked: false }
+        let key = voice_id("visible-actions");
+        let scroll_key = format!("{}/page", bp.page_state_key());
+        let in_scroll = bp.scroll.get(&scroll_key).is_some_and(|sc| sc.pos != sc.target);
+        let (wheel, touch_scroll) = ui.input(|i| (
+            i.smooth_scroll_delta != egui::Vec2::ZERO
+                || i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { delta, .. }
+                    if *delta != egui::Vec2::ZERO)),
+            i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch {
+                phase: egui::TouchPhase::Move | egui::TouchPhase::Cancel, .. })),
+        ));
+        let gate = VoiceGate::new(ui.ctx().data(|d| d.get_temp(key)), VoiceSurface {
+            view: controls.view, visit: controls.visit, session: controls.session,
+            call: call_scope(&f.app.state),
+            review: controls.pending.map(|p| (p.action, p.armed_frame)),
+        }, controls.frame, ui.ctx().current_pass_index() == 0,
+            !controls.enabled || !ui.is_visible() || wheel || in_scroll || f.stick_scroll != 0.0
+                || bp.focus.moved || bp.focus.last_dir.is_some());
+        Self {
+            left: f.view.left() + pad, width: (f.view.width() - 2.0 * pad).max(1.0),
+            y: top + 12.0 * scale, scale, input_blocked: controls.block_panel,
+            clip: f.view.intersect(ui.clip_rect()), gate, touch_scroll, scroll_key,
+        }
+    }
+
+    fn witness(&mut self, ui: &Ui, row: Id, bounds: VoicePaint, horizontal_drag: bool) -> VoiceWitness {
+        let witness = ui.input(|i| self.gate.observe(row, bounds, &i.raw.events, horizontal_drag));
+        if self.gate.first_pass && !self.gate.moving && bounds.fully_visible() && !witness.ready {
+            ui.ctx().request_repaint();
+        }
+        witness
+    }
+
+    fn guard_hit(&mut self, bp: &mut BigPicture, ui: &Ui, row: Id, bounds: VoicePaint,
+        hit: crate::bigpicture::focus::Hit) -> bool {
+        let witness = self.witness(ui, row, bounds, false);
+        if !hit.activated { return false; }
+        let pointer = hit.response.as_ref().is_some_and(|r| r.clicked());
+        if self.gate.permit(witness, pointer, self.touch_scroll) {
+            return true;
+        }
+        if hit.focused && self.gate.first_pass && !bounds.fully_visible() {
+            // Ordinary focus following reveals the row. A review row needs
+            // the disclosure and action together, not just its button.
+            if let Some(review) = bounds.review.filter(|_| bounds.clip.is_positive()
+                && bp.focus.last_dir.is_none()) {
+                let joined = bounds.rect.union(review);
+                let sc = bp.scroll.entry(self.scroll_key.clone()).or_default();
+                let first = joined.top() - bounds.clip.top() + sc.pos;
+                sc.reveal(first, first + joined.height(), bounds.clip.height(), 12.0 * self.scale);
+                bp.focus.moved = false;
+            } else {
+                bp.focus.moved = true;
+            }
+            ui.ctx().request_repaint();
+        }
+        false
+    }
+
+    fn action(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, rect: Rect, title: &str,
+        detail: Option<&str>, value: Option<&str>, danger: bool, review: Option<Rect>) -> bool {
+        let bounds = VoicePaint { rect: action_hit_rect(rect), clip: self.clip, review };
+        let hit = sp_row_action(ui, &mut bp.focus, id, rect, self.clip, title, detail, value, danger, self.scale);
+        self.guard_hit(bp, ui, id.with((title, value)), bounds, hit)
+    }
+
+    fn store_paint(&mut self, ui: &Ui) {
+        let rows = std::mem::take(&mut self.gate.next.rows);
+        let next = VoicePaintFrame { rows, ..self.gate.next.clone() };
+        ui.ctx().data_mut(|d| d.insert_temp(voice_id("visible-actions"), next));
     }
 
     fn text(&mut self, ui: &Ui, label: &str, heading: bool) {
@@ -264,15 +488,14 @@ impl Panel {
         self.y += (size + 22.0) * self.scale;
     }
 
-    fn review_description(&mut self, ui: &Ui, label: &str) -> bool {
+    fn review_description(&mut self, ui: &Ui, label: &str) -> Rect {
         let galley = ui.painter().layout(label.to_owned(), w::font_medium(17.0 * self.scale),
             SpPalette::GREYNEUTRAL_11, self.width);
         let pos = pos2(self.left, self.y + 7.0 * self.scale);
         let bounds = Rect::from_min_size(pos, galley.size());
-        let visible = bounds.is_positive() && ui.clip_rect().contains_rect(bounds);
         self.y += bounds.height() + 22.0 * self.scale;
         ui.painter().galley(pos, galley, SpPalette::GREYNEUTRAL_11);
-        visible
+        bounds
     }
 
     /// Pointer uses the actual full rail; controller gets independent focusable
@@ -287,10 +510,17 @@ impl Panel {
         let plus = Rect::from_min_max(pos2(r.right() - edge, r.top()), r.max);
         let rail = Rect::from_min_max(pos2(minus.right() + 8.0 * s, r.top()),
             pos2(plus.left() - 8.0 * s, r.bottom()));
-        let visible = ui.clip_rect().intersect(rail);
+        let visible = self.clip.intersect(rail);
         let track = rail.shrink2(vec2(10.0 * s, 0.0));
-        let response = (enabled && !self.input_blocked && visible.is_positive() && track.width() > 1.0)
+        let enabled = enabled && ui.is_enabled() && !self.input_blocked;
+        let response = (enabled && visible.is_positive() && track.width() > 1.0)
             .then(|| ui.interact(visible, id.with("track"), egui::Sense::click_and_drag()));
+        let proof = if response.is_some() {
+            self.witness(ui, id.with(("track", value.to_bits())),
+                VoicePaint { rect: rail, clip: self.clip, review: None }, true)
+        } else {
+            VoiceWitness::default()
+        };
         let candidate = response.as_ref().and_then(|hit| hit.interact_pointer_pos())
             .filter(|p| visible.contains(*p)).map(|p|
                 (((p.x - track.left()) / track.width()).clamp(0.0, 1.0) * 400.0).round() / 100.0);
@@ -298,7 +528,8 @@ impl Panel {
         let p = ui.painter_at(r);
         p.rect_filled(r, 0.0, SpPalette::GREYNEUTRAL_5);
         if track.width() > 1.0 {
-            let shown = response.as_ref().filter(|hit| hit.dragged()).and(candidate).unwrap_or(value);
+            let shown = response.as_ref().filter(|hit| proof.held && hit.dragged())
+                .and(candidate).unwrap_or(value);
             let x = egui::lerp(track.left()..=track.right(), shown / 4.0);
             p.line_segment([pos2(track.left(), y), pos2(track.right(), y)], egui::Stroke::new(4.0 * s, SpPalette::GREYNEUTRAL_10));
             p.line_segment([pos2(track.left(), y), pos2(x, y)], egui::Stroke::new(4.0 * s, SpPalette::BLUE_8));
@@ -307,26 +538,29 @@ impl Panel {
                 &format!("{:.0}%", shown * 100.0), w::font_medium(14.0 * s),
                 SpPalette::HIGH_EMPHASIS, rail.width());
         }
-        if !enabled || self.input_blocked { return None; }
-        let down = sp_row_action(ui, &mut bp.focus, id.with("down"), minus, ui.clip_rect(),
-            "−", None, None, false, s).activated;
-        let up = sp_row_action(ui, &mut bp.focus, id.with("up"), plus, ui.clip_rect(),
-            "+", None, None, false, s).activated;
+        if !enabled { return None; }
+        let down = self.action(bp, ui, id.with("down"), minus, "−", None, None, false, None);
+        let up = self.action(bp, ui, id.with("up"), plus, "+", None, None, false, None);
         let chosen = if down { Some(step_volume(value, -1.0)) } else if up { Some(step_volume(value, 1.0)) }
-            else if response.as_ref().is_some_and(|r| r.clicked() || r.drag_stopped()) { candidate }
+            else if candidate.is_some() && response.as_ref().is_some_and(|r| r.clicked() || r.drag_stopped())
+                && self.gate.permit(proof, true, self.touch_scroll) { candidate }
             else { None };
-        chosen.filter(|gain| *gain != value && ui.input(|i| i.raw.focused))
+        chosen.filter(|gain| *gain != value)
     }
 
     fn row(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, title: &str,
         detail: Option<&str>, value: Option<&str>, danger: bool, enabled: bool) -> bool {
+        self.row_requiring(bp, ui, id, title, detail, value, danger, enabled, None)
+    }
+
+    fn row_requiring(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, title: &str,
+        detail: Option<&str>, value: Option<&str>, danger: bool, enabled: bool, review: Option<Rect>) -> bool {
         let height = ((if detail.is_some() { 74.0 } else { 56.0 }) * self.scale)
             .max(paint::MIN_HIT_TARGET_PX);
         let rect = Rect::from_min_size(pos2(self.left, self.y), vec2(self.width, height));
         self.y += height + 5.0 * self.scale;
         if enabled && ui.is_enabled() && !self.input_blocked {
-            sp_row_action(ui, &mut bp.focus, id, rect, ui.clip_rect(), title, detail, value, danger, self.scale)
-                .activated && ui.input(|input| input.raw.focused)
+            self.action(bp, ui, id, rect, title, detail, value, danger, review)
         } else {
             ui.painter().rect_filled(rect, 0.0, SpPalette::GREYNEUTRAL_5);
             paint::line(ui.painter(), rect.left_center() + vec2(14.0 * self.scale, 0.0),
@@ -588,7 +822,7 @@ impl Controls {
                 t!("Allow others in this call to hear your microphone?")
             }
         };
-        let review_visible = panel.review_description(ui, description);
+        let review = panel.review_description(ui, description);
         let cancel = panel.row(bp, ui, confirmation_id(p.action, "confirm-cancel"), t!("Cancel"), None, None, false, true);
         let label = match p.action {
             Confirm::Start(_) | Confirm::JoinRoom(_) => t!("Confirm and start listening"),
@@ -598,8 +832,8 @@ impl Controls {
         if cancel {
             cancel_pending(bp, ui.ctx(), p.session, p.visit);
             self.pending = None;
-        } else if panel.row(bp, ui, confirmation_id(p.action, "confirm-apply"), label, None, None, false, review_visible)
-            && review_visible && p.accept(self.frame) {
+        } else if panel.row_requiring(bp, ui, confirmation_id(p.action, "confirm-apply"), label,
+            None, None, false, true, Some(review)) && p.accept(self.frame) {
             self.pending = None;
             self.intent = Some(Intent::Confirmed(p.action));
             bp.preferred = Some(p.origin);
@@ -607,7 +841,8 @@ impl Controls {
         }
     }
 
-    fn finish(self, ui: &Ui, f: &mut Frame) {
+    fn finish(self, panel: &mut Panel, ui: &Ui, f: &mut Frame) {
+        panel.store_paint(ui);
         // No automatic action from rendering, returning focus, or settings readback.
         let live_session = self.session.filter(|session| {
             self.enabled && session_scope(&f.app.state) == Some(*session)
@@ -700,14 +935,14 @@ fn render_call(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, contr
     if panel.row(bp, ui, leave_id, t!("Leave voice chat"), None, None, true, enabled) {
         controls.choose(Intent::Scoped(scope, VoiceOp::Leave));
     }
-    // Always permit revoke, even with a muted/error readback.
+    // A visible explicit revoke dispatches immediately, even with a muted/error readback.
     if panel.row(bp, ui, voice_id((scope, "revoke")), t!("Mute and revoke microphone permission"),
         None, None, true, enabled) {
         controls.choose(Intent::Scoped(scope, VoiceOp::SetMuted(true)));
     }
     if call.muted && live {
-        let mic_id = voice_id((scope, "mic"));
         let revision = state.voice_settings.readback.capture.filter(|(c, _)| *c == scope).map(|(_, r)| r);
+        let mic_id = voice_id((scope, "mic", revision));
         let ptt_ready = client::voice::ptt_config_valid(&state.voice_settings);
         if panel.row(bp, ui, mic_id, t!("Microphone off"), None, Some(t!("Allow microphone")),
             false, enabled && target_allowed(state, call.target) && revision.is_some() && ptt_ready)
@@ -833,7 +1068,7 @@ fn device_row(bp: &mut BigPicture, ui: &Ui, panel: &mut Panel, controls: &mut Co
     }
 }
 
-fn device_option(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id,
+fn device_option(panel: &mut Panel, bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id,
     text: &str, selected: bool, scale: f32) -> bool {
     let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
     let p = ui.painter_at(rect.intersect(clip));
@@ -853,10 +1088,11 @@ fn device_option(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id,
         paint::line(&p, rect.right_center() - vec2(pad, 0.0), egui::Align2::RIGHT_CENTER,
             "✓", font, color, pad.max(1.0));
     }
-    hit.activated && ui.input(|input| input.raw.focused)
+    panel.guard_hit(bp, ui, id.with((text, selected)), VoicePaint { rect, clip, review: None }, hit)
 }
 
-fn draw_device_picker(bp: &mut BigPicture, ui: &Ui, frame: &Frame, controls: &mut Controls, scale: f32) {
+fn draw_device_picker(bp: &mut BigPicture, ui: &Ui, frame: &Frame, controls: &mut Controls, panel: &mut Panel) {
+    let scale = panel.scale;
     let Some(mut picker) = controls.device_picker else { return };
     let state = &frame.app.state;
     let Some((inputs, outputs)) = state.voice_devices.as_ref() else { return };
@@ -892,19 +1128,19 @@ fn draw_device_picker(bp: &mut BigPicture, ui: &Ui, frame: &Frame, controls: &mu
     let mut selected = None;
     let mut move_page = None;
     let accept = picker.can_apply(controls.frame, state);
-    if page > 0 && device_option(bp, ui, next_rect(), clip, picker.id("previous"), t!("Previous"), false, scale) {
+    if page > 0 && device_option(panel, bp, ui, next_rect(), clip, picker.id("previous"), t!("Previous"), false, scale) {
         move_page = Some(page - 1);
     }
     for (id, name) in items {
-        if device_option(bp, ui, next_rect(), clip, picker.id(("endpoint", id)), name, id == current, scale)
+        if device_option(panel, bp, ui, next_rect(), clip, picker.id(("endpoint", id)), name, id == current, scale)
             && selected.is_none() {
             selected = Some(id.clone());
         }
     }
-    if page + 1 < pages && device_option(bp, ui, next_rect(), clip, picker.id("next"), t!("Next"), false, scale) {
+    if page + 1 < pages && device_option(panel, bp, ui, next_rect(), clip, picker.id("next"), t!("Next"), false, scale) {
         move_page = Some(page + 1);
     }
-    let cancel = device_option(bp, ui, next_rect().translate(vec2(0.0, gap)), clip,
+    let cancel = device_option(panel, bp, ui, next_rect().translate(vec2(0.0, gap)), clip,
         picker.id("cancel"), t!("Cancel"), false, scale);
     if accept && cancel {
         controls.device_picker = None;
@@ -1024,14 +1260,13 @@ pub(super) fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, fr
 }
 
 pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, view: View) -> f32 {
-    let mut panel = Panel::new(bp, ui, f, top);
     let mut controls = Controls::new(bp, ui, f, view);
-    panel.input_blocked = controls.block_panel;
+    let mut panel = Panel::new(bp, ui, f, top, &controls);
     let state = &f.app.state;
     panel.text(ui, match view { View::Friend(_) => t!("Voice chat"), View::Group(_) => t!("Voice channels") }, true);
     if session_scope(state).is_none() || f.app.demo {
         panel.text(ui, t!("Voice session is not ready. Please reconnect."), false);
-        controls.finish(ui, f);
+        controls.finish(&mut panel, ui, f);
         return (panel.y - top).max(f.view.height());
     }
     // Never echo backend free-form errors; they may contain private details.
@@ -1055,7 +1290,7 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     }
     if controls.pending.is_some() {
         controls.confirmation(&mut panel, bp, ui, f);
-        controls.finish(ui, f);
+        controls.finish(&mut panel, ui, f);
         return (panel.y - top).max(f.view.height());
     }
 
@@ -1143,8 +1378,8 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         }
     }
     settings(bp, ui, f, &mut panel, &mut controls);
-    draw_device_picker(bp, ui, f, &mut controls, panel.scale);
-    controls.finish(ui, f);
+    draw_device_picker(bp, ui, f, &mut controls, &mut panel);
+    controls.finish(&mut panel, ui, f);
     (panel.y - top + 24.0 * panel.scale).max(f.view.height())
 }
 
@@ -1154,6 +1389,152 @@ mod tests {
     fn scope(account: u64, epoch: u64, generation: u64) -> VoiceCallScope {
         VoiceCallScope { session: VoiceSessionScope { account, epoch }, generation, target: CallTarget::Friend(9) }
     }
+    fn w26_surface() -> VoiceSurface {
+        let c = scope(7, 1, 1);
+        VoiceSurface { view: View::Friend(Some(9)), visit: 5, session: Some(c.session),
+            call: Some(c), review: None }
+    }
+
+    fn w26_paint() -> VoicePaint {
+        VoicePaint { rect: Rect::from_min_max(pos2(20.0, 20.0), pos2(220.0, 80.0)),
+            clip: Rect::from_min_max(pos2(0.0, 0.0), pos2(240.0, 160.0)), review: None }
+    }
+
+    fn w26_touch(id: u64, phase: egui::TouchPhase, pos: egui::Pos2) -> egui::Event {
+        egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id),
+            phase, pos, force: None }
+    }
+
+    #[test]
+    fn w26_voice_hidden_focus_only_reveals_and_new_settled_press_can_act() {
+        let full = w26_paint();
+        let row = voice_id("leave-fixture");
+        let mut first = VoiceGate::new(None, w26_surface(), 10, true, false);
+        for rect in [full.rect.translate(vec2(0.0, 170.0)), full.rect.translate(vec2(0.0, 100.0))] {
+            assert!(!first.observe(row, VoicePaint { rect, ..full }, &[], false).accepts(false, false));
+            assert!(!first.next.rows.contains_key(&row));
+        }
+        let mut reveal = VoiceGate::new(Some(first.next), w26_surface(), 11, true, false);
+        assert!(!reveal.observe(row, full, &[], false).accepts(false, false));
+        let mut settled = VoiceGate::new(Some(reveal.next), w26_surface(), 12, true, false);
+        let explicit = settled.observe(row, full, &[], false);
+        assert!(settled.permit(explicit, false, false));
+        let same_frame = settled.observe(row, full, &[], false);
+        assert!(!settled.permit(same_frame, false, false));
+    }
+
+    #[test]
+    fn w26_voice_manual_scroll_layout_motion_and_repeated_pass_are_not_activation() {
+        let paint = w26_paint();
+        let row = voice_id("ptt-fixture");
+        let mut f = VoiceGate::new(None, w26_surface(), 4, true, false);
+        f.observe(row, paint, &[], false);
+        for (frame, first_pass, moving, panel) in [
+            (5, true, true, paint),
+            (5, false, false, paint),
+            (4, true, false, paint),
+            (6, true, false, paint),
+            (5, true, false, VoicePaint { rect: paint.rect.translate(vec2(0.0, 1.0)), ..paint }),
+        ] {
+            let mut gate = VoiceGate::new(Some(f.next.clone()), w26_surface(), frame, first_pass, moving);
+            assert!(!gate.observe(row, panel, &[], false).accepts(false, false));
+        }
+        let mut gate = VoiceGate::new(Some(f.next), w26_surface(), 5, true, false);
+        assert!(!gate.observe(row, paint, &[], false).accepts(false, true));
+    }
+
+    #[test]
+    fn w26_voice_replacement_never_inherits_pad_or_touch_permission() {
+        use egui::TouchPhase::{End, Start};
+        let paint = w26_paint();
+        let row = voice_id("mute-fixture");
+        let original = w26_surface();
+        let mut first = VoiceGate::new(None, original, 7, true, false);
+        first.observe(row, paint, &[], false);
+        let mut held = VoiceGate::new(Some(first.next), original, 8, true, false);
+        assert!(held.observe(row, paint, &[w26_touch(1, Start, paint.rect.center())], false).held);
+        let release = [w26_touch(1, End, paint.rect.center())];
+        for surface in [
+            VoiceSurface { view: View::Friend(Some(15)), ..original },
+            VoiceSurface { visit: 6, ..original },
+            VoiceSurface { session: Some(scope(7, 2, 1).session), ..original },
+            VoiceSurface { call: Some(scope(7, 1, 2)), ..original },
+            VoiceSurface { review: Some((Confirm::Microphone(scope(7, 1, 1), 1), 9)), ..original },
+        ] {
+            let mut new = VoiceGate::new(Some(held.next.clone()), surface, 9, true, false);
+            let proof = new.observe(row, paint, &release, false);
+            assert!(!proof.accepts(false, false) && !proof.accepts(true, false));
+        }
+        let mut fresh = VoiceGate::new(Some(held.next), original, 9, true, false);
+        assert!(fresh.observe(row, paint, &release, false).accepts(true, false));
+    }
+
+    #[test]
+    fn w26_voice_review_requires_whole_disclosure_and_whole_apply_row() {
+        let paint = w26_paint();
+        let row = voice_id("review-fixture");
+        let clipped_text = Rect::from_min_max(pos2(20.0, -10.0), pos2(220.0, 15.0));
+        let full_text = Rect::from_min_max(pos2(20.0, 1.0), pos2(220.0, 15.0));
+        let settled = VoicePaint { review: Some(full_text), ..paint };
+        let mut gate = VoiceGate::new(None, w26_surface(), 9, true, false);
+        let clipped = [
+            VoicePaint { review: Some(clipped_text), ..paint },
+            VoicePaint { rect: paint.rect.translate(vec2(0.0, 100.0)), ..settled },
+        ];
+        for probe in clipped {
+            assert!(!gate.observe(row, probe, &[], false).ready);
+            assert!(!gate.next.rows.contains_key(&row));
+        }
+        assert!(!gate.observe(row, settled, &[], false).ready);
+        let mut next = VoiceGate::new(Some(gate.next), w26_surface(), 10, true, false);
+        assert!(next.observe(row, settled, &[], false).accepts(false, false));
+    }
+
+    #[test]
+    fn w26_voice_gain_rail_rejects_stale_release_and_touch_pan_but_allows_horizontal_drag() {
+        use egui::TouchPhase::{End, Move, Start};
+        let paint = w26_paint();
+        let row = voice_id("gain-rail-fixture");
+        let origin = paint.rect.center();
+        let down = w26_touch(1, Start, origin);
+        let up = w26_touch(1, End, origin);
+        assert!(!voice_contact(&[up.clone()], row, paint.rect, None, true).1);
+        let (held, _) = voice_contact(&[down.clone()], row, paint.rect, None, true);
+        assert!(!voice_contact(&[w26_touch(2, End, origin)], row, paint.rect, held, true).1);
+        assert!(!voice_contact(&[w26_touch(1, Move, origin + vec2(0.0, 20.0)), up.clone()],
+            row, paint.rect, held, true).1);
+        let endpoint = origin + vec2(60.0, 0.0);
+        let horizontal = [down, w26_touch(1, Move, endpoint), w26_touch(1, End, endpoint)];
+        assert!(voice_contact(&horizontal, row, paint.rect, None, true).1);
+        assert!(!voice_contact(&horizontal, row, paint.rect, None, false).1);
+        let mut f = VoiceGate::new(None, w26_surface(), 10, true, false);
+        f.observe(row, paint, &[], true);
+        let mut scroll = VoiceGate::new(Some(f.next), w26_surface(), 11, true, true);
+        assert!(!scroll.observe(row, paint, &horizontal, true).released);
+        let mut after = VoiceGate::new(Some(scroll.next), w26_surface(), 12, true, false);
+        assert!(!after.observe(row, paint, &[up], true).released);
+    }
+
+    #[test]
+    fn w26_voice_touch_cannot_transfer_between_adjacent_stable_controls() {
+        use egui::TouchPhase::{End, Start};
+        let left = w26_paint();
+        let right = VoicePaint { rect: left.rect.translate(vec2(0.0, 64.0)), ..left };
+        let a = voice_id("gain-minus-fixture");
+        let b = voice_id("gain-plus-fixture");
+        let mut first = VoiceGate::new(None, w26_surface(), 1, true, false);
+        first.observe(a, left, &[], false);
+        first.observe(b, right, &[], false);
+        let mut contact = VoiceGate::new(Some(first.next), w26_surface(), 2, true, false);
+        let down = [w26_touch(1, Start, left.rect.center())];
+        assert!(contact.observe(a, left, &down, false).held);
+        assert!(!contact.observe(b, right, &down, false).held);
+        let mut next = VoiceGate::new(Some(contact.next), w26_surface(), 3, true, false);
+        let up = [w26_touch(1, End, right.rect.center())];
+        assert!(!next.observe(a, left, &up, false).released);
+        assert!(!next.observe(b, right, &up, false).released);
+    }
+
     #[test]
     fn ui_w08_voice_confirmation_rejects_switch_and_reconnect() {
         let original = scope(7, 1, 1);

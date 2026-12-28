@@ -6964,10 +6964,14 @@ impl eframe::App for SteamApp {
             && !self.exiting && !self.confirm_exit
             && matches!(self.launch_popup.as_ref().map(|p| &p.stage), Some(crate::launch_popup::Stage::Failed { .. }));
         let launch_dialog = launch_dialog || bp_failure;
+        let progress_menu_ticket = self.launch_progress.launch_menu_ticket(&self.state, self.launch_popup.as_ref());
+        let progress_menu = self.bigpicture.reconcile_launch_menu(&ctx, progress_menu_ticket,
+            self.launch_popup.as_ref().map(crate::launch_popup::LaunchPopup::menu_instance),
+            launch_dialog || cloud_hold_pending || self.exiting || !signed_in_now || self.overlay.is_visible());
         // Only a foreground pre-launch card owns the pad. Once a game starts
         // or a consent/cloud dialog appears, leave input with its real owner.
         let progress_candidate = client::STANDALONE_ARM && self.bigpicture.active && signed_in_now
-            && !launch_dialog && !cloud_hold_pending && !self.exiting && self.state.playing.is_none()
+            && !progress_menu && !launch_dialog && !cloud_hold_pending && !self.exiting && self.state.playing.is_none()
             && !self.overlay.is_visible() && handoff::focused(&ctx)
             && self.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, crate::launch_popup::Stage::Launching));
         self.bigpicture.launch_dialog = launch_dialog || progress_candidate;
@@ -6977,7 +6981,11 @@ impl eframe::App for SteamApp {
         let bp_failure = bp_failure && launch_owner;
         let dismiss_failure = bp_failure && self.bigpicture.take_launch_failure(handoff::focused(&ctx));
         let progress_owns_pad = progress_candidate && launch_owner;
-        let progress_pad = progress_owns_pad.then(|| self.bigpicture.take_launch_progress_pad());
+        let (progress_pad, progress_menu_request) = if progress_owns_pad {
+            let allow_menu = self.bigpicture.launch_menu_can_transfer();
+            let (pad, menu) = self.bigpicture.take_launch_progress_controls(&ctx, allow_menu);
+            (Some(pad), menu)
+        } else { (None, None) };
         self.launch_progress.record_progress_modal(self.launch_popup.as_ref(), progress_owns_pad);
         let big_picture = self.bigpicture.active;
         let fullscreen = big_picture && !self.bigpicture.is_windowed();
@@ -7170,7 +7178,7 @@ impl eframe::App for SteamApp {
                 if !client::STANDALONE_ARM {
                     crate::launch_popup::show(self, &ctx);
                 } else if !self.exiting && !self.confirm_exit && !cloud_hold_pending {
-                    crate::launch_popup::show_progress(self, &ctx, progress_pad);
+                    crate::launch_popup::show_progress(self, &ctx, progress_pad, progress_menu_request);
                 }
             }
             crate::tray::show(self, &ctx);

@@ -4398,6 +4398,65 @@ fn ui_w25_region_probe_offline_owner_keeps_capability_but_relogin_retires_old_wo
     assert!(rx.try_recv().is_err());
 }
 
+// Capture the actual viewer separately from the target profile, before any
+// web authentication or detached I/O. A successful public fallback and a
+// denial/error have the same lifetime as the originating request.
+#[derive(Clone, Copy)]
+struct CardSetReadScope {
+    viewer: SteamId,
+    login_epoch: u64,
+    steam_id: SteamId,
+    app_id: AppId,
+    foil: bool,
+}
+
+impl CardSetReadScope {
+    fn capture(viewer: SteamId, login_epoch: u64, steam_id: SteamId,
+               app_id: AppId, foil: bool, link: Link) -> Option<Self> {
+        (viewer != 0 && login_epoch != 0 && steam_id != 0 && app_id != 0
+            && link == Link::Online)
+            .then_some(Self { viewer, login_epoch, steam_id, app_id, foil })
+    }
+
+    fn receipt(self, result: Result<model::CardSet, String>) -> Event {
+        Event::CardSetSnapshot {
+            viewer: self.viewer, login_epoch: self.login_epoch,
+            steam_id: self.steam_id, app_id: self.app_id, foil: self.foil, result,
+        }
+    }
+}
+
+#[test]
+fn w26_cardset_original_scope_and_revoked_sink_reject_late_delivery() {
+    use std::sync::{Arc, mpsc};
+    let (tx, rx) = mpsc::channel();
+    let sink: Sink = Arc::new(move |event| { let _ = tx.send(event); });
+    let old = login_events::LoginEvents::new(&sink);
+    // The dedicated always-scoped channel does not require adding each new
+    // event variant to the profile event classifier.
+    let late = old.chat.clone();
+    let original = CardSetReadScope::capture(7, 11, 8, 42, true, Link::Online).unwrap();
+    assert!(CardSetReadScope::capture(0, 11, 8, 42, true, Link::Online).is_none());
+    assert!(CardSetReadScope::capture(7, 0, 8, 42, true, Link::Online).is_none());
+    assert!(CardSetReadScope::capture(7, 11, 0, 42, true, Link::Online).is_none());
+    assert!(CardSetReadScope::capture(7, 11, 8, 0, true, Link::Online).is_none());
+    assert!(CardSetReadScope::capture(7, 11, 8, 42, true, Link::Offline).is_none());
+    late(original.receipt(Err("fixture denial".into())));
+    assert!(matches!(rx.try_recv(), Ok(Event::CardSetSnapshot {
+        viewer: 7, login_epoch: 11, steam_id: 8, app_id: 42, foil: true, result: Err(_),
+    })));
+    drop(old);
+    let current = login_events::LoginEvents::new(&sink);
+    late(original.receipt(Ok(model::CardSet::default())));
+    assert!(rx.try_recv().is_err());
+    let retry = CardSetReadScope::capture(7, 12, 8, 42, true, Link::Online).unwrap();
+    (current.chat)(retry.receipt(Ok(model::CardSet { title: "fixture retry".into(), ..Default::default() })));
+    assert!(matches!(rx.try_recv(), Ok(Event::CardSetSnapshot {
+        viewer: 7, login_epoch: 12, steam_id: 8, app_id: 42, foil: true, result: Ok(_),
+    })));
+    assert!(rx.try_recv().is_err());
+}
+
 type SaleAssetSnapshot = std::sync::Arc<std::sync::OnceLock<HashMap<u64, (String, Option<f64>, u64)>>>;
 
 /// Data the online loop keeps between messages.
@@ -8855,10 +8914,28 @@ async fn online(
                     };
                     sink(Event::TradeOfferSent { partner, result });
                 }),
-                Some(Command::LoadCardSet { steam_id, app_id, foil }) => st.with_web(sink, move |web, sink| async move {
-                    let result = crate::social::card_set(web.as_deref().ok(), steam_id, app_id, foil).await;
-                    sink(Event::CardSet { steam_id, app_id, foil, result });
-                }),
+                Some(Command::LoadCardSet { steam_id, app_id, foil }) => {
+                    let Some(scope) = CardSetReadScope::capture(st.me, st.launch_epoch,
+                        steam_id, app_id, foil, st.link) else { continue };
+                    // The existing dedicated login channel is always retired
+                    // with this profile generation, independent of event kind.
+                    // State still validates the stamp at actual delivery,
+                    // because an already-enqueued receipt can cross a boundary.
+                    let scoped = st.profile_events.chat.clone();
+                    st.with_web(&scoped, move |web, sink| async move {
+                        let result = match web {
+                            Ok(web) if web.me != scope.viewer =>
+                                Err("Card collection session changed.".into()),
+                            Ok(web) => crate::social::card_set(Some(web.as_ref()),
+                                scope.steam_id, scope.app_id, scope.foil).await,
+                            // Preserve the existing public-profile fallback on
+                            // web sign-in error, still stamped for this viewer.
+                            Err(_) => crate::social::card_set(None,
+                                scope.steam_id, scope.app_id, scope.foil).await,
+                        };
+                        sink(scope.receipt(result));
+                    });
+                }
                 Some(Command::LoadNotifications) => st.load_notifications(),
                 Some(Command::MarkNotificationsRead { ticket, ids, read }) => {
                     if st.link == Link::Online && st.inbox.can_read(&ticket, &ids, &read, st.me, st.launch_epoch) {
