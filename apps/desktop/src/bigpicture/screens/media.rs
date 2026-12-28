@@ -5384,7 +5384,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let can_preview = source_current && !mutating && !unconfirmed
                 && !f.app.recording_trim.is_pending()
                 && !matches!(bp.media.trim_review.as_ref(), Some(TrimReview::Pending(_)))
-                && player::can_offer(bp.media.album.as_ref(), bp.media.shared);
+                && draft_key.as_ref().is_some_and(|key|
+                    player::can_offer_selection(bp.media.album.as_ref(), bp.media.shared, key.range));
             let preview = button(bp, preview_id, preview_rect, t!("Preview selection (muted)"),
                 can_preview, false, controls_clip);
             y += stride;
