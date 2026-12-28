@@ -35,7 +35,7 @@ use ui::{icons, widgets as w};
 
 use super::super::identity::{FamilyDetail, FamilyRecheck, FamilyRemedy};
 use super::super::paint::{self, GlyphFamily};
-
+use super::super::screens::private_ui_id;
 use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
 pub(crate) use super::detail_body_paint::GameDetailHeroLayout;
@@ -809,6 +809,7 @@ pub(crate) fn draw(
     let mut open_share = false;
     let mut qa_detail = qa_tool_detail::begin(bp, ui, f, model);
     let primary_scope = super::super::screens::detail_primary_scope(bp, f, model.app_id);
+    let achievement = detail_achievement_view(bp, ui, f, model, primary_scope.key);
     let (height, action, auxiliary) = draw_inner_observed(
         bp,
         ui,
@@ -835,6 +836,7 @@ pub(crate) fn draw(
         model,
         qa_detail.as_mut(),
         activity_read,
+        achievement,
     );
 
     if action.is_none() && !open_share && auxiliary.is_none() {
@@ -864,6 +866,9 @@ pub(crate) fn draw(
                 // open nor dismiss changes a preference or starts a title.
                 super::game_menus::open_family_copy_review(bp, ui, &f.app.state, model.app_id, f.now);
             }
+            Some(DetailAuxiliary::RetryAchievements(key)) => {
+                retry_detail_achievements(bp, ui, f, model, key);
+            }
             Some(DetailAuxiliary::RetryActivity) if personal && activity_enabled => {
                 // Reset only this failed, selected AppID/language, not successful
                 // friends/news caches or another account's visit.
@@ -882,7 +887,231 @@ pub(crate) fn draw(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DetailAuxiliary { ReviewFamilyCopies, RetryActivity }
+enum DetailAuxiliary {
+    ReviewFamilyCopies,
+    RetryActivity,
+    RetryAchievements(Id),
+}
+
+const DETAIL_ACHIEVEMENT_TIMEOUT: f64 = 10.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AchievementCache {
+    Missing,
+    Failed,
+    Ready { empty: bool, refresh_failed: bool },
+}
+
+impl AchievementCache {
+    fn keep_summary(self) -> bool {
+        !matches!(self, Self::Ready { empty: true, .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AchievementRead {
+    Unavailable,
+    Initial,
+    Offline,
+    Loading,
+    Refreshing,
+    Failed,
+    CachedFailure,
+    Ready,
+    Empty,
+    TimedOut,
+}
+
+impl AchievementRead {
+    fn of(cache: AchievementCache, online: bool, remaining: Option<f64>) -> Self {
+        if online {
+            match remaining {
+                Some(left) if left <= 0.0 => return Self::TimedOut,
+                Some(_) if matches!(cache, AchievementCache::Ready { .. }) => {
+                    return Self::Refreshing;
+                }
+                Some(_) => return Self::Loading,
+                None => {}
+            }
+        }
+        match cache {
+            AchievementCache::Missing | AchievementCache::Failed if !online => Self::Offline,
+            AchievementCache::Missing => Self::Initial,
+            AchievementCache::Failed => Self::Failed,
+            AchievementCache::Ready { refresh_failed: true, .. } => Self::CachedFailure,
+            AchievementCache::Ready { empty: true, .. } => Self::Empty,
+            AchievementCache::Ready { .. } => Self::Ready,
+        }
+    }
+
+    fn retryable(self) -> bool {
+        matches!(self, Self::Failed | Self::CachedFailure | Self::TimedOut)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AchievementView {
+    read: AchievementRead,
+    keep_summary: bool,
+    retry: Option<Id>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct AchievementAttempt {
+    observed: Option<(Id, f64)>,
+}
+
+impl AchievementAttempt {
+    fn observe(&mut self, scope: Option<Id>, asked: bool, now: f64) -> Option<f64> {
+        // BigPicture removes this app from asked on an actual eligible
+        // Event::Achievements. Do not clear or fabricate a cache receipt here.
+        let Some(key) = scope.filter(|_| asked) else {
+            self.observed = None;
+            return None;
+        };
+        let since = match self.observed {
+            Some((current, since)) if current == key => since,
+            _ => {
+                self.observed = Some((key, now));
+                now
+            }
+        };
+        Some(DETAIL_ACHIEVEMENT_TIMEOUT - (now - since).max(0.0))
+    }
+}
+
+fn detail_achievement_binding(
+    bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel, language: &str,
+) -> Option<Id> {
+    if !bp.is_steam_skin() || bp.in_game() || f.app.demo || model.is_soundtrack
+        || model.app_id == 0 || model.active_tab != DetailTab::YourStuff
+        || bp.page() != super::super::Page::Game(model.app_id)
+    {
+        return None;
+    }
+    let state = &f.app.state;
+    let owner = crate::offline_ui::session_owner(state)?;
+    Some(Id::unique((
+        "detail-achievement-owner",
+        owner,
+        state.account.as_str(),
+        state.playing_revision,
+        model.app_id,
+        bp.page_since.to_bits(),
+        bp.page_focus_epoch,
+        language,
+    )))
+}
+
+fn detail_retry_input(bp: &BigPicture, ui: &Ui, f: &Frame<'_>) -> bool {
+    ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99 && !f.app.exiting
+        && bp.game_gear_menu.is_none() && !f.lb && !f.rb && !f.start
+}
+
+fn detail_achievement_view(
+    bp: &BigPicture, ui: &Ui, f: &Frame<'_>, model: &GameDetailModel, primary: Id,
+) -> Option<AchievementView> {
+    if !bp.is_steam_skin() || bp.in_game() || model.is_soundtrack
+        || model.active_tab != DetailTab::YourStuff
+    {
+        return None;
+    }
+    let key = detail_achievement_binding(bp, f, model, i18n::language().steam_name());
+    let marker = Id::unique(("detail-achievement-attempt", ui.ctx().viewport_id()));
+    let remaining = ui.ctx().data_mut(|data| {
+        let mut attempt = data.get_temp::<AchievementAttempt>(marker).unwrap_or_default();
+        let remaining = attempt.observe(key, bp.asked.contains(&model.app_id), f.now);
+        data.insert_temp(marker, attempt);
+        remaining
+    });
+    let Some(key) = key else {
+        return Some(AchievementView { read: AchievementRead::Unavailable, keep_summary: false, retry: None });
+    };
+    let state = &f.app.state;
+    let cache = match state.achievement_list.get(&model.app_id) {
+        None => AchievementCache::Missing,
+        Some(Err(_)) => AchievementCache::Failed,
+        Some(Ok(rows)) => AchievementCache::Ready {
+            empty: rows.is_empty(),
+            refresh_failed: state.achievement_refresh_failed.contains(&model.app_id),
+        },
+    };
+    let online = state.online();
+    if let Some(left) = remaining.filter(|left| online && left.is_finite() && *left > 0.0) {
+        ui.ctx().request_repaint_after(Duration::from_secs_f64(left));
+    }
+    let read = AchievementRead::of(cache, online, remaining);
+    Some(AchievementView {
+        read,
+        keep_summary: cache.keep_summary(),
+        // The shared primary scope carries the live login epoch; only the
+        // input intent depends on it, not the timeout for this observed read.
+        retry: (online && read.retryable() && detail_retry_input(bp, ui, f))
+            .then(|| key.with(primary)),
+    })
+}
+
+fn retry_detail_achievements(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, model: &GameDetailModel, observed: Id,
+) {
+    if ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard() {
+        return;
+    }
+    let language = i18n::language().steam_name();
+    let Some(scope) = detail_achievement_binding(bp, f, model, language) else {
+        return;
+    };
+    let primary = super::super::screens::detail_primary_scope(bp, f, model.app_id).key;
+    if detail_achievement_view(bp, ui, f, model, primary).and_then(|view| view.retry) != Some(observed) {
+        return;
+    }
+    // First/refresh failures require the real event to release asked. An
+    // expired request may be replaced only by an explicit fresh activation.
+    let app_id = model.app_id;
+    bp.asked.insert(app_id);
+    let marker = Id::unique(("detail-achievement-attempt", ui.ctx().viewport_id()));
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(marker, AchievementAttempt { observed: Some((scope, f.now)) });
+    });
+    f.app.client.send(client::Command::LoadAchievements { app_id, language: language.to_owned() });
+    ui.ctx().request_repaint();
+}
+
+fn draw_detail_achievement_read(
+    bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, view: AchievementView, s: f32,
+) -> bool {
+    let label = match view.read {
+        AchievementRead::Unavailable => t!("Achievements are unavailable."),
+        AchievementRead::Initial => t!("Achievements have not been loaded."),
+        AchievementRead::Offline => t!("Achievements are unavailable offline."),
+        AchievementRead::Loading => t!("Loading achievements…"),
+        AchievementRead::Refreshing => t!("Refreshing achievements…"),
+        AchievementRead::Failed => t!("Could not load achievements."),
+        AchievementRead::CachedFailure => t!("Could not refresh achievements. Showing saved results."),
+        AchievementRead::Empty => t!("No achievements"),
+        AchievementRead::TimedOut => t!("The achievement request timed out."),
+        AchievementRead::Ready => return false,
+    };
+    if let Some(key) = view.retry {
+        let row = key.with("retry-row");
+        // A controller confirm must already own this row; a pointer hover or
+        // directional move in the same frame must not turn it into a retry.
+        let controller_eligible = bp.focus.current == Some(row)
+            && !bp.focus.by_pointer && !bp.focus.moved;
+        let hit = primitives::sp_row_action(
+            ui, &mut bp.focus, row, rect, clip, label,
+            None, Some(t!("Retry")), false, s,
+        );
+        observe_detail_gesture(
+            ui, "detail-achievement-retry-gesture", Some(key), rect, clip, &hit,
+            ui.is_visible() && ui.opacity() >= 0.99, controller_eligible,
+        )
+    } else {
+        let painter = ui.painter().with_clip_rect(clip.intersect(rect));
+        primitives::sp_row_info(&painter, rect, t!("Achievements"), label, s);
+        false
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailRead { NotRequested, InFlight, Empty, Ready, Failed }
@@ -921,6 +1150,69 @@ fn draw_detail_activity_receipt(
         false
     };
     (row_h + 8.0 * s, retry)
+}
+
+#[test]
+fn detail_achievement_reads_distinguish_receipts_and_keep_cached_success() {
+    use AchievementCache::{Failed, Missing, Ready};
+    use AchievementRead as Read;
+    let list = Ready { empty: false, refresh_failed: false };
+    let stale = Ready { empty: false, refresh_failed: true };
+    let empty = Ready { empty: true, refresh_failed: false };
+    assert_eq!(Read::of(Missing, true, None), Read::Initial);
+    assert_eq!(Read::of(Missing, true, Some(1.0)), Read::Loading);
+    assert_eq!(Read::of(Missing, false, Some(-1.0)), Read::Offline);
+    assert_eq!(Read::of(Failed, true, None), Read::Failed);
+    assert_eq!(Read::of(list, true, None), Read::Ready);
+    assert_eq!(Read::of(empty, true, None), Read::Empty);
+    assert_eq!(Read::of(empty, false, None), Read::Empty);
+    assert_eq!(Read::of(stale, true, None), Read::CachedFailure);
+    assert_eq!(Read::of(stale, true, Some(1.0)), Read::Refreshing);
+    assert_eq!(Read::of(stale, true, Some(0.0)), Read::TimedOut);
+    assert_eq!(Read::of(stale, false, Some(-1.0)), Read::CachedFailure);
+    assert!(stale.keep_summary() && list.keep_summary() && Failed.keep_summary());
+    assert!(!empty.keep_summary());
+    assert_eq!(Read::of(Ready { empty: true, refresh_failed: true }, true, None), Read::CachedFailure);
+    assert!(!Read::Loading.retryable() && !Read::Refreshing.retryable());
+    assert!(Read::Failed.retryable() && Read::CachedFailure.retryable() && Read::TimedOut.retryable());
+}
+
+#[test]
+fn detail_achievement_attempt_uses_asked_receipt_and_scoped_timeout() {
+    let old = Id::new((1_u64, 2_u64, 570_u32, 3_u64, "english"));
+    let mut attempt = AchievementAttempt::default();
+    assert_eq!(attempt.observe(Some(old), true, 1.0), Some(10.0));
+    assert_eq!(attempt.observe(Some(old), true, 10.0), Some(1.0));
+    assert_eq!(attempt.observe(Some(old), true, 11.0), Some(0.0));
+    assert_eq!(attempt.observe(Some(old), false, 11.0), None);
+    assert_eq!(attempt.observe(Some(old), true, 12.0), Some(10.0));
+    for new in [
+        Id::new((4_u64, 2_u64, 570_u32, 3_u64, "english")),
+        Id::new((1_u64, 5_u64, 570_u32, 3_u64, "english")),
+        Id::new((1_u64, 2_u64, 571_u32, 3_u64, "english")),
+        Id::new((1_u64, 2_u64, 570_u32, 6_u64, "english")),
+        Id::new((1_u64, 2_u64, 570_u32, 3_u64, "schinese")),
+    ] {
+        let _ = attempt.observe(Some(old), true, 0.0);
+        assert!(attempt.observe(Some(old), true, 30.0).is_some_and(|left| left <= 0.0));
+        assert_eq!(attempt.observe(Some(new), true, 31.0), Some(10.0));
+        assert_eq!(attempt.observe(None, true, 32.0), None);
+    }
+}
+
+#[test]
+fn detail_achievement_retry_mixed_input_does_not_adopt_stale_row() {
+    let before = Id::new(("retry", 1));
+    let after = Id::new(("retry", 2));
+    let mut gesture = DetailPrimaryGesture::default();
+    assert!(!gesture.observe(1, Some(before), true, false, true, false, false, true));
+    assert!(!gesture.observe(2, Some(before), false, true, true, false, false, true));
+    assert!(!gesture.observe(3, Some(before), false, true, false, true, false, true));
+    assert!(!gesture.observe(4, Some(before), true, true, true, false, false, false));
+    assert!(!gesture.observe(5, Some(after), false, true, false, true, true, true));
+    assert!(!gesture.observe(6, None, false, false, false, false, false, true));
+    assert!(!gesture.observe(7, Some(after), false, false, false, false, false, true));
+    assert!(gesture.observe(8, Some(after), false, false, false, false, false, true));
 }
 
 fn family_primary_remedy(cta: &PrimaryCtaKind, family: Option<&FamilyDetail>) -> Option<FamilyRemedy> {
@@ -976,7 +1268,7 @@ pub(in crate::bigpicture) fn take_primary_release(ui: &Ui) -> Option<Id> {
     })
 }
 
-fn observe_primary_gesture(ui: &Ui, binding: Option<Id>, rect: Rect, clip: Rect,
+fn observe_detail_gesture(ui: &Ui, gesture: impl std::hash::Hash, binding: Option<Id>, rect: Rect, clip: Rect,
     hit: &super::super::focus::Hit, eligible: bool, controller_eligible: bool) -> bool {
     let hit_rect = Rect::from_center_size(rect.center(), vec2(
         rect.width().max(paint::MIN_HIT_TARGET_PX), rect.height().max(paint::MIN_HIT_TARGET_PX)));
@@ -984,7 +1276,7 @@ fn observe_primary_gesture(ui: &Ui, binding: Option<Id>, rect: Rect, clip: Rect,
         && clip.contains_rect(hit_rect) && ui.clip_rect().contains_rect(hit_rect) {
         binding
     } else { None };
-    let key = Id::unique(("detail-primary-gesture", ui.ctx().viewport_id()));
+    let key = private_ui_id((gesture, ui.ctx().viewport_id()));
     let (press, inside, down, release) = ui.input(|i| (
         i.pointer.primary_pressed(),
         i.pointer.press_origin().or_else(|| i.pointer.interact_pos()).is_some_and(|p| hit_rect.contains(p)),
@@ -1178,7 +1470,7 @@ fn draw_inner(
     input: DetailDrawInput<'_>,
     model: &GameDetailModel,
 ) -> (f32, Option<GameDetailAction>) {
-    let (height, action, _) = draw_inner_observed(bp, ui, input, model, None, None);
+    let (height, action, _) = draw_inner_observed(bp, ui, input, model, None, None, None);
     (height, action)
 }
 
@@ -1189,6 +1481,7 @@ fn draw_inner_observed(
     model: &GameDetailModel,
     mut qa_detail: Option<&mut qa_tool_detail::Draw>,
     activity_read: Option<DetailRead>,
+    achievement: Option<AchievementView>,
 ) -> (f32, Option<GameDetailAction>, Option<DetailAuxiliary>) {
     // A disabled background still draws egui controls. Keep its logical opener
     // for Back, but never paint or consume the detail focus behind the Gear drawer.
@@ -1382,7 +1675,7 @@ fn draw_inner_observed(
     let accepted = if fixture {
         enabled && hit.activated
     } else {
-        observe_primary_gesture(ui, binding, layout.play_btn_rect, clip, &hit,
+        observe_detail_gesture(ui, "detail-primary-gesture", binding, layout.play_btn_rect, clip, &hit,
             enabled && ui.is_visible() && ui.opacity() >= 0.99, !bp.focus.moved)
     };
     if accepted && action.is_none() && auxiliary.is_none()
@@ -1568,10 +1861,16 @@ fn draw_inner_observed(
             );
             (receipt_h + body_h, event)
         },
-        DetailTab::YourStuff => draw_your_stuff_tab(
-            bp, content_ui, panel_area, body_clip, model, s,
-            style.native_rail && !style.high_contrast,
-        ),
+        DetailTab::YourStuff => {
+            let (height, event, retry) = draw_your_stuff_tab(
+                bp, content_ui, panel_area, body_clip, model, s,
+                style.native_rail && !style.high_contrast, achievement,
+            );
+            if action.is_none() && auxiliary.is_none() && event.is_none() {
+                auxiliary = retry.map(DetailAuxiliary::RetryAchievements);
+            }
+            (height, event)
+        },
         DetailTab::Community => draw_community_tab(
             bp, content_ui, panel_area, body_clip, model, s, gap2, &input.store_shots,
             style.native_rail && !style.high_contrast,
@@ -3468,7 +3767,8 @@ fn draw_your_stuff_tab(
     model: &GameDetailModel,
     s: f32,
     stock_heading: bool,
-) -> (f32, Option<GameDetailAction>) {
+    achievement: Option<AchievementView>,
+) -> (f32, Option<GameDetailAction>, Option<Id>) {
     let left = area.left();
     let width = area.width();
     let mut y = area.top();
@@ -3487,7 +3787,7 @@ fn draw_your_stuff_tab(
             t!("Soundtracks are downloaded in Steam. Aurora only browses their files."),
             s,
         ) + 12.0 * s;
-        return (y - area.top(), None);
+        return (y - area.top(), None, None);
     }
 
     // Achievements progress & shelf (tb1d1.detail.tabs.yourstuff: 18px medium white heading).
@@ -3500,7 +3800,7 @@ fn draw_your_stuff_tab(
     );
     y += header_h + header_gap;
 
-    if model.achievements_total > 0 {
+    if achievement.is_none_or(|view| view.keep_summary) && model.achievements_total > 0 {
         // Official tb1d1.detail.achievements.layout.json Nodes 17-20:
         // 70 CSS px translucent rgba(103,112,123,0.20) card, 12px bold #dcdedf summary,
         // and 8px pill track in rgb(61,68,80) (#3d4450) with #1a9fff / #59bf40 fill.
@@ -3569,14 +3869,13 @@ fn draw_your_stuff_tab(
             );
             y += row_h;
         }
-    } else {
-        primitives::sp_row_info(
-            ui.painter(),
-            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-            t!("Achievements"),
-            t!("No achievements"),
-            s,
-        );
+    }
+    let mut retry = None;
+    if let Some(view) = achievement.filter(|view| view.read != AchievementRead::Ready) {
+        let row = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+        if draw_detail_achievement_read(bp, ui, row, clip, view, s) {
+            retry = view.retry;
+        }
         y += row_h;
     }
 
@@ -3650,7 +3949,7 @@ fn draw_your_stuff_tab(
     );
     y += row_h;
 
-    (y - area.top(), action)
+    (y - area.top(), action, retry)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6769,7 +7068,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                     interface_high_contrast: Some(false), steam_launcher: true, standard_text_scale: true,
                     steam_art: None, store_shots: Vec::new(), social: None, share: None, family: Some(&evidence), primary_scope: None,
-                }, &model, None, None);
+                }, &model, None, None, None);
                 result = (action, auxiliary);
                 let blocked = remedy == Some(FamilyRemedy::NoAction)
                     || (remedy == Some(FamilyRemedy::ReviewCopies) && !available);

@@ -233,6 +233,13 @@ impl Page {
     }
 }
 
+// Keep the public Page::News ordinal as routing data only. This ticket and its
+// focus/scroll key belong to one actual stack entry, not to a Page value.
+struct NewsEntry {
+    ticket: screens::NewsVisit,
+    key: String,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum LibrarySort {
     Title,
@@ -406,6 +413,9 @@ pub struct BigPicture {
     entered_at: f64,
     tab: Tab,
     stack: Vec<Page>,
+    news_entries: HashMap<usize, NewsEntry>,
+    // A short placeholder must not clamp a saved reader's scroll to zero.
+    news_body_unavailable: bool,
     pub(crate) focus: Focus,
     /// What was focused on each page, to come back to.
     memory: HashMap<String, Id>,
@@ -729,7 +739,7 @@ impl BigPicture {
         self.home_manage = None;
         if !keep_draft_page {
             self.tab = Tab::Home;
-            self.stack.clear();
+            self.truncate_pages(0);
         }
         self.qam_return_section = None;
         self.menu = None;
@@ -1266,7 +1276,7 @@ impl BigPicture {
         // The stack may contain account-specific search, media or installation pages.
         // Leave video_on intact until the screen dispatcher stops the player.
         self.qam_return_section = None;
-        self.stack.clear();
+        self.truncate_pages(0);
         self.support_pending = None;
         self.store_handoff = None;
         self.market_requested = None;
@@ -1619,10 +1629,58 @@ impl BigPicture {
         opened
     }
 
+    fn news_entry(&self) -> Option<&NewsEntry> {
+        let entry = self.news_entries.get(&self.stack.len().checked_sub(1)?)?;
+        (self.stack.last()? == &entry.ticket.page()).then_some(entry)
+    }
+
+    fn news_visit(&self) -> Option<&screens::NewsVisit> {
+        self.news_entry().map(|entry| &entry.ticket)
+    }
+
+    fn news_visit_mut(&mut self) -> Option<&mut screens::NewsVisit> {
+        self.news_entry()?;
+        let depth = self.stack.len().checked_sub(1)?;
+        self.news_entries.get_mut(&depth).map(|entry| &mut entry.ticket)
+    }
+
+    fn page_state_key(&self) -> String {
+        self.news_entry().map_or_else(|| self.page().key(), |entry| entry.key.clone())
+    }
+
+    fn retain_news_entries(&mut self, mut keep: impl FnMut(usize, &screens::NewsVisit) -> bool) {
+        let memory = &mut self.memory;
+        let scroll = &mut self.scroll;
+        self.news_entries.retain(|&depth, entry| {
+            if keep(depth, &entry.ticket) {
+                return true;
+            }
+            memory.remove(&entry.key);
+            let prefix = format!("{}/", entry.key);
+            scroll.retain(|key, _| !key.starts_with(&prefix));
+            false
+        });
+    }
+
+    fn retire_news_entries_from(&mut self, depth: usize) {
+        self.retain_news_entries(|index, _| index < depth);
+    }
+
+    fn truncate_pages(&mut self, depth: usize) {
+        self.retire_news_entries_from(depth);
+        self.stack.truncate(depth);
+    }
+
+    fn sync_news_scope(&mut self, scope: Option<&screens::NewsScope>) {
+        // Invalidate hidden reader tickets too; a return cannot resurrect a
+        // previous login or a different locale's article and position.
+        self.retain_news_entries(|_, ticket| scope.is_some_and(|scope| ticket.in_scope(scope)));
+    }
+
     fn remember(&mut self) {
         // Only page items: a top-bar item remembered for a page would jump back to the bar on return.
         if let Some(c) = self.focus.current.filter(|c| !is_bar_id(*c)) {
-            self.memory.insert(self.page().key(), c);
+            self.memory.insert(self.page_state_key(), c);
         }
     }
 
@@ -1745,8 +1803,13 @@ impl BigPicture {
         self.shot_input_open = false;
         self.search_osk_open = matches!(self.page(), Page::Search);
         self.osk.reset_focus();
-        self.focus.current = self.memory.get(&self.page().key()).copied();
+        self.focus.current = self.memory.get(&self.page_state_key()).copied();
         self.focus.clear_page_geometry();
+        if slide < 0.0 && self.news_entry().is_some() {
+            // Back restores the reader's scroll, not a new reveal of its
+            // header button just because focus geometry was cleared.
+            self.focus.moved = false;
+        }
         self.preferred = None;
         self.page_focus_epoch = self.page_focus_epoch.wrapping_add(1);
         self.page_since = now;
@@ -1889,13 +1952,21 @@ impl BigPicture {
         }
         if let Some(index) = invalid {
             input::reset_voice_ptt();
-            self.stack.truncate(index);
+            self.truncate_pages(index);
             self.arrive(now, -1.0);
         }
     }
 
     /// Open a page on top of the current one.
     pub(crate) fn open(&mut self, page: Page, now: f64) {
+        self.open_page(page, now, None);
+    }
+
+    fn open_news_visit(&mut self, ticket: screens::NewsVisit, now: f64) {
+        self.open_page(ticket.page(), now, Some(ticket));
+    }
+
+    fn open_page(&mut self, page: Page, now: f64, news_ticket: Option<screens::NewsVisit>) {
         let gated_surface = match &page {
             Page::Settings | Page::ControllerCalibration(..) => Some(system::family_pin::RestrictedSurface::Settings),
             Page::Embedded(name, _) if name == "bp-family-management" => Some(system::family_pin::RestrictedSurface::Settings),
@@ -1943,9 +2014,16 @@ impl BigPicture {
         if matches!(page, Page::Settings) {
             self.settings.reset_for_reopen();
         }
-        // A fresh visit starts at the top.
-        self.memory.remove(&page.key());
-        self.scroll.retain(|k, _| !k.starts_with(&page.key()));
+        // A fresh visit starts at the top without clearing an equal parent entry.
+        let depth = self.stack.len();
+        self.retire_news_entries_from(depth);
+        if let Some(ticket) = news_ticket {
+            let key = format!("news-visit/{depth}/{}", self.page_focus_epoch.wrapping_add(1));
+            self.news_entries.insert(depth, NewsEntry { ticket, key });
+        } else {
+            self.memory.remove(&page.key());
+            self.scroll.retain(|k, _| !k.starts_with(&page.key()));
+        }
         self.stack.push(page);
         self.arrive(now, 1.0);
     }
@@ -1965,6 +2043,7 @@ impl BigPicture {
         if !self.try_chat_navigation(page.chat_target()) {
             return;
         }
+        self.retire_news_entries_from(self.stack.len().saturating_sub(1));
         self.profile.on_open_page(&page);
         if matches!(page, Page::Settings) {
             self.settings.reset_for_reopen();
@@ -2080,6 +2159,7 @@ impl BigPicture {
                 return;
             }
             self.remember();
+            self.retire_news_entries_from(self.stack.len() - 1);
             let popped = self.stack.pop();
             self.arrive(now, -1.0);
             if matches!(popped, Some(Page::Settings))
@@ -2117,7 +2197,7 @@ impl BigPicture {
         self.remember();
         let slide = if tab.index() >= self.tab.index() { 1.0 } else { -1.0 };
         self.qam_return_section = None;
-        self.stack.clear();
+        self.truncate_pages(0);
         self.tab = tab;
         if tab == Tab::Home {
             let home_key = format!("{}/page", Page::Tab(Tab::Home).key());
@@ -2461,7 +2541,7 @@ impl BigPicture {
     }
 
     fn scroller(&mut self, key: &str) -> &mut Scroller {
-        let k = format!("{}/{key}", self.page().key());
+        let k = format!("{}/{key}", self.page_state_key());
         self.scroll.entry(k).or_default()
     }
 }
@@ -3035,9 +3115,16 @@ pub(crate) fn game_recording_policy(app: &SteamApp, app_id: u32) -> Result<GameR
     policy_for(signed_recording_owner(app).ok_or("Recording account unavailable")?, app_id)
 }
 
+fn recording_mode_for_policy(
+    global: RecordingMode,
+    policy: Result<GameRecordingPolicy, &'static str>,
+) -> RecordingMode {
+    policy.map_or(RecordingMode::Off, |policy| policy.resolve(global))
+}
+
 fn effective_recording_mode(launch: Option<RecordingIdentity>, global: RecordingMode) -> RecordingMode {
     launch.map_or(global, |(owner, app_id, _)| {
-        policy_for(owner, app_id).map_or(RecordingMode::Off, |policy| policy.resolve(global))
+        recording_mode_for_policy(global, policy_for(owner, app_id))
     })
 }
 
@@ -3554,11 +3641,28 @@ fn observe_recording_cover(
     }
 }
 
+fn drain_recording_save_receipts<Manager, Receipt>(
+    manager: &mut Manager,
+    is_saving: impl FnOnce(&Manager) -> bool,
+    mut take: impl FnMut(&mut Manager) -> Option<Receipt>,
+    mut consume: impl FnMut(&Manager, Receipt),
+) -> bool {
+    // A worker can enqueue its terminal and clear in_flight together just
+    // after our empty FIFO read. Snapshot first so that last delivery still
+    // gets a ROOT poll, even when its recording mode is already Off.
+    let saving_before_drain = is_saving(manager);
+    while let Some(receipt) = take(manager) {
+        consume(manager, receipt);
+    }
+    saving_before_drain
+}
+
 /// Called once by App root after applying runtime events and input state.
 /// This is the only destructive consumer of recording terminal receipts.
-pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) {
+/// Returns whether ROOT needs a follow-up recording tick.
+pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
     app.bigpicture.power.publish_review_scope(current_power_review_scope(app));
-    if app.demo { return; }
+    if app.demo { return false; }
     let current_owner = signed_recording_owner(app);
     let launch = recording_identity(app);
     let boundary = app.recording_ui.bind_session(current_owner, app.state.launch_epoch, launch);
@@ -3572,7 +3676,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) {
     let (covered, private, uncovered) = (false, false, false);
 
     let instant = Instant::now();
-    let notices = {
+    let (notices, mode, saving_before_drain) = {
         let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
         let mode = effective_recording_mode(launch, manager.config().mode);
         let timed_out = app.recording_ui.expire(instant, mode);
@@ -3672,38 +3776,50 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) {
         {
             notices.push((t!("Recording"), i18n::tr(reason).to_owned()));
         }
-        while let Some(receipt) = manager.take_completed_save_receipt() {
-            let Some(scope) = receipt.scope.as_ref() else { continue };
-            if Some(scope.account) != current_owner || scope.app_id == 0 || scope.session == 0
-                || scope.output.is_empty() || receipt.requested_app_id != Some(scope.app_id)
-                || !app.recording_ui.terminal_once(scope.account, receipt.job_id)
-            {
-                continue;
-            }
-            // Match against the indexed, verified *actual* publication, not
-            // the provisional MP4 admission. MKV is a valid real success.
-            let published = manager.published_asset(scope.account, receipt.job_id);
-            let verified = published.as_ref().filter(|asset| {
-                &asset.scope == scope
-                    && asset.job_id == receipt.job_id
-                    && publication_matches(&receipt.result, receipt.duration_ms, &asset.path,
-                        asset.duration_ms, asset.container, &asset.sha256)
-            });
-            app.recording_ui.record_recent_result(scope, receipt.job_id, verified.map(|asset| asset.duration_ms));
-            if let Some(asset) = verified {
-                app.recording_ui.mark_published(scope.account, scope.app_id);
-                notices.push((t!("Clip saved locally"), format!("{} ms", asset.duration_ms)));
-            } else {
-                notices.push((t!("Recording"), t!("Unable to save clip").to_owned()));
-            }
-        }
-        notices
+        let saving_before_drain = drain_recording_save_receipts(
+            &mut *manager,
+            RecordingManager::is_saving,
+            RecordingManager::take_completed_save_receipt,
+            |manager, receipt| {
+                let Some(scope) = receipt.scope.as_ref() else { return };
+                if Some(scope.account) != current_owner || scope.app_id == 0 || scope.session == 0
+                    || scope.output.is_empty() || receipt.requested_app_id != Some(scope.app_id)
+                    || !app.recording_ui.terminal_once(scope.account, receipt.job_id)
+                {
+                    return;
+                }
+                // Match against the indexed, verified *actual* publication, not
+                // the provisional MP4 admission. MKV is a valid real success.
+                let published = manager.published_asset(scope.account, receipt.job_id);
+                let verified = published.as_ref().filter(|asset| {
+                    &asset.scope == scope
+                        && asset.job_id == receipt.job_id
+                        && publication_matches(&receipt.result, receipt.duration_ms, &asset.path,
+                            asset.duration_ms, asset.container, &asset.sha256)
+                });
+                app.recording_ui.record_recent_result(scope, receipt.job_id, verified.map(|asset| asset.duration_ms));
+                if let Some(asset) = verified {
+                    app.recording_ui.mark_published(scope.account, scope.app_id);
+                    notices.push((t!("Clip saved locally"), format!("{} ms", asset.duration_ms)));
+                } else {
+                    notices.push((t!("Recording"), t!("Unable to save clip").to_owned()));
+                }
+            },
+        );
+        (notices, mode, saving_before_drain)
     };
     for (title, body) in notices {
         app.toast(now, title, body);
     }
     #[cfg(target_os = "linux")]
     screens::media::poll_recording_trim(app, current_owner, now);
+    recording_poll_needs_wake(
+        mode,
+        launch.is_some(),
+        saving_before_drain,
+        app.recording_ui.has_review(),
+        recording_trim_needs_wake(app),
+    )
 }
 
 fn publication_matches(
@@ -3940,11 +4056,17 @@ pub(crate) fn request_recording_control(app: &mut SteamApp, surface: RecordingSu
     }
 }
 
-pub(crate) fn recording_poll_needs_wake(app: &SteamApp) -> bool {
-    if app.demo { return false; }
-    let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-    manager.is_saving() || recording_identity(app).is_some() || app.recording_ui.has_review()
-        || recording_trim_needs_wake(app)
+fn recording_poll_needs_wake(
+    effective_mode: RecordingMode,
+    has_launch: bool,
+    saving_before_drain: bool,
+    has_review: bool,
+    trim_pending: bool,
+) -> bool {
+    (effective_mode != RecordingMode::Off && has_launch)
+        || saving_before_drain
+        || has_review
+        || trim_pending
 }
 
 fn recording_trim_needs_wake(app: &SteamApp) -> bool {
@@ -3971,6 +4093,139 @@ fn trigger_save_clip_after_cover_check(app: &mut SteamApp, now: f64, live: bool)
     let surface = if live { RecordingSurface::Hotkey } else { RecordingSurface::QuickAccess };
     if let Err(reason) = request_recording_control(app, surface, RecordingUiAction::SaveRecent) {
         app.toast(now, t!("Recording"), i18n::tr(reason));
+    }
+}
+
+#[cfg(test)]
+mod w20_recording_wake_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn w20_recording_wake_off_disabled_and_config_error_do_not_request_idle_ticks() {
+        let modes = [
+            recording_mode_for_policy(RecordingMode::Off, Ok(GameRecordingPolicy::RequestBackground)),
+            recording_mode_for_policy(RecordingMode::Manual, Ok(GameRecordingPolicy::Disabled)),
+            recording_mode_for_policy(RecordingMode::Background, Err("synthetic configuration error")),
+        ];
+        // 300 unrelated ROOT frames at 200 ms spacing: an active game
+        // identity alone must not arm a recording timer on any of them.
+        for mode in modes {
+            assert_eq!(mode, RecordingMode::Off);
+            let requested = (0..300)
+                .filter(|_| recording_poll_needs_wake(mode, true, false, false, false))
+                .count();
+            assert_eq!(requested, 0);
+        }
+    }
+
+    #[derive(Default)]
+    struct SaveFifo {
+        in_flight: bool,
+        done: VecDeque<u64>,
+        finish_after_empty_read: Option<u64>,
+    }
+
+    impl SaveFifo {
+        fn take(&mut self) -> Option<u64> {
+            let read = self.done.pop_front();
+            if read.is_none() && let Some(job) = self.finish_after_empty_read.take() {
+                // Deterministic interleave: worker atomically completes
+                // after this empty read but before our scheduler decides.
+                self.in_flight = false;
+                self.done.push_back(job);
+            }
+            read
+        }
+
+        fn poll(&mut self, seen: &mut Vec<u64>) -> bool {
+            let saving = drain_recording_save_receipts(
+                self,
+                |fifo| fifo.in_flight,
+                Self::take,
+                |_, job| seen.push(job),
+            );
+            recording_poll_needs_wake(RecordingMode::Off, true, saving, false, false)
+        }
+    }
+
+    #[test]
+    fn w20_recording_wake_last_save_after_empty_read_is_delivered_exactly_once() {
+        let mut fifo = SaveFifo {
+            in_flight: true,
+            finish_after_empty_read: Some(41),
+            ..Default::default()
+        };
+        let mut seen = Vec::new();
+        assert!(fifo.poll(&mut seen));
+        assert!(!fifo.in_flight);
+        assert!(seen.is_empty());
+        assert!(!fifo.poll(&mut seen));
+        assert_eq!(&seen[..], &[41]);
+        assert!(!fifo.poll(&mut seen));
+        assert_eq!(&seen[..], &[41]);
+    }
+
+    #[test]
+    fn w20_recording_wake_already_completed_jobs_drain_in_fifo_order_without_extra_tick() {
+        let mut fifo = SaveFifo {
+            done: VecDeque::from([17, 5]),
+            ..Default::default()
+        };
+        let mut seen = Vec::new();
+        assert!(!fifo.poll(&mut seen));
+        assert_eq!(&seen[..], &[17, 5]);
+        assert!(!fifo.poll(&mut seen));
+        assert_eq!(&seen[..], &[17, 5]);
+    }
+
+    #[test]
+    fn w20_recording_wake_review_cleanup_precedes_idle_decision() {
+        use crate::app::client_lifecycle::RecordingUiLifecycle;
+
+        let now = Instant::now();
+        let launch = Some((11, 42, 3));
+        let scope = RecordingScope { account: 11, app_id: 42, session: 3, output: "synthetic".into() };
+        let new_review = || {
+            let mut ui = RecordingUiLifecycle::default();
+            assert!(ui.bind_session(Some(11), 1, launch));
+            ui.observe(&scope);
+            assert!(ui.review(launch, RecordingMode::Manual, RecordingSurface::Settings, now));
+            ui
+        };
+        let check_retired = |mut ui: RecordingUiLifecycle| {
+            assert!(!ui.has_review());
+            assert!(!recording_poll_needs_wake(RecordingMode::Off, true, false, ui.has_review(), false));
+            assert!(ui.consume_return(Some(&scope), now + std::time::Duration::from_millis(1)).is_none());
+        };
+
+        let mut off = new_review();
+        assert!(off.expire(now, RecordingMode::Off));
+        check_retired(off);
+
+        let mut private = new_review();
+        private.revoke();
+        check_retired(private);
+
+        let mut switched = new_review();
+        assert!(switched.bind_session(Some(11), 2, launch));
+        check_retired(switched);
+
+        let mut escape = new_review();
+        escape.cancel_unconfirmed();
+        check_retired(escape);
+    }
+
+    #[test]
+    fn w20_recording_wake_observation_review_and_trim_keep_only_their_own_demand() {
+        for mode in [RecordingMode::Manual, RecordingMode::Background] {
+            assert!(recording_poll_needs_wake(mode, true, false, false, false));
+            assert!(!recording_poll_needs_wake(mode, false, false, false, false));
+        }
+        assert!(recording_poll_needs_wake(RecordingMode::Off, false, true, false, false));
+        assert!(recording_poll_needs_wake(RecordingMode::Off, false, false, true, false));
+        assert!(recording_poll_needs_wake(RecordingMode::Off, false, false, false, true));
+        assert!(!recording_poll_needs_wake(RecordingMode::Off, false, false, false, false));
     }
 }
 
@@ -5595,8 +5850,11 @@ impl BigPicture {
         };
         let view = Rect::from_min_max(pos2(screen.left(), screen.top() + top_h), pos2(screen.right(), screen.bottom() - hint_h));
         self.preferred = None;
+        if !self.news_entries.is_empty() {
+            self.sync_news_scope(screens::news_scope(app).as_ref());
+        }
 
-        let key = format!("{}/page", self.page().key());
+        let key = format!("{}/page", self.page_state_key());
         let pos = self.scroll.get(&key).map(|sc| sc.pos).unwrap_or(0.0);
         let scroll_pos = match self.page() {
             Page::Settings => self.scroll.get(&format!("{}/rows", self.page().key())).map(|sc| sc.pos).unwrap_or(0.0),
@@ -5742,6 +6000,7 @@ impl BigPicture {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             qa_state::mark_downloads_pass(&ctx);
         }
+        self.news_body_unavailable = false;
         let height = screens::draw(self, &mut content, &mut f, pos);
         let general_margin = steam_ui::game_menus::general_reveal_margin(&ctx, &self.page());
         let detail_reveal = steam_ui::detail::detail_reveal(&ctx, &painted_page, painted_focus_epoch)
@@ -5797,7 +6056,7 @@ impl BigPicture {
         #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
         let view_layout_transition = false;
         // Scroll the page: follow the focus, right-stick, or mouse wheel (only while no drawer/OSK blocks background).
-        if !drawer_open && !view_layout_transition && !reader_frame_covered
+        if !self.news_body_unavailable && !drawer_open && !view_layout_transition && !reader_frame_covered
             && !steam_ui::game_menus::private_beta_input_fenced(&ctx)
             && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
         {
@@ -5886,10 +6145,10 @@ impl BigPicture {
                 tab_id(self.tab)
             };
             let assigned = self.focus.end(&first, bar_fallback);
-            if assigned
+            if assigned && !self.news_body_unavailable
                 && let Some((r, Place::Page)) = self.focus.focused()
             {
-                let key = format!("{}/page", self.page().key());
+                let key = format!("{}/page", self.page_state_key());
                 let sc = self.scroll.entry(key).or_default();
                 if let (Some(g), Some(id)) = (detail_reveal, self.focus.current) {
                     // sc.step above may already have moved pos. Geometry is
