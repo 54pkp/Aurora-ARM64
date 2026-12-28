@@ -2323,18 +2323,24 @@ fn paint_conflict_rows(ui: &mut Ui, list_clip: Rect, report: &CloudReport,
 fn paint_conflict_content(ui: &mut Ui, report: &CloudReport, s: f32, text: Color32, dim: Color32) {
     let remote_names: BTreeSet<&str> = report.files.iter().map(|f| f.name.as_str()).collect();
     for c in &report.conflicts {
-        // Keep full values; wrapping increases row height inside whichever
-        // reading viewport is active instead of hiding part of a timestamp.
+        // The file path owns the full row width. Keep the two labelled
+        // versions in the same left-cloud/right-local order as the cards,
+        // even when the cards and this row are in different scroll positions.
         let name: String = c.name.chars().map(|v| if v.is_control() { ' ' } else { v }).collect();
+        ui.add(egui::Label::new(egui::RichText::new(name)
+            .font(w::font(14.5 * s)).color(text)).wrap().selectable(false));
         let local = format!("{} · {}", timestamp_label(c.local_time), ui::bytes(c.local_size));
         let cloud = if remote_names.contains(c.name.as_str()) {
             let size = review_size_label((c.cloud_size != 0).then_some(c.cloud_size));
             format!("{} · {size}", timestamp_label(c.cloud_time))
         } else { t!("No cloud copy").to_string() };
-        ui.columns(3, |columns| {
-            for (column, value, color) in [(0, name, text), (1, local, dim), (2, cloud, dim)] {
-                columns[column].add(egui::Label::new(egui::RichText::new(value)
-                    .font(w::font(14.5 * s)).color(color)).wrap().selectable(false));
+        ui.columns(2, |columns| {
+            let versions = [(t!("Cloud saves"), cloud), (t!("Local saves"), local)];
+            for (column, (label, value)) in columns.iter_mut().zip(versions) {
+                column.add(egui::Label::new(egui::RichText::new(label)
+                    .font(w::font_semibold(14.5 * s)).color(text)).wrap().selectable(false));
+                column.add(egui::Label::new(egui::RichText::new(value)
+                    .font(w::font(14.5 * s)).color(dim)).wrap().selectable(false));
             }
         });
         ui.separator();
@@ -2713,6 +2719,62 @@ mod tests {
         }
         assert!(first_y.is_some() && moved, "controller must scroll the file viewport, not the buttons");
     }
+
+    #[test]
+    fn w44_conflict_rows_keep_wrapped_path_and_known_version_sides() {
+        let name = format!("fixture/{}/slot.sav", "a-very-long-synthetic-folder/".repeat(5));
+        let mut report = sample_report(true);
+        report.conflicts.truncate(1);
+        report.files.truncate(1);
+        let c = &mut report.conflicts[0];
+        c.name = name.clone();
+        c.local_time = 0;
+        c.local_size = 0;
+        c.cloud_time = 0;
+        c.cloud_size = 0;
+        report.files[0].name = name.clone();
+        report.files[0].time = 0;
+        report.files[0].size = 0;
+
+        let local_value = format!("{} · {}", timestamp_label(0), ui::bytes(0));
+        let cloud_value = format!("{} · {}", timestamp_label(0), review_size_label(None));
+        assert_ne!(cloud_value, local_value, "unknown cloud size is not a zero-byte local file");
+
+        for s in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(390.0, 460.0));
+            for have_cloud in [true, false] {
+                let mut row = report.clone();
+                if !have_cloud {
+                    row.files.clear();
+                }
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(area), ..Default::default() },
+                    |ui| paint_conflict_content(ui, &row, s, Color32::WHITE, Color32::GRAY));
+                let pos_for = |wanted: &str| {
+                    out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text.as_str() == wanted => {
+                            assert!(!t.galley.elided);
+                            Some((t.pos, t.galley.rows.len(), t.galley.size()))
+                        }
+                        _ => None,
+                    }).expect("full file path, version label or value")
+                };
+                let (path, rows, path_size) = pos_for(&name);
+                let (cloud_label, ..) = pos_for(t!("Cloud saves"));
+                let (local_label, ..) = pos_for(t!("Local saves"));
+                let expected = if have_cloud { cloud_value.as_str() } else { t!("No cloud copy") };
+                let (cloud, ..) = pos_for(expected);
+                let (local, ..) = pos_for(&local_value);
+                assert!(rows > 1 && path.y + path_size.y <= cloud_label.y + 1.0);
+                assert!(cloud_label.x < local_label.x && cloud.x < local.x);
+                assert!(cloud.y > cloud_label.y && local.y > local_label.y);
+                assert!(area.contains_rect(Rect::from_min_size(path, path_size)));
+                out.textures_delta.clear();
+            }
+        }
+    }
+
 
     #[test]
     fn w36_cloud_overflow_scrolls_full_note_without_moving_source_or_footer() {
