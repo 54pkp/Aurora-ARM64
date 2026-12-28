@@ -1736,6 +1736,7 @@ impl GyroOutputState {
             aim.retire_scope();
         }
         let scope_changed = *scope != next;
+        if scope_changed { aim.retire_scope(); }
         // Releasing the gate retires the aim scope, not the foreground lease.
         // Reactivation must anchor on a fresh report, not a held stick reading
         // or a batch collected before the new activation was observed.
@@ -1756,7 +1757,7 @@ impl GyroOutputState {
         self.endpoint = None;
         self.clear();
         *scope = None;
-        aim.reset_motion();
+        aim.retire_live();
         true
     }
 
@@ -1781,7 +1782,7 @@ impl GyroOutputState {
         // An enqueue without an ACK is not current output.
         self.pending_relative = sink.and_then(|send| send(rel.dx, rel.dy));
         if self.pending_relative.is_none() || !self.settle_relative(std::time::Instant::now(), true) {
-            aim.reset_motion();
+            aim.retire_live();
             self.endpoint = None;
             self.clear();
             return false;
@@ -4284,7 +4285,7 @@ mod platform {
                 for pad in &mut pads {
                     pad.sdl_rates.discard();
                     pad.gyro_endpoint.revoke();
-                    pad.aim.reset_motion();
+                    pad.aim.retire_live();
                 }
             }
             gyro_events.clear();
@@ -4334,20 +4335,23 @@ mod platform {
                 let (buttons, misc, touchpad, paddles, sticks, triggers, sensors) = sdl_dyn::read_raw(sdl, o.gp);
                 let motion = sensors.legacy_motion;
                 let report_now = Instant::now();
-                if o.sdl_rates.expire(report_now) {
+                let expired = o.sdl_rates.expire(report_now);
+                if expired {
                     o.gyro_endpoint.revoke();
-                    o.aim.reset_motion();
+                    o.aim.retire_live();
                 }
+                let mut fresh = false;
                 if o.has_gyro && gyro_stream_ok {
                     for (_, sample, _) in gyro_events.iter().filter(|(id, _, _)| *id == o.id) {
-                        o.sdl_rates.accept(*sample, report_now);
+                        fresh |= o.sdl_rates.accept(*sample, report_now);
                     }
                 } else {
                     o.sdl_rates.discard();
                 }
-                if o.sdl_rates.take_discontinuity() | o.sdl_rates.take_clock_change() {
+                let discontinuity = o.sdl_rates.take_discontinuity() | o.sdl_rates.take_clock_change();
+                if discontinuity {
                     o.gyro_endpoint.revoke();
-                    o.aim.reset_motion();
+                    o.aim.retire_live();
                 }
                 let timed = o.sdl_rates.current_report(report_now);
                 let report = timed.zip(o.gyro_instance).map(|((rate, received_at), generation)|
@@ -4392,8 +4396,16 @@ mod platform {
                 let effective = super::effective_gyro_config(pad_cal.gyro_enabled, gyro_config, game_cfg.as_ref());
                 let hold_mask = effective.filter(|_| report.is_some()).map_or(0, |cfg| cfg.activation_button_mask);
                 let trigger = super::gyro_trigger(buttons, hold_mask, triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(), touch);
-                o.aim.configure(game_id, effective, gyro_bias);
-                let gyro_output = o.aim.gamepad(timed.filter(|_| report.is_some()).map(|(rate, _)| rate.degrees_per_second), trigger);
+                let mode_changed = o.aim.configure(game_id, effective, gyro_bias);
+                // Existing SDL virtual/SHM pad route: the native timed report
+                // alone is not authority to reuse the activation/inspection
+                // boundary's already-drained sample.
+                let gyro_output = o.aim.admit_scoped_live(
+                    report.is_some() && !flush_neutral && !super::inspection::active(),
+                    !mode_changed && !expired && !discontinuity, fresh, trigger,
+                ).then(|| o.aim.gamepad(
+                    timed.filter(|_| report.is_some()).map(|(rate, _)| rate.degrees_per_second), trigger,
+                )).flatten();
                 let mut vstate = build_virtual_pad_state(
                     buttons,
                     paddles,
@@ -6310,9 +6322,9 @@ mod platform {
                     o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     o.gyro_endpoint.revoke();
                     o.r5 = Default::default();
-                    o.aim.reset_motion();
+                    o.aim.retire_live();
                     o.sdl_rates.discard();
-                    o.gyro_output_aim.reset_motion();
+                    o.gyro_output_aim.retire_live();
                     o.gyro_route_clock = None;
                     o.gyro_scope = None;
                     super::revoke_gyro_device(o.launcher_id);
@@ -6589,11 +6601,11 @@ mod platform {
                     o.r5 = Default::default();
                     o.r5_scope = None;
                     o.last_action_vpad_buttons = None;
-                    o.aim.reset_motion();
+                    o.aim.retire_live();
                     o.gyro_endpoint.revoke();
                     o.sdl_rates.discard();
                     o.idle.reset();
-                    o.gyro_output_aim.reset_motion();
+                    o.gyro_output_aim.retire_live();
                     o.gyro_route_clock = None;
                     o.gyro_scope = None;
                     o.gyro_mode_ticket=None;
@@ -6612,8 +6624,8 @@ mod platform {
                     o.sdl_rates.discard();
                     o.gyro_endpoint.revoke();
                     if o.gyro_scope.take().is_some() { super::revoke_gyro_foreground(); }
-                    o.aim.reset_motion();
-                    o.gyro_output_aim.reset_motion();
+                    o.aim.retire_live();
+                    o.gyro_output_aim.retire_live();
                     o.gyro_route_clock = None;
                     super::revoke_gyro_device(o.launcher_id);
                     o.r5 = Default::default();
@@ -6712,7 +6724,7 @@ mod platform {
                 let sdl_admitted = o.has_gyro && sdl_generation.is_some() && gyro_stream_ok && !flush_neutral;
                 let sdl_expired = o.sdl_rates.expire(report_now);
                 if sdl_expired {
-                    o.aim.reset_motion();
+                    o.aim.retire_live();
                     o.gyro_endpoint.revoke();
                 }
                 if sdl_admitted {
@@ -6726,7 +6738,7 @@ mod platform {
                 }
                 let sdl_discontinuity = o.sdl_rates.take_discontinuity() | o.sdl_rates.take_clock_change();
                 if sdl_discontinuity {
-                    o.aim.reset_motion();
+                    o.aim.retire_live();
                     o.gyro_endpoint.revoke();
                 }
                 // One admitted SDL event supplies rate and the identical calibration receipt.
@@ -6797,7 +6809,7 @@ mod platform {
                 let gyro_mode_changed=o.gyro_mode_ticket!=next_gyro_ticket;
                 if gyro_mode_changed{
                     o.gyro_mode_ticket=next_gyro_ticket;
-                    o.aim.reset_motion();o.gyro_output_aim.reset_motion();o.gyro_scope=None;
+                    o.aim.retire_live();o.gyro_output_aim.retire_live();o.gyro_scope=None;
                     super::revoke_gyro_device(o.launcher_id);
                 }
                 let gyro_config=super::effective_scoped_gyro_config(pad_cal.gyro_enabled,gyro_config,game_cfg.as_ref(),
@@ -6827,7 +6839,7 @@ mod platform {
                     || ((sdl_expired || sdl_discontinuity)
                         && (sdl_gyro_selected || previous_clock.is_some_and(is_sdl_clock)))
                 {
-                    o.gyro_output_aim.reset_motion();
+                    o.gyro_output_aim.retire_live();
                     o.gyro_scope = None;
                     super::revoke_gyro_device(o.launcher_id);
                 }
@@ -6835,7 +6847,8 @@ mod platform {
                 // present a cached deflection as a newly activated gyro.
                 let inspect_current = !gyro_mode_changed && !sdl_discontinuity && !sdl_expired
                     && degree_rate.is_some() && report.is_some();
-                let gyro_output = o.aim.admit_live(inspect_current, fresh, trigger)
+                let gyro_output = o.aim.admit_scoped_live(inspect_current,
+                    previous_clock == clock && !gyro_mode_changed, fresh, trigger)
                     .then(|| o.aim.gamepad(degree_rate, trigger)).flatten();
                 o.gyro_route_clock = clock;
                 if o.gyro_output_aim.configure(game_id, gyro_config, gyro_bias) {
@@ -6849,7 +6862,7 @@ mod platform {
                 if o.gyro_companion_route != want_relative_companion {
                     // Switching either output route invalidates the old endpoint/grant.
                     o.gyro_companion_route = want_relative_companion;
-                    o.gyro_output_aim.reset_motion();
+                    o.gyro_output_aim.retire_live();
                     o.gyro_scope = None;
                     super::revoke_gyro_device(o.launcher_id);
                 }
@@ -6966,9 +6979,9 @@ mod platform {
                         );
                         // A fresh lease anchor may register the activation edge,
                         // but may not project or enqueue that same input batch.
-                        let gyro_live = o.gyro_output_aim.admit_live(
-                            o.gyro_scope.is_some(), fresh, trigger,
-                        ) && current_scope;
+                        let gyro_live = o.gyro_output_aim.admit_scoped_live(
+                            o.gyro_scope.is_some(), current_scope, fresh, trigger,
+                        );
                         let mut vstate = base;
                         if gyro_live
                             && let Some(output) = o.gyro_output_aim.gamepad(rate, trigger)
@@ -7006,7 +7019,7 @@ mod platform {
                         );
                         if !connected { vstate = Default::default(); }
                         if gyro_revoked {
-                            o.aim.reset_motion();
+                            o.aim.retire_live();
                             o.gyro_mode_ticket = None;
                             if connected && !revoked { vstate = base; }
                         }
@@ -7059,7 +7072,7 @@ mod platform {
                                 &mut o.gyro_output_aim, &mut o.gyro_scope, relative_current, gyro_now,
                             );
                             if relative_revoked {
-                                o.aim.reset_motion();
+                                o.aim.retire_live();
                                 o.gyro_mode_ticket = None;
                             }
                             if !scope_guard.drive_relative(&mut o.gyro_output_aim, target.as_ref(),
@@ -7069,7 +7082,7 @@ mod platform {
                         } else {
                             scope_guard.endpoint = None;
                             scope_guard.clear();
-                            o.gyro_output_aim.reset_motion();
+                            o.gyro_output_aim.retire_live();
                             o.gyro_scope = None;
                             if let Err(err) = &written {
                                 tracing::warn!("controllers: virtual pad write failed for {} ({err}); recreating uinput device", o.name);
@@ -7155,7 +7168,7 @@ mod platform {
                         o.last_action_vpad_buttons = None;
                         super::revoke_gyro_device(o.launcher_id);
                         o.gyro_scope = None;
-                        o.gyro_output_aim.reset_motion();
+                        o.gyro_output_aim.retire_live();
                     }
                 } else {
                     crate::input_config::retire_scoped_r5_device(o.launcher_id);
@@ -7170,7 +7183,7 @@ mod platform {
                         let _ = vp.flush_neutral();
                         super::revoke_gyro_device(o.launcher_id);
                         o.gyro_scope = None;
-                        o.gyro_output_aim.reset_motion();
+                        o.gyro_output_aim.retire_live();
                     }
                     if want_relative_companion {
                         // Keep InputPlumber's existing gamepad untouched. Only the same
@@ -7187,9 +7200,9 @@ mod platform {
                         );
                         // A fresh lease anchor may register the activation edge,
                         // but may not project or enqueue that same input batch.
-                        let gyro_live = o.gyro_output_aim.admit_live(
-                            o.gyro_scope.is_some(), fresh, trigger,
-                        ) && current_scope;
+                        let gyro_live = o.gyro_output_aim.admit_scoped_live(
+                            o.gyro_scope.is_some(), current_scope, fresh, trigger,
+                        );
                         let samples = super::gyro_relative_samples(&gyro_events, sdl_gyro_selected,
                             o.id, bound_imu.map_or(&[][..], |m| m.fresh.as_slice()), clock);
                         let gyro_now = Instant::now();
@@ -7206,7 +7219,7 @@ mod platform {
                             &mut o.gyro_output_aim, &mut o.gyro_scope, gyro_current, gyro_now,
                         );
                         if gyro_revoked {
-                            o.aim.reset_motion();
+                            o.aim.retire_live();
                             o.gyro_mode_ticket = None;
                         }
                         if !scope_guard.drive_relative(&mut o.gyro_output_aim, target.as_ref(),
@@ -7216,7 +7229,7 @@ mod platform {
                     } else {
                         super::revoke_gyro_device(o.launcher_id);
                         o.gyro_scope = None;
-                        o.gyro_output_aim.reset_motion();
+                        o.gyro_output_aim.retire_live();
                     }
                 }
 
@@ -8034,7 +8047,7 @@ mod platform {
             let flush_neutral = FLUSH_NEUTRAL.swap(false, Ordering::AcqRel);
             if flush_neutral {
                 for (aim, endpoint) in native_aim.values_mut() {
-                    aim.reset_motion();
+                    aim.retire_live();
                     endpoint.revoke();
                 }
                 if let Some(imu) = pair.aux.imu.as_mut() { imu.discard_report(); }
@@ -8167,6 +8180,7 @@ mod platform {
                 };
                 let gyro_bias = gyro_endpoint.observe(bound.as_deref(),
                     gyro_source.filter(|_| pad_cal.gyro_enabled && !flush_neutral));
+                if !ui_on { aim.retire_live(); }
                 if ui_on {
                     let (accel, degrees) = motion.map_or(([0.; 3], [0.; 3]), |m| (m.accel, m.rate_deg_s));
                     let mut live = match node {
@@ -8195,7 +8209,7 @@ mod platform {
                     // No native virtual-output owner here; keep this as an inspection projection.
                     let effective = super::effective_gyro_config(pad_cal.gyro_enabled && live.has_motion,
                         gyro_config, game_cfg.as_ref());
-                    aim.configure(game_id, effective, gyro_bias);
+                    let mode_changed = aim.configure(game_id, effective, gyro_bias);
                     let touch = match node {
                         OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } => raw.touchpads.iter().any(|pad| pad.down),
                         OpenNode::MetadataOnly => false,
@@ -8203,7 +8217,11 @@ mod platform {
                     let hold_mask = effective.filter(|_| report.is_some()).map_or(0, |cfg| cfg.activation_button_mask);
                     let mut trigger = super::gyro::GyroTriggerState::from_live_input(&live, touch, hold_mask);
                     trigger.back_paddle = paddles.physical.iter().any(|down| *down);
-                    let output = aim.gamepad(motion.filter(|_| report.is_some()).map(|m| m.rate_deg_s), trigger);
+                    let fresh = motion.is_some_and(|m| !m.fresh.is_empty());
+                    let output = aim.admit_scoped_live(report.is_some() && !flush_neutral,
+                        !mode_changed, fresh, trigger).then(|| aim.gamepad(
+                            motion.filter(|_| report.is_some()).map(|m| m.rate_deg_s), trigger,
+                        )).flatten();
                     super::apply_gyro_to_pad(output, &mut live);
                     live.set_raw_gyro_report(report);
                     live.gyro = live.gyro.map(f32::to_radians);
@@ -8643,7 +8661,7 @@ mod tests {
                 "pad-9", true, Some(clock), fresh, Some(cfg), trigger);
             assert!(target.is_some());
             let mut out = physical;
-            if aim.admit_live(current, fresh, trigger)
+            if aim.admit_scoped_live(scope.is_some(), current, fresh, trigger)
                 && let Some(output) = aim.gamepad(Some([0., -45., 0.]), trigger)
             {
                 apply_gyro_projection(output, &mut out);
@@ -8659,6 +8677,63 @@ mod tests {
         assert_eq!(tick(true, false), physical); // no fresh post-anchor motion
         assert!(tick(true, true).rx > physical.rx);
         assert!(tick(true, false).rx > physical.rx);
+    }
+
+    #[test]
+    fn w46_always_on_native_scope_requires_report_after_source_and_calibration_boundary() {
+        use gyro::{AimStream, GyroActivation, GyroBehavior, GyroConfig, GyroTriggerState, MotionClock};
+        use std::time::{Duration, Instant};
+        let target = |epoch| GyroOutputTarget {
+            epoch, session: 4, app: 42, device: 9, id: "pad-9".into(),
+            expires: Instant::now() + Duration::from_secs(60), relative: None,
+        };
+        let mut state = GyroOutputState { target: Some(target(1)), ..Default::default() };
+        let config = GyroConfig { behavior: GyroBehavior::AsRightStick,
+            activation: GyroActivation::AlwaysOn, deadzone_deg_s: 0.0,
+            stick_full_scale_deg_s: 90.0, ..Default::default() };
+        let mut aim = AimStream::default();
+        aim.configure(42, Some(config), Default::default());
+        let mut scope = None;
+        let physical = crate::vpad::VirtualPadState { rx: 500, ry: -250, ..Default::default() };
+        let tick = |state: &mut GyroOutputState, aim: &mut AimStream, scope: &mut Option<(u64, u64, MotionClock)>,
+                    ready: bool, clock: Option<MotionClock>, fresh: bool| {
+            let trigger = GyroTriggerState::default();
+            let (_, current) = state.prepare_aim_scope(aim, scope, 42, 9,
+                "pad-9", ready, clock, fresh, Some(config), trigger);
+            let mut out = physical;
+            if aim.admit_scoped_live(scope.is_some(), current, fresh, trigger)
+                && let Some(output) = aim.gamepad(Some([0., -45., 0.]), trigger)
+            {
+                apply_gyro_projection(output, &mut out);
+            }
+            out
+        };
+        let a = Some(MotionClock::SdlDevice);
+        let b = Some(MotionClock::Evdev(4));
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, a, true), physical);
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, a, false), physical);
+        assert!(tick(&mut state, &mut aim, &mut scope, true, a, true).rx > physical.rx);
+        assert!(tick(&mut state, &mut aim, &mut scope, true, a, false).rx > physical.rx);
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, b, true), physical);
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, b, false), physical);
+        assert!(tick(&mut state, &mut aim, &mut scope, true, b, true).rx > physical.rx);
+
+        // The inspection/calibration/no-report boundary revokes the actual
+        // output lease, not physical stick axes or a previously committed bias.
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, false, None, false), physical);
+        assert!(scope.is_none() && state.target.is_none());
+        state.target = Some(target(2));
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, b, false), physical);
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, b, true), physical);
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, b, false), physical);
+        assert!(tick(&mut state, &mut aim, &mut scope, true, b, true).rx > physical.rx);
+
+        assert!(aim.configure(42, Some(config), gyro::GyroBias {
+            offset_deg_s: [0., -45., 0.], calibrated: true,
+        }));
+        scope = None;
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, b, true), physical);
+        assert_eq!(tick(&mut state, &mut aim, &mut scope, true, b, true), physical);
     }
 
     #[test]
