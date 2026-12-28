@@ -3977,7 +3977,6 @@ struct SteamCompatScope {
 #[derive(Clone, Default)]
 struct SteamCompatVisit {
     scope: Option<SteamCompatScope>,
-    show_all: Option<bool>,
     generation: u64,
     writable: bool,
     held_pointer: bool,
@@ -3992,7 +3991,6 @@ impl SteamCompatVisit {
         let changed = self.scope != scope;
         if changed {
             self.scope = scope;
-            self.show_all = None;
             self.generation = self.generation.wrapping_add(1);
         }
         let writable = writable && self.scope.is_some();
@@ -4000,9 +3998,6 @@ impl SteamCompatVisit {
             self.held_pointer |= pointer_down || pointer_released;
         }
         self.writable = writable;
-        if writable && self.show_all.is_none() {
-            self.show_all = Some(false);
-        }
         let input_ready = writable && !changed && !self.held_pointer;
         if !pointer_down {
             self.held_pointer = false; // consume the stale release, not the next touch
@@ -5470,6 +5465,82 @@ fn guarded_complete_property_row(ui:&mut Ui,focus:&mut Focus,row_id:Id,rect:Rect
     let activated = draw(ui, focus);
     gesture.accept(ui, row_id, activated)
 }
+#[derive(Clone, Copy)]
+enum GeneralCloudSwitchLayout { Compact, Odin, Classic }
+
+fn general_cloud_switch_lock(syncing: bool, activity: manage::PropertiesCloudActivity) -> Option<&'static str> {
+    if syncing || activity == manage::PropertiesCloudActivity::AppSyncing {
+        Some(t!("Syncing…"))
+    } else if activity.locks_actions() {
+        activity.message()
+    } else {
+        None
+    }
+}
+
+fn general_cloud_switch_ready(ui: &Ui, id: Id, rect: Rect, clip: Rect, scope: Option<Id>) -> bool {
+    let key = id.with("w41-cloud-toggle-painted");
+    let Some(scope) = scope.filter(|_| ui.is_enabled() && rect.is_finite()
+        && rect.intersect(clip).intersect(ui.clip_rect()).is_positive())
+    else {
+        ui.ctx().data_mut(|data| data.remove::<PropertiesInputShown>(key));
+        return false; // do not call Focus::item or consume a confirm while locked
+    };
+    let scope = scope.with((rect.min.x.to_bits(), rect.min.y.to_bits(), rect.max.x.to_bits(), rect.max.y.to_bits()));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let pointer_active = ui.input(|input| input.pointer.any_down() || input.pointer.any_released()
+        || input.events.iter().any(|event| matches!(event, egui::Event::Touch { .. })));
+    let shown = ui.ctx().data_mut(|data| {
+        let shown = PropertiesInputShown::observe(data.get_temp(key), scope, frame, pointer_active);
+        data.insert_temp(key, shown);
+        shown
+    });
+    // A sync receipt can arrive during a hold. Only an idle follow-up paint
+    // can re-enable the switch, never the release of that old gesture.
+    if !shown.ready || (shown.wait_pointer_up && !pointer_active) { ui.ctx().request_repaint(); }
+    shown.ready && !shown.wait_pointer_up
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_general_cloud_switch(
+    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
+    label: &str, note: Option<&str>, on: bool, layout: GeneralCloudSwitchLayout, s: f32,
+    scope: Option<Id>,
+) -> bool {
+    let enabled = general_cloud_switch_ready(ui, id, rect, clip, scope);
+    match layout {
+        GeneralCloudSwitchLayout::Compact => {
+            if enabled { general_fold::toggle(ui, focus, id, rect, clip, label, on, s) }
+            else { general_fold::cloud_toggle_readonly(ui, rect, clip, label, note, on, s); false }
+        }
+        GeneralCloudSwitchLayout::Odin => paint_properties_card_toggle_mode(
+            ui, focus, id, rect, clip, label, note, Some(on), enabled, s,
+        ),
+        GeneralCloudSwitchLayout::Classic => {
+            property_field_background(ui, rect, clip, s, SpPalette::GREYNEUTRAL_6);
+            if enabled {
+                primitives::sp_row_toggle(ui, focus, id, rect, clip, label, note, on, s).activated
+            } else {
+                let p = ui.painter().with_clip_rect(rect.intersect(clip));
+                let inner = rect.shrink2(vec2(14.0 * s, 0.0));
+                let track = primitives::toggle_track_rect(inner, s);
+                let width = (track.left() - inner.left() - 12.0 * s).max(1.0);
+                let mut switch = p.clone();
+                switch.multiply_opacity(0.52);
+                primitives::sp_toggle(&switch, track, on, false, if on { 1.0 } else { 0.0 }, s);
+                let label_y = rect.center().y - if note.is_some() { 8.0 * s } else { 0.0 };
+                paint::line(&p, pos2(inner.left(), label_y), Align2::LEFT_CENTER, label,
+                    w::font(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, width);
+                if let Some(note) = note {
+                    paint::line(&p, pos2(inner.left(), rect.center().y + 9.0 * s), Align2::LEFT_CENTER,
+                        note, w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_11, width);
+                }
+                false
+            }
+        }
+    }
+}
+
 fn property_language_shown_key() -> Id {
     Id::unique("properties-language-entrance-shown")
 }
@@ -5773,6 +5844,7 @@ fn paint_steam_play_compatibility_rows(
     opener: Id,
     all_key: Id,
     tool_summary: Option<&str>,
+    tool_note: Option<&str>,
     blocked: Option<&str>,
     read_only_navigation: bool,
     show_all: Option<bool>,
@@ -5822,22 +5894,26 @@ fn paint_steam_play_compatibility_rows(
         }
         return (y + toggle_h + tail, out);
     }
-    let show_all = show_all.unwrap_or(false);
+    let show_all_label = if show_all.is_none() {
+        format!("{} · {}", show_all_label, t!("Not confirmed"))
+    } else {
+        show_all_label.to_string()
+    };
 
     if odin_body {
         y = paint_properties_subheading(ui, clip, left, y, width, &heading_label, card_sub_h, s);
         let tool_rect = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
         if paint_properties_card_dropdown(
             ui, focus, opener, tool_rect, clip,
-            &select_label, None, tool_summary, s,
+            &select_label, tool_note, tool_summary, s,
         ) {
             out.open_tool_picker = true;
         }
         y += card_detail_h + card_gap;
         let toggle_rect = Rect::from_min_size(pos2(left, y), vec2(width, card_single_h));
-        if paint_properties_card_toggle(
+        if paint_properties_card_toggle_mode(
             ui, focus, all_key, toggle_rect, clip,
-            &show_all_label, None, show_all, s,
+            &show_all_label, None, show_all, show_all.is_some(), s,
         ) {
             out.toggled_show_all = true;
         }
@@ -5849,7 +5925,7 @@ fn paint_steam_play_compatibility_rows(
         let compat_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let compat_hit = primitives::sp_row_action(
             ui, focus, opener, compat_rect, clip,
-            &select_label, None, Some(tool_summary), false, s,
+            &select_label, tool_note, Some(tool_summary), false, s,
         );
         record_qa_focus_label(opener, compat_rect, clip, compat_hit.focused, &select_label);
         if compat_hit.activated {
@@ -5857,13 +5933,18 @@ fn paint_steam_play_compatibility_rows(
         }
         y += row_h;
         let all_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-        let all_hit = primitives::sp_row_toggle(
-            ui, focus, all_key, all_rect, clip,
-            &show_all_label, None, show_all, s,
-        );
-        record_qa_focus_label(all_key, all_rect, clip, all_hit.focused, &show_all_label);
-        if all_hit.activated {
-            out.toggled_show_all = true;
+        if let Some(show_all) = show_all {
+            let all_hit = primitives::sp_row_toggle(
+                ui, focus, all_key, all_rect, clip,
+                &show_all_label, None, show_all, s,
+            );
+            record_qa_focus_label(all_key, all_rect, clip, all_hit.focused, &show_all_label);
+            if all_hit.activated {
+                out.toggled_show_all = true;
+            }
+        } else {
+            paint_properties_card_toggle_mode(ui, focus, all_key, all_rect, clip,
+                &show_all_label, None, None, false, s);
         }
         y += row_h + 12.0 * s;
     }
@@ -6684,7 +6765,7 @@ fn draw_properties_inner(
     #[cfg(target_os = "linux")]
     let compat_visit_key = Id::unique(("w27-steam-compat-visit", ui.ctx().viewport_id()));
     #[cfg(target_os = "linux")]
-    let (mut compat_visit, compat_scope_changed, compat_input_ready) = {
+    let (compat_visit, compat_scope_changed, compat_input_ready) = {
         let mut visit = ui.ctx().data(|d| d.get_temp::<SteamCompatVisit>(compat_visit_key)).unwrap_or_default();
         let (down, released) = ui.ctx().input(|input| (input.pointer.any_down(), input.pointer.any_released()));
         let (changed, ready) = visit.update(compat_scope.clone(), compat_block.is_none(), down, released);
@@ -6779,10 +6860,14 @@ fn draw_properties_inner(
                     if compat_scope.as_ref().is_some_and(|scope| scope.copy.as_ref()
                         .is_none_or(|(_, copy)| copy.still_current()))
                         && client::runtime_config::get(id).compat_tool == sheet.current
-                        && fresh.options.iter().any(|(k,_)| k == choice)
+                        && sheet.selection_still_eligible(&fresh, choice.as_deref())
                     {
                         match client::runtime_config::set_compat_tool(id,choice.clone()) {
-                            Ok(_) => manage::invalidate_gap5_choice(bp,id,installed.as_ref()),
+                            Ok(saved) if saved.compat_tool.as_deref() == choice.as_deref() =>
+                                manage::invalidate_gap5_choice(bp,id,installed.as_ref()),
+                            Ok(_) => f.actions.push(extensions::Action::Toast(
+                                t!("The saved compatibility selection could not be verified.").into(),
+                            )),
                             Err(err) => f.actions.push(extensions::Action::Toast(t!("Compatibility tool could not be saved: {err}", err = err.to_string()))),
                         }
                     } else {
@@ -7629,32 +7714,30 @@ fn draw_properties_inner(
                     || (can_auto_check && bp.manage.cloud_selection.waiting_for_busy_retry(&f.app.state))) {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                 }
-                let note = (cloud_on && !global_on).then(|| t!("On (global sync off)"));
+                let cloud_toggle_locked = general_cloud_switch_lock(syncing, activity);
+                let can_edit_cloud = !syncing && !activity.locks_actions();
+                let note = cloud_toggle_locked.or_else(|| (!compact && cloud_on && !global_on)
+                    .then(|| t!("On (global sync off)")));
                 let cloud_h = if !compact && odin_body {
                     if note.is_some() { card_detail_h } else { card_single_h }
                 } else {
                     row_h
                 };
                 let cloud_tile = Rect::from_min_size(pos2(left, y), vec2(width, cloud_h));
-                let cloud_hit = if compact {
-                    let label = t!("Keep {game} saves in Steam Cloud", game = name.clone());
-                    general_fold::toggle(ui, &mut bp.focus, cloud_id, form.rect(Band::Cloud), clip, &label, cloud_on, unit)
-                } else if odin_body {
-                    paint_properties_card_toggle(
-                        ui, &mut bp.focus, cloud_id, cloud_tile, clip,
-                        t!("Keep saves in sync with Steam Cloud"), note, cloud_on, s,
-                    )
-                } else {
-                    property_field_background(ui, cloud_tile, clip, s, SpPalette::GREYNEUTRAL_6);
-                    primitives::sp_row_toggle(
-                        ui, &mut bp.focus, cloud_id, cloud_tile, clip,
-                        t!("Keep saves in sync with Steam Cloud"), note, cloud_on, s,
-                    ).activated
-                };
                 let cloud_rect = if compact { form.rect(Band::Cloud) } else { cloud_tile };
                 let cloud_label = if compact { t!("Keep {game} saves in Steam Cloud", game = name.clone()) }
                     else { t!("Keep saves in sync with Steam Cloud").to_owned() };
-                record_qa_focus_label(cloud_id, cloud_rect, clip, bp.focus.current == Some(cloud_id), &cloud_label);
+                let cloud_layout = if compact { GeneralCloudSwitchLayout::Compact }
+                    else if odin_body { GeneralCloudSwitchLayout::Odin } else { GeneralCloudSwitchLayout::Classic };
+                let cloud_scope = can_edit_cloud.then(|| cloud_row_id("w41-cloud-toggle-lease").with((
+                    f.app.state.steam_id, f.app.state.launch_epoch, bp.page_focus_epoch,
+                    bp.page_since.to_bits(), ui.ctx().viewport_id(), cloud_on,
+                )));
+                let cloud_hit = paint_general_cloud_switch(ui, &mut bp.focus, cloud_id, cloud_rect, clip,
+                    &cloud_label, note, cloud_on, cloud_layout, if compact { unit } else { s }, cloud_scope);
+                record_qa_focus_label(cloud_id, cloud_rect, clip,
+                    can_edit_cloud && bp.focus.exists(cloud_id) && bp.focus.current == Some(cloud_id), &cloud_label);
+                // Keep the existing write path and final activity guard.
                 if cloud_hit && !activity.locks_actions() && !syncing {
                     with_library(f.app, f.actions, |lib, cx| {
                         lib.set_game_cloud(cx, id, !cloud_on)
@@ -8234,12 +8317,24 @@ fn draw_properties_inner(
             let opener = Id::unique(("bp-manage-compat-tool", id));
             #[cfg(target_os = "linux")]
             {
-                let show_all = compat_visit.show_all;
+                // The filter belongs to the local preferences, not to this
+                // game's visit/sheet. An unknown scope never borrows its value.
+                let show_all = compat_scope.as_ref().and_then(|_| f.app.compatibility_show_all());
                 let summary = owned.as_ref().zip(compat_scope.as_ref()).map(|(app, scope)| {
                     cached_steam_compat_tool_summary(ui, bp, scope.owner, id, installed.as_ref(), app)
                 });
                 let summary = summary.as_deref().filter(|s|
                     compat_block.is_none() || *s != t!("Unavailable"));
+                let unavailable = if compat_block.is_none() && (show_all == Some(true)
+                    || summary == Some(t!("Unavailable")))
+                {
+                    owned.as_ref().zip(compat_scope.as_ref()).and_then(|(app, scope)| {
+                        // The incompatible/stale names are a reason on the
+                        // real field, not picker rows that could activate.
+                        manage::gap5_unavailable_tool_rows(bp, scope.owner, id, installed.as_ref(),
+                            app, show_all.unwrap_or(false)).into_iter().next()
+                    })
+                } else { None };
                 let (next_y, outcome) = paint_steam_play_compatibility_rows(
                     ui,
                     &mut bp.focus,
@@ -8250,6 +8345,7 @@ fn draw_properties_inner(
                     opener,
                     all_key,
                     summary,
+                    unavailable.as_deref(),
                     compat_block,
                     false,
                     show_all,
@@ -8272,8 +8368,11 @@ fn draw_properties_inner(
                     ui.ctx().request_repaint();
                 }
                 if outcome.toggled_show_all && compat_input_ready && let Some(show_all) = show_all {
-                    compat_visit.show_all = Some(!show_all);
-                    ui.ctx().data_mut(|d| d.insert_temp(compat_visit_key, compat_visit));
+                    if f.app.commit_compatibility_show_all(show_all).is_err() {
+                        f.actions.push(extensions::Action::Toast(
+                            t!("Could not save settings.").into(),
+                        ));
+                    }
                     ui.ctx().request_repaint();
                 }
             }
@@ -8288,6 +8387,7 @@ fn draw_properties_inner(
                     width,
                     opener,
                     all_key,
+                    None,
                     None,
                     compat_block.or(Some(t!("Unavailable"))),
                     compat_block.is_none(),
@@ -10861,7 +10961,7 @@ mod tests {
                     let mut f = Focus::default();
                     f.begin(ui, None, false);
                     let (_, action) = paint_steam_play_compatibility_rows(ui, &mut f, viewport,
-                        10.0, 12.0, 700.0, a, b, None, Some(reason), false, None, wide,
+                        10.0, 12.0, 700.0, a, b, None, None, Some(reason), false, None, wide,
                         48.0, (45.0, 62.0, 35.0, 5.0), 1.0);
                     assert!(!action.open_tool_picker && !action.toggled_show_all);
                     assert!(!f.exists(a) && !f.exists(b));
@@ -10888,7 +10988,7 @@ mod tests {
                     focus.current = Some(b);
                     focus.begin(ui, None, true);
                     let (_, action) = paint_steam_play_compatibility_rows(
-                        ui, &mut focus, viewport, 30.0, 48.0, 810.0, a, b, summary,
+                        ui, &mut focus, viewport, 30.0, 48.0, 810.0, a, b, summary, None,
                         Some(t!("Busy")), false, show_all, odin, 58.0, (46.0, 64.0, 36.0, 6.0), 1.0,
                     );
                     assert_eq!(action, SteamPlayCompatOutcome::default());
@@ -10905,27 +11005,21 @@ mod tests {
     }
 
     #[test]
-    fn w27_compatibility_reselect_consumes_old_release_and_never_inherits_expansion() {
+    fn w41_shared_compatibility_filter_does_not_let_a_new_visit_inherit_a_gesture() {
         let first = SteamCompatScope { owner: 7, epoch: 3, app: 42, visit: (1, 2), copy: None };
         let mut view = SteamCompatVisit::default();
         assert_eq!(view.update(Some(first.clone()), true, false, false), (true, false));
-        assert_eq!(view.show_all, Some(false));
-        view.show_all = Some(true);
         let original = view.generation;
         assert_eq!(view.update(Some(first.clone()), false, true, false), (false, false));
-        assert_eq!(view.show_all, Some(true), "busy keeps the same verified expansion");
         assert_eq!(view.update(Some(first.clone()), true, false, true), (false, false));
         assert_eq!(view.update(Some(first.clone()), true, false, false), (false, true));
         assert_eq!(view.generation, original);
         let reload = SteamCompatScope { epoch: 4, ..first.clone() };
         assert_eq!(view.update(Some(reload.clone()), false, false, false), (true, false));
         assert_ne!(view.generation, original, "a sheet from the old login is stale");
-        assert_eq!(view.show_all, None, "not an automatic Off or reused On");
         assert_eq!(view.update(Some(reload), true, false, false), (false, true));
-        assert_eq!(view.show_all, Some(false), "fresh readout defaults to its own collapsed choices");
         assert_eq!(view.update(None, false, true, false), (true, false));
         assert_eq!(view.update(Some(first), true, false, true), (true, false));
-        assert_eq!(view.show_all, Some(false));
     }
 
     #[test]
@@ -10941,7 +11035,7 @@ mod tests {
                     focus.current = Some(selected);
                     focus.begin(ui, None, press);
                     let (_, action) = paint_steam_play_compatibility_rows(ui, &mut focus, viewport,
-                        10.0, 12.0, 700.0, a, b, None, Some(t!("Unavailable")),
+                        10.0, 12.0, 700.0, a, b, None, None, Some(t!("Unavailable")),
                         true, None, wide, 48.0, (45.0, 62.0, 35.0, 5.0), 1.0);
                     assert_eq!(action, SteamPlayCompatOutcome::default());
                     assert!(focus.exists(a) && focus.exists(b));
@@ -13293,6 +13387,56 @@ mod tests {
     }
 
     #[test]
+    fn w41_general_cloud_switch_never_registers_or_eats_confirm_during_app_or_manual_sync() {
+        use manage::PropertiesCloudActivity::{AppSyncing, CopyUpdated, Idle, ManualRequested};
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+        let rect = Rect::from_min_size(pos2(90.0, 120.0), vec2(680.0, 62.0));
+        let row = Id::unique("w41-cloud-switch-fixture");
+        for layout in [GeneralCloudSwitchLayout::Compact, GeneralCloudSwitchLayout::Odin, GeneralCloudSwitchLayout::Classic] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let mut writes = 0;
+            let point = rect.center();
+            let down = egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary,
+                pressed: true, modifiers: egui::Modifiers::NONE };
+            let up = egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary,
+                pressed: false, modifiers: egui::Modifiers::NONE };
+            let states = [
+                (Idle, false, false, vec![]), // another AppID syncing is not this AppID
+                (AppSyncing, true, true, vec![]),
+                (ManualRequested, false, true, vec![down]),
+                (CopyUpdated, false, true, vec![up]), // old release with the unlock receipt
+                (CopyUpdated, false, false, vec![]),
+                (CopyUpdated, false, true, vec![]), // only this fresh confirm can write
+            ];
+            for (activity, syncing, press, events) in states {
+                let reason = general_cloud_switch_lock(syncing, activity);
+                let scope = reason.is_none().then(|| row.with("same-game-copy"));
+                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+                    focus.current = Some(row);
+                    focus.begin(ui, None, press);
+                    let had_confirm = focus.controller_press_on(row);
+                    if paint_general_cloud_switch(ui, &mut focus, row, rect, clip, "Fixture Cloud",
+                        reason, true, layout, 1.0, scope)
+                    {
+                        writes += 1;
+                    }
+                    if reason.is_some() {
+                        assert!(!focus.exists(row));
+                        assert_eq!(focus.controller_press_on(row), had_confirm);
+                    }
+                });
+                if let Some(reason) = reason {
+                    assert_eq!(writes, 0);
+                    let ink = collect_text_strings(&out.shapes);
+                    assert!(ink.iter().any(|line| line == reason));
+                }
+            }
+            assert_eq!(writes, 1);
+        }
+    }
+
+    #[test]
     fn ui_w06_properties_internal_toggle_is_actionable_even_without_a_resolution_override() {
         let ctx = egui::Context::default();
         let clip = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
@@ -14594,6 +14738,7 @@ mod tests {
                                 Id::unique("re8-compat-tool"),
                                 Id::unique("re8-compat-show-all"),
                                 Some(&summary),
+                                None,
                                 None,
                                 false,
                                 Some(true),

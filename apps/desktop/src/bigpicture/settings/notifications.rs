@@ -864,59 +864,190 @@ pub(super) fn appearance_rows(bp: &mut BigPicture, f: &mut Frame) -> Vec<Row> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn compatibility_rows(bp: &mut BigPicture) -> Vec<Row> {
-    let need_refresh = bp
-        .settings
-        .proton_cache
-        .as_ref()
-        .is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(10));
-    if need_refresh {
-        bp.settings.proton_cache = Some((Instant::now(), client::proton_builds()));
-    }
-    let current = client::proton_override();
-    let builds = bp.settings.proton_cache.as_ref().unwrap().1.clone();
-    let mut out = vec![Row::Button {
-        key: "compat-auto".into(),
-        icon: icons::WINDOWS,
-        label: t!("Automatic").into(),
-        danger: false,
-        checked: current.is_none(),
-        act: act(|_, _, _| client::set_proton_override(None)),
-    }];
-    if builds.is_empty() {
-        out.push(Row::Info {
-            label: t!("No installed Proton versions found.").into(),
-            value: String::new(),
-        });
-    } else if let Some(saved) = current
-        .as_deref()
-        .filter(|saved| !builds.iter().any(|(name, _)| saved.eq_ignore_ascii_case(name)))
+type CompatCatalog = Vec<client::runtime_config::DiscoveredTool>;
+
+#[cfg(target_os = "linux")]
+fn compatibility_settings_scope(bp: &BigPicture, frame: &Frame<'_>)
+    -> Option<(model::SteamId, u64, u64, u64)>
+{
+    (bp.settings.section == COMPATIBILITY && listed_dropdown_root(bp)
+        && frame.app.compatibility_controls_writable())
+        .then_some((frame.app.state.steam_id, frame.app.state.launch_epoch,
+            bp.page_focus_epoch, bp.page_since.to_bits()))
+}
+
+#[cfg(target_os = "linux")]
+fn compatibility_catalog(ctx: &egui::Context) -> CompatCatalog {
+    let key = Id::new(("w41-compatibility-catalog", ctx.viewport_id()));
+    if let Some((at, tools)) = ctx.data(|data| data.get_temp::<(Instant, CompatCatalog)>(key))
+        && at.elapsed() < Duration::from_secs(5)
     {
-        out.push(Row::Info {
-            label: t!("Saved Proton is unavailable").into(),
-            value: saved.to_string(),
-        });
+        return tools;
     }
-    out.extend(builds.into_iter().map(|(name, label)| {
-        let checked = current.as_deref().is_some_and(|saved| saved.eq_ignore_ascii_case(&name));
-        Row::Button {
-            key: format!("compat-tool-{name}"),
-            icon: icons::WINDOWS,
-            label,
-            danger: false,
-            checked,
-            act: act(move |_, _, _| client::set_proton_override(Some(name))),
+    let tools = client::runtime_config::discovered_tools();
+    ctx.data_mut(|data| data.insert_temp(key, (Instant::now(), tools.clone())));
+    tools
+}
+
+#[cfg(target_os = "linux")]
+fn compatibility_catalog_label(tool: &client::runtime_config::DiscoveredTool) -> String {
+    let label: String = tool.display.chars().filter(|ch| !ch.is_control()).take(88).collect();
+    if label.trim().is_empty() { t!("Unavailable").to_owned() } else { label }
+}
+
+#[cfg(target_os = "linux")]
+fn global_tool_choices(tools: &[client::runtime_config::DiscoveredTool], saved: Option<&str>,
+    show_all: bool, arm64: bool) -> Vec<client::runtime_config::DiscoveredTool>
+{
+    use client::runtime_config::{CompatToolOrigin, named_compat_tool_eligibility, tool_name_matches};
+    let valve_version = |tool: &client::runtime_config::DiscoveredTool| {
+        if tool.origin != CompatToolOrigin::ValveProton { return None; }
+        tool.name.trim_end_matches("-arm64").strip_prefix("proton_")?.parse::<u32>().ok()
+    };
+    let eligible: Vec<_> = tools.iter().filter(|&tool| {
+        named_compat_tool_eligibility(tools, &tool.name, arm64).is_ok_and(|entry| entry == tool)
+    }).collect();
+    let newest = eligible.iter().filter_map(|tool| valve_version(tool)).max();
+    eligible.into_iter().filter(|tool| show_all
+        || saved.is_some_and(|name| tool_name_matches(name, &tool.name))
+        || (tool.origin != CompatToolOrigin::WineCellar
+            && valve_version(tool).is_none_or(|version| Some(version) == newest)))
+        .cloned().collect()
+}
+
+#[cfg(target_os = "linux")]
+fn confirm_global_tool(tools: &[client::runtime_config::DiscoveredTool],
+    shown: &client::runtime_config::DiscoveredTool, arm64: bool) -> Option<String>
+{
+    let live = client::runtime_config::named_compat_tool_eligibility(tools, &shown.name, arm64).ok()?;
+    (live == shown).then(|| live.name.clone())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn compatibility_rows(bp: &mut BigPicture, frame: &Frame<'_>, ctx: &egui::Context) -> Vec<Row> {
+    use client::runtime_config::{CompatToolEligibilityError, named_compat_tool_eligibility};
+    let label = i18n::steam_loc_or("#Settings_SteamPlay_SelectTool", t!("Select compatibility tool"));
+    let show_all_label = i18n::steam_loc_or("#Settings_SteamPlay_ShowAll", t!("Show all compatibility tools"));
+    let scope = compatibility_settings_scope(bp, frame);
+    let show_all = frame.app.compatibility_show_all();
+    let enabled = scope.is_some() && show_all.is_some();
+    let arm64 = cfg!(target_arch = "aarch64");
+    let tools = if enabled { compatibility_catalog(ctx) } else { Vec::new() };
+    let saved = if enabled { client::proton_override() } else { None };
+    let live = saved.as_deref().and_then(|name| named_compat_tool_eligibility(&tools, name, arm64).ok());
+    let projected = global_tool_choices(&tools, saved.as_deref(), show_all.unwrap_or(false), arm64);
+    let selected = if saved.is_none() { Some(0) } else {
+        live.and_then(|tool| projected.iter().position(|item| item == tool)).map(|i| i + 1)
+    };
+    let value = if !enabled {
+        t!("Unavailable").to_owned()
+    } else if saved.is_none() { t!("Automatic").to_owned() } else {
+        live.map(compatibility_catalog_label).unwrap_or_else(|| t!("Unavailable").to_owned())
+    };
+    let note = if !enabled {
+        t!("Compatibility preferences are unavailable.").to_owned()
+    } else if saved.is_some() && live.is_none() {
+        let reason = match named_compat_tool_eligibility(&tools, saved.as_deref().unwrap_or_default(), arm64) {
+            Err(CompatToolEligibilityError::IncompatibleArchitecture) => t!("The saved tool is not compatible with this device."),
+            _ => t!("Saved Proton is unavailable"),
+        };
+        reason.to_owned()
+    } else if projected.is_empty() && saved.is_none() {
+        if show_all == Some(false) && !global_tool_choices(&tools, None, true, arm64).is_empty() {
+            t!("Turn on Show all to see more compatibility tools.").to_owned()
+        } else {
+            t!("No installed Proton versions found.").to_owned()
         }
-    }));
-    out.push(Row::Button {
-        key: "compat-refresh".into(),
-        icon: icons::REFRESH,
-        label: t!("Refresh Proton list").into(),
-        danger: false,
-        checked: false,
-        act: act(|bp, _, _| bp.settings.proton_cache = None),
-    });
-    out
+    } else if show_all == Some(true) {
+        // Only eligible tool IDs go into the interactive list. Architecture
+        // exclusions are recognizable on the card, without a selectable proxy.
+        let mut excluded = tools.iter().filter(|tool| matches!(
+            named_compat_tool_eligibility(&tools, &tool.name, arm64),
+            Err(CompatToolEligibilityError::IncompatibleArchitecture),
+        ));
+        excluded.next().map(|tool| {
+            let name = compatibility_catalog_label(tool);
+            if excluded.next().is_some() {
+                t!("{name} and other tools are not compatible with this device.", name = name).to_owned()
+            } else {
+                t!("{name} is not compatible with this device.", name = name).to_owned()
+            }
+        }).unwrap_or_default()
+    } else { String::new() };
+    let can_open = enabled && (!projected.is_empty() || saved.is_some());
+    let step = if can_open {
+        let keys = std::iter::once(("automatic".to_owned(), t!("Automatic").to_owned()))
+            .chain(projected.iter().map(|tool| (format!("tool:{}", tool.name), compatibility_catalog_label(tool))))
+            .collect::<Vec<_>>();
+        keyed_menu_step(keys, selected, move |bp, frame, ctx, change| {
+            let ChoiceChange::Pick(index) = change else { return; };
+            if scope.is_none() || compatibility_settings_scope(bp, frame) != scope
+                || frame.app.compatibility_show_all() != show_all
+                || client::proton_override() != saved
+            {
+                frame.actions.push(Action::Toast(t!("Compatibility selection changed. Open the list again.").into()));
+                return;
+            }
+            if Some(index) == selected { return; }
+            let choice = if index == 0 { None } else {
+                let Some(shown) = projected.get(index - 1) else { return; };
+                let fresh = client::runtime_config::discovered_tools();
+                let Some(name) = confirm_global_tool(&fresh, shown, arm64) else {
+                    let key = Id::new(("w41-compatibility-catalog", ctx.viewport_id()));
+                    ctx.data_mut(|data| data.remove::<(Instant, CompatCatalog)>(key));
+                    frame.actions.push(Action::Toast(t!("The selected compatibility tool is no longer available.").into()));
+                    return;
+                };
+                Some(name)
+            };
+            if frame.app.commit_compatibility_default(&saved, choice).is_err() {
+                frame.actions.push(Action::Toast(t!("Could not save settings.").into()));
+            } else {
+                bp.compat_cache = None;
+                bp.manage.invalidate_steam_compat_snapshot();
+            }
+            ctx.request_repaint();
+        })
+    } else { step_act(|_, _, _, _| {}) };
+    vec![
+        choice("compat-tool", &label, &note, value, true, true, step),
+        Row::Toggle {
+            key: "compat-show-all".into(), label: show_all_label.to_owned(),
+            note: if show_all.is_none() { t!("Not confirmed").into() } else { String::new() },
+            on: show_all.unwrap_or(false), enabled,
+            act: act(move |bp, frame, ctx| {
+                if scope.is_none() || compatibility_settings_scope(bp, frame) != scope { return; }
+                if let Some(expected) = show_all
+                    && frame.app.commit_compatibility_show_all(expected).is_err()
+                {
+                    frame.actions.push(Action::Toast(t!("Could not save settings.").into()));
+                }
+                ctx.request_repaint();
+            }),
+        },
+    ]
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn w41_global_catalog_filters_legacy_and_never_confirms_an_off_arch_removed_or_ambiguous_option() {
+    use client::runtime_config::{CompatToolOrigin, DiscoveredTool};
+    let valve = |name: &str, arm64| DiscoveredTool {
+        name: name.to_owned(), display: name.to_owned(), origin: CompatToolOrigin::ValveProton, arm64,
+    };
+    let modern = valve("proton_11-arm64", true);
+    let old = valve("proton_9-arm64", true);
+    let x86 = valve("proton_11", false);
+    let entries = vec![modern.clone(), old.clone(), x86.clone()];
+    assert_eq!(global_tool_choices(&entries, None, false, true), [modern.clone()]);
+    assert_eq!(global_tool_choices(&entries, Some(&old.name), false, true), [modern.clone(), old.clone()]);
+    assert_eq!(global_tool_choices(&entries, Some(&x86.name), true, true), [modern.clone(), old]);
+    assert!(global_tool_choices(&[], None, true, true).is_empty());
+    assert_eq!(confirm_global_tool(&entries, &modern, true).as_deref(), Some(modern.name.as_str()));
+    assert_eq!(confirm_global_tool(&entries[1..], &modern, true), None);
+    assert_eq!(confirm_global_tool(&entries, &x86, true), None);
+    let alias = valve("4628740", true);
+    assert_eq!(confirm_global_tool(&[modern.clone(), alias], &modern, true), None);
 }
 
 pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row> {
