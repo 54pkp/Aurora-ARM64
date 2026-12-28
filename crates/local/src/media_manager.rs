@@ -606,25 +606,51 @@ pub fn scan_screenshot_dir(root: &Path) -> Result<Vec<LocalMediaItem>, MediaErro
 /// Read only bounded container metadata from an already-open regular file; no decoder,
 /// subprocess or network access. Incomplete/live/unknown headers have no duration.
 pub fn clip_duration_secs<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<u32> {
-    measured_clip_seconds(r, true)
+    measured_clip_bounds(r).map(|(_, display)| display)
 }
 
 /// Last whole-second boundary for lossless cut controls. Unlike the display value,
 /// 9.4 seconds must never authorize seeking to the tenth second.
 pub fn clip_trim_limit_secs<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<u32> {
-    measured_clip_seconds(r, false)
+    u32::try_from(clip_trim_limit_ms(r)? / 1000).ok()
 }
 
-fn measured_clip_seconds<R: std::io::Read + std::io::Seek>(r: &mut R, display: bool) -> Option<u32> {
+/// Conservative container limit in whole milliseconds; never rounds a fractional
+/// endpoint up. The exporter must additionally prove coverage with decoded video PTS.
+pub fn clip_trim_limit_ms<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<u64> {
+    measured_clip_bounds(r).map(|(limit, _)| limit)
+}
+
+// (last whole millisecond, display seconds rounded up) from one bounded metadata read.
+fn measured_clip_bounds<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<(u64, u32)> {
     use std::io::{Read, Seek, SeekFrom};
     fn bytes<const N: usize>(r: &mut impl Read) -> Option<[u8; N]> {
         let mut b = [0u8; N]; r.read_exact(&mut b).ok()?; Some(b)
     }
-    fn seconds(value: f64, display: bool) -> Option<u32> {
-        (value.is_finite() && value > 0.0 && value <= u32::MAX as f64)
-            .then(|| if display { value.ceil() as u32 } else { value.floor() as u32 })
+    fn bounds(ns: u128, sub_ns: bool) -> Option<(u64, u32)> {
+        if ns == 0 && !sub_ns { return None; }
+        let second = 1_000_000_000;
+        let display = ns / second + u128::from(ns % second != 0 || sub_ns);
+        Some((u64::try_from(ns / 1_000_000).ok()?, u32::try_from(display).ok()?))
     }
-    fn mp4(r: &mut (impl Read + Seek), mut pos: u64, mut limit: u64, display: bool) -> Option<u32> {
+    // EBML Duration is a binary float in timecode ticks. Scale it as its exact
+    // significand times a power of two; an f64 product could cross a millisecond boundary.
+    fn ebml_bounds(ticks: f64, ns_per_tick: u64) -> Option<(u64, u32)> {
+        if !ticks.is_finite() || ticks <= 0.0 || ns_per_tick == 0 { return None; }
+        let bits = ticks.to_bits();
+        let exp = ((bits >> 52) & 0x7ff) as i32;
+        let mant = (bits & ((1u64 << 52) - 1)) | if exp == 0 { 0 } else { 1u64 << 52 };
+        let ns = u128::from(mant) * u128::from(ns_per_tick);
+        let shift = exp.max(1) - 1023 - 52;
+        if shift >= 0 {
+            bounds(ns.checked_mul(1u128.checked_shl(shift as u32)?)?, false)
+        } else if let Some(divisor) = 1u128.checked_shl(shift.unsigned_abs()) {
+            bounds(ns / divisor, ns % divisor != 0)
+        } else {
+            bounds(0, true)
+        }
+    }
+    fn mp4(r: &mut (impl Read + Seek), mut pos: u64, mut limit: u64) -> Option<(u64, u32)> {
         let mut in_movie = false;
         for _ in 0..256 {
             if pos.checked_add(8)? > limit { break; }
@@ -651,7 +677,9 @@ fn measured_clip_seconds<R: std::io::Read + std::io::Seek>(r: &mut R, display: b
                         if n == u64::MAX { return None; } n
                     };
                     if scale == 0 || ticks == 0 { return None; }
-                    return u32::try_from(if display { ticks.div_ceil(scale) } else { ticks / scale }).ok();
+                    let ns_ticks = u128::from(ticks) * 1_000_000_000;
+                    let scale = u128::from(scale);
+                    return bounds(ns_ticks / scale, ns_ticks % scale != 0);
                 }
                 _ => pos = end,
             }
@@ -666,7 +694,7 @@ fn measured_clip_seconds<R: std::io::Read + std::io::Seek>(r: &mut R, display: b
         for _ in 1..n { value = (value << 8) | u64::from(bytes::<1>(r)?[0]); }
         Some((value, !id && value == (1u64 << (7 * n)) - 1))
     }
-    fn ebml(r: &mut (impl Read + Seek), mut limit: u64, display: bool) -> Option<u32> {
+    fn ebml(r: &mut (impl Read + Seek), mut limit: u64) -> Option<(u64, u32)> {
         let (mut level, mut scale, mut duration) = (0, 1_000_000u64, None);
         let mut pos = 0u64;
         for _ in 0..256 {
@@ -697,12 +725,12 @@ fn measured_clip_seconds<R: std::io::Read + std::io::Seek>(r: &mut R, display: b
                 _ => pos = end,
             }
         }
-        seconds(duration? * scale as f64 / 1_000_000_000.0, display)
+        ebml_bounds(duration?, scale)
     }
 
     let len = r.seek(SeekFrom::End(0)).ok()?;
     r.seek(SeekFrom::Start(0)).ok()?;
-    if bytes::<4>(r)? == [0x1a, 0x45, 0xdf, 0xa3] { ebml(r, len, display) } else { mp4(r, 0, len, display) }
+    if bytes::<4>(r)? == [0x1a, 0x45, 0xdf, 0xa3] { ebml(r, len) } else { mp4(r, 0, len) }
 }
 
 /// A bounded, read-only structural test, not a decoder. Refuse header-only/truncated
@@ -2048,6 +2076,7 @@ mod tests {
         mp4.extend([0;12]); mp4.extend(1000u32.to_be_bytes()); mp4.extend(9401u32.to_be_bytes());
         assert_eq!(clip_duration_secs(&mut Cursor::new(&mp4)), Some(10));
         assert_eq!(clip_trim_limit_secs(&mut Cursor::new(&mp4)), Some(9));
+        assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&mp4)), Some(9401));
         mp4.pop();
         assert_eq!(clip_duration_secs(&mut Cursor::new(&mp4)), None);
         let mut webm = vec![0x1a,0x45,0xdf,0xa3,0x80,0x18,0x53,0x80,0x67,0xff,
@@ -2055,7 +2084,27 @@ mod tests {
         webm.extend(1500.0f32.to_be_bytes());
         assert_eq!(clip_duration_secs(&mut Cursor::new(&webm)), Some(2));
         assert_eq!(clip_trim_limit_secs(&mut Cursor::new(&webm)), Some(1));
+        assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&webm)), Some(1500));
         assert_eq!(clip_duration_secs(&mut Cursor::new([0u8;256])), None);
+    }
+
+    #[test]
+    fn trim_metadata_exposes_only_whole_milliseconds_without_touching_media() {
+        use std::io::Cursor;
+        let movie = |scale: u32, ticks: u32| {
+            let mut bytes = Vec::from([0,0,0,36,b'm',b'o',b'o',b'v', 0,0,0,28,b'm',b'v',b'h',b'd']);
+            bytes.extend([0;12]); bytes.extend(scale.to_be_bytes()); bytes.extend(ticks.to_be_bytes());
+            bytes
+        };
+        for (scale,ticks,ms) in [(1000,500,500),(90_000,846_000,9400),(25,32,1280),(90_000,45_089,500)] {
+            let bytes = movie(scale,ticks);
+            assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&bytes)), Some(ms));
+            assert_eq!(clip_trim_limit_secs(&mut Cursor::new(&bytes)), Some((ms/1000) as u32));
+        }
+        let mut webm = vec![0x1a,0x45,0xdf,0xa3,0x80,0x18,0x53,0x80,0x67,0xff,
+            0x15,0x49,0xa9,0x66,0x8b,0x44,0x89,0x88];
+        webm.extend(f64::from_bits(500.0f64.to_bits()-1).to_be_bytes());
+        assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&webm)), Some(499));
     }
 
     #[test]
