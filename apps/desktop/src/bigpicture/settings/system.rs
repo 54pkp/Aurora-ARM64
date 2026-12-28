@@ -1645,6 +1645,27 @@ fn unique_bt_active_profile<T>(profiles: &[T], active: &str, name: impl Fn(&T) -
 fn bluetooth_refresh_label() -> &'static str { t!("Refresh Bluetooth devices") }
 fn bluetooth_status_label() -> &'static str { t!("Bluetooth devices") }
 
+fn scan_notice(outcome: bluez_manager::DiscoveryOutcome) -> Option<String> {
+    use bluez_manager::DiscoveryOutcome::*;
+    let detail = match outcome {
+        Ended => return Some(t!("Bluetooth scan ended").into()),
+        Cancelled => return None,
+        Blocked => t!("Bluetooth adapter is blocked"),
+        Unavailable => t!("Bluetooth unavailable"),
+        StartTimedOut | TimedOut => t!("Bluetooth scan timed out"),
+        StartRejected => steam_system_text("Bluetooth scan could not start.",
+            "Impossible de lancer la recherche Bluetooth.", "No se pudo iniciar la búsqueda Bluetooth.",
+            "Не удалось запустить поиск Bluetooth.", "无法开始蓝牙扫描。"),
+        AdapterChanged => steam_system_text("Bluetooth adapter changed during the scan.",
+            "L’adaptateur Bluetooth a changé pendant la recherche.", "El adaptador Bluetooth cambió durante la búsqueda.",
+            "Адаптер Bluetooth изменился во время поиска.", "蓝牙适配器在扫描过程中发生了变化。"),
+        StopUnconfirmed => steam_system_text("Could not confirm that the Bluetooth scan stopped.",
+            "Impossible de confirmer l’arrêt de la recherche Bluetooth.", "No se pudo confirmar que la búsqueda Bluetooth se detuviera.",
+            "Не удалось подтвердить остановку поиска Bluetooth.", "未能确认蓝牙扫描已停止。"),
+    };
+    Some(format!("{}: {detail}", t!("Action failed")))
+}
+
 pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     if drain_receipts(f, &BT_RECEIPTS) {
         bp.settings.bt_cache = None;
@@ -1652,18 +1673,28 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     }
     ctx.request_repaint_after(Duration::from_secs(2));
     let now = Instant::now();
-    if bp.settings.bt_scan.as_ref().is_some_and(|s| !s.is_active()) {
+    use bluez_manager::DiscoveryStatus;
+    let mut scan = bp.settings.bt_scan.as_ref().map(|s| s.status_at(now));
+    if let Some(DiscoveryStatus::Terminal(outcome)) = scan {
+        // This is the result of the currently held generation only. Drop any
+        // snapshots queued before its terminal event, never after other scans.
         bp.settings.bt_scan = None;
+        bp.settings.bt_cache = None;
+        bp.settings.bt_rx = None;
+        if let Some(msg) = scan_notice(outcome) {
+            f.actions.push(Action::Toast(msg));
+        }
+        scan = None;
     }
-    let scan_remaining = bp
-        .settings
-        .bt_scan
-        .as_ref()
-        .map(|s| s.remaining_secs_at(now))
-        .filter(|&r| r > 0);
-    if scan_remaining.is_some() {
-        ctx.request_repaint_after(Duration::from_secs(1));
-    }
+    let scan_remaining = match scan {
+        Some(DiscoveryStatus::Started { deadline, .. }) => {
+            let left = deadline.saturating_duration_since(now);
+            let ns = left.subsec_nanos();
+            ctx.request_repaint_after(if ns == 0 { Duration::from_secs(1) } else { Duration::from_nanos(ns.into()) });
+            Some(left.as_secs() + u64::from(ns != 0))
+        }
+        _ => None,
+    };
     if let Some(rx) = &bp.settings.bt_rx {
         match rx.try_recv() {
             Ok(snap) => {
@@ -1694,9 +1725,15 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
         .unwrap_or_default();
     let rfkill_for_toggle = snap.rfkill.clone();
     let adapter = snap.adapter;
-    let scan_label = match scan_remaining {
-        Some(rem) => format!("{} ({rem}s)", t!("Stop scanning")),
-        None => t!("Scan for devices").to_string(),
+    let scan_label = match (scan, scan_remaining) {
+        (_, Some(rem)) => format!("{} ({rem}s)", t!("Stop scanning")),
+        (Some(DiscoveryStatus::Starting), _) => steam_system_text("Cancel Bluetooth scan request",
+            "Annuler la demande de recherche Bluetooth", "Cancelar solicitud de búsqueda Bluetooth",
+            "Отменить запуск поиска Bluetooth", "取消蓝牙扫描请求").into(),
+        (Some(DiscoveryStatus::Stopping), _) => steam_system_text("Stopping Bluetooth scan…",
+            "Arrêt de la recherche Bluetooth…", "Deteniendo la búsqueda Bluetooth…",
+            "Остановка поиска Bluetooth…", "正在停止蓝牙扫描…").into(),
+        _ => t!("Scan for devices").to_string(),
     };
     let steam_launcher = bp.is_steam_skin() && !bp.in_game();
     let show_devices = egui::Id::new("bp-show-all-bluetooth-devices");
@@ -1735,14 +1772,17 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             danger: false,
             checked: scan_remaining.is_some(),
             act: act(|bp, f, ctx| {
-                if let Some(existing) = bp.settings.bt_scan.take() {
+                if let Some(existing) = bp.settings.bt_scan.as_ref() {
+                    // Keep the current handle until it publishes a terminal
+                    // result. Repeated input may cancel once, never reissue.
                     existing.stop();
                 } else {
                     let session = bluez_manager::BluetoothScanSession::new_default();
-                    start_bluetooth_scan(f, ctx.clone(), session.stop_flag());
+                    let worker = session.worker();
                     bp.settings.bt_scan = Some(session);
-                    bp.settings.bt_cache = None;
+                    start_bluetooth_scan(f, ctx.clone(), worker);
                 }
+                ctx.request_repaint();
             }),
         },
         Row::Button {
@@ -1765,7 +1805,8 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                 ctx.data_mut(|d| d.insert_temp(show_devices, !show_all));
             })));
         if !snap.available || !adapter.powered || adapter.hard_blocked {
-            out.truncate(2);
+            // The current scan remains cancellable even if a probe temporarily loses the adapter.
+            out.truncate(if scan.is_some() { 3 } else { 2 });
             return out;
         }
     }
@@ -3223,34 +3264,47 @@ pub(super) fn start_bluetooth_probe(
     rx
 }
 
-/// Start a per-connection native BlueZ discovery session that auto-stops
-/// on timer expiry or early `stop_flag` cancellation (strictly Bluetooth-only; never touches Wi-Fi/SSH).
-pub(super) fn start_bluetooth_scan(
+/// Start one private BlueZ discovery worker. Its statuses belong exclusively
+/// to the page's handle; this must never publish into the shared BT job queue.
+fn start_bluetooth_scan(
     f: &Frame,
     ctx: egui::Context,
-    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    request: std::sync::Arc<bluez_manager::BluetoothDiscovery>,
 ) {
+    use bluez_manager::DiscoveryOutcome;
+
+    if f.app.demo {
+        request.finish(DiscoveryOutcome::Unavailable);
+        ctx.request_repaint();
+        return;
+    }
 
     #[cfg(target_os = "linux")]
     f.app._rt.spawn(async move {
-        let rfkill = read_rfkill().await;
-        let entry = bluez_manager::find_bluetooth_rfkill(&rfkill);
-        let result = if entry.is_some_and(|e| e.hard_blocked || e.soft_blocked) {
-            Err(t!("Bluetooth adapter is blocked").to_string())
-        } else {
-            let name = entry.map_or(bluez_manager::DEFAULT_ADAPTER, |e| e.name.as_str());
-            tokio::time::timeout(Duration::from_secs(bluez_manager::SCAN_TIMEOUT_SECS + 5),
-                bluez_manager::native::scan(name, stop_flag.clone())).await
-                .map_err(|_| t!("Bluetooth scan timed out").to_string()).and_then(|x| x)
+        // Queue delay, rfkill and BlueZ setup share one request-time limit.
+        // The visible discovery window is separate and starts on worker ACK.
+        let expiry = tokio::time::Instant::from_std(request.startup_deadline());
+        let result = match tokio::time::timeout_at(expiry, read_rfkill()).await {
+            _ if request.was_stopped() => DiscoveryOutcome::Cancelled,
+            Ok(rfkill) => {
+                let entry = bluez_manager::find_bluetooth_rfkill(&rfkill);
+                if entry.is_some_and(|e| e.hard_blocked || e.soft_blocked) {
+                    DiscoveryOutcome::Blocked
+                } else {
+                    let name = entry.map_or(bluez_manager::DEFAULT_ADAPTER, |e| e.name.as_str());
+                    bluez_manager::native::scan(name, &request,
+                        || ctx.request_repaint_of(egui::ViewportId::ROOT)).await
+                }
+            }
+            Err(_) => DiscoveryOutcome::StartTimedOut,
         };
-        stop_flag.store(true, std::sync::atomic::Ordering::Release);
-        receipt(&BT_RECEIPTS, result.map(|_| t!("Bluetooth scan ended").to_string()));
+        request.finish(result);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = f; stop_flag.store(true, std::sync::atomic::Ordering::Release);
-        receipt(&BT_RECEIPTS, Err(t!("Bluetooth unavailable").into())); ctx.request_repaint();
+        request.finish(DiscoveryOutcome::Unavailable);
+        ctx.request_repaint();
     }
 }
 
@@ -4030,6 +4084,12 @@ pub(super) fn enter_bluetooth_overview(bp: &mut BigPicture) -> bool {
     if !bluetooth_overview_scope(bp) || bp.settings.bluetooth_overview_parent.is_some() {
         return false;
     }
+    // The child is cached-only. Retire the root scan and any in-flight sample
+    // rather than accepting a late receipt after leaving its owner page.
+    if bp.settings.bt_scan.take().is_some() {
+        bp.settings.bt_cache = None;
+        bp.settings.bt_rx = None;
+    }
     let row_index = bp.settings.last_row_index;
     let rows = bp.scroller("rows");
     let (pos, target) = (rows.pos, rows.target);
@@ -4065,13 +4125,11 @@ pub(super) fn apply_bluetooth_transition_focus(bp: &mut BigPicture) {
 }
 
 pub(super) fn bluetooth_overview_cache(
-    settings: &SettingsState, now: Instant,
+    settings: &SettingsState, _now: Instant,
 ) -> Option<&(Instant, BluetoothProbeSnapshot)> {
     // The only input is the previously published root snapshot. In particular,
     // don't receive an in-flight worker or start discovery from this child.
-    if settings.bt_rx.is_some()
-        || settings.bt_scan.as_ref().is_some_and(|scan| scan.remaining_secs_at(now) > 0)
-    {
+    if settings.bt_rx.is_some() || settings.bt_scan.is_some() {
         return None;
     }
     settings.bt_cache.as_ref()

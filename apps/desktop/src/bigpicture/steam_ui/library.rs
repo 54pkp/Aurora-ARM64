@@ -404,6 +404,8 @@ pub(crate) struct LibraryModel {
     pub active_tab: LibraryTab,
     pub counts: LibraryTabCounts,
     pub sort_mode: LibrarySortMode,
+    /// An explicit sort for this retained query; otherwise matching uses relevance.
+    pub explicit_search_sort: Option<LibrarySortMode>,
     pub active_filter_count: usize,
     pub search_open: bool,
     pub search_query: String,
@@ -426,6 +428,12 @@ pub(crate) struct LibraryModel {
     pub remote_play_notice: Option<&'static str>,
     pub loading_library: bool,
     pub offline_library_empty: bool,
+}
+
+impl LibraryModel {
+    fn current_sort(&self) -> LibrarySortMode {
+        effective_sort(self.explicit_search_sort.unwrap_or(self.sort_mode))
+    }
 }
 
 /// Small, account-visit-scoped filter draft, deliberately excluding game
@@ -1422,24 +1430,12 @@ pub(crate) fn draw(
     top: f32,
     model: &LibraryModel,
 ) -> (f32, Option<LibraryAction>) {
-    // The immutable paint model is also the source of IDs for GridAnchor and footer actions:
-    // sort one view, once, before either the grid or the focus observer sees it.
-    let mut ranked = None;
-    if bp.is_steam_skin() && !f.app.demo && !model.search_query.trim().is_empty() && model.games.len() > 1 {
-        let aliases = super::super::search_rank::library_copy_aliases(&f.app.state, &f.app.local);
-        if model.games.iter().any(|g| aliases.get(&g.app_id).is_some_and(|names| names.iter().any(|&n| n != g.title))) {
-            let view = ranked.insert(model.clone());
-            super::super::search_rank::rank_filtered_entries_with_aliases(&view.search_query, &mut view.games,
-                |g| (g.app_id, g.title.as_str(), g.installed, g.last_played_unix.unwrap_or(0)),
-                |id| aliases.get(&id).map(Vec::as_slice).unwrap_or_default());
-        }
-    }
-    // Until screens.rs is integrated, ignore its legacy Store-tag count.
+    // Card order, GridAnchor and footer actions all consume the same immutable
+    // projection. Aliases never cause a second sort during paint.
     // A disappearing host inventory withdraws the selection before painting.
     let remote_count = super::super::remote_play::remote_play_active_count();
-    let model = ranked.as_ref().unwrap_or(model);
-    // screens.rs already committed and projected the exact owner-scoped
-    // Ready/shortcut view. Keep only the W08 stable cover-opener mirror.
+    // screens.rs already owns the one immutable query/sort projection.
+    // Retain only the current owner/frame's W08 cover-opener mirror.
     let w08 = w08_sync_view(bp, ui, f, model);
     if model.active_tab == LibraryTab::RemotePlay && remote_count == 0 {
         return (0.0, Some(LibraryAction::SelectTab(LibraryTab::AllGames)));
@@ -1782,7 +1778,7 @@ fn draw_inner(
     // Both Valve gallery variants leave this strip clear for an unfiltered,
     // ordinary grid. Keep the space and any non-default status; toggling a facet
     // should not move the cards or silently hide an active filter.
-    let sort = effective_sort(model.sort_mode);
+    let sort = model.current_sort();
     let local_filter = if model.active_tab == LibraryTab::NonSteam && model.shortcut_view.scope != ShortcutScope::All {
         Some(model.shortcut_view.scope.label())
     } else if model.active_tab.has_gap16_filter_sheet() && model.ready_only && model.active_filter_count == 1 {
@@ -2009,7 +2005,7 @@ fn applied_filter_label(model: &LibraryModel) -> Option<String> {
 }
 
 fn show_recent_gallery(model: &LibraryModel) -> bool {
-    ordinary_game_gallery(model.active_tab) && effective_sort(model.sort_mode) == LibrarySortMode::Recent
+    ordinary_game_gallery(model.active_tab) && model.current_sort() == LibrarySortMode::Recent
         && model.active_filter_count == 0 && !model.search_open && model.search_query.is_empty()
 }
 
@@ -2455,7 +2451,7 @@ fn draw_capsule_grid(
     let card_size = vec2(metrics.card_w, metrics.card_h);
     let row_h = card_size.y + metrics.row_gap;
     let reference = input.layout_shelf(model);
-    let shelf_recent = reference.is_some() && effective_sort(model.sort_mode) == LibrarySortMode::Recent;
+    let shelf_recent = reference.is_some() && model.current_sort() == LibrarySortMode::Recent;
     let measured = reference.and_then(|scene| scene.grid.installed_recent_css)
         .filter(|_| input.gallery_contrast == Some(false));
     let recent_now = input.wall_unix.filter(|_| show_recent_gallery(model) || shelf_recent);
@@ -5000,7 +4996,7 @@ pub(crate) fn draw_library_overlay(
     } else if !steam_facets {
         return state.finish_filter(false);
     } else if state.is_sort_menu() {
-        draw_sort_menu(state, ui, screen, scale, model.sort_mode, true)
+        draw_sort_menu(state, ui, screen, scale, model.current_sort(), true)
     } else {
         // Single centered host-owned editor; touch/cancel/focus stay on the same shared route.
         draw_filter_drawer(state, ui, screen, scale, now, 0.0, model)
@@ -7036,6 +7032,7 @@ mod tests {
                 soundtracks: 1,
             },
             sort_mode: LibrarySortMode::Title,
+            explicit_search_sort: None,
             active_filter_count: 0,
             search_open: false,
             search_query: String::new(),

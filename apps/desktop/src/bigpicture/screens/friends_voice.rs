@@ -155,7 +155,8 @@ fn route(state: &State, expected: VoiceSessionScope, intent: Intent,
             Command::VoiceSessionScoped(session, VoiceOp::Decline(ticket)),
         Intent::Confirmed(Confirm::Microphone(scope, capture_revision)) => {
             let call = state.voice.call.as_ref()?;
-            if !may_grant(expected, Some(session), scope, call_scope(state), call.phase, call.muted)
+            if !client::voice::ptt_config_valid(&state.voice_settings)
+                || !may_grant(expected, Some(session), scope, call_scope(state), call.phase, call.muted)
                 || !target_allowed(state, scope.target)
                 || state.voice_settings.readback.capture != Some((scope, capture_revision)) { return None; }
             // Only the ticket observed before showing the confirmation may grant.
@@ -214,9 +215,8 @@ fn settings_allowed(state: &State, change: &VoiceSettingsChange) -> bool {
         }
         InputGain(gain) => gain_valid(*gain) && old.input_volume != *gain,
         OutputGain(gain) => gain_valid(*gain) && old.output_volume != *gain,
-        PushToTalk(on) => *on != old.push_to_talk
-            && (!*on || client::voice::ptt::known(&old.push_to_talk_key)),
-        PushToTalkKey(key) => *key != old.push_to_talk_key && client::voice::ptt::known(key),
+        PushToTalk(on) => *on != old.push_to_talk && client::voice::ptt_edit_valid(old, change),
+        PushToTalkKey(key) => *key != old.push_to_talk_key && client::voice::ptt_edit_valid(old, change),
         PersonGain { who, stream_revision, gain } =>
             member(*who, *stream_revision) && gain_valid(*gain) && old.volume_of(*who) != *gain,
         PersonMute { who, stream_revision, muted } =>
@@ -225,6 +225,19 @@ fn settings_allowed(state: &State, change: &VoiceSettingsChange) -> bool {
 }
 
 fn voice_id(key: impl std::hash::Hash + std::fmt::Debug) -> Id { Id::unique(("bp-voice", key)) }
+
+fn next_root_ptt_key(current: &str) -> Option<&'static str> {
+    let mut first = None;
+    let mut after_current = false;
+    for key in client::voice::ptt::root_keys().filter(|key| client::voice::native_ptt_key_assignable(key)) {
+        first.get_or_insert(key);
+        if after_current {
+            return Some(key);
+        }
+        after_current = key == current;
+    }
+    first.filter(|key| *key != current)
+}
 
 struct Panel {
     left: f32,
@@ -364,10 +377,11 @@ fn confirm_allowed(state: &State, action: Confirm, live_room: impl Fn(VoiceRoomT
         Confirm::Start(CallTarget::Room { .. }) => false,
         Confirm::JoinRoom(ticket) => can_start(state, ticket.target()) && live_room(ticket),
         Confirm::Accept(ticket) => state.voice.call.is_none() && current_invite(state, ticket),
-        Confirm::Microphone(scope, revision) => state.voice.call.as_ref().is_some_and(|c|
-            call_scope(state) == Some(scope) && target_allowed(state, scope.target)
-                && state.voice_settings.readback.capture == Some((scope, revision))
-                && c.phase == CallPhase::InCall && c.muted),
+        Confirm::Microphone(scope, revision) => client::voice::ptt_config_valid(&state.voice_settings)
+            && state.voice.call.as_ref().is_some_and(|c|
+                call_scope(state) == Some(scope) && target_allowed(state, scope.target)
+                    && state.voice_settings.readback.capture == Some((scope, revision))
+                    && c.phase == CallPhase::InCall && c.muted),
     }
 }
 
@@ -694,10 +708,14 @@ fn render_call(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, contr
     if call.muted && live {
         let mic_id = voice_id((scope, "mic"));
         let revision = state.voice_settings.readback.capture.filter(|(c, _)| *c == scope).map(|(_, r)| r);
+        let ptt_ready = client::voice::ptt_config_valid(&state.voice_settings);
         if panel.row(bp, ui, mic_id, t!("Microphone off"), None, Some(t!("Allow microphone")),
-            false, enabled && target_allowed(state, call.target) && revision.is_some())
+            false, enabled && target_allowed(state, call.target) && revision.is_some() && ptt_ready)
             && let Some(revision) = revision {
             controls.activate(bp, mic_id, Confirm::Microphone(scope, revision));
+        }
+        if !ptt_ready {
+            panel.text(ui, t!("Choose a supported push-to-talk key before unmuting"), false);
         }
     } else if call.muted {
         panel.text(ui, t!("Microphone off"), false);
@@ -965,9 +983,10 @@ fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls
             }
         }
     }
+    let key_ok = client::voice::native_ptt_key_assignable(&s.push_to_talk_key);
     if panel.row(bp, ui, voice_id((session, "ptt")), t!("Push to talk"), None,
         Some(if s.push_to_talk { t!("On") } else { t!("Off") }), false,
-        enabled && scope_ready && (s.push_to_talk || client::voice::ptt::known(&s.push_to_talk_key))) {
+        enabled && scope_ready && (s.push_to_talk || key_ok)) {
         controls.choose(Intent::Settings(VoiceSettingsChange::PushToTalk(!s.push_to_talk)));
     }
     // Bounded choices only; no device enumeration, global monitor or side
@@ -980,21 +999,23 @@ fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls
             controls.choose(Intent::Settings(VoiceSettingsChange::PushToTalkKey(key.into())));
         }
     }
-    {
-        let keys: Vec<&str> = client::voice::ptt::root_keys().collect();
-        let position = keys.iter().position(|key| *key == s.push_to_talk_key);
-        let selected = if client::voice::ptt::known(&s.push_to_talk_key) { s.push_to_talk_key.as_str() } else { t!("Unavailable") };
-        let change = panel.row(bp, ui, voice_id((session, "ptt-key")), t!("Push-to-talk key"),
-            Some(t!("Select next key")), Some(selected), false, enabled && scope_ready && !keys.is_empty());
-        if change && !keys.is_empty() {
-            let next_index = position.map_or(0, |i| (i + 1) % keys.len());
-            if position != Some(next_index) {
-                controls.choose(Intent::Settings(VoiceSettingsChange::PushToTalkKey(keys[next_index].to_string())));
-            }
-        }
-        if s.push_to_talk {
-            panel.text(ui, t!("Hold the chosen key to talk after allowing the microphone."), false);
-        }
+    let next = next_root_ptt_key(&s.push_to_talk_key);
+    // Keep a recognizable legacy value visible next to its reason; never echo
+    // opaque contents of an unknown stored key.
+    let selected = if client::voice::ptt::known(&s.push_to_talk_key) {
+        s.push_to_talk_key.as_str()
+    } else {
+        t!("Unavailable")
+    };
+    if panel.row(bp, ui, voice_id((session, "ptt-key")), t!("Push-to-talk key"),
+        Some(t!("Select next key")), Some(selected), false, enabled && scope_ready && next.is_some())
+        && let Some(next) = next {
+        controls.choose(Intent::Settings(VoiceSettingsChange::PushToTalkKey(next.to_owned())));
+    }
+    if !key_ok {
+        panel.text(ui, t!("Choose a supported push-to-talk key before unmuting"), false);
+    } else if s.push_to_talk {
+        panel.text(ui, t!("Hold the chosen key to talk after allowing the microphone."), false);
     }
 }
 
@@ -1260,6 +1281,81 @@ mod tests {
         assert!(route(&state, session, Intent::Confirmed(old), |_| false).is_none());
         assert!(matches!(route(&state, session, Intent::Confirmed(fresh), |_| false),
             Some(Command::VoiceScoped(_, VoiceOp::GrantMicrophone { capture_revision: 8 }))));
+    }
+
+    #[test]
+    fn ui_w22_root_cycle_only_offers_native_publishable_keys() {
+        assert_eq!(next_root_ptt_key("Mouse4"), Some("Mouse5"));
+        let mut keys = std::collections::BTreeSet::from(["Mouse4"]);
+        let mut current = "Mouse4";
+        loop {
+            let next = next_root_ptt_key(current).expect("multiple ROOT keys");
+            assert!(client::voice::native_ptt_key_assignable(next));
+            assert!(!client::voice::ptt::PAD_KEYS.contains(&next));
+            if next == "Mouse4" { break; }
+            assert!(keys.insert(next), "loop did not return to starting key");
+            current = next;
+        }
+        assert!(keys.contains("V") && keys.contains("Mouse5"));
+        assert!(keys.contains(next_root_ptt_key("unrecognized stored key").unwrap()));
+        for key in ["A", "Space", "Tab", "F1", "F2"] {
+            assert_eq!(keys.contains(key), !cfg!(target_os = "linux"), "{key}");
+        }
+    }
+
+    #[test]
+    fn ui_w22_ptt_permission_rechecks_key_and_rejects_late_scope() {
+        let original = scope(7, 4, 2);
+        let session = original.session;
+        let mut state = State::default();
+        state.link = client::Link::Online;
+        state.steam_id = 7;
+        state.voice_session_scope = Some(session);
+        state.voice_call_scope = Some(original);
+        state.friends.insert(9, Relationship::Friend);
+        state.voice.call = Some(Call { target: original.target, phase: CallPhase::InCall, people: Vec::new(),
+            muted: true, deaf: false, mic_problem: None, speaker_problem: None });
+        state.voice_settings.readback.session = Some(session);
+        state.voice_settings.readback.capture = Some((original, 8));
+        state.voice_settings.push_to_talk = true;
+        state.voice_settings.push_to_talk_key = "Space".into();
+        let old = Confirm::Microphone(original, 8);
+        assert_eq!(confirm_allowed(&state, old, |_| false), !cfg!(target_os = "linux"));
+        assert_eq!(route(&state, session, Intent::Confirmed(old), |_| false).is_some(), !cfg!(target_os = "linux"));
+        assert!(settings_allowed(&state, &VoiceSettingsChange::PushToTalk(false)));
+        assert_eq!(settings_allowed(&state, &VoiceSettingsChange::PushToTalkKey("A".into())), !cfg!(target_os = "linux"));
+        assert!(!settings_allowed(&state, &VoiceSettingsChange::PushToTalkKey("unknown".into())));
+        for &key in client::voice::ptt::PAD_KEYS {
+            assert_eq!(settings_allowed(&state, &VoiceSettingsChange::PushToTalkKey(key.into())),
+                cfg!(all(target_os = "linux", target_arch = "aarch64")) || cfg!(not(target_os = "linux")));
+        }
+        for key in ["V", "Mouse4", "Mouse5"] {
+            assert!(settings_allowed(&state, &VoiceSettingsChange::PushToTalkKey(key.into())));
+        }
+
+        // Simulate the actor readback after a supported replacement. The
+        // previous confirmation is discarded even in the same call.
+        state.voice_settings.push_to_talk_key = "V".into();
+        state.voice_settings.readback.capture = Some((original, 9));
+        assert!(!confirm_allowed(&state, old, |_| false));
+        assert!(route(&state, session, Intent::Confirmed(old), |_| false).is_none());
+        let fresh = Confirm::Microphone(original, 9);
+        assert!(confirm_allowed(&state, fresh, |_| false));
+        assert!(matches!(route(&state, session, Intent::Confirmed(fresh), |_| false),
+            Some(Command::VoiceScoped(call, VoiceOp::GrantMicrophone { capture_revision: 9 })) if call == original));
+
+        let replacement = scope(7, 4, 3);
+        state.voice_call_scope = Some(replacement);
+        state.voice_settings.readback.capture = Some((replacement, 10));
+        assert!(!confirm_allowed(&state, fresh, |_| false));
+        assert!(route(&state, session, Intent::Confirmed(fresh), |_| false).is_none());
+        let relogin = scope(7, 5, 1);
+        state.voice_session_scope = Some(relogin.session);
+        state.voice_call_scope = Some(relogin);
+        state.voice_settings.readback.session = Some(relogin.session);
+        state.voice_settings.readback.capture = Some((relogin, 11));
+        assert!(route(&state, session, Intent::Confirmed(fresh), |_| false).is_none());
+        assert!(route(&state, relogin.session, Intent::Confirmed(fresh), |_| false).is_none());
     }
 
     #[test]

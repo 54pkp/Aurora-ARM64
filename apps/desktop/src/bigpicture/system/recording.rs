@@ -22,9 +22,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-#[cfg(any(target_os = "linux", test))]
-use std::time::Duration;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CAPTURE_LEASE_MS: u64 = 750;
 /// Only the trusted runtime observer may construct/publish this exact current
@@ -386,8 +384,9 @@ impl VideoEncoder {
 enum BackendUnavailableReason {
     #[default]
     Generic,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     GameCaptureOnly,
+    ProbeUnavailable(&'static str),
     #[cfg(any(target_os = "linux", test))]
     MissingPipeWirePlugin,
     #[cfg(any(target_os = "linux", test))]
@@ -408,8 +407,9 @@ impl BackendCaps {
     fn unavailable_reason_text(&self) -> &'static str {
         match self.unavailable_reason {
             BackendUnavailableReason::Generic => unavailable_reason(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", test))]
             BackendUnavailableReason::GameCaptureOnly => "Recording requires the approved Sway game stream",
+            BackendUnavailableReason::ProbeUnavailable(reason) => reason,
             #[cfg(any(target_os = "linux", test))]
             BackendUnavailableReason::PortalSelectionRequired => i18n::t!("A portal-selected screen is required"),
             #[cfg(any(target_os = "linux", test))]
@@ -424,10 +424,157 @@ impl BackendCaps {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaToolProblem {
+    Missing,
+    PermissionDenied,
+    TimedOut,
+    Failed,
+}
+
+impl MediaToolProblem {
+    fn from_io(error: &io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::NotFound => Self::Missing,
+            io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            _ => Self::Failed,
+        }
+    }
+
+    fn reason(self, validator: bool) -> &'static str {
+        match (validator, self) {
+            (false, Self::Missing) => "FFmpeg is not installed",
+            (false, Self::PermissionDenied) => "FFmpeg cannot be executed",
+            (false, Self::TimedOut) => "FFmpeg support check timed out",
+            (false, Self::Failed) => "FFmpeg support check failed",
+            (true, Self::Missing) => "FFprobe is not installed",
+            (true, Self::PermissionDenied) => "FFprobe cannot be executed",
+            (true, Self::TimedOut) => "FFprobe support check timed out",
+            (true, Self::Failed) => "FFprobe support check failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordingTools {
+    ffmpeg: Result<PathBuf, MediaToolProblem>,
+    ffprobe: Result<PathBuf, MediaToolProblem>,
+}
+
+impl Default for RecordingTools {
+    fn default() -> Self {
+        Self { ffmpeg: Err(MediaToolProblem::Missing), ffprobe: Err(MediaToolProblem::Missing) }
+    }
+}
+
+impl RecordingTools {
+    fn inspect(
+        mut resolve: impl FnMut(&str) -> Result<PathBuf, MediaToolProblem>,
+        mut verify: impl FnMut(&Path) -> Result<(), MediaToolProblem>,
+    ) -> Self {
+        let mut inspect = |bin: &str| -> Result<PathBuf, MediaToolProblem> {
+            let path = resolve(bin)?;
+            verify(&path)?;
+            Ok(path)
+        };
+        Self { ffmpeg: inspect("ffmpeg"), ffprobe: inspect("ffprobe") }
+    }
+
+    fn paths(&self) -> Result<(&Path, &Path), &'static str> {
+        let ffmpeg = self.ffmpeg.as_deref().map_err(|e| e.reason(false))?;
+        let ffprobe = self.ffprobe.as_deref().map_err(|e| e.reason(true))?;
+        Ok((ffmpeg, ffprobe))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_media_tool(path: &Path) -> Result<(), MediaToolProblem> {
+    use std::process::Stdio;
+    // A version query has no media inputs and cannot block on a stdout/stderr
+    // pipe. This is only reachability; content/target proof remains separate.
+    let mut child = media_command(path)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| MediaToolProblem::from_io(&error))?;
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() { Ok(()) } else { Err(MediaToolProblem::Failed) };
+            }
+            Ok(None) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                terminate_and_reap(&mut child);
+                return Err(MediaToolProblem::from_io(&error));
+            }
+        }
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            terminate_and_reap(&mut child);
+            return Err(MediaToolProblem::TimedOut);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct BackendDiscovery {
+    caps: BackendCaps,
+    tools: RecordingTools,
+}
+
 #[derive(Default)]
 struct ProbeCell {
-    done: bool,
-    caps: BackendCaps,
+    pending: bool,
+    checked: Option<(Instant, Result<BackendDiscovery, &'static str>)>,
+    // Closing an already running capture may not be refused just because the
+    // display capability cache is being refreshed.
+    last_ffmpeg: Option<PathBuf>,
+}
+
+impl ProbeCell {
+    fn ttl(result: &Result<BackendDiscovery, &'static str>) -> Duration {
+        if result.as_ref().is_ok_and(|found| found.tools.paths().is_ok()) {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(5)
+        }
+    }
+
+    fn fresh(&self, now: Instant) -> Option<&Result<BackendDiscovery, &'static str>> {
+        let (checked_at, result) = self.checked.as_ref()?;
+        (now.saturating_duration_since(*checked_at) < Self::ttl(result)).then_some(result)
+    }
+
+    fn begin(&mut self, now: Instant) -> bool {
+        if self.pending || self.checked.as_ref().is_some_and(|(at, result)| {
+            // Refresh good results before expiry to avoid flashing "checking"
+            // at every routine refresh; failed results have a retry cooldown.
+            let ttl = Self::ttl(result);
+            let refresh_after = if ttl > Duration::from_secs(5) {
+                ttl - Duration::from_secs(7)
+            } else {
+                ttl
+            };
+            now.saturating_duration_since(*at) < refresh_after
+        }) {
+            return false;
+        }
+        self.pending = true;
+        true
+    }
+
+    fn finish(&mut self, now: Instant, result: Result<BackendDiscovery, &'static str>) {
+        if let Ok(found) = &result {
+            self.last_ffmpeg = found.caps.ffmpeg.clone();
+        }
+        self.checked = Some((now, result));
+        self.pending = false;
+    }
 }
 
 static BACKEND_PROBE: OnceLock<Arc<Mutex<ProbeCell>>> = OnceLock::new();
@@ -789,23 +936,63 @@ impl ReplayLedger{
             || state.last_frame.is_none_or(|seen|seen.elapsed().as_millis()>MAX_CAPTURE_GAP_MS as u128){
             return Err("No healthy current replay interval to seal");
         }
-        let end=state.last_end.ok_or("Replay has not closed a segment")?.min(state.latest_ms);
-        let oldest=state.closed.front().ok_or("Replay has not closed a segment")?.start_ms;
+        let end=proved_closed_replay_end(&state).ok_or("Replay has not closed a segment")?;
+        let closed=proved_replay_spans(&state);
+        let oldest=closed.front().ok_or("Replay has not closed a segment")?.start_ms;
         let begin=oldest.max(end.saturating_sub(u64::from(DEFAULT_CLIP_DURATION_SECS)*1000));
-        let frozen=select_replay_span(&state.closed,begin,end)?.ok_or("Replay interval has not closed")?;
+        let frozen=select_replay_span(&closed,begin,end)?.ok_or("Replay interval has not closed")?;
         state.readers+=1;
         Ok(ReplayReadLease{ledger:self.clone(),begin,end,sealed:Some(frozen)})
     }
 }
+// FFmpeg segment CSV can report the last millisecond before the next
+// source frame (e.g. 31999 for a half-open boundary at 32000). The CSV
+// receipt, raw last_end and admission tolerances remain untouched. A 1ms
+// exclusive boundary is allowed only when this ledger still holds evidence
+// of the actual adjacent monotonic source samples on both sides.
+#[cfg(any(target_os="linux",test))]
+fn proved_replay_segment_end(state:&ReplayLedgerState,index:usize)->u64{
+    let segment=&state.closed[index];
+    let raw=segment.end_ms;
+    if state.source_pts.is_none() { return raw; } // wall-time test fixtures are not native proof
+    let Some(next)=raw.checked_add(1).filter(|&next|next<=state.latest_ms) else{return raw;};
+    let at=state.accepted_source_ms.partition_point(|&ms|ms<raw);
+    // Retain an earlier sample inside this exact fragment; a pruned source
+    // prefix is not evidence that no sample occurred at the raw endpoint.
+    let Some(previous)=at.checked_sub(1).and_then(|i|state.accepted_source_ms.get(i)) else{return raw;};
+    if *previous<segment.start_ms || state.accepted_source_ms.get(at)!=Some(&next) {return raw;}
+    if let Some(right)=state.closed.get(index+1) {
+        if segment.seq.checked_add(1)!=Some(right.seq)||right.start_ms!=next {return raw;}
+    } else if segment.seq.checked_add(1)!=Some(state.next_seq) {return raw;}
+    next
+}
+
+#[cfg(any(target_os="linux",test))]
+fn proved_closed_replay_end(state:&ReplayLedgerState)->Option<u64>{
+    let index=state.closed.len().checked_sub(1)?;
+    let raw=state.last_end?;
+    if state.closed[index].end_ms!=raw{return None;}
+    Some(proved_replay_segment_end(state,index).min(state.latest_ms))
+}
+
+#[cfg(any(target_os="linux",test))]
+fn proved_replay_spans(state:&ReplayLedgerState)->std::collections::VecDeque<ClosedReplaySegment>{
+    // Derived copies are frozen under the same ledger lock as their PTS
+    // proof; never extend the raw receipt or re-read live proof after sealing.
+    state.closed.iter().enumerate().map(|(index,raw)|{
+        let mut span=raw.clone();span.end_ms=proved_replay_segment_end(state,index);span
+    }).collect()
+}
+
 #[cfg(any(target_os="linux",test))]
 fn current_closed_replay_ms(state: &ReplayLedgerState) -> u64 {
-    let Some(end) = state.last_end.map(|end|end.min(state.latest_ms)) else { return 0; };
+    let Some(end) = proved_closed_replay_end(state) else { return 0; };
     let mut begin = end;
     let mut next_seq: Option<u64> = None;
-    for segment in state.closed.iter().rev() {
+    for (index,segment) in state.closed.iter().enumerate().rev() {
         if segment.start_ms >= end { continue; }
         if next_seq.is_none() {
-            if segment.end_ms < end { return 0; }
+            if proved_replay_segment_end(state,index) < end { return 0; }
         } else if next_seq != segment.seq.checked_add(1) || segment.end_ms.abs_diff(begin) > SEGMENT_GAP_TOL_MS {
             break;
         }
@@ -844,7 +1031,7 @@ fn select_replay_span(closed:&std::collections::VecDeque<ClosedReplaySegment>,be
     if let Some(first)=closed.front() && first.start_ms>begin{return Err("Requested replay interval expired");}
     let selected:Vec<_>=closed.iter().filter(|s|s.end_ms>begin && s.start_ms<end).cloned().collect();
     if selected.is_empty()||selected.last().is_none_or(|s|s.end_ms<end){return Ok(None);}
-    if selected[0].start_ms>begin||selected.windows(2).any(|w|w[1].seq!=w[0].seq+1||w[0].end_ms.abs_diff(w[1].start_ms)>SEGMENT_GAP_TOL_MS){
+    if selected[0].start_ms>begin||selected.windows(2).any(|w|w[0].seq.checked_add(1)!=Some(w[1].seq)||w[0].end_ms.abs_diff(w[1].start_ms)>SEGMENT_GAP_TOL_MS){
         return Err("Requested replay interval contains a gap");
     }
     Ok(Some(selected))
@@ -867,7 +1054,8 @@ impl ReplayReadLease{
         let mut s=self.ledger.state.lock().unwrap_or_else(|e|e.into_inner());
         loop{
             if let Some(error)=s.error{return Err(error);}
-            if let Some(segments)=select_replay_span(&s.closed,self.begin,self.end)?{return Ok(segments);}
+            let closed=proved_replay_spans(&s);
+            if let Some(segments)=select_replay_span(&closed,self.begin,self.end)?{return Ok(segments);}
             if s.ended||s.source_stopped{return Err("Capture ended before requested replay interval sealed");}
             let Some(remaining)=until.checked_duration_since(Instant::now()) else{return Err("Timed out waiting for replay segment seal");};
             let (next,timeout)=self.ledger.changed.wait_timeout(s,remaining).unwrap_or_else(|e|e.into_inner());
@@ -983,74 +1171,107 @@ pub(crate) fn default_recordings_dir() -> Option<PathBuf> {
         .map(|d| d.data_dir().join("aurora").join(RECORDINGS_DIR_NAME))
 }
 
-/// Start asynchronous off-thread detection of Linux capture/trimming binaries.
-/// Safe to call repeatedly; only spawns one lightweight probe thread per process.
+/// Start or retry the bounded off-thread capability check. Never run a tool
+/// probe on a paint/admission thread, including when a worker cannot be started.
 pub(crate) fn warm_backend_probe() {
-    let _ = BACKEND_PROBE.get_or_init(|| {
-        let cell = Arc::new(Mutex::new(ProbeCell::default()));
-        let bg = Arc::clone(&cell);
-        let spawn = std::thread::Builder::new()
-            .name("aurora-rec-probe".into())
-            .spawn(move || {
-                let caps = detect_backends_sync();
-                let mut guard = bg.lock().unwrap_or_else(|e| e.into_inner());
-                guard.caps = caps;
-                guard.done = true;
-            });
-        if spawn.is_err() {
-            let caps = detect_backends_sync();
-            let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-            guard.caps = caps;
-            guard.done = true;
-        }
-        cell
-    });
+    let cell = BACKEND_PROBE.get_or_init(|| Arc::new(Mutex::new(ProbeCell::default())));
+    let Ok(mut state) = cell.try_lock() else { return };
+    if !state.begin(Instant::now()) { return }
+    drop(state);
+
+    let bg = Arc::clone(cell);
+    if std::thread::Builder::new().name("aurora-rec-probe".into()).spawn(move || {
+        let found = detect_backends_sync();
+        bg.lock().unwrap_or_else(|e| e.into_inner()).finish(Instant::now(), Ok(found));
+    }).is_err() {
+        cell.lock().unwrap_or_else(|e| e.into_inner())
+            .finish(Instant::now(), Err("Unable to start recording support check"));
+    }
 }
 
-/// Capability metadata for passive shortcut help. Do not start the backend
+/// Capability metadata for passive shortcut help. Do not start a backend
 /// probe, construct the global recording manager, or scan clips from paint.
 pub(crate) fn cached_clip_export_supported() -> bool {
-    BACKEND_PROBE.get().and_then(|cell| cell.try_lock().ok())
-        .is_some_and(|probe| probe.done && probe.caps.ffmpeg.is_some())
+    BACKEND_PROBE.get().and_then(|cell| cell.try_lock().ok()).is_some_and(|state| {
+        state.fresh(Instant::now()).is_some_and(|result|
+            result.as_ref().is_ok_and(|found| found.tools.paths().is_ok()))
+    })
 }
 
-fn cached_backend_caps() -> Option<BackendCaps> {
-    let cell = BACKEND_PROBE.get()?;
-    let guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-    guard.done.then(|| guard.caps.clone())
+fn cached_backend_discovery() -> Option<Result<BackendDiscovery, &'static str>> {
+    let guard = BACKEND_PROBE.get()?.try_lock().ok()?;
+    guard.fresh(Instant::now()).cloned()
 }
 
-fn resolve_backend_caps() -> BackendCaps {
-    if let Some(caps) = cached_backend_caps() {
-        return caps;
-    }
-    let caps = detect_backends_sync();
-    if let Some(cell) = BACKEND_PROBE.get() {
-        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-        guard.caps = caps.clone();
-        guard.done = true;
-    }
-    caps
+fn checked_backend_discovery() -> Result<BackendDiscovery, &'static str> {
+    warm_backend_probe();
+    cached_backend_discovery().ok_or(i18n::t!("Checking recording support"))?
 }
 
-fn detect_backends_sync() -> BackendCaps {
+fn detect_backends_sync() -> BackendDiscovery {
     #[cfg(target_os = "linux")]
     {
-        let ffmpeg=find_executable_in_path("ffmpeg");
-        #[cfg(target_arch = "aarch64")]
-        let sway=std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v|!v.is_empty())
-            && std::env::var_os("SWAYSOCK").is_some_and(|v|!v.is_empty());
-        #[cfg(target_arch = "aarch64")]
-        if sway && let Some(bin)=ffmpeg.as_ref()
-            && let Some(encoder)=screencopy::probe_encoder(bin){
-            return BackendCaps{recorder:Some(RecorderBackend::NativeGameCaptureFfmpeg{
-                ffmpeg:bin.clone(),encoder}),ffmpeg,unavailable_reason:BackendUnavailableReason::Generic};
-        }
-        // Capability discovery cannot enable any legacy output capture backend.
-        BackendCaps{recorder:None,ffmpeg,unavailable_reason:BackendUnavailableReason::GameCaptureOnly}
+        let tools = RecordingTools::inspect(find_recording_tool, probe_media_tool);
+        let ffmpeg = find_executable_in_path("ffmpeg");
+        build_native_discovery(tools, ffmpeg, native_capture_encoder_probe())
     }
     #[cfg(not(target_os = "linux"))]
-    {BackendCaps::default()}
+    { BackendDiscovery::default() }
+}
+
+/// Only Linux ARM64 can offer the owner-scoped native Sway capture source.
+/// Verified clip tooling and playback do not depend on a capture source.
+#[cfg(target_os = "linux")]
+fn native_capture_encoder_probe() -> Option<fn(&Path) -> Option<VideoEncoder>> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+            && std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty())
+        {
+            Some(screencopy::probe_encoder)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_native_discovery(
+    tools: RecordingTools,
+    ffmpeg: Option<PathBuf>,
+    select_encoder: Option<impl FnOnce(&Path) -> Option<VideoEncoder>>,
+) -> BackendDiscovery {
+    let (recorder, unavailable_reason) = match (tools.paths(), select_encoder) {
+        (Err(reason), _) => (None, BackendUnavailableReason::ProbeUnavailable(reason)),
+        (Ok(_), None) => (None, BackendUnavailableReason::GameCaptureOnly),
+        (Ok((bin, _)), Some(probe)) => match probe(bin) {
+            Some(encoder) => (
+                Some(RecorderBackend::NativeGameCaptureFfmpeg { ffmpeg: bin.to_owned(), encoder }),
+                BackendUnavailableReason::Generic,
+            ),
+            None => (None, BackendUnavailableReason::ProbeUnavailable("Recording encoder check did not find a supported encoder")),
+        },
+    };
+    BackendDiscovery { caps: BackendCaps { recorder, ffmpeg, unavailable_reason }, tools }
+}
+
+#[cfg(target_os = "linux")]
+fn recheck_clip_export_tools() -> Result<RecordingTools, &'static str> {
+    let tools = RecordingTools::inspect(find_recording_tool, probe_media_tool);
+    if let Err(reason) = tools.paths() {
+        if let Some(cell) = BACKEND_PROBE.get() {
+            if let Ok(mut guard) = cell.try_lock() {
+                guard.checked = None;
+            }
+        }
+        warm_backend_probe();
+        return Err(reason);
+    }
+    Ok(tools)
 }
 
 #[cfg(test)]
@@ -1158,6 +1379,11 @@ where
 
 #[cfg(target_os = "linux")]
 fn find_executable_in_path(binary: &str) -> Option<PathBuf> {
+    find_recording_tool(binary).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn find_recording_tool(binary: &str) -> Result<PathBuf, MediaToolProblem> {
     use std::os::unix::fs::PermissionsExt;
 
     let mut candidates = Vec::new();
@@ -1170,16 +1396,26 @@ fn find_executable_in_path(binary: &str) -> Option<PathBuf> {
             candidates.push(p);
         }
     }
+    let mut problem = MediaToolProblem::Missing;
     for dir in candidates {
         let full = dir.join(binary);
-        if let Ok(meta) = fs::metadata(&full)
-            && meta.is_file()
-            && (meta.permissions().mode() & 0o111) != 0
-        {
-            return Some(full);
+        match fs::metadata(&full) {
+            Ok(meta) if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 => {
+                return Ok(full);
+            }
+            Ok(meta) if meta.is_file() => problem = MediaToolProblem::PermissionDenied,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                problem = MediaToolProblem::PermissionDenied;
+            }
+            Err(error) if problem == MediaToolProblem::Missing &&
+                !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) =>
+            {
+                problem = MediaToolProblem::Failed;
+            }
+            _ => {}
         }
     }
-    None
+    Err(problem)
 }
 
 fn is_supported_clip_extension(path: &Path) -> bool {
@@ -1785,10 +2021,11 @@ fn publish_trim(staged:tempfile::NamedTempFile,source:&Path,before:TrimSourceSta
     before.checked_output(source, target)
 }
 
-/// Return the cached `ffmpeg` binary path on Linux (non-blocking if warm).
+/// Resolve the standalone playback tool. Do not require a verifier,
+/// compositor, or capture encoder merely to play an existing clip.
 #[cfg(target_os = "linux")]
 pub(crate) fn ffmpeg_binary() -> Option<PathBuf> {
-    resolve_backend_caps().ffmpeg
+    find_executable_in_path("ffmpeg")
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1938,9 +2175,9 @@ impl RecordingManager {
             || self.ring_stopping.as_ref().is_some_and(|stop|!stop.load(Ordering::Acquire))
         { return false; }
         if !self.async_save.try_lock().is_ok_and(|state|state.in_flight==0) { return false; }
+        // Passive review eligibility must only consume the cached result.
         let caps = self.backend_override.clone().or_else(|| {
-            let state=BACKEND_PROBE.get()?.try_lock().ok()?;
-            state.done.then(||state.caps.clone())
+            cached_backend_discovery()?.ok().map(|found| found.caps)
         });
         #[cfg(any(target_os="linux",test))]
         { caps.is_some_and(|caps|matches!(caps.recorder,Some(RecorderBackend::NativeGameCaptureFfmpeg { .. }))) }
@@ -1964,13 +2201,9 @@ impl RecordingManager {
         let config_path = default_config_path();
         let recordings_dir = default_recordings_dir();
         let config = config_path.as_deref().map(load_config_from).unwrap_or_default();
-        // Restore the preference, not permission to capture a new login/session silently.
-        let state = match cached_backend_caps() {
-            Some(caps) if caps.recorder.is_none() => RecordingState::Unavailable {
-                reason: caps.unavailable_reason_text(),
-            },
-            _ => RecordingState::Idle,
-        };
+        // Restore the preference, not permission to capture. Probe status is
+        // projected from the refreshable cache rather than latched on startup.
+        let state = RecordingState::Idle;
         Self {
             config,
             config_path,
@@ -2053,18 +2286,29 @@ impl RecordingManager {
         }
     }
 
-    fn effective_caps(&self) -> BackendCaps {
-        if let Some(ref caps) = self.backend_override {
-            caps.clone()
-        } else {
-            resolve_backend_caps()
+    fn effective_caps(&self) -> Result<BackendCaps, &'static str> {
+        match &self.backend_override {
+            Some(caps) => Ok(caps.clone()),
+            None => checked_backend_discovery().map(|found| found.caps),
         }
+    }
+
+    fn ffmpeg_for_finalization(&self) -> Option<PathBuf> {
+        if let Some(caps) = &self.backend_override {
+            return caps.ffmpeg.clone();
+        }
+        warm_backend_probe();
+        let state = BACKEND_PROBE.get()?.lock().unwrap_or_else(|e| e.into_inner());
+        state.last_ffmpeg.clone()
     }
 
     /// Trusted running-game observation, not a consent grant. Root must call
     /// this on every actual exclusive-output observation and synchronously
     /// publish None before another window/owner/game is presented.
     pub(crate) fn observe_running_scope(&mut self, scope: Option<RecordingScope>) {
+        // Keep passive UI readers current from the trusted runtime observer.
+        // This only schedules a bounded worker when refresh or retry is due.
+        if self.backend_override.is_none() { warm_backend_probe(); }
         let now = Instant::now();
         let next = scope.filter(RecordingScope::valid);
         #[cfg(target_os="linux")]
@@ -2373,8 +2617,7 @@ impl RecordingManager {
             if self.pending_ring.is_some() || self.ring_stopping.is_some() || self.ring.is_some() {
                 return Err(i18n::t!("Recording is busy"));
             }
-            let caps = self.backend_override.clone().or_else(cached_backend_caps)
-                .ok_or(i18n::t!("Checking recording support"))?;
+            let caps = self.effective_caps()?;
             if caps.recorder.is_none() { return Err(caps.unavailable_reason_text()); }
             if !matches!(caps.recorder,Some(RecorderBackend::NativeGameCaptureFfmpeg{..})) { return Err("Approved game recording backend is unavailable"); }
             let dir = self.recordings_dir.clone().ok_or("Local recording directory is unavailable")?;
@@ -2481,8 +2724,7 @@ impl RecordingManager {
     pub(crate) fn background_capture_requested(&self) -> bool { self.background_armed }
 
     pub(crate) fn recording_backend_ready(&self) -> Result<(), &'static str> {
-        let caps = self.backend_override.clone().or_else(cached_backend_caps)
-            .ok_or(i18n::t!("Checking recording support"))?;
+        let caps = self.effective_caps()?;
         match caps.recorder.as_ref(){
             #[cfg(any(target_os="linux",test))]
             Some(RecorderBackend::NativeGameCaptureFfmpeg{..})=>Ok(()),
@@ -2636,13 +2878,18 @@ impl RecordingManager {
                 }
             }
             RecordingState::Idle => {
-                if self.backend_override.is_none()
-                    && let Some(caps) = cached_backend_caps()
-                    && caps.recorder.is_none()
-                {
-                    return RecordingState::Unavailable {
-                        reason: caps.unavailable_reason_text(),
+                if self.backend_override.is_none() {
+                    let reason = match cached_backend_discovery() {
+                        Some(Ok(found)) if found.caps.recorder.is_none() => {
+                            Some(found.caps.unavailable_reason_text())
+                        }
+                        Some(Err(reason)) => Some(reason),
+                        None => Some(i18n::t!("Checking recording support")),
+                        _ => None,
                     };
+                    if let Some(reason) = reason {
+                        return RecordingState::Unavailable { reason };
+                    }
                 }
             }
             RecordingState::Recording { .. } => {
@@ -2777,7 +3024,7 @@ impl RecordingManager {
         now_unix_secs: u64,
     ) -> Result<(), &'static str> {
         let _ = (app_id, now_unix_secs);
-        let caps=self.effective_caps();
+        let caps = self.effective_caps()?;
         if caps.recorder.is_none(){return Err(caps.unavailable_reason_text());}
         if self.config.mode==RecordingMode::Off{return Err(i18n::t!("Enable recording in Settings first"));}
         Err("Explicit current game recording confirmation is required")
@@ -2846,11 +3093,9 @@ impl RecordingManager {
             let _=preserve_capture_dir(self.capture_dir.take());
             self.state = RecordingState::Idle;
         }
-        let caps = self.effective_caps();
+        let caps = self.effective_caps()?;
         let Some(ref recorder) = caps.recorder else {
-            let reason = caps.unavailable_reason_text();
-            self.state = RecordingState::Unavailable { reason };
-            return Err(reason);
+            return Err(caps.unavailable_reason_text());
         };
 
         if self.config.mode == RecordingMode::Off {
@@ -2946,7 +3191,7 @@ impl RecordingManager {
         let worker_dir=capture_dir.clone();
         let recordings_dir = self.recordings_dir.clone();
         let max_bytes = self.config.max_storage_bytes();
-        let ffmpeg = self.effective_caps().ffmpeg;
+        let ffmpeg = self.ffmpeg_for_finalization();
         let async_save = Arc::clone(&self.async_save);
         #[cfg(target_os = "linux")]
         let child_slot = Arc::new(Mutex::new(self.child.lock().unwrap_or_else(|e| e.into_inner()).take()));
@@ -3137,7 +3382,12 @@ impl RecordingManager {
         #[cfg(target_os="linux")] {
             if self.sealed_manual_ticket(scope)!=Some(ticket){return Err("Manual recording ticket expired or changed");}
             let root=self.recordings_dir.clone().ok_or("Recording directory unavailable")?;
-            let ffmpeg=self.effective_caps().ffmpeg;
+            // Do not consume a still-valid sealed ticket while tools are
+            // being checked or missing; it remains eligible for a user retry.
+            let ffmpeg = match &self.backend_override {
+                Some(caps) => caps.ffmpeg.clone(),
+                None => Some(checked_backend_discovery()?.tools.paths()?.0.to_owned()),
+            };
             let frozen=self.sealed_manual.take().ok_or("Manual recording was already consumed")?;
             let permit=PublicationPermit::through(Some(frozen.expires));
             let admission=RecordingSaveAdmission{scope:scope.clone(),job_id:ticket,expected_path:frozen.output.clone()};
@@ -3190,11 +3440,18 @@ impl RecordingManager {
     #[cfg(target_os="linux")]
     fn enqueue_replay(&mut self,scope:&RecordingScope,read:ReplayReadLease,directory:Arc<tempfile::TempDir>,expires:Option<Instant>)
         ->Result<RecordingSaveAdmission,&'static str>{
-        let caps=self.effective_caps();
+        let (caps, probe) = match &self.backend_override {
+            Some(caps) => (caps.clone(), find_executable_in_path("ffprobe")
+                .ok_or("Replay duration validation requires ffprobe")?),
+            None => {
+                let found = checked_backend_discovery()?;
+                let probe = found.tools.paths()?.1.to_owned();
+                (found.caps, probe)
+            }
+        };
         let Some(RecorderBackend::NativeGameCaptureFfmpeg{ffmpeg,encoder})=caps.recorder
             else{return Err("Scoped clip export requires the native recording backend");};
         let dir=self.recordings_dir.clone().ok_or(unavailable_reason())?;
-        let probe=find_executable_in_path("ffprobe").ok_or("Replay duration validation requires ffprobe")?;
         if recording_usage(&dir).map_err(|_|"Unable to read recording usage")?.saved_bytes>=self.config.max_storage_bytes(){
             return Err("Recording storage limit reached");
         }
@@ -3211,7 +3468,15 @@ impl RecordingManager {
             status.save_permits.insert(job_id,permit.clone());
         }
         let spawn=std::thread::Builder::new().name("aurora-rec-scoped-tail".into()).spawn(move||{
-            let (result,recovery)=export_live_tail(&ffmpeg,&probe,encoder,read,directory,&dir,&worker_path,&permit,&worker_scope,job_id);
+            // The real worker uses the cached selected pair and rechecks that
+            // pair before touching an output. It cannot fall back to a new,
+            // unverified encoder or verifier after admission.
+            let ready = probe_media_tool(&ffmpeg).map_err(|e| e.reason(false))
+                .and_then(|_| probe_media_tool(&probe).map_err(|e| e.reason(true)));
+            let (result,recovery) = match ready {
+                Ok(()) => export_live_tail(&ffmpeg,&probe,encoder,read,directory,&dir,&worker_path,&permit,&worker_scope,job_id),
+                Err(reason) => (Err(reason), None),
+            };
             let (path,ms,recovery)=match result{
                 Ok((p,ms)) if read_published_asset(&dir,worker_scope.account,job_id).is_some()
                     =>(Ok(Some(p)),Some(ms),None),
@@ -3236,7 +3501,7 @@ impl RecordingManager {
     ) -> Result<PathBuf, &'static str> {
         self.sync_async_state();
         let clamped_dur = duration_secs.clamp(1, 3600);
-        let caps = self.effective_caps();
+        let caps = self.effective_caps()?;
         let Some(ffmpeg) = caps.ffmpeg.clone() else {
             if caps.recorder.is_none() {
                 self.state = RecordingState::Unavailable { reason: caps.unavailable_reason_text() };
@@ -3362,7 +3627,6 @@ impl RecordingManager {
         let root = default_recordings_dir().ok_or_else(|| i18n::t!("Local recording directory is unavailable"))?;
         let validated = validate_trim_source(&root, source)?;
         ensure_safe_directory(&root).map_err(|_| i18n::t!("Unsafe recordings directory"))?;
-        let Some(ffmpeg) = resolve_backend_caps().ffmpeg else { return Err(i18n::t!("Clip export requires ffmpeg")); };
         let before = TrimSourceStamp::read(&validated)?;
         if before!=expected{return Err(i18n::t!("Clip source changed before export"));}
         if !current() { return Err("Recording source authorization changed"); }
@@ -3394,6 +3658,17 @@ impl RecordingManager {
                     source_duration_secs = total, "trim interval exceeds source");
                 i18n::t!("Trim end exceeds source duration")
             })?;
+        // This is the export worker's admission check, not capability
+        // painting. Trim does not need Sway, an active game, or hardware encode.
+        #[cfg(target_os = "linux")]
+        let tools = recheck_clip_export_tools()?;
+        #[cfg(not(target_os = "linux"))]
+        let tools = RecordingTools::default();
+        #[cfg(target_os = "linux")]
+        let (ffmpeg, probe) = tools.paths()?;
+        #[cfg(not(target_os = "linux"))]
+        let (ffmpeg, _) = tools.paths().map_err(|_| i18n::t!("Clip export requires ffmpeg"))?;
+        if !current() { return Err("Recording source authorization changed"); }
         let out_path = trimmed_output_path(&root, &validated, range)?;
         #[cfg(target_os="linux")]
         if let Some((asset,job,permit))=owner {
@@ -3405,11 +3680,10 @@ impl RecordingManager {
             // /proc/self/fd/0 uses the verified original descriptor; the
             // gallery pathname is never reopened as an encoder input.
             let input = pinned.try_clone().map_err(|_|CHANGED)?;
-            let render=|output|copy_trim_with(&ffmpeg,&validated,Some(input),range,output);
+            let render=|output|copy_trim_with(ffmpeg,&validated,Some(input),range,output);
             return export_trim_with_publication(&root,&validated,before,&out_path,render,|stage|{
                 if !current() || !permit.valid(){return Err(CHANGED);}
-                let probe=find_executable_in_path("ffprobe").ok_or("Trim duration validation requires ffprobe")?;
-                let measured=verified_video(&ffmpeg,&probe,stage.path()).ok_or("Trim output could not be decoded")?;
+                let measured=verified_video(ffmpeg,probe,stage.path()).ok_or("Trim output could not be decoded")?;
                 if !tail_output_duration_ok(measured,u64::from(range.duration_secs())*1000){return Err("Trim duration mismatch");}
                 if digest_open_asset(&mut pinned,&validated,before,&current).ok().as_deref()!=Some(asset.sha256.as_str()) {
                     return Err(CHANGED);
@@ -3425,7 +3699,7 @@ impl RecordingManager {
             });
         }
         let _=(owner,current);
-        let render=|output|copy_trim_with(&ffmpeg,&validated,None,range,output);
+        let render=|output|copy_trim_with(ffmpeg,&validated,None,range,output);
         export_trim_in(&root,&validated,before,&out_path,render)
     }
 }
@@ -3709,22 +3983,32 @@ fn preserve_capture_dir(lease:Option<Arc<tempfile::TempDir>>)->Option<PathBuf>{
 
 #[cfg(target_os="linux")]
 fn bounded_media_output(cmd:&mut std::process::Command, timeout:Duration)->Option<String>{
+    bounded_media_output_while(cmd,timeout,&||true)
+}
+#[cfg(target_os="linux")]
+fn bounded_media_output_while(cmd:&mut std::process::Command, timeout:Duration,current:&impl Fn()->bool)->Option<String>{
     use std::io::{Read,Seek,SeekFrom};
     use std::process::Stdio;
+    const MAX_OUTPUT:u64=1024*1024;
+    if !current(){return None;}
+    let until=Instant::now().checked_add(timeout)?;
     let mut file=tempfile::tempfile().ok()?;
     let mut child=cmd.stdin(Stdio::null()).stderr(Stdio::null()).stdout(file.try_clone().ok()?).spawn().ok()?;
-    let until=Instant::now()+timeout;
     let ok=loop{
+        if !current()||Instant::now()>=until||!file.metadata().is_ok_and(|m|m.len()<=MAX_OUTPUT){
+            terminate_and_reap(&mut child);break false;
+        }
         match child.try_wait(){
             Ok(Some(status))=>break status.success(),
-            Ok(None) if Instant::now()<until=>std::thread::sleep(Duration::from_millis(20)),
-            Err(e) if e.kind()==io::ErrorKind::Interrupted && Instant::now()<until=>continue,
+            Ok(None)=>std::thread::sleep(Duration::from_millis(20)),
+            Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
             _=>{terminate_and_reap(&mut child);break false;}
         }
     };
-    if !ok || file.metadata().ok()?.len()>1024*1024{return None;}
+    if !ok||!current()||file.metadata().ok()?.len()>MAX_OUTPUT{return None;}
     file.seek(SeekFrom::Start(0)).ok()?;
-    let mut text=String::new();file.read_to_string(&mut text).ok()?;Some(text)
+    let mut text=String::new();file.take(MAX_OUTPUT+1).read_to_string(&mut text).ok()?;
+    (current()&&text.len() as u64<=MAX_OUTPUT).then_some(text)
 }
 #[cfg(target_os="linux")]
 fn measured_video_duration(probe:&Path,path:&Path)->Option<u64>{
@@ -3764,6 +4048,74 @@ fn tail_range_ms(total_ms:u64,requested_secs:u32)->Option<(u64,u64)>{
 fn tail_output_duration_ok(measured:u64, requested:u64)->bool{
     measured>0 && measured.abs_diff(requested)<=250 // bounded encoder timestamp/frame tolerance
 }
+// FFprobe prints PTS and format start as decimal seconds. Parse their
+// signed microsecond values without a floating-point or guessed origin.
+#[cfg(any(target_os="linux",test))]
+fn replay_timestamp_us(text:&str)->Option<i64>{
+    let (negative,text)=if let Some(rest)=text.strip_prefix('-'){(true,rest)}
+        else if let Some(rest)=text.strip_prefix('+'){(false,rest)}else{(false,text)};
+    let (seconds,fraction)=text.split_once('.')?;
+    if seconds.is_empty()||fraction.is_empty()||fraction.len()>6
+        ||!seconds.bytes().all(|b|b.is_ascii_digit())||!fraction.bytes().all(|b|b.is_ascii_digit()){return None;}
+    let magnitude=seconds.parse::<i64>().ok()?.checked_mul(1_000_000)?
+        .checked_add(fraction.parse::<i64>().ok()?.checked_mul(10_i64.pow((6-fraction.len())as u32))?)?;
+    if negative{magnitude.checked_neg()}else{Some(magnitude)}
+}
+// 48 kHz AAC initial padding is a single 1024-sample frame; allow its
+// container timebase quantization (the measured TS value need not be 21ms).
+#[cfg(any(target_os="linux",test))]
+const MAX_REPLAY_AAC_PREROLL_US:i64=22_000;
+#[cfg(any(target_os="linux",test))]
+fn replay_first_video_preroll_us(text:&str)->Option<i64>{
+    let value:serde_json::Value=serde_json::from_str(text).ok()?;
+    let [packet]=value.get("packets")?.as_array()?.as_slice() else{return None;};
+    let [stream]=value.get("streams")?.as_array()?.as_slice() else{return None;};
+    if packet.get("stream_index")?.as_u64()?!=stream.get("index")?.as_u64()?{return None;}
+    let flags=packet.get("flags")?.as_str()?;
+    if !flags.starts_with('K')||flags.contains('C')||flags.contains('D'){return None;}
+    let ticks=packet.get("pts")?.as_i64()?;
+    let pts=replay_timestamp_us(packet.get("pts_time")?.as_str()?)?;
+    let (num,den)=stream.get("time_base")?.as_str()?.split_once('/')?;
+    let num=num.parse::<u32>().ok()?;let den=den.parse::<u32>().ok()?;
+    if num==0||den==0{return None;}
+    let den=i128::from(den);
+    let exact=i128::from(ticks).checked_mul(i128::from(num))?.checked_mul(1_000_000)?;
+    let printed=i128::from(pts).checked_mul(den)?;
+    // pts_time is rounded to microseconds; reject a mismatched clock/tick
+    // rather than derive the origin from DTS (the first key may have DTS -1).
+    if exact.abs_diff(printed)>den as u128{return None;}
+    let start=replay_timestamp_us(value.get("format")?.get("start_time")?.as_str()?)?;
+    let delta=pts.checked_sub(start)?;
+    (0..=MAX_REPLAY_AAC_PREROLL_US).contains(&delta).then_some(delta)
+}
+#[cfg(target_os="linux")]
+fn probe_replay_video_preroll(probe:&Path,snapshot:&Path,current:&impl Fn()->bool)->Option<i64>{
+    if !current()||!is_ring_segment_extension(snapshot){return None;}
+    let stamp=TrimSourceStamp::read(snapshot).ok()?;
+    // The packet limit is counted after v:0 selection, even when AAC has
+    // earlier packets. Read only the first selected video packet, never
+    // decode the segment or seek into the user's original/ring path.
+    let text=bounded_media_output_while(media_command(probe).args(["-v","error","-protocol_whitelist","file",
+        "-format_whitelist",TRIM_FORMATS,"-select_streams","v:0","-read_intervals","%+#1",
+        "-show_entries","packet=stream_index,pts,pts_time,dts_time,flags:stream=index,time_base:format=start_time",
+        "-of","json","-i"]).arg(snapshot),Duration::from_secs(8),current)?;
+    let delta=replay_first_video_preroll_us(&text)?;
+    (current()&&TrimSourceStamp::read(snapshot).ok()==Some(stamp)).then_some(delta)
+}
+#[cfg(any(target_os="linux",test))]
+fn replay_shifted_us(base_ms:u64,delta:i64)->Option<u64>{
+    let base=i64::try_from(base_ms).ok()?.checked_mul(1000)?;
+    u64::try_from(base.checked_add(delta)?).ok()
+}
+#[cfg(any(target_os="linux",test))]
+fn replay_concat_duration_us(span_ms:u64,here:i64,next:i64)->Option<u64>{
+    if span_ms==0||!(0..=MAX_REPLAY_AAC_PREROLL_US).contains(&here)
+        ||!(0..=MAX_REPLAY_AAC_PREROLL_US).contains(&next){return None;}
+    replay_shifted_us(span_ms,here.checked_sub(next)?).filter(|&us|us>0)
+}
+#[cfg(any(target_os="linux",test))]
+fn replay_microseconds_text(us:u64)->String{format!("{}.{:06}",us/1_000_000,us%1_000_000)}
+
 #[cfg(target_os="linux")]
 fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayReadLease,
     directory:Arc<tempfile::TempDir>,root:&Path,target:&Path,permit:&PublicationPermit,scope:&RecordingScope,job_id:u64)
@@ -3774,11 +4126,14 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
     let work=match tempfile::Builder::new().prefix(".replay-").tempdir_in(root){Ok(d)=>d,Err(_)=>return (Err("Cannot create a private export directory"),None)};
     let mut copied=false;
     let result=(||{
+        let current=||permit.valid();
+        if !current(){return Err("Recording publication authorization revoked");}
         let selected=read.wait_closed()?;
         let begin=read.begin;let length=read.end.checked_sub(begin).ok_or("Invalid replay interval")?;
         let offset=begin.checked_sub(selected.first().ok_or("No closed replay fragments")?.start_ms).ok_or("Invalid replay start")?;
         let mut snapshots=Vec::new();
         for seg in &selected{
+            if !current(){return Err("Recording publication authorization revoked");}
             if TrimSourceStamp::read(&seg.path)?!=seg.stamp{return Err("Replay closed fragment changed");}
             let snap=snapshot_ring_segment(&seg.path,directory.path(),work.path())?;
             copied=true;
@@ -3790,24 +4145,45 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
         drop(read);drop(directory);
         let list=work.path().join("segments.txt");let mut file=fs::File::create_new(&list).map_err(|_|"Failed to prepare replay")?;
         let mut audio=None;
-        for (index,(seg,snap)) in selected.iter().zip(&snapshots).enumerate(){
+        let mut prerolls=Vec::with_capacity(selected.len());
+        for (seg,snap) in selected.iter().zip(&snapshots){
+            if !current(){return Err("Recording publication authorization revoked");}
             let has_audio=encoded_game_audio(probe,snap).ok_or("Replay audio layout could not be verified")?;
             if audio.replace(has_audio).is_some_and(|prior|prior!=has_audio){return Err("Replay changed audio layout");}
+            if !current(){return Err("Recording publication authorization revoked");}
             let duration=measured_video_duration(probe,snap).ok_or("Replay segment duration unavailable")?;
             let interval=seg.end_ms.checked_sub(seg.start_ms).ok_or("Invalid segment timestamp")?;
             if duration.abs_diff(interval)>250{return Err("Replay segment duration disagrees with encoder close receipt");}
-            let name=snap.file_name().and_then(OsStr::to_str).ok_or("Invalid replay segment")?;
             if !is_ring_segment_extension(snap.as_path()){return Err("Invalid replay segment");}
-            // Concat's timestamps are based on the authoritative closed interval,
-            // not a guessed 2-second duration or file modified time.
-            let span=selected.get(index+1).map_or(interval,|next|next.start_ms.saturating_sub(seg.start_ms));
-            writeln!(file,"file '{}'\nduration {:.3}",name,span as f64/1000.0).map_err(|_|"Failed to prepare replay")?;
+            let delta=if has_audio{
+                probe_replay_video_preroll(probe,snap,&current).ok_or("Replay video start or AAC preroll unavailable")?
+            }else{0}; // Silent segments retain the original close-ledger timebase.
+            prerolls.push(delta);
+        }
+        for (index,(seg,snap)) in selected.iter().zip(&snapshots).enumerate(){
+            if !current(){return Err("Recording publication authorization revoked");}
+            let name=snap.file_name().and_then(OsStr::to_str).ok_or("Invalid replay segment")?;
+            let interval=seg.end_ms.checked_sub(seg.start_ms).ok_or("Invalid segment timestamp")?;
+            // Concat starts each file at the container's earliest stream, not
+            // necessarily its first video PTS. Align consecutive first video
+            // timestamps to the proved closed interval by telescoping d_i.
+            let span=match selected.get(index+1){
+                Some(next)=>next.start_ms.checked_sub(seg.start_ms).ok_or("Invalid segment timestamp")?,
+                None=>interval,
+            };
+            let here=*prerolls.get(index).ok_or("Replay timing unavailable")?;
+            let next=prerolls.get(index+1).copied().unwrap_or(0);
+            let us=replay_concat_duration_us(span,here,next).ok_or("Invalid replay concat duration")?;
+            writeln!(file,"file '{}'\nduration {}",name,replay_microseconds_text(us)).map_err(|_|"Failed to prepare replay")?;
         }
         file.sync_all().map_err(|_|"Failed to prepare replay")?;
+        if !current(){return Err("Recording publication authorization revoked");}
         // Every required byte is now frozen in a private independent directory.
         // Capture and quota pruning continue while we encode and verify.
         let stage=work.path().join("tail.mp4");
-        let offset=format!("{:.3}",offset as f64/1000.0);let duration=format!("{:.3}",length as f64/1000.0);
+        let offset=replay_microseconds_text(replay_shifted_us(offset,*prerolls.first().ok_or("Replay timing unavailable")?)
+            .ok_or("Invalid replay start")?);
+        let duration=format!("{:.3}",length as f64/1000.0);
         let export_encoder=if encoder==VideoEncoder::V4l2{
             #[cfg(target_arch = "aarch64")]
             {
@@ -3824,8 +4200,10 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
         let mut cmd=media_command(ffmpeg);
         cmd.args(["-nostdin","-n","-v","error","-xerror","-protocol_whitelist","file","-f","concat","-safe","1","-i"]).arg(&list)
             .args(["-ss",&offset,"-t",&duration,"-map","0:v:0","-map","0:a:0?","-c:a","aac","-c:v",export_encoder.name(),"-pix_fmt","yuv420p","-fps_mode","vfr","-movflags","+faststart"]).arg(&stage);
-        bounded_media_output(&mut cmd,Duration::from_secs((length/1000).saturating_mul(4).clamp(30,240))).ok_or("Failed to export actual replay interval")?;
+        bounded_media_output_while(&mut cmd,Duration::from_secs((length/1000).saturating_mul(4).clamp(30,240)),&current).ok_or("Failed to export actual replay interval")?;
+        if !current(){return Err("Recording publication authorization revoked");}
         let measured=verified_video(ffmpeg,probe,&stage).ok_or("Replay output could not be decoded")?;
+        if !current(){return Err("Recording publication authorization revoked");}
         if !tail_output_duration_ok(measured,length){return Err("Replay output duration differs from requested captured interval");}
         if encoded_game_audio(probe,&stage)!=audio{return Err("Replay audio did not survive export");}
         fs::File::open(&stage).and_then(|f|f.sync_all()).map_err(|_|"Replay writeback failed")?;
@@ -4125,6 +4503,8 @@ fn spawn_linux_recorder(
         else{return Err("Approved managed game recording backend is unavailable");};
     if !grant.valid(){return Err("Current recording authorization expired");}
     // Do not block the main observer that renews the exact launch lease.
+    // The pending worker rechecks the current encoder and verifier with the
+    // target-geometry encode/decode proof before reporting a ready capture.
     screencopy::Capture::start_pending(ffmpeg,*encoder,quality,
         screencopy::Target::Manual(output.to_owned()),grant)
         .map(Capture::Native).map_err(|_|unavailable_reason())
@@ -4203,6 +4583,141 @@ fn stop_child_gracefully(child: &mut std::process::Child) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    fn synthetic_recording_tools(
+        ffmpeg: Option<MediaToolProblem>,
+        ffprobe: Option<MediaToolProblem>,
+    ) -> RecordingTools {
+        RecordingTools::inspect(
+            |name| {
+                let issue = match name {
+                    "ffmpeg" => ffmpeg,
+                    "ffprobe" => ffprobe,
+                    _ => panic!("unexpected tool"),
+                };
+                if issue == Some(MediaToolProblem::Missing) {
+                    Err(MediaToolProblem::Missing)
+                } else {
+                    Ok(PathBuf::from(name))
+                }
+            },
+            |path| match path.to_str() {
+                Some("ffmpeg") => ffmpeg.map_or(Ok(()), Err),
+                Some("ffprobe") => ffprobe.map_or(Ok(()), Err),
+                _ => panic!("unexpected tool"),
+            },
+        )
+    }
+
+    #[test]
+    fn ui_w22_recording_readiness_needs_both_tools_in_all_combinations() {
+        for has_ffmpeg in [false, true] {
+            for has_ffprobe in [false, true] {
+                let tools = synthetic_recording_tools(
+                    (!has_ffmpeg).then_some(MediaToolProblem::Missing),
+                    (!has_ffprobe).then_some(MediaToolProblem::Missing),
+                );
+                let path = has_ffmpeg.then(|| PathBuf::from("ffmpeg"));
+                let mut calls = 0;
+                let found = build_native_discovery(tools, path.clone(), Some(|_: &Path| {
+                    calls += 1;
+                    Some(VideoEncoder::X264)
+                }));
+                let expected = has_ffmpeg && has_ffprobe;
+                assert_eq!(found.tools.paths().is_ok(), expected);
+                assert_eq!(found.caps.recorder.is_some(), expected);
+                assert_eq!(calls, if expected { 1 } else { 0 });
+                // Playback availability is independent of the pair.
+                assert_eq!(found.caps.ffmpeg, path);
+            }
+        }
+    }
+
+    #[test]
+    fn ui_w22_recording_probe_reports_permission_timeout_and_abnormal_exit() {
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert_eq!(MediaToolProblem::from_io(&denied), MediaToolProblem::PermissionDenied);
+        for issue in [MediaToolProblem::PermissionDenied, MediaToolProblem::TimedOut, MediaToolProblem::Failed] {
+            let tools = synthetic_recording_tools(None, Some(issue));
+            let found = build_native_discovery(tools, Some(PathBuf::from("ffmpeg")),
+                Some(|_: &Path| panic!("validator failure must not probe an encoder")));
+            assert_eq!(found.tools.paths(), Err(issue.reason(true)));
+            assert_eq!(found.caps.unavailable_reason_text(), issue.reason(true));
+        }
+    }
+
+    #[test]
+    fn ui_w22_recording_probe_cache_retries_and_recovers_without_stale_readiness() {
+        let mut cell = ProbeCell::default();
+        let now = Instant::now();
+        assert!(cell.begin(now));
+        assert!(cell.fresh(now).is_none());
+        assert!(!cell.begin(now));
+        cell.finish(now, Err("synthetic worker unavailable"));
+        assert_eq!(cell.fresh(now).unwrap().as_ref().unwrap_err(), &"synthetic worker unavailable");
+        assert!(!cell.begin(now + Duration::from_secs(4)));
+        let recovered_at = now + Duration::from_secs(5);
+        assert!(cell.begin(recovered_at));
+        assert!(cell.fresh(recovered_at).is_none());
+        let good = build_native_discovery(synthetic_recording_tools(None, None),
+            Some(PathBuf::from("ffmpeg")), Some(|_: &Path| Some(VideoEncoder::X264)));
+        cell.finish(recovered_at, Ok(good));
+        assert!(cell.fresh(recovered_at).unwrap().as_ref().unwrap().tools.paths().is_ok());
+        let refresh_at = recovered_at + Duration::from_secs(23);
+        assert!(cell.begin(refresh_at));
+        assert!(cell.fresh(refresh_at).is_some());
+        assert!(cell.fresh(recovered_at + Duration::from_secs(30)).is_none());
+        assert_eq!(cell.last_ffmpeg.as_deref(), Some(Path::new("ffmpeg")));
+    }
+
+    #[test]
+    fn ui_w22_clip_trim_preflight_does_not_need_sway_or_hardware_encoder() {
+        let tools = synthetic_recording_tools(None, None);
+        let found = build_native_discovery(tools, Some(PathBuf::from("ffmpeg")), None::<fn(&Path) -> Option<VideoEncoder>>);
+        assert!(found.caps.recorder.is_none());
+        assert_eq!(found.tools.paths().unwrap(), (Path::new("ffmpeg"), Path::new("ffprobe")));
+        let found = build_native_discovery(synthetic_recording_tools(None, None),
+            Some(PathBuf::from("ffmpeg")), Some(|_: &Path| None));
+        assert!(found.caps.recorder.is_none());
+        assert!(found.tools.paths().is_ok());
+    }
+
+    #[test]
+    fn m4_w22_absent_native_source_keeps_verified_clip_tools() {
+        #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+        let select_encoder = native_capture_encoder_probe();
+        #[cfg(not(all(target_os = "linux", not(target_arch = "aarch64"))))]
+        let select_encoder = None::<fn(&Path) -> Option<VideoEncoder>>;
+
+        let found = build_native_discovery(
+            synthetic_recording_tools(None, None),
+            Some(PathBuf::from("ffmpeg")),
+            select_encoder,
+        );
+        assert_eq!(found.caps.recorder, None);
+        assert_eq!(found.caps.unavailable_reason, BackendUnavailableReason::GameCaptureOnly);
+        assert_eq!(found.caps.ffmpeg.as_deref(), Some(Path::new("ffmpeg")));
+        assert_eq!(found.tools.paths(), Ok((Path::new("ffmpeg"), Path::new("ffprobe"))));
+    }
+
+    #[test]
+    fn ui_w22_rejected_trim_target_leaves_no_published_file() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        let target = dir.path().join("result.mp4");
+        fs::write(&source, b"synthetic source").unwrap();
+        let result = export_trim_with_publication(dir.path(), &source,
+            TrimSourceStamp::read(&source).unwrap(), &target, |mut stage| {
+                stage.write_all(b"rejected staged data").unwrap();
+                Err("synthetic target verification failed")
+            }, |_| panic!("rejected target must never publish"));
+        assert_eq!(result, Err("synthetic target verification failed"));
+        assert!(!target.exists());
+        assert_eq!(fs::read(&source).unwrap(), b"synthetic source");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn settings_inspection_does_not_consume_the_save_receipt() {
         let dir = tempfile::tempdir().unwrap();
@@ -5302,6 +5817,162 @@ mod ui_w10_rolling_replay_tests{
             l.note_source_frame(at + Duration::from_millis(i * 100), 1_000_000 + i * 100_000_000)
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn ui_w22_replay_aac_first_video_preroll_uses_selected_real_key_pts() {
+        let fixture=serde_json::json!({
+            "packets":[{"stream_index":0,"pts":0,"pts_time":"0.000000","dts_time":"-0.001000","flags":"K__"}],
+            "streams":[{"index":0,"time_base":"1/90000"}],
+            "format":{"start_time":"-0.021000"}
+        });
+        let measured=|v:&serde_json::Value|replay_first_video_preroll_us(&v.to_string());
+        assert_eq!(measured(&fixture),Some(21_000)); // real #2 synthetic metadata, not DTS
+        let mut zero=fixture.clone();
+        zero["format"]["start_time"]=serde_json::json!("0.000000");
+        assert_eq!(measured(&zero),Some(0));
+        assert_eq!(replay_timestamp_us("-0.021000"),Some(-21_000));
+        assert_eq!(replay_timestamp_us("1.002003"),Some(1_002_003));
+        assert_eq!(replay_timestamp_us("0.000001"),Some(1));
+        for invalid in ["N/A","NaN","1e-3","0.0000001","-","1.","9223372036854775808.0"] {
+            assert_eq!(replay_timestamp_us(invalid),None, "{invalid}");
+        }
+        for flags in ["___","K_C","KD_"] {
+            let mut bad=fixture.clone();
+            bad["packets"][0]["flags"]=serde_json::json!(flags);
+            assert_eq!(measured(&bad),None);
+        }
+        let mut bad=fixture.clone();
+        bad["packets"][0]["stream_index"]=serde_json::json!(1);
+        assert_eq!(measured(&bad),None);
+        let mut bad=fixture.clone();
+        bad["packets"][0]["pts"]=serde_json::json!(90); // clock disagrees by 1ms
+        assert_eq!(measured(&bad),None);
+        let mut bad=fixture.clone();
+        bad["streams"][0]["time_base"]=serde_json::json!("1/0");
+        assert_eq!(measured(&bad),None);
+        let mut bad=fixture.clone();
+        bad["packets"]=serde_json::json!([]);
+        assert_eq!(measured(&bad),None);
+        let mut bad=fixture.clone();
+        bad["packets"]=serde_json::json!([fixture["packets"][0].clone(),fixture["packets"][0].clone()]);
+        assert_eq!(measured(&bad),None);
+        for invalid in ["N/A","0.001000","-0.022001"] {
+            let mut bad=fixture.clone();
+            bad["format"]["start_time"]=serde_json::json!(invalid);
+            assert_eq!(measured(&bad),None);
+        }
+    }
+
+    #[test]
+    fn ui_w22_replay_aac_concat_differences_preserve_half_open_video_interval() {
+        // The checked #2 zero-offset AAC fixture has 15 true 2s intervals.
+        // First format origin is -21ms; later first video start is zero.
+        let mut d=[0i64;15];d[0]=21_000;
+        let adjusted:Vec<u64>=(0..d.len()).map(|i|
+            replay_concat_duration_us(2_000,d[i],d.get(i+1).copied().unwrap_or(0)).unwrap()
+        ).collect();
+        assert_eq!(adjusted[0],2_021_000);
+        assert!(adjusted[1..].iter().all(|&us|us==2_000_000));
+        assert_eq!(adjusted.iter().sum::<u64>()-replay_shifted_us(0,d[0]).unwrap(),30_000_000);
+        assert_eq!(replay_microseconds_text(adjusted[0]),"2.021000");
+        assert_eq!(replay_microseconds_text(replay_shifted_us(0,d[0]).unwrap()),"0.021000");
+        // Silent/subsequent segments and a positive original seek retain
+        // their exact video length; a later preroll cancels across joins.
+        assert_eq!(replay_concat_duration_us(2_000,0,0),Some(2_000_000));
+        assert_eq!(replay_shifted_us(37,0),Some(37_000));
+        assert_eq!(replay_shifted_us(37,21_000),Some(58_000));
+        assert_eq!(replay_concat_duration_us(2_000,0,21_000),Some(1_979_000));
+        assert_eq!(replay_concat_duration_us(2_000,21_000,0),Some(2_021_000));
+        assert_eq!(replay_concat_duration_us(1,0,21_000),None);
+        assert_eq!(replay_concat_duration_us(0,0,0),None);
+        assert_eq!(replay_concat_duration_us(2_000,22_001,0),None);
+        assert_eq!(replay_concat_duration_us(2_000,-1,0),None);
+        assert_eq!(replay_concat_duration_us(u64::MAX,0,0),None);
+        assert_eq!(replay_shifted_us(u64::MAX,0),None);
+        assert_eq!(replay_shifted_us(0,-1),None);
+    }
+
+    #[test]
+    fn ui_w22_replay_iris_987_frame_exclusive_tail_uses_only_proved_segments() {
+        let dir=tempfile::tempdir().unwrap();let l=ledger(dir.path());let at=Instant::now();
+        let note=|index:u64| {
+            let ms=index*1000/30;
+            l.note_source_frame(at+Duration::from_millis(ms),1_000_000+ms*1_000_000).unwrap();
+        };
+        for index in 0..987 {note(index);}
+        for seq in 0..16 {closed(&l,seq,seq*2000,(seq+1)*2000-1);}
+        {
+            let state=l.state.lock().unwrap();
+            assert_eq!((state.next_seq,state.last_end,state.latest_ms),(16,Some(31999),32866));
+            assert_eq!(state.closed[15].end_ms,31999);
+            assert!(!state.accepted_source_ms.contains(&31999));
+            assert!(state.accepted_source_ms.contains(&32000));
+            assert_eq!(proved_closed_replay_end(&state),Some(32000));
+            assert_eq!(current_closed_replay_ms(&state),30_000);
+        }
+        let pin=l.seal_closed_prefix().unwrap();
+        assert_eq!((pin.begin,pin.end),(2000,32000));
+        let selected=pin.wait_closed().unwrap();
+        assert_eq!(selected.iter().map(|seg|seg.seq).collect::<Vec<_>>(),(1..16).collect::<Vec<_>>());
+        assert_eq!(pin.begin.checked_sub(selected[0].start_ms),Some(0));
+        assert_eq!(selected.last().unwrap().end_ms,32000);
+        {
+            let state=l.state.lock().unwrap();
+            let frames:Vec<_>=state.accepted_source_ms.iter().copied()
+                .filter(|&ms|ms>=pin.begin&&ms<pin.end).collect();
+            assert_eq!((frames.len(),frames[0],*frames.last().unwrap()),(900,2000,31966));
+            assert_eq!(state.closed[15].end_ms,31999); // original receipt unchanged
+        }
+        // Later input and a later close may advance the live replay, never
+        // an existing frozen lease or a shorter tail derived from it.
+        for index in 987..1040 {note(index);}
+        closed(&l,16,32000,33999);
+        assert_eq!(l.state.lock().unwrap().last_end,Some(33999));
+        l.stop_source();
+        assert!(l.seal_closed_prefix().is_err());
+        let seven=pin.shorter_sealed_tail(7).unwrap();
+        assert_eq!((seven.begin,seven.end),(25000,32000));
+        assert_eq!(seven.wait_closed().unwrap().iter().map(|seg|seg.seq).collect::<Vec<_>>(),[12,13,14,15]);
+        assert_eq!(pin.wait_closed().unwrap().iter().map(|seg|seg.seq).collect::<Vec<_>>(),(1..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn ui_w22_replay_iris_one_ms_proof_rejects_missing_exact_sample_or_raw_sample() {
+        for (raw_seen,next) in [(false,2001u64),(true,2000u64)] {
+            let dir=tempfile::tempdir().unwrap();let l=ledger(dir.path());let at=Instant::now();
+            source_range(&l,at,0,19);
+            if raw_seen {l.note_source_frame(at+Duration::from_millis(1999),2_000_000_000).unwrap();}
+            l.note_source_frame(at+Duration::from_millis(next),1_000_000+next*1_000_000).unwrap();
+            closed(&l,0,0,1999);
+            let state=l.state.lock().unwrap();
+            assert_eq!(proved_closed_replay_end(&state),Some(1999));
+            assert_eq!(current_closed_replay_ms(&state),1999);
+        }
+        let dir=tempfile::tempdir().unwrap();let l=ledger(dir.path());
+        frame_range(&l,Instant::now(),SystemTime::now(),0,20);closed(&l,0,0,1999);
+        assert_eq!(proved_closed_replay_end(&l.state.lock().unwrap()),Some(1999));
+    }
+
+    #[test]
+    fn ui_w22_replay_iris_one_ms_proof_rejects_wrong_neighbour_and_pruned_proof() {
+        let dir=tempfile::tempdir().unwrap();let l=ledger(dir.path());let at=Instant::now();
+        source_range(&l,at,0,40);
+        closed(&l,0,0,1999);
+        // Never use the derived boundary to relax the raw 51ms rejection.
+        assert!(l.append_closed(&closed_row(&l,1,2050,3999)).is_err());
+        closed(&l,1,2001,3999); // 2ms raw gap permitted; not the exact next frame
+        let mut state=l.state.lock().unwrap();
+        assert_eq!(proved_replay_segment_end(&state,0),1999);
+        state.closed[1].start_ms=2000;
+        assert_eq!(proved_replay_segment_end(&state,0),2000);
+        state.closed[1].seq=2; // synthetic non-contiguous state; normal append rejects it
+        assert_eq!(proved_replay_segment_end(&state,0),1999);
+        assert_eq!(select_replay_span(&proved_replay_spans(&state),0,3999).unwrap_err(),
+            "Requested replay interval contains a gap");
+        state.closed[1].seq=1;
+        while state.accepted_source_ms.front().is_some_and(|&ms|ms<2000){state.accepted_source_ms.pop_front();}
+        assert_eq!(proved_replay_segment_end(&state,0),1999);
     }
 
     #[test]

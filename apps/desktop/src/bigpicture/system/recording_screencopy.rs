@@ -211,6 +211,8 @@ struct VerifiedCodec {
 
 const PROBE_PTS_MS: [u64; 3] = [0, 37, 112];
 const MAX_PROBE_REPORT: u64 = 64 * 1024;
+const IRIS_FIRST_HEADER_SETTS: &str =
+    "setts=pts=PTS:dts=DTS-not(N)*not(DTS)*not(NEXT_DTS)*not(PTS)*not(NEXT_PTS)";
 
 fn video_encoding_args(encoder: VideoEncoder, quality: RecordingQuality) -> Vec<std::ffi::OsString> {
     // Iris accepts linear NV12. Q08C is an opaque tiled format, not a variant
@@ -228,6 +230,12 @@ fn video_encoding_args(encoder: VideoEncoder, quality: RecordingQuality) -> Vec<
     match encoder {
         VideoEncoder::X264 => add(&["-preset", "ultrafast", "-tune", "zerolatency", "-crf", quality.crf()]),
         _ => add(&["-b:v", &format!("{}k", quality.bitrate_kbps())]),
+    }
+    if encoder == VideoEncoder::V4l2 {
+        // Iris may emit a parameter-only packet before its first picture, both
+        // with zero DTS/PTS. Make the first DTS one tick earlier only for that
+        // initial duplicate-zero pair. Keep the presentation timeline intact.
+        add(&["-bsf:v", IRIS_FIRST_HEADER_SETTS]);
     }
     args
 }
@@ -299,6 +307,21 @@ fn probe_report(cmd: &mut std::process::Command, gate: &ProbeGate<'_>) -> Result
     Ok(String::from_utf8(bytes).ok())
 }
 
+fn probe_encode_command(path: &Path, quality: RecordingQuality, encoder: VideoEncoder,
+    output: &Path) -> std::process::Command {
+    let mut cmd = media_command(path);
+    cmd.args(["-hide_banner", "-v", "error", "-xerror", "-nostdin", "-n", "-copyts",
+        "-protocol_whitelist", "pipe", "-f", "matroska", "-i", "pipe:0", "-map", "0:v:0"]);
+    let iris = encoder == VideoEncoder::V4l2;
+    if !iris { cmd.args(["-frames:v", "3"]); }
+    // Iris drains to EOF after the writer sends the three real probe frames.
+    cmd.arg("-an").args(video_encoding_args(encoder, quality));
+    if iris { cmd.args(iris_ts_output_args(false)); }
+    else { cmd.args(["-f", "matroska"]).arg(output); }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd
+}
+
 fn encode_probe(path: &Path, spec: Spec, quality: RecordingQuality, encoder: VideoEncoder,
     output: &Path, grant: &CaptureGrant, gate: &ProbeGate<'_>) -> Result<bool> {
     gate.check()?;
@@ -307,18 +330,15 @@ fn encode_probe(path: &Path, spec: Spec, quality: RecordingQuality, encoder: Vid
     let header = packet_header(Some(spec))?;
     let sample = vec![128u8; size]; // synthetic, never game or desktop pixels
     let deadline = gate.stage_deadline();
-    let mut cmd = media_command(path);
-    cmd.args(["-hide_banner", "-v", "error", "-xerror", "-nostdin", "-n", "-copyts",
-        "-protocol_whitelist", "pipe", "-f", "matroska", "-i", "pipe:0", "-map", "0:v:0",
-        "-frames:v", "3", "-an"]);
-    cmd.args(video_encoding_args(encoder, quality)).args(["-f", "matroska"]).arg(output);
+    let iris = encoder == VideoEncoder::V4l2;
+    let cmd = probe_encode_command(path, quality, encoder, output);
     gate.check()?;
-    let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+    let Ok(mut children) = EncodeChildren::spawn(cmd, path, iris.then_some((output, false))) else {
         gate.check()?;
         return Ok(false);
     };
     let sent = (|| -> Result<()> {
-        let mut input = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let mut input = children.video.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
         let fd = input.as_raw_fd();
         set_nonblock(fd)?;
         let mut send = |mut bytes: &[u8]| -> Result<()> {
@@ -349,11 +369,11 @@ fn encode_probe(path: &Path, spec: Spec, quality: RecordingQuality, encoder: Vid
         Ok(())
     })();
     if sent.is_err() {
-        super::terminate_and_reap(&mut child);
+        children.abort();
         gate.check()?;
         return Ok(false);
     }
-    wait_probe_child(&mut child, gate, deadline)
+    children.finish(deadline, || gate.check())
 }
 
 fn probe_pts_match(pts: &[i64]) -> bool {
@@ -368,7 +388,7 @@ fn probe_mux_evidence(report: &str, width: u32, height: u32) -> bool {
         let mut parts = line.split('|');
         match parts.next() {
             Some("packet") => {
-                let Some(time) = parts.next().and_then(|v| v.strip_prefix("pts="))
+                let Some(time) = parts.find_map(|v| v.strip_prefix("pts="))
                     .and_then(|v| v.parse().ok()) else { return false };
                 if pts.len() == PROBE_PTS_MS.len() { return false }
                 pts.push(time);
@@ -387,6 +407,21 @@ fn probe_mux_evidence(report: &str, width: u32, height: u32) -> bool {
         }
     }
     geometry_ok && probe_pts_match(&pts)
+}
+
+fn iris_h264_header(report: &str) -> bool {
+    let first = report.lines().find(|row| row.starts_with("packet|"));
+    let video = report.lines().find(|row| row.starts_with("stream|"));
+    first.is_some_and(|row| {
+        row.split('|').any(|field| field == "pts=0")
+            && row.split('|').filter_map(|field| field.strip_prefix("flags="))
+                .any(|flags| flags.starts_with('K') && !flags.contains('C'))
+    }) && video.is_some_and(|row| {
+        row.split('|').any(|field| field == "codec_name=h264")
+            && row.split('|').filter_map(|field| field.strip_prefix("extradata_size="))
+                .filter_map(|value| value.parse::<u64>().ok())
+                .any(|size| size > 7 && size <= MAX_PROBE_REPORT)
+    })
 }
 
 fn probe_decode_evidence(report: &str, width: u32, height: u32) -> bool {
@@ -461,30 +496,44 @@ fn target_roundtrip(path: &Path, spec: Spec, quality: RecordingQuality, dir: &Pa
         if !encode_probe(path, spec, quality, encoder, &output, grant, &gate)? {
             return Ok(None);
         }
-        let mut inspect = media_command(&probe);
-        inspect.args(["-v", "error", "-protocol_whitelist", "file", "-f", "matroska",
-            "-select_streams", "v:0", "-show_entries", "packet=pts:stream=width,height,time_base",
-            "-of", "compact=p=1:nk=0"]).arg(&output);
-        if !probe_report(&mut inspect, &gate)?.is_some_and(|text| probe_mux_evidence(&text, width, height)) {
+        let mut inspect = iris_probe_inspection(&probe, &output);
+        let Some(report) = probe_report(&mut inspect, &gate)? else { return Ok(None) };
+        if !probe_mux_evidence(&report, width, height)
+            || (encoder == VideoEncoder::V4l2 && !iris_h264_header(&report)) {
             return Ok(None);
         }
         verify_probe_decoding(encoder, &gate, |decoder| {
-            let mut decode = media_command(path);
-            decode.args(["-nostdin", "-v", "error", "-xerror", "-copyts",
-                "-protocol_whitelist", "file", "-f", "matroska"]);
-            match decoder {
-                ProbeDecoder::V4l2 => decode.args(["-c:v", "h264_v4l2m2m"]),
-                ProbeDecoder::Software => {
-                    let codec = if encoder == VideoEncoder::Mpeg4 { "mpeg4" } else { "h264" };
-                    decode.args(["-hwaccel", "none", "-c:v", codec])
-                }
-            };
-            decode.arg("-i").arg(&output).args(["-map", "0:v:0", "-an", "-pix_fmt", "yuv420p",
-                "-fps_mode", "passthrough", "-enc_time_base", "1:1000", "-f", "framehash",
-                "-hash", "sha256", "pipe:1"]);
+            let mut decode = probe_decode_command(path, &output, encoder, decoder);
             Ok(probe_report(&mut decode, &gate)?.is_some_and(|text| probe_decode_evidence(&text, width, height)))
         })
     })
+}
+
+fn iris_probe_inspection(probe: &Path, output: &Path) -> std::process::Command {
+    let mut inspect = media_command(probe);
+    inspect.args(["-v", "error", "-protocol_whitelist", "file", "-f", "matroska",
+        "-select_streams", "v:0",
+        "-show_entries", "packet=pts,flags:stream=width,height,time_base,codec_name,extradata_size",
+        "-of", "compact=p=1:nk=0"]).arg(output);
+    inspect
+}
+
+fn probe_decode_command(path: &Path, output: &Path, encoder: VideoEncoder, decoder: ProbeDecoder)
+    -> std::process::Command {
+    let mut decode = media_command(path);
+    decode.args(["-nostdin", "-v", "error", "-xerror", "-copyts",
+        "-protocol_whitelist", "file", "-f", "matroska"]);
+    match decoder {
+        ProbeDecoder::V4l2 => decode.args(["-c:v", "h264_v4l2m2m"]),
+        ProbeDecoder::Software => {
+            let codec = if encoder == VideoEncoder::Mpeg4 { "mpeg4" } else { "h264" };
+            decode.args(["-hwaccel", "none", "-c:v", codec])
+        }
+    };
+    decode.arg("-i").arg(output).args(["-map", "0:v:0", "-an", "-pix_fmt", "yuv420p",
+        "-fps_mode", "passthrough", "-enc_time_base", "1:1000", "-f", "framehash",
+        "-hash", "sha256", "pipe:1"]);
+    decode
 }
 
 // Single-track streaming Matroska: timestamps are the source monotonic clock,
@@ -515,6 +564,9 @@ fn packet_header(spec:Option<Spec>)->Result<Vec<u8>>{
     uint(&mut track,0x9C,0); // no lacing
     if let Some(spec)=spec {
         spec.size()?;uint(&mut track,0x83,1);
+        // Nominal video cadence only. Cluster and packet timestamps stay in
+        // source-relative milliseconds; audio does not acquire a video duration.
+        uint(&mut track,0x23E383,1_000_000_000/u64::from(FPS));
         element(&mut track,0x86,b"V_UNCOMPRESSED");
         let mut video=Vec::new();uint(&mut video,0xB0,spec.width.into());uint(&mut video,0xBA,spec.height.into());
         element(&mut video,0x2EB524,b"BGRA");element(&mut track,0xE0,&video);
@@ -553,17 +605,41 @@ fn ffmpeg_args(spec:Spec,encoder:VideoEncoder,quality:RecordingQuality,target:&T
     }else{add(&["-map","0:v:0","-an"]);}
     // Snapshot rows already describe game presentation, not wl_output transform.
     args.extend(video_encoding_args(encoder,quality));
-    let mut add=|v:&[&str]|args.extend(v.iter().map(std::ffi::OsString::from));
-    let out=match target{
-        Target::Manual(out)=>{add(&["-f","matroska"]);out},
-        Target::Ring(out,_)=>{
-            add(&["-force_key_frames",&format!("expr:gte(t,n_forced*{LIVE_SEGMENT_SECS})"),
-                "-g",&(FPS*LIVE_SEGMENT_SECS).to_string(),"-f","segment","-segment_time",&LIVE_SEGMENT_SECS.to_string(),
-                "-segment_start_number","0","-segment_list","pipe:1","-segment_list_type","csv","-segment_list_size","0",
-                "-segment_format","mpegts","-reset_timestamps","1"]);out
+    if let Target::Ring(_,_) = target {
+        let force = format!("expr:gte(t,n_forced*{LIVE_SEGMENT_SECS})");
+        let gop = (FPS * LIVE_SEGMENT_SECS).to_string();
+        args.extend(["-force_key_frames", force.as_str(), "-g", gop.as_str()]
+            .into_iter().map(std::ffi::OsString::from));
+    }
+    // Iris packet flags at the encoder output do not reliably identify IDR.
+    // Send the unchanged coded access units through a continuous TS pipe so
+    // the second process can discover their actual key status by demuxing.
+    if encoder == VideoEncoder::V4l2 {
+        let timeline = if matches!(target, Target::Ring(_, _)) {
+            IrisTsTimeline::Ring
+        } else {
+            IrisTsTimeline::Linear
+        };
+        args.extend(iris_ts_output_args_for(audio, timeline).into_iter().map(std::ffi::OsString::from));
+        return Ok(args);
+    }
+    let out = match target {
+        Target::Manual(out) => {
+            args.extend(["-f", "matroska"].into_iter().map(std::ffi::OsString::from));
+            out
         }
+        Target::Ring(out,_) => { args.extend(ring_segment_args()); out }
     };
     args.push(out.as_os_str().to_owned());Ok(args)
+}
+
+fn ring_segment_args() -> Vec<std::ffi::OsString> {
+    let seconds = LIVE_SEGMENT_SECS.to_string();
+    ["-f", "segment", "-segment_time", seconds.as_str(),
+        "-segment_start_number", "0", "-segment_list", "pipe:1",
+        "-segment_list_type", "csv", "-segment_list_size", "0",
+        "-segment_format", "mpegts", "-reset_timestamps", "1"]
+        .into_iter().map(std::ffi::OsString::from).collect()
 }
 
 fn pcm_pipe()->Result<(OwnedFd,OwnedFd)>{
@@ -571,6 +647,238 @@ fn pcm_pipe()->Result<(OwnedFd,OwnedFd)>{
     // SAFETY: two writable ints; successful descriptors are owned immediately.
     if unsafe{libc::pipe2(fd.as_mut_ptr(),libc::O_CLOEXEC)}<0{return Err(io::Error::last_os_error());}
     Ok(unsafe{(OwnedFd::from_raw_fd(fd[0]),OwnedFd::from_raw_fd(fd[1]))})
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IrisTsTimeline { Linear, Ring }
+
+fn iris_ts_output_args(audio: bool) -> Vec<&'static str> {
+    // Linear Manual/probe retains its existing policy.
+    iris_ts_output_args_for(audio, IrisTsTimeline::Linear)
+}
+
+fn iris_ts_output_args_for(audio: bool, timeline: IrisTsTimeline) -> Vec<&'static str> {
+    let mut args = vec!["-f", "mpegts", "-mpegts_copyts", "1", "-muxdelay", "0", "-muxpreload", "0"];
+    // The ring CSV must retain the common source origin, even with AAC
+    // priming or the first synthetic header DTS one tick before zero.
+    // A linear audio recording alone keeps its existing joint track shift.
+    let avoid_negative_ts = if audio && timeline == IrisTsTimeline::Linear {
+        "make_non_negative"
+    } else {
+        "disabled"
+    };
+    args.extend(["-avoid_negative_ts", avoid_negative_ts, "pipe:1"]);
+    args
+}
+
+fn iris_demux_command(path: &Path, audio: bool) -> std::process::Command {
+    let mut cmd = media_command(path);
+    // Probe the first TS packets before opening the Matroska muxer. Do not use
+    // nobuffer/discardcorrupt/genpts: the first access unit and its timestamps
+    // have to survive discovery, not be replaced by a synthesized timeline.
+    cmd.args(["-hide_banner", "-loglevel", "error", "-xerror", "-nostdin", "-n", "-copyts",
+        "-protocol_whitelist", "pipe", "-probesize", "1048576", "-analyzeduration", "250000",
+        "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0"]);
+    if audio {
+        // An approved audio source must be present; never silently drop it.
+        cmd.args(["-map", "0:a:0"]);
+    } else {
+        cmd.arg("-an");
+    }
+    cmd
+}
+
+fn iris_mkv_command(path: &Path, output: &Path, audio: bool) -> std::process::Command {
+    let mut cmd = iris_demux_command(path, audio);
+    cmd.args(["-c", "copy", "-avoid_negative_ts", "disabled", "-flush_packets", "1",
+        "-abort_on", "empty_output+empty_output_stream", "-stats_period", "0.05",
+        "-progress", "pipe:1", "-f", "matroska"]).arg(output);
+    cmd
+}
+
+fn iris_ring_command(path: &Path, output: &Path, audio: bool) -> std::process::Command {
+    let mut cmd = iris_demux_command(path, audio);
+    // The TS demuxer reads real H.264 pictures. Never cut on non-keyframes
+    // or synthesize K flags. Keep both consented tracks in one copy mux.
+    cmd.args(["-c", "copy", "-flush_packets", "1",
+        "-abort_on", "empty_output+empty_output_stream"]);
+    // The second mux and its segment children must also keep the source
+    // timeline; enabling audio is not permission to shift its origin.
+    cmd.args(["-avoid_negative_ts", "disabled", "-segment_format_options",
+        "mpegts_copyts=1:avoid_negative_ts=disabled"]);
+    cmd.args(ring_segment_args()).arg(output);
+    cmd
+}
+
+#[derive(Default)]
+struct MuxProgress {
+    line: Vec<u8>,
+    video_written: bool,
+}
+
+impl MuxProgress {
+    fn consume(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.video_written { return Ok(()); }
+        for &byte in bytes {
+            if byte == b'\n' {
+                if let Some(n) = self.line.strip_prefix(b"frame=") {
+                    let raw = std::str::from_utf8(n).map_err(|_| io::ErrorKind::InvalidData)?;
+                    self.video_written = raw.trim().parse::<u64>()
+                        .map_err(|_| io::ErrorKind::InvalidData)? > 0;
+                }
+                self.line.clear();
+                if self.video_written { break; }
+            } else {
+                if self.line.len() == 512 { return Err(io::ErrorKind::InvalidData.into()); }
+                self.line.push(byte);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct EncodeChildren {
+    video: Child,
+    remux: Option<Child>,
+    segment_receipts: bool,
+    report: MuxProgress,
+    settled: bool,
+}
+
+impl EncodeChildren {
+    fn spawn(video: std::process::Command, path: &Path, iris: Option<(&Path, bool)>) -> Result<Self> {
+        let mux = iris.map(|(output, audio)| iris_mkv_command(path, output, audio));
+        Self::spawn_managed(video, mux, false)
+    }
+
+    fn spawn_ring(video: std::process::Command, path: &Path, output: &Path, audio: bool) -> Result<Self> {
+        Self::spawn_managed(video, Some(iris_ring_command(path, output, audio)), true)
+    }
+
+    fn spawn_managed(mut video: std::process::Command, mux: Option<std::process::Command>,
+        segment_receipts: bool) -> Result<Self> {
+        if let Some(mut mux_cmd) = mux {
+            let (read, write) = pcm_pipe()?;
+            // Start the consumer first; the kernel pipe supplies fixed-size
+            // backpressure and carries the original TS bytes, not local TCP.
+            let mut remux = mux_cmd.stdin(Stdio::from(read))
+                .stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+            drop(mux_cmd); // close the parent's read end before starting sender
+            let report = remux.stdout.as_ref().ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
+                .and_then(|out| if segment_receipts { Ok(()) } else { set_nonblock(out.as_raw_fd()) });
+            if let Err(e) = report {
+                super::terminate_and_reap(&mut remux);
+                return Err(e);
+            }
+            video.stdout(Stdio::from(write));
+            let spawned = video.spawn();
+            drop(video); // no parent write end may keep the remux input alive
+            match spawned {
+                Ok(video) => Ok(Self { video, remux: Some(remux), segment_receipts,
+                    report: MuxProgress::default(), settled: false }),
+                Err(e) => { super::terminate_and_reap(&mut remux); Err(e) }
+            }
+        } else {
+            let video = video.spawn()?;
+            Ok(Self { video, remux: None, segment_receipts: false,
+                report: MuxProgress::default(), settled: false })
+        }
+    }
+
+    // Transfer the sole owning CSV reader. For a managed Ring it is the
+    // second process, never its encoder and never the manual progress parser.
+    fn take_receipt_pipe(&mut self) -> Result<std::process::ChildStdout> {
+        let source = if self.segment_receipts {
+            self.remux.as_mut().ok_or(io::ErrorKind::BrokenPipe)?
+        } else { &mut self.video };
+        source.stdout.take().ok_or_else(|| io::Error::other("missing segment close receipts"))
+    }
+
+    fn read_report(&mut self) -> Result<()> {
+        if self.segment_receipts { return Ok(()); }
+        let Some(mux) = self.remux.as_mut() else { return Ok(()) };
+        let out = mux.stdout.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+        let mut bytes = [0; 1024];
+        // Drain even once READY, but never let progress I/O monopolize the
+        // caller's capture/revocation/deadline checks.
+        for _ in 0..4 {
+            match out.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(n) => self.report.consume(&bytes[..n])?,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn status(child: &mut Child) -> Result<Option<std::process::ExitStatus>> {
+        match child.try_wait() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(None),
+            status => status,
+        }
+    }
+
+    fn live_ready(&mut self) -> Result<bool> {
+        if Self::status(&mut self.video)?.is_some() {
+            return Err(io::Error::other("video encoder stopped"));
+        }
+        if let Some(mux) = self.remux.as_mut() {
+            if Self::status(mux)?.is_some() {
+                return Err(io::Error::other("Iris TS consumer stopped"));
+            }
+            self.read_report()?;
+            Ok(!self.segment_receipts && self.report.video_written)
+        } else {
+            Ok(true)
+        }
+    }
+
+    fn finish(&mut self, until: Instant, mut gate: impl FnMut() -> Result<()>) -> Result<bool> {
+        drop(self.video.stdin.take());
+        let result: Result<bool> = (|| {
+            loop {
+                gate()?;
+                if Instant::now() >= until { return Ok(false); }
+                self.read_report()?;
+                let video = Self::status(&mut self.video)?;
+                let mux = self.remux.as_mut().map(Self::status).transpose()?.flatten();
+                if video.is_some_and(|s| !s.success()) || mux.is_some_and(|s| !s.success()) {
+                    return Ok(false);
+                }
+                if video.is_some() && (self.remux.is_none() || mux.is_some()) {
+                    // Cached child status can become visible just after the
+                    // preceding read; drain the final progress report too.
+                    self.read_report()?;
+                    gate()?;
+                    // Ring CSV is validated after the dedicated reader joins.
+                    return Ok(self.remux.is_none() || self.segment_receipts || self.report.video_written);
+                }
+                thread::sleep(TICK.min(until.saturating_duration_since(Instant::now())));
+            }
+        })();
+        if matches!(&result, Ok(true)) { self.settled = true; } else { self.abort(); }
+        result
+    }
+
+    fn abort(&mut self) {
+        if self.settled { return; }
+        self.settled = true;
+        drop(self.video.stdin.take());
+        // Signal both before waiting. A failed mux must not leave its encode
+        // peer blocked on a full pipe, and a failed encode must not publish.
+        let _ = self.video.kill();
+        if let Some(mux) = self.remux.as_mut() { let _ = mux.kill(); }
+        let _ = super::wait_through_interrupt(|| self.video.wait());
+        if let Some(mux) = self.remux.as_mut() {
+            let _ = super::wait_through_interrupt(|| mux.wait());
+        }
+    }
+}
+
+impl Drop for EncodeChildren {
+    fn drop(&mut self) { self.abort(); }
 }
 
 fn read_segment_receipts(mut input:impl Read,ledger:&ReplayLedger){
@@ -590,7 +898,25 @@ fn read_segment_receipts(mut input:impl Read,ledger:&ReplayLedger){
 }
 
 
-struct Encoder { child:Child,finalized:Option<bool>,receipts:Option<JoinHandle<()>> }
+// A process being alive is not a playable replay. Only the ledger can
+// establish closure, inode/size/time proof and matching accepted source PTS.
+fn iris_ring_ready(ledger: &ReplayLedger) -> Result<bool> {
+    let state = ledger.state.lock().map_err(|_| io::Error::other("Replay ledger unavailable"))?;
+    if state.error.is_some() || state.ended {
+        return Err(io::Error::other("replay close receipt timeline invalid"));
+    }
+    if state.source_stopped { return Ok(false); }
+    // Allow the normal two-second first GOP and the same slack as a replay
+    // save waiting for seal; reject a stalled close stream even if frames flow.
+    let last_closed = state.last_end.unwrap_or(0);
+    if state.latest_ms.saturating_sub(last_closed) > (u64::from(LIVE_SEGMENT_SECS) + 4) * 1000 {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "Iris ring segment closure stalled"));
+    }
+    Ok(state.next_seq > 0 && last_closed > 0 && !state.closed.is_empty())
+}
+
+struct Encoder { children:EncodeChildren,finalized:Option<bool>,receipts:Option<JoinHandle<()>>,
+    iris_ring:Option<Arc<ReplayLedger>> }
 impl Encoder {
     fn start(path:&Path,spec:Spec,e:VideoEncoder,quality:RecordingQuality,t:&Target,with_pcm:bool)
         ->Result<(Self,Option<File>)>{
@@ -613,26 +939,42 @@ impl Encoder {
             // Keep the read FD alive in the parent until fork/spawn completes.
             pcm_out=Some((read,File::from(write)));
         }
-        let mut child=cmd.spawn()?;
+        let iris_ring = if e == VideoEncoder::V4l2 { t.replay().cloned() } else { None };
+        let mut children = match t {
+            Target::Ring(output,_) if e == VideoEncoder::V4l2 =>
+                EncodeChildren::spawn_ring(cmd, path, output, with_pcm)?,
+            Target::Manual(output) if e == VideoEncoder::V4l2 =>
+                EncodeChildren::spawn(cmd,path,Some((output.as_path(),with_pcm)))?,
+            _ => EncodeChildren::spawn(cmd,path,None)?,
+        };
         let pcm_out=pcm_out.map(|(read,write)|{drop(read);write});
-        if let Err(e)=child.stdin.as_ref().ok_or_else(||io::Error::other("missing video pipe"))
-            .and_then(|s|set_nonblock(s.as_raw_fd())){
-            super::terminate_and_reap(&mut child);return Err(e);
-        }
+        children.video.stdin.as_ref().ok_or_else(||io::Error::other("missing video pipe"))
+            .and_then(|s|set_nonblock(s.as_raw_fd()))?;
         let receipts=if let Some(ledger)=t.replay(){
-            let Some(stdout)=child.stdout.take() else{super::terminate_and_reap(&mut child);return Err(io::Error::other("missing segment close receipts"));};
+            let stdout=children.take_receipt_pipe()?;
             let ledger=ledger.clone();
-            match thread::Builder::new().name("aurora-rec-segment-receipts".into()).spawn(move||read_segment_receipts(stdout,&ledger)){
-                Ok(worker)=>Some(worker),Err(e)=>{super::terminate_and_reap(&mut child);return Err(e);}
-            }
+            Some(thread::Builder::new().name("aurora-rec-segment-receipts".into())
+                .spawn(move||read_segment_receipts(stdout,&ledger))?)
         } else {None};
-        Ok((Self{child,finalized:None,receipts},pcm_out))
+        Ok((Self{children,finalized:None,receipts,iris_ring},pcm_out))
+    }
+    fn live_ready(&mut self)->Result<bool>{
+        let ready=self.children.live_ready()?;
+        if let Some(ledger)=self.iris_ring.as_ref(){iris_ring_ready(ledger)}else{Ok(ready)}
     }
     fn finish(&mut self)->bool{
         *self.finalized.get_or_insert_with(||{
-            let ok=finish_child(&mut self.child,TIMEOUT);
-            let receipts=self.receipts.take().is_none_or(|h|h.join().is_ok());ok&&receipts
+            let ok=self.children.finish(Instant::now()+TIMEOUT,||Ok(())).unwrap_or(false);
+            let receipts=self.receipts.take().is_none_or(|h|h.join().is_ok());
+            let closed=self.iris_ring.as_ref().is_none_or(|ledger| ledger.state.lock().is_ok_and(|state|
+                state.error.is_none() && state.next_seq > 0 && state.last_end.is_some_and(|end| end > 0)));
+            ok&&receipts&&closed
         })
+    }
+    fn abort(&mut self) {
+        self.children.abort();
+        if let Some(h)=self.receipts.take() { let _=h.join(); }
+        self.finalized=Some(false);
     }
 }
 impl Drop for Encoder{fn drop(&mut self){self.finish();}}
@@ -741,6 +1083,12 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
         while !stop.load(Ordering::Acquire)&&grant.valid()&&game.is_live(){
             if target.replay().is_some_and(|l|!l.healthy()){return Err(io::Error::other("replay close receipt timeline invalid"));}
             if audio.as_ref().is_some_and(PcmFeed::failed){return Err(io::Error::other("game PCM stopped before authorization ended"));}
+            if let Some(enc)=encoder.as_mut() {
+                let admitted=enc.live_ready()?;
+                if frames!=0&&admitted&&audio.as_ref().is_none_or(PcmFeed::ready){
+                    ready.store(true,Ordering::Release);
+                }
+            }
             // A stream of rejected/stale descriptors is not progress. Both
             // absolute deadlines apply even if next_frame never returns None.
             if frame_wait_expired(Instant::now(),ready.load(Ordering::Acquire),startup,last_frame){
@@ -813,7 +1161,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
             let prefix=packet_prefix(ms,spec.row()?.checked_mul(spec.height as usize).ok_or(io::ErrorKind::InvalidData)?);
             // Let PCM establish its input stream while FFmpeg reads first video packet.
             origin.store(start,Ordering::Release);latest.store(frame.pts_ns,Ordering::Release);
-            let out=encoder.as_mut().and_then(|e|e.child.stdin.as_mut())
+            let out=encoder.as_mut().and_then(|e|e.children.video.stdin.as_mut())
                 .ok_or_else(||io::Error::other("encoder video pipe closed"))?;
             let fd=out.as_raw_fd();
             // Single admission for this exact, already-copied packet. Safety
@@ -847,8 +1195,9 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
             prior_ms=Some(ms);
             drop(frame);
             frames=frames.saturating_add(1);last_frame=Instant::now();
-            if encoder.as_mut().is_none_or(|e|!e.child.try_wait().is_ok_and(|s|s.is_none())) {return Err(io::Error::other("video encoder stopped"));}
-            if audio.as_ref().is_none_or(PcmFeed::ready){ready.store(true,Ordering::Release);}
+            let admitted=encoder.as_mut().ok_or_else(||io::Error::other("missing video encoder"))?
+                .live_ready()?;
+            if admitted&&audio.as_ref().is_none_or(PcmFeed::ready){ready.store(true,Ordering::Release);}
             if let Some(delay)=(tick+Duration::from_nanos(1_000_000_000/FPS as u64)).checked_duration_since(Instant::now()){
                 thread::sleep(delay);
             }
@@ -858,8 +1207,14 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
     let expected=stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live();
     game.cancel();
     let audio_ok=audio.as_mut().is_none_or(PcmFeed::finish);
+    // On normal EOF or fenced ordinary stop, only complete admitted packets
+    // may be flushed. Any failed/partial Iris pipeline is killed, not published.
+    let clean_end=result.is_ok()||(expected&&result.as_ref()
+        .is_err_and(|e|e.kind()==io::ErrorKind::Interrupted));
     let flushed=encoder.as_mut().is_some_and(|encoder|{
-        if partial||!audio_ok {super::terminate_and_reap(&mut encoder.child);false}else{encoder.finish()}
+        if partial||!audio_ok||(!clean_end&&encoder.children.remux.is_some()) {
+            encoder.abort();false
+        }else{encoder.finish()}
     });
     let end=capture_end(result,expected,ready.load(Ordering::Acquire),flushed&&audio_ok);
     if let Some(ledger)=target.replay(){if end.is_err(){ledger.fail("Replay capture ended unsuccessfully");}else{ledger.finish();}}
@@ -1020,26 +1375,76 @@ mod tests{
                 (RecordingQuality::Medium, "8000k", "23"),
                 (RecordingQuality::High, "16000k", "18"),
             ] {
-                // encode_probe uses this production policy directly for the
-                // synthetic roundtrip. Compare the real manual and ring builders.
+                // W22 appends the Iris initial duplicate-zero DTS correction
+                // immediately after the V4L2 bitrate. Keep exact suffix checks
+                // for every encoder (not just "bitrate occurs somewhere").
                 let probe_policy = video_encoding_args(encoder, quality);
                 let probe: Vec<_> = probe_policy.iter().map(|s| s.to_str().unwrap()).collect();
+                let iris = encoder == VideoEncoder::V4l2;
+                // Independent expected expression: preserve PTS and adjust
+                // only the initial duplicate-zero header DTS.
+                let iris_header =
+                    "setts=pts=PTS:dts=DTS-not(N)*not(DTS)*not(NEXT_DTS)*not(PTS)*not(NEXT_PTS)";
                 let (key, value, unused) = if encoder == VideoEncoder::X264 {
                     assert!(probe.ends_with(&["-preset", "ultrafast", "-tune", "zerolatency", "-crf", crf]));
                     ("-crf", crf, "-b:v")
+                } else if iris {
+                    assert!(probe.ends_with(&["-b:v", rate, "-bsf:v", iris_header]));
+                    ("-b:v", rate, "-crf")
                 } else {
                     assert!(probe.ends_with(&["-b:v", rate]));
                     ("-b:v", rate, "-crf")
                 };
+
+                // Inspect the *actual* Command arguments without spawning a
+                // process. Require one contiguous video policy, one quality
+                // value, no alternative quality mode, and exactly one Iris
+                // bitstream filter (none in software encoders) in every route.
+                let route_policy_end = |args: &[&str]| {
+                    let starts: Vec<_> = args.windows(probe.len()).enumerate()
+                        .filter_map(|(i, window)| (window == probe.as_slice()).then_some(i))
+                        .collect();
+                    assert_eq!(starts.len(), 1, "one exact video policy in each command");
+                    let values: Vec<_> = args.windows(2)
+                        .filter_map(|pair| (pair[0] == key).then_some(pair[1])).collect();
+                    assert_eq!(values, vec![value]);
+                    assert!(!args.contains(&unused));
+                    let encoders: Vec<_> = args.windows(2)
+                        .filter_map(|pair| (pair[0] == "-c:v").then_some(pair[1])).collect();
+                    assert_eq!(encoders, vec![encoder.name()]);
+                    let filters: Vec<_> = args.windows(2)
+                        .filter_map(|pair| (pair[0] == "-bsf:v").then_some(pair[1])).collect();
+                    assert_eq!(args.iter().copied().filter(|arg| *arg == "-bsf:v").count(), usize::from(iris));
+                    assert_eq!(filters, if iris { vec![iris_header] } else { Vec::new() });
+                    let end = starts[0] + probe.len();
+                    if iris {
+                        assert_eq!(&args[end - 4..end], &["-b:v", rate, "-bsf:v", iris_header]);
+                    }
+                    end
+                };
+
+                let command = probe_encode_command(Path::new("ffmpeg"), quality, encoder, Path::new("probe.mkv"));
+                let actual_probe: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+                let probe_end = route_policy_end(&actual_probe);
+                assert_eq!(actual_probe[probe_end - probe.len() - 1], "-an");
+                assert_eq!(actual_probe.get(probe_end), Some(&"-f"));
+                if iris {
+                    assert_eq!(actual_probe.get(probe_end + 1), Some(&"mpegts"));
+                } else {
+                    assert_eq!(&actual_probe[probe_end..], &["-f", "matroska", "probe.mkv"]);
+                }
+
                 for target in [&manual, &ring] {
                     for audio in [true, false] {
                         let live = ffmpeg_args(spec(XR24), encoder, quality, target, audio).unwrap();
                         assert!(live.windows(probe_policy.len()).any(|args| args == probe_policy.as_slice()));
                         let args: Vec<_> = live.iter().map(|s| s.to_str().unwrap()).collect();
-                        let values: Vec<_> = args.windows(2)
-                            .filter_map(|pair| (pair[0] == key).then_some(pair[1])).collect();
-                        assert_eq!(values, vec![value]);
-                        assert!(!args.contains(&unused));
+                        let end = route_policy_end(&args);
+                        // The V4L2 filter belongs to the video encoder, never
+                        // after Ring's keyframe options or the output format.
+                        assert_eq!(args.get(end), Some(&if target.replay().is_some() {
+                            "-force_key_frames"
+                        } else { "-f" }));
                     }
                 }
             }
@@ -1111,6 +1516,491 @@ mod tests{
         let err = select_probe_codec([VideoEncoder::V4l2],&expired,|_| panic!("expired probe started"))
             .unwrap_err();
         assert_eq!(err.kind(),io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn ui_w22_iris_first_packet_policy() {
+        let layout = spec(XR24);
+        let nominal_30fps = b"\x23\xe3\x83\x01\x00\x00\x00\x00\x00\x00\x04\x01\xfc\xa0\x55";
+        assert!(packet_header(Some(layout)).unwrap().windows(nominal_30fps.len())
+            .any(|v| v == nominal_30fps));
+        assert!(!packet_header(None).unwrap().windows(nominal_30fps.len())
+            .any(|v| v == nominal_30fps));
+        let dst = Path::new("private manual.part");
+        let manual = Target::Manual(dst.into());
+        let ring = Target::Ring("ring_%06d.ts".into(),
+            Arc::new(ReplayLedger::new(PathBuf::new(), "ring_".into())));
+        for audio in [false, true] {
+            let args = ffmpeg_args(layout, VideoEncoder::V4l2, RecordingQuality::Medium,
+                &manual, audio).unwrap();
+            let args: Vec<_> = args.iter().map(|s| s.to_str().unwrap()).collect();
+            assert!(args.ends_with(&iris_ts_output_args(audio)));
+            assert!(args.windows(2).any(|p| p == ["-fps_mode", "vfr"]));
+            assert!(args.windows(2).any(|p| p == ["-enc_time_base", "1:1000"]));
+            assert_eq!(args.contains(&"pipe:3"), audio);
+            assert!(!args.contains(&dst.to_str().unwrap())); // only mux may hold the file
+
+            let mux = iris_mkv_command(Path::new("ffmpeg"), dst, audio);
+            let args: Vec<_> = mux.get_args().map(|s| s.to_str().unwrap()).collect();
+            assert!(args.windows(2).any(|p| p == ["-map", "0:v:0"]));
+            assert!(args.windows(2).any(|p| p == ["-c", "copy"]));
+            assert_eq!(args.windows(2).any(|p| p == ["-map", "0:a:0"]), audio);
+            assert_eq!(args.contains(&"-an"), !audio);
+            assert!(args.ends_with(&["-f", "matroska", dst.to_str().unwrap()]));
+            assert!(!args.contains(&"0:a:0?")); // missing consented track fails closed
+            assert!(!args.contains(&"-c:v") && !args.contains(&"-c:a"));
+
+            let direct = ffmpeg_args(layout, VideoEncoder::X264, RecordingQuality::Medium,
+                &manual, audio).unwrap();
+            let direct: Vec<_> = direct.iter().map(|s| s.to_str().unwrap()).collect();
+            assert!(direct.ends_with(&["-f", "matroska", dst.to_str().unwrap()]));
+            let ring_args = ffmpeg_args(layout, VideoEncoder::V4l2, RecordingQuality::Medium,
+                &ring, audio).unwrap();
+            let ring_args: Vec<_> = ring_args.iter().map(|s| s.to_str().unwrap()).collect();
+            assert!(ring_args.ends_with(&iris_ts_output_args_for(audio, IrisTsTimeline::Ring)));
+            assert_eq!(ring_args.contains(&"pipe:3"), audio);
+            assert_eq!(ring_args.windows(2).any(|p| p == ["-map", "1:a:0"]), audio);
+            assert_eq!(ring_args.contains(&"-an"), !audio);
+            assert!(ring_args.windows(2).any(|p| p == ["-force_key_frames", "expr:gte(t,n_forced*2)"]));
+            assert!(ring_args.windows(2).any(|p| p == ["-g", "60"]));
+            assert!(!ring_args.contains(&"-segment_list") && !ring_args.contains(&"ring_%06d.ts"));
+            let copy = iris_ring_command(Path::new("ffmpeg"), Path::new("ring_%06d.ts"), audio);
+            let ring: Vec<_> = copy.get_args().map(|s| s.to_str().unwrap()).collect();
+            assert!(ring.windows(2).any(|p| p == ["-f", "mpegts"]));
+            assert!(ring.windows(2).any(|p| p == ["-map", "0:v:0"]));
+            assert_eq!(ring.windows(2).any(|p| p == ["-map", "0:a:0"]), audio);
+            assert!(ring.windows(2).any(|p| p == ["-c", "copy"]));
+            assert!(ring.windows(2).any(|p| p == ["-segment_list", "pipe:1"]));
+            assert!(ring.ends_with(&["-segment_format", "mpegts", "-reset_timestamps", "1", "ring_%06d.ts"]));
+            for forbidden in ["-progress", "-c:v", "-c:a", "-force_key_frames", "-break_non_keyframes", "0:a:0?"] {
+                assert!(!ring.contains(&forbidden));
+            }
+        }
+    }
+
+    #[test]
+    fn ui_w22_iris_header_dts_policy_is_scoped_to_all_three_v4l2_routes() {
+        let layout = spec(XR24);
+        let dst = Path::new("manual.part");
+        let manual = Target::Manual(dst.into());
+        let ring = Target::Ring("ring_%06d.ts".into(),
+            Arc::new(ReplayLedger::new(PathBuf::new(), "ring_".into())));
+        let filter = ["-bsf:v",
+            "setts=pts=PTS:dts=DTS-not(N)*not(DTS)*not(NEXT_DTS)*not(PTS)*not(NEXT_PTS)"];
+        let count = |args: &[&str], pair: [&str; 2]| args.windows(2).filter(|p| *p == pair).count();
+        for codec in [VideoEncoder::V4l2, VideoEncoder::X264, VideoEncoder::OpenH264, VideoEncoder::Mpeg4] {
+            let iris = codec == VideoEncoder::V4l2;
+            let probe = probe_encode_command(Path::new("ffmpeg"), RecordingQuality::Medium, codec, dst);
+            let args: Vec<_> = probe.get_args().map(|s| s.to_str().unwrap()).collect();
+            assert_eq!(count(&args, filter), iris as usize);
+            assert_eq!(count(&args, ["-frames:v", "3"]), (!iris) as usize);
+            assert_eq!(args.contains(&"-frames:v"), !iris);
+            assert!(args.contains(&"-xerror") && args.contains(&"-copyts"));
+            assert_eq!(count(&args, ["-avoid_negative_ts", "disabled"]), iris as usize);
+            assert_eq!(count(&args, ["-avoid_negative_ts", "make_non_negative"]), 0);
+            for target in [&manual, &ring] {
+                for audio in [false, true] {
+                    let live = ffmpeg_args(layout, codec, RecordingQuality::Medium, target, audio).unwrap();
+                    let args: Vec<_> = live.iter().map(|s| s.to_str().unwrap()).collect();
+                    assert_eq!(count(&args, filter), iris as usize);
+                    assert!(args.contains(&"-xerror") && args.contains(&"-copyts"));
+                    let ring_target = target.replay().is_some();
+                    assert_eq!(count(&args, ["-avoid_negative_ts", "disabled"]),
+                        (iris && (ring_target || !audio)) as usize);
+                    assert_eq!(count(&args, ["-avoid_negative_ts", "make_non_negative"]),
+                        (iris && !ring_target && audio) as usize);
+                    assert_eq!(count(&args, ["-map", "1:a:0"]), audio as usize);
+                    assert_eq!(count(&args, ["-c:a", "aac"]), audio as usize);
+                    assert_eq!(args.contains(&"pipe:3"), audio);
+                    assert_eq!(args.contains(&"-an"), !audio);
+                    if ring_target {
+                        assert_eq!(count(&args, ["-segment_list", "pipe:1"]), (!iris) as usize);
+                        assert_eq!(count(&args, ["-segment_list_type", "csv"]), (!iris) as usize);
+                        if iris {
+                            let copy=iris_ring_command(Path::new("ffmpeg"), Path::new("ring_%06d.ts"), audio);
+                            let copy:Vec<_>=copy.get_args().map(|s|s.to_str().unwrap()).collect();
+                            assert_eq!(count(&copy, filter), 0);
+                            assert_eq!(count(&copy, ["-avoid_negative_ts", "disabled"]), 1);
+                            assert_eq!(count(&copy, ["-avoid_negative_ts", "make_non_negative"]), 0);
+                            assert_eq!(count(&copy, ["-segment_format_options",
+                                "mpegts_copyts=1:avoid_negative_ts=disabled"]), 1);
+                            assert_eq!(count(&copy, ["-segment_list_type", "csv"]), 1);
+                            assert_eq!(count(&copy, ["-map", "0:a:0"]), audio as usize);
+                            assert_eq!(copy.contains(&"-an"), !audio);
+                            assert!(!copy.contains(&"0:a:0?"));
+                            assert!(copy.contains(&"-xerror") && copy.contains(&"-copyts"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ui_w22_iris_ring_no_optimistic_ready_or_unbounded_missing_close() {
+        let ledger=ReplayLedger::new(PathBuf::new(),"ring_".into());
+        assert!(!iris_ring_ready(&ledger).unwrap());
+        let origin=1_000_000_000u64;
+        for frame in 0..=20 {
+            ledger.note_source_frame(Instant::now(),origin+frame*100_000_000).unwrap();
+        }
+        assert!(!iris_ring_ready(&ledger).unwrap()); // first GOP does not prove closure
+        for frame in 21..=61 {
+            ledger.note_source_frame(Instant::now(),origin+frame*100_000_000).unwrap();
+        }
+        assert_eq!(iris_ring_ready(&ledger).unwrap_err().kind(),io::ErrorKind::TimedOut);
+        ledger.stop_source();
+        assert!(!iris_ring_ready(&ledger).unwrap());
+        let bad=ReplayLedger::new(PathBuf::new(),"ring_".into());
+        read_segment_receipts(&b"malformed\n"[..],&bad);
+        assert!(iris_ring_ready(&bad).is_err());
+    }
+
+    #[test]
+    fn ui_w22_iris_first_packet_evidence_fails_closed() {
+        let good = "packet|pts=0|flags=K__\npacket|pts=37|flags=___\npacket|pts=112|flags=___\nstream|codec_name=h264|width=64|height=48|time_base=1/1000|extradata_size=38\n";
+        assert!(probe_mux_evidence(good, 64, 48) && iris_h264_header(good));
+        let header_only = good.replace("packet|pts=37|flags=___\npacket|pts=112|flags=___\n", "");
+        assert!(iris_h264_header(&header_only));
+        assert!(!probe_mux_evidence(&header_only, 64, 48));
+        assert!(!probe_decode_evidence("#tb 0: 1/1000\n#dimensions 0: 64x48\n", 64, 48));
+        for (key, bad) in [("K__", "___"), ("K__", "K_C"), ("pts=0", "pts=1"),
+                           ("extradata_size=38", "extradata_size=7"), ("h264", "mpeg4")] {
+            assert!(!iris_h264_header(&good.replace(key, bad)));
+        }
+
+        let mut status = MuxProgress::default();
+        status.consume(b"frame=0\nprogress=continue\nfra").unwrap();
+        assert!(!status.video_written);
+        status.consume(b"me=1").unwrap();
+        assert!(!status.video_written);
+        status.consume(b"\nprogress=continue\n").unwrap();
+        assert!(status.video_written);
+        assert!(MuxProgress::default().consume(b"frame=N/A\n").is_err());
+        assert!(MuxProgress::default().consume(&[b'X'; 513]).is_err());
+    }
+
+    // This is an offline, software-only fixture, not verification of Iris on an
+    // Odin. The transport, child lifecycle, remux, probe and decoder are shared
+    // with production; the synthetic origin is exactly 0/37/112 ms.
+    #[test]
+    #[ignore = "requires local FFmpeg/FFprobe and libx264; no hardware, network, mic or desktop source"]
+    fn ui_w22_iris_synthetic_ts_bridge_and_failed_peers() -> Result<()> {
+        let ffmpeg = super::super::find_executable_in_path("ffmpeg")
+            .ok_or_else(|| io::Error::other("fixture FFmpeg required"))?;
+        let probe = super::super::find_executable_in_path("ffprobe")
+            .ok_or_else(|| io::Error::other("fixture FFprobe required"))?;
+        let dir = tempfile::tempdir()?;
+        let video = dir.path().join("fixture-raw.mkv");
+        let pcm = dir.path().join("fixture-silence.mkv");
+        let bad = dir.path().join("fixture-invalid.mkv");
+        let layout = Spec { format: XR24, width: 64, height: 48, stride: 64 * 4 };
+        {
+            let mut file = File::create(&video)?;
+            file.write_all(&packet_header(Some(layout))?)?;
+            for (pts, bgra) in PROBE_PTS_MS.into_iter().zip([32u8, 128, 224]) {
+                let pixels = vec![bgra; layout.size()?];
+                file.write_all(&packet_prefix(pts, pixels.len()))?;
+                file.write_all(&pixels)?;
+            }
+            let mut audio = File::create(&pcm)?;
+            audio.write_all(&packet_header(None)?)?;
+            let silence = [0; 960 * 4]; // 20 ms at 48 kHz, stereo s16
+            for pts in [37, 57, 77, 97] {
+                audio.write_all(&packet_prefix(pts, silence.len()))?;
+                audio.write_all(&silence)?;
+            }
+            std::fs::write(&bad, b"intentionally invalid standalone synthetic matroska")?;
+        }
+
+        let spawn = |src: &Path, dst: &Path, with_audio: bool, expect_audio: bool,
+                     iris_header_fix: bool| -> Result<EncodeChildren> {
+            let mut encoder = media_command(&ffmpeg);
+            encoder.args(["-hide_banner", "-loglevel", "error", "-xerror", "-nostdin", "-n", "-copyts",
+                "-protocol_whitelist", "file", "-f", "matroska", "-i"]).arg(src);
+            if with_audio {
+                encoder.args(["-protocol_whitelist", "file", "-f", "matroska", "-i"]).arg(&pcm)
+                    .args(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k"]);
+            } else { encoder.args(["-map", "0:v:0", "-an"]); }
+            encoder.args(video_encoding_args(VideoEncoder::X264, RecordingQuality::Medium));
+            if iris_header_fix { encoder.args(["-bsf:v", IRIS_FIRST_HEADER_SETTS]); }
+            encoder.args(iris_ts_output_args(with_audio)).stdin(Stdio::null()).stderr(Stdio::null());
+            EncodeChildren::spawn(encoder, &ffmpeg, Some((dst, expect_audio)))
+        };
+
+        // Combined libx264 access units have no duplicate header packet. The
+        // Iris filter must not disturb their pictures, timestamps or AAC phase.
+        for with_audio in [false, true] {
+            let mut unfiltered = None;
+            for iris_header_fix in [false, true] {
+                let output = dir.path().join(match (with_audio, iris_header_fix) {
+                    (false, false) => "video-only.part",
+                    (false, true) => "video-only-with-bsf.part",
+                    (true, false) => "with-audio.part",
+                    (true, true) => "with-audio-with-bsf.part",
+                });
+                let mut pair = spawn(&video, &output, with_audio, with_audio, iris_header_fix)?;
+                assert!(pair.finish(Instant::now() + TIMEOUT, || Ok(()))?);
+                assert!(pair.video.try_wait()?.unwrap().success());
+                assert!(pair.remux.as_mut().unwrap().try_wait()?.unwrap().success());
+                let stop = AtomicBool::new(false);
+                let gate = ProbeGate { stop: &stop, allowed: &|| true, until: Instant::now() + STARTUP };
+                let report = probe_report(&mut iris_probe_inspection(&probe, &output), &gate)?.unwrap();
+                assert!(probe_mux_evidence(&report, 64, 48) && iris_h264_header(&report), "{report}");
+                let mut decode = probe_decode_command(&ffmpeg, &output, VideoEncoder::V4l2, ProbeDecoder::Software);
+                let decode = probe_report(&mut decode, &gate)?.unwrap();
+                assert!(probe_decode_evidence(&decode, 64, 48), "{decode}");
+                let hashes: std::collections::HashSet<_> = decode.lines().filter(|row| !row.starts_with('#'))
+                    .filter_map(|row| row.rsplit(',').next()).map(str::trim).collect();
+                assert_eq!(hashes.len(), PROBE_PTS_MS.len(), "{decode}");
+                let mut audio = media_command(&probe);
+                audio.args(["-v", "error", "-protocol_whitelist", "file", "-f", "matroska",
+                    "-select_streams", "a:0", "-show_entries", "packet=pts", "-of", "csv=p=0"])
+                    .arg(&output);
+                let report = probe_report(&mut audio, &gate)?;
+                if with_audio {
+                    let report = report.unwrap();
+                    let pts: Vec<i64> = report.lines().map(|line| line.parse().unwrap()).collect();
+                    // AAC priming is ~21 ms before the synthetic 37 ms first PCM
+                    // timestamp, not a second independently zeroed audio clock.
+                    assert!(pts.len() >= 2 && (14..=18).contains(&pts[0]), "{report}");
+                    assert!(pts.windows(2).all(|p| (21..=22).contains(&(p[1] - p[0]))), "{report}");
+                } else { assert!(report.is_none()); }
+                if iris_header_fix {
+                    assert_eq!(unfiltered.as_deref(), Some(decode.as_str()));
+                } else {
+                    unfiltered = Some(decode);
+                }
+            }
+        }
+
+        for (src, expected_audio, cancel, name) in [
+            (&bad, false, false, "invalid.part"),
+            (&video, true, false, "missing-required-audio.part"),
+            (&video, false, true, "cancelled.part"),
+        ] {
+            let output = dir.path().join(name);
+            let mut pair = spawn(src, &output, false, expected_audio, true)?;
+            let result = pair.finish(Instant::now() + TIMEOUT, || {
+                if cancel { Err(cancelled()) } else { Ok(()) }
+            });
+            if cancel { assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted); }
+            else { assert!(!result?); }
+            assert!(pair.video.try_wait()?.is_some());
+            assert!(pair.remux.as_mut().unwrap().try_wait()?.is_some());
+            assert!(capture_end(Ok(()), false, pair.report.video_written, false).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ui_w22_iris_ring_csv_is_single_owner_and_abort_reaps_both() -> Result<()> {
+        let sh=Path::new("/bin/sh");
+        let mut video=media_command(sh);
+        video.args(["-c","exec sleep 30"]).stdin(Stdio::piped()).stderr(Stdio::null());
+        let mut mux=media_command(sh);
+        mux.args(["-c","exec sleep 30"]);
+        let mut children=EncodeChildren::spawn_managed(video,Some(mux),true)?;
+        let stdout=children.take_receipt_pipe()?;
+        assert!(children.take_receipt_pipe().is_err());
+        assert!(!children.live_ready()?); // process status is not a close receipt
+        assert!(children.read_report().is_ok()); // no progress reader on CSV
+        children.abort();
+        drop(stdout);
+        assert!(children.video.try_wait()?.is_some());
+        assert!(children.remux.as_mut().unwrap().try_wait()?.is_some());
+        Ok(())
+    }
+
+    // Software-only synthetic source; exercise the actual managed Ring route
+    // (including EOF-independent CSV) without access to Iris or real content.
+    #[test]
+    #[ignore = "requires local FFmpeg and libx264; no device, live media or network"]
+    fn ui_w22_iris_ring_synthetic_transport_closes_while_input_is_open() -> Result<()> {
+        let ffmpeg=super::super::find_executable_in_path("ffmpeg")
+            .ok_or_else(||io::Error::other("fixture FFmpeg required"))?;
+        let dir=tempfile::tempdir()?;
+        let layout=Spec{format:XR24,width:64,height:48,stride:64*4};
+        let output=dir.path().join("ring_%06d.ts");
+        let ledger=Arc::new(ReplayLedger::new(dir.path().to_owned(),"ring_".into()));
+        let target=Target::Ring(output.clone(),ledger.clone());
+        let mut args=ffmpeg_args(layout,VideoEncoder::V4l2,RecordingQuality::Medium,&target,false)?;
+        let hw=video_encoding_args(VideoEncoder::V4l2,RecordingQuality::Medium);
+        let at=args.windows(hw.len()).position(|v|v==hw.as_slice()).unwrap();
+        let mut sw=video_encoding_args(VideoEncoder::X264,RecordingQuality::Medium);
+        sw.extend(["-bsf:v",IRIS_FIRST_HEADER_SETTS].into_iter().map(std::ffi::OsString::from));
+        args.splice(at..at+hw.len(),sw); // only replace encoder, never output route
+        let mut command=media_command(&ffmpeg);
+        command.args(args).stdin(Stdio::piped()).stderr(Stdio::null());
+        let mut children=EncodeChildren::spawn_ring(command,&ffmpeg,&output,false)?;
+        let stdout=children.take_receipt_pipe()?;
+        assert!(children.take_receipt_pipe().is_err());
+        let copy=ledger.clone();
+        let receipt=thread::Builder::new().spawn(move||read_segment_receipts(stdout,&copy))?;
+        let mut encoder=Encoder{children,finalized:None,receipts:Some(receipt),iris_ring:Some(ledger.clone())};
+        assert!(!iris_ring_ready(&ledger)?);
+        let stop=AtomicBool::new(false);
+        let until=Instant::now()+STARTUP;
+        let header=packet_header(Some(layout))?;
+        let mut pixels=vec![128u8;layout.size()?];
+        for index in 0u64..216 {
+            let ms=index*1000/u64::from(FPS);
+            pixels[0]=(index%251) as u8;
+            {
+                let input=encoder.children.video.stdin.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+                let fd=input.as_raw_fd();
+                set_nonblock(fd)?;
+                let mut send=|mut bytes:&[u8]|->Result<()> {
+                    while !bytes.is_empty(){
+                        check(&stop,until)?;
+                        match input.write(bytes){
+                            Ok(0)=>return Err(io::ErrorKind::WriteZero.into()),
+                            Ok(n)=>bytes=&bytes[n..],
+                            Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+                            Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{poll(fd,libc::POLLOUT)?;},
+                            Err(e)=>return Err(e),
+                        }
+                    }
+                    Ok(())
+                };
+                if index==0{send(&header)?;}
+                send(&packet_prefix(ms,pixels.len()))?;
+                send(&pixels)?;
+            }
+            ledger.note_source_frame(Instant::now(),1_000_000_000+ms*1_000_000).map_err(io::Error::other)?;
+            // Hold stdin open at nearly 4s. A broken segment-at-EOF-only
+            // pipeline cannot satisfy this gate.
+            if index==119 {
+                while !encoder.live_ready()? {check(&stop,until)?;thread::sleep(TICK);}
+                assert!(encoder.children.video.stdin.is_some());
+                assert!(ledger.state.lock().unwrap().next_seq>0);
+            }
+        }
+        // Match the production stop fence: no new ledger credit after stop;
+        // the mux still closes its final permitted fragment and drains CSV.
+        ledger.stop_source();
+        assert!(encoder.finish());
+        for (index,expected) in [60usize,60,60,36].into_iter().enumerate(){
+            let segment=dir.path().join(format!("ring_{index:06}.ts"));
+            let stop=AtomicBool::new(false);
+            let gate=ProbeGate{stop:&stop,allowed:&||true,until:Instant::now()+STARTUP};
+            let mut decode=media_command(&ffmpeg);
+            decode.args(["-nostdin","-v","error","-xerror","-protocol_whitelist","file",
+                "-f","mpegts","-hwaccel","none","-c:v","h264","-i"]).arg(&segment)
+                .args(["-map","0:v:0","-an","-pix_fmt","yuv420p","-fps_mode","passthrough",
+                    "-f","framehash","-hash","sha256","pipe:1"]);
+            let report=probe_report(&mut decode,&gate)?.ok_or_else(||io::Error::other("missing segment decode"))?;
+            let rows:Vec<_>=report.lines().filter(|line|!line.starts_with('#')&&!line.is_empty()).collect();
+            assert_eq!(rows.len(),expected,"segment {index}: {report}");
+            assert!(report.lines().any(|line|line=="#dimensions 0: 64x48"));
+        }
+        assert!(!dir.path().join("ring_000004.ts").exists());
+        Ok(())
+    }
+
+    // A synthetic negative first DTS is the exact circumstance that would pull
+    // both tracks one millisecond forward if either Ring TS mux shifted them.
+    // This is software-only; the production split header/real Iris picture
+    // witness remains the separate hardware QA. Test the actual Ring argument
+    // builder and consumer with generated PCM, not an audio=false surrogate.
+    #[test]
+    #[ignore = "requires local FFmpeg/FFprobe and libx264; no hardware, live media or network"]
+    fn ui_w22_iris_audio_ring_preserves_source_csv_origin() -> Result<()> {
+        let ffmpeg = super::super::find_executable_in_path("ffmpeg")
+            .ok_or_else(|| io::Error::other("fixture FFmpeg required"))?;
+        let probe = super::super::find_executable_in_path("ffprobe")
+            .ok_or_else(|| io::Error::other("fixture FFprobe required"))?;
+        let dir = tempfile::tempdir()?;
+        let video = dir.path().join("fixture-video.mkv");
+        let pcm = dir.path().join("fixture-pcm.mkv");
+        let output = dir.path().join("ring_%06d.ts");
+        let layout = Spec { format: XR24, width: 64, height: 48, stride: 64 * 4 };
+        {
+            let mut file = File::create(&video)?;
+            file.write_all(&packet_header(Some(layout))?)?;
+            let mut pixels = vec![128u8; layout.size()?];
+            for index in 0u64..180 {
+                let pts = index * 1000 / u64::from(FPS);
+                pixels[0] = (index % 251) as u8;
+                file.write_all(&packet_prefix(pts, pixels.len()))?;
+                file.write_all(&pixels)?;
+            }
+            let mut audio = File::create(&pcm)?;
+            audio.write_all(&packet_header(None)?)?;
+            let silence = [0u8; 960 * 4]; // 20 ms, stereo s16 at 48 kHz
+            for index in 0u64..298 {
+                audio.write_all(&packet_prefix(37 + index * 20, silence.len()))?;
+                audio.write_all(&silence)?;
+            }
+        }
+        let ledger = Arc::new(ReplayLedger::new(dir.path().to_owned(), "ring_".into()));
+        let target = Target::Ring(output.clone(), ledger);
+        let mut args = ffmpeg_args(layout, VideoEncoder::V4l2, RecordingQuality::Medium, &target, true)?;
+        // Substitute fixture files and a software encoder only. Retain the
+        // production Ring keyframe, VFR, copyts, real maps, and TS arguments.
+        for index in 1..args.len() {
+            let replacement = match (args[index-1].to_str(), args[index].to_str()) {
+                (Some("-protocol_whitelist"), Some("pipe")) => Some("file".into()),
+                (Some("-i"), Some("pipe:0")) => Some(video.as_os_str().to_owned()),
+                (Some("-i"), Some("pipe:3")) => Some(pcm.as_os_str().to_owned()),
+                _ => None,
+            };
+            if let Some(value) = replacement { args[index] = value; }
+        }
+        let hw = video_encoding_args(VideoEncoder::V4l2, RecordingQuality::Medium);
+        let at = args.windows(hw.len()).position(|v| v == hw.as_slice()).unwrap();
+        let mut sw = video_encoding_args(VideoEncoder::X264, RecordingQuality::Medium);
+        // Synthetic stand-in for the already-observed first header DTS -1.
+        // The production initial-double-zero-only bitstream filter is not
+        // changed; combined libx264 packets need this fixture-only injection.
+        sw.extend(["-bsf:v", "setts=pts=PTS:dts=DTS-not(N)"].into_iter().map(std::ffi::OsString::from));
+        args.splice(at..at+hw.len(), sw);
+        let mut encoder = media_command(&ffmpeg);
+        encoder.args(args).stdin(Stdio::null()).stderr(Stdio::null());
+        let mut children = EncodeChildren::spawn_ring(encoder, &ffmpeg, &output, true)?;
+        let mut stdout = children.take_receipt_pipe()?;
+        // Three bounded fixture CSV rows cannot fill the pipe, but drain
+        // concurrently just as the production ring does.
+        let reader = thread::Builder::new().spawn(move || -> Result<String> {
+            let mut csv = String::new();
+            stdout.read_to_string(&mut csv)?;
+            Ok(csv)
+        })?;
+        assert!(children.finish(Instant::now() + STARTUP, || Ok(()))?);
+        let csv = reader.join().map_err(|_| io::Error::other("fixture CSV reader failed"))??;
+        let rows: Vec<_> = csv.lines().collect();
+        assert_eq!(rows.len(), 3, "{csv}");
+        for (index, row) in rows.iter().enumerate() {
+            let mut fields = row.rsplitn(3, ',');
+            let end: f64 = fields.next().unwrap().parse().unwrap();
+            let start: f64 = fields.next().unwrap().parse().unwrap();
+            let expected = (index * 2) as f64;
+            assert!((start - expected).abs() < 0.000001 && end > start, "{csv}");
+            let segment = dir.path().join(format!("ring_{index:06}.ts"));
+            let stop = AtomicBool::new(false);
+            let gate = ProbeGate { stop: &stop, allowed: &|| true, until: Instant::now() + STARTUP };
+            let mut inspect = media_command(&probe);
+            inspect.args(["-v", "error", "-protocol_whitelist", "file", "-f", "mpegts",
+                "-select_streams", "v:0", "-show_entries", "packet=pts,flags", "-of", "compact=p=1:nk=0"]).arg(&segment);
+            let report = probe_report(&mut inspect, &gate)?.ok_or_else(|| io::Error::other("fixture video absent"))?;
+            let first = report.lines().find(|line| line.starts_with("packet|")).unwrap();
+            assert!(first.split('|').any(|field| field == "pts=0"), "{first}");
+            assert!(first.split('|').filter_map(|field| field.strip_prefix("flags="))
+                .any(|flags| flags.starts_with('K') && !flags.contains('C')), "{first}");
+            let mut audio = media_command(&probe);
+            audio.args(["-v", "error", "-protocol_whitelist", "file", "-f", "mpegts",
+                "-select_streams", "a:0", "-show_entries", "packet=pts", "-of", "compact=p=1:nk=0"]).arg(&segment);
+            let report = probe_report(&mut audio, &gate)?.ok_or_else(|| io::Error::other("fixture audio absent"))?;
+            let first = report.lines().find(|line| line.starts_with("packet|"))
+                .and_then(|line| line.split('|').find_map(|field| field.strip_prefix("pts=")))
+                .and_then(|value| value.parse::<i64>().ok()).unwrap();
+            if index == 0 {
+                // MPEG-TS 90 kHz ticks: AAC priming remains ~21 ms before
+                // first input PCM at +37 ms, not an independently reset clock.
+                assert!((14 * 90..=18 * 90).contains(&first), "{report}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

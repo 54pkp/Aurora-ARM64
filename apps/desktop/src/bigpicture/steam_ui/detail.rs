@@ -35,7 +35,7 @@ use ui::{icons, widgets as w};
 
 use super::super::identity::{FamilyDetail, FamilyRecheck, FamilyRemedy};
 use super::super::paint::{self, GlyphFamily};
-use super::super::screens::private_ui_id;
+use super::super::screens::{self as game_notes, GameNotesRead, GameNotesSnapshot, private_ui_id};
 use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
 pub(crate) use super::detail_body_paint::GameDetailHeroLayout;
@@ -810,6 +810,11 @@ pub(crate) fn draw(
     let mut qa_detail = qa_tool_detail::begin(bp, ui, f, model);
     let primary_scope = super::super::screens::detail_primary_scope(bp, f, model.app_id);
     let achievement = detail_achievement_view(bp, ui, f, model, primary_scope.key);
+    let note_scope = (steam_launcher && !model.is_soundtrack && model.active_tab == DetailTab::YourStuff
+        && !(f.lb ^ f.rb)).then(|| game_notes::game_notes_scope(bp, f.app, model.app_id, true)).flatten();
+    let notes = game_notes::observe_game_notes(ui, note_scope);
+    game_notes::begin_game_note_back_paint(ui.ctx());
+    let notes_interact = detail_retry_input(bp, ui, f);
     let (height, action, auxiliary) = draw_inner_observed(
         bp,
         ui,
@@ -837,6 +842,7 @@ pub(crate) fn draw(
         qa_detail.as_mut(),
         activity_read,
         achievement,
+        notes.as_ref().map(|notes| (notes, notes_interact)),
     );
 
     if action.is_none() && !open_share && auxiliary.is_none() {
@@ -1268,7 +1274,7 @@ pub(in crate::bigpicture) fn take_primary_release(ui: &Ui) -> Option<Id> {
     })
 }
 
-fn observe_detail_gesture(ui: &Ui, gesture: impl std::hash::Hash, binding: Option<Id>, rect: Rect, clip: Rect,
+fn observe_detail_gesture(ui: &Ui, gesture: &'static str, binding: Option<Id>, rect: Rect, clip: Rect,
     hit: &super::super::focus::Hit, eligible: bool, controller_eligible: bool) -> bool {
     let hit_rect = Rect::from_center_size(rect.center(), vec2(
         rect.width().max(paint::MIN_HIT_TARGET_PX), rect.height().max(paint::MIN_HIT_TARGET_PX)));
@@ -1470,7 +1476,7 @@ fn draw_inner(
     input: DetailDrawInput<'_>,
     model: &GameDetailModel,
 ) -> (f32, Option<GameDetailAction>) {
-    let (height, action, _) = draw_inner_observed(bp, ui, input, model, None, None, None);
+    let (height, action, _) = draw_inner_observed(bp, ui, input, model, None, None, None, None);
     (height, action)
 }
 
@@ -1482,6 +1488,7 @@ fn draw_inner_observed(
     mut qa_detail: Option<&mut qa_tool_detail::Draw>,
     activity_read: Option<DetailRead>,
     achievement: Option<AchievementView>,
+    notes: Option<(&GameNotesSnapshot, bool)>,
 ) -> (f32, Option<GameDetailAction>, Option<DetailAuxiliary>) {
     // A disabled background still draws egui controls. Keep its logical opener
     // for Back, but never paint or consume the detail focus behind the Gear drawer.
@@ -1862,12 +1869,24 @@ fn draw_inner_observed(
             (receipt_h + body_h, event)
         },
         DetailTab::YourStuff => {
-            let (height, event, retry) = draw_your_stuff_tab(
+            let (mut height, event, retry) = draw_your_stuff_tab(
                 bp, content_ui, panel_area, body_clip, model, s,
                 style.native_rail && !style.high_contrast, achievement,
             );
             if action.is_none() && auxiliary.is_none() && event.is_none() {
                 auxiliary = retry.map(DetailAuxiliary::RetryAchievements);
+            }
+            if let Some((snapshot, interact)) = notes
+                && !matches!(action.as_ref(), Some(GameDetailAction::SelectTab(tab)) if *tab != DetailTab::YourStuff)
+            {
+                let notes_gap = 14.0 * s;
+                // Private text stays in this paint path; it is not included in
+                // qa_detail's structured observations or any telemetry.
+                height += notes_gap + draw_detail_game_notes(
+                    bp, content_ui, panel_area.translate(vec2(0.0, height + notes_gap)), body_clip, s,
+                    style.native_rail && !style.high_contrast, snapshot,
+                    interact && !gear_owns_input && action.is_none() && auxiliary.is_none() && event.is_none(),
+                );
             }
             (height, event)
         },
@@ -3930,26 +3949,162 @@ fn draw_your_stuff_tab(
         y += sub_row_h;
     }
 
-    // Notes preview.
-    y += 14.0 * s;
-    paint_detail_friends_heading(
-        ui.painter(),
-        Rect::from_min_size(pos2(left, y), vec2(width, header_h)),
-        t!("Notes"),
-        s,
-        stock_heading,
-    );
-    y += header_h + header_gap;
-    primitives::sp_row_info(
-        ui.painter(),
-        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-        t!("Notes"),
-        t!("Nothing here yet"),
-        s,
-    );
-    y += row_h;
-
     (y - area.top(), action, retry)
+}
+
+fn detail_note_body(ui: &Ui, clip: Rect, left: f32, top: f32, width: f32, s: f32, body: &str) -> f32 {
+    let pad = (12.0 * s).min(width * 0.15);
+    let inner = (width - 2.0 * pad).max(1.0);
+    let galley = ui.painter().layout(body.to_owned(), w::font(SpTypography::FIELD_DESC * s), SpPalette::FIELD_LABEL, inner);
+    let height = (galley.size().y + 2.0 * pad).max(1.0);
+    let rect = Rect::from_min_size(pos2(left, top), vec2(width, height));
+    let pane = clip.intersect(rect);
+    if pane.is_positive() {
+        let p = ui.painter().with_clip_rect(pane);
+        p.rect_filled(rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_10.gamma_multiply(0.2));
+        p.galley(pos2(left + pad, top + pad), galley, SpPalette::FIELD_LABEL);
+    }
+    height
+}
+
+fn draw_detail_game_notes(
+    bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect, s: f32,
+    stock_heading: bool, snapshot: &GameNotesSnapshot, interact: bool,
+) -> f32 {
+    let left = area.left();
+    let width = area.width();
+    let mut y = area.top();
+    let header_h = if stock_heading { 22.0 * s } else { 28.0 * s };
+    let header_gap = if stock_heading { 10.0 * s } else { 4.0 * s };
+    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT + 16.0, s);
+    let clip = clip.intersect(ui.clip_rect());
+    let p = ui.painter().with_clip_rect(clip);
+    paint_detail_friends_heading(&p, Rect::from_min_size(area.min, vec2(width, header_h)), t!("Notes"), s, stock_heading);
+    y += header_h + header_gap;
+    let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+    match &snapshot.read {
+        GameNotesRead::Loading | GameNotesRead::Empty => {
+            let label = match &snapshot.read {
+                GameNotesRead::Loading => t!("Loading…"),
+                _ => t!("Nothing here yet"),
+            };
+            primitives::sp_row_info(&p, row(y), t!("Notes"), label, s);
+            y += row_h;
+        }
+        GameNotesRead::Failed => {
+            let rect = row(y);
+            let retry = primitives::sp_row_action(
+                ui, &mut bp.focus, private_ui_id(("bp-detail-notes-retry", snapshot.ticket)),
+                rect, clip, t!("Unavailable"), None, Some(t!("Try again")), !interact, s,
+            );
+            if retry.activated && interact && clip.contains_rect(rect) {
+                game_notes::retry_game_notes(ui, snapshot.ticket);
+            }
+            y += row_h;
+        }
+        GameNotesRead::Ready(doc) => {
+            for note in game_notes::game_notes_ordered_rows(doc) {
+                let rect = row(y);
+                let open = snapshot.open_note == Some(note.id);
+                let title = game_notes::game_note_summary(&note.title);
+                let title = if title.is_empty() { t!("Notes") } else { title.as_str() };
+                let preview = game_notes::game_note_summary(&note.body);
+                let row_id = detail_note_row_id(snapshot.ticket, note.id);
+                let hit = primitives::sp_row_action(
+                    ui, &mut bp.focus, row_id,
+                    rect, clip, title, (!preview.is_empty()).then_some(preview.as_str()),
+                    Some(if open { t!("Close") } else { t!("Open") }), !interact, s,
+                );
+                if hit.activated && interact && clip.contains_rect(rect) {
+                    game_notes::select_game_note(ui, snapshot.ticket, (!open).then_some(note.id));
+                }
+                y += row_h;
+                if open {
+                    y += detail_note_body(ui, clip, left, y, width, s, &note.body);
+                    let close_rect = row(y);
+                    let close_id = private_ui_id(("bp-detail-note-close", snapshot.ticket, note.id));
+                    let close = primitives::sp_row_action(
+                        ui, &mut bp.focus, close_id,
+                        close_rect, clip, t!("Close"), None, None, !interact, s,
+                    );
+                    // A long body's viewport can show neither button. The
+                    // same note still owns the row/close focus and visible body.
+                    let open_bounds = Rect::from_min_max(rect.min, close_rect.max);
+                    if interact && ui.is_enabled() && ui.is_visible()
+                        && detail_note_back_visible(open_bounds, clip)
+                    {
+                        game_notes::record_game_note_back_paint(
+                            ui.ctx(), snapshot.ticket, note.id, row_id, close_id,
+                        );
+                    }
+                    if close.activated && interact && clip.contains_rect(close_rect) {
+                        game_notes::select_game_note(ui, snapshot.ticket, None);
+                        bp.focus.current = Some(row_id);
+                        bp.focus.moved = true;
+                    }
+                    y += row_h;
+                }
+            }
+        }
+    }
+    y - area.top()
+}
+
+fn detail_note_row_id(ticket: game_notes::GameNotesTicket, note_id: u64) -> Id {
+    private_ui_id(("bp-detail-read-note", ticket, note_id))
+}
+
+fn detail_note_back_visible(open_bounds: Rect, clip: Rect) -> bool {
+    primitives::rect_is_finite(open_bounds) && primitives::rect_is_finite(clip)
+        && open_bounds.is_positive() && clip.is_positive()
+        && open_bounds.intersect(clip).is_positive()
+}
+
+#[test]
+fn detail_note_short_view_keeps_unclipped_reading_height() {
+    let context = egui::Context::default();
+    let short = Rect::from_min_size(pos2(0.0, 0.0), vec2(190.0, 72.0));
+    let synthetic = "Synthetic line for scroll geometry.\n".repeat(90);
+    let _ = context.run_ui(egui::RawInput {
+        screen_rect: Some(short), ..Default::default()
+    }, |ui| {
+        let height = detail_note_body(ui, short, short.left(), short.top(), short.width(), 1.0, &synthetic);
+        let clipped = detail_note_body(ui, short, short.left(), short.bottom() + 10.0, short.width(), 1.0, &synthetic);
+        assert!(height > short.height() * 5.0);
+        assert_eq!(height, clipped);
+        // Midway down a long note, both buttons can be out of view. Its
+        // visible body still owns Back, unlike an entirely offscreen note.
+        let source = Rect::from_min_size(pos2(short.left(), -230.0), vec2(short.width(), 34.0));
+        let end = source.bottom() + height + 34.0;
+        assert!(!source.intersect(short).is_positive());
+        assert!(end - 34.0 > short.bottom());
+        let open_bounds = Rect::from_min_max(source.min, pos2(source.right(), end));
+        assert!(detail_note_back_visible(open_bounds, short));
+        assert!(!detail_note_back_visible(open_bounds.translate(vec2(0.0, short.height() + 231.0)), short));
+        assert!(!detail_note_back_visible(open_bounds, Rect::NOTHING));
+
+        let id = Id::unique("synthetic-note-return-row");
+        let mut focus = super::super::focus::Focus::default();
+        focus.begin(ui, None, false);
+        focus.current = Some(id);
+        let hit = primitives::sp_row_action(ui, &mut focus, id, source, short,
+            "Synthetic", None, None, false, 1.0);
+        assert!(hit.focused && hit.response.is_none());
+        let (row, place) = focus.focused().unwrap();
+        assert_eq!(place, super::super::focus::Place::Page);
+        let mut sc = super::super::focus::Scroller::default();
+        sc.pos = 450.0;
+        sc.target = sc.pos;
+        let reveal = DetailReveal {
+            app: 570, pass: ui.ctx().cumulative_pass_nr(), viewport: ui.ctx().viewport_id(), epoch: 1,
+            foreground: short, body: short, pinned_body_top: short.top(), pinned: true,
+            painted_scroll: sc.pos, scale: 1.0,
+        };
+        reveal.reveal(&mut sc, id, row);
+        let content_top = row.top() - short.top() + sc.pos;
+        assert!(sc.target <= content_top);
+        assert!(content_top + row.height() <= sc.target + short.height());
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7068,7 +7223,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                     interface_high_contrast: Some(false), steam_launcher: true, standard_text_scale: true,
                     steam_art: None, store_shots: Vec::new(), social: None, share: None, family: Some(&evidence), primary_scope: None,
-                }, &model, None, None, None);
+                }, &model, None, None, None, None);
                 result = (action, auxiliary);
                 let blocked = remedy == Some(FamilyRemedy::NoAction)
                     || (remedy == Some(FamilyRemedy::ReviewCopies) && !available);
