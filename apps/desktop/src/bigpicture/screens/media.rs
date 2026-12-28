@@ -22,8 +22,540 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::oneshot;
+
+
+/// Native Storage only: the exact owner/login and the received mount instance,
+/// never a drive label or a library-root-derived userdata directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) struct StorageMediaScope {
+    pub(in crate::bigpicture) owner: u64,
+    pub(in crate::bigpicture) login: u64,
+    pub(in crate::bigpicture) root: PathBuf,
+    pub(in crate::bigpicture) steam_root: PathBuf,
+    pub(in crate::bigpicture) dev: u64,
+    pub(in crate::bigpicture) inode: u64,
+    pub(in crate::bigpicture) mount: String,
+    pub(in crate::bigpicture) receipt: Instant,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum StorageMediaKind { Screenshots, Recordings, Background }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum StorageMediaState {
+    Scanning, Busy, NoAuthorizedContent, Unavailable, Ready,
+}
+
+const STORAGE_MEDIA_RECHECK: Duration = Duration::from_secs(15);
+const STORAGE_MEDIA_TTL: Duration = Duration::from_secs(45);
+
+impl StorageMediaScope {
+    fn valid(&self) -> bool {
+        fn absolute(p: &Path) -> bool {
+            p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        }
+        self.owner as u32 != 0 && self.login != 0 && self.dev != 0 && self.inode != 0
+            && !self.mount.is_empty() && absolute(&self.root) && absolute(&self.steam_root)
+            && Instant::now().checked_duration_since(self.receipt).is_some()
+    }
+    fn current_owner(&self, app: &SteamApp) -> bool {
+        self.valid() && !app.demo && crate::offline_ui::session_owner(&app.state) == Some(self.owner)
+            && app.state.launch_epoch == self.login && self.steam_root == app.local.steam_root
+    }
+}
+
+// Same deepest unique kernel mount row as Storage's received VolumeKey. Never
+// treat another bind/overmount or a removed /run/media volume as the same device.
+fn storage_media_covering_mount<'a>(table: &'a str, path: &Path) -> Option<&'a str> {
+    let mut best: Option<(usize, Option<&str>)> = None;
+    let mut ids = std::collections::HashSet::new();
+    let mut root_seen = false;
+    for line in table.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let id = fields.next()?.parse::<u64>().ok()?;
+        fields.next()?.parse::<u64>().ok()?;
+        let (major, minor) = fields.next()?.split_once(':')?;
+        major.parse::<u32>().ok()?;
+        minor.parse::<u32>().ok()?;
+        let root = fields.next()?;
+        let point = fields.next()?;
+        if id == 0 || !ids.insert(id) || !root.starts_with('/') || !point.starts_with('/') { return None; }
+        fields.next()?;
+        fields.by_ref().find(|field| *field == "-")?;
+        fields.next()?; fields.next()?; fields.next()?;
+        if fields.next().is_some() { return None; }
+        let point = PathBuf::from(point.replace("\\040", " ").replace("\\011", "\t")
+            .replace("\\012", "\n").replace("\\134", "\\"));
+        root_seen |= point == Path::new("/");
+        if !path.starts_with(&point) { continue; }
+        let depth = point.components().count();
+        if path.starts_with("/run/media") && (!point.starts_with("/run/media") || depth < 5) { continue; }
+        if best.is_none_or(|(old, _)| depth > old) { best = Some((depth, Some(line))); }
+        else if best.is_some_and(|(old, _)| depth == old) { best = Some((depth, None)); }
+    }
+    if !root_seen { return None; }
+    best?.1
+}
+
+fn storage_media_dir_matches(scope: &StorageMediaScope, table: &str, path: &Path, dir: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(opened) = dir.metadata() else { return false; };
+    let Ok(named) = std::fs::symlink_metadata(path) else { return false; };
+    opened.is_dir() && named.is_dir() && opened.dev() == scope.dev
+        && (named.dev(), named.ino()) == (opened.dev(), opened.ino())
+        && storage_media_covering_mount(table, path) == Some(scope.mount.as_str())
+}
+
+fn storage_media_mount_table(scope: &StorageMediaScope) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    if !scope.valid() { return None; }
+    let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let dir = open_dir_no_symlinks(&scope.root).ok()??;
+    let meta = dir.metadata().ok()?;
+    (meta.ino() == scope.inode && storage_media_dir_matches(scope, &table, &scope.root, &dir)).then_some(table)
+}
+
+#[derive(Clone)]
+struct StorageMediaEntry {
+    key: CardThumbKey,
+    dir: Arc<File>,
+    name: String,
+    size: u64,
+    duration_ms: Option<u64>,
+}
+#[derive(Clone)]
+enum StorageMediaRead {
+    Ready(Arc<Vec<StorageMediaEntry>>, u64),
+    NoAuthorizedContent,
+    Unavailable,
+}
+impl StorageMediaRead {
+    fn state(&self) -> StorageMediaState {
+        match self {
+            Self::Ready(..) => StorageMediaState::Ready,
+            Self::NoAuthorizedContent => StorageMediaState::NoAuthorizedContent,
+            Self::Unavailable => StorageMediaState::Unavailable,
+        }
+    }
+}
+
+fn storage_media_directory(scope:&StorageMediaScope, table:&str, path:&Path) -> Result<Option<Arc<File>>, ()> {
+    // Off-volume paths are not searched. A missing real directory has no
+    // authorized content; a failed identity/permission check is unavailable.
+    if storage_media_covering_mount(table,path) != Some(scope.mount.as_str()) { return Ok(None); }
+    let Some(dir) = open_dir_no_symlinks(path).map_err(|_| ())? else { return Ok(None); };
+    if !storage_media_dir_matches(scope,table,path,&dir) { return Err(()); }
+    Ok(Some(Arc::new(dir)))
+}
+
+fn storage_media_entries(
+    scope:&StorageMediaScope, table:&str, kind:StorageMediaKind, cancelled:&AtomicBool,
+) -> Result<Option<Vec<StorageMediaEntry>>, ()> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let current = || !cancelled.load(Ordering::Acquire);
+    let mut add = |dir:&Arc<File>, parent:&Path, name:std::ffi::OsString,
+        receipt:Option<&recording::RecordingAssetReceipt>| -> Result<(),()> {
+        if !current() { return Err(()); }
+        let path = parent.join(&name);
+        if storage_media_covering_mount(table,&path) != Some(scope.mount.as_str()) { return Ok(()); }
+        let anchored = fd(dir).join(&name);
+        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(&anchored) {
+            Ok(f) => f,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound || e.raw_os_error()==Some(libc::ELOOP) => return Ok(()),
+            Err(_) => return Err(()),
+        };
+        let meta = file.metadata().map_err(|_| ())?;
+        let Some(before) = entry_stamp(&name,&meta) else { return Ok(()); };
+        if meta.dev()!=scope.dev || !storage_media_dir_matches(scope,table,parent,dir) { return Ok(()); }
+        let valid = if let Some(asset) = receipt {
+            let mut file = file;
+            asset.scope.account==scope.owner && asset.path==path && local::media_manager::clip_has_media_payload(&mut file)
+                && recording::owned_recording_stamp_current(asset)
+                && resolve_validated_clip_path(parent,&name,&meta).as_ref()==Some(&path)
+        } else {
+            // Only a real bounded decoder can admit an account screenshot.
+            Screenshots::decode_file(file,Some(CARD_THUMB_MAX_SIZE)).is_ok()
+        };
+        let after = std::fs::symlink_metadata(&anchored).ok().and_then(|m| entry_stamp(&name,&m));
+        if valid && after==Some(before) && current()
+            && storage_media_dir_matches(scope,table,parent,dir)
+            && seen.insert((before.0,before.1)) {
+            let label = sanitize_filename(&name);
+            out.push(StorageMediaEntry { key:CardThumbKey{path,stamp:before}, dir:dir.clone(),
+                name:label, size:before.2, duration_ms:receipt.map(|asset|asset.duration_ms) });
+        }
+        Ok(())
+    };
+    match kind {
+        StorageMediaKind::Screenshots => {
+            let remote=scope.steam_root.join("userdata").join((scope.owner as u32).to_string()).join("760").join("remote");
+            let Some(remote_fd)=storage_media_directory(scope,table,&remote)? else { return Ok(None); };
+            for game in std::fs::read_dir(fd(&remote_fd)).map_err(|_| ())? {
+                if !current() { return Err(()); }
+                let game=game.map_err(|_| ())?;
+                let name=game.file_name();
+                let Some(id)=name.to_str().and_then(|s|s.parse::<u32>().ok()).filter(|&id|id!=0) else { continue; };
+                if name!=std::ffi::OsString::from(id.to_string()) || !game.file_type().map_err(|_| ())?.is_dir() { continue; }
+                let parent=remote.join(name).join("screenshots");
+                let Some(dir)=storage_media_directory(scope,table,&parent)? else { continue; };
+                for entry in std::fs::read_dir(fd(&dir)).map_err(|_| ())? {
+                    let name=entry.map_err(|_| ())?.file_name();
+                    if supported(Path::new(&name)) { add(&dir,&parent,name,None)?; }
+                }
+            }
+            if !storage_media_dir_matches(scope,table,&remote,&remote_fd) { return Err(()); }
+        }
+        StorageMediaKind::Recordings => {
+            let Some(root)=recording::default_recordings_dir() else { return Ok(None); };
+            let Some(dir)=storage_media_directory(scope,table,&root)? else { return Ok(None); };
+            let index=root.join(".assets-v1");
+            if storage_media_covering_mount(table,&index)!=Some(scope.mount.as_str()) { return Err(()); }
+            let assets=recording::storage_owned_recording_assets(&root,scope.owner,current,|path| {
+                storage_media_covering_mount(table,path)==Some(scope.mount.as_str())
+                    && std::fs::symlink_metadata(path).is_ok_and(|m|m.dev()==scope.dev&&!m.file_type().is_symlink())
+            })?;
+            for (path,asset) in &assets {
+                let Some(name)=path.file_name() else { continue; };
+                if path.parent()!=Some(root.as_path()) || !is_clip_file(Path::new(name))
+                    || local::media_manager::recording_in_scope(name,None).and_then(|(app,_)|app)!=Some(asset.scope.app_id) {continue;}
+                add(&dir,&root,name.to_os_string(),Some(asset))?;
+            }
+            if !storage_media_dir_matches(scope,table,&root,&dir) { return Err(()); }
+        }
+        StorageMediaKind::Background => return Ok(None),
+    }
+    if !current() { return Err(()); }
+    out.sort_by(|a,b| b.key.stamp.3.cmp(&a.key.stamp.3)
+        .then_with(|| b.key.stamp.4.cmp(&a.key.stamp.4)).then_with(|| a.key.path.cmp(&b.key.path)));
+    Ok(Some(out))
+}
+
+#[derive(Clone)]
+struct StorageMediaReadout {
+    screenshots: StorageMediaRead,
+    recordings: StorageMediaRead,
+    recording_volume: Option<bool>,
+}
+impl StorageMediaReadout {
+    fn get(&self,kind:StorageMediaKind)->Option<&StorageMediaRead> {
+        match kind { StorageMediaKind::Screenshots=>Some(&self.screenshots),
+            StorageMediaKind::Recordings=>Some(&self.recordings),StorageMediaKind::Background=>None }
+    }
+}
+
+fn storage_media_read(scope:&StorageMediaScope,cancel:&AtomicBool)->Option<StorageMediaReadout> {
+    let table=storage_media_mount_table(scope)?;
+    let read=|kind| match storage_media_entries(scope,&table,kind,cancel) {
+        Ok(Some(entries)) => match entries.iter().try_fold(0u64,|n,e|n.checked_add(e.size)) {
+            Some(bytes)=>StorageMediaRead::Ready(Arc::new(entries),bytes),
+            None=>StorageMediaRead::Unavailable,
+        },
+        Ok(None)=>StorageMediaRead::NoAuthorizedContent,
+        Err(())=>StorageMediaRead::Unavailable,
+    };
+    let recording_volume=match recording::default_recordings_dir() {
+        Some(root)=>storage_media_directory(scope,&table,&root).ok().map(|dir|dir.is_some()),
+        None=>Some(false),
+    };
+    let result=StorageMediaReadout { screenshots:read(StorageMediaKind::Screenshots), recordings:read(StorageMediaKind::Recordings), recording_volume };
+    (!cancel.load(Ordering::Acquire) && storage_media_mount_table(scope).as_deref()==Some(table.as_str())).then_some(result)
+}
+
+enum StorageMediaProbePhase {
+    Pending(oneshot::Receiver<Option<StorageMediaReadout>>),
+    Ready(Instant,Option<StorageMediaReadout>),
+}
+struct StorageMediaProbe {
+    scope:StorageMediaScope,
+    cancel:Arc<AtomicBool>,
+    phase:StorageMediaProbePhase,
+    started:Instant,
+    verified:Option<Instant>,
+    mount_check:Option<oneshot::Receiver<bool>>,
+}
+impl Drop for StorageMediaProbe {
+    fn drop(&mut self) { self.cancel.store(true,Ordering::Release); }
+}
+fn start_storage_media_probe(ctx:&egui::Context,scope:&StorageMediaScope)->StorageMediaProbe {
+    let (tx,rx)=oneshot::channel();
+    let cancel=Arc::new(AtomicBool::new(false));
+    let worker_cancel=cancel.clone();
+    let expected=scope.clone();
+    let wake=ctx.clone();
+    let _=std::thread::Builder::new().name("aurora-storage-media".into()).spawn(move|| {
+        if !tx.is_closed() {
+            let result=storage_media_read(&expected,&worker_cancel);
+            if tx.send(result).is_ok() {wake.request_repaint();}
+        }
+    });
+    StorageMediaProbe{scope:scope.clone(),cancel,phase:StorageMediaProbePhase::Pending(rx),started:Instant::now(),verified:None,mount_check:None}
+}
+type StorageMediaCache=Arc<std::sync::Mutex<StorageMediaProbe>>;
+fn storage_media_cache_key(ctx:&egui::Context)->Id {Id::unique(("storage-media-volume",ctx.viewport_id()))}
+
+fn storage_media_readout(ctx:&egui::Context,scope:&StorageMediaScope)->(StorageMediaState,Option<StorageMediaReadout>) {
+    if !scope.valid() {return (StorageMediaState::Unavailable,None);}
+    let key=storage_media_cache_key(ctx);
+    let cache=ctx.data(|d|d.get_temp::<StorageMediaCache>(key));
+    let cache=if let Some(cache)=cache {cache} else {
+        let cache=Arc::new(std::sync::Mutex::new(start_storage_media_probe(ctx,scope)));
+        ctx.data_mut(|d|d.insert_temp(key,cache.clone()));
+        cache
+    };
+    let Ok(mut probe)=cache.try_lock() else {return (StorageMediaState::Scanning,None);};
+    if probe.scope!=*scope {
+        *probe=start_storage_media_probe(ctx,scope);
+    }
+    let now=Instant::now();
+    if let StorageMediaProbePhase::Pending(rx)=&mut probe.phase {
+        let ready=match rx.try_recv() {
+            Ok(result)=>Some(result),
+            Err(oneshot::error::TryRecvError::Closed)=>Some(None),
+            Err(oneshot::error::TryRecvError::Empty)=>None,
+        };
+        if let Some(result)=ready {
+            probe.verified=result.as_ref().map(|_|now);
+            probe.phase=StorageMediaProbePhase::Ready(now,result);
+        }
+        else if now.saturating_duration_since(probe.started)>=STORAGE_MEDIA_TTL {
+            probe.cancel.store(true,Ordering::Release);
+            probe.phase=StorageMediaProbePhase::Ready(now,None);
+        }
+    }
+    if matches!(&probe.phase,StorageMediaProbePhase::Ready(at,_) if now.saturating_duration_since(*at)>=STORAGE_MEDIA_RECHECK) {
+        *probe=start_storage_media_probe(ctx,scope);
+    }
+    // Keep a live, inexpensive mount-only witness while the actual file
+    // inventory is cached. An old readout is never a fresh volume identity.
+    if let Some(check)=&mut probe.mount_check {
+        match check.try_recv() {
+            Ok(true)=>{probe.verified=Some(now);probe.mount_check=None;}
+            Ok(false)|Err(oneshot::error::TryRecvError::Closed)=>{
+                probe.verified=None;probe.mount_check=None;
+                probe.phase=StorageMediaProbePhase::Ready(now,None);
+            }
+            Err(oneshot::error::TryRecvError::Empty)=>{}
+        }
+    }
+    if matches!(&probe.phase,StorageMediaProbePhase::Ready(_,Some(_))) && probe.mount_check.is_none()
+        && probe.verified.is_none_or(|at|now.saturating_duration_since(at)>=Duration::from_millis(750)) {
+        let expected=scope.clone();let wake=ctx.clone();let (tx,rx)=oneshot::channel();
+        let _=std::thread::Builder::new().name("aurora-storage-media-mount".into()).spawn(move||{
+            let current=storage_media_mount_table(&expected).is_some();
+            if tx.send(current).is_ok(){wake.request_repaint();}
+        });
+        probe.mount_check=Some(rx);
+    }
+    ctx.request_repaint_after(Duration::from_millis(750));
+    if matches!(&probe.phase,StorageMediaProbePhase::Ready(_,Some(_)))
+        && probe.verified.is_none_or(|at|now.saturating_duration_since(at)>Duration::from_secs(2)) {
+        return (StorageMediaState::Scanning,None);
+    }
+    match &probe.phase {
+        StorageMediaProbePhase::Pending(_)=>(StorageMediaState::Scanning,None),
+        StorageMediaProbePhase::Ready(_,None)=>(StorageMediaState::Unavailable,None),
+        StorageMediaProbePhase::Ready(_,Some(readout))=>(StorageMediaState::Ready,Some(readout.clone())),
+    }
+}
+
+pub(in crate::bigpicture) fn storage_media_snapshot(ctx:&egui::Context,scope:&StorageMediaScope)
+    ->Option<Vec<(StorageMediaKind,u64,u64)>> {
+    let (_,readout)=storage_media_readout(ctx,scope);
+    let readout=readout?;
+    Some(storage_media_counts(&readout))
+}
+
+fn storage_media_counts(readout:&StorageMediaReadout)->Vec<(StorageMediaKind,u64,u64)> {
+    [StorageMediaKind::Screenshots,StorageMediaKind::Recordings].into_iter().filter_map(|kind| {
+        let StorageMediaRead::Ready(entries,bytes)=readout.get(kind)? else{return None;};
+        Some((kind,u64::try_from(entries.len()).ok()?,*bytes))
+    }).collect()
+}
+
+pub(in crate::bigpicture) fn storage_media_state(ctx:&egui::Context,scope:&StorageMediaScope,kind:StorageMediaKind)->StorageMediaState {
+    let (state,readout)=storage_media_readout(ctx,scope);
+    if kind==StorageMediaKind::Background {
+        // Only report another original same-owner background capture's actual
+        // busy state when its storage root belongs to this exact mount. There
+        // is no idle retained sealed review in the current capture lifecycle.
+        return match readout.as_ref().map(|r|r.recording_volume) {
+            Some(Some(false))=>StorageMediaState::NoAuthorizedContent,
+            Some(None)=>StorageMediaState::Unavailable,
+            Some(Some(true))=>match recording::storage_background_review_state(scope.owner) {
+                recording::StorageBackgroundReviewState::Busy=>StorageMediaState::Busy,
+                recording::StorageBackgroundReviewState::NoAuthorizedContent=>StorageMediaState::NoAuthorizedContent,
+                recording::StorageBackgroundReviewState::Unavailable=>StorageMediaState::Unavailable,
+            },
+            None=>state,
+        };
+    }
+    readout.as_ref().and_then(|r|r.get(kind)).map_or(state,StorageMediaRead::state)
+}
+
+#[derive(Clone)]
+struct StorageMediaVisit {
+    scope:StorageMediaScope,
+    kind:StorageMediaKind,
+    epoch:u64,
+    page:usize,
+    selected:Option<CardThumbKey>,
+}
+
+pub(in crate::bigpicture) fn open_storage_media(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,
+    scope:&StorageMediaScope,kind:StorageMediaKind)->bool {
+    if !is_steam_skin(ctx) || !scope.current_owner(f.app) || ctx.current_pass_index()!=0 || ctx.will_discard()
+        || kind==StorageMediaKind::Background || storage_media_state(ctx,scope,kind)!=StorageMediaState::Ready
+        || storage_media_mount_table(scope).is_none() {return false;}
+    let depth=bp.stack.len();
+    let previous=bp.page_focus_epoch;
+    bp.open(Page::Media(0),f.now);
+    if bp.page()!=Page::Media(0) || bp.stack.len()!=depth+1 || bp.page_focus_epoch==previous {return false;}
+    bp.media.storage_visit=Some(StorageMediaVisit{scope:scope.clone(),kind,epoch:bp.page_focus_epoch,page:0,selected:None});
+    ctx.request_repaint();
+    true
+}
+
+fn storage_media_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId)->f32 {
+    use super::super::steam_skin::SpPalette;
+    let Some(mut visit)=bp.media.storage_visit.clone() else {return f.view.height();};
+    let area=f.view.shrink2(vec2(f.pad,12.0*f.s));
+    let scale=f.s.max(0.1);
+    let p=ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+    p.rect_filled(area,egui::CornerRadius::ZERO,SpPalette::GREYNEUTRAL_2);
+    let title=match visit.kind {StorageMediaKind::Screenshots=>t!("Screenshots"),
+        StorageMediaKind::Recordings=>t!("Game clips"),StorageMediaKind::Background=>t!("Background recording")};
+    let current=id==0 && visit.epoch==bp.page_focus_epoch && visit.scope.current_owner(f.app) && is_steam_skin(ui.ctx());
+    let (status,readout)=if current {storage_media_readout(ui.ctx(),&visit.scope)}
+        else {(StorageMediaState::Unavailable,None)};
+    let result=readout.as_ref().and_then(|r|r.get(visit.kind));
+    let state=result.map_or(status,StorageMediaRead::state);
+    let label=match state {
+        StorageMediaState::Scanning=>t!("Loading…"),
+        StorageMediaState::Busy=>t!("Recording is busy"),
+        StorageMediaState::NoAuthorizedContent=>t!("No items here"),
+        StorageMediaState::Unavailable=>t!("Unavailable"),
+        StorageMediaState::Ready=>title,
+    };
+    paint::line(&p,pos2(area.left(),area.top()+24.0*scale),Align2::LEFT_CENTER,title,
+        w::font_bold(30.0*scale),SpPalette::HIGH_EMPHASIS,area.width());
+    let back=Rect::from_min_size(pos2(area.left(),area.bottom()-54.0*scale),vec2(200.0*scale,48.0*scale));
+    let back_id=Id::unique(("storage-media-back",visit.epoch));
+    let hit=bp.focus.item(ui,back_id,back,ui.clip_rect(),Place::Page);
+    let shown=paint::pill(ui,&f.t,back,None,t!("Back"),Kind::Secondary,&hit,scale,None);
+    if hit.focused {bp.focus.ring_around(shown,shown.height()/2.0);}
+    if hit.activated && !bp.focus.moved {bp.back(f.now);return f.view.height();}
+    bp.preferred=Some(back_id);
+    let Some(StorageMediaRead::Ready(entries,bytes))=result else {
+        bp.media.card_thumbs=CardThumbCache::default();
+        visit.selected=None;
+        bp.media.storage_visit=Some(visit);
+        paint::line(&p,area.center(),Align2::CENTER_CENTER,label,w::font(20.0*scale),
+            SpPalette::HIGH_EMPHASIS,area.width());
+        return f.view.height();
+    };
+    let selected=visit.selected.as_ref().and_then(|key|entries.iter().find(|entry|&entry.key==key));
+    let header=selected.map_or_else(||format!("{} · {}",entries.len(),ui::bytes(*bytes)),
+        |entry|format!("{} · {}{}",entry.name,ui::bytes(entry.size),entry.duration_ms.map_or(String::new(),|ms|format!(" · {}",media_recording_duration(ms)))));
+    paint::line(&p,pos2(area.left(),area.top()+57.0*scale),Align2::LEFT_CENTER,&header,
+        w::font(18.0*scale),SpPalette::HIGH_EMPHASIS,area.width());
+    if entries.is_empty() {
+        paint::line(&p,area.center(),Align2::CENTER_CENTER,t!("No items here"),w::font(20.0*scale),
+            SpPalette::HIGH_EMPHASIS,area.width());
+        return f.view.height();
+    }
+    let columns=4usize;
+    let gap=12.0*scale;
+    let body=Rect::from_min_max(pos2(area.left(),area.top()+80.0*scale),pos2(area.right(),back.top()-60.0*scale));
+    if !body.is_positive(){return f.view.height();}
+    let width=((body.width()-gap*(columns-1) as f32)/columns as f32).max(1.0);
+    let height=(body.height()*0.5-gap).max(1.0);
+    let capacity=columns*2;
+    let pages=entries.len().div_ceil(capacity);
+    visit.page=visit.page.min(pages-1);
+    let first=visit.page*capacity;
+    if visit.selected.as_ref().is_some_and(|key|!entries.iter().any(|e|&e.key==key)){visit.selected=None;}
+    bp.media.card_thumbs.set_visible_budget(capacity);
+    bp.media.card_thumbs.poll(ui.ctx());
+    for (slot,entry) in entries.iter().skip(first).take(capacity).enumerate() {
+        let col=slot%columns;let row=slot/columns;
+        let rect=Rect::from_min_size(pos2(body.left()+col as f32*(width+gap),body.top()+row as f32*(height+gap)),vec2(width,height));
+        let card_id=Id::unique(("storage-media-card",visit.epoch,&entry.key.path,entry.key.stamp.0,entry.key.stamp.1));
+        let hit=bp.focus.item(ui,card_id,rect,body.intersect(ui.clip_rect()),Place::Page);
+        if hit.activated&&!bp.focus.moved {visit.selected=Some(entry.key.clone());}
+        if slot==0 {bp.preferred=Some(card_id);}
+        let fill=if hit.focused {SpPalette::FOCUS_BG}else{SpPalette::GREYNEUTRAL_6};
+        let ink=if hit.focused {SpPalette::FOCUS_INK}else{SpPalette::HIGH_EMPHASIS};
+        p.rect_filled(rect,egui::CornerRadius::ZERO,fill);
+        if visit.selected.as_ref()==Some(&entry.key) {
+            p.rect_stroke(rect,egui::CornerRadius::ZERO,egui::Stroke::new(2.0*scale,SpPalette::HIGH_EMPHASIS),egui::StrokeKind::Inside);
+        }
+        let image=Rect::from_min_max(rect.min,pos2(rect.right(),(rect.bottom()-32.0*scale).max(rect.top())));
+        let key=entry.key.clone();
+        let dir=entry.dir.clone();
+        let expected=visit.scope.clone();
+        let wake=ui.ctx().clone();
+        let thumb=bp.media.card_thumbs.get_or_request(&entry.key,|tx|{
+            f.app._rt.spawn_blocking(move|| {
+                if tx.is_closed(){return;}
+                // Scoped screenshot browse reads only the original file, never
+                // another mount's sidecar. Recording preview may use the existing
+                // validated local preview cache, not a public/cloud route.
+                let result=(|| {
+                    let table=storage_media_mount_table(&expected).ok_or(CardThumbError::Unreadable)?;
+                    let parent=key.path.parent().ok_or(CardThumbError::Unreadable)?;
+                    if !storage_media_dir_matches(&expected,&table,parent,&dir) {return Err(CardThumbError::Unreadable);}
+                    let name=key.path.file_name().ok_or(CardThumbError::Unreadable)?;
+                    let mut file=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK)
+                        .open(fd(&dir).join(name)).map_err(|_|CardThumbError::Unreadable)?;
+                    let meta=file.metadata().map_err(|_|CardThumbError::Unreadable)?;
+                    if entry_stamp(name,&meta)!=Some(key.stamp)||storage_media_covering_mount(&table,&key.path)!=Some(expected.mount.as_str()) {
+                        return Err(CardThumbError::Unreadable);
+                    }
+                    let decoded=if is_clip_file(&key.path) {
+                        if !local::media_manager::clip_has_media_payload(&mut file){return Err(CardThumbError::Corrupt);}
+                        // No ffmpeg/cache write is needed just to review storage.
+                        return Err(CardThumbError::NoPreview);
+                    }else{Screenshots::decode_file(file,Some(CARD_THUMB_MAX_SIZE)).map_err(|_|CardThumbError::Corrupt)?};
+                    if storage_media_mount_table(&expected).as_deref()!=Some(table.as_str())
+                        || std::fs::symlink_metadata(fd(&dir).join(name)).ok().and_then(|m|entry_stamp(name,&m))!=Some(key.stamp) {
+                        return Err(CardThumbError::Unreadable);
+                    }
+                    Ok(decoded)
+                })();
+                if tx.send(result).is_ok(){wake.request_repaint();}
+            });
+        });
+        if let Some((texture,size))=thumb.texture(){
+            let [w,h]=size;let fitted=fit([w,h],image.width(),image.height());
+            p.image(texture,Rect::from_center_size(image.center(),vec2(fitted[0],fitted[1])),
+                Rect::from_min_max(pos2(0.0,0.0),pos2(1.0,1.0)),Color32::WHITE);
+        }else{paint_card_status(&p,image,Some(thumb),scale);}
+        let caption=format!("{} · {}",entry.name,ui::bytes(entry.size));
+        paint::line(&p,pos2(rect.left()+6.0*scale,rect.bottom()-16.0*scale),Align2::LEFT_CENTER,&caption,
+            w::font(16.0*scale),ink,(rect.width()-12.0*scale).max(1.0));
+    }
+    let mut go=0i8;
+    for (delta,text) in [(-1,t!("Previous")),(1,t!("Next"))] {
+        let x=if delta<0{area.center().x-220.0*scale}else{area.center().x+20.0*scale};
+        let rect=Rect::from_min_size(pos2(x,back.top()-54.0*scale),vec2(200.0*scale,48.0*scale));
+        if (delta<0&&visit.page>0)||(delta>0&&visit.page+1<pages) {
+            let item=bp.focus.item(ui,Id::unique(("storage-media-page",visit.epoch,delta)),rect,ui.clip_rect(),Place::Page);
+            let shown=paint::pill(ui,&f.t,rect,None,text,Kind::Secondary,&item,scale,None);
+            if item.focused{bp.focus.ring_around(shown,shown.height()/2.0);}
+            if item.activated&&!bp.focus.moved{go=delta;}
+        }
+    }
+    if go!=0{
+        visit.page=visit.page.saturating_add_signed(isize::from(go)).min(pages-1);
+        visit.selected=None;
+        ui.ctx().request_repaint();
+    }
+    bp.media.storage_visit=Some(visit);
+    f.view.height()
+}
 
 const PAGE_SIZE: usize = 8;
 const MIN_MEDIA_ACTION_PILL_HEIGHT: f32 = 44.0;
@@ -2934,6 +3466,7 @@ fn cached_media_caption(ui: &Ui, slot: &'static str, version: Id, make: impl FnO
 
 #[derive(Default)]
 pub(in crate::bigpicture) struct Gallery {
+    storage_visit: Option<StorageMediaVisit>,
     scope: Option<(u64, AppId, PathBuf)>,
     shared: bool,
     tab: MediaTab,
@@ -3460,7 +3993,7 @@ impl Gallery {
     }
 
     pub(in crate::bigpicture) fn can_switch_tabs(&self) -> bool {
-        !self.fullscreen && !self.media_modal_open()
+        self.storage_visit.is_none() && !self.fullscreen && !self.media_modal_open()
     }
 
     fn shoulder_tab(&self, left: bool, right: bool) -> Option<MediaTab> {
@@ -3983,6 +4516,7 @@ impl Gallery {
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -> f32 {
+    if bp.media.storage_visit.is_some() { return storage_media_page(bp,ui,f,id); }
     let area = f.view.shrink2(vec2(f.pad, 12.0 * f.s));
     let steam_skin = is_steam_skin(ui.ctx());
     let same = bp.media.same_scope(f.app, id);
@@ -6509,6 +7043,34 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w34_storage_media_mount_requires_exact_unique_covering_row() {
+        use super::*;
+        let root="1 0 8:1 / / rw - ext4 /dev/root rw";
+        let selected="2 1 8:2 / /run/media/user/volume rw - ext4 /dev/data rw";
+        let other="3 2 8:2 / /run/media/user/volume/private rw - ext4 /dev/data rw";
+        let table=format!("{root}\n{selected}\n{other}");
+        assert_eq!(storage_media_covering_mount(&table,Path::new("/run/media/user/volume/steamapps")),Some(selected));
+        assert_eq!(storage_media_covering_mount(&table,Path::new("/run/media/user/volume/private/shot.jpg")),Some(other));
+        assert_eq!(storage_media_covering_mount(root,Path::new("/run/media/user/volume/steamapps")),None);
+        let overmount="4 1 8:2 / /run/media/user/volume rw - ext4 /dev/data rw";
+        assert_eq!(storage_media_covering_mount(&format!("{table}\n{overmount}"),Path::new("/run/media/user/volume")),None);
+        assert_eq!(storage_media_covering_mount(&format!("{table}\n{selected}"),Path::new("/run/media/user/volume")),None);
+    }
+
+    #[test]
+    fn w34_storage_media_counts_do_not_turn_unknown_into_zero() {
+        use super::*;
+        let readout=StorageMediaReadout{screenshots:StorageMediaRead::Ready(Arc::new(Vec::new()),0),
+            recordings:StorageMediaRead::Unavailable,recording_volume:Some(true)};
+        assert_eq!(storage_media_counts(&readout),vec![(StorageMediaKind::Screenshots,0,0)]);
+        assert_eq!(readout.recordings.state(),StorageMediaState::Unavailable);
+        assert!(readout.get(StorageMediaKind::Background).is_none());
+        let absent=StorageMediaReadout{screenshots:StorageMediaRead::NoAuthorizedContent,recordings:StorageMediaRead::Unavailable,recording_volume:Some(false)};
+        assert!(storage_media_counts(&absent).is_empty());
+        assert_eq!(absent.screenshots.state(),StorageMediaState::NoAuthorizedContent);
+    }
+
     #[test]
     fn w31_media_background_no_ticket_is_instruction_not_fake_zero_save() {
         use super::{media_background_replay_row, MediaRecordingAction};

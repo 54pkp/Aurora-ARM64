@@ -6648,3 +6648,8 @@
 "Recommended tags" = "推荐标签"
 "Cloud not verified. Retry in More options." = "云端尚未校验，请在“更多选项”中重试。"
 "No single running game is confirmed. Use the mixer." = "无法确认唯一运行的游戏。请使用混音器。"
+"Frame generation request" = "补帧请求"
+"Measured frame generation" = "实测补帧"
+"Running shortcut; frame generation not measured" = "快捷方式运行中；补帧未实测"
+"No single game confirmed" = "无法确认唯一游戏"
+"Text symbols" = "文字符号"

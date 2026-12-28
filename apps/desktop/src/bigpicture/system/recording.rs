@@ -4357,19 +4357,26 @@ fn persist_published_asset(root:&Path,scope:&RecordingScope,job_id:u64,path:&Pat
 }
 #[cfg(target_os="linux")]
 fn read_published_asset(root:&Path,owner:u64,job_id:u64)->Option<RecordingAssetReceipt>{
+    read_published_asset_with(root,owner,job_id,&|_|true)
+}
+
+#[cfg(target_os="linux")]
+fn read_published_asset_with(root:&Path,owner:u64,job_id:u64,allowed:&impl Fn(&Path)->bool)->Option<RecordingAssetReceipt>{
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt,OpenOptionsExt};
     if owner==0||job_id==0{return None;}
     let dir=published_asset_dir(root,false).ok()?;
+    let manifest=dir.join(format!("{owner}-{job_id}.json"));
+    if !allowed(&manifest){return None;}
     let file=fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK)
-        .open(dir.join(format!("{owner}-{job_id}.json"))).ok()?;
+        .open(manifest).ok()?;
     let m=file.metadata().ok()?;
     if !m.is_file()||m.uid()!=unsafe{libc::geteuid()}||m.mode()&0o077!=0||m.len()>16*1024{return None;}
     let mut bytes=Vec::new();file.take(16*1024+1).read_to_end(&mut bytes).ok()?;
     if bytes.len()>16*1024{return None;}
     let r:RecordingAssetReceipt=serde_json::from_slice(&bytes).ok()?;
     (r.scope.account==owner&&r.scope.valid()&&r.job_id==job_id&&r.path.parent()==Some(root)
-        &&actual_container(&r.path)==Some(r.container)&&r.duration_ms>0
+        &&allowed(&r.path)&&actual_container(&r.path)==Some(r.container)&&r.duration_ms>0
         &&r.sha256.len()==64&&r.sha256.bytes().all(|b|b.is_ascii_hexdigit())
         &&TrimSourceStamp::read(&r.path).ok()==Some(r.stamp)).then_some(r)
 }
@@ -4399,6 +4406,82 @@ fn collect_recording_assets(root:&Path,owner:u64,current:impl Fn()->bool)->std::
     for path in ambiguous{assets.remove(&path);}
     assets
 }
+// Storage's scoped read distinguishes an unreadable index from a complete
+// empty index. It never reads another owner's receipt or another mount's asset.
+/// Read-only Storage status. Never warm or initialize the recorder, take
+/// ownership of a ring, extend its lifetime, or infer a usable review ticket.
+#[cfg(target_os="linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StorageBackgroundReviewState { Busy, NoAuthorizedContent, Unavailable }
+
+#[cfg(target_os="linux")]
+fn storage_background_status(original_scope:bool, busy:Option<bool>)->StorageBackgroundReviewState {
+    if !original_scope {return StorageBackgroundReviewState::NoAuthorizedContent;}
+    match busy {
+        Some(true)=>StorageBackgroundReviewState::Busy,
+        Some(false)=>StorageBackgroundReviewState::NoAuthorizedContent,
+        None=>StorageBackgroundReviewState::Unavailable,
+    }
+}
+
+#[cfg(target_os="linux")]
+pub(crate) fn storage_background_review_state(owner:u64)->StorageBackgroundReviewState {
+    if owner==0{return StorageBackgroundReviewState::Unavailable;}
+    let Some(global)=GLOBAL_MANAGER.get() else{return StorageBackgroundReviewState::NoAuthorizedContent;};
+    let Ok(manager)=global.try_lock() else{return StorageBackgroundReviewState::Unavailable;};
+    let live=manager.running_scope().filter(|scope|scope.account==owner
+        && manager.effective_capture_mode()==RecordingMode::Background);
+    let covered=manager.covered_replay_scope().filter(|scope|scope.account==owner);
+    let Some(expected)=live.as_ref().or(covered) else{
+        return StorageBackgroundReviewState::NoAuthorizedContent;
+    };
+    if manager.capture_scope.as_ref()==Some(expected)
+        && (manager.background_armed || manager.ring.is_some() || manager.pending_ring.is_some()) {
+        return StorageBackgroundReviewState::Busy;
+    }
+    if manager.ring_stopping.as_ref().is_some_and(|done|!done.load(Ordering::Acquire)) {
+        return StorageBackgroundReviewState::Busy;
+    }
+    let pending=manager.async_save.try_lock().ok().map(|status|
+        status.replay_reads.keys().any(|job|status.scoped_pending.get(job)==Some(expected)));
+    // Ordinary cover retains only the already-admitted pending replay job.
+    // The actual stop path takes and drops the ring and its private TempDir;
+    // even a remaining covered scope after that work completes is NOT an
+    // independently sealed review inventory. No read-only lease is extended.
+    storage_background_status(true,pending)
+}
+
+#[cfg(target_os="linux")]
+pub(crate) fn storage_owned_recording_assets(
+    root:&Path,owner:u64,current:impl Fn()->bool,allowed:impl Fn(&Path)->bool,
+)->Result<std::collections::BTreeMap<PathBuf,RecordingAssetReceipt>,()> {
+    if owner==0 || !current() {return Err(());}
+    let dir=match published_asset_dir(root,false){
+        Ok(dir)=>dir,
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(Default::default()),
+        Err(_)=>return Err(()),
+    };
+    if !allowed(&dir){return Err(());}
+    let mut assets=std::collections::BTreeMap::new();
+    let mut ambiguous=std::collections::BTreeSet::new();
+    let prefix=format!("{owner}-");
+    for entry in fs::read_dir(&dir).map_err(|_|())?{
+        if !current(){return Err(());}
+        let name=entry.map_err(|_|())?.file_name();
+        let Some(name)=name.to_str() else{continue;};
+        let Some(job)=name.strip_prefix(&prefix).and_then(|n|n.strip_suffix(".json")).and_then(|n|n.parse::<u64>().ok()) else{continue;};
+        if name!=format!("{owner}-{job}.json"){continue;}
+        if !allowed(&dir.join(name)){return Err(());}
+        if let Some(asset)=read_published_asset_with(root,owner,job,&allowed){
+            let path=asset.path.clone();
+            if assets.insert(path.clone(),asset).is_some(){ambiguous.insert(path);}
+        }
+    }
+    if !current() || !allowed(&dir){return Err(());}
+    for path in ambiguous{assets.remove(&path);}
+    Ok(assets)
+}
+
 #[cfg(target_os="linux")]
 pub(crate) fn owned_recording_stamp_current(asset:&RecordingAssetReceipt)->bool{
     TrimSourceStamp::read(&asset.path).ok()==Some(asset.stamp)
@@ -5081,6 +5164,16 @@ fn stop_child_gracefully(child: &mut std::process::Child) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn w34_storage_background_never_converts_busy_or_closed_scope_into_review() {
+        use super::*;
+        assert_eq!(storage_background_status(false,Some(true)),StorageBackgroundReviewState::NoAuthorizedContent);
+        assert_eq!(storage_background_status(true,Some(true)),StorageBackgroundReviewState::Busy);
+        assert_eq!(storage_background_status(true,Some(false)),StorageBackgroundReviewState::NoAuthorizedContent);
+        assert_eq!(storage_background_status(true,None),StorageBackgroundReviewState::Unavailable);
+    }
 
     fn synthetic_recording_tools(
         ffmpeg: Option<MediaToolProblem>,
