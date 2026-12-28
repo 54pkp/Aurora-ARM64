@@ -11,7 +11,7 @@ use super::steam_skin::{SpMetrics, SpPalette};
 use super::steam_skin_panels::{self, SteamSkinPalette};
 use super::steam_ui::{primitives, qam::{self, Gap12, rail}};
 use super::steam_ui::qam::quick_settings::{self, QuickSettingsNavigation};
-use super::steam_ui::qam::performance::{PerformanceReadout, ReadoutKind, draw_readout};
+use super::steam_ui::qam::performance::{DisabledSliderCaption, DisabledToggleRow, PerformanceReadout, ReadoutKind, draw_readout};
 use super::color_pass::{
     ColorPreset, DISPLAY_TEMP_STEPS_K, VIBRANCY_MAX, VIBRANCY_MIN,
 };
@@ -6615,35 +6615,25 @@ impl PerfUnavailableReason {
 fn qa_disabled_perf_slider_with_reason(rows: &mut DrawerRows<'_>, label: &str, ticks: &[&str],
     unavailable: PerfUnavailableReason) {
     let ticks = (!ticks.is_empty()).then_some(ticks);
-    let rect = steam_qam_field_rect(rows, if ticks.is_some() { 76.0 } else { 64.0 });
     let s = rows.s;
-    let palette = SteamSkinPalette::steam_deck_dark();
-    let painter = rows.ui.painter();
-    let mut disabled = painter.clone();
+    let width = rows.span.span() + 2.0 * steam_skin_panels::QAM_CONTENT_PAD_X * s;
+    let caption = DisabledSliderCaption::measure(rows.ui.painter(), width, s, label, unavailable.label());
+    let base_height = if ticks.is_some() { 76.0 } else { 64.0 };
+    let rect = steam_qam_field_rect(rows, base_height + caption.extra_height());
+    let visible = rect.intersect(rows.ui.clip_rect()).intersect(rows.ui.painter().clip_rect()).intersect(rows.clip);
+    if !visible.is_positive() {
+        return;
+    }
+
+    let p = rows.ui.painter().with_clip_rect(visible);
+    let mut disabled = p.with_clip_rect(caption.rail_clip(rect).intersect(visible));
     disabled.set_opacity(rows.ui.opacity() * 0.55);
-    // Retain the native rail and notches, never a stale saved/effective value.
-    // No FOCUS, step, hit registration or motion for this unsupported control.
+    // Retain the passive rail and notches. No focus, step or hit registration.
     let _ = paint_steam_sp_slider_row_with_focus(
-        &disabled, rect, None, ticks, "", "", 0.0, false, s, &palette,
-        QamSliderRail::Standard, None,
+        &disabled, rect, None, ticks, "", "", 0.0, false, s,
+        &SteamSkinPalette::steam_deck_dark(), QamSliderRail::Standard, None,
     );
-    let pad = (16.0 * s).min(rect.width() * 0.16);
-    let width = (rect.width() - 2.0 * pad).max(1.0);
-    let reason = unavailable.label();
-    let font = w::font_medium(11.0 * s);
-    let reason_width = paint::text_width(painter, reason, font.clone()).min(width * 0.60);
-    let gap = 6.0 * s;
-    let label_width = (width - reason_width - gap).max(1.0);
-    let header = rect.top() + 20.0 * s;
-    let inner = rect.intersect(painter.clip_rect()).intersect(rows.clip);
-    paint::line(
-        &disabled.with_clip_rect(inner), pos2(rect.left() + pad, header), Align2::LEFT_CENTER,
-        label, w::font_semibold(16.0 * s), palette.text_primary, label_width,
-    );
-    paint::line(
-        &painter.with_clip_rect(inner), pos2(rect.right() - pad, header), Align2::RIGHT_CENTER,
-        reason, font, palette.text_secondary, reason_width,
-    );
+    caption.paint(&p, rect, rows.ui.opacity());
 }
 
 fn qa_disabled_perf_choice(rows: &mut DrawerRows<'_>, icon: &str, label: &str, reason: PerfUnavailableReason) {
@@ -6655,14 +6645,9 @@ fn qa_disabled_perf_choice(rows: &mut DrawerRows<'_>, icon: &str, label: &str, r
         false, false, rows.s, &SteamSkinPalette::steam_deck_dark());
 }
 
-fn qa_unread_perf_toggle(rows: &mut DrawerRows<'_>, item: Id, icon: &str, label: &str,
+fn qa_unread_perf_toggle(rows: &mut DrawerRows<'_>, _item: Id, icon: &str, label: &str,
     reason: PerfUnavailableReason) {
-    let rect = steam_qam_field_rect(rows, 48.0);
-    paint_steam_sp_toggle_row_state(
-        &rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect().intersect(rows.clip)),
-        rect, item, icon, label, None, false, rows.s, &SteamSkinPalette::steam_deck_dark(),
-        Some(reason.label()), rows.ui.opacity(),
-    );
+    qa_unavailable_perf_toggle(rows, icon, label, reason);
 }
 
 fn steam_perf_unavailable_reason() -> &'static str {
@@ -6670,21 +6655,23 @@ fn steam_perf_unavailable_reason() -> &'static str {
 }
 
 fn qa_disabled_perf_toggle(rows: &mut DrawerRows<'_>, item: Id, icon: &str, label: &str) {
-    // These two callers are explicitly Unwired; do not claim the hardware itself lacks support.
     let reason = if item == qa_id("perf-profile-half-rate-shading") || item == qa_id("perf-tdp-limit") {
         PerfUnavailableReason::MissingBackend
     } else { PerfUnavailableReason::Unknown };
-    qa_disabled_perf_toggle_with_reason(rows, item, icon, label, reason);
+    qa_unavailable_perf_toggle(rows, icon, label, reason);
 }
 
-fn qa_disabled_perf_toggle_with_reason(rows: &mut DrawerRows<'_>, item: Id, icon: &str, label: &str,
+fn qa_unavailable_perf_toggle(rows: &mut DrawerRows<'_>, icon: &str, label: &str,
     reason: PerfUnavailableReason) {
-    let rect = steam_qam_field_rect(rows, 48.0);
-    paint_steam_sp_toggle_row_with_reason(
-        &rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect().intersect(rows.clip)),
-        rect, item, icon, label, false, false, rows.s, &SteamSkinPalette::steam_deck_dark(),
-        Some(reason.label()), rows.ui.opacity(),
+    // Use the same measured lanes as native unavailable Half Rate. These
+    // callers have no confirmed value; paint a neutral track, not an Off thumb.
+    let width = rows.span.span() + 2.0 * steam_skin_panels::QAM_CONTENT_PAD_X * rows.s;
+    let body = DisabledToggleRow::measure(rows.ui.painter(), width, rows.s, icon, label, reason.label());
+    let rect = steam_qam_field_rect(rows, body.height());
+    let painter = rows.ui.painter().with_clip_rect(
+        rows.ui.painter().clip_rect().intersect(rows.ui.clip_rect()).intersect(rows.clip),
     );
+    body.paint(&painter, rect, icon, None, rows.ui.opacity());
 }
 
 fn qa_steam_fps_slider(
@@ -7234,11 +7221,11 @@ fn paint_steam_sp_toggle_row_state(
             // The explanation is a passive single line within the same row,
             // separate from its disabled label and the right-hand switch.
             let clip = Rect::from_min_max(
-                pos2(inner.left(), rect.center().y), pos2(label_end, rect.bottom())
+                pos2(label_left, rect.center().y), pos2(label_end, rect.bottom())
             );
             paint::line(
                 &painter.with_clip_rect(clip.intersect(painter.clip_rect())),
-                pos2(inner.left(), rect.center().y + 10.0 * s), Align2::LEFT_CENTER,
+                pos2(label_left, rect.center().y + 10.0 * s), Align2::LEFT_CENTER,
                 reason, w::font_medium(12.0 * s), palette.text_secondary, clip.width(),
             );
         }
@@ -7273,17 +7260,19 @@ fn w06_cap_unsupported_perf_widgets_are_painted_without_hover_or_focus_targets()
                 y: top, s: 1.0, active: true, place: Place::Page, open_style: true,
             };
             qa_disabled_perf_toggle(&mut rows, toggle_id, "", "TDP");
-            assert!((rows.y - top - 48.0).abs() < 0.01);
+            let after_toggle = rows.y;
+            assert!(after_toggle >= top + 48.0);
             qa_disabled_perf_slider_with_reason(&mut rows, "Scaling mode", &["Auto", "Fit"],
                 PerfUnavailableReason::MissingBackend);
-            assert!((rows.y - top - 124.0).abs() < 0.01);
+            let after_slider = rows.y;
+            assert!((after_slider - after_toggle - 76.0).abs() < 0.01);
             assert!(!rows.focus.exists(toggle_id));
             assert!(!rows.focus.exists(slider_id));
             let preset_id = qa_id("perf-armada-profile");
             assert_eq!(qa_steam_perf_preset(&mut rows, Step { item: Some(preset_id), delta: 1 }, "Profile",
                 steam_perf_unavailable_reason(), false), (0, false));
             assert!(!rows.focus.exists(preset_id));
-            assert!((rows.y - top - 210.0).abs() < 0.01);
+            assert!((rows.y - after_slider - 86.0).abs() < 0.01);
         },
     );
     out.textures_delta.clear();
@@ -7298,6 +7287,82 @@ fn w06_cap_unsupported_perf_widgets_are_painted_without_hover_or_focus_targets()
     assert_eq!(captions.iter().filter(|&&s| s == steam_perf_unavailable_reason()).count(), 1);
     assert_ne!(PerfUnavailableReason::Busy.label(), PerfUnavailableReason::ReadOnly.label());
     assert_ne!(PerfUnavailableReason::Restricted.label(), PerfUnavailableReason::Unknown.label());
+}
+
+#[test]
+fn w42_unread_performance_toggle_keeps_reason_with_title_and_no_selected_thumb() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+    let theme = Theme::daylight();
+    let id = qa_id("perf-profile-integer-filter");
+    let title = "Integer scaling filter";
+    let reason = PerfUnavailableReason::ProfileLoading;
+    for s in [1.0_f32, 1.25, 1.42, 1.5] {
+        for units in [120.0, 300.0, 380.0] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let left = 40.0;
+            let right = left + units * s;
+            let top = 45.0;
+            let pad = steam_skin_panels::QAM_CONTENT_PAD_X * s;
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut focus = Focus::default();
+                focus.begin(ui, None, true);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: Rangef::new(left + pad, right - pad), y: top, s,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                qa_unread_perf_toggle(&mut rows, id, "i", title, reason);
+                assert!(rows.y >= top + 48.0 * s);
+                assert!(!rows.focus.exists(id));
+            });
+            let find = |value| out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == value => Some((t, shape.clip_rect)),
+                _ => None,
+            });
+            let (heading, title_clip) = find(title).expect("complete title galley");
+            let (detail, reason_clip) = find(reason.label()).expect("complete passive reason galley");
+            assert!((heading.pos.x - detail.pos.x).abs() < 0.01);
+            assert_eq!(title_clip, reason_clip);
+            assert!(heading.pos.y + heading.galley.size().y < detail.pos.y);
+            assert!(reason_clip.expand(0.5).contains_rect(Rect::from_min_size(detail.pos, detail.galley.size())));
+            if units >= 300.0 {
+                let (_, icon_clip) = find("i").expect("wide row retains the icon");
+                assert!(icon_clip.right() < title_clip.left());
+            }
+            assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(_))),
+                "unread is not an Off thumb");
+        }
+    }
+}
+
+#[test]
+fn w42_pending_launcher_hud_reason_starts_in_the_title_column() {
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+    for s in [1.0_f32, 1.42, 1.5] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let row = Rect::from_min_size(pos2(50.0, 70.0), vec2(300.0 * s, 48.0 * s));
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_steam_sp_toggle_row_with_reason(
+                ui.painter(), row, qa_id("perf-launcher-hud"), "i", "Performance overlay",
+                true, true, s, &palette, Some("Enregistrement…"), 1.0,
+            );
+        });
+        let find = |value| out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == value => Some((t, shape.clip_rect)),
+            _ => None,
+        });
+        let (_, title_clip) = find("Performance overlay").expect("fixed row title");
+        let (detail, reason_clip) = find("Enregistrement…").expect("short pending caption");
+        let (icon, _) = find("i").expect("actual icon retained");
+        assert_eq!(title_clip.left(), reason_clip.left());
+        assert_eq!(title_clip.right(), reason_clip.right());
+        assert!(icon.pos.x + icon.galley.size().x < detail.pos.x);
+        let pill = primitives::toggle_track_rect(row.shrink2(vec2(16.0 * s, 0.0)), s);
+        assert!(reason_clip.right() < pill.left());
+    }
 }
 
 #[test]
