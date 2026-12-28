@@ -904,7 +904,7 @@ mod tests {
         for scale in [1., 1.25, 1.5, 1.42, f32::NAN] {
             let ctx = test_context();
             let mut footer_text_box = Rect::NOTHING;
-            let out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 ui.set_clip_rect(clip);
                 let (_, at, s) = visual_canvas(ui.max_rect(), ui.clip_rect()).unwrap();
                 let painter = ui.painter().with_clip_rect(clip);
@@ -920,6 +920,7 @@ mod tests {
                 footer_text_box = d.box_at(FOOTER_X[0], FOOTER_Y, FOOTER_W, FOOTER_H)
                     .shrink2(vec2(10., 3.) * s);
             });
+            out.textures_delta.clear();
             let texts = out.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) => Some((shape.clip_rect, text)),
                 _ => None,
@@ -959,12 +960,13 @@ mod tests {
         };
         let render = |clip: Rect, pad: &Device, events| {
             let mut result = (false, false, false);
-            let _ = ctx.run_ui(RawInput { focused: true, screen_rect: Some(screen), events, ..Default::default() },
+            let mut output = ctx.run_ui(RawInput { focused: true, screen_rect: Some(screen), events, ..Default::default() },
                 |ui| {
                     ui.set_clip_rect(clip);
                     result = draw_with_gyro(ui, &Theme::default(), 1.5, pad, &view,
                         PadCalibration::default(), false, false, Some(controls));
                 });
+            output.textures_delta.clear();
             result
         };
         let id = Id::unique("calibrate-gyro-drift");
