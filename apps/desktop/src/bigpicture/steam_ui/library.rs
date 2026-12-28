@@ -6744,7 +6744,7 @@ mod tests {
         let mut action = None;
         let mut raw = egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() };
         raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
-        let _ = ctx.run_ui(raw, |ui| {
+        let mut out = ctx.run_ui(raw, |ui| {
             ui.set_clip_rect(view);
             bp.preferred = None;
             bp.focus.begin(ui, None, confirm);
@@ -6758,6 +6758,9 @@ mod tests {
             let preferred: Vec<_> = bp.preferred.into_iter().collect();
             bp.focus.end(&preferred, model.active_tab.id());
         });
+        // These offline frames have no texture renderer. Keep the real focus
+        // and action assertions, then explicitly release unused deltas.
+        out.textures_delta.clear();
         action
     }
 
@@ -7122,7 +7125,21 @@ mod tests {
                     child.data_mut(|d| d.insert_temp(Id::unique("bp-library-dialog-pass"), (pass, real_high)));
                 }
                 let (_, action) = draw_inner(bp, &mut child, input, &model);
-                let region = child.ctx().read_response(game.focus_id).expect("same registered capsule").interact_rect;
+                // Focus::item still records real geometry on a paused parent,
+                // but deliberately registers no actionable egui response.
+                // Read this pass's logical card, not a previous widget response.
+                assert_eq!(bp.focus.current, Some(game.focus_id));
+                assert!(bp.focus.exists(game.focus_id));
+                let (region, place) = bp.focus.focused().expect("same registered capsule");
+                assert_eq!(place, Place::Page);
+                assert!(region.is_positive() && child.clip_rect().contains_rect(region));
+                if menu == 0 {
+                    let actual = child.ctx().read_response(game.focus_id)
+                        .expect("same exposed capsule response");
+                    assert_eq!(actual.interact_rect, region);
+                } else {
+                    assert!(!bp.focus.controller_press_on(game.focus_id));
+                }
                 result = Some((action, region));
             });
             out.textures_delta.clear();

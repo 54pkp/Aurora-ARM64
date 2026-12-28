@@ -7565,6 +7565,7 @@ mod tests {
             if mode == 1 { bp.open_menu(2.0); }
             if mode == 2 { bp.open_quick_access(&ctx, super::super::super::quick_access::Section::System, 3.0); }
             assert!(!home_covered(&bp));
+            let mut registered_tab = None;
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(1.0 + mode as f64), ..Default::default()
             }, |ui| {
@@ -7582,12 +7583,35 @@ mod tests {
                 }, &model, HomeBackdropStyle::Live, Some(1.0), None);
                 assert_eq!(action, None);
                 assert_eq!(bp.focus.current, Some(card.focus_id));
+                let tab = HomeTab::WhatsNew.id();
+                assert!(bp.focus.exists(tab), "News tab");
+                // Inspect the geometry actually registered by this paint. The
+                // paused parent must not create an egui input response merely
+                // to make its underlying tab measurable.
+                let current = bp.focus.current;
+                bp.focus.current = Some(tab);
+                let (logical, place) = bp.focus.focused().expect("News tab");
+                if mode != 0 {
+                    assert!(!bp.focus.controller_press_on(tab));
+                }
+                bp.focus.current = current;
+                assert_eq!(place, Place::Page);
+                // Same actual visible rectangle as Focus::item's active
+                // Response (the tab target is already intersected with its row).
+                let hit = logical.intersect(ui.clip_rect()).intersect(screen);
+                assert!(hit.is_positive());
+                assert_eq!(bp.focus.current, Some(card.focus_id));
+                registered_tab = Some(hit);
             });
             out.textures_delta.clear();
             assert_eq!(bp.home_backdrop.as_deref(), Some(uri.as_str()));
             assert!(flatten_clipped_shapes(&out.shapes).iter().any(|shape| matches!(shape,
                 Shape::Mesh(m) if m.texture_id == egui::TextureId::Managed(811))));
-            let hit = ctx.read_response(HomeTab::WhatsNew.id()).expect("News tab").rect;
+            let hit = registered_tab.expect("News tab");
+            if mode == 0 {
+                let response = ctx.read_response(HomeTab::WhatsNew.id()).expect("visible News tab");
+                assert_eq!(response.rect, hit);
+            }
             if let Some(expected) = baseline { assert_eq!(hit, expected); }
             baseline = Some(hit);
         }
