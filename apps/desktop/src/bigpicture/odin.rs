@@ -1429,6 +1429,18 @@ impl Drawer {
             || self.sheet.quick_access.as_mut().is_some_and(quick_access::QuickAccess::native_web_input_present)
     }
 
+    fn retire_decky_seat_epoch(&mut self, now: Instant) {
+        // The worker retires held contacts/keys at Configure. Their old
+        // releases cannot reach this drawer, so requiring them here can
+        // permanently hold the Decky drain. Keep an already protected
+        // handoff fenced for the new epoch, including its late Guide tail.
+        let protected = !self.native_decky_input.permits(Press::Guide, false, now);
+        self.native_decky_input = input::NativeDeckyInputDrain::default();
+        if protected {
+            self.native_decky_input.arm(now);
+        }
+    }
+
     fn cancel_native_pad(&mut self) {
         if let Some(menu) = self.sheet.menu.as_mut() { menu.cancel_native_pad(); }
         self.unbridged_presses.retain(|p| *p != Press::A);
@@ -1899,6 +1911,9 @@ impl Drawer {
                 Ok(Message::Configure(size,epoch)) => {
                     if self.trace { eprintln!("aurora-layer-step: configure"); }
                     let first=self.input_epoch==0 && self.size.is_none();
+                    if self.input_epoch != 0 && self.input_epoch != epoch {
+                        self.retire_decky_seat_epoch(Instant::now());
+                    }
                     self.input_epoch=epoch;
                     self.events.clear();
                     self.unbridged_presses.clear();
@@ -6605,6 +6620,71 @@ mod tests {
         }).unwrap();
         assert!(next.is_none());
         assert_eq!(root.focus_arbitrator.active_game_for_focus_restore(), Some(70300));
+    }
+
+    #[test]
+    fn w41_decky_configure_retires_missing_old_releases_but_fences_the_new_seat() {
+        let mut drawer = test_drawer(None);
+        let base = Instant::now();
+        let enter = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let contact = |pressed| egui::Event::PointerButton {
+            pos: Pos2::new(30.0, 40.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        drawer.native_decky_input.prepare_raw(&mut vec![enter(true), contact(true)], base);
+        drawer.native_decky_input.arm(base);
+        let configure = base + Duration::from_millis(600);
+        let drain = &mut drawer.native_decky_input;
+        drain.prepare_raw(&mut Vec::new(), configure);
+        assert_eq!(drain.finish_paint(configure, false), None);
+        assert!(drain.blocked(), "the retiring seat never forwards these old releases");
+
+        drawer.retire_decky_seat_epoch(configure);
+        let drain = &mut drawer.native_decky_input;
+        assert!(!drain.permits(Press::A, false, configure));
+        assert!(drain.permits(Press::QuickAccess, false, configure));
+        let quiet = configure + Duration::from_millis(501);
+        drain.prepare_raw(&mut Vec::new(), quiet);
+        assert_eq!(drain.finish_paint(quiet, false), None);
+        assert!(!drain.blocked(), "old holds must not trap the returned drawer");
+        assert!(!drain.permits(Press::Guide, false, quiet));
+        assert!(drain.permits(Press::A, false, quiet));
+
+        // A subsequent Configure during only the Guide tail also cannot
+        // prematurely expose an ambiguous pad Guide to the new route.
+        drawer.retire_decky_seat_epoch(quiet);
+        let drain = &mut drawer.native_decky_input;
+        assert!(!drain.permits(Press::Guide, false, quiet));
+        let mut down = vec![enter(true)];
+        drain.prepare_raw(&mut down, quiet);
+        assert!(down.is_empty());
+        let released = quiet + Duration::from_millis(501);
+        drain.prepare_raw(&mut Vec::new(), released);
+        assert_eq!(drain.finish_paint(released, false), None);
+        assert!(drain.blocked(), "a real new-epoch hold still needs its own release");
+        drain.prepare_raw(&mut vec![enter(false)], released);
+        assert_eq!(drain.finish_paint(released, false), Some(Duration::ZERO));
+        assert!(drain.blocked(), "the release paint is still inert");
+        drain.prepare_raw(&mut Vec::new(), released);
+        assert_eq!(drain.finish_paint(released, false), None);
+        assert!(!drain.blocked());
+    }
+
+    #[test]
+    fn w41_decky_configure_without_an_active_gate_keeps_the_direct_route_open() {
+        let mut drawer = test_drawer(None);
+        let now = Instant::now();
+        drawer.retire_decky_seat_epoch(now);
+        assert!(!drawer.native_decky_input.blocked());
+        assert!(drawer.native_decky_input.permits(Press::Guide, false, now));
     }
 
     #[test]
