@@ -5233,15 +5233,21 @@ impl SortPickerReference {
 }
 
 fn sort_picker_reference(bounds: Rect, screen: Rect, s: f32, ppp: f32) -> Option<SortPickerReference> {
+    sort_picker_reference_geometry(bounds, screen, s, ppp).filter(|r| {
+        // A measured physical pitch does not by itself make a usable target.
+        // Keep the existing minimum in logical points, at the shortest snapped row.
+        (W201_SORT_RASTER_PITCH * r.unit * ppp).floor() / ppp >= paint::MIN_HIT_TARGET_PX
+    })
+}
+
+/// Geometry of the measured reference, before the logical hit-target gate.
+fn sort_picker_reference_geometry(bounds: Rect, screen: Rect, s: f32, ppp: f32) -> Option<SortPickerReference> {
     if !primitives::rect_is_finite(bounds) || !primitives::rect_is_finite(screen)
         || !s.is_finite() || s <= 0.0 || !ppp.is_finite() || ppp <= 0.0 { return None; }
     // These are design units, not framebuffer pixels. Text zoom sets a
     // lower bound; excess rows scroll within the available height.
     let unit = library_dialog_design_unit(screen, s);
     let row_h = SORT_PICKER_REFERENCE_PITCH * unit;
-    if (W201_SORT_RASTER_PITCH * unit * ppp).floor() / ppp < paint::MIN_HIT_TARGET_PX {
-        return None;
-    }
     let inset = (12.0*s).min(bounds.width()*0.05);
     let width = (SORT_PICKER_REFERENCE_WIDTH * unit).min(bounds.width()-2.0*inset);
     if width < 160.0*s { return None; }
@@ -10413,17 +10419,96 @@ mod tests {
         assert!(small.height() > row * 2.0 && small.height() < row * 10.0);
     }
 
+    // Actual chrome subtraction at a constant 1920 x 1080 framebuffer;
+    // egui takes logical points here, not physical pixels.
+    fn w34_sort_density_scene(ppp: f32) -> (Rect, Rect, Rect, f32) {
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0) / ppp);
+        let scale = 1.8 / ppp;
+        let drawer = Rect::from_min_max(
+            full.min, pos2(full.right(), full.bottom() - chrome::footer_height(full, scale)),
+        );
+        let bounds = Rect::from_min_max(
+            pos2(drawer.left(), drawer.top() + chrome::header_height(drawer, scale)), drawer.max,
+        );
+        (full, drawer, bounds, scale)
+    }
+
+    fn w34_sort_density_frame(
+        ctx: &egui::Context, state: &mut LibraryFilterDrawerState, ppp: f32,
+        events: Vec<egui::Event>, mut observe: impl FnMut(&Ui, &LibraryFilterDrawerState),
+    ) -> (Option<LibraryAction>, bool) {
+        let (full, drawer, _, scale) = w34_sort_density_scene(ppp);
+        let mut raw = egui::RawInput { screen_rect: Some(full), events, ..Default::default() };
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+        let mut result = (None, false);
+        let mut out = ctx.run_ui(raw, |ui| {
+            assert_eq!(ui.ctx().pixels_per_point(), ppp);
+            let frame = ui.ctx().cumulative_frame_nr();
+            ui.data_mut(|d| d.insert_temp(Id::unique("bp-f4-host-ui-contrast"), (frame, false)));
+            result = draw_sort_menu(state, ui, drawer, scale, LibrarySortMode::Title, true);
+            observe(ui, state);
+        });
+        out.textures_delta.clear();
+        result
+    }
+
+    fn assert_w34_sort_physical(actual: f32, expected: f32) {
+        // Subpixel float conversion only; a one-pixel drift must still fail.
+        assert!((actual - expected).abs() < 0.001, "physical edge: {actual} != {expected}");
+    }
+
     #[test]
     fn w201_f4_seven_touch_edges_follow_measured_frames_at_two_dpis() {
-        for (u, ppp) in [(1.0, 1.0), (0.5, 2.0)] {
-            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0*u, 1008.0*u));
-            let r = sort_picker_reference(screen, screen, 1.8*u, ppp).unwrap();
-            let edges = [145.,213.,281.,349.,417.,485.,553.,622.];
+        for (ppp, use_reference) in [(1.0, true), (1.5, true), (2.0, false)] {
+            let (_, drawer, bounds, scale) = w34_sort_density_scene(ppp);
+            let measured = sort_picker_reference_geometry(bounds, drawer, scale, ppp)
+                .expect("valid measured geometry, independent of hit-target policy");
+            let reference = sort_picker_reference(bounds, drawer, scale, ppp);
+            assert_eq!(reference.is_some(), use_reference);
+            let edges = [145., 213., 281., 349., 417., 485., 553., 622.];
             for i in 0..7 {
-                let row = SortPickerRow::new(r.card, i, r.row_h, 0., Some(r));
-                assert_eq!((row.rect.top()*ppp, row.rect.bottom()*ppp), (edges[i], edges[i+1]));
-                assert!(row.rect.height() >= paint::MIN_HIT_TARGET_PX);
+                let row = SortPickerRow::new(measured.card, i, measured.row_h, 0., Some(measured));
+                assert_w34_sort_physical(row.rect.top() * ppp, edges[i]);
+                assert_w34_sort_physical(row.rect.bottom() * ppp, edges[i + 1]);
+                assert_eq!(row.rect.height() >= paint::MIN_HIT_TARGET_PX, use_reference);
             }
+
+            let ctx = egui::Context::default();
+            let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+            state.w08_controls = true;
+            let mut point = None;
+            assert_eq!(w34_sort_density_frame(&ctx, &mut state, ppp, vec![], |ui, state| {
+                let receipt = state.sort_choice_painted.as_ref().expect("settled production paint");
+                for (i, entry) in SORT_MENU_ENTRIES[..7].iter().copied().enumerate() {
+                    let target = ui.ctx().read_response(entry.id()).expect("registered real sort row").interact_rect;
+                    let painted = receipt.rows.iter().find(|row| row.entry == entry).expect("full painted row");
+                    assert_eq!(target, painted.rect);
+                    assert!(receipt.scope.clip.contains_rect(target));
+                    assert!(target.height() >= paint::MIN_HIT_TARGET_PX);
+                    if let Some(r) = reference {
+                        assert_eq!(target, SortPickerRow::new(r.card, i, r.row_h, 0., Some(r)).rect);
+                    } else {
+                        assert!(target.height() > measured.row_h, "2x uses the larger fallback target");
+                    }
+                    if i == 6 {
+                        point = Some(pos2(target.center().x, target.bottom() - ppp.recip()));
+                    }
+                }
+            }), (None, false));
+            let at = point.expect("seven full live touch rows");
+            let edge = |pressed| egui::Event::PointerButton {
+                pos: at, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            let touch = |phase| egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos: at, force: None,
+            };
+            assert_eq!(w34_sort_density_frame(&ctx, &mut state, ppp, vec![
+                egui::Event::PointerMoved(at), touch(egui::TouchPhase::Start), edge(true),
+            ], |_, _| {}), (None, false));
+            assert_eq!(w34_sort_density_frame(&ctx, &mut state, ppp, vec![
+                touch(egui::TouchPhase::End), edge(false),
+            ], |_, _| {}), (Some(LibraryAction::SetSort(LibrarySortMode::AddedDate)), true));
+            assert_eq!(w34_sort_density_frame(&ctx, &mut state, ppp, vec![edge(false)], |_, _| {}), (None, true));
         }
     }
 
@@ -10451,19 +10536,21 @@ mod tests {
     #[test]
     fn w196_gap16_f4_seven_focus_steps_preserve_saved_choice() {
         let ctx = egui::Context::default();
-        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.,1080.));
-        let drawer=Rect::from_min_max(screen.min,pos2(1920.,1008.));
-        let mut state=LibraryFilterDrawerState::sort_menu(0.);
-        for i in 0..7 {
-            if i>0 { assert!(!state.handle_press(Press::Move(Dir::Down),i as f64)); }
-            let mut rendered=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
-                assert_eq!(draw_sort_menu(&mut state,ui,drawer,1.8,LibrarySortMode::Title,true),(None,false));
-                assert_eq!(state.focus.current,Some(SORT_MENU_ENTRIES[i].id()));
-                let r=state.focus.focused().unwrap().0;
-                assert_eq!(r.left(),695.); assert_eq!(r.top(),[105.,196.,287.,378.,469.,560.,652.][i]);
-            }); rendered.textures_delta.clear();
+        let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+        // W34 now uses the official 48 CSS pitch and a distinct Cancel row
+        // in this standard, non-high-contrast production path.
+        let edges = [145., 213., 281., 349., 417., 485., 553., 622.];
+        for (i, entry) in SORT_MENU_ENTRIES[..7].iter().copied().enumerate() {
+            if i != 0 { assert!(!state.handle_press(Press::Move(Dir::Down), i as f64)); }
+            assert_eq!(w34_sort_density_frame(&ctx, &mut state, 1.0, vec![], |ui, drawn| {
+                assert_eq!(drawn.focus.current, Some(entry.id()));
+                let actual = drawn.focus.focused().unwrap().0;
+                assert_eq!(actual, Rect::from_min_max(pos2(762., edges[i]), pos2(1160., edges[i + 1])));
+                assert_eq!(ui.ctx().read_response(entry.id()).unwrap().interact_rect, actual);
+                assert_eq!((drawn.scroll.pos, drawn.scroll.target), (0.0, 0.0));
+            }), (None, false), "walking focus does not change the saved sort");
         }
-        assert!(state.handle_press(Press::B,8.));
+        assert!(state.handle_press(Press::B, 8.));
     }
 
     #[test]
@@ -10783,23 +10870,50 @@ mod tests {
 
     #[test]
     fn w42_sort_picker_keeps_physical_pitch_and_baseline_at_two_dpis() {
-        for (unit, ppp) in [(1.0_f32, 1.0_f32), (0.5, 2.0)] {
-            let screen = Rect::from_min_max(Pos2::ZERO, pos2(1920.0 * unit, 1008.0 * unit));
-            let r = sort_picker_reference(screen, screen, 1.8 * unit, ppp).unwrap();
+        for (ppp, use_reference) in [(1.0, true), (1.5, true), (2.0, false)] {
+            let (_, drawer, bounds, scale) = w34_sort_density_scene(ppp);
+            let r = sort_picker_reference_geometry(bounds, drawer, scale, ppp)
+                .expect("measure pitch and baseline even when that pitch cannot be used for input");
+            assert_eq!(sort_picker_reference(bounds, drawer, scale, ppp).is_some(), use_reference);
             let viewport = r.card;
             let first = SortPickerRow::new(viewport, 0, r.row_h, 0.0, Some(r));
             let last = SortPickerRow::new(viewport, 9, r.row_h, 0.0, Some(r));
-            assert_eq!((viewport.left() * ppp, viewport.top() * ppp), (762.0, 145.0));
-            assert_eq!((viewport.right() * ppp, viewport.bottom() * ppp), (1160.0, 897.0));
-            assert_eq!(first.rect.bottom() * ppp, 213.0);
-            assert_eq!((last.rect.top() * ppp, last.rect.bottom() * ppp), (758.0, 826.0));
-            assert_eq!(SortPickerReferenceLabel::Han.baseline(r, first) * ppp, 187.0);
-            assert_eq!(SortPickerReferenceLabel::Han.baseline(r, last) * ppp, 800.0);
-            for i in 1..SORT_MENU_ENTRIES.len() {
-                let a = SortPickerRow::new(viewport, i - 1, r.row_h, 0.0, Some(r));
-                let b = SortPickerRow::new(viewport, i, r.row_h, 0.0, Some(r));
-                assert_eq!(a.rect.bottom(), b.rect.top());
-                assert!(a.rect.height() >= paint::MIN_HIT_TARGET_PX);
+            for (actual, expected) in [
+                (viewport.left(), 762.0), (viewport.top(), 145.0),
+                (viewport.right(), 1160.0), (viewport.bottom(), 897.0),
+                (first.rect.bottom(), 213.0), (last.rect.top(), 758.0), (last.rect.bottom(), 826.0),
+                (SortPickerReferenceLabel::Han.baseline(r, first), 187.0),
+                (SortPickerReferenceLabel::Han.baseline(r, last), 800.0),
+            ] {
+                assert_w34_sort_physical(actual * ppp, expected);
+            }
+            for i in 0..SORT_MENU_ENTRIES.len() {
+                let row = SortPickerRow::new(viewport, i, r.row_h, 0.0, Some(r));
+                if i > 0 {
+                    let previous = SortPickerRow::new(viewport, i - 1, r.row_h, 0.0, Some(r));
+                    assert_eq!(previous.rect.bottom(), row.rect.top());
+                }
+                assert_eq!(row.rect.height() >= paint::MIN_HIT_TARGET_PX, use_reference);
+            }
+
+            if use_reference {
+                let ctx = egui::Context::default();
+                let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+                assert_eq!(w34_sort_density_frame(&ctx, &mut state, ppp, vec![], |ui, drawn| {
+                    let rows = &drawn.sort_choice_painted.as_ref().expect("settled first screen").rows;
+                    assert_eq!(rows.len(), SORT_MENU_ENTRIES.len());
+                    assert_eq!(rows.last().unwrap().rect, last.rect);
+                    let (cancel, clip) = drawn.sort_cancel_painted.expect("true first-screen Cancel");
+                    assert_eq!(clip, viewport);
+                    assert!(clip.contains_rect(cancel) && !last.rect.intersects(cancel));
+                    assert_eq!(ui.ctx().read_response(w08_sort_cancel_id()).unwrap().interact_rect, cancel);
+                    assert_w34_sort_physical(cancel.top() * ppp, 829.0);
+                    assert_w34_sort_physical(cancel.bottom() * ppp, 897.0);
+                    assert_eq!((drawn.scroll.pos, drawn.scroll.target), (0.0, 0.0));
+                }), (None, false));
+                state.focus.current = Some(w08_sort_cancel_id());
+                assert!(!state.handle_press(Press::A, 0.2));
+                assert_eq!(w34_sort_density_frame(&ctx, &mut state, ppp, vec![], |_, _| {}), (None, true));
             }
         }
     }

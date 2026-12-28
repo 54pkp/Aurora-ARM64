@@ -1420,58 +1420,159 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
 mod w34_steamos_status_tests {
     use super::*;
 
+    fn steamos_status_input(
+        screen: Rect,
+        density: f32,
+        events: Vec<egui::Event>,
+    ) -> egui::RawInput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(density);
+        input
+    }
+
     #[test]
     fn w34_steamos_status_columns_and_ink_follow_each_radio_at_large_scales() {
         let label = "Compatible and untested games including a long translated title";
         let description = "Show the games that this compatibility category includes, including those with no test results yet.";
-        for (mode, count) in SteamOsFilter::MODES.into_iter().zip([1,2,3]) {
-            assert_eq!(included_statuses(mode), count);
-            for scale in [1.0, 1.42, 1.5, 1.8] {
-                for width in [280.0, 520.0] {
-                    let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 800.0));
+        let mut saw_full_row = false;
+        let mut saw_overflow = false;
+        for scale in [1.0, 1.42, 1.5, 1.8] {
+            for (width, density) in [
+                (280.0, 1.0), (280.0, 1.42), (280.0, 2.0),
+                (520.0, 1.0), (520.0, 1.42), (520.0, 2.0),
+            ] {
+                let ctx = egui::Context::default();
+                let viewport = Rect::from_min_size(pos2(40.0, 40.0), vec2(width, 700.0));
+                for (mode, count) in SteamOsFilter::MODES.into_iter().zip([1, 2, 3]) {
+                    assert_eq!(included_statuses(mode), count);
                     let mut focus = Focus::default();
-                    let viewport = Rect::from_min_size(pos2(40.0,40.0),vec2(width,700.0));
                     let id = steamos_filter_id(mode);
-                    let mut row = Rect::NOTHING;
-                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(
-                        Rect::from_min_size(Pos2::ZERO,vec2(900.0,800.0))), ..Default::default() }, |ui| {
+                    let (mut row, mut activated) = (Rect::NOTHING, false);
+                    let mut out = ctx.run_ui(steamos_status_input(screen, density, vec![]), |ui| {
+                        let body = menu::clipped_child(ui, viewport, viewport);
                         focus.current = Some(id);
-                        focus.begin_drawer(ui, None, false, |_| false, false);
-                        let p = ui.painter().with_clip_rect(viewport);
-                        let (r, activated) = draw_steamos_filter_row(ui, &p, &mut focus, viewport,
-                            viewport.top()+8.0, 36.0*scale, scale, INK, mode, label, description, true, false);
-                        row = r;
-                        assert!(!activated);
-                        focus.end(&[id],id);
+                        focus.begin_drawer(&body, None, false, |_| false, false);
+                        let p = body.painter().with_clip_rect(viewport);
+                        (row, activated) = draw_steamos_filter_row(&body, &p, &mut focus, viewport,
+                            viewport.top() + 8.0, 36.0 * scale, scale, INK, mode, label, description,
+                            true, false);
+                        focus.end(&[id], id);
                     });
-                    assert!(row.height() > 60.0*scale, "the long chosen label/description must wrap");
-                    let columns = SteamosRowColumns::new(width,scale);
+                    // No synthetic renderer owns the font atlas update. Clear before any
+                    // assertion, including the cropped-row path, not only on success.
+                    out.textures_delta.clear();
+                    assert!((ctx.pixels_per_point() - density).abs() < 0.001);
+                    assert!(!activated);
+                    assert!(row.height() > 60.0 * scale, "the long chosen label/description must wrap");
+                    let columns = SteamosRowColumns::new(width, scale);
                     let slots = columns.icons(row);
                     assert!(columns.text_width() > 0.0);
                     assert!(row.left() + columns.text_right < slots[0].left());
                     assert!(slots[0].right() < slots[1].left() && slots[1].right() < slots[2].left());
                     assert!(slots.iter().all(|slot| row.contains_rect(*slot)));
-                    assert_eq!(ctx.read_response(id).expect("one whole radio").rect,row);
+
+                    // Focus/navigation and scrolling own the whole measured row.
+                    // Pointer interaction and painting share the viewport clip.
+                    assert!(matches!(focus.focused(), Some((bounds, Place::Page)) if bounds == row));
+                    let visible = row.intersect(viewport);
+                    assert!(visible.is_positive());
+                    let radio = ctx.read_response(id).expect("one visible whole-row radio");
+                    assert_eq!(radio.rect, visible);
+                    assert_eq!(radio.interact_rect, visible);
+                    saw_full_row |= visible == row;
+                    saw_overflow |= visible.bottom() < row.bottom();
+
                     let shapes = &out.shapes;
-                    assert!(shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(c)
+                    assert!(shapes.iter().any(|shape| shape.clip_rect == slots[0].intersect(visible)
+                        && matches!(&shape.shape, egui::Shape::Circle(c)
                         if c.center.distance(slots[0].center()) < 0.01 && c.fill == COMPAT_STATUS_BLUE)));
                     for (index, slot) in slots.into_iter().enumerate().skip(1) {
                         let expected = status_ink(index < count, true, INK);
-                        assert!(shapes.iter().any(|shape| matches!(&shape.shape,
-                            egui::Shape::LineSegment { points, stroke } if stroke.color == expected
-                            && points.iter().all(|point| slot.contains(*point)))),
-                            "the real focused question/slash mark occupies its own slot");
+                        assert!(shapes.iter().any(|shape| shape.clip_rect == slot.intersect(visible)
+                            && matches!(&shape.shape, egui::Shape::LineSegment { points, stroke }
+                            if stroke.color == expected && points.iter().all(|point| slot.contains(*point)))),
+                            "the focused question/slash mark stays in its own visible slot");
                     }
                     let texts: Vec<_> = shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                         if t.galley.job.text == label || t.galley.job.text == description)).collect();
-                    assert_eq!(texts.len(),2, "both long strings are actually painted");
-                    assert!(texts.iter().all(|shape| shape.clip_rect.right() <= row.left() + columns.text_right + 0.01));
-                    out.textures_delta.clear();
+                    assert_eq!(texts.len(), 2, "both long strings are actually painted");
+                    assert!(texts.iter().all(|shape| visible.contains_rect(shape.clip_rect)
+                        && shape.clip_rect.right() <= row.left() + columns.text_right + 0.01));
                 }
             }
         }
-        assert_ne!(status_ink(false,true,INK), status_ink(true,true,INK));
-        assert_ne!(status_ink(false,false,INK), status_ink(true,false,INK));
+        assert!(saw_full_row && saw_overflow, "the matrix must exercise both geometry contracts");
+        assert_ne!(status_ink(false, true, INK), status_ink(true, true, INK));
+        assert_ne!(status_ink(false, false, INK), status_ink(true, false, INK));
+    }
+
+    #[test]
+    fn w34_steamos_radio_scroll_reveals_full_focus_and_only_hits_visible_pixels() {
+        let mode = SteamOsFilter::CompatibleOrUntested;
+        let id = steamos_filter_id(mode);
+        let viewport = Rect::from_min_size(pos2(50.0, 50.0), vec2(280.0, 300.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 750.0));
+        for (scale, density) in [(1.0, 1.0), (1.42, 1.42), (1.5, 2.0), (1.8, 1.0)] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let min_hit = paint::MIN_HIT_TARGET_PX;
+            let frame = |focus: &mut Focus, y, press, events| {
+                let (mut row, mut activated) = (Rect::NOTHING, false);
+                let mut out = ctx.run_ui(steamos_status_input(screen, density, events), |ui| {
+                    let body = menu::clipped_child(ui, viewport, viewport);
+                    focus.current = Some(id);
+                    focus.begin_drawer(&body, None, press, |_| false, false);
+                    let p = body.painter().with_clip_rect(viewport);
+                    // Force a tall row to cover both sides of the real hit threshold.
+                    (row, activated) = draw_steamos_filter_row(&body, &p, focus, viewport, y,
+                        3.0 * min_hit, scale, INK, mode, "Compatible and untested",
+                        "", false, false);
+                    focus.end(&[id], id);
+                });
+                out.textures_delta.clear();
+                (row, activated)
+            };
+            let pointer_event = |at, pressed| vec![egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary,
+                    pressed, modifiers: egui::Modifiers::NONE }];
+
+            let (too_short, activated) = frame(&mut focus, viewport.bottom() - min_hit / 2.0, true, vec![]);
+            assert!(too_short.intersect(viewport).is_positive() && !actionable(too_short, viewport));
+            assert!(!activated, "controller A on a clipped sliver must not select");
+
+            let y = viewport.bottom() - min_hit - 2.0;
+            let (partial, initial) = frame(&mut focus, y, false, vec![]);
+            assert!(!initial && actionable(partial, viewport) && !viewport.contains_rect(partial));
+            let response = ctx.read_response(id).expect("only the visible part is interactive");
+            assert_eq!(response.interact_rect, partial.intersect(viewport));
+            let invisible = pos2(partial.center().x, partial.bottom() - 2.0);
+            assert!(partial.contains(invisible) && !viewport.contains(invisible));
+            for pressed in [true, false] {
+                assert!(!frame(&mut focus, y, false, pointer_event(invisible, pressed)).1);
+            }
+            assert!(matches!(focus.focused(), Some((bounds, Place::Page)) if bounds == partial));
+            let mut scroll = Scroller::default();
+            scroll.follow_drawer(&focus, viewport, false);
+            assert!(scroll.target > 0.0, "follow must use the complete row, not the cropped hit");
+            let revealed_y = y - scroll.target;
+            let (revealed, initial) = frame(&mut focus, revealed_y, false, vec![]);
+            assert!(!initial && viewport.contains_rect(revealed));
+            assert_eq!(ctx.read_response(id).unwrap().interact_rect, revealed);
+            let icon = SteamosRowColumns::new(revealed.width(), scale).icons(revealed)[1].center();
+            assert!(revealed.contains(icon));
+            assert!(!frame(&mut focus, revealed_y, false, pointer_event(icon, true)).1);
+            assert!(frame(&mut focus, revealed_y, false, pointer_event(icon, false)).1);
+            assert!(!frame(&mut focus, revealed_y, false, vec![]).1);
+        }
     }
 
     #[test]

@@ -9147,11 +9147,44 @@ mod tests {
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
             bp.sync_skin_with_ctx(&ctx);
             assert!(bp.is_steam_skin());
+            if cloud_only && client::STANDALONE_ARM {
+                bp.switch_tab(crate::bigpicture::Tab::Home, 0.0, false);
+            }
             bp.open(Page::GameManage(id), 0.0);
             let general = GamePropertiesTab::General;
             let compat = GamePropertiesTab::Compatibility;
             bp.focus.current = Some(general.id());
             let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, scroll: Scroller::default(), last_labels: Vec::new() };
+
+            if cloud_only && client::STANDALONE_ARM {
+                // Home's direct Properties entry is deliberately passive.
+                // Settle a real, valid copy before testing for no attempted check.
+                assert!(scene.bp.direct_home_manage(id));
+                scene.frame(None, false, 0);
+                scene.frame(None, false, 0);
+                let selection = &scene.bp.manage.cloud_selection;
+                assert!(selection.ready(ctx.cumulative_frame_nr()));
+                assert!(selection.source().is_some_and(|source| source.still_current()));
+                assert!(!selection.waiting(&scene.app.state));
+                assert!(!selection.failed_request(&scene.app.state),
+                    "direct Home must not attempt the automatic copy check");
+                assert!(selection.report(&scene.app.state).is_none());
+                let rx = cloud_rx.as_mut().expect("isolated native command channel");
+                while let Ok(cmd) = rx.try_recv() {
+                    assert!(!matches!(cmd, Command::CloudSync { .. } | Command::CheckCloudCopy { .. }),
+                        "direct Home must not dispatch cloud I/O");
+                }
+
+                // A normal Library -> Game -> Properties visit can attempt
+                // the check. Keep the same isolated client and installed copy.
+                scene.bp.switch_tab(crate::bigpicture::Tab::Library, 0.25, false);
+                scene.bp.open(Page::Game(id), 0.5);
+                scene.bp.open(Page::GameManage(id), 0.75);
+                assert!(!scene.bp.direct_home_manage(id));
+                scene.bp.focus = Focus::default();
+                scene.bp.focus.current = Some(general.id());
+                scene.scroll = Scroller::default();
+            }
 
             // Reopened rail: no previous registered rectangle at all.
             let first = scene.enter(general, false, installed);
@@ -9167,6 +9200,8 @@ mod tests {
                         .expect("actual isolated native copy scope");
                     assert!(source.still_current(), "fixture ACF and native library must match");
                     assert_eq!(scene.bp.manage.cloud_selection.source(),Some(&source));
+                    assert!(!scene.bp.manage.cloud_selection.failed_request(&scene.app.state),
+                        "the fresh library visit has not attempted a copy check in its entry frame");
                     // One actual settled frame admits the same source. The
                     // custom client rejects automatic Engine-only checks.
                     scene.frame(None,false,0);
