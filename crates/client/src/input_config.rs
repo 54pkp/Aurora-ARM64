@@ -3838,3 +3838,143 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+
+// PAD-02: the editor writes only the selected managed Custom document;
+// no Workshop, Steam user VDF, device or runtime action-set store is a target.
+impl ActionSetSummary {
+    /// Returns (new selection revision, canonical readback digest, stable preset key).
+    pub fn add_custom_set(account: u32, app_id: AppId, expected_revision: u64,
+        choice: &BindingChoice, expected_digest: &str, title: &str) -> Result<(u64,String,String),String> {
+        Self::edit_custom_set(account,app_id,expected_revision,choice,expected_digest,|doc| doc.add_action_set(title))
+    }
+
+    pub fn rename_custom_set(account: u32, app_id: AppId, expected_revision: u64,
+        choice: &BindingChoice, expected_digest: &str, set_key: &str, title: &str) -> Result<(u64,String,String),String> {
+        Self::edit_custom_set(account,app_id,expected_revision,
+            choice,expected_digest,|doc| {doc.rename_action_set(set_key,title)?; Ok(set_key.into())})
+    }
+
+    /// Changes the compiled Aurora legacy startup mapping in this layout only.
+    /// None restores the original id-zero/first-preset rule. Does not activate a
+    /// running Steam Input action set or change the selected binding choice.
+    pub fn set_custom_legacy_startup_set(account: u32, app_id: AppId, expected_revision: u64,
+        choice: &BindingChoice, expected_digest: &str, set_key: Option<&str>) -> Result<(u64,String),String> {
+        Self::edit_custom_set(account,app_id,expected_revision,
+            choice,expected_digest,|doc| {doc.set_legacy_startup_set(set_key)?; Ok(String::new())})
+            .map(|(revision,digest,_)|(revision,digest))
+    }
+
+    fn edit_custom_set(account: u32, app_id: AppId, expected_revision: u64,
+        choice: &BindingChoice, expected_digest: &str,
+        edit: impl FnOnce(&mut LayoutDocument) -> Result<String,&'static str>) -> Result<(u64,String,String),String> {
+        let result = Self::edit_custom_set_in(&crate::store::config_dir(),bindings_lock(),account,app_id,
+            expected_revision,choice,expected_digest,edit)?;
+        if result.0 != expected_revision { crate::preferences_changed(); }
+        Ok(result)
+    }
+
+    fn edit_custom_set_in(root: &Path, selections: &Mutex<Selections>, account: u32, app_id: AppId, expected_revision: u64,
+        choice: &BindingChoice, expected_digest: &str,
+        edit: impl FnOnce(&mut LayoutDocument) -> Result<String,&'static str>) -> Result<(u64,String,String),String> {
+        let BindingChoice::Custom(id) = choice else { return Err("only an existing private custom layout is writable".into()); };
+        let current = |s: &Selections| s.revisions.get(&app_id).copied().unwrap_or(0)==expected_revision
+            && s.choices.get(&app_id)==Some(choice);
+        if account == 0 || app_id == 0 || expected_digest.len() != 64
+            || !current(&selections.lock().unwrap_or_else(|e|e.into_inner())) {
+            return Err("action-set editor selection changed".into());
+        }
+        let dir = storage::Directory::open(root,&["controller-bindings",&account.to_string(),&app_id.to_string(),"custom"],false)
+            .map_err(|e|e.to_string())?;
+        let name = format!("{}.vdf",id.0);
+        let original = dir.read(&name).map_err(|e|e.to_string())?;
+        let old = LayoutDocument::parse(&original).map_err(|e|e.to_string())?;
+        if layout_sha256(&old) != expected_digest { return Err("action-set layout changed; reopen the editor".into()); }
+        let mut draft = old.clone();
+        let key = edit(&mut draft).map_err(str::to_owned)?;
+        let bytes = draft.write();
+        let checked = LayoutDocument::parse(&bytes).map_err(|e|e.to_string())?;
+        if checked != draft { return Err("action-set layout readback differs".into()); }
+        let digest = layout_sha256(&checked);
+        // Serialize the final comparison, atomic publish and revision update
+        // against other saves and selection changes. Never reselect a stale copy.
+        let mut guard = selections.lock().unwrap_or_else(|e|e.into_inner());
+        if !current(&guard) {
+            return Err("action-set editor selection changed".into());
+        }
+        if old == checked {
+            if dir.read(&name).map_err(|e|e.to_string())? != original { return Err("action-set layout changed".into()); }
+            return Ok((expected_revision,digest,key));
+        }
+        let next = expected_revision.checked_add(1).ok_or("layout revision exhausted")?;
+        dir.replace_checked(&name,&original,bytes.as_bytes()).map_err(|e|e.to_string())?;
+        guard.revisions.insert(app_id,next);
+        Ok((next,digest,key))
+    }
+}
+
+
+#[cfg(test)]
+mod w42_private_action_set_tests {
+    use super::*;
+
+    #[test]
+    fn w42_private_custom_add_rename_reload_conflict_and_no_side_effects() {
+        // No global selections, preferences, devices, Steam or user directories.
+        let root = std::env::temp_dir().join(format!("w42-private-{}",crate::ipc::os_random_hex(16)));
+        let (account, app) = (654_u32,321_u32);
+        let dir = storage::Directory::open(&root,&["controller-bindings","654","321","custom"],true).unwrap();
+        let id = LayoutId("12345678901234567890123456789012".into());
+        let file = format!("{}.vdf",id.0);
+        let choice = BindingChoice::Custom(id);
+        let raw = r#""controller_mappings" { "preset" { "id" "0" "name" "Default" } }"#;
+        dir.commit(&file,raw.as_bytes()).unwrap();
+        let doc = LayoutDocument::parse(raw).unwrap();
+        let digest = layout_sha256(&doc);
+        let selections = Mutex::new(Selections::default());
+        selections.lock().unwrap().choices.insert(app,choice.clone());
+        let (rev,d2,key) = ActionSetSummary::edit_custom_set_in(&root,&selections,account,app,0,&choice,&digest,
+            |d| d.add_action_set("Vehicle")).unwrap();
+        assert_eq!(rev,1);
+        let (_,shown) = parse_vdf_summary(&dir.read(&file).unwrap());
+        assert_eq!(shown.iter().map(|s|s.title.as_str()).collect::<Vec<_>>(),["Default","Vehicle"]);
+        assert_eq!(shown[1].name,key);
+        let (rev,d3,_) = ActionSetSummary::edit_custom_set_in(&root,&selections,account,app,rev,&choice,&d2,
+            |d| {d.rename_action_set(&key,"Drive")?; Ok(key.clone())}).unwrap();
+        let rebound = LayoutDocument::parse(&dir.read(&file).unwrap()).unwrap();
+        assert_eq!(layout_sha256(&rebound),d3);
+        assert_eq!(rebound.editable_action_sets().unwrap()[1],(key.clone(),"Drive".to_owned()));
+        let (rev,d4,_) = ActionSetSummary::edit_custom_set_in(&root,&selections,account,app,rev,&choice,&d3,
+            |d| {d.set_legacy_startup_set(Some(&key))?; Ok(key.clone())}).unwrap();
+        let saved = dir.read(&file).unwrap();
+        assert_eq!(LayoutDocument::parse(&saved).unwrap().custom_legacy_startup_set(),Some(key.as_str()));
+        let same = ActionSetSummary::edit_custom_set_in(&root,&selections,account,app,rev,&choice,&d4,
+            |d| {d.rename_action_set(&key,"Drive")?; Ok(key.clone())}).unwrap();
+        assert_eq!(same.0,rev);
+        // Stale digest and a read-only source both fail before any write.
+        assert!(ActionSetSummary::edit_custom_set_in(&root,&selections,account,app,rev,&choice,&digest,
+            |d| d.add_action_set("Stale")).is_err());
+        assert!(ActionSetSummary::edit_custom_set_in(&root,&selections,account,app,rev,&BindingChoice::Auto,&d4,
+            |d| d.add_action_set("Not private")).is_err());
+        assert_eq!(dir.read(&file).unwrap(),saved);
+        // A selection change during editing must not be undone by the writer.
+        assert!(ActionSetSummary::edit_custom_set_in(&root,&selections,account,app,rev,&choice,&d4,|d| {
+            selections.lock().unwrap().choices.remove(&app);
+            d.add_action_set("Late")
+        }).is_err());
+        assert!(!selections.lock().unwrap().choices.contains_key(&app));
+        assert_eq!(dir.read(&file).unwrap(),saved);
+        selections.lock().unwrap().choices.insert(app,choice.clone());
+        // Simulated intervening write to this synthetic file: a failed publish
+        // must preserve the other author's bytes and leave no staged file.
+        assert!(ActionSetSummary::edit_custom_set_in(&root,&selections,account,app,rev,&choice,&d4,|d| {
+            dir.commit(&file,raw.as_bytes()).unwrap();
+            d.add_action_set("Race")
+        }).is_err());
+        assert_eq!(dir.read(&file).unwrap(),raw);
+        assert_eq!(selections.lock().unwrap().revisions.get(&app),Some(&rev));
+        assert_eq!(std::fs::read_dir(&dir.path).unwrap().count(),1);
+        drop(dir);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
