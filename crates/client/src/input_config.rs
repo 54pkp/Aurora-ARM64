@@ -2161,6 +2161,107 @@ impl NativeAxisGroup{
     }
 }
 
+use crate::pads::action_layers::RearPrograms;
+
+/// A persisted bank is bound to a complete, independently produced action-set
+/// identity. Unlike the last-edited preview, it cannot migrate when the editor
+/// changes action_set_scope, switches controller or selects a different layout.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RearProgramGroup {
+    pub scope: serde_json::Value,
+    pub programs: RearPrograms,
+}
+
+impl RearProgramGroup {
+    fn exact_scope(app: AppId, scope: &serde_json::Value) -> bool {
+        let Some(index) = scope.get("index").and_then(|v| v.as_u64())
+            .and_then(|n| usize::try_from(n).ok()) else { return false; };
+        saved_identity_well_formed(app, scope, index)
+            && scope.get("device").is_some_and(|d| d.get("gyro_source").is_none() &&
+                if scope.get("scope_version").is_some() { scoped_native_v2(app, scope) }
+                else { valid_sdl_device(d) })
+    }
+
+    pub fn validate(app: AppId, groups: &[Self]) -> bool {
+        groups.len() <= 128 && groups.iter().enumerate().all(|(i, group)| {
+            Self::exact_scope(app, &group.scope) && group.programs != RearPrograms::default()
+                && group.programs.in_sdl_order().into_iter().flatten().all(|p| p.bounded() == p)
+                && !groups[..i].iter().any(|old| old.scope == group.scope)
+        })
+    }
+
+    /// Desired configuration only; it is not a physical or virtual-output receipt.
+    pub fn desired(app: AppId, groups: &[Self], scope: &serde_json::Value) -> Option<RearPrograms> {
+        (Self::exact_scope(app, scope) && Self::validate(app, groups)).then(||
+            groups.iter().find(|g| g.scope == *scope).map_or_else(RearPrograms::default, |g| g.programs))
+    }
+
+    /// Compare-and-set a single exact bank in the editor's private candidate;
+    /// the caller still commits using its original on-disk CAS/atomic writer.
+    pub fn set(app: AppId, groups: &mut Vec<Self>, scope: &serde_json::Value,
+        expected: RearPrograms, next: RearPrograms) -> bool {
+        if Self::desired(app, groups, scope) != Some(expected) { return false; }
+        let mut candidate = groups.clone();
+        if let Some(i) = candidate.iter().position(|g| g.scope == *scope) {
+            if next == RearPrograms::default() { candidate.remove(i); }
+            else { candidate[i].programs = next; }
+        } else if next != RearPrograms::default() {
+            candidate.push(Self { scope: scope.clone(), programs: next });
+        }
+        if !Self::validate(app, &candidate) { return false; }
+        *groups = candidate;
+        true
+    }
+
+    // Raw bank readback is deliberately stricter than compatible runtime
+    // deserialization: a corrupt bank is not an empty bank or successful clear.
+    fn matches_readback(raw: &str, app: AppId, expected: &[Self]) -> bool {
+        if app == 0 || !Self::validate(app, expected) { return false; }
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(raw) else { return false; };
+        if doc.get("schema_version").and_then(|v| v.as_u64()) != Some(u64::from(GAME_CONTROLLER_CONFIG_SCHEMA_VERSION)) {
+            return false;
+        }
+        let key = app.to_string();
+        let Some(entry) = doc.get("games").and_then(|games| games.get(key.as_str())).and_then(|v| v.as_object()) else { return false; };
+        let actual = match entry.get("rear_program_groups") {
+            None => Vec::new(),
+            Some(value) => match serde_json::from_value::<Vec<Self>>(value.clone()) {
+                Ok(groups) => groups,
+                Err(_) => return false,
+            },
+        };
+        Self::validate(app, &actual) && actual.as_slice() == expected
+    }
+
+    /// Strict desired-state readback. An unreadable, corrupt or mismatching
+    /// document is not a success. Invalidate same-size/coarse-mtime cache on success.
+    pub fn readback(path: &Path, app: AppId, expected: &[Self]) -> bool {
+        if app == 0 || !Self::validate(app, expected) { return false; }
+        let Ok(raw) = storage::read_file(path) else { return false; };
+        let matches = Self::matches_readback(&raw, app, expected);
+        if matches && let Some(cache) = GAME_CONTROLLER_CONFIG_CACHE.get()
+            && let Ok(mut guard) = cache.lock() {
+            guard.path = None;
+            guard.last_checked = None;
+            guard.readback_generation = guard.readback_generation.wrapping_add(1);
+        }
+        matches
+    }
+}
+
+// Optional newly introduced fields may be absent in pre-W43 saves. A
+// malformed new bank cannot erase unrelated legacy R5/axis preferences, nor
+// become an admitted program; the strict editor readback above rejects it.
+fn deserialize_rear_programs<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<RearPrograms, D::Error> {
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<RearPrograms>(value).unwrap_or_default())
+}
+
+fn deserialize_rear_groups<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<RearProgramGroup>, D::Error> {
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<Vec<RearProgramGroup>>(value).unwrap_or_default())
+}
+
 /// Per-game controller runtime overrides loaded read-only from `game_controller_config.json`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -2173,6 +2274,11 @@ pub struct GameControllerRuntimeConfig {
     pub extended_buttons_enabled: bool,
     pub back_paddles: BackPaddleBindings,
     pub r5_program: Option<crate::pads::action_layers::R5Program>,
+    /// Desired/last-edited bank on disk; resolved from the exact identity at runtime.
+    #[serde(default, deserialize_with = "deserialize_rear_programs")]
+    pub rear_programs: RearPrograms,
+    #[serde(default, deserialize_with = "deserialize_rear_groups", skip_serializing_if = "Vec::is_empty")]
+    pub rear_program_groups: Vec<RearProgramGroup>,
 }
 
 impl Default for GameControllerRuntimeConfig {
@@ -2185,21 +2291,34 @@ impl Default for GameControllerRuntimeConfig {
             extended_buttons_enabled: true,
             back_paddles: BackPaddleBindings::default(),
             r5_program: None,
+            rear_programs: RearPrograms::default(),
+            rear_program_groups: Vec::new(),
         }
     }
 }
 
 impl GameControllerRuntimeConfig {
-    /// SDL paddle 3 (index 2) is R5; extended and legacy binding must not both fire.
-    pub(crate) fn legacy_paddle_mask(&self, mut paddles: [bool; 4]) -> u16 {
-        if !self.extended_buttons_enabled { return 0; }
-        if self.r5_program.is_some() { paddles[2] = false; }
-        self.back_paddles.remap_buttons(paddles)
+    /// The foreground resolver binds this snapshot before publication. R5's
+    /// original per-game field remains authoritative over its new bank entry.
+    pub fn active_rear_programs(&self) -> RearPrograms {
+        if self.extended_buttons_enabled { self.rear_programs.with_legacy_r5(self.r5_program) }
+        else { RearPrograms::default() }
     }
 
-    /// Disabled does not delete the program. Tick(None) cancels its live activator and delays.
+    fn bind_rear_scope(&mut self, app: AppId, scope: Option<&serde_json::Value>) {
+        self.rear_programs = scope.and_then(|s| RearProgramGroup::desired(app, &self.rear_program_groups, s))
+            .unwrap_or_default();
+    }
+
+    /// An advanced program and legacy binding must not consume the same source.
+    pub(crate) fn legacy_paddle_mask(&self, paddles: [bool; 4]) -> u16 {
+        if !self.extended_buttons_enabled { return 0; }
+        self.back_paddles.remap_buttons(self.active_rear_programs().unowned(paddles))
+    }
+
+    #[cfg(test)]
     pub(crate) fn active_r5_program(&self) -> Option<crate::pads::action_layers::R5Program> {
-        self.extended_buttons_enabled.then_some(self.r5_program).flatten()
+        self.active_rear_programs().r5
     }
 
     /// Clamped radial stick deadzone in `0.0..=0.50`.
@@ -2374,6 +2493,7 @@ pub fn game_controller_config(app_id: AppId) -> Option<GameControllerRuntimeConf
     guard.refresh_if_stale(&path, false);
     if guard.action_only_games.contains(&app_id) { return None; }
     let mut config = guard.store.games.get(&app_id).cloned()?;
+    config.bind_rear_scope(app_id, None);
     // Legacy callers do not carry current account/device/document proof. Keep
     // their unrelated settings but do not consume the scoped action-set index.
     if guard.scoped_games.contains(&app_id) { config.active_action_set = 0; }
@@ -2419,8 +2539,9 @@ fn paddle_config_snapshot(cache: &CachedGameControllerConfigs, app: AppId, epoch
     }
     let scoped = cache.scoped_games.contains(&app);
     if scoped && !cache.identities.get(&app)?.contains(scope?) { return None; }
-    Some(PaddleConfigSnapshot { generation: cache.readback_generation,
-        config: cache.store.games.get(&app)?.clone(), scoped })
+    let mut config = cache.store.games.get(&app)?.clone();
+    config.bind_rear_scope(app, scope.filter(|_| scoped));
+    Some(PaddleConfigSnapshot { generation: cache.readback_generation, config, scoped })
 }
 
 fn paddle_readback_masks(config: &GameControllerRuntimeConfig, slot: usize, reorder: u16)
@@ -2428,13 +2549,13 @@ fn paddle_readback_masks(config: &GameControllerRuntimeConfig, slot: usize, reor
     let mut physical = [false; 4];
     *physical.get_mut(slot)? = true;
     let enabled = config.extended_buttons_enabled;
-    let r5_owned = slot == 2 && config.r5_program.is_some();
-    let actual_reorder = if enabled && !r5_owned { reorder } else { 0 };
-    Some((config.legacy_paddle_mask(physical), actual_reorder, enabled, r5_owned))
+    let owned = config.rear_programs.with_legacy_r5(config.r5_program).in_sdl_order()[slot].is_some();
+    let actual_reorder = if enabled && !owned { reorder } else { 0 };
+    Some((config.legacy_paddle_mask(physical), actual_reorder, enabled, owned))
 }
 
 /// Configured legacy/reorder contributions (both post-gate) for SDL order
-/// R4/L4/R5/L5, plus extended-enabled and this slot's R5 ownership. A fresh
+/// R4/L4/R5/L5, plus extended-enabled and this slot's advanced-program ownership. A fresh
 /// active-game poll and already-loaded reorder cache are mandatory; None is
 /// unknown rather than unbound. This is not physical output/activation proof.
 pub fn paddle_binding_readback(app: u32, slot: usize) -> Option<(u16, u16, bool, bool)> {
@@ -2480,6 +2601,7 @@ fn active_game_controller_config_scoped(current:&CurrentAction,identity: &serde_
     if !guard.identities.get(&app_id)?.contains(identity) || active_game_app_id() != app_id { return None; }
     let mut config = guard.store.games.get(&app_id)?.clone();
     config.active_action_set = index;
+    config.bind_rear_scope(app_id, Some(identity));
     Some((config,guard.readback_generation))
 }
 
@@ -3722,6 +3844,69 @@ mod tests {
         assert_eq!(cfg.legacy_paddle_mask([false; 4]), 0);
         cfg.r5_program = None;
         assert_eq!(cfg.legacy_paddle_mask([false, false, true, false]), 0x8000);
+    }
+
+    #[test]
+    fn w43_rear_bank_scoped_persistence_readback_and_old_r5_priority() {
+        use crate::pads::action_layers::{R5Button, R5Press, R5Program, RearPrograms};
+        let identity = serde_json::json!({"scope_version":2, "owner":76561197960265735u64,
+            "login_epoch":9,"account":7,"game":42,"choice":BindingChoice::Auto,
+            "layout_sha256":"a".repeat(64),"copy_sha256":"b".repeat(64),
+            "device":{"backend":"SDL3","id":"fixture","vendor":1,"product":2,"generation":8,"epoch":"fixture"},
+            "set":"Combat","index":1});
+        let mut other = identity.clone(); other["set"] = serde_json::json!("Drive"); other["index"] = serde_json::json!(2);
+        let main = R5Program { main:R5Button::A, sub:R5Button::X, delay_ms:100, duration_ms:200, ..Default::default() };
+        let alt = R5Program { main:R5Button::B, sub:R5Button::Y, press:R5Press::Release, ..Default::default() };
+        let old_r5 = R5Program { main:R5Button::B, ..Default::default() };
+        let bank = RearPrograms { r4:Some(main), l4:Some(alt), l5:Some(main), r5:Some(alt) };
+        let next = RearPrograms { l5:Some(alt), ..Default::default() };
+        let mut groups = vec![];
+        assert_eq!(RearProgramGroup::desired(42,&groups,&identity),Some(RearPrograms::default()));
+        assert!(RearProgramGroup::set(42,&mut groups,&identity,RearPrograms::default(),bank));
+        assert!(RearProgramGroup::set(42,&mut groups,&other,RearPrograms::default(),next));
+        assert!(!RearProgramGroup::set(42,&mut groups,&identity,RearPrograms::default(),next)); // stale CAS
+        assert!(!RearProgramGroup::set(43,&mut groups,&identity,bank,next)); // wrong game
+        let mut stale = identity.clone(); stale["device"]["generation"] = serde_json::json!(9);
+        assert_eq!(RearProgramGroup::desired(42,&groups,&stale),Some(RearPrograms::default()));
+        let mut ambiguous = groups.clone(); ambiguous.push(groups[0].clone());
+        assert_eq!(RearProgramGroup::desired(42,&ambiguous,&identity),None);
+        let malformed = RearPrograms { r4:Some(R5Program { delay_ms:u16::MAX, ..main }), ..Default::default() };
+        assert!(!RearProgramGroup::set(42,&mut groups,&identity,bank,malformed));
+        let cfg = GameControllerRuntimeConfig { r5_program:Some(old_r5), rear_programs:next,
+            rear_program_groups:groups.clone(), ..Default::default() };
+        let mut store = GameControllerRuntimeStore::default(); store.games.insert(42,cfg.clone());
+        let raw = serde_json::to_string(&store).unwrap();
+        assert!(RearProgramGroup::matches_readback(&raw,42,&groups));
+        assert!(!RearProgramGroup::matches_readback(&raw,43,&groups));
+        assert!(!RearProgramGroup::matches_readback(&raw,42,&[]));
+        let mut read: GameControllerRuntimeStore = serde_json::from_str(&raw).unwrap();
+        let live = read.games.get_mut(&42).unwrap();
+        live.bind_rear_scope(42,Some(&identity));
+        assert_eq!(live.active_rear_programs(),bank.with_legacy_r5(Some(old_r5)));
+        assert_eq!(paddle_readback_masks(live,0,0x0100),Some((0,0,true,true)));
+        assert_eq!(paddle_readback_masks(live,1,0x0100),Some((0,0,true,true)));
+        assert_eq!(paddle_readback_masks(live,3,0x0100),Some((0,0,true,true)));
+        live.bind_rear_scope(42,Some(&other));
+        assert_eq!(live.active_rear_programs(),next.with_legacy_r5(Some(old_r5)));
+        assert_eq!(paddle_readback_masks(live,0,0x0100),Some((0x2000,0x0100,true,false)));
+        live.bind_rear_scope(42,None); // mirror is not a runtime admission
+        assert_eq!(live.active_rear_programs(),RearPrograms::default().with_legacy_r5(Some(old_r5)));
+        live.extended_buttons_enabled=false;
+        assert_eq!(live.active_rear_programs(),RearPrograms::default());
+        let mut bad:serde_json::Value=serde_json::from_str(&raw).unwrap();
+        bad["games"]["42"]["rear_program_groups"]=serde_json::json!("corrupt");
+        bad["games"]["42"]["rear_programs"]=serde_json::json!("corrupt");
+        assert!(!RearProgramGroup::matches_readback(&bad.to_string(),42,&[]));
+        let mut compatible:GameControllerRuntimeStore=serde_json::from_value(bad).unwrap();
+        let cfg=compatible.games.get_mut(&42).unwrap();
+        cfg.bind_rear_scope(42,Some(&identity));
+        assert_eq!(cfg.active_rear_programs(),RearPrograms::default().with_legacy_r5(Some(old_r5)));
+        assert!(RearProgramGroup::set(42,&mut groups,&identity,bank,RearPrograms::default()));
+        assert_eq!(RearProgramGroup::desired(42,&groups,&identity),Some(RearPrograms::default()));
+        assert_eq!(RearProgramGroup::desired(42,&groups,&other),Some(next));
+        let old:GameControllerRuntimeConfig=serde_json::from_str("{}").unwrap();
+        assert!(old.rear_program_groups.is_empty());
+        assert_eq!(old.rear_programs,RearPrograms::default());
     }
 
     #[test]
