@@ -2,6 +2,10 @@
             use super::super::settings::recording_property_input::{
                 RecordingPropertyInput, RecordingPropertyRow as Row, RecordingPropertyRows as Rows,
             };
+            use super::super::settings::property_input::{
+                PropertyCommit, commit_property_value, recording_preference_readout,
+                recording_wrapped_galley,
+            };
             use super::super::system::recording::{RecordingManager, RecordingMode, RecordingState};
             use super::super::{PropertyRecordingAction, RecordingUiAction};
             use crate::app::client_lifecycle::{RecordingSurface, RecentRecordingState};
@@ -11,9 +15,9 @@
             };
             use super::super::{GameRecordingPolicy, RecordingPolicyDropdown};
             let policy = super::super::game_recording_policy(f.app, id);
-            // A single observed preference supplies both the saved label and
-            // the effective mode, with master Off absolute even for overrides.
-            let mode = policy.map_or(RecordingMode::Off, |p| p.resolve(global_mode));
+            // The saved choice is not capture permission or a running session.
+            let preference = recording_preference_readout(global_mode, policy);
+            let mode = preference.effective;
             let title = if global_mode==RecordingMode::Off {t!("Background recording")} else {t!("Recording mode")};
             let options = GameRecordingPolicy::OPTIONS.map(|choice| match choice {
                 GameRecordingPolicy::Inherit => t!("Use global settings"),
@@ -30,9 +34,9 @@
             let live_scope = live_properties_dropdown_scope(bp, ui, id, owner, has_inline_confirm);
             let preference_scope = property_preference_key(bp,ui,id,owner,&f.app.state,has_inline_confirm);
             let mode_code = |mode| match mode { RecordingMode::Off => 0u8, RecordingMode::Manual => 1, RecordingMode::Background => 2 };
-            let policy_index = policy.ok().and_then(|p| GameRecordingPolicy::OPTIONS.iter().position(|v| *v==p));
+            let policy_index = preference.selected;
             let identity = preference_scope.zip(policy_index).map(|(scope,index)| scope.with((mode_code(global_mode),index)));
-            let policy_ready = live_scope.is_some() && identity.is_some() && global_mode != RecordingMode::Off;
+            let policy_ready = live_scope.is_some() && identity.is_some() && preference.editable;
             let reset_recording_focus = |focus: &mut Focus, next: Option<Id>| {
                 focus.take_press();
                 focus.current = next;
@@ -44,7 +48,7 @@
                 d.get_temp::<Id>(identity_key)));
             let mut dropdown = current.filter(|sheet| live_scope.is_some_and(|scope|
                 scope.owner == sheet.owner && scope.app == sheet.app_id && scope.visit == sheet.visit)
-                && frame <= sheet.frame.saturating_add(1) && policy == Ok(sheet.initial)
+                && frame.checked_sub(sheet.frame).is_some_and(|age| age <= 1) && policy == Ok(sheet.initial)
                 && policy_ready && identity == previous_identity);
             if current.is_some() && dropdown.is_none() {
                 ui.ctx().data_mut(|d| {
@@ -80,16 +84,25 @@
                         let global_now=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner()).config().mode;
                         let owner_now=super::super::signed_recording_owner(f.app);
                         let scope_now=property_preference_key(bp,ui,id,owner_now,&f.app.state,has_inline_confirm);
-                        let result=if global_now==global_mode && global_now!=RecordingMode::Off
-                            && scope_now==preference_scope && owner_now==Some(sheet.owner)
-                            && super::super::game_recording_policy(f.app,id)==Ok(sheet.initial)
-                        {
-                            super::super::set_game_recording_policy(f.app,sheet.owner,id,sheet.initial,next)
-                                .and_then(|()|if super::super::game_recording_policy(f.app,id)==Ok(next) {
-                                    Ok(())
-                                } else { Err("Recording state changed") })
-                        } else { Err("Recording state changed") };
-                        if let Err(reason)=result { f.actions.push(extensions::Action::Toast(i18n::tr(reason).into())); }
+                        let current = (global_now == global_mode && global_now != RecordingMode::Off
+                            && scope_now.is_some() && scope_now == preference_scope
+                            && owner_now == Some(sheet.owner))
+                            .then(|| super::super::game_recording_policy(f.app, id).ok()).flatten();
+                        let result = commit_property_value(&sheet.initial, current, next, |wanted| -> Result<Option<GameRecordingPolicy>, &'static str> {
+                            super::super::set_game_recording_policy(
+                                f.app, sheet.owner, id, sheet.initial, *wanted,
+                            )?;
+                            Ok(super::super::game_recording_policy(f.app, id).ok())
+                        });
+                        let reason = match result {
+                            PropertyCommit::Unchanged | PropertyCommit::Verified => None,
+                            PropertyCommit::Stale => Some("Recording state changed"),
+                            PropertyCommit::Failed(reason) => Some(reason),
+                            PropertyCommit::Unverified => Some("Capture settings unavailable"),
+                        };
+                        if let Some(reason) = reason {
+                            f.actions.push(extensions::Action::Toast(i18n::tr(reason).into()));
+                        }
                     }
                     ui.ctx().data_mut(|d| {
                         d.remove::<RecordingPolicyDropdown>(key);
@@ -185,12 +198,76 @@
                 t!("Changing recording mode ends the current authorization.")
             } else { t!("Capture settings") };
             let rec_act = if odin_body {
-                let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h + 28.0 * s));
-                y += card_detail_h + 28.0 * s + card_gap;
-                guarded_complete_property_row(ui,&mut bp.focus,settings_id,r,clip,settings_scope,|ui,focus|
-                    paint_properties_card_action(ui, focus, settings_id, r, clip,
-                        t!("Game Recording"), Some(reason),
-                        Some(t!("Manage Game Recording")), false, s))
+                let heading = t!("Game Recording");
+                let manage_label = t!("Manage Game Recording");
+                let master_off = global_mode == RecordingMode::Off;
+                let status_text = if master_off { t!("Game recording is disabled for all games.") } else { reason };
+                let hint = if master_off {
+                    Some(reason)
+                } else if runtime_current {
+                    match ctl.recent {
+                        Some(RecentRecordingState::Failed { reason }) => Some(reason.message()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let pad = (12.0 * s).min(width * 0.08);
+                let inner_w = (width - 2.0 * pad).max(1.0);
+                let gap = 12.0 * s;
+                let stacked = inner_w < 350.0 * s;
+                let title_font = w::font(SpTypography::FIELD_LABEL * s);
+                let desc_font = w::font(SpTypography::FIELD_DESC * s);
+                let painter = ui.painter();
+                let btn_w = (paint::text_width(painter, manage_label, title_font.clone()) + 32.0 * s)
+                    .clamp(160.0 * s, 300.0 * s)
+                    .min(if stacked { inner_w } else { inner_w * 0.45 });
+                let text_w = if stacked { inner_w } else { inner_w - btn_w - gap };
+                let title_galley = recording_wrapped_galley(painter, heading, title_font.clone(), text_w);
+                let status_galley = recording_wrapped_galley(painter, status_text, desc_font.clone(), text_w);
+                let hint_galley = hint.map(|hint| recording_wrapped_galley(painter, hint, desc_font, text_w));
+                let manage_galley = recording_wrapped_galley(painter, manage_label, title_font, btn_w - 16.0 * s);
+                let status_top = title_galley.size().y + 4.0 * s;
+                let hint_top = status_top + status_galley.size().y + 12.0 * s;
+                let text_h = hint_galley.as_ref().map_or(status_top + status_galley.size().y,
+                    |galley| hint_top + galley.size().y);
+                let btn_h = (40.0 * s).max(manage_galley.size().y + 12.0 * s);
+                let content_h = if stacked { text_h + gap + btn_h } else { text_h.max(btn_h) };
+                let min_h = if master_off { 96.0 * s } else { card_detail_h };
+                let row = Rect::from_min_size(pos2(left, y), vec2(width, min_h.max(content_h + 24.0 * s)));
+                let text_at = pos2(row.left() + pad, row.top() + 12.0 * s);
+                let button_top = text_at.y + if stacked { text_h + gap } else { 0.0 };
+                let button = Rect::from_min_size(pos2(row.right() - pad - btn_w, button_top),
+                    vec2(btn_w, btn_h));
+                y = row.bottom() + card_gap;
+                guarded_complete_property_row(ui, &mut bp.focus, settings_id, button, clip, settings_scope, |ui, focus| {
+                    let hit = focus.item(ui, settings_id, button, clip, Place::Page);
+                    record_qa_focus_label(settings_id, button, clip, hit.focused, manage_label);
+                    if hit.focused { focus.hide_ring(); }
+                    if let Some(response) = hit.response { response.on_hover_cursor(egui::CursorIcon::PointingHand); }
+                    let visible = row.intersect(clip).intersect(ui.clip_rect());
+                    if visible.is_positive() {
+                        let p = ui.painter().with_clip_rect(visible);
+                        let radius = primitives::corner_radius(2.0 * s);
+                        let card = if hit.focused { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 };
+                        let title_ink = if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
+                        let desc_ink = if hit.focused { SpPalette::FIELD_LABEL } else { SpPalette::GREYNEUTRAL_12 };
+                        let (btn_fill, btn_ink) = if hit.focused { (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK) }
+                            else { (Color32::from_rgb(0x44, 0x46, 0x4d), SpPalette::FIELD_LABEL) };
+                        p.rect_filled(row, radius, card);
+                        p.rect_filled(button, radius, btn_fill);
+                        paint::line_galley(&p, text_at, Align2::LEFT_TOP, heading, title_galley, title_ink);
+                        paint::line_galley(&p, text_at + vec2(0.0, status_top), Align2::LEFT_TOP,
+                            status_text, status_galley, desc_ink);
+                        if let (Some(hint), Some(galley)) = (hint, hint_galley) {
+                            paint::line_galley(&p, text_at + vec2(0.0, hint_top), Align2::LEFT_TOP,
+                                hint, galley, desc_ink);
+                        }
+                        paint::line_galley(&p, button.center(), Align2::CENTER_CENTER,
+                            manage_label, manage_galley, btn_ink);
+                    }
+                    hit.activated
+                })
             } else {
                 let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
                 y += row_h;
@@ -230,7 +307,7 @@
                     paint::line(&painter, pos2(row.left() + pad, row.center().y - 10.0 * s), Align2::LEFT_CENTER,
                         title, w::font(SpTypography::FIELD_LABEL * s), ink, text_w);
                     paint::line(&painter, pos2(row.left() + pad, row.center().y + 12.0 * s), Align2::LEFT_CENTER,
-                        if global_mode == RecordingMode::Off { t!("Enable recording in Settings first") } else { t!("Unavailable") },
+                        if global_mode == RecordingMode::Off { t!("Aurora will not record your display.") } else { t!("Unavailable") },
                         w::font(SpTypography::FIELD_DESC * s), ink, text_w);
                     paint::line(&painter, pos2(well.left() + pad, well.center().y), Align2::LEFT_CENTER,
                         policy_value, w::font(SpTypography::FIELD_LABEL * s), ink, (well_w - 3.0 * pad).max(1.0));
@@ -265,19 +342,27 @@
                 return (y - top + 36.0 * s).max(orig_view.height());
             }
 
-            // A disabled master preserves the saved preference in readback;
-            // this is not an explicit per-game Off and grants nothing on recovery.
-            let detail = if global_mode == RecordingMode::Off {
-                policy_index.map(|idx| format!("{} · {}", reason, options[idx])).unwrap_or_else(|| reason.into())
-            } else { reason.into() };
-            if odin_body {
-                paint_properties_card_info(ui, Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h)),
-                    clip, mode_label, &detail, s);
-                y += card_detail_h + card_gap;
+            // An explicit saved choice remains visible under master Off,
+            // independent of the effective-disabled dropdown and capture grant.
+            let mode_detail = if global_mode == RecordingMode::Off {
+                match policy {
+                    Ok(GameRecordingPolicy::Inherit) => None,
+                    Ok(_) => policy_index.map(|idx| (t!("Saved recording preference"), options[idx])),
+                    Err(_) => Some((t!("Saved recording preference"), t!("Unavailable"))),
+                }
             } else {
-                primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                    mode_label, &detail, s);
-                y += row_h;
+                Some((mode_label, reason))
+            };
+            if let Some((label, detail)) = mode_detail {
+                if odin_body {
+                    paint_properties_card_info(ui, Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h)),
+                        clip, label, detail, s);
+                    y += card_detail_h + card_gap;
+                } else {
+                    primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                        label, detail, s);
+                    y += row_h;
+                }
             }
             let visit = bp.page_since.to_bits();
             // Review lifetime requires at least one real complete row of the
@@ -445,7 +530,8 @@
                 let recent=match ctl.recent{
                     Some(RecentRecordingState::Saving)=>Some((t!("Saving"),String::new())),
                     Some(RecentRecordingState::Saved{duration_ms})=>Some((t!("Clip saved"),format!("{duration_ms} ms"))),
-                    Some(RecentRecordingState::Failed { .. })=>Some((t!("Recording save not confirmed"),String::new())),
+                    Some(RecentRecordingState::Failed { reason }) =>
+                        Some((t!("Recording save not confirmed"), reason.message().to_owned())),
                     None if mode == RecordingMode::Background && active => Some((t!("Save recent clip"),
                         t!("Return to the game and press Guide + Select to save a clip.").to_owned())),
                     _=>None,

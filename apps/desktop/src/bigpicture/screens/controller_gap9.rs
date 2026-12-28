@@ -1,6 +1,6 @@
 //! W196B gap9: a live per-game R5 command menu. W196 gap10 owns the press flyout;
 //! no duplicate Trigger route, key injection, background capture, or shadow command store.
-use super::{R5Button, R5Edit, R5Page, R5Program, r5_press_label};
+use super::{R5Button, R5Edit, R5Page, R5Program, RearKey, r5_press_label};
 use crate::bigpicture::{
     focus::{Focus, Place},
     paint,
@@ -97,7 +97,9 @@ pub(super) fn show(
     sheet: Sheet,
     u: f32,
     key: Id,
+    rear: RearKey,
     program: R5Program,
+    effective_main: &str,
     has_override: bool,
     opener: usize,
     ready: bool,
@@ -145,6 +147,8 @@ pub(super) fn show(
             false
         }; // no fake keyboard / pointer / controller target
         let (label, value) = copy(c, program);
+        let label = rear.localized(label);
+        let value = match c { Command::Main => effective_main, _ => value };
         let bg = if focused {
             Color32::WHITE
         } else {
@@ -169,7 +173,7 @@ pub(super) fn show(
             &pr,
             pos2(r.left() + pad, r.center().y),
             Align2::LEFT_CENTER,
-            label,
+            label.as_ref(),
             w::font_medium(30.0 * u),
             ink,
             (r.width() - 2.0 * pad - detail).max(1.0),
@@ -251,6 +255,10 @@ pub(super) fn apply(
         // A direct Buttons binding never visits the gear menu. Nested picks
         // retain its own menu; a successful root action restores its opener.
         if (page == R5Page::Main || restore) && picker.finish_r5_editor_root(page) {
+            return;
+        }
+        if picker.overview_r5 && (page == R5Page::Main || restore) && picker.overview_rear_root() == page {
+            picker.back();
             return;
         }
         picker.switch(if restore {
@@ -426,7 +434,7 @@ mod tests {
                 |ui| {
                     focus.begin(ui, dir, press);
                     out = show(
-                        ui, &mut focus, view, grid, 1., root, prog, false, 1, ready, false,
+                        ui, &mut focus, view, grid, 1., root, RearKey::R5, prog, "Unbound", false, 1, ready, false,
                     );
                 },
             );

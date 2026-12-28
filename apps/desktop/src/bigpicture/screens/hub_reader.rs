@@ -225,6 +225,25 @@ fn reader_confirm_visible(bounds: Rect, interact: Rect, clip: Rect) -> bool {
         && clip.contains_rect(bounds) && interact.contains_rect(bounds)
 }
 
+// A drag belongs to the scroll area that was visible when it began. Keep its
+// release from acting on the breadcrumb/list freshly revealed by Back.
+fn reader_pointer_busy(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.pointer.primary_down()
+        || i.pointer.button_released(egui::PointerButton::Primary))
+}
+
+fn reader_pointer_ready(wait_up: &mut bool, visible: bool, busy: bool) -> bool {
+    if !visible {
+        *wait_up = true;
+        return false;
+    }
+    if *wait_up && busy {
+        return false;
+    }
+    *wait_up = false;
+    true
+}
+
 fn cancel_edge(presses: &[(Press, bool)], escape: bool) -> bool {
     escape || presses.iter().any(|&(press, _)| press == Press::B)
 }
@@ -326,6 +345,10 @@ fn reader_input(
         matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none())
     }));
     if cancel_edge(presses, escape) {
+        if reader_pointer_busy(ctx) {
+            ctx.stop_dragging();
+            reader.wait_pointer_up = true;
+        }
         let handled = if reader.keyboard.take().is_some() {
             reader.view.reader_search_refocus();
             true
@@ -465,16 +488,8 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
             && bp.menu.is_none() && RunningGuidesOrigin::input_visible(bp, ui, f)
             && r.opened_frame != frame
             && !edges.as_ref().is_some_and(|e| e.interrupted);
-        let pressed = ctx.input(|i| i.pointer.primary_down()
-            || i.pointer.button_released(egui::PointerButton::Primary));
-        if !visible {
-            reader.wait_pointer_up = true;
-        }
-        let pointer_safe = !reader.wait_pointer_up || !pressed;
-        if pointer_safe && visible {
-            reader.wait_pointer_up = false;
-        }
-        (r, edges.map_or_else(Vec::new, |e| e.presses), visible && pointer_safe)
+        let pointer_safe = reader_pointer_ready(&mut reader.wait_pointer_up, visible, reader_pointer_busy(&ctx));
+        (r, edges.map_or_else(Vec::new, |e| e.presses), pointer_safe)
     });
     let running_visible = running_input.as_ref().is_none_or(|(_, _, visible)| *visible);
     if let Some((running, mut presses, visible)) = running_input {
@@ -506,7 +521,8 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         && ctx.current_pass_index() == 0
         && reader.blocked_frame != Some(frame)
         && reader.painted_frame != Some(frame);
-    let body_input = live && reader.keyboard.is_none();
+    let pointer_safe = reader_pointer_ready(&mut reader.wait_pointer_up, running_visible, reader_pointer_busy(&ctx));
+    let body_input = live && pointer_safe && reader.keyboard.is_none();
     if !body_input {
         child.disable();
     }
@@ -706,6 +722,19 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn w43_reader_back_fences_the_old_drag_through_its_release() {
+        let mut wait = true;
+        assert!(!reader_pointer_ready(&mut wait, true, true)); // old contact still down
+        assert!(!reader_pointer_ready(&mut wait, true, true)); // old release frame
+        assert!(wait);
+        assert!(reader_pointer_ready(&mut wait, true, false)); // next quiet frame
+        assert!(!wait);
+        assert!(reader_pointer_ready(&mut wait, true, true)); // a new contact
+        assert!(!reader_pointer_ready(&mut wait, false, false)); // covered reader
+        assert!(!reader_pointer_ready(&mut wait, true, true));
     }
 
     #[test]

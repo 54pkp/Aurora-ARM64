@@ -574,7 +574,7 @@ impl Library {
 
     /// File management uses the native check, never a browser or a sync.
     fn cloud_file_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, dir: &std::path::Path) {
-        use super::cloud_browser::Selection;
+        use super::cloud_browser::{Selection, file_size_label};
         let state = ctx.state;
         let report = state.cloud.get(&app);
         let live = crate::offline_ui::cloud_live(state);
@@ -669,7 +669,7 @@ impl Library {
                                 }
                             });
                             ui.label(w::text(when, 12.0, t.text_faint));
-                            ui.label(w::text(ui::bytes(f.size), 12.0, t.text_dim));
+                            ui.label(w::text(file_size_label(f), 12.0, t.text_dim));
                             ui.add(egui::Label::new(w::text(&f.name, 12.5, t.text)).truncate()).on_hover_text(&f.name);
                         });
                     });

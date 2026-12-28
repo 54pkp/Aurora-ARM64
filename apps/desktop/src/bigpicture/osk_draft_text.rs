@@ -2,13 +2,16 @@
 //! Event::Text and platform IME Commit are literal, already committed text.
 //! Clipboard and uncommitted IME text never enter this route.
 
-use egui::{Context, Event, ImeEvent, Key};
+use egui::{Context, Event, Id, ImeEvent, Key};
 
 #[derive(Default)]
 pub(super) struct DraftTextInput {
     frame: Option<u64>,
     inhibits_confirmation: bool,
     platform_preedit: bool,
+    // A canceled platform composition can still emit its terminal Commit
+    // on a later accepted frame. Do not confuse it with new literal text.
+    retired_preedit: bool,
     ime_owns_backspace: bool,
 }
 
@@ -17,6 +20,13 @@ impl DraftTextInput {
     /// opening edge, a blur or a protected field must discard the text.
     pub(super) fn take_frame(&mut self, ctx: &Context, accept: bool) -> (String, bool) {
         let frame = ctx.cumulative_frame_nr();
+        // Keep only a Boolean ownership fence in the same viewport. A new
+        // draft can replace this struct on close before the platform's
+        // outstanding preedit emits its terminal event. Never retain text.
+        let pending = Id::new(("native-osk-retired-ime",ctx.viewport_id()));
+        if self.frame.is_none() {
+            self.retired_preedit = ctx.data(|data| data.get_temp::<bool>(pending).unwrap_or(false));
+        }
         let replay = self.frame == Some(frame);
         if !replay {
             self.frame = Some(frame);
@@ -24,6 +34,7 @@ impl DraftTextInput {
             self.ime_owns_backspace = self.platform_preedit;
         }
         if !accept {
+            self.retired_preedit |= self.platform_preedit;
             self.platform_preedit = false;
         }
         let mut text = String::new();
@@ -33,20 +44,43 @@ impl DraftTextInput {
                     Event::Text(text) => text,
                     Event::Ime(ImeEvent::Commit(text)) => {
                         self.ime_owns_backspace = true;
-                        if !replay { self.platform_preedit = false; }
+                        self.inhibits_confirmation = true;
+                        let retired = self.retired_preedit;
+                        if !replay {
+                            self.platform_preedit = false;
+                            self.retired_preedit = false;
+                        }
+                        // Consume the old terminal event without granting
+                        // it to the next draft or applying simultaneous Enter.
+                        if retired { return false; }
                         text
                     }
                     Event::Ime(ImeEvent::Preedit { text: preedit, .. }) => {
                         self.inhibits_confirmation = true;
                         self.ime_owns_backspace = true;
-                        if !replay { self.platform_preedit = accept && !preedit.is_empty(); }
+                        if !replay {
+                            if !accept && !preedit.is_empty() { self.retired_preedit = true; }
+                            self.platform_preedit = accept && !self.retired_preedit && !preedit.is_empty();
+                        }
+                        return false;
+                    }
+                    Event::Ime(ImeEvent::Enabled) => {
+                        // A genuine new platform IME session is an explicit
+                        // lifecycle boundary; do not reuse a previous draft.
+                        if !replay && accept {
+                            self.retired_preedit = false;
+                            self.platform_preedit = false;
+                        }
                         return false;
                     }
                     Event::Ime(ImeEvent::Disabled) => {
                         // Ending a platform IME need not emit a commit or an
                         // empty preedit. Retire it for the next frame, but
                         // keep the current frame's edit/confirm fence.
-                        if !replay { self.platform_preedit = false; }
+                        if !replay {
+                            self.platform_preedit = false;
+                            self.retired_preedit = false;
+                        }
                         return false;
                     }
 
@@ -55,6 +89,13 @@ impl DraftTextInput {
                         return false;
                     }
                     Event::Ime(_) => return false,
+                    // A held physical confirmation can outlast an IME
+                    // commit or language/page change. The OSK treats it as
+                    // one-shot; consume repeat tails at the text boundary too.
+                    Event::Key { key: Key::Enter, pressed: true, repeat: true, .. } => {
+                        self.inhibits_confirmation = true;
+                        return false;
+                    }
                     _ => return true,
                 };
                 self.inhibits_confirmation = true;
@@ -75,6 +116,7 @@ impl DraftTextInput {
                 });
             }
         });
+        ctx.data_mut(|data| data.insert_temp(pending,self.platform_preedit || self.retired_preedit));
         (text, self.inhibits_confirmation)
     }
 }
@@ -182,6 +224,39 @@ mod tests {
         assert_eq!(run(&mut state, &ctx, vec![Event::Ime(ImeEvent::Commit(joined.into())), enter(), enter_up()], true),
             (joined.into(), true, Vec::new()));
         assert_eq!(run(&mut state, &ctx, vec![enter()], true), (String::new(), false, vec![enter()]));
+    }
+
+    #[test]
+    fn w45_late_platform_commit_after_rejected_frame_never_enters_reopened_draft() {
+        let ctx=Context::default();
+        let mut state=DraftTextInput::default();
+        assert_eq!(run(&mut state,&ctx,vec![preedit("ni")],true),(String::new(),true,Vec::new()));
+        let _=run(&mut state,&ctx,vec![],false);
+        // A real close may replace the draft input object, not the window.
+        let mut next=DraftTextInput::default();
+        assert_eq!(run(&mut next,&ctx,vec![Event::Ime(ImeEvent::Commit("old".into())),enter(),enter_up()],true),
+            (String::new(),true,Vec::new()));
+        assert_eq!(run(&mut next,&ctx,vec![Event::Ime(ImeEvent::Enabled),preedit("new")],true),
+            (String::new(),true,Vec::new()));
+        assert_eq!(run(&mut next,&ctx,vec![Event::Ime(ImeEvent::Commit("fresh".into())),enter(),enter_up()],true),
+            ("fresh".into(),true,Vec::new()));
+    }
+
+    #[test]
+    fn w45_replacement_without_cancel_frame_and_repeat_confirmation_remain_exclusive() {
+        let ctx=Context::default();
+        let mut state=DraftTextInput::default();
+        let _=run(&mut state,&ctx,vec![preedit("old")],true);
+        let mut next=DraftTextInput::default();
+        // A delayed old preedit continuation does not arm this new owner.
+        assert_eq!(run(&mut next,&ctx,vec![preedit("late")],true),(String::new(),true,Vec::new()));
+        assert_eq!(run(&mut next,&ctx,vec![Event::Ime(ImeEvent::Commit("old".into())),enter()],true),
+            (String::new(),true,Vec::new()));
+        let mut repeat=enter();
+        if let Event::Key { repeat: flag, .. }=&mut repeat {*flag=true;}
+        assert_eq!(run(&mut next,&ctx,vec![repeat,enter_up()],true),(String::new(),true,Vec::new()));
+        assert_eq!(run(&mut next,&ctx,vec![enter(),enter_up()],true),
+            (String::new(),false,vec![enter(),enter_up()]));
     }
 
     #[test]

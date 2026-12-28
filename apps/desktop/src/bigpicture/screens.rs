@@ -2104,38 +2104,263 @@ pub(super) fn select_game_note(ui: &Ui, ticket: GameNotesTicket, id: Option<u64>
     }
 }
 
-#[derive(Clone)]
-struct CachedSoundtrackAlbum {
-    app_id: AppId,
-    dir: std::path::PathBuf,
-    album: std::sync::Arc<Option<local::soundtrack::SoundtrackAlbum>>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct SoundtrackDetailKey {
+    owner: model::SteamId,
+    login: u64,
+    app: AppId,
+    visit: u64,
+    sources: Id,
 }
 
-fn cached_soundtrack_album(
-    ui: &Ui,
-    app_id: AppId,
-    dir: &std::path::Path,
-) -> std::sync::Arc<Option<local::soundtrack::SoundtrackAlbum>> {
-    let key = Id::unique(("bp-soundtrack-album", app_id));
-    if let Some(cached) = ui.ctx().data(|d| d.get_temp::<CachedSoundtrackAlbum>(key))
-        && cached.app_id == app_id
-        && cached.dir == dir
+fn soundtrack_detail_key(
+    bp: &BigPicture, app: &SteamApp, id: AppId, rows: &[&model::InstalledGame],
+) -> Option<SoundtrackDetailKey> {
+    if id == 0 || app.demo || app.exiting || bp.in_game() || bp.page() != Page::Game(id)
+        || !app.state.apps.as_ref().and_then(|apps| apps.get(&id))
+            .is_some_and(|owned| local::is_music_kind(&owned.kind))
     {
-        return cached.album;
+        return None;
     }
-    let loaded = local::soundtrack::enumerate_soundtrack_tracks(dir).ok();
-    let album = std::sync::Arc::new(loaded);
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(
-            key,
-            CachedSoundtrackAlbum {
-                app_id,
-                dir: dir.to_path_buf(),
-                album: album.clone(),
-            },
-        );
+    let owner = crate::offline_ui::session_owner(&app.state)?;
+    let sources = Id::new((app.local_rev, app.apps_rev, app.state.launch_epoch)).with(
+        rows.iter().map(|row| (&row.library, &row.install_dir, row.last_updated,
+            row.size_on_disk, std::mem::discriminant(&row.state))).collect::<Vec<_>>(),
+    );
+    Some(SoundtrackDetailKey {
+        owner,
+        login: app.qam_identity_epochs().0,
+        app: id,
+        visit: bp.page_focus_epoch,
+        sources,
+    })
+}
+
+#[derive(Clone)]
+enum SoundtrackDetailRead {
+    Loading,
+    Missing,
+    Failed,
+    Ready(std::sync::Arc<local::soundtrack::SoundtrackAlbum>),
+}
+
+#[derive(Clone)]
+struct SoundtrackDetailJob {
+    key: SoundtrackDetailKey,
+    result: std::sync::Arc<std::sync::OnceLock<SoundtrackDetailRead>>,
+}
+
+impl SoundtrackDetailJob {
+    fn read_for(&self, key: SoundtrackDetailKey) -> Option<SoundtrackDetailRead> {
+        (self.key == key).then(|| self.result.get().cloned().unwrap_or(SoundtrackDetailRead::Loading))
+    }
+}
+
+fn soundtrack_detail_rows(app: &SteamApp, id: AppId) -> Vec<&model::InstalledGame> {
+    let mut rows: Vec<_> = app.local.games.iter()
+        .filter(|row| row.app_id == id && complete_manifest(row.state))
+        .collect();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    rows.extend(app.local.installations.iter()
+        .filter(|row| row.app_id == id && complete_manifest(row.state)));
+    // Keep the same primary-copy order as Browse files.
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|row| {
+        let row = *row;
+        seen.insert((row.library.as_path(), row.install_dir.as_path()))
     });
-    album
+    rows
+}
+
+fn read_soundtrack_detail(
+    ui: &Ui, key: SoundtrackDetailKey, rows: &[&model::InstalledGame],
+) -> SoundtrackDetailRead {
+    let ctx = ui.ctx();
+    let viewport = ctx.viewport_id();
+    let slot = Id::new(("bp-detail-soundtrack-read", viewport));
+    if let Some(active) = ctx.data(|d| d.get_temp::<SoundtrackDetailJob>(slot)) {
+        if let Some(read) = active.read_for(key) {
+            return read;
+        }
+        if active.result.get().is_none() {
+            // Keep at most one directory walk per viewport in flight. The
+            // old worker wakes us, but its result cannot bind to this view key.
+            return SoundtrackDetailRead::Loading;
+        }
+    }
+    let result = std::sync::Arc::new(std::sync::OnceLock::new());
+    let rows: Vec<model::InstalledGame> = rows.iter().map(|row| (**row).clone()).collect();
+    let output = result.clone();
+    let wake = ctx.clone();
+    let started = std::thread::Builder::new().name("detail-soundtrack-read".into()).spawn(move || {
+        let read = match rows.iter().find_map(|row| local::soundtrack::cover_directory(key.app, row)) {
+            Some(root) => match local::soundtrack::enumerate_soundtrack_tracks(&root) {
+                Ok(album) => SoundtrackDetailRead::Ready(std::sync::Arc::new(album)),
+                Err(_) => SoundtrackDetailRead::Failed,
+            },
+            None => SoundtrackDetailRead::Missing,
+        };
+        let _ = output.set(read);
+        wake.request_repaint_of(viewport);
+    }).is_ok();
+    if !started {
+        let _ = result.set(SoundtrackDetailRead::Failed);
+    }
+    let job = SoundtrackDetailJob { key, result };
+    let read = job.read_for(key).unwrap_or(SoundtrackDetailRead::Failed);
+    ctx.data_mut(|d| d.insert_temp(slot, job));
+    read
+}
+
+fn soundtrack_track_focus(
+    key: SoundtrackDetailKey, relative: &std::path::Path,
+) -> Id {
+    Id::new(("bp-detail-soundtrack-track", key, relative))
+}
+
+fn soundtrack_detail_can_activate(clip: Rect, row: Rect, moved: bool) -> bool {
+    row.is_positive() && clip.contains_rect(row) && !moved
+}
+
+fn soundtrack_caption(label: &str) -> String {
+    label.chars().filter(|c| !c.is_control()
+        && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).take(180).collect()
+}
+
+fn draw_soundtrack_tracks(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, top: f32, can_dispatch: bool,
+) -> f32 {
+    use super::steam_ui::primitives::{sp_row_action, sp_row_info};
+
+    let rows = soundtrack_detail_rows(f.app, id);
+    let Some(key) = soundtrack_detail_key(bp, f.app, id, &rows) else { return 0.0; };
+    if rows.is_empty() {
+        return 0.0;
+    }
+    let read = read_soundtrack_detail(ui, key, &rows);
+    // Missing or removed media is not an invitation to download or start a game.
+    if matches!(read, SoundtrackDetailRead::Missing) {
+        return 0.0;
+    }
+
+    let s = f.s;
+    let left = f.view.left() + f.pad;
+    let width = (f.view.width() - 2.0 * f.pad).min(960.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let clip = ui.clip_rect().intersect(f.view);
+    let mut y = top + 12.0 * s;
+    let row_h = paint::row_height(56.0, s);
+    let rect_at = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+    let info = |y: &mut f32, title: &str, value: &str| {
+        sp_row_info(ui.painter(), rect_at(*y), title, value, s);
+        *y += row_h;
+    };
+
+    let player_available = cfg!(target_os = "linux");
+    let album = match read {
+        SoundtrackDetailRead::Loading => {
+            info(&mut y, t!("Soundtracks"), t!("Loading…"));
+            return y - top + 16.0 * s;
+        }
+        SoundtrackDetailRead::Failed => {
+            info(&mut y, t!("Soundtracks"), t!("Unable to read tracks."));
+            return y - top + 16.0 * s;
+        }
+        SoundtrackDetailRead::Ready(album) if !album.is_empty() => album,
+        SoundtrackDetailRead::Ready(_) => {
+            info(&mut y, t!("Soundtracks"), t!("No tracks found."));
+            return y - top + 16.0 * s;
+        }
+        SoundtrackDetailRead::Missing => return 0.0,
+    };
+
+    // Always reserve one heading row so backend readback cannot move the
+    // targets under an in-flight pointer contact or pad focus.
+    let readback = super::soundtrack::snapshot(f.app).filter(|snapshot| snapshot.app_id == id);
+    if let Some(snapshot) = readback {
+        // A title cannot identify a unique file across discs. Show the real
+        // playback title once, not a guessed "playing" badge on every match.
+        let title = soundtrack_caption(&snapshot.title);
+        info(&mut y, if snapshot.paused { t!("Paused") } else { t!("Listening") }, &title);
+    } else {
+        info(&mut y, t!("Soundtracks"), "");
+    }
+    if !player_available {
+        info(&mut y, t!("Soundtracks"), t!("Unavailable"));
+    }
+    let interactive = can_dispatch && player_available && bp.page() == Page::Game(id)
+        && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && !f.lb && !f.rb && !f.start
+        && bp.game_gear_menu.is_none() && !bp.cloud_conflict.is_open()
+        && !f.app.overlay.is_visible() && super::handoff::focused(ui.ctx())
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    let mut selected = None;
+    for (index, track) in album.tracks.iter().enumerate() {
+        let row = rect_at(y);
+        y += row_h;
+        let Ok(relative) = track.path.strip_prefix(&album.root_dir) else { continue; };
+        let name = soundtrack_caption(&track.title);
+        let label = format!("{:02}.  {}", track.track_number.unwrap_or((index + 1) as u32), name);
+        let format = track.format.extension().to_uppercase();
+        if interactive {
+            let hit_clip = if clip.contains_rect(row) { clip } else { Rect::NOTHING };
+            let hit = sp_row_action(ui, &mut bp.focus, soundtrack_track_focus(key, relative),
+                row, hit_clip, &label, None, Some(&format), false, s);
+            if hit.activated {
+                let navigation = bp.focus.moved || bp.focus.last_dir.is_some();
+                if soundtrack_detail_can_activate(clip, row, navigation) {
+                    selected = Some(&track.path);
+                } else if hit.focused && !clip.contains_rect(row) {
+                    bp.focus.moved = true;
+                }
+            }
+        } else if row.intersects(clip) {
+            sp_row_info(ui.painter(), row, &label, &format, s);
+        }
+    }
+    if let Some(track) = selected {
+        // Recheck the live binding before requesting audio. An accepted
+        // request is not a playback receipt; only the service snapshot is.
+        let live_rows = soundtrack_detail_rows(f.app, id);
+        if soundtrack_detail_key(bp, f.app, id, &live_rows) == Some(key)
+            && !super::soundtrack::play(f.app, id, &album.root_dir, track)
+        {
+            f.actions.push(Action::Toast(t!("Unavailable").into()));
+        }
+    }
+    y - top + 16.0 * s
+}
+
+#[test]
+fn soundtrack_detail_jobs_never_adopt_a_prior_owner_visit_or_copy() {
+    let key = SoundtrackDetailKey { owner: 3, login: 5, app: 8, visit: 13, sources: Id::new("copy-a") };
+    let result = std::sync::Arc::new(std::sync::OnceLock::new());
+    let job = SoundtrackDetailJob { key, result: result.clone() };
+    assert!(matches!(job.read_for(key), Some(SoundtrackDetailRead::Loading)));
+    assert!(result.set(SoundtrackDetailRead::Ready(std::sync::Arc::new(
+        local::soundtrack::SoundtrackAlbum { root_dir: "synthetic".into(), tracks: vec![] },
+    ))).is_ok());
+    for retired in [
+        SoundtrackDetailKey { owner: 34, ..key }, SoundtrackDetailKey { login: 34, ..key },
+        SoundtrackDetailKey { app: 34, ..key }, SoundtrackDetailKey { visit: 34, ..key },
+        SoundtrackDetailKey { sources: Id::new("copy-b"), ..key },
+    ] {
+        assert!(job.read_for(retired).is_none());
+        let path = std::path::Path::new("Disc 1/Silent.wav");
+        assert_ne!(soundtrack_track_focus(key, path), soundtrack_track_focus(retired, path));
+    }
+    assert!(matches!(job.read_for(key), Some(SoundtrackDetailRead::Ready(_))));
+    assert_ne!(soundtrack_track_focus(key, std::path::Path::new("Disc 1/Silent.wav")),
+        soundtrack_track_focus(key, std::path::Path::new("Disc 2/Silent.wav")));
+}
+
+#[test]
+fn soundtrack_detail_clipped_or_navigation_edge_cannot_send_play() {
+    let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 200.0));
+    let current = Rect::from_min_size(pos2(20.0, 40.0), vec2(300.0, 56.0));
+    assert!(soundtrack_detail_can_activate(clip, current, false));
+    assert!(!soundtrack_detail_can_activate(clip, current, true));
+    assert!(!soundtrack_detail_can_activate(clip, current.translate(vec2(0.0, 120.0)), false));
+    assert!(!soundtrack_detail_can_activate(clip, current.translate(vec2(0.0, 220.0)), false));
 }
 
 pub(super) fn game_notes_scope(
@@ -8669,7 +8894,7 @@ pub(crate) fn build_game_detail_model(
         .and_then(|p| f.app.state.app_name(p).filter(|s| !s.trim().is_empty()).map(|n| (p, n.to_owned())));
     let compat_badge = steam_detail_compat_badge(owned_app);
     let compat_summary = if soundtrack {
-        t!("Soundtracks are downloaded in Steam. Aurora only browses their files.").to_string()
+        t!("Soundtracks are downloaded in Steam.").to_string()
     } else {
         crate::builtin::library::compat_label::odin3_compatibility_disclaimer().to_string()
     };
@@ -9770,13 +9995,19 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     if bp.is_steam_skin() {
         let model = build_game_detail_model(bp, ui, f, id);
         let (height, action) = super::steam_ui::detail::draw(bp, ui, f, top, &model);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let no_detail_action=action.is_none();
         if let Some(act) = action {
             apply_game_detail_action(bp, ui, f, id, act);
             if bp.page() != Page::Game(id) || bp.steam_detail_tab != super::steam_ui::detail::DetailTab::YourStuff {
                 clear_game_notes(ui.ctx());
             }
+        }
+        if model.is_soundtrack {
+            return if bp.page() == Page::Game(id) {
+                height + draw_soundtrack_tracks(bp, ui, f, id, top + height, no_detail_action)
+            } else {
+                height
+            };
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if no_detail_action && bp.page()==Page::Game(id)
@@ -9896,7 +10127,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         y = paint::wrapped(
             ui.painter(),
             pos2(left, y),
-            t!("Soundtracks are downloaded in Steam. Aurora only browses their files."),
+            t!("Soundtracks are downloaded in Steam."),
             w::font(19.0 * s),
             f.t.text_dim,
             right - left,
@@ -9916,41 +10147,8 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             fx = r.right().max(fx + 180.0 * s) + 60.0 * s;
         }
         y += 90.0 * s;
-        if let Some(copy) = &soundtrack_copy {
-            let album = cached_soundtrack_album(ui, id, &copy.install_dir);
-            if let Some(album) = album.as_ref()
-                && !album.is_empty()
-            {
-                let track_w = (right - left).min(960.0 * s);
-                for (idx, track) in album.tracks.iter().take(24).enumerate() {
-                    let row_h = (48.0 * s).max(44.0);
-                    let row = Rect::from_min_size(pos2(left, y), vec2(track_w, row_h));
-                    let rad = paint::radius(8.0 * s);
-                    p.rect_filled(row, rad, f.t.surface);
-                    let num = track.track_number.unwrap_or((idx + 1) as u32);
-                    let left_label = format!("{num:02}.  {}", track.title);
-                    let meta = format!("{}  ·  {}", track.format.extension().to_uppercase(), ui::bytes(track.size_bytes));
-                    paint::line(
-                        &p,
-                        pos2(row.left() + 16.0 * s, row.center().y),
-                        Align2::LEFT_CENTER,
-                        &left_label,
-                        w::font_semibold(18.0 * s),
-                        f.t.text,
-                        (track_w - 180.0 * s).max(100.0),
-                    );
-                    paint::line(
-                        &p,
-                        pos2(row.right() - 16.0 * s, row.center().y),
-                        Align2::RIGHT_CENTER,
-                        &meta,
-                        w::font(16.0 * s),
-                        f.t.text_dim,
-                        150.0 * s,
-                    );
-                    y = row.bottom() + 8.0 * s;
-                }
-            }
+        if bp.page() == Page::Game(id) {
+            y += draw_soundtrack_tracks(bp, ui, f, id, y, true);
         }
         return y - top + 40.0 * s;
     }
@@ -10491,7 +10689,7 @@ fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             y,
             icons::FOLDER,
             t!("Soundtracks"),
-            t!("Soundtracks are downloaded in Steam. Aurora only browses their files."),
+            t!("Soundtracks are downloaded in Steam."),
             None,
         );
         return y - top + 320.0 * s;
@@ -14306,7 +14504,7 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
         // Audio never enters the common game-install pipeline.
         *bp.stack.last_mut().expect("install page is stacked") = Page::StoreApp(id);
         f.actions.push(extensions::Action::Toast(
-            t!("Soundtracks are downloaded in Steam. Aurora only browses their files.").into(),
+            t!("Soundtracks are downloaded in Steam.").into(),
         ));
         return 0.0;
     }

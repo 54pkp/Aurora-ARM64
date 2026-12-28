@@ -208,6 +208,19 @@ pub(crate) struct ActiveOutputPlan {
 }
 
 impl ActiveOutputPlan {
+    /// The managed image policy owns a connector only in the external dock
+    /// route. Internal panel logical scale is not an independent image margin
+    /// control, and must never be substituted for one.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn managed_image_connector(&self) -> Option<&str> {
+        match &self.mode_state {
+            DockMode::Docked { connector_id }
+                if connector_id == &self.connector_id && is_external_connector_name(connector_id) =>
+                Some(connector_id.as_str()),
+            _ => None,
+        }
+    }
+
     fn default_handheld() -> Self {
         Self {
             mode_state: DockMode::Handheld,
@@ -1167,7 +1180,7 @@ pub(crate) struct DockReceipt {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl DockReceipt {
-    fn for_source(source: &ModeSnapshot) -> Self {
+    pub(crate) fn for_source(source: &ModeSnapshot) -> Self {
         Self {
             source: Some(source.clone()),
             ..Self::default()
@@ -1184,6 +1197,27 @@ impl DockReceipt {
             };
         }
         self
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl DockReceipt {
+    /// Both witnesses must come from the same managed connector generation,
+    /// exact mode and review turn. A new connection with the same name/EDID
+    /// is not the original image edit target.
+    pub(crate) fn same_image_scope(&self, current: &Self) -> bool {
+        #[cfg(any(test, target_arch = "aarch64"))]
+        {
+            self.source.as_ref().zip(current.source.as_ref())
+                .is_some_and(|(old, new)| old.generation != 0
+                    && is_external_connector_name(&old.connector)
+                    && same_dock_scope(old, new))
+        }
+        #[cfg(not(any(test, target_arch = "aarch64")))]
+        {
+            let _ = current;
+            false
+        }
     }
 }
 
@@ -1295,7 +1329,8 @@ fn same_managed_mode(old: &ModeSnapshot, new: &ModeSnapshot) -> bool {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn apply_managed_scale(plan: &ActiveOutputPlan, old: &ModeSnapshot, before: &serde_json::Value) -> Result<(), String> {
     use crate::odin_sway::output_mode;
-    if plan.connector_id != old.connector || exact_active_sway_output(before, old).is_none()
+    if plan.managed_image_connector() != Some(old.connector.as_str())
+        || exact_active_sway_output(before, old).is_none()
         || !same_managed_mode(old, &output_mode::snapshot()) { return Err("External output changed before scale edit".into()); }
     let (scale, filter) = output_scale(plan)?;
     // Explicit pre-existing image-scale control only. Never enable the head,
@@ -1532,6 +1567,19 @@ mod tests {
             ..DockReceipt::for_source(&source)
         };
         assert!(receipt.clone().for_current(&source).requested.is_some());
+        assert!(receipt.same_image_scope(&DockReceipt::for_source(&source)));
+        assert!(!receipt.same_image_scope(&DockReceipt::default()));
+        assert_eq!(receipt.requested.as_ref().unwrap().managed_image_connector(), Some("DP-1"));
+        let mut not_docked = receipt.requested.clone().unwrap();
+        not_docked.mode_state = DockMode::Handheld;
+        assert_eq!(not_docked.managed_image_connector(), None);
+        let mut wrong_connector = receipt.requested.clone().unwrap();
+        wrong_connector.connector_id = "HDMI-A-1".into();
+        assert_eq!(wrong_connector.managed_image_connector(), None);
+        let mut internal = receipt.requested.clone().unwrap();
+        internal.connector_id = "DSI-1".into();
+        internal.mode_state = DockMode::Docked { connector_id: "DSI-1".into() };
+        assert_eq!(internal.managed_image_connector(), None);
         let lost = unavailable_mode_snapshot("guardian disconnected");
         let replug = ModeSnapshot { generation: 8, ..source.clone() };
         let mode_change = ModeSnapshot {
@@ -1541,6 +1589,7 @@ mod tests {
         let new_ticket = ModeSnapshot { ticket: Some(12), ..source.clone() };
         let withdrawn = ModeSnapshot { modes: vec![], ..source.clone() };
         for changed in [lost, replug, mode_change, new_ticket, withdrawn] {
+            assert!(!receipt.same_image_scope(&DockReceipt::for_source(&changed)));
             let status = receipt.clone().for_current(&changed);
             assert!(status.requested.is_none());
             assert!(status.modes.is_empty());

@@ -307,6 +307,39 @@
         signature.is_some() && !reviewing
     }
 
+    // B/one-shot settlement and a pending check must not retire the current
+    // logical field/check from the page graph. Register its real geometry
+    // with disabled interaction while resetting the complete-row gesture.
+    fn beta_reveal_clipped_press(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, eligible: bool) {
+        if eligible && focus.last_dir.is_none() && !focus.moved && focus.controller_press_on(id)
+            && (!complete_row_clip(rect,clip) || !complete_row_clip(rect,ui.clip_rect()))
+        {
+            // A stale offscreen A can reveal its own real row only. The
+            // complete-row guard still requires settled geometry and fresh A.
+            focus.take_press();
+            focus.redirect_direction(id);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn beta_focus_only(ui: &mut Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect) {
+        guarded_complete_property_row(ui, focus, id, rect, clip, None, |ui, focus| {
+            let mut passive = ui.new_child(egui::UiBuilder::new().id_salt(id.with("passive")).max_rect(rect));
+            passive.set_clip_rect(clip.intersect(ui.clip_rect()));
+            passive.disable();
+            let _ = focus.item(&passive, id, rect, clip, Place::Page);
+            false
+        });
+    }
+
+    fn private_beta_result_return(was_pending: Option<Scope>, visit: Option<&Visit>,
+        current: Option<Id>, check: Id, field: Id) -> Option<Id> {
+        // Never retarget a new login/visit or steal an independent navigation
+        // from the user while the check was in flight.
+        visit.filter(|v| was_pending == Some(v.scope) && v.pending.is_none())
+            .filter(|_| current == Some(check)).map(|_|field)
+    }
+
     fn beta_review_vertical_target(direction: Option<Dir>, cancel: Id, confirm: Id) -> Option<Id> {
         match direction {
             Some(Dir::Up) => Some(cancel),
@@ -440,6 +473,50 @@
         }
     }
 
+    // A temporary editor/check/review lock does not change the measurements
+    // of otherwise valid public rows. In particular it cannot push the code
+    // field out of its viewport just after opening the keyboard.
+    fn beta_readonly_compact_row(ui: &Ui, rect: Rect, clip: Rect, branch: &model::Branch,
+        status: Option<&str>, selected: bool, index: usize, wide: bool, s: f32) {
+        let p=ui.painter().with_clip_rect(rect.intersect(clip));
+        let bg=if wide && index%2==0 {Color32::from_rgb(44,48,58)}else{SpPalette::GREYNEUTRAL_6};
+        p.rect_filled(rect,CornerRadius::ZERO,bg);
+        let left_pad=(40.0*s).min(rect.width()*0.22);
+        let dot=pos2(rect.left()+left_pad*0.47,rect.center().y);
+        if selected {
+            p.rect_filled(Rect::from_min_size(rect.min,vec2(2.0*s,rect.height())),CornerRadius::ZERO,SpPalette::BLUE_8);
+            p.circle_filled(dot,6.5*s,SpPalette::BLUE_8);
+            p.circle_filled(dot,5.0*s,SpPalette::HIGH_EMPHASIS);
+            p.circle_filled(dot,3.4*s,SpPalette::BLUE_8);
+        } else {
+            p.circle_stroke(dot,5.5*s,Stroke::new((1.5*s).max(1.0),SpPalette::FIELD_LABEL));
+        }
+        let name=if branch.name=="public"{t!("Default public version")}else{&branch.name};
+        let sub=match (branch.description.is_empty(),status) {
+            (true, label)=>label.unwrap_or_default().to_owned(),
+            (false,None)=>branch.description.clone(),
+            (false,Some(label))=>format!("{} · {}",branch.description,label),
+        };
+        let x=rect.left()+left_pad;
+        let text_width=if wide {(rect.width()*0.71-left_pad).max(1.0)}else{(rect.width()-left_pad-9.0*s).max(1.0)};
+        let cy=rect.center().y;
+        paint::line(&p,pos2(x,if sub.is_empty(){cy}else{cy-9.0*s}),Align2::LEFT_CENTER,name,
+            w::font_semibold(SpTypography::ACTIVITY_META*s),SpPalette::HIGH_EMPHASIS,text_width);
+        if !sub.is_empty() {
+            paint::line(&p,pos2(x,cy+9.0*s),Align2::LEFT_CENTER,&sub,
+                w::font(SpTypography::FIELD_DESC*s),SpPalette::FIELD_LABEL,text_width);
+        }
+        if wide && branch.updated!=0 {
+            paint::line(&p,pos2(rect.right()-9.0*s,cy),Align2::RIGHT_CENTER,&ui::date(branch.updated),
+                w::font(SpTypography::FIELD_DESC*s),SpPalette::GREYNEUTRAL_12,rect.width()*0.26);
+        }
+    }
+
+    fn beta_expanded_layout(reason: Option<&str>, date_stacked: bool,
+        duplicate_status: bool, name_width: f32, sub_width: f32, limit: f32) -> bool {
+        reason.is_some() || date_stacked || duplicate_status || name_width > limit || sub_width > limit
+    }
+
     fn beta_branch_input_scope(view: Id, branch: &model::Branch) -> Id {
         view.with((&branch.name, branch.build_id, branch.updated))
     }
@@ -452,6 +529,55 @@
         // be unbroken; visual wrapping must not change the actual branch key.
         job.wrap.break_anywhere = true;
         painter.layout_job(job)
+    }
+
+    // Keep the ordinary 40+20+45 CSS bands of the official Beta table.
+    // A translated intro/header is measured, not silently ellipsized; any
+    // larger band advances the same y coordinate used for row hit geometry.
+    fn beta_version_header(ui: &Ui, clip: Rect, x: f32, width: f32, form: WideBody) -> f32 {
+        let p=ui.painter().with_clip_rect(clip);
+        let s=form.unit;
+        let inset=(12.0*s).min(width*0.08);
+        let usable=(width-2.0*inset).max(1.0);
+        let title=t!("Selected game version");
+        let hint=t!("These versions are provided by the developer and may be unstable.");
+        let title_g=beta_wrapped_text(&p,title,w::font(SpTypography::FIELD_LABEL*s),SpPalette::FIELD_LABEL,usable);
+        let hint_g=beta_wrapped_text(&p,hint,w::font(SpTypography::FIELD_DESC*s),SpPalette::GREYNEUTRAL_12,usable);
+        if title_g.rows.len()==1 && hint_g.rows.len()==1
+            && title_g.size().y+hint_g.size().y+4.0*s<=40.0*s
+        {
+            let font=w::font_medium(13.0*s);
+            let a=t!("Name and description"); let b=t!("Last updated");
+            if paint::text_width(&p,a,font.clone())<=width*0.60
+                && paint::text_width(&p,b,font)<=width*0.27 {
+                wide_version_header(ui,clip,x,width,form);
+                return form.versions_start();
+            }
+        }
+        let intro_h=(40.0*s).max(title_g.size().y+hint_g.size().y+6.0*s);
+        let intro=Rect::from_min_size(pos2(x,form.first()),vec2(width,intro_h));
+        p.rect_filled(intro,primitives::corner_radius(2.0*s),SpPalette::GREYNEUTRAL_6);
+        let title_y=intro.top()+2.0*s;
+        let hint_y=intro.bottom()-2.0*s;
+        paint::line_galley(&p,pos2(x+inset,title_y),Align2::LEFT_TOP,title,title_g,SpPalette::FIELD_LABEL);
+        paint::line_galley(&p,pos2(x+inset,hint_y),Align2::LEFT_BOTTOM,hint,hint_g,SpPalette::GREYNEUTRAL_12);
+        let (old_top,old_h)=form.version_header();
+        let header_top=old_top+intro_h-40.0*s;
+        let head_left=(40.0*s).min(width*0.18);
+        let head_right=(8.0*s).min(width*0.08);
+        let date_width=(width*0.27-head_right).max(1.0);
+        let name_width=(width-head_left-head_right-date_width-8.0*s).max(1.0);
+        let name=t!("Name and description");
+        let date=t!("Last updated");
+        let font=w::font_medium(13.0*s);
+        let name_g=beta_wrapped_text(&p,name,font.clone(),SpPalette::FIELD_LABEL,name_width);
+        let date_g=beta_wrapped_text(&p,date,font,SpPalette::GREYNEUTRAL_11,date_width);
+        let hh=old_h.max(name_g.size().y.max(date_g.size().y)+10.0*s);
+        let header=Rect::from_min_size(pos2(x,header_top),vec2(width,hh));
+        p.rect_filled(header,CornerRadius::ZERO,SpPalette::GREYNEUTRAL_8);
+        paint::line_galley(&p,pos2(x+head_left,header.center().y),Align2::LEFT_CENTER,name,name_g,SpPalette::FIELD_LABEL);
+        paint::line_galley(&p,pos2(header.right()-head_right,header.center().y),Align2::RIGHT_CENTER,date,date_g,SpPalette::GREYNEUTRAL_11);
+        header.bottom()+4.5*s
     }
 
     fn beta_code_controls(
@@ -602,6 +728,14 @@
             assert!(public_beta_pick_signature(&changed,7,"preview",pick_scope,"public").is_none());
             changed=owned.clone();changed.branches[0].build_id+=1;
             assert_ne!(public_beta_pick_signature(&changed,7,"preview",pick_scope,"public"),Some(pick));
+            // Input lock and geometry are independent: during a private
+            // check/OSK, a short public row loses its action but not its pitch.
+            assert!(beta_row_focusable(Some(pick),false));
+            assert!(!beta_row_focusable(None,false));
+            assert!(!beta_expanded_layout(None,false,false,90.0,75.0,150.0));
+            assert!(beta_expanded_layout(Some("Offline"),false,false,90.0,75.0,150.0));
+            assert!(beta_expanded_layout(None,false,false,300.0,75.0,150.0));
+            assert!(beta_expanded_layout(None,true,false,90.0,75.0,150.0));
             let long=model::Branch{name:"build_very_long_feature_branch_".repeat(8),
                 description:"Developer preview description ".repeat(8),build_id:42,..Default::default()};
             for scale in [1.0,1.5]{
@@ -737,6 +871,14 @@
             tx.send(receipt(&v, scope.1, R::Rejected)).unwrap();
             v.observe(now, 2);
             assert_eq!(v.note, Some(Note::Rejected));
+            let field=Id::new("w44-synthetic-field");
+            let check=Id::new("w44-synthetic-check");
+            assert_eq!(private_beta_result_return(Some(scope),Some(&v),Some(check),check,field),Some(field));
+            assert_eq!(private_beta_result_return(Some(scope),Some(&v),Some(field),check,field),None);
+            assert_eq!(private_beta_result_return(Some((scope.0,scope.1+1,scope.2,scope.3,scope.4)),
+                Some(&v),Some(check),check,field),None);
+            assert_eq!(private_beta_result_return(Some(scope),None,Some(check),check,field),None);
+            assert!(!v.can_send(2)); // status receipt is not a new Check edge
             v.send_check(3, now, |_, _, _| panic!("retry without fresh draft"));
             for (frame, bad, expected) in [(4, true, Note::Invalid), (6, false, Note::Granted)] {
                 v.draft.push('x');
@@ -889,7 +1031,7 @@
         }));
     }
     let mut private = volatile.lock().unwrap_or_else(|e| e.into_inner());
-    let was_pending = private.as_ref().is_some_and(|visit| visit.pending.is_some());
+    let was_pending = private.as_ref().filter(|visit| visit.pending.is_some()).map(|visit|visit.scope);
     track_visit(&mut private, private_scope, pass, frame, now);
     // Drain the foreground controller edge before any public branch/button can
     // see it while the scoped local keyboard owns input.
@@ -953,7 +1095,7 @@
     let current_review = |bp: &BigPicture| {
         if !PUBLIC_BETA_MUTATION_AVAILABLE { return Err(PublicBetaHold::Unsupported); }
         if offline_apply || !online { return Err(PublicBetaHold::Offline); }
-        if defer_copy || blocked_by_game || !public_review_available || !visibility_ok
+        if defer_copy || blocked_by_game || snap.dlc_pending || bp.manage.dlc_plan.is_some() || !visibility_ok
             || bp.in_game() || exiting
         {
             return Err(PublicBetaHold::Busy);
@@ -982,12 +1124,13 @@
     };
     let candidate = switch_id.map(|_| current_review(bp));
     let live = candidate.as_ref().and_then(|c| c.as_ref().ok());
-    let ready_switch = switch_id.filter(|_| live.is_some());
-    let selection_scope = live_owner.filter(|_| has_manage_snapshot && online && visibility_ok
-        && !defer_copy && !blocked_by_game && public_switch_allowed && !bp.in_game()
-        && !f.app.demo && !exiting)
+    let ready_switch = switch_id.filter(|_| live.is_some() && public_switch_allowed);
+    let presentation_scope = live_owner.filter(|_| has_manage_snapshot && online && visibility_ok
+        && !defer_copy && !blocked_by_game && !snap.dlc_pending && bp.manage.dlc_plan.is_none()
+        && !bp.in_game() && !f.app.demo && !exiting)
         .map(|owner| Id::new((owner, login_epoch, visit, id,
             installed.as_ref().map(|g|(&g.library,&g.install_dir,g.last_updated)), &bp.manage.installed_build)));
+    let selection_scope = presentation_scope.filter(|_|public_switch_allowed);
     let pick_signature = |branch: &model::Branch| selection_scope.and_then(|scope|
         owned.as_ref().and_then(|o| public_beta_pick_signature(o,id,&branch.name,scope,&snap.branch)));
     let same_branch = public_branches.iter().find(|branch| branch.name == chosen && pick_signature(branch).is_some())
@@ -1089,8 +1232,7 @@
             y += row_h;
         }
     } else if let Some(fields) = wide_fields {
-        wide_version_header(ui, clip, left, width, fields);
-        y = fields.versions_start();
+        y = beta_version_header(ui, clip, left, width, fields);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut picked = false;
@@ -1116,14 +1258,15 @@
         let status=if is_installed{Some(t!("Installed"))}else if selected{Some(t!("Selected"))}else{None};
         let signature=pick_signature(branch);
         let enabled = beta_row_focusable(signature, reviewing || retire_preview);
-        let reason = (!enabled && !reviewing && !retire_preview).then(|| {
-            if !PUBLIC_BETA_MUTATION_AVAILABLE { public_beta_hold_label(PublicBetaHold::Unsupported) }
-            else if !online { public_beta_hold_label(PublicBetaHold::Offline) }
-            else if blocked_by_game || defer_copy { public_beta_hold_label(PublicBetaHold::Busy) }
-            else if selection_scope.is_none() { t!("Unavailable") }
-            else {owned.as_ref().and_then(|o|public_beta_manifest(o,id,&branch.name).err())
-                .map(public_beta_hold_label).unwrap_or(t!("Unavailable"))}
-        });
+        // The presentation reason is the actual durable branch capability,
+        // not whether the current private editor has temporarily fenced input.
+        let reason = if !PUBLIC_BETA_MUTATION_AVAILABLE { Some(public_beta_hold_label(PublicBetaHold::Unsupported)) }
+            else if !online { Some(public_beta_hold_label(PublicBetaHold::Offline)) }
+            else if blocked_by_game || defer_copy || snap.dlc_pending || bp.manage.dlc_plan.is_some() {
+                Some(public_beta_hold_label(PublicBetaHold::Busy))
+            }
+            else if presentation_scope.is_none() { Some(t!("Unavailable")) }
+            else { owned.as_ref().and_then(|o|public_beta_manifest(o,id,&branch.name).err()).map(public_beta_hold_label) };
         let expanded_status=match (status,reason){
             (Some(status),Some(reason))=>Some(format!("{status} · {reason}")),
             (Some(status),None)=>Some(status.to_owned()),
@@ -1146,9 +1289,9 @@
         let old_text_width=if wide{(width*0.71-40.0*unit).max(1.0)}else{(width*0.44).max(1.0)};
         let date_stacked=wide && branch.updated!=0 && (width<260.0*unit
             || paint::text_width(p,&ui::date(branch.updated),w::font(SpTypography::FIELD_DESC*unit))>width*0.26);
-        let overflow=!enabled || date_stacked || (!wide && selected && is_installed)
-            || paint::text_width(p,if wide{name}else{&label},w::font_semibold(SpTypography::ACTIVITY_META*unit))>old_text_width
-            || paint::text_width(p,&sub,w::font(SpTypography::FIELD_DESC*unit))>old_text_width;
+        let overflow=beta_expanded_layout(reason,date_stacked,!wide&&selected&&is_installed,
+            paint::text_width(p,if wide{name}else{&label},w::font_semibold(SpTypography::ACTIVITY_META*unit)),
+            paint::text_width(p,&sub,w::font(SpTypography::FIELD_DESC*unit)),old_text_width);
         let text=overflow.then(||beta_row_text(p,branch,expanded_status.as_deref(),width,minimum,wide,unit));
         let height=text.as_ref().map_or(minimum,|t|t.height);
         let rect=Rect::from_min_size(pos2(left,y),vec2(width,height));
@@ -1160,6 +1303,9 @@
         let draw=|ui:&mut Ui,focus:&mut Focus|{
             if let Some(text)=text.as_ref(){
                 paint_expanded_beta_row(ui,focus,branch_id,rect,target,clip,branch,text,selected,index,enabled,wide,unit)
+            }else if !enabled {
+                beta_readonly_compact_row(ui,rect,clip,branch,status,selected,index,wide,unit);
+                false
             }else if let Some(fields)=wide_fields{
                 wide_version_row(ui,focus,branch_id,rect,clip,branch,status,selected,index,fields.unit)
             }else if odin_body{
@@ -1170,6 +1316,7 @@
         };
         let permit=signature.filter(|_|enabled&&!no_reuse&&!picked&&ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard())
             .zip(branch_view).map(|(sig,view)|sig.with(beta_branch_input_scope(view,branch)));
+        beta_reveal_clipped_press(ui,&mut bp.focus,branch_id,target,clip,permit.is_some());
         let activated=guarded_complete_property_row(ui,&mut bp.focus,branch_id,target,clip,permit,draw);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = activated;
@@ -1254,6 +1401,8 @@
                 bp.focus.take_press();
                 bp.focus.redirect_direction(target);
             }
+            beta_reveal_clipped_press(ui,&mut bp.focus,cancel_id,cancel_rect,clip,fresh);
+            beta_reveal_clipped_press(ui,&mut bp.focus,confirm_id,confirm_rect,clip,fresh && !picked);
             let cancel = guarded_complete_property_row(ui, &mut bp.focus, cancel_id, cancel_rect, clip,
                 fresh.then_some(scope.with(receipt.opened_frame)),
                 |ui, focus| primitives::sp_button(ui, focus, cancel_id, cancel_rect, clip, Some(icons::X),
@@ -1316,10 +1465,11 @@
         } else {
             let rect = Rect::from_min_size(pos2(left, y),
                 vec2(width.min(280.0 * s), paint::row_height(48.0, s)));
-            if let Some((_, scope)) = live {
+            if let Some((_, scope)) = live.filter(|_|!editor_open && private.as_ref().is_none_or(|v|v.pending.is_none())) {
                 manage::apply_uninstall_focus(&mut pending_focus, switch, &mut bp.preferred, &mut bp.focus.current);
                 let can_open = !no_reuse && !picked && public_switch_allowed
                     && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+                beta_reveal_clipped_press(ui,&mut bp.focus,switch,rect,clip,can_open);
                 let activated = guarded_complete_property_row(
                     ui, &mut bp.focus, switch, rect, clip, can_open.then_some(*scope),
                     |ui, focus| primitives::sp_button(ui, focus, switch, rect, clip,
@@ -1337,8 +1487,8 @@
                     });
                     ui.ctx().request_repaint();
                 }
-            } else if let Some(Err(hold)) = candidate.as_ref() {
-                let reason=public_beta_hold_label(*hold);
+            } else if live.is_some() || candidate.as_ref().is_some_and(Result::is_err) {
+                let reason=candidate.as_ref().and_then(|r|r.as_ref().err()).copied().map(public_beta_hold_label);
                 // Paint the button in the original footprint, but register no
                 // focus row, selectable widget, pointer or touch hit target.
                 let p = ui.painter().with_clip_rect(rect.intersect(clip));
@@ -1350,11 +1500,15 @@
                 let label_x = x + icon.size().x + 8.0 * s;
                 p.galley(pos2(x, rect.center().y - icon.size().y * 0.5), icon, ink);
                 p.galley(pos2(label_x, rect.center().y - label.size().y * 0.5), label, ink);
-                let p = ui.painter().with_clip_rect(clip);
-                let text = beta_wrapped_text(&p, reason, w::font(14.0 * s), SpPalette::FIELD_LABEL, width);
-                let reason_rect = paint::line_galley(&p, pos2(left, rect.bottom() + 6.0 * s),
-                    Align2::LEFT_TOP, reason, text, SpPalette::FIELD_LABEL);
-                y = (rect.bottom() + 28.0 * s).max(reason_rect.bottom() + 6.0 * s);
+                if let Some(reason)=reason {
+                    let p = ui.painter().with_clip_rect(clip);
+                    let text = beta_wrapped_text(&p, reason, w::font(14.0 * s), SpPalette::FIELD_LABEL, width);
+                    let reason_rect = paint::line_galley(&p, pos2(left, rect.bottom() + 6.0 * s),
+                        Align2::LEFT_TOP, reason, text, SpPalette::FIELD_LABEL);
+                    y = (rect.bottom() + 28.0 * s).max(reason_rect.bottom() + 6.0 * s);
+                } else {
+                    y=rect.bottom()+14.0*s; // temporary private lock retains the original footprint
+                }
             }
             if live.is_some() { y = rect.bottom() + 14.0 * s; }
         }
@@ -1366,10 +1520,10 @@
     }
     if ui.ctx().data(|d| d.get_temp::<(Option<model::SteamId>, u64, (u64, u64))>(note_key)) == Some(note_scope) {
         let p = ui.painter().with_clip_rect(clip);
-        paint::line(&p, pos2(left, y), Align2::LEFT_TOP,
-            local("Branch details changed. Review the switch again.", "分支信息已变更，请重新审核切换。"),
-            w::font(14.0 * s), SpPalette::FIELD_LABEL, width);
-        y += 24.0 * s;
+        let note=local("Branch details changed. Review the switch again.", "分支信息已变更，请重新审核切换。");
+        let galley=beta_wrapped_text(&p,note,w::font(14.0*s),SpPalette::FIELD_LABEL,width);
+        let r=paint::line_galley(&p,pos2(left,y),Align2::LEFT_TOP,note,galley,SpPalette::FIELD_LABEL);
+        y+=(24.0*s).max(r.height()+4.0*s);
     }
 
 
@@ -1402,23 +1556,42 @@
         let inputs_allowed = !editor_open && !private_beta_input_fenced(ui.ctx()) && !blocked_by_game
             && ui.ctx().current_pass_index() == 0
             && !ui.ctx().will_discard() && !(f.lb || f.rb || f.lt || f.rt);
-        let fully_visible = |r: Rect| primitives::rect_is_finite(r) && r.is_positive()
-            && clip.contains(r.min) && clip.contains(r.max);
-        let private_input = scope_focus.filter(|_| inputs_allowed && !picked && !no_reuse);
-        if was_pending && private.as_ref().is_some_and(|v| v.pending.is_none())
-            && bp.focus.current == Some(check_id)
-        {
-            bp.focus.current = Some(field_id);
+        let overlay_bounds = WideBody::beta_overlay_bounds(screen,ui.ctx().content_rect(),
+            clip.intersect(ui.clip_rect()),field);
+        let settled = private.as_ref().is_some_and(|v|v.changed_frame!=frame);
+        let private_input = scope_focus.filter(|_| inputs_allowed && !picked && !no_reuse && settled);
+        let mut return_from_check = private_beta_result_return(was_pending,private.as_ref(),
+            bp.focus.current,check_id,field_id).is_some();
+        if return_from_check {
+            bp.focus.take_press();
+            bp.focus.redirect_direction(field_id);
             bp.preferred = Some(field_id);
         }
-        let field_enabled = inputs_allowed && private.as_ref().is_some_and(|v| v.pending.is_none());
-        let field_opened = if field_enabled {
+        let field_enabled = !editor_open && !blocked_by_game
+            && private.as_ref().is_some_and(|v| v.pending.is_none());
+        // A fenced Back or settled response still paints/registers the exact
+        // opener this frame. No activation is admitted until a fresh gesture.
+        beta_reveal_clipped_press(ui,&mut bp.focus,field_id,field,clip,field_enabled&&private_input.is_some());
+        let field_opened = if field_enabled && private_input.is_some() && overlay_bounds.is_some() {
             guarded_complete_property_row(ui, &mut bp.focus, field_id, field, clip, private_input,
                 |ui, focus| focus.item(ui, field_id, field, clip, Place::Page).activated)
         } else {
+            if editor_open && overlay_bounds.is_some() {
+                bp.focus.current=Some(field_id);
+                beta_focus_only(ui,&mut bp.focus,field_id,field,clip);
+                bp.focus.hide_ring();
+            } else if field_enabled {
+                beta_focus_only(ui,&mut bp.focus,field_id,field,clip);
+            }
             false
         };
-        let editing = (editor_open && fully_visible(field) && ui.is_enabled()
+        if private_beta_input_fenced(ui.ctx()) && field_enabled && bp.focus.current==Some(field_id)
+            && overlay_bounds.is_some() {
+            // Genuine Back returns to the same visible opener without adding
+            // an arbitrary host scroll margin or replaying the closing press.
+            manage::record_action_margin(ui.ctx(),id,0.0);
+        }
+        let editing = (editor_open && overlay_bounds.is_some() && ui.is_enabled() && ui.is_visible()
             && super::super::handoff::focused(ui.ctx())) || field_opened;
         let field_focused = field_enabled && bp.focus.current == Some(field_id);
         let field_fill = if field_focused { Color32::from_rgb(61, 68, 79) }
@@ -1502,8 +1675,17 @@
                 if let Some(keyboard) = visit.keyboard.as_mut() {
                     keyboard.field_rect = Some(field);
                     keyboard.sync_target(field_id, &mask);
-                    let actions = osk::draw_overlay(keyboard, ui, &f.t, unit, screen, f.now,
-                        t!("Done"), OskInput { dir: editor_dir, confirm: editor_confirm && !finish && !cancel, ..Default::default() });
+                    // The parent is the scrolled Properties body (with top
+                    // and bottom chrome removed). Keyboard keys/Done own a
+                    // foreground viewport overlay, not that body's clip.
+                    // Only a fully visible current source field admits it.
+                    let actions = if let Some(bounds)=overlay_bounds {
+                        let mut overlay=ui.new_child(egui::UiBuilder::new()
+                            .id_salt(field_id.with("private-beta-viewport")).max_rect(bounds));
+                        overlay.set_clip_rect(bounds);
+                        osk::draw_overlay(keyboard, &overlay, &f.t, unit, bounds, f.now,
+                            t!("Done"), OskInput { dir: editor_dir, confirm: editor_confirm && editor_dir.is_none() && !finish && !cancel, ..Default::default() })
+                    } else { cancel=true; Vec::new() };
                     for action in actions {
                         match action {
                             OverlayAction::Char(ch) => visit.draft.push(ch),
@@ -1532,11 +1714,14 @@
         }
         let check_focusable = private.as_ref().is_some_and(|v|
             v.keyboard.is_none() && v.pending.is_none() && v.draft.used > 0) && !blocked_by_game;
-        let send_ready = inputs_allowed && !editing
+        let checking_owner = private.as_ref().is_some_and(|v|v.pending.is_some())
+            && bp.focus.current == Some(check_id);
+        let send_ready = inputs_allowed && !editing && private_input.is_some()
             && private.as_ref().is_some_and(|visit| visit.can_send(frame));
-        let requested = if check_focusable {
+        beta_reveal_clipped_press(ui,&mut bp.focus,check_id,check,clip,check_focusable&&send_ready&&!field_opened);
+        let requested = if check_focusable && send_ready && !field_opened {
             guarded_complete_property_row(ui, &mut bp.focus, check_id, check, clip,
-                private_input.filter(|_| send_ready && !field_opened),
+                private_input,
                 |ui, focus| {
                     if caption.rows.len() > 1 || caption.size().x + 28.0 * unit > check.width() {
                         paint_wrapped_beta_check(ui, focus, check_id, check, clip, &check_label, &caption, true)
@@ -1546,12 +1731,21 @@
                     }
                 })
         } else {
+            if check_focusable || checking_owner { beta_focus_only(ui,&mut bp.focus,check_id,check,clip); }
             paint_wrapped_beta_check(ui, &mut bp.focus, check_id, check, clip, &check_label, &caption, false)
         };
         if requested && let Some(visit) = private.as_mut() {
             visit.send_check(frame, now, |(owner, epoch, app_id, _, _), request, text| {
                 f.app.client.try_check_app_beta(owner, epoch, app_id, request, text)
             });
+            if visit.pending.is_none() && bp.focus.current==Some(check_id) {
+                // Local dispatch rejection has no async interval; restore
+                // the same field and show the true unavailable result.
+                return_from_check=true;
+                bp.focus.take_press();
+                bp.focus.redirect_direction(field_id);
+                bp.preferred=Some(field_id);
+            }
         }
         y = check.bottom() + 14.0 * unit;
         let note = private.as_ref().and_then(|v| v.note).map(Note::label).or_else(|| {
@@ -1564,6 +1758,14 @@
             let status_rect = paint::line_galley(&painter, pos2(left, y), Align2::LEFT_TOP, &note,
                 status_galley, SpPalette::HIGH_EMPHASIS);
             y += (24.0 * unit).max(status_rect.height() + 4.0 * unit);
+            if return_from_check && bp.focus.current==Some(field_id) && !bp.focus.by_pointer
+                && let Some((start,end,view))=WideBody::beta_result_reveal(field,status_rect,clip,bp.scroller("page").pos) {
+                bp.scroller("page").reveal(start,end,view,0.0);
+                // Host follows the actual focused field, without overriding
+                // this measured one-shot field+status reveal with a default margin.
+                manage::record_action_margin(ui.ctx(),id,0.0);
+                ui.ctx().request_repaint();
+            }
         }
         if let Some(visit) = private.as_ref() {
             let granted = visit.granted_names();
