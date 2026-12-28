@@ -48,6 +48,7 @@ struct Speaker {
     decoded: VecDeque<f32>,
     concealed: u32,
     gain: f32,
+    applied_gain: f32,
     talking: u32,
 }
 impl Speaker {
@@ -60,12 +61,14 @@ impl Speaker {
             decoded: VecDeque::new(),
             concealed: 0,
             gain: sane_gain(gain),
+            applied_gain: sane_gain(gain),
             talking: 0,
         })
     }
     fn reset_decoder(&mut self) -> bool {
         self.decoded.clear();
         self.concealed = 0;
+        self.applied_gain = 0.0;
         match Decoder::new() {
             Ok(d) => {
                 self.decoder = d;
@@ -73,20 +76,36 @@ impl Speaker {
             }
             Err(e) => {
                 tracing::debug!("voice: decoder reset: {e}");
-                self.queue.clear();
+                self.discard_queue();
                 self.next = None;
                 false
             }
         }
     }
-    fn clear_pending_audio(&mut self) {
+    fn retire_sequence(&mut self, seq: u64) {
+        self.played_through = Some(self.played_through.map_or(seq, |prior| prior.max(seq)));
+    }
+    fn discard_queue(&mut self) {
         if let Some((&last, _)) = self.queue.last_key_value() {
-            self.played_through = Some(self.played_through.map_or(last, |prior| prior.max(last)));
+            self.retire_sequence(last);
         }
         self.queue.clear();
+    }
+    fn clear_pending_audio(&mut self) {
+        self.discard_queue();
         self.next = None;
         self.talking = 0;
-        self.reset_decoder();
+        self.applied_gain = 0.0;
+        self.decoded.clear();
+        self.concealed = 0;
+        // decode_next always resets the predictor before the next prebuffer.
+        // No decode work or codec allocation is needed on a mute edge.
+    }
+    fn set_gain(&mut self, gain: f32) {
+        if (self.gain == 0.0) != (gain == 0.0) {
+            self.clear_pending_audio();
+        }
+        self.gain = gain;
     }
     fn push(&mut self, seq: u64, p: &[u8]) {
         if p.is_empty()
@@ -102,8 +121,7 @@ impl Speaker {
         if self.queue.len() > MAX_QUEUE {
             while self.queue.len() > KEEP_AFTER_SKIP {
                 if let Some((old, _)) = self.queue.pop_first() {
-                    self.played_through =
-                        Some(self.played_through.map_or(old, |prior| prior.max(old)));
+                    self.retire_sequence(old);
                 }
             }
             // Drop lagged decoded audio and predictor on a catch-up skip.
@@ -175,7 +193,7 @@ impl Speaker {
             }
         }
     }
-    fn mix_into(&mut self, out: &mut [f32], muted: bool) {
+    fn mix_into(&mut self, out: &mut [f32]) {
         // A malformed or short packet cannot cause unbounded callback work.
         for _ in 0..MAX_QUEUE {
             if self.decoded.len() >= FRAME || !self.decode_next() {
@@ -190,11 +208,13 @@ impl Speaker {
             return;
         }
         let mut power = 0.0;
-        for slot in out.iter_mut().take(FRAME) {
-            let s = self.decoded.pop_front().unwrap_or(0.0);
+        for (i, slot) in out.iter_mut().take(FRAME).enumerate() {
+            let sample = self.decoded.pop_front().unwrap_or(0.0);
+            let s = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
             power += s * s;
-            if !muted { *slot += s * self.gain; }
+            *slot += s * frame_gain(self.applied_gain, self.gain, i);
         }
+        self.applied_gain = self.gain;
         if (power / FRAME as f32).sqrt() > TALKING_LEVEL {
             self.talking = TALKING_HOLD;
         } else {
@@ -210,12 +230,14 @@ pub struct Mixer {
     gains: HashMap<u32, f32>,
     muted: HashSet<u32>,
     master: f32,
+    applied_master: f32,
     deaf: bool,
 }
 impl Mixer {
     pub fn new(master: f32) -> Self {
         Self {
             master: sane_gain(master),
+            applied_master: sane_gain(master),
             ..Default::default()
         }
     }
@@ -238,6 +260,13 @@ impl Mixer {
             }
         }
         if let Some(s) = self.speakers.get_mut(&ssrc) {
+            if self.deaf || self.master == 0.0 || self.muted.contains(&ssrc) || s.gain == 0.0 {
+                // Keep only the replay watermark while inaudible. Even if
+                // output callbacks stop, no packets or predictor tail survive
+                // a later unmute. Ingress authority remains with ReceivePolicy.
+                s.retire_sequence(seq);
+                return;
+            }
             s.push(seq, payload);
         }
     }
@@ -247,22 +276,41 @@ impl Mixer {
             self.gains.insert(ssrc, g);
         }
         if let Some(s) = self.speakers.get_mut(&ssrc) {
-            s.gain = g;
+            s.set_gain(g);
         }
     }
     pub fn set_muted(&mut self, ssrc: u32, muted: bool) {
-        if !muted { self.muted.remove(&ssrc); }
-        else if self.muted.len() < MAX_SPEAKERS { self.muted.insert(ssrc); }
+        let changed = if !muted {
+            self.muted.remove(&ssrc)
+        } else if self.muted.len() < MAX_SPEAKERS {
+            self.muted.insert(ssrc)
+        } else {
+            false
+        };
+        if changed {
+            if let Some(s) = self.speakers.get_mut(&ssrc) {
+                s.clear_pending_audio();
+            }
+        }
     }
     /// A recovered transport must not play queued samples from before loss.
     pub fn clear_received_audio(&mut self) {
         for speaker in self.speakers.values_mut() { speaker.clear_pending_audio(); }
     }
     pub fn set_master(&mut self, gain: f32) {
-        self.master = sane_gain(gain);
+        let gain = sane_gain(gain);
+        if (self.master == 0.0) != (gain == 0.0) {
+            self.clear_received_audio();
+            self.applied_master = 0.0;
+        }
+        self.master = gain;
     }
     pub fn set_deaf(&mut self, deaf: bool) {
-        self.deaf = deaf;
+        if self.deaf != deaf {
+            self.clear_received_audio();
+            self.applied_master = 0.0;
+            self.deaf = deaf;
+        }
     }
     /// Drop departed session SSRCs. Caller still gates expected ingress.
     pub fn retain(&mut self, ssrcs: &[u32]) {
@@ -276,16 +324,18 @@ impl Mixer {
         if out.len() != FRAME {
             return;
         }
-        for (id, s) in &mut self.speakers {
-            s.mix_into(out, self.muted.contains(id));
-        }
-        if self.deaf {
-            out.fill(0.0);
+        if self.deaf || self.master == 0.0 {
             return;
         }
-        for s in out.iter_mut() {
-            *s = soft_clip(*s * self.master);
+        for (id, s) in &mut self.speakers {
+            if !self.muted.contains(id) && s.gain > 0.0 {
+                s.mix_into(out);
+            }
         }
+        for (i, s) in out.iter_mut().enumerate() {
+            *s = soft_clip(*s * frame_gain(self.applied_master, self.master, i));
+        }
+        self.applied_master = self.master;
     }
     pub fn talking(&self) -> Vec<u32> {
         let mut v: Vec<_> = self
@@ -298,6 +348,12 @@ impl Mixer {
         v
     }
 }
+// One 20ms frame for an ordinary gain change; zero/mute is immediate and
+// retires audio, never a ramp that can leak a withdrawn speaker.
+fn frame_gain(from: f32, to: f32, index: usize) -> f32 {
+    from + (to - from) * ((index + 1) as f32 / FRAME as f32)
+}
+
 fn soft_clip(s: f32) -> f32 {
     if !s.is_finite() {
         0.0
@@ -416,6 +472,136 @@ mod tests {
         assert_eq!(rms(&pull(&mut m)), 0.0);
         m.retain(&[]);
         assert!(!m.muted.contains(&7) && !m.gains.contains_key(&7));
+    }
+
+    // One short numeric pulse, never a microphone, file or external recording.
+    fn pulse_packet() -> Vec<u8> {
+        let mut e = Encoder::new().unwrap();
+        let mut frame = [0.0; FRAME];
+        frame[100..180].fill(0.2);
+        let mut packet = [0; 500];
+        let n = e.encode(&frame, &mut packet).unwrap();
+        packet[..n].to_vec()
+    }
+
+    #[test]
+    fn w36_each_silence_gate_discards_backlog_without_output_callbacks() {
+        let p = pulse_packet();
+        for gate in 0..4 {
+            let mut m = Mixer::new(1.0);
+            m.push(7, 10, &p);
+            m.push(7, 11, &p);
+            // Simulate decoded data and a talking hangover in the same stream.
+            let s = m.speakers.get_mut(&7).unwrap();
+            s.decoded.extend([0.2; FRAME]);
+            s.talking = TALKING_HOLD;
+            match gate {
+                0 => m.set_muted(7, true),
+                1 => m.set_gain(7, 0.0),
+                2 => m.set_deaf(true),
+                _ => m.set_master(0.0),
+            }
+            assert!(m.speakers[&7].queue.is_empty() && m.speakers[&7].decoded.is_empty());
+            assert_eq!(m.speakers[&7].played_through, Some(11));
+            assert_eq!(m.speakers[&7].next, None);
+            assert!(m.talking().is_empty());
+            // Backpressure: no pull at all while stopped/inaudible.
+            for seq in 12..40 {
+                m.push(7, seq, &p);
+            }
+            assert!(m.speakers[&7].queue.is_empty());
+            assert_eq!(m.speakers[&7].played_through, Some(39));
+            match gate {
+                0 => m.set_muted(7, false),
+                1 => m.set_gain(7, 1.0),
+                2 => m.set_deaf(false),
+                _ => m.set_master(1.0),
+            }
+            // Reopen without new ingress: no queued speech, PLC or replay.
+            m.push(7, 38, &p);
+            m.push(7, 39, &p);
+            assert_eq!(pull(&mut m), [0.0; FRAME]);
+            assert!(m.speakers[&7].queue.is_empty());
+            m.push(7, 40, &p);
+            m.push(7, 41, &p);
+            assert_eq!(m.speakers[&7].queue.len(), 2);
+            assert!(pull(&mut m).iter().all(|s| s.is_finite()));
+            assert_eq!(m.speakers[&7].played_through, Some(40));
+        }
+    }
+
+    #[test]
+    fn w36_receive_discontinuity_and_departure_retire_tails() {
+        let p = pulse_packet();
+        let mut m = Mixer::new(1.0);
+        m.set_gain(7, 2.0);
+        m.push(7, 10, &p);
+        m.push(7, 11, &p);
+        let s = m.speakers.get_mut(&7).unwrap();
+        s.decoded.extend([0.3; FRAME]);
+        s.talking = TALKING_HOLD;
+        m.clear_received_audio();
+        m.push(7, 10, &p);
+        m.push(7, 11, &p);
+        assert_eq!(pull(&mut m), [0.0; FRAME]);
+        assert_eq!(m.gains[&7], 2.0);
+        assert!(m.talking().is_empty());
+        // Bounded buffer overflow also cuts the old decoded tail.
+        m.speakers.get_mut(&7).unwrap().decoded.extend([0.3; FRAME]);
+        for seq in 12..(12 + MAX_QUEUE as u64 + 1) {
+            m.push(7, seq, &p);
+        }
+        assert_eq!(m.speakers[&7].queue.len(), KEEP_AFTER_SKIP);
+        assert!(m.speakers[&7].decoded.is_empty());
+        assert_eq!(m.speakers[&7].played_through, Some(12 + MAX_QUEUE as u64 - KEEP_AFTER_SKIP as u64));
+        m.retain(&[]);
+        assert!(m.speakers.is_empty() && m.gains.is_empty());
+        assert_eq!(pull(&mut m), [0.0; FRAME]);
+        // ReceivePolicy may admit the same SSRC for a new exact member; this
+        // is a clean decoder/control state, not the departed user's tail.
+        m.push(7, 0, &p);
+        let fresh = &m.speakers[&7];
+        assert_eq!(fresh.gain, 1.0);
+        assert_eq!(fresh.played_through, None);
+        assert!(fresh.decoded.is_empty());
+    }
+
+    #[test]
+    fn w36_gain_ramps_one_frame_but_zero_is_immediate() {
+        let mut m = Mixer::new(1.0);
+        m.speakers.insert(7, Speaker::new(1.0).unwrap());
+        let fill = |m: &mut Mixer| {
+            m.speakers.get_mut(&7).unwrap().decoded.extend([0.1; FRAME]);
+        };
+        fill(&mut m);
+        m.set_gain(7, 2.0);
+        let first = pull(&mut m);
+        assert!(first[0] > 0.1 && first[0] < 0.101);
+        assert!((first[FRAME - 1] - 0.2).abs() < 1e-6);
+        assert!(first.windows(2).all(|p| p[1] >= p[0] && p[1] - p[0] < 0.001));
+        fill(&mut m);
+        m.set_master(2.0);
+        let second = pull(&mut m);
+        assert!(second[0] > 0.2 && second[0] < 0.201);
+        assert!((second[FRAME - 1] - 0.4).abs() < 1e-6);
+        fill(&mut m);
+        m.set_gain(7, 0.0);
+        assert_eq!(pull(&mut m), [0.0; FRAME]);
+        assert!(m.speakers[&7].decoded.is_empty());
+        // Simultaneous maximum gain plus non-finite input stays bounded; no
+        // one non-finite sample can contaminate the rest of the mix.
+        m.set_gain(7, 4.0);
+        m.set_master(4.0);
+        for id in 8..=MAX_SPEAKERS as u32 + 6 {
+            m.speakers.insert(id, Speaker::new(4.0).unwrap());
+        }
+        for s in m.speakers.values_mut() {
+            s.decoded.extend([1.0; FRAME]);
+        }
+        m.speakers.get_mut(&7).unwrap().decoded[0] = f32::NAN;
+        let saturated = pull(&mut m);
+        assert!(saturated.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert!(saturated.iter().all(|s| *s >= 0.8));
     }
 
     #[test]
