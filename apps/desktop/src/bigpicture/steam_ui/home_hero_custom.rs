@@ -68,16 +68,18 @@ pub(super) fn frame(
     app: model::AppId,
     elapsed: f64,
     animate: bool,
+    prewarm: bool,
 ) -> Result<Option<(String, egui::TextureHandle)>, ()> {
     let Some((root, rt, uid)) = art.filter(|(r, _, u)| r.is_absolute() && *u != 0 && app != 0)
     else {
         return Ok(None);
     };
-    frame_with_decoder(
+    frame_with_decoder_mode(
         ctx,
         (root.to_owned(), uid, app),
         elapsed,
         animate,
+        prewarm,
         &WORKERS,
         |job| {
             rt.spawn_blocking(job);
@@ -86,11 +88,22 @@ pub(super) fn frame(
     )
 }
 
+#[cfg(test)]
 fn frame_with_decoder(
+    ctx: &Context, key: Key, elapsed: f64, animate: bool,
+    workers: &'static tokio::sync::Semaphore,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
+    load: impl FnOnce(&Key, bool, &dyn Fn() -> bool) -> Option<Asset> + Send + 'static,
+) -> Result<Option<(String, egui::TextureHandle)>, ()> {
+    frame_with_decoder_mode(ctx, key, elapsed, animate, false, workers, spawn, load)
+}
+
+fn frame_with_decoder_mode(
     ctx: &Context,
     key: Key,
     elapsed: f64,
     animate: bool,
+    prewarm: bool,
     workers: &'static tokio::sync::Semaphore,
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
     load: impl FnOnce(&Key, bool, &dyn Fn() -> bool) -> Option<Asset> + Send + 'static,
@@ -136,7 +149,7 @@ fn frame_with_decoder(
             if let Some(previous) = previous { c.0.push_back(previous); }
             drop(c);
             ctx.request_repaint_after(Duration::from_millis(50));
-            if let Some(state) = poster { return render_state(ctx, &state, elapsed, false); }
+            if let Some(state) = poster { return render_state(ctx, &state, elapsed, false, prewarm); }
             return Err(());
         }
         let permit = permit.map_err(|_| ())?;
@@ -185,16 +198,21 @@ fn frame_with_decoder(
         entry
     };
     drop(c);
-    render_state(ctx, &state, elapsed, animate)
+    render_state(ctx, &state, elapsed, animate, prewarm)
 }
 
-fn render_state(ctx: &Context, state: &Arc<Mutex<State>>, elapsed: f64, animate: bool)
+fn render_state(ctx: &Context, state: &Arc<Mutex<State>>, elapsed: f64, animate: bool, prewarm: bool)
     -> Result<Option<(String, egui::TextureHandle)>, ()> {
     let mut slot = state.lock().map_err(|_| ())?;
     let State::Ready(result) = &mut *slot else {
         return Err(());
     };
     let Some(asset) = result else { return Ok(None) };
+    if prewarm {
+        // A neighboring probe may share the active/outgoing GPU handle.
+        // Only warm the decoded cache, never set frame 0 or allocate a new texture.
+        return asset.gpu.as_ref().map(|(_, handle)| Some((asset.uri.clone(), handle.clone()))).ok_or(());
+    }
     let idx = if animate { asset.clip.at(elapsed) } else { 0 };
     if !asset.gpu.as_ref().is_some_and(|(last, _)| *last == idx) {
         // egui's ImageData carries this same Arc into the upload queue.
@@ -708,4 +726,29 @@ mod tests {
         assert!(read(tmp.path(), 7, 43, true, &|| true).is_none());
         assert!(read(tmp.path(), 0, 42, true, &|| true).is_none());
     }
+}
+
+#[test]
+fn home_neighbor_warm_does_not_rewind_visible_shared_texture() {
+    let ctx = Context::default();
+    let asset = || Asset {
+        uri: "fixture:hero".into(),
+        clip: Clip { samples: vec![
+            Sample { image: Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::RED)), delay: 100 },
+            Sample { image: Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::GREEN)), delay: 100 },
+        ], total: 200 },
+        gpu: None,
+    };
+    let state = Arc::new(Mutex::new(State::Ready(Some(asset()))));
+    let (_, handle) = render_state(&ctx, &state, 0.15, true, false).unwrap().unwrap();
+    let (_, warm) = render_state(&ctx, &state, 0.0, false, true).unwrap().unwrap();
+    assert_eq!(handle.id(), warm.id());
+    let slot = state.lock().unwrap();
+    let State::Ready(Some(active)) = &*slot else { panic!("lost resident") };
+    assert_eq!(active.gpu.as_ref().unwrap().0, 1);
+    let cold = Arc::new(Mutex::new(State::Ready(Some(asset()))));
+    assert!(render_state(&ctx, &cold, 0.0, false, true).is_err());
+    let cold = cold.lock().unwrap();
+    let State::Ready(Some(cold)) = &*cold else { panic!("lost preload") };
+    assert!(cold.gpu.is_none());
 }

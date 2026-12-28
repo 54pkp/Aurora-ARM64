@@ -187,7 +187,7 @@ fn layout_rail_rows_with_gaps(
 fn row_key(row: &Row) -> Option<&str> {
     match row {
         Row::Toggle { key, .. } | Row::Choice { key, .. } | Row::Button { key, .. } => Some(key),
-        Row::Info { .. } | Row::StorageBar { .. } | Row::ColorPreview { .. } => None,
+        Row::Info { .. } | Row::StorageTabs { .. } | Row::StorageBar { .. } | Row::ColorPreview { .. } => None,
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         Row::SystemGroupHeading { .. } => None,
     }
@@ -863,6 +863,7 @@ mod row_renderer {
             let mut y = rows_top - pos;
             let column = RowColumn { x, width };
             let mut picked: Option<Act> = None;
+            let mut volume_pick = None;
             let mut picked_step: Option<(StepAct, ChoiceChange)> = None;
             let mut first_row = None;
             let mut reveal = None;
@@ -927,6 +928,7 @@ mod row_renderer {
 
             bp.settings.choice_ids.clear();
             bp.settings.choice_can_step_left.clear();
+            bp.settings.storage_volume_tab_ids.clear();
 
             let surface_col = f.t.surface;
             let surface_hover_col = f.t.surface_hover;
@@ -1341,6 +1343,82 @@ mod row_renderer {
                         q.galley(pos2(r.left() + 24.0 * s, r.center().y - label_g.size().y * 0.5), label_g, info_label_col);
                         let vr = Align2::RIGHT_CENTER.anchor_size(pos2(r.right() - 24.0 * s, r.center().y), val_g.size());
                         q.galley(vr.min, val_g, info_val_col);
+                    }
+                    Row::StorageTabs { tabs, selected } => {
+                        let scale = primitives::sanitize_scale(row_scale);
+                        let gap = 5.0 * scale;
+                        let wide = width.max(1.0);
+                        let w = (253.0 * scale).min(wide);
+                        let h = (50.0 * scale).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
+                            .max(field_label_font.size + field_note_font.size + 9.0 * scale);
+                        let per_row = (((wide + gap) / (w + gap)).floor() as usize).max(1);
+                        let ids: Vec<Id> = tabs.iter().map(|tab| tab.key.tab_id()).collect();
+                        let source = bp.focus.direction_source().map(|(id, _)| id);
+                        let horizontal = match (source.and_then(|id| ids.iter().position(|x| *x == id)), dir) {
+                            (Some(i), Some(Dir::Left)) => i.checked_sub(1),
+                            (Some(i), Some(Dir::Right)) => (i + 1 < ids.len()).then_some(i + 1),
+                            _ => None,
+                        };
+                        let current = tabs.iter().position(|tab| tab.key == selected);
+                        let shoulder = match (current, f.lb, f.rb) {
+                            (Some(i), true, false) => i.checked_sub(1),
+                            (Some(i), false, true) => (i + 1 < tabs.len()).then_some(i + 1),
+                            _ => None,
+                        };
+                        let enabled = !skin_overlay && child.is_enabled() && !settings_dropdown_open(bp);
+                        let step = if enabled { horizontal.or(shoulder) } else { None };
+                        if let Some(i) = step {
+                            bp.focus.redirect_direction(ids[i]);
+                            // A combined with an explicit volume change cannot launch an old card.
+                            bp.focus.take_press();
+                        }
+                        bp.settings.storage_volume_tab_ids = ids.clone();
+                        for (i, tab) in tabs.into_iter().enumerate() {
+                            let r = Rect::from_min_size(
+                                pos2(x + (i % per_row) as f32 * (w + gap),
+                                     y + (i / per_row) as f32 * (h + gap)), vec2(w, h));
+                            let id = ids[i];
+                            let active = tab.key == selected;
+                            let bounds = (id, r.top() - row_top, r.bottom() - row_top);
+                            rendered_rows.push(bounds);
+                            first_row.get_or_insert(bounds);
+                            let hit = bp.focus.item(&child, id, r,
+                                if enabled { row_clip } else { Rect::NOTHING }, Place::Bar);
+                            if let Some(response) = &hit.response {
+                                response.widget_info(|| egui::WidgetInfo::selected(
+                                    egui::WidgetType::Button, enabled, active, &tab.title));
+                            }
+                            if hit.focused {
+                                bp.settings.last_row_index = Some(rendered_rows.len() - 1);
+                                reveal = Some(bounds);
+                            }
+                            if active || hit.focused {
+                                let tint = Color32::from_white_alpha(if hit.focused { 55 } else { 38 });
+                                q.rect_filled(r, paint::radius(h * 0.5), tint);
+                            }
+                            let ink = if active { Color32::WHITE } else {
+                                steam_skin_settings::COLOR_SETTING_SECONDARY
+                            };
+                            if w >= 96.0 * scale {
+                                q.text(pos2(r.left() + 25.0 * scale, r.center().y),
+                                    Align2::CENTER_CENTER, icons::DRIVES, w::font(17.0 * scale), ink);
+                            }
+                            let title = if tab.preferred { format!("{} ★", tab.title) } else { tab.title };
+                            let label_x = r.left() + if w >= 96.0 * scale { 47.0 * scale } else { 4.0 * scale };
+                            let available = (r.right() - label_x - 14.0 * scale).max(1.0);
+                            paint::line(&q, pos2(label_x, r.top() + 0.34 * h), Align2::LEFT_CENTER,
+                                &title, field_label_font.clone(), if active { Color32::WHITE } else {
+                                    steam_skin_settings::COLOR_SETTING_LABEL
+                                }, available);
+                            paint::line(&q, pos2(label_x, r.top() + 0.68 * h), Align2::LEFT_CENTER,
+                                &tab.capacity, field_note_font.clone(), steam_skin_settings::COLOR_SETTING_SECONDARY,
+                                available);
+                            if enabled && (step == Some(i) || (step.is_none() && hit.activated
+                                && row_clip.contains_rect(r))) {
+                                volume_pick = Some(Act::SelectStorageVolume { before: selected.clone(), after: tab.key });
+                            }
+                        }
+                        y += ids.len().div_ceil(per_row) as f32 * (h + gap) + row_gap;
                     }
                     Row::StorageBar { label, detail, segments } => {
                         if steam_skin && calibrated {
@@ -1949,12 +2027,15 @@ mod row_renderer {
                             };
                             q.text(pos2(right - 14.0 * btn_s, shown.center().y), Align2::CENTER_CENTER, icons::CHECK, w::font(20.0 * btn_s), check_col);
                         }
-                        route_settings_action(&mut picked, f.actions, hit.activated, None, act);
+                        let storage_reveal = matches!(&act, Act::InspectStorageCopy(_) | Act::EnterStorageDetails(_));
+                        let activated = hit.activated && (!storage_reveal
+                            || (!skin_overlay && child.is_enabled() && row_clip.contains_rect(r)));
+                        route_settings_action(&mut picked, f.actions, activated, None, act);
                     }
                 }
             }
             let height = y - row_top + if steam_skin { 60.0 * s } else { 0.0 };
-            RenderedSettingsRows { height, first_row, reveal, rendered_rows, picked, picked_step }
+            RenderedSettingsRows { height, first_row, reveal, rendered_rows, picked: volume_pick.or(picked), picked_step }
         }
     }
 }
@@ -2413,11 +2494,18 @@ mod categories {
                 (Some(Act::TestController(request)), _) => {
                     pad_test::activate(bp, request, &ctx, f.app.prefs.bigpicture_swap_ab, f.app._rt.handle());
                 }
+                (Some(Act::SelectStorageVolume { before, after }), _) => {
+                    downloads::choose_storage_tab(bp, f, &ctx, before, after);
+                }
+                (Some(Act::InspectStorageCopy(copy)), _) => {
+                    downloads::inspect_storage_copy(bp, f, &ctx, copy);
+                }
                 (Some(Act::ManageStorageApp(id)), _) => {
                     open_storage_top_app(bp, id, f.now);
                 }
                 (Some(Act::EnterStorageDetails(selected)), _) => {
-                    if enter_storage_details(bp, &f.app.local.libraries, Instant::now(), selected) {
+                    if downloads::storage_selection_is_live(bp, f, &ctx, &selected)
+                        && enter_storage_details(bp, &f.app.local.libraries, Instant::now(), selected) {
                         ctx.request_repaint();
                     }
                 }
@@ -2786,8 +2874,11 @@ mod columns {
             let was = if root_owns_input { source.or(bp.settings.last_focus) } else { bp.settings.last_focus };
             let from_row = was.is_some() && !is_nav(was) && !is_tab(was)
                 && !(root_owns_input && was.is_some_and(crate::bigpicture::is_bar_id));
+            let storage_tab_has_left = bp.settings.section == STORAGE
+                && source.and_then(|id| bp.settings.storage_volume_tab_ids.iter().position(|item| *item == id))
+                    .is_some_and(|i| i > 0);
             let column_move = SettingsPageLayout::settings_column_move(dir, was, is_nav(was), &bp.settings.root_row_ids,
-                was.is_some_and(|id| bp.settings.choice_can_step_left.contains(&id)), root_owns_input);
+                storage_tab_has_left || was.is_some_and(|id| bp.settings.choice_can_step_left.contains(&id)), root_owns_input);
 
             // Intercept Left/Right on Choice rows so D-pad adjusts values directly instead of leaving rows.
             bp.settings.pending_step = None;
@@ -2971,6 +3062,7 @@ mod columns {
                 0
             };
             check_storage_return_row(bp, &list_rows);
+            downloads::restore_storage_copy_anchor(bp, f.app.state.steam_id, &list_rows);
             let RenderedSettingsRows { height, first_row, mut reveal, rendered_rows, picked, picked_step } =
                 SettingsRowPass {
                     area, rows_top, x, width, header_scrolls, reduced_motion,
@@ -3134,6 +3226,9 @@ mod page_session {
             self.last_row_index = None;
             self.storage_cache = None;
             self.storage_rx = None;
+            self.storage_volume_view = None;
+            self.storage_volume_tab_ids.clear();
+            self.storage_copy_return = None;
             self.controller_cache = None;
             self.themes = None;
             #[cfg(target_os = "linux")]
@@ -3177,6 +3272,9 @@ mod page_session {
             self.storage_detail_parent = None;
             self.storage_transition_focus = None;
             self.storage_return_expected = None;
+            self.storage_volume_view = None;
+            self.storage_volume_tab_ids.clear();
+            self.storage_copy_return = None;
             self.bluetooth_overview_parent = None;
             self.bluetooth_transition_focus = None;
             self.display_color_readout_parent = None;
@@ -3284,15 +3382,7 @@ mod page_session {
                 // Storage root owns scanner/probe, default library and eject. The
                 // read-only child must never build those rows or drain that probe.
                 if storage_details_open(bp) {
-                    draw_cached_storage_details(
-                        bp,
-                        ui,
-                        f.view,
-                        f.pad,
-                        f.s,
-                        &f.app.local.libraries,
-                        Instant::now(),
-                    );
+                    downloads::draw_live_storage_details(bp, ui, f);
                     return f.view.height();
                 }
                 if bp.settings.storage_detail_parent.is_some() {

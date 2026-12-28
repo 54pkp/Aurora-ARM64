@@ -1,9 +1,9 @@
 //! Steam Family borrowed-library ownership, copy availability, lender active/busy
 //! conflict detection, and account-scoped isolation helpers.
 //!
-//! Every projection fails closed: an offline or reconnecting link, demo account,
-//! logged-out state, cross-account/cross-family snapshot, or ambiguous Steam
-//! report never produces a borrowed badge or conflict claim.
+//! The catalogue may prove a copy source before Steam proves live occupancy.
+//! Offline, cross-account, or ambiguous data never proves a live copy count or
+//! conflict; even a verified catalogue needs a current connection and app row.
 
 use crate::state::{Phase, State};
 use model::{AppId, Family, FamilyPlayingMember, FamilyRole, FamilyRunningApp, FamilyStatus, SharedApp, SteamId};
@@ -11,10 +11,19 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
 /// Connection-scoped snapshot of currently running apps inside one Steam Family.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningSnapshot {
     pub family_id: u64,
     pub apps: BTreeMap<AppId, Vec<FamilyPlayingMember>>,
+    steam_id: SteamId,
+    connection: Generation,
+}
+
+impl RunningSnapshot {
+    fn belongs_to(&self, scope: &FamilyGuardScope) -> bool {
+        self.steam_id == scope.steam_id && self.family_id == scope.family_id
+            && scope.generation.as_ref() == Some(&self.connection)
+    }
 }
 
 /// Verified account and optional Steam Family identity used to isolate cached
@@ -62,7 +71,7 @@ impl Eq for Generation {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedValue<T> {
     scope: AccountScope,
-    generation: Option<Generation>,
+    generation: Generation,
     role: Option<FamilyRole>,
     mutation_revision: Option<u64>,
     revision: Option<Generation>,
@@ -74,7 +83,7 @@ impl<T> ScopedValue<T> {
         state.online().then_some(())?;
         Some(Self {
             scope: AccountScope::current(state)?,
-            generation: state.inventory_access.as_ref().map(|key| Generation(std::sync::Arc::downgrade(key))),
+            generation: generation(state)?,
             mutation_revision: state.family_action.as_ref().map(|(seq, _)| *seq),
             role: verified_family(state).and_then(|(me, group)| group.members.iter().find(|m| m.steam_id == me).map(|m| m.role)),
             revision: authority_revision(state),
@@ -87,11 +96,7 @@ impl<T> ScopedValue<T> {
             && self.mutation_revision == state.family_action.as_ref().map(|(seq, _)| *seq)
             && self.revision == authority_revision(state)
             && self.role == verified_family(state).and_then(|(me, group)| group.members.iter().find(|m| m.steam_id == me).map(|m| m.role))
-            && match (&self.generation, &state.inventory_access) {
-                (Some(old), Some(now)) => old.0.ptr_eq(&std::sync::Arc::downgrade(now)),
-                (None, None) => true,
-                _ => false,
-            }
+            && generation(state).as_ref() == Some(&self.generation)
     }
 
     pub fn scope(&self) -> AccountScope {
@@ -151,7 +156,7 @@ pub enum Ownership {
     },
     /// The viewer does not own a copy and borrows it through Steam Family.
     Borrowed {
-        /// Active lender (`Sole` or `Preferred`), or `None` when multiple copies
+        /// Catalogue lender (`Sole` or `Preferred`), or `None` when multiple copies
         /// exist without a confirmed preferred lender.
         lender: Option<SteamId>,
         /// Verified family members who own copies of this app.
@@ -222,7 +227,7 @@ impl AppFamilyStatus {
         matches!(self.ownership, Ownership::Owned { .. } | Ownership::Excluded { owned_by_viewer: true })
     }
 
-    /// The sole or preferred lender when uniquely known.
+    /// The sole or preferred catalogue lender, not a currently playing member.
     pub fn active_lender(&self) -> Option<SteamId> {
         match self.source {
             CopySource::Sole(id) | CopySource::Preferred(id) => Some(id),
@@ -425,7 +430,7 @@ pub fn refresh_trusted_copies(state: &mut State) {
             if old.apps == new.apps { return; }
             // Revoke reports only for the affected app revision. Other apps
             // retain their exact prior evidence until their own row changes.
-            if let Some(running) = state.family_running.as_mut().filter(|r| r.family_id == new.scope.family_id) {
+            if let Some(running) = state.family_running.as_mut().filter(|r| r.belongs_to(&new.scope)) {
                 running.apps.retain(|id, _| {
                     old.apps.get(id).is_some_and(|app| new.apps.get(id) == Some(app))
                 });
@@ -438,8 +443,9 @@ pub fn refresh_trusted_copies(state: &mut State) {
 
 fn current_index(state: &State) -> Option<&TrustedCopyIndex> {
     let index = state.family_copy_index.as_ref()?;
-    // No catalogue scan at a paint call. The reducer installs/clears the
-    // index and its occupancy together; check the live boundary as well.
+    // Static catalogue evidence may arrive before the connection credential.
+    // Even when both optional credentials are absent, this only verifies the
+    // copy source; current_running separately requires a real connection.
     if viewer(state) != Some(index.scope.steam_id) || !state.online()
         || membership_ended(state) || generation(state) != index.scope.generation
     {
@@ -457,6 +463,10 @@ fn current_index(state: &State) -> Option<&TrustedCopyIndex> {
     Some(index)
 }
 
+fn current_running<'a>(state: &'a State, index: &TrustedCopyIndex) -> Option<&'a RunningSnapshot> {
+    state.family_running.as_ref().filter(|report| report.belongs_to(&index.scope))
+}
+
 fn authority_revision(state: &State) -> Option<Generation> {
     current_index(state).map(|index| Generation(std::sync::Arc::downgrade(&index.revision)))
 }
@@ -468,6 +478,9 @@ pub fn apply_running_report(state: &mut State, steam_id: SteamId, family_id: u64
     if viewer(state) != Some(steam_id) || !state.online() || family_id == 0 {
         return;
     }
+    // Family notifications reach this reducer through the login-scoped
+    // transport. No credential yet means unknown, not an observed empty row.
+    let Some(connection) = generation(state) else { return };
     // An inventory generation can be issued after the first catalogue reply.
     if current_index(state).is_none() {
         refresh_trusted_copies(state);
@@ -505,13 +518,15 @@ pub fn apply_running_report(state: &mut State, steam_id: SteamId, family_id: u64
         updates.entry(row.app_id).and_modify(|prior| *prior = None).or_insert(members);
     }
     if updates.is_empty() { return; }
-    if state.family_running.as_ref().is_some_and(|r| r.family_id != family_id) {
-        state.family_running = None;
+    if current_running(state, index).is_none() {
+        state.family_running = Some(RunningSnapshot {
+            family_id,
+            apps: BTreeMap::new(),
+            steam_id,
+            connection,
+        });
     }
-    let snapshot = state.family_running.get_or_insert_with(|| RunningSnapshot {
-        family_id,
-        apps: BTreeMap::new(),
-    });
+    let Some(snapshot) = state.family_running.as_mut() else { return };
     for (id, value) in updates {
         if let Some(members) = value { snapshot.apps.insert(id, members); }
         else { snapshot.apps.remove(&id); }
@@ -602,9 +617,7 @@ pub fn inspect(state: &State, app_id: AppId) -> AppFamilyStatus {
         }
     };
 
-    let Some(sessions) = state.family_running.as_ref()
-        .filter(|running| running.family_id == index.scope.family_id)
-        .and_then(|running| running.apps.get(&app_id))
+    let Some(sessions) = current_running(state, index).and_then(|running| running.apps.get(&app_id))
     else { return AppFamilyStatus { scope, source, ownership, availability: Availability::Unknown }; };
     // A personal copy is its own required authority; a spare relative's copy
     // is not consent to replace it. Preserve the selected-source metadata above.
@@ -649,8 +662,9 @@ pub fn state_fingerprint(state: &State) -> u64 {
     viewer(state).hash(&mut h);
     state.online().hash(&mut h);
     if let Some((_, group)) = verified_family(state)
-        && current_index(state).is_some()
+        && let Some(index) = current_index(state)
     {
+        index.scope.has_connection_identity().hash(&mut h);
         group.id.hash(&mut h);
         group.members.len().hash(&mut h);
         for member in &group.members {
@@ -666,7 +680,7 @@ pub fn state_fingerprint(state: &State) -> u64 {
             app_id.hash(&mut h);
             owner.hash(&mut h);
         }
-        if let Some(running) = state.family_running.as_ref().filter(|r| r.family_id == group.id) {
+        if let Some(running) = current_running(state, index) {
             true.hash(&mut h);
             running.family_id.hash(&mut h);
             for (app_id, members) in &running.apps {
@@ -709,8 +723,13 @@ mod tests {
     fn logged_in_state(me: SteamId, status: FamilyStatus) -> State {
         let mut s = State::default();
         s.apply(&Event::LoggedIn { steam_id: me, account: "alice".into() });
+        connect(&mut s, me);
         s.apply(&Event::Family { steam_id: me, result: Ok(status) });
         s
+    }
+
+    fn connect(s: &mut State, owner: SteamId) {
+        s.apply(&Event::InventoryAccess { owner, key: std::sync::Arc::new(()) });
     }
 
     #[test]
@@ -773,13 +792,13 @@ mod tests {
         assert!(borrowed_sole.is_borrowed());
         assert!(!borrowed_sole.is_owned_by_viewer());
         assert_eq!(borrowed_sole.active_lender(), Some(8));
-        assert_eq!(borrowed_sole.copy_counts(), Some((1, 1)));
+        assert_eq!(borrowed_sole.copy_counts(), None);
         assert_eq!(borrowed_sole.conflict(), None);
 
         let owned_sole = inspect(&s, 101);
         assert!(!owned_sole.is_borrowed());
         assert!(owned_sole.is_owned_by_viewer());
-        assert_eq!(owned_sole.copy_counts(), Some((1, 1)));
+        assert_eq!(owned_sole.copy_counts(), None);
 
         let borrowed_multi = inspect(&s, 102);
         assert!(borrowed_multi.is_borrowed());
@@ -788,7 +807,7 @@ mod tests {
             borrowed_multi.ownership,
             Ownership::Borrowed { lender: None, owners: vec![8, 9], preferred_selected: false }
         );
-        assert_eq!(borrowed_multi.copy_counts(), Some((2, 2)));
+        assert_eq!(borrowed_multi.copy_counts(), None);
 
         let borrowed_pref = inspect(&s, 103);
         assert!(borrowed_pref.is_borrowed());
@@ -1047,6 +1066,7 @@ mod tests {
 
         // Re-binding and switching to another account clears previous family and invalidates scope.
         s.apply(&Event::Link(Link::Online));
+        connect(&mut s, 7);
         let mut cached = ScopedValue::new(&s, "rebound");
         assert_eq!(cached.as_ref().and_then(|c| c.get(&s)), Some(&"rebound"));
         s.apply(&Event::LoggedIn { steam_id: 9, account: "carol".into() });
@@ -1077,6 +1097,7 @@ mod tests {
     fn running_report_without_verified_family_never_seeds_the_next_revision() {
         let mut s = State::default();
         s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        connect(&mut s, 7);
         let running = |family_id| Event::FamilyRunningApps {
             steam_id: 7, family_id, apps: vec![FamilyRunningApp { app_id: 500,
                 playing_members: vec![FamilyPlayingMember { member: 8, owner: 8 }] }],
@@ -1091,6 +1112,62 @@ mod tests {
         assert_eq!(inspect(&s, 500).availability, Availability::Unknown);
         s.apply(&running(55));
         assert!(inspect(&s, 500).is_busy());
+    }
+
+    #[test]
+    fn w16_catalogue_before_credential_never_authorizes_occupancy() {
+        let group = make_family(42, &[7, 8],
+            vec![SharedApp { app_id: 77, owners: vec![8], ..Default::default() }], vec![]);
+        let login = Event::LoggedIn { steam_id: 7, account: "fixture".into() };
+        let catalogue = Event::Family { steam_id: 7, result: Ok(group) };
+        let report = |apps| Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps };
+        let idle = report(vec![FamilyRunningApp { app_id: 77, playing_members: vec![] }]);
+        let occupied = report(vec![FamilyRunningApp { app_id: 77,
+            playing_members: vec![FamilyPlayingMember { member: 8, owner: 8 }] }]);
+        let mut s = State::default();
+        s.apply(&login);
+        s.apply(&catalogue);
+        let before = state_fingerprint(&s);
+        assert_eq!(inspect(&s, 77).source, CopySource::Sole(8));
+        assert!(ScopedValue::new(&s, "no connection").is_none());
+        s.apply(&occupied);
+        s.apply(&idle);
+        assert!(s.family_running.is_none());
+        assert_eq!(inspect(&s, 77).availability, Availability::Unknown);
+        assert_eq!(before, state_fingerprint(&s));
+
+        connect(&mut s, 7);
+        assert_ne!(before, state_fingerprint(&s));
+        s.apply(&report(vec![]));
+        assert_eq!(inspect(&s, 77).availability, Availability::Unknown);
+        s.apply(&idle);
+        assert_eq!(inspect(&s, 77).copy_counts(), Some((1, 1)));
+        s.apply(&occupied);
+        let old_report = s.family_running.clone();
+        let busy_fingerprint = state_fingerprint(&s);
+        assert!(inspect(&s, 77).is_busy());
+
+        // Same-account relogin and reconnect can retain the exact same IDs,
+        // but neither a replayed snapshot nor an empty batch proves occupancy.
+        s.apply(&login);
+        s.apply(&catalogue);
+        connect(&mut s, 7);
+        s.family_running = old_report.clone();
+        assert_eq!(inspect(&s, 77).source, CopySource::Sole(8));
+        assert_eq!(inspect(&s, 77).availability, Availability::Unknown);
+        assert_ne!(busy_fingerprint, state_fingerprint(&s));
+        s.apply(&idle);
+        assert_eq!(inspect(&s, 77).copy_counts(), Some((1, 1)));
+        s.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 1 }));
+        assert_eq!(inspect(&s, 77).availability, Availability::Offline);
+        s.apply(&Event::Link(Link::Online));
+        s.apply(&catalogue);
+        connect(&mut s, 7);
+        s.family_running = old_report;
+        s.apply(&report(vec![]));
+        assert_eq!(inspect(&s, 77).availability, Availability::Unknown);
+        s.apply(&occupied);
+        assert!(inspect(&s, 77).is_busy());
     }
 
     #[test]
@@ -1245,6 +1322,7 @@ mod tests {
         // A new connection plus fresh family/running reports can restore access.
         s.apply(&Event::Link(Link::Offline));
         s.apply(&Event::Link(Link::Online));
+        connect(&mut s, 7);
         s.apply(&Event::Family { steam_id: 7, result: Ok(f) });
         assert_eq!(inspect(&s, 900).availability, Availability::Unknown);
         s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![] });
@@ -1335,6 +1413,7 @@ mod tests {
         assert_eq!(inspect(&s, 900).ownership, Ownership::Unknown);
 
         // Member 8 loads the shared family and receives its own running snapshot.
+        connect(&mut s, 8);
         s.apply(&Event::Family { steam_id: 8, result: Ok(status) });
         s.apply(&Event::FamilyRunningApps { steam_id: 8, family_id: 42, apps: vec![running] });
         assert!(s.family_running.is_some());

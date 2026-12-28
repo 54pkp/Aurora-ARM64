@@ -335,6 +335,31 @@ pub(super) enum Projection<T> {
     Ready(T),
 }
 
+/// State of a single requested source; cached/partial rows never certify empty.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AllSourceState { Empty, Matches, Loading, Failed, Unknown }
+
+impl AllSourceState {
+    pub(super) fn from_projection<T>(source: &Projection<T>) -> Self {
+        match source {
+            Projection::Empty => Self::Empty,
+            Projection::Ready(_) => Self::Matches,
+            Projection::Loading | Projection::Partial(_, PartialStatus::Loading) => Self::Loading,
+            Projection::Error(_) => Self::Failed,
+            Projection::Unavailable | Projection::Partial(_, PartialStatus::Offline) => Self::Unknown,
+        }
+    }
+}
+
+pub(super) fn all_sources_state(sources: [AllSourceState; 3]) -> AllSourceState {
+    use AllSourceState::*;
+    if sources.contains(&Failed) { Failed }
+    else if sources.contains(&Unknown) { Unknown }
+    else if sources.contains(&Loading) { Loading }
+    else if sources.iter().all(|s| *s == Empty) { Empty }
+    else { Matches }
+}
+
 impl<T> Projection<T> {
     pub(super) fn partial_status(&self) -> Option<PartialStatus> {
         match self {
@@ -842,4 +867,17 @@ mod tests {
         assert_eq!(Scope::All.shoulder(false, true), Some(Scope::Library));
         assert_eq!(Scope::All.shoulder(true, false), Some(Scope::Friends));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ui_w15_global_empty_requires_every_requested_source_to_complete_empty() {
+    use AllSourceState::*;
+    assert_eq!(all_sources_state([Empty, Empty, Empty]), Empty);
+    for nonempty in [Matches, Loading, Failed, Unknown] {
+        assert_ne!(all_sources_state([Empty, nonempty, Empty]), Empty);
+        assert_ne!(all_sources_state([nonempty, Empty, Empty]), Empty);
+        assert_ne!(all_sources_state([Empty, Empty, nonempty]), Empty);
+    }
+    assert_eq!(AllSourceState::from_projection(&Projection::Partial((), PartialStatus::Offline)), Unknown);
 }
