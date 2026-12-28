@@ -12594,6 +12594,46 @@ mod tests {
     }
 
     #[test]
+    fn w47_root_removal_discards_the_old_edge_in_the_real_grid() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let theme = Theme::default();
+        let mut model = sample_model(LibraryTab::Collections);
+        model.can_manage_local_collections = false;
+        model.games.clear();
+        let removed = collection_card_id(&model.collections[0].key);
+        let neighbor = collection_card_id(&model.collections[1].key);
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(removed);
+        let paint = |bp: &mut BigPicture, model: &LibraryModel, confirm: bool| {
+            let mut action = None;
+            let raw = egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.set_clip_rect(view);
+                bp.preferred = None;
+                bp.focus.begin(ui, None, confirm);
+                let mut input = base_draw_input(view, &theme);
+                input.top = view.top() - bp.scroller("page").pos;
+                action = draw_inner(bp, ui, input, model).1;
+                let preferred: Vec<_> = bp.preferred.into_iter().collect();
+                bp.focus.end(&preferred, model.active_tab.id());
+            });
+            out.textures_delta.clear();
+            action
+        };
+        assert_eq!(paint(&mut bp, &model, false), None);
+        assert_eq!(bp.focus.current, Some(removed));
+        model.collections.remove(0);
+        model.counts.collections = 1;
+        assert_eq!(paint(&mut bp, &model, true), None, "old A cannot activate the surviving card");
+        assert_eq!(bp.focus.current, Some(neighbor));
+        model.collections.clear();
+        model.counts.collections = 0;
+        assert_eq!(paint(&mut bp, &model, true), None, "old A cannot activate the empty fallback");
+        assert_eq!(bp.focus.current, Some(LibraryTab::Collections.id()));
+    }
+
+    #[test]
     fn ui_w25_root_collection_order_uses_displayed_names_counts_and_durable_keys() {
         let mut index = CollectionIndex::default();
         let alpha = CollectionKey::LocalGroup { owner: 7, id: 7 };

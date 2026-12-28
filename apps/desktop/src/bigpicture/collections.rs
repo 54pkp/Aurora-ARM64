@@ -156,6 +156,14 @@ impl DeletionTarget {
         (Self::capture(visit, self.key, shelf).as_ref() == Some(self))
             .then_some(Edit::Delete(self.key))
     }
+
+    fn confirm_id(&self, base: Id) -> Id {
+        // egui's pointer capture and the controller focus share this identity.
+        // Include the actual snapshot/visit so a late release cannot confirm
+        // even if the same numeric group key occupies the same rectangle.
+        base.with((self.visit.owner, self.visit.login, self.visit.app, self.visit.visit,
+            self.key, self.generation, &self.name, &self.members))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1701,7 +1709,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let cancel_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(0, 0), cancel_r, clip, Some(icons::CARET_LEFT), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, vs);
             let canceled = (cancel_hit.activated || chrome.dismissed_outside || back_key) && !bp.library_search_open;
             // Run the real hit even when no affirmative action is available.
-            let confirm_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(9, key), confirm_r, clip, Some(icons::X), t!("Confirm"), zoo::ZooButtonState::Idle, true, target_exists, vs);
+            let confirm_id = bp.local_groups.delete_target.as_ref().filter(|target| target.key == key)
+                .map_or_else(|| item(9, key), |target| target.confirm_id(item(9, key)));
+            let confirm_hit = zoo::zoo_focus_button(ui, &mut bp.focus, confirm_id, confirm_r, clip, Some(icons::X), t!("Confirm"), zoo::ZooButtonState::Idle, true, target_exists, vs);
             drain_blocked_d01(&mut bp.focus, ready);
             if canceled {
                 bp.local_groups.cancel();
@@ -1952,6 +1962,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     }
     let mut row = |bp: &mut BigPicture, code: u8, key: u64, icon: &str, label: &str, hint: &str| {
         let id = item(code, key);
+        let id = if code == 9 {
+            bp.local_groups.delete_target.as_ref().filter(|target| target.key == key)
+                .map_or(id, |target| target.confirm_id(id))
+        } else { id };
         let row_h = (72.0 * s).max(44.0);
         let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(f.view.width() - 2.0 * f.pad, row_h));
         y += row_h + (10.0 * s).max(6.0);
@@ -3744,6 +3758,8 @@ mod tests {
         let mut local = Local { owner: visit.owner, edit_visit: Some(visit), shelf: Some(shelf.clone()), ..Default::default() };
         assert!(local.begin_delete(visit, 1));
         assert!(matches!(local.deletion_edit(visit, 1), Some(Edit::Delete(1))));
+        let id = Id::new("same confirmation rectangle");
+        let original_contact = local.delete_target.as_ref().unwrap().confirm_id(id);
         assert!(local.deletion_edit(visit, 2).is_none());
         for changed in [
             MembershipVisit { login: visit.login + 1, ..visit },
@@ -3758,6 +3774,7 @@ mod tests {
         let changed: Shelf = serde_json::from_str(
             r#"{"owner":41,"generation":4,"ids":[1,2],"groups":[{"name":"Same name","games":[8]},{"name":"Same name","games":[9]}]}"#,
         ).unwrap();
+        assert_ne!(original_contact, DeletionTarget::capture(visit, 1, &changed).unwrap().confirm_id(id));
         local.shelf = Some(changed);
         assert!(local.deletion_edit(visit, 1).is_none());
         let renamed: Shelf = serde_json::from_str(
@@ -3768,6 +3785,7 @@ mod tests {
         let newer: Shelf = serde_json::from_str(
             r#"{"owner":41,"generation":5,"ids":[1,2],"groups":[{"name":"Same name","games":[7]},{"name":"Same name","games":[9]}]}"#,
         ).unwrap();
+        assert_ne!(original_contact, DeletionTarget::capture(visit, 1, &newer).unwrap().confirm_id(id));
         local.shelf = Some(newer);
         assert!(local.deletion_edit(visit, 1).is_none());
         assert!(local.cancel());
@@ -3775,6 +3793,7 @@ mod tests {
         assert!(local.deletion_edit(visit, 1).is_none());
         assert!(local.begin_delete(visit, 2));
         assert!(matches!(local.deletion_edit(visit, 2), Some(Edit::Delete(2))));
+        assert_ne!(original_contact, local.delete_target.as_ref().unwrap().confirm_id(id));
         assert!(local.deletion_edit(visit, 1).is_none());
     }
 
