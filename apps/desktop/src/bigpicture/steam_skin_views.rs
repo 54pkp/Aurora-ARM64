@@ -1424,6 +1424,27 @@ impl FriendStatus {
     }
 }
 
+/// Format the name from known profile and nickname fields. Only an accepted
+/// friendship can expose its private nickname. The preference changes the
+/// label, not the identity or the existing search fields.
+pub(crate) fn friend_display_name(
+    persona: &model::Persona,
+    is_friend: bool,
+    show_nickname_parens: bool,
+) -> String {
+    let profile = Some(persona.name.as_str()).filter(|name| !name.trim().is_empty());
+    let nickname = persona.nickname.as_deref()
+        .filter(|name| is_friend && !name.trim().is_empty());
+    match (profile, nickname) {
+        (Some(name), Some(alias)) if show_nickname_parens && name.trim() != alias.trim() => {
+            format!("{name} ({alias})")
+        }
+        (_, Some(alias)) => alias.to_owned(),
+        (Some(name), None) => name.to_owned(),
+        (None, None) => persona.steam_id.to_string(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FriendEntryView {
     pub name: String,
@@ -1464,6 +1485,43 @@ pub(crate) struct FriendRowLayout {
     pub avatar_rect: Rect,
     pub text_rect: Rect,
     pub badge_rect: Option<Rect>,
+}
+
+pub(crate) fn native_friend_row_height(scale: f32, compact: bool) -> f32 {
+    ((if compact { 44.0 } else { 60.0 }) * scale).max(if compact {
+        paint::MIN_HIT_TARGET_PX
+    } else {
+        paint::MIN_HIT_TARGET_PX.max(48.0)
+    })
+}
+
+/// Row geometry is derived from the very rectangle registered for controller
+/// focus, view scrolling, and visible pointer/touch interaction.
+pub(crate) fn native_friend_row_layout(
+    container: Rect, scale: f32, compact: bool,
+) -> FriendRowLayout {
+    let inset = ((if compact { 6.0 } else { 8.0 }) * scale)
+        .min(container.width() * 0.12).min(container.height() * 0.25);
+    let height = (container.height() - 2.0 * inset).max(0.0);
+    let width = (container.width() - 2.0 * inset).max(0.0);
+    let avatar = height.min(width * 0.36);
+    let badge = ((if compact { 18.0 } else { 24.0 }) * scale).min(height).min(width * 0.25);
+    let avatar_rect = Rect::from_min_size(
+        pos2(container.left() + inset, container.center().y - avatar * 0.5),
+        vec2(avatar, avatar),
+    );
+    let badge_rect = Rect::from_min_size(
+        pos2(container.right() - inset - badge, container.center().y - badge * 0.5),
+        vec2(badge, badge),
+    );
+    let gap = ((if compact { 10.0 } else { 14.0 }) * scale).min(width * 0.1);
+    let text_left = avatar_rect.right() + gap;
+    let text_right = (badge_rect.left() - gap).max(text_left);
+    let text_rect = Rect::from_min_max(
+        pos2(text_left, container.top() + inset),
+        pos2(text_right, container.bottom() - inset),
+    );
+    FriendRowLayout { container, avatar_rect, text_rect, badge_rect: Some(badge_rect) }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1750,6 +1808,21 @@ pub(crate) fn paint_friend_section_window(
     focused_row: Option<usize>,
     scale: f32,
 ) {
+    paint_native_friend_section_window(
+        p, layout, entries, total_members, privacy_mode, focused_row, scale, false,
+    );
+}
+
+pub(crate) fn paint_native_friend_section_window(
+    p: &Painter,
+    layout: &FriendSectionLayout,
+    entries: &[FriendEntryView],
+    total_members: usize,
+    privacy_mode: bool,
+    focused_row: Option<usize>,
+    scale: f32,
+    compact: bool,
+) {
     let s = clamp_scale(scale);
     let accent = layout.status.accent_color();
     let clip = p.clip_rect();
@@ -1785,6 +1858,7 @@ pub(crate) fn paint_friend_section_window(
         if !row.container.intersect(clip).is_positive() {
             continue;
         }
+        let p = &p.with_clip_rect(row.container.intersect(clip));
         let focused = focused_row == Some(idx);
         let bg = if focused {
             SpPalette::FOCUS_BG
@@ -1812,12 +1886,13 @@ pub(crate) fn paint_friend_section_window(
         let name_ink = if focused { SpPalette::FOCUS_INK } else { entry.status.accent_color() };
         let sub_ink = if focused { SpPalette::GREYNEUTRAL_6 } else { STEAM_TEXT_SECONDARY };
         if row.text_rect.width() > 4.0 {
+            let text_p = &p.with_clip_rect(row.text_rect.intersect(p.clip_rect()));
             paint::line(
-                p,
+                text_p,
                 row.text_rect.left_top(),
                 Align2::LEFT_TOP,
                 &entry.name,
-                w::font_semibold(15.0 * s),
+                w::font_semibold((if compact { 14.0 } else { 15.0 }) * s),
                 name_ink,
                 row.text_rect.width(),
             );
@@ -1826,11 +1901,11 @@ pub(crate) fn paint_friend_section_window(
                 _ => entry.activity.clone(),
             };
             paint::line(
-                p,
-                pos2(row.text_rect.left(), row.text_rect.top() + 21.0 * s),
+                text_p,
+                pos2(row.text_rect.left(), row.text_rect.top() + (if compact { 16.0 } else { 21.0 }) * s),
                 Align2::LEFT_TOP,
                 &sub,
-                w::font(12.5 * s),
+                w::font((if compact { 11.0 } else { 12.5 }) * s),
                 sub_ink,
                 row.text_rect.width(),
             );
@@ -3297,6 +3372,47 @@ mod tests {
         assert_eq!(out.shapes.iter().filter(|clipped| matches!(&clipped.shape,
             Shape::Path(path) if path.fill == SpPalette::FOCUS_INK && path.points.len() == 3
                 && path.points.iter().all(|pt| layout.action_btn.contains(*pt)))).count(), 1);
+    }
+
+    #[test]
+    fn w49_friend_name_keeps_known_identity_and_never_shares_a_nonfriend_alias() {
+        let mut person = model::Persona {
+            steam_id: 42, name: "Profile".into(), nickname: Some("Alias".into()),
+            ..Default::default()
+        };
+        assert_eq!(friend_display_name(&person, true, false), "Alias");
+        assert_eq!(friend_display_name(&person, true, true), "Profile (Alias)");
+        assert_eq!(friend_display_name(&person, false, true), "Profile");
+        person.nickname = Some("Profile".into());
+        assert_eq!(friend_display_name(&person, true, true), "Profile");
+        person.nickname = Some("  ".into());
+        assert_eq!(friend_display_name(&person, true, true), "Profile");
+        person.name.clear();
+        assert_eq!(friend_display_name(&person, true, true), "42");
+        person.nickname = Some("Alias".into());
+        assert_eq!(friend_display_name(&person, true, true), "Alias");
+        assert_eq!(friend_display_name(&person, false, false), "42");
+    }
+
+    #[test]
+    fn w49_native_friend_compact_geometry_retains_minimum_target_and_separate_readouts() {
+        for scale in [1.0, 1.25, 1.5] {
+            let compact_h = native_friend_row_height(scale, true);
+            let normal_h = native_friend_row_height(scale, false);
+            assert!(compact_h < normal_h && compact_h >= paint::MIN_HIT_TARGET_PX);
+            for width in [28.0, 260.0, 840.0] {
+                for (height, compact) in [(compact_h, true), (normal_h, false)] {
+                    let container = Rect::from_min_size(pos2(12.0, 30.0), vec2(width, height));
+                    let row = native_friend_row_layout(container, scale, compact);
+                    let badge = row.badge_rect.unwrap();
+                    assert_eq!(row.container, container);
+                    assert!(container.contains_rect(row.avatar_rect) && container.contains_rect(row.text_rect));
+                    assert!(container.contains_rect(badge));
+                    assert!(row.avatar_rect.right() <= row.text_rect.left());
+                    assert!(row.text_rect.right() <= badge.left());
+                }
+            }
+        }
     }
 
     #[test]
