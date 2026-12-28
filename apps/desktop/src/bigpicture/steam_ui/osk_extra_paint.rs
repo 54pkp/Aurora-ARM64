@@ -755,6 +755,14 @@ fn paint_ime_line(
     }
 }
 
+/// The single focused control in the currently registered candidate rail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CandidateBarFocus {
+    Previous,
+    Word(usize),
+    Next,
+}
+
 /// Paint the `24 CSS` Chinese Pinyin candidate bar (`#000000` fill, `r = 0`,
 /// active candidate highlight `#1A9FFF`, focused `#FFFFFF`, `14 CSS` candidates,
 /// pagination arrows and page counter).
@@ -765,7 +773,7 @@ pub(crate) fn paint_candidate_bar(
     preedit: &str,
     candidates: &[&str],
     active_index: usize,
-    focused_slot: Option<usize>,
+    focus: Option<CandidateBarFocus>,
     page: usize,
     page_count: usize,
     scale: f32,
@@ -828,29 +836,22 @@ pub(crate) fn paint_candidate_bar(
         );
     }
 
-    let can_prev = page > 1;
-    let can_next = page_count > 0 && page < page_count;
-    if layout.prev_btn.is_positive() {
-        paint_ime_line(
-            &p,
-            layout.prev_btn,
-            layout.prev_btn.center(),
-            Align2::CENTER_CENTER,
-            "<",
-            cand_font.clone(),
-            if can_prev { Color32::WHITE } else { Color32::from_rgb(0x67, 0x70, 0x7b) },
-        );
-    }
-    if layout.next_btn.is_positive() {
-        paint_ime_line(
-            &p,
-            layout.next_btn,
-            layout.next_btn.center(),
-            Align2::CENTER_CENTER,
-            ">",
-            cand_font.clone(),
-            if can_next { Color32::WHITE } else { Color32::from_rgb(0x67, 0x70, 0x7b) },
-        );
+    for (rect, label, enabled, target) in [
+        (layout.prev_btn, "<", page > 1, CandidateBarFocus::Previous),
+        (layout.next_btn, ">", page < page_count, CandidateBarFocus::Next),
+    ] {
+        if !rect.is_positive() {
+            continue;
+        }
+        let ink = if enabled && focus == Some(target) {
+            p.rect_filled(rect, CornerRadius::ZERO, Color32::WHITE);
+            STEAM_OSK_DARK_INK
+        } else if enabled {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(0x67, 0x70, 0x7b)
+        };
+        paint_ime_line(&p, rect, rect.center(), Align2::CENTER_CENTER, label, cand_font.clone(), ink);
     }
 
     for (idx, (rect, word)) in layout.candidate_rects.iter().zip(candidates.iter()).enumerate() {
@@ -859,7 +860,7 @@ pub(crate) fn paint_candidate_bar(
             continue;
         }
         let sp = p.with_clip_rect(slot_clip);
-        let is_focused = focused_slot == Some(idx);
+        let is_focused = focus == Some(CandidateBarFocus::Word(idx));
         let is_active = idx == active_index;
         let (bg, fg, num_fg) = if is_focused {
             (Color32::WHITE, STEAM_OSK_DARK_INK, STEAM_OSK_DARK_INK)
@@ -919,6 +920,8 @@ pub(crate) struct EmojiPanelLayout {
     pub rb_rect: Rect,
     pub grid_rect: Rect,
     pub grid_cells: Vec<Rect>,
+    /// The non-overlapping pitch cells for hit testing, centered on the ink.
+    pub grid_slots: Vec<Rect>,
     pub bottom_row: [Rect; 7],
 }
 
@@ -948,6 +951,7 @@ pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> E
             rb_rect: Rect::NOTHING,
             grid_rect: Rect::NOTHING,
             grid_cells: Vec::new(),
+            grid_slots: Vec::new(),
             bottom_row: [Rect::NOTHING; 7],
         };
     }
@@ -1028,6 +1032,7 @@ pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> E
     let grid_rect = Rect::from_min_max(pos2(inner_left, grid_top), pos2(inner_left + inner_w, grid_bottom));
     let cols = cols.clamp(1, 22);
     let mut grid_cells = Vec::with_capacity(EMOJI_GRID_ROWS * cols);
+    let mut grid_slots = Vec::with_capacity(EMOJI_GRID_ROWS * cols);
     if grid_rect.is_positive() {
         let row_pitch = (EMOJI_CELL_PITCH_Y_CSS * s).min(grid_rect.height() / EMOJI_GRID_ROWS as f32);
         let col_pitch = if cols >= 16 {
@@ -1050,6 +1055,11 @@ pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> E
                 let cx = grid_rect.left() + pad_x + c as f32 * col_pitch;
                 let cy = grid_rect.top() + pad_y + r as f32 * row_pitch;
                 grid_cells.push(Rect::from_min_size(pos2(cx, cy), vec2(cell_w, cell_h)));
+                let edge = |col: usize, row: usize| pos2(
+                    grid_rect.left() + col as f32 * col_pitch,
+                    grid_rect.top() + row as f32 * row_pitch,
+                );
+                grid_slots.push(Rect::from_min_max(edge(c, r), edge(c + 1, r + 1)).intersect(grid_rect));
             }
         }
     }
@@ -1063,6 +1073,7 @@ pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> E
         rb_rect,
         grid_rect,
         grid_cells,
+        grid_slots,
         bottom_row,
     }
 }
@@ -1605,12 +1616,30 @@ mod tests {
 
         let ctx = text_only();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5))), ..Default::default() }, |ui| {
-            paint_candidate_bar(ui.painter(), &layout, "ni", &["A", "B", "C", "D", "E"], 0, Some(2), 2, 4, 1.0);
+            paint_candidate_bar(ui.painter(), &layout, "ni", &["A", "B", "C", "D", "E"], 0, Some(CandidateBarFocus::Word(2)), 2, 4, 1.0);
         });
         out.textures_delta.clear();
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.candidate_rects[0] && r.fill == STEAM_OSK_ACCENT_BLUE && r.corner_radius == CornerRadius::ZERO)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.candidate_rects[2] && r.fill == Color32::WHITE && r.corner_radius == CornerRadius::ZERO)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "2/4")));
+    }
+
+    #[test]
+    fn w41_emoji_ink_and_hit_slots_share_pitch_even_with_a_clamped_touch_floor() {
+        for (scale, width, height) in [
+            (0.8, 900.0, 211.0), (1.0, 1280.0, 230.0), (1.25, 1600.0, 287.5),
+            (1.42, 1817.6, 326.6), (1.5, 1920.0, 345.0),
+        ] {
+            let panel = Rect::from_min_size(pos2(16.0, 11.0), vec2(width, height));
+            let layout = layout_emoji_panel(panel, 8, scale);
+            assert_eq!(layout.grid_slots.len(), 24);
+            for (i, (slot, ink)) in layout.grid_slots.iter().zip(&layout.grid_cells).enumerate() {
+                assert!(layout.grid_rect.expand(0.01).contains_rect(*slot));
+                assert!(slot.expand(0.01).contains_rect(*ink));
+                assert!(slot.center().distance_sq(ink.center()) < 0.01);
+                assert!(layout.grid_slots[i + 1..].iter().all(|other| !slot.intersect(*other).is_positive()));
+            }
+        }
     }
 
     #[test]
@@ -1621,7 +1650,7 @@ mod tests {
         let layout = layout_candidate_bar(bar, 5, 1.0);
         let labels = ["alpha", "bravo", "charlie", "delta", "echo"];
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            paint_candidate_bar(ui.painter(), &layout, "preedit", &labels, 0, Some(2), 2, 4, 1.0);
+            paint_candidate_bar(ui.painter(), &layout, "preedit", &labels, 0, Some(CandidateBarFocus::Word(2)), 2, 4, 1.0);
         });
         out.textures_delta.clear();
         for (word, slot) in labels.iter().zip(layout.candidate_rects.iter()) {
