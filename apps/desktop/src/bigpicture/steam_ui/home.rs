@@ -333,7 +333,16 @@ impl HomeSpecials {
     }
 }
 
-/// Complete read-only Home Screen presentation model built by `screens::build_home_model`.
+/// Store selection applied to one live Home recommendation projection.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) struct HomeStoreScope {
+    pub owner: SteamId,
+    pub login: u64,
+    pub language: &'static str,
+    pub platform_mask: u8,
+}
+
+/// Complete read-only Home Screen presentation model built by screens::build_home_model.
 #[derive(Clone, Debug)]
 pub(crate) struct HomeModel {
     pub installed_ready: bool,
@@ -351,6 +360,8 @@ pub(crate) struct HomeModel {
     pub friend_favorites: Vec<HomeFriendFavorite>,
     pub friend_activity: HomeFriendActivity,
     pub recommended: Vec<HomeRecommendedCard>,
+    pub store_scope: Option<HomeStoreScope>,
+    pub store_unconfirmed: bool,
 }
 
 // Keep the current library owner/country/language observation bound to
@@ -1054,7 +1065,41 @@ const NEWS_UPDATES: &str = "home-news-updates";
 const NEWS_POPULAR: &str = "home-news-popular";
 const NEWS_SPECIALS: &str = "home-news-specials";
 
+pub(crate) fn retire_store_recommendation_contacts(ui: &Ui) {
+    for key in ["steam-home-recommended", NEWS_POPULAR] {
+        let id = HomeRailInput::pointer_id(ui, key);
+        ui.ctx().data_mut(|data| data.remove::<(Id, u64)>(id));
+    }
+}
+
 impl HomeModel {
+    fn store_cards(&self) -> impl Iterator<Item = &HomeRecommendedCard> {
+        let (cards, store_only) = match self.active_tab {
+            HomeTab::WhatsNew => (self.popular.as_slice(), false),
+            HomeTab::Recommended => (self.recommended.as_slice(), true),
+            _ => (&[][..], false),
+        };
+        cards.iter().filter(move |card| !store_only || !card.owned_play_next)
+    }
+
+    pub(crate) fn has_store_recommendation(&self, id: AppId, owned: bool) -> bool {
+        self.store_cards().any(|card| card.app_id == id && card.owned_play_next == owned)
+    }
+
+    pub(crate) fn same_store_recommendation_order(&self, other: &Self) -> bool {
+        let identities = |card: &HomeRecommendedCard| (card.app_id, card.owned_play_next);
+        self.active_tab == other.active_tab
+            && self.store_cards().map(identities).eq(other.store_cards().map(identities))
+    }
+
+    pub(crate) fn store_recommendation_focus(&self, id: Id) -> bool {
+        self.store_cards().any(|card| match self.active_tab {
+            HomeTab::WhatsNew => Id::unique((NEWS_POPULAR, card.app_id)) == id,
+            HomeTab::Recommended => Id::unique(("bp-steam-home-rec", card.app_id, false)) == id,
+            _ => false,
+        })
+    }
+
     fn news_continuations(&self) -> impl Iterator<Item=(&'static str, &[HomeRecommendedCard], bool)> {
         [(NEWS_UPDATES, self.updates.as_slice(), false), (NEWS_POPULAR, self.popular.as_slice(), true), (NEWS_SPECIALS, self.specials.cards(), true)]
             .into_iter().filter(move |(_, cards, _)| self.active_tab == HomeTab::WhatsNew && !cards.is_empty())
@@ -1139,6 +1184,7 @@ pub(crate) enum HomeAction {
     OpenFriend(SteamId),
     OpenActivityObject(Option<SteamId>, Id, Id),
     OpenStoreApp(AppId),
+    OpenStoreRecommendation(AppId, bool),
     OpenSpecial(AppId),
     OpenDiscoveryQueue,
 }
@@ -4129,6 +4175,7 @@ fn news_continuation(
         }
         if open && action.is_none() {
             action = Some(if key == NEWS_SPECIALS { HomeAction::OpenSpecial(card.app_id) }
+                else if key == NEWS_POPULAR { HomeAction::OpenStoreRecommendation(card.app_id, card.owned_play_next) }
                 else if card.owned_play_next { HomeAction::OpenGame(card.app_id) }
                 else { HomeAction::OpenStoreApp(card.app_id) });
         }
@@ -5169,7 +5216,7 @@ fn draw_recommended_panel_calibrated(
             action = Some(if rec.owned_play_next {
                 HomeAction::OpenGame(rec.app_id)
             } else {
-                HomeAction::OpenStoreApp(rec.app_id)
+                HomeAction::OpenStoreRecommendation(rec.app_id, false)
             });
         }
         if rect.right() < clip.left() - 40.0 * css || rect.left() > clip.right() + 40.0 * css {
@@ -5265,7 +5312,7 @@ fn draw_recommended_panel(
             action = Some(if rec.owned_play_next {
                 HomeAction::OpenGame(rec.app_id)
             } else {
-                HomeAction::OpenStoreApp(rec.app_id)
+                HomeAction::OpenStoreRecommendation(rec.app_id, false)
             });
         }
 
@@ -6072,6 +6119,8 @@ mod tests {
                 },
             ],
             active_tab,
+            store_scope: None,
+            store_unconfirmed: false,
             show_whats_new: true,
             news_loading: false,
             updates: Vec::new(),
@@ -6107,6 +6156,36 @@ mod tests {
                 owned_play_next: true,
             }],
         }
+    }
+
+    #[test]
+    fn store_scope_changes_retire_only_exact_recommendation_targets() {
+        let mut model = sample_home_model(HomeTab::Recommended);
+        let card = |id, owned| HomeRecommendedCard {
+            app_id: id, title: String::new(), subtitle: String::new(),
+            update_size: None, owned_play_next: owned,
+        };
+        model.recommended = vec![card(42, true), card(73, false), card(11, false)];
+        let owned = Id::unique(("bp-steam-home-rec", 42_u32, true));
+        let removed = Id::unique(("bp-steam-home-rec", 73_u32, false));
+        let kept = Id::unique(("bp-steam-home-rec", 11_u32, false));
+        let mut updated = model.clone();
+        updated.recommended.remove(1);
+        assert!(!model.store_recommendation_focus(owned));
+        assert!(model.store_recommendation_focus(removed));
+        assert!(!updated.store_recommendation_focus(removed));
+        assert!(updated.store_recommendation_focus(kept));
+        assert!(!model.same_store_recommendation_order(&updated));
+        assert!(!updated.has_store_recommendation(11, true));
+        assert!(updated.has_store_recommendation(11, false));
+
+        // A library-installed friend recommendation still belongs to the
+        // Popular rail, unlike the independent local Play Next row.
+        updated.active_tab = HomeTab::WhatsNew;
+        updated.popular = vec![card(42, true)];
+        assert!(updated.has_store_recommendation(42, true));
+        assert!(updated.store_recommendation_focus(Id::unique((NEWS_POPULAR, 42_u32))));
+        assert!(!updated.store_recommendation_focus(owned));
     }
 
     #[test]
@@ -9309,7 +9388,8 @@ mod tests {
                 (_, result) = news_continuation(&mut bp, ui, rail, 100.0, view, key, "Section", items, wide, 1.5);
             });
             out.textures_delta.clear();
-            assert_eq!(result, Some(if owned { HomeAction::OpenGame(42) } else { HomeAction::OpenStoreApp(42) }));
+            assert_eq!(result, Some(if key == NEWS_POPULAR { HomeAction::OpenStoreRecommendation(42, owned) }
+                else if owned { HomeAction::OpenGame(42) } else { HomeAction::OpenStoreApp(42) }));
         }
     }
 
@@ -9432,7 +9512,7 @@ mod tests {
             subtitle: String::new(), update_size: None, owned_play_next: false });
         for (id, action) in [
             (Id::unique((NEWS_UPDATES, 42_u32)), HomeAction::OpenGame(42)),
-            (Id::unique((NEWS_POPULAR, 73_u32)), HomeAction::OpenStoreApp(73)),
+            (Id::unique((NEWS_POPULAR, 73_u32)), HomeAction::OpenStoreRecommendation(73, false)),
         ] {
             let ctx = egui::Context::default();
             let mut bp = BigPicture::default();
@@ -9463,7 +9543,7 @@ mod tests {
                 if !popular { filtered.popular.clear(); }
                 for (id, expected) in [
                     (Id::unique((NEWS_UPDATES, 42_u32)), updates.then_some(HomeAction::OpenGame(42))),
-                    (Id::unique((NEWS_POPULAR, 73_u32)), popular.then_some(HomeAction::OpenStoreApp(73))),
+                    (Id::unique((NEWS_POPULAR, 73_u32)), popular.then_some(HomeAction::OpenStoreRecommendation(73, false))),
                 ] {
                     for confirm in [false, true] {
                         let ctx = egui::Context::default();
