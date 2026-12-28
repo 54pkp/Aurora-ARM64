@@ -79,6 +79,7 @@ pub struct State {
     pub cloud_readouts: HashMap<AppId, CloudReadoutStamp>,
     /// Games whose shaders are compiling before launch: (done, total).
     pub shader_compiling: HashMap<AppId, (u32, u32)>,
+    launch_preparation: Option<crate::LaunchPreparationReceipt>,
     /// Games whose install script is running before they start: the step.
     pub install_script: HashMap<AppId, String>,
     pub comments: crate::read_cache::ReadCache<SteamId, Result<model::Comments, String>, 64>,
@@ -438,6 +439,42 @@ impl State {
             && self.launch_outcome.as_ref() == Some(outcome)
     }
 
+    /// New rows cannot reuse a receipt rendered for another installed copy.
+    /// The actor provides the selected and canonical paths; this read does no I/O.
+    pub fn launch_preparation_for(&self, app_id: AppId, install_dir: &std::path::Path)
+        -> Option<&crate::LaunchPreparationReceipt>
+    {
+        self.launch_preparation.as_ref().filter(|r| {
+            r.ticket.scope.app_id == app_id && self.matches_launch_receipt(&r.ticket.scope)
+                && (r.selected_dir == install_dir || r.ticket.canonical_copy == install_dir)
+        })
+    }
+
+    fn apply_preparation(&mut self, r: &crate::LaunchPreparationReceipt) {
+        use crate::LaunchPreparationStage::*;
+        let exact_late_reap = r.stage == ShaderReaped && self.launch_preparation.as_ref()
+            .is_some_and(|old| old.stage == ShaderReapFailed && old.ticket == r.ticket);
+        if !self.matches_launch_receipt(&r.ticket.scope) || r.ticket.worker == 0
+            || r.sequence == 0 || r.ticket.canonical_copy.as_os_str().is_empty()
+            || (self.launch_outcome.as_ref().is_some_and(crate::LaunchOutcome::terminal) && !exact_late_reap)
+            || (r.stage == ShaderReaped && !exact_late_reap)
+        {
+            return;
+        }
+        if let Some(old) = &self.launch_preparation {
+            if old.ticket.worker > r.ticket.worker
+                || (old.ticket.worker == r.ticket.worker && (old.ticket != r.ticket || old.sequence >= r.sequence))
+            {
+                return;
+            }
+        }
+        let mut receipt = r.clone();
+        if !matches!(r.stage, ShaderCompiling { .. }) || r.skip.as_ref() != Some(&r.ticket) {
+            receipt.skip = None;
+        }
+        self.launch_preparation = Some(receipt);
+    }
+
     fn apply_launch_receipt(&mut self, scope: crate::LaunchScope, outcome: &crate::LaunchOutcome) {
         use crate::LaunchOutcome::*;
         if self.phase != Phase::LoggedIn || self.steam_id == 0 || self.steam_id != scope.owner
@@ -445,6 +482,7 @@ impl State {
         if matches!(outcome, Begun) {
             if self.launch_scope.is_some_and(|old| old.turn >= scope.turn) { return; }
             self.cloud_hold_cancel_rejected = None;
+            self.launch_preparation = None;
             self.launch_scope = Some(scope);
             self.launch_outcome = Some(Begun);
             self.launching = Some(scope.app_id);
@@ -454,6 +492,10 @@ impl State {
             self.cloud_hold_cancel_rejected = None;
             self.launch_scope = Some(scope);
             self.launch_outcome = Some(outcome.clone());
+            if let Some(r) = &mut self.launch_preparation {
+                if outcome.terminal() { r.skip = None; }
+            }
+            if matches!(outcome, Cancelled | Started) { self.launch_preparation = None; }
             if outcome.terminal() && self.launching == Some(scope.app_id) { self.launching = None; }
             if matches!(outcome, Cancelled) { self.cloud_review_origins.remove(&scope.app_id); }
         }
@@ -573,6 +615,13 @@ impl State {
     }
 
     pub fn apply(&mut self, e: &Event) {
+        if matches!(e, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginCancelled | Event::LoginFailed(_))
+            || matches!(e, Event::Link(link) if *link != crate::Link::Online)
+            || matches!(e, Event::LaunchEpoch { owner, epoch } if *owner == self.steam_id && *epoch > self.launch_epoch)
+        {
+            self.launch_preparation = None;
+        }
         let mut relevant = matches!(e,
             Event::Download(_) | Event::DownloadQueue(_) | Event::DownloadFinished { .. } | Event::VerifyFinished { .. }
             | Event::Connecting | Event::LoggedIn { .. } | Event::LaunchEpoch { .. } | Event::Link(_)
@@ -820,6 +869,7 @@ impl State {
                 }
             }
             Event::DownloadSettingsApplied { .. } => {} // View tracks its own request and worker receipt.
+            Event::LaunchPreparation(receipt) => self.apply_preparation(receipt),
             Event::ShaderCompile { app_id, done, total } => {
                 self.shader_compiling.insert(*app_id, (*done, *total));
             }
@@ -3621,4 +3671,52 @@ fn download_consent_revision_observes_intermediate_pause_and_not_progress_noise(
     let terminal = s.download_consent_revision();
     s.apply(&Event::LoggedOut { reason: "fixture".into() });
     assert_ne!(s.download_consent_revision(), terminal);
+}
+
+#[cfg(test)]
+mod w16_scoped_launch_preparation {
+    use super::*;
+    use crate::{LaunchOutcome, LaunchPhase, LaunchPreparationReceipt, LaunchPreparationStage,
+        LaunchScope, ShaderPreparationTicket};
+    use std::path::PathBuf;
+
+    #[test]
+    fn exact_copy_and_original_worker_are_required_for_skip_and_late_reap() {
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 23, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 23, epoch: 7 });
+        state.apply(&Event::Link(crate::Link::Online));
+        let scope = LaunchScope { owner: 23, login_epoch: 7, app_id: 42, turn: 6, phase: LaunchPhase::Spawn };
+        state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::Begun });
+        let a = PathBuf::from("/fixture/a");
+        let b = PathBuf::from("/fixture/b");
+        let ticket = ShaderPreparationTicket { scope, worker: 1, connection: 4, canonical_copy: a.clone() };
+        let compile = LaunchPreparationReceipt {
+            stage: LaunchPreparationStage::ShaderCompiling { done: 2, total: 3 },
+            skip: Some(ticket.clone()), ticket: ticket.clone(), selected_dir: a.clone(), sequence: 2,
+        };
+        state.apply(&Event::LaunchPreparation(compile.clone()));
+        assert_eq!(state.launch_preparation_for(42, &a).unwrap().skip.as_ref(), Some(&ticket));
+        assert!(state.launch_preparation_for(42, &b).is_none());
+        assert!(state.launch_preparation_for(43, &a).is_none());
+        let failed = LaunchPreparationReceipt {
+            stage: LaunchPreparationStage::ShaderReapFailed, skip: None, sequence: 3, ..compile.clone()
+        };
+        state.apply(&Event::LaunchPreparation(failed.clone()));
+        state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::Failed("fixture".into()) });
+        let impostor = ShaderPreparationTicket { connection: 5, ..ticket };
+        state.apply(&Event::LaunchPreparation(LaunchPreparationReceipt {
+            stage: LaunchPreparationStage::ShaderReaped, ticket: impostor, sequence: 4, ..failed.clone()
+        }));
+        state.apply(&Event::LaunchPreparation(compile));
+        assert_eq!(state.launch_preparation_for(42, &a).unwrap().stage, LaunchPreparationStage::ShaderReapFailed);
+        state.apply(&Event::LaunchPreparation(LaunchPreparationReceipt {
+            stage: LaunchPreparationStage::ShaderReaped, sequence: 4, ..failed.clone()
+        }));
+        assert_eq!(state.launch_preparation_for(42, &a).unwrap().stage, LaunchPreparationStage::ShaderReaped);
+        assert!(state.launch_preparation_for(42, &a).unwrap().skip.is_none());
+        state.apply(&Event::LaunchEpoch { owner: 23, epoch: 8 });
+        state.apply(&Event::LaunchPreparation(failed));
+        assert!(state.launch_preparation_for(42, &a).is_none());
+    }
 }

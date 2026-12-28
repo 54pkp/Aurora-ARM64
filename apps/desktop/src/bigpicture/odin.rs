@@ -61,6 +61,32 @@ impl BridgeRetry {
     }
 }
 
+/// Use only the loaded, effective preference. The remembered manual restore
+/// value is not the scale applied on an Auto visit, including the first drawer
+/// frame after login (no Settings screen is necessary).
+fn drawer_view_multiplier(settings: &mut super::settings::SettingsState, legacy: f32) -> f32 {
+    settings.loaded_view_scale_multiplier(legacy)
+}
+
+#[cfg(test)]
+#[test]
+fn w16_first_native_drawer_uses_saved_auto_not_the_legacy_restore_value() {
+    use super::system::{accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference};
+
+    let mut settings = super::settings::SettingsState::default();
+    settings.set_accessibility_for_test(AccessibilityConfig {
+        ui_view_scale: Some(ViewScalePreference::Auto { restore: 1.5 }),
+        ..Default::default()
+    });
+    assert_eq!(drawer_view_multiplier(&mut settings, 1.5), 1.0);
+
+    settings.set_accessibility_for_test(AccessibilityConfig {
+        ui_view_scale: Some(ViewScalePreference::Manual(1.5)),
+        ..Default::default()
+    });
+    assert_eq!(drawer_view_multiplier(&mut settings, 1.0), 1.5);
+}
+
 fn layer_pixels_per_point(main: &Context) -> f32 {
     let main_ppp = main.pixels_per_point();
     if main_ppp.is_finite() && main_ppp >= ODIN_LAYER_PPP {
@@ -1361,7 +1387,7 @@ impl Drawer {
             let acc = root.settings.ensure_accessibility_loaded();
             super::merged_decky_live_accessibility(&app.prefs, acc)
         };
-        let view_multiplier = root.settings.loaded_view_scale_multiplier(app.prefs.bigpicture_scale);
+        let view_multiplier = drawer_view_multiplier(&mut root.settings, app.prefs.bigpicture_scale);
         let mut out = ctx.run_ui(raw, |ui| {
             transitioned = false;
             qa_candidate = None;
@@ -2960,8 +2986,17 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             bridge_instant_action |= from_bridge;
             continue;
         }
-        if trigger.is_some() {
+        if trigger.is_some() && (layer.drawer.is_some() || can_open_overlay) {
+            // Input is already authenticated/debounced. The root UI and its
+            // old drawer have been taken out of app above. Restore both for
+            // the synchronous fence so it can distinguish an ordinary menu
+            // from an existing editor/PIN/private cover and bind the real game.
+            // Ordinary Guide/QAM seals once via ROOT; OSK/private edges revoke.
+            std::mem::swap(&mut bp.odin, &mut layer);
+            std::mem::swap(&mut app.bigpicture, &mut bp);
             super::fence_recording_cover(app, matches!(key, Press::Guide | Press::QuickAccess));
+            std::mem::swap(&mut app.bigpicture, &mut bp);
+            std::mem::swap(&mut bp.odin, &mut layer);
         }
         if matches!(key, Press::VolumeStep(_) | Press::VolumeMute | Press::BrightnessStep(_)) {
             if active && playing == Playback::Idle && !probe {

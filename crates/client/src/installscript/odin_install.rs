@@ -1,10 +1,10 @@
 //! Bound setup as seen by the game launcher. Existing Proton prefixes may
 //! have shared servers, even when a new launcher owns its process group.
 //! Never signal an installer, a process group, a prefix, or a game here.
-use super::{Kind, Pending};
+use super::{Pending, RunOutcome, MarkerStore};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -121,27 +121,16 @@ impl Lease {
         Ok(())
     }
 
-    fn execute(&self, p: Pending, events: &mpsc::Sender<Update>) -> Outcome {
-        for step in &p.steps {
-            self.remaining()?;
-            events.send(Update::Progress(step.label.clone())).map_err(|_| FAILED)?;
-            match &step.kind {
-                Kind::Registry(text) => self.part((&step.key, text), || super::import(&p.app, &p.install_dir, text))?,
-                Kind::Run(procs) => {
-                    for (index, (exe, args)) in procs.iter().enumerate() {
-                        self.part((&step.key, index, exe, args), || {
-                            super::run_process(&p.app, &p.install_dir, exe, args)
-                        })?;
-                    }
-                }
-            }
-            // The existing persistence key covers the entire step, never
-            // an individual member of a multi-command group.
-            self.remaining()?;
-            super::mark_done(&step.key);
-        }
-        Ok(())
+    fn execute(&self,p:Pending,events:&mpsc::Sender<Update>,completed:&AtomicUsize,attempted:&AtomicBool)->RunOutcome{
+        if crate::store::qa_play_active(){return RunOutcome::Rejected(super::QA_SCRIPT_SCOPE);}
+        let markers=match MarkerStore::production(){Ok(m)=>m,Err(reason)=>return RunOutcome::Rejected(reason)};
+        super::execute_checked_with(&p,
+            |label|events.send(Update::Progress(label.to_owned())).map_err(|_|FAILED),
+            ||self.remaining().map(|_|()),super::prevalidate,
+            |key|markers.begin(key),|key|markers.finish(key),super::execute_member,
+            |count,began|{completed.store(count,Ordering::Release);if began{attempted.store(true,Ordering::Release);}})
     }
+
 }
 
 enum Update {
@@ -187,18 +176,29 @@ impl Ticket {
         })))
     }
 
-    pub(crate) fn run(self, p: Pending, progress: impl FnMut(&str)) -> Outcome {
-        let id = self.0.id;
-        if id != p.app.app_id {
-            return Err(FAILED);
+    pub(crate) fn run(self,p:Pending,progress:impl FnMut(&str))->RunOutcome{
+        if self.0.id!=p.app.app_id{return RunOutcome::Rejected(FAILED);}
+        let report=Arc::new(Mutex::new(None::<RunOutcome>));
+        let completed=Arc::new(AtomicUsize::new(0));
+        let attempted=Arc::new(AtomicBool::new(false));
+        let (recorded,count,began)=(report.clone(),completed.clone(),attempted.clone());
+        let result=self.supervise(move|lease,events|{
+            let outcome=lease.execute(p,events,&count,&began);
+            *recorded.lock().unwrap_or_else(|e|e.into_inner())=Some(outcome);
+            outcome.into_result()
+        },progress,||{});
+        if result==Ok(()){return RunOutcome::Completed;}
+        if result==Err(TIMEOUT){
+            // The worker can still be draining. Treat the actual timeout as
+            // unconfirmed even if a late success is subsequently observed.
+            return if attempted.load(Ordering::Acquire){
+                RunOutcome::ExecutedUnconfirmed{completed:completed.load(Ordering::Acquire),reason:TIMEOUT}
+            }else{RunOutcome::Rejected(TIMEOUT)};
         }
-        self.supervise(
-            move |lease, events| lease.execute(p, events),
-            progress,
-            || {
-                super::TRIED.lock().unwrap().insert(id);
-            },
-        )
+        report.lock().unwrap_or_else(|e|e.into_inner()).unwrap_or_else(||{
+            if attempted.load(Ordering::Acquire){RunOutcome::ExecutedUnconfirmed{completed:completed.load(Ordering::Acquire),reason:FAILED}}
+            else{RunOutcome::Rejected(FAILED)}
+        })
     }
 
     fn supervise(
@@ -246,7 +246,6 @@ impl Ticket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn launch_host_policy_installer_one_reservation_per_app_and_no_automatic_retry() {

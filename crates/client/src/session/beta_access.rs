@@ -12,7 +12,7 @@ const MAX_INPUT: usize = 256;
 const MAX_RESPONSE: usize = 64 * 1024;
 const MAX_BRANCHES: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AppBetaResult {
     Granted(Vec<String>),
     Rejected,
@@ -21,6 +21,19 @@ pub enum AppBetaResult {
     SessionChanged,
     InvalidResponse,
 }
+impl std::fmt::Debug for AppBetaResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Granted(_) => "Granted(<private branches>)",
+            Self::Rejected => "Rejected",
+            Self::Unavailable => "Unavailable",
+            Self::TimedOut => "TimedOut",
+            Self::SessionChanged => "SessionChanged",
+            Self::InvalidResponse => "InvalidResponse",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppBetaReceipt {
     pub owner: SteamId,
@@ -166,6 +179,16 @@ impl Drop for BetaAccess {
     fn drop(&mut self) { self.revoked.send_replace(true); }
 }
 
+fn result_for_live_session(
+    result: AppBetaResult, revoked: bool, authenticated_owner: Option<SteamId>, requested_owner: SteamId,
+) -> AppBetaResult {
+    if !revoked && authenticated_owner == Some(requested_owner) {
+        result
+    } else {
+        AppBetaResult::SessionChanged
+    }
+}
+
 async fn execute(p: Pending, conn: Connection, mut revoked: watch::Receiver<bool>, _life: Arc<()>) {
     let Pending { owner, epoch, app_id, request_id, secret, mut reply } = p;
     let emit = |result| AppBetaReceipt {owner,epoch,app_id,request_id,result};
@@ -199,10 +222,11 @@ async fn execute(p: Pending, conn: Connection, mut revoked: watch::Receiver<bool
     if let Some(value) = body.betapassword.take() {
         value.into_bytes().fill(0); // best-effort; transport buffers have their own lifetime
     }
-    if let Some(result) = result {
-        let result = if *revoked.borrow() || !conn.is_logged_on() || conn.steam_id() != owner {
-            AppBetaResult::SessionChanged
-        } else { result };
+    if let Some(result) = result.filter(|_| !reply.is_closed()) {
+        let authenticated_owner = conn.is_logged_on().then(|| conn.steam_id());
+        // No await between the revocation observation and publication.
+        let revocation = revoked.borrow();
+        let result = result_for_live_session(result, *revocation, authenticated_owner, owner);
         let _ = reply.send(emit(result));
     }
 }
@@ -245,6 +269,16 @@ mod tests {
         gate.retire();
         assert!(*old.borrow());
         assert!(!*gate.revoked.borrow());
+    }
+
+    #[test]
+    fn w16_beta_revocation_retires_even_a_same_owner_and_hides_branch_debug() {
+        let result = AppBetaResult::Granted(vec!["fixture-private-branch".to_owned()]);
+        assert_eq!(format!("{result:?}"), "Granted(<private branches>)");
+        assert_eq!(result_for_live_session(result.clone(), true, Some(7), 7), AppBetaResult::SessionChanged);
+        assert_eq!(result_for_live_session(result.clone(), false, None, 7), AppBetaResult::SessionChanged);
+        assert_eq!(result_for_live_session(result.clone(), false, Some(8), 7), AppBetaResult::SessionChanged);
+        assert_eq!(result_for_live_session(result.clone(), false, Some(7), 7), result);
     }
 
     #[test]
