@@ -2,16 +2,19 @@
 //! existing cache inputs. This leaf never polls, scans, probes, connects, or
 //! synchronizes; the original Internet root still owns its live controls.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::Arc,
+};
 
-use egui::{Id, Rangef, Rect, Ui, pos2};
+use egui::{Align2, Galley, Id, Painter, Rangef, Rect, Ui, pos2, text::LayoutJob};
 use i18n::t;
 use ui::{icons, widgets as w};
 
 use super::super::focus::{Focus, Place};
 use super::super::paint;
 use super::super::steam_skin::{SpPalette, SpTypography};
-use super::super::steam_ui::primitives;
+use super::super::steam_ui::{primitives, settings_paint};
 use super::INTERNET;
 
 pub(super) const ENTRY_KEY: &str = "internet-network-details";
@@ -199,13 +202,65 @@ fn project(input: &CachedNetwork<'_>) -> [Readout; 6] {
     ]
 }
 
-/// Measure using the same two-line budget as paint::wrapped, before registering
-/// focus geometry. The scroller reveals the whole row, including its last line.
-pub(super) fn wrapped_height(p: &egui::Painter, text: &str, font: egui::FontId, width: f32) -> f32 {
-    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, egui::Color32::WHITE, width.max(1.0));
-    job.wrap.max_rows = 2;
-    job.wrap.overflow_character = Some('…');
-    p.layout_job(job).size().y.ceil()
+/// The same unelided galleys determine the focused row, scroll extent and
+/// paint. T scales only the fonts; V still owns padding and hit-size floors.
+pub(super) struct ReadoutLayout {
+    label: Arc<Galley>,
+    value: Arc<Galley>,
+    inset: f32,
+    label_top: f32,
+    value_top: f32,
+}
+
+impl ReadoutLayout {
+    pub(super) fn new(p: &Painter, span: Rangef, s: f32, label: &str, value: &str) -> Self {
+        let width = (span.max - span.min).max(0.0);
+        let inset = (12.0 * s).min(width * 0.2);
+        let width = (width - 2.0 * inset).max(1.0);
+        let text = settings_paint::text_scale_factor(settings_paint::settings_text_scale_pct(p.ctx()));
+        let label = p.layout_job(LayoutJob::simple(
+            label.to_owned(),
+            settings_paint::with_text_scale(w::font_medium(SpTypography::FIELD_LABEL * s), text),
+            SpPalette::FIELD_LABEL,
+            width,
+        ));
+        let value = p.layout_job(LayoutJob::simple(
+            value.to_owned(),
+            settings_paint::with_text_scale(w::font(SpTypography::ACTIVITY_META * s), text),
+            SpPalette::HIGH_EMPHASIS,
+            width,
+        ));
+        let label_top = 7.0 * s;
+        let value_top = label_top + label.size().y.ceil() + 4.0 * s;
+        Self {
+            label,
+            value,
+            inset,
+            label_top,
+            value_top,
+        }
+    }
+
+    pub(super) fn row_height(&self, min: f32, s: f32) -> f32 {
+        min.max((self.value_top + self.value.size().y.ceil()) / s + 7.0)
+    }
+
+    pub(super) fn paint(&self, p: &Painter, rect: Rect) {
+        let left = rect.left() + self.inset;
+        for (galley, top, color) in [
+            (&self.label, self.label_top, SpPalette::FIELD_LABEL),
+            (&self.value, self.value_top, SpPalette::HIGH_EMPHASIS),
+        ] {
+            paint::line_galley(
+                p,
+                pos2(left, rect.top() + top),
+                Align2::LEFT_TOP,
+                &galley.job.text,
+                Arc::clone(galley),
+                color,
+            );
+        }
+    }
 }
 
 fn info_id(key: &'static str) -> Id {
@@ -262,14 +317,9 @@ pub(super) fn draw(
     let action = (active && back.activated).then_some(DetailsAction::Back);
     let mut y = first.bottom();
     for readout in project(snapshot) {
-        let width = (span.max - span.min - 24.0 * s).max(1.0);
-        let label_font = w::font_medium(SpTypography::FIELD_LABEL * s);
-        let value_font = w::font(SpTypography::ACTIVITY_META * s);
-        let label_h = wrapped_height(&p, readout.label, label_font.clone(), width);
-        let value_h = wrapped_height(&p, &readout.value, value_font.clone(), width);
-        let value_top = 7.0 * s + label_h + 4.0 * s;
-        let min_h: f32 = if matches!(readout.key, "dns" | "clock") { 76.0 } else { 60.0 };
-        let rect = row(y, min_h.max((value_top + value_h) / s + 7.0));
+        let layout = ReadoutLayout::new(&p, span, s, readout.label, &readout.value);
+        let min_h = if matches!(readout.key, "dns" | "clock") { 76.0 } else { 60.0 };
+        let rect = row(y, layout.row_height(min_h, s));
         y = rect.bottom();
         let hit = focus.item(ui, info_id(readout.key), rect, hit_clip, place);
         let visible = rect.intersect(clip);
@@ -285,13 +335,105 @@ pub(super) fn draw(
                 SpPalette::GREYNEUTRAL_8,
             );
         }
-        let left = rect.left() + 12.0 * s;
-        paint::wrapped(&painter, pos2(left, rect.top() + 7.0 * s),
-            readout.label, label_font, SpPalette::FIELD_LABEL, width, 2);
-        paint::wrapped(&painter, pos2(left, rect.top() + value_top),
-            &readout.value, value_font, SpPalette::HIGH_EMPHASIS, width, 2);
+        layout.paint(&painter, rect);
     }
     BodyResult { next_y: y, action }
+}
+
+#[cfg(test)]
+pub(super) fn check_long_cached_readout(
+    id: Id,
+    label: &str,
+    value: &str,
+    min_value_lines: usize,
+    mut draw: impl FnMut(&Ui, &mut Focus, Rect, Rangef, f32, f32) -> f32,
+) {
+    use crate::bigpicture::{
+        focus::Scroller, picture_scale, system::display_ergonomics::ViewScalePreference as V,
+    };
+
+    fn drawn_text<'a>(
+        shapes: &'a [egui::epaint::ClippedShape],
+        expected: &str,
+    ) -> (&'a egui::epaint::TextShape, Rect) {
+        shapes.iter().find_map(|entry| match &entry.shape {
+            egui::Shape::Text(text) if text.galley.job.text == expected => {
+                Some((text, entry.clip_rect))
+            }
+            _ => None,
+        }).expect("cached row actually painted the text")
+    }
+
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(950.0, 720.0));
+    let pane = Rect::from_min_size(pos2(240.0, 20.0), egui::vec2(84.0, 104.0));
+    for v in [V::Manual(1.5), V::Auto { restore: 1.5 }] {
+        let ctx = egui::Context::default();
+        let s = picture_scale(screen, 1.0, 1.0, None, v.effective_multiplier(), false);
+        let mut prior_height = 0.0;
+        for pct in [100_u8, 125, 150] {
+            settings_paint::publish_native_text_scale(&ctx, pct);
+            let mut focus = Focus::default();
+            focus.current = Some(id);
+            let mut frame = |pos: f32| {
+                let origin = pane.top() - pos;
+                let mut row = Rect::NOTHING;
+                let mut extent = 0.0;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, false);
+                    extent = draw(ui, &mut focus, pane, pane.x_range(), origin, s) - origin;
+                    assert_eq!(focus.current, Some(id));
+                    let (bounds, place) = focus.focused().expect("same real readout focus");
+                    assert_eq!(place, Place::Page);
+                    row = bounds;
+                });
+                output.textures_delta.clear();
+                (row, extent, output.shapes)
+            };
+            let (initial, extent, _) = frame(0.0);
+            assert_eq!(initial.x_range(), pane.x_range());
+            assert!(initial.height() > prior_height, "larger T must grow the narrow readout");
+            prior_height = initial.height();
+            let mut scroll = Scroller::default();
+            let start = initial.top() - pane.top();
+            let end = initial.bottom() - pane.top();
+            scroll.reveal(start, end, pane.height(), 16.0 * s);
+            scroll.clamp(extent, pane.height());
+            assert!(scroll.target > 0.0);
+            let (row, _, shown) = frame(scroll.target);
+            let (heading, heading_clip) = drawn_text(&shown, label);
+            let (readout, readout_clip) = drawn_text(&shown, value);
+            assert_eq!(heading_clip, row.intersect(pane));
+            assert_eq!(readout_clip, heading_clip);
+            assert!(shown.iter().any(|entry| matches!(&entry.shape,
+                egui::Shape::Rect(rect) if rect.rect == row && rect.fill == SpPalette::GREYNEUTRAL_8
+            )));
+            assert!(readout.galley.rows.len() >= min_value_lines);
+            let mut label_bottom = row.top();
+            for (text, base_font) in [(heading, SpTypography::FIELD_LABEL),
+                                      (readout, SpTypography::ACTIVITY_META)] {
+                assert!(!text.galley.elided);
+                let font = text.galley.job.sections[0].format.font_id.size;
+                assert!((font - base_font * s * f32::from(pct) / 100.0).abs() < 0.01);
+                let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                assert!(row.expand(0.5).contains_rect(bounds));
+                assert!(bounds.top() + 0.5 >= label_bottom);
+                label_bottom = bounds.bottom();
+            }
+            // The parent scrolls the full measured extent, even when one row
+            // is taller than the viewport. It can display the uncropped tail
+            // without changing the focused item or fabricating a second row.
+            scroll.target = end - pane.height();
+            scroll.clamp(extent, pane.height());
+            let (tail_row, _, tail) = frame(scroll.target);
+            let (last, clip) = drawn_text(&tail, value);
+            let bottom = last.pos.y + last.galley.rect.bottom();
+            assert_eq!(clip, tail_row.intersect(pane));
+            assert!(bottom > clip.top() && bottom <= clip.bottom() + 0.5);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -332,10 +474,11 @@ mod tests {
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let text = "网络连接与缓存状态 Network connection and cached status";
             for s in [1.0_f32, 1.5] {
-                let font = w::font_medium(SpTypography::FIELD_LABEL * s);
-                let single = wrapped_height(ui.painter(), text, font.clone(), 1500.0 * s);
-                let wrapped = wrapped_height(ui.painter(), text, font, 92.0 * s);
-                assert!(wrapped > single);
+                let measure = |width| {
+                    ReadoutLayout::new(ui.painter(), Rangef::new(0.0, width), s, text, "")
+                        .label.size().y
+                };
+                assert!(measure(92.0 * s) > measure(1500.0 * s));
             }
         }).textures_delta.clear();
     }
@@ -401,6 +544,19 @@ mod tests {
                 .iter()
                 .all(|f| f.value == t!("Unknown"))
         );
+    }
+
+    #[test]
+    fn w34_long_dns_uses_native_t_and_paints_to_the_end_of_its_focused_row() {
+        let dns: Vec<_> = (1..=8).map(|i| format!("2001:db8:ffff:abcf:1234:5678:9abc:{i:04x}")).collect();
+        let value = dns.join(", ");
+        let cached = fixture(&dns);
+        assert_eq!(project(&cached)[4].value, value);
+        check_long_cached_readout(info_id("dns"), "DNS", &value, 3, |ui, focus, pane, span, origin, s| {
+            let body = draw(ui, focus, pane, span, origin, s, true, Place::Page, &cached);
+            assert_eq!(body.action, None);
+            body.next_y
+        });
     }
 
     fn has_value(shape: &Shape, text: &str) -> bool {

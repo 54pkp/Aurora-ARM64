@@ -4,15 +4,14 @@
 
 use std::time::{Duration, Instant};
 
-use egui::{Id, Rangef, Rect, Ui, pos2};
+use egui::{Id, Rangef, Rect, Ui};
 use i18n::t;
-use ui::{icons, widgets as w};
+use ui::icons;
 
 use super::super::focus::{Focus, Place};
-use super::super::paint;
-use super::super::steam_skin::{SpPalette, SpTypography};
+use super::super::steam_skin::SpPalette;
 use super::super::steam_ui::primitives;
-use super::{BLUETOOTH, BluetoothProbeSnapshot};
+use super::{BLUETOOTH, BluetoothProbeSnapshot, network_details::ReadoutLayout};
 
 pub(super) const ENTRY_KEY: &str = "bluetooth-device-overview";
 const BACK_KEY: &str = "bluetooth-overview-back";
@@ -120,12 +119,7 @@ pub(super) fn draw(
     let focus = if active { focus } else { &mut passive };
     let hit_clip = if active { clip } else { Rect::NOTHING };
     let p = ui.painter().with_clip_rect(clip);
-    let row = |y: f32, height: f32| {
-        Rect::from_min_max(
-            pos2(span.min, y),
-            pos2(span.max.max(span.min), y + paint::row_height(height, s)),
-        )
-    };
+    let row = |y, height| super::settings_detail_row(span, y, height, s);
     let first = row(start_y, 48.0);
     let back = primitives::sp_row_action(
         ui,
@@ -154,13 +148,9 @@ pub(super) fn draw(
             overview.unknown,
         ),
     ] {
-        let width = (span.max - span.min - 24.0 * s).max(1.0);
         let text = value.map(|n| n.to_string()).unwrap_or_else(|| t!("Unknown").to_owned());
-        let label_font = w::font_medium(SpTypography::FIELD_LABEL * s);
-        let value_font = w::font(SpTypography::ACTIVITY_META * s);
-        let value_top = 11.0 * s + super::network_details::wrapped_height(&p, label, label_font.clone(), width);
-        let value_h = super::network_details::wrapped_height(&p, &text, value_font.clone(), width);
-        let rect = row(y, 61.0_f32.max((value_top + value_h) / s + 7.0));
+        let layout = ReadoutLayout::new(&p, span, s, label, &text);
+        let rect = row(y, layout.row_height(61.0, s));
         y = rect.bottom();
         let hit = focus.item(ui, info_id(key), rect, hit_clip, place);
         let visible = rect.intersect(clip);
@@ -176,11 +166,7 @@ pub(super) fn draw(
                 SpPalette::GREYNEUTRAL_8,
             );
         }
-        let left = rect.left() + 12.0 * s;
-        paint::wrapped(&painter, pos2(left, rect.top() + 7.0 * s),
-            label, label_font, SpPalette::FIELD_LABEL, width, 2);
-        paint::wrapped(&painter, pos2(left, rect.top() + value_top),
-            &text, value_font, SpPalette::HIGH_EMPHASIS, width, 2);
+        layout.paint(&painter, rect);
     }
     BodyResult { next_y: y, action }
 }
@@ -266,6 +252,23 @@ mod tests {
         cache.1.available = true;
         cache.1.devices.clear();
         assert_eq!(project(Some(&cache), now), DeviceOverview::default());
+    }
+
+    #[test]
+    fn w34_large_cached_count_respects_t_without_changing_focus_or_exposing_identity() {
+        let overview = DeviceOverview { unknown: Some(usize::MAX), ..Default::default() };
+        let value = usize::MAX.to_string();
+        super::super::network_details::check_long_cached_readout(
+            info_id("unknown"),
+            t!("Unclassified devices"),
+            &value,
+            2,
+            |ui, focus, pane, span, origin, s| {
+                let body = draw(ui, focus, pane, span, origin, s, true, Place::Page, &overview);
+                assert_eq!(body.action, None);
+                body.next_y
+            },
+        );
     }
 
     fn visit_text(shape: &Shape, check: &mut impl FnMut(&str)) {
