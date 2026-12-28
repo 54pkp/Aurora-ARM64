@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+pub(crate) mod saver;
+pub(crate) use saver::saver_minutes;
+
 /// Default hardware `max_brightness` for the AYN Odin 3 DSI panel.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) const ODIN3_MAX_BRIGHTNESS: u32 = 4095;

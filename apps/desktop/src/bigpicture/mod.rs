@@ -57,6 +57,8 @@ pub(crate) use screens::library_search::Query as LibraryQuery;
 pub(crate) mod search_rank;
 pub(super) mod soundtrack;
 mod settings;
+mod screen_saver;
+pub(crate) mod startup_movie;
 pub(crate) use settings::FamilyReceiptStamp;
 mod shortcuts;
 pub(crate) mod steam_skin;
@@ -1033,6 +1035,7 @@ pub struct BigPicture {
     editor_footer_ime: EditorFooterIme,
     surface: PictureSurface,
     playback: Playback,
+    startup_movie: startup_movie::Runtime,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     shortcut_snapshot_owner: Option<model::SteamId>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1331,6 +1334,7 @@ impl BigPicture {
             bp.last_resume_stamp = Some(input.stamp());
             bp.resume_input = Some(input);
         }
+        if bp.active { bp.startup_movie.arm_entry(); }
         if bp.deck_mode() {
             bp.device = Device::Pad;
         }
@@ -1385,6 +1389,7 @@ impl BigPicture {
         // parked edit cache. If it cannot be parked, reopen its existing page.
         let keep_draft_page = !self.try_chat_navigation(None);
         self.active = true;
+        self.startup_movie.arm_entry();
         self.handoff_tap = None;
         self.osk.cancel_confirm();
         self.fullscreen_asked = f64::NEG_INFINITY;
@@ -1714,8 +1719,9 @@ impl BigPicture {
     /// The settled system wake (not just logind reconnecting) reconciles an
     /// uncertain Suspend. Capability probing stays on the ordinary menu path.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub(crate) fn on_system_wake_confirmed(&self) {
+    pub(crate) fn on_system_wake_confirmed(&mut self) {
         self.power.on_wake_confirmed();
+        self.startup_movie.confirmed_wake();
     }
 
     /// Enforce `lock_on_wake` Family View PIN policy when the device resumes from sleep.
@@ -2449,6 +2455,7 @@ impl BigPicture {
     }
 
     fn leave_unchecked(&mut self, ctx: &egui::Context) {
+        self.startup_movie.leave(ctx);
         input::reset_voice_ptt();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         crate::odin_sway::nested::invalidate(true);
@@ -3399,6 +3406,8 @@ impl BigPicture {
         let gated_surface = match &page {
             Page::Settings | Page::ControllerCalibration(..) => Some(system::family_pin::RestrictedSurface::Settings),
             Page::Embedded(name, _) if name == "bp-family-management" => Some(system::family_pin::RestrictedSurface::Settings),
+            Page::Embedded(name,arg) if name=="store"&&arg.as_deref()==Some("points") =>
+                Some(system::family_pin::RestrictedSurface::Store),
             Page::StoreApp(_)
             | Page::Shots(..)
             | Page::Cart
@@ -4402,6 +4411,14 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.guard_launcher(ctx, visible, &app.state);
     let playing = bp.playback != Playback::Idle;
+    // poll() runs even when ROOT is hidden. Stop playback/old preview without
+    // waiting for a renderer, and retire the previous account/game scope.
+    bp.startup_movie.check_login(ctx,app.state.steam_id,app.state.launch_epoch);
+    if !signed_in || !app.state.online() || !bp.active || playing || app.exiting || app.demo {
+        bp.startup_movie.retire(ctx);
+    } else if !focused {
+        bp.startup_movie.hide(ctx);
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if signed_in && !app.demo && !app.exiting && (bp.active || playing) {
         bp.poll_dock_background(&app._rt, ctx);
@@ -4578,6 +4595,11 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 if physical_osk_x && focused && bp.active && signed_in && bp.is_steam_skin() && bp.osk_open() {
                     bp.osk.set_launcher_osk_x_down(true);
                 }
+                // A visible saver may consume a normal focused ROOT wake
+                // before it queues an old press. Native/background/system
+                // branches and pad activity accounting stay exactly as before.
+                if focused && bp.active && signed_in && !app.exiting && !playing
+                    && screen_saver::consume_pad_wake(ctx,press) { continue; }
                 // handle_pad_press queues only focused active ROOT. Native
                 // drawer, menu capture and background branches above have
                 // already returned and may not certify a ROOT FPS step.
@@ -6492,6 +6514,7 @@ pub(crate) fn side_pad(screen: Rect, s: f32, deck_mode: bool, zoom: f32) -> f32 
 }
 
 pub fn show_login(app: &mut SteamApp, ui: &mut Ui) {
+    app.bigpicture.startup_movie.retire(ui.ctx());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     app.bigpicture.guard_decky(false, &app.state);
     qa_state::login(ui.ctx());
@@ -6504,6 +6527,16 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     // authorize menu input against the earlier state in that same frame.
     if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
         app.bigpicture.power.publish_review_scope(current_power_review_scope(app));
+    }
+    // An account-generation transition must enter the existing PIN
+    // reconciliation path below before a saver may own the frame.
+    let saver_pin_scope=system::family_pin::PinSessionScope::new(
+        crate::offline_ui::session_owner(&app.state),app.state.launch_epoch);
+    if app.bigpicture.pin_session_scope==saver_pin_scope && screen_saver::intercept(app,ui) {
+        // Do not let an already-open decoder keep playing under another
+        // successful full-frame owner. The saver does not own real power.
+        app.bigpicture.startup_movie.leave(ui.ctx());
+        return;
     }
     let mut bp = std::mem::take(&mut app.bigpicture);
     let _skin_frame_guard = SteamSkinFrameGuard::enter(false);
@@ -7394,6 +7427,43 @@ impl BigPicture {
         self.osk.hover_haptics = app.prefs.osk_touchpad_haptics;
         self.ensure_fullscreen(&ctx, now);
 
+        // Movie is a temporary root presentation, never a background
+        // decoration over an interactive page. Login/PIN/exit/launch and
+        // in-game surfaces have already taken their ordinary safety paths.
+        let movie_safe=self.startup_movie_surface_safe(app,ui,screen);
+        let preview_surface=self.page()==Page::Settings && self.settings.section==settings::APPEARANCE;
+        if self.startup_movie.prepare(app,&ctx,movie_safe,preview_surface) {
+            let mut cancel=false;
+            if ctx.current_pass_index()==0 && !ctx.will_discard() {
+                let presses=self.drain_pad_and_keys(&ctx,false);
+                cancel=presses.iter().any(|(press,_)|matches!(press,Press::B|Press::Guide|Press::QuickAccess));
+                self.queued.clear();self.pointer_hint=None;
+                self.focus.pause_frame();
+            }
+            let result=self.startup_movie.frame(app,ui,screen,cancel,self.sys_status.volume_muted);
+            match result {
+                startup_movie::FrameResult::Covered=>return,
+                startup_movie::FrameResult::RestartIntro|startup_movie::FrameResult::Completed
+                |startup_movie::FrameResult::PreviewFailed=>{
+                    // Retire all input from the movie-owned frame; B and a
+                    // pointer release must not act on the underlying menu.
+                    ctx.input_mut(|i|{
+                        i.events.retain(|e|matches!(e,egui::Event::WindowFocused(_)));
+                        i.raw.events.retain(|e|matches!(e,egui::Event::WindowFocused(_)));
+                        i.pointer=Default::default();
+                    });
+                    self.queued.clear();self.pointer_hint=None;
+                    self.focus.take_press();
+                    if result==startup_movie::FrameResult::RestartIntro {self.entered_at=now;}
+                    if result==startup_movie::FrameResult::PreviewFailed {
+                        actions.push(Action::Toast(t!("Could not play startup movie.").to_owned()));
+                    }
+                    ctx.request_repaint();
+                }
+                startup_movie::FrameResult::Pass=>{}
+            }
+        }
+
         // ---- input ----
         let drawer_open = self.menu.is_some()
             || self.quick_access.is_some()
@@ -7641,6 +7711,20 @@ impl BigPicture {
         if !self.in_game() {
             let qam = self.quick_access.is_some();
             presses.retain(|&(key, _)| !self.apply_level_press(key, &ctx, now, qam));
+        }
+        if matches!(&page,Page::Embedded(name,arg) if name=="store"&&arg.as_deref()==Some("points")) {
+            // Exact read-only Points visit; never broaden the other embedded
+            // pages or let an inherited Family View authorization linger.
+            let restricted=self.is_surface_pin_restricted(system::family_pin::RestrictedSurface::Store);
+            let active=self.active && self.is_steam_skin() && !self.in_game()
+                && !drawer_open && !osk_active && !conflict_open && !activate_open
+                && !pin_open && !self.launch_dialog && self.menu.is_none()
+                && !self.guide_chord_sheet && !self.is_lock_screen_active()
+                && handoff::focused(&ctx) && !app.exiting && !app.demo
+                && app.state.phase==client::state::Phase::LoggedIn
+                && app.state.steam_id!=0 && app.state.launch_epoch!=0;
+            crate::builtin::store::Store::route_native_points_input(&ctx,app.state.steam_id,
+                app.state.launch_epoch,self.page_focus_epoch,active,restricted,&mut presses);
         }
         if family_owns_input {
             let submodal = ctx.data(|d| d.get_temp::<bool>(Id::unique("bp_family_submodal_open"))).unwrap_or(false);
@@ -9241,7 +9325,13 @@ impl BigPicture {
             );
         }
         let intro_reduced_motion=paint::is_reduced_motion_ctx(ui.ctx());
-        self.intro(ui, &t, screen, s, now, f.app.demo, intro_reduced_motion);
+        if self.startup_movie.legacy_intro() && self.active && !self.in_game()
+            && !f.app.exiting && f.app.state.playing.is_none() && f.app.state.launching.is_none()
+            && !self.pin_modal_open() && !self.is_lock_screen_active() && !self.cloud_conflict.is_open()
+            && !self.activate_product.is_open() && !self.launch_dialog && f.app.launch_popup.is_none()
+        {
+            self.intro(ui,&t,screen,s,now,f.app.demo,intro_reduced_motion);
+        }
         if qa_state::ui_enabled(&ctx) && !ctx.will_discard() {
             // A successful save may already have replaced the cache and queued
             // a repaint. This pass still used the geometry captured above.
@@ -9928,6 +10018,24 @@ impl BigPicture {
         if flash.is_some() {
             ui.ctx().request_repaint();
         }
+    }
+
+    fn startup_movie_surface_safe(&self,app:&SteamApp,ui:&Ui,screen:Rect)->bool {
+        let ctx=ui.ctx();
+        self.active && self.is_steam_skin() && !self.in_game() && !app.demo && !app.exiting
+            && app.state.playing.is_none() && app.state.launching.is_none()
+            && app.launch_popup.is_none() && app.overlay.ingame.is_none()
+            && ctx.viewport_id()==egui::ViewportId::ROOT && handoff::focused(ctx)
+            && ui.is_visible() && ui.is_enabled() && ui.is_rect_visible(screen)
+            && !paint::is_reduced_motion_ctx(ctx) && !qa_state::ui_enabled(ctx)
+            && !self.is_lock_screen_active() && !self.pin_modal_open()
+            && !self.cloud_conflict.is_open() && !self.activate_product.is_open()
+            && !self.launch_dialog && !self.launch_modal_owns_input()
+            && self.menu.is_none() && self.quick_access.is_none() && self.game_gear_menu.is_none()
+            && self.library_filter_drawer.is_none() && self.shortcut_picker.is_none()
+            && !self.guide_chord_sheet && !self.osk_open()
+            && !settings::settings_dropdown_visible(self)
+            && !self.is_surface_pin_restricted(system::family_pin::RestrictedSurface::Settings)
     }
 
     /// Entering: the logo blooms and fades as the screen appears.
