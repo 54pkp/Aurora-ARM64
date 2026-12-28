@@ -4408,6 +4408,49 @@ fn collect_recording_assets(root:&Path,owner:u64,current:impl Fn()->bool)->std::
 }
 // Storage's scoped read distinguishes an unreadable index from a complete
 // empty index. It never reads another owner's receipt or another mount's asset.
+/// Read-only Storage status. Never warm or initialize the recorder, take
+/// ownership of a ring, extend its lifetime, or infer a usable review ticket.
+#[cfg(target_os="linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StorageBackgroundReviewState { Busy, NoAuthorizedContent, Unavailable }
+
+#[cfg(target_os="linux")]
+fn storage_background_status(original_scope:bool, busy:Option<bool>)->StorageBackgroundReviewState {
+    if !original_scope {return StorageBackgroundReviewState::NoAuthorizedContent;}
+    match busy {
+        Some(true)=>StorageBackgroundReviewState::Busy,
+        Some(false)=>StorageBackgroundReviewState::NoAuthorizedContent,
+        None=>StorageBackgroundReviewState::Unavailable,
+    }
+}
+
+#[cfg(target_os="linux")]
+pub(crate) fn storage_background_review_state(owner:u64)->StorageBackgroundReviewState {
+    if owner==0{return StorageBackgroundReviewState::Unavailable;}
+    let Some(global)=GLOBAL_MANAGER.get() else{return StorageBackgroundReviewState::NoAuthorizedContent;};
+    let Ok(manager)=global.try_lock() else{return StorageBackgroundReviewState::Unavailable;};
+    let live=manager.running_scope().filter(|scope|scope.account==owner
+        && manager.effective_capture_mode()==RecordingMode::Background);
+    let covered=manager.covered_replay_scope().filter(|scope|scope.account==owner);
+    let Some(expected)=live.as_ref().or(covered) else{
+        return StorageBackgroundReviewState::NoAuthorizedContent;
+    };
+    if manager.capture_scope.as_ref()==Some(expected)
+        && (manager.background_armed || manager.ring.is_some() || manager.pending_ring.is_some()) {
+        return StorageBackgroundReviewState::Busy;
+    }
+    if manager.ring_stopping.as_ref().is_some_and(|done|!done.load(Ordering::Acquire)) {
+        return StorageBackgroundReviewState::Busy;
+    }
+    let pending=manager.async_save.try_lock().ok().map(|status|
+        status.replay_reads.keys().any(|job|status.scoped_pending.get(job)==Some(expected)));
+    // Ordinary cover retains only the already-admitted pending replay job.
+    // The actual stop path takes and drops the ring and its private TempDir;
+    // even a remaining covered scope after that work completes is NOT an
+    // independently sealed review inventory. No read-only lease is extended.
+    storage_background_status(true,pending)
+}
+
 #[cfg(target_os="linux")]
 pub(crate) fn storage_owned_recording_assets(
     root:&Path,owner:u64,current:impl Fn()->bool,allowed:impl Fn(&Path)->bool,
@@ -5121,6 +5164,16 @@ fn stop_child_gracefully(child: &mut std::process::Child) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn w34_storage_background_never_converts_busy_or_closed_scope_into_review() {
+        use super::*;
+        assert_eq!(storage_background_status(false,Some(true)),StorageBackgroundReviewState::NoAuthorizedContent);
+        assert_eq!(storage_background_status(true,Some(true)),StorageBackgroundReviewState::Busy);
+        assert_eq!(storage_background_status(true,Some(false)),StorageBackgroundReviewState::NoAuthorizedContent);
+        assert_eq!(storage_background_status(true,None),StorageBackgroundReviewState::Unavailable);
+    }
 
     fn synthetic_recording_tools(
         ffmpeg: Option<MediaToolProblem>,

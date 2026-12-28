@@ -237,6 +237,7 @@ fn storage_media_entries(
 struct StorageMediaReadout {
     screenshots: StorageMediaRead,
     recordings: StorageMediaRead,
+    recording_volume: Option<bool>,
 }
 impl StorageMediaReadout {
     fn get(&self,kind:StorageMediaKind)->Option<&StorageMediaRead> {
@@ -255,7 +256,11 @@ fn storage_media_read(scope:&StorageMediaScope,cancel:&AtomicBool)->Option<Stora
         Ok(None)=>StorageMediaRead::NoAuthorizedContent,
         Err(())=>StorageMediaRead::Unavailable,
     };
-    let result=StorageMediaReadout { screenshots:read(StorageMediaKind::Screenshots), recordings:read(StorageMediaKind::Recordings) };
+    let recording_volume=match recording::default_recordings_dir() {
+        Some(root)=>storage_media_directory(scope,&table,&root).ok().map(|dir|dir.is_some()),
+        None=>Some(false),
+    };
+    let result=StorageMediaReadout { screenshots:read(StorageMediaKind::Screenshots), recordings:read(StorageMediaKind::Recordings), recording_volume };
     (!cancel.load(Ordering::Acquire) && storage_media_mount_table(scope).as_deref()==Some(table.as_str())).then_some(result)
 }
 
@@ -372,9 +377,22 @@ fn storage_media_counts(readout:&StorageMediaReadout)->Vec<(StorageMediaKind,u64
 
 pub(in crate::bigpicture) fn storage_media_state(ctx:&egui::Context,scope:&StorageMediaScope,kind:StorageMediaKind)->StorageMediaState {
     let (state,readout)=storage_media_readout(ctx,scope);
-    readout.as_ref().and_then(|r|r.get(kind)).map_or(
-        if kind==StorageMediaKind::Background && state==StorageMediaState::Ready {StorageMediaState::NoAuthorizedContent}else{state},
-        StorageMediaRead::state)
+    if kind==StorageMediaKind::Background {
+        // Only report another original same-owner background capture's actual
+        // busy state when its storage root belongs to this exact mount. There
+        // is no idle retained sealed review in the current capture lifecycle.
+        return match readout.as_ref().map(|r|r.recording_volume) {
+            Some(Some(false))=>StorageMediaState::NoAuthorizedContent,
+            Some(None)=>StorageMediaState::Unavailable,
+            Some(Some(true))=>match recording::storage_background_review_state(scope.owner) {
+                recording::StorageBackgroundReviewState::Busy=>StorageMediaState::Busy,
+                recording::StorageBackgroundReviewState::NoAuthorizedContent=>StorageMediaState::NoAuthorizedContent,
+                recording::StorageBackgroundReviewState::Unavailable=>StorageMediaState::Unavailable,
+            },
+            None=>state,
+        };
+    }
+    readout.as_ref().and_then(|r|r.get(kind)).map_or(state,StorageMediaRead::state)
 }
 
 #[derive(Clone)]
@@ -7044,11 +7062,11 @@ mod tests {
     fn w34_storage_media_counts_do_not_turn_unknown_into_zero() {
         use super::*;
         let readout=StorageMediaReadout{screenshots:StorageMediaRead::Ready(Arc::new(Vec::new()),0),
-            recordings:StorageMediaRead::Unavailable};
+            recordings:StorageMediaRead::Unavailable,recording_volume:Some(true)};
         assert_eq!(storage_media_counts(&readout),vec![(StorageMediaKind::Screenshots,0,0)]);
         assert_eq!(readout.recordings.state(),StorageMediaState::Unavailable);
         assert!(readout.get(StorageMediaKind::Background).is_none());
-        let absent=StorageMediaReadout{screenshots:StorageMediaRead::NoAuthorizedContent,recordings:StorageMediaRead::Unavailable};
+        let absent=StorageMediaReadout{screenshots:StorageMediaRead::NoAuthorizedContent,recordings:StorageMediaRead::Unavailable,recording_volume:Some(false)};
         assert!(storage_media_counts(&absent).is_empty());
         assert_eq!(absent.screenshots.state(),StorageMediaState::NoAuthorizedContent);
     }
