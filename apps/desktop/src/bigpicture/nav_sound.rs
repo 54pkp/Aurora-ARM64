@@ -7,11 +7,12 @@
 //! backlog or spawns runaway processes, and playback silently no-ops when
 //! disabled or when no audio playback binary is available.
 
+use std::cell::RefCell;
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// PCM sample rate (Hz) used for all synthesized UI cues.
@@ -89,11 +90,74 @@ impl PlaybackPolicy {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug, Default)]
+struct InputEpoch(Arc<AtomicU64>);
+
+impl InputEpoch {
+    fn permit(&self, master_generation: u64) -> InputPermit {
+        InputPermit {
+            epoch: self.0.clone(),
+            generation: self.0.load(Ordering::Acquire),
+            master_generation,
+        }
+    }
+
+    fn revoke(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn observe(&self, policy: PlaybackPolicy) {
+        if !policy.allows_playback() {
+            self.revoke();
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct InputPermit {
+    epoch: Arc<AtomicU64>,
+    generation: u64,
+    master_generation: u64,
+}
+
+impl InputPermit {
+    fn current(&self) -> bool {
+        self.epoch.load(Ordering::Acquire) == self.generation
+    }
+}
+
+#[derive(Clone)]
 struct InputPolicy {
     viewport: egui::ViewportId,
     pass: u64,
     policy: PlaybackPolicy,
+    permit: InputPermit,
+}
+
+#[derive(Clone)]
+struct DirectInput {
+    ctx: egui::Context,
+    viewport: egui::ViewportId,
+    pass: u64,
+}
+
+thread_local! {
+    // Existing controller/generic-focus callers do not take a Context. Bind
+    // them to the same live publisher as the explicitly owned touch callers.
+    static DIRECT_INPUT: RefCell<Option<DirectInput>> = const { RefCell::new(None) };
+}
+
+fn bind_direct_input(ctx: &egui::Context) {
+    let input = DirectInput {
+        ctx: ctx.clone(),
+        viewport: ctx.viewport_id(),
+        pass: ctx.cumulative_pass_nr(),
+    };
+    DIRECT_INPUT.with(|slot| *slot.borrow_mut() = Some(input));
+}
+
+fn input_epoch_id(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::new(("w36-nav-playback-epoch", viewport))
 }
 
 fn input_policy_id() -> egui::Id { egui::Id::unique("w19-nav-policy-input-pass") }
@@ -123,8 +187,15 @@ impl Drop for InputScopeMute {
 pub(super) fn mute_input_scope(ctx: &egui::Context) -> InputScopeMute {
     let id = input_mute_id(ctx);
     let nested = input_muted(ctx);
-    ctx.data_mut(|d| d.insert_temp(id, true));
+    let epoch_id = input_epoch_id(ctx.viewport_id());
+    ctx.data_mut(|d| {
+        d.insert_temp(id, true);
+        if let Some(epoch) = d.get_temp::<InputEpoch>(epoch_id) {
+            epoch.revoke();
+        }
+    });
     clear_input_policy(ctx);
+    bind_direct_input(ctx);
     InputScopeMute { ctx: ctx.clone(), id, nested }
 }
 
@@ -134,28 +205,50 @@ pub(super) fn set_input_policy(ctx: &egui::Context, policy: PlaybackPolicy) -> P
         clear_input_policy(ctx);
         return PlaybackPolicy::SILENT;
     }
-    let stamp = InputPolicy { viewport: ctx.viewport_id(), pass: ctx.cumulative_pass_nr(), policy };
+    let viewport = ctx.viewport_id();
+    let pass = ctx.cumulative_pass_nr();
+    let id = input_epoch_id(viewport);
+    // Retire already admitted audio on a newly observed veto, even when no
+    // later key attempts a cue. Local focus/privacy gates affect only this owner.
+    let master_generation = observe_master_policy(policy);
     ctx.data_mut(|d| {
-        d.insert_temp(input_policy_id(), stamp);
+        let epoch = d.get_temp_mut_or_insert_with(id, InputEpoch::default);
+        epoch.observe(policy);
+        let permit = epoch.permit(master_generation);
+        d.insert_temp(input_policy_id(), InputPolicy { viewport, pass, policy, permit });
         d.insert_temp(generic_focus_policy_id(), policy);
     });
+    bind_direct_input(ctx);
     policy
 }
 
 pub(super) fn clear_input_policy(ctx: &egui::Context) {
+    let viewport = ctx.viewport_id();
+    if !input_muted(ctx) {
+        DIRECT_INPUT.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|active| &active.ctx == ctx && active.viewport == viewport) {
+                *slot = None;
+            }
+        });
+    }
     ctx.data_mut(|d| {
         d.remove::<InputPolicy>(input_policy_id());
         d.remove::<PlaybackPolicy>(generic_focus_policy_id());
     });
 }
 
-pub(super) fn input_policy(ctx: &egui::Context) -> PlaybackPolicy {
-    if ctx.current_pass_index() != 0 || input_muted(ctx) { return PlaybackPolicy::SILENT; }
+fn current_input(ctx: &egui::Context) -> Option<InputPolicy> {
+    if ctx.current_pass_index() != 0 || input_muted(ctx) { return None; }
     let pass = ctx.cumulative_pass_nr();
     let viewport = ctx.viewport_id();
     ctx.data(|d| d.get_temp::<InputPolicy>(input_policy_id()))
         .filter(|s| s.pass == pass && s.viewport == viewport)
-        .map_or(PlaybackPolicy::SILENT, |s| s.policy)
+}
+
+#[cfg(test)]
+pub(super) fn input_policy(ctx: &egui::Context) -> PlaybackPolicy {
+    current_input(ctx).map_or(PlaybackPolicy::SILENT, |s| s.policy)
 }
 
 pub(super) struct InputFrame(egui::Context);
@@ -194,13 +287,16 @@ pub(super) fn mute_generic_focus_cues(ctx: &egui::Context) -> GenericFocusMute {
     GenericFocusMute { ctx: ctx.clone(), previous }
 }
 
-/// Exactly one accepted cue of each kind in an owned input pass. Distinct
-/// actions and later input passes still use the backend's normal rate limit.
+/// Exactly one cue of each kind in the same input pass, whether it came
+/// from the controller, generic focus click or an owned touch widget.
 pub(super) fn play_input_cue(ctx: &egui::Context, cue: Cue, local_enabled: bool) -> bool {
-    let policy = input_policy(ctx).with_local_enabled(local_enabled);
-    if !policy.allows_playback() { return false; }
-    let id = egui::Id::new(("w19-nav-cue-mask", ctx.viewport_id()));
-    let pass = ctx.cumulative_pass_nr();
+    local_enabled && current_input(ctx).is_some_and(|input| play_for_input(ctx, cue, input))
+}
+
+fn play_for_input(ctx: &egui::Context, cue: Cue, input: InputPolicy) -> bool {
+    if !input.policy.allows_playback() || !input.permit.current() { return false; }
+    let id = egui::Id::new(("w19-nav-cue-mask", input.viewport));
+    let pass = input.pass;
     let fresh = ctx.data_mut(|d| {
         let mut bits = d.get_temp::<(u64, u8)>(id)
             .filter(|(seen, _)| *seen == pass)
@@ -211,7 +307,7 @@ pub(super) fn play_input_cue(ctx: &egui::Context, cue: Cue, local_enabled: bool)
         d.insert_temp(id, (pass, bits));
         true
     });
-    fresh && play_with_policy(cue, policy)
+    fresh && submit_cue(cue, Some(input.permit))
 }
 
 #[cfg(test)]
@@ -237,9 +333,21 @@ pub(super) fn record_test_cues<T>(run: impl FnOnce() -> T) -> (T, Vec<Cue>) {
     (result, cues)
 }
 
-/// Gate before obtaining a backend or touching its queue, including test sinks.
-fn route_cue(cue: Cue, policy: PlaybackPolicy, submit: impl FnOnce(Cue) -> bool) -> bool {
-    policy.allows_playback() && submit(cue)
+fn observe_master_policy(policy: PlaybackPolicy) -> u64 {
+    // A synthetic UI run must never touch the process-wide worker or queue.
+    #[cfg(test)]
+    if CAPTURED_CUES.with(|slot| slot.borrow().is_some()) { return 0; }
+    let mailbox = shared_mailbox();
+    if master_blocks(policy) {
+        mailbox.revoke_master();
+    }
+    mailbox.master_generation()
+}
+
+fn master_blocks(policy: PlaybackPolicy) -> bool {
+    // ui_nav_sounds also encodes a local ownership veto at existing call sites.
+    // Do not mistake an inactive surface for a system-wide settings change.
+    policy.do_not_disturb || policy.system_muted || matches!(policy.volume_percent, Some(0))
 }
 
 /// Exponential cooldown applied when the audio server (e.g. PipeWire) is
@@ -513,6 +621,13 @@ enum BackendKind {
     APlay,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaybackOutcome {
+    Finished,
+    Failed,
+    Revoked,
+}
+
 #[derive(Clone, Debug)]
 struct Backend {
     kind: BackendKind,
@@ -534,7 +649,7 @@ impl Backend {
         None
     }
 
-    fn play_file(&self, path: &Path) -> bool {
+    fn play_file(&self, path: &Path, still_authorized: impl Fn() -> bool) -> PlaybackOutcome {
         let mut cmd = Command::new(&self.bin);
         if self.kind == BackendKind::APlay {
             cmd.arg("-q");
@@ -543,25 +658,37 @@ impl Backend {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if !still_authorized() {
+            return PlaybackOutcome::Revoked;
+        }
         let Ok(mut child) = cmd.spawn() else {
-            return false;
+            return PlaybackOutcome::Failed;
         };
         let started = Instant::now();
         loop {
+            if !still_authorized() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return PlaybackOutcome::Revoked;
+            }
             match child.try_wait() {
-                Ok(Some(status)) => return status.success(),
+                Ok(Some(status)) => return if status.success() {
+                    PlaybackOutcome::Finished
+                } else {
+                    PlaybackOutcome::Failed
+                },
                 Ok(None) => {
                     if started.elapsed() >= PLAYBACK_TIMEOUT {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return false;
+                        return PlaybackOutcome::Failed;
                     }
                     std::thread::sleep(POLL_INTERVAL);
                 }
                 Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return false;
+                    return PlaybackOutcome::Failed;
                 }
             }
         }
@@ -623,8 +750,17 @@ impl CueFiles {
     }
 }
 
+#[derive(Debug)]
+struct QueuedCue {
+    cue: Cue,
+    queued_at: Instant,
+    generation: u64,
+    owner: Option<InputPermit>,
+}
+
 struct Mailbox {
-    pending: Mutex<Option<(Cue, Instant)>>,
+    pending: Mutex<Option<QueuedCue>>,
+    generation: AtomicU64,
     limiter: Mutex<RateLimiter>,
     backoff: Mutex<FailureBackoff>,
     available: AtomicBool,
@@ -635,6 +771,7 @@ impl Mailbox {
     fn new() -> Self {
         Self {
             pending: Mutex::new(None),
+            generation: AtomicU64::new(0),
             limiter: Mutex::new(RateLimiter::default()),
             backoff: Mutex::new(FailureBackoff::default()),
             available: AtomicBool::new(true),
@@ -642,9 +779,45 @@ impl Mailbox {
         }
     }
 
+    fn master_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn authorized(&self, item: &QueuedCue) -> bool {
+        self.master_generation() == item.generation
+            && item.owner.as_ref().is_none_or(InputPermit::current)
+    }
+
+    fn playable(&self, item: &QueuedCue, now: Instant) -> bool {
+        self.authorized(item) && now.saturating_duration_since(item.queued_at) <= MAX_QUEUE_AGE
+    }
+
+    fn revoke_master(&self) {
+        // Invalidate even if the worker already took the item or holds the
+        // queue lock. Restoring an audible policy never revives the old item.
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut pending) = self.pending.try_lock()
+            && pending.as_ref().is_some_and(|item| !self.authorized(item))
+        {
+            *pending = None;
+        }
+    }
+
+    #[cfg(test)]
+    fn try_enqueue(&self, cue: Cue, now: Instant) -> bool {
+        self.try_enqueue_owned(cue, now, None)
+    }
+
     /// Non-blocking enqueue for the UI thread: drops cleanly if no backend is
     /// available, PipeWire is in failure cooldown, rate-limited, or contended.
-    fn try_enqueue(&self, cue: Cue, now: Instant) -> bool {
+    fn try_enqueue_owned(&self, cue: Cue, now: Instant, owner: Option<InputPermit>) -> bool {
+        // An older owner's accepted input cannot borrow a post-mute generation
+        // just because it reached the mailbox after another publisher's veto.
+        let generation = owner.as_ref().map_or_else(
+            || self.master_generation(),
+            |owner| owner.master_generation,
+        );
+        let item = QueuedCue { cue, queued_at: now, generation, owner };
         if !self.available.load(Ordering::Acquire) {
             return false;
         }
@@ -656,9 +829,11 @@ impl Mailbox {
         if let Ok(mut pending) = self.pending.try_lock() {
             // A destination page's automatic focus must not replace the pending
             // confirm/back sound from the action that opened it.
-            if cue == Cue::FocusMove && pending.as_ref().is_some_and(|(old, queued)| {
-                *old != Cue::FocusMove && now.saturating_duration_since(*queued) <= MAX_QUEUE_AGE
-            }) {
+            if !self.authorized(&item)
+                || (cue == Cue::FocusMove && pending.as_ref().is_some_and(|old| {
+                    old.cue != Cue::FocusMove && self.playable(old, now)
+                }))
+            {
                 return false;
             }
             match self.limiter.try_lock() {
@@ -670,13 +845,18 @@ impl Mailbox {
                 Err(_) => return false,
             }
             // Keep one pending cue; never build a backlog.
-            *pending = Some((cue, now));
+            *pending = Some(item);
             self.wake.notify_one();
             true
         } else {
             false
         }
     }
+}
+
+fn shared_mailbox() -> &'static Mailbox {
+    static MAILBOX: OnceLock<Mailbox> = OnceLock::new();
+    MAILBOX.get_or_init(Mailbox::new)
 }
 
 struct Player {
@@ -688,7 +868,7 @@ impl Player {
         static PLAYER: OnceLock<Option<Player>> = OnceLock::new();
         PLAYER
             .get_or_init(|| {
-                let mailbox: &'static Mailbox = Box::leak(Box::new(Mailbox::new()));
+                let mailbox = shared_mailbox();
                 let spawn_ok = std::thread::Builder::new()
                     .name("bp-nav-sound".into())
                     .spawn(move || worker_loop(mailbox))
@@ -702,8 +882,8 @@ impl Player {
             .as_ref()
     }
 
-    fn enqueue(&self, cue: Cue, now: Instant) -> bool {
-        self.mailbox.try_enqueue(cue, now)
+    fn enqueue(&self, cue: Cue, now: Instant, owner: Option<InputPermit>) -> bool {
+        self.mailbox.try_enqueue_owned(cue, now, owner)
     }
 }
 
@@ -729,8 +909,8 @@ fn worker_loop(mailbox: &'static Mailbox) {
             }
             guard.take()
         };
-        if let Some((cue, queued_at)) = item {
-            if queued_at.elapsed() > MAX_QUEUE_AGE {
+        if let Some(item) = item {
+            if !mailbox.playable(&item, Instant::now()) {
                 continue;
             }
             if let Ok(backoff) = mailbox.backoff.lock()
@@ -738,22 +918,31 @@ fn worker_loop(mailbox: &'static Mailbox) {
             {
                 continue;
             }
-            if !files.path(cue).is_file() {
+            if !files.path(item.cue).is_file() {
                 if let Some(rebuilt) = CueFiles::materialize() {
                     files = rebuilt;
                 } else {
-                    if let Ok(mut backoff) = mailbox.backoff.lock() {
+                    if let Ok(mut backoff) = mailbox.backoff.lock()
+                        && mailbox.authorized(&item)
+                    {
                         backoff.record_failure(Instant::now());
                     }
                     continue;
                 }
             }
-            let ok = backend.play_file(files.path(cue));
+            if !mailbox.playable(&item, Instant::now()) {
+                continue;
+            }
+            let outcome = backend.play_file(files.path(item.cue), || {
+                mailbox.authorized(&item)
+            });
             if let Ok(mut backoff) = mailbox.backoff.lock() {
-                if ok {
-                    backoff.record_success();
-                } else {
-                    backoff.record_failure(Instant::now());
+                match outcome {
+                    PlaybackOutcome::Finished => backoff.record_success(),
+                    PlaybackOutcome::Failed if mailbox.authorized(&item) => {
+                        backoff.record_failure(Instant::now());
+                    }
+                    PlaybackOutcome::Failed | PlaybackOutcome::Revoked => {}
                 }
             }
         }
@@ -766,21 +955,32 @@ fn worker_loop(mailbox: &'static Mailbox) {
 /// volume; non-blocking, debounced/coalesced, and silently backs off if
 /// PipeWire is temporarily unavailable.
 pub fn play_with_policy(cue: Cue, policy: PlaybackPolicy) -> bool {
+    if !policy.allows_playback() { return false; }
+    let direct = DIRECT_INPUT.with(|slot| slot.borrow().clone());
+    if let Some(direct) = direct
+        && direct.ctx.viewport_id() == direct.viewport
+        && direct.ctx.cumulative_pass_nr() == direct.pass
+    {
+        // A controller snapshot cannot override a newer veto in this pass.
+        return current_input(&direct.ctx).is_some_and(|input| play_for_input(&direct.ctx, cue, input));
+    }
+    submit_cue(cue, None)
+}
+
+fn submit_cue(cue: Cue, owner: Option<InputPermit>) -> bool {
     // The playback subprocess already mixes through the master sink.
-    route_cue(cue, policy, |cue| {
-        #[cfg(test)]
-        if CAPTURED_CUES.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if let Some(cues) = slot.as_mut() {
-                cues.push(cue);
-                true
-            } else {
-                false
-            }
-        }) { return true; }
-        let Some(player) = Player::global() else { return false; };
-        player.enqueue(cue, Instant::now())
-    })
+    #[cfg(test)]
+    if CAPTURED_CUES.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(cues) = slot.as_mut() {
+            cues.push(cue);
+            true
+        } else {
+            false
+        }
+    }) { return true; }
+    let Some(player) = Player::global() else { return false; };
+    player.enqueue(cue, Instant::now(), owner)
 }
 
 /// Temporary compatibility for the separate Odin migration: a bool alone
@@ -862,6 +1062,94 @@ mod tests {
             }).textures_delta.clear();
         });
         assert_eq!(cues, [Cue::Confirm, Cue::FocusMove, Cue::Back, Cue::TabSwitch, Cue::Confirm]);
+    }
+
+    #[test]
+    fn w36_controller_and_touch_share_a_cue_pass_in_either_order() {
+        let ctx = egui::Context::default();
+        let (_, cues) = record_test_cues(|| {
+            for controller_first in [true, false] {
+                ctx.run_ui(Default::default(), |ui| {
+                    let ctx = ui.ctx();
+                    let _frame = input_frame(ctx);
+                    let controller_snapshot = set_input_policy(ctx, audible());
+                    if controller_first {
+                        assert!(play_with_policy(Cue::Confirm, controller_snapshot));
+                        assert!(!play_input_cue(ctx, Cue::Confirm, true));
+                    } else {
+                        assert!(play_input_cue(ctx, Cue::Confirm, true));
+                        assert!(!play_with_policy(Cue::Confirm, controller_snapshot));
+                    }
+                    assert!(play_with_policy(Cue::TabSwitch, controller_snapshot));
+
+                    set_input_policy(ctx, PlaybackPolicy { system_muted: true, ..audible() });
+                    assert!(!play_with_policy(Cue::Back, controller_snapshot));
+                    assert!(!play_input_cue(ctx, Cue::Back, true));
+                    let _mute = mute_input_scope(ctx);
+                    assert!(!play_with_policy(Cue::Back, controller_snapshot));
+                }).textures_delta.clear();
+            }
+        });
+        assert_eq!(cues, [Cue::Confirm, Cue::TabSwitch, Cue::Confirm, Cue::TabSwitch]);
+    }
+
+    #[test]
+    fn w36_each_observed_mute_retires_pending_and_already_dequeued_repeats() {
+        let enabled = audible();
+        for denied in [
+            PlaybackPolicy { ui_nav_sounds: false, ..enabled },
+            PlaybackPolicy { do_not_disturb: true, ..enabled },
+            PlaybackPolicy { system_muted: true, ..enabled },
+            PlaybackPolicy { volume_percent: Some(0), ..enabled },
+        ] {
+            let mailbox = Mailbox::new();
+            let epoch = InputEpoch::default();
+            let start = Instant::now();
+            assert!(mailbox.try_enqueue_owned(Cue::FocusMove, start, Some(epoch.permit(mailbox.master_generation()))));
+            let active = mailbox.pending.lock().unwrap().take().unwrap();
+            assert!(mailbox.playable(&active, start));
+            assert!(mailbox.try_enqueue_owned(Cue::FocusMove, start + FOCUS_DEBOUNCE, Some(epoch.permit(mailbox.master_generation()))));
+
+            // Simulate the worker holding the slot at publication. Revocation
+            // must still invalidate both the waiting and already-started cue.
+            let pending = mailbox.pending.lock().unwrap();
+            epoch.observe(denied);
+            if master_blocks(denied) { mailbox.revoke_master(); }
+            let muted_at = start + FOCUS_DEBOUNCE + Duration::from_millis(1);
+            assert!(!mailbox.playable(pending.as_ref().unwrap(), muted_at));
+            assert!(!mailbox.authorized(&active));
+            drop(pending);
+
+            let waiting = mailbox.pending.lock().unwrap().take().unwrap();
+            epoch.observe(enabled);
+            assert!(!mailbox.playable(&waiting, muted_at));
+            assert!(mailbox.try_enqueue_owned(Cue::FocusMove, start + FOCUS_DEBOUNCE * 2, Some(epoch.permit(mailbox.master_generation()))));
+            let fresh = mailbox.pending.lock().unwrap().take().unwrap();
+            assert!(mailbox.playable(&fresh, fresh.queued_at));
+            assert!(!mailbox.playable(&fresh, fresh.queued_at + MAX_QUEUE_AGE + Duration::from_millis(1)));
+            assert_eq!(*mailbox.backoff.lock().unwrap(), FailureBackoff::default());
+        }
+    }
+
+    #[test]
+    fn w36_inactive_viewport_cannot_cancel_a_foreground_cue() {
+        let mailbox = Mailbox::new();
+        let foreground = InputEpoch::default();
+        let background = InputEpoch::default();
+        let now = Instant::now();
+        let prior = foreground.permit(mailbox.master_generation());
+        assert!(mailbox.try_enqueue_owned(Cue::Confirm, now, Some(prior.clone())));
+        let playing = mailbox.pending.lock().unwrap().take().unwrap();
+
+        background.observe(PlaybackPolicy::SILENT);
+        assert!(!master_blocks(PlaybackPolicy::SILENT));
+        assert!(mailbox.playable(&playing, now));
+
+        let muted = PlaybackPolicy { system_muted: true, ..audible() };
+        assert!(master_blocks(muted));
+        mailbox.revoke_master();
+        assert!(!mailbox.authorized(&playing));
+        assert!(!mailbox.try_enqueue_owned(Cue::Back, now, Some(prior)));
     }
 
     #[test]
@@ -1021,9 +1309,9 @@ mod tests {
         // A distinct action cue overwrites the single pending slot without building a queue.
         let t1 = t0 + Duration::from_millis(15);
         assert!(mb.try_enqueue(Cue::Confirm, t1));
-        assert_eq!(*mb.pending.lock().unwrap(), Some((Cue::Confirm, t1)));
+        assert_eq!(mb.pending.lock().unwrap().as_ref().map(|item| (item.cue, item.queued_at)), Some((Cue::Confirm, t1)));
         assert!(!mb.try_enqueue(Cue::FocusMove, t1 + Duration::from_millis(75)));
-        assert_eq!(*mb.pending.lock().unwrap(), Some((Cue::Confirm, t1)));
+        assert_eq!(mb.pending.lock().unwrap().as_ref().map(|item| (item.cue, item.queued_at)), Some((Cue::Confirm, t1)));
 
         // When PipeWire is cooling down, UI enqueue silently returns false without waking.
         mb.backoff.lock().unwrap().record_failure(t1);
