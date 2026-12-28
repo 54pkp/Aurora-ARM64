@@ -199,7 +199,7 @@ pub(super) struct GameMenu {
     drawer: Option<Drawer>,
     toast_layer: Option<ToastOverlay>,
     notice_clock: Option<NoticeClock>,
-    managed_hud_context: Option<(u64, bool)>,
+    managed_hud_context: Option<(u64, crate::odin_sway::game_input::ForegroundProof)>,
     managed_hud_owner: Option<(u64, u64, u32, u64)>,
     managed_probe_failed: bool,
     gyro_observer: bool,
@@ -294,8 +294,9 @@ impl GameMenu {
     /// an egui frame/scale or a guessed active connector name. None before
     /// the compositor reports this mapped output, including the initial
     /// no-toast/no-layer case; root must not synthesize a key in that case.
-    pub(super) fn managed_game_hud_context(&self)->Option<(u64,bool)> {
-        self.managed_hud_context
+    pub(super) fn managed_game_hud_context(&self) -> Option<(u64, bool)> {
+        let (generation, proof) = self.managed_hud_context.as_ref()?;
+        Some((*generation, self.managed_hud_owner.is_some_and(|scope| proof.matches(scope))))
     }
     /// Validated compositor geometry for the current native scaling scope.
     pub(super) fn managed_game_scaling_status(&self, scope: game_scaling::Scope) -> game_scaling::Status {
@@ -2896,17 +2897,21 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         && !main.input(|i|i.raw.focused)
         && !app.resume.as_ref().is_some_and(|m|m.has_pending());
     let owned=game.filter(|_|bare).map(|id|(owner,login_epoch,id,playing_revision));
-    let mut socket_ready=false;
-    if let Some((owner,epoch,app_id,revision))=owned {
-        // Actual C02 observer requires a current authenticated compositor
-        // receipt. Its result is NOT a keyboard capture or PTT permission.
-        socket_ready=matches!(crate::odin_sway::game_input::poll(owner,epoch,app_id,revision,true),
-            crate::odin_sway::game_input::Availability::Ready(_));
+    let hud_foreground = if let Some((owner,epoch,app_id,revision))=owned {
+        // Single authenticated compositor observation for both consumers.
+        // The HID lease still owns motion; this display proof grants none.
+        let readback = crate::odin_sway::game_input::poll_readback(owner,epoch,app_id,revision,true);
         app.bigpicture.odin.gyro_observer=true;
         crate::ingame::wake(main,Duration::from_millis(25));
-    } else if std::mem::take(&mut app.bigpicture.odin.gyro_observer) {
-        crate::odin_sway::game_input::revoke();
-    }
+        readback.foreground
+    } else {
+        if std::mem::take(&mut app.bigpicture.odin.gyro_observer) {
+            crate::odin_sway::game_input::revoke();
+        }
+        None
+    };
+    let foreground_live = || owned.is_some_and(|scope|
+        hud_foreground.as_ref().is_some_and(|proof| proof.matches(scope)));
     {
     let bp = &mut app.bigpicture;
     if bp.odin.managed_hud_owner!=owned {
@@ -2923,7 +2928,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     }
     if let Some(layer)=bp.odin.toast_layer.as_ref().filter(|layer|owned.is_some()
         && !layer.closing && layer.birth_owner==running_owner) {
-        bp.odin.managed_hud_context=layer.managed_output.map(|generation|(generation,socket_ready));
+        bp.odin.managed_hud_context=layer.managed_output.zip(hud_foreground.clone());
     } else {bp.odin.managed_hud_context=None;}
     }
     let observed=app.bigpicture.odin.managed_game_hud_context();
@@ -2949,11 +2954,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     }
     // Requested native level is resolved from C10/C08's actual read-only
     // ProfileStore even before the output surface maps. Only a known, visible
-    // level and a live socket permit a bounded transparent output probe.
+    // level and live compositor foreground permit a bounded transparent probe.
     // The probe never paints a guessed HUD or acknowledges presentation.
-    let requested=owned.filter(|_|socket_ready && app.overlay.ingame.is_none())
+    let foreground_for_probe = foreground_live();
+    let requested=owned.filter(|_|foreground_for_probe && app.overlay.ingame.is_none())
         .and_then(|(_,_,id,_)|app.bigpicture.managed_game_hud_profile.level(&app._rt,main,id));
-    if requested.is_some_and(|level|!level.is_visible()) {app.bigpicture.odin.managed_probe_failed=false;}
+    if !foreground_for_probe || requested.is_some_and(|level|!level.is_visible()) {
+        app.bigpicture.odin.managed_probe_failed=false;
+    }
     let managed_probe=requested.is_some_and(|level|level.is_visible())
         && !app.bigpicture.odin.managed_probe_failed;
     let bp = &mut app.bigpicture;
@@ -3594,10 +3602,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let has_feedback_toasts = has_visible_feedback_toasts(&app.toasts, notice_now);
     let show_hud = game_levels && layer.drawer.is_none() && bp.level_hud.alive(bp.level_hud.presentation_time(main_now));
     let show_battery = game_levels && layer.drawer.is_none() && app.native_critical_battery_remaining().is_some();
-    let managed_cover_clear = !opening && !layer.paused && layer.drawer.is_none();
-    let managed_key = managed_key.filter(|_| managed_cover_clear);
-    let managed_probe = managed_probe && managed_cover_clear;
-    let has_managed_hud = managed_key.is_some_and(|key| app.overlay.managed_game_hud_layer(key).is_some());
+    let managed_foreground = game_levels && !opening && !layer.paused && layer.drawer.is_none()
+        && app.overlay.ingame.is_none() && foreground_live();
+    if (managed_key.is_some() || managed_probe) && !managed_foreground {
+        app.overlay.sync_managed_game_hud(main, None, None, false);
+    }
+    let managed_key=managed_key.filter(|_|managed_foreground);
+    let managed_probe=managed_probe && managed_foreground;
+    let has_managed_hud=managed_key.is_some_and(|key|app.overlay.managed_game_hud_layer(key).is_some());
     let want_toast_layer = managed_probe || has_managed_hud || show_hud || show_battery || (layer.drawer.is_none()
         && should_show_ingame_toast_layer(
             active,
@@ -3638,9 +3650,19 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         }
         let closing = tl.closing;
         let reduced = super::merged_decky_live_accessibility(&app.prefs, bp.settings.ensure_accessibility_loaded()).0;
+        // Mapping may have taken time; a retired or expired worker may not
+        // paint the managed HUD or acknowledge its first presentation.
+        let paint_foreground = managed_foreground && foreground_live()
+            && (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision)
+                == running_owner && !layer.paused && app.overlay.ingame.is_none();
+        if (managed_key.is_some() || managed_probe) && !paint_foreground {
+            app.overlay.sync_managed_game_hud(main, None, None, false);
+        }
+        let paint_key=managed_key.filter(|_|paint_foreground);
+        let paint_probe=managed_probe && paint_foreground;
         if !tl.draw(main, app, &bp.level_hud, bp.is_steam_skin(), reduced, show_hud, show_battery, notice_now,
-            managed_key, bp.sys_status.battery_percent.map(f32::from), managed_probe) {
-            if managed_probe && !has_managed_hud { layer.managed_probe_failed = true; }
+            paint_key, bp.sys_status.battery_percent.map(f32::from), paint_probe) {
+            if paint_probe && !has_managed_hud { layer.managed_probe_failed = true; }
             if !closing {
                 layer.toast_retry.on_failure(Instant::now());
             }
@@ -3649,10 +3671,12 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     }
     // Receive() may have changed the real output during this very logic
     // pass; the next root caller must see the new generation, not a stale one.
-    layer.managed_hud_context = layer.toast_layer.as_ref()
-        .filter(|tl| owned.is_some() && game_levels && managed_cover_clear
-            && app.overlay.ingame.is_none() && !tl.closing && tl.birth_owner == running_owner)
-        .and_then(|tl| tl.managed_output).map(|generation| (generation, socket_ready));
+    layer.managed_hud_context=layer.toast_layer.as_ref()
+        .filter(|tl|owned.is_some() && managed_foreground && foreground_live()
+            && (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision)
+                == running_owner && !layer.paused && layer.drawer.is_none()
+            && app.overlay.ingame.is_none() && !tl.closing && tl.birth_owner==running_owner)
+        .and_then(|tl|tl.managed_output).zip(hud_foreground);
     release_idle_controller(target, &mut layer.controller, layer.drawer.as_mut());
     if target == Playback::Idle && layer.drawer.is_none() {
         layer.warm = None;
