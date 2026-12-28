@@ -1929,6 +1929,116 @@ mod row_renderer {
     use super::{host::*, settings_paint::{self, RowColumn}};
     use crate::bigpicture::steam_skin::SpPalette;
 
+    // Isolate Bluetooth text geometry from the common row renderer. The
+    // action/status and measured battery cannot be swallowed by a long
+    // device name; the same semantic button still owns every action.
+    struct BtTextLayout {
+        parts: Vec<(std::sync::Arc<egui::Galley>, egui::Vec2, Color32)>,
+        height: f32,
+    }
+
+    fn bluetooth_button_text(p: &egui::Painter, room: f32, font: egui::FontId,
+        scale: f32, name: &str, action: &str, battery: Option<u8>, ink: Color32,
+        low_ink: Color32) -> BtTextLayout
+    {
+        let room = room.max(1.0);
+        let gap = (8.0 * scale).min(room * 0.08).max(1.0);
+        let layout = |text: &str, width: f32, max_rows: usize, color| {
+            let mut job = egui::text::LayoutJob::simple(text.to_owned(), font.clone(), color, width.max(1.0));
+            job.wrap.break_anywhere = true;
+            job.wrap.max_rows = max_rows;
+            job.wrap.overflow_character = Some('…');
+            p.layout_job(job)
+        };
+        let battery_ink = if battery.is_some_and(|pct| pct <= 15) { low_ink } else { ink };
+        let battery = battery.filter(|pct| *pct <= 100).and_then(|pct| {
+            let text = format!("{pct}%");
+            let mut value_font = font.clone();
+            let full = p.layout_no_wrap(text.clone(), value_font.clone(), battery_ink);
+            if full.size().x > room {
+                value_font.size = (value_font.size * room / full.size().x).max(5.0).min(font.size);
+            }
+            let g = p.layout_no_wrap(text, value_font, battery_ink);
+            (g.size().x <= room).then_some(g)
+        });
+        let battery_w = battery.as_ref().map_or(0.0, |g| g.size().x + gap);
+        let action_full = p.layout_no_wrap(action.to_owned(), font.clone(), ink);
+        let status_w = action_full.size().x + battery_w;
+        let side = !action.is_empty() && status_w + gap + (font.size * 7.0).min(room * 0.45) <= room;
+        let mut parts = Vec::new();
+        let mut add = |g: std::sync::Arc<egui::Galley>, x, y, color| {
+            if !g.text().is_empty() { parts.push((g, egui::vec2(x, y), color)); }
+        };
+        let height;
+        if side {
+            let name_width = (room - status_w - gap).max(1.0);
+            let name_g = layout(name, name_width, 3, ink);
+            let battery_h = battery.as_ref().map_or(0.0, |g| g.size().y);
+            height = name_g.size().y.max(action_full.size().y).max(battery_h);
+            add(name_g.clone(), 0.0, (height - name_g.size().y) * 0.5, ink);
+            add(action_full.clone(), room - status_w, (height - action_full.size().y) * 0.5, ink);
+            if let Some(g) = battery {
+                add(g.clone(), room - g.size().x, (height - g.size().y) * 0.5, battery_ink);
+            }
+        } else {
+            let name_g = layout(name, room, 3, ink);
+            let name_h = name_g.size().y;
+            add(name_g, 0.0, 0.0, ink);
+            let y = name_h + if action.is_empty() && battery.is_none() { 0.0 } else { gap };
+            let beside = battery.is_some() && room - battery_w >= font.size * 3.0;
+            let action_g = layout(action, if beside { room - battery_w } else { room }, usize::MAX, ink);
+            let action_h = if action.is_empty() { 0.0 } else { action_g.size().y };
+            let battery_h = battery.as_ref().map_or(0.0, |g| g.size().y);
+            if beside {
+                let line = action_h.max(battery_h);
+                add(action_g, 0.0, y + (line - action_h) * 0.5, ink);
+                if let Some(g) = battery {
+                    add(g.clone(), room - g.size().x, y + (line - battery_h) * 0.5, battery_ink);
+                }
+                height = y + line;
+            } else {
+                add(action_g, 0.0, y, ink);
+                let value_y = y + action_h + if battery.is_some() && action_h > 0.0 { gap } else { 0.0 };
+                if let Some(g) = battery {
+                    add(g.clone(), room - g.size().x, value_y, battery_ink);
+                }
+                height = value_y + battery_h;
+            }
+        }
+        BtTextLayout { parts, height }
+    }
+
+    #[test]
+    fn w48_bluetooth_long_name_keeps_action_and_low_battery_in_own_cells() {
+        let ctx = egui::Context::default();
+        let low = Color32::from_rgb(232, 96, 70);
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            for width in [340.0 / scale, 680.0] {
+                let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let name = "合成设备 BluetoothControllerVeryLongSingleWord Фиктивное устройство ".repeat(5);
+                    let action = "Connected · Disconnect";
+                    let result = bluetooth_button_text(ui.painter(), width, egui::FontId::proportional(20.0 * scale),
+                        scale, &name, action, Some(5), Color32::WHITE, low);
+                    let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, result.height));
+                    let mut seen = Vec::new();
+                    for (g, offset, _) in &result.parts {
+                        let rect = Rect::from_min_size(egui::Pos2::ZERO + *offset, g.size());
+                        assert!(bounds.expand(0.5).contains_rect(rect));
+                        assert!(!seen.iter().any(|old: &Rect| {
+                            let overlap = old.intersect(rect);
+                            overlap.width() > 0.5 && overlap.height() > 0.5
+                        }));
+                        seen.push(rect);
+                    }
+                    assert!(result.parts.iter().any(|(g, _, _)| g.text() == action && !g.elided));
+                    assert!(result.parts.iter().any(|(g, _, color)| g.text() == "5%" && !g.elided && *color == low));
+                });
+                frame.textures_delta.clear();
+            }
+        }
+    }
+
+
     fn native_wrapped_info(
         q: &egui::Painter, label: &str, value: &str,
         label_font: egui::FontId, val_font: egui::FontId, inner_w: f32,
@@ -3711,6 +3821,61 @@ mod row_renderer {
                                 pos2(text_left, shown.center().y - galley.size().y * 0.5), galley, peer_ink);
                             dispatch_body(&child, &mut picked, f.actions, id, &hit, r, None,
                                 peer.is_some(), None, act);
+                            continue;
+                        }
+                        if steam_skin && section == BLUETOOTH
+                            && (key.starts_with("bt-dev-") || key.starts_with("bt-forget-"))
+                        {
+                            // Only this Bluetooth row's exact current ticket
+                            // supplies its separate title/status/value fields.
+                            let current = system::bluetooth_button_presentation(bp, &key, std::time::Instant::now());
+                            let (name, action, battery) = current.as_ref().map_or(
+                                (t!("Bluetooth unavailable"), "", None),
+                                |fields| (fields.name.as_str(), fields.action.as_str(), fields.battery));
+                            let btn_s = row_scale;
+                            let pad = steam_skin_settings::settings_field_inset(width, btn_s).min(width * 0.10);
+                            let icon_slot = (32.0 * btn_s).min(width * 0.16);
+                            let check_slot = if checked { (32.0 * btn_s).min(width * 0.16) } else { 0.0 };
+                            let room = (width - 2.0 * pad - icon_slot - check_slot).max(1.0);
+                            let low = steam_skin_settings::COLOR_SETTING_DANGER;
+                            let mut text_layout = bluetooth_button_text(&q, room, field_label_font.clone(),
+                                btn_s, name, action, battery, c, low);
+                            let h = field_height(text_layout.height, 0.0, false);
+                            let r = column.next(&mut y, h, row_gap);
+                            let caption = if current.is_some() { label.as_str() } else { t!("Bluetooth unavailable") };
+                            let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row,
+                                &mut reveal, &key, r, caption);
+                            let row_ink = if !danger && hit.focused { SpPalette::HIGH_EMPHASIS } else { c };
+                            if row_ink != c {
+                                text_layout = bluetooth_button_text(&q, room, field_label_font.clone(),
+                                    btn_s, name, action, battery, row_ink, low);
+                            }
+                            let p = q.with_clip_rect(shown.intersect(row_clip));
+                            let icon_cx = shown.left() + pad + icon_slot * 0.42;
+                            let primary = p.text(pos2(icon_cx, shown.center().y), Align2::CENTER_CENTER,
+                                icon, w::font((20.0 * btn_s).min(icon_slot).max(1.0)), row_ink);
+                            let text_base = pos2(shown.left() + pad + icon_slot,
+                                shown.center().y - text_layout.height * 0.5);
+                            let text_clip = Rect::from_min_size(text_base, vec2(room, text_layout.height));
+                            let text_p = p.with_clip_rect(text_clip);
+                            for (galley, offset, color) in text_layout.parts {
+                                let pos = text_base + offset - galley.rect.min.to_vec2();
+                                text_p.galley(pos, galley, color);
+                            }
+                            if checked && current.is_some() {
+                                let check_col = if hit.focused { SpPalette::HIGH_EMPHASIS }
+                                    else { steam_skin_settings::COLOR_SETTING_VALUE };
+                                p.text(pos2(shown.right() - pad - check_slot * 0.5, shown.center().y),
+                                    Align2::CENTER_CENTER, icons::CHECK,
+                                    w::font((20.0 * btn_s).min(check_slot).max(1.0)), check_col);
+                            }
+                            // No new focus ID or second gesture. Unproven or
+                            // not fully revealed rows cannot dispatch at all.
+                            if current.is_some() {
+                                dispatch_body(&child, &mut picked, f.actions, id, &hit, r, Some(primary),
+                                    !skin_overlay && child.is_enabled() && row_clip.contains_rect(r)
+                                        && !child.ctx().will_discard(), None, act);
+                            }
                             continue;
                         }
                         let (r, id, hit, primary) = if steam_skin && steam_launcher && section == STORAGE
