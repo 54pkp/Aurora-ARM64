@@ -894,7 +894,7 @@ mod tint_guard {
     ) -> Option<u8> {
         (!live_hdr && !direct_scanout && alpha != 0 && max != 0).then_some(alpha.min(max))
     }
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(super) struct ScopedOutput {
         pub(super) managed: bool,
         pub(super) hdr: Option<bool>,
@@ -1022,6 +1022,31 @@ pub(super) mod native_drawer {
     pub(in crate::bigpicture) enum Side {
         Guide,
         Qam,
+    }
+
+    /// The output state of the retained native drawable. No flip counter is
+    /// included: an equivalent fresh compositor receipt is not a visual change.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::bigpicture) struct PaintOutput {
+        wake: u64,
+        evidence: Option<tint_guard::ScopedOutput>,
+    }
+
+    impl PaintOutput {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub(in crate::bigpicture) fn capture() -> Self {
+            let wake = crate::odin_resume::recovery::global_wake_epoch();
+            let evidence = scoped_color_feedback_for_wake(wake).map(|sample| tint_guard::ScopedOutput {
+                managed: sample.managed,
+                hdr: sample.hdr,
+                direct_scanout: sample.direct_scanout,
+            });
+            Self { wake, evidence }
+        }
+
+        pub(in crate::bigpicture) fn observe(last: &mut Option<Self>, current: Option<Self>) -> bool {
+            std::mem::replace(last, current) != current
+        }
     }
 
     /// A single-use same-pass range of actual drawer paint, not open state, a
@@ -1239,28 +1264,32 @@ pub(super) mod native_drawer {
             self,
             ui: &Ui,
             plan: &ColorPassPlan,
-            wake: u64,
+            before: PaintOutput,
             current_native_peer: bool,
         ) {
-            let Some(observation) = scoped_color_feedback_for_wake(wake) else {
+            // The canonical ROOT plan itself can start a new broker ticket.
+            // A newly pending, revoked or changed observation must not color
+            // this pass using the previous output decision. Re-enter via the
+            // existing native frame waker; do not start a separate poller.
+            let current = PaintOutput::capture();
+            if current != before {
+                ui.ctx().request_repaint();
                 return;
-            };
+            }
             let Some(tint) = placement_alpha(
                 plan,
                 current_native_peer,
-                Some(tint_guard::ScopedOutput {
-                    managed: observation.managed,
-                    hdr: observation.hdr,
-                    direct_scanout: observation.direct_scanout,
-                }),
+                current.evidence,
                 live_compositor_supports_ctm(),
                 live_output_hdr_active(),
                 live_direct_scanout_active(),
             ) else {
                 return;
             };
-            if crate::odin_resume::recovery::global_wake_epoch() == wake {
+            if crate::odin_resume::recovery::global_wake_epoch() == before.wake {
                 self.paint_checked(ui, tint);
+            } else {
+                ui.ctx().request_repaint();
             }
         }
 
@@ -1321,6 +1350,36 @@ pub(super) mod native_drawer {
                 managed: true,
                 hdr: Some(false),
                 direct_scanout: Some(false),
+            }
+        }
+
+        #[test]
+        fn w48_retained_drawable_repaints_on_revocation_and_fresh_coverage() {
+            let known = known_composited_sdr();
+            let sdr = PaintOutput { wake: 7, evidence: Some(known) };
+            let expired = PaintOutput {
+                evidence: Some(tint_guard::ScopedOutput { hdr: None, direct_scanout: None, ..known }),
+                ..sdr
+            };
+            let hdr = PaintOutput {
+                evidence: Some(tint_guard::ScopedOutput { hdr: Some(true), ..known }),
+                ..sdr
+            };
+            let resumed = PaintOutput { wake: 8, ..sdr };
+            let mut last = None;
+            for (next, changed) in [
+                (Some(sdr), true),
+                (Some(sdr), false), // equivalent fresh broker evidence
+                (Some(expired), true),
+                (Some(expired), false),
+                (Some(hdr), true),
+                (Some(sdr), true),
+                (Some(resumed), true), // same mode, different wake
+                (None, true),         // lost current drawer authorization
+                (None, false),
+            ] {
+                assert_eq!(PaintOutput::observe(&mut last, next), changed);
+                assert_eq!(last, next);
             }
         }
 
