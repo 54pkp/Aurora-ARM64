@@ -1051,6 +1051,19 @@ pub(crate) fn draw(
     top: f32,
     model: &GameDetailModel,
 ) -> (f32, Option<GameDetailAction>) {
+    // The model's original cancelable result comes from copy authorization.
+    // Present the actual shared admission readback while that turn remains
+    // pending; neither rejection nor timeout means the game was cancelled.
+    let waiting_model = if matches!(model.primary_cta, PrimaryCtaKind::Launching { cancelable: true, .. }) {
+        f.app.state.pending_launch_cancel_scope(model.app_id)
+            .and_then(|scope| f.app.launch_progress.cancel_turn_feedback(&scope, f.now))
+            .map(|label| {
+                let mut waiting = model.clone();
+                waiting.primary_cta = PrimaryCtaKind::Launching { label: label.into(), cancelable: false };
+                waiting
+            })
+    } else { None };
+    let model = waiting_model.as_ref().unwrap_or(model);
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let glyph_family = bp.active_glyph_family(pad_mode);
     let steam_surface = bp.is_steam_skin();
@@ -1112,6 +1125,8 @@ pub(crate) fn draw(
     // launches; preserve their separate permissions, but bind the same view.
     let secondary_scope = (bp.page() == Page::Game(model.app_id)
         && model.app_id != 0 && detail_retry_input(bp, ui, f)
+        && !bp.launch_modal_owns_input() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && !bp.cloud_conflict.is_open() && !f.app.overlay.is_visible()
         && super::super::handoff::focused(ui.ctx()))
         .then(|| detail_secondary_scope_key(primary_scope.key, bp, f, model));
     let achievement = detail_achievement_view(bp, ui, f, model, primary_scope.key);
@@ -1157,6 +1172,20 @@ pub(crate) fn draw(
         navigation,
     );
 
+    // Revoke the primary row receipt if its final presentation no longer owns input.
+    let row_surface_current = secondary_scope.is_some()
+        && bp.page() == Page::Game(model.app_id) && detail_retry_input(bp, ui, f)
+        && !bp.launch_modal_owns_input() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && !bp.cloud_conflict.is_open() && !f.app.overlay.is_visible()
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && super::super::handoff::focused(ui.ctx());
+    if action.as_ref().is_some_and(|a| matches!(a, GameDetailAction::PrimaryCta | GameDetailAction::OpenStorePage))
+        && !row_surface_current
+    {
+        let _ = take_primary_release(ui);
+        action = None;
+    }
+
     // The row receipt is visit-local. Recheck the live binding immediately
     // before returning to the dispatching host; Start/F9 is a separate entry.
     if action.as_ref().is_some_and(|action| matches!(action,
@@ -1164,11 +1193,7 @@ pub(crate) fn draw(
         | GameDetailAction::ToggleFavorite | GameDetailAction::OpenGearMenu)
         && !(f.start && matches!(action, GameDetailAction::OpenGearMenu)))
     {
-        let still_current = secondary_scope.is_some()
-            && bp.page() == Page::Game(model.app_id) && detail_retry_input(bp, ui, f)
-            && super::super::handoff::focused(ui.ctx())
-            && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
-            && {
+        let still_current = row_surface_current && {
                 let current = super::super::screens::detail_primary_scope(bp, f, model.app_id);
                 Some(detail_secondary_scope_key(current.key, bp, f, model)) == secondary_scope
             };
@@ -1188,6 +1213,7 @@ pub(crate) fn draw(
         match auxiliary {
             Some(DetailAuxiliary::ReviewFamilyCopies)
                 if take_primary_release(ui) == Some(super::super::screens::detail_primary_scope(bp, f, model.app_id).key)
+                    && row_surface_current
                     && family.as_ref().is_some_and(|detail| {
                         detail.remedy == Some(FamilyRemedy::ReviewCopies) && detail.review_available
                     }) && super::super::identity::copy_access_scope(&f.app.state, model.app_id).is_some() =>
@@ -1712,6 +1738,25 @@ impl DetailPrimaryGesture {
         self.frame = frame;
         accepted
     }
+
+    // Exact presented hit binding, not merely the current paint. Opening,
+    // geometry changes, navigation and repeated egui passes cannot adopt an
+    // input edge intended for a previous action.
+    fn observe_presented(&mut self, frame: u64, visible: Option<Id>, press: bool,
+        inside: bool, down: bool, release: bool, clicked: bool, activation: bool,
+        navigation_batch: bool) -> bool
+    {
+        let stable = visible.is_some() && self.visible == visible
+            && self.frame.checked_add(1) == Some(frame);
+        if !stable || navigation_batch { self.pressed = None; }
+        if self.frame == frame {
+            self.visible = None;
+            self.pressed = None;
+            return false;
+        }
+        self.observe(frame, visible, press, inside && stable && !navigation_batch,
+            down, release, clicked, stable && !navigation_batch && activation)
+    }
 }
 
 fn primary_release_id(ui: &Ui) -> Id {
@@ -1763,6 +1808,7 @@ fn observe_detail_gesture(ui: &Ui, gesture: impl std::hash::Hash, binding: Optio
 
 #[derive(Clone, Copy, Hash)]
 enum DetailSecondaryAction {
+    Primary,
     Stop,
     Controller,
     Gear { soundtrack: bool },
@@ -1819,14 +1865,43 @@ fn observe_detail_secondary(ui: &Ui, id: Id, scope: Option<Id>, action: DetailSe
     let frame = ui.ctx().cumulative_frame_nr();
     ui.ctx().data_mut(|d| {
         let mut gesture = d.get_temp::<DetailPrimaryGesture>(key).unwrap_or_default();
-        let stable = visible.is_some() && gesture.visible == visible
-            && gesture.frame.checked_add(1) == Some(frame);
-        if navigation_batch { gesture.pressed = None; }
-        let accepted = gesture.observe(frame, visible, press, inside && stable && !navigation_batch, down,
-            release, clicked, stable && !navigation_batch && hit.activated && (clicked || controller_eligible));
+        let accepted = gesture.observe_presented(frame, visible, press, inside, down,
+            release, clicked, hit.activated && (clicked || controller_eligible), navigation_batch);
         d.insert_temp(key, gesture);
         accepted
     })
+}
+
+#[test]
+fn w41_detail_primary_requires_presented_hit_across_actual_stage_matrix() {
+    // The actual renderer supplies scope generations, not display labels or
+    // per-frame download percentages.
+    let stages = [("install", 1), ("download", 2), ("pause", 3), ("verify", 4),
+        ("prepare", 5), ("running", 6), ("exit", 7)];
+    let mut g = DetailPrimaryGesture::default();
+    let mut frame = 1;
+    for (stage, generation) in stages {
+        let key = Id::new((10_u32, stage, generation, 1_u64, "full-hit"));
+        assert!(!g.observe_presented(frame, Some(key), true, true, true, false, false, false, false));
+        assert!(!g.observe_presented(frame+1, Some(key), false, true, false, true, true, true, false));
+        assert!(!g.observe_presented(frame+2, Some(key), true, true, true, false, false, false, false));
+        assert!(g.observe_presented(frame+3, Some(key), false, true, false, true, true, true, false));
+        assert!(!g.observe_presented(frame+3, Some(key), false, false, false, false, false, true, false));
+        frame += 4;
+    }
+    let old = Id::new((10_u32, "stop", 6, 1_u64, "full-hit"));
+    let new = Id::new((11_u32, "stop", 8, 1_u64, "full-hit"));
+    assert!(!g.observe_presented(frame, Some(old), false, false, false, false, false, false, false));
+    assert!(!g.observe_presented(frame+1, Some(old), true, true, true, false, false, false, false));
+    assert!(!g.observe_presented(frame+2, Some(new), false, true, false, true, true, true, false));
+    assert!(!g.observe_presented(frame+3, Some(new), false, false, false, false, false, true, true));
+    assert!(g.observe_presented(frame+4, Some(new), false, false, false, false, false, true, false));
+    let moved = Id::new((11_u32, "stop", 8, 1_u64, "moved-hit"));
+    assert!(!g.observe_presented(frame+5, Some(new), true, true, true, false, false, false, false));
+    assert!(!g.observe_presented(frame+6, Some(moved), false, true, false, true, true, true, false));
+    assert!(!g.observe_presented(frame+7, None, false, false, false, false, false, true, false));
+    assert!(!g.observe_presented(frame+8, Some(moved), false, false, false, false, false, true, false));
+    assert!(g.observe_presented(frame+9, Some(moved), false, false, false, false, false, true, false));
 }
 
 #[test]
@@ -2171,12 +2246,17 @@ fn draw_inner_observed(
         Some(_) => scope.is_some() || fixture,
         None => scope.is_some_and(|scope| scope.actionable) || fixture,
     } && !gear_owns_input && ui.is_enabled();
-    let binding = scope.map(|scope| Id::unique((scope.key, match remedy {
-        Some(FamilyRemedy::ReviewCopies) => 1u8,
-        Some(FamilyRemedy::ViewStore) => 2,
-        Some(FamilyRemedy::NoAction) => 3,
-        None => 0,
-    })));
+    let binding = scope.zip(input.secondary_scope).map(|(scope, view_scope)| private_ui_id((
+        scope.key, view_scope, match remedy {
+            Some(FamilyRemedy::ReviewCopies) => 1u8,
+            Some(FamilyRemedy::ViewStore) => 2,
+            Some(FamilyRemedy::NoAction) => 3,
+            None => 0,
+        })));
+    let primary_controller = detail_secondary_controller(bp, play_id);
+    let primary_navigation = input.start || input.lb || input.rb
+        || bp.focus.last_dir.is_some() || bp.focus.moved;
+    let primary_clip = clip.intersect(view);
     // A visually disabled CTA is not a focus candidate. Recover to Manage,
     // but consume A belonging to the retired Play target before changing
     // focus; otherwise the same edge becomes an unintended Gear invocation.
@@ -2185,7 +2265,6 @@ fn draw_inner_observed(
         bp.focus.take_press();
         bp.focus.current = bp.preferred;
     }
-    let controller = detail_secondary_controller(bp, play_id);
     let mut inert_focus = super::super::focus::Focus::default();
     let focus = if enabled { &mut bp.focus } else { &mut inert_focus };
     let hit = ui.add_enabled_ui(enabled, |ui| {
@@ -2214,8 +2293,9 @@ fn draw_inner_observed(
     let accepted = if fixture {
         enabled && hit.activated
     } else {
-        observe_detail_gesture(ui, "detail-primary-gesture", binding, layout.play_btn_rect, clip, &hit,
-            enabled && action.is_none() && bp.focus.last_dir.is_none(), controller)
+        observe_detail_secondary(ui, play_id, binding, DetailSecondaryAction::Primary,
+            layout.play_btn_rect, primary_clip, &hit, enabled && action.is_none() && bp.focus.last_dir.is_none(),
+            primary_controller, primary_navigation)
     };
     if accepted && action.is_none() && auxiliary.is_none()
         && (remedy.is_none() || !bp.focus.moved)

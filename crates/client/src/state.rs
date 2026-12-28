@@ -39,6 +39,10 @@ pub struct State {
     #[doc(hidden)]
     pub osk_inventory: crate::OskInventory,
     pub phase: Phase,
+    #[doc(hidden)]
+    pub connection_attempt: Option<u64>,
+    #[doc(hidden)]
+    pub connection_attempt_floor: u64,
     /// Voice chat snapshot; never restored from an old authenticated transport.
     pub voice: model::voice::VoiceState,
     pub voice_settings: model::voice::VoiceSettings,
@@ -817,7 +821,51 @@ impl State {
         }
     }
 
+    pub(crate) fn legacy_link_origin(&self) -> Option<crate::LegacyLinkOrigin> {
+        (self.phase == Phase::LoggedIn && self.steam_id != 0 && self.launch_epoch != 0)
+            .then_some(crate::LegacyLinkOrigin {
+                owner: self.steam_id, transport: self.launch_epoch,
+                kind: crate::LegacyLinkKind::of(self.link),
+            })
+    }
+
+    /// Validate before *any* observer or reducer can retire authenticated
+    /// state. Scoped actor events project to the established login UI syntax.
+    pub fn project_login_event<'a>(&self, event: &'a Event) -> Option<std::borrow::Cow<'a, Event>> {
+        use std::borrow::Cow;
+        let pre_auth = matches!(self.phase, Phase::Connecting | Phase::Qr(_) | Phase::Guard(_));
+        match event {
+            Event::ConnectingScoped { attempt } =>
+                (*attempt > self.connection_attempt_floor).then_some(Cow::Owned(Event::Connecting)),
+            Event::ConnectionErrorScoped { attempt, account, message, offline_ready } =>
+                (pre_auth && *attempt != 0 && self.connection_attempt == Some(*attempt)).then(|| Cow::Owned(
+                    Event::ConnectionError { account: account.clone(), message: message.clone(), offline_ready: *offline_ready })),
+            Event::ConnectionError { .. } =>
+                (pre_auth && self.connection_attempt.is_none()).then_some(Cow::Borrowed(event)),
+            Event::Connecting if self.connection_attempt.is_some() => None,
+            _ => Some(Cow::Borrowed(event)),
+        }
+    }
+
     pub fn apply(&mut self, e: &Event) {
+        let Some(projected) = self.project_login_event(e) else { return; };
+        let floor = self.connection_attempt_floor;
+        let prior = self.connection_attempt;
+        self.apply_projected(&projected);
+        // Reducer resets use State::default(); never reset the attempt floor.
+        self.connection_attempt_floor = self.connection_attempt_floor.max(floor);
+        self.connection_attempt = match e {
+            Event::ConnectingScoped { attempt } => {
+                self.connection_attempt_floor = *attempt;
+                Some(*attempt)
+            }
+            Event::Connecting | Event::ConnectionError { .. } | Event::ConnectionErrorScoped { .. }
+            | Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_) => None,
+            _ => prior,
+        };
+    }
+
+    fn apply_projected(&mut self, e: &Event) {
         // A same-account authentication invalidates its old reads immediately,
         // even before the actor publishes the new numeric LaunchEpoch. A
         // transport coming back Online alone does not re-arm the old epoch.
@@ -885,6 +933,9 @@ impl State {
             self.integrity_verify_rejections.clear();
         }
         match e {
+            Event::ConnectingScoped { .. } | Event::ConnectionErrorScoped { .. } => {
+                // The public entry normalizes these only after admission.
+            }
             Event::Connecting => {
                 self.stop_review_binding = None;
                 self.retire_voice();
@@ -5217,4 +5268,55 @@ fn w33_store_recs_exact_attempt_language_and_current_epoch() {
     assert!(state.store_recs_for("schinese").is_some());
     state.apply(&Event::LoggedIn { steam_id: 8, account: "other".into() });
     assert!(state.store_recs_for("schinese").is_none());
+}
+
+#[test]
+fn w39_connection_error_attempt_rejects_same_name_replacement_before_all_resets() {
+    let mut state = State::default();
+    let error = |attempt| Event::ConnectionErrorScoped { attempt, account: "same".into(),
+        message: "synthetic network failure".into(), offline_ready: true };
+    state.apply(&Event::ConnectingScoped { attempt: 11 });
+    state.apply(&error(11));
+    assert_eq!(state.last_error.as_deref(), Some("synthetic network failure"));
+    assert_eq!(state.connection_attempt_floor, 11);
+    state.apply(&Event::ConnectingScoped { attempt: 12 });
+    assert!(state.project_login_event(&error(11)).is_none());
+    state.apply(&error(11)); // same account name, wrong attempt
+    assert_eq!(state.phase, Phase::Connecting);
+    assert_eq!(state.connection_attempt, Some(12));
+    assert!(state.last_error.is_none());
+    state.apply(&Event::LoggedIn { steam_id: 42, account: "same".into() });
+    state.apply(&Event::LaunchEpoch { owner: 42, epoch: 91 });
+    let revision = state.playing_revision;
+    let consent = state.download_consent_generation;
+    state.apply(&error(12)); // late even if origin was once current
+    let bare = Event::ConnectionError { account: "same".into(), message: "late bare".into(), offline_ready: false };
+    assert!(state.project_login_event(&bare).is_none());
+    state.apply(&bare);
+    assert_eq!(state.phase, Phase::LoggedIn);
+    assert_eq!(state.steam_id, 42);
+    assert_eq!(state.launch_epoch, 91);
+    assert_eq!(state.playing_revision, revision);
+    assert_eq!(state.download_consent_generation, consent);
+    state.apply(&Event::LoginCancelled);
+    state.apply(&Event::ConnectingScoped { attempt: 11 });
+    assert_eq!(state.phase, Phase::LoggedOut);
+    state.apply(&Event::ConnectingScoped { attempt: 13 });
+    state.apply(&error(13)); // a real current new failure still enters recovery
+    assert_eq!(state.last_error.as_deref(), Some("synthetic network failure"));
+}
+
+#[test]
+fn w39_legacy_connection_error_remains_available_only_for_unscoped_preauth() {
+    let mut state = State::default();
+    let error = Event::ConnectionError { account: "saved".into(), message: "real legacy failure".into(), offline_ready: true };
+    state.apply(&Event::Connecting);
+    assert!(state.project_login_event(&error).is_some());
+    state.apply(&error);
+    assert_eq!(state.last_error.as_deref(), Some("real legacy failure"));
+    state.apply(&Event::ConnectingScoped { attempt: 1 });
+    assert!(state.project_login_event(&error).is_none());
+    state.apply(&error);
+    assert_eq!(state.phase, Phase::Connecting);
+    assert!(state.last_error.is_none());
 }
