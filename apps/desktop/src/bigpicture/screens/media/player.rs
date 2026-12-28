@@ -982,10 +982,24 @@ fn draw_rail(
     }
 }
 
+// The viewport summary may lag a raw loss-of-focus event by one input
+// pass. The earlier explicit retirement wins, even if focus returns in
+// the same batch: no old decode/PCM or pointer draft can cross that loss.
+fn playback_focus_live(raw_focused: bool, viewport_focused: Option<bool>,
+    minimized: Option<bool>, focus_lost_event: bool) -> bool
+{
+    raw_focused && viewport_focused != Some(false) && minimized != Some(true) && !focus_lost_event
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) -> bool {
     let Some(mut s) = bp.media.local_player.take() else { return false; };
-    let visible = ui.is_enabled() && ui.is_visible() && area.intersect(ui.clip_rect()).is_positive()
-        && ui.ctx().input(|i| i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
+    // Paintability is independent of authority: if a visible UI is disabled
+    // or loses window focus we must still replace the previous image with black.
+    let paintable = ui.is_visible() && area.intersect(ui.clip_rect()).is_positive();
+    let visible = ui.is_enabled() && paintable && ui.ctx().input(|i| playback_focus_live(
+        i.raw.focused, i.viewport().focused, i.viewport().minimized,
+        i.raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))),
+    ));
     let valid = visible && s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx());
     if !valid || (s.closing.is_none() && !s.lease.renew_visible()) {
         s.close();
@@ -1030,7 +1044,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     if s.closing.is_some() {
         // Clear the viewport before any stopping message: do not leave a
         // previously rendered frame visible through revocation/worker join.
-        if visible {
+        if paintable {
             ui.painter().with_clip_rect(area.intersect(ui.clip_rect()))
                 .rect_filled(area, 0.0, Color32::BLACK);
         }
@@ -1484,6 +1498,17 @@ mod tests{
         assert_eq!(gesture.observe(4, Some(current), true, (false, true), focus, focus), None);
         assert_eq!(gesture.observe(6, Some(current), false, (true, false), focus, focus), None,
             "a hidden or unpainted frame breaks the held receipt");
+    }
+
+    #[test]
+    fn w49_player_raw_focus_loss_retires_even_with_stale_viewport_summary() {
+        assert!(playback_focus_live(true, Some(true), Some(false), false));
+        assert!(playback_focus_live(true, None, None, false));
+        assert!(!playback_focus_live(false, Some(true), Some(false), false));
+        assert!(!playback_focus_live(true, Some(true), Some(false), true));
+        assert!(!playback_focus_live(true, None, None, true));
+        assert!(!playback_focus_live(true, Some(false), Some(false), false));
+        assert!(!playback_focus_live(true, Some(true), Some(true), false));
     }
 
     #[test]
