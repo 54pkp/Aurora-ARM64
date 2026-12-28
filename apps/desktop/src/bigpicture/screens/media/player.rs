@@ -279,16 +279,23 @@ enum RailInput {
     Keys,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RailView {
+    proof: FrameProof,
+    geometry: TimelineGeometry,
+    duration_bits: u64,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct RailDraft {
-    proof: FrameProof,
+    view: RailView,
     input: RailInput,
     target: f64,
 }
 
 impl RailDraft {
-    fn current(self, proof: Option<FrameProof>) -> Option<Self> {
-        (proof == Some(self.proof)).then_some(self)
+    fn current(self, view: Option<RailView>) -> Option<Self> {
+        (view == Some(self.view)).then_some(self)
     }
 }
 
@@ -306,17 +313,32 @@ impl RailRange {
         Some(Self { position: position.clamp(0.0, duration), duration })
     }
 
+    fn from_presented(pts: f64, duration: f64, ended: bool) -> Option<Self> {
+        if !pts.is_finite() { return None; }
+        // Only a real terminal decoder status reaches the exclusive end.
+        // The final decoded frame itself usually starts before that endpoint.
+        Self::from_readback(if ended { duration } else { pts }, duration)
+    }
+
     fn pointer_target(self, axis: Rect, x: f32) -> Option<f64> {
-        if !x.is_finite() || !axis.is_finite() || axis.width() <= 0.0 {
-            return None;
-        }
-        let fraction = (f64::from(x) - f64::from(axis.left())) / f64::from(axis.width());
-        Some(fraction.clamp(0.0, 1.0) * self.duration)
+        Some(timeline_fraction(axis, x)? * self.duration)
     }
 
     fn shifted(self, base: f64, seconds: f64) -> f64 {
         (base + seconds).clamp(0.0, self.duration)
     }
+}
+
+fn playback_readback_ms(seconds: f64, duration: f64) -> String {
+    if !seconds.is_finite() || seconds<0.0 || !duration.is_finite() || duration<=0.0 {
+        return "–:–".into();
+    }
+    // Frame PTS retain their original precision for the half-open gate;
+    // display truncates only after correcting binary float roundoff at
+    // actual microsecond boundaries.
+    let ms=((seconds.min(duration)*1_000_000.0).round() as u64)/1000;
+    if duration<1.0 || ms%1000!=0 { format_trim_ms(ms) }
+    else { playback_time(seconds.min(duration)) }
 }
 
 fn playback_time(seconds: f64) -> String {
@@ -416,17 +438,17 @@ struct SelectionPreview {
     launch_epoch: u64,
 }
 
-fn selection_contains(range: ClipTrimRange, seconds: f64) -> bool {
-    seconds.is_finite() && seconds >= f64::from(range.start_secs)
-        && seconds < f64::from(range.end_secs)
+fn selection_contains(range: ClipTrimRangeMs, seconds: f64) -> bool {
+    seconds.is_finite() && range.start_ms<range.end_ms
+        && seconds>=range.start_ms as f64/1000.0 && seconds<range.end_ms as f64/1000.0
 }
 
-fn selection_frame_allowed(range: ClipTrimRange, ticket: u64, frame_ticket: u64,
+fn selection_frame_allowed(range: ClipTrimRangeMs, ticket: u64, frame_ticket: u64,
     authorized: bool, pts: f64) -> bool {
     authorized && ticket != 0 && frame_ticket == ticket && selection_contains(range, pts)
 }
 
-fn selection_must_stop(range: ClipTrimRange, ticket: u64, clock: f64, ended: bool,
+fn selection_must_stop(range: ClipTrimRangeMs, ticket: u64, clock: f64, ended: bool,
     frame: Option<(u64, f64)>, authorized: bool) -> bool
 {
     ended || !selection_contains(range, clock)
@@ -470,6 +492,8 @@ pub(super) struct Session {
     notice: Option<PlaybackNotice>,
     seek_draft: Option<RailDraft>,
     volume_draft: Option<RailDraft>,
+    seek_pointer: TimelinePointer<RailView>,
+    volume_pointer: TimelinePointer<RailView>,
     button_gestures: [ButtonGesture; 4],
     preferred: bool,
     selection: Option<SelectionPreview>,
@@ -543,7 +567,7 @@ impl Session {
         }
         let asset = recording::owned_recording_assets(root, scope.0).remove(&source)?;
         if !receipt_matches(&asset, scope.0, scope.1, &source)
-            || selection.as_ref().is_some_and(|p| u64::from(p.key.range.end_secs) * 1000 > asset.duration_ms)
+            || selection.as_ref().is_some_and(|p| p.key.range.end_ms > asset.duration_ms)
         {
             return None;
         }
@@ -577,7 +601,7 @@ impl Session {
         // The same verified pinned token now also carries the immutable
         // half-open PCM boundary. This binds bounds, not sound permission.
         let token = if let Some(preview) = &selection {
-            token.with_selection_bounds(preview.key.range.start_secs, preview.key.range.end_secs).ok()?
+            token.with_selection_bounds_ms(preview.key.range.start_ms, preview.key.range.end_ms).ok()?
         } else { token };
         // Set silence before workers exist. The selected first frame remains
         // paused so even a one-second range offers a fresh explicit sound
@@ -587,14 +611,16 @@ impl Session {
         } else { video::Options::default() };
         let (mut player, lease) = video::Player::new_local(ctx, token, opts).ok()?;
         if let Some(preview) = &selection {
-            player.seek(f64::from(preview.key.range.start_secs));
+            player.seek(preview.key.range.start_ms as f64/1000.0);
         }
         Some(Self {
             player, lease, origin, scope, view_epoch, uid: recording_trim_uid(),
             login: Login::capture(&app.state), stamp, identity: identity_expected,
             publication, cancelled, initial: Some(InitialCheck { deadline, receipt }), verified: None,
             recheck: None, play_on_frame: selection.is_none(), closing: None, notice: None,
-            seek_draft: None, volume_draft: None, button_gestures: Default::default(),
+            seek_draft: None, volume_draft: None,
+            seek_pointer: Default::default(), volume_pointer: Default::default(),
+            button_gestures: Default::default(),
             preferred: true, selection,
         })
     }
@@ -690,6 +716,8 @@ impl Session {
     fn stop(&mut self, notice: Option<PlaybackNotice>) {
         self.seek_draft = None;
         self.volume_draft = None;
+        self.seek_pointer = Default::default();
+        self.volume_pointer = Default::default();
         self.button_gestures = Default::default();
         self.cancelled.store(true, Ordering::Release);
         self.lease.cancel();
@@ -718,7 +746,7 @@ impl Session {
         }
     }
 
-    fn playback_action(&mut self, action: PlaybackAction) {
+    fn playback_action(&mut self, action: PlaybackAction, timeline: Option<RailRange>) {
         // Selection actions are handled by their own visible checked controls.
         // Ordinary seek, replay-from-zero or mixer commands cannot escape it.
         if self.selection.is_some() {
@@ -730,12 +758,15 @@ impl Session {
                 match intent {
                     ButtonIntent::Play | ButtonIntent::Replay => self.player.play(),
                     ButtonIntent::Pause => {
-                        let position = self.player.position();
-                        self.player.pause();
-                        self.player.seek(position);
+                        if let Some(timeline) = timeline {
+                            // Freeze the submitted picture, not the interpolated
+                            // audio clock. A seek still retires old buffered PCM.
+                            self.player.pause();
+                            self.player.seek(timeline.position);
+                        }
                     }
                     ButtonIntent::SkipBack | ButtonIntent::SkipForward => {
-                        if let Some(timeline) = RailRange::from_readback(self.player.position(), self.player.duration()) {
+                        if let Some(timeline) = timeline {
                             let delta = if intent == ButtonIntent::SkipBack { -5.0 } else { 5.0 };
                             self.player.seek(timeline.shifted(timeline.position, delta));
                         }
@@ -743,7 +774,11 @@ impl Session {
                     ButtonIntent::Mute { was_muted } => self.player.set_muted(!was_muted),
                 }
             }
-            PlaybackAction::Seek(position) => self.player.seek(position),
+            PlaybackAction::Seek(position) => {
+                if let Some(timeline) = timeline.filter(|_| position.is_finite()) {
+                    self.player.seek(position.clamp(0.0, timeline.duration));
+                }
+            }
             PlaybackAction::Volume(volume) if self.player.has_audio() => {
                 self.player.set_volume(volume);
             }
@@ -768,59 +803,44 @@ impl Session {
 
 fn edit_rail(
     draft: &mut Option<RailDraft>,
+    pointer: &mut TimelinePointer<RailView>,
     focus: &mut crate::bigpicture::focus::Focus,
     ui: &Ui,
     id: Id,
     rail: Rect,
     axis: Rect,
     clip: Rect,
+    scale: f32,
     proof: Option<FrameProof>,
     timeline: Option<RailRange>,
 ) -> (bool, bool, Option<f64>) {
-    let Some((proof, timeline)) = proof.zip(timeline)
-        .filter(|_| axis.width() > 0.0 && media_d01_visible(ui, rail, clip)) else {
-        *draft = None;
-        return (false, false, None);
-    };
-    *draft = draft.and_then(|draft| draft.current(Some(proof)));
-
+    let current = proof.zip(timeline).and_then(|(proof, timeline)| {
+        let geometry = TimelineGeometry::new(rail, axis, ui.ctx().pixels_per_point(), scale)?;
+        (media_d01_visible(ui, rail, clip) && !ui.ctx().will_discard()).then_some(
+            (RailView { proof, geometry, duration_bits: timeline.duration.to_bits() }, timeline),
+        )
+    });
     // The focus owner handles keyboard/controller activation. The separate
-    // widget owns pointer capture. Neither may consume the other's gesture.
-    let response = ui.interact(
-        rail, id.with(("pointer", proof.decode_epoch)), egui::Sense::click_and_drag(),
-    );
-    let primary = egui::PointerButton::Primary;
-    let (pressed, down, released) = ui.input(|i| (
-        i.pointer.button_pressed(primary), i.pointer.primary_down(),
-        i.pointer.button_released(primary),
+    // widget owns only the current pointer gesture.
+    let response = current.map(|(view, _)| ui.interact(
+        rail, id.with(("pointer", view.proof.decode_epoch)), egui::Sense::click_and_drag(),
     ));
-    let clicked = response.clicked_by(primary);
-    let point = response.interact_pointer_pos();
-    if pressed && (response.is_pointer_button_down_on() || clicked)
-        && let Some(point) = point.filter(|p| rail.contains(*p))
-        && let Some(target) = timeline.pointer_target(axis, point.x)
-    {
-        restore_focus(focus, id);
-        *draft = Some(RailDraft { proof, input: RailInput::Pointer, target });
-    }
+    let sample = TimelinePointerSample::read(ui, rail, clip, response.as_ref());
+    let pointer = pointer.observe(ui.ctx().cumulative_frame_nr(), current.map(|(view, _)| view), sample);
+    let Some((view, timeline)) = current else {
+        *draft = None;
+        return (false, pointer.blocking, None);
+    };
+    *draft = draft.and_then(|draft| draft.current(Some(view)));
 
     let mut target = None;
-    let pointer_active = draft.is_some_and(|draft| draft.input == RailInput::Pointer);
-    if pointer_active {
-        if let Some(draft) = draft
-            && let Some(target) = point.and_then(|p| timeline.pointer_target(axis, p.x))
-        {
-            draft.target = target;
-        }
-        if released || !down {
-            let finished = draft.take();
-            // A cancelled / hidden touch with no real release event never
-            // causes playback to jump, even if its last target was valid.
-            if released && !down && point.is_some() && (clicked || response.drag_stopped()) {
-                target = finished.map(|draft| draft.target);
-            }
-        }
+    if pointer.blocking {
+        if pointer.started { restore_focus(focus, id); }
+        *draft = pointer.preview_x.and_then(|x| timeline.pointer_target(axis, x))
+            .map(|target| RailDraft { view, input: RailInput::Pointer, target });
+        target = pointer.committed_x.and_then(|x| timeline.pointer_target(axis, x));
     } else {
+        if draft.is_some_and(|draft| draft.input == RailInput::Pointer) { *draft = None; }
         let from_rail = focus.direction_source_id() == Some(id);
         if let Some(draft) = draft.as_mut()
             && from_rail
@@ -838,13 +858,13 @@ fn edit_rail(
             if let Some(draft) = draft.take() {
                 target = Some(draft.target);
             } else {
-                *draft = Some(RailDraft { proof, input: RailInput::Keys, target: timeline.position });
+                *draft = Some(RailDraft { view, input: RailInput::Keys, target: timeline.position });
             }
         }
     }
     // Rect::NOTHING prevents a second egui click widget over the same rail.
     let hit = focus.item(ui, id, rail, Rect::NOTHING, Place::Page);
-    (hit.focused, pointer_active, target)
+    (hit.focused, pointer.blocking, target)
 }
 
 fn rail_art(rail: Rect) -> Rect {
@@ -986,11 +1006,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         let mode = if s.player.local_selection_audio_active() { t!("Preview selection (with sound)") }
             else { t!("Preview selection (muted)") };
         let text = format!("{} · {} – {}", mode,
-            playback_time(f64::from(range.start_secs)), playback_time(f64::from(range.end_secs)));
+            format_trim_ms(range.start_ms), format_trim_ms(range.end_ms));
         paint::line(&painter, pos2(area.center().x, area.top() + header * 0.5),
             Align2::CENTER_CENTER, &text, w::font_bold(16.0 * scale), f.t.text, area.width());
     }
     let mut proof = None;
+    let mut presented_pts = None;
     if let Some(frame) = frame.filter(|frame| frame.ticket == s.lease.ticket()
         && s.selection.as_ref().is_none_or(|p| selection_frame_allowed(p.key.range,
             s.lease.ticket(), frame.ticket, authorized, frame.pts_seconds)))
@@ -1003,6 +1024,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             if s.lease.mark_view_frame(&frame) {
                 proof = Some(FrameProof::from_frame(&frame, verified));
+                presented_pts = Some(frame.pts_seconds);
                 if s.play_on_frame {
                     s.play_on_frame = false;
                     if s.player.status() != video::Status::Ended { s.player.play(); }
@@ -1098,9 +1120,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         return true;
     }
 
-    // Read the media clock only in a frame that could actually be submitted.
-    // After a seek, the new requested position isn't verified until then.
-    let timeline = proof.and_then(|_| RailRange::from_readback(s.player.position(), s.player.duration()));
+    // Until a frame is genuinely submitted, a requested seek target or
+    // interpolated clock is not display evidence. EOF is the one exact end.
+    let timeline = presented_pts.and_then(|pts| RailRange::from_presented(
+        pts, s.player.duration(), s.player.status() == video::Status::Ended,
+    ));
     let audio = proof.is_some() && s.player.has_audio();
     let center_y = stage.bottom() + bar * 0.55;
     let rails = Rect::from_min_max(pos2(area.left(), stage.bottom()), pos2(area.right(), center_y))
@@ -1114,17 +1138,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     let seek_id = s.control(7);
     let volume_id = s.control(8);
     let (seek_focus, seek_pointer, seek) = edit_rail(
-        &mut s.seek_draft, &mut bp.focus, ui, seek_id, seek_rail, axis(seek_rail), clip, proof, timeline,
+        &mut s.seek_draft, &mut s.seek_pointer, &mut bp.focus, ui, seek_id, seek_rail, axis(seek_rail), clip, scale, proof, timeline,
     );
     let (volume_focus, volume_pointer, changed_volume) = edit_rail(
-        &mut s.volume_draft, &mut bp.focus, ui, volume_id, volume_rail, axis(volume_rail), clip, proof, volume,
+        &mut s.volume_draft, &mut s.volume_pointer, &mut bp.focus, ui, volume_id, volume_rail, axis(volume_rail), clip, scale, proof, volume,
     );
     if volume_pointer { s.seek_draft = None; }
     let timestamp = if let Some(timeline) = timeline {
-        let shown = format!("{} / {}", playback_time(timeline.position), playback_time(timeline.duration));
+        let shown = format!("{} / {}", playback_readback_ms(timeline.position,timeline.duration), playback_readback_ms(timeline.duration,timeline.duration));
         if let Some(draft) = s.seek_draft {
             let keys = if draft.input == RailInput::Keys { "  ← → · A" } else { "" };
-            format!("{shown}  →  {}{keys}", playback_time(draft.target))
+            format!("{shown}  →  {}{keys}", playback_readback_ms(draft.target,timeline.duration))
         } else {
             shown
         }
@@ -1150,7 +1174,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     let transport = ButtonIntent::transport(s.player.is_paused(), s.player.status() == video::Status::Ended);
     let mute = s.player.muted();
     let controls = [
-        (0, if transport == ButtonIntent::Pause { t!("Pause") } else { t!("Play") }, proof.is_some(), Some(transport)),
+        (0, if transport == ButtonIntent::Pause { t!("Pause") } else { t!("Play") }, (transport != ButtonIntent::Pause && proof.is_some()) || timeline.is_some(), Some(transport)),
         (1, "−5 s", timeline.is_some(), Some(ButtonIntent::SkipBack)),
         (2, "+5 s", timeline.is_some(), Some(ButtonIntent::SkipForward)),
         (5, if mute { t!("Unmute") } else { t!("Mute") }, audio, Some(ButtonIntent::Mute { was_muted: mute })),
@@ -1226,7 +1250,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                         let latest = s.player.local_decoded_frame().zip(s.verified)
                             .map(|(frame, version)| FrameProof::from_frame(&frame, version));
                         if proof.is_some() && latest == proof {
-                            s.playback_action(action);
+                            s.playback_action(action, timeline);
                         }
                     }
                     Authorization::Pending => { s.seek_draft = None; s.volume_draft = None; }
@@ -1331,7 +1355,7 @@ mod tests{
 
     #[test]
     fn w27_selection_preview_is_half_open_and_requires_the_real_authorized_frame_ticket() {
-        let range = ClipTrimRange { start_secs: 3, end_secs: 8 };
+        let range = ClipTrimRangeMs { start_ms: 3_000, end_ms: 8_000 };
         for pts in [3.0, 5.5, 7.999] {
             assert!(selection_frame_allowed(range, 9, 9, true, pts));
         }
@@ -1351,21 +1375,57 @@ mod tests{
     }
 
     #[test]
+    fn w41_selection_preview_ms_has_exact_half_open_fractional_bounds() {
+        for (start,end,first,inside,exclusive) in [(100,400,0.1,0.399999,0.4),
+            (9000,9400,9.0,9.399999,9.4)]
+        {
+            let range=ClipTrimRangeMs{start_ms:start,end_ms:end};
+            assert!(selection_frame_allowed(range,9,9,true,first));
+            assert!(selection_frame_allowed(range,9,9,true,inside));
+            assert!(!selection_frame_allowed(range,9,9,true,exclusive));
+            assert!(!selection_frame_allowed(range,9,9,true,first-0.000001));
+            assert!(!selection_frame_allowed(range,9,8,true,inside));
+            assert!(!selection_frame_allowed(range,9,9,false,inside));
+            assert!(!selection_must_stop(range,9,inside,false,Some((9,inside)),true));
+            assert!(selection_must_stop(range,9,exclusive,false,Some((9,inside)),true));
+        }
+        assert_eq!(playback_readback_ms(0.1,0.5),"00:00.100");
+        assert_eq!(playback_readback_ms(0.5,0.5),"00:00.500");
+        assert_eq!(playback_readback_ms(1.001,9.4),"00:01.001");
+    }
+
+    #[test]
     fn w27_selection_preview_ticket_dies_on_range_login_source_or_draft_replacement() {
         let fixture = Fixture::new();
         let key = TrimReviewKey { source: fixture.a.clone(),
             stamp: recording::TrimSourceStamp::read(&fixture.a).unwrap(),
-            range: ClipTrimRange { start_secs: 1, end_secs: 3 }, total: 8 };
+            range: ClipTrimRangeMs { start_ms: 1_000, end_ms: 3_000 }, total: 8_000 };
         let preview = SelectionPreview { key: key.clone(), launch_epoch: 5 };
         assert!(preview.matches(Some(&key), 5, true));
         assert!(!preview.matches(Some(&key), 5, false));
         assert!(!preview.matches(Some(&key), 6, true));
         assert!(!preview.matches(None, 5, true));
-        let other = TrimReviewKey { range: ClipTrimRange { start_secs: 1, end_secs: 4 }, ..key.clone() };
+        let other = TrimReviewKey { range: ClipTrimRangeMs { start_ms: 1_000, end_ms: 4_000 }, ..key.clone() };
         assert!(!preview.matches(Some(&other), 5, true));
         let other = TrimReviewKey { source: fixture.root.join("other.mp4"), ..key.clone() };
         assert!(!preview.matches(Some(&other), 5, true));
         assert!(!preview.bounds_ok(3.0));
+    }
+
+    #[test]
+    fn w40_c51_scrub_clock_is_the_read_back_frame_until_real_eof() {
+        let duration = 18_123.432_001;
+        let pts = 18_123.400_002;
+        let actual = RailRange::from_presented(pts, duration, false).unwrap();
+        assert_eq!(actual.position, pts);
+        assert_eq!(actual.shifted(actual.position, -5.0), pts - 5.0);
+        assert_eq!(RailRange::from_presented(pts, duration, true).unwrap().position, duration);
+        assert!(RailRange::from_presented(f64::NAN, duration, true).is_none());
+        assert!(RailRange::from_presented(pts, 0.0, false).is_none());
+        let axis = Rect::from_min_max(pos2(8.0, 4.0), pos2(1032.0, 44.0));
+        assert_eq!(actual.pointer_target(axis, axis.left()), Some(0.0));
+        assert_eq!(actual.pointer_target(axis, axis.center().x), Some(duration * 0.5));
+        assert_eq!(actual.pointer_target(axis, axis.right()), Some(duration));
     }
 
     #[test]
@@ -1392,12 +1452,14 @@ mod tests{
             ticket: 11, decode_epoch: 3, verified: Version(1, 2, 3, 4, 5),
         };
         for input in [RailInput::Pointer, RailInput::Keys] {
-            let draft = RailDraft { proof, input, target: 15.0 };
-            assert_eq!(draft.current(Some(proof)).unwrap().target, 15.0);
+            let axis = Rect::from_min_max(pos2(4.0, 1.0), pos2(96.0, 8.0));
+            let view = RailView { proof, geometry: TimelineGeometry::new(axis, axis, 1.0, 1.0).unwrap(), duration_bits: 40.0_f64.to_bits() };
+            let draft = RailDraft { view, input, target: 15.0 };
+            assert_eq!(draft.current(Some(view)).unwrap().target, 15.0);
             assert!(draft.current(None).is_none());
-            assert!(draft.current(Some(FrameProof { ticket: 12, ..proof })).is_none());
-            assert!(draft.current(Some(FrameProof { decode_epoch: 4, ..proof })).is_none());
-            assert!(draft.current(Some(FrameProof { verified: Version(1, 2, 3, 4, 6), ..proof })).is_none());
+            assert!(draft.current(Some(RailView { proof: FrameProof { ticket: 12, ..proof }, ..view })).is_none());
+            assert!(draft.current(Some(RailView { proof: FrameProof { decode_epoch: 4, ..proof }, ..view })).is_none());
+            assert!(draft.current(Some(RailView { proof: FrameProof { verified: Version(1, 2, 3, 4, 6), ..proof }, ..view })).is_none());
         }
     }
 

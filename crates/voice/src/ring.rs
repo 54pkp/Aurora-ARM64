@@ -298,4 +298,29 @@ mod tests {
         next.retire();
         assert!(!next_admitted.load(Ordering::Acquire));
     }
+    #[test]
+    fn w39_ring_uneven_callbacks_equal_contiguous_samples_and_retired_tail_is_silent() {
+        let cue = CueState::default();
+        assert!(cue.activate(OutputRetirement::new(|| {})));
+        let mut cursor = 0;
+        let mut chunked = Vec::new();
+        // The cue is output-only; variable synthetic callback lengths are
+        // simply adjacent sample positions, not a new burst or channel.
+        for count in [1, 7, 959, 3, 960, 0, 17, 962, 5000] {
+            let mut buffer = vec![1.0; count];
+            cue.fill(&mut buffer, &mut cursor);
+            chunked.extend(buffer);
+        }
+        assert_eq!(cursor as usize, chunked.len());
+        for (i, sample) in chunked.into_iter().enumerate() {
+            assert_eq!(sample, noise_sample(i as u64));
+        }
+        cue.retire();
+        let before = cursor;
+        let mut tail = [1.0; 17];
+        cue.fill(&mut tail, &mut cursor);
+        assert_eq!(tail, [0.0; 17]);
+        assert_eq!(cursor, before);
+    }
+
 }

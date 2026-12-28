@@ -1144,8 +1144,8 @@ pub(crate) enum HomeAction {
 }
 
 // Home has account-derived content even outside Friends. The shared paint
-// transition receives an empty outgoing range, never old viewer-scoped ink.
-// Its 80ms handoff window and 320ms live incoming phase remain independent.
+// transition can transform the live switch-frame body but never retains its
+// viewer-scoped ink. The handoff window and live incoming phase stay independent.
 fn home_lower_motion_switch(tab: HomeTab, action: Option<HomeAction>, lb: bool, rb: bool) -> Option<(u32, f32)> {
     let Some(HomeAction::SelectTab(to)) = action else { return None; };
     (to != tab).then(|| (to.index() as u32,
@@ -3062,12 +3062,11 @@ fn draw_lower_tabs(
         ui, Id::unique(("home-lower-motion", ui.ctx().viewport_id())), motion_scope, None,
         view, body_rect, input.now, model.active_tab.index() as u32, switch, interrupted,
     );
-    if lower_motion.as_ref().is_some_and(|motion| motion.is_start()) {
-        // The outgoing Home body is not replayable: titles, names, prices,
-        // avatars and identifiers may be viewer scoped. Finish the zero-shape
-        // range before actual body paint. The real old body still paints on
-        // this switch frame; the 80ms handoff replays neither it nor fake cards.
-        if let Some(motion) = lower_motion.take() { motion.finish(ui, false); }
+    if let Some(motion) = lower_motion.as_mut() {
+        // Titles, names, prices, avatars and identifiers can be viewer scoped.
+        // Keep the live body paint on this pass for a continuous redirect,
+        // without ever capturing or replaying those shapes in another pass.
+        motion.forbid_retaining_snapshot();
     }
     let (panel_top, panel_h) = {
     // A new pointer contact can be based on previously translated ink. On
@@ -3169,7 +3168,10 @@ fn draw_lower_tabs(
         }
     }
     if let Some(motion) = lower_motion {
-        motion.finish(ui, action != prior_action || interrupted);
+        // A real tab-selection edge may itself be pointer/confirm input.
+        // Preserve the old start allowance for that edge only; an unrelated
+        // action or interruption still retires this paint immediately.
+        motion.finish(ui, action != prior_action || (interrupted && switch.is_none()));
     }
     if block_pointer { action = prior_action; }
     (panel_top, panel_h)
