@@ -488,7 +488,7 @@ impl Store {
             return;
         }
         self.api.selection = selection;
-        self.home_platforms = HomePlatformCache::default();
+        self.home_platforms.retire();
         // Replace only affected slots. Old workers keep immutable old settings
         // and weak output slots, so A -> B -> A cannot revive the original A.
         self.front = None;
@@ -735,7 +735,7 @@ impl Store {
     }
 
     fn reset_locale_cache(&mut self) {
-        self.home_platforms = HomePlatformCache::default();
+        self.home_platforms.retire();
         self.bump_fetch_epoch();
         self.front = None;
         self.details.clear();
@@ -790,7 +790,7 @@ impl Store {
     }
 
     fn cancel_transient_on_offline(&mut self) {
-        self.home_platforms = HomePlatformCache::default();
+        self.home_platforms.retire();
         self.online = false;
         self.stop_trailer();
         self.micro = Default::default();
@@ -3287,6 +3287,12 @@ impl Store {
 
     pub(crate) fn bp_platform_mask(&self) -> u8 {
         self.api.selection.mask()
+    }
+
+    /// Presentation identity for the current Store Platform selection/cache.
+    /// Exact A -> B -> A changes and scope retirement cannot revive old input.
+    pub(crate) fn bp_platform_revision(&self) -> u64 {
+        self.home_platforms.revision()
     }
 
     /// Companion for native Home recommendation consumers. This is not a

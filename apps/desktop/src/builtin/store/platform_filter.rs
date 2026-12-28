@@ -175,7 +175,8 @@ fn retain_query_items(items: &mut Vec<QueryItem>, selection: PlatformSelection) 
 pub(super) type HomeScope = (model::SteamId, u64, Option<u64>, String, &'static str);
 
 pub(super) fn home_scope(state: &client::State) -> Option<HomeScope> {
-    if !state.online() || state.steam_id == 0 || state.launch_epoch == 0 || state.account == "demo" {
+    if !state.online() || state.phase != client::state::Phase::LoggedIn
+        || state.steam_id == 0 || state.launch_epoch == 0 || state.account == "demo" {
         return None;
     }
     let country = model::store_country(state.wallet.map(|w| w.1), state.country.trim())?;
@@ -193,6 +194,7 @@ type EvidenceBatch = (Instant, HashMap<AppId, PlatformEvidence>);
 /// output delivery. Dropping this cache also drops the old result slot.
 #[derive(Default)]
 pub(super) struct HomePlatformCache {
+    revision: u64,
     scope: Option<HomeScope>,
     cached: HashMap<AppId, (Instant, std::result::Result<PlatformEvidence, String>)>,
     pending: Vec<AppId>,
@@ -200,9 +202,18 @@ pub(super) struct HomePlatformCache {
 }
 
 impl HomePlatformCache {
+    pub(super) fn revision(&self) -> u64 { self.revision }
+
+    /// Retain a monotonic presentation identity when dropping the old cache,
+    /// even on a selection A -> B -> A before the next Home frame.
+    pub(super) fn retire(&mut self) {
+        *self = Self { revision: self.revision.saturating_add(1), ..Default::default() };
+    }
+
     pub(super) fn sync(&mut self, scope: Option<HomeScope>) {
         if self.scope != scope {
-            *self = Self { scope, ..Default::default() };
+            self.retire();
+            self.scope = scope;
         }
     }
 
@@ -295,6 +306,9 @@ mod tests {
         assert_eq!(cache.read(PlatformSelection::default(), 1, now, &gui), Some(Ok(true)));
         let scope = (7, 1, Some(2), "us".to_owned(), "english");
         cache.sync(Some(scope.clone()));
+        let first_revision = cache.revision();
+        cache.sync(Some(scope.clone()));
+        assert_eq!(cache.revision(), first_revision);
         for id in 1..=120 {
             assert!(cache.read(windows, id, now, &gui).is_none());
         }
@@ -310,6 +324,12 @@ mod tests {
         assert!(cache.read(windows, 2, now, &gui).is_none());
         assert!(cache.read(windows, 1, now + HOME_TTL, &gui).is_none());
         cache.sync(Some((7, 2, Some(3), "us".to_owned(), "english")));
+        assert!(cache.revision() > first_revision);
+        let retired_revision = cache.revision();
+        cache.retire(); // selection changes while Home is not rendering
+        cache.retire(); // clearing and restoring the same mask is a new identity
+        cache.sync(Some(scope));
+        assert!(cache.revision() > retired_revision);
         assert!(cache.cached.is_empty() && cache.pending.is_empty() && cache.flight.is_none());
         assert!(cache.read(windows, 1, now, &gui).is_none());
         let ids = cache.next_batch(now).unwrap();
