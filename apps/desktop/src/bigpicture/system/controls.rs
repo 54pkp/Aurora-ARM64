@@ -12,7 +12,7 @@ use super::net_diag::{
     validate_wifi_ssid, WifiNetworkDetails,
 };
 use super::{RUNTIME_TOUCHSCREEN, SystemStatus, host_hardware_info, local_clock_hm};
-use super::telemetry::{BluetoothPower, Health, Refresh, Wifi, minute};
+use super::telemetry::{Battery, BluetoothPower, Health, Refresh, Wifi, minute};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, atomic::Ordering};
 use std::time::{Duration, Instant};
@@ -2538,7 +2538,13 @@ impl State {
 
     fn cached_at(&self, now: Instant) -> SystemStatus {
         let mut status = SystemStatus::default();
-        let (health, radios) = self.network_readback(now);
+        let (mut health, radios) = self.network_readback(now);
+        // Power uses the slow Health sample's original observation time.
+        // A newer radio-only read (or a late delivery) cannot renew it.
+        // The existing Health deadline already schedules this view's expiry.
+        if self.health_observation.is_none_or(|stamp| !stamp.fresh(now)) {
+            health.battery = Battery::Unknown;
+        }
         health.apply_owned(&mut status);
         let state = &mut status.controls;
         state.unavailable = self.unavailable;
@@ -4631,7 +4637,7 @@ mod w28_qam_master_output_tests {
 #[cfg(test)]
 mod w32_radio_observation_tests {
     use super::*;
-    use super::super::telemetry::{Battery, Bluetooth, WifiDetails};
+    use super::super::telemetry::{Bluetooth, Charge, WifiDetails};
 
     fn radios(wifi: RadioState, bluetooth: RadioState) -> Radios {
         Radios { wifi, bluetooth, airplane_mode: RadioState::Off, ssh_active: false }
@@ -4671,6 +4677,91 @@ mod w32_radio_observation_tests {
         };
         state.active = Job::default();
         state.merge_network(&job, &mut report, at);
+    }
+
+    #[test]
+    fn w34_battery_expires_on_observation_time_despite_late_delivery_and_fresh_radios() {
+        let start = Instant::now();
+        let completed = start + Duration::from_secs(10);
+        let expires = start + NETWORK_OBSERVATION_VALID;
+        let mut state = State::default();
+        let charging = Health {
+            battery: Battery::Present {
+                percent: Some(62),
+                charge: Charge::Charging,
+                details: Default::default(),
+            },
+            ..linked(75)
+        };
+
+        // A cached value without a real Health stamp is not a battery readback.
+        state.report.health = charging.clone();
+        assert_eq!(state.cached_at(start).health.battery, Battery::Unknown);
+
+        state.queued.read_sysfs = true;
+        let (job, _, _) = state.next_slow();
+        let mut report = Report {
+            network_generation: job.network_generation,
+            health: charging,
+            health_sampled_at: Some(start),
+            ..Report::default()
+        };
+        state.active = Job::default();
+        state.merge_network(&job, &mut report, completed);
+        receive(
+            &mut state, expires - Duration::from_secs(1),
+            Some(radios(RadioState::On, RadioState::On)), None, None,
+        );
+        let current = state.cached_at(expires - Duration::from_millis(1));
+        assert_eq!(current.battery_percent, Some(62));
+        assert!(current.battery_charging);
+
+        // Keep a slow refresh in flight across the existing TTL. It does not
+        // authorize publishing the previous pack or prevent a known RF state.
+        state.active.read_sysfs = true;
+        let expired = state.cached_at(expires);
+        assert_eq!(expired.health.battery, Battery::Unknown);
+        assert_eq!(expired.battery_percent, None);
+        assert!(!expired.battery_charging && !expired.battery_alert());
+        assert_eq!(expired.on_ac_power(), None);
+        assert_eq!(expired.charging_eta_secs(None), None);
+        assert_eq!(expired.header_bluetooth_readback(), (true, false));
+    }
+
+    #[test]
+    fn w34_battery_failed_sample_clears_old_alert_and_fresh_samples_restore_it() {
+        let start = Instant::now();
+        let failed = start + Duration::from_secs(1);
+        let restored = failed + Duration::from_secs(1);
+        let expires = restored + NETWORK_OBSERVATION_VALID;
+        let mut state = State::default();
+        let low = Health {
+            battery: Battery::Present {
+                percent: Some(4),
+                charge: Charge::Discharging,
+                details: Default::default(),
+            },
+            ..linked(63)
+        };
+        receive(&mut state, start, None, Some(low.clone()), None);
+        assert!(state.cached_at(start).battery_alert());
+
+        receive(
+            &mut state, failed, None,
+            Some(Health { battery: Battery::Unknown, ..linked(57) }), None,
+        );
+        let unknown = state.cached_at(failed);
+        assert_eq!(unknown.battery_percent, None);
+        assert!(!unknown.battery_charging && !unknown.battery_alert());
+        assert_eq!(unknown.header_wifi_readback(), (Some(57), false));
+
+        receive(&mut state, restored, None, Some(low), None);
+        let current = state.cached_at(expires - Duration::from_millis(1));
+        assert_eq!(current.battery_percent, Some(4));
+        assert!(current.battery_alert() && current.battery_discharging());
+        let expired = state.cached_at(expires);
+        assert_eq!(expired.health.battery, Battery::Unknown);
+        assert!(!expired.battery_alert() && !expired.battery_discharging());
     }
 
     #[test]

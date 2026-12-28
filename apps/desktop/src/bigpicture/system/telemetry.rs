@@ -457,16 +457,19 @@ impl SystemStatus {
     /// `/usr/libexec/armada/armada-steam-charging-eta`, falling back to sysfs
     /// `Details.seconds` when unavailable. Never blocks the UI thread.
     pub(crate) fn charging_eta_secs(&self, ctx: Option<&egui::Context>) -> Option<u32> {
-        // Read the background snapshot only; never spawn the optional helper when
-        // vpower is usable, even if firmware currently reports an unknown ETA.
-        if let Battery::Present { details: Details { vpower_ac: Some(_), seconds, fault, .. }, .. } = self.health.battery {
-            return if fault { None } else { seconds };
-        }
-        let sysfs_fallback = match self.health.battery {
-            Battery::Present { details, .. } if !details.fault => details.seconds,
-            _ => None,
+        // A helper ETA cannot prove that an unobserved/expired pack is present.
+        let Battery::Present { details, .. } = self.health.battery else {
+            return None;
         };
-        read_armada_charging_eta_async(ctx).or(sysfs_fallback)
+        if details.fault {
+            return None;
+        }
+        // Never spawn the optional helper for usable vpower, even when the
+        // firmware currently has no ETA.
+        if details.vpower_ac.is_some() {
+            return details.seconds;
+        }
+        read_armada_charging_eta_async(ctx).or(details.seconds)
     }
 
     /// A connectivity glyph, not an estimate of signal strength or Internet access.
