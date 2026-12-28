@@ -189,6 +189,8 @@ pub struct State {
     pub group_member_search: HashMap<GroupChatId, Vec<Persona>>,
     pub launching: Option<AppId>,
     pub launch_epoch: u64,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub launch_copy_receipt: Option<crate::LaunchCopyReceipt>,
     pub cloud_review_origins: HashMap<AppId, (std::sync::Arc<()>, Option<crate::LaunchScope>)>,
     pub cloud_choice_receipts: BTreeMap<u64, (crate::CloudChoiceTicket, crate::CloudChoiceStatus)>,
     pub cloud_terminal_inbox: Vec<(crate::CloudChoiceTicket, crate::CloudChoiceStatus)>,
@@ -635,7 +637,11 @@ impl State {
             || matches!(e, Event::LaunchEpoch { owner, epoch } if *owner == self.steam_id && *epoch > self.launch_epoch)
         {
             self.launch_preparation = None;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { self.launch_copy_receipt = None; }
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if matches!(e, Event::ConnectionError { .. }) { self.launch_copy_receipt = None; }
         let mut relevant = matches!(e,
             Event::Download(_) | Event::DownloadQueue(_) | Event::DownloadFinished { .. } | Event::VerifyFinished { .. }
             | Event::Connecting | Event::LoggedIn { .. } | Event::LaunchEpoch { .. } | Event::Link(_)
@@ -1448,6 +1454,20 @@ impl State {
                     self.launch_outcome = None;
                     self.launching = None;
                 }
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Event::LaunchCopyReceipt(receipt) => {
+                if !self.online() || self.phase != Phase::LoggedIn
+                    || !receipt.ticket.matches_context(self.steam_id, self.launch_epoch)
+                    || self.launch_copy_receipt.as_ref().is_some_and(|old| old.ticket.attempt() >= receipt.ticket.attempt())
+                { return; }
+                if let crate::LaunchCopyStatus::Accepted(scope) = receipt.status {
+                    if !receipt.ticket.matches_context(scope.owner, scope.login_epoch)
+                        || scope.app_id != receipt.ticket.app_id() || scope.turn == 0
+                        || self.launch_scope.is_some_and(|old| old.same_turn(&scope) || old.turn >= scope.turn)
+                    { return; }
+                }
+                self.launch_copy_receipt = Some(receipt.clone());
             }
             Event::LaunchScoped { scope, outcome } => self.apply_launch_receipt(*scope, outcome),
             Event::CloudReviewOrigin { owner, epoch, app_id, report, origin } => {

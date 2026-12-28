@@ -184,85 +184,151 @@ fn re5_left(page: &Page, group: SteamHeaderGroup, signed_in: bool, browser: bool
     Re5Left::Icon
 }
 
-// A passive readback belongs to the actual controller instance and transport,
-// not the number of attached devices. Logic owns the subscription; paint reads
-// just its published bool. The existing native reader supplies the observations.
+// The independent native inventory supplies both identity and actual
+// liveness. Throttle positive decisions, not observation of invalidation.
+const PAD_ALERT_CADENCE: std::time::Duration = std::time::Duration::from_secs(30);
+const PAD_ALERT_STALE: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[derive(Default)]
 struct PadAlertCache {
-    identities: Vec<(String, client::pads::ConnectionKind)>,
+    identities: Vec<(u32, client::pads::ConnectionKind)>,
+    low_instances: Vec<u32>,
+    seen_at: Option<std::time::Instant>,
     measured_at: Option<std::time::Instant>,
-    published_at: Option<std::time::Instant>,
-    low: bool,
+    sampled_at: Option<std::time::Instant>,
 }
 impl PadAlertCache {
-    fn observe(&mut self, sample: &client::pads::DetectionSnapshot, now: std::time::Instant) -> bool {
+    fn invalidate(&mut self) {
+        self.identities.clear();
+        self.low_instances.clear();
+        self.measured_at = None;
+        self.sampled_at = None;
+    }
+
+    fn observe(&mut self, snapshot: &client::pads::PadInventorySnapshot, now: std::time::Instant) {
         use client::pads::ConnectionKind;
-        let mut identities: Vec<_> = sample.controllers.iter()
-            .map(|p| (p.id.clone(), p.connection)).collect();
-        identities.sort_by(|a,b| a.0.cmp(&b.0));
-        let complete = identities.iter().all(|(id, _)| !id.is_empty())
-            && identities.windows(2).all(|w| w[0].0 != w[1].0)
-            && sample.note.is_none();
-        let changed = self.identities != identities;
-        let low = complete && sample.controllers.iter().any(|pad|
-            pad.connection == ConnectionKind::Wireless
-            && pad.battery_percent.is_some_and(|pct| pct <= 15));
-        // A missing/removed/reclassified low source invalidates immediately.
-        // A new sample can establish an alert on a changed inventory or cadence,
-        // but no old bool crosses that boundary.
-        let due = self.measured_at.is_none_or(|at| now.saturating_duration_since(at) >= std::time::Duration::from_secs(30));
-        if changed || due || !complete || (self.low && !low) {
-            self.identities = identities;
-            self.measured_at = Some(now);
-            self.low = low;
+        let Some(at) = snapshot.sampled_at else {
+            self.seen_at = Some(self.seen_at.map_or(now, |seen| seen.max(now)));
+            self.invalidate();
+            return;
+        };
+        // Do not warm this lease from a previous session, resurrect after a
+        // late delivery, or refresh an unchanged sample's original timestamp.
+        if self.seen_at.is_some_and(|seen| at <= seen) {
+            return;
         }
-        self.low
+        if !snapshot.valid || now.checked_duration_since(at).is_none_or(|age| age >= PAD_ALERT_STALE) {
+            self.seen_at = Some(now);
+            self.invalidate();
+            return;
+        }
+        self.seen_at = Some(at);
+
+        let mut identities: Vec<_> = snapshot.devices.iter()
+            .map(|pad| (pad.instance_generation, pad.connection)).collect();
+        identities.sort_unstable_by_key(|entry| entry.0);
+        if identities.iter().any(|entry| entry.0 == 0)
+            || identities.windows(2).any(|pair| pair[0].0 == pair[1].0)
+        {
+            self.invalidate();
+            return;
+        }
+        let mut currently_low: Vec<_> = snapshot.devices.iter().filter_map(|pad| {
+            (pad.connection == ConnectionKind::Wireless
+                && pad.battery_percent.is_some_and(|pct| pct <= 15))
+                .then_some(pad.instance_generation)
+        }).collect();
+        currently_low.sort_unstable();
+        let due = self.measured_at.is_none_or(|measured| at.saturating_duration_since(measured) >= PAD_ALERT_CADENCE);
+        let recovered = self.sampled_at.is_none_or(|previous| at.saturating_duration_since(previous) >= PAD_ALERT_STALE);
+        if self.identities != identities || due || recovered {
+            self.identities = identities;
+            self.measured_at = Some(at);
+            self.low_instances = currently_low;
+        } else {
+            // A known-low instance losing its battery or becoming healthy
+            // disappears immediately, even between positive decisions.
+            self.low_instances.retain(|id| currently_low.binary_search(id).is_ok());
+        }
+        self.sampled_at = Some(at);
+    }
+
+    fn remaining(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        if self.low_instances.is_empty() {
+            return None;
+        }
+        PAD_ALERT_STALE.checked_sub(now.checked_duration_since(self.sampled_at?)?)
+            .filter(|remaining| !remaining.is_zero())
     }
 }
 
-fn controller_alert_key() -> Id { Id::unique("w14-header-controller-charge") }
+fn accept_header_inventory(
+    cache: &std::sync::Mutex<Option<PadAlertCache>>,
+    sample: &client::pads::PadInventorySnapshot,
+    now: std::time::Instant,
+) -> bool {
+    let mut lock = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(cache) = lock.as_mut() else { return false; };
+    // A fresh heartbeat arriving after a gap needs to request a repaint even
+    // if the previous and next samples both described a low battery.
+    let was_visible = cache.remaining(now).is_some();
+    let had_low = !cache.low_instances.is_empty();
+    cache.observe(sample, now);
+    let visible = cache.remaining(now).is_some();
+    visible != was_visible || (!visible && had_low)
+}
+
+pub(crate) type HeaderControllerScope = (model::SteamId, u64, u64);
 
 pub(crate) struct HeaderControllerObserver {
-    _guard: Box<dyn Send+Sync>,
+    _guard: Box<dyn Send + Sync>,
+    scope: HeaderControllerScope,
     cache: std::sync::Arc<std::sync::Mutex<Option<PadAlertCache>>>,
 }
-impl Drop for HeaderControllerObserver {
-    fn drop(&mut self) {
-        // Retire publication before the caller clears its UI cache. Even a
-        // reader callback already copied out of the passive bus cannot republish.
-        *self.cache.lock().unwrap_or_else(|e|e.into_inner())=None;
+
+impl HeaderControllerObserver {
+    pub(crate) fn belongs_to(&self, scope: HeaderControllerScope) -> bool {
+        self.scope == scope
+    }
+
+    pub(crate) fn remaining(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.remaining(now)
     }
 }
-pub(crate) fn observe_header_controller_alert(ctx: &egui::Context) -> HeaderControllerObserver {
+
+impl Drop for HeaderControllerObserver {
+    fn drop(&mut self) {
+        // A callback already copied out of the native bus cannot republish
+        // into the retired lease. The guard then removes its own subscription.
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+pub(crate) fn observe_header_controller_alert(
+    ctx: &egui::Context,
+    scope: HeaderControllerScope,
+) -> HeaderControllerObserver {
     let ctx = ctx.clone();
-    let cache=std::sync::Arc::new(std::sync::Mutex::new(Some(PadAlertCache::default())));
-    let callback_cache=cache.clone();
-    let guard=client::pads::DetectionSnapshot::observe_inputs(move |sample| {
-        let mut lock=callback_cache.lock().unwrap_or_else(|e|e.into_inner());
-        let Some(cache)=lock.as_mut() else { return; };
-        let now=std::time::Instant::now();
-        let before=cache.low;
-        let low=cache.observe(sample,now);
-        let changed=before!=low||cache.published_at.is_none();
-        if changed || cache.published_at.is_none_or(|t|now.saturating_duration_since(t)>=std::time::Duration::from_secs(1)) {
-            cache.published_at=Some(now);
-            ctx.data_mut(|d|d.insert_temp(controller_alert_key(),(now,low)));
-            if changed { ctx.request_repaint_of(egui::ViewportId::ROOT); }
+    let cache = std::sync::Arc::new(std::sync::Mutex::new(Some(PadAlertCache {
+        seen_at: Some(std::time::Instant::now()),
+        ..PadAlertCache::default()
+    })));
+    let callback_cache = cache.clone();
+    let guard = client::pads::observe_inventory(move |sample| {
+        if accept_header_inventory(&callback_cache, sample, std::time::Instant::now()) {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     });
-    HeaderControllerObserver{_guard:Box::new(guard),cache}
+    HeaderControllerObserver { _guard: Box::new(guard), scope, cache }
 }
 
-pub(crate) fn clear_header_controller_alert(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.remove::<(std::time::Instant,bool)>(controller_alert_key()));
-}
-
-fn re5_controller_alert(ctx: &egui::Context) -> bool {
-    let Some((at,true))=ctx.data(|d|d.get_temp::<(std::time::Instant,bool)>(controller_alert_key())) else { return false; };
-    let remain=std::time::Duration::from_secs(3).saturating_sub(at.elapsed());
-    if remain.is_zero() { return false; }
-    ctx.request_repaint_after(remain);
-    true
+fn re5_controller_alert(ctx: &egui::Context, app: &crate::app::SteamApp, active: bool) -> bool {
+    if let Some(remaining) = app.header_controller_alert_remaining(ctx, active) {
+        ctx.request_repaint_after(remaining);
+        true
+    } else {
+        false
+    }
 }
 
 fn steam_connection_label(state: &client::State) -> Option<&'static str> {
@@ -1466,7 +1532,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let settings_alert = bp.sys_status.battery_discharging() && battery_percent.is_some_and(|n| n <= 5);
     #[cfg(not(all(target_os="linux", target_arch="aarch64")))]
     let settings_alert = false;
-    let flags = Re5Indicators {controller: re5_controller_alert(ui.ctx()), download: dl_summary.is_some(),
+    let flags = Re5Indicators {controller: re5_controller_alert(ui.ctx(), f.app, bp.active), download: dl_summary.is_some(),
         settings: settings_alert, support, bell: unread>0, chat:dm_sender.is_some(),
         recording: recording.is_visible(), party, bluetooth: bluetooth.is_visible(),
         battery:battery_percent.is_some(), avatar:signed_in};
@@ -4666,24 +4732,90 @@ mod w14_shell_footer_tests {
         run(&mut bp,edge(false));
         assert_eq!(bp.pointer_hint,None);
     }
+    fn inventory(sampled_at: std::time::Instant, generation: u32,
+        connection: client::pads::ConnectionKind, battery_percent: Option<u8>,
+    ) -> client::pads::PadInventorySnapshot {
+        client::pads::PadInventorySnapshot {
+            valid: true, sampled_at: Some(sampled_at),
+            devices: vec![client::pads::PadInventoryEntry { instance_generation: generation, connection, battery_percent }],
+        }
+    }
+
     #[test]
     fn w14_pad_inventory_replacement_does_not_inherit_low_battery() {
-        use client::pads::{ConnectionKind,ControllerFamily,DetectedController,DetectionSnapshot};
-        let make=|id:&str,connection,pct| DetectionSnapshot {backend:"mock",note:None,
-            controllers:vec![DetectedController{id:id.into(),name:String::new(),family:ControllerFamily::Generic,
-                vendor_id:0,product_id:0,connection,slot:None,battery_percent:pct,backend:"mock",
-                has_rumble:false,has_gyro:false,live:Default::default()}]};
-        let mut cache=PadAlertCache::default();
-        let now=std::time::Instant::now();
-        assert!(cache.observe(&make("a",ConnectionKind::Wireless,Some(5)),now));
-        assert!(!cache.observe(&make("b",ConnectionKind::Wireless,None),now));
-        assert!(!cache.observe(&make("b",ConnectionKind::Wired,Some(5)),now));
-        assert!(cache.observe(&make("b",ConnectionKind::Wireless,Some(5)),now));
-        assert!(!cache.observe(&DetectionSnapshot::default(),now));
-        assert!(!cache.observe(&make("c",ConnectionKind::Wireless,Some(50)),now));
-        assert!(!cache.observe(&make("c",ConnectionKind::Wireless,Some(5)),now));
-        assert!(cache.observe(&make("c",ConnectionKind::Wireless,Some(5)),now+std::time::Duration::from_secs(30)));
+        use client::pads::ConnectionKind::{Wireless, Wired};
+        use std::time::{Duration, Instant};
+        let mut cache = PadAlertCache::default();
+        let t = Instant::now();
+        for (generation, kind, pct, seconds, visible) in [
+            (1, Wireless, Some(15), 0, true),
+            (2, Wireless, None, 1, false),
+            (2, Wired, Some(5), 2, false),
+            (3, Wireless, Some(5), 3, true),
+            (3, Wireless, None, 4, false),
+        ] {
+            let at = t + Duration::from_secs(seconds);
+            cache.observe(&inventory(at, generation, kind, pct), at);
+            assert_eq!(cache.remaining(at).is_some(), visible);
+        }
+        let empty_at = t + Duration::from_secs(5);
+        cache.observe(&client::pads::PadInventorySnapshot {
+            valid: true, sampled_at: Some(empty_at), devices: Vec::new(),
+        }, empty_at);
+        assert!(cache.remaining(empty_at).is_none());
     }
+
+    #[test]
+    fn w17_low_inventory_stays_live_across_three_and_thirty_seconds_only_with_fresh_samples() {
+        use client::pads::ConnectionKind::Wireless;
+        use std::time::{Duration, Instant};
+        let mut cache = PadAlertCache::default();
+        let t = Instant::now();
+        for seconds in 0..=32 {
+            let at = t + Duration::from_secs(seconds);
+            cache.observe(&inventory(at, 7, Wireless, Some(5)), at);
+            assert_eq!(cache.remaining(at), Some(PAD_ALERT_STALE));
+        }
+        let last = t + Duration::from_secs(32);
+        assert_eq!(cache.measured_at, Some(t + PAD_ALERT_CADENCE));
+        let later = last + PAD_ALERT_STALE;
+        cache.observe(&inventory(last, 7, Wireless, Some(5)), later);
+        assert!(cache.remaining(later).is_none());
+        assert_eq!(cache.sampled_at, Some(last));
+    }
+
+    #[test]
+    fn w17_low_inventory_positive_recheck_uses_measurement_cadence() {
+        use client::pads::ConnectionKind::Wireless;
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let mut cache = PadAlertCache::default();
+        for seconds in 0..=30 {
+            let at = t + Duration::from_secs(seconds);
+            let pct = if seconds == 0 { 90 } else { 5 };
+            cache.observe(&inventory(at, 7, Wireless, Some(pct)), at);
+            assert_eq!(cache.remaining(at).is_some(), seconds == 30);
+        }
+    }
+
+    #[test]
+    fn w17_low_inventory_rejects_delayed_and_retired_callbacks() {
+        use client::pads::ConnectionKind::Wireless;
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let old = inventory(t, 4, Wireless, Some(5));
+        let lock = std::sync::Mutex::new(Some(PadAlertCache::default()));
+        assert!(accept_header_inventory(&lock, &old, t));
+        let later = t + Duration::from_secs(1);
+        assert!(accept_header_inventory(&lock, &client::pads::PadInventorySnapshot::default(), later));
+        assert!(!accept_header_inventory(&lock, &old, later));
+        assert!(lock.lock().unwrap().as_ref().unwrap().remaining(later).is_none());
+        *lock.lock().unwrap() = None;
+        let fresh = later + Duration::from_secs(1);
+        assert!(!accept_header_inventory(&lock, &inventory(fresh, 5, Wireless, Some(5)), fresh));
+        assert!(lock.lock().unwrap().is_none());
+    }
+
     #[test]
     fn w14_steam_link_does_not_inherit_cached_presence() {
         assert_eq!(connected_presence(client::Link::Offline,UserPresence::InGame),UserPresence::Offline);

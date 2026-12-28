@@ -1004,6 +1004,8 @@ pub(in crate::bigpicture) struct SettingsDropdownFrame {
     pub(in crate::bigpicture) blocks_background: bool,
     pub(super) dir: Option<Dir>,
     pub(super) confirm: bool,
+    /// Before filtering horizontal navigation or resolving a boundary bump.
+    pub(super) raw_move: bool,
 }
 
 pub(in crate::bigpicture) fn capture_settings_dropdown(
@@ -1060,12 +1062,19 @@ pub(in crate::bigpicture) fn capture_settings_dropdown(
             consume_osk_position_back(bp);
         }
     } else {
+        // The entire batch belongs to the picker. A before Move is just as
+        // ambiguous as A after Move, including Left/Right (filtered below)
+        // and a vertical step that hits a boundary without moving focus.
+        frame.raw_move = presses.iter().any(|&(press, _)| matches!(press, Press::Move(_)));
         for &(press, _) in presses.iter() {
             match press {
                 Press::Move(dir @ (Dir::Up | Dir::Down)) => frame.dir = Some(dir),
                 Press::A => frame.confirm = true,
                 _ => {}
             }
+        }
+        if is_position || is_theme {
+            frame.confirm &= !frame.raw_move;
         }
     }
     presses.clear();
@@ -1080,7 +1089,7 @@ pub(super) fn resolve_osk_position_dropdown(
         return;
     }
     let live = bp.settings.osk_prefs.position;
-    match bp.settings.osk_position_dropdown.draw(ui, screen, scale, live, i18n::language(), input.dir, input.confirm) {
+    match bp.settings.osk_position_dropdown.draw_with_batch(ui, screen, scale, live, i18n::language(), input.dir, input.confirm, input.raw_move) {
         osk_position_dropdown::Outcome::Selected(choice) => {
             restore_osk_position_row_focus(bp);
             let current = bp.settings.osk_prefs.position;
@@ -1101,7 +1110,7 @@ pub(super) fn resolve_osk_theme_dropdown(
         return;
     }
     let live = bp.settings.osk_prefs.theme;
-    match bp.settings.osk_theme_dropdown.draw(ui, screen, scale, live, i18n::language(), input.dir, input.confirm) {
+    match bp.settings.osk_theme_dropdown.draw_with_batch(ui, screen, scale, live, i18n::language(), input.dir, input.confirm, input.raw_move) {
         osk_position_dropdown::ThemeOutcome::Selected(choice) => {
             restore_osk_theme_row_focus(bp);
             if osk_position_dropdown_root(bp) && let Some(target) = choice.target_for(bp.settings.osk_prefs.theme) {

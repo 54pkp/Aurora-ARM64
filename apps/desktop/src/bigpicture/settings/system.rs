@@ -1970,6 +1970,47 @@ fn recording_mode_feedback(
     }
 }
 
+fn change_recording_storage_limit(
+    saved: &recording::RecordingConfig,
+    delta: i32,
+    write: impl FnOnce(recording::RecordingConfig) -> std::io::Result<()>,
+    emit: impl FnOnce(Action),
+) {
+    let mut next = saved.clone();
+    next.max_storage_gb = step_recording_storage_gb(saved.max_storage_gb, delta);
+    if next.max_storage_gb != saved.max_storage_gb
+        && let Err(error) = write(next)
+    {
+        emit(Action::Toast(error.to_string()));
+    }
+}
+
+fn recording_storage_row(saved: &recording::RecordingConfig) -> Row {
+    // A saved quota is not a report of active capture or ring-buffer duration.
+    let storage_gb = saved.max_storage_gb.clamp(1, 64);
+    slider_choice(
+        "rec-max-storage",
+        &t!("Max local recording storage ({gb} GB)", gb = storage_gb),
+        t!("1–64 GB. Saved clips are kept. Recording stops if space runs out."),
+        format!("{storage_gb} {}", t!("GB")),
+        storage_gb == 1,
+        storage_gb == 64,
+        f32::from(storage_gb - 1) / 63.0,
+        step_act(|_, f, _, delta| {
+            let mut mgr = recording::RecordingManager::global()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let saved = mgr.config().clone();
+            change_recording_storage_limit(
+                &saved,
+                delta,
+                |next| mgr.update_config(next),
+                |action| f.actions.push(action),
+            );
+        }),
+    )
+}
+
 pub(super) fn game_recording_rows() -> Vec<Row> {
     let (cfg, recording_status) = {
         let mut mgr = recording::RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
@@ -1985,8 +2026,6 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
         .unwrap_or(1);
     let buf_min = cfg.buffer_minutes.clamp(5, 120);
     let buf_frac = f32::from(buf_min.saturating_sub(5)) / 115.0;
-    let storage_gb = cfg.max_storage_gb.clamp(1, 64);
-    let storage_frac = f32::from(storage_gb.saturating_sub(1)) / 63.0;
 
     let mut out = Vec::new();
     out.push(Row::Info { label: t!("Game Recording").into(), value: recording_status });
@@ -2051,24 +2090,7 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
                 if let Err(e) = mgr.update_config(next_cfg) { f.actions.push(Action::Toast(e.to_string())); }
             }),
         ),
-        slider_choice(
-            "rec-max-storage",
-            &t!("Max local recording storage ({gb} GB)", gb = storage_gb),
-            t!("Automatically prune oldest local clips when quota is exceeded (1–64 GB)."),
-            format!("{storage_gb} GB"),
-            storage_gb <= 1,
-            storage_gb >= 64,
-            storage_frac,
-            step_act(|_, f, _, delta| {
-                let mut mgr = recording::RecordingManager::global()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let mut next_cfg = mgr.config().clone();
-                next_cfg.max_storage_gb =
-                    super::step_recording_storage_gb(next_cfg.max_storage_gb, delta);
-                if let Err(e) = mgr.update_config(next_cfg) { f.actions.push(Action::Toast(e.to_string())); }
-            }),
-        ),
+        recording_storage_row(&cfg),
     ]);
     out
 }
@@ -3985,6 +4007,70 @@ mod wave8_settings_tests {
         assert!(!attempt.target.confirmed_active(&[active, other]));
         assert_eq!(attempt.phase(&a, &[a.clone(),a.clone()], 4, 9, true, false, now), None);
         assert_eq!(attempt.phase(&a, &scan, 4, 9, true, false, now + Duration::from_secs(25)), None);
+    }
+
+    #[test]
+    fn recording_quota_reopens_from_saved_bounds_without_touching_clips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.json");
+        let clip = dir.path().join("saved-clip.mp4");
+        std::fs::write(&clip, b"synthetic clip").unwrap();
+        let original = recording::RecordingConfig {
+            mode: recording::RecordingMode::Manual,
+            max_storage_gb: 1,
+            buffer_minutes: 45,
+            ..Default::default()
+        };
+        recording::save_config_to(&path, &original).unwrap();
+        let mut saved = recording::load_config_from(&path);
+        let no_write = |_: recording::RecordingConfig| -> std::io::Result<()> { panic!("a quota bound must not write") };
+        let no_error = |_: Action| { panic!("a successful quota update must not emit an error"); };
+        change_recording_storage_limit(&saved, -1, no_write, no_error);
+        assert!(matches!(
+            recording_storage_row(&saved),
+            Row::Choice { at_start: true, at_end: false, slider_fraction: Some(f), .. } if f == 0.0
+        ));
+        for limit in [4, 8, 16, 32, 48, 64] {
+            change_recording_storage_limit(&saved, 1, |next| recording::save_config_to(&path, &next), no_error);
+            saved = recording::load_config_from(&path);
+            assert_eq!(saved.max_storage_gb, limit);
+        }
+        assert!(matches!(
+            recording_storage_row(&saved),
+            Row::Choice { at_start: false, at_end: true, slider_fraction: Some(f), .. } if f == 1.0
+        ));
+        change_recording_storage_limit(&saved, 1, no_write, no_error);
+        assert_eq!(saved.mode, original.mode);
+        assert_eq!(saved.buffer_minutes, original.buffer_minutes);
+        assert_eq!(saved.quality, original.quality);
+        assert_eq!(std::fs::read(clip).unwrap().as_slice(), b"synthetic clip");
+    }
+
+    #[test]
+    fn recording_quota_failed_write_reports_error_without_optimistic_readback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.json");
+        let saved = recording::RecordingConfig { max_storage_gb: 8, ..Default::default() };
+        recording::save_config_to(&path, &saved).unwrap();
+        let mut actions = Vec::new();
+        change_recording_storage_limit(
+            &saved,
+            1,
+            |next| {
+                assert_eq!(next.max_storage_gb, 16);
+                // A file cannot host a child; this fails even as administrator.
+                recording::save_config_to(&path.join("blocked.json"), &next)
+            },
+            |action| actions.push(action),
+        );
+        assert!(matches!(actions.as_slice(), [Action::Toast(error)] if !error.is_empty()));
+        let reopened = recording::load_config_from(&path);
+        assert_eq!(reopened.max_storage_gb, 8);
+        assert!(matches!(
+            recording_storage_row(&reopened),
+            Row::Choice { label, value, slider_fraction: Some(f), .. }
+                if label.contains('8') && value.starts_with('8') && f == 7.0 / 63.0
+        ));
     }
 
     #[test]
