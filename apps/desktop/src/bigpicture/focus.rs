@@ -196,7 +196,18 @@ impl Focus {
         }
         let ctx = ui.ctx();
         let frame = ctx.cumulative_frame_nr();
-        let resumed = self.paused;
+        let owner = input_context_id(ctx);
+        let viewport = ctx.viewport_id();
+        let changed_scope = self.input_frame.is_some_and(|(old, view, _)|
+            old != owner || view != viewport);
+        // A different surface may reuse the logical opener, but not old hit
+        // geometry or its right to act before that opener is visible again.
+        let resumed = self.paused || changed_scope;
+        if changed_scope {
+            self.last.clear();
+            self.last_steppable.clear();
+            self.discard_ring_visuals();
+        }
         if resumed {
             self.resume_frame = Some(frame);
             self.restore_reveal = self.current;
@@ -214,10 +225,6 @@ impl Focus {
             std::mem::swap(&mut self.last_steppable, &mut self.steppable);
             self.steppable.clear();
         }
-        let owner = input_context_id(ctx);
-        let viewport = ctx.viewport_id();
-        let changed_scope = self.input_frame.is_some_and(|(old, view, _)|
-            old != owner || view != viewport);
         let replay = self.input_frame == Some((owner, viewport, frame));
         if !replay {
             self.input_frame = Some((owner, viewport, frame));
@@ -247,8 +254,8 @@ impl Focus {
             }));
         // Register the actual logical opener before moving or confirming a
         // guessed replacement, including while its row is still clipped.
-        let unpainted_return = self.current.is_some()
-            && (changed_scope || (resumed && !self.last.iter().any(|item| Some(item.id) == self.current)));
+        let unpainted_return = resumed && self.current.is_some()
+            && !self.last.iter().any(|item| Some(item.id) == self.current);
         let controller_owned = !replay && !pointer_owns && !unpainted_return && !self.restoring;
         let dir = if controller_owned { dir } else { None };
         let press = controller_owned && press && !self.activation_claimed && self.restore_reveal.is_none();
@@ -1418,6 +1425,36 @@ mod tests {
         output.textures_delta.clear();
         assert!(activated, "Q-P1-4: focused A press must succeed while scrolling into view");
         assert!(focus.moved, "Q-P1-4: offscreen activation must mark moved to scroll into view");
+    }
+
+    #[test]
+    fn w45_surface_return_waits_for_visible_opener_before_admitting_a() {
+        let previous = egui::Context::default();
+        let next = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let clip = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 100.0));
+        let visible = Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(100.0, 40.0));
+        let hidden = visible.translate(egui::vec2(0.0, 120.0));
+        let opener = Id::new("w45-surface-return-opener");
+        let mut focus = Focus { current: Some(opener), ..Default::default() };
+
+        for (ctx, rect, press, accepted) in [
+            (&previous, visible, false, false),
+            (&next, hidden, true, false),
+            (&next, hidden, true, false),
+            (&next, visible, true, false),
+            (&next, visible, true, true),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, press);
+                assert_eq!(focus.item(ui, opener, rect, clip, Place::Page).activated, accepted);
+                focus.end(&[opener], opener);
+                assert_eq!(focus.current, Some(opener));
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]
