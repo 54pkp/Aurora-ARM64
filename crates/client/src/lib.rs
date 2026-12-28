@@ -1326,6 +1326,7 @@ pub enum Command {
     LoadLicenses { language: String },
     /// Your Steam Family and its shared library.
     LoadFamily { language: String },
+    RecheckFamilyCopies(family::FamilyRecheckRequest),
     /// Create a new Steam Family with you as its first adult member.
     CreateFamily { name: String, language: String },
     /// Rename your Steam Family (adult role required).
@@ -1788,6 +1789,7 @@ impl std::fmt::Debug for Command {
             Command::LoadPurchases { language, cursor } => f.debug_struct("LoadPurchases").field("language", language).field("cursor", cursor).finish(),
             Command::LoadLicenses { language } => f.debug_struct("LoadLicenses").field("language", language).finish(),
             Command::LoadFamily { language } => f.debug_struct("LoadFamily").field("language", language).finish(),
+            Command::RecheckFamilyCopies(_) => f.debug_struct("RecheckFamilyCopies").finish_non_exhaustive(),
             Command::CreateFamily { name, language } => f.debug_struct("CreateFamily").field("name", name).field("language", language).finish(),
             Command::RenameFamily { family_id, name, language } => f.debug_struct("RenameFamily").field("family_id", family_id).field("name", name).field("language", language).finish(),
             Command::InviteToFamily { family_id, steam_id, role, language } => {
@@ -3536,6 +3538,14 @@ impl Client {
     pub fn try_launch_selected(&self, ticket: LaunchCopyTicket, args: LaunchArgs) -> bool {
         !ticket.expired() && matches!(&self.tx, ClientTx::Engine(..))
             && self.send_with_review(Command::LaunchSelected { ticket, args }, None)
+    }
+
+    /// Deliberate read-only family occupancy request, not a launch permission.
+    pub fn try_recheck_family_copies(&self, offer: family::FamilyRecheckOffer)
+        -> Option<(family::FamilyRecheckLease, tokio::sync::oneshot::Receiver<family::FamilyRecheckResult>)> {
+        if !matches!(&self.tx, ClientTx::Engine(..)) { return None; }
+        let (request, lease, received) = family::FamilyRecheckRequest::new(offer);
+        self.send_with_review(Command::RecheckFamilyCopies(request), None).then_some((lease, received))
     }
 
     pub fn try_read_properties_quota(&self, ticket: cloud::PropertiesQuotaTicket) -> bool {

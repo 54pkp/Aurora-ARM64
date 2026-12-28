@@ -1213,7 +1213,7 @@ type StopScope = odin_stop::Scope;
 type StopScope = ();
 
 fn family_request(command: &Command) -> bool {
-    matches!(command, Command::LoadFamily { .. } | Command::CreateFamily { .. }
+    matches!(command, Command::LoadFamily { .. } | Command::RecheckFamilyCopies(_) | Command::CreateFamily { .. }
         | Command::RenameFamily { .. } | Command::InviteToFamily { .. }
         | Command::CancelFamilyInvite { .. } | Command::ResendFamilyInvite { .. }
         | Command::JoinFamily { .. } | Command::RemoveFromFamily { .. } | Command::DeleteFamily { .. }
@@ -10925,6 +10925,41 @@ async fn online(
                 Some(ref cmd) if family_request(cmd) && st.link != Link::Online => continue,
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(ref cmd) if family_request(cmd) && issued <= st.family_since => continue,
+                Some(Command::RecheckFamilyCopies(request)) => {
+                    use crate::family::FamilyRecheckResult;
+                    // Reuse the already-authorized family read with an explicit
+                    // running-app notification request. The corresponding RPC
+                    // response contains roster information, NOT occupancy.
+                    // Never synthesize FamilyRunningApps from it.
+                    if let Some(reply) = request.take_reply() {
+                        if !request.belongs_to(st.me, st.launch_epoch)
+                            || !st.family_launch.authorizes_recheck(&request) {
+                            let _ = reply.send(FamilyRecheckResult::Failed);
+                            continue;
+                        }
+                        let (conn, actor, gate) = (st.conn.clone(), st.family_launch.clone(), family_gate.clone());
+                        tokio::spawn(async move {
+                            let _guard = gate.lock().await;
+                            if !actor.authorizes_recheck(&request) {
+                                let _ = reply.send(FamilyRecheckResult::Failed);
+                                return;
+                            }
+                            let query = proto::webui::CFamilyGroupsGetFamilyGroupRequest {
+                                family_groupid: Some(request.group()), send_running_apps: Some(true),
+                            };
+                            let result = tokio::time::timeout(std::time::Duration::from_secs(12),
+                                conn.call::<_, proto::webui::CFamilyGroupsGetFamilyGroupResponse>(
+                                    "FamilyGroups.GetFamilyGroup#1", &query)).await;
+                            if !actor.authorizes_recheck(&request) { return; }
+                            let outcome = match result {
+                                Ok(Ok(group)) if request.confirms_members(&group.members.iter()
+                                    .map(|member| member.steamid()).collect::<Vec<_>>()) => FamilyRecheckResult::Requested,
+                                _ => FamilyRecheckResult::Failed,
+                            };
+                            let _ = reply.send(outcome);
+                        });
+                    }
+                }
                 Some(Command::LoadFamily { language }) => {
                     let (conn, sink, me, family_gate) = (st.conn.clone(), st.family_events.events.clone(), st.me, family_gate.clone());
                     tokio::spawn(async move { reload_family(&family_gate, &conn, &sink, me, &language).await });
