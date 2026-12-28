@@ -975,7 +975,9 @@ fn after_render_proof(
 /// on its fence). A preference, a drawer selection, or a status row alone
 /// cannot acquire a connection, process identity or output generation.
 pub(crate) fn select_wayland_tearing(ctx: &egui::Context, wanted: Option<TearingSource>) {
-    let wanted = wanted.filter(|(login, scope, _)| proved_render_source(ctx, *login, *scope).is_some());
+    let wanted = wanted.filter(|(login, scope, _)| {
+        render_source_for(current_render_intent(ctx), *login, *scope).is_some()
+    });
     tearing_feed(ctx).lock().unwrap_or_else(|e| e.into_inner()).select(wanted, Instant::now());
 }
 
@@ -1155,13 +1157,45 @@ mod w36_tearing_host_tests {
         assert_eq!(h.sample.unwrap().observed_at, later);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn w44_tearing_selection_needs_current_root_login_and_scope() {
+        let ctx = egui::Context::default();
+        let scope = scope();
+        let source = (3, scope, true);
+        let intent = ManagedRenderIntent {
+            scope,
+            foreground_lease: (scope.owner, 1),
+            half_rate: false,
+            target_fps: None,
+            no_frame_generation: true,
+            no_external_limiter: true,
+        };
+        let selected = || tearing_feed(&ctx).lock().unwrap().live(Instant::now());
+
+        select_wayland_tearing(&ctx, Some(source));
+        assert_eq!(selected(), None);
+        sync_managed_render(&ctx, Some((source.0, intent)));
+        select_wayland_tearing(&ctx, Some(source));
+        assert_eq!(selected(), Some(source));
+        select_wayland_tearing(&ctx, Some((source.0 + 1, scope, true)));
+        assert_eq!(selected(), None);
+        let other_output = ManagedRenderScope { output_generation: scope.output_generation + 1, ..scope };
+        select_wayland_tearing(&ctx, Some((source.0, other_output, true)));
+        assert_eq!(selected(), None);
+        let expired = Instant::now() - MANAGED_RENDER_ROOT_TTL;
+        ctx.data_mut(|data| data.insert_temp(render_input_id(), (expired, (source.0, intent))));
+        select_wayland_tearing(&ctx, Some(source));
+        assert_eq!(selected(), None);
+    }
+
     #[test]
     fn saved_switch_and_observed_or_released_labels_without_submit_never_confirm_a_hint() {
         let now = Instant::now();
         for desired in [false, true] {
             for phase in [ManagedRenderPhase::Observed, ManagedRenderPhase::Released] {
                 let lane = ManagedRenderLane { phase, connection_generation: 7, request_id: 2,
-                    resource_generation: 4, target: u32::from(desired), sequence: 3, evidence: None };
+                    resource_generation: 4, target: u32::from(desired), sequence: 3, evidence: None, received_at: Some(now) };
                 assert_eq!(tearing_view_for(desired, RenderLaneSample { lane, observed_at: now }, now), TearingView::Unconfirmed);
             }
         }
