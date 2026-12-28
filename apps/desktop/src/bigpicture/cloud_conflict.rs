@@ -3626,32 +3626,74 @@ mod tests {
     }
 
     #[test]
-    fn w14_cloud_bypass_only_same_ticket_admission_retires_holder(){
-        use client::{CloudChoiceStatus as S,CloudChoiceTicket,LaunchScope,LaunchPhase};
-        let report=sample_report(true);let scope=LaunchScope{owner:7,login_epoch:9,app_id:440,turn:11,phase:LaunchPhase::Cloud};
-        let ticket=CloudChoiceTicket::prepare(7,9,Some(scope),&report).unwrap();
-        let other=CloudChoiceTicket::prepare(7,9,Some(scope),&report).unwrap();
-        let mut state = client::State::default();
-        state.steam_id = 7;
-        state.account = "fixture".into();
-        state.launch_epoch = 9;
-        state.phase = client::state::Phase::LoggedIn;
-        state.link = client::Link::Online;
-        let mut watch=ChoiceWatch::new_bypass(ticket.clone());
-        state.cloud_choice_receipts.insert(ticket.request_id(),(other,S::Completed{continued_launch:true}));
-        watch.observe(&state);assert!(!watch.admitted());
-        state.cloud_choice_receipts.insert(ticket.request_id(),(ticket.clone(),S::Accepted{scope:Some(LaunchScope{turn:12,..scope})}));
-        watch.observe(&state);assert!(!watch.admitted());
-        state.cloud_choice_receipts.insert(ticket.request_id(),(ticket.clone(),S::Rejected("fixture".into())));
-        watch.observe(&state);assert!(watch.failed()&&!watch.admitted());
-        let mut accepted=ChoiceWatch::new_bypass(ticket.clone());
-        state.cloud_choice_receipts.insert(ticket.request_id(),(ticket.clone(),S::Accepted{scope:Some(scope)}));
-        accepted.observe(&state);assert!(accepted.bypass_admitted()&&!accepted.finished());
-        assert!(accepted.admitted_for(scope,&report));
-        assert!(!accepted.admitted_for(scope,&sample_report(true)));
-        state.launch_epoch=10;
-        state.cloud_choice_receipts.insert(ticket.request_id(),(ticket,S::Completed{continued_launch:true}));
-        accepted.observe(&state);assert!(!accepted.finished()&&!accepted.current(&state));
+    fn w14_cloud_bypass_only_same_ticket_admission_retires_holder() {
+        use client::{CloudChoiceStatus as S, CloudChoiceTicket, Event, LaunchOutcome as O, LaunchScope, LaunchPhase};
+        let report = sample_report(true);
+        let scope = LaunchScope { owner: 7, login_epoch: 9, app_id: 440, turn: 11, phase: LaunchPhase::Cloud };
+        let ready = || {
+            let mut state = client::State::default();
+            state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+            state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+            state.apply(&Event::Link(client::Link::Online));
+            state.apply(&Event::LaunchScoped { scope, outcome: O::Begun });
+            state.apply(&Event::CloudReviewOrigin { owner: 7, epoch: 9, app_id: 440,
+                report: report.review.clone().unwrap(), origin: Some(scope) });
+            state.apply(&Event::CloudReport { report: report.clone(),
+                held_launch: Some(client::LaunchArgs::user(String::new())) });
+            state.apply(&Event::LaunchScoped { scope, outcome: O::HeldCloudReview });
+            assert_eq!(verified_origin(&state, &report), Some(Some(scope)));
+            assert_eq!(state.launch_outcome, Some(O::HeldCloudReview));
+            state
+        };
+        let ticket = CloudChoiceTicket::prepare(7, 9, Some(scope), &report).unwrap();
+        let other = CloudChoiceTicket::prepare(7, 9, Some(scope), &report).unwrap();
+
+        // Keep the original wrong-capability collision as an adversarial
+        // negative, but never use this unbound map to grant admission.
+        let mut unbound = ready();
+        let mut watch = ChoiceWatch::new_bypass(ticket.clone());
+        unbound.cloud_choice_receipts.insert(ticket.request_id(), (other.clone(), S::Completed { continued_launch: true }));
+        watch.observe(&unbound);
+        assert!(!watch.admitted());
+        unbound.cloud_choice_receipts.insert(ticket.request_id(), (ticket.clone(), S::Accepted { scope: Some(scope) }));
+        watch.observe(&unbound);
+        assert!(!watch.admitted(), "receipt map alone is not an actor admission");
+
+        let mut state = ready();
+        let successor = LaunchScope { turn: 12, ..scope };
+        state.apply(&Event::CloudChoiceReceipt { ticket: other, status: S::Completed { continued_launch: true } });
+        watch.observe(&state);
+        assert!(!watch.admitted());
+        state.apply(&Event::CloudChoiceReceipt { ticket: ticket.clone(), status: S::Accepted { scope: Some(successor) } });
+        watch.observe(&state);
+        assert!(!watch.admitted(), "bypass must keep the original turn");
+        state.apply(&Event::CloudChoiceReceipt { ticket: ticket.clone(), status: S::Rejected("fixture".into()) });
+        watch.observe(&state);
+        assert!(watch.failed() && !watch.admitted());
+        // A rejected ticket cannot be resurrected by a later Accepted event.
+        state.apply(&Event::CloudChoiceReceipt { ticket: ticket.clone(), status: S::Accepted { scope: Some(scope) } });
+        let mut rejected_again = ChoiceWatch::new_bypass(ticket.clone());
+        rejected_again.observe(&state);
+        assert!(rejected_again.failed() && !rejected_again.admitted());
+
+        // A new request on the still-held exact review gets a fresh ticket.
+        // The actor emits Accepted for this original scope before its later
+        // terminal receipt; admission is not proof of GameStarted.
+        assert_eq!(verified_origin(&state, &report), Some(Some(scope)));
+        let fresh = CloudChoiceTicket::prepare(7, 9, Some(scope), &report).unwrap();
+        assert_ne!(fresh, ticket);
+        let mut accepted = ChoiceWatch::new_bypass(fresh.clone());
+        state.apply(&Event::CloudChoiceReceipt { ticket: fresh.clone(), status: S::Accepted { scope: Some(scope) } });
+        accepted.observe(&state);
+        assert!(accepted.bypass_admitted() && !accepted.finished());
+        assert!(accepted.admitted_for(scope, &report));
+        assert!(!accepted.admitted_for(scope, &sample_report(true)));
+
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 10 });
+        state.apply(&Event::CloudChoiceReceipt { ticket: fresh, status: S::Completed { continued_launch: true } });
+        accepted.observe(&state);
+        assert!(!accepted.finished() && !accepted.current(&state));
+        assert!(state.cloud_choice_receipts.is_empty());
     }
     #[test]
     fn w14_manual_watch_replaces_only_its_own_fresh_conflict_after_terminal(){

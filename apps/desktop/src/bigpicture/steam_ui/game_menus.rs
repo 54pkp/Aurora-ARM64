@@ -8976,11 +8976,9 @@ mod tests {
         app.prefs.cloud = true;
         app.state.phase = client::state::Phase::LoggedIn;
         app.state.steam_id = 42;
-        if cloud_only {
-            // The native Properties path requires a live login epoch to bind
-            // cloud actions to the real fixture copy.
-            app.state.launch_epoch = 1;
-        }
+        // All native Properties controls, including Compatibility, require
+        // the fixture's current login generation, not just the Cloud-only run.
+        app.state.launch_epoch = 1;
         app.state.account = "properties-fixture".into();
         app.state.link = client::Link::Online;
         app.local.steam_root = profile.path().to_owned();
@@ -9019,9 +9017,9 @@ mod tests {
                         .replace('\\', "\\\\").replace('"', "\\\"");
                     std::fs::write(library.join("steamapps/libraryfolders.vdf"),
                         format!(r#""libraryfolders" {{ "1" {{ "path" "{path}" }} }}"#)).unwrap();
-                    if cloud_only && client::STANDALONE_ARM {
-                        // Scope capture and still_current must identify this
-                        // exact synthetic AppID and folder via a pinned ACF,
+                    if cfg!(target_os = "linux") {
+                        // Compatibility and Cloud scope capture must identify
+                        // the same synthetic AppID and folder via its pinned ACF,
                         // not merely an existing directory on the volume.
                         std::fs::write(library.join("steamapps").join(format!("appmanifest_{id}.acf")),
                             format!(r#""AppState" {{ "appid" "{id}" "name" "{name}" "installdir" "{name}" "StateFlags" "4" "SizeOnDisk" "64" }}"#)).unwrap();
@@ -9167,6 +9165,24 @@ mod tests {
             }).expect("demo library extension");
         }
         let owner = app.state.steam_id;
+        // W28 cover selection requires an actual owned property draft.
+        // Seed exactly one in-memory shortcut through the already isolated demo
+        // Library, with its real login event; no Steam VDF or executable is used.
+        let login = client::Event::LoggedIn { steam_id: owner, account: app.state.account.clone() };
+        let (cover_row, cover_draft) = with_library(app, &mut Vec::new(), |lib, cx| {
+            extensions::Extension::on_event(lib, &login, cx);
+            assert!(lib.bp_shortcut_count_for(owner).is_some());
+            assert_eq!(lib.import_shortcuts(vec![local::shortcuts::Shortcut {
+                app_id: 0x8000_0042, name: "Synthetic shortcut".into(),
+                exe: "fixture-not-executed".into(), start_dir: "fixture-directory".into(),
+                ..Default::default()
+            }]), 1);
+            let row = lib.shortcut_rows(cx).into_iter().find(|row| row.name == "Synthetic shortcut")
+                .expect("actual imported fixture row");
+            assert!(!row.running && row.custom_cover.is_none());
+            let draft = lib.shortcut_property_draft(owner, row.key).expect("current owned draft");
+            (row, draft)
+        }).expect("isolated Library extension");
         let fixture_dlc: Vec<_> = (1..=15).map(|n| id + n).collect();
         let apps = app.state.apps.as_mut().unwrap();
         for &child in &fixture_dlc {
@@ -9328,21 +9344,27 @@ mod tests {
                 app.state.link = saved_link;
 
                 // Actual shortcut cover picker: choose no file, cancel, and recover the
-                // original search and row. No import, backend mutation or system picker.
+                // original search and owned row. No mutation after setup or system picker.
                 bp.switch_tab(Tab::Library, 3.0, false);
                 bp.library_query = "fixture query".into();
-                let row = crate::builtin::library::ShortcutRow { key: Id::unique("synthetic shortcut"),
-                    name: "Synthetic shortcut".into(), running: false, custom_cover: None };
+                let row = &cover_row;
+                let unbound = crate::builtin::library::ShortcutRow { key: Id::unique("unbound synthetic shortcut"),
+                    name: "Unbound fixture row".into(), running: false, custom_cover: None };
                 ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     let mut actions = Vec::new();
                     let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
                         view, pad: 24.0, now: 3.1, x: false, y: false, lb: false, rb: false,
                         lt: false, rt: false, start: false, stick_scroll: 0.0 };
-                    assert!(shortcuts::open_cover_browser(&mut bp, ui, &mut f, &row));
+                    assert!(!shortcuts::open_cover_browser(&mut bp, ui, &mut f, &unbound));
+                    assert!(bp.shortcut_picker.is_none());
+                    assert_eq!(bp.library_query, "fixture query");
+                    assert!(shortcuts::open_cover_browser(&mut bp, ui, &mut f, row));
                     bp.back(3.2);
-                    assert!(bp.shortcut_picker.is_none() && actions.is_empty());
+                    assert!(bp.shortcut_picker.is_none() && f.actions.is_empty());
                     assert_eq!(bp.focus.current, Some(row.key));
                     assert_eq!(bp.library_query, "fixture query");
+                    assert_eq!(with_library(f.app, f.actions, |lib, _|
+                        lib.shortcut_property_draft(owner, row.key)).flatten().as_ref(), Some(&cover_draft));
                 }).textures_delta.clear();
                 bp.open(Page::GameManage(id), 4.0);
                 let mut draft = manage::LaunchEdit::new(id, owner, "saved".into());
@@ -9543,11 +9565,19 @@ mod tests {
             self.app.state.apply(&client::Event::CloudReport { report:report.clone(),held_launch:None });
             self.app.state.apply(&client::Event::CloudQuotaReadFinished { owner,epoch,app_id:id,read,limit:None });
             self.app.state.apply(&client::Event::CloudSourceRead { source:source.clone(),read,request:None,report });
+            // An actual Properties frame witnesses the matching terminal turn;
+            // the reducer receipt alone does not mark this manual request as verified.
+            assert!(self.bp.manage.cloud_selection.report(&self.app.state).is_none());
+            self.frame(None,false,0);
             assert_eq!(self.bp.manage.cloud_selection.report(&self.app.state)
                 .map(|(r,value)|(r,value.cloud_files)),Some((read,3)));
-            self.bp.focus.current=Some(sync);
+            let completed_scope=self.bp.manage.cloud_selection.touch_scope(true,Some(read));
+            let completed_sync=manage::cloud_properties_row_id("bp-manage-cloud-sync",id,completed_scope);
+            assert_ne!(sync,completed_sync,"terminal copy receipt rotates the action identity");
+            assert!(!self.bp.focus.exists(sync));
+            self.bp.focus.current=Some(completed_sync);
             self.frame(None,false,0);
-            self.w105_assert_row(sync,t!("Sync now"));
+            self.w105_assert_row(completed_sync,t!("Sync now"));
             // A new login invalidates the same disk copy and old read/focus
             // ticket, even when the user account and app are unchanged.
             self.app.state.apply(&client::Event::LaunchEpoch { owner,epoch:epoch+1 });
@@ -9555,7 +9585,9 @@ mod tests {
             let next_scope=self.bp.manage.cloud_selection.touch_scope(true,None);
             let next_sync=manage::cloud_properties_row_id("bp-manage-cloud-sync",id,next_scope);
             assert_ne!(sync,next_sync);
-            assert!(!self.bp.focus.exists(sync) && !self.bp.focus.exists(next_sync));
+            assert_ne!(completed_sync,next_sync);
+            assert!(!self.bp.focus.exists(sync) && !self.bp.focus.exists(completed_sync)
+                && !self.bp.focus.exists(next_sync));
             assert!(self.bp.manage.cloud_selection.report(&self.app.state).is_none());
             while let Ok(cmd)=rx.try_recv() {
                 assert!(!matches!(cmd,Command::CloudSync { .. } | Command::CheckCloudCopy { .. }),
@@ -10180,6 +10212,56 @@ mod tests {
         }
     }
 
+    // Native discovery is process-global, so the actual reviewed test copy
+    // lives in an exact-test child with its own empty home/config roots. No
+    // real uninstall, account, client or user library is accessed.
+    fn w33_isolated_uninstall_fixture(test: &str) -> bool {
+        if !client::STANDALONE_ARM { return true; }
+        const CHILD: &str = "AURORA_W33_UNINSTALL_FIXTURE_CHILD";
+        if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(test)) {
+            return true;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let exact = format!("{module}::{test}");
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", &exact, "--nocapture"]).env(CHILD, test);
+        for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"] {
+            command.env(key, home.path());
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("W33_ISOLATED_UNINSTALL_FIXTURE_OK"),
+            "isolated review fixture did not finish: {stdout}\\n{}", String::from_utf8_lossy(&output.stderr));
+        false
+    }
+
+    fn w33_discovered_uninstall_copy(id: AppId) -> (Option<tempfile::TempDir>, model::InstalledGame) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let root = tempfile::tempdir().unwrap();
+            let mut game = w20_gear_uninstall_fixture(id);
+            game.library = root.path().join("fixture-library");
+            game.install_dir = game.library.join("steamapps/common/fake");
+            std::fs::create_dir_all(&game.install_dir).unwrap();
+            std::fs::write(game.library.join("steamapps").join(format!("appmanifest_{id}.acf")),
+                format!(r#""AppState" {{ "appid" "{id}" "name" "Fake installed title" "installdir" "fake" "StateFlags" "4" "SizeOnDisk" "512" }}"#)).unwrap();
+            let scan = local::load(Some(game.library.clone())).expect("scan only isolated synthetic library");
+            assert_eq!(scan.libraries, vec![game.library.clone()]);
+            assert!(scan.incomplete_scans.is_empty());
+            let discovered = scan.installations.into_iter().find(|g|
+                g.app_id == id && g.library == game.library && g.install_dir == game.install_dir)
+                .expect("actual discovered installed copy");
+            assert!(local::odin_storage::scanned_library(&discovered.library).is_ok(), "actual discovery receipt");
+            (Some(root), discovered)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            (None, w20_gear_uninstall_fixture(id))
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn w20_render_uninstall_review(
         bp: &mut BigPicture, ctx: &egui::Context, game: &model::InstalledGame, owner: model::SteamId,
@@ -10218,11 +10300,12 @@ mod tests {
 
     #[test]
     fn w20_gear_uninstall_reaches_cancel_first_dialog_after_open_and_initial_refresh() {
+        if !w33_isolated_uninstall_fixture("w20_gear_uninstall_reaches_cancel_first_dialog_after_open_and_initial_refresh") { return; }
         let ctx = egui::Context::default();
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let model = sample_game_gear_model(false, true);
-        let game = w20_gear_uninstall_fixture(model.app_id);
+        let (_isolated, game) = w33_discovered_uninstall_copy(model.app_id);
         let id = game.app_id;
         let owner = 71;
         let mut gear = GameGearMenuState::new(id, 0.0);
@@ -10250,6 +10333,7 @@ mod tests {
         assert_eq!(activated, (Some(GameGearAction::OpenUninstallConfirm(id)), true));
 
         let mut bp = BigPicture::default();
+        bp.bind_chat_account(owner);
         bp.open(Page::Game(id), 1.1);
         bp.open_gear_uninstall_review(manage::GearUninstallRequest::for_copy(owner, &game), 1.2);
         assert_eq!(bp.page(), Page::GameManage(id));
@@ -10277,12 +10361,14 @@ mod tests {
         assert!(!bp.manage.confirm_uninstall);
         assert_eq!(bp.focus.current, Some(Id::unique(("bp-manage-uninst", id))));
         assert!(!arm_gear_uninstall_for_properties(&ctx, &mut bp.manage, owner, id, Some(&game)));
+        println!("W33_ISOLATED_UNINSTALL_FIXTURE_OK");
     }
 
     #[test]
     fn w20_gear_uninstall_one_shot_rejects_other_copies_accounts_apps_and_visits() {
+        if !w33_isolated_uninstall_fixture("w20_gear_uninstall_one_shot_rejects_other_copies_accounts_apps_and_visits") { return; }
         let ctx = egui::Context::default();
-        let original = w20_gear_uninstall_fixture(440);
+        let (_isolated, original) = w33_discovered_uninstall_copy(440);
         let mut moved = original.clone();
         moved.install_dir = "w20-fixture-different-copy".into();
         let other = w20_gear_uninstall_fixture(441);
@@ -10293,6 +10379,7 @@ mod tests {
             (7, 440, None),        // missing or non-primary copy
         ] {
             let mut bp = BigPicture::default();
+            bp.bind_chat_account(7);
             bp.open_gear_uninstall_review(manage::GearUninstallRequest::for_copy(7, &original), 1.0);
             bp.manage.refresh_if_needed(id, None, &[], false);
             assert!(!arm_gear_uninstall_for_properties(&ctx, &mut bp.manage, owner, id, copy));
@@ -10318,10 +10405,25 @@ mod tests {
 
         // A read-only soundtrack classification drops the request even if the
         // catalog later presents this AppID as a game again.
+        bp.bind_chat_account(7);
         bp.open_gear_uninstall_review(manage::GearUninstallRequest::for_copy(7, &original), 3.0);
         bp.manage.clear_uninstall_review();
         bp.manage.refresh_if_needed(original.app_id, None, &[], false);
         assert!(!arm_gear_uninstall_for_properties(&ctx, &mut bp.manage, 7, original.app_id, Some(&original)));
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            // No matching discovery must never compare equal as None == None.
+            let unscanned = w20_gear_uninstall_fixture(original.app_id);
+            assert!(local::odin_storage::scanned_library(&unscanned.library).is_err());
+            let mut bp = BigPicture::default();
+            bp.bind_chat_account(7);
+            bp.open_gear_uninstall_review(manage::GearUninstallRequest::for_copy(7, &unscanned), 4.0);
+            bp.manage.refresh_if_needed(unscanned.app_id, None, &[], false);
+            assert!(!arm_gear_uninstall_for_properties(&ctx, &mut bp.manage, 7, unscanned.app_id, Some(&unscanned)));
+            assert!(!bp.manage.confirm_uninstall);
+        }
+        println!("W33_ISOLATED_UNINSTALL_FIXTURE_OK");
     }
 
     #[test]
@@ -10424,12 +10526,14 @@ mod tests {
 
     #[test]
     fn w20_uninstall_review_records_only_explicit_focused_unlocked_confirm() {
+        if !w33_isolated_uninstall_fixture("w20_uninstall_review_records_only_explicit_focused_unlocked_confirm") { return; }
         let ctx = egui::Context::default();
         // This ten-frame input sequence checks every disclosure immediately.
         // The moving 500 ms review, including lock changes, is tested above.
         paint::set_reduced_motion_ctx(&ctx, true);
-        let game = w20_gear_uninstall_fixture(440);
+        let (_isolated, game) = w33_discovered_uninstall_copy(440);
         let mut bp = BigPicture::default();
+        bp.bind_chat_account(7);
         bp.open_gear_uninstall_review(manage::GearUninstallRequest::for_copy(7, &game), 0.0);
         bp.manage.refresh_if_needed(game.app_id, None, &[], false);
         assert!(arm_gear_uninstall_for_properties(&ctx, &mut bp.manage, 7, game.app_id, Some(&game)));
@@ -10473,6 +10577,7 @@ mod tests {
         assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 10, None, true, true, false, &mut dispatch).1,
             UninstallDialogIntent::Submit);
         assert_eq!(dispatch, vec![(7, game.app_id, game.install_dir)]);
+        println!("W33_ISOLATED_UNINSTALL_FIXTURE_OK");
     }
 
     #[test]
@@ -12400,8 +12505,6 @@ mod tests {
 
     #[test]
     fn game_manage_draws_and_activates_privacy_controller_and_developer_routes() {
-        let ctx = egui::Context::default();
-        paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
         let model = sample_game_gear_model(false, true);
         for (key, label, expected) in [
@@ -12409,6 +12512,9 @@ mod tests {
             ("controller", t!("Controller layout"), Some(GameGearAction::OpenControllerLayout(440))),
             ("developer", t!("Developer"), None),
         ] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            paint::set_reduced_motion_ctx(&ctx, true);
             let view = if key == "developer" { GearMenuView::Root } else { GearMenuView::Manage };
             let indices = build_gear_menu_rows(&model, view);
             let which = indices.iter().position(|row| row.key == key).expect("visible row");
@@ -12420,13 +12526,31 @@ mod tests {
             }
             state.focus.current = Some(submenu_focus);
             state.observe_login(model.steam_account, 1);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                assert_eq!(draw_gear_menu(&mut state, ui, screen, 1.0, 1.9, 0.0, &model), (None, false));
-            }).textures_delta.clear();
-            assert!(!state.handle_press(Press::A, 2.0));
+            // W29 requires the complete, same row/visit/scope on consecutive
+            // settled production frames. Controller layout can be below the
+            // compact Manage aperture; settle only the real reveal target.
+            let mut now = 1.8;
+            let mut settled = false;
+            for _ in 0..8 {
+                now += 0.1;
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() }, |ui| {
+                    assert_eq!(draw_gear_menu(&mut state, ui, screen, 1.0, now, 0.0, &model), (None, false));
+                }).textures_delta.clear();
+                assert_eq!(state.focus.current, Some(submenu_focus));
+                assert!(!state.take_accepted_confirm(), "revealing cannot emit {key}");
+                if view != GearMenuView::Manage || state.input_guard.observed.iter().any(|w|
+                    w.id == submenu_focus && gear_full_rect(w.rect, w.clip) && state.input_guard.continuous(w)) {
+                    settled = true;
+                    break;
+                }
+                state.scroll.pos = state.scroll.target;
+            }
+            assert!(settled, "actual fully visible consecutive witness for {key}");
+            now += 0.1;
+            assert!(!state.handle_press(Press::A, now));
             let mut actual = None;
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                let (action, close) = draw_gear_menu(&mut state, ui, screen, 1.0, 2.0, 0.0, &model);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() }, |ui| {
+                let (action, close) = draw_gear_menu(&mut state, ui, screen, 1.0, now, 0.0, &model);
                 assert_eq!(close, expected.is_some());
                 actual = action;
             });
@@ -12439,7 +12563,7 @@ mod tests {
             assert_eq!(actual, expected);
             if key == "developer" {
                 assert_eq!(state.view, GearMenuView::Developer);
-                assert!(!state.handle_press(Press::B, 2.1));
+                assert!(!state.handle_press(Press::B, now + 0.1));
                 assert_eq!(state.view, GearMenuView::Root);
                 assert_eq!(state.focus.current, Some(submenu_focus));
             }

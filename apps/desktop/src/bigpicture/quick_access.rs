@@ -92,25 +92,47 @@ pub(super) mod steam_offline_switch {
         // State replaces this allocation on logout/failure/cancellation. Use
         // only its identity, not the profile-write bit, and do not keep it alive.
         lifetime: Weak<AtomicBool>,
+        // The UI reducer advances this on every admitted authentication
+        // boundary, even A -> B -> A within one event drain. The allocation
+        // alone is not replaced by a direct LoggedIn owner change.
+        generation: u64,
         transport: u64,
     }
 
     impl Login {
-        fn from_state(state: &client::State) -> Option<Self> {
-            if state.launch_epoch == 0 { return None; }
+        fn from_state(state: &client::State, generation: u64) -> Option<Self> {
+            if state.launch_epoch == 0 || generation == 0 { return None; }
             Some(Self {
                 owner: crate::offline_ui::session_owner(state)?,
                 lifetime: Arc::downgrade(&state.profile_write),
+                generation,
                 transport: state.launch_epoch,
             })
         }
 
-        fn same_login(&self, current: &Self) -> bool {
+        fn same_lifetime(&self, current: &Self) -> bool {
             self.owner == current.owner && self.lifetime.ptr_eq(&current.lifetime)
+        }
+
+        fn same_login(&self, current: &Self) -> bool {
+            self.same_lifetime(current) && self.generation == current.generation
         }
 
         fn current_for(&self, live: &Self) -> bool {
             self.same_login(live) && self.transport == live.transport
+        }
+
+        fn next_authentication(&self, live: &Self) -> bool {
+            self.same_lifetime(live) && self.generation.checked_add(1) == Some(live.generation)
+        }
+
+        // GoOnline's actor emits one same-owner LoggedIn before its new
+        // LaunchEpoch; these events and the exact reply may arrive separately.
+        // A second authentication, changed lifetime, or reversed transport
+        // cannot belong to this request even when the account ID returns.
+        fn can_await_online(&self, live: &Self) -> bool {
+            self.current_for(live)
+                || (self.next_authentication(live) && live.transport >= self.transport)
         }
     }
 
@@ -140,6 +162,10 @@ pub(super) mod steam_offline_switch {
     impl Request {
         fn online_ticket(&self) -> GoOnlineTicket {
             GoOnlineTicket { operation: self.id, owner: self.login.owner, transport: self.login.transport }
+        }
+
+        fn still_owned(&self, live: &Login) -> bool {
+            if self.offline { self.login.current_for(live) } else { self.login.can_await_online(live) }
         }
     }
 
@@ -188,7 +214,7 @@ pub(super) mod steam_offline_switch {
         if f.app.demo || f.app.exiting {
             return None;
         }
-        Login::from_state(&f.app.state)
+        Login::from_state(&f.app.state, f.app.qam_identity_epochs().0)
     }
 
     fn live_scope(bp: &BigPicture, login: Option<&Login>, surface: Surface) -> Option<Scope> {
@@ -219,17 +245,17 @@ pub(super) mod steam_offline_switch {
         // actual comes only from client::Link. Review clocks are viewport-local;
         // an in-flight request instead has a process-monotonic deadline.
         fn observe(&mut self, live: Option<&Login>, actual: Option<bool>, now: Instant) -> Option<u64> {
-            if self.review.as_ref().is_some_and(|r| !live.is_some_and(|l| r.scope.login.same_login(l))) {
+            if self.review.as_ref().is_some_and(|r| !live.is_some_and(|l| r.scope.login.current_for(l))) {
                 self.review = None;
             }
-            if self.unconfirmed.as_ref().is_some_and(|r| !live.is_some_and(|l| r.login.same_login(l))) {
+            if self.unconfirmed.as_ref().is_some_and(|r| !live.is_some_and(|l| r.still_owned(l))) {
                 self.unconfirmed = None;
             }
             if self.online_failure.as_ref().is_some_and(|(r, _)| !live.is_some_and(|l| r.login.current_for(l))) {
                 self.online_failure = None;
             }
             let p = self.pending.as_mut()?;
-            let Some(live) = live.filter(|l| p.request.login.same_login(l)) else {
+            let Some(live) = live.filter(|l| p.request.still_owned(l)) else {
                 self.pending = None;
                 return None;
             };
@@ -258,7 +284,9 @@ pub(super) mod steam_offline_switch {
                 Some(GoOnlineResult::Authenticated { transport }) if transport > p.request.login.transport => {
                     // Receipt and State events have separate queues. Wait for
                     // the exact new transport rather than a bare online flag.
-                    if live.transport == transport && actual == Some(false) {
+                    if p.request.login.next_authentication(live)
+                        && live.transport == transport && actual == Some(false)
+                    {
                         return self.pending.take().map(|p| p.request.id);
                     }
                     if live.transport != p.request.login.transport && live.transport != transport {
@@ -470,7 +498,14 @@ pub(super) mod steam_offline_switch {
         }
 
         fn scope(state: &client::State, surface: Surface, page: u64, visit: u64) -> Scope {
-            Scope { login: Login::from_state(state).unwrap(), page, visit, surface }
+            scope_at_generation(state, surface, page, visit, 1)
+        }
+
+        // Generation is the synthetic input corresponding to the actual
+        // SteamApp event reducer's qam_identity_epochs().0; its value advances
+        // once per LoggedIn/LoggedOut, not on ordinary game lifecycle events.
+        fn scope_at_generation(state: &client::State, surface: Surface, page: u64, visit: u64, generation: u64) -> Scope {
+            Scope { login: Login::from_state(state, generation).unwrap(), page, visit, surface }
         }
 
         fn issue(tx: &mut Transition, scope: &Scope, link: Link, now: Instant) -> u64 {
@@ -555,9 +590,12 @@ pub(super) mod steam_offline_switch {
             state.apply(&Event::Link(Link::Online));
             state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
             state.apply(&Event::LaunchEpoch { owner: 7, epoch: 11 });
-            let reopened = scope(&state, Surface::Account, 4, 40);
+            let reopened = scope_at_generation(&state, Surface::Account, 4, 40, 2);
             assert_eq!(tx.observe(Some(&reopened.login), known(state.link), online_at + Duration::from_secs(18)), None);
-            tx.pending.as_mut().unwrap().terminal = Some(GoOnlineResult::Authenticated { transport: 11 });
+            let ticket = tx.pending.as_ref().unwrap().request.online_ticket();
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.pending.as_mut().unwrap().reply = Some(rx);
+            reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::Authenticated { transport: 11 } }).unwrap();
             assert_eq!(tx.observe(Some(&reopened.login), known(state.link), online_at + Duration::from_secs(19)), Some(online));
             assert_eq!(tx.observe(Some(&reopened.login), known(state.link), online_at + Duration::from_secs(19)), None);
         }
@@ -572,9 +610,11 @@ pub(super) mod steam_offline_switch {
                 let id = issue(&mut tx, &s, source, start);
                 state.apply(&Event::Link(target));
                 if target == Link::Online {
+                    state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
                     state.apply(&Event::LaunchEpoch { owner: 7, epoch: 21 });
                 }
-                let reopened = scope(&state, Surface::QuickAccess, 5, 5);
+                let reopened = scope_at_generation(&state, Surface::QuickAccess, 5, 5,
+                    if target == Link::Online { 2 } else { 1 });
                 assert_eq!(tx.observe(Some(&reopened.login), known(state.link), start + REQUEST_TIMEOUT), None);
                 assert!(tx.pending.is_none());
                 assert_eq!(tx.unconfirmed.as_ref().map(|r| (r.id, r.offline)), Some((id, target == Link::Offline)));
@@ -596,7 +636,7 @@ pub(super) mod steam_offline_switch {
                 state.apply(&Event::LoggedIn { steam_id: next_owner, account: "fixture".into() });
                 state.apply(&Event::Link(Link::Online));
                 state.apply(&Event::LaunchEpoch { owner: next_owner, epoch: 31 });
-                let live = scope(&state, Surface::Internet, 2, 2);
+                let live = scope_at_generation(&state, Surface::Internet, 2, 2, 3);
                 assert_eq!(tx.observe(Some(&live.login), known(state.link), start + Duration::from_secs(1)), None);
                 assert!(tx.pending.is_none() && tx.unconfirmed.is_none());
                 let fresh = issue(&mut tx, &live, Link::Online, start + Duration::from_secs(2));
@@ -641,8 +681,13 @@ pub(super) mod steam_offline_switch {
             reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::Authenticated { transport: 31 } }).unwrap();
             assert_eq!(tx.observe(Some(&s.login), Some(true), now), None);
             state.apply(&Event::Link(Link::Online));
+            let link_first = scope(&state, Surface::QuickAccess, 2, 2);
+            assert_eq!(tx.observe(Some(&link_first.login), Some(false), now), None);
+            state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+            let auth_first = scope_at_generation(&state, Surface::QuickAccess, 2, 2, 2);
+            assert_eq!(tx.observe(Some(&auth_first.login), Some(false), now), None);
             state.apply(&Event::LaunchEpoch { owner: 7, epoch: 31 });
-            let live = scope(&state, Surface::QuickAccess, 2, 2);
+            let live = scope_at_generation(&state, Surface::QuickAccess, 2, 2, 2);
             assert_eq!(tx.observe(Some(&live.login), Some(false), now), Some(id));
             assert_eq!(tx.observe(Some(&live.login), Some(false), now), None);
         }
@@ -659,8 +704,74 @@ pub(super) mod steam_offline_switch {
             state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture-a".into() });
             state.apply(&Event::LaunchEpoch { owner: 7, epoch: 32 });
             state.apply(&Event::Link(Link::Online));
-            let live = scope(&state, Surface::Internet, 2, 2);
+            let live = scope_at_generation(&state, Surface::Internet, 2, 2, 3);
+            assert!(s.login.same_lifetime(&live.login), "direct ABA preserves the weak allocation");
             assert_eq!(tx.observe(Some(&live.login), known(state.link), start + Duration::from_secs(1)), None);
+            assert!(tx.pending.is_none() && tx.unconfirmed.is_none());
+        }
+
+        #[test]
+        fn w30_offline_switch_aba_discards_old_reply_and_timed_out_status_even_before_new_transport() {
+            for timed_out in [false, true] {
+                let mut state = state(7, Link::Offline, 30);
+                let s = scope(&state, Surface::Account, 1, 1);
+                let start = Instant::now();
+                let mut tx = Transition::default();
+                let old = issue(&mut tx, &s, Link::Offline, start);
+                let ticket = tx.pending.as_ref().unwrap().request.online_ticket();
+                let (reply, rx) = tokio::sync::oneshot::channel();
+                tx.pending.as_mut().unwrap().reply = Some(rx);
+                let observed_at = if timed_out {
+                    let deadline = start + REQUEST_TIMEOUT;
+                    assert_eq!(tx.observe(Some(&s.login), Some(true), deadline), None);
+                    assert!(tx.pending.is_none() && tx.unconfirmed.as_ref().is_some_and(|r| r.id == old));
+                    assert!(reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::Authenticated { transport: 31 } }).is_err());
+                    deadline
+                } else {
+                    // A valid reply from the old actor must not authorize B
+                    // or the new A, even while the old numeric epoch persists.
+                    reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::Authenticated { transport: 31 } }).unwrap();
+                    start
+                };
+                state.apply(&Event::LoggedIn { steam_id: 8, account: "fixture-b".into() });
+                state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture-a".into() });
+                let live = scope_at_generation(&state, Surface::Internet, 2, 2, 3);
+                assert!(s.login.same_lifetime(&live.login));
+                assert_eq!(live.login.transport, 30);
+                assert_eq!(tx.observe(Some(&live.login), Some(true), observed_at), None);
+                assert!(tx.pending.is_none() && tx.unconfirmed.is_none() && tx.online_failure.is_none());
+                state.apply(&Event::LaunchEpoch { owner: 7, epoch: 31 });
+                state.apply(&Event::Link(Link::Online));
+                let after = scope_at_generation(&state, Surface::QuickAccess, 3, 3, 3);
+                assert_eq!(tx.observe(Some(&after.login), Some(false), observed_at), None);
+                assert!(tx.pending.is_none() && tx.unconfirmed.is_none() && tx.online_failure.is_none());
+                let fresh = issue(&mut tx, &after, Link::Online, observed_at);
+                assert_ne!(fresh, old);
+                assert_eq!(tx.observe(Some(&after.login), Some(false), observed_at), None);
+            }
+        }
+
+        #[test]
+        fn w30_offline_switch_same_login_game_lifecycle_does_not_retire_real_receipt() {
+            let mut state = state(7, Link::Offline, 30);
+            let s = scope(&state, Surface::Account, 1, 1);
+            let start = Instant::now();
+            let mut tx = Transition::default();
+            let id = issue(&mut tx, &s, Link::Offline, start);
+            let ticket = tx.pending.as_ref().unwrap().request.online_ticket();
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.pending.as_mut().unwrap().reply = Some(rx);
+            state.apply(&Event::GameStarted { app_id: 42 });
+            let playing = scope(&state, Surface::QuickAccess, 2, 2);
+            assert_eq!(tx.observe(Some(&playing.login), Some(true), start), None);
+            assert!(tx.pending.is_some());
+            state.apply(&Event::Link(Link::Online));
+            state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+            state.apply(&Event::LaunchEpoch { owner: 7, epoch: 31 });
+            let live = scope_at_generation(&state, Surface::QuickAccess, 2, 2, 2);
+            assert_eq!(tx.observe(Some(&live.login), Some(false), start), None);
+            reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::Authenticated { transport: 31 } }).unwrap();
+            assert_eq!(tx.observe(Some(&live.login), Some(false), start), Some(id));
             assert!(tx.pending.is_none() && tx.unconfirmed.is_none());
         }
     }
@@ -3050,9 +3161,10 @@ fn w18_qam_preset_frame_uses_modal_painter_preserves_parent_and_retires_click() 
     assert!(drawer.pending.block_activate);
     assert_eq!(drawer.active_focus().current, Some(row));
     assert_eq!(drawer.sections[Section::Performance.index()].scroll.pos, 115.0);
-    let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.6), ..Default::default() }, |ui| {
+    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.6), ..Default::default() }, |ui| {
         assert!(!drawer.paint_preset_frame(ui, screen, 1.0, labels), "fresh frame returns to the parent");
     });
+    output.textures_delta.clear();
     assert!(!drawer.preset_owns_input());
     assert_eq!(drawer.active_focus().current, Some(row));
     assert_eq!(drawer.sections[Section::Performance.index()].scroll.pos, 115.0);
@@ -5464,7 +5576,7 @@ fn w26_qam_perf_edit_waits_for_stability_and_tracks_pointer_ownership() {
         let theme = Theme::daylight();
         let mut focus = Focus::default();
         let mut applied = 0;
-        let _ = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
             focus.current = Some(id);
             focus.begin(ui, None, a);
             let pending = PendingInput {
@@ -5484,6 +5596,7 @@ fn w26_qam_perf_edit_waits_for_stability_and_tracks_pointer_ownership() {
             applied = qa_choice(&mut rows, Step { item: Some(id), delta }, id, icons::CHART_BAR, "Fixture", "1");
             assert!(end_qam_perf_edits(ui.ctx()).is_none(), "row is already fully on-screen");
         });
+        output.textures_delta.clear();
         assert!(focus.was_steppable(id));
         applied
     };
@@ -11430,7 +11543,7 @@ fn w20_qam_audio_dnd_update_can_only_deny_in_the_current_input() {
     let (_, cues) = nav_sound::record_test_cues(|| {
         // The three real DND handlers refresh their shared snapshot before
         // this gate. Changing DND cannot widen an existing stamp either.
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let mut output = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let _frame = nav_sound::input_frame(ctx);
             nav_sound::set_input_policy(ctx, on);
@@ -11438,19 +11551,22 @@ fn w20_qam_audio_dnd_update_can_only_deny_in_the_current_input() {
             assert!(!play_qam_input_cue(ctx, Cue::Confirm, dnd));
             assert!(!play_qam_input_cue(ctx, Cue::FocusMove, dnd));
         });
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let _frame = nav_sound::input_frame(ctx);
             nav_sound::set_input_policy(ctx, dnd);
             assert!(!play_qam_input_cue(ctx, Cue::Confirm, on));
         });
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let _frame = nav_sound::input_frame(ctx);
             nav_sound::set_input_policy(ctx, on);
             assert!(play_qam_input_cue(ctx, Cue::Confirm, on));
             assert!(!play_qam_input_cue(ctx, Cue::Confirm, on));
         });
+        output.textures_delta.clear();
     });
     assert_eq!(cues, vec![Cue::Confirm]);
 }
@@ -11461,16 +11577,17 @@ fn w20_qam_audio_rejects_unknown_old_private_muted_and_repeated_passes() {
     let root = egui::Context::default();
     let drawer = egui::Context::default();
     let (_, cues) = nav_sound::record_test_cues(|| {
-        let _ = root.run_ui(Default::default(), |ui| {
+        let mut output = root.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             nav_sound::set_input_policy(ctx, on);
-            let _ = drawer.run_ui(Default::default(), |ui| {
+            let mut drawer_output = drawer.run_ui(Default::default(), |ui| {
                 let drawer_ctx = ui.ctx();
                 assert!(!play_qam_input_cue(drawer_ctx, Cue::Confirm, on));
                 let _private = nav_sound::mute_input_scope(drawer_ctx);
                 nav_sound::set_input_policy(drawer_ctx, on);
                 assert!(!play_qam_input_cue(drawer_ctx, Cue::Back, on));
             });
+            drawer_output.textures_delta.clear();
             for veto in [
                 nav_sound::PlaybackPolicy { ui_nav_sounds: false, ..on },
                 nav_sound::PlaybackPolicy { system_muted: true, ..on },
@@ -11482,14 +11599,16 @@ fn w20_qam_audio_rejects_unknown_old_private_muted_and_repeated_passes() {
                 nav_sound::set_input_policy(ctx, on);
             }
         });
-        let _ = root.run_ui(Default::default(), |ui| {
+        output.textures_delta.clear();
+        let mut output = root.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             assert!(!play_qam_input_cue(ctx, Cue::Confirm, on));
         });
+        output.textures_delta.clear();
 
         root.options_mut(|options| options.max_passes = std::num::NonZeroUsize::new(2).unwrap());
         let mut passes = 0;
-        let _ = root.run_ui(Default::default(), |ui| {
+        let mut output = root.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             passes += 1;
             if ctx.current_pass_index() == 0 {
@@ -11498,6 +11617,7 @@ fn w20_qam_audio_rejects_unknown_old_private_muted_and_repeated_passes() {
             }
             assert!(!play_qam_input_cue(ctx, Cue::Confirm, on));
         });
+        output.textures_delta.clear();
         assert_eq!(passes, 2);
     });
     assert!(cues.is_empty());

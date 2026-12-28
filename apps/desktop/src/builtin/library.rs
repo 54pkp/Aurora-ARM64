@@ -12480,6 +12480,49 @@ impl Library {
         self.games.get(&id).map_or("", |game| game.args.as_str())
     }
 
+    /// Read the authorized cached value without cloning a draft or touching disk.
+    /// An unbound owner or unavailable native book is not a confirmed empty value.
+    pub(crate) fn game_launch_options_for(&self, owner: SteamId, id: AppId) -> Option<&str> {
+        if owner == 0 || id == 0 || self.account != Some(owner) { return None; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            if self.collection_demo { return None; }
+            Some(self.launch_options_book.as_ref()?.text(owner, id))
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            // The compatibility store is app-only. Never claim its nonempty
+            // unowned or ambiguously edited value belongs to the current owner.
+            let raw = self.game_launch_options(id);
+            if raw.is_empty() { return Some(raw); }
+            let own = self.launch_options_revisions.get(&(owner, id)).is_some_and(|&rev| rev != 0);
+            let other = self.launch_options_revisions.keys()
+                .any(|&(account, app)| app == id && account != owner);
+            (own && !other).then_some(raw)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_set_launch_options(&mut self, owner: SteamId, id: AppId, next: &str) -> bool {
+        if owner == 0 || id == 0 || self.account != Some(owner) { return false; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            if self.collection_demo { return false; }
+            // Isolated synthetic cache only, using the real owner/app revision compare.
+            // No private-file read/write and no production persistence receipt.
+            let book = self.launch_options_book.clone().unwrap_or_default();
+            let expected = book.snapshot(owner, id);
+            let Some(candidate) = book.compared(owner, id, &expected, next) else { return false; };
+            self.launch_options_book = Some(candidate);
+            true
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let Some(expected) = self.launch_options_snapshot(owner, id) else { return false; };
+            self.try_save_launch_options(owner, id, &expected, next).is_ok()
+        }
+    }
+
     pub(crate) fn launch_options_snapshot(&self, owner: SteamId, id: AppId) -> Option<LaunchOptionsSnapshot> {
         if owner == 0 || id == 0 || self.account != Some(owner) { return None; }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

@@ -210,6 +210,17 @@ fn install_state(state: InstallState) -> Option<bool> {
     }
 }
 
+/// Never expose the last library owner's options while State has already
+/// switched accounts. Missing authority is omitted, not a confirmed empty string.
+fn scoped_launch_options<'a>(library: &'a Library, state: &client::State, id: AppId) -> Option<&'a str> {
+    if state.steam_id == 0 || state.account == "demo"
+        || !matches!(state.phase, client::state::Phase::LoggedIn)
+    {
+        return None;
+    }
+    sanitize_launch_options(library.game_launch_options_for(state.steam_id, id)?)
+}
+
 fn catalog<'a>(library: &'a Library, state: &'a client::State, local: &'a local::LocalState) -> Catalog<'a> {
     let mut rows = Catalog::new();
     // Local manifests are shared across accounts; play history is not.
@@ -256,7 +267,7 @@ fn catalog<'a>(library: &'a Library, state: &'a client::State, local: &'a local:
                     display_name,
                     app_type,
                     installed,
-                    launch_options: sanitize_launch_options(library.game_launch_options(id)),
+                    launch_options: scoped_launch_options(library, state, id),
                     global_compat_tools: (installed == Some(true) && windows_only(&app.launch)).then_some(true),
                     minutes_playtime_forever: history.and_then(|g| g.playtime_minutes),
                     rt_last_time_played: history.and_then(|g| g.last_played),
@@ -277,7 +288,7 @@ fn catalog<'a>(library: &'a Library, state: &'a client::State, local: &'a local:
                     display_name,
                     app_type: Some(GAME),
                     installed: install_state(game.state),
-                    launch_options: sanitize_launch_options(library.game_launch_options(id)),
+                    launch_options: scoped_launch_options(library, state, id),
                     global_compat_tools: None,
                     minutes_playtime_forever: if owns_history { game.playtime_minutes } else { None },
                     rt_last_time_played: if owns_history { game.last_played } else { None },
@@ -371,7 +382,7 @@ fn lookup_playback_app<'a>(
                     display_name,
                     app_type,
                     installed,
-                    launch_options: sanitize_launch_options(library.game_launch_options(id)),
+                    launch_options: scoped_launch_options(library, state, id),
                     global_compat_tools: (installed == Some(true) && windows_only(&app.launch)).then_some(true),
                     minutes_playtime_forever: history.and_then(|g| g.playtime_minutes),
                     rt_last_time_played: history.and_then(|g| g.last_played),
@@ -387,7 +398,7 @@ fn lookup_playback_app<'a>(
                 display_name,
                 app_type: Some(GAME),
                 installed: install_state(game.state),
-                launch_options: sanitize_launch_options(library.game_launch_options(id)),
+                launch_options: scoped_launch_options(library, state, id),
                 global_compat_tools: None,
                 minutes_playtime_forever: if owns_history { game.playtime_minutes } else { None },
                 rt_last_time_played: if owns_history { game.last_played } else { None },
@@ -1257,8 +1268,8 @@ pub(super) fn snapshot(f: &mut Frame<'_>, playback: Playback, detail: Option<u32
 /// mutates library state or Steam VDF files.
 pub(super) fn read_launch_options(f: &mut Frame<'_>, app_id: Option<AppId>) -> Option<String> {
     let id = app_id.filter(|&id| id != 0)?;
-    screens::with_library(f.app, &mut Vec::new(), |lib, _| {
-        sanitize_launch_options(lib.game_launch_options(id)).map(str::to_owned)
+    screens::with_library(f.app, &mut Vec::new(), |lib, ctx| {
+        scoped_launch_options(lib, ctx.state, id).map(str::to_owned)
     })
     .flatten()
 }
@@ -1802,6 +1813,24 @@ mod tests {
         }
     }
 
+    // Bind the synthetic library through its actual login event; initialize an
+    // empty scoped book via real comparison semantics, never the legacy args.
+    fn fixture_bound_launch_options_library(state: &client::State, local: &local::LocalState, app: AppId) -> Library {
+        use extensions::Extension as _;
+        let mut library = Library::default();
+        let (sink, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(sink);
+        let theme = ui::Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut context = extensions::Ctx::new(state, local, &theme, 1.0, &client, &mut registry, &mut actions);
+        library.on_event(&client::Event::LoggedIn {
+            steam_id: state.steam_id, account: state.account.clone(),
+        }, &mut context);
+        assert!(library.fixture_set_launch_options(state.steam_id, app, ""));
+        library
+    }
+
     #[test]
     fn catalog_merges_cached_manifests_and_keeps_only_public_game_fields() {
         let mut state = client::State::default();
@@ -1832,7 +1861,7 @@ mod tests {
             installed(50, "Local tool", InstallState::Installed),
             installed(70, "Fallback", InstallState::UpdateRequired),
         ];
-        let lib = Library::default();
+        let lib = fixture_bound_launch_options_library(&state, &local, 10);
         let rows = visible_catalog(&lib, &state, &local).unwrap();
         let data = build(Some(&rows), Playback::Steam(10), Some(40), json!({}), MAX_BYTES);
         assert_eq!(
@@ -1935,13 +1964,14 @@ mod tests {
     #[test]
     fn unscanned_drives_are_not_reported_as_uninstalled_and_no_name_is_derived_from_a_path() {
         let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 1, account: "fixture".into() });
         state.apps = Some(BTreeMap::from([
             owned(7, "game", "Known"),
             owned(8, "", "Unknown type"),
             owned(9, "game", " "),
         ]));
         let local = local::LocalState::default();
-        let lib = Library::default();
+        let lib = fixture_bound_launch_options_library(&state, &local, 8);
         let rows = catalog(&lib, &state, &local);
         assert_eq!(rows.len(), 2);
         assert_eq!(
@@ -3081,7 +3111,7 @@ mod tests {
             lib.toggle_hidden(&mut ctx, 0x9000_0102);
         }
         lib.toggle_game_private(12);
-        lib.set_game_launch_options(10, "lsfg %command%".into());
+        assert!(lib.fixture_set_launch_options(owner, 10, "lsfg %command%"));
 
         let mk_shortcut = |app_id: u32, name: &str, exe: &str| local::shortcuts::Shortcut {
             name: name.into(),
@@ -3256,6 +3286,44 @@ mod tests {
             .display_name,
             "Wins Over Invalid Local Title"
         );
+
+        // Delayed extension account-switch event: do not export old owner's
+        // actual LSFG value in either the full catalog or the live update.
+        let other = owner + 1;
+        let other_login = client::Event::LoggedIn { steam_id: other, account: "w91_other".into() };
+        state.apply(&other_login);
+        assert_eq!(scoped_launch_options(&lib, &state, 10), None);
+        let switched = lookup_playback_app(&lib, &state, &local, Playback::Steam(10)).unwrap();
+        assert_eq!(switched.launch_options, None);
+        assert!(serde_json::to_value(switched).unwrap().get("launch_options").is_none());
+        assert_eq!(visible_catalog(&lib, &state, &local).unwrap()[&10].launch_options, None);
+        assert!(!lib.fixture_set_launch_options(other, 10, "must not set"));
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            {
+                let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+                lib.on_event(&other_login, &mut ctx);
+            }
+            assert_eq!(scoped_launch_options(&lib, &state, 10), Some(""));
+            assert!(lib.fixture_set_launch_options(other, 10, "MANGOHUD=1 %command%"));
+            assert_eq!(scoped_launch_options(&lib, &state, 10), Some("MANGOHUD=1 %command%"));
+            state.apply(&login);
+            assert_eq!(scoped_launch_options(&lib, &state, 10), None);
+            {
+                let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+                lib.on_event(&login, &mut ctx);
+            }
+            assert_eq!(scoped_launch_options(&lib, &state, 10), Some("lsfg %command%"));
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.on_event(&other_login, &mut ctx);
+            // The old app-only compatibility store must not disclose its
+            // nonempty previous-owner value even after owner sync.
+            assert_eq!(scoped_launch_options(&lib, &state, 10), None);
+        }
     }
 
     #[test]
