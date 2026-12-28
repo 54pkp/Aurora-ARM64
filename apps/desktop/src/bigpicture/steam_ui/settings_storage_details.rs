@@ -558,12 +558,240 @@ fn volume_segments(values: [Option<u64>; 6], total: u64) -> Vec<(f32, egui::Colo
     }).collect()
 }
 
+// Presentation-only data for the StorageBar generated from this exact volume.
+#[derive(Clone)]
+pub(super) struct RootCapacity {
+    volume: VolumeKey,
+    frame: u64,
+    pass: u64,
+    values: [Option<u64>; 6],
+    total: Option<u64>,
+}
+
+fn root_capacity_id(ctx: &egui::Context) -> Id {
+    Id::unique(("w49-storage-capacity", ctx.viewport_id()))
+}
+
+pub(super) fn root_capacity(ctx: &egui::Context, volume: &VolumeKey) -> Option<RootCapacity> {
+    ctx.data(|data| data.get_temp::<RootCapacity>(root_capacity_id(ctx)))
+        .filter(|model| model.volume == *volume && model.frame == ctx.cumulative_frame_nr()
+            && model.pass == ctx.cumulative_pass_nr())
+}
+
+/// Left-align only known occupied bytes. A distinct, measured free segment
+/// belongs at the end; the remaining interval is unclassified, never free.
+fn root_capacity_spans(values: [Option<u64>; 6], total: Option<u64>) -> Option<[(f32, f32); 6]> {
+    let total = total.filter(|n| *n > 0)?;
+    let sum = values.into_iter().flatten().try_fold(0_u64, u64::checked_add)?;
+    if sum > total { return None; }
+    let unit = |bytes: u64| (bytes as f64 / total as f64) as f32;
+    let mut spans = [(0.0, 0.0); 6];
+    let mut occupied = 0;
+    for (i, size) in values[..5].iter().enumerate() {
+        let start = occupied;
+        occupied += size.unwrap_or(0);
+        spans[i] = (unit(start), unit(occupied));
+    }
+    spans[5] = (unit(total - values[5].unwrap_or(0)), 1.0);
+    Some(spans)
+}
+
+fn root_legend_positions(sizes: &[egui::Vec2], width: f32, gap: f32, line_gap: f32)
+    -> (Vec<Pos2>, f32)
+{
+    let mut left = 0.0;
+    let mut top = 0.0;
+    let mut line_height: f32 = 0.0;
+    let mut positions = Vec::with_capacity(sizes.len());
+    for size in sizes {
+        if left > 0.0 && left + size.x > width {
+            left = 0.0;
+            top += line_height + line_gap;
+            line_height = 0.0;
+        }
+        positions.push(pos2(left, top));
+        left += size.x + gap;
+        line_height = line_height.max(size.y);
+    }
+    (positions, top + line_height)
+}
+
+pub(super) fn paint_root_capacity(
+    p: &Painter, origin: Pos2, width: f32, scale: f32, text_scale: f32,
+    label: &str, model: &RootCapacity,
+) -> f32 {
+    use egui::vec2;
+    let s = primitives::sanitize_scale(scale);
+    let inset = (8.0 * s).min(width * 0.12);
+    let inner = (width - 2.0 * inset).max(1.0);
+    let left = origin.x + inset;
+    let path = storage_text_galley(p, label,
+        settings_paint::with_text_scale(w::font_semibold(12.0 * s), text_scale), inner);
+    let path_at = pos2(left, origin.y + 14.0 * s);
+    let bar = Rect::from_min_size(pos2(left, path_at.y + path.size().y + 7.0 * s),
+        vec2(inner, (8.0 * s).max(3.0)));
+    let radius = paint::radius(bar.height() / 2.0);
+    let timeline = p.with_clip_rect(bar.intersect(p.clip_rect()));
+    p.galley(path_at, path, SpPalette::GREYNEUTRAL_11);
+    timeline.rect_filled(bar, radius, SpPalette::GREYNEUTRAL_6);
+    if let Some(spans) = root_capacity_spans(model.values, model.total) {
+        for (idx, (start, end)) in spans.into_iter().enumerate() {
+            let segment = Rect::from_min_max(
+                pos2(bar.left() + start * bar.width(), bar.top()),
+                pos2(bar.left() + end * bar.width(), bar.bottom()));
+            if !segment.is_positive() { continue; }
+            let r = egui::CornerRadius {
+                nw: if start == 0.0 { radius.nw } else { 0 },
+                sw: if start == 0.0 { radius.sw } else { 0 },
+                ne: if end == 1.0 { radius.ne } else { 0 },
+                se: if end == 1.0 { radius.se } else { 0 },
+            };
+            timeline.rect_filled(segment, r, USAGE_COLORS[idx]);
+            if idx == 5 {
+                let pitch = (8.0 * s).max(2.0);
+                let slope = bar.height() * 0.55;
+                // Keep hatch strokes wholly in the measured free interval.
+                let count = (segment.width() / pitch).min(512.0) as usize;
+                for i in 1..count {
+                    let x = segment.left() + i as f32 * pitch;
+                    if x + slope + pitch * 0.5 < segment.right() {
+                        timeline.line_segment(
+                            [pos2(x, bar.bottom()), pos2(x + slope, bar.top())],
+                            Stroke::new((2.0 * s).max(1.0), Color32::from_white_alpha(13)));
+                    }
+                }
+            }
+        }
+    }
+
+    let font = settings_paint::with_text_scale(w::font_semibold(10.0 * s), text_scale);
+    let dot = (8.0 * s).min(inner * 0.18);
+    let before_text = dot + (4.0 * s).min(inner * 0.12);
+    let galleys: Vec<_> = usage_labels().into_iter().zip(model.values)
+        .map(|(title, measured)| {
+            let size = measured.map(|n| ui::bytes(n).to_string())
+                .unwrap_or_else(|| t!("Unknown").to_owned());
+            storage_text_galley(p, &format!("{title} {size}"), font.clone(), inner - before_text)
+        }).collect();
+    let sizes: Vec<_> = galleys.iter().map(|g|
+        vec2((before_text + g.size().x).min(inner), g.size().y.max(dot))).collect();
+    let (positions, height) = root_legend_positions(&sizes, inner, 10.0 * s, 4.0 * s);
+    let legend = pos2(left, bar.bottom() + 8.0 * s);
+    let clip = Rect::from_min_size(legend, vec2(inner, height)).intersect(p.clip_rect());
+    let p = p.with_clip_rect(clip);
+    for (i, (g, pos)) in galleys.into_iter().zip(positions).enumerate() {
+        let top = legend + pos.to_vec2();
+        let center = top + vec2(dot / 2.0, (g.size().y.min(font.size * 1.2)).max(dot) / 2.0);
+        if model.values[i].is_some() {
+            p.circle_filled(center, dot / 2.0, USAGE_COLORS[i]);
+        } else {
+            p.circle_stroke(center, (dot / 2.0 - 0.5).max(0.0),
+                Stroke::new(1.0, SpPalette::GREYNEUTRAL_11));
+        }
+        p.galley(top + vec2(before_text, 0.0), g, SpPalette::GREYNEUTRAL_12);
+    }
+    legend.y + height + 14.0 * s
+}
+
+pub(super) const ROOT_SORT_PREFIX: &str = "storage-root-sort-";
+
+fn root_sort_row_key(volume: &VolumeKey) -> String {
+    format!("{ROOT_SORT_PREFIX}{}-{:x}", entry_key(&volume.root), Id::unique(&volume.mount).value())
+}
+
+fn root_sort_option_key(volume: Option<&VolumeKey>, index: usize) -> String {
+    volume.map_or_else(|| index.to_string(), |volume| format!("{:x}-{index}", volume.tab_id().value()))
+}
+
+pub(super) struct RootSortLayout {
+    pub(super) control: Rect,
+    count: Arc<Galley>,
+    count_rect: Rect,
+    option: Arc<Galley>,
+    option_left: f32,
+    icon: f32,
+    separator: Option<egui::Rangef>,
+}
+
+impl RootSortLayout {
+    pub(super) fn new(p: &Painter, at: Pos2, width: f32, s: f32,
+        count: &str, value: &str, labels: impl Iterator<Item = impl AsRef<str>>,
+        font: &FontId) -> Self
+    {
+        use egui::vec2;
+        let width = width.max(1.0);
+        let measure = |caption: &str| p.layout_no_wrap(caption.to_owned(), font.clone(),
+            Color32::PLACEHOLDER).size().x;
+        let labels: Vec<_> = labels.collect();
+        let widest = labels.iter().map(|label| measure(label.as_ref())).fold(measure(value), f32::max);
+        let desired = (widest + 48.0 * s).max(165.0 * s);
+        let count_inline = measure(count);
+        let inline = count_inline + desired + 32.0 * s <= width;
+        let control_width = desired.min(width);
+        let icon = if control_width >= 72.0 * s { 16.0 * s } else { 0.0 };
+        let pad = (7.0 * s).min(control_width * 0.12);
+        let option_left = pad + icon;
+        let option_room = (control_width - 2.0 * option_left).max(1.0);
+        let option = storage_text_galley(p, value, font.clone(), option_room);
+        // The selector and following scroll geometry stay still when an order
+        // with a longer translation becomes current at this width and scale.
+        let option_height = labels.iter().map(|label|
+            storage_text_galley(p, label.as_ref(), font.clone(), option_room).size().y)
+            .fold(option.size().y, f32::max);
+        let count = storage_text_galley(p, count, font.clone(), width);
+        let height = (option_height + 8.0 * s).max(28.0 * s).max(paint::MIN_HIT_TARGET_PX);
+        let (count_rect, control_top, separator) = if inline {
+            let control_top = at.y + (count.size().y - height).max(0.0) / 2.0;
+            let count_at = pos2(at.x, at.y + (height - count.size().y).max(0.0) / 2.0);
+            (Rect::from_min_size(count_at, count.size()), control_top,
+                Some(egui::Rangef::new(at.x + count_inline + 9.0 * s,
+                    at.x + width - control_width - 9.0 * s)))
+        } else {
+            let count_rect = Rect::from_min_size(at, count.size());
+            (count_rect, count_rect.bottom() + 4.0 * s, None)
+        };
+        let control = Rect::from_min_size(pos2(at.x + width - control_width, control_top),
+            vec2(control_width, height));
+        Self { control, count, count_rect, option, option_left, icon, separator }
+    }
+
+    pub(super) fn paint(&self, p: &Painter, s: f32, focused: bool) {
+        use egui::vec2;
+        let rect = self.control;
+        let y = rect.center().y;
+        p.galley(self.count_rect.min, Arc::clone(&self.count), SpPalette::GREYNEUTRAL_12);
+        if let Some(line) = self.separator {
+            p.line_segment([pos2(line.min, y), pos2(line.max, y)],
+                Stroke::new((2.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR));
+        }
+        let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+        if focused {
+            p.rect_filled(rect, paint::radius(3.0 * s), SpPalette::FOCUS_BG);
+        }
+        let ink = if focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
+        p.galley(pos2(rect.left() + self.option_left, y - self.option.size().y / 2.0),
+            Arc::clone(&self.option), ink);
+        if self.icon > 0.0 {
+            let left = pos2(rect.left() + self.icon * 0.66, y);
+            p.add(egui::Shape::convex_polygon(
+                vec![left + vec2(-4.0 * s, -2.0 * s), left + vec2(4.0 * s, -2.0 * s),
+                    left + vec2(0.0, 3.0 * s)], ink, Stroke::NONE));
+            let right = rect.right() - self.icon * 0.65;
+            for (i, w) in [11.0, 8.0, 5.0].into_iter().enumerate() {
+                let x = right - 5.5 * s;
+                let y = y + (i as f32 - 1.0) * 3.0 * s;
+                p.line_segment([pos2(x, y), pos2(x + w * s, y)], Stroke::new(s, ink));
+            }
+        }
+    }
+}
+
 pub(super) fn append_observed_rows(
     out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
     snapshot: VolumeSnapshot<'_>,
     copy_row: fn(&StorageCopyRow) -> super::Act,
 ) -> bool {
-    use super::{Row, choice, menu_step};
+    use super::{Row, choice, keyed_menu_step};
     use storage_top_apps::RootOrder;
 
     let path = selected.root();
@@ -578,6 +806,13 @@ pub(super) fn append_observed_rows(
         }
     };
     let (view, usage) = volume_detail(entry, |_| String::new());
+    if let Some(volume) = selected.volume() {
+        let capacity = RootCapacity {
+            volume: volume.clone(), frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr(),
+            values: usage.observed, total: observed_capacity(entry).and_then(|(_, total)| total),
+        };
+        ctx.data_mut(|data| data.insert_temp(root_capacity_id(ctx), capacity));
+    }
     let description = usage_labels().into_iter().zip(usage.observed).map(|(label, size)| {
         let size = size.map(ui::bytes).unwrap_or_else(|| t!("Unknown").into());
         format!("{label} {size}")
@@ -594,9 +829,18 @@ pub(super) fn append_observed_rows(
     let count = view.games.len();
     let title = format!("{} {count}", t!("Items"));
     if count > 1 {
-        out.push(choice(entry_key(path) + "-sort", t!("Sort"), &title, order.label().into(),
+        // Focus survives a fresh scan of the same physical mount. The menu
+        // receipt does not survive it (nor a same-path replacement).
+        let volume = selected.volume().cloned();
+        let row_key = volume.as_ref().map_or_else(|| entry_key(path) + "-sort", root_sort_row_key);
+        let options = RootOrder::ALL.map(|option|
+            (root_sort_option_key(volume.as_ref(), option.index()), option.label().to_owned()));
+        out.push(choice(row_key, t!("Sort"), &title, order.label().into(),
             order.index() == 0, order.index() + 1 == RootOrder::ALL.len(),
-            menu_step(RootOrder::ALL.map(RootOrder::label), Some(order.index()), move |_, _, ctx, change| {
+            keyed_menu_step(options, Some(order.index()), move |bp, f, ctx, change| {
+                if volume.as_ref().is_some_and(|v| !super::downloads::storage_root_sort_current(bp, f, ctx, v)) {
+                    return;
+                }
                 let index = change.index(RootOrder::ALL.len(), order.index());
                 ctx.data_mut(|d| d.insert_temp(key, RootOrder::ALL[index]));
                 ctx.request_repaint();
@@ -1585,6 +1829,105 @@ mod tests {
         entry.free_bytes = Some(0);
         assert_eq!(observed_capacity(&entry), Some((0, Some(80))));
         assert!(volume_capacity_caption(&entry).unwrap().contains(&ui::bytes(0)));
+    }
+
+    #[test]
+    fn w49_root_capacity_anchors_measured_free_and_leaves_unknown_gap() {
+        let values = [Some(10), Some(4), None, Some(1), None, Some(20)];
+        let spans = root_capacity_spans(values, Some(100)).unwrap();
+        assert_eq!(spans, [(0.0, 0.1), (0.1, 0.14), (0.14, 0.14),
+            (0.14, 0.15), (0.15, 0.15), (0.8, 1.0)]);
+        assert_eq!(root_capacity_spans([Some(5), None, None, None, None, None], Some(10))
+            .unwrap()[5], (1.0, 1.0));
+        assert_eq!(root_capacity_spans([None, None, None, None, None, Some(0)], Some(50))
+            .unwrap()[5], (1.0, 1.0));
+        assert_eq!(root_capacity_spans([None, None, None, None, None, Some(50)], Some(50))
+            .unwrap()[5], (0.0, 1.0));
+        assert!(root_capacity_spans(values, None).is_none());
+        assert!(root_capacity_spans(values, Some(20)).is_none());
+        assert!(root_capacity_spans([Some(u64::MAX), Some(1), None, None, None, None],
+            Some(u64::MAX)).is_none());
+    }
+
+    #[test]
+    fn w49_root_capacity_legend_wrap_reserves_all_passive_labels() {
+        for text_scale in [1.0, 1.25, 1.5] {
+            for width in [180.0, 290.0, 960.0] {
+                let sizes = [68.0, 78.0, 102.0, 76.0, 89.0, 164.0].map(|x: f32|
+                    egui::vec2((x * text_scale).min(width), 14.0 * text_scale));
+                let (positions, height) = root_legend_positions(&sizes, width, 9.0, 4.0);
+                let boxes: Vec<_> = positions.into_iter().zip(sizes)
+                    .map(|(p, size)| Rect::from_min_size(p, size)).collect();
+                assert_eq!(boxes.len(), 6);
+                for (i, chip) in boxes.iter().enumerate() {
+                    assert!(chip.right() <= width && chip.bottom() <= height);
+                    assert!(boxes[..i].iter().all(|old| !old.intersects(*chip)));
+                }
+                if width == 180.0 { assert!(height > sizes[0].y); }
+            }
+        }
+    }
+
+    #[test]
+    fn w49_root_sort_uses_disjoint_stable_control_at_narrow_and_wide_scales() {
+        let ctx = egui::Context::default();
+        let captions = ["By size on disk", "Smallest first", "By name",
+            "Additional words to exercise measured narrow wrapping"];
+        let mut result = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let at = pos2(2.0, 8.0);
+            for text_scale in [1.0, 1.25, 1.5] {
+                let font = FontId::proportional(16.0 * text_scale);
+                for width in [114.0, 285.0, 1024.0] {
+                    let base = RootSortLayout::new(ui.painter(), at, width, 1.42, "Items 9",
+                        captions[0], captions.into_iter(), &font);
+                    assert!(base.control.is_positive() && base.control.right() <= at.x + width + 0.001);
+                    assert!(!base.control.intersects(base.count_rect));
+                    assert!(!base.control.contains(base.count_rect.center()));
+                    for caption in captions {
+                        let next = RootSortLayout::new(ui.painter(), at, width, 1.42, "Items 9",
+                            caption, captions.into_iter(), &font);
+                        assert_eq!(next.control, base.control);
+                        assert!(next.option.size().y <= next.control.height());
+                    }
+                    assert_eq!(base.separator.is_some(), width == 1024.0);
+                }
+            }
+        });
+        result.textures_delta.clear();
+    }
+
+    #[test]
+    fn w49_root_sort_retires_new_receipts_and_replaced_mount_without_losing_same_mount_focus() {
+        let volume = VolumeKey {
+            root: PathBuf::from("/fixture/storage/Steam"), receipt: Instant::now(),
+            mount: MountInstance { canonical: PathBuf::from("/fixture/storage/Steam"),
+                dev: 1, inode: 1, mount: "/fixture/storage".to_owned() },
+        };
+        let fresh = VolumeKey { receipt: volume.receipt + std::time::Duration::from_millis(1),
+            ..volume.clone() };
+        let replacement = VolumeKey { mount: MountInstance { inode: 2, ..volume.mount.clone() },
+            ..fresh.clone() };
+        assert_eq!(root_sort_row_key(&volume), root_sort_row_key(&fresh));
+        assert_ne!(root_sort_row_key(&volume), root_sort_row_key(&replacement));
+        assert_ne!(root_sort_option_key(Some(&volume), 0), root_sort_option_key(Some(&fresh), 0));
+        assert_ne!(root_sort_option_key(Some(&fresh), 0), root_sort_option_key(Some(&replacement), 0));
+        assert_ne!(root_sort_option_key(Some(&fresh), 0), root_sort_option_key(Some(&fresh), 1));
+
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let viewport = ui.ctx();
+            let model = RootCapacity {
+                volume: volume.clone(), frame: viewport.cumulative_frame_nr(),
+                pass: viewport.cumulative_pass_nr(), total: Some(40), values: [Some(3); 6],
+            };
+            viewport.data_mut(|data| data.insert_temp(root_capacity_id(viewport), model));
+            assert!(root_capacity(viewport, &volume).is_some());
+            assert!(root_capacity(viewport, &fresh).is_none());
+            assert!(root_capacity(viewport, &replacement).is_none());
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(root_capacity(ui.ctx(), &volume).is_none());
+        }).textures_delta.clear();
     }
 
     #[test]

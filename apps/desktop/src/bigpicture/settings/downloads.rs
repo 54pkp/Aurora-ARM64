@@ -1991,6 +1991,25 @@ fn volume_key_observed(ctx: &egui::Context, key: &storage_details::VolumeKey) ->
             if identities.get(&key.root) == Some(&key.mount))
 }
 
+/// The sort menu is presentation-only, but can only commit against its
+/// currently selected, exact published volume (never a stale dropdown row).
+pub(super) fn storage_root_sort_current(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context, volume: &storage_details::VolumeKey,
+) -> bool {
+    if !storage_details_scope(bp) || bp.settings.storage_detail_parent.is_some()
+        || !storage_selection_is_live(bp, f, ctx, &storage_details::ReadOnlyLibrarySelection::from_volume(volume))
+    {
+        return false;
+    }
+    let Some((receipt, entries)) = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
+        else { return false; };
+    let keys = volume_keys(ctx, receipt, entries);
+    let preferred = bp.settings.storage_prefs.default_library_path.as_deref()
+        .and_then(|pref| entries.iter().position(|entry| entry.path.display().to_string() == pref));
+    choose_volume(&keys, bp.settings.storage_volume_view.as_ref(), preferred)
+        .is_some_and(|(_, chosen)| chosen == volume)
+}
+
 pub(super) fn choose_storage_tab(
     bp: &mut BigPicture, f: &Frame, ctx: &egui::Context,
     before: storage_details::VolumeKey, after: storage_details::VolumeKey,

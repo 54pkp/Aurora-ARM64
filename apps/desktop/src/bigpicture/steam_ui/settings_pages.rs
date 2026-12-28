@@ -2426,6 +2426,7 @@ mod row_renderer {
             let column = RowColumn { x, width };
             let mut picked: Option<Act> = None;
             let mut volume_pick = None;
+            let mut storage_volume_in_pass = None;
             let mut picked_step: Option<(StepAct, ChoiceChange)> = None;
             let mut first_row = None;
             let mut reveal = None;
@@ -2512,6 +2513,7 @@ mod row_renderer {
                 first_row.get_or_insert(bounds);
                 let hit = body_input.focus_item(&mut bp.focus, child, id, r, row_clip);
                 if steam_skin && !gap_group.is_some_and(|group| group.key() == key)
+                    && !(section == STORAGE && key.starts_with(storage_details::ROOT_SORT_PREFIX))
                     && (!storage_cards.contains_key(&id) || hit.focused)
                 {
                     steam_skin_settings::paint_settings_field_card(&q, r, hit.focused, row_scale);
@@ -3169,12 +3171,24 @@ mod row_renderer {
                         q.galley(vr.min, val_g, info_val_col);
                     }
                     Row::StorageTabs { tabs, selected } => {
+                        storage_volume_in_pass = Some(selected.clone());
                         let scale = primitives::sanitize_scale(row_scale);
                         let gap = 5.0 * scale;
                         let wide = width.max(1.0);
                         let w = (253.0 * scale).min(wide);
-                        let h = (50.0 * scale).max(steam_skin_settings::MIN_TOUCH_TARGET_PX)
-                            .max(field_label_font.size + field_note_font.size + 9.0 * scale);
+                        let title_offset = if w >= 96.0 * scale { 47.0 * scale } else { 4.0 * scale };
+                        let available = (w - title_offset - 12.0 * scale).max(1.0);
+                        let labels: Vec<_> = tabs.iter().map(|tab| {
+                            let title = if tab.preferred { format!("{} ★", tab.title) } else { tab.title.clone() };
+                            let title = storage_details::storage_text_galley(&q, &title,
+                                field_label_font.clone(), available);
+                            let capacity = storage_details::storage_text_galley(&q, &tab.capacity,
+                                field_note_font.clone(), available);
+                            (title, capacity)
+                        }).collect();
+                        let h = labels.iter().map(|(title, capacity)|
+                            title.size().y + capacity.size().y + 10.0 * scale)
+                            .fold((50.0 * scale).max(steam_skin_settings::MIN_TOUCH_TARGET_PX), f32::max);
                         let per_row = (((wide + gap) / (w + gap)).floor() as usize).max(1);
                         let ids: Vec<Id> = tabs.iter().map(|tab| tab.key.tab_id()).collect();
                         let source = bp.focus.direction_source().map(|(id, _)| id);
@@ -3227,16 +3241,16 @@ mod row_renderer {
                                 q.text(pos2(r.left() + 25.0 * scale, r.center().y),
                                     Align2::CENTER_CENTER, icons::DRIVES, w::font(17.0 * scale), ink);
                             }
-                            let title = if tab.preferred { format!("{} ★", tab.title) } else { tab.title };
-                            let label_x = r.left() + if w >= 96.0 * scale { 47.0 * scale } else { 4.0 * scale };
-                            let available = (r.right() - label_x - 14.0 * scale).max(1.0);
-                            paint::line(&q, pos2(label_x, r.top() + 0.34 * h), Align2::LEFT_CENTER,
-                                &title, field_label_font.clone(), if active { Color32::WHITE } else {
-                                    steam_skin_settings::COLOR_SETTING_LABEL
-                                }, available);
-                            paint::line(&q, pos2(label_x, r.top() + 0.68 * h), Align2::LEFT_CENTER,
-                                &tab.capacity, field_note_font.clone(), steam_skin_settings::COLOR_SETTING_SECONDARY,
-                                available);
+                            let (title, capacity) = &labels[i];
+                            let label_x = r.left() + title_offset;
+                            let gap_text = 2.0 * scale;
+                            let label_y = r.center().y - (title.size().y + capacity.size().y + gap_text) / 2.0;
+                            let tab_p = q.with_clip_rect(r.intersect(row_clip));
+                            tab_p.galley(pos2(label_x, label_y), title.clone(), if active { Color32::WHITE }
+                                else { steam_skin_settings::COLOR_SETTING_LABEL });
+                            tab_p.galley(pos2(label_x, label_y + title.size().y + gap_text),
+                                capacity.clone(), if active { Color32::WHITE }
+                                else { steam_skin_settings::COLOR_SETTING_SECONDARY });
                             let activation = body_input.activate(&child, id, &hit, r, None);
                             let step_visible = step == Some(i) && (!body_input.native || !mixed_confirm)
                                 && body_input.step(&child, id, &hit, r, None, Some(1)).is_some();
@@ -3248,7 +3262,13 @@ mod row_renderer {
                         y += ids.len().div_ceil(per_row) as f32 * (h + gap) + row_gap;
                     }
                     Row::StorageBar { label, detail, segments } => {
-                        if steam_skin && calibrated {
+                        if steam_skin && section == STORAGE
+                            && let Some(capacity) = storage_volume_in_pass.as_ref()
+                                .and_then(|volume| storage_details::root_capacity(child.ctx(), volume))
+                        {
+                            y = storage_details::paint_root_capacity(
+                                &q, pos2(x, y), width, row_scale, text, &label, &capacity) + row_gap;
+                        } else if steam_skin && calibrated {
                             let h = (82.0 * row_scale).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
                             let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                             y += h + row_gap;
@@ -3469,6 +3489,35 @@ mod row_renderer {
                         }
                     }
                     Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } => {
+
+                        if steam_skin && section == STORAGE && key.starts_with(storage_details::ROOT_SORT_PREFIX)
+                            && let Some(menu) = step.menu.as_ref()
+                        {
+                            let u = primitives::sanitize_scale(control_scale);
+                            let pad = (8.0 * u).min(width * 0.12);
+                            let geometry = storage_details::RootSortLayout::new(
+                                &q, pos2(x + pad, y), (width - 2.0 * pad).max(1.0), u, &note, &value,
+                                menu.entries.iter().map(|(_, text)| text), &field_label_font);
+                            let rect = geometry.control;
+                            let (id, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row,
+                                &mut reveal, &key, rect, t!("Sort"));
+                            if let Some(response) = &hit.response {
+                                response.widget_info(|| egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button, child.is_enabled() && !skin_overlay, &label));
+                            }
+                            geometry.paint(&q, u, hit.focused && !skin_overlay);
+                            let visible = row_clip.contains_rect(rect);
+                            let activation = body_input.activate(&child, id, &hit, rect, Some(rect));
+                            let was_open = settings_dropdown_open(bp);
+                            dropdowns::route_listed_setting_row(bp, child.ctx(), id, &label, &value, visible,
+                                visible && !skin_overlay && child.is_enabled() && volume_pick.is_none()
+                                    && activation != Activation::None, step);
+                            if !was_open && settings_dropdown_open(bp) {
+                                body_input.confirm(child.ctx(), activation);
+                            }
+                            y = rect.bottom() + row_gap;
+                            continue;
+                        }
 
                         if steam_skin && steam_launcher && section == AUDIO
                             && let Some(audio) = system::audio_slider_view(child.ctx(), &key)
