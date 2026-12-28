@@ -942,6 +942,7 @@ pub(crate) enum DirectScanoutState {
 
 /// Exact row emitted by `tools/odin3-planes.c` (one JSON object per line).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "DrmPlaneSnapshotWire")]
 pub(crate) struct DrmPlaneSnapshot {
     pub t_ns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -951,7 +952,6 @@ pub(crate) struct DrmPlaneSnapshot {
     pub plane_type: String,
     pub crtc: u32,
     pub panel_crtc: u32,
-    #[serde(alias = "fb_id")]
     pub fb: u32,
     pub stable: bool,
     pub rotation_mask: u64,
@@ -972,6 +972,64 @@ pub(crate) struct DrmPlaneSnapshot {
     pub modifier: Option<String>,
     #[serde(default)]
     pub qcom_compressed: Option<bool>,
+}
+
+// The real odin3-planes sender emits both fb and fb_id for the same value.
+// Decode them independently so legacy single fields work, matching pairs work,
+// and contradictory or malformed evidence is rejected rather than guessed.
+#[derive(Deserialize)]
+struct DrmPlaneSnapshotWire {
+    t_ns: u64,
+    #[serde(default)]
+    sample_ts_ns: Option<u64>,
+    plane: u32,
+    #[serde(rename = "type")]
+    plane_type: String,
+    crtc: u32,
+    panel_crtc: u32,
+    #[serde(default, deserialize_with = "present_plane_fb")]
+    fb: Option<u32>,
+    #[serde(default, deserialize_with = "present_plane_fb")]
+    fb_id: Option<u32>,
+    stable: bool,
+    rotation_mask: u64,
+    source_xywh: [f64; 4],
+    origin: [i32; 2],
+    destination: [u32; 2],
+    #[serde(default)]
+    zpos: Option<u64>,
+    #[serde(default)]
+    alpha: Option<u64>,
+    #[serde(default)]
+    pixel_blend_mode: Option<u64>,
+    #[serde(default)]
+    buffer: Option<[u32; 2]>,
+    #[serde(default)]
+    fourcc: Option<String>,
+    #[serde(default)]
+    modifier: Option<String>,
+    #[serde(default)]
+    qcom_compressed: Option<bool>,
+}
+fn present_plane_fb<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<u32>, D::Error> {
+    u32::deserialize(d).map(Some)
+}
+impl TryFrom<DrmPlaneSnapshotWire> for DrmPlaneSnapshot {
+    type Error = &'static str;
+    fn try_from(w: DrmPlaneSnapshotWire) -> std::result::Result<Self, Self::Error> {
+        let fb = match (w.fb, w.fb_id) {
+            (Some(a), Some(b)) if a == b => a,
+            (Some(a), None) | (None, Some(a)) => a,
+            (Some(_), Some(_)) => return Err("conflicting DRM plane fb and fb_id"),
+            (None, None) => return Err("missing DRM plane fb and fb_id"),
+        };
+        Ok(Self { t_ns: w.t_ns, sample_ts_ns: w.sample_ts_ns, plane: w.plane,
+            plane_type: w.plane_type, crtc: w.crtc, panel_crtc: w.panel_crtc, fb,
+            stable: w.stable, rotation_mask: w.rotation_mask, source_xywh: w.source_xywh,
+            origin: w.origin, destination: w.destination, zpos: w.zpos, alpha: w.alpha,
+            pixel_blend_mode: w.pixel_blend_mode, buffer: w.buffer, fourcc: w.fourcc,
+            modifier: w.modifier, qcom_compressed: w.qcom_compressed })
+    }
 }
 
 /// Classification of one KMS plane observation (parity with `odin3-scanout-test.py::panel_sample`).
@@ -3647,6 +3705,19 @@ mod tests {
             r#"{"t_ns":10042000000,"sample_ts_ns":10042000000,"plane":47,"type":"primary","crtc":118,"panel_crtc":118,"fb":301,"fb_id":301,"stable":true,"rotation_mask":8,"source_xywh":[0.0,0.0,1280.0,720.0],"origin":[0,0],"destination":[1080,1920],"buffer":[1280,720],"fourcc":"XR24","modifier":"0x0500000000000001","qcom_compressed":true}"#,
         );
         let parsed = parse_drm_plane_ndjson(multi_planes).unwrap();
+        let first = multi_planes.lines().next().unwrap();
+        assert_eq!(parsed[0].fb, 301);
+        for legacy in [first.replace(r#""fb_id":301,"#, ""), first.replace(r#""fb":301,"#, "")] {
+            assert_eq!(parse_drm_plane_ndjson(&legacy).unwrap(), vec![parsed[0].clone()]);
+        }
+        for bad in [
+            first.replace(r#""fb_id":301"#, r#""fb_id":302"#),
+            first.replace(r#""fb":301,"fb_id":301,"#, ""),
+            first.replace(r#""fb":301"#, r#""fb":null"#),
+            first.replace(r#""fb_id":301"#, r#""fb_id":301,"fb_id":301"#),
+        ] {
+            assert!(parse_drm_plane_ndjson(&bad).is_err(), "ambiguous framebuffer evidence accepted");
+        }
         let samples = classify_live_plane_samples(&parsed, acc.window_ns());
         assert_eq!(samples.len(), 3);
         let (state, verdict) =

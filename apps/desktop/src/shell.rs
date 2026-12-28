@@ -2678,9 +2678,9 @@ mod tests {
 
         // First frame opens the modal cleanly without closing.
         let mut closed = false;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| activated.push(k));
-        });
+        }).textures_delta.clear();
         assert!(!closed);
         assert!(activated.is_empty());
 
@@ -2695,10 +2695,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run_ui(esc_input, |ui| {
+        ctx.run_ui(esc_input, |ui| {
             closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| activated.push(k));
             assert!(!ui.input(|i| i.key_pressed(egui::Key::Escape)));
-        });
+        }).textures_delta.clear();
         assert!(closed);
         assert!(!dlg.busy);
         assert!(activated.is_empty());
@@ -2714,9 +2714,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run_ui(back_input, |ui| {
+        ctx.run_ui(back_input, |ui| {
             closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| activated.push(k));
-        });
+        }).textures_delta.clear();
         assert!(closed);
         assert!(activated.is_empty());
     }
@@ -2733,18 +2733,18 @@ mod tests {
         let esc = || egui::RawInput { events: vec![egui::Event::Key {
             key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
         }], ..Default::default() };
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| commands.push(k));
             ui.memory_mut(|m| m.request_focus(field));
-        });
+        }).textures_delta.clear();
         assert!(!closed && ctx.memory(|m| m.has_focus(field)));
 
-        let _ = ctx.run_ui(esc(), |ui| {
+        ctx.run_ui(esc(), |ui| {
             egui::Popup::open_id(ui.ctx(), popup);
             closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| commands.push(k));
             egui::Popup::close_id(ui.ctx(), popup);
             ui.memory_mut(|m| m.request_focus(field));
-        });
+        }).textures_delta.clear();
         assert!(!closed && commands.is_empty());
 
         let mut input = esc();
@@ -2754,18 +2754,18 @@ mod tests {
             key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
         });
         let original = dlg.key.clone();
-        let _ = ctx.run_ui(input, |ui| {
+        ctx.run_ui(input, |ui| {
             closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| commands.push(k));
             assert!(!ui.input(|i| i.key_pressed(egui::Key::Escape)));
-        });
+        }).textures_delta.clear();
         assert!(closed && commands.is_empty());
         assert_eq!(dlg.key, original);
         assert!(!dlg.busy && ctx.memory(|m| m.focused()).is_none());
 
         dlg.busy = true;
-        let _ = ctx.run_ui(esc(), |ui| {
+        ctx.run_ui(esc(), |ui| {
             closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| commands.push(k));
-        });
+        }).textures_delta.clear();
         assert!(closed && !dlg.busy && commands.is_empty());
     }
 

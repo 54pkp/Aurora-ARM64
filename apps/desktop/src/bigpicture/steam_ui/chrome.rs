@@ -767,12 +767,15 @@ fn footer_fresh_click(ui:&Ui, response:&egui::Response, scope:&FooterScope, pres
     let down=ui.input(|i|i.pointer.primary_down());
     let released=ui.input(|i|i.pointer.primary_released());
     let retained=!ctx.will_discard();
+    // Response queries may acquire the Context lock. Resolve them before data_mut.
+    let clicked=released && response.clicked();
+    let pressed_here=pressed && response.is_pointer_button_down_on() && !released;
     ctx.data_mut(|d| {
         let previous=d.get_temp::<FooterPressStamp>(key);
         let current=previous.filter(|p|p.scope==*scope && p.press==press && p.rect==hit
             && p.session==session && frame>=p.last_frame && frame-p.last_frame<=1);
-        let accepted=released && response.clicked() && current.is_some() && retained;
-        if pressed && response.is_pointer_button_down_on() && !released {
+        let accepted=clicked && current.is_some() && retained;
+        if pressed_here {
             d.insert_temp(key,FooterPressStamp{scope:scope.clone(),press,rect:hit,last_frame:frame,session});
         } else if down && let Some(mut p)=current {
             p.last_frame=frame;d.insert_temp(key,p);
