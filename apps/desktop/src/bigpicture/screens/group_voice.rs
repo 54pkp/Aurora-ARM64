@@ -20,21 +20,28 @@ fn member_count(ids: &[u32]) -> usize {
     ids.iter().copied().filter(|id| *id != 0).collect::<std::collections::HashSet<_>>().len()
 }
 
-pub(super) fn rooms(state: &State, group: u64) -> Vec<Room> {
+fn current_group(state: &State, group: u64) -> Option<&model::ChatGroup> {
     // Cached group panels may survive disconnect or account replacement.
-    // The voice route must not offer those rows as current admissions.
     if group == 0 || !state.online() || !state.voice_session_scope.is_some_and(|scope|
-        scope.account != 0 && scope.account == state.steam_id && scope.epoch != 0) { return Vec::new(); }
-    let Some(snapshot) = state.chat_groups.get(&group).filter(|g| g.id == group) else { return Vec::new(); };
-    visible_rooms(snapshot)
+        scope.account != 0 && scope.account == state.steam_id && scope.epoch != 0) { return None; }
+    state.chat_groups.get(&group).filter(|g| g.id == group)
+}
+
+pub(super) fn rooms(state: &State, group: u64) -> Vec<Room> {
+    current_group(state, group).map_or_else(Vec::new, visible_rooms)
+}
+
+// Naming a live room uses the very same membership/ambiguity check as
+// granting an action. Display names (even identical ones) never select a room.
+pub(super) fn current_room(state: &State, group: u64, room: u64) -> Option<&model::ChatRoomChannel> {
+    if room == 0 { return None; }
+    let mut matches = current_group(state, group)?.rooms.iter().filter(|r| r.id == room);
+    let candidate = matches.next()?;
+    (candidate.voice_allowed && matches.next().is_none()).then_some(candidate)
 }
 
 pub(super) fn has_unique_room(state: &State, group: u64, room: u64) -> bool {
-    room != 0 && state.chat_groups.get(&group).filter(|g| g.id == group)
-        .is_some_and(|g| {
-            let mut matches = g.rooms.iter().filter(|r| r.id == room);
-            matches.next().is_some_and(|r| r.voice_allowed) && matches.next().is_none()
-        })
+    current_room(state, group, room).is_some()
 }
 
 fn visible_rooms(group: &model::ChatGroup) -> Vec<Room> {
@@ -87,6 +94,34 @@ mod tests {
         state.voice_session_scope = Some(VoiceSessionScope { account: state.steam_id, epoch: 9 });
         state.chat_groups.get_mut(&1).unwrap().id = 2;
         assert!(super::rooms(&state, 1).is_empty(), "the cached group id must match the view");
+    }
+
+    #[test]
+    fn ui_w36_voice_current_room_names_cannot_cross_groups_or_ambiguity() {
+        use model::{ChatGroup, ChatRoomChannel, voice::VoiceSessionScope};
+
+        let channel = |members_in_voice| ChatRoomChannel {
+            id: 8, voice_allowed: true, name: "Same name".into(),
+            members_in_voice, ..Default::default()
+        };
+        let mut state = client::State::default();
+        state.link = client::Link::Online;
+        state.steam_id = 7;
+        state.voice_session_scope = Some(VoiceSessionScope { account: 7, epoch: 5 });
+        state.chat_groups.insert(11, ChatGroup { id: 11, rooms: vec![channel(vec![1, 2])],
+            ..Default::default() });
+        state.chat_groups.insert(12, ChatGroup { id: 12, rooms: vec![channel(vec![3])],
+            ..Default::default() });
+        assert_eq!(super::current_room(&state, 11, 8).unwrap().members_in_voice, [1, 2]);
+        assert_eq!(super::current_room(&state, 12, 8).unwrap().members_in_voice, [3]);
+        let group = state.chat_groups.get_mut(&11).unwrap();
+        group.rooms.push(ChatRoomChannel { id: 8, name: "Not voice".into(),
+            ..Default::default() });
+        assert!(super::current_room(&state, 11, 8).is_none());
+        assert!(super::rooms(&state, 11).is_empty());
+        assert!(super::has_unique_room(&state, 12, 8));
+        state.voice_session_scope = Some(VoiceSessionScope { account: 8, epoch: 6 });
+        assert!(super::current_room(&state, 12, 8).is_none());
     }
 
     #[test]
