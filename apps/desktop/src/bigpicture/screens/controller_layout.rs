@@ -1585,11 +1585,38 @@ fn gap11_edit_to(
 }
 
 fn save_r5(app_id: AppId, program: Option<R5Program>) -> bool {
+    save_r5_expected(app_id, program, None)
+}
+
+fn save_r5_expected(
+    app_id: AppId, program: Option<R5Program>, reviewed: Option<&GameControllerConfig>,
+) -> bool {
     let mut guard = controller_config_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if reviewed.is_some_and(|cfg| cfg != &guard.get(app_id)) {
+        return false;
+    }
     let expected=guard.clone();
     save_r5_to(&mut guard,app_id,program,|next|commit_controller_config_at(&controller_config_path(),&expected,next))
+}
+
+fn save_r5_selection(
+    app_id: AppId, program: Option<R5Program>, reviewed: &GameControllerConfig,
+    editor: Option<&R5EditorScope>, input: Option<&Input>, wake: Option<InputStamp>,
+) -> bool {
+    let Some(editor) = editor else { return save_r5(app_id, program) };
+    if editor.visit.game != app_id || editor.wake != wake
+        || r5_editor_devices(&client::poll_controllers()).as_ref() != Some(&editor.devices)
+    {
+        return false;
+    }
+    let save = || save_r5_expected(app_id, program, Some(reviewed));
+    match (input, wake) {
+        (Some(source), Some(stamp)) => source.if_current(stamp, save).unwrap_or(false),
+        (None, None) => save(),
+        _ => false,
+    }
 }
 
 /// Schematic only: an open-ended streak follows the physical hold, a dot is an edge,
@@ -2257,6 +2284,79 @@ impl RearOverviewAnchor {
 }
 
 
+// This opener belongs only to the Buttons editor, not overview or legacy sheets.
+const R5_BUTTONS_ROW: usize = 13;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R5EditorControl {
+    Binding,
+    Gear,
+}
+
+impl R5EditorControl {
+    fn from_activation(binding: bool, gear: bool) -> Option<Self> {
+        match (binding, gear) {
+            (true, false) => Some(Self::Binding),
+            (false, true) => Some(Self::Gear),
+            _ => None,
+        }
+    }
+
+    fn root(self) -> R5Page {
+        match self {
+            Self::Binding => R5Page::Main,
+            Self::Gear => R5Page::Menu,
+        }
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Binding => "iprim",
+            Self::Gear => "igear",
+        }
+    }
+}
+
+fn editor_card_id(visit: Visit, epoch: u64, tab: usize, tag: &'static str, row: usize) -> Id {
+    Id::unique(("bp-steam-cfg-card", visit.owner, visit.game, visit.opened, epoch, tab, tag, row))
+}
+
+type R5EditorDevices = Vec<(CalDevice, Option<u32>)>;
+
+fn r5_editor_devices(snapshot: &client::DetectionSnapshot) -> Option<R5EditorDevices> {
+    snapshot.controllers.iter().map(|pad| {
+        let device = CalDevice::from_pad(pad)?;
+        let generation = client::ActionSetSummary::input_action_device_generation(&device.id);
+        Some((device, generation))
+    }).collect()
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct R5EditorScope {
+    visit: Visit,
+    login: (u64, u64),
+    wake: Option<InputStamp>,
+    devices: R5EditorDevices,
+    endpoint: Option<NativeEndpoint>,
+}
+
+impl R5EditorScope {
+    fn capture(
+        visit: Visit, login: (u64, u64), wake: Option<InputStamp>,
+        snapshot: &client::DetectionSnapshot, endpoint: Option<&NativeEndpoint>,
+    ) -> Option<Self> {
+        Some(Self {
+            visit, login, wake, devices: r5_editor_devices(snapshot)?, endpoint: endpoint.cloned(),
+        })
+    }
+}
+
+struct R5EditorAnchor {
+    scope: R5EditorScope,
+    control: R5EditorControl,
+    scroll: f32,
+}
+
 /// A focus/scroll return only; never authorizes a layout save.
 struct CatalogOpener {
     choice: BindingChoice,
@@ -2368,6 +2468,10 @@ pub(in crate::bigpicture) struct Picker {
     preview_kind: VirtualMenuPreviewKind,
     preview_slot: usize,
     r5_save_failed: bool,
+    r5_editor_opener: Option<R5EditorAnchor>,
+    r5_editor_return: Option<R5EditorAnchor>,
+    r5_editor_transition: bool,
+    r5_editor_blocked_frame: Option<u64>,
     gap9_menu_row: usize,
     gap10_last_frame: Option<u64>,
     gap11: gap11::Demo,
@@ -2706,7 +2810,56 @@ impl Picker {
         true
     }
 
+    fn open_r5_editor(&mut self, opener: R5EditorAnchor) {
+        let root = opener.control.root();
+        self.r5_save_failed = false;
+        self.r5_editor_opener = Some(opener);
+        self.switch(View::R5(root));
+    }
+
+    fn finish_r5_editor_root(&mut self, page: R5Page) -> bool {
+        if !self.r5_editor_opener.as_ref().is_some_and(|anchor| anchor.control.root() == page) {
+            return false;
+        }
+        let opener = self.r5_editor_opener.take();
+        self.steam_nav_tab = Some(cfg_paint::ConfiguratorNavTab::Buttons);
+        self.steam_section = section_for_nav_tab(cfg_paint::ConfiguratorNavTab::Buttons);
+        self.r5_save_failed = false;
+        self.switch(View::Browse);
+        self.r5_editor_return = opener;
+        self.r5_editor_transition = true;
+        true
+    }
+
+    fn r5_editor_navigation_ready(&mut self, frame: u64) -> bool {
+        if std::mem::take(&mut self.r5_editor_transition) {
+            self.r5_editor_blocked_frame = Some(frame);
+        }
+        self.r5_editor_blocked_frame != Some(frame)
+    }
+
+    fn claim_r5_editor_edit(&mut self, frame: u64) -> bool {
+        if self.r5_editor_opener.is_none() {
+            return true; // The existing non-Buttons R5 paths retain their own input gates.
+        }
+        if !self.r5_editor_navigation_ready(frame) {
+            return false;
+        }
+        self.r5_editor_blocked_frame = Some(frame);
+        true
+    }
+
     fn switch(&mut self, view: View) {
+        if matches!(view, View::R5(_)) {
+            if self.r5_editor_opener.is_some() {
+                self.r5_editor_transition = true;
+            }
+        } else {
+            self.r5_editor_opener = None;
+            self.r5_editor_return = None;
+            self.r5_editor_transition = false;
+            self.r5_editor_blocked_frame = None;
+        }
         if !matches!(view, View::Loading | View::Preview | View::Confirm | View::Verified | View::CachedCommunity) {
             self.community_review = None;
         }
@@ -2796,6 +2949,10 @@ impl Picker {
     }
 
     pub(in crate::bigpicture) fn back(&mut self) -> bool {
+        if self.r5_editor_transition || self.r5_editor_return.is_some() {
+            // A retired view has not painted its return yet. Consume duplicate Back.
+            return true;
+        }
         if self.view == View::Closed {
             return false;
         }
@@ -2880,6 +3037,9 @@ impl Picker {
             if self.gap11.keys {
                 // Cancel the transient key-family preview, not the real pad editor.
                 self.switch(View::R5(page));
+                return true;
+            }
+            if self.finish_r5_editor_root(page) {
                 return true;
             }
             let root_page = self.rear_anchor.as_ref().map_or(R5Page::Menu, |anchor|
@@ -3939,6 +4099,18 @@ fn draw_steam_configurator_editor(
     use cfg_paint::{
         ConfiguratorIcon as Icon, ConfiguratorNavTab as Tab, ControlVisualState as State,
     };
+    let returned = picker.r5_editor_return.take();
+    let top = if let Some(anchor) = &returned {
+        let scroll = bp.scroller("page");
+        let restored_top = top + scroll.pos - anchor.scroll;
+        *scroll = Default::default();
+        scroll.pos = anchor.scroll;
+        scroll.target = anchor.scroll;
+        ui.ctx().request_repaint();
+        restored_top
+    } else {
+        top
+    };
     let cs = calibrated_controller_scale(bp, ui, f);
     let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
     let layout = cfg_paint::EditorShellLayout::compute(view, cs);
@@ -4010,9 +4182,10 @@ fn draw_steam_configurator_editor(
     let card_h = cfg_paint::EDITOR_CARD_H_CSS * cs;
     let card_gap = cfg_paint::EDITOR_CARD_GAP_CSS * cs;
     let section_gap = cfg_paint::EDITOR_SECTION_TOP_GAP_CSS * cs;
-    let row_key = |tag: &'static str, idx: usize| {
-        Id::unique(("bp-steam-cfg-card", scope.owner, id, scope.opened, epoch, tab_idx, tag, idx))
-    };
+    let row_key = |tag: &'static str, idx: usize| editor_card_id(scope, epoch, tab_idx, tag, idx);
+    if let Some(anchor) = returned.filter(|_| active_tab == Tab::Buttons) {
+        restore_template_focus(bp, row_key(anchor.control.tag(), R5_BUTTONS_ROW));
+    }
     // Actual explicit connection choices only when needed, preserving the
     // existing single-device official editor layout and all twenty source rows.
     let snapshot=client::poll_controllers();
@@ -4289,13 +4462,22 @@ fn draw_steam_configurator_editor(
                     preset_action_label(val),
                     false,
                 );
-                if prim_act || gear_act {
-                    if slot == 3 {
-                        picker.r5_save_failed = false;
-                        picker.switch(View::R5(if gear_act { R5Page::Menu } else { R5Page::Main }));
-                    } else {
-                        picker.open_config_review(ReviewKind::Paddle(slot),ReviewOrigin::Card(tab_idx,if gear_act{"igear"}else{"iprim"},slot+10),bp,f,scope,saved);
+                if slot + 10 == R5_BUTTONS_ROW {
+                    if let Some(control) = R5EditorControl::from_activation(prim_act, gear_act)
+                        && let Some(opener_scope) = R5EditorScope::capture(
+                            scope, catalog_login(f), picker.wake, &snapshot, picker.native_endpoint.as_ref(),
+                        )
+                    {
+                        let scroll = bp.scroller("page").pos.max(0.0);
+                        picker.open_r5_editor(R5EditorAnchor { scope: opener_scope, control, scroll });
+                        bp.focus.take_press();
+                        bp.focus.current = None;
+                        bp.focus.moved = true;
+                        ui.ctx().request_repaint();
+                        return view.height();
                     }
+                } else if prim_act || gear_act {
+                    picker.open_config_review(ReviewKind::Paddle(slot),ReviewOrigin::Card(tab_idx,if gear_act{"igear"}else{"iprim"},slot+10),bp,f,scope,saved);
                     ui.ctx().request_repaint();
                 }
             }
@@ -5365,6 +5547,16 @@ fn show_document(
     }
 }
 
+fn uses_full_steam_editor(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> bool {
+    if !f.is_steam_skin() {
+        return false;
+    }
+    let access = bp.settings.ensure_accessibility_loaded();
+    !access.high_contrast && access.ui_text_scale_pct == 100 && !ui.ctx().data(|d| {
+        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+    })
+}
+
 fn interactive(bp: &BigPicture, ui: &Ui) -> bool {
     ui.is_enabled() && handoff::focused(ui.ctx()) && bp.menu.is_none()
         && bp.quick_access.is_none() && !bp.launch_dialog
@@ -5949,6 +6141,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     let before = picker.epoch;
     let read_only_scope = super::controller_view::live_origin(bp, ui, f, id);
     let devices_changed = picker.sync_devices(bp.pads);
+    if let Some(anchor) = picker.r5_editor_opener.as_ref().or(picker.r5_editor_return.as_ref()) {
+        let current = R5EditorScope::capture(
+            scope, login, wake, &client::poll_controllers(), picker.native_endpoint.as_ref(),
+        );
+        if devices_changed || current.as_ref() != Some(&anchor.scope) || !uses_full_steam_editor(bp, ui, f) {
+            picker.interrupt();
+            bp.focus.take_press();
+            bp.focus.current = None;
+            bp.focus.moved = true;
+            bp.settings.layout = picker;
+            ui.ctx().request_repaint();
+            return Some(0.0);
+        }
+    }
     if let Some(anchor) = &picker.rear_anchor {
         let roster = device_roster();
         if !anchor.current(scope, wake, roster.as_deref()) {
@@ -5988,7 +6194,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     let rect = |y| Rect::from_min_size(pos2(left, y), vec2(width, step - 6.0 * s));
     let epoch = picker.epoch;
     let first_view_frame = picker.displayed.replace(epoch) != Some(epoch);
-    let ready = !first_view_frame && !bp.focus.moved;
+    let input_frame = ui.ctx().cumulative_frame_nr();
+    let r5_ready = picker.r5_editor_navigation_ready(input_frame);
+    if !r5_ready {
+        bp.focus.take_press();
+        bp.focus.moved = true;
+        ui.ctx().request_repaint();
+    }
+    let ready = r5_ready && !first_view_frame && !bp.focus.moved;
     if first_view_frame && matches!(picker.view, View::KeyBinding(..) | View::CachedCommunity |
         View::TemplatePreview(_) | View::PersonalTemplates) && picker.personal_proof.is_none() {
         picker.personal_proof = PersonalProof::read(bp, f, scope, &saved, picker.native_endpoint.as_ref());
@@ -6282,12 +6495,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         let outcome = gap9::show(ui, &mut bp.focus, f.view, sheet, unit, key(0), program,
             cfg.r5_program.is_some(), picker.gap9_menu_row, ready, failed);
         match outcome {
-            gap9::Outcome::Edit(slot, edit) => {
+            gap9::Outcome::Edit(slot, edit) if picker.claim_r5_editor_edit(input_frame) => {
                 picker.gap9_menu_row = slot;
-                gap9::apply(&mut picker, R5Page::Menu, program, edit, |v| save_r5(id,v));
+                let editor = picker.r5_editor_opener.as_ref().map(|anchor| anchor.scope.clone());
+                gap9::apply(&mut picker, R5Page::Menu, program, edit, |v| {
+                    save_r5_selection(id, v, &cfg, editor.as_ref(), input.as_ref(), wake)
+                });
             }
             gap9::Outcome::Back => { picker.back(); }
-            gap9::Outcome::Idle => {}
+            _ => {}
         }
         if before != picker.epoch || failed != picker.r5_save_failed { ui.ctx().request_repaint(); }
         bp.settings.layout = picker;
@@ -6719,7 +6935,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 }
             }
             View::R5(page) => {
-                let program = r5_effective(&controller_config(id));
+                if ready && picker.r5_editor_opener.is_some()
+                    && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    picker.back();
+                    bp.focus.take_press();
+                    bp.settings.layout = picker;
+                    ui.ctx().request_repaint();
+                    return Some(f.view.height());
+                }
+                let cfg = controller_config(id);
+                let program = r5_effective(&cfg);
                 let title = match page {
                     R5Page::Menu => t!("R5 commands"),
                     R5Page::Main => t!("Select R5 command"),
@@ -6790,8 +7016,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         y += step;
                         hit
                     };
-                    if ready && hit.activated {
-                        gap9::apply(&mut picker, page, program, edit, |v| save_r5(id, v));
+                    if ready && hit.activated && picker.claim_r5_editor_edit(input_frame) {
+                        let editor = picker.r5_editor_opener.as_ref().map(|anchor| anchor.scope.clone());
+                        gap9::apply(&mut picker, page, program, edit, |v| {
+                            save_r5_selection(id, v, &cfg, editor.as_ref(), input.as_ref(), wake)
+                        });
                         ui.ctx().request_repaint();
                         break;
                     }
@@ -6917,11 +7146,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             }
                         }
                     }
-                    let access = bp.settings.ensure_accessibility_loaded();
-                    let live_hc = ui.ctx().data(|d| {
-                        d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
-                    });
-                    if !access.high_contrast && access.ui_text_scale_pct == 100 && !live_hc {
+                    if uses_full_steam_editor(bp, ui, f) {
                         let height = draw_steam_configurator_editor(
                             bp, ui, f, &mut picker, scope, id, top, ready, &saved,
                             &active_tpl_layout, &cfg, &spec, &row_actions,
@@ -8369,6 +8594,134 @@ mod tests {
         assert_eq!(now.back_paddles.l5, old.back_paddles.l5);
         assert_eq!(now.r5_program, old.r5_program);
         assert_eq!(store.get(11), control);
+    }
+
+    fn w42_r5_buttons_opener(control: R5EditorControl) -> R5EditorAnchor {
+        R5EditorAnchor {
+            scope: R5EditorScope {
+                visit: Visit { owner: 7, game: 42, opened: 11 }, login: (9, 2), wake: None,
+                devices: Vec::new(), endpoint: None,
+            },
+            control, scroll: 240.0,
+        }
+    }
+
+    #[test]
+    fn w42_pad01_direct_cancel_restores_exact_buttons_id_without_a_second_back() {
+        let mut picker = Picker::default();
+        let origin = w42_r5_buttons_opener(R5EditorControl::Binding);
+        let visit = origin.scope.visit;
+        let old_id = editor_card_id(visit, picker.epoch, 0, origin.control.tag(), R5_BUTTONS_ROW);
+        picker.open_r5_editor(origin);
+        assert!(picker.view == View::R5(R5Page::Main));
+        assert!(!picker.r5_editor_navigation_ready(10));
+        assert!(picker.r5_editor_navigation_ready(11));
+        assert!(picker.back() && picker.view == View::Browse);
+        assert!(picker.back() && picker.view == View::Browse); // before the return paint
+        assert!(!picker.r5_editor_navigation_ready(11));
+        let returned = picker.r5_editor_return.take().unwrap();
+        assert_eq!(returned.control, R5EditorControl::Binding);
+        assert_eq!(returned.scroll, 240.0);
+        assert!(picker.steam_nav_tab == Some(cfg_paint::ConfiguratorNavTab::Buttons));
+        let new_id = editor_card_id(visit, picker.epoch, 0, returned.control.tag(), R5_BUTTONS_ROW);
+        assert_ne!(new_id, old_id);
+        assert_ne!(new_id, editor_card_id(visit, picker.epoch, 0, "igear", R5_BUTTONS_ROW));
+        assert!(!picker.r5_editor_navigation_ready(11)); // another pass of the same frame
+        assert!(picker.r5_editor_navigation_ready(12));
+        assert_eq!(R5EditorControl::from_activation(true, true), None);
+    }
+
+    #[test]
+    fn w42_pad01_noop_success_and_failure_preserve_the_correct_return_owner() {
+        let program = R5Program { main: R5Button::A, ..R5Program::default() };
+        for (index, (button, persisted, expected_writes)) in [
+            (R5Button::A, false, 0), (R5Button::B, true, 1), (R5Button::B, false, 1),
+        ].into_iter().enumerate() {
+            let mut picker = Picker::default();
+            picker.open_r5_editor(w42_r5_buttons_opener(R5EditorControl::Binding));
+            assert!(!picker.r5_editor_navigation_ready(1));
+            assert!(picker.claim_r5_editor_edit(2));
+            assert!(!picker.claim_r5_editor_edit(2)); // a repeated UI pass cannot write again
+            let mut writes = 0;
+            gap9::apply(&mut picker, R5Page::Main, program, R5Edit::Main(button), |next| {
+                writes += 1;
+                assert_eq!(next.unwrap().main, R5Button::B);
+                persisted
+            });
+            assert_eq!(writes, expected_writes, "fixture {index}");
+            if expected_writes == 0 || persisted {
+                assert!(picker.view == View::Browse && !picker.r5_save_failed);
+            } else {
+                assert!(picker.view == View::R5(R5Page::Main) && picker.r5_save_failed);
+                assert!(picker.r5_editor_return.is_none());
+                assert!(picker.back() && picker.view == View::Browse);
+            }
+            assert_eq!(picker.r5_editor_return.unwrap().control, R5EditorControl::Binding);
+        }
+    }
+
+    #[test]
+    fn w42_pad01_clear_main_from_gear_keeps_the_gear_menu() {
+        let program = R5Program { main: R5Button::A, ..R5Program::default() };
+        let mut picker = Picker::default();
+        picker.open_r5_editor(w42_r5_buttons_opener(R5EditorControl::Gear));
+        assert!(!picker.r5_editor_navigation_ready(1));
+        assert!(picker.claim_r5_editor_edit(2));
+        let mut writes = 0;
+        gap9::apply(&mut picker, R5Page::Menu, program, R5Edit::Main(R5Button::Unbound), |next| {
+            writes += 1;
+            assert_eq!(next.unwrap().main, R5Button::Unbound);
+            true
+        });
+        assert_eq!(writes, 1);
+        assert!(picker.view == View::R5(R5Page::Menu));
+        assert!(picker.r5_editor_return.is_none());
+    }
+
+    #[test]
+    fn w42_pad01_nested_gear_and_retired_visit_do_not_share_an_opener() {
+        let program = R5Program::default();
+        for child in [R5Page::Main, R5Page::Sub, R5Page::Trigger, R5Page::Timing] {
+            let mut picker = Picker::default();
+            picker.open_r5_editor(w42_r5_buttons_opener(R5EditorControl::Gear));
+            assert!(!picker.r5_editor_navigation_ready(1));
+            assert!(picker.claim_r5_editor_edit(2));
+            gap9::apply(&mut picker, R5Page::Menu, program, R5Edit::Open(child), |_| panic!("navigation wrote"));
+            assert!(!picker.r5_editor_navigation_ready(2));
+            assert!(picker.r5_editor_navigation_ready(3));
+            assert!(picker.back() && picker.view == View::R5(R5Page::Menu));
+            assert!(picker.back() && picker.view == View::R5(R5Page::Menu));
+            assert!(picker.r5_editor_return.is_none());
+            assert!(!picker.r5_editor_navigation_ready(3));
+            assert!(picker.r5_editor_navigation_ready(4));
+            assert!(picker.back() && picker.view == View::Browse);
+            assert_eq!(picker.r5_editor_return.as_ref().unwrap().control, R5EditorControl::Gear);
+            picker.interrupt();
+            assert!(picker.view == View::Closed && picker.r5_editor_return.is_none());
+        }
+        let origin = w42_r5_buttons_opener(R5EditorControl::Gear);
+        let mut replacement = origin.scope.clone();
+        replacement.visit.opened += 1;
+        assert!(origin.scope != replacement);
+        let mut replacement = origin.scope.clone();
+        replacement.visit.owner += 1;
+        assert!(origin.scope != replacement);
+        let mut replacement = origin.scope.clone();
+        replacement.visit.game += 1;
+        assert!(origin.scope != replacement);
+        let mut replacement = origin.scope.clone();
+        replacement.login.1 += 1;
+        assert!(origin.scope != replacement);
+        let device = CalDevice::from_pad(&ui_w07_cal_fixture("other", 50, "SDL3")).unwrap();
+        let mut prior = origin.scope.clone();
+        prior.devices.push((device.clone(), Some(3)));
+        let mut replacement = prior.clone();
+        replacement.devices[0] = (device, Some(4));
+        assert!(prior != replacement); // even the same controller ID reconnected
+        let mut interrupted = Picker::default();
+        interrupted.open_r5_editor(origin);
+        interrupted.interrupt();
+        assert!(interrupted.view == View::Closed && interrupted.r5_editor_opener.is_none());
     }
 
     #[test]
