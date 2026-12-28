@@ -66,11 +66,24 @@ impl SteamApp {
                 play_args(lib, id, action)
             }).flatten();
             if let Some(args) = args {
-                self.launch_popup = Some(crate::launch_popup::LaunchPopup::new(id, game.name.clone(), ctx.input(|i| i.time)));
-                self.client.send(Command::Launch {
-                    app_id: id, install_dir: game.install_dir.clone(), args: args.with_selected_copy(game, volume),
-                });
-                return;
+                if self.state.online() {
+                    if let Some(ticket) = client::LaunchCopyTicket::issue(self.state.steam_id, self.state.launch_epoch, game, volume) {
+                        if self.client.try_launch_selected(ticket.clone(), args) {
+                            let mut popup = crate::launch_popup::LaunchPopup::new(id, game.name.clone(), ctx.input(|i| i.time));
+                            popup.expect_initial_copy(ticket);
+                            self.launch_popup = Some(popup);
+                            return;
+                        }
+                    }
+                } else {
+                    // Preserve the existing authorized offline Play. Without a
+                    // real online actor receipt it cannot acquire a retry ticket.
+                    self.launch_popup = Some(crate::launch_popup::LaunchPopup::new(id, game.name.clone(), ctx.input(|i| i.time)));
+                    self.client.send(Command::Launch {
+                        app_id: id, install_dir: game.install_dir.clone(), args: args.with_selected_copy(game, volume),
+                    });
+                    return;
+                }
             }
         }
         if idle && crate::links::may_resolve_projected_run(&self.state, id,
