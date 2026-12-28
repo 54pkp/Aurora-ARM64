@@ -31,7 +31,7 @@ use super::super::focus::{Dir, Focus};
 use super::super::input::Press;
 use super::super::steam_ui::primitives::{SpDropdownOutcome, sp_dropdown_overlay};
 use client::perf_profile::{
-    FpsLimit, LoadStatus, MAX_SHARPNESS, NativePerfContext, NativePerfFeedback, NativePerfPhase,
+    FpsLimit, LaunchFrameLimitSource, LoadStatus, MAX_SHARPNESS, NativePerfContext, NativePerfFeedback, NativePerfPhase,
     NativePerfTicket, OverlayLevel, PerformanceProfile, PowerProfilePreset,
     ProfileScope, ProfileStore, ProfilePersistenceStatus, ProfilePersistenceTracker,
     RefreshTarget, ScalingFilter, ScalingMode, clamp_sharpness,
@@ -1192,6 +1192,15 @@ pub(crate) struct NativeScalingView {
     pub(crate) unconfirmed: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct NativeFrameLimitSample {
+    scope: crate::overlay::ManagedRenderScope,
+    source: Option<LaunchFrameLimitSource>,
+    checked_at: Instant,
+    published_at: Instant,
+    receipt_at: Option<Instant>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct NativePerfUi {
     context: Option<NativePerfContext>,
@@ -1203,6 +1212,7 @@ struct NativePerfUi {
     scaling_view: NativeScalingView,
     scaling_retry_requested: Option<NativeScaleRetry>,
     frame_pacing: NativePerfLane<FpsLimit>,
+    frame_limit_launch: Option<NativeFrameLimitSample>,
 }
 
 impl NativePerfUi {
@@ -1221,6 +1231,9 @@ impl NativePerfUi {
             }
             if old.fps_limit != new.fps_limit {
                 self.frame_pacing.retire(true);
+                if let Some(sample) = &mut self.frame_limit_launch {
+                    sample.receipt_at = None;
+                }
             }
         }
         self.selected = selected;
@@ -1269,6 +1282,7 @@ pub(crate) fn retire_native_perf_drawer(ctx: &egui::Context, context: NativePerf
     if native_perf_state(ctx).drawer_visit == Some(visit) {
         let _ = publish_native_half_rate_at(ctx, context, None);
         let _ = publish_native_frame_pacing_at(ctx, context, None);
+        retire_native_frame_limit_scope(ctx, context);
     }
 }
 
@@ -1427,6 +1441,131 @@ pub(crate) fn publish_native_frame_pacing_at(
 ) -> bool {
     publish_native_perf(ctx, context, incoming.map(|v| v.0), incoming.map(|v| v.1),
         |p| p.fps_limit, |s| &mut s.frame_pacing)
+}
+
+/// The current authoritative foreground disappeared, independently of
+/// whether it ever had a native pacing lane. Do not retain launch provenance.
+pub(crate) fn retire_native_frame_limit_scope(ctx: &egui::Context, context: NativePerfContext) {
+    let changed = ctx.data_mut(|d| {
+        let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
+        let Some(mut state) = d.get_temp::<NativePerfUi>(id) else { return false };
+        if state.context != Some(context) || state.frame_limit_launch.take().is_none() {
+            return false;
+        }
+        state.frame_pacing.retire(false);
+        d.insert_temp(id, state);
+        true
+    });
+    if changed { ctx.request_repaint(); }
+}
+
+/// Called from ROOT's existing authenticated render publication. The sealed
+/// foreground is required even when there is no Vulkan hook or its reply is
+/// absent. The lookup and pacing reply are not interchangeable evidence.
+pub(crate) fn publish_native_frame_limit_scope(
+    ctx: &egui::Context,
+    scope: crate::overlay::ManagedRenderScope,
+    login: u64,
+    visit: Option<u64>,
+    pacing: Option<(NativePerfFeedback<FpsLimit>, Instant)>,
+) {
+    publish_native_frame_limit_with(ctx, scope, login, visit, pacing, Instant::now(), || {
+        client::perf_profile::managed_launch_frame_limit_source(
+            scope.owner, login, scope.app_id, scope.playing_revision,
+            scope.peer_pid, scope.peer_start_ticks,
+        )
+    });
+}
+
+fn publish_native_frame_limit_with(
+    ctx: &egui::Context,
+    scope: crate::overlay::ManagedRenderScope,
+    login: u64,
+    visit: Option<u64>,
+    pacing: Option<(NativePerfFeedback<FpsLimit>, Instant)>,
+    now: Instant,
+    lookup: impl FnOnce() -> Option<LaunchFrameLimitSource>,
+) {
+    let context = NativePerfContext {
+        owner: scope.owner, app: scope.app_id, playing_revision: scope.playing_revision,
+    };
+    let matches_view = |s: NativePerfUi| {
+        s.context == Some(context) && s.login == Some(login) && s.drawer_visit == visit
+    };
+    if login == 0 || scope.owner == 0 || scope.app_id == 0 || scope.playing_revision == 0
+        || scope.output_generation == 0 || scope.peer_pid <= 1 || scope.peer_start_ticks == 0
+    {
+        return;
+    }
+    let view = native_perf_state(ctx);
+    if !matches_view(view) || view.selected.is_none() { return; }
+    // Use the same bound as the native report; an immutable spawn snapshot
+    // need not repeat an authenticated process-tree lookup on every ROOT tick.
+    // Never reuse it when the owner/visit/peer/output changes.
+    let cached = view.frame_limit_launch.filter(|s| s.scope == scope
+        && now.saturating_duration_since(s.checked_at) < NATIVE_RENDER_FRESH);
+    let (source, checked_at) = cached.map_or_else(|| (lookup(), now), |s| (s.source, s.checked_at));
+    let changed = ctx.data_mut(|d| {
+        let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
+        let Some(mut state) = d.get_temp::<NativePerfUi>(id) else { return false };
+        if !matches_view(state) { return false; }
+        let Some(selection) = state.selected else { return false };
+        let old = state.frame_limit_launch;
+        if old.is_some_and(|s| s.published_at > now) { return false; }
+        let same_authority = old.is_some_and(|s| s.scope == scope && s.source == source);
+        let source_was_stale = old.is_some_and(|s|
+            now.saturating_duration_since(s.published_at) >= NATIVE_RENDER_FRESH);
+        if !same_authority {
+            state.frame_pacing.retire(false);
+        }
+        let mut receipt_at = old.filter(|_| same_authority).and_then(|s| s.receipt_at);
+        let pacing_changed = match pacing {
+            Some((feedback, at)) if feedback.ticket.output_generation == scope.output_generation
+                && feedback.ticket.context == context
+                && feedback.desired == selection.fps_limit
+                && now.saturating_duration_since(at) < NATIVE_RENDER_FRESH =>
+            {
+                let accepted = state.frame_pacing.publish_at(
+                    context, selection.fps_limit, Some(feedback), Some(at),
+                );
+                if accepted == Some(true) || accepted == Some(false)
+                    && !matches!(feedback.phase, NativePerfPhase::Applied { .. } | NativePerfPhase::Restored)
+                {
+                    receipt_at = Some(at);
+                }
+                accepted == Some(true)
+            }
+            // A late or mismatching reply cannot replace newer evidence.
+            Some(_) => false,
+            // An explicit absent current lane does withdraw the old receipt,
+            // not the independently verified static launch source.
+            None => {
+                let changed = receipt_at.take().is_some();
+                state.frame_pacing.retire(false);
+                changed
+            }
+        };
+        state.frame_limit_launch = Some(NativeFrameLimitSample {
+            scope, source, checked_at, published_at: now, receipt_at,
+        });
+        d.insert_temp(id, state);
+        !same_authority || source_was_stale || pacing_changed
+    });
+    if changed { ctx.request_repaint(); }
+}
+
+impl NativePerfUi {
+    fn frame_limit_at(self, target: FpsLimit, now: Instant) -> (
+        Option<LaunchFrameLimitSource>, NativePerfPhase, Option<Duration>,
+    ) {
+        let expiry = |at| NATIVE_RENDER_FRESH.saturating_sub(now.saturating_duration_since(at));
+        let Some(sample) = self.frame_limit_launch.filter(|s| !expiry(s.published_at).is_zero())
+        else { return (None, NativePerfPhase::Unavailable, None) };
+        let until = expiry(sample.published_at);
+        let Some(at) = sample.receipt_at.filter(|at| !expiry(*at).is_zero())
+        else { return (sample.source, NativePerfPhase::Unavailable, Some(until)) };
+        (sample.source, self.frame_pacing.view_at(target, now).1, Some(until.min(expiry(at))))
+    }
 }
 
 #[cfg(test)]
@@ -3199,16 +3338,11 @@ impl Panel {
                         changed |= self.store.update_active(active_app, |p| p.fps_limit = next);
                     }
                 }
-                if native_context.is_some_and(|context| Some(context.app) == active_app) {
+                if live_scope && native_context.is_some_and(|context| Some(context.app) == active_app) {
                     let target = self.store.active_profile(active_app).fps_limit;
-                    let (_, pacing) = native.frame_pacing.view(target);
-                    // Keep configured cap, observed FPS and proof of an actual
-                    // native limiter distinct even if they happen to agree.
-                    if pacing != NativePerfPhase::Unavailable {
-                        compact_perf_note(rows, &format!("{} · {}", t!("FPS limit"), native_phase_caption(pacing)));
-                    } else if target.as_u32().is_some() {
-                        compact_perf_note(rows, &format!("{} · {}", t!("FPS limit"), t!("Readback unavailable")));
-                    }
+                    let (source, phase, refresh) = native.frame_limit_at(target, Instant::now());
+                    if let Some(delay) = refresh { rows.ui.ctx().request_repaint_after(delay); }
+                    compact_perf_note(rows, &super::perf_status::frame_limit_caption(target, source, phase));
                 }
             } else {
                 let fps_delta = qa_choice(rows, step, qa_id("perf-profile-fps-limit"), icons::CHART_BAR,
@@ -4964,6 +5098,149 @@ mod uiw07_native_performance_tests {
         assert_eq!(refresh(None), None);
         assert_eq!(native_perf_state(&ui).frame_pacing.view(target),
             (true, NativePerfPhase::Applied { sequence: 18 }));
+    }
+
+    fn w35_frame_limit_scope() -> (NativePerfContext, crate::overlay::ManagedRenderScope) {
+        let scope = crate::overlay::ManagedRenderScope {
+            owner: 11, app_id: 22, playing_revision: 33,
+            output_generation: 44, peer_pid: 55, peer_start_ticks: 66,
+        };
+        (NativePerfContext {
+            owner: scope.owner, app: scope.app_id, playing_revision: scope.playing_revision,
+        }, scope)
+    }
+
+    #[test]
+    fn w35_static_cap_60_stays_at_spawn_for_24_120_and_off() {
+        use LaunchFrameLimitSource::AuroraStaticRequest;
+        use super::super::perf_status::frame_limit_caption;
+        let (context, scope) = w35_frame_limit_scope();
+        let ui = egui::Context::default();
+        let now = Instant::now();
+        let source = Some(AuroraStaticRequest { fps: 60 });
+        let launch = t!("Frame limit requested at launch: {fps} FPS", fps = 60);
+        let mut store = ProfileStore::default();
+        store.set_per_game_enabled(scope.app_id, true);
+        for (i, desired) in [FpsLimit::Fps60, FpsLimit::Fps24, FpsLimit::Fps120, FpsLimit::Off]
+            .into_iter().enumerate()
+        {
+            store.update_active(Some(scope.app_id), |p| p.fps_limit = desired);
+            select_native_perf_scoped(&ui, Some(context), Some(77),
+                Some(store.active_profile(Some(scope.app_id)).clone()));
+            publish_native_frame_limit_with(&ui, scope, 77, None, None, now, ||
+                if i == 0 { source } else { panic!("immutable same-scope spawn was queried again") });
+            let (resolved, phase, _) = native_perf_state(&ui).frame_limit_at(desired, now);
+            assert_eq!((resolved, phase), (source, NativePerfPhase::Unavailable));
+            let expected = if i == 0 { launch.clone() } else {
+                format!("{launch} · {}", t!("Restart the game to change the launch frame limit"))
+            };
+            assert_eq!(frame_limit_caption(desired, resolved, phase), expected);
+            assert_eq!(store.active_profile(None).fps_limit, FpsLimit::Off);
+        }
+    }
+
+    #[test]
+    fn w35_fps_native_24_120_release_require_current_fresh_chain_receipts() {
+        use LaunchFrameLimitSource::NoKnownProcessRequest;
+        use NativePerfPhase::{Applied, Restored, Unavailable};
+        let (context, scope) = w35_frame_limit_scope();
+        let ui = egui::Context::default();
+        begin_native_perf_drawer(&ui, 9);
+        let now = Instant::now();
+        let source = Some(NoKnownProcessRequest);
+        let select = |fps_limit| select_native_perf_scoped(&ui, Some(context), Some(77),
+            Some(PerformanceProfile { fps_limit, ..Default::default() }));
+        let publish = |pacing, at| publish_native_frame_limit_with(&ui, scope, 77, Some(9), pacing, at, || source);
+        let read = |target, at| native_perf_state(&ui).frame_limit_at(target, at).1;
+        let pacing = |desired, request, resource, phase| {
+            let mut ticket = w18_ticket(context, scope.output_generation, request);
+            ticket.resource_generation = resource;
+            NativePerfFeedback { ticket, desired, phase }
+        };
+
+        select(FpsLimit::Fps24);
+        let p24 = pacing(FpsLimit::Fps24, 1, 2, Applied { sequence: 10 });
+        publish(Some((p24, now)), now);
+        assert_eq!(read(FpsLimit::Fps24, now), p24.phase);
+        select(FpsLimit::Fps120);
+        publish(Some((p24, now)), now);
+        assert_eq!(read(FpsLimit::Fps120, now), Unavailable);
+        let p120 = pacing(FpsLimit::Fps120, 2, 3, Applied { sequence: 12 });
+        publish(Some((p120, now)), now);
+        let stale_chain = pacing(FpsLimit::Fps120, 99, 2, Applied { sequence: 99 });
+        publish(Some((stale_chain, now)), now);
+        assert_eq!(read(FpsLimit::Fps120, now), p120.phase);
+        select(FpsLimit::Off);
+        publish(None, now);
+        assert_eq!(read(FpsLimit::Off, now), Unavailable);
+        let mut released = pacing(FpsLimit::Off, 3, 3, Restored);
+        let right = released;
+        released.ticket.output_generation += 1;
+        publish(Some((released, now)), now);
+        assert_eq!(read(FpsLimit::Off, now), Unavailable);
+        publish(Some((right, now)), now);
+        assert_eq!(read(FpsLimit::Off, now), Restored);
+        assert_eq!(super::super::perf_status::frame_limit_caption(FpsLimit::Off, source, Restored),
+            format!("{} · {}", t!("FPS limit"), t!("In-game frame pacing released")));
+        let later = now + NATIVE_RENDER_FRESH / 2;
+        publish(Some((right, later)), later);
+        assert_eq!(read(FpsLimit::Off, now + NATIVE_RENDER_FRESH), Unavailable);
+        retire_native_perf_drawer(&ui, context, 9);
+        assert_eq!(native_perf_state(&ui).frame_limit_at(FpsLimit::Off, later), (None, Unavailable, None));
+    }
+
+    #[test]
+    fn w35_fps_rejects_previous_view_account_launch_peer_and_birth() {
+        use LaunchFrameLimitSource::{AuroraStaticRequest, ExternalRequest};
+        use NativePerfPhase::{Applied, Unavailable};
+        let (context, scope) = w35_frame_limit_scope();
+        let ui = egui::Context::default();
+        let now = Instant::now();
+        let fps_limit = FpsLimit::Fps60;
+        let profile = PerformanceProfile { fps_limit, ..Default::default() };
+        begin_native_perf_drawer(&ui, 9);
+        select_native_perf_scoped(&ui, Some(context), Some(77), Some(profile));
+        publish_native_frame_limit_with(&ui, scope, 77, Some(9), None, now,
+            || Some(AuroraStaticRequest { fps: 60 }));
+        for (orig, login, visit) in [
+            (crate::overlay::ManagedRenderScope { owner: scope.owner + 1, ..scope }, 77, 9),
+            (crate::overlay::ManagedRenderScope { app_id: scope.app_id + 1, ..scope }, 77, 9),
+            (crate::overlay::ManagedRenderScope { playing_revision: scope.playing_revision + 1, ..scope }, 77, 9),
+            (scope, 78, 9), (scope, 77, 10),
+        ] {
+            publish_native_frame_limit_with(&ui, orig, login, Some(visit), None, now,
+                || panic!("foreign view was queried"));
+        }
+        let mut previous = scope;
+        for new in [
+            crate::overlay::ManagedRenderScope { peer_pid: scope.peer_pid + 1, ..scope },
+            crate::overlay::ManagedRenderScope { peer_pid: scope.peer_pid + 1, peer_start_ticks: scope.peer_start_ticks + 1, ..scope },
+            crate::overlay::ManagedRenderScope { peer_pid: scope.peer_pid + 1, peer_start_ticks: scope.peer_start_ticks + 1,
+                output_generation: scope.output_generation + 1, ..scope },
+        ] {
+            let wrong_output = (previous.output_generation != new.output_generation).then(|| {
+                let feedback = NativePerfFeedback { ticket: w18_ticket(context, previous.output_generation, 1),
+                    desired: fps_limit, phase: Applied { sequence: 5 } };
+                (feedback, now)
+            });
+            // A new same-episode foreground requires a fresh source query.
+            // The bridge supplies no report from the former pid/birth.
+            publish_native_frame_limit_with(&ui, new, 77, Some(9), wrong_output, now, || None);
+            let (source, phase, _) = native_perf_state(&ui).frame_limit_at(fps_limit, now);
+            assert_eq!((source, phase), (None, Unavailable));
+            assert_eq!(super::super::perf_status::frame_limit_caption(fps_limit, source, phase),
+                format!("{} · {}", t!("FPS limit"), t!("Readback unavailable")));
+            previous = new;
+        }
+        let (output, phase, _) = native_perf_state(&ui)
+            .frame_limit_at(fps_limit, now + NATIVE_RENDER_FRESH);
+        assert_eq!((output, phase), (None, Unavailable));
+        assert_eq!(super::super::perf_status::frame_limit_caption(fps_limit, Some(ExternalRequest), Applied { sequence: 5 }),
+            format!("{} · {}", t!("FPS limit"), t!("Managed by another renderer or launch option")));
+        select_native_perf_scoped(&ui, Some(context), Some(78), Some(profile));
+        assert_eq!(native_perf_state(&ui).frame_limit_at(fps_limit, now), (None, Unavailable, None));
+        begin_native_perf_drawer(&ui, 10);
+        assert_eq!(native_perf_state(&ui).frame_limit_at(fps_limit, now), (None, Unavailable, None));
     }
 
     #[test]
