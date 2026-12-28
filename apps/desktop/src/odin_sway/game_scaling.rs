@@ -25,6 +25,9 @@ mod protocol {
 }
 use protocol::aurora_game_scaling_v1::{AuroraGameScalingV1 as Scale, Event, Request as WireRequest};
 use client::{ManagedResolutionLimit, ManagedResolutionObserver};
+use client::perf_profile::ScalingFilter;
+use protocol::aurora_game_sampling_v1::{AuroraGameSamplingV1 as Sampler, Event as SamplerEvent,
+    Request as SamplerRequest};
 
 const ROOT_TTL: Duration = crate::overlay::MANAGED_RENDER_ROOT_TTL;
 const REQUEST_TTL: Duration = Duration::from_millis(500);
@@ -424,14 +427,62 @@ fn valid_receipt(request:Command, target:Target, last_commit:u32, receipt:Receip
         && receipt.commit > last_commit && matches_geometry(target, receipt)
 }
 
+// One optional sampler per authenticated scaling connection. Geometry, cap and
+// sampling sequence spaces are independent. Neither QAM selections nor launch
+// variables can fill evidence. A->B->A is a fresh request even before a flush.
+#[derive(Default)]
+struct SamplerLane {
+    wanted: u32,
+    seq: u32,
+    selected_at: Option<Instant>,
+    evidence: Option<(u32, Instant)>,
+    last_frame: u32,
+}
+
+impl SamplerLane {
+    fn select(&mut self, value: u32, now: Instant) {
+        let expired = self.selected_at.is_some_and(|t| now.saturating_duration_since(t) >= ROOT_TTL);
+        if value != self.wanted || (value != 0 && expired) {
+            self.evidence = None;
+            if let Some(next) = self.seq.checked_add(1) {
+                self.seq = next;
+                self.wanted = value;
+            } else {
+                // The worker drops the sampler connection, never reuses a serial.
+                self.wanted = 0;
+            }
+        }
+        self.selected_at = (value != 0).then_some(now);
+    }
+    fn outgoing(&mut self, now: Instant) -> (u32, u32) {
+        if self.selected_at.is_some_and(|t| now.saturating_duration_since(t) >= ROOT_TTL) {
+            self.select(0, now);
+        }
+        (self.seq, self.wanted)
+    }
+    fn frame(&mut self, seq: u32, filter: u32, observed: u32, commit: u32, now: Instant) {
+        if (seq, filter) != self.outgoing(now) || seq == 0 || !(1..=2).contains(&filter) { return; }
+        if observed > 1 || commit == 0 || commit <= self.last_frame { self.evidence = None; return; }
+        self.last_frame = commit;
+        self.evidence = (observed == 1).then_some((commit, now));
+    }
+    fn read(&self, wanted: u32, now: Instant) -> Option<(u32, u32)> {
+        if wanted == 0 || wanted != self.wanted ||
+            !self.selected_at.is_some_and(|at| now.saturating_duration_since(at) < ROOT_TTL) { return None; }
+        let (commit, at) = self.evidence?;
+        (now.saturating_duration_since(at) < ROOT_TTL).then_some((self.seq, commit))
+    }
+}
+
 struct Shared {
     live:AtomicBool, last_root:Mutex<Instant>, gate:Mutex<Gate>,
     resolution: Mutex<Option<ManagedResolutionObserver>>,
+    sampler: Mutex<SamplerLane>,
 }
 
 impl Shared {
     fn new(now:Instant) -> Self {
-        Self { live:AtomicBool::new(true), last_root:Mutex::new(now), gate:Mutex::default(), resolution: Mutex::new(None) }
+        Self { live:AtomicBool::new(true), last_root:Mutex::new(now), gate:Mutex::default(), resolution: Mutex::new(None), sampler: Mutex::default() }
     }
 
     fn available(&self) -> bool { self.available_at(Instant::now()) }
@@ -519,6 +570,22 @@ thread_local! {
 
 pub(crate) fn current_readback(scope: Scope) -> Status {
     readback_at(scope, Instant::now())
+}
+
+/// QAM read-only: a recent composited frame for this exact selected filter
+/// on the original current root. No round-trip, selection, or runtime write.
+pub(crate) fn current_filter_readback(scope: Scope, desired: ScalingFilter) -> Option<(u32, u32)> {
+    let wanted = desired.native_scene_sampler()?;
+    let now = Instant::now();
+    SCALE_READBACK.with(|slot| {
+        let source = slot.borrow();
+        let view = source.as_ref().filter(|v| v.scope == scope)?;
+        let shared = view.shared.upgrade().filter(|s| s.available_at(now))?;
+        let gate = shared.gate.try_lock().ok()?;
+        gate.native_root(scope, view.generation, now)?;
+        let r = shared.sampler.try_lock().ok()?.read(wanted, now)?;
+        shared.available().then_some(r)
+    })
 }
 
 fn readback_at(scope: Scope, now: Instant) -> Status {
@@ -663,10 +730,17 @@ impl Controller {
         profile: &client::perf_profile::PerformanceProfile,
     ) -> Option<crate::overlay::ManagedRenderIntent> {
         let root = self.native_foreground(scope)?;
-        let intent = root.managed_render_intent(profile)?;
-        // Authority lookup must not race a stale root's revoke or a new
-        // configure/output being observed. Recheck before publication.
-        (self.native_foreground(scope) == Some(root)).then_some(intent)
+        let intent = root.managed_render_intent(profile);
+        // This is SteamGameMode's live authenticated ROOT selection, not launch
+        // env evidence. Unknown/externally owned/FG paths and shader-only
+        // choices withdraw only the sampler; leave geometry and HDR alone.
+        let worker = self.worker.as_ref()?;
+        let now = Instant::now();
+        let current = self.native_foreground(scope) == Some(root);
+        let wanted = intent.filter(|i| current && i.no_frame_generation && i.no_external_limiter)
+            .and_then(|_| profile.scaling_filter.native_scene_sampler()).unwrap_or(0);
+        if let Ok(mut lane) = worker.shared.sampler.lock() { lane.select(wanted, now); }
+        current.then_some(intent).flatten()
     }
 
     pub(crate) fn request(&mut self, scope:Scope, mode:Mode) -> Result<Submission, Blocked> {
@@ -701,6 +775,9 @@ struct Wire {
     shared:Arc<Shared>, scope:Scope, pid:u32, birth:u64, instance:String, generation:u64,
     registry_done:bool, global:Option<u32>, proxy:Option<Scale>,
     observing:bool, target:Option<Target>, pending:Option<Command>, pending_flushed: bool,
+    sampler_global: Option<u32>, sampler: Option<Sampler>, sent_filter: (u32, u32),
+    sampler_last_commit: u32,
+    filter_frame: Option<(u32, u32, u32, u32, Instant)>,
     limit_checked: bool, limit_pending: Option<LimitCommand>, resize_ready: Option<Target>,
     limit_result: Option<(LimitResult, Option<Target>)>,
     last_commit:u32, applied:Option<Receipt>, rejected:Option<Command>,
@@ -719,6 +796,16 @@ impl Dispatch<wl_registry::WlRegistry,()> for Wire {
                 s.global = Some(name);
                 s.proxy = Some(registry.bind(name,version.min(2),q,()));
             }
+            wl_registry::Event::Global { name, interface, version } if interface=="aurora_game_sampling_v1"
+                && version >= 1 && s.sampler_global.is_none() => {
+                s.sampler_global = Some(name);
+                s.sampler = Some(registry.bind(name, 1, q, ()));
+            }
+            wl_registry::Event::GlobalRemove { name } if s.sampler_global == Some(name) => {
+                s.sampler = None;
+                s.filter_frame = None;
+                if let Ok(mut lane) = s.shared.sampler.lock() { lane.evidence = None; }
+            }
             wl_registry::Event::GlobalRemove { name } if s.global == Some(name) => s.retire_wire(),
             _ => {}
         }
@@ -729,6 +816,26 @@ impl Dispatch<wl_callback::WlCallback,()> for Wire {
     fn event(s:&mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event,
              _: &(), _: &Connection, _: &QueueHandle<Self>) {
         s.registry_done = true;
+    }
+}
+
+impl Dispatch<Sampler, ()> for Wire {
+    fn event(s: &mut Self, proxy: &Sampler, event: SamplerEvent, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        let SamplerEvent::Frame { epoch, output_generation, seq, filter, observed, commit } = event
+            else { return; };
+        if !s.shared.available() || s.sampler.as_ref() != Some(proxy)
+            || !s.target.is_some_and(|t| t.epoch == epoch && t.output == output_generation)
+            || (seq, filter) != s.sent_filter { return; }
+        // Keep only the final outcome of the dispatch batch. Never transiently
+        // publish a sample followed by a bypass or resource loss in that batch.
+        let now = Instant::now();
+        if observed > 1 || commit == 0 || commit <= s.sampler_last_commit {
+            // Wire order matters even if several messages land before settle().
+            s.filter_frame = Some((seq, filter, 2, 0, now));
+        } else {
+            s.sampler_last_commit = commit;
+            s.filter_frame = Some((seq, filter, observed, commit, now));
+        }
     }
 }
 
@@ -913,6 +1020,20 @@ impl Wire {
                 if !self.shared.available() || !gate.confirm(r, now) { return Err(invalid()); }
             }
         }
+        if let (Some(target), Some(sampler), Some(lease)) = (self.target, &self.sampler, &self.proxy) {
+            let mut lane = self.shared.sampler.lock().map_err(|_| invalid())?;
+            if let Some((seq, filter, observed, commit, ingress)) = self.filter_frame.take() {
+                lane.frame(seq, filter, observed, commit, ingress);
+            }
+            let (seq, filter) = lane.outgoing(now);
+            if (seq, filter) != self.sent_filter {
+                if seq == self.sent_filter.0 { return Err(invalid()); } // impossible serial wrap
+                sampler.send_request(SamplerRequest::Select { lease: lease.clone(),
+                    epoch: target.epoch, output_generation: target.output, seq, filter })
+                    .map_err(|_| invalid())?;
+                self.sent_filter = (seq, filter);
+            }
+        }
         if !self.shared.touch_resolution() { return Err(invalid()); }
         Ok(())
     }
@@ -975,6 +1096,7 @@ fn run(scope:Scope, generation:u64, shared:&Arc<Shared>, commands:mpsc::Receiver
     conn.display().sync(&q,());
     let mut wire = Wire { shared:shared.clone(), scope, pid, birth:candidate.scene.started, instance, generation, registry_done:false,
         global:None, proxy:None, observing:false, target:None, pending:None, pending_flushed:false,
+        sampler_global:None, sampler:None, sent_filter:(0, 0), sampler_last_commit:0, filter_frame:None,
         limit_checked:false, limit_pending:None, resize_ready:None, limit_result:None,
         last_commit:0, applied:None, rejected:None };
     let setup = Instant::now() + SETUP_TTL;
@@ -1003,6 +1125,34 @@ fn run(scope:Scope, generation:u64, shared:&Arc<Shared>, commands:mpsc::Receiver
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w49_sampler_only_live_same_selection_composited_commit_is_evidence() {
+        let t = Instant::now();
+        let mut lane = SamplerLane::default();
+        lane.select(2, t);
+        assert_eq!(lane.read(2, t), None);
+        lane.frame(1, 2, 1, 100, t);
+        assert_eq!(lane.read(2, t), Some((1,100)));
+        lane.frame(1, 2, 0, 101, t); // direct scanout or no root sample
+        assert_eq!(lane.read(2, t), None);
+        lane.select(1, t);
+        lane.select(2, t);
+        lane.frame(1, 2, 1, 102, t); // superseded A after A->B->A
+        lane.frame(3, 1, 1, 103, t); // wrong real filter
+        lane.frame(3, 2, 1, 101, t); // old commit
+        assert_eq!(lane.read(2, t), None);
+        lane.frame(3, 2, 1, 104, t);
+        assert_eq!(lane.read(2, t), Some((3,104)));
+        assert_eq!(lane.read(1, t), None);
+        assert_eq!(lane.read(2, t + ROOT_TTL), None);
+        assert_eq!(lane.outgoing(t + ROOT_TTL), (4,0));
+        lane.select(1, t + ROOT_TTL);
+        lane.frame(5,1,1,105,t + ROOT_TTL);
+        assert_eq!(lane.read(1, t + ROOT_TTL), Some((5,105)));
+        assert_eq!(ScalingFilter::Fsr.native_scene_sampler(), None);
+        assert_eq!(ScalingFilter::Integer.native_scene_sampler(), None);
+    }
 
     fn target() -> Target { Target { epoch:23, output:7, source:(640,480), destination:(1280,720) } }
 
