@@ -1207,6 +1207,7 @@ pub struct ArgvCommand {
     /// A serialized argv or plugin cannot manufacture device authorization.
     #[serde(skip)] gpu_set_guard: Option<GpuSetGuard>,
     #[serde(skip)] gpu_read_generation: Option<GpuGeneration>,
+    #[serde(skip)] charge_guard: Option<ChargeCommandGuard>,
 }
 
 impl ArgvCommand {
@@ -1216,6 +1217,7 @@ impl ArgvCommand {
             args,
             gpu_set_guard: None,
             gpu_read_generation: None,
+            charge_guard: None,
         }
     }
 
@@ -1290,8 +1292,15 @@ impl ArgvCommand {
                 ArmadaPowerProfile::ALL.iter().any(|v| v.as_dbus_str() == *value),
             ["--system", "call", STEAMOS_MANAGER_SERVICE, STEAMOS_MANAGER_OBJECT_PATH, STEAMOS_MANAGER_INTERFACE,
              "SetMaxChargeLevel", "i", value] =>
-                *value == "0" || value.parse::<u8>().is_ok_and(|v|
-                    (CHARGE_LIMIT_MIN_PCT..CHARGE_LIMIT_MAX_PCT).contains(&v) && v.to_string() == *value),
+                cfg!(test) && valid_charge_level(value),
+            ["--system", "--timeout=2s", "introspect", svc, path, iface] =>
+                self.charge_guard.as_ref().is_some_and(|g|g.level.is_none()
+                    && g.generation.owner==*svc && valid_unique_owner(svc)
+                    && *path==STEAMOS_MANAGER_OBJECT_PATH && *iface==STEAMOS_MANAGER_INTERFACE),
+            ["--system", "--timeout=2s", "call", svc, path, iface, "SetMaxChargeLevel", "i", value] =>
+                self.charge_guard.as_ref().is_some_and(|g|g.generation.owner==*svc && valid_unique_owner(svc)
+                    && *path==STEAMOS_MANAGER_OBJECT_PATH && *iface==STEAMOS_MANAGER_INTERFACE
+                    && valid_charge_level(value) && g.level.is_some_and(|v|v.to_string()==*value)),
             ["--user", "--timeout=2s", "call", STEAMOS_MANAGER_SERVICE, STEAMOS_MANAGER_OBJECT_PATH,
              LOW_POWER_IFACE, "EnterDownloadMode", "s", DOWNLOAD_CLIENT] |
             ["--user", "--timeout=2s", "call", STEAMOS_MANAGER_SERVICE, STEAMOS_MANAGER_OBJECT_PATH,
@@ -1306,7 +1315,7 @@ impl ArgvCommand {
             ["--system", "--timeout=2s", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
                 "org.freedesktop.DBus", "GetId"] |
             ["--system", "--timeout=2s", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
-                "org.freedesktop.DBus", "GetNameOwner", "s", ARMADA_SERVICE] => true,
+                "org.freedesktop.DBus", "GetNameOwner", "s", ARMADA_SERVICE | STEAMOS_MANAGER_SERVICE] => true,
             [bus, "--timeout=2s", "set-property", svc, path, iface, prop, sig, value] =>
                 (TuneProperty::CpuScheduler.destination() == [*bus, *svc, *path, *iface, *prop]
                     && TuneProperty::CpuScheduler.accepts(sig, value))
@@ -2643,7 +2652,6 @@ impl ChargeLimitPolicy {
 
     /// Convert to `com.steampowered.SteamOSManager1.SetMaxChargeLevel(i32)` value
     /// (`0` when disabled or `100%`, otherwise `60..=99`).
-    #[cfg(test)]
     pub(crate) const fn effective_dbus_level(self) -> i32 {
         if !self.enabled {
             return 0;
@@ -2758,9 +2766,161 @@ pub(crate) fn probe_system_charge_limit() -> ChargeLimitSupport {
     }
 }
 
+/// Charge readback identity is the battery and threshold inode plus the
+/// unique native provider on the actual system bus, never a display name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChargeGeneration {
+    supply:(u64,u64), attribute:(u64,u64), bus:String, owner:String,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChargeCapability {
+    pub(crate) generation:ChargeGeneration,
+    pub(crate) threshold_pct:u8,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChargeProbe {
+    Unknown, Unsupported, ReadOnly(u8), Writable(ChargeCapability),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChargeCommandGuard { generation:ChargeGeneration, level:Option<i32> }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChargeRequest {
+    pub(crate) ticket:u64, pub(crate) before:ChargeCapability, pub(crate) policy:ChargeLimitPolicy,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChargeResult { Stale, Applied(u8), AlreadyObserved(u8), Unconfirmed(Option<u8>) }
+#[cfg(any(test,target_os="linux"))]
+fn valid_charge_level(value:&str)->bool {
+    value=="0"||value.parse::<u8>().is_ok_and(|v|(CHARGE_LIMIT_MIN_PCT..CHARGE_LIMIT_MAX_PCT).contains(&v)&&v.to_string()==value)
+}
+#[cfg(any(test,target_os="linux"))]
+fn charge_guarded_command(generation:&ChargeGeneration,level:Option<i32>)->ArgvCommand {
+    let mut args=vec!["--system".into(),"--timeout=2s".into()];
+    if let Some(v)=level{
+        args.extend(["call".into(),generation.owner.clone(),STEAMOS_MANAGER_OBJECT_PATH.into(),STEAMOS_MANAGER_INTERFACE.into(),"SetMaxChargeLevel".into(),"i".into(),v.to_string()]);
+    }else{
+        args.extend(["introspect".into(),generation.owner.clone(),STEAMOS_MANAGER_OBJECT_PATH.into(),STEAMOS_MANAGER_INTERFACE.into()]);
+    }
+    let mut cmd=ArgvCommand::new(BUSCTL_PROGRAM,args);
+    cmd.charge_guard=Some(ChargeCommandGuard{generation:generation.clone(),level});
+    cmd
+}
+#[cfg(any(test,target_os="linux"))]
+fn advertises_charge_method(text:&str)->bool {
+    text.lines().any(|line|{
+        let mut w=line.split_ascii_whitespace();
+        matches!((w.next(),w.next(),w.next(),w.next()),
+            (Some(".SetMaxChargeLevel"|"SetMaxChargeLevel"),Some("method"),Some("i"),Some("-")))
+    })
+}
+
+#[cfg(target_os="linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChargeKernelSample { supply:(u64,u64), attribute:(u64,u64), pct:u8 }
+#[cfg(target_os="linux")]
+enum ChargeKernelProbe { Unknown, Unsupported, Measured(ChargeKernelSample) }
+#[cfg(target_os="linux")]
+fn read_charge_kernel()->ChargeKernelProbe {
+    use std::{fs,io::{Read,ErrorKind},os::unix::{fs::MetadataExt,io::{AsRawFd,FromRawFd}}};
+    fn read_at(dir:&fs::File,name:&std::ffi::CStr)->std::io::Result<(String,(u64,u64))>{
+        let fd=unsafe{libc::openat(dir.as_raw_fd(),name.as_ptr(),libc::O_RDONLY|libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK)};
+        if fd<0{return Err(std::io::Error::last_os_error());}
+        let file=unsafe{fs::File::from_raw_fd(fd)};let meta=file.metadata()?;
+        if !meta.is_file(){return Err(std::io::Error::new(ErrorKind::InvalidData,"not an attribute"));}
+        let mut data=Vec::new();file.take((MAX_SYSFS_FILE_BYTES+1)as u64).read_to_end(&mut data)?;
+        if data.len()>MAX_SYSFS_FILE_BYTES{return Err(std::io::Error::new(ErrorKind::InvalidData,"attribute too long"));}
+        Ok((String::from_utf8(data).map_err(|_|std::io::Error::new(ErrorKind::InvalidData,"invalid attribute"))?,(meta.dev(),meta.ino())))
+    }
+    let scan=||->Option<Option<ChargeKernelSample>>{
+        let mut found=None;let mut primary=0usize;
+        for (i,entry) in fs::read_dir(SYSFS_POWER_SUPPLY_DIR).ok()?.take(129).enumerate(){
+            if i>=128{return None;}
+            let entry=entry.ok()?;let path=entry.path().canonicalize().ok()?;
+            if !path.starts_with("/sys/devices")||is_forbidden_npu_path(&path){return None;}
+            let dir=fs::File::open(&path).ok()?;let meta=dir.metadata().ok()?;
+            if !meta.is_dir(){return None;}
+            let key=(meta.dev(),meta.ino());
+            if !read_at(&dir,c"type").ok()?.0.trim().eq_ignore_ascii_case("battery"){continue;}
+            match read_at(&dir,c"scope"){
+                Ok((s,_))if s.trim().eq_ignore_ascii_case("device")=>continue,
+                Ok((s,_))if s.trim().eq_ignore_ascii_case("system")=>{},
+                Err(e)if e.kind()==ErrorKind::NotFound=>{
+                    let name=entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if !(name=="battery"||name.contains("qcom-battmgr")||name.starts_with("bat")){return None;}
+                },
+                _=>return None,
+            }
+            match read_at(&dir,c"present"){
+                Ok((s,_))if s.trim()=="0"=>continue,
+                Ok((s,_))if s.trim()=="1"=>{},
+                Err(e)if e.kind()==ErrorKind::NotFound=>{},
+                _=>return None,
+            }
+            primary+=1;if primary!=1{return None;} // native call has no per-device selector.
+            let read=match read_at(&dir,c"charge_control_end_threshold"){
+                Ok(v)=>v,Err(e)if e.kind()==ErrorKind::NotFound=>continue,_=>return None,
+            };
+            let pct=read.0.trim().parse::<u8>().ok().filter(|p|(1..=100).contains(p))?;
+            if entry.path().canonicalize().ok()?!=path{return None;}
+            let again=fs::metadata(&path).ok()?;
+            if (again.dev(),again.ino())!=key||read_at(&dir,c"charge_control_end_threshold").ok()?!=read{return None;}
+            found=Some(ChargeKernelSample{supply:key,attribute:read.1,pct});
+        }
+        if primary==0{return None;} // absent battery is not evidence of kernel support.
+        Some(found)
+    };
+    match scan(){None=>ChargeKernelProbe::Unknown,Some(None)=>ChargeKernelProbe::Unsupported,Some(Some(s))=>ChargeKernelProbe::Measured(s)}
+}
+#[cfg(target_os="linux")]
+fn charge_bus_generation()->Option<(String,String)> {
+    let read=|args:&[&str]|parse_busctl_string(&output(checked_busctl(args))?).ok();
+    let id=||read(&["--system","--timeout=2s","call","org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","GetId"]);
+    let owner=||read(&["--system","--timeout=2s","call","org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","GetNameOwner","s",STEAMOS_MANAGER_SERVICE]);
+    let bus=id()?;let service=owner()?;
+    if !valid_unique_owner(&service)||bus.len()!=32||!bus.bytes().all(|v|v.is_ascii_hexdigit())||id()?!=bus||owner()?!=service{return None;}
+    Some((bus,service))
+}
+pub(crate) fn probe_charge_capability()->ChargeProbe {
+    #[cfg(target_os="linux")]
+    {
+        let sample=match read_charge_kernel(){ChargeKernelProbe::Unknown=>return ChargeProbe::Unknown,ChargeKernelProbe::Unsupported=>return ChargeProbe::Unsupported,ChargeKernelProbe::Measured(s)=>s};
+        let Some((bus,owner))=charge_bus_generation()else{return ChargeProbe::ReadOnly(sample.pct);};
+        let generation=ChargeGeneration{supply:sample.supply,attribute:sample.attribute,bus,owner};
+        if !output(Ok(charge_guarded_command(&generation,None))).is_some_and(|s|advertises_charge_method(&s)){return ChargeProbe::ReadOnly(sample.pct);}
+        if charge_bus_generation()!=Some((generation.bus.clone(),generation.owner.clone()))||!matches!(read_charge_kernel(),ChargeKernelProbe::Measured(s)if s==sample){return ChargeProbe::Unknown;}
+        ChargeProbe::Writable(ChargeCapability{generation,threshold_pct:sample.pct})
+    }
+    #[cfg(not(target_os="linux"))]
+    {ChargeProbe::Unsupported}
+}
+
+/// Request must match current hardware before dispatch. Method return alone is
+/// never success: a fresh readback on the same provider and device is required.
+#[cfg(any(test,target_os="linux"))]
+fn run_charge_transaction(request:&ChargeRequest,mut probe:impl FnMut()->ChargeProbe,mut current:impl FnMut()->bool,write:impl FnOnce(&ChargeGeneration,i32)->bool)->ChargeResult {
+    if request.ticket==0||!current(){return ChargeResult::Stale;}
+    if probe()!=ChargeProbe::Writable(request.before.clone())||!current(){return ChargeResult::Stale;}
+    let level=request.policy.effective_dbus_level();
+    let expected=if level==0{100}else{level as u8};
+    let already=request.before.threshold_pct==expected;
+    let accepted=if already{true}else{write(&request.before.generation,level)};
+    let observed=match probe(){ChargeProbe::Writable(c)if c.generation==request.before.generation=>Some(c.threshold_pct),_=>None};
+    if !current(){return ChargeResult::Stale;}
+    if accepted&&observed==Some(expected){if already{ChargeResult::AlreadyObserved(expected)}else{ChargeResult::Applied(expected)}}
+    else{ChargeResult::Unconfirmed(observed)}
+}
+#[cfg(target_os="linux")]
+static CHARGE_DEVICE_SERIAL:std::sync::Mutex<()>=std::sync::Mutex::new(());
+#[cfg(target_os="linux")]
+pub(crate) fn apply_charge_request_blocking(request:&ChargeRequest,current:impl FnMut()->bool)->ChargeResult {
+    let _guard=CHARGE_DEVICE_SERIAL.lock().unwrap_or_else(|p|p.into_inner());
+    run_charge_transaction(request,probe_charge_capability,current,|generation,level|
+        charge_guarded_command(generation,Some(level)).to_std_command().ok().and_then(|mut cmd|cmd.status().ok()).is_some_and(|s|s.success()))
+}
+
 /// Build a validated `SetMaxChargeLevel` command for the handheld battery charge-limit UI.
 /// Never touches [`FORBIDDEN_NPU_PREFIX`].
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(test)]
 pub fn cmd_set_hardware_charge_limit(
     enabled: bool,
     threshold_pct: u8,
@@ -2828,16 +2988,9 @@ pub(crate) fn apply_persisted_charge_limit_blocking() -> bool {
     let Some(policy) = load_charge_limit_policy_from_path(&path) else {
         return false;
     };
-    if !probe_system_charge_limit().supported {
-        return false;
-    }
-    let Ok(cmd) = cmd_set_hardware_charge_limit(policy.enabled, policy.threshold_pct) else {
-        return false;
-    };
-    let Ok(mut std_cmd) = cmd.to_std_command() else {
-        return false;
-    };
-    std_cmd.status().is_ok_and(|s| s.success())
+    let ChargeProbe::Writable(before)=probe_charge_capability()else{return false;};
+    let request=ChargeRequest{ticket:1,before,policy};
+    matches!(apply_charge_request_blocking(&request,||load_charge_limit_policy_from_path(&path)==Some(policy)),ChargeResult::Applied(_)|ChargeResult::AlreadyObserved(_))
 }
 
 /// Strip an optional D-Bus variant prefix (`v `) returned by `Properties.Get`.
@@ -3578,5 +3731,48 @@ mod tests {
             bad.validate(),
             Err(ArmadaPowerError::ForbiddenNpuWrite { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod w16_charge_transaction_tests{
+    use super::*;
+    use std::cell::Cell;
+    fn cap(g:u64,pct:u8)->ChargeCapability{ChargeCapability{generation:ChargeGeneration{supply:(1,g),attribute:(2,g),bus:"0123456789abcdef0123456789abcdef".into(),owner:":1.7".into()},threshold_pct:pct}}
+    fn request()->ChargeRequest{ChargeRequest{ticket:9,before:cap(1,70),policy:ChargeLimitPolicy{enabled:true,threshold_pct:80}}}
+    #[test]
+    fn w16_charge_exact_ticket_and_different_readback(){
+        for (post,accepted,result) in [
+            (ChargeProbe::Writable(cap(1,80)),true,ChargeResult::Applied(80)),
+            (ChargeProbe::Writable(cap(1,75)),true,ChargeResult::Unconfirmed(Some(75))),
+            (ChargeProbe::Writable(cap(2,80)),true,ChargeResult::Unconfirmed(None)),
+            (ChargeProbe::Writable(cap(1,80)),false,ChargeResult::Unconfirmed(Some(80))),
+            (ChargeProbe::Unknown,true,ChargeResult::Unconfirmed(None)),
+        ]{
+            let mut samples=[ChargeProbe::Writable(cap(1,70)),post].into_iter();
+            let writes=Cell::new(0);
+            assert_eq!(run_charge_transaction(&request(),||samples.next().unwrap(),||true,|g,v|{assert_eq!(*g,cap(1,70).generation);assert_eq!(v,80);writes.set(writes.get()+1);accepted}),result);
+            assert_eq!(writes.get(),1);
+        }
+    }
+    #[test]
+    fn w16_charge_device_replace_cancel_and_late_reply(){
+        for pre in [ChargeProbe::Writable(cap(2,70)),ChargeProbe::Writable(cap(1,71)),ChargeProbe::Unknown]{
+            assert_eq!(run_charge_transaction(&request(),||pre.clone(),||true,|_,_|panic!("stale write")),ChargeResult::Stale);
+        }
+        let current=Cell::new(true);
+        assert_eq!(run_charge_transaction(&request(),||{current.set(false);ChargeProbe::Writable(cap(1,70))},||current.get(),|_,_|panic!("cancelled write")),ChargeResult::Stale);
+        let n=Cell::new(0);
+        assert_eq!(run_charge_transaction(&request(),||{n.set(n.get()+1);ChargeProbe::Writable(cap(1,if n.get()==1{70}else{80}))},||n.get()<2,|_,_|true),ChargeResult::Stale);
+    }
+    #[test]
+    fn w16_charge_already_observed_and_serialized_guard_rejected(){
+        let mut r=request();r.before=cap(1,100);r.policy.enabled=false;
+        assert_eq!(run_charge_transaction(&r,||ChargeProbe::Writable(cap(1,100)),||true,|_,_|panic!("duplicate write")),ChargeResult::AlreadyObserved(100));
+        assert!(advertises_charge_method(".SetMaxChargeLevel method i - -"));
+        assert!(!advertises_charge_method(".SetMaxChargeLevel method s - -"));
+        let cmd=charge_guarded_command(&r.before.generation,Some(0));assert!(cmd.to_std_command().is_ok());
+        let forged:ArgvCommand=serde_json::from_str(&serde_json::to_string(&cmd).unwrap()).unwrap();assert!(forged.to_std_command().is_err());
+        let mut wrong=cmd;wrong.args[3]=":1.99".into();assert!(wrong.to_std_command().is_err());
     }
 }

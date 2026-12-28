@@ -151,7 +151,11 @@
                 let r = Rect::from_min_size(pos2(left, *y), vec2(width, h));
                 *y += h + if odin_body { card_gap } else { 0.0 };
                 if let Some(reason) = disabled {
-                    paint_locked_property(ui, focus, row, r, clip, title, reason, odin_body, s);
+                    if row == move_id {
+                        paint_locked_property_button(ui, focus, row, r, clip, title, caption, reason, odin_body, s);
+                    } else {
+                        paint_locked_property(ui, focus, row, r, clip, title, reason, odin_body, s);
+                    }
                     return false;
                 }
                 if odin_body {
@@ -165,11 +169,13 @@
                 || bp.manage.move_targets.iter().any(|(p, _)| p != &g.library && f.app.local.libraries.contains(p));
             let move_block = if !copy_live {
                 Some(t!("Drive unavailable"))
+            } else if running {
+                Some(t!("Available when no game is running"))
             } else if busy {
                 Some(t!("Busy"))
-            } else if secondary || !has_manage_snapshot || copy.account == 0 || !base_enabled
-                || f.app.state.phase != client::state::Phase::LoggedIn
-            {
+            } else if copy.account == 0 || f.app.state.phase != client::state::Phase::LoggedIn {
+                Some(t!("Sign in"))
+            } else if secondary || !has_manage_snapshot || !base_enabled {
                 Some(t!("Unavailable"))
             } else if !live_target {
                 Some(t!("No other library drives available. Connect a drive and rescan libraries."))
@@ -202,13 +208,24 @@
                 let verify_id = Id::unique(("bp-manage-verify", id));
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let tool_ink = qa_tool_properties::Cursor::start(ui, id, bp.focus.current == Some(verify_id));
-                let verify_locked = !has_manage_snapshot || busy || !copy_live || !base_enabled;
+                let verify_locked = !has_manage_snapshot || busy || running || !copy_live || !base_enabled;
                 let verify_act = if verify_locked {
                     let h = if odin_body { card_detail_h } else { row_h };
                     let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
                     y += h + if odin_body { card_gap } else { 0.0 };
-                    let reason = if !copy_live { t!("Drive unavailable") } else if busy { t!("Busy") } else { t!("Unavailable") };
-                    paint_locked_property(ui, &mut bp.focus, verify_id, r, clip,
+                    let reason = if !copy_live {
+                        t!("Drive unavailable")
+                    } else if running {
+                        t!("Available when no game is running")
+                    } else if busy {
+                        t!("Busy")
+                    } else if copy.account == 0 {
+                        t!("Sign in")
+                    } else {
+                        t!("Unavailable")
+                    };
+                    paint_locked_property_button(ui, &mut bp.focus, verify_id, r, clip,
+                        t!("Verify this game's files are installed correctly"),
                         t!("Verify integrity of game files"), reason, odin_body, s);
                     false
                 } else if odin_body {

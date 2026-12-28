@@ -1780,10 +1780,12 @@ mod cloud_quota_tests {
     const APP: u32 = 42;
 
     fn fixture(configured_quota: u64) -> State {
-        let mut state = State {
-            steam_id: 7, account: "fixture".into(), launch_epoch: 9,
-            phase: Phase::LoggedIn, link: Link::Online, ..Default::default()
-        };
+        let mut state = State::default();
+        state.steam_id = 7;
+        state.account = "fixture".into();
+        state.launch_epoch = 9;
+        state.phase = Phase::LoggedIn;
+        state.link = Link::Online;
         state.apps = Some(BTreeMap::from([(APP, OwnedApp {
             app_id: APP, cloud: Some(CloudConfig {
                 quota: configured_quota, max_files: 5, save_files: vec![], root_overrides: vec![],

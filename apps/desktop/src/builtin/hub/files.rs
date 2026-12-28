@@ -618,15 +618,13 @@ fn guide_tile(ui: &mut Ui, t: &Theme, io: &mut Io, g: &FileEntry, width: f32) ->
                 _ => w::placeholder(ui, t, img, &g.title, radius),
             }
         }
-        let tile_anchor = resp.id;
-        open = io.hit(ui, &resp.on_hover_cursor(egui::CursorIcon::PointingHand));
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        open = io.hit(ui, &resp);
         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width((width - 20.0).max(0.0));
             ui.spacing_mut().item_spacing.y = 3.0;
             let title = ui.add(egui::Label::new(w::text_semibold(&g.title, 14.0, t.text)).truncate().sense(Sense::click()));
-            if open.is_none() && title.clicked() {
-                open = Some(ReaderHit { source: super::ReaderSource::Pointer, anchor: Some(tile_anchor) });
-            }
+            guide_title_hit(&mut open, resp.id, title.clicked());
             author(ui, t, io, g.creator, "", 18.0);
             stars(ui, t, g.votes_up, g.votes_down, 12.0);
             let desc: String = g.description.chars().take(140).collect();
@@ -637,6 +635,12 @@ fn guide_tile(ui: &mut Ui, t: &Theme, io: &mut Io, g: &FileEntry, width: f32) ->
         ui.painter().rect_stroke(r.response.rect, t.corner_small(), Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
     }
     open
+}
+
+fn guide_title_hit(open: &mut Option<ReaderHit>, cover: egui::Id, clicked: bool) {
+    if open.is_none() && clicked {
+        *open = Some(ReaderHit { source: super::ReaderSource::Pointer, anchor: Some(cover) });
+    }
 }
 
 // ---------- one item ----------
@@ -1528,6 +1532,23 @@ pub(super) fn user_files(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guide_title_uses_cover_anchor_and_preserves_existing_hit() {
+        let cover = egui::Id::new("cover");
+        let mut open = None;
+
+        guide_title_hit(&mut open, cover, false);
+        assert!(open.is_none());
+
+        guide_title_hit(&mut open, cover, true);
+        let hit = open.as_ref().expect("clicked guide title opens reader");
+        assert!(matches!(hit.source, super::super::ReaderSource::Pointer));
+        assert_eq!(hit.anchor, Some(cover));
+
+        guide_title_hit(&mut open, egui::Id::new("other"), true);
+        assert_eq!(open.unwrap().anchor, Some(cover));
+    }
 
     #[test]
     fn overlapping_file_pages_keep_first_entry_and_server_order() {

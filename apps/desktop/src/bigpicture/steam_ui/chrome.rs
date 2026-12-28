@@ -82,24 +82,61 @@ include!("chrome_paint.rs");
 
 // Native readback adapter: the shared painters have no platform/session dependency.
 impl HeaderRecording {
-    fn from_target_probe(expected: u32, readback: Option<super::super::system::recording::RecordingState>) -> Self {
-        use super::super::system::recording::RecordingState;
-        if expected == 0 { return Self::Stopped; }
-        Self::from_probe(readback.map(|state| matches!(state,
-            RecordingState::Recording { app_id: Some(id), .. } if id == expected)))
+    fn from_scoped_probe(
+        expected: Option<&super::super::system::recording::RecordingScope>,
+        healthy: Option<&super::super::system::recording::RecordingScope>,
+    ) -> Self {
+        match (expected, healthy) {
+            (Some(expected), Some(healthy)) if expected == healthy
+                && expected.account != 0 && expected.app_id != 0 && expected.session != 0
+                && !expected.output.is_empty() && expected.output.len() <= 128
+                && expected.output.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                => Self::Recording,
+            // No fallback to app ID, invalid scope, or a status held from an earlier frame.
+            _ => Self::Stopped,
+        }
     }
 }
 
 #[cfg(test)]
 #[test]
+fn w16_recording_badge_requires_the_exact_healthy_scope() {
+    use super::super::system::recording::RecordingScope;
+    let expected = RecordingScope { account: 7, app_id: 42, session: 3, output: "internal".into() };
+    let badge = |actual: Option<&RecordingScope>| HeaderRecording::from_scoped_probe(Some(&expected), actual);
+    assert_eq!(badge(Some(&expected)), HeaderRecording::Recording);
+    for old in [
+        RecordingScope { account: 8, ..expected.clone() },
+        RecordingScope { app_id: 43, ..expected.clone() },
+        RecordingScope { session: 4, ..expected.clone() },
+        RecordingScope { output: "other".into(), ..expected.clone() },
+    ] {
+        assert!(!badge(Some(&old)).is_visible());
+    }
+    assert!(!badge(None).is_visible());
+    assert!(!HeaderRecording::from_scoped_probe(None, Some(&expected)).is_visible());
+}
+
+#[cfg(test)]
+#[test]
 fn w12_recording_badge_requires_a_current_target_readback() {
-    use super::super::system::recording::RecordingState;
-    let state = |app_id| Some(RecordingState::Recording { started_unix_secs: 1, app_id });
-    assert_eq!(HeaderRecording::from_target_probe(1, state(Some(1))), HeaderRecording::Recording);
-    assert_eq!(HeaderRecording::from_target_probe(1, state(Some(2))), HeaderRecording::Stopped);
-    assert_eq!(HeaderRecording::from_target_probe(1, state(None)), HeaderRecording::Stopped);
-    assert_eq!(HeaderRecording::from_target_probe(0, state(Some(0))), HeaderRecording::Stopped);
-    assert_eq!(HeaderRecording::from_target_probe(1, None), HeaderRecording::Busy);
+    use super::super::system::recording::RecordingScope;
+    let expected = RecordingScope { account: 7, app_id: 1, session: 3, output: "internal".into() };
+    let wrong_app = RecordingScope { app_id: 2, ..expected.clone() };
+    assert_eq!(HeaderRecording::from_scoped_probe(Some(&expected), Some(&expected)), HeaderRecording::Recording);
+    assert_eq!(HeaderRecording::from_scoped_probe(Some(&expected), Some(&wrong_app)), HeaderRecording::Stopped);
+    assert_eq!(HeaderRecording::from_scoped_probe(None, Some(&expected)), HeaderRecording::Stopped);
+    assert_eq!(HeaderRecording::from_scoped_probe(Some(&expected), None), HeaderRecording::Stopped);
+    // Matching malformed tickets are never positive readback; Busy is no longer visible.
+    for invalid in [
+        RecordingScope { app_id: 0, ..expected.clone() },
+        RecordingScope { account: 0, ..expected.clone() },
+        RecordingScope { session: 0, ..expected.clone() },
+        RecordingScope { output: String::new(), ..expected.clone() },
+        RecordingScope { output: "invalid/output".into(), ..expected.clone() },
+    ] {
+        assert_eq!(HeaderRecording::from_scoped_probe(Some(&invalid), Some(&invalid)), HeaderRecording::Stopped);
+    }
 }
 
 #[cfg(test)]
@@ -1360,6 +1397,28 @@ fn draw_home_status_links(
     focused
 }
 
+/// Both the native drawer and launcher header use the same read-only projection.
+fn current_header_recording(bp: &BigPicture, app: &super::super::SteamApp) -> HeaderRecording {
+    use super::super::{Playback, recording_identity, system::recording::RecordingManager};
+
+    let launch = recording_identity(app);
+    let Some((owner, app_id, _)) = launch else {
+        return HeaderRecording::Stopped;
+    };
+    if bp.playback != Playback::Steam(app_id)
+        || !app.recording_ui.matches_session(owner, app.state.launch_epoch, launch)
+    {
+        return HeaderRecording::Stopped;
+    }
+    let Some(expected) = app.recording_ui.target(launch) else {
+        return HeaderRecording::Stopped;
+    };
+    // The signed manager returns an active scope only for the current,
+    // consented healthy capture. Neither a sealed clip nor a lock miss is live.
+    let healthy = RecordingManager::global().try_lock().ok().and_then(|m| m.active_scope());
+    HeaderRecording::from_scoped_probe(Some(expected), healthy.as_ref())
+}
+
 /// Stateful Top Bar entry point called from `BigPicture::top_bar()` when `self.is_steam_skin()`.
 pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, screen: Rect) {
     let s = f.s;
@@ -1372,12 +1431,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
 
     let signed_in = f.app.state.steam_id != 0 && matches!(&f.app.state.phase,client::state::Phase::LoggedIn);
     let dl_summary = (!f.app.demo).then(|| header_download(f)).flatten();
-    let recording = bp.playback.profile().filter(|id| signed_in && *id != 0)
-        .map_or(HeaderRecording::Stopped, |app_id| {
-            let readback = super::super::system::recording::RecordingManager::global()
-                .try_lock().ok().map(|m| m.state());
-            HeaderRecording::from_target_probe(app_id, readback)
-        });
+    let recording = current_header_recording(bp, f.app);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let bluetooth = {
         let (powered,connected)=bp.sys_status.header_bluetooth_readback();
@@ -2322,9 +2376,7 @@ mod tests {
         assert_eq!(observed_download_fraction(10, 0), None);
         assert_eq!(observed_download_fraction(0, 0), None);
         assert_eq!(observed_download_fraction(100, 50), None);
-        assert_eq!(HeaderRecording::from_probe(None), HeaderRecording::Busy);
-        assert!(!HeaderRecording::from_probe(Some(false)).is_visible());
-        assert_eq!(HeaderRecording::from_probe(Some(true)), HeaderRecording::Recording);
+        assert!(!HeaderRecording::from_scoped_probe(None, None).is_visible());
         assert_eq!(HeaderBluetooth::from_probe(false, true), HeaderBluetooth::Hidden);
         assert_eq!(HeaderBluetooth::from_probe(true, false), HeaderBluetooth::Powered);
         assert_eq!(HeaderBluetooth::from_probe(true, true), HeaderBluetooth::Connected);

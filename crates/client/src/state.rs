@@ -79,6 +79,7 @@ pub struct State {
     pub cloud_readouts: HashMap<AppId, CloudReadoutStamp>,
     /// Games whose shaders are compiling before launch: (done, total).
     pub shader_compiling: HashMap<AppId, (u32, u32)>,
+    launch_preparation: Option<crate::LaunchPreparationReceipt>,
     /// Games whose install script is running before they start: the step.
     pub install_script: HashMap<AppId, String>,
     pub comments: crate::read_cache::ReadCache<SteamId, Result<model::Comments, String>, 64>,
@@ -119,6 +120,8 @@ pub struct State {
     /// Live running apps in the current Steam Family (connection-scoped).
     pub family_running: Option<crate::family::RunningSnapshot>,
     pub family_copy_index: Option<crate::family::TrustedCopyIndex>,
+    /// Negative-only missing-row provenance surviving an invalid family reply.
+    #[doc(hidden)] pub family_missing_row_fence: Option<crate::family::FamilyGuardScope>,
     /// Sequence number and outcome of the most recent family management action.
     pub family_action: Option<(u64, Result<model::FamilyActionDone, String>)>,
     pub support_messages: HashMap<String, Result<Vec<model::SupportMessage>, String>>,
@@ -156,6 +159,10 @@ pub struct State {
     pub cart_status: crate::CartStatus,
     pub inventory_access: Option<std::sync::Arc<()>>,
     pub license_count: usize,
+    /// Actor-attested current catalogue turn, not the saved display list.
+    #[doc(hidden)] pub catalog_license_epoch: u64,
+    #[doc(hidden)] pub catalog_license_retired_turn: u64,
+    #[doc(hidden)] pub current_catalog_license: Option<crate::CurrentCatalogLicense>,
     /// `None` until PICS has answered.
     pub apps: Option<BTreeMap<AppId, OwnedApp>>,
     pub friends: HashMap<SteamId, Relationship>,
@@ -342,6 +349,7 @@ impl State {
         self.family = None;
         self.family_running = None;
         self.family_copy_index = None;
+        self.family_missing_row_fence = None;
         self.family_action = None;
         self.session_coplay.clear();
         self.recent_players = None;
@@ -438,6 +446,42 @@ impl State {
             && self.launch_outcome.as_ref() == Some(outcome)
     }
 
+    /// New rows cannot reuse a receipt rendered for another installed copy.
+    /// The actor provides the selected and canonical paths; this read does no I/O.
+    pub fn launch_preparation_for(&self, app_id: AppId, install_dir: &std::path::Path)
+        -> Option<&crate::LaunchPreparationReceipt>
+    {
+        self.launch_preparation.as_ref().filter(|r| {
+            r.ticket.scope.app_id == app_id && self.matches_launch_receipt(&r.ticket.scope)
+                && (r.selected_dir == install_dir || r.ticket.canonical_copy == install_dir)
+        })
+    }
+
+    fn apply_preparation(&mut self, r: &crate::LaunchPreparationReceipt) {
+        use crate::LaunchPreparationStage::*;
+        let exact_late_reap = r.stage == ShaderReaped && self.launch_preparation.as_ref()
+            .is_some_and(|old| old.stage == ShaderReapFailed && old.ticket == r.ticket);
+        if !self.matches_launch_receipt(&r.ticket.scope) || r.ticket.worker == 0
+            || r.sequence == 0 || r.ticket.canonical_copy.as_os_str().is_empty()
+            || (self.launch_outcome.as_ref().is_some_and(crate::LaunchOutcome::terminal) && !exact_late_reap)
+            || (r.stage == ShaderReaped && !exact_late_reap)
+        {
+            return;
+        }
+        if let Some(old) = &self.launch_preparation {
+            if old.ticket.worker > r.ticket.worker
+                || (old.ticket.worker == r.ticket.worker && (old.ticket != r.ticket || old.sequence >= r.sequence))
+            {
+                return;
+            }
+        }
+        let mut receipt = r.clone();
+        if !matches!(r.stage, ShaderCompiling { .. }) || r.skip.as_ref() != Some(&r.ticket) {
+            receipt.skip = None;
+        }
+        self.launch_preparation = Some(receipt);
+    }
+
     fn apply_launch_receipt(&mut self, scope: crate::LaunchScope, outcome: &crate::LaunchOutcome) {
         use crate::LaunchOutcome::*;
         if self.phase != Phase::LoggedIn || self.steam_id == 0 || self.steam_id != scope.owner
@@ -445,6 +489,7 @@ impl State {
         if matches!(outcome, Begun) {
             if self.launch_scope.is_some_and(|old| old.turn >= scope.turn) { return; }
             self.cloud_hold_cancel_rejected = None;
+            self.launch_preparation = None;
             self.launch_scope = Some(scope);
             self.launch_outcome = Some(Begun);
             self.launching = Some(scope.app_id);
@@ -454,6 +499,17 @@ impl State {
             self.cloud_hold_cancel_rejected = None;
             self.launch_scope = Some(scope);
             self.launch_outcome = Some(outcome.clone());
+            if let Some(r) = &mut self.launch_preparation {
+                if outcome.terminal() { r.skip = None; }
+            }
+            if matches!(outcome, Cancelled | Started) { self.launch_preparation = None; }
+            // Negative evidence only for the presentation exception after an
+            // actually accepted scoped rejection. The launch itself is not changed.
+            if matches!(outcome, Failed(_) | CloudFailed(_))
+                && crate::family::owned_app_missing_running_row(self, scope.app_id)
+            {
+                crate::family::fence_missing_row(self, scope.app_id);
+            }
             if outcome.terminal() && self.launching == Some(scope.app_id) { self.launching = None; }
             if matches!(outcome, Cancelled) { self.cloud_review_origins.remove(&scope.app_id); }
         }
@@ -573,6 +629,13 @@ impl State {
     }
 
     pub fn apply(&mut self, e: &Event) {
+        if matches!(e, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginCancelled | Event::LoginFailed(_))
+            || matches!(e, Event::Link(link) if *link != crate::Link::Online)
+            || matches!(e, Event::LaunchEpoch { owner, epoch } if *owner == self.steam_id && *epoch > self.launch_epoch)
+        {
+            self.launch_preparation = None;
+        }
         let mut relevant = matches!(e,
             Event::Download(_) | Event::DownloadQueue(_) | Event::DownloadFinished { .. } | Event::VerifyFinished { .. }
             | Event::Connecting | Event::LoggedIn { .. } | Event::LaunchEpoch { .. } | Event::Link(_)
@@ -596,6 +659,7 @@ impl State {
 
     fn apply_event(&mut self, e: &Event) {
         self.apply_cloud_pending_readout(e);
+        self.apply_current_catalog_license(e);
         match e {
             Event::Connecting => {
                 self.retire_voice();
@@ -632,6 +696,7 @@ impl State {
                 self.family = None;
                 self.family_running = None;
                 self.family_copy_index = None;
+                self.family_missing_row_fence = None;
                 self.family_action = None;
                 self.retire_voice();
                 self.retire_detail_social();
@@ -820,6 +885,7 @@ impl State {
                 }
             }
             Event::DownloadSettingsApplied { .. } => {} // View tracks its own request and worker receipt.
+            Event::LaunchPreparation(receipt) => self.apply_preparation(receipt),
             Event::ShaderCompile { app_id, done, total } => {
                 self.shader_compiling.insert(*app_id, (*done, *total));
             }
@@ -916,6 +982,9 @@ impl State {
                         .and_then(|status| status.family.as_ref())
                         .map(|group| group.id)
                         .filter(|id| *id != 0);
+                    if result.is_err() || self.family_running.as_ref().is_some_and(|running| Some(running.family_id) != next_id) {
+                        crate::family::fence_missing_rows(self);
+                    }
                     if self.family_running.as_ref().is_some_and(|running| Some(running.family_id) != next_id) {
                         self.family_running = None;
                         self.family_copy_index = None;
@@ -928,6 +997,13 @@ impl State {
                 crate::family::apply_running_report(self, *steam_id, *family_id, apps);
             }
             Event::PreferredCopyChanged { steam_id, family_id, app_id, lender, result, .. } => {
+                if self.phase == Phase::LoggedIn && self.online() && self.steam_id != 0
+                    && self.steam_id == *steam_id && self.account != "demo" && result.is_err()
+                    && self.family.as_ref().and_then(|status| status.as_ref().ok())
+                        .and_then(|status| status.family.as_ref()).is_some_and(|family| family.id == *family_id)
+                {
+                    crate::family::fence_missing_row(self, *app_id);
+                }
                 if self.phase == Phase::LoggedIn
                     && self.steam_id == *steam_id
                     && self.online() && self.steam_id != 0 && self.account != "demo"
@@ -946,6 +1022,7 @@ impl State {
                 }
                 let seq = self.family_action.as_ref().map_or(1, |(s, _)| s.saturating_add(1));
                 self.family_action = Some((seq, r.clone()));
+                if r.is_err() { crate::family::fence_missing_rows(self); }
                 if r.is_ok() {
                     // Membership-changing commands don't prove a new roster.
                     // Invalidate the old catalogue at the actor receipt, then
@@ -1006,6 +1083,7 @@ impl State {
                 }
             }
             Event::Licenses { count } => self.license_count = *count,
+            Event::CurrentCatalogLicense(_) => {} // scoped reducer above
             Event::Apps(apps) => {
                 model::art::replace_catalog(
                     apps.iter().map(|a| (a.app_id, a.artwork.as_slice())),
@@ -1362,6 +1440,7 @@ impl State {
                     self.family = None;
                     self.family_running = None;
                     self.family_copy_index = None;
+                    self.family_missing_row_fence = None;
                     self.family_action = None;
                     self.other_device_playing = None;
                     self.steam_collection_rules = None;
@@ -1551,6 +1630,13 @@ impl State {
             }
             Event::InventoryAccess { owner, key } => {
                 if self.phase == Phase::LoggedIn && self.online() && *owner == self.steam_id && *owner != 0 && self.account != "demo" {
+                    if self.inventory_access.as_ref().is_some_and(|old| !std::sync::Arc::ptr_eq(old, key))
+                        && self.family_copy_index.is_some()
+                    {
+                        // Credential rotation within the same launch epoch
+                        // must not make earlier family evidence look omitted.
+                        crate::family::fence_missing_rows(self);
+                    }
                     self.inventory_access = Some(key.clone());
                     crate::family::refresh_trusted_copies(self);
                 }
@@ -1654,6 +1740,7 @@ impl State {
                     self.family = None;
                     self.family_running = None;
                     self.family_copy_index = None;
+                    self.family_missing_row_fence = None;
                     self.family_action = None;
                     self.other_device_playing = None;
                     self.steam_collection_rules = None;
@@ -1747,6 +1834,68 @@ impl State {
             || self.cloud_syncing.contains(&app) || install_dir.as_os_str().is_empty() { return None; }
         Some(crate::Command::CloudSync { app_id: app, install_dir, mode: crate::cloud::Mode::Check,
             keep_local: Vec::new(), keep_cloud: Vec::new(), then_launch: None })
+    }
+
+    // Current authenticated catalogue readout, separate from the display list.
+    fn apply_current_catalog_license(&mut self, event: &Event) {
+        match event {
+            Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. } => {
+                self.catalog_license_epoch = 0;
+                self.catalog_license_retired_turn = 0;
+                self.current_catalog_license = None;
+            }
+            Event::LaunchEpoch { owner, epoch } if self.phase == Phase::LoggedIn
+                && *owner != 0 && self.steam_id == *owner && *epoch > self.launch_epoch =>
+            {
+                self.catalog_license_epoch = *epoch;
+                self.catalog_license_retired_turn = 0;
+                self.current_catalog_license = None;
+            }
+            Event::Link(link) if *link != crate::Link::Online => {
+                self.catalog_license_epoch = 0;
+                self.catalog_license_retired_turn = 0;
+                self.current_catalog_license = None;
+            }
+            Event::CurrentCatalogLicense(publication) if self.online()
+                && crate::family::viewer(self) == Some(publication.owner)
+                && publication.epoch != 0 && publication.epoch == self.launch_epoch
+                && publication.epoch == self.catalog_license_epoch && publication.turn != 0 =>
+            {
+                match (&self.current_catalog_license, &publication.apps) {
+                    (previous, None) if previous.as_ref().is_none_or(|p| p.turn < publication.turn) => {
+                        self.catalog_license_retired_turn = 0;
+                        self.current_catalog_license = Some(publication.clone());
+                    }
+                    (Some(previous), None) if previous.turn == publication.turn => {
+                        // Same-turn None is a revocation, not a new request.
+                        // A later worker completion for this turn cannot grant.
+                        self.catalog_license_retired_turn = publication.turn;
+                        self.current_catalog_license = Some(publication.clone());
+                    }
+                    (Some(previous), Some(apps)) if previous.turn == publication.turn
+                        && previous.apps.is_none() && self.catalog_license_retired_turn != publication.turn
+                        && !apps.contains(&0) =>
+                    {
+                        self.current_catalog_license = Some(publication.clone());
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Membership for this exact owner, authenticated epoch, and accepted
+    /// catalogue turn. Never consult the offline cache or held queue as proof.
+    pub fn has_current_catalog_license(&self, app: AppId) -> bool {
+        app != 0 && self.online() && self.catalog_license_epoch != 0
+            && self.catalog_license_epoch == self.launch_epoch
+            && self.current_catalog_license.as_ref().is_some_and(|p|
+                crate::family::viewer(self) == Some(p.owner) && p.epoch == self.launch_epoch
+                && self.catalog_license_retired_turn != p.turn
+                && p.apps.as_ref().is_some_and(|apps| apps.contains(&app)))
+            && self.apps.as_ref().and_then(|apps| apps.get(&app)).is_some_and(|row| row.app_id == app)
     }
 
     /// Connected to Steam (not offline mode, not reconnecting).
@@ -2813,6 +2962,55 @@ mod group_tests {
     }
 
     #[test]
+    fn w15b_current_catalog_license_requires_matched_epoch_and_turn() {
+        let mut s = State::default();
+        let login = Event::LoggedIn { steam_id: 7, account: "fixture".into() };
+        s.apply(&login);
+        s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 1 });
+        s.apply(&Event::Apps(vec![model::OwnedApp { app_id: 10, ..Default::default() }]));
+        let receipt = |owner, epoch, turn, apps: Option<&[AppId]>| Event::CurrentCatalogLicense(
+            crate::CurrentCatalogLicense { owner, epoch, turn,
+                apps: apps.map(|ids| std::sync::Arc::new(ids.iter().copied().collect())) });
+        assert!(!s.has_current_catalog_license(10));
+        s.apply(&receipt(7, 1, 1, Some(&[10]))); // no observed begin
+        assert!(!s.has_current_catalog_license(10));
+        s.apply(&receipt(7, 1, 1, None));
+        s.apply(&receipt(8, 1, 1, Some(&[10])));
+        assert!(!s.has_current_catalog_license(10));
+        s.apply(&receipt(7, 1, 1, Some(&[10])));
+        assert!(s.has_current_catalog_license(10));
+        assert!(!s.has_current_catalog_license(11));
+        s.apply(&receipt(7, 1, 2, None));
+        s.apply(&receipt(7, 1, 1, Some(&[10])));
+        assert!(!s.has_current_catalog_license(10));
+        s.apply(&receipt(7, 1, 2, Some(&[])));
+        assert!(!s.has_current_catalog_license(10));
+        s.apply(&receipt(7, 1, 2, Some(&[10]))); // consumed turn
+        assert!(!s.has_current_catalog_license(10));
+        s.apply(&receipt(7, 1, 3, None));
+        s.apply(&receipt(7, 1, 3, Some(&[10])));
+        assert!(s.has_current_catalog_license(10));
+        s.apply(&receipt(7, 1, 3, None)); // malformed wire message retires this turn
+        s.apply(&receipt(7, 1, 3, Some(&[10]))); // delayed former worker cannot resurrect
+        assert!(!s.has_current_catalog_license(10));
+        s.apply(&receipt(7, 1, 4, None));
+        s.apply(&receipt(7, 1, 4, Some(&[10])));
+        assert!(s.has_current_catalog_license(10));
+        s.apply(&login);
+        assert!(!s.has_current_catalog_license(10));
+        s.apply(&receipt(7, 1, 4, None));
+        s.apply(&receipt(7, 1, 4, Some(&[10])));
+        assert!(!s.has_current_catalog_license(10));
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 2 });
+        s.apply(&receipt(7, 2, 1, None));
+        s.apply(&receipt(7, 2, 1, Some(&[10])));
+        assert!(s.has_current_catalog_license(10));
+        s.apply(&Event::Link(crate::Link::Offline));
+        assert!(!s.has_current_catalog_license(10));
+    }
+
+    #[test]
     fn reconnect_preserves_catalog_but_an_identity_replacement_clears_account_data() {
         let mut state = State::default();
         let login = |steam_id| Event::LoggedIn { steam_id, account: "fixture".into() };
@@ -3621,4 +3819,52 @@ fn download_consent_revision_observes_intermediate_pause_and_not_progress_noise(
     let terminal = s.download_consent_revision();
     s.apply(&Event::LoggedOut { reason: "fixture".into() });
     assert_ne!(s.download_consent_revision(), terminal);
+}
+
+#[cfg(test)]
+mod w16_scoped_launch_preparation {
+    use super::*;
+    use crate::{LaunchOutcome, LaunchPhase, LaunchPreparationReceipt, LaunchPreparationStage,
+        LaunchScope, ShaderPreparationTicket};
+    use std::path::PathBuf;
+
+    #[test]
+    fn exact_copy_and_original_worker_are_required_for_skip_and_late_reap() {
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 23, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 23, epoch: 7 });
+        state.apply(&Event::Link(crate::Link::Online));
+        let scope = LaunchScope { owner: 23, login_epoch: 7, app_id: 42, turn: 6, phase: LaunchPhase::Spawn };
+        state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::Begun });
+        let a = PathBuf::from("/fixture/a");
+        let b = PathBuf::from("/fixture/b");
+        let ticket = ShaderPreparationTicket { scope, worker: 1, connection: 4, canonical_copy: a.clone() };
+        let compile = LaunchPreparationReceipt {
+            stage: LaunchPreparationStage::ShaderCompiling { done: 2, total: 3 },
+            skip: Some(ticket.clone()), ticket: ticket.clone(), selected_dir: a.clone(), sequence: 2,
+        };
+        state.apply(&Event::LaunchPreparation(compile.clone()));
+        assert_eq!(state.launch_preparation_for(42, &a).unwrap().skip.as_ref(), Some(&ticket));
+        assert!(state.launch_preparation_for(42, &b).is_none());
+        assert!(state.launch_preparation_for(43, &a).is_none());
+        let failed = LaunchPreparationReceipt {
+            stage: LaunchPreparationStage::ShaderReapFailed, skip: None, sequence: 3, ..compile.clone()
+        };
+        state.apply(&Event::LaunchPreparation(failed.clone()));
+        state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::Failed("fixture".into()) });
+        let impostor = ShaderPreparationTicket { connection: 5, ..ticket };
+        state.apply(&Event::LaunchPreparation(LaunchPreparationReceipt {
+            stage: LaunchPreparationStage::ShaderReaped, ticket: impostor, sequence: 4, ..failed.clone()
+        }));
+        state.apply(&Event::LaunchPreparation(compile));
+        assert_eq!(state.launch_preparation_for(42, &a).unwrap().stage, LaunchPreparationStage::ShaderReapFailed);
+        state.apply(&Event::LaunchPreparation(LaunchPreparationReceipt {
+            stage: LaunchPreparationStage::ShaderReaped, sequence: 4, ..failed.clone()
+        }));
+        assert_eq!(state.launch_preparation_for(42, &a).unwrap().stage, LaunchPreparationStage::ShaderReaped);
+        assert!(state.launch_preparation_for(42, &a).unwrap().skip.is_none());
+        state.apply(&Event::LaunchEpoch { owner: 23, epoch: 8 });
+        state.apply(&Event::LaunchPreparation(failed));
+        assert!(state.launch_preparation_for(42, &a).is_none());
+    }
 }

@@ -59,18 +59,41 @@
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Note { Checking, Granted, Rejected, Unavailable, TimedOut, Changed, Invalid, Expired }
     impl Note {
-        fn label(self) -> &'static str {
-            match self {
-                Self::Checking => local("Checking access code…", "正在检查访问代码…"),
-                Self::Granted => local("Private version access confirmed. No installation changes were made.", "已验证私密版本访问资格，未更改安装。"),
-                Self::Rejected => local("Code was rejected. Enter a code to try again.", "代码被拒绝。请重新输入访问代码。"),
-                Self::Unavailable => local("Private version check unavailable. Try again when online.", "暂时无法检查私密版本，请在联网后重试。"),
-                Self::TimedOut => local("The check timed out. Enter a code to try again.", "检查超时。请重新输入访问代码。"),
-                Self::Changed => local("Steam session changed. Enter a code to try again.", "Steam 会话已变更，请重新输入访问代码。"),
-                Self::Invalid => local("Could not verify the reply. Enter a code to try again.", "无法验证回执，请重新输入访问代码。"),
-                Self::Expired => local("Draft expired. Enter the code again.", "草稿已过期，请重新输入访问代码。"),
+        fn label(self) -> String {
+            use i18n::Lang;
+            let lang = i18n::language();
+            let official = match self {
+                Self::Granted => Some(("#AppProperties_Beta_AccessCodeSuccess", "Success! Beta unlocked.")),
+                Self::Rejected => Some(("#AppProperties_Beta_AccessCodeInvalid", "Beta access code invalid")),
+                _ => None,
+            };
+            if let Some((token, fallback)) = official {
+                return i18n::steam_loc_for_lang(lang, token, fallback);
             }
+            // These transaction states have no equivalent official Beta token.
+            // Keep the fallback copy in this scoped feature until catalogs can be edited.
+            let (en, zh, ru, fr, es) = match self {
+                Self::Checking => ("Checking access code…", "正在检查访问代码…", "Проверяем код доступа…", "Vérification du code d’accès…", "Comprobando el código de acceso…"),
+                Self::Unavailable => ("Could not check the code. Try again when online.", "暂时无法检查代码。请联网后重试。", "Не удалось проверить код. Повторите попытку в сети.", "Impossible de vérifier le code. Réessayez en ligne.", "No se pudo comprobar el código. Vuelve a intentarlo en línea."),
+                Self::TimedOut => ("The check timed out. Enter the code again.", "检查超时。请重新输入代码。", "Время проверки истекло. Введите код снова.", "La vérification a expiré. Saisissez de nouveau le code.", "Se agotó el tiempo de espera. Vuelve a introducir el código."),
+                Self::Changed => ("Steam session changed. Enter the code again.", "Steam 会话已变更。请重新输入代码。", "Сеанс Steam изменился. Введите код снова.", "La session Steam a changé. Saisissez de nouveau le code.", "La sesión de Steam cambió. Vuelve a introducir el código."),
+                Self::Invalid => ("Could not verify the reply. Enter the code again.", "无法核验回执。请重新输入代码。", "Не удалось проверить ответ. Введите код снова.", "Impossible de vérifier la réponse. Saisissez de nouveau le code.", "No se pudo verificar la respuesta. Vuelve a introducir el código."),
+                Self::Expired => ("Draft expired. Enter the code again.", "草稿已过期。请重新输入代码。", "Срок черновика истёк. Введите код снова.", "Le brouillon a expiré. Saisissez de nouveau le code.", "El borrador caducó. Vuelve a introducir el código."),
+                Self::Granted | Self::Rejected => unreachable!(),
+            };
+            match lang {
+                Lang::English => en,
+                Lang::SimplifiedChinese => zh,
+                Lang::Russian => ru,
+                Lang::French => fr,
+                Lang::Spanish => es,
+            }.to_owned()
         }
+    }
+
+    struct Grant {
+        request: u64,
+        names: Vec<String>,
     }
     struct Pending {
         request: u64,
@@ -87,6 +110,8 @@
         keyboard_opened: u64,
         changed_frame: u64,
         pending: Option<Pending>,
+        grant: Option<Grant>,
+        last_request: Option<u64>,
         note: Option<Note>,
     }
     impl Visit {
@@ -94,9 +119,16 @@
             Self {
                 scope, last_pass: pass, last_frame: frame, draft: Code::new(),
                 draft_until: None, keyboard: None, keyboard_opened: frame,
-                changed_frame: frame, pending: None, note: None,
+                changed_frame: frame, pending: None, grant: None,
+                last_request: None, note: None,
             }
         }
+        fn granted_names(&self) -> &[String] {
+            self.grant.as_ref()
+                .filter(|grant| Some(grant.request) == self.last_request)
+                .map_or(&[], |grant| grant.names.as_slice())
+        }
+
         fn start_edit(&mut self, frame: u64, now: Instant) {
             let mut keyboard = OskState::local_draft();
             keyboard.allow_pinyin(false);
@@ -121,12 +153,17 @@
             dispatch: impl FnOnce(Scope, u64, String) -> Option<Receiver<client::AppBetaReceipt>>,
         ) {
             if !self.can_send(frame) { return; }
+            // A new explicit check supersedes the previous proof even if
+            // dispatch fails. Neither proof nor its name is an install ticket.
+            self.grant = None;
+            self.last_request = None;
             let Ok(request) = NEXT_REQUEST.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
                 |id| id.checked_add(1)) else {
                 self.cancel_edit(frame);
                 self.note = Some(Note::Unavailable);
                 return;
             };
+            self.last_request = Some(request);
             let text = self.draft.take_for_explicit_check();
             self.draft_until = None;
             self.changed_frame = frame;
@@ -149,7 +186,12 @@
                         == (self.scope.0, self.scope.1, self.scope.2, pending.request) =>
                     {
                         match r.result {
-                            R::Granted(_) => Note::Granted,
+                            R::Granted(names) if !names.is_empty()
+                                && self.last_request == Some(pending.request) => {
+                                    self.grant = Some(Grant { request: pending.request, names });
+                                    Note::Granted
+                                }
+                            R::Granted(_) => Note::Invalid,
                             R::Rejected => Note::Rejected,
                             R::Unavailable => Note::Unavailable,
                             R::TimedOut => Note::TimedOut,
@@ -181,6 +223,16 @@
             visit.observe(now, frame);
         }
     }
+    fn has_exact_base_manifest(depots: &[model::DepotInfo], branch: &str) -> bool {
+        depots.iter().any(|depot| {
+            depot.dlc_app.is_none() && !depot.shared_install && !depot.low_violence
+                && depot.is_global_realm()
+                // DepotInfo::manifest falls back to public. That fallback
+                // alone cannot prove that a branch-switch target exists.
+                && depot.manifests.iter().any(|(name, gid, _)| name == branch && *gid != 0)
+        })
+    }
+
     fn retire_unpainted(slot: &mut Option<Visit>, pass: u64, focused: bool) {
         if !focused || slot.as_ref().is_some_and(|visit| visit.last_pass != pass) {
             *slot = None;
@@ -193,6 +245,17 @@
         static FIXTURES: std::sync::Once = std::sync::Once::new();
         FIXTURES.call_once(|| {
             use client::AppBetaResult as R;
+            let mut depot = model::DepotInfo {
+                manifests: vec![("public".to_owned(), 10, 0), ("branch".to_owned(), 0, 20)],
+                ..Default::default()
+            };
+            assert!(!has_exact_base_manifest(std::slice::from_ref(&depot), "branch"));
+            assert!(has_exact_base_manifest(std::slice::from_ref(&depot), "public"));
+            depot.manifests[1].1 = 11;
+            assert!(has_exact_base_manifest(std::slice::from_ref(&depot), "branch"));
+            depot.dlc_app = Some(63);
+            assert!(!has_exact_base_manifest(&[depot], "branch"));
+
             let scope: Scope = (1, 2, 3, 4, 5);
             let now = Instant::now();
             let mut v = Visit::new(scope, 0, 0);
@@ -226,39 +289,55 @@
                 tx.send(receipt(&v, scope.1 + if bad { 1 } else { 0 }, R::Granted(vec!["synthetic".into()]))).unwrap();
                 v.observe(now, frame + 1);
                 assert_eq!(v.note, Some(expected));
+                assert_eq!(v.granted_names().len(), usize::from(!bad));
+                if !bad {
+                    assert_eq!(v.granted_names(), ["synthetic"]);
+                }
             }
             v.draft.push('x');
             let (tx, rx) = tokio::sync::oneshot::channel();
             v.send_check(8, now, |_, _, _| Some(rx));
+            assert!(v.granted_names().is_empty());
             drop(tx);
             v.observe(now, 9);
             assert_eq!(v.note, Some(Note::Unavailable));
             v.draft.push('x');
+            v.send_check(9, now, |_, _, _| panic!("same-frame retry"));
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            v.send_check(10, now, |_, _, _| Some(receiver));
+            let mut stale = receipt(&v, scope.1, R::Granted(vec!["wrong-request".into()]));
+            stale.request_id += 1;
+            sender.send(stale).unwrap();
+            v.observe(now, 11);
+            assert_eq!(v.note, Some(Note::Invalid));
+            assert!(v.granted_names().is_empty());
+            v.draft.push('x');
             let (tx, rx) = tokio::sync::oneshot::channel();
-            v.send_check(10, now, |_, _, _| Some(rx));
+            v.send_check(12, now, |_, _, _| Some(rx));
             let late = receipt(&v, scope.1, R::Granted(vec!["late".into()]));
             let mut slot = Some(v);
             retire_unpainted(&mut slot, 1, true);
             assert!(slot.is_none());
             assert!(tx.send(late).is_err());
-            track_visit(&mut slot, Some(scope), 2, 11, now);
+            track_visit(&mut slot, Some(scope), 2, 13, now);
             let v = slot.as_mut().unwrap();
             v.draft.push('x');
             v.draft_until = Some(now);
-            v.observe(now, 12);
+            v.observe(now, 14);
             assert_eq!(v.note, Some(Note::Expired));
             assert!(v.draft.bytes.iter().all(|byte| *byte == 0));
             v.draft.push('x');
             let other = (scope.0, scope.1 + 1, scope.2, scope.3, scope.4);
-            track_visit(&mut slot, Some(other), 3, 12, now);
+            track_visit(&mut slot, Some(other), 3, 14, now);
             assert_eq!(slot.as_ref().unwrap().draft.used, 0);
+            assert!(slot.as_ref().unwrap().granted_names().is_empty());
             let v = slot.as_mut().unwrap();
             v.draft.push('x');
             let (_tx, rx) = tokio::sync::oneshot::channel();
-            v.send_check(13, now, |_, _, _| Some(rx));
-            v.observe(now + RECEIPT_TTL, 14);
+            v.send_check(15, now, |_, _, _| Some(rx));
+            v.observe(now + RECEIPT_TTL, 16);
             assert_eq!(v.note, Some(Note::TimedOut));
-            track_visit(&mut slot, None, 4, 14, now);
+            track_visit(&mut slot, None, 4, 16, now);
             assert!(slot.is_none());
         });
     }
@@ -275,7 +354,8 @@
             && property_view_clear(bp, ui, id, has_inline_confirm)
             && !bp.in_game() && !blocked_by_game && !f.app.exiting)
         .map(|owner| (owner, state.launch_epoch, id, bp.page_since.to_bits(), bp.page_focus_epoch));
-    let volatile_key = Id::unique("w13-private-beta-volatile");
+    let viewport_id = ui.ctx().viewport_id();
+    let volatile_key = Id::new(("w13-private-beta-volatile", viewport_id));
     let install_hook_key = volatile_key.with("retire-hook");
     let (volatile, install_hook) = ui.ctx().data_mut(|d| {
         let volatile = d.get_temp::<Volatile>(volatile_key)
@@ -295,7 +375,7 @@
         // continuously painted, focused editor may claim the mapped keys.
         ui.ctx().on_begin_pass("w13-private-beta-typing", Arc::new(move |begin| {
             let ctx = begin.ctx();
-            if ctx.viewport_id() != egui::ViewportId::ROOT || !super::super::handoff::focused(ctx) {
+            if ctx.viewport_id() != viewport_id || !super::super::handoff::focused(ctx) {
                 return;
             }
             let owns = ctx.data(|d| d.get_temp::<Volatile>(volatile_key)).is_some_and(|state| {
@@ -334,7 +414,7 @@
         }));
         ui.ctx().on_end_pass("w13-private-beta-retire", Arc::new(move |end| {
             let ctx = end.ctx();
-            if ctx.viewport_id() != egui::ViewportId::ROOT || ctx.will_discard() { return; }
+            if ctx.viewport_id() != viewport_id || ctx.will_discard() { return; }
             if let Some(volatile) = ctx.data(|d| d.get_temp::<Volatile>(volatile_key)) {
                 let pass = ctx.cumulative_pass_nr();
                 let mut slot = volatile.lock().unwrap_or_else(|e| e.into_inner());
@@ -348,9 +428,12 @@
     // Drain the foreground controller edge before any public branch/button can
     // see it while the scoped local keyboard owns input.
     let editor_open = private.as_ref().is_some_and(|visit| visit.keyboard.is_some());
-    let private_blocks_mutation = editor_open || private.as_ref().is_some_and(|visit| visit.pending.is_some());
-    let editor_confirm = editor_open && bp.focus.take_press();
-    let editor_dir = editor_open.then_some(bp.focus.last_dir).flatten();
+    let private_blocks_mutation = editor_open || private.as_ref().is_some_and(|visit|
+        visit.pending.is_some() || visit.changed_frame == frame);
+    let public_switch_allowed = !private_blocks_mutation && !snap.dlc_pending
+        && bp.manage.dlc_plan.is_none();
+    let (editor_dir, editor_confirm) = take_private_beta_edges(ui.ctx(), private_scope);
+    if editor_open { bp.focus.take_press(); }
 
             if wide_fields.is_none() && !odin_body {
                 let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
@@ -383,7 +466,7 @@
                         y += row_h;
                     }
                 } else {
-                    let switch = (chosen != installed_branch)
+                    let switch = (chosen != installed_branch && has_exact_base_manifest(&o.depots, chosen))
                         .then(|| {
                             manage::switch_id(id, &bp.manage.installed_build, chosen, &public_branches)
                         })
@@ -518,7 +601,7 @@
                                 bp.manage.cancel_inline_confirm(&mut bp.focus);
                                 pending_focus = Some(switch_btn_id);
                                 ui.ctx().request_repaint();
-                            } else if !private_blocks_mutation && confirm_hit.activated {
+                            } else if public_switch_allowed && confirm_hit.activated {
                                 if defer_copy {
                                     manage::notify_locked(bp, f, manage::busy_message());
                                 } else if offline_apply {
@@ -528,10 +611,18 @@
                                         || (!bp.focus.moved && !bp.launch_dialog))
                                 {
                                     bp.manage.beta_preview = None;
-                                    let lib_path = g.library.clone();
-                                    with_library(f.app, f.actions, |lib, cx| {
-                                        lib.apply_game_changes(cx, id, lib_path)
-                                    });
+                                    // Re-match the public preview against live metadata
+                                    // before queueing. The private grant cannot create it.
+                                    if manage::build_beta_switch_preview(
+                                        id, o, &installed_branch, bp.manage.installed_build.0,
+                                        &chosen, g, &bp.manage.installed_depots,
+                                    ).as_ref() == Some(&preview)
+                                    {
+                                        let lib_path = g.library.clone();
+                                        with_library(f.app, f.actions, |lib, cx| {
+                                            lib.apply_game_changes(cx, id, lib_path)
+                                        });
+                                    }
                                 }
                             }
                             y = confirm_rect.bottom() + 14.0 * s;
@@ -563,7 +654,7 @@
                                 s,
                             )
                             .activated
-                            && !private_blocks_mutation
+                            && public_switch_allowed
                             {
                                 if defer_copy {
                                     manage::notify_locked(bp, f, manage::busy_message());
@@ -641,7 +732,8 @@
         let scope_focus = private_scope.map(|scope| Id::unique(("w13-private-beta", scope)));
         let field_id = scope_focus.unwrap_or(volatile_key).with("field");
         let check_id = scope_focus.unwrap_or(volatile_key).with("check");
-        let inputs_allowed = !editor_open && !blocked_by_game && ui.ctx().current_pass_index() == 0
+        let inputs_allowed = !editor_open && !private_beta_input_fenced(ui.ctx()) && !blocked_by_game
+            && ui.ctx().current_pass_index() == 0
             && !ui.ctx().will_discard() && !(f.lb || f.rb || f.lt || f.rt);
         let fully_visible = |r: Rect| primitives::rect_is_finite(r) && r.is_positive()
             && clip.contains(r.min) && clip.contains(r.max);
@@ -658,7 +750,8 @@
         } else {
             false
         };
-        let editing = editor_open || field_opened;
+        let editing = (editor_open && fully_visible(field) && ui.is_enabled()
+            && super::super::handoff::focused(ui.ctx())) || field_opened;
         let field_focused = field_enabled && bp.focus.current == Some(field_id);
         let field_fill = if field_focused { Color32::from_rgb(61, 68, 79) }
             else { Color32::from_rgb(49, 51, 56) };
@@ -669,7 +762,40 @@
             bp.focus.hide_ring();
         }
         if let Some(visit) = private.as_mut() {
-            if field_opened { visit.start_edit(frame, now); }
+            if editor_open && !editing {
+                visit.cancel_edit(frame);
+                retire_private_beta_back(ui.ctx());
+                fence_private_beta_input(ui.ctx());
+                discard_private_beta_events(ui.ctx());
+            }
+            if field_opened {
+                visit.start_edit(frame, now);
+                fence_private_beta_input(ui.ctx());
+                discard_private_beta_events(ui.ctx());
+            }
+            if editing && visit.keyboard.is_some() {
+                let scope = visit.scope;
+                let weak = Arc::downgrade(&volatile);
+                let check = weak.clone();
+                publish_private_beta_back(ui.ctx(), PrivateBetaBackReceipt {
+                    scope, frame, opener: field_id, viewport: viewport_id,
+                    is_live: Arc::new(move |current_frame| {
+                        let Some(live) = check.upgrade() else { return false; };
+                        let slot = live.lock().unwrap_or_else(|err| err.into_inner());
+                        slot.as_ref().is_some_and(|visit| visit.scope == scope && visit.keyboard.is_some()
+                            && (visit.last_frame..=visit.last_frame.saturating_add(1)).contains(&current_frame)
+                            && visit.draft_until.is_some_and(|until| Instant::now() < until))
+                    }),
+                    close: Arc::new(move |current_frame| {
+                        let Some(live) = weak.upgrade() else { return false };
+                        let mut slot = live.lock().unwrap_or_else(|err| err.into_inner());
+                        let Some(visit) = slot.as_mut().filter(|visit| visit.scope == scope
+                            && visit.keyboard.is_some()) else { return false };
+                        visit.cancel_edit(current_frame);
+                        true
+                    }),
+                });
+            }
             if editing { bp.focus.current = Some(field_id); }
             let mask = visit.draft.masked();
             paint::line(&painter, pos2(field.left() + 10.0 * unit, field.center().y),
@@ -722,11 +848,12 @@
                 }
                 if cancel {
                     visit.cancel_edit(frame);
-                    bp.focus.current = Some(field_id);
-                    bp.preferred = Some(field_id);
-                    ui.ctx().request_repaint();
+                    finish_private_beta_editor_back(bp, ui.ctx(), field_id);
                 } else if finish {
                     visit.keyboard = None;
+                    retire_private_beta_back(ui.ctx());
+                    fence_private_beta_input(ui.ctx());
+                    discard_private_beta_events(ui.ctx());
                     visit.changed_frame = frame;
                     let target = if visit.draft.used > 0 { check_id } else { field_id };
                     bp.focus.current = Some(target);
@@ -757,17 +884,40 @@
         y = check.bottom() + 14.0 * unit;
         let note = private.as_ref().and_then(|v| v.note).map(Note::label).or_else(|| {
             if blocked_by_game {
-                Some(local("Finish the current game operation before checking an access code.", "请先结束当前游戏操作，再检查访问代码。"))
+                Some(t!("Busy").to_owned())
             } else if private_scope.is_none() {
-                Some(local("Connect to Steam to check a private access code.", "连接 Steam 后可检查私密访问代码。"))
+                Some(t!("Go online").to_owned())
             } else { None }
         });
         if let Some(note) = note {
-            paint::line(&painter, pos2(left, y), Align2::LEFT_TOP, note,
+            paint::line(&painter, pos2(left, y), Align2::LEFT_TOP, &note,
                 w::font(14.0 * unit), SpPalette::HIGH_EMPHASIS, width);
             y += 24.0 * unit;
         }
         if let Some(visit) = private.as_ref() {
+            let granted = visit.granted_names();
+            if !granted.is_empty() {
+                // Deliberately separate from the public version selector and
+                // switch/manifest path. Grants only identify eligible versions.
+                let unchanged = match i18n::language() {
+                    i18n::Lang::English => "No installation changes were made.",
+                    i18n::Lang::SimplifiedChinese => "未更改安装。",
+                    i18n::Lang::Russian => "Установленные файлы не изменены.",
+                    i18n::Lang::French => "Aucun fichier installé n’a été modifié.",
+                    i18n::Lang::Spanish => "No se modificó la instalación.",
+                };
+                paint::line(&painter, pos2(left, y), Align2::LEFT_TOP, unchanged,
+                    w::font(14.0 * unit), SpPalette::FIELD_LABEL, width);
+                y += 24.0 * unit;
+                for name in granted {
+                    let row = Rect::from_min_size(pos2(left, y), vec2(width, 36.0 * unit));
+                    painter.rect_filled(row, CornerRadius::same(2), SpPalette::GREYNEUTRAL_6);
+                    paint::line(&painter, pos2(left + 12.0 * unit, row.center().y),
+                        Align2::LEFT_CENTER, name, w::font(16.0 * unit),
+                        SpPalette::HIGH_EMPHASIS, (width - 24.0 * unit).max(1.0));
+                    y = row.bottom() + 4.0 * unit;
+                }
+            }
             if visit.pending.is_some() { ui.ctx().request_repaint_after(Duration::from_millis(100)); }
             if let Some(due) = visit.draft_until {
                 ui.ctx().request_repaint_after(due.saturating_duration_since(now));

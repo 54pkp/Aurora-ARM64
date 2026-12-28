@@ -226,6 +226,24 @@ impl FamilyRecheck {
     }
 }
 
+/// A genuine missing occupancy row for a currently licensed personal copy is
+/// only a presentation exception. Never declare a copy free or authorize a
+/// launch here; the existing real action and its independent checks remain.
+fn keep_personal_primary_with_unknown(state: &State, app: AppId, view: &FamilyProjection, remembered: bool) -> bool {
+    view.scope.is_some() && view.status.scope.is_some_and(|scope|
+        scope.family_id.is_some() && scope.matches_live(state))
+        && matches!(&view.status.ownership, Ownership::Owned { .. })
+        && matches!(&view.status.availability, Availability::Unknown)
+        && !remembered
+        && family::owned_app_missing_running_row(state, app)
+        && state.has_current_catalog_license(app)
+        && !state.other_device_playing.as_ref().is_some_and(|(blocked, _, _)| *blocked)
+        && !state.launch_scope.is_some_and(|scope| scope.owner == state.steam_id
+            && scope.login_epoch == state.launch_epoch && scope.app_id == app
+            && state.launch_outcome.as_ref().is_some_and(|outcome|
+                matches!(outcome, client::LaunchOutcome::Failed(_) | client::LaunchOutcome::CloudFailed(_))))
+}
+
 pub(super) fn family_detail(state: &State, app: AppId, recheck: &mut FamilyRecheck) -> Option<FamilyDetail> {
     let view = projection(state, app);
     let status = &view.status;
@@ -269,6 +287,9 @@ pub(super) fn family_detail(state: &State, app: AppId, recheck: &mut FamilyReche
             (t!("Unavailable").into(), Some(FamilyRemedy::ViewStore)),
         Availability::Offline if needs_family || requires_running_proof =>
             (t!("Family sharing cannot be checked offline.").into(), Some(FamilyRemedy::NoAction)),
+        Availability::Unknown if keep_personal_primary_with_unknown(state, app, &view, remembered) =>
+            (t!("Copy availability unknown").into(), None),
+        // All other unresolved cases retain the existing conservative gate.
         _ if needs_family || requires_running_proof =>
             (t!("Copy availability unknown").into(), Some(review)),
         _ => return None,
@@ -551,6 +572,113 @@ mod tests {
         assert_eq!(foreign.remedy, Some(FamilyRemedy::NoAction));
         assert!(!foreign.source.contains("#8"));
         assert!(!foreign.review_available);
+    }
+
+    #[test]
+    fn w15b_missing_owned_row_without_current_license_receipt_keeps_primary_fence() {
+        let mut s = view(|f| f.shared[0].owners = vec![7]);
+        let mut memory = FamilyRecheck::default();
+        assert!(family::owned_app_missing_running_row(&s, 10));
+        let detail = family_detail(&s, 10, &mut memory).unwrap();
+        assert_eq!(detail.occupancy, t!("Copy availability unknown"));
+        assert_eq!(detail.remedy, Some(FamilyRemedy::NoAction));
+        // A saved/published display catalogue is not a generation-bound receipt.
+        s.apps = Some(std::collections::BTreeMap::from([(10, model::OwnedApp {
+            app_id: 10, ..Default::default()
+        })]));
+        assert_eq!(family_detail(&s, 10, &mut memory).unwrap().remedy, Some(FamilyRemedy::NoAction));
+        report(&mut s, vec![FamilyPlayingMember { member: 99, owner: 7 }]);
+        assert!(!family::owned_app_missing_running_row(&s, 10));
+        assert_eq!(family_detail(&s, 10, &mut memory).unwrap().remedy, Some(FamilyRemedy::NoAction));
+    }
+
+    fn current_personal_fixture(owners: Vec<SteamId>) -> State {
+        let mut s = State::default();
+        s.apply(&login(7));
+        s.apply(&Event::Link(Link::Online));
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 41 });
+        connect(&mut s);
+        let mut status = family();
+        status.family.as_mut().unwrap().shared[0].owners = owners;
+        s.apply(&Event::Family { steam_id: 7, result: Ok(status) });
+        s.apply(&Event::Apps(vec![model::OwnedApp { app_id: 10, ..Default::default() }]));
+        s.apply(&license_publication(7, 41, 1, None));
+        s.apply(&license_publication(7, 41, 1, Some(&[10])));
+        s
+    }
+
+    fn license_publication(owner: SteamId, epoch: u64, turn: u64, apps: Option<&[AppId]>) -> Event {
+        Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+            owner, epoch, turn, apps: apps.map(|ids| std::sync::Arc::new(ids.iter().copied().collect())),
+        })
+    }
+
+    #[test]
+    fn w16_personal_missing_row_keeps_primary_and_honest_unknown_only_with_current_receipt() {
+        let mut s = current_personal_fixture(vec![7]);
+        let mut memory = FamilyRecheck::default();
+        let unknown = family_detail(&s, 10, &mut memory).unwrap();
+        assert_eq!(unknown.occupancy, t!("Copy availability unknown"));
+        assert_eq!(unknown.remedy, None);
+        assert_eq!(family::inspect(&s, 10).availability, Availability::Unknown);
+        assert_eq!(family::inspect(&s, 10).copy_counts(), None);
+        assert!(!unknown.needs_family);
+        s.apply(&license_publication(7, 41, 2, None));
+        assert_eq!(family_detail(&s, 10, &mut memory).unwrap().remedy, Some(FamilyRemedy::NoAction));
+        s.apply(&license_publication(7, 41, 1, Some(&[10])));
+        assert!(family_detail(&s, 10, &mut memory).unwrap().remedy.is_some());
+        s.apply(&license_publication(8, 41, 2, Some(&[10])));
+        assert!(family_detail(&s, 10, &mut memory).unwrap().remedy.is_some());
+        s.apply(&license_publication(7, 41, 2, Some(&[])));
+        assert!(family_detail(&s, 10, &mut memory).unwrap().remedy.is_some());
+        s.apply(&license_publication(7, 41, 3, None));
+        s.apply(&license_publication(7, 41, 3, Some(&[10])));
+        assert_eq!(family_detail(&s, 10, &mut memory).unwrap().remedy, None);
+        s.apply(&Event::OtherDevicePlaying { owner: 7, epoch: 41, blocked: Some(true), app_id: Some(10) });
+        assert!(family_detail(&s, 10, &mut memory).unwrap().remedy.is_some());
+        s.apply(&Event::OtherDevicePlaying { owner: 7, epoch: 41, blocked: Some(false), app_id: None });
+        assert_eq!(family_detail(&s, 10, &mut memory).unwrap().remedy, None);
+        s.apply(&login(7)); // same numeric owner, prior display list survives
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 42 });
+        connect(&mut s);
+        let mut status = family();
+        status.family.as_mut().unwrap().shared[0].owners = vec![7];
+        s.apply(&Event::Family { steam_id: 7, result: Ok(status) });
+        s.apply(&license_publication(7, 41, 4, None));
+        s.apply(&license_publication(7, 41, 4, Some(&[10])));
+        assert!(family_detail(&s, 10, &mut memory).unwrap().remedy.is_some());
+    }
+
+    #[test]
+    fn w16_current_personal_receipt_does_not_bypass_ambiguous_occupied_or_denied_family() {
+        let mut s = current_personal_fixture(vec![7, 8]);
+        let mut memory = FamilyRecheck::default();
+        assert_eq!(family_detail(&s, 10, &mut memory).unwrap().remedy, None);
+        report(&mut s, vec![FamilyPlayingMember { member: 8, owner: 0 }]);
+        let ambiguous = family_detail(&s, 10, &mut memory).unwrap();
+        assert_eq!(ambiguous.occupancy, t!("Copy availability unknown"));
+        assert_eq!(ambiguous.remedy, Some(FamilyRemedy::ReviewCopies));
+        report(&mut s, vec![FamilyPlayingMember { member: 8, owner: 7 }]);
+        assert_eq!(family_detail(&s, 10, &mut memory).unwrap().remedy, Some(FamilyRemedy::ReviewCopies));
+        report(&mut s, vec![FamilyPlayingMember { member: 99, owner: 7 }]);
+        assert_eq!(family_detail(&s, 10, &mut memory).unwrap().remedy, Some(FamilyRemedy::ReviewCopies));
+
+        let mut s = current_personal_fixture(vec![7, 8]);
+        s.apply(&Event::PreferredCopyChanged { request_id: 1, steam_id: 7, family_id: 1,
+            app_id: 10, lender: 8, result: Err("synthetic refusal".into()) });
+        assert_eq!(family_detail(&s, 10, &mut FamilyRecheck::default()).unwrap().remedy, Some(FamilyRemedy::ReviewCopies));
+
+        let mut s = current_personal_fixture(vec![7]);
+        let scope = client::LaunchScope { owner: 7, login_epoch: 41, app_id: 10, turn: 1, phase: client::LaunchPhase::Prepare };
+        s.apply(&Event::LaunchScoped { scope, outcome: client::LaunchOutcome::Begun });
+        s.apply(&Event::LaunchScoped { scope, outcome: client::LaunchOutcome::Failed("synthetic rejection".into()) });
+        assert_eq!(family_detail(&s, 10, &mut FamilyRecheck::default()).unwrap().remedy, Some(FamilyRemedy::NoAction));
+        let other = client::LaunchScope { app_id: 11, turn: 2, ..scope };
+        s.apply(&Event::LaunchScoped { scope: other, outcome: client::LaunchOutcome::Begun });
+        assert_eq!(family_detail(&s, 10, &mut FamilyRecheck::default()).unwrap().remedy, Some(FamilyRemedy::NoAction));
+
+        let s = current_personal_fixture(vec![8]);
+        assert_eq!(family_detail(&s, 10, &mut FamilyRecheck::default()).unwrap().remedy, Some(FamilyRemedy::NoAction));
     }
 
     #[test]

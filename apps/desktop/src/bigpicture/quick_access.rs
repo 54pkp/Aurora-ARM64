@@ -1228,7 +1228,12 @@ pub struct QuickAccess {
     recording_notice: Option<String>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     steam_recording: SteamQamRecording,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    mic_gain_scope: Option<(u64, u64, u64)>,
+    #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
     mic_level_pct: Option<u8>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    mic_gain_request: Option<u64>,
     opened: f64,
     closing: Option<f64>,
     pending: PendingInput,
@@ -1333,7 +1338,12 @@ impl QuickAccess {
             recording_notice: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             steam_recording: SteamQamRecording::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            mic_gain_scope: None,
+            #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
             mic_level_pct: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            mic_gain_request: None,
             opened: now,
             closing: None,
             pending: PendingInput::default(),
@@ -1354,6 +1364,7 @@ impl QuickAccess {
     pub(super) fn system_focus(&mut self, focused: bool) {
         self.controls.focus(focused);
         if !focused {
+            self.mic_gain_request = None;
             self.perf_status.leave();
             self.pending = PendingInput { block_activate: true, ..Default::default() };
             self.stop.0 = None;
@@ -1477,6 +1488,39 @@ impl QuickAccess {
         } else {
             SteamRailTab::from_section(self.section)
         }
+    }
+
+    /// Match the drawer actually rendered in this viewport/pass, not stale Focus geometry.
+    pub(super) fn painted_hud_level(
+        &self, ctx: &egui::Context, sys: &super::system::SystemStatus, row: &'static str,
+        percent: u8, muted: bool, page_visit: Option<u64>,
+    ) -> bool {
+        if !self.steam_mode || self.help_active || self.section != Section::System
+            || self.closing.is_some() || self.report.owns_input() || self.body_input_gate.blocked()
+            || !super::handoff::focused(ctx) || self.active_focus().current != Some(qa_id(row))
+        {
+            return false;
+        }
+        let Some(proof) = quick_settings::painted_level(ctx, row) else { return false; };
+        let scope = proof.scope;
+        if scope.drawer != self.instance || scope.visit != self.visit
+            || page_visit.is_some_and(|visit| scope.page_visit != visit)
+            || scope.configure != super::qam_visible_configure_generation(ctx, scope.configure.is_some())
+            || proof.percent != percent || proof.muted != muted
+        {
+            return false;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let exact = match row {
+            "brightness" => quick_settings::qam_endpoint_generation(ctx, "backlight",
+                sys.controls.light.as_ref().filter(|_| !sys.controls.unavailable && !sys.controls.loading)),
+            "volume" => quick_settings::qam_endpoint_generation(ctx, "output",
+                sys.controls.qam_audio_endpoint()),
+            _ => None,
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let exact: Option<u64> = { let _ = sys; None };
+        exact == Some(proof.endpoint)
     }
 
     /// Read without changing focus, requesting input or waking any plugin.
@@ -2744,7 +2788,12 @@ fn qam_body_input_active(ui: &mut Ui, active: bool, blocked: bool) -> bool {
     active && !blocked
 }
 
+fn qam_instant_motion(instant_menus: bool, reduced_motion: bool) -> bool {
+    instant_menus || reduced_motion
+}
+
 pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
+    quick_settings::clear_painted_levels(ui.ctx());
     let Some(mut drawer) = bp.quick_access.take() else {
         return;
     };
@@ -2769,7 +2818,16 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     // ROOT painted its page with overlay_blocks_bg before take(). Restore its
     // focus ring once at the next frame; never poll a retired layer or absent drawer.
-    let Some((e, animating)) = drawer.position(now, f.app.prefs.bigpicture_instant_menus) else {
+    let (acc_high_contrast, ui_text_scale_pct, qam_reduced_motion, _decky_accessibility) = {
+        let acc = bp.settings.ensure_accessibility_loaded();
+        let (motion, contrast, scale) = super::merged_decky_live_accessibility(&f.app.prefs, acc);
+        let motion = motion || paint::is_reduced_motion_ctx(ui.ctx());
+        (contrast, acc.ui_text_scale_pct, motion, (motion, contrast, scale))
+    };
+    // Main Menu and the QAM body use this same merged reduced-motion state.
+    let Some((e, animating)) = drawer.position(
+        now, qam_instant_motion(f.app.prefs.bigpicture_instant_menus, qam_reduced_motion),
+    ) else {
         if let Some(wait) = qam_close_settle_delay(drawer.closing.is_some(), bp.surface == super::PictureSurface::Drawer) {
             ui.ctx().request_repaint_after(wait);
         }
@@ -2778,12 +2836,6 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     // Pages may also be "in game" for backdrop policy, but only this host
     // has the measured native game drawer geometry.
     let drawer_surface = bp.surface == super::PictureSurface::Drawer;
-    let (acc_high_contrast, ui_text_scale_pct, qam_reduced_motion, _decky_accessibility) = {
-        let acc = bp.settings.ensure_accessibility_loaded();
-        let (motion, contrast, scale) = super::merged_decky_live_accessibility(&f.app.prefs, acc);
-        let motion = motion || paint::is_reduced_motion_ctx(ui.ctx());
-        (contrast, acc.ui_text_scale_pct, motion, (motion, contrast, scale))
-    };
     let ppp = ui.ctx().pixels_per_point();
     let qam_screen = if steam_skin {
         calibrated_launcher_qam_screen(
@@ -3037,6 +3089,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if !active || drawer.closing.is_some() || drawer.help_active || drawer.section != Section::System {
         drawer.controls.reset_app_volume();
         drawer.steam_recording.cancel_review(f.app);
+        drawer.mic_gain_request = None;
+        drawer.mic_gain_scope = None;
     }
     #[cfg(target_os = "linux")]
     super::system::panel_refresh::reconcile_active_game_refresh_background(playing);
@@ -3046,6 +3100,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             drawer.controls.reset_app_volume();
+            drawer.mic_gain_request = None;
+            drawer.mic_gain_scope = None;
+            drawer.steam_recording.cancel_review(f.app);
             drawer.color.reset_for_wake(wake_epoch);
             if let Ok(store) = panel_refresh::PanelRefreshStore::global().lock() {
                 drawer.selected_refresh = store.effective_rate(playing);
@@ -3253,7 +3310,29 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         match active_section {
             Section::System => {
                 if steam_skin {
-                    steam_quick_settings_rows(
+                    let input_clear = modal_clear && focused && !animating && !close;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let audio_ready = {
+                        let ctx = rows.ui.ctx();
+                        let eligible = input_clear && rows.active && !ctx.will_discard()
+                            && logged_in && login != 0
+                            && (playing.is_none() || game_instance != 0)
+                            && !f.app.demo && !f.app.exiting
+                            && (!bp.in_game() || super::qam_visible_configure_generation(ctx, true).is_some());
+                        let ready = drawer.controls.sync_audio_scope(bp, f, eligible).is_some();
+                        let scope = ready.then_some((f.app.state.steam_id, login, game_instance));
+                        if drawer.mic_gain_scope != scope {
+                            drawer.mic_gain_request = None;
+                            drawer.mic_gain_scope = scope;
+                        }
+                        if !ready {
+                            drawer.mic_gain_request = None;
+                            drawer.controls.reset_app_volume();
+                        }
+                        ready
+                    };
+                    let mut system_action_admitted = false;
+                    let navigate = steam_quick_settings_rows(
                         &mut rows,
                         bp,
                         f,
@@ -3262,9 +3341,15 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                         viewport,
                         section.scroll.pos > 0.5,
                         &mut drawer.night_mode,
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         &mut drawer.mic_level_pct,
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        &mut drawer.mic_gain_request,
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        audio_ready,
                         drawer.instance, drawer.visit, login,
-                        modal_clear && focused && !animating && !close,
+                        input_clear,
+                        &mut system_action_admitted,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         &mut drawer.controls,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3273,7 +3358,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                         &palette,
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         &mut drawer.recording_notice,
-                    )
+                    );
+                    navigate
                 } else {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     drawer.controls.show(&mut rows, bp, f, step);
@@ -3432,6 +3518,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if close || drawer.closing.is_some() || help_active || active_section != Section::System {
         drawer.controls.reset_app_volume();
+        drawer.mic_gain_request = None;
+        drawer.mic_gain_scope = None;
+        drawer.steam_recording.cancel_review(f.app);
     }
     let height = rows.y - top + if steam_skin { STEAM_QAM_BOTTOM_SPACE * s } else { 16.0 * s };
     if !close && bp.active && bp.page_focus_epoch == motion_epoch && let Some(wait) = rail_icon_wake {
@@ -4579,7 +4668,7 @@ fn qa_steam_fps_slider(
     if min >= max { return None; }
     let item = qa_id("perf-profile-fps-limit");
     let rect = steam_qam_field_rect(rows, 76.0);
-    let visible = rect.intersect(rows.clip);
+    let visible = rect.intersect(rows.clip).intersect(rows.ui.painter().clip_rect());
     let interactive = enabled && rows.active && rows.ui.is_enabled();
     let focused = if enabled {
         rows.focus.mark_steppable(item);
@@ -4599,16 +4688,57 @@ fn qa_steam_fps_slider(
         interactive.then_some(primitives::SpSliderFocus { id: item, animate: visible.is_positive() }),
     );
     if !interactive || !visible.is_positive() { return None; }
+    let select_visible = |next: client::perf_profile::FpsLimit| {
+        let value = next.as_u32()?;
+        let fraction = value.saturating_sub(min) as f32 / (max - min) as f32;
+        visible_qam_tick(bar, visible, fraction).then_some(next)
+    };
     if let Some(pointer) = steam_perf_track_pointer(rows, visible, bar, false) {
         let x = ((pointer.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
+        let next = perf_profile::nearest_fps_limit(limits, min as f32 + x * (max - min) as f32)?;
+        let next = select_visible(next)?;
         rows.focus.current = Some(item);
         rows.focus.by_pointer = true;
-        return perf_profile::nearest_fps_limit(limits, min as f32 + x * (max - min) as f32)
-            .filter(|next| *next != selected);
+        return (next != selected).then_some(next);
     }
     let delta = step.for_item(item, false);
     (delta != 0).then(|| stepped(limits, selected, delta.signum()))
-        .filter(|next| *next != selected)
+        .and_then(select_visible).filter(|next| *next != selected)
+}
+
+/// Validate the painted thumb center *after* quantization. A visible pointer
+/// in the last half interval never makes a clipped center selectable.
+fn visible_qam_tick(track: Rect, clip: Rect, fraction: f32) -> bool {
+    track.is_positive() && clip.is_positive() && (0.0..=1.0).contains(&fraction)
+        && clip.contains(pos2(track.left() + track.width() * fraction, track.center().y))
+}
+
+#[test]
+fn w16_qam_quantized_centers_cannot_be_chosen_from_under_a_160_px_cover() {
+    for width in [492.0, 659.0, 660.0, 661.0] {
+        let track = Rect::from_min_max(pos2(20.0, 80.0), pos2(width - 20.0, 90.0));
+        let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(width, 160.0));
+        let left_cover = Rect::from_min_max(pos2(160.0, 0.0), full.max);
+        let right_cover = Rect::from_min_max(full.min, pos2(width - 160.0, 160.0));
+        assert!(visible_qam_tick(track, full, 0.0));
+        assert!(visible_qam_tick(track, full, 1.0));
+        assert!(!visible_qam_tick(track, left_cover, 0.0));
+        assert!(!visible_qam_tick(track, right_cover, 1.0));
+        assert!(visible_qam_tick(track, left_cover.intersect(right_cover), 0.5));
+        assert!(!visible_qam_tick(track, full, f32::NAN));
+    }
+    let track = Rect::from_min_max(pos2(30.0, 80.0), pos2(630.0, 90.0));
+    let clip = Rect::from_min_max(pos2(160.0, 0.0), pos2(500.0, 160.0));
+    let pointer = pos2(489.0, 85.0);
+    assert!(clip.contains(pointer));
+    let f = ((pointer.x - track.left()) / track.width() * 4.0).round() / 4.0;
+    assert_eq!(f, 0.75);
+    let narrow = Rect::from_min_max(clip.min, pos2(479.0, 160.0));
+    let pointer = pos2(476.0, 85.0);
+    assert!(narrow.contains(pointer));
+    let f = ((pointer.x - track.left()) / track.width() * 4.0).round() / 4.0;
+    assert!(!visible_qam_tick(track, narrow, f), "visible input cannot choose a clipped center");
+    assert!(!visible_qam_tick(track, Rect::NOTHING, 0.5));
 }
 
 /// A held pointer arriving from a sibling row is not a new drag gesture.
@@ -4788,7 +4918,11 @@ fn qa_notch_slider(
         paint::level_bar(p, rows.theme, bar, frac, true);
         (hit, bar)
     };
-    let visible = rect.intersect(rows.clip);
+    let visible = if steam_skin {
+        rect.intersect(rows.clip).intersect(rows.ui.painter().clip_rect())
+    } else {
+        rect.intersect(rows.clip)
+    };
     if !(rows.active && visible.is_positive()) {
         return None;
     }
@@ -4807,6 +4941,9 @@ fn qa_notch_slider(
     {
         let frac = ((pointer.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
         let next = (frac * (count - 1) as f32).round() as usize;
+        if guarded_perf_track && !visible_qam_tick(bar, visible, next as f32 / (count - 1) as f32) {
+            return None;
+        }
         rows.focus.current = Some(item);
         rows.focus.by_pointer = true;
         return (next != selected).then_some(next.min(count - 1));
@@ -4821,7 +4958,9 @@ fn qa_notch_slider(
     } else {
         (selected as i32 + delta.signum()).clamp(0, (count - 1) as i32) as usize
     };
-    (next != selected).then_some(next)
+    (next != selected
+        && (!guarded_perf_track || visible_qam_tick(bar, visible, next as f32 / (count - 1) as f32)))
+        .then_some(next)
 }
 
 fn toggle_value(on: bool) -> &'static str {
@@ -5955,6 +6094,7 @@ fn observed_mic_mute(source: Option<&str>, muted: Option<bool>) -> Option<(&str,
 /// Microphone gain is the provider value, not the mute state or a previous
 /// device's cached percentage. Muted gain remains visible and editable;
 /// missing gain must not look like zero or a late successful write.
+#[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
 fn resolve_microphone_pct(
     cached: &mut Option<u8>,
     live_pct: Option<u8>,
@@ -5974,11 +6114,17 @@ fn steam_quick_settings_rows(
     viewport: Rect,
     allow_partial_bottom: bool,
     night_mode: &mut NightModeConfig,
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     mic_level_pct: &mut Option<u8>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    mic_gain_request: &mut Option<u64>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    audio_ready: bool,
     drawer_instance: u64,
     drawer_visit: u64,
     login: u64,
     input_clear: bool,
+    action_admitted: &mut bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] controls: &mut host_controls::Panel,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] recording: &mut SteamQamRecording,
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))] palette: &SteamSkinPalette,
@@ -5989,9 +6135,43 @@ fn steam_quick_settings_rows(
 
     let ctx = rows.ui.ctx().clone();
     let _ = bp.settings.ensure_accessibility_loaded();
-    let accepts_quick_writes = rows.active && !f.app.demo && !f.app.exiting && super::handoff::focused(&ctx);
+    let accepts_quick_writes = rows.active && input_clear && !f.app.demo && !f.app.exiting
+        && super::handoff::focused(&ctx) && !ctx.will_discard();
     #[cfg(target_os = "linux")]
-    let view_scale = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
+    let view_scale_visit = (drawer_instance, drawer_visit);
+    #[cfg(target_os = "linux")]
+    let unavailable_scale = Id::unique("aurora_qam_view_scale_unconfirmed");
+    #[cfg(target_os = "linux")]
+    let scale_known = match ctx.data(|d| d.get_temp::<(u64, u64)>(unavailable_scale)) {
+        None => true,
+        Some(previous) if previous != view_scale_visit && accepts_quick_writes
+            && !bp.in_game() && super::system::dock_profile::live_dock_session() =>
+        {
+            // One read-only recovery on a fresh visit; never retry a failed write.
+            match super::system::display_ergonomics::read_qam_view_scale_after_conflict(
+                f.app.prefs.bigpicture_scale,
+            ) {
+                Ok((pref, cfg)) => {
+                    bp.settings.publish_view_scale_config(cfg);
+                    f.app.prefs.bigpicture_scale = pref.effective_multiplier();
+                    let _ = super::publish_decky_live_accessibility_keys(
+                        &ctx, &f.app.prefs, bp.settings.ensure_accessibility_loaded(),
+                    );
+                    ctx.data_mut(|d| d.remove::<(u64, u64)>(unavailable_scale));
+                    ctx.request_repaint();
+                    true
+                }
+                Err(_) => {
+                    ctx.data_mut(|d| d.insert_temp(unavailable_scale, view_scale_visit));
+                    false
+                }
+            }
+        }
+        Some(_) => false,
+    };
+    #[cfg(target_os = "linux")]
+    let view_scale = scale_known
+        .then(|| bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale)).flatten();
     #[cfg(target_os = "linux")]
     let auto_scale_disabled = if view_scale.is_none() { Some(t!("Readback unavailable")) }
         else if !accepts_quick_writes || bp.in_game() || !super::system::dock_profile::live_dock_session() {
@@ -6006,7 +6186,6 @@ fn steam_quick_settings_rows(
     let (
         airplane_mode,
         wifi_enabled,
-        mic_live_pct,
         can_set_brightness,
         can_set_volume,
         can_set_mic,
@@ -6017,21 +6196,25 @@ fn steam_quick_settings_rows(
             super::system::RadioState::Off if !sys.controls.unavailable => Some(false),
             _ => None,
         },
-        if f.app.demo || sys.controls.unavailable || sys.controls.loading || sys.controls.switching
-            || sys.controls.pending_mixer || sys.controls.mic_source_id.is_none()
-            || sys.controls.qam_microphone_target().is_none()
-        { None } else { sys.controls.mic_volume_pct },
         accepts_quick_writes && !sys.controls.unavailable && !sys.controls.pending_light
             && sys.can_set_brightness && sys.controls.light.is_some() && sys.brightness_percent.is_some(),
-        accepts_quick_writes && !sys.controls.unavailable && !sys.controls.loading && !sys.controls.switching
+        accepts_quick_writes && audio_ready && !sys.controls.unavailable
+            && !sys.controls.loading && !sys.controls.switching
             && sys.can_set_volume && sys.controls.raw_volume.is_some()
             && sys.controls.current.as_ref().is_some_and(|out| {
                 sys.controls.qam_audio_endpoint() == Some(&out.target)
             }),
-        accepts_quick_writes && !sys.controls.unavailable && !sys.controls.loading && !sys.controls.switching
+        accepts_quick_writes && audio_ready && !sys.controls.unavailable
+            && !sys.controls.loading && !sys.controls.switching
             && !sys.controls.pending_mixer && sys.controls.mic_source_id.is_some() && sys.can_set_mic
-            && sys.controls.qam_microphone_target().is_some(),
+            && sys.controls.qam_microphone_readback().is_some_and(|(_, _, gain, _)| gain.is_some()),
     );
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mic_readback = (!f.app.demo).then(|| sys.controls.qam_microphone_readback()).flatten();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let microphone_pct = mic_readback.and_then(|(_, _, gain, _)| gain.map(|v| v.min(100)));
+    // Mute is independent of gain and must not synthesize zero on the
+    // stock slider; changing gain never requests a mute/unmute operation.
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (airplane_mode, wifi_enabled, mic_live_pct, can_set_brightness, can_set_volume, can_set_mic) = (
         None,
@@ -6041,6 +6224,7 @@ fn steam_quick_settings_rows(
         accepts_quick_writes && sys.can_set_volume && sys.volume_percent.is_some(),
         accepts_quick_writes && sys.can_set_mic && sys.mic_volume_percent.is_some(),
     );
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let microphone_pct = resolve_microphone_pct(mic_level_pct, mic_live_pct, can_set_mic);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (brightness_pct, volume_pct, volume_muted, bluetooth_enabled) = {
@@ -6128,12 +6312,15 @@ fn steam_quick_settings_rows(
             pixels_per_point: ctx.pixels_per_point().to_bits(), bounds: viewport,
         });
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mic_drag_endpoint = mic_readback.filter(|_| audio_ready)
+        .map(|(target, source, _, _)| (target.clone(), source.to_owned()));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let drag = QuickSettingsDragTargets {
         scope: drag_scope,
         brightness: observe_qam_endpoint(&ctx, "backlight",
             sys.controls.light.as_ref().filter(|_| !sys.controls.unavailable && !sys.controls.loading)),
         volume: observe_qam_endpoint(&ctx, "output", sys.controls.qam_audio_endpoint()),
-        microphone: observe_qam_endpoint(&ctx, "microphone", sys.controls.qam_microphone_target()),
+        microphone: observe_qam_endpoint(&ctx, "microphone", mic_drag_endpoint.as_ref()),
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let drag = QuickSettingsDragTargets { scope: drag_scope, ..Default::default() };
@@ -6156,23 +6343,50 @@ fn steam_quick_settings_rows(
     rows.y = end_y;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        let mut free = action.is_none();
-        free &= !controls.show_game_volume(rows, bp, f, step, free);
-        free &= !controls.show_mic_mute(rows, bp, f, step, free);
-        free &= !controls.show_mixer(rows, bp, f, step, free);
+        if !f.app.demo && !sys.controls.pending_light && sys.controls.light_error {
+            rows.note(t!("Brightness change not confirmed."));
+        }
+        if audio_ready && let Some(receipt) = sys.controls.qam_mixer_receipt()
+            .filter(|receipt| Some(receipt.request_id()) == *mic_gain_request)
+        {
+            let notice = if receipt.is_pending() { Some(t!("Audio change pending.")) }
+                else if receipt.is_timed_out() { Some(t!("Audio change timed out.")) }
+                else if receipt.is_rejected_stale() { Some(t!("Audio source changed.")) }
+                else if receipt.is_unconfirmed() { Some(t!("Audio change not confirmed.")) }
+                else { None };
+            if receipt.is_pending() {
+                if let Some(notice) = notice { rows.note(notice); }
+            } else {
+                if let Some(notice) = notice { f.actions.push(Action::Toast(notice.into())); }
+                if notice.is_some() || receipt.confirmed_levels().is_some() { *mic_gain_request = None; }
+            }
+        }
+        let mut free = action.is_none() && accepts_quick_writes && !*action_admitted;
+        // All native audio child panels must share the same eligibility;
+        // a child must not republish an invocation on a blocked QAM frame.
+        let rows_were_active = rows.active;
+        rows.active = rows_were_active && audio_ready && input_clear;
+        free &= !controls.show_game_volume(rows, bp, f, step, free && audio_ready);
+        free &= !controls.show_mic_mute(rows, bp, f, step, free && audio_ready);
+        free &= !controls.show_mixer(rows, bp, f, step, free && audio_ready);
+        rows.active = rows_were_active;
         free &= !recording.show(rows, bp, f, free);
+        if action.is_none() && accepts_quick_writes && !free { *action_admitted = true; }
         draw_offline_switch(rows, bp, f, free);
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     {
-        draw_offline_switch(rows, bp, f, action.is_none());
-        if action.is_none() && recording_rows(rows, bp, f, palette, true, recording_notice) {
+        let free = action.is_none() && accepts_quick_writes;
+        draw_offline_switch(rows, bp, f, free);
+        if free && recording_rows(rows, bp, f, palette, true, recording_notice) {
+            *action_admitted = true;
             return true;
         }
     }
-    let Some(action) = action else {
+    let Some(action) = action.filter(|_| accepts_quick_writes && !*action_admitted) else {
         return false;
     };
+    *action_admitted = !matches!(&action, QuickSettingsSectionIntent::SetMicrophone(_));
     match action {
         QuickSettingsSectionIntent::SetBrightness(pct) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6217,22 +6431,26 @@ fn steam_quick_settings_rows(
         QuickSettingsSectionIntent::SetMicrophone(pct) => {
             let clamped = pct.min(100);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if can_set_mic
-                && rows.active
-                && !f.app.exiting
+            if can_set_mic && accepts_quick_writes && audio_ready && input_clear && rows.active
                 && !bp.sys_status.controls.pending_mixer
-                && super::handoff::focused(&ctx)
-                && let Some(source_id) = bp.sys_status.controls.mic_source_id.clone()
-                && let Some(expected) = bp.sys_status.controls.qam_microphone_target().cloned()
-                && bp.system.set_qam_mic_gain(&expected, &source_id, clamped, &ctx)
+                && let Some((expected, source_id, Some(current), _)) = bp.sys_status.controls
+                    .qam_microphone_readback()
+                && current != clamped
             {
-                // The host writer owns the concrete device-generation check.
-                // Do not claim success optimistically or change its mute state.
-                play_sound(bp, f, Cue::FocusMove);
+                let result = bp.system.set_qam_mic_gain_receipted(expected, source_id, clamped, &ctx);
+                if let Some(request_id) = result.accepted_request_id() {
+                    *mic_gain_request = Some(request_id);
+                    *action_admitted = true;
+                    play_sound(bp, f, Cue::FocusMove);
+                } else {
+                    rows.note(if result.is_busy() { t!("Audio change pending.") }
+                        else { t!("Audio source changed.") });
+                }
                 ctx.request_repaint();
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            if can_set_mic {
+            if can_set_mic && accepts_quick_writes {
+                *action_admitted = true;
                 play_sound(bp, f, Cue::FocusMove);
                 bp.system.set_mic_volume(clamped, Some(ctx.clone()));
                 ctx.request_repaint();
@@ -6320,9 +6538,31 @@ fn steam_quick_settings_rows(
                 && !bp.in_game() && super::system::dock_profile::live_dock_session()
                 && let Some(expected) = view_scale
                 && let Some(next) = expected.request_auto(!expected.is_auto())
-                && apply_view_scale_preference(bp, f, &ctx, expected, next)
             {
-                play_sound(bp, f, Cue::Confirm);
+                // Both Interface and QAM use one compare-and-commit helper.
+                // A rejected write is never retried or published optimistically.
+                if apply_view_scale_preference(bp, f, &ctx, expected, next) {
+                    ctx.data_mut(|d| d.remove::<(u64, u64)>(unavailable_scale));
+                    play_sound(bp, f, Cue::Confirm);
+                } else {
+                    play_sound(bp, f, Cue::Back);
+                    match super::system::display_ergonomics::read_qam_view_scale_after_conflict(
+                        f.app.prefs.bigpicture_scale,
+                    ) {
+                        Ok((pref, cfg)) => {
+                            ctx.data_mut(|d| d.remove::<(u64, u64)>(unavailable_scale));
+                            bp.settings.publish_view_scale_config(cfg);
+                            f.app.prefs.bigpicture_scale = pref.effective_multiplier();
+                            let _ = super::publish_decky_live_accessibility_keys(
+                                &ctx, &f.app.prefs, bp.settings.ensure_accessibility_loaded(),
+                            );
+                        }
+                        Err(_) => {
+                            ctx.data_mut(|d| d.insert_temp(unavailable_scale, view_scale_visit));
+                        }
+                    }
+                }
+                ctx.request_repaint();
             }
         }
     }
@@ -6591,6 +6831,21 @@ fn recording_rows(
                 t!("Allow video recording for this game"), "", false);
         if cancelled { Some(RecordingUiAction::Cancel) }
         else if confirmed { Some(RecordingUiAction::Confirm) } else { None }
+    } else if let Some(ticket) = control.manual_ticket {
+        // The sealed manual tail is not Save30 and no longer has an
+        // active recorder to revoke. A stale or duplicate operation is
+        // refused by the root owner using the exact displayed ticket.
+        let save = !bp.recording_drawer_blocked()
+            && qa_button(rows, qa_id("recording-save-manual").with(ticket), icons::DOWNLOAD,
+                t!("Save"), "", false);
+        let discard = !bp.recording_drawer_blocked()
+            && qa_button(rows, qa_id("recording-discard-manual").with(ticket), icons::X,
+                t!("Delete"), "", true);
+        match (save, discard) {
+            (true, false) => Some(RecordingUiAction::SaveManual(ticket)),
+            (false, true) => Some(RecordingUiAction::DiscardManual(ticket)),
+            _ => None,
+        }
     } else {
         match control.recent {
             Some(RecentRecordingState::Saving) => rows.note(t!("Saving recording clip…")),
@@ -6620,9 +6875,9 @@ fn recording_rows(
         else { None }
     };
     if let Some(intent) = intent {
-        play_sound(bp, f, Cue::Confirm);
-        *recording_notice = request_recording_control(f.app, surface, intent)
-            .err().map(|reason| i18n::tr(reason).to_owned());
+        let result = request_recording_control(f.app, surface, intent);
+        play_sound(bp, f, if result.is_ok() { Cue::Confirm } else { Cue::Back });
+        *recording_notice = result.err().map(|reason| i18n::tr(reason).to_owned());
         rows.ui.ctx().request_repaint();
     }
     if let Some(notice) = recording_notice.as_deref() {
@@ -8778,7 +9033,9 @@ fn reduced_motion_qam_collapses_animation_without_skipping_focus_restoration() {
     let mut drawer = QuickAccess::new(5.0, Section::System);
     drawer.steam_mode = false; // Explicit legacy horizontal rail / retained focus fixture.
     // Opens immediately to full extent with animating=false under reduced motion.
-    assert_eq!(drawer.position(5.0, true), Some((1.0, false)));
+    assert!(!qam_instant_motion(false, false));
+    assert!(qam_instant_motion(true, false));
+    assert_eq!(drawer.position(5.0, qam_instant_motion(false, true)), Some((1.0, false)));
 
     let vol_id = qa_id("volume");
     let perf_id = qa_id("perf-profile");
@@ -8790,7 +9047,7 @@ fn reduced_motion_qam_collapses_animation_without_skipping_focus_restoration() {
 
     // Closing collapses immediately to None under reduced motion while preserving section focus.
     drawer.close(5.0);
-    assert_eq!(drawer.position(5.0, true), None);
+    assert_eq!(drawer.position(5.0, qam_instant_motion(false, true)), None);
     assert_eq!(drawer.sections[Section::System.index()].focus.current, Some(vol_id));
     assert_eq!(drawer.sections[Section::Performance.index()].focus.current, Some(perf_id));
 }

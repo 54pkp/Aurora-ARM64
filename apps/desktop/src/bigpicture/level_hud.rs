@@ -171,21 +171,24 @@ impl LevelHud {
     /// identity may replace the passive HUD. Missing evidence keeps it.
     pub(super) fn same_target_slider_visible(&self, ctx: &Context,
         qam: Option<&super::quick_access::QuickAccess>, s: &SystemStatus) -> bool {
+        self.same_target_slider_visible_for_visit(ctx, qam, s, None)
+    }
+
+    pub(super) fn same_target_slider_visible_for_visit(&self, ctx: &Context,
+        qam: Option<&super::quick_access::QuickAccess>, s: &SystemStatus,
+        page_visit: Option<u64>,
+    ) -> bool {
         let Some(entry) = self.entry else { return false; };
         let Some(target) = self.target.as_ref() else { return false; };
         if level_target(s, entry.kind).as_ref() != Some(target) { return false; }
-        let key = match entry.kind {
-            Kind::Volume { available: true, .. } => "volume",
-            Kind::Brightness { available: true, .. } => "brightness",
+        let (key, value, muted) = match entry.kind {
+            Kind::Volume { percent: Some(value), muted, available: true }
+                if s.volume_percent == Some(value) && s.volume_muted == muted => ("volume", value, muted),
+            Kind::Brightness { percent: Some(value), available: true }
+                if s.brightness_percent == Some(value) => ("brightness", value, false),
             _ => return false,
         };
-        let Some(qam) = qam else { return false; };
-        let (section, focused, complete_rect, _) = qam.qa_snapshot();
-        if !matches!(section, super::quick_access::QaTabReport::Stock(super::quick_access::Section::System)) { return false; }
-        let id = Id::unique(("bp-qa", key));
-        focused == Some(id) && complete_rect.is_some_and(|rect| rect.is_finite() && rect.is_positive()
-            && ctx.content_rect().contains_rect(rect) && ctx.read_response(id).is_some_and(|response|
-                response.enabled() && response.rect == rect && response.interact_rect == rect))
+        qam.is_some_and(|drawer| drawer.painted_hud_level(ctx, s, key, value.min(100), muted, page_visit))
     }
 
     pub(super) fn show(&mut self, kind: Kind, now: f64) {

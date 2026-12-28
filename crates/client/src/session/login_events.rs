@@ -88,6 +88,7 @@ fn account_event(event: &Event) -> bool {
             | Wallet { .. }
             | Apps(_)
             | Licenses { .. }
+            | CurrentCatalogLicense(_)
             | Level(_)
             | Email { .. }
             | Wishlist(_)

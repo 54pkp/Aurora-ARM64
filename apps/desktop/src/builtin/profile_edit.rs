@@ -1283,7 +1283,8 @@ mod tests {
 
     #[test]
     fn profile_batch_two_views_and_reconnect() {
-        let mut state = client::State { steam_id: 7, ..Default::default() };
+        let mut state = client::State::default();
+        state.steam_id = 7;
         let mut desktop = SaveBatch::default();
         let mut big = SaveBatch::default();
         let item = || Command::EquipProfileItem { kind: 0, id: 11 };
@@ -1311,7 +1312,8 @@ mod tests {
 
     #[test]
     fn profile_batch_partial_failure_never_reports_success() {
-        let state = client::State { steam_id: 7, ..Default::default() };
+        let mut state = client::State::default();
+        state.steam_id = 7;
         let mut batch = SaveBatch::default();
         for first_fails in [true, false] {
             let now = [2, 3].map(|kind| Command::EquipProfileItem { kind, id: 22 });

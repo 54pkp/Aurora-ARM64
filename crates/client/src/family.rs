@@ -7,7 +7,7 @@
 
 use crate::state::{Phase, State};
 use model::{AppId, Family, FamilyPlayingMember, FamilyRole, FamilyRunningApp, FamilyStatus, SharedApp, SteamId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
 /// Connection-scoped snapshot of currently running apps inside one Steam Family.
@@ -384,6 +384,8 @@ pub struct TrustedCopyIndex {
     revision: std::sync::Arc<()>,
     members: BTreeMap<SteamId, FamilyRole>,
     apps: BTreeMap<AppId, IndexedCopy>,
+    // Negative-only provenance: a reported or retired app is not a never-seen row.
+    missing_fenced: BTreeSet<AppId>,
 }
 
 impl TrustedCopyIndex {
@@ -416,24 +418,68 @@ impl TrustedCopyIndex {
             });
             observed.entry(*app_id).and_modify(|v| *v = None).or_insert(row);
         }
+        let missing_fenced = observed.iter().filter_map(|(&id, row)| row.is_none().then_some(id)).collect();
         let apps = observed.into_iter().filter_map(|(id, row)| row.map(|row| (id, row))).collect();
-        Some(Self { scope, revision: std::sync::Arc::new(()), members, apps })
+        Some(Self { scope, revision: std::sync::Arc::new(()), members, apps, missing_fenced })
+    }
+}
+
+// A dropped family snapshot cannot erase negative provenance and turn a
+// later Unknown into an initial omission on this same connection. The
+// sentinel is deliberately negative-only and does not retain any app data.
+pub(crate) fn fence_missing_rows(state: &mut State) {
+    if let (Some(steam_id), Some(generation)) = (viewer(state), generation(state)) {
+        state.family_missing_row_fence = Some(FamilyGuardScope {
+            steam_id, family_id: 0, generation: Some(generation),
+        });
+    }
+}
+
+// An exact current preferred-copy refusal is negative evidence for this app.
+// It must not turn a missing running row into a usable personal exception.
+pub(crate) fn fence_missing_row(state: &mut State, app: AppId) {
+    if app == 0 { return; }
+    if current_index(state).is_some_and(|index| index.scope.has_connection_identity()) {
+        if let Some(index) = state.family_copy_index.as_mut() {
+            index.missing_fenced.insert(app);
+        }
+    } else {
+        fence_missing_rows(state);
     }
 }
 
 /// Call after an accepted catalogue/roster/preference update and on generation
 /// change. A refresh of the same data is not a new revision.
 pub fn refresh_trusted_copies(state: &mut State) {
-    let next = TrustedCopyIndex::from_state(state);
-    match (&state.family_copy_index, &next) {
-        (Some(old), Some(new)) if old.scope == new.scope && old.members == new.members => {
-            if old.apps == new.apps { return; }
-            // Revoke reports only for the affected app revision. Other apps
-            // retain their exact prior evidence until their own row changes.
-            if let Some(running) = state.family_running.as_mut().filter(|r| r.belongs_to(&new.scope)) {
-                running.apps.retain(|id, _| {
-                    old.apps.get(id).is_some_and(|app| new.apps.get(id) == Some(app))
-                });
+    let mut next = TrustedCopyIndex::from_state(state);
+    if next.is_none() && state.family_copy_index.as_ref().is_some_and(|old|
+        old.scope.generation.is_some() && old.scope.generation == generation(state))
+    {
+        fence_missing_rows(state);
+    }
+    match (&state.family_copy_index, &mut next) {
+        (Some(old), Some(new)) if old.scope == new.scope => {
+            new.missing_fenced.extend(old.missing_fenced.iter().copied());
+            if old.members == new.members {
+                if old.apps == new.apps {
+                    if old.missing_fenced == new.missing_fenced { return; }
+                    // Same authority; retain the revision but remember newly rejected rows.
+                    new.revision = old.revision.clone();
+                } else {
+                    new.missing_fenced.extend(old.apps.iter().filter_map(|(&id, row)|
+                        (new.apps.get(&id) != Some(row)).then_some(id)));
+                    // Revoke reports only for the affected app revision.
+                    if let Some(running) = state.family_running.as_mut().filter(|r| r.belongs_to(&new.scope)) {
+                        running.apps.retain(|id, _| {
+                            old.apps.get(id).is_some_and(|app| new.apps.get(id) == Some(app))
+                        });
+                    }
+                }
+            } else {
+                // A roster revision invalidates interpretation of prior copies.
+                new.missing_fenced.extend(old.apps.keys().copied());
+                new.missing_fenced.extend(new.apps.keys().copied());
+                state.family_running = None;
             }
         }
         _ => state.family_running = None,
@@ -527,7 +573,11 @@ pub fn apply_running_report(state: &mut State, steam_id: SteamId, family_id: u64
         });
     }
     let Some(snapshot) = state.family_running.as_mut() else { return };
+    let Some(index) = state.family_copy_index.as_mut() else { return };
     for (id, value) in updates {
+        // Invalid/contradictory rows arrived too: retiring their occupancy
+        // must never make them look like an omitted AppID.
+        index.missing_fenced.insert(id);
         if let Some(members) = value { snapshot.apps.insert(id, members); }
         else { snapshot.apps.remove(&id); }
     }
@@ -551,6 +601,30 @@ pub fn copy_source(state: &State, app_id: AppId) -> CopySource {
     }
     current_index(state).and_then(|i| i.apps.get(&app_id))
         .map_or(CopySource::Unknown, indexed_copy_source)
+}
+
+/// True only for an explicitly self-owned, unexcluded app whose row has not
+/// been reported or retired under this current, connected family index.
+/// This is a narrow reason for Unknown, not a license, launch authorization,
+/// evidence of a free copy, or a substitute for a current report.
+pub fn owned_app_missing_running_row(state: &State, app_id: AppId) -> bool {
+    if app_id == 0 || state.family_action.as_ref().is_some_and(|(_, result)| result.is_err()) {
+        return false;
+    }
+    let Some(index) = current_index(state).filter(|i| i.scope.has_connection_identity()) else { return false };
+    if family_guard_scope(state).as_ref() != Some(&index.scope)
+        || state.family_missing_row_fence.as_ref().is_some_and(|fence|
+            fence.steam_id == index.scope.steam_id)
+        || !index.apps.get(&app_id).is_some_and(|row| row.owned_by_viewer && !row.excluded)
+        || index.missing_fenced.contains(&app_id)
+    {
+        return false;
+    }
+    // Refuse stale snapshots. An ambiguous row with owner=0 remains present.
+    match &state.family_running {
+        Some(report) => report.belongs_to(&index.scope) && !report.apps.contains_key(&app_id),
+        None => true,
+    }
 }
 
 /// Inspect borrowed-library ownership and live copy availability for `app_id`.
@@ -680,6 +754,9 @@ pub fn state_fingerprint(state: &State) -> u64 {
             app_id.hash(&mut h);
             owner.hash(&mut h);
         }
+        index.missing_fenced.hash(&mut h);
+        state.family_missing_row_fence.as_ref().is_some_and(|fence|
+            fence.steam_id == index.scope.steam_id).hash(&mut h);
         if let Some(running) = current_running(state, index) {
             true.hash(&mut h);
             running.family_id.hash(&mut h);
@@ -831,6 +908,78 @@ mod tests {
         assert!(!excluded_mine.is_borrowed());
         assert!(excluded_mine.is_owned_by_viewer());
         assert_eq!(excluded_mine.availability, Availability::Excluded);
+    }
+
+    #[test]
+    fn w15b_owned_missing_row_is_not_malformed_ambiguous_or_retired() {
+        let make = |owners| make_family(42, &[7, 8, 9], vec![
+            SharedApp { app_id: 202, owners, ..Default::default() },
+            SharedApp { app_id: 203, owners: vec![8], ..Default::default() },
+        ], vec![]);
+        let mut s = logged_in_state(7, make(vec![7, 8]));
+        let report = |who, apps| Event::FamilyRunningApps { steam_id: who, family_id: 42, apps };
+        let row = |app_id, playing_members| FamilyRunningApp { app_id, playing_members };
+        assert_eq!(inspect(&s, 202).availability, Availability::Unknown);
+        assert!(owned_app_missing_running_row(&s, 202));
+        assert!(!owned_app_missing_running_row(&s, 203));
+        assert!(!owned_app_missing_running_row(&s, 0));
+        s.apply(&report(9, vec![row(202, vec![])]));
+        s.apply(&report(7, vec![row(203, vec![])]));
+        assert!(owned_app_missing_running_row(&s, 202));
+        assert_eq!(inspect(&s, 202).copy_counts(), None);
+
+        s.apply(&report(7, vec![row(202, vec![FamilyPlayingMember { member: 9, owner: 0 }])]));
+        assert_eq!(inspect(&s, 202).availability, Availability::Unknown);
+        assert!(!owned_app_missing_running_row(&s, 202));
+        s.apply(&report(7, vec![row(202, vec![FamilyPlayingMember { member: 9, owner: 7 }])]));
+        assert!(inspect(&s, 202).is_busy());
+        s.apply(&report(7, vec![row(202, vec![]), row(202, vec![])]));
+        assert_eq!(inspect(&s, 202).availability, Availability::Unknown);
+        assert!(!owned_app_missing_running_row(&s, 202));
+        s.apply(&report(7, vec![row(203, vec![])]));
+        assert!(!owned_app_missing_running_row(&s, 202));
+        assert_eq!(inspect(&s, 203).copy_counts(), Some((1, 1)));
+
+        s.apply(&report(7, vec![row(202, vec![])]));
+        assert_eq!(inspect(&s, 202).copy_counts(), Some((2, 2)));
+        s.apply(&Event::Family { steam_id: 7, result: Ok(make(vec![7])) });
+        assert_eq!(inspect(&s, 202).availability, Availability::Unknown);
+        assert!(!owned_app_missing_running_row(&s, 202));
+        assert_eq!(inspect(&s, 203).copy_counts(), Some((1, 1)));
+        s.apply(&Event::Link(Link::Offline));
+        assert!(!owned_app_missing_running_row(&s, 202));
+        s.apply(&Event::Link(Link::Online));
+        assert!(!owned_app_missing_running_row(&s, 202));
+    }
+
+    #[test]
+    fn w15b_first_malformed_row_stays_distinct_from_no_row() {
+        let make = |owners| make_family(42, &[7, 8, 9], vec![
+            SharedApp { app_id: 202, owners, ..Default::default() },
+        ], vec![]);
+        let mut s = logged_in_state(7, make(vec![7, 8]));
+        assert!(owned_app_missing_running_row(&s, 202));
+        s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![
+            FamilyRunningApp { app_id: 202,
+                playing_members: vec![FamilyPlayingMember { member: 99, owner: 7 }] },
+        ] });
+        assert_eq!(inspect(&s, 202).availability, Availability::Unknown);
+        assert!(!owned_app_missing_running_row(&s, 202));
+
+        let mut s = logged_in_state(7, make(vec![8]));
+        assert!(!owned_app_missing_running_row(&s, 202));
+        s.apply(&Event::Family { steam_id: 7, result: Ok(make(vec![7])) });
+        assert!(matches!(inspect(&s, 202).ownership, Ownership::Owned { .. }));
+        assert_eq!(inspect(&s, 202).availability, Availability::Unknown);
+        assert!(!owned_app_missing_running_row(&s, 202));
+        // A failed family refresh can remove both the index and running
+        // report. It must not clear a same-connection negative fence.
+        s.apply(&Event::Family { steam_id: 7, result: Err("synthetic".into()) });
+        s.apply(&Event::Family { steam_id: 7, result: Ok(make(vec![7])) });
+        assert!(!owned_app_missing_running_row(&s, 202));
+        let mut s = logged_in_state(7, make(vec![7, 7]));
+        s.apply(&Event::Family { steam_id: 7, result: Ok(make(vec![7])) });
+        assert!(!owned_app_missing_running_row(&s, 202));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use super::steam_ui;
 use super::system::power::{
     ACTIONS as POWER_ACTIONS, Availability, Blocked, Failure, Outcome as PowerOutcome, PowerAction, PowerStatus,
     effective_availability, ConfirmContext, ConfirmFocus, ConfirmModal, DestructiveAction, DownloadConsent,
-    managed_desktop_switch_target,
+    managed_desktop_switch_target, PowerReview as ScopedPowerReview, PowerReviewRejection,
 };
 use super::{BigPicture, Frame, Page, Tab, paint, quick_access};
 use client::Command;
@@ -173,6 +173,56 @@ struct PowerReview {
     availability: Option<Availability>,
 }
 
+/// The menu is only a consumer of ROOT's revocable ticket. Never construct a
+/// PowerReviewScope from the visible dialog or silently refresh a stale ticket.
+#[derive(Default)]
+struct OpenScopedReview(Option<ScopedPowerReview>);
+impl OpenScopedReview {
+    fn revoke(&mut self) { if let Some(ticket)=self.0.take(){ticket.revoke();} }
+}
+impl Drop for OpenScopedReview { fn drop(&mut self){self.revoke();} }
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct MenuReviewIdentity {
+    account:SteamId, login:u64, instance:Option<(AppId,u64)>, playing:Option<AppId>, revision:u64,
+    download_revision:u64, visit:u64, online:bool, logged_in:bool, launching:bool,
+}
+impl MenuReviewIdentity {
+    fn current(bp:&BigPicture,f:&Frame)->Self {
+        // Same actor truth used by W16-12's current_power_review_scope.
+        let st=&f.app.state;
+        let instance=st.playing.filter(|id|*id!=0&&st.playing_revision!=0).map(|id|(id,st.playing_revision));
+        Self{account:st.steam_id,login:st.launch_epoch,instance,playing:st.playing,revision:st.playing_revision,
+            download_revision:st.download_consent_revision(),visit:bp.page_focus_epoch,
+            online:st.online(),logged_in:st.phase==client::state::Phase::LoggedIn,launching:st.launching.is_some()}
+    }
+}
+
+type SettingsPowerSource=(u64,u64,Option<Id>,u64,u64);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct SettingsPowerOrigin { visit:u64, owner:SteamId, focus:Option<Id>, opened_bits:u64, login_epoch:u64 }
+impl SettingsPowerOrigin {
+    fn admit(source:SettingsPowerSource,visit:u64,owner:SteamId,login_epoch:u64,frame:u64,opened:f64,
+        settings:bool)->Option<Self>{
+        let (src_visit,src_frame,focus,src_owner,opened_bits)=source;
+        (settings&&src_visit==visit&&src_owner==owner&&frame>=src_frame&&frame-src_frame<=1
+            && opened.is_finite()&&opened.to_bits()==opened_bits)
+            .then_some(Self{visit,owner,focus,opened_bits,login_epoch})
+    }
+    fn current(&self,visit:u64,owner:SteamId,login_epoch:u64,opened:f64,settings:bool)->bool{
+        settings&&self.visit==visit&&self.owner==owner&&self.login_epoch==login_epoch&&self.opened_bits==opened.to_bits()
+    }
+}
+
+fn power_review_reason(reason:PowerReviewRejection)->&'static str{
+    match reason{
+        PowerReviewRejection::StaleReview|PowerReviewRejection::Revoked=>t!("Power review expired. Review the action again."),
+        PowerReviewRejection::AlreadySubmitted=>t!("Request already submitted. Do not repeat it."),
+        PowerReviewRejection::Unavailable=>t!("Power action unavailable."),
+        PowerReviewRejection::Blocked(cause)=>blocked_reason(cause),
+    }
+}
+
 // Display only: the consent decision uses transfer identity, not this label.
 fn quit_download(state: &client::State) -> Option<AppId> {
     let display = active_downloads(state).map(|d| d.app_id).min().or_else(|| state.download_queue.first().copied());
@@ -224,15 +274,30 @@ fn review_snapshot(view: View, state: &client::State, power: &PowerStatus) -> (R
     (review, download)
 }
 
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct WindowMenuScope { stop:StopScope, actor_epoch:u64 }
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+impl WindowMenuScope{
+    fn current(bp:&BigPicture,f:&Frame,app:AppId)->Option<Self>{
+        let stop=StopScope::current(bp,f,app)?;
+        let epoch=f.app.state.launch_epoch;
+        (epoch!=0).then_some(Self{stop,actor_epoch:epoch})
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[derive(Default)]
 struct RunningWindowMenu {
-    identity: Option<(SteamId, AppId, u64)>,
-    next_probe: Option<std::time::Instant>,
+    revision: Option<u64>,
+    scope:Option<WindowMenuScope>,
+    last_probe:Option<std::time::Instant>,
+    plan_time:Option<std::time::Instant>,
+    plan_generation:u64,
     probe: Option<(std::time::Instant, std::sync::mpsc::Receiver<Option<crate::odin_sway::text_target::GameWindowSwitch>>)>,
     plan: Option<crate::odin_sway::text_target::GameWindowSwitch>,
     switching: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Receiver<bool>, std::time::Instant)>,
-    recover_identity: Option<(SteamId, AppId, u64)>,
+    recover_scope: Option<WindowMenuScope>,
     restore_focus: bool,
 }
 
@@ -246,14 +311,47 @@ mod running_window_menu_contract {
         let cancel = Arc::new(AtomicBool::new(false));
         let (_sender, rx) = mpsc::channel();
         let mut window = RunningWindowMenu::default();
-        window.identity = Some((7, 42, 9));
+        let scope=WindowMenuScope{stop:StopScope{owner:1,login:2,instance:3,app:42,playing_revision:9,visit:4,page:0},actor_epoch:7};
+        window.bind_scope(scope);
         window.switching = Some((cancel.clone(), rx, Instant::now() - Duration::from_secs(2)));
-        assert_eq!(window.poll(7, 42, 9, &egui::Context::default()), Some(false));
+        assert_eq!(window.poll(scope, &egui::Context::default()),Some(false));
         assert!(cancel.load(Ordering::Acquire));
         assert!(window.switching.is_none());
-        assert_eq!(window.identity, None);
-        assert_eq!(window.recover_identity, Some((7, 42, 9)));
+        assert_eq!(window.scope, Some(scope));
+        assert_eq!(window.revision, Some(9));
+        assert_eq!(window.recover_scope, Some(scope));
+        assert!(window.plan.is_none() && window.plan_time.is_none() && window.probe.is_none());
+        assert!(!window.fresh_plan(Instant::now()));
         assert!(!window.restore_focus);
+    }
+
+    #[test]
+    fn w16_window_scope_change_retires_switch_and_recovery_without_hardware() {
+        let old=WindowMenuScope{stop:StopScope{owner:1,login:2,instance:3,app:42,playing_revision:9,visit:4,page:0},actor_epoch:7};
+        let nexts=[
+            WindowMenuScope{stop:StopScope{owner:8,..old.stop},..old},
+            WindowMenuScope{stop:StopScope{login:8,..old.stop},..old},
+            WindowMenuScope{stop:StopScope{instance:8,..old.stop},..old},
+            WindowMenuScope{stop:StopScope{app:43,..old.stop},..old},
+            WindowMenuScope{stop:StopScope{playing_revision:10,..old.stop},..old},
+            WindowMenuScope{stop:StopScope{visit:8,..old.stop},..old},
+            WindowMenuScope{stop:StopScope{page:8,..old.stop},..old},
+            WindowMenuScope{actor_epoch:8,..old},
+        ];
+        for next in nexts {
+            let mut window=RunningWindowMenu::default();
+            window.bind_scope(old);
+            let cancel=Arc::new(AtomicBool::new(false));
+            let (_sender,rx)=mpsc::channel();
+            window.switching=Some((cancel.clone(),rx,Instant::now()));
+            window.recover_scope=Some(old);
+            window.restore_focus=true;
+            window.bind_scope(next);
+            assert!(cancel.load(Ordering::Acquire));
+            assert_eq!(window.scope,Some(next));
+            assert!(window.switching.is_none()&&window.recover_scope.is_none()&&!window.restore_focus);
+            assert!(!window.fresh_plan(Instant::now()));
+        }
     }
 }
 
@@ -268,54 +366,64 @@ impl Drop for RunningWindowMenu {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl RunningWindowMenu {
-    fn poll(&mut self, owner: SteamId, id: AppId, revision: u64, ctx: &egui::Context) -> Option<bool> {
-        use std::{sync::mpsc::{self, TryRecvError}, time::{Duration, Instant}};
-        let key = (owner, id, revision);
-        if self.identity != Some(key) {
-            let recovering = self.recover_identity == Some(key);
-            *self = Self::default();
-            self.identity = Some(key);
-            self.recover_identity = recovering.then_some(key);
+    fn update_plan(&mut self,plan:Option<crate::odin_sway::text_target::GameWindowSwitch>,now:std::time::Instant){
+        if self.plan!=plan{
+            static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+            self.plan_generation=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
         }
-        if owner == 0 || id == 0 { return None; }
-        // A second window can appear or disappear without a new game event.
-        let now = Instant::now();
-        ctx.request_repaint_after(Duration::from_secs(1));
-        if self.probe.is_none() && self.switching.is_none() && self.next_probe.is_none_or(|due| due <= now) {
-            self.next_probe = Some(now + Duration::from_secs(1));
-            let (tx, rx) = mpsc::channel();
-            let repaint = ctx.clone();
-            let thread = std::thread::Builder::new().name("running-window-probe".into()).spawn(move || {
-                let plan = crate::odin_sway::text_target::probe_game_window_switch(id);
-                if tx.send(plan).is_ok() {
-                    repaint.request_repaint();
-                }
+        self.plan=plan;self.plan_time=plan.map(|_|now);
+    }
+    fn probe_due(&self,now:std::time::Instant)->bool{
+        self.probe.is_none()&&self.switching.is_none()&&self.last_probe.is_none_or(|t|
+            now.saturating_duration_since(t)>=std::time::Duration::from_millis(1800))
+    }
+    fn fresh_plan(&self,now:std::time::Instant)->bool{
+        self.plan.is_some()&&self.plan_time.is_some_and(|t|
+            now.checked_duration_since(t).is_some_and(|age|age<std::time::Duration::from_millis(2500)))
+    }
+    fn bind_scope(&mut self, scope:WindowMenuScope) {
+        if self.scope!=Some(scope){
+            // Dropping the old route cancels its in-flight switch, including
+            // same-AppID login / instance / page / visit / actor epoch changes.
+            *self=Self::default();
+            self.scope=Some(scope);self.revision=Some(scope.stop.playing_revision);
+        }
+    }
+    fn poll(&mut self, scope:WindowMenuScope, ctx:&egui::Context)->Option<bool>{
+        use std::{sync::mpsc::{self,TryRecvError},time::{Duration,Instant}};
+        let now=Instant::now();
+        self.bind_scope(scope);
+        if self.plan.is_some()&&!self.fresh_plan(now){self.update_plan(None,now);}
+        if let Some((started,probe))=&self.probe{
+            // Bound the age by the worker acquisition, not UI delivery.
+            let began=*started;
+            match probe.try_recv(){
+                Ok(plan) if now.checked_duration_since(began).is_some_and(|age|age<Duration::from_millis(1000))=>{
+                    self.probe=None;self.update_plan(plan,began);
+                    self.restore_focus=self.recover_scope.take()==Some(scope)&&self.plan.is_some();
+                },
+                Ok(_) | Err(TryRecvError::Disconnected)=>{
+                    self.probe=None;self.update_plan(None,now);
+                    self.recover_scope=None;self.restore_focus=false;
+                },
+                Err(TryRecvError::Empty) if started.elapsed()>=Duration::from_millis(1000)=>{
+                    self.probe=None;self.update_plan(None,now);
+                    self.recover_scope=None;self.restore_focus=false;
+                },
+                Err(TryRecvError::Empty)=>{}
+            }
+        }
+        if self.probe_due(now){
+            self.last_probe=Some(now);
+            let (tx,rx)=mpsc::channel();let repaint=ctx.clone();
+            let thread=std::thread::Builder::new().name("running-window-probe".into()).spawn(move||{
+                let plan=crate::odin_sway::text_target::probe_game_window_switch(scope.stop.app);
+                if tx.send(plan).is_ok(){repaint.request_repaint();}
             });
-            if thread.is_ok() {
-                self.probe = Some((Instant::now(), rx));
-                ctx.request_repaint_after(Duration::from_millis(1000));
-            }
+            if thread.is_ok(){self.probe=Some((now,rx));}
         }
-        if let Some((started, probe)) = &self.probe {
-            match probe.try_recv() {
-                Ok(plan) => {
-                    self.plan = plan;
-                    self.probe = None;
-                    self.restore_focus = self.recover_identity.take() == Some(key) && self.plan.is_some();
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.probe = None;
-                    self.plan = None;
-                    self.recover_identity = None;
-                }
-                Err(TryRecvError::Empty) if started.elapsed() >= Duration::from_millis(1000) => {
-                    self.probe = None;
-                    self.plan = None;
-                    self.recover_identity = None;
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
+        ctx.request_repaint_after(Duration::from_millis(500));
+
         let (cancelled, reply, started) = self.switching.as_ref()?;
         let result = match reply.try_recv() {
             Ok(success) => success,
@@ -328,30 +436,35 @@ impl RunningWindowMenu {
         };
         self.switching = None;
         if !result {
-            // Refresh read-only proof after failure; never retry the write or
-            // reuse a stale plan across owner, AppId or launch generations.
-            self.plan = None;
-            self.probe = None;
-            self.next_probe = None;
-            self.recover_identity = Some(key);
-            self.identity = None;
+            // Refresh read-only proof after failure; never retry the write.
+            // Recover focus only under the exact original owner/visit/epoch.
+            self.update_plan(None,now);
+            self.probe=None;
+            self.last_probe=None;
+            self.restore_focus=false;
+            self.recover_scope=Some(scope);
             ctx.request_repaint();
         }
         Some(result)
     }
 
-    fn request_switch(&mut self, owner: SteamId, id: AppId, revision: u64, ctx: &egui::Context) {
-        use std::sync::{Arc, atomic::AtomicBool, mpsc};
-        if self.identity != Some((owner, id, revision)) || owner == 0 || id == 0 || self.switching.is_some() {
-            return;
-        }
-        let Some(plan) = self.plan.take() else { return };
-        // A parallel read proof cannot authorize a second write or restore
-        // focus over this in-flight request. Only a fresh post-failure read may.
-        self.probe = None;
-        self.next_probe = None;
-        self.restore_focus = false;
-        self.recover_identity = None;
+    fn request_switch(&mut self,scope:WindowMenuScope,ctx:&egui::Context){
+        use std::sync::{Arc,atomic::AtomicBool,mpsc};
+        let revision=scope.stop.playing_revision;
+        let frame=ctx.cumulative_frame_nr();
+        let picked=ctx.data_mut(|d|{
+            let key=Id::unique("w16-window-pick");
+            let p=d.get_temp::<(u64,u64)>(key);d.remove::<(u64,u64)>(key);p
+        });
+        if self.scope!=Some(scope)||self.revision!=Some(revision)||self.switching.is_some()
+            ||!self.fresh_plan(std::time::Instant::now())||picked!=Some((frame,self.plan_generation)){return;}
+        let Some(plan)=self.plan else{return;};
+        self.update_plan(None,std::time::Instant::now());
+        // Retire pre-dispatch proof, generation, and any pending focus restoration.
+        self.probe=None;
+        self.last_probe=None;
+        self.restore_focus=false;
+        self.recover_scope=None;
         let cancelled = Arc::new(AtomicBool::new(false));
         let guard = cancelled.clone();
         let repaint = ctx.clone();
@@ -366,11 +479,11 @@ impl RunningWindowMenu {
             self.switching = Some((cancelled, rx, std::time::Instant::now()));
             ctx.request_repaint_after(std::time::Duration::from_millis(1500));
         } else {
-            self.plan = None;
-            self.probe = None;
-            self.next_probe = None;
-            self.recover_identity = Some((owner, id, revision));
-            self.identity = None;
+            self.update_plan(None,std::time::Instant::now());
+            self.probe=None;
+            self.last_probe=None;
+            self.restore_focus=false;
+            self.recover_scope=Some(scope);
             ctx.request_repaint();
         }
     }
@@ -776,6 +889,10 @@ pub struct Menu {
     key_down: Option<(egui::Key, f64)>,
     key_requested: bool,
     reviewed: Option<Review>,
+    review_identity:Option<MenuReviewIdentity>,
+    scoped_power:OpenScopedReview,
+    submitted_power:Option<ScopedPowerReview>,
+    settings_power_origin:Option<SettingsPowerOrigin>,
     wait_pointer_up: bool,
     steam_power_origin: SteamPowerOrigin,
     // Do not steal a user-selected row when the capability probe completes.
@@ -829,6 +946,10 @@ impl Menu {
             key_down: None,
             key_requested: false,
             reviewed: None,
+            review_identity:None,
+            scoped_power:OpenScopedReview::default(),
+            submitted_power:None,
+            settings_power_origin:None,
             wait_pointer_up: false,
             desktop_switch: None,
             steam_power_origin: SteamPowerOrigin::None,
@@ -850,12 +971,16 @@ impl Menu {
     }
 
     fn capture_parent_focus(&mut self, current: Option<Id>) {
-        if self.parent_focus.is_none() {
+        if self.parent_focus.is_none() && self.settings_power_origin.is_none() {
             self.parent_focus = current;
         }
     }
 
     fn restore_parent_focus(&self, target: &mut Option<Id>) {
+        if let Some(origin)=self.settings_power_origin.filter(|_|!self.navigated){
+            *target=origin.focus;
+            return;
+        }
         if !self.navigated
             && let Some(id) = self.parent_focus
         {
@@ -898,7 +1023,10 @@ impl Menu {
         self.key_down = None;
         self.key_requested = false;
         self.reviewed = None;
+        self.review_identity=None;
+        self.scoped_power.revoke();
         self.desktop_switch = None;
+        if !view.is_in_power_tree(){self.settings_power_origin=None;}
         if !matches!(self.steam_power_origin, SteamPowerOrigin::Status(_))
             || !matches!(view, View::SystemPower | View::ConfirmSystem(_))
         {
@@ -979,9 +1107,39 @@ impl Menu {
         self.focus.current = Some(power_row_id(action));
     }
 
+    fn admit_settings_power(&mut self,source:SettingsPowerSource,visit:u64,owner:SteamId,login_epoch:u64,frame:u64,settings:bool)->bool{
+        if self.view!=View::Main||self.closing.is_some()||self.navigated{return false;}
+        let Some(origin)=SettingsPowerOrigin::admit(source,visit,owner,login_epoch,frame,self.opened,settings)else{return false;};
+        self.set_view(View::Power);
+        self.parent_focus=origin.focus;
+        self.settings_power_origin=Some(origin);
+        // Opener A/touch release must not become a host action.
+        self.wait_pointer_up=true;
+        self.cancelled=true;
+        true
+    }
+
+    fn retire_power_review(&mut self){
+        self.scoped_power.revoke();
+        if matches!(self.view,View::ConfirmSystem(_)){self.leave_to_parent();}
+        self.focus.current=Some(self.view.default_item());
+        self.power_focus_touched=true;
+        self.pad_target=None;self.key_down=None;self.key_requested=false;
+        self.press=false;self.dir=None;self.wait_pointer_up=true;self.cancelled=true;
+    }
+
     /// Reduce the current view to its parent and the row that opened it.
     /// Running-game Exit and host Power use independent confirmation origins.
     fn leave_to_parent(&mut self) -> bool {
+        if self.view==View::Power && self.settings_power_origin.is_some(){
+            self.scoped_power.revoke();
+            self.reviewed=None;self.review_identity=None;
+            self.cancel_native_pad();
+            self.pad_target=None;self.key_down=None;self.key_requested=false;self.press=false;self.dir=None;
+            self.wait_pointer_up=true;
+            self.closing=Some(self.opened);self.cancelled=true;
+            return true;
+        }
         if matches!(self.view, View::RunningRecording(_)) && self.running_recorder.review.take().is_some() {
             self.running_recorder.button = 0; return true;
         }
@@ -1211,7 +1369,7 @@ impl Menu {
         };
         if invalid || self.reviewed.as_ref().is_some_and(|old|
             old.account != state.account || old.playing != state.playing || old.power != state.power
-                || (matches!(self.view, View::ConfirmStop(_) | View::ConfirmClient { .. }) && old.playing_revision != state.playing_revision))
+                || old.playing_revision != state.playing_revision)
         {
             self.blur();
             return false;
@@ -1225,6 +1383,10 @@ impl Menu {
                 _ => false,
             };
             if unchanged { return true; }
+            if matches!(self.view,View::ConfirmSystem(_)) && self.scoped_power.0.is_some(){
+                self.retire_power_review();
+                return false;
+            }
             // The account, game and power capability still match. Reopen just this
             // question on Cancel; clear all old controller/keyboard activation.
             let view = self.view;
@@ -1361,7 +1523,7 @@ impl Menu {
             return Outcome::None;
         }
         // Cancel owns a mixed batch even if A precedes B in the producer list.
-        if matches!(self.view, View::ConfirmStop(_))
+        if self.view.confirm_id().is_some()
             && presses.iter().any(|(p, _)| matches!(p, Press::B | Press::Guide | Press::Start))
         {
             self.press = false;
@@ -1456,6 +1618,19 @@ pub(super) fn show_with_picture_scale(
         if first { crate::odin_session::sample_controller_handoff(&f.app._rt, "first-menu"); }
     }
     menu.nav_sounds = f.app.prefs.ui_nav_sounds;
+    let from_settings=bp.page()==Page::Settings&&!bp.in_game()&&bp.surface==super::PictureSurface::Launcher;
+    let settings_source=ui.ctx().data_mut(|d|{
+        let key=Id::unique("w16-power-menu-from-settings");
+        let source=d.get_temp::<SettingsPowerSource>(key);d.remove::<SettingsPowerSource>(key);source
+    });
+    if let Some(source)=settings_source
+        && menu.admit_settings_power(source,bp.page_focus_epoch,f.app.state.steam_id,f.app.state.launch_epoch,ui.ctx().cumulative_frame_nr(),from_settings) {
+        if !f.app.demo {bp.power.probe();}
+    }
+    if menu.settings_power_origin.is_some_and(|origin|!origin.current(bp.page_focus_epoch,f.app.state.steam_id,f.app.state.launch_epoch,menu.opened,from_settings)){
+        // No refocus on a different page/account; dropping the open review revokes.
+        menu.navigated=true;ui.ctx().request_repaint();return;
+    }
     menu.capture_parent_focus(bp.focus.current);
     let steam_skin = is_steam_skin(ui.ctx());
     // Don't leave a Steam-only view (or its parent pointer) on AuroraDefault.
@@ -1481,9 +1656,9 @@ pub(super) fn show_with_picture_scale(
     let (can_switch_windows, switched_window, switch_failed) = if let View::RunningGame(id) = menu.view
         && menu.closing.is_none()
         && bp.surface == super::PictureSurface::Drawer
-        && f.app.state.playing == Some(id)
+        && let Some(scope)=WindowMenuScope::current(bp,f,id)
     {
-        let result = menu.game_windows.poll(f.app.state.steam_id, id, f.app.state.playing_revision, ui.ctx());
+        let result=menu.game_windows.poll(scope,ui.ctx());
         let switched = result == Some(true);
         let failed = result == Some(false);
         if failed {
@@ -1496,16 +1671,27 @@ pub(super) fn show_with_picture_scale(
             menu.press = false;
         }
         if menu.dir.is_some() {
-            menu.game_windows.recover_identity = None;
+            menu.game_windows.recover_scope = None;
         }
-        (switched || menu.game_windows.plan.is_some() || menu.game_windows.switching.is_some(), switched, failed)
+        let fresh=menu.game_windows.fresh_plan(std::time::Instant::now());
+        let frame=ui.ctx().cumulative_frame_nr();
+        let key=Id::unique("w16-window-plan");
+        ui.ctx().data_mut(|d|{
+            if fresh{d.insert_temp(key,(frame,menu.game_windows.plan_generation));}else{d.remove::<(u64,u64)>(key);}
+        });
+        (switched||fresh||menu.game_windows.switching.is_some(),switched,failed)
     } else {
-        (false, false, false)
+        menu.game_windows=RunningWindowMenu::default();
+        ui.ctx().data_mut(|d|d.remove::<(u64,u64)>(Id::unique("w16-window-plan")));
+        (false,false,false)
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let can_switch_windows = false;
     let open_secs = if steam_skin { SpMotion::MAIN_MENU_SLIDE_SECS } else { OPEN_SECS };
-    let Some((e, animating)) = drawer_position(now, menu.opened, menu.closing, open_secs, f.app.prefs.bigpicture_instant_menus) else {
+    let immediate=menu_motion_immediate(ui.ctx(),f.app.prefs.bigpicture_instant_menus);
+    let frame=ui.ctx().cumulative_frame_nr();
+    ui.ctx().data_mut(|d|d.insert_temp(Id::unique("w16-menu-motion"),(frame,immediate)));
+    let Some((e, animating)) = drawer_position(now, menu.opened, menu.closing, open_secs, immediate) else {
         menu.restore_parent_focus(&mut bp.focus.current);
         ui.ctx().request_repaint();
         return;
@@ -1542,14 +1728,40 @@ pub(super) fn show_with_picture_scale(
         bp.power.probe();
         power = bp.power.snapshot();
     }
-    // A client confirmation cannot survive losing the supervisor, launcher or reviewed game epoch.
+    let live_identity=MenuReviewIdentity::current(bp,f);
+    let mut retired=false;
+    // The generic review identity does not establish that the managed client
+    // supervisor is still the one that was reviewed on the opening frame.
     if let View::ConfirmClient { restart } = menu.view
         && (!steam_skin || !client_row_ready(bp, f.app, restart) || menu.lifecycle_stamp.is_none()
             || menu.lifecycle_stamp != f.app.client_lifecycle_confirmation_stamp())
     {
         menu.leave_to_parent();
-        menu.wait_pointer_up = true;
+        menu.cancel_native_pad();
+        menu.press=false;menu.dir=None;menu.wait_pointer_up=true;menu.cancelled=true;
+        retired=true;
         ui.ctx().request_repaint();
+    }
+    if menu.view.confirm_id().is_some()&&!matches!(menu.view,View::ConfirmStop(_)){
+        if menu.review_identity.is_some_and(|old|old!=live_identity){
+            if matches!(menu.view,View::ConfirmSystem(_)){menu.retire_power_review();}else{
+                menu.blur();menu.focus.current=Some(menu.view.default_item());menu.power_focus_touched=true;menu.wait_pointer_up=true;
+            }
+            retired=true;
+        }else if menu.review_identity.is_none()&&!matches!(menu.view,View::ConfirmSystem(_)){
+            // Existing external ask_leave entry captures the first review before paint.
+            menu.review_identity=Some(live_identity);
+        }
+    }
+    if matches!(menu.view,View::ConfirmSystem(_))&&
+        (menu.review_identity!=Some(live_identity)||!menu.scoped_power.0.as_ref().is_some_and(|ticket|bp.power.review_is_current(ticket))){
+        menu.retire_power_review();retired=true;
+        f.actions.push(Action::Toast(t!("Power review expired. Review the action again.").into()));
+    }
+    if let Some(reason)=menu.submitted_power.as_ref().and_then(|t|t.rejection()){
+        menu.submitted_power=None;
+        f.actions.push(Action::Toast(power_review_reason(reason).into()));
+        if menu.view==View::SystemPower{menu.focus.current=Some(menu_id("back"));menu.cancelled=true;}
     }
     let (review_state, download) = review_snapshot(menu.view, &f.app.state, &power);
     // Probe only while the switch could be visible/reviewed. Never execute from discovery.
@@ -1562,7 +1774,14 @@ pub(super) fn show_with_picture_scale(
             menu.blur();
         }
     }
-    let mut ready = menu.review(&review_state, bp.in_game());
+    let was_power_review=matches!(menu.view,View::ConfirmSystem(_));
+    let mut ready=!retired&&menu.review(&review_state,bp.in_game());
+    if was_power_review && !matches!(menu.view,View::ConfirmSystem(_)){
+        menu.retire_power_review();ready=false;
+    }
+    if matches!(menu.view,View::ConfirmSystem(_)) && menu.scoped_power.0.is_none(){
+        menu.retire_power_review();ready=false;
+    }
     if menu.view == View::ConfirmDesktop {
         if let Some(guard) = menu.desktop_switch.as_mut()
             && guard.permits(desktop_target.as_ref(), &f.app.state)
@@ -1789,7 +2008,15 @@ pub(super) fn show_with_picture_scale(
             }),
             _ => true,
         };
-        let valid = ready && stop_ready && menu.permits_dispatch(expected, &f.app.state, &bp.power.snapshot(), bp.in_game());
+        let identity_ready=matches!(expected,View::ConfirmStop(_))
+            || menu.review_identity==Some(MenuReviewIdentity::current(bp,f));
+        let power_ready=!matches!(expected,View::ConfirmSystem(_))||
+            menu.scoped_power.0.as_ref().is_some_and(|ticket|bp.power.review_is_current(ticket));
+        let valid=ready&&stop_ready&&identity_ready&&power_ready
+            &&menu.permits_dispatch(expected,&f.app.state,&bp.power.snapshot(),bp.in_game());
+        if !valid&&matches!(expected,View::ConfirmSystem(_)){
+            menu.retire_power_review();
+        }
         if !valid { ui.ctx().request_repaint(); }
         valid
     });
@@ -1806,9 +2033,15 @@ pub(super) fn show_with_picture_scale(
             if view == View::SystemPower || (steam_skin && !bp.in_game() && view == View::Power) {
                 bp.power.probe();
             }
-            if matches!(view, View::ConfirmSystem(_)) {
-                bp.power.clear_outcome();
-            }
+            let scoped=if let View::ConfirmSystem(kind)=view{
+                let Some(ticket)=bp.power.review_power(kind)else{
+                    f.actions.push(Action::Toast(t!("Power action unavailable.").into()));
+                    menu.focus.current=Some(menu.view.default_item());menu.power_focus_touched=true;
+                    menu.press=false;menu.pad_target=None;menu.wait_pointer_up=true;menu.cancelled=true;
+                    bp.power.probe();bp.menu=Some(menu);ui.ctx().request_repaint();return;
+                };
+                bp.power.clear_outcome();Some(ticket)
+            }else{None};
             // Cancel/blur/stale paths derive the restored row from the view.
             if view == View::ConfirmDesktop && desktop_target.is_none() { return; }
             let stop_scope = match view {
@@ -1835,7 +2068,16 @@ pub(super) fn show_with_picture_scale(
                     menu.reviewed = Some(review_snapshot(view, &f.app.state, &power).0);
                 } else {
                     menu.leave_to_parent();
+                    menu.wait_pointer_up=true;menu.cancelled=true;
                 }
+            }
+            if menu.view==view {
+                if view.confirm_id().is_some()&&!matches!(view,View::ConfirmStop(_)){
+                    menu.review_identity=Some(MenuReviewIdentity::current(bp,f));
+                }
+                menu.scoped_power.0=scoped;
+            }else if let Some(ticket)=scoped{
+                ticket.revoke();
             }
             if let Some(scope) = stop_scope {
                 menu.stop_review = Some(StopReview { scope, from_detail: false, opened: now,
@@ -1853,7 +2095,22 @@ pub(super) fn show_with_picture_scale(
             ui.ctx().request_repaint();
         }
         Some(MenuAction::System(action)) => {
-            menu.submit_system_request(action, |kind| bp.power.perform(kind), || bp.power.probe());
+            // Only the originally reviewed ticket may be admitted. Taking it
+            // before set_view prevents cancelling a successfully queued clone.
+            if let Some(ticket)=menu.scoped_power.0.take(){
+                match bp.power.perform_scoped(action,ticket.clone()){
+                    Ok(())=>{
+                        menu.submitted_power=Some(ticket);
+                        menu.submit_system_request(action,|_|true,||{});
+                    }
+                    Err(reason)=>{
+                        if reason!=PowerReviewRejection::AlreadySubmitted{ticket.revoke();}
+                        menu.retire_power_review();
+                        f.actions.push(Action::Toast(power_review_reason(reason).into()));
+                        bp.power.probe();
+                    }
+                }
+            }else{menu.retire_power_review();}
             ui.ctx().request_repaint();
         }
         Some(MenuAction::Tab(tab)) => {
@@ -1964,7 +2221,9 @@ pub(super) fn show_with_picture_scale(
         Some(MenuAction::SwitchRunningWindow(id)) => {
             if f.app.state.playing == Some(id) {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                menu.game_windows.request_switch(f.app.state.steam_id, id, f.app.state.playing_revision, ui.ctx());
+                if let Some(scope)=WindowMenuScope::current(bp,f,id){
+                    menu.game_windows.request_switch(scope,ui.ctx());
+                }
             }
         }
         Some(MenuAction::QuickAccess) => {
@@ -2569,6 +2828,10 @@ pub(super) fn running_game(rows: &mut DrawerRows<'_>, state: &client::State, id:
         rows.theme.text,
         rect.width() - 32.0 * s,
     );
+}
+
+fn menu_motion_immediate(ctx:&egui::Context,instant:bool)->bool{
+    instant||paint::is_reduced_motion_ctx(ctx)
 }
 
 /// None releases the layer without waiting for another animation frame.
@@ -5368,4 +5631,43 @@ fn detail_stop_b_preempts_a_without_dispatch() {
     menu.focus.current = Some(Id::unique(("bp-stop", 42)));
     assert!(matches!(menu.input(&[(Press::A, false), (Press::B, false)], 2.0), Outcome::None));
     assert!(menu.closing.is_some() && menu.stop_review.is_none() && !menu.press);
+}
+
+#[cfg(test)]
+mod w16_menu_contract_tests{
+    use super::*;
+    #[test]
+    fn w16_settings_power_source_same_visit_once_and_return(){
+        let origin=Id::unique("power-settings-row");
+        let source=(9,7,Some(origin),12,1.0f64.to_bits());
+        let mut m=Menu::new(1.0);m.nav_sounds=false;
+        assert!(!m.admit_settings_power(source,10,12,3,7,true));
+        assert!(!m.admit_settings_power(source,9,13,3,7,true));
+        assert!(!m.admit_settings_power(source,9,12,3,9,true));
+        assert!(m.admit_settings_power(source,9,12,3,8,true));
+        assert_eq!(m.view,View::Power);
+        assert!(!m.settings_power_origin.unwrap().current(9,12,4,1.0,true));
+        assert!(!m.admit_settings_power(source,9,12,3,8,true));
+        assert!(m.leave_to_parent());assert!(m.closing.is_some());
+        let mut focus=None;m.restore_parent_focus(&mut focus);assert_eq!(focus,Some(origin));
+    }
+    #[test]
+    fn w16_expired_power_review_returns_safe_cancel_and_clears_edges(){
+        let mut m=Menu::new(1.0);m.nav_sounds=false;
+        m.open_action_view(View::Power,true);
+        m.open_action_view(View::ConfirmSystem(PowerAction::Sleep),true);
+        m.press=true;m.pad_target=Some(power_row_id(PowerAction::Sleep));
+        m.retire_power_review();
+        assert_eq!(m.view,View::Power);assert_eq!(m.focus.current,Some(menu_id("power-cancel")));
+        assert!(m.cancelled&&m.wait_pointer_up&&!m.press&&m.pad_target.is_none());
+    }
+    #[test]
+    fn w16_menu_motion_combines_reduced_and_instant_flags(){
+        let ctx=egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx,false);assert!(!menu_motion_immediate(&ctx,false));
+        assert!(menu_motion_immediate(&ctx,true));
+        paint::set_reduced_motion_ctx(&ctx,true);assert!(menu_motion_immediate(&ctx,false));
+        assert_eq!(drawer_position(1.0,0.9,None,OPEN_SECS,menu_motion_immediate(&ctx,false)),Some((1.0,false)));
+        assert_eq!(drawer_position(1.0,0.9,Some(1.0),OPEN_SECS,menu_motion_immediate(&ctx,false)),None);
+    }
 }
