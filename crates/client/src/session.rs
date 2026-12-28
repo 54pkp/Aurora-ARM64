@@ -1587,6 +1587,7 @@ fn download_action(command: &Command) -> bool {
         | Command::SubmitFrozenDlc(_) | Command::CancelFrozenDlc { .. }
         | Command::PauseDownload { .. } | Command::ResumeDownload { .. }
         | Command::CancelDownload { .. } | Command::CancelReviewedDownload { .. } | Command::ReorderDownloads(_)
+        | Command::ReorderDownloadsChecked(_)
         | Command::CancelMove { .. } | Command::CancelMoveScoped { .. } | Command::CancelVerify { .. }
         | Command::VerifyGameScoped { .. } | Command::CancelVerifyScoped { .. }
         | Command::RetryQueueSave | Command::MoveGame { .. } | Command::VerifyGame { .. }
@@ -8673,6 +8674,20 @@ async fn online(
                         st.cart.review(st.me, st.link, st.wallet_currency, request);
                     }
                 }
+
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::ReorderDownloadsChecked(request)) => {
+                    // Claim the terminal receipt once, even if someone cloned
+                    // a Command. Same-account re-login also retires the witness.
+                    if let Some(reply) = request.take_reply() {
+                        let result = if issued <= download_login {
+                            crate::DownloadReorderOutcome::Stale
+                        } else {
+                            st.apply_checked_download_reorder(&request, sink)
+                        };
+                        let _ = reply.send(result);
+                    }
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(ref cmd) if download_action(cmd) && issued <= download_login => continue,
                 // Always consume the envelope here, including on platforms without a
@@ -10492,6 +10507,13 @@ async fn online(
                     st.cancel_download(app_id,sink);
                     st.pump(sink,&dl_tx);
                 }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::ReorderDownloads(_)) => {
+                    // Native order changes require a reviewed actor witness.
+                    // A legacy full order is not authority to update this queue.
+                    tracing::debug!("unchecked native download reorder refused");
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 Some(Command::ReorderDownloads(order)) => {
                     st.queue = reorder(std::mem::take(&mut st.queue), &order);
                     st.save_downloads(sink);
@@ -12937,6 +12959,28 @@ impl Online {
             && self.active.is_none() && self.queue.is_empty() && self.held.has_reconnect_wake() }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         { false }
+    }
+
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn apply_checked_download_reorder(
+        &mut self, request: &crate::DownloadReorderRequest, sink: &Sink,
+    ) -> crate::DownloadReorderOutcome {
+        use crate::{DownloadReorderOutcome as Outcome, DownloadReorderWitness};
+        let queue: Vec<_> = self.queue.iter().map(|q| q.app_id).collect();
+        let Some(current) = DownloadReorderWitness::actor_snapshot(
+            self.me, self.launch_epoch, self.link, &self.held, &queue,
+            self.active.as_ref().map(|(id, _)| *id),
+            self.active_req.as_ref().map(|req| req.app_id),
+        ) else { return Outcome::Unavailable; };
+        // No awaits between actor snapshot, compare, mutation and revision
+        // retirement. Even same-set ABA gets a new held queue revision.
+        let Some(swaps) = request.witness.move_swaps(&current, request.moved, request.target)
+            else { return Outcome::Stale; };
+        for (left, right) in swaps { self.queue.swap(left, right); }
+        self.save_downloads(sink);
+        sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
+        Outcome::Applied
     }
 
     /// Unfinished downloads (running first, then the queue), per account.
@@ -16632,7 +16676,8 @@ fn validate_support_ticket_url(url: &str) -> Result<reqwest::Url, String> {
 }
 
 /// The queue in the order asked for; games not in `order` follow, in the
-/// order they were, so nothing is ever dropped.
+/// order they were, so nothing is ever dropped. Legacy non-native path only.
+#[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
 fn reorder(queue: std::collections::VecDeque<crate::download::InstallRequest>, order: &[AppId]) -> std::collections::VecDeque<crate::download::InstallRequest> {
     let mut rest: Vec<_> = queue.into_iter().collect();
     let mut out = std::collections::VecDeque::with_capacity(rest.len());

@@ -857,6 +857,180 @@ mod scoped_status_ticket_tests {
     }
 }
 
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadReorderWitness {
+    owner: SteamId,
+    login_epoch: u64,
+    revision: u64,
+    link: Link,
+    worker: Option<(AppId, u64)>,
+    queue: Vec<AppId>,
+    upcoming: Vec<AppId>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl DownloadReorderWitness {
+    /// Both the complete actor queue and the rendered movable projection are
+    /// captured, not reconstructed after activation. Unpublished, ambiguous,
+    /// or unknown scopes do not produce a command witness.
+    fn from_snapshot(
+        owner: SteamId, login_epoch: u64, revision: u64, link: Link,
+        worker: Option<(AppId, u64)>, queue: &[AppId], upcoming: &[AppId],
+        published: bool,
+    ) -> Option<Self> {
+        if !published || owner == 0 || login_epoch == 0 || revision == 0
+            || worker.is_some_and(|(app, job)| app == 0 || job == 0)
+            || queue.iter().any(|id| *id == 0)
+            || queue.iter().copied().collect::<std::collections::HashSet<_>>().len() != queue.len()
+            || upcoming.iter().copied().collect::<std::collections::HashSet<_>>().len() != upcoming.len()
+            || upcoming.iter().any(|id| *id == 0 || worker.is_some_and(|(app, _)| app == *id))
+            || queue.iter().copied().filter(|id| upcoming.contains(id)).ne(upcoming.iter().copied())
+        {
+            return None;
+        }
+        Some(Self { owner, login_epoch, revision, link, worker,
+            queue: queue.to_vec(), upcoming: upcoming.to_vec() })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn capture(
+        state: &State, queue_published: bool, upcoming: &[AppId],
+        worker: Option<(AppId, u64)>,
+    ) -> Option<Self> {
+        use download::held::CancelTarget;
+        if state.phase != state::Phase::LoggedIn || state.account == "demo"
+            || !state.held.catalog_ready || state.held.worker() != worker {
+            return None;
+        }
+        let CancelTarget::Queued { revision } = state.held.queued_target()? else { return None; };
+        let projected = Self::project(&state.download_queue, worker, |id| state.download_held(id));
+        if projected != upcoming { return None; }
+        Self::from_snapshot(state.steam_id, state.launch_epoch, revision, state.link,
+            worker, &state.download_queue, upcoming, queue_published)
+    }
+
+    fn project(queue: &[AppId], worker: Option<(AppId, u64)>, held: impl Fn(AppId) -> bool) -> Vec<AppId> {
+        let mut seen = std::collections::HashSet::new();
+        queue.iter().copied().filter(|&id| id != 0 && worker.is_none_or(|(app, _)| app != id)
+            && !held(id) && seen.insert(id)).collect()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn actor_snapshot(
+        owner: SteamId, login_epoch: u64, link: Link,
+        held: &download::held::Queue, queue: &[AppId],
+        active: Option<AppId>, active_request: Option<AppId>,
+    ) -> Option<Self> {
+        let worker = held.worker();
+        if !held.catalog_ready || worker.map(|(app, _)| app) != active || active != active_request {
+            return None;
+        }
+        let download::held::CancelTarget::Queued { revision } = held.queued_target()? else { return None; };
+        let upcoming = Self::project(queue, worker, |id| held.has(id));
+        Self::from_snapshot(owner, login_epoch, revision, link, worker, queue, &upcoming, true)
+    }
+
+    // Indices only in the verified original queue. Mutate by adjacent swaps
+    // of movable rows (hidden/held rows retain their slots), not by filtering
+    // a stale order and appending whatever arrived later.
+    pub(crate) fn move_swaps(
+        &self, current: &Self, moved: AppId, target: AppId,
+    ) -> Option<Vec<(usize, usize)>> {
+        if self != current || moved == target { return None; }
+        let from = self.upcoming.iter().position(|id| *id == moved)?;
+        let to = self.upcoming.iter().position(|id| *id == target)?;
+        let slots: Vec<_> = self.queue.iter().enumerate()
+            .filter_map(|(index, id)| self.upcoming.contains(id).then_some(index)).collect();
+        if slots.len() != self.upcoming.len() { return None; }
+        Some(if from < to {
+            (from..to).map(|i| (slots[i], slots[i + 1])).collect()
+        } else {
+            (to..from).rev().map(|i| (slots[i + 1], slots[i])).collect()
+        })
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadReorderOutcome {
+    /// The actor changed its live order. Persistence failure is separately
+    /// published via the existing HeldDownloads unsaved flag.
+    Applied,
+    Stale,
+    Unavailable,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone)]
+pub struct DownloadReorderRequest {
+    pub(crate) witness: DownloadReorderWitness,
+    pub(crate) moved: AppId,
+    pub(crate) target: AppId,
+    reply: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<DownloadReorderOutcome>>>>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl DownloadReorderRequest {
+    pub(crate) fn take_reply(&self) -> Option<tokio::sync::oneshot::Sender<DownloadReorderOutcome>> {
+        self.reply.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+#[cfg(test)]
+mod w35_checked_reorder_tests {
+    use super::*;
+
+    fn witness(owner: SteamId, epoch: u64, revision: u64, worker: Option<(AppId, u64)>,
+        queue: &[AppId], projected: &[AppId]) -> DownloadReorderWitness {
+        DownloadReorderWitness::from_snapshot(owner, epoch, revision, Link::Online,
+            worker, queue, projected, true).unwrap()
+    }
+
+    #[test]
+    fn w35_checked_reorder_exact_order_scope_and_once() {
+        let old = witness(41, 7, 12, Some((99, 3)), &[1, 8, 2, 3], &[1, 2, 3]);
+        let mut q = old.queue.clone();
+        for (a, b) in old.move_swaps(&old, 1, 3).unwrap() { q.swap(a, b); }
+        assert_eq!(q, [2, 8, 3, 1]); // invisible row stays at its slot
+        let next = witness(41, 7, 13, Some((99, 3)), &q, &[2, 3, 1]);
+        assert!(old.move_swaps(&next, 1, 3).is_none());
+        for different in [
+            witness(41, 7, 12, Some((99, 3)), &[1, 8, 4, 2, 3], &[1, 4, 2, 3]),
+            witness(41, 7, 12, Some((99, 3)), &[2, 8, 1, 3], &[2, 1, 3]),
+            witness(41, 7, 13, Some((99, 3)), &[1, 8, 2, 3], &[1, 2, 3]), // ABA/re-entry
+            witness(41, 8, 12, Some((99, 3)), &[1, 8, 2, 3], &[1, 2, 3]),
+            witness(42, 7, 12, Some((99, 3)), &[1, 8, 2, 3], &[1, 2, 3]),
+            witness(41, 7, 12, Some((99, 4)), &[1, 8, 2, 3], &[1, 2, 3]),
+            witness(41, 7, 12, Some((99, 3)), &[1, 8, 2, 3], &[1, 8, 2, 3]),
+        ] {
+            assert!(old.move_swaps(&different, 1, 3).is_none());
+        }
+        let mut offline = old.clone(); offline.link = Link::Offline;
+        assert!(old.move_swaps(&offline, 1, 3).is_none());
+        assert!(old.move_swaps(&old, 8, 3).is_none());
+        assert!(old.move_swaps(&old, 1, 1).is_none());
+        assert!(old.move_swaps(&old, 1, 99).is_none());
+        // Moving upward uses the original destination row just like downward.
+        let mut q = old.queue.clone();
+        for (a, b) in old.move_swaps(&old, 3, 1).unwrap() { q.swap(a, b); }
+        assert_eq!(q, [3, 8, 1, 2]);
+    }
+
+    #[test]
+    fn w35_checked_reorder_unpublished_and_ambiguous_are_unavailable() {
+        let snapshot = |revision, queue: &[AppId], upcoming: &[AppId], published|
+            DownloadReorderWitness::from_snapshot(41, 7, revision, Link::Online, None, queue, upcoming, published);
+        assert!(snapshot(12, &[1, 2], &[1, 2], false).is_none());
+        assert!(snapshot(0, &[1, 2], &[1, 2], true).is_none());
+        assert!(snapshot(12, &[1, 1, 2], &[1, 2], true).is_none());
+        assert!(snapshot(12, &[1, 2], &[2, 1], true).is_none());
+        assert!(snapshot(12, &[1, 2], &[1, 3], true).is_none());
+        assert_eq!(DownloadReorderWitness::project(&[1, 8, 99, 2, 2, 0], Some((99, 3)), |id| id == 8), [1, 2]);
+    }
+}
+
 #[derive(Clone)]
 pub enum Command {
     /// Log in with account name and password.
@@ -1143,6 +1317,8 @@ pub enum Command {
     /// Put the queued downloads in this order (games left out keep their
     /// place after the ones listed). The running download isn't touched.
     ReorderDownloads(Vec<AppId>),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    ReorderDownloadsChecked(DownloadReorderRequest),
     /// Whether downloads may resume by themselves on startup ("Automatic
     /// updates"). Sent at launch and whenever the setting changes.
     SetAutoDownloads(bool),
@@ -1562,6 +1738,8 @@ impl std::fmt::Debug for Command {
             Command::CancelReviewedDownload { app_id, expected, .. } => f.debug_struct("CancelReviewedDownload")
                 .field("app_id", app_id).field("expected", expected).finish(),
             Command::ReorderDownloads(ids) => f.debug_tuple("ReorderDownloads").field(ids).finish(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::ReorderDownloadsChecked(_) => f.write_str("ReorderDownloadsChecked"),
             Command::SetAutoDownloads(on) => f.debug_tuple("SetAutoDownloads").field(on).finish(),
             Command::ProbeRegions { request_id, .. } => f.debug_struct("ProbeRegions").field("request_id", request_id).finish(),
             Command::DownloadRegion { cell_id, host } => f.debug_struct("DownloadRegion").field("cell_id", cell_id).field("host", host).finish(),
@@ -2851,6 +3029,22 @@ impl Client {
         matches!(&self.tx, ClientTx::Engine(..)) && self.send_with_review(
             Command::MoveGame { game, dest_library, selection: Ok(selection) }, None,
         )
+    }
+
+
+    /// Enqueue one checked move to the real actor channel. The receiver is a
+    /// terminal result, not an optimistic acknowledgement of the send.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn try_reorder_downloads(
+        &self, witness: DownloadReorderWitness, moved: AppId, target: AppId,
+    ) -> Option<tokio::sync::oneshot::Receiver<DownloadReorderOutcome>> {
+        witness.move_swaps(&witness, moved, target)?;
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None; };
+        let (reply, received) = tokio::sync::oneshot::channel();
+        let request = DownloadReorderRequest { witness, moved, target,
+            reply: Arc::new(std::sync::Mutex::new(Some(reply))) };
+        tx.send(session::Queued::new(Command::ReorderDownloadsChecked(request), inbox)).ok()?;
+        Some(received)
     }
 
     pub fn send(&self, cmd: Command) {
