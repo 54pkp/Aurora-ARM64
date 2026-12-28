@@ -1733,6 +1733,34 @@ fn user_reserves_display_hint(
     false
 }
 
+/// What the authenticated launch command actually requested, not the game's
+/// observed FPS, its output refresh, or an in-game pacing admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaunchFrameLimitSource {
+    NoKnownProcessRequest,
+    AuroraStaticRequest { fps: u32 },
+    ExternalRequest,
+}
+
+/// Advisory source for the exact active launch and verified native peer.
+/// None means unknown. A static request is frozen at spawn, so editing or
+/// clearing the saved profile doesn't change this running process.
+pub fn managed_launch_frame_limit_source(
+    owner: u64, login: u64, app_id: AppId, revision: u64, peer_pid: u32, peer_start_ticks: u64,
+) -> Option<LaunchFrameLimitSource> {
+    crate::launch::managed_launch_frame_limit_source(
+        owner, login, app_id, revision, peer_pid, peer_start_ticks,
+    )
+}
+
+// A private record of what the exporter itself inserted, not a child marker
+// or evidence that DXVK, MangoHud, or the native layer acted on it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InjectedFrameLimit {
+    pub(crate) dxvk: Option<u32>,
+    pub(crate) mangohud: Option<u32>,
+}
+
 /// Pure/testable application of `profile` onto a game `Command`, clearing stale
 /// `AURORA_PERF_*` markers when unset and wiring MangoHud preload/layer env
 /// when MangoHud is active and present on the system.
@@ -1743,6 +1771,16 @@ pub fn apply_profile_to_command_with(
     mangohud_libs: &[PathBuf],
     mangohud_layer_dir: Option<&Path>,
 ) {
+    apply_profile_to_command_recording_limit(cmd, profile, base_env, mangohud_libs, mangohud_layer_dir);
+}
+
+pub(crate) fn apply_profile_to_command_recording_limit(
+    cmd: &mut Command,
+    profile: &PerformanceProfile,
+    base_env: &BTreeMap<String, String>,
+    mangohud_libs: &[PathBuf],
+    mangohud_layer_dir: Option<&Path>,
+) -> InjectedFrameLimit {
     // Each launcher path builds a new Command. Capture its original, user-owned
     // environment before overlaying this game's preferences; never modify the
     // parent process or reuse an environment derived for a previous launch.
@@ -1754,6 +1792,17 @@ pub fn apply_profile_to_command_with(
     let explicit_scaler = WINE_SCALING_KEYS.iter().any(|key|
         user_reserves_display_hint(cmd, base_env, key));
     let overrides = build_runtime_env_with_framegen(profile, existing, framegen_active, explicit_scaler);
+    let fps = profile.fps_limit.as_u32();
+    let injected = InjectedFrameLimit {
+        dxvk: fps.filter(|_| overrides.contains_key("DXVK_FRAME_RATE")),
+        mangohud: fps.filter(|fps| {
+            !existing.get("MANGOHUD_CONFIG").is_some_and(|config| mangohud_has_external_cap(config))
+                && overrides.get("MANGOHUD_CONFIG").is_some_and(|config| {
+                    config.split(',').filter_map(|token| token.split_once('='))
+                        .any(|(key, value)| key.trim() == "fps_limit" && value.trim().parse::<u32>().ok() == Some(*fps))
+                })
+        }),
+    };
 
     // Always clear any managed AURORA_PERF_* marker that is not active for this
     // launch so resetting/disabling a setting never leaves stale vars behind.
@@ -1813,11 +1862,18 @@ pub fn apply_profile_to_command_with(
             }
         }
     }
+    injected
 }
 
 /// Load the saved performance profile store (respecting `AURORA_ISOLATED_PROBE=1`)
 /// and apply the resolved profile for `app_id` onto `cmd`.
 pub fn apply_to_command(cmd: &mut Command, app_id: Option<AppId>) {
+    apply_to_command_recording_limit(cmd, app_id);
+}
+
+pub(crate) fn apply_to_command_recording_limit(
+    cmd: &mut Command, app_id: Option<AppId>,
+) -> InjectedFrameLimit {
     let isolated = std::env::var_os("AURORA_ISOLATED_PROBE").as_deref() == Some(OsStr::new("1"));
     let profile = if isolated {
         PerformanceProfile::default()
@@ -1835,7 +1891,7 @@ pub fn apply_to_command(cmd: &mut Command, app_id: Option<AppId>) {
     let base_env: BTreeMap<String, String> = std::env::vars().collect();
     let mh_libs = system_mangohud_preload_libs();
     let mh_layer = system_mangohud_layer_dir();
-    apply_profile_to_command_with(cmd, &profile, &base_env, &mh_libs, mh_layer.as_deref());
+    apply_profile_to_command_recording_limit(cmd, &profile, &base_env, &mh_libs, mh_layer.as_deref())
 }
 
 #[cfg(test)]

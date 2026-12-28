@@ -1001,7 +1001,7 @@ fn spawn_tracked_render_child(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let policy = claimed.and_then(|_| {
         odin_display::is_dedicated_wayland_session()
-            .then(|| origin.classify(cmd, |key| std::env::var_os(key))).flatten()
+            .then(|| origin.classified(cmd, |key| std::env::var_os(key))).flatten()
     });
     match cmd.spawn() {
         Ok(child) => {
@@ -1066,6 +1066,15 @@ pub fn managed_render_policy(
     }
 }
 
+pub(crate) fn managed_launch_frame_limit_source(
+    owner: u64, login: u64, app: AppId, revision: u64, pid: u32, birth: u64,
+) -> Option<crate::perf_profile::LaunchFrameLimitSource> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { managed_render_launch::frame_limit_source(owner, login, app, revision, pid, birth) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (owner, login, app, revision, pid, birth); None }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub fn observe_managed_render_launch(
     before: (u64, u64, Option<AppId>, u64),
@@ -1082,8 +1091,23 @@ mod managed_render_launch {
     use super::{AppId, Command, LaunchGeneration, Path, is_env_name, ManagedResolutionLimit, ManagedResolutionStatus};
     use std::time::{Duration, Instant};
     use std::ffi::{OsStr, OsString};
+    use crate::perf_profile::{InjectedFrameLimit, LaunchFrameLimitSource};
 
     type Policy = (bool, bool);
+
+    #[derive(Clone, Copy)]
+    pub(super) struct ClassifiedPolicy {
+        eligibility: Policy,
+        frame_limit: Option<LaunchFrameLimitSource>,
+    }
+
+    fn known_process_limit(fps: Option<u32>, injected: Option<u32>) -> ClassifiedPolicy {
+        let source = match (fps, injected) {
+            (Some(fps), Some(ours)) if fps == ours => LaunchFrameLimitSource::AuroraStaticRequest { fps },
+            _ => LaunchFrameLimitSource::ExternalRequest,
+        };
+        ClassifiedPolicy { eligibility: (true, false), frame_limit: Some(source) }
+    }
 
     // Only keep the structural boundary, not a copy of the game's arguments.
     pub(super) struct CommandOrigin {
@@ -1091,6 +1115,7 @@ mod managed_render_launch {
         program: OsString,
         arg_count: usize,
         resolution: Option<ManagedResolutionLimit>,
+        injected_frame_limit: InjectedFrameLimit,
     }
 
     const POLICY_ENV: &[&str] = &[
@@ -1104,15 +1129,38 @@ mod managed_render_launch {
 
     impl CommandOrigin {
         pub(super) fn of(cmd: &Command, uses_proton: bool) -> Self {
-            Self { uses_proton, program: cmd.get_program().to_owned(), arg_count: cmd.get_args().len(), resolution: None }
+            Self { uses_proton, program: cmd.get_program().to_owned(), arg_count: cmd.get_args().len(),
+                resolution: None, injected_frame_limit: InjectedFrameLimit::default() }
         }
 
         pub(super) fn freeze_resolution(&mut self, limit: Option<ManagedResolutionLimit>) { self.resolution = limit; }
         pub(super) fn resolution(&self) -> Option<ManagedResolutionLimit> { self.resolution }
 
-        pub(super) fn classify(
+        pub(super) fn freeze_frame_limit(&mut self, injected: InjectedFrameLimit) {
+            self.injected_frame_limit = injected;
+        }
+
+        #[cfg(test)]
+        fn classify(&self, cmd: &Command, inherited: impl Fn(&str) -> Option<OsString>) -> Option<Policy> {
+            self.classified(cmd, inherited).map(|p| p.eligibility)
+        }
+
+        pub(super) fn classified(
             &self, cmd: &Command, inherited: impl Fn(&str) -> Option<OsString>,
-        ) -> Option<Policy> {
+        ) -> Option<ClassifiedPolicy> {
+            let mut injected = self.injected_frame_limit;
+            // An inherited setting is not the command assignment we made.
+            if !cmd.get_envs().any(|(key, value)| key == "DXVK_FRAME_RATE" && value.is_some()) {
+                injected.dxvk = None;
+            }
+            if !cmd.get_envs().any(|(key, value)| key == "MANGOHUD_CONFIG" && value.is_some()) {
+                injected.mangohud = None;
+            }
+            let clear_ownership = |limit: &mut InjectedFrameLimit, key: &str| match key {
+                "DXVK_FRAME_RATE" => limit.dxvk = None,
+                "MANGOHUD_CONFIG" => limit.mangohud = None,
+                _ => (),
+            };
             let mut env = std::collections::BTreeMap::<&str, OsString>::new();
             for &key in POLICY_ENV {
                 let value = match cmd.get_envs().find(|(k, _)| *k == OsStr::new(key)) {
@@ -1153,11 +1201,15 @@ mod managed_render_launch {
                         while let Some((&arg, tail)) = words.split_first() {
                             match arg {
                                 "--" => { words = tail; break; }
-                                "-i" | "--ignore-environment" | "-" => env.clear(),
+                                "-i" | "--ignore-environment" | "-" => {
+                                    env.clear();
+                                    injected = InjectedFrameLimit::default();
+                                },
                                 "-u" | "--unset" => {
                                     let (&key, rest) = tail.split_first()?;
                                     if !is_env_name(key) { return None; }
                                     env.remove(key);
+                                    clear_ownership(&mut injected, key);
                                     words = rest;
                                     continue;
                                 }
@@ -1165,6 +1217,7 @@ mod managed_render_launch {
                                     let key = a.strip_prefix("--unset=").or_else(|| a.strip_prefix("-u"))?;
                                     if !is_env_name(key) { return None; }
                                     env.remove(key);
+                                    clear_ownership(&mut injected, key);
                                 }
                                 a if a.starts_with('-') => return None,
                                 _ => break,
@@ -1176,6 +1229,7 @@ mod managed_render_launch {
                             if !is_env_name(name) { return None; }
                             if let Some(&key) = POLICY_ENV.iter().find(|&&key| key == name) {
                                 env.insert(key, OsString::from(value));
+                                clear_ownership(&mut injected, key);
                             }
                             words = rest;
                         }
@@ -1227,18 +1281,21 @@ mod managed_render_launch {
             if (lsfg && lsfg_disabled.contains(&Some(true))) || (vela && vela_disabled == Some(true)) {
                 return None;
             }
-            if lsfg || vela { return Some((false, false)); }
+            if lsfg || vela {
+                return Some(ClassifiedPolicy { eligibility: (false, false), frame_limit: None });
+            }
 
             let hud_flag = switch("MANGOHUD")?;
             let hud_forced = hud_wrapper || layer("mangohud");
             if hud_flag == Some(false) && hud_forced { return None; }
             let hud = hud_forced || hud_flag == Some(true);
             let dxvk = self.uses_proton && switch("PROTON_USE_WINED3D")? != Some(true);
-            let dxvk_rate = match (dxvk, get("DXVK_FRAME_RATE")) {
-                (true, rate) if !rate.is_empty() => rate.parse::<u32>().ok()? > 0,
-                _ => false, // The native route cannot consume this DXVK hint.
-            };
-            if dxvk_rate { return Some((true, false)); }
+            if dxvk && !get("DXVK_FRAME_RATE").is_empty() {
+                let fps = get("DXVK_FRAME_RATE").parse::<u32>().ok()?;
+                if fps != 0 {
+                    return Some(known_process_limit(Some(fps), injected.dxvk));
+                }
+            }
             if dxvk && (!get("DXVK_CONFIG_FILE").is_empty() || !get("DXVK_CONFIG").is_empty()) {
                 // Do not read a private config or infer it has no override.
                 return None;
@@ -1251,14 +1308,17 @@ mod managed_render_launch {
                 for (key, value) in get("MANGOHUD_CONFIG").split(',').filter_map(|v| v.split_once('=')) {
                     if key.trim() != "fps_limit" { continue; }
                     if fps_limit.is_some() { return None; }
-                    fps_limit = Some(value.split('+').try_fold(false, |active, token| {
+                    let active = value.split('+').try_fold(false, |active, token| {
                         Some(token.trim().parse::<u32>().ok()? > 0 || active)
-                    })?);
+                    })?;
+                    fps_limit = Some((active, value.trim().parse::<u32>().ok()));
                 }
                 // No inline cap statement is not evidence about MangoHud's own config.
-                return Some((true, !fps_limit?));
+                let (active, known_fps) = fps_limit?;
+                if active { return Some(known_process_limit(known_fps, injected.mangohud)); }
             }
-            Some((true, true))
+            Some(ClassifiedPolicy { eligibility: (true, true),
+                frame_limit: Some(LaunchFrameLimitSource::NoKnownProcessRequest) })
         }
     }
 
@@ -1298,7 +1358,10 @@ mod managed_render_launch {
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct Ticket { expected: View, base: u64, root: Process, policy: Policy, resolution: Option<ManagedResolutionLimit> }
+    struct Ticket {
+        expected: View, base: u64, root: Process, policy: Policy,
+        resolution: Option<ManagedResolutionLimit>, frame_limit: Option<LaunchFrameLimitSource>,
+    }
 
     const RESOLUTION_TTL: Duration = Duration::from_millis(250);
 
@@ -1342,11 +1405,11 @@ mod managed_render_launch {
         }
         #[cfg(test)]
         fn register(&mut self, grant: &LaunchGeneration, root: Process, policy: Policy) {
-            self.register_with_resolution(grant, root, policy, None);
+            self.register_with_resolution(grant, root, policy, None, None);
         }
 
         fn register_with_resolution(&mut self, grant: &LaunchGeneration, root: Process, policy: Policy,
-            resolution: Option<ManagedResolutionLimit>) {
+            resolution: Option<ManagedResolutionLimit>, frame_limit: Option<LaunchFrameLimitSource>) {
             let Some(view) = self.view else { return; };
             if self.issued.as_ref() != Some(grant) || grant.login == 0
                 || view.owner != grant.owner || view.login != grant.login
@@ -1355,7 +1418,7 @@ mod managed_render_launch {
             }
             self.pending = Some(Ticket {
                 expected: View { playing: Some(grant.app), revision: grant.revision, ..view },
-                base: grant.base_revision, root, policy, resolution,
+                base: grant.base_revision, root, policy, resolution, frame_limit,
             });
         }
         fn advance(&mut self, before: View, after: Option<View>, started: Option<AppId>, cancelled: Option<AppId>, reset: bool) {
@@ -1556,6 +1619,64 @@ mod managed_render_launch {
             assert_eq!(origin.classify(&reset, parent), Some((true, true)));
         }
 
+        #[test]
+        fn w35_process_frame_limit_reports_source_without_claiming_live_pacing() {
+            use crate::perf_profile::{apply_profile_to_command_recording_limit, FpsLimit, PerformanceProfile, RefreshTarget};
+            let base = Command::new("/fixture/game");
+            let mut steam = Command::new(base.get_program());
+            let mut origin = CommandOrigin::of(&base, true);
+            let mut profile = PerformanceProfile { fps_limit: FpsLimit::Fps60, ..Default::default() };
+            let apply = |cmd: &mut Command, profile: &PerformanceProfile| {
+                apply_profile_to_command_recording_limit(cmd, profile, &Default::default(), &[], None)
+            };
+            origin.freeze_frame_limit(apply(&mut steam, &profile));
+            let source = |origin: &CommandOrigin, cmd: &Command| origin.classified(cmd, |_| None).and_then(|c| c.frame_limit);
+            assert_eq!(source(&origin, &steam), Some(LaunchFrameLimitSource::AuroraStaticRequest { fps: 60 }));
+            assert_eq!(origin.classify(&steam, |_| None), Some((true, false)));
+            for next in [FpsLimit::Fps24, FpsLimit::Fps120, FpsLimit::Off] {
+                profile.fps_limit = next;
+                assert_eq!(source(&origin, &steam), Some(LaunchFrameLimitSource::AuroraStaticRequest { fps: 60 }));
+                let mut next_cmd = Command::new(base.get_program());
+                let mut next_origin = CommandOrigin::of(&base, true);
+                next_origin.freeze_frame_limit(apply(&mut next_cmd, &profile));
+                assert_eq!(source(&next_origin, &next_cmd), Some(next.as_u32().map_or(
+                    LaunchFrameLimitSource::NoKnownProcessRequest, |fps| LaunchFrameLimitSource::AuroraStaticRequest { fps },
+                )));
+            }
+
+            profile.fps_limit = FpsLimit::Fps60;
+            let mut external = Command::new(base.get_program());
+            external.env("DXVK_FRAME_RATE", "45").env("MANGOHUD", "0");
+            let mut external_origin = CommandOrigin::of(&base, true);
+            external_origin.freeze_frame_limit(apply(&mut external, &profile));
+            assert_eq!(source(&external_origin, &external), Some(LaunchFrameLimitSource::ExternalRequest));
+            assert!(external.get_envs().any(|(k, v)| k == "DXVK_FRAME_RATE" && v == Some(OsStr::new("45"))));
+
+            // An explicit wrapper setting with the same numeric value is still user-owned.
+            let mut wrapped = Command::new("/usr/bin/env");
+            wrapped.args(["DXVK_FRAME_RATE=60", "/fixture/game"]).env("DXVK_FRAME_RATE", "60");
+            assert_eq!(source(&origin, &wrapped), Some(LaunchFrameLimitSource::ExternalRequest));
+            let mut unknown = Command::new("/fixture/unverified-wrapper");
+            unknown.arg(base.get_program()).env("DXVK_FRAME_RATE", "60");
+            assert_eq!(source(&origin, &unknown), None);
+
+            let mut native = Command::new(base.get_program());
+            let mut native_origin = CommandOrigin::of(&base, false);
+            native_origin.freeze_frame_limit(apply(&mut native, &profile));
+            assert_eq!(source(&native_origin, &native), Some(LaunchFrameLimitSource::AuroraStaticRequest { fps: 60 }));
+            let mut unavailable = Command::new(base.get_program());
+            unavailable.env("MANGOHUD", "1").env("MANGOHUD_CONFIGFILE", "/fixture/external");
+            assert_eq!(source(&native_origin, &unavailable), None);
+
+            let mut just_hz = Command::new(base.get_program());
+            profile.fps_limit = FpsLimit::Off;
+            profile.refresh_target = RefreshTarget::Hz120;
+            let mut hz_origin = CommandOrigin::of(&base, false);
+            hz_origin.freeze_frame_limit(apply(&mut just_hz, &profile));
+            assert_eq!(source(&hz_origin, &just_hz), Some(LaunchFrameLimitSource::NoKnownProcessRequest));
+            assert!(just_hz.get_envs().any(|(key, value)| key == "AURORA_PERF_REFRESH_HZ" && value == Some(OsStr::new("120"))));
+        }
+
         fn identity(pid: u32, parent: u32, birth: u64, uid: u32) -> Process {
             Process { pid, parent, birth, uid }
         }
@@ -1581,12 +1702,16 @@ mod managed_render_launch {
             b.issue(&issued);
             b.register(&grant(before, 7), child, (true, true));
             assert!(b.pending.is_none()); // Same scope, different immutable claim.
-            b.register(&issued, child, (true, true));
+            let frame_limit = LaunchFrameLimitSource::AuroraStaticRequest { fps: 60 };
+            b.register_with_resolution(&issued, child, (true, false), None, Some(frame_limit));
             assert!(b.active.is_none());
             b.retire(old);
             assert!(b.pending.is_some());
             b.advance(before, Some(active), Some(7), None, false);
-            assert_eq!(b.active.unwrap().root, child);
+            let accepted = b.active.unwrap();
+            assert_eq!(accepted.root, child);
+            assert_eq!(accepted.expected, active);
+            assert_eq!(accepted.frame_limit, Some(frame_limit));
             b.advance(active, Some(active), None, None, true);
             assert!(b.active.is_none());
             b.advance(active, Some(active), Some(7), None, false);
@@ -1629,7 +1754,7 @@ mod managed_render_launch {
             b.advance(before, Some(before), None, None, false);
             let g = grant(before, 7);
             b.issue(&g);
-            b.register_with_resolution(&g, root, (true, true), Some(limit));
+            b.register_with_resolution(&g, root, (true, true), Some(limit), None);
             assert!(b.active.is_none());
             b.advance(before, Some(running), Some(7), None, false);
             let t = b.active.unwrap();
@@ -1653,7 +1778,7 @@ mod managed_render_launch {
             assert!(b.read_resolution(running, now).is_none());
             let same_app_generation = grant(exit, 7);
             b.issue(&same_app_generation);
-            b.register_with_resolution(&same_app_generation, identity(10, 2, 41, 12), (true, true), Some(limit));
+            b.register_with_resolution(&same_app_generation, identity(10, 2, 41, 12), (true, true), Some(limit), None);
             b.advance(exit, Some(view(1, 2, Some(7), 6)), Some(7), None, false);
             assert!(b.watch_mut(second).is_none());
             assert!(b.read_resolution(view(1, 2, Some(7), 6), now).is_none());
@@ -1707,11 +1832,11 @@ mod managed_render_launch {
     pub(super) fn note_issued(grant: &LaunchGeneration) { book().issue(grant); }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub(super) fn record_spawn(grant: &LaunchGeneration, child: u32, policy: Policy,
+    pub(super) fn record_spawn(grant: &LaunchGeneration, child: u32, policy: ClassifiedPolicy,
         resolution: Option<ManagedResolutionLimit>) {
         let Some(root) = process(child) else { return; };
         if grant.claim.load(std::sync::atomic::Ordering::Acquire) == super::LAUNCH_CLAIMED {
-            book().register_with_resolution(grant, root, policy, resolution);
+            book().register_with_resolution(grant, root, policy.eligibility, resolution, policy.frame_limit);
         }
     }
 
@@ -1754,13 +1879,25 @@ mod managed_render_launch {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn policy(owner: u64, login: u64, app: AppId, revision: u64, pid: u32, birth: u64) -> Option<Policy> {
+        Some(verified_ticket(owner, login, app, revision, pid, birth)?.policy)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn frame_limit_source(
+        owner: u64, login: u64, app: AppId, revision: u64, pid: u32, birth: u64,
+    ) -> Option<LaunchFrameLimitSource> {
+        verified_ticket(owner, login, app, revision, pid, birth)?.frame_limit
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn verified_ticket(owner: u64, login: u64, app: AppId, revision: u64, pid: u32, birth: u64) -> Option<Ticket> {
         let scope = View { owner, login, playing: Some(app), revision };
         let ticket = book().active.filter(|t| t.expected == scope)?;
         // Do not hold the state lock during proc reads. Verify the exact same
         // ticket is still live before returning the classified policy.
         if !in_lineage(ticket.root, pid, birth, process) { return None; }
         let b = book();
-        (b.view == Some(scope) && b.active == Some(ticket)).then_some(ticket.policy)
+        (b.view == Some(scope) && b.active == Some(ticket)).then_some(ticket)
     }
 }
 
@@ -3690,6 +3827,11 @@ fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_op
     let cmd = opts.wrap(cmd);
     let mut cmd = cmd;
     apply_default_sdl_focus_loss_env(&mut cmd, opts, |key| std::env::var_os(key));
+    // At this boundary Vulkan has not offered a same-launch chain yet. An
+    // eligible-looking session or installed layer is not native pacing proof.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    origin.freeze_frame_limit(crate::perf_profile::apply_to_command_recording_limit(&mut cmd, Some(app.app_id)));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     crate::perf_profile::apply_to_command(&mut cmd, Some(app.app_id));
     apply_device_emulation_and_face_layout(app.app_id, user_launch_options, &mut cmd);
     #[cfg(target_os = "linux")]
