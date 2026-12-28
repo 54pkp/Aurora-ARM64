@@ -6889,3 +6889,10 @@
 "This preference is unavailable." = "Esta preferencia no está disponible."
 "Unavailable: no verified playable startup movie." = "No disponible: no hay ningún vídeo de inicio cuya reproducción esté confirmada."
 "Use up to 127 characters without control characters." = "Usa hasta 127 caracteres, sin caracteres de control."
+
+# W50: verified gyro and screen reader status
+"Gyro mapping saved; runtime output is not verified here." = "Se ha guardado la asignación del giroscopio; aquí no se ha verificado la salida en tiempo de ejecución."
+"Mouse mode requires an authorized native foreground game and relative pointer output." = "El modo ratón requiere un juego nativo autorizado en primer plano y salida de movimiento relativo del puntero."
+"Read public focused controls aloud." = "Leer en voz alta los controles públicos que tienen el foco."
+"Screen reader settings unavailable." = "Los ajustes del lector de pantalla no están disponibles."
+"Screen reader unavailable. Change a setting or disable it to retry." = "El lector de pantalla no está disponible. Cambia un ajuste o desactívalo para volver a intentarlo."
