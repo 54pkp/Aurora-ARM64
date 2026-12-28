@@ -3,6 +3,245 @@
 
 use std::path::{Path, PathBuf};
 
+/// Private Aurora launch facts, never Steam playtime or VDF metadata.
+/// The caller must first observe a successful, owner-scoped native launch.
+pub mod launch_history {
+    use serde::{Deserialize, Serialize};
+    use std::io;
+
+    const FORMAT: u32 = 1;
+    const MAX_ROWS: usize = 4_096;
+    const MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+    pub enum Source {
+        UserImport,
+        Plugin,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Identity {
+        source: Source,
+        app_id: u32,
+        entity: String,
+    }
+
+    impl Identity {
+        pub fn new(source: Source, app_id: u32, entity: String) -> Option<Self> {
+            let id = Self { source, app_id, entity };
+            id.valid().then_some(id)
+        }
+
+        fn valid(&self) -> bool {
+            self.app_id != 0 && self.entity.len() == 64
+                && self.entity.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+    }
+
+    pub type Definition = [u8; 32];
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Row {
+        id: Identity,
+        definition: Definition,
+        launched_unix: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Book {
+        version: u32,
+        owner: u64,
+        rows: Vec<Row>,
+    }
+
+    fn invalid() -> io::Error { io::ErrorKind::InvalidData.into() }
+
+    impl Book {
+        fn empty(owner: u64) -> io::Result<Self> {
+            if owner == 0 { return Err(invalid()); }
+            Ok(Self { version: FORMAT, owner, rows: Vec::new() })
+        }
+
+        fn decode(owner: u64, bytes: &[u8]) -> io::Result<Self> {
+            if owner == 0 || bytes.len() as u64 > MAX_BYTES { return Err(invalid()); }
+            let book: Self = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+            if book.version != FORMAT || book.owner != owner || book.rows.len() > MAX_ROWS
+                || book.rows.windows(2).any(|w| w[0].id >= w[1].id)
+                || book.rows.iter().any(|r| !r.id.valid() || r.launched_unix == 0)
+            {
+                return Err(invalid());
+            }
+            Ok(book)
+        }
+
+        fn index(&self, id: &Identity) -> Result<usize, usize> {
+            self.rows.binary_search_by(|row| row.id.cmp(id))
+        }
+
+        pub fn has_entry(&self, id: &Identity) -> bool { self.index(id).is_ok() }
+
+        pub fn last_launch(&self, id: &Identity, definition: &Definition) -> Option<u64> {
+            let row = &self.rows[self.index(id).ok()?];
+            (&row.definition == definition).then_some(row.launched_unix)
+        }
+
+        fn remember(&mut self, id: Identity, definition: Definition, launched_unix: u64) -> io::Result<bool> {
+            if !id.valid() || launched_unix == 0 { return Err(invalid()); }
+            let row = Row { id, definition, launched_unix };
+            match self.index(&row.id) {
+                Ok(i) if self.rows[i] == row || self.rows[i].launched_unix > launched_unix => Ok(false),
+                Ok(i) => { self.rows[i] = row; Ok(true) }
+                Err(i) if self.rows.len() < MAX_ROWS => { self.rows.insert(i, row); Ok(true) }
+                Err(_) => Err(invalid()),
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    mod native {
+        use super::*;
+        use super::super::private_plugin_store::{pin_dir, uid, verify_dir};
+        use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
+        use std::fs::File;
+        use std::io::{Read, Write};
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Path;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        fn dir(path: &Path) -> io::Result<File> {
+            let pinned = pin_dir(path)?;
+            verify_dir(&pinned, 0o077)?;
+            // Reopen only the pinned directory so we can fsync after replacement.
+            Ok(openat(&pinned, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty()).map(File::from)?)
+        }
+
+        fn stem(owner: u64) -> String { format!("nonsteam-launch-v1-{owner:016x}") }
+
+        fn open_private(dir: &File, name: &str, flags: OFlags) -> io::Result<File> {
+            let file = openat(dir, name, flags | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR).map(File::from)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.uid() != uid() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(file)
+        }
+
+        fn read_at(dir: &File, owner: u64, name: &str) -> io::Result<Book> {
+            let file = match open_private(dir, name, OFlags::RDONLY) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Book::empty(owner),
+                Err(e) => return Err(e),
+            };
+            if file.metadata()?.len() > MAX_BYTES { return Err(invalid()); }
+            let mut bytes = Vec::new();
+            file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+            Book::decode(owner, &bytes)
+        }
+
+        struct Temp<'a> { dir: &'a File, name: String, armed: bool }
+        impl Drop for Temp<'_> {
+            fn drop(&mut self) {
+                if self.armed { let _ = unlinkat(self.dir, self.name.as_str(), AtFlags::empty()); }
+            }
+        }
+
+        impl Book {
+            /// Load only the requested owner's private snapshot. An absent file
+            /// is an empty LOCAL history; corruption or a foreign owner is unknown.
+            pub fn read(root: &Path, owner: u64) -> io::Result<Self> {
+                if owner == 0 { return Err(invalid()); }
+                read_at(&dir(root)?, owner, &format!("{}.json", stem(owner)))
+            }
+
+            /// Commit an already verified launch under the owner-local lock.
+            /// Persist only opaque catalog identity, opaque version and timestamp.
+            pub fn record_confirmed(root: &Path, owner: u64, id: Identity, definition: Definition,
+                launched_unix: u64) -> io::Result<()> {
+                if owner == 0 || !id.valid() || launched_unix == 0 { return Err(invalid()); }
+                let dir = dir(root)?;
+                let stem = stem(owner);
+                let name = format!("{stem}.json");
+                let lock = open_private(&dir, &format!("{stem}.lock"), OFlags::RDWR | OFlags::CREATE)?;
+                lock.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+                let before = read_at(&dir, owner, &name)?;
+                let mut next = before.clone();
+                if !next.remember(id, definition, launched_unix)? { return Ok(()); }
+                let bytes = serde_json::to_vec(&next).map_err(|_| invalid())?;
+                if Book::decode(owner, &bytes)? != next { return Err(invalid()); }
+
+                static SERIAL: AtomicU64 = AtomicU64::new(0);
+                let (mut stage, mut temp) = 'allocate: {
+                    for _ in 0..32 {
+                        let seq = SERIAL.fetch_add(1, Ordering::Relaxed);
+                        let tmp = format!(".{stem}-{}-{seq:x}.tmp", std::process::id());
+                        match open_private(&dir, &tmp, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL) {
+                            Ok(file) => break 'allocate (file, Temp { dir: &dir, name: tmp, armed: true }),
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                };
+                stage.write_all(&bytes)?;
+                stage.sync_all()?;
+                drop(stage);
+                if read_at(&dir, owner, &name)? != before { return Err(io::ErrorKind::AlreadyExists.into()); }
+                renameat(&dir, temp.name.as_str(), &dir, name.as_str())?;
+                temp.armed = false;
+                dir.sync_all()?;
+                if read_at(&dir, owner, &name)? != next { return Err(invalid()); }
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn w35_nonsteam_history_round_trip_only_same_owner_source_entity_and_definition() {
+            let user = Identity::new(Source::UserImport, 4, "a".repeat(64)).unwrap();
+            let plugin = Identity::new(Source::Plugin, 4, "a".repeat(64)).unwrap();
+            let replacement = Identity::new(Source::UserImport, 4, "b".repeat(64)).unwrap();
+            let mut book = Book::empty(41).unwrap();
+            assert!(!book.has_entry(&user));
+            assert!(book.remember(user.clone(), [1; 32], 100).unwrap());
+            assert!(!book.remember(user.clone(), [1; 32], 100).unwrap());
+            assert!(!book.remember(user.clone(), [1; 32], 99).unwrap());
+            assert!(book.remember(plugin.clone(), [1; 32], 101).unwrap());
+            let bytes = serde_json::to_vec(&book).unwrap();
+            let loaded = Book::decode(41, &bytes).unwrap();
+            assert_eq!(loaded.last_launch(&user, &[1; 32]), Some(100));
+            assert_eq!(loaded.last_launch(&plugin, &[1; 32]), Some(101));
+            assert_eq!(loaded.last_launch(&replacement, &[1; 32]), None);
+            assert_eq!(loaded.last_launch(&user, &[2; 32]), None);
+            assert!(Book::decode(42, &bytes).is_err());
+            assert!(Book::decode(0, &bytes).is_err());
+        }
+
+        #[test]
+        fn w35_nonsteam_history_rejects_corruption_duplicate_and_unsupported_version() {
+            let mut book = Book::empty(41).unwrap();
+            let id = Identity::new(Source::UserImport, 4, "a".repeat(64)).unwrap();
+            assert!(book.remember(id.clone(), [1; 32], 0).is_err());
+            assert!(book.remember(id, [1; 32], 100).unwrap());
+            let bytes = serde_json::to_vec(&book).unwrap();
+            assert!(Book::decode(41, &bytes[..bytes.len() - 1]).is_err());
+            book.rows.push(book.rows[0].clone());
+            assert!(Book::decode(41, &serde_json::to_vec(&book).unwrap()).is_err());
+            book.rows.pop();
+            book.version += 1;
+            assert!(Book::decode(41, &serde_json::to_vec(&book).unwrap()).is_err());
+        }
+    }
+}
+
 // Import only bounded, regular files under the selected Steam userdata tree.
 const MAX_SHORTCUT_VDF_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -464,7 +703,7 @@ mod private_plugin_store {
     use std::path::Component;
 
     unsafe extern "C" { fn geteuid() -> u32; }
-    fn uid() -> u32 { unsafe { geteuid() } }
+    pub(super) fn uid() -> u32 { unsafe { geteuid() } }
     fn bad() -> io::Error { io::ErrorKind::InvalidData.into() }
 
     #[derive(Clone, Copy)]
@@ -502,7 +741,7 @@ mod private_plugin_store {
         if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(unsafe { File::from_raw_fd(fd) }) }
     }
 
-    fn pin_dir(path: &Path) -> io::Result<File> {
+    pub(super) fn pin_dir(path: &Path) -> io::Result<File> {
         if !path.is_absolute() || path.parent().is_none() { return Err(bad()); }
         let mut dir = File::open("/")?;
         for component in path.components() {
@@ -515,7 +754,7 @@ mod private_plugin_store {
         Ok(dir)
     }
 
-    fn verify_dir(dir: &File, forbidden_mode: u32) -> io::Result<()> {
+    pub(super) fn verify_dir(dir: &File, forbidden_mode: u32) -> io::Result<()> {
         let m = dir.metadata()?;
         if !m.is_dir() || m.uid() != uid() || m.mode() & forbidden_mode != 0 { return Err(bad()); }
         Ok(())

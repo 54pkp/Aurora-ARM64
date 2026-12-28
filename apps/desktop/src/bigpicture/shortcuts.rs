@@ -3589,6 +3589,249 @@ fn shortcut_error(error: &str) -> String {
     crate::builtin::library::format_shortcut_error(error)
 }
 
+/// Timestamp of an observed native launch, not Steam playtime. A missing map
+/// entry is unknown. Unrecorded means only that the local history has no fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NonSteamLaunchHistory {
+    Unrecorded,
+    LastLaunch(u64),
+}
+
+pub(crate) fn nonsteam_launch_history(
+    f: &mut Frame<'_>,
+    ctx: &egui::Context,
+    rows: &[crate::builtin::library::ShortcutRow],
+) -> std::collections::HashMap<Id, NonSteamLaunchHistory> {
+    #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+    { native_launch_history::project(f, ctx, rows) }
+    #[cfg(not(all(not(test), target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (f, ctx, rows); std::collections::HashMap::new() }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn fresh_native_shortcut_child(
+    previous: &[u64],
+    running: &[crate::builtin::library::RunningShortcut],
+) -> Option<(u64, u32)> {
+    let [child] = running else { return None };
+    (child.launch_id != 0 && child.pid > 1 && !previous.contains(&child.launch_id))
+        .then_some((child.launch_id, child.pid))
+}
+
+#[cfg(test)]
+#[test]
+fn w35_ok_without_a_fresh_exact_child_does_not_make_history() {
+    use crate::builtin::library::RunningShortcut;
+    let launched = RunningShortcut { launch_id: 7, pid: 123, app_id: None };
+    let another = RunningShortcut { launch_id: 8, pid: 124, app_id: Some(7) };
+    assert_eq!(fresh_native_shortcut_child(&[], &[]), None, "deferred, cancelled, failed or handleless");
+    assert_eq!(fresh_native_shortcut_child(&[7], &[launched]), None, "old running instance");
+    assert_eq!(fresh_native_shortcut_child(&[], &[launched, another]), None, "ambiguous peer");
+    assert_eq!(fresh_native_shortcut_child(&[], &[RunningShortcut { pid: 0, ..launched }]), None);
+    assert_eq!(fresh_native_shortcut_child(&[], &[launched]), Some((7, 123)));
+}
+
+#[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+mod native_launch_history {
+    use super::*;
+    use crate::builtin::library::{Library, ShortcutRow};
+    use client::collections::member_identity::{Member, ShortcutSource};
+    use local::shortcuts::launch_history::{Book, Definition, Identity, Source};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) struct Scope { owner: u64, login: u64, launch_epoch: u64 }
+
+    impl Scope {
+        fn matches(self, state: &client::State) -> bool {
+            self.owner != 0 && state.steam_id == self.owner && self.launch_epoch != 0
+                && self.launch_epoch == state.launch_epoch && state.account != "demo"
+                && matches!(state.phase, client::state::Phase::LoggedIn)
+        }
+    }
+
+    pub(super) fn scope(f: &Frame<'_>) -> Option<Scope> {
+        if f.app.demo || f.app.exiting { return None; }
+        let scope = Scope { owner: super::super::identity::viewer(&f.app.state)?,
+            login: f.app.qam_identity_epochs().0, launch_epoch: f.app.state.launch_epoch };
+        scope.matches(&f.app.state).then_some(scope)
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct Entity { id: Identity, app_id: u32, plugin: bool }
+
+    // Use the existing stable owned catalog. No egui key, display name, raw
+    // command, process id or Steam AppID alone is persisted as identity.
+    fn entities(lib: &Library, owner: u64) -> HashMap<Id, Entity> {
+        let mut map = HashMap::new();
+        let mut dup_keys = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut dup_entities = HashSet::new();
+        for row in lib.collection_shortcut_members(owner) {
+            let Member::Shortcut { owner: actual, app_id, source, entity } = row.member else { continue };
+            if actual != owner { continue; }
+            let (source, plugin) = match source {
+                ShortcutSource::UserImport => (Source::UserImport, false),
+                ShortcutSource::Plugin => (Source::Plugin, true),
+            };
+            let Some(id) = Identity::new(source, app_id, entity) else { continue };
+            if !seen.insert(id.clone()) { dup_entities.insert(id.clone()); }
+            if map.insert(row.key, Entity { id, app_id, plugin }).is_some() { dup_keys.insert(row.key); }
+        }
+        map.retain(|key, row| !dup_keys.contains(key) && !dup_entities.contains(&row.id));
+        map
+    }
+
+    fn definition(lib: &Library, key: Id, entity: &Entity) -> Option<Definition> {
+        let target = lib.resolve_shortcut_launch_by_key(key)?;
+        if target.key != key || target.steam_app_id != Some(entity.app_id) || target.is_plugin != entity.plugin {
+            return None;
+        }
+        let version = serde_json::to_vec(&(target.exe, target.start_dir, target.launch_options,
+            target.compat_tool, target.source_plugin)).ok()?;
+        let mut digest = Sha256::new();
+        digest.update(b"aurora.nonsteam.launch-definition.v1\0");
+        digest.update(version);
+        Some(digest.finalize().into())
+    }
+
+    pub(super) struct Candidate {
+        scope: Scope, key: Id, entity: Entity, definition: Definition, previous: Vec<u64>,
+    }
+    pub(super) struct Receipt { scope: Scope, id: Identity, definition: Definition, unix: u64 }
+
+    impl Candidate {
+        pub(super) fn capture(lib: &Library, state: &client::State, scope: Scope, key: Id) -> Option<Self> {
+            if !scope.matches(state) { return None; }
+            let entity = entities(lib, scope.owner).remove(&key)?;
+            let definition = definition(lib, key, &entity)?;
+            let previous = lib.running_shortcuts().into_iter().map(|r| r.launch_id).collect();
+            Some(Self { scope, key, entity, definition, previous })
+        }
+
+        pub(super) fn confirm(self, lib: &Library, state: &client::State) -> Option<Receipt> {
+            if !self.scope.matches(state) { return None; }
+            let (serial, pid) = fresh_native_shortcut_child(&self.previous, &lib.running_shortcuts())?;
+            let lease = lib.shortcut_run_lease(self.scope.owner, self.scope.launch_epoch, serial)?;
+            if lease.key != self.key || lease.pid != pid
+                || entities(lib, self.scope.owner).get(&self.key) != Some(&self.entity)
+                || definition(lib, self.key, &self.entity) != Some(self.definition)
+                || !lease.is_live()
+            {
+                return None;
+            }
+            let unix = now()?;
+            Some(Receipt { scope: self.scope, id: self.entity.id, definition: self.definition, unix })
+        }
+    }
+
+    static REVISION: AtomicU64 = AtomicU64::new(0);
+
+    fn now() -> Option<u64> {
+        Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs()).filter(|n| *n != 0)
+    }
+
+    // Match the existing Aurora managed data root. Readout never initializes a
+    // directory or alters permissions, and an unprovable root stays unknown.
+    fn root() -> Option<PathBuf> {
+        let dirs = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")?;
+        dirs.data_local_dir().is_absolute().then(|| dirs.data_local_dir().to_path_buf())
+    }
+
+    pub(super) fn persist(f: &Frame<'_>, ctx: &egui::Context, receipt: Receipt) {
+        if scope(f) != Some(receipt.scope) { return; }
+        let Some(root) = root() else { return };
+        let ui = ctx.clone();
+        f.app._rt.spawn_blocking(move || {
+            if client::store::local_data_dir() != root { return; }
+            match Book::record_confirmed(&root, receipt.scope.owner, receipt.id, receipt.definition, receipt.unix) {
+                Ok(()) => {
+                    REVISION.fetch_add(1, Ordering::Release);
+                    ui.request_repaint();
+                }
+                Err(error) => tracing::warn!(kind = ?error.kind(), "Could not save local non-Steam launch history"),
+            }
+        });
+    }
+
+    #[derive(Clone)]
+    struct HistoryRead {
+        scope: Scope,
+        revision: u64,
+        result: Arc<Mutex<Option<Arc<Book>>>>,
+    }
+
+    fn snapshot(f: &Frame<'_>, ctx: &egui::Context, scope: Scope) -> Option<Arc<Book>> {
+        let id = Id::new("nonsteam-account-launch-readout");
+        let revision = REVISION.load(Ordering::Acquire);
+        let state = ctx.data(|d| d.get_temp::<HistoryRead>(id))
+            .filter(|entry| entry.scope == scope && entry.revision == revision)
+            .or_else(|| {
+                let root = root()?;
+                let result = Arc::new(Mutex::new(None));
+                let worker = Arc::clone(&result);
+                let ui = ctx.clone();
+                ctx.data_mut(|d| d.insert_temp(id, HistoryRead { scope, revision, result: Arc::clone(&result) }));
+                f.app._rt.spawn_blocking(move || {
+                    let value = Book::read(&root, scope.owner).ok().map(Arc::new);
+                    if let Ok(mut dest) = worker.lock() { *dest = value; }
+                    ui.request_repaint();
+                });
+                Some(HistoryRead { scope, revision, result })
+            })?;
+        let book = state.result.try_lock().ok()?.clone();
+        book
+    }
+
+    pub(super) fn project(f: &mut Frame<'_>, ctx: &egui::Context, rows: &[ShortcutRow])
+        -> HashMap<Id, NonSteamLaunchHistory> {
+        let mut output = HashMap::new();
+        let (Some(scope), Some(now)) = (scope(f), now()) else { return output };
+        let Some(book) = snapshot(f, ctx, scope) else { return output };
+        let mut seen = HashSet::new();
+        let duplicates: HashSet<_> = rows.iter().filter_map(|row| (!seen.insert(row.key)).then_some(row.key)).collect();
+        with_library(f.app, f.actions, |lib, cx| {
+            if active_shortcut_count(lib, cx.state, scope.owner).is_none() || !scope.matches(cx.state) { return; }
+            let current = entities(lib, scope.owner);
+            for row in rows.iter().filter(|r| !duplicates.contains(&r.key)) {
+                let Some(entity) = current.get(&row.key) else { continue };
+                let fact = if book.has_entry(&entity.id) {
+                    let Some(version) = definition(lib, row.key, entity) else { continue };
+                    match book.last_launch(&entity.id, &version) {
+                        Some(unix) if unix <= now => NonSteamLaunchHistory::LastLaunch(unix),
+                        Some(_) => continue, // Clock rollback: don't render a future launch.
+                        None => NonSteamLaunchHistory::Unrecorded,
+                    }
+                } else {
+                    NonSteamLaunchHistory::Unrecorded
+                };
+                output.insert(row.key, fact);
+            }
+        });
+        if self::scope(f) != Some(scope) { output.clear(); }
+        output
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w35_private_shortcut_history_reopen_account_isolation_and_no_corrupt_overwrite() {
+    use local::shortcuts::launch_history::{Book, Identity, Source};
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let id = Identity::new(Source::UserImport, 5, "a".repeat(64)).unwrap();
+    Book::record_confirmed(dir.path(), 7, id.clone(), [1; 32], 123).unwrap();
+    assert_eq!(Book::read(dir.path(), 7).unwrap().last_launch(&id, &[1; 32]), Some(123));
+    assert_eq!(Book::read(dir.path(), 8).unwrap().last_launch(&id, &[1; 32]), None);
+    let file = dir.path().join("nonsteam-launch-v1-0000000000000007.json");
+    std::fs::write(&file, b"invalid history").unwrap();
+    assert!(Book::record_confirmed(dir.path(), 7, id, [1; 32], 124).is_err());
+    assert_eq!(std::fs::read(file).unwrap(), b"invalid history");
+}
+
 /// Launch (or resume) an imported non-Steam shortcut row, reusing the exact
 /// in-game/running guards and toast error formatting shared with AuroraDefault.
 pub(crate) fn launch_shortcut(
@@ -3609,13 +3852,30 @@ pub(crate) fn launch_shortcut(
             bp.open_menu(f.now);
         }
     } else if !row.running && viewer != 0 {
+        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        let history_scope = native_launch_history::scope(f);
+        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        let mut receipt = None;
         with_library(f.app, f.actions, |lib, ctx| {
             if active_shortcut_count(lib, ctx.state, viewer).is_none() { return; }
-            if let Err(error) = lib.request_shortcut(row.key, ui.ctx(), ctx) {
-                tracing::warn!("Big Picture shortcut launch failed");
-                ctx.toast(shortcut_error(&error));
+            #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+            let candidate = history_scope.and_then(|scope|
+                native_launch_history::Candidate::capture(lib, ctx.state, scope, row.key));
+            match lib.request_shortcut(row.key, ui.ctx(), ctx) {
+                Ok(()) => {
+                    // Ok may mean a prefix prompt or no process handle. Never
+                    // infer a launch from the click, import, or request result.
+                    #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+                    { receipt = candidate.and_then(|c| c.confirm(lib, ctx.state)); }
+                }
+                Err(error) => {
+                    tracing::warn!("Big Picture shortcut launch failed");
+                    ctx.toast(shortcut_error(&error));
+                }
             }
         });
+        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        if let Some(receipt) = receipt { native_launch_history::persist(f, ui.ctx(), receipt); }
     }
 }
 

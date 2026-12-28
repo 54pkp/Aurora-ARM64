@@ -1254,6 +1254,9 @@ pub mod local {
         /// stable Shelf ID (not display name, ordinal or Steam collection key).
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         title_rules: BTreeMap<u64, TitleRule>,
+        // Rule only: no stale membership cache, and never a Steam filterSpec.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        facet_rules: BTreeMap<u64, FacetRule>,
         // Atomic alongside stable group ID, name, generation and rule. The
         // numeric Entry.games projection contains native-only compatibility IDs.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1262,6 +1265,91 @@ pub mod local {
 
     fn native_projection(members: &BTreeSet<Member>) -> BTreeSet<AppId> {
         members.iter().filter_map(Member::native_projection).collect()
+    }
+
+    /// V1 supports exact PICS category IDs, language keys and installation
+    /// state. OR within each field, AND between nonempty fields. A missing fact
+    /// is not a negative observation. Unknown schema versions fail on load.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    pub enum FacetInstall { Local, NotInstalled }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct FacetRule {
+        version: u8,
+        categories: BTreeSet<u32>,
+        install: BTreeSet<FacetInstall>,
+        languages: BTreeSet<String>,
+    }
+
+    /// Transient facts from this owner's current, typed catalog. A shortcut
+    /// does not inherit Steam metadata or installation proof from its number.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct FacetFacts {
+        pub categories: Vec<u32>,
+        pub languages: Vec<String>,
+        pub installed_local: Option<bool>,
+        pub installed_remote: Option<bool>,
+    }
+
+    impl FacetRule {
+        pub fn new(categories: BTreeSet<u32>, install: BTreeSet<FacetInstall>,
+            languages: BTreeSet<String>) -> Result<Self, Error> {
+            let rule = Self { version: 1, categories, install,
+                languages: languages.into_iter().map(|s| s.trim().to_ascii_lowercase()).collect() };
+            rule.validate()?;
+            Ok(rule)
+        }
+        fn validate(&self) -> Result<(), Error> {
+            if self.version != 1 || self.categories.len() > 128 || self.languages.len() > 64
+                || self.categories.contains(&0)
+                || self.languages.iter().any(|s| s.is_empty() || s.len() > 64
+                    || !s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c,b'_'|b'-')))
+                || (self.categories.is_empty() && self.install.is_empty() && self.languages.is_empty())
+            { return Err(Error::Stale); }
+            Ok(())
+        }
+        /// An incomplete discovery pass is not a confirmed empty collection.
+        /// True wins within the OR group; a proved mismatch in another group
+        /// cannot subsequently be rescued by installation evidence.
+        pub fn install_unconfirmed(&self, facts: &FacetFacts) -> bool {
+            let (l,r) = (facts.installed_local,facts.installed_remote);
+            if (l.is_some() && r.is_some()) || !self.metadata_matches(facts)
+                || self.install_matches(l,r) { return false; }
+            [false,true].into_iter().any(|lv| [false,true].into_iter().any(|rv|
+                self.install_matches(Some(l.unwrap_or(lv)),Some(r.unwrap_or(rv)))))
+        }
+        fn metadata_matches(&self, facts: &FacetFacts) -> bool {
+            (self.categories.is_empty() || facts.categories.iter().any(|c| self.categories.contains(c)))
+                && (self.languages.is_empty() || facts.languages.iter().any(|l|
+                    self.languages.iter().any(|w| w.eq_ignore_ascii_case(l))))
+        }
+        fn install_matches(&self, local: Option<bool>, remote: Option<bool>) -> bool {
+            self.install.is_empty() || self.install.iter().any(|i| match i {
+                FacetInstall::Local => local == Some(true),
+                FacetInstall::NotInstalled => local == Some(false) && remote == Some(false),
+            })
+        }
+        fn matches(&self, facts: &FacetFacts) -> bool {
+            self.metadata_matches(facts) && self.install_matches(facts.installed_local,facts.installed_remote)
+        }
+        pub fn project<'a>(&self, owner: u64, rows: impl IntoIterator<Item=(&'a Member, &'a FacetFacts)>)
+            -> Result<BTreeSet<Member>, Error> {
+            self.validate()?;
+            if owner == 0 { return Err(Error::Account); }
+            let mut seen = BTreeSet::new();
+            let mut members = BTreeSet::new();
+            for (member, facts) in rows {
+                if !member.valid(owner) || matches!(member, Member::Legacy(_)) || !seen.insert(member)
+                { return Err(Error::Stale); }
+                // V1 has no shortcut metadata provider. A recycled AppID
+                // must not transfer a Steam row's facts to a different member.
+                if matches!(member, Member::Steam(_)) && self.matches(facts) {
+                    members.insert(member.clone());
+                }
+            }
+            Ok(members)
+        }
     }
 
     /// An Aurora-local literal title rule. No Steam filterSpec interpretation.
@@ -1446,7 +1534,7 @@ pub mod local {
                 return Err(Error::Account);
             }
             let mut data: Shelf = match input {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Shelf { owner, groups: vec![], ids: vec![], generation: 0, title_rules: BTreeMap::new(), typed_members: BTreeMap::new() },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Shelf { owner, groups: vec![], ids: vec![], generation: 0, title_rules: BTreeMap::new(), facet_rules: BTreeMap::new(), typed_members: BTreeMap::new() },
                 Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
                     tracing::warn!(reason = "invalid_json", "collections::local: snapshot decode failed");
                     Error::Storage
@@ -1505,6 +1593,12 @@ pub mod local {
                     data.set_members(id, members).map_err(|_| Error::Storage)?;
                 }
             }
+            for (&id, rule) in &data.facet_rules {
+                let i = data.index(id).map_err(|_| Error::Storage)?;
+                if rule.validate().is_err() || data.title_rules.contains_key(&id)
+                    || !data.groups[i].games.is_empty() || !data.members(id)?.is_empty()
+                { return Err(Error::Storage); }
+            }
             for (&id, rule) in &data.title_rules {
                 let index = data.index(id).map_err(|_| Error::Storage)?;
                 if TitleRule::new(rule.query()).as_ref() != Ok(rule)
@@ -1550,7 +1644,13 @@ pub mod local {
         fn create_members_snapshot(&self, owner: u64, expected_generation: u64, raw: &str,
             members: &BTreeSet<Member>) -> Result<Self, Error> {
             if owner == 0 || owner != self.owner { return Err(Error::Account); }
-            if expected_generation != self.generation || members.is_empty()
+            self.create_group_snapshot(owner, expected_generation, raw, members, false)
+        }
+
+        fn create_group_snapshot(&self, owner: u64, expected_generation: u64, raw: &str,
+            members: &BTreeSet<Member>, allow_empty: bool) -> Result<Self, Error> {
+            if owner == 0 || owner != self.owner { return Err(Error::Account); }
+            if expected_generation != self.generation || (!allow_empty && members.is_empty())
                 || members.iter().any(|m| !m.valid(owner) || matches!(m, Member::Legacy(_)))
             { return Err(Error::Stale); }
             if members.len() > MAX_CREATE_MEMBERS || self.groups.len() >= MAX_SHELVES { return Err(Error::Limit); }
@@ -1577,6 +1677,34 @@ pub mod local {
             Ok(CreatedCollection { id, members: members.len(), generation: self.generation })
         }
 
+        pub fn facet_rule(&self, id: u64) -> Option<&FacetRule> { self.facet_rules.get(&id) }
+
+        fn facet_snapshot(&self, owner: u64, generation: u64, name: &str, rule: &FacetRule)
+            -> Result<Self, Error> {
+            rule.validate()?;
+            let mut next = self.create_group_snapshot(owner, generation, name, &BTreeSet::new(), true)?;
+            let id = next.id(next.groups.len() - 1);
+            next.facet_rules.insert(id, rule.clone());
+            Ok(next)
+        }
+
+        pub fn validate_facet_create(&self, owner: u64, generation: u64, name: &str, rule: &FacetRule)
+            -> Result<(), Error> {
+            self.facet_snapshot(owner, generation, name, rule).map(|_| ())
+        }
+
+        /// One scoped save, locked CAS and exact post-write decode. The count
+        /// is computed from the supplied fresh typed catalog, not persisted.
+        pub fn create_facet<'a>(&mut self, owner: u64, generation: u64, name: &str, rule: &FacetRule,
+            rows: impl IntoIterator<Item=(&'a Member, &'a FacetFacts)>, reviewed: &BTreeSet<Member>)
+            -> Result<CreatedCollection, Error> {
+            if rule.project(owner, rows)? != *reviewed { return Err(Error::Stale); }
+            let next = self.facet_snapshot(owner, generation, name, rule)?;
+            let id = next.id(next.groups.len() - 1);
+            self.commit_at(owner, next, &Self::path(owner), crate::store::write_private)?;
+            Ok(CreatedCollection { id, members: reviewed.len(), generation: self.generation })
+        }
+
         pub fn title_rule(&self, id: u64) -> Option<&TitleRule> {
             self.title_rules.get(&id)
         }
@@ -1596,7 +1724,7 @@ pub mod local {
         fn title_member_snapshot(&self, owner: u64, generation: u64, id: u64,
             rule: TitleRule, members: BTreeSet<Member>) -> Result<Self, Error> {
             if owner == 0 || owner != self.owner { return Err(Error::Account); }
-            if generation != self.generation || members.iter().any(|m| !m.valid(owner)
+            if generation != self.generation || self.facet_rules.contains_key(&id) || members.iter().any(|m| !m.valid(owner)
                 || matches!(m, Member::Legacy(_))) { return Err(Error::Stale); }
             if TitleRule::new(rule.query()).as_ref() != Ok(&rule) { return Err(Error::Name); }
             if members.len() > MAX_CREATE_MEMBERS { return Err(Error::Limit); }
@@ -1634,7 +1762,7 @@ pub mod local {
             if owner == 0 || owner != self.owner { return Err(Error::Account); }
             match &edit {
                 Edit::Set(id, ..) | Edit::ReplaceMembers(id, ..) | Edit::SetMany(id, ..)
-                    if self.title_rules.contains_key(id) => return Err(Error::Stale),
+                    if self.title_rules.contains_key(id) || self.facet_rules.contains_key(id) => return Err(Error::Stale),
                 _ => {}
             }
             let mut next = self.clone();
@@ -1684,6 +1812,7 @@ pub mod local {
                     next.ids.remove(index);
                     next.groups.remove(index);
                     next.title_rules.remove(&key);
+                    next.facet_rules.remove(&key);
                     next.typed_members.remove(&key);
                 }
                 Edit::Set(key, id, add) => {
@@ -1879,6 +2008,88 @@ pub mod local {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn w35_facet_members_recompute_from_typed_current_owner_evidence() {
+            let rule = FacetRule::new([2,3].into(),[FacetInstall::Local].into(),
+                ["schinese".to_owned(),"japanese".to_owned()].into()).unwrap();
+            let facts = |cat, language:&str, installed| FacetFacts {
+                categories:vec![cat], languages:vec![language.into()],
+                installed_local:installed, installed_remote:None,
+            };
+            let a = Member::Steam(7);
+            let b = Member::Steam(8);
+            let c = Member::Steam(9);
+            let mut row_a = facts(2,"SCHINESE",Some(true));
+            let row_b = facts(3,"english",Some(true));
+            let mut row_c = facts(3,"english",Some(true));
+            let project = |a_f:&FacetFacts,c_f:&FacetFacts| rule.project(41,[(&a,a_f),(&b,&row_b),(&c,c_f)]);
+            assert_eq!(project(&row_a,&row_c).unwrap(),[a.clone()].into());
+            row_c.languages = vec!["japanese".into()];
+            assert_eq!(project(&row_a,&row_c).unwrap(),[a.clone(),c.clone()].into());
+            row_a.installed_local = Some(false);
+            assert_eq!(project(&row_a,&row_c).unwrap(),[c.clone()].into());
+            row_c.installed_local = None;
+            assert!(project(&row_a,&row_c).unwrap().is_empty());
+            let uninstalled = FacetRule::new(Default::default(),[FacetInstall::NotInstalled].into(),Default::default()).unwrap();
+            assert!(uninstalled.project(41,[(&a,&row_a)]).unwrap().is_empty()); // Unknown remote is not false.
+            row_a.installed_remote = Some(false);
+            assert_eq!(uninstalled.project(41,[(&a,&row_a)]).unwrap(),[a.clone()].into());
+            assert_eq!(rule.project(0,[(&a,&row_a)]),Err(Error::Account));
+            assert_eq!(rule.project(41,[(&a,&row_a),(&a,&row_c)]),Err(Error::Stale));
+            assert_eq!(rule.project(41,[(&Member::Legacy(7),&row_a)]),Err(Error::Stale));
+            let foreign = Member::Shortcut { owner:42, app_id:7, source:ShortcutSource::UserImport, entity:"e".repeat(64) };
+            assert_eq!(rule.project(41,[(&foreign,&row_a)]),Err(Error::Stale));
+        }
+        #[test]
+        fn w35_facet_schema_does_not_store_members_or_replace_an_earlier_rule() {
+            let shelf=empty(41);
+            let rule=FacetRule::new([2].into(),Default::default(),Default::default()).unwrap();
+            let base=shelf.generation();
+            assert_eq!(shelf.validate_facet_create(42,base,"Facet",&rule),Err(Error::Account));
+            assert_eq!(shelf.validate_facet_create(41,base+1,"Facet",&rule),Err(Error::Stale));
+            let mut next=shelf.facet_snapshot(41,base,"Facet",&rule).unwrap();
+            let id=next.id(next.groups().len()-1);
+            assert!(next.validate_facet_create(41,next.generation(),"Facet",&rule).is_err());
+            assert_eq!(next.facet_rule(id),Some(&rule));
+            assert!(next.members(id).unwrap().is_empty());
+            assert!(next.title_rule(id).is_none());
+            let persisted=serde_json::to_vec(&next).unwrap();
+            assert_eq!(Shelf::decode(41,Ok(persisted)).unwrap(),next);
+            let mut bad=next.clone();
+            bad.facet_rules.get_mut(&id).unwrap().version=2;
+            assert!(Shelf::decode(41,Ok(serde_json::to_vec(&bad).unwrap())).is_err());
+            next.title_rules.insert(id,TitleRule::new("Cat").unwrap());
+            assert!(Shelf::decode(41,Ok(serde_json::to_vec(&next).unwrap())).is_err());
+            assert!(FacetRule::new(Default::default(),Default::default(),Default::default()).is_err());
+            // No production account paths or installs touched in this fixture.
+            assert!(shelf.facet_rule(id).is_none());
+        }
+
+        #[test]
+        fn w35_facet_locked_readback_stale_writer_and_title_rule_coexist() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("synthetic-facets.json");
+            let mut shelf = empty(41);
+            let rule = FacetRule::new([2].into(), Default::default(), Default::default()).unwrap();
+            let next = shelf.facet_snapshot(41,0,"Facet",&rule).unwrap();
+            let id = next.id(0);
+            let stale = shelf.clone();
+            assert!(matches!(shelf.commit_checked_at(41,next.clone(),&path,
+                crate::store::write_private, |_| Ok(b"{}".to_vec())), Err(CommitError::WrittenUnconfirmed)));
+            assert_eq!(shelf,stale);
+            let current = Shelf::decode(41,std::fs::read(&path)).unwrap();
+            assert_eq!(current,next);
+            assert_eq!(shelf.commit_at(41,next.clone(),&path,|_,_| panic!("stale writer ran")),Err(Error::Stale));
+            assert!(current.edited(41,Edit::Set(id,7,true)).is_err());
+            assert!(current.title_member_snapshot(41,current.generation(),id,TitleRule::new("cat").unwrap(),BTreeSet::new()).is_err());
+            let mut coexist=current.create_members_snapshot(41,current.generation(),"Titles",&[Member::Steam(7)].into()).unwrap();
+            let second=coexist.id(1);
+            coexist=coexist.title_member_snapshot(41,coexist.generation(),second,TitleRule::new("cat").unwrap(),[Member::Steam(7)].into()).unwrap();
+            assert!(coexist.title_rule(second).is_some());
+            assert_eq!(coexist.facet_rule(id),Some(&rule));
+            assert_eq!(Shelf::decode(41,Ok(serde_json::to_vec(&coexist).unwrap())).unwrap(),coexist);
+        }
+
         fn empty(owner: u64) -> Shelf {
             Shelf::decode(owner, Err(io::Error::from(io::ErrorKind::NotFound))).unwrap()
         }
