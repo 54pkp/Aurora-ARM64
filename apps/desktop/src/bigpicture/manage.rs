@@ -1340,27 +1340,63 @@ pub(crate) struct Gap5Tools {
 }
 
 #[cfg(target_os = "linux")]
+impl Gap5Tools {
+    /// Require the same owner, app/copy and prior key before honoring a press.
+    /// Exact actionable key equality prevents a disappearing entry from
+    /// being silently replaced by another registration behind an alias.
+    pub(crate) fn selection_still_eligible(&self, fresh: &Self, key: Option<&str>) -> bool {
+        let shown = self.options.iter().find(|(value, _)| value.as_deref() == key);
+        let live = fresh.options.iter().find(|(value, _)| value.as_deref() == key);
+        self.owner == fresh.owner && self.id == fresh.id && self.path == fresh.path
+            && self.current == fresh.current && shown.is_some() && shown == live
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn gap5_metadata_builds(app: &model::OwnedApp) -> (bool, bool) {
+    // Deliberately use declared launch targets, never fabricate an install path.
+    let os = |name: &str| app.launch.iter().any(|opt| opt.os_list.split(',').any(|v| v.trim().eq_ignore_ascii_case(name)));
+    let windows = os("windows") || app.launch.iter().any(|opt| opt.os_list.trim().is_empty()
+        && opt.executable.to_ascii_lowercase().ends_with(".exe"));
+    (os("linux"), windows)
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn gap5_tool_choices(bp: &mut BigPicture, owner: model::SteamId, id: AppId,
     installed: Option<&model::InstalledGame>, app: &model::OwnedApp, show_all: bool) -> Gap5Tools {
     let (current, valid, choices) = if let Some(g) = installed {
-        let snap = bp.manage.runtime.ensure_snapshot(id,g,Some(app));
-        (snap.config.compat_tool.clone(), snap.resolution.selected_tool_valid, runtime_ui::tool_choices(snap.has_native_build,snap.has_windows_build,
-            snap.default_tool_display.as_deref(), &snap.tools))
+        let snap = bp.manage.runtime.ensure_snapshot(id, g, Some(app));
+        (snap.config.compat_tool.clone(), snap.resolution.selected_tool_valid, runtime_ui::tool_choices(
+            snap.has_native_build, snap.has_windows_build, snap.default_tool_display.as_deref(), &snap.tools))
     } else {
-        // Not installed: use declared launch targets, never probe a fabricated executable path.
-        let os = |name: &str| app.launch.iter().any(|opt| opt.os_list.split(',').any(|v| v.trim().eq_ignore_ascii_case(name)));
-        let win = os("windows") || app.launch.iter().any(|opt| opt.os_list.trim().is_empty()
-            && opt.executable.to_ascii_lowercase().ends_with(".exe"));
+        let (native, windows) = gap5_metadata_builds(app);
         (client::runtime_config::get(id).compat_tool, true,
-            bp.manage.runtime.metadata_tool_choices(owner, id, os("linux"), win))
+            bp.manage.runtime.metadata_tool_choices(owner, id, native, windows))
     };
     let choices: Vec<_> = choices.into_iter().filter(|opt| show_all || opt.badge.is_empty()
-        || opt.value.as_deref().zip(current.as_deref()).is_some_and(|(a,b)| client::runtime_config::tool_name_matches(a,b)))
+        || opt.value.as_deref().zip(current.as_deref()).is_some_and(|(a, b)| client::runtime_config::tool_name_matches(a, b)))
         .collect();
     let initial_index = runtime_ui::tool_entry_index(&choices, current.as_deref(), valid).unwrap_or(0);
-    let options = choices.into_iter().map(|opt| (opt.value,opt.label)).collect();
-    Gap5Tools { owner,id,path: installed.map(|g| g.install_dir.clone()),current,
-        properties_generation: 0, options,armed:false,initial_index }
+    let options = choices.into_iter().map(|opt| (opt.value, opt.label)).collect();
+    Gap5Tools { owner, id, path: installed.map(|g| g.install_dir.clone()), current,
+        properties_generation: 0, options, armed: false, initial_index }
+}
+
+/// Display-only labels. Never append these to the selectable value list.
+#[cfg(target_os = "linux")]
+pub(crate) fn gap5_unavailable_tool_rows(
+    bp: &mut BigPicture, owner: model::SteamId, id: AppId, installed: Option<&model::InstalledGame>,
+    app: &model::OwnedApp, show_all: bool,
+) -> Vec<String> {
+    let rows = if let Some(game) = installed {
+        let snap = bp.manage.runtime.ensure_snapshot(id, game, Some(app));
+        runtime_ui::snapshot_unavailable_tool_rows(snap, show_all)
+    } else {
+        let (native, windows) = gap5_metadata_builds(app);
+        let current = client::runtime_config::get(id).compat_tool;
+        bp.manage.runtime.metadata_unavailable_tool_rows(owner, id, native, windows, current.as_deref(), show_all)
+    };
+    rows.into_iter().map(|row| format!("{} - {}", row.label, row.reason)).collect()
 }
 
 #[cfg(target_os = "linux")]

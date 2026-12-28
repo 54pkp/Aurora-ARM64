@@ -1477,7 +1477,93 @@ impl<E: Executor> Host<E> {
         (detail, observed)
     }
 
-    fn read_wifi_snapshot(&mut self, rescan: bool) -> WifiSnapshot {
+    fn nm_wifi_properties(
+        &mut self, owner: &str, path: &str, interface: &str, properties: &[&str],
+    ) -> Option<String> {
+        let mut args = vec!["--system", "--no-pager", "get-property", owner, path, interface];
+        args.extend_from_slice(properties);
+        self.exec.command("/usr/bin/busctl", &args)
+    }
+
+    fn wifi_route_witness(
+        &mut self, owner: &str, link: &net_diag::WifiLinkIdentity,
+    ) -> Option<net_diag::WifiRouteWitness> {
+        let config = self.nm_wifi_properties(owner, &link.device_path,
+            "org.freedesktop.NetworkManager.Device", &["ActiveConnection", "Ip4Config", "Ip6Config"])?;
+        let mut fields = config.lines();
+        let activation = net_diag::decode_nm_object(fields.next()?,
+            concat!("/org/freedesktop/NetworkManager/", "ActiveConnection/"))??;
+        if activation != link.activation_path.as_str() {
+            return None;
+        }
+        let ip4 = net_diag::decode_nm_object(fields.next()?,
+            concat!("/org/freedesktop/NetworkManager/", "IP4Config/"))?.map(str::to_owned);
+        let ip6 = net_diag::decode_nm_object(fields.next()?,
+            concat!("/org/freedesktop/NetworkManager/", "IP6Config/"))?.map(str::to_owned);
+        if fields.next().is_some() { return None; }
+        let ap = self.nm_wifi_properties(owner, &link.device_path,
+            "org.freedesktop.NetworkManager.Device.Wireless", &["ActiveAccessPoint"])?;
+        let ap = net_diag::decode_nm_object(&ap,
+            concat!("/org/freedesktop/NetworkManager/", "AccessPoint/"))?.map(str::to_owned);
+        let default = self.nm_wifi_properties(owner, &link.activation_path,
+            "org.freedesktop.NetworkManager.Connection.Active", &["Default", "Default6"])?;
+        let mut defaults = default.lines();
+        let default4 = net_diag::decode_nm_bool(defaults.next()?)?;
+        let default6 = net_diag::decode_nm_bool(defaults.next()?)?;
+        if defaults.next().is_some() { return None; }
+        Some(net_diag::WifiRouteWitness { ap, ip4, ip6, default4, default6 })
+    }
+
+    fn read_bound_wifi_details(
+        &mut self,
+    ) -> (Option<net_diag::WifiConnectionDetail>, Option<(net_diag::ScopedWifiReadback, Instant)>) {
+        const IDENTITY: &[&str] = &[
+            "--wait", "2", "--colors", "no", "-t", "-f",
+            "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.DBUS-PATH,GENERAL.CON-PATH",
+            "device", "show",
+        ];
+        let observed_at = Instant::now();
+        let owner = self.nm_service_owner();
+        let before = owner.as_ref().and_then(|_| self.exec.command("/usr/bin/nmcli", IDENTITY))
+            .as_deref().and_then(net_diag::active_wifi_identity);
+        let witness = owner.as_deref().zip(before.as_ref())
+            .and_then(|(owner, link)| self.wifi_route_witness(owner, link));
+        let raw = self.exec.command("/usr/bin/nmcli", &[
+            "--wait", "2", "--colors", "no", "-t", "-f",
+            "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.DBUS-PATH,GENERAL.CON-PATH,GENERAL.CONNECTION,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS,IP6.ADDRESS,IP6.GATEWAY,IP6.DNS",
+            "device", "show",
+        ]);
+        // Picker/write confirmation has its own established legacy input.
+        let detail = raw.as_deref().and_then(parse_nmcli_device_detail);
+        let readback = (|| {
+            let owner = owner.as_deref()?;
+            let before = before.as_ref()?;
+            let witness = witness?;
+            let (during, routes, ipv6) = net_diag::scoped_wifi_lease(raw.as_deref()?)?;
+            if &during != before { return None; }
+            let ap = witness.ap.as_deref().and_then(|path| {
+                let readings = self.nm_wifi_properties(owner, path,
+                    "org.freedesktop.NetworkManager.AccessPoint", &["Ssid", "Strength"])?;
+                let mut fields = readings.lines();
+                let ssid = fields.next()?;
+                let strength = fields.next();
+                if fields.next().is_some() { return None; }
+                net_diag::decode_wifi_broadcast(ssid, strength)
+            });
+            let proxy = self.read_profile_proxy_mode(owner, before);
+            if self.wifi_route_witness(owner, before).as_ref() != Some(&witness)
+                || self.exec.command("/usr/bin/nmcli", IDENTITY).as_deref()
+                    .and_then(net_diag::active_wifi_identity).as_ref() != Some(before)
+                || self.nm_service_owner().as_deref() != Some(owner)
+            {
+                return None;
+            }
+            Some((witness.finish(routes, ipv6, proxy, ap), observed_at))
+        })();
+        (detail, readback)
+    }
+
+    fn read_wifi_picker_snapshot(&mut self, rescan: bool) -> WifiSnapshot {
         let saved_args = build_nmcli_saved_wifi_args();
         let saved_refs: Vec<&str> = saved_args.iter().map(String::as_str).collect();
         let saved = self
@@ -1512,8 +1598,13 @@ impl<E: Executor> Host<E> {
         networks.sort_by(|a, b| b.in_use.cmp(&a.in_use).then_with(|| b.signal.cmp(&a.signal))
             .then_with(|| a.ssid.cmp(&b.ssid)).then_with(|| a.bssid.cmp(&b.bssid)));
 
-        let (detail, scoped_details) = self.read_scoped_wifi_details();
-        WifiSnapshot { networks, saved, detail, scan_device, scoped_details }
+        WifiSnapshot { networks, saved, scan_device, ..WifiSnapshot::default() }
+    }
+
+    fn read_wifi_snapshot(&mut self, rescan: bool) -> WifiSnapshot {
+        let mut snap = self.read_wifi_picker_snapshot(rescan);
+        (snap.detail, snap.scoped_details) = self.read_scoped_wifi_details();
+        snap
     }
 
     fn write_wifi_connect(
@@ -2026,6 +2117,15 @@ impl<E: Executor> Backend for Host<E> {
     fn wifi_snapshot(&mut self, rescan: bool) -> WifiSnapshot {
         self.read_wifi_snapshot(rescan)
     }
+    fn wifi_snapshot_with_details(
+        &mut self,
+    ) -> (WifiSnapshot, Option<(net_diag::ScopedWifiReadback, Instant)>) {
+        let mut snap = self.read_wifi_picker_snapshot(false);
+        let (detail, readback) = self.read_bound_wifi_details();
+        snap.detail = detail;
+        snap.scoped_details = readback.as_ref().map(|(group, at)| (group.network.clone(), *at));
+        (snap, readback)
+    }
     fn wifi_connect(
         &mut self,
         ssid: &str,
@@ -2155,4 +2255,102 @@ pub(super) fn collect<E: Executor>(exec: &mut E) -> Health {
     let bluetooth = telemetry::resolve_bluetooth(bt_show.as_deref(), rfkill_raw.as_deref(), bt_connected.as_deref());
 
     Health { battery, wifi, wifi_details, bluetooth }
+}
+
+
+#[cfg(test)]
+mod w41_bound_wifi_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    const OWNER: &str = "/usr/bin/busctl --system --no-pager call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s org.freedesktop.NetworkManager";
+    const IDENTITY: &str = "/usr/bin/nmcli --wait 2 --colors no -t -f GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.DBUS-PATH,GENERAL.CON-PATH device show";
+    const ROUTES: &str = "/usr/bin/nmcli --wait 2 --colors no -t -f GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.DBUS-PATH,GENERAL.CON-PATH,GENERAL.CONNECTION,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS,IP6.ADDRESS,IP6.GATEWAY,IP6.DNS device show";
+    const CONFIG: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/Devices/4 org.freedesktop.NetworkManager.Device ActiveConnection Ip4Config Ip6Config";
+    const ACTIVE_AP: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/Devices/4 org.freedesktop.NetworkManager.Device.Wireless ActiveAccessPoint";
+    const DEFAULTS: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/ActiveConnection/9 org.freedesktop.NetworkManager.Connection.Active Default Default6";
+    const AP: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/AccessPoint/6 org.freedesktop.NetworkManager.AccessPoint Ssid Strength";
+    const UUID: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/ActiveConnection/9 org.freedesktop.NetworkManager.Connection.Active Uuid";
+
+    const LINK: &str = concat!(
+        "GENERAL.DEVICE:wlan-fixture\nGENERAL.TYPE:wifi\nGENERAL.STATE:100 (connected)\n",
+        "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/4\n",
+        "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/9\n",
+    );
+    const DEVICE_CONFIG: &str = concat!(
+        "o \"/org/freedesktop/NetworkManager/ActiveConnection/9\"\n",
+        "o \"/\"\n",
+        "o \"/org/freedesktop/NetworkManager/IP6Config/3\"\n",
+    );
+    const AP6: &str = "o \"/org/freedesktop/NetworkManager/AccessPoint/6\"\n";
+    const AP7: &str = "o \"/org/freedesktop/NetworkManager/AccessPoint/7\"\n";
+
+    #[derive(Default)]
+    struct Stub(VecDeque<(&'static str, Option<String>)>);
+
+    impl Stub {
+        fn push(&mut self, command: &'static str, reply: impl Into<String>) {
+            self.0.push_back((command, Some(reply.into())));
+        }
+    }
+
+    impl Executor for Stub {
+        fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+            let (command, response) = self.0.pop_front().expect("only expected fixture calls");
+            assert_eq!(format!("{tool} {}", args.join(" ")), command);
+            response
+        }
+    }
+
+    fn fixture(after_ap: &str, after_default6: bool, final_owner: Option<&str>) -> Host<Stub> {
+        let mut script = Stub::default();
+        script.push(OWNER, "s \":1.22\"");
+        script.push(IDENTITY, LINK);
+        script.push(CONFIG, DEVICE_CONFIG);
+        script.push(ACTIVE_AP, AP6);
+        script.push(DEFAULTS, "b false\nb true\n");
+        script.push(ROUTES, format!(
+            "{LINK}GENERAL.CONNECTION:profile alias\nIP6.ADDRESS[1]:fe80::1234/64\nIP6.ADDRESS[2]:2001:db8::17/64\nIP6.GATEWAY:fe80::1\nIP6.DNS[1]:2001:db8::53\n"
+        ));
+        script.push(AP, "ay 4 65 58 92 66\ny 0\n");
+        script.0.push_back((UUID, None)); // Exact mode may independently be unknown.
+        script.push(CONFIG, DEVICE_CONFIG);
+        script.push(ACTIVE_AP, after_ap);
+        script.push(DEFAULTS, format!("b false\nb {after_default6}\n"));
+        if after_ap == AP6 && after_default6 {
+            script.push(IDENTITY, LINK);
+            script.push(OWNER, final_owner.expect("stable preflight reaches final owner check"));
+        }
+        Host { exec: script }
+    }
+
+    #[test]
+    fn bound_sample_reports_ipv6_even_without_ipv4_and_never_uses_profile_alias() {
+        let mut host = fixture(AP6, true, Some("s \":1.22\""));
+        let (_, scoped) = host.read_bound_wifi_details();
+        let (sample, _) = scoped.expect("stable documented fixture");
+        assert_eq!(sample.ap.unwrap(), net_diag::WifiBroadcast { ssid: "A:\\B".to_owned(), signal: Some(0) });
+        assert!(sample.network.detail.ssid.is_empty());
+        assert!(sample.network.detail.ip4_address.is_empty());
+        assert_eq!(sample.network.detail.dns, ["2001:db8::53"]);
+        assert_eq!(sample.ipv6.address.unwrap().0.to_string(), "2001:db8::17");
+        assert_eq!(sample.ipv6.address.unwrap().1, 64);
+        assert_eq!(sample.ipv6.gateway.unwrap().to_string(), "fe80::1");
+        assert!(host.exec.0.is_empty());
+    }
+
+    #[test]
+    fn replaced_ap_route_owner_or_service_cannot_publish_any_part_of_old_group() {
+        for (ap, default6, owner) in [
+            (AP7, true, None), // The other AP could broadcast exactly the same SSID.
+            (AP6, false, None),
+            (AP6, true, Some("s \":1.23\"")),
+        ] {
+            let mut host = fixture(ap, default6, owner);
+            let (legacy, scoped) = host.read_bound_wifi_details();
+            assert!(legacy.is_some(), "picker diagnostics are not a scoped route proof");
+            assert!(scoped.is_none());
+            assert!(host.exec.0.is_empty());
+        }
+    }
 }

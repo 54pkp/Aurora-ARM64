@@ -3,7 +3,7 @@
 //! synchronizes; the original Internet root still owns its live controls.
 
 use std::{
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
 };
 
@@ -100,6 +100,12 @@ pub(super) struct CachedAddresses<'a> {
     pub dns: &'a [String],
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct CachedIpv6 {
+    pub address: Option<(Ipv6Addr, u8)>,
+    pub gateway: Option<Ipv6Addr>,
+}
+
 pub(super) struct CachedNetwork<'a> {
     pub link: Link,
     /// A renderer-ready label from the existing platform status snapshot.
@@ -153,6 +159,33 @@ fn readout(key: &'static str, label: &'static str, value: Option<&str>) -> Reado
     }
 }
 
+fn scoped_ssid<'a>(input: &CachedNetwork<'a>) -> Option<&'a str> {
+    input.observed_ssid
+        .filter(|_| input.link == Link::Connected && !input.cache_unsettled)
+        .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
+}
+
+fn current_routes<'a, 'b>(input: &'a CachedNetwork<'b>) -> Option<&'a CachedAddresses<'b>> {
+    let ssid = scoped_ssid(input);
+    let anonymous = input.observed_ssid.is_none() && input.cache_active_ssid.is_none();
+    input.addresses.as_ref().filter(|_| {
+        input.link == Link::Connected && !input.cache_unsettled && input.address_receipt_current
+            && (anonymous || (ssid.is_some() && ssid == input.cache_active_ssid))
+    })
+}
+
+fn project_ipv6(input: &CachedNetwork<'_>, sample: CachedIpv6) -> [Readout; 2] {
+    let admitted = current_routes(input).is_some();
+    let usable = |ip: Ipv6Addr| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback();
+    let address = sample.address.filter(|&(ip, bits)| admitted && bits <= 128 && usable(ip))
+        .map(|(ip, bits)| format!("{ip}/{bits}"));
+    let gateway = sample.gateway.filter(|&ip| admitted && usable(ip)).map(|ip| ip.to_string());
+    [
+        readout("ipv6", "IPv6", address.as_deref()),
+        readout("gw6", "IPv6 GW", gateway.as_deref()),
+    ]
+}
+
 fn project(input: &CachedNetwork<'_>) -> [Readout; 6] {
     let status = match input.link {
         Link::Connected => t!("Connected"),
@@ -166,19 +199,11 @@ fn project(input: &CachedNetwork<'_>) -> [Readout; 6] {
         Link::Unavailable => t!("Adapter unavailable"),
         Link::Unknown => t!("Unknown"),
     };
-    let settled = input.link == Link::Connected && !input.cache_unsettled;
-    let ssid = input
-        .observed_ssid
-        .filter(|_| settled)
-        .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control));
-    // The host passes an anonymous, already-scoped readback without names
-    // when the AP could not be bound to health telemetry. Keep those route
-    // fields, not an independently sampled SSID or signal embedded in the label.
+    let ssid = scoped_ssid(input);
+    // An anonymous scoped group can still have valid routes, but cannot inherit
+    // a name or strength from another observation.
     let anonymous = input.observed_ssid.is_none() && input.cache_active_ssid.is_none();
-    let routes = input.addresses.as_ref().filter(|_| {
-        settled && input.address_receipt_current
-            && (anonymous || (ssid.is_some() && ssid == input.cache_active_ssid))
-    });
+    let routes = current_routes(input);
     let label = input.status_label.and_then(known_text);
     let label = if input.cache_unsettled {
         // The upstream formatted string can include an old network name and
@@ -306,6 +331,22 @@ pub(super) fn draw(
     place: Place,
     snapshot: &CachedNetwork<'_>,
 ) -> BodyResult {
+    draw_with_ipv6(ui, focus, clip, span, start_y, scale, active, place, snapshot, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_with_ipv6(
+    ui: &Ui,
+    focus: &mut Focus,
+    clip: Rect,
+    span: Rangef,
+    start_y: f32,
+    scale: f32,
+    active: bool,
+    place: Place,
+    snapshot: &CachedNetwork<'_>,
+    ipv6: Option<CachedIpv6>,
+) -> BodyResult {
     let s = primitives::sanitize_scale(scale);
     let clip = clip.intersect(ui.clip_rect());
     let active = active && ui.is_enabled();
@@ -331,7 +372,11 @@ pub(super) fn draw(
     );
     let action = (active && back.activated).then_some(DetailsAction::Back);
     let mut y = first.bottom();
-    for readout in project(snapshot) {
+    let [status, ssid, ipv4, gateway, dns, clock] = project(snapshot);
+    let extended = ipv6.map(|sample| project_ipv6(snapshot, sample));
+    for readout in [status, ssid, ipv4, gateway].into_iter()
+        .chain(extended.into_iter().flatten()).chain([dns, clock])
+    {
         let layout = ReadoutLayout::new(&p, span, s, readout.label, &readout.value);
         let min_h = if matches!(readout.key, "dns" | "clock") { 76.0 } else { 60.0 };
         let rect = row(y, layout.row_height(min_h, s));
@@ -613,6 +658,45 @@ mod tests {
         assert_eq!(project(&cached)[1].value, ssid);
         check_long_cached_readout(info_id("ssid"), "SSID", ssid, 3, |ui, focus, pane, span, origin, s| {
             let body = draw(ui, focus, pane, span, origin, s, true, Place::Page, &cached);
+            assert_eq!(body.action, None);
+            body.next_y
+        });
+    }
+
+    #[test]
+    fn w41_ipv6_is_independent_of_ipv4_but_never_outlives_the_group() {
+        let dns = Vec::new();
+        let mut input = fixture(&dns);
+        input.addresses = Some(CachedAddresses { ipv4: "", gateway: "", dns: &dns });
+        let ip = CachedIpv6 {
+            address: Some(("2001:db8:ffff:abcf:1234:5678:9abc:def0".parse().unwrap(), 128)),
+            gateway: Some("fe80::1".parse().unwrap()),
+        };
+        assert_eq!(project(&input)[2].value, t!("Unknown"));
+        assert_eq!(project_ipv6(&input, ip)[0].value, "2001:db8:ffff:abcf:1234:5678:9abc:def0/128");
+        assert_eq!(project_ipv6(&input, ip)[1].value, "fe80::1");
+
+        input.cache_active_ssid = Some("Other AP");
+        assert!(project_ipv6(&input, ip).iter().all(|entry| entry.value == t!("Unknown")));
+        input.cache_active_ssid = input.observed_ssid;
+        input.address_receipt_current = false;
+        assert!(project_ipv6(&input, ip).iter().all(|entry| entry.value == t!("Unknown")));
+        input.address_receipt_current = true;
+        input.cache_unsettled = true;
+        assert!(project_ipv6(&input, ip).iter().all(|entry| entry.value == t!("Unknown")));
+    }
+
+    #[test]
+    fn w41_full_ipv6_cidr_wraps_with_read_only_focus_and_a_scrollable_tail() {
+        let value = "2001:db8:ffff:abcf:1234:5678:9abc:def0/128";
+        let dns = Vec::new();
+        let input = fixture(&dns);
+        let ip = CachedIpv6 {
+            address: Some(("2001:db8:ffff:abcf:1234:5678:9abc:def0".parse().unwrap(), 128)),
+            gateway: None,
+        };
+        check_long_cached_readout(info_id("ipv6"), "IPv6", value, 2, |ui, focus, pane, span, origin, s| {
+            let body = draw_with_ipv6(ui, focus, pane, span, origin, s, true, Place::Page, &input, Some(ip));
             assert_eq!(body.action, None);
             body.next_y
         });

@@ -210,7 +210,7 @@ mod ui_w14_frozen_dlc {
         let progress = Arc::new(depot::Progress::default());
         let (ready, mut receive) = tokio::sync::mpsc::unbounded_channel();
         let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let worker = FrozenDlcWorker { plan:plan.clone(), live:live.clone(),
+        let worker = FrozenDlcWorker { language:None, plan:plan.clone(), live:live.clone(),
             expires:std::time::Instant::now()+std::time::Duration::from_secs(5), ready };
         assert!(worker.authorize(&progress, plan.depot_manifests.clone()).await.is_err());
         assert!(receive.try_recv().is_err());
@@ -223,7 +223,7 @@ mod ui_w14_frozen_dlc {
         actual.advance.send(false).unwrap();
         assert!(accepted.await.unwrap().is_err());
         let (ready,mut receive)=tokio::sync::mpsc::unbounded_channel();
-        let worker=FrozenDlcWorker {plan:plan.clone(),live:live.clone(),
+        let worker=FrozenDlcWorker {language:None,plan:plan.clone(),live:live.clone(),
             expires:std::time::Instant::now()+std::time::Duration::from_secs(5),ready};
         let target=plan.target_manifests.clone();
         let accepted=tokio::spawn(async move { worker.authorize(&progress,target).await });
@@ -1971,6 +1971,7 @@ fn requires_existing_qa_resume(cloud: bool, transfer: bool, private_play: bool) 
 /// Session-local frozen DLC worker. The Arc identities are private to the
 /// active actor reservation and cannot be constructed from a restored queue.
 pub(crate) struct FrozenDlcWorker {
+    pub language: Option<crate::game_language::ContentRequest>,
     pub plan: Arc<FrozenDlcPlan>,
     pub live: Arc<std::sync::atomic::AtomicBool>,
     pub expires: std::time::Instant,
@@ -1987,7 +1988,7 @@ pub(crate) struct FrozenDlcReady {
 
 impl FrozenDlcWorker {
     fn current(&self) -> bool {
-        self.live.load(Ordering::Acquire)
+        self.live.load(Ordering::Acquire) && self.language.as_ref().is_none_or(|r| r.live())
     }
     async fn authorize(&self, progress: &Arc<depot::Progress>, resolved: Vec<(u32,u64)>) -> Result<(), Failure> {
         if !self.current() || std::time::Instant::now() >= self.expires
@@ -2009,12 +2010,12 @@ impl FrozenDlcWorker {
 /// The original source is compared under the exact opened writer directory,
 /// never by resolving another drive or using a synthetic InstalledGame row.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn frozen_source_pinned(plan: &FrozenDlcPlan, apps: &Path) -> bool {
+fn frozen_acf_bytes(app_id: AppId, apps: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let snapshot = || -> Option<(Vec<u8>, (u64,u64))> {
         let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(apps.join(format!("appmanifest_{}.acf", plan.app_id))).ok()?;
+            .open(apps.join(format!("appmanifest_{}.acf", app_id))).ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_FROZEN_DLC_ACF { return None; }
         let mut bytes = Vec::new();
@@ -2022,10 +2023,60 @@ fn frozen_source_pinned(plan: &FrozenDlcPlan, apps: &Path) -> bool {
         (u64::try_from(bytes.len()).ok()? <= MAX_FROZEN_DLC_ACF)
             .then_some((bytes, (meta.dev(),meta.ino())))
     };
-    let Some(a) = snapshot() else { return false };
-    std::str::from_utf8(&a.0).is_ok_and(|text|
-        frozen_acf_matches(text, plan.app_id, plan.installed_build, &plan.depot_manifests))
-        && snapshot().is_some_and(|b| a == b)
+    let a=snapshot()?;
+    (snapshot()?==a).then_some(a.0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn frozen_source_pinned(plan: &FrozenDlcPlan, apps: &Path) -> bool {
+    frozen_acf_bytes(plan.app_id,apps).is_some_and(|bytes| std::str::from_utf8(&bytes).is_ok_and(|text|
+        frozen_acf_matches(text, plan.app_id, plan.installed_build, &plan.depot_manifests)))
+}
+
+/// Directory held from explicit review through the final readback. Keeping the
+/// original FD alive rules out remove/recreate and inode reuse at the same path.
+#[derive(Clone,Debug)]
+pub struct LanguageCopy {
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    _dir: Arc<std::fs::File>,
+    identity: (u64,u64),
+}
+impl PartialEq for LanguageCopy {fn eq(&self,other:&Self)->bool {self.identity==other.identity}}
+impl Eq for LanguageCopy {}
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+pub fn capture_language_copy(req:&InstallRequest) -> Option<LanguageCopy> {
+    use std::os::unix::fs::MetadataExt;
+    let file=odin::open(req).ok()?.game?;
+    let meta=file.metadata().ok()?;
+    meta.is_dir().then_some(LanguageCopy {_dir:Arc::new(file),identity:(meta.dev(),meta.ino())})
+}
+
+pub(crate) fn content_failure(e:&Failure) -> crate::game_language::ContentPhase {
+    if e.kind==failure::FailureKind::Cancelled {crate::game_language::ContentPhase::Cancelled}
+    else {crate::game_language::ContentPhase::Failed}
+}
+
+/// Reopen the original pinned volume, never a path from a completion notification.
+pub(crate) fn language_mount_current(job:&crate::game_language::ContentBinding, completed:bool) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let p=&job.plan; let req=&p.request;
+        let Ok(place)=odin::open(req) else {return false};
+        use std::os::unix::fs::MetadataExt;
+        let identity=place.game.as_ref().and_then(|dir|dir.metadata().ok()).map(|m|(m.dev(),m.ino()));
+        if job.copy.as_ref().is_none_or(|p|Some(p.identity)!=identity) || job.from.install_dir != req.library.join("steamapps/common").join(&place.folder) {return false;}
+        let Some(bytes)=frozen_acf_bytes(p.app_id,&place.apps) else{return false};
+        let Ok(text)=std::str::from_utf8(&bytes) else{return false};
+        // A pending different UserConfig beta cannot be applied by this language action.
+        if vdf::parse(text).ok().and_then(|v|v.path(&["AppState","UserConfig"])
+            .and_then(|o|o.str("BetaKey")).map(str::to_owned)).filter(|s|!s.is_empty())
+            .as_deref().unwrap_or("public") != req.branch {return false;}
+        let (build,manifests)=if completed {(job.target_build,&p.target_manifests)} else {(p.installed_build,&p.depot_manifests)};
+        frozen_acf_matches(text,p.app_id,build,manifests)
+            && crate::ipc::parse_language_content(p.app_id,&job.from.install_dir,text).is_some_and(|read|job.matches_mount(&read,completed))
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {let _=(job,completed);false}
 }
 
 impl FrozenDlcPlan {
@@ -2080,6 +2131,7 @@ pub(crate) async fn run_tracked_frozen(
 ) -> Result<depot::Report, Failure> {
     if let Some(review) = &frozen {
         if !review.current() || !review.plan.same_worker_request(&req) || review.plan.owner != owner
+            || review.language.as_ref().is_some_and(|job|!job.catalog_matches(&app) || !language_mount_current(job,false))
             || !review.plan.is_well_formed() || !owned.contains(&req.app_id) {
             return Err("Frozen DLC review is no longer current".into());
         }
@@ -2385,7 +2437,7 @@ pub(crate) async fn run_tracked_frozen(
             parts
         };
         let finish = lepton::install_plan(&req, &folder, &writer, &mut jobs, retained.as_ref())?;
-        let reviewed = frozen.as_ref().map(|review| (review.plan.clone(), review.live.clone()));
+        let reviewed = frozen.as_ref().map(|review| (review.plan.clone(), review.live.clone(),review.language.clone()));
         let pinned_apps = placement.apps.clone();
         if let Some(review) = &frozen {
             let final_jobs = jobs.iter().map(|j| (j.depot, j.manifest.gid)).collect::<Vec<_>>();
@@ -2397,8 +2449,9 @@ pub(crate) async fn run_tracked_frozen(
         depot::install::install_recorded_finishing(
             cdn, &dir, jobs, progress, writer.clone(), Arc::new(parts),
             move |parts| {
-                if let Some((plan, live)) = &reviewed {
-                    if !live.load(Ordering::Acquire) || !frozen_source_pinned(plan, &pinned_apps)
+                if let Some((plan, live, language)) = &reviewed {
+                    if language.as_ref().is_some_and(|job|!language_mount_current(job,false))
+                        || !live.load(Ordering::Acquire) || !frozen_source_pinned(plan, &pinned_apps)
                         || odin::open(&check).ok().is_none_or(|p| p.game.is_none()) {
                         return Err(depot::Error::Io(std::io::Error::other("Frozen DLC source or authorization changed")));
                     }
@@ -2434,6 +2487,9 @@ pub(crate) async fn run_tracked_frozen(
     // A previous partial file does not belong to this invocation.
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     remove_unfinished_from(&common, &dir, false);
+    if frozen.as_ref().is_some_and(|w|w.language.as_ref().is_some_and(|j|!w.current() || !language_mount_current(j,false))) {
+        return Err("Language content source or authorization changed before publication".into());
+    }
     if !dropped.is_empty() {
         remove_dropped(&req, &dir, &dropped, &manifests, retained.as_ref());
     }

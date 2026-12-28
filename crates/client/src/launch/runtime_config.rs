@@ -260,6 +260,55 @@ pub struct DiscoveredTool {
     pub arm64: bool,
 }
 
+/// Why a named compatibility choice is not actionable in this registry snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompatToolEligibilityError {
+    InvalidName,
+    NotInstalled,
+    Ambiguous,
+    IncompatibleArchitecture,
+}
+
+impl std::fmt::Display for CompatToolEligibilityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidName => "Invalid compatibility tool name.",
+            Self::NotInstalled => "Compatibility tool is not installed.",
+            Self::Ambiguous => "Compatibility tool registration is ambiguous.",
+            Self::IncompatibleArchitecture => "Compatibility tool is not verified for ARM64.",
+        })
+    }
+}
+
+impl std::error::Error for CompatToolEligibilityError {}
+
+/// Resolve an admitted named tool, never a mode sentinel or a display label.
+/// Any competing registration under a documented alias is ambiguous, even
+/// when one spelling matches exactly or only one candidate has ARM64 support.
+pub fn named_compat_tool_eligibility<'a>(
+    tools: &'a [DiscoveredTool],
+    name: &str,
+    prefer_arm64: bool,
+) -> Result<&'a DiscoveredTool, CompatToolEligibilityError> {
+    use CompatToolEligibilityError::*;
+    if is_reserved_tool_name(name) || sanitize_tool_name(Some(name)).is_none() {
+        return Err(InvalidName);
+    }
+    let mut matching = tools.iter().filter(|tool| {
+        !is_reserved_tool_name(&tool.name)
+            && sanitize_tool_name(Some(&tool.name)).is_some()
+            && tool_name_matches(name, &tool.name)
+    });
+    let found = matching.next().ok_or(NotInstalled)?;
+    if matching.next().is_some() {
+        return Err(Ambiguous);
+    }
+    if prefer_arm64 && !found.arm64 {
+        return Err(IncompatibleArchitecture);
+    }
+    Ok(found)
+}
+
 /// Resolved execution runtime for a game given its files, saved config, and installed tools.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EffectiveRuntime {
@@ -1676,14 +1725,26 @@ fn w124_bound_private_compat_read_requires_same_live_generation() {
     assert!(read_bound_private_compat(&original, || Err(ErrorKind::PermissionDenied.into())).is_err());
 }
 
+#[cfg(test)]
 fn update_private(
     runtime: &Mutex<RuntimeFile>,
     edit: impl FnOnce(&mut RuntimeFile),
     revalidate: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<RuntimeFile> {
+    update_private_checked(runtime, |file| {
+        edit(file);
+        Ok(())
+    }, revalidate)
+}
+
+fn update_private_checked(
+    runtime: &Mutex<RuntimeFile>,
+    edit: impl FnOnce(&mut RuntimeFile) -> std::io::Result<()>,
+    revalidate: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<RuntimeFile> {
     let mut guard = runtime.lock().map_err(|_| std::io::ErrorKind::PermissionDenied)?;
     let mut next = guard.clone();
-    edit(&mut next);
+    edit(&mut next)?;
     next.runtime = next.runtime.sanitized();
     // An editor can run caller code. Never publish a partial edit, including
     // when the directory or seed was replaced during that callback.
@@ -1713,8 +1774,18 @@ fn w121_private_parent_edits_are_atomic_and_reset_preserves_display() {
 }
 
 fn edit_private(app_id: AppId, edit: impl FnOnce(&mut RuntimeFile)) -> std::io::Result<RuntimeFile> {
+    edit_private_checked(app_id, |file| {
+        edit(file);
+        Ok(())
+    })
+}
+
+fn edit_private_checked(
+    app_id: AppId,
+    edit: impl FnOnce(&mut RuntimeFile) -> std::io::Result<()>,
+) -> std::io::Result<RuntimeFile> {
     let runtime = crate::store::qa_play_runtime(app_id)?;
-    let file = update_private(runtime, edit, || crate::store::qa_play_runtime(app_id).map(|_| ()))?;
+    let file = update_private_checked(runtime, edit, || crate::store::qa_play_runtime(app_id).map(|_| ()))?;
     *super::MODE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     crate::preferences_changed();
     Ok(file)
@@ -1803,15 +1874,26 @@ pub fn save(app_id: AppId, cfg: AppRuntimeConfig) -> std::io::Result<AppRuntimeC
 // Keep the cache publication in the same ordering as the durable write. A
 // field-specific setter edits the latest snapshot instead of replacing a stale copy.
 fn edit_live_runtime(app_id: AppId, edit: impl FnOnce(&mut RuntimeFile)) -> std::io::Result<AppRuntimeConfig> {
+    edit_live_runtime_checked(app_id, false, |file| {
+        edit(file);
+        Ok(())
+    })
+}
+
+fn edit_live_runtime_checked(
+    app_id: AppId,
+    strict: bool,
+    edit: impl FnOnce(&mut RuntimeFile) -> std::io::Result<()>,
+) -> std::io::Result<AppRuntimeConfig> {
     if crate::store::qa_play_active() {
-        return edit_private(app_id, edit).map(|file| file.runtime);
+        return edit_private_checked(app_id, edit).map(|file| file.runtime);
     }
     let mut display_cache = DISPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let file = update_file(&crate::store::config_dir(), app_id, |file| {
+    let file = update_file_checked(&crate::store::config_dir(), app_id, strict, |file| {
         if file.runtime.compat_tool.is_none() {
             file.runtime.compat_tool = sanitize_tool_name(super::app_proton_in_memory(app_id).as_deref());
         }
-        edit(file);
+        edit(file)
     })?;
     display_cache.insert(app_id, file.display);
     publish_saved(app_id, &file.runtime);
@@ -1907,9 +1989,79 @@ pub(super) fn required_wine_version(app: AppId) -> std::io::Result<Option<String
     Ok(read_runtime_file_inner(&config_path_in(&crate::store::config_dir_for_read(), app), true)?.wine_version)
 }
 
-/// Update and persist only the per-game compatibility tool override.
+/// Update only the per-game preference. A named ARM64 choice must still be
+/// admitted by a fresh registry, even when the caller already previewed it.
 pub fn set_compat_tool(app_id: AppId, tool: Option<String>) -> std::io::Result<AppRuntimeConfig> {
-    edit_live_runtime(app_id, |file| file.runtime.compat_tool = sanitize_tool_name(tool.as_deref()))
+    write_compat_tool(app_id, None, tool.as_deref())
+}
+
+/// Commit the presented row only while its prior per-app preference still
+/// agrees. The expected value is the exact stored key, not a display label.
+pub fn set_compat_tool_if_current(
+    app_id: AppId,
+    expected: Option<&str>,
+    tool: Option<&str>,
+) -> std::io::Result<AppRuntimeConfig> {
+    write_compat_tool(app_id, Some(expected), tool)
+}
+
+fn admitted_compat_preference(
+    tool: Option<&str>,
+    tools: &[DiscoveredTool],
+    require_arm64: bool,
+) -> Result<Option<String>, CompatToolEligibilityError> {
+    let Some(raw) = tool else { return Ok(None) };
+    let name = sanitize_tool_name(Some(raw)).ok_or(CompatToolEligibilityError::InvalidName)?;
+    if !require_arm64 || is_reserved_tool_name(&name) {
+        return Ok(Some(name));
+    }
+    named_compat_tool_eligibility(tools, &name, true).map(|found| Some(found.name.clone()))
+}
+
+fn write_compat_tool(
+    app_id: AppId,
+    expected: Option<Option<&str>>,
+    tool: Option<&str>,
+) -> std::io::Result<AppRuntimeConfig> {
+    const NEED_ARM64: bool = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+    edit_live_runtime_checked(app_id, true, |file| {
+        apply_compat_tool_choice(&mut file.runtime.compat_tool, expected, tool, NEED_ARM64, discovered_tools)
+    })
+}
+
+fn apply_compat_tool_choice(
+    current: &mut Option<String>,
+    expected: Option<Option<&str>>,
+    tool: Option<&str>,
+    require_arm64: bool,
+    fresh_registry: impl FnOnce() -> Vec<DiscoveredTool>,
+) -> std::io::Result<()> {
+    if expected.is_some_and(|expected| current.as_deref() != expected) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "The saved compatibility choice changed.",
+        ));
+    }
+    // Sentinel choices do not consult a registry or global default. A named
+    // row must be admitted before mutating either disk or private QA state.
+    let tools = if require_arm64 && tool.is_some_and(|name| !is_reserved_tool_name(name)) {
+        fresh_registry()
+    } else {
+        Vec::new()
+    };
+    let admitted = admitted_compat_preference(tool, &tools, require_arm64)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    if require_arm64 && expected.is_some()
+        && tool.is_some_and(|name| !is_reserved_tool_name(name))
+        && admitted.as_deref() != tool
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "The selected compatibility tool registration changed.",
+        ));
+    }
+    *current = admitted;
+    Ok(())
 }
 
 /// Update and persist only Aurora's local per-game resolution override.
@@ -2306,11 +2458,10 @@ fn clean_discovered_display(display: &str, fallback: &str) -> String {
     }
 }
 
-/// Normalize, deduplicate, and deterministically order discovered tools:
-/// Valve Proton tools first, then custom compatibility tools, then Wine Cellar,
-/// each group sorted by internal name case-insensitively.
+/// Normalize and order the registry's records, without breaking ties by
+/// discarding evidence of an ambiguous name.
 fn order_discovered_tools(raw: impl IntoIterator<Item = DiscoveredTool>) -> Vec<DiscoveredTool> {
-    let mut by_name: BTreeMap<String, DiscoveredTool> = BTreeMap::new();
+    let mut out = Vec::new();
     for mut tool in raw {
         let Some(name) = sanitize_tool_name(Some(&tool.name)) else { continue };
         if is_reserved_tool_name(&name) {
@@ -2318,42 +2469,76 @@ fn order_discovered_tools(raw: impl IntoIterator<Item = DiscoveredTool>) -> Vec<
         }
         tool.name = name;
         tool.display = clean_discovered_display(&tool.display, &tool.name);
-        let key = tool.name.to_ascii_lowercase();
-        let better = match by_name.get(&key) {
-            None => true,
-            Some(existing) => {
-                let preference = |t: &DiscoveredTool| {
-                    (
-                        origin_rank(t.origin),
-                        u8::from(!t.arm64),
-                        t.display.to_ascii_lowercase(),
-                        t.name.to_ascii_lowercase(),
-                    )
-                };
-                preference(&tool) < preference(existing)
-            }
-        };
-        if better {
-            by_name.insert(key, tool);
-        }
+        out.push(tool);
     }
-    let mut out: Vec<DiscoveredTool> = by_name.into_values().collect();
     out.sort_by(|a, b| {
         origin_rank(a.origin)
             .cmp(&origin_rank(b.origin))
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.display.cmp(&b.display))
+            .then_with(|| b.arm64.cmp(&a.arm64))
     });
     out
 }
 
-/// Discover installed Proton and Wine Cellar compatibility tools (deduplicated).
+/// Discover installed Proton and Wine Cellar registrations and their architecture evidence.
 pub fn discovered_tools() -> Vec<DiscoveredTool> {
     let Some(root) = local::find_steam_root() else {
         return Vec::new();
     };
     discovered_tools_at(&root)
+}
+
+fn is_arm64_compat_elf(header: &[u8; 64], file_len: u64) -> bool {
+    if !header.starts_with(b"\x7fELF\x02\x01\x01")
+        || !matches!(u16::from_le_bytes([header[16], header[17]]), 2 | 3)
+        || u16::from_le_bytes([header[18], header[19]]) != 183
+        || header[20..24] != 1u32.to_le_bytes()
+        || u16::from_le_bytes([header[52], header[53]]) != 64
+    {
+        return false;
+    }
+    let phoff = u64::from_le_bytes(header[32..40].try_into().unwrap());
+    let phentsize = u16::from_le_bytes([header[54], header[55]]);
+    let phnum = u16::from_le_bytes([header[56], header[57]]);
+    phoff >= 64 && phentsize == 56 && phnum > 0
+        && phoff.checked_add(u64::from(phentsize) * u64::from(phnum)).is_some_and(|end| end <= file_len)
+}
+
+/// Return the verified machine of a regular, confined payload without
+/// executing it. A #! wrapper is not itself proof of ARM64 support.
+fn compat_payload_evidence(root: &Path, path: &Path) -> Option<(bool, bool)> {
+    let path = path.canonicalize().ok()?;
+    if !path.starts_with(root) { return None }
+    let mut file = open_regular_readonly(&path).ok()??;
+    let mut header = [0u8; 64];
+    let complete = file.read_exact(&mut header).is_ok();
+    Some((
+        complete && is_arm64_compat_elf(&header, file.metadata().ok()?.len()),
+        header.starts_with(b"#!"),
+    ))
+}
+
+fn registered_tool_has_arm64_payload(tool: &local::compat::CompatTool) -> bool {
+    // Never let a bundled helper or a misleading label relabel the known
+    // x86 Valve builds. Other registrations need a native ELF witness.
+    if matches!(tool.app_id, Some(1_493_710 | 4_628_710)) { return false }
+    let Ok(root) = tool.dir.canonicalize() else { return false };
+    let Some((command, _)) = tool.commandline() else { return false };
+    let Ok(command) = command.canonicalize() else { return false };
+    let Some((arm64, script)) = compat_payload_evidence(&root, &command) else { return false };
+    if arm64 {
+        return true;
+    }
+    // The standard Proton launcher is a script. Check its conventional Wine
+    // executable in the same install, not a directory/name/display hint.
+    if !script || root.join("proton").canonicalize().ok().as_ref() != Some(&command) {
+        return false;
+    }
+    ["files/bin-arm64/wine", "files/bin/wine", "files/bin/wine64",
+     "dist/bin/wine", "dist/bin/wine64"]
+        .iter().any(|rel| compat_payload_evidence(&root, &root.join(rel)).is_some_and(|(arm64, _)| arm64))
 }
 
 fn discovered_tools_at(root: &Path) -> Vec<DiscoveredTool> {
@@ -2369,7 +2554,7 @@ fn discovered_tools_at(root: &Path) -> Vec<DiscoveredTool> {
         } else {
             CompatToolOrigin::CustomCompatTool
         };
-        let arm64 = tool.is_arm64();
+        let arm64 = registered_tool_has_arm64_payload(&tool);
         raw.push(DiscoveredTool {
             name: tool.name,
             display: tool.display,
@@ -2381,15 +2566,7 @@ fn discovered_tools_at(root: &Path) -> Vec<DiscoveredTool> {
 }
 
 fn find_discovered<'a>(tools: &'a [DiscoveredTool], name: &str) -> Option<&'a DiscoveredTool> {
-    let name = name.trim();
-    if name.is_empty() || is_reserved_tool_name(name) {
-        return None;
-    }
-    // Exact registration wins first, then documented Steam/Armada aliases.
-    tools
-        .iter()
-        .find(|t| t.name.eq_ignore_ascii_case(name))
-        .or_else(|| tools.iter().find(|t| tool_name_matches(name, &t.name)))
+    named_compat_tool_eligibility(tools, name, false).ok()
 }
 
 fn tool_rank(t: &DiscoveredTool, prefer_arm64: bool) -> (bool, u8, u32) {
@@ -2409,7 +2586,7 @@ fn pick_auto_tool<'a>(
     prefer_arm64: bool,
 ) -> Result<&'a DiscoveredTool, String> {
     if let Some(global) = global_proton.map(str::trim).filter(|s| !s.is_empty()) {
-        return find_discovered(tools, global).filter(|t| !prefer_arm64 || t.arm64).ok_or_else(|| {
+        return named_compat_tool_eligibility(tools, global, prefer_arm64).map_err(|_| {
             if let Some(clean) = sanitize_tool_name(Some(global)).filter(|n| !is_reserved_tool_name(n)) {
                 format!(
                     "The Proton version '{clean}' selected in Settings is unavailable. Check Settings or choose a version for this game."
@@ -2421,14 +2598,14 @@ fn pick_auto_tool<'a>(
         });
     }
     if let Some(mapped) = steam_default.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(found) = find_discovered(tools, mapped).filter(|t| !prefer_arm64 || t.arm64)
+        && let Ok(found) = named_compat_tool_eligibility(tools, mapped, prefer_arm64)
     {
         return Ok(found);
     }
     let tie_key = |t: &DiscoveredTool| (t.name.to_ascii_lowercase(), t.display.to_ascii_lowercase());
     let mut best: Option<&DiscoveredTool> = None;
     for tool in tools {
-        if is_reserved_tool_name(&tool.name) || (prefer_arm64 && !tool.arm64) {
+        if named_compat_tool_eligibility(tools, &tool.name, prefer_arm64).is_err() {
             continue;
         }
         let better = match best {
@@ -2845,7 +3022,11 @@ pub fn resolve_runtime(input: &ResolveInput<'_>, prefer_arm64: bool) -> RuntimeR
                         },
                         false,
                     )
-                } else if let Some(tool) = find_discovered(input.discovered_tools, named) {
+                } else if let Ok(tool) = named_compat_tool_eligibility(
+                    input.discovered_tools,
+                    named,
+                    prefer_arm64,
+                ) {
                     (
                         EffectiveRuntime::WindowsViaProton {
                             tool_name: tool.name.clone(),
@@ -2985,18 +3166,19 @@ pub struct GameRuntimeSnapshot {
 
 fn discovered_steam_mapping(root: &Path, app_id: AppId, tools: &[DiscoveredTool]) -> Option<String> {
     local::compat::mapped_tool(root, app_id)
-        .map(|(name, _)| {
-            // Keep local resolution for numeric IDs and legacy aliases; a stale
-            // mapping resolves to None so pick_auto_tool falls back deterministically.
-            if find_discovered(tools, &name).is_some() {
-                name
-            } else {
+        .and_then(|(name, _)| match named_compat_tool_eligibility(tools, &name, false) {
+            Ok(_) => Some(name),
+            // Legacy local numeric IDs may resolve to an existing registration.
+            // Do not use that fallback to hide ambiguity or malformed input.
+            Err(CompatToolEligibilityError::NotInstalled)
+                if name.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
                 local::compat::named_tool(root, &name)
-                    .map(|tool| tool.name)
-                    .unwrap_or(name)
+                    .and_then(|tool| find_discovered(tools, &tool.name))
+                    .map(|tool| tool.name.clone())
             }
+            Err(_) => None,
         })
-        .filter(|name| find_discovered(tools, name).is_some())
 }
 
 /// The effective default tool for a metadata-only title. No executable,
@@ -5070,11 +5252,13 @@ mod tests {
         let ordered = order_discovered_tools(raw.clone());
         assert_eq!(
             ordered.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-            vec!["proton_11", "custom-a", "wc-a", "wc-b", "wc-empty"]
+            vec!["proton_11", "proton_11", "custom-a", "wc-a", "wc-a", "wc-b", "wc-empty"]
         );
-        assert_eq!(ordered[0].display, "Proton 11 ARM64");
-        assert_eq!(ordered[2].display, "Wine Cellar 9");
-        assert_eq!(ordered[4].display, "wc-empty");
+        assert_eq!(ordered[0].display, "Proton 11");
+        assert_eq!(ordered[3].display, "Wine Cellar 9");
+        assert_eq!(ordered[6].display, "wc-empty");
+        assert_eq!(named_compat_tool_eligibility(&ordered, "proton_11", true),
+            Err(CompatToolEligibilityError::Ambiguous));
         assert!(ordered.iter().all(|t| !t.name.contains('\x07') && t.name.as_str() != NATIVE));
 
         let mut reversed = raw;
@@ -5116,6 +5300,91 @@ mod tests {
         assert_eq!(find_discovered(&tools, "proton_11").map(|t| t.name.as_str()), Some("proton_11"));
         assert_eq!(find_discovered(&tools, "@native"), None);
         assert_eq!(find_discovered(&tools, "  "), None);
+    }
+
+    #[test]
+    fn w41_compatibility_attests_native_elf_not_label_or_wrapper() {
+        let mut native: [u8; 64] = sample_elf(2, 183).try_into().unwrap();
+        native[20] = 1;
+        native[32] = 64;
+        native[52] = 64;
+        native[54] = 56;
+        native[56] = 1;
+        assert!(is_arm64_compat_elf(&native, 120));
+        assert!(!is_arm64_compat_elf(&native, 119));
+        let mut x86 = native;
+        x86[18] = 62;
+        assert!(!is_arm64_compat_elf(&x86, 120));
+        let mut mock_script = [0u8; 64];
+        mock_script[..17].copy_from_slice(b"#!/bin/sh # ARM64");
+        assert!(!is_arm64_compat_elf(&mock_script, 120));
+    }
+
+    #[test]
+    fn w41_named_arm64_requires_unique_attestation_and_never_falls_back() {
+        use CompatToolEligibilityError::*;
+        let arm = tool("proton_11-arm64", "Proton ARM64", CompatToolOrigin::ValveProton, true);
+        let x86 = tool("proton_11", "Misleading ARM64 label", CompatToolOrigin::ValveProton, false);
+        let tools = [arm.clone(), x86.clone()];
+        assert_eq!(named_compat_tool_eligibility(&tools, "4628740", true), Ok(&arm));
+        assert_eq!(named_compat_tool_eligibility(&tools, "4628710", true), Err(IncompatibleArchitecture));
+        assert_eq!(named_compat_tool_eligibility(&tools, "4628710", false), Ok(&x86));
+        assert_eq!(named_compat_tool_eligibility(&[], &arm.name, true), Err(NotInstalled));
+        assert_eq!(named_compat_tool_eligibility(&tools, NATIVE, true), Err(InvalidName));
+
+        let mut cfg = AppRuntimeConfig { compat_tool: Some("4628740".into()), ..Default::default() };
+        let mut input = windows_input(BinaryKind::WindowsX64ViaProtonFex, &cfg, &tools);
+        input.global_proton = Some("unavailable-global");
+        let result = resolve_runtime(&input, true);
+        assert!(result.selected_tool_valid);
+        assert!(matches!(result.effective, EffectiveRuntime::WindowsViaProton { tool_name, .. } if tool_name == arm.name));
+
+        let aliased = tool("proton11_arm64", "Duplicate alias", CompatToolOrigin::CustomCompatTool, false);
+        for duplicates in [[arm.clone(), aliased], [arm.clone(), arm.clone()]] {
+            assert_eq!(named_compat_tool_eligibility(&duplicates, &arm.name, true), Err(Ambiguous));
+            let result = resolve_runtime(&windows_input(BinaryKind::WindowsX64ViaProtonFex, &cfg, &duplicates), true);
+            assert!(!result.selected_tool_valid);
+            assert!(matches!(result.effective, EffectiveRuntime::Unavailable { .. }));
+        }
+        for key in ["proton_11", "removed"] {
+            cfg.compat_tool = Some(key.into());
+            let mut input = windows_input(BinaryKind::WindowsX64ViaProtonFex, &cfg, &tools);
+            input.global_proton = Some("proton_11-arm64");
+            let result = resolve_runtime(&input, true);
+            assert!(!result.selected_tool_valid);
+            assert!(matches!(result.effective, EffectiveRuntime::Unavailable { .. }));
+            assert_eq!(cfg.compat_tool.as_deref(), Some(key));
+        }
+    }
+
+    #[test]
+    fn w41_fresh_prewrite_rejects_removed_wrong_arch_and_stale_expected_key() {
+        let arm = tool("proton_11-arm64", "Proton ARM64", CompatToolOrigin::ValveProton, true);
+        let wrong_arch = DiscoveredTool { arm64: false, ..arm.clone() };
+        let prior = Some("previous-saved-tool".to_owned());
+        let mut current = prior.clone();
+        let expecting = Some(prior.as_deref());
+        assert!(named_compat_tool_eligibility(std::slice::from_ref(&arm), &arm.name, true).is_ok());
+        for fresh in [Vec::new(), vec![wrong_arch], vec![arm.clone(), arm.clone()]] {
+            assert!(apply_compat_tool_choice(&mut current, expecting, Some(&arm.name), true, || fresh).is_err());
+            assert_eq!(current, prior);
+        }
+        assert!(apply_compat_tool_choice(&mut current, Some(None), Some(&arm.name), true,
+            || panic!("stale CAS must not consult discovery")).is_err());
+        assert_eq!(current, prior);
+        let replacement = DiscoveredTool { name: "proton11_arm64".into(), ..arm.clone() };
+        assert!(apply_compat_tool_choice(&mut current, expecting, Some(&arm.name), true, || vec![replacement]).is_err());
+        assert_eq!(current, prior);
+        apply_compat_tool_choice(&mut current, expecting, Some(&arm.name), true, || vec![arm.clone()]).unwrap();
+        assert_eq!(current.as_deref(), Some(arm.name.as_str()));
+        apply_compat_tool_choice(&mut current, None, Some("4628740"), true, || vec![arm.clone()]).unwrap();
+        assert_eq!(current, Some(arm.name));
+        for mode in [Some(NATIVE), Some(DEFAULT_PROTON), None] {
+            let previous = current.clone();
+            apply_compat_tool_choice(&mut current, Some(previous.as_deref()), mode, true,
+                || panic!("sentinel must not consult discovery")).unwrap();
+            assert_eq!(current.as_deref(), mode);
+        }
     }
 
     #[test]

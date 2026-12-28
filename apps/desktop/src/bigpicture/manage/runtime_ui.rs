@@ -13,8 +13,9 @@
 use client::device_emulation::{self, DeviceEmulationPolicy, DeviceEmulationPreset};
 #[cfg(any(target_os = "linux", test))]
 use client::runtime_config::{
-    BinaryKind, CompatToolOrigin, DiscoveredTool, EffectiveRuntime, GameRuntimeSnapshot,
-    GuestSteamclientState, ProtonWaylandState, tool_name_matches,
+    BinaryKind, CompatToolEligibilityError, CompatToolOrigin, DiscoveredTool, EffectiveRuntime,
+    GameRuntimeSnapshot, GuestSteamclientState, ProtonWaylandState, named_compat_tool_eligibility,
+    tool_name_matches,
 };
 #[cfg(any(target_os = "linux", test))]
 use i18n::t;
@@ -135,6 +136,28 @@ impl Panel {
         if !windows {
             return tool_choices(native, false, None, &[]);
         }
+        self.refresh_metadata_probe(owner, app);
+        let Some(probe) = &self.metadata_probe else { return tool_choices(native, windows, None, &[]) };
+        tool_choices(native, windows, probe.default_display.as_deref(), &probe.tools)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn metadata_unavailable_tool_rows(
+        &mut self, owner: model::SteamId, app: AppId, native: bool, windows: bool,
+        saved: Option<&str>, show_all: bool,
+    ) -> Vec<UnavailableToolRow> {
+        let (default, tools) = if windows {
+            self.refresh_metadata_probe(owner, app);
+            self.metadata_probe.as_ref()
+                .map_or((None, &[][..]), |probe| (probe.default_display.as_deref(), probe.tools.as_slice()))
+        } else {
+            (None, &[][..])
+        };
+        unavailable_tool_rows(native, windows, default, tools, saved, show_all, HOST_NEEDS_ARM64)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn refresh_metadata_probe(&mut self, owner: model::SteamId, app: AppId) {
         let override_tool = client::proton_override();
         if self.metadata_probe.as_ref().is_none_or(|probe| {
             probe.owner != owner || probe.app != app || probe.override_tool != override_tool || probe.at.elapsed() >= PROBE_TTL
@@ -144,17 +167,13 @@ impl Panel {
             // only; no synthetic executable path or architecture-by-name.
             let resolved = runtime_config::inspect_default_compat_tool(app);
             let default_display = resolved.and_then(|tool| {
-                tools.iter().any(|candidate| {
-                    candidate.name == tool.name && candidate.display == tool.display
-                        && candidate.arm64 == tool.arm64 && candidate.origin == tool.origin
-                }).then_some(tool.display)
+                (named_compat_tool_eligibility(&tools, &tool.name, HOST_NEEDS_ARM64) == Ok(&tool))
+                    .then_some(tool.display)
             });
             self.metadata_probe = Some(MetadataProbe {
                 owner, app, override_tool, at: Instant::now(), tools, default_display,
             });
         }
-        let Some(probe) = &self.metadata_probe else { return tool_choices(native, windows, None, &[]) };
-        tool_choices(native, windows, probe.default_display.as_deref(), &probe.tools)
     }
 
     #[cfg(target_os = "linux")]
@@ -276,6 +295,9 @@ pub(super) struct ToolOption {
     pub(super) badge: &'static str,
 }
 
+#[cfg(any(target_os = "linux", test))]
+const HOST_NEEDS_ARM64: bool = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+
 /// The runtime resolver, not the UI list order, supplies the default. For
 /// ARM installations require an unambiguous discovery record with ARM64
 /// capability. The localized label itself cannot establish compatibility.
@@ -289,12 +311,13 @@ fn compatible_default_display<'a>(
     }
     let mut matching = tools.iter().filter(|tool| tool.display == display);
     let unique = matching.next()?;
-    (unique.arm64 && matching.next().is_none()).then_some(display)
+    (matching.next().is_none() && named_compat_tool_eligibility(tools, &unique.name, true).is_ok())
+        .then_some(display)
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn available_default_display<'a>(display: Option<&'a str>, tools: &[DiscoveredTool]) -> Option<&'a str> {
-    compatible_default_display(display, tools, cfg!(all(target_os = "linux", target_arch = "aarch64")))
+    compatible_default_display(display, tools, HOST_NEEDS_ARM64)
         .filter(|display| steam_compat_clean_label(display).is_some())
 }
 
@@ -306,6 +329,17 @@ pub(super) fn tool_choices(
     has_windows_build: bool,
     default_tool_display: Option<&str>,
     tools: &[DiscoveredTool],
+) -> Vec<ToolOption> {
+    tool_choices_for_arch(has_native_build, has_windows_build, default_tool_display, tools, HOST_NEEDS_ARM64)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn tool_choices_for_arch(
+    has_native_build: bool,
+    has_windows_build: bool,
+    default_tool_display: Option<&str>,
+    tools: &[DiscoveredTool],
+    needs_arm64: bool,
 ) -> Vec<ToolOption> {
     let mut out = vec![ToolOption {
         value: None,
@@ -322,22 +356,17 @@ pub(super) fn tool_choices(
     if !has_windows_build {
         return out;
     }
-    if let Some(tool) = available_default_display(default_tool_display, tools).and_then(steam_compat_clean_label) {
+    if let Some(tool) =
+        compatible_default_display(default_tool_display, tools, needs_arm64).and_then(steam_compat_clean_label)
+    {
         out.push(ToolOption {
             value: Some(client::DEFAULT_PROTON.to_owned()),
             label: steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), Some(&tool), &[]),
             badge: "",
         });
     }
-    let reserved = |name: &str| {
-        let name = name.trim();
-        name.is_empty()
-            || name.eq_ignore_ascii_case(client::NATIVE)
-            || name.eq_ignore_ascii_case(client::DEFAULT_PROTON)
-    };
-    let mut seen = std::collections::BTreeSet::new();
     for tool in tools {
-        if reserved(&tool.name) || !seen.insert(tool.name.trim().to_ascii_lowercase()) {
+        if named_compat_tool_eligibility(tools, &tool.name, needs_arm64).is_err() {
             continue;
         }
         let badge = match tool.origin {
@@ -352,6 +381,84 @@ pub(super) fn tool_choices(
         });
     }
     out
+}
+
+/// A displayed unavailable row has no selection value or focus target.
+#[cfg(any(target_os = "linux", test))]
+pub(super) struct UnavailableToolRow {
+    pub(super) label: String,
+    pub(super) reason: &'static str,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn unavailable_short_reason(error: CompatToolEligibilityError) -> &'static str {
+    match error {
+        CompatToolEligibilityError::Ambiguous => t!("Ambiguous compatibility tool registration"),
+        CompatToolEligibilityError::IncompatibleArchitecture => t!("Not verified for ARM64"),
+        _ => t!("Unavailable"),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn unavailable_tool_rows(
+    native: bool,
+    windows: bool,
+    default: Option<&str>,
+    tools: &[DiscoveredTool],
+    saved: Option<&str>,
+    show_all: bool,
+    needs_arm64: bool,
+) -> Vec<UnavailableToolRow> {
+    let mut out = Vec::new();
+    let named = |name: &str| {
+        !name.trim().is_empty()
+            && !tool_name_matches(name, client::NATIVE)
+            && !tool_name_matches(name, client::DEFAULT_PROTON)
+    };
+    let mut shown: Vec<&str> = Vec::new();
+    for tool in tools.iter().filter(|tool| named(&tool.name)) {
+        let active = saved.is_some_and(|saved| tool_name_matches(saved, &tool.name));
+        if !(active || show_all && windows) || shown.iter().any(|name| tool_name_matches(name, &tool.name)) {
+            continue;
+        }
+        let reason = match named_compat_tool_eligibility(tools, &tool.name, needs_arm64) {
+            Ok(_) if windows => continue,
+            Ok(_) => t!("Unavailable"),
+            Err(error) => unavailable_short_reason(error),
+        };
+        shown.push(&tool.name);
+        out.push(UnavailableToolRow { label: steam_compat_discovered_label(&tool.display), reason });
+    }
+
+    if let Some(saved) = saved {
+        let label = if tool_name_matches(saved, client::NATIVE) {
+            (!native).then(|| t!("Native (Linux)").to_owned())
+        } else if tool_name_matches(saved, client::DEFAULT_PROTON) {
+            (!windows || compatible_default_display(default, tools, needs_arm64)
+                .and_then(steam_compat_clean_label).is_none())
+                .then(|| steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), None, &[]))
+        } else if !shown.iter().any(|name| tool_name_matches(name, saved))
+            && (!windows || named_compat_tool_eligibility(tools, saved, needs_arm64).is_err())
+        {
+            Some(saved_tool_label(saved).unwrap_or_else(|| t!("Unavailable").to_owned()))
+        } else {
+            None
+        };
+        if let Some(label) = label {
+            out.push(UnavailableToolRow { label, reason: t!("Unavailable") });
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn snapshot_unavailable_tool_rows(
+    snap: &GameRuntimeSnapshot, show_all: bool,
+) -> Vec<UnavailableToolRow> {
+    unavailable_tool_rows(
+        snap.has_native_build, snap.has_windows_build, snap.default_tool_display.as_deref(),
+        &snap.tools, snap.config.compat_tool.as_deref(), show_all, HOST_NEEDS_ARM64,
+    )
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -529,6 +636,51 @@ fn choice_matches(saved: Option<&str>, option: Option<&str>) -> bool {
         (None, None) => true,
         (Some(a), Some(b)) => tool_name_matches(a, b),
         _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn confirm_tool_choice(
+    id: AppId,
+    installed: &InstalledGame,
+    owned: Option<&OwnedApp>,
+    opened: &GameRuntimeSnapshot,
+    chosen: Option<&str>,
+) -> std::io::Result<()> {
+    let fresh = runtime_config::inspect_game(owned, id, &installed.install_dir);
+    let eligible = tool_choices(
+        fresh.has_native_build, fresh.has_windows_build, fresh.default_tool_display.as_deref(), &fresh.tools,
+    );
+    if fresh.config.compat_tool != opened.config.compat_tool
+        || !eligible.iter().any(|opt| opt.value.as_deref() == chosen)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            t!("The saved compatibility choice is unavailable for this installation."),
+        ));
+    }
+    runtime_config::set_compat_tool_if_current(id, opened.config.compat_tool.as_deref(), chosen).map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+fn paint_unavailable_tool_rows(
+    ui: &Ui,
+    x: f32,
+    y: &mut f32,
+    width: f32,
+    height: f32,
+    step: f32,
+    scale: f32,
+    rows: Vec<UnavailableToolRow>,
+) {
+    for row in rows {
+        let rect = Rect::from_min_size(pos2(x, *y), vec2(width, height));
+        let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+        let text = format!("{} - {}", row.label, row.reason);
+        let fg = ui.visuals().widgets.noninteractive.fg_stroke.color;
+        paint::wrapped(&p, pos2(x + 14.0 * scale, *y + 10.0 * scale),
+            &text, w::font(17.5 * scale), fg, (width - 28.0 * scale).max(1.0), 2);
+        *y += step;
     }
 }
 
@@ -728,7 +880,7 @@ pub(super) fn show(
                     && !busy
                     && !selected
                 {
-                    if let Err(err) = runtime_config::set_compat_tool(id, opt.value.clone()) {
+                    if let Err(err) = confirm_tool_choice(id, installed, owned, &snap, opt.value.as_deref()) {
                         f.actions.push(extensions::Action::Toast(t!(
                             "Compatibility tool could not be saved: {err}",
                             err = err.to_string()
@@ -744,6 +896,8 @@ pub(super) fn show(
                 }
                 *y += sub_step;
             }
+            paint_unavailable_tool_rows(ui, left + indent, y, sub_w, sub_h, sub_step, s,
+                snapshot_unavailable_tool_rows(&snap, show_all));
         }
 
         let show_all_rect = Rect::from_min_size(pos2(left, *y), vec2(width, row_h));
@@ -939,7 +1093,7 @@ pub(super) fn show(
                 && !busy
                 && !selected
             {
-                if let Err(err) = runtime_config::set_compat_tool(id, opt.value.clone()) {
+                if let Err(err) = confirm_tool_choice(id, installed, owned, &snap, opt.value.as_deref()) {
                     f.actions.push(extensions::Action::Toast(t!("Compatibility tool could not be saved: {err}", err = err.to_string())));
                 }
                 bp.compat_cache = None;
@@ -952,6 +1106,8 @@ pub(super) fn show(
             }
             *y += sub_step;
         }
+        paint_unavailable_tool_rows(ui, left + indent, y, sub_w, sub_h, sub_step, s,
+            snapshot_unavailable_tool_rows(&snap, true));
     }
     }
     let inline_refresh = !external_tool_picker && bp.manage.runtime.tools_open;
@@ -1536,7 +1692,7 @@ mod tests {
 
         let both = tool_choices(true, true, Some("Proton\x07 11"), &tools);
         let default = !cfg!(all(target_os = "linux", target_arch = "aarch64"));
-        assert_eq!(both.len(), 5 + usize::from(default));
+        assert_eq!(both.len(), 4 + usize::from(default));
         assert_eq!(both[0].value, None);
         assert_eq!(both[1].value.as_deref(), Some(client::NATIVE));
         if default {
@@ -1544,12 +1700,14 @@ mod tests {
             assert_eq!(both[2].label, steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), Some("Proton 11"), &[]));
         }
         let first = 2 + usize::from(default);
-        assert_eq!(both[first].value.as_deref(), Some("custom-tool"));
-        assert_eq!(both[first].label, "My Tool");
-        assert_eq!(both[first + 1].value.as_deref(), Some("empty-display"));
-        assert_eq!(both[first + 1].label, t!("Unavailable"));
-        assert_eq!(both[first + 1].badge, t!("Wine Cellar"));
-        assert_eq!(both[first + 2].value.as_deref(), Some("wc"));
+        assert_eq!(both[first].value.as_deref(), Some("empty-display"));
+        assert_eq!(both[first].label, t!("Unavailable"));
+        assert_eq!(both[first].badge, t!("Wine Cellar"));
+        assert_eq!(both[first + 1].value.as_deref(), Some("wc"));
+        let stale = unavailable_tool_rows(true, true, None, &tools, Some("CUSTOM-TOOL"), false, true);
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].label, "My Tool");
+        assert_eq!(stale[0].reason, t!("Ambiguous compatibility tool registration"));
 
         let linux_only = tool_choices(true, false, Some("Proton 11"), &tools);
         assert_eq!(linux_only.len(), 2);
@@ -1560,14 +1718,42 @@ mod tests {
         assert_eq!(no_builds[0].value, None);
 
         let win_only = tool_choices(false, true, None, &tools);
-        assert_eq!(win_only.len(), 4);
-        assert_eq!(win_only[1].value.as_deref(), Some("custom-tool"));
+        assert_eq!(win_only.len(), 3);
+        assert_eq!(win_only[1].value.as_deref(), Some("empty-display"));
         assert!(win_only.iter().all(|opt| opt.value.as_deref() != Some(client::DEFAULT_PROTON)));
 
         let no_default_label = tool_choices(true, true, None, &tools);
         assert!(no_default_label.iter().all(|opt| opt.value.as_deref() != Some(client::DEFAULT_PROTON)));
         let blank_default = tool_choices(true, true, Some(" \x01 "), &tools);
         assert!(blank_default.iter().all(|opt| opt.value.as_deref() != Some(client::DEFAULT_PROTON)));
+    }
+
+    #[test]
+    fn w41_show_all_and_active_stale_are_display_only_on_arm64() {
+        let arm = DiscoveredTool {
+            name: "proton_11-arm64".into(), display: "Proton Native".into(),
+            origin: CompatToolOrigin::ValveProton, arm64: true,
+        };
+        let x86 = DiscoveredTool {
+            name: "proton_11".into(), display: "Proton Legacy".into(),
+            origin: CompatToolOrigin::ValveProton, arm64: false,
+        };
+        let tools = [arm, x86];
+        let actions = tool_choices_for_arch(true, true, Some("Proton Native"), &tools, true);
+        assert_eq!(actions.iter().map(|row| row.value.as_deref()).collect::<Vec<_>>(),
+            [None, Some(client::NATIVE), Some(client::DEFAULT_PROTON), Some("proton_11-arm64")]);
+        assert!(unavailable_tool_rows(true, true, None, &tools, None, false, true).is_empty());
+        for (show_all, saved) in [(true, None), (false, Some("4628710"))] {
+            let rows = unavailable_tool_rows(true, true, None, &tools, saved, show_all, true);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].label, "Proton Legacy");
+            assert_eq!(rows[0].reason, t!("Not verified for ARM64"));
+        }
+        let removed = unavailable_tool_rows(true, true, None, &[], Some("removed-tool"), false, true);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].label, "removed-tool");
+        assert_eq!(removed[0].reason, t!("Unavailable"));
+        assert_eq!(tool_entry_index(&actions, Some("removed-tool"), false), Some(0));
     }
 
     #[test]
