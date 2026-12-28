@@ -2713,7 +2713,7 @@ mod tests {
     fn w36_pin_footer_large_text_uses_two_disjoint_fully_visible_targets() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 360.0));
-        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let scale = 1.5;
             let (body, footer) = clear_control_layout(screen, scale);
             let (clear, cancel) = pin_footer_targets(footer, scale).unwrap();
@@ -2729,7 +2729,7 @@ mod tests {
                 paint_pin_footer(ui, rect, label, hint, scale, Color32::WHITE);
             }
         });
-        drop(output.textures_delta);
+        output.textures_delta.clear();
     }
 
     #[test]
