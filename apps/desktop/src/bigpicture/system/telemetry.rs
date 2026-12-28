@@ -1,6 +1,8 @@
 //! Read-only Odin telemetry. No service, account or wireless profile identifiers.
 use super::SystemStatus;
-use super::super::perf_hud_layout::{ExternalInput, PackReadout, instant_supply_mw};
+use super::super::perf_hud_layout::{
+    ExternalInput, ODIN_HOST_TEMP_MAX_C, ODIN_HOST_TEMP_MIN_C, PackReadout, instant_supply_mw,
+};
 use i18n::t;
 use std::io::Read;
 use std::path::Path;
@@ -944,9 +946,6 @@ fn odin_temperature_sensor(binding: &[u8]) -> Option<[u8; 8]> {
     (!matches!(phandle, 0 | u32::MAX)).then_some(key)
 }
 
-const ODIN_HOST_TEMP_MIN_C: i32 = 1;
-const ODIN_HOST_TEMP_MAX_C: i32 = 150;
-
 fn thermal_millidegrees(raw: &str) -> Option<i32> {
     let raw = raw.trim().parse::<i32>().ok()?;
     // Same plausible range as QAM's Linux mC collector; rejects zero and
@@ -1149,13 +1148,6 @@ mod host_temperature_tests {
 }
 
 impl SystemStatus {
-    /// CPU/GPU fields are from typed Odin host sensors, not battery values.
-    /// Never turn missing/invalid input into zero; the raw collector rejects
-    /// the same zero sentinel and out-of-range values before normalizing mC.
-    pub(crate) fn valid_hud_host_temperature(value: Option<f32>) -> Option<f32> {
-        value.filter(|v| (ODIN_HOST_TEMP_MIN_C as f32..=ODIN_HOST_TEMP_MAX_C as f32).contains(v))
-    }
-
     /// CPU then GPU, in Celsius; copy only a fresh physical-host sample.
     /// The caller must prove that the supported managed game is visible.
     pub(crate) fn cached_host_temperatures(now: Instant, managed_visible: bool) -> (Option<f32>, Option<f32>) {

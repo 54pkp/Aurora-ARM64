@@ -648,6 +648,19 @@ pub(crate) fn format_percent(pct: Option<f32>) -> String {
     }
 }
 
+pub(super) const ODIN_HOST_TEMP_MIN_C: i32 = 1;
+pub(super) const ODIN_HOST_TEMP_MAX_C: i32 = 150;
+
+// The display filter is independent of the Linux/ARM64 telemetry collector.
+impl super::system::SystemStatus {
+    /// CPU/GPU fields are from typed Odin host sensors, not battery values.
+    /// Never turn missing/invalid input into zero; the raw collector rejects
+    /// the same zero sentinel and out-of-range values before normalizing mC.
+    pub(crate) fn valid_hud_host_temperature(value: Option<f32>) -> Option<f32> {
+        value.filter(|v| (ODIN_HOST_TEMP_MIN_C as f32..=ODIN_HOST_TEMP_MAX_C as f32).contains(v))
+    }
+}
+
 pub(crate) fn format_temp_c(temp: Option<f32>) -> String {
     match sanitize_temp_c(temp) {
         Some(v) => format!("{}°C", v.round() as i32),
@@ -1177,7 +1190,8 @@ pub(crate) fn paint_perf_hud_current_locale(
 }
 
 const HUD_LABEL_COLOR: Color32 = Color32::from_rgb(162, 176, 194);
-const HUD_SEPARATOR_COLOR: Color32 = Color32::from_white_alpha(55);
+// Const equivalent of Color32::from_white_alpha(55): RGB is already premultiplied.
+const HUD_SEPARATOR_COLOR: Color32 = Color32::from_rgba_premultiplied(55, 55, 55, 55);
 
 fn hud_text_rect(layout: &PerfHudLayout) -> Rect {
     let mut text = layout.content_rect;
@@ -1477,6 +1491,41 @@ mod tests {
             snap.frametime_history.push(ms);
         }
         snap
+    }
+
+    #[test]
+    fn w42_hud_host_temperature_filters_each_domain_at_its_bounds() {
+        let locale = HudLocale::En;
+        let labels = labels_for(locale);
+        let mut snap = sample_snapshot();
+        for (cpu, gpu, shown_cpu, shown_gpu) in [
+            (Some(0.999), Some(150.0), None, Some(150.0)),
+            (Some(1.0), Some(150.01), Some(1.0), None),
+            (Some(f32::NAN), Some(f32::INFINITY), None, None),
+            (None, Some(f32::NEG_INFINITY), None, None),
+        ] {
+            snap.cpu_temp_c = cpu;
+            snap.gpu_temp_c = gpu;
+            let layout = compute_perf_hud_layout(
+                PerfOverlayLevel::FullVertical, &snap, viewport_1080p(), HudCorner::TopLeft, locale,
+            ).unwrap();
+
+            for (label, percent, temp) in [
+                (labels.cpu, snap.cpu_percent, shown_cpu),
+                (labels.gpu, snap.gpu_percent, shown_gpu),
+            ] {
+                let segment = layout.rows.iter().flat_map(|row| &row.segments)
+                    .find(|segment| segment.label == label).unwrap();
+                assert_eq!(segment.value, format_proc_metric(percent, temp));
+                assert_eq!(segment.tone, temp_tone(temp));
+            }
+        }
+    }
+
+    #[test]
+    fn w42_hud_separator_keeps_original_premultiplied_white() {
+        assert_eq!(HUD_SEPARATOR_COLOR, Color32::from_white_alpha(55));
+        assert_eq!(HUD_SEPARATOR_COLOR.to_array(), [55; 4]);
     }
 
     #[test]
