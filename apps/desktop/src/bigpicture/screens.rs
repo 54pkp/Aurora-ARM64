@@ -6306,6 +6306,53 @@ fn authorized_static_empty_cards_keep_exact_source_and_obey_filter() {
     assert!(removed.resolve(selected.as_ref(), 41).is_none());
 }
 
+/// The existing All/Installed choices remain library-wide. The two compact
+/// filter owners use genuine members of this visit, before the selected
+/// language/query can remove other choices from the catalog.
+fn steam_library_language_candidate(
+    tab: super::steam_ui::library::LibraryTab,
+    app: AppId,
+    favorite: bool,
+    collection: Option<&std::collections::BTreeSet<AppId>>,
+) -> bool {
+    use super::steam_ui::library::LibraryTab;
+    if tab.has_gap16_filter_sheet() {
+        return true;
+    }
+    match tab {
+        LibraryTab::Favorites => favorite,
+        LibraryTab::Collections => collection.is_some_and(|members| members.contains(&app)),
+        _ => false,
+    }
+}
+
+#[test]
+fn w40_library_language_candidates_use_real_favorite_and_collection_members() {
+    use super::steam_ui::library::LibraryTab;
+    use std::collections::BTreeSet;
+    let owned = [
+        (1, true, false, ["english", " "]),
+        (2, false, false, ["schinese", "english"]),
+        (3, true, true, ["hidden", "english"]),
+        (4, false, false, ["russian", ""]),
+        (5, false, false, ["only-outside", ""]),
+    ];
+    let root = BTreeSet::from([1, 2, 3, 4, 99]);
+    let drill = BTreeSet::from([2, 3, 99]);
+    let project = |tab, membership: Option<&BTreeSet<AppId>>| owned.iter()
+        .filter(|(app, favorite, hidden, _)| !*hidden
+            && steam_library_language_candidate(tab, *app, *favorite, membership))
+        .flat_map(|(_, _, _, names)| names.iter().copied())
+        .filter(|name| !name.trim().is_empty())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(project(LibraryTab::Favorites, None), BTreeSet::from(["english"]));
+    assert_eq!(project(LibraryTab::Collections, Some(&root)), BTreeSet::from(["english", "russian", "schinese"]));
+    assert_eq!(project(LibraryTab::Collections, Some(&drill)), BTreeSet::from(["english", "schinese"]));
+    assert!(project(LibraryTab::Collections, None).is_empty());
+    assert!(project(LibraryTab::NonSteam, Some(&root)).is_empty());
+    assert_eq!(project(LibraryTab::AllGames, None), project(LibraryTab::Installed, None));
+}
+
 fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool, inputs: SteamLibraryInputs)
     -> super::steam_ui::library::LibraryModel {
     use super::steam_ui::library::{
@@ -6431,6 +6478,14 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     let mut languages = BTreeSet::new();
     let mut raw_games = Vec::new();
     let collection_root = active_tab==LibraryTab::Collections && drilled.is_none();
+    let all_collection_language_members: Option<BTreeSet<AppId>> = (collect_languages && collection_root)
+        .then(|| collection_members.values().flat_map(|members| members.iter().copied()).collect());
+    let language_collection = if collect_languages && active_tab == LibraryTab::Collections {
+        drilled.as_ref().and_then(|(key, _)| collection_members.get(key))
+            .or(all_collection_language_members.as_ref())
+    } else {
+        None
+    };
     let filtered_collection_root=collection_root && (steam_filter.active_filter_count()>0 || !query.is_empty());
     let mut eligible_collection_members=BTreeSet::new();
 
@@ -6466,7 +6521,9 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                 counts.remote_play += 1;
             }
             if let Some(o) = e.owned {
-                if collect_languages && active_tab.has_gap16_filter_sheet() {
+                if collect_languages && steam_library_language_candidate(
+                    active_tab, e.app_id, favorites.contains(&e.app_id), language_collection,
+                ) {
                     languages.extend(o.supported_languages.iter().map(String::as_str).filter(|s| !s.trim().is_empty()));
                 }
                 for &gid in &o.genres {
