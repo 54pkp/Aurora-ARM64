@@ -31,6 +31,14 @@ fn queue_live(state: &client::State) -> bool {
     state.steam_id != 0 && state.online() && state.phase == client::state::Phase::LoggedIn
 }
 
+fn discovery_step_matches(queue: &[AppId], from: usize, app: usize, pos: usize) -> bool {
+    from == pos && app != 0 && queue.get(pos).is_some_and(|id| *id as usize == app)
+}
+
+fn discovery_frame_contiguous(previous: Option<u64>, frame: u64) -> bool {
+    previous.is_some_and(|last| frame >= last && frame <= last.saturating_add(1))
+}
+
 impl Store {
     pub(crate) fn discovery_next_label(pos: usize, len: usize) -> &'static str {
         if pos + 1 >= len {
@@ -137,9 +145,9 @@ impl Store {
         let success = confirmed && queue_live(ctx.state) && started.elapsed() < QUEUE_WAIT;
         self.discovery_skip = None;
         let bp_pending = self.discovery_bp_pending.take();
-        if let Some((from, to)) = bp_pending {
+        if let Some((from, app)) = bp_pending {
             if success {
-                self.discovery_bp_ready = Some((from, to));
+                self.discovery_bp_ready = Some((from, app));
             } else {
                 ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
             }
@@ -155,15 +163,31 @@ impl Store {
         true
     }
 
+    /// Discovery-only presentation witness. Other Store pages also renew
+    /// drawn_frame, so it cannot establish continuity for a queue step.
+    fn touch_bp_discovery(&mut self) {
+        let frame = self.frames;
+        let key = egui::Id::new("bp-discovery-presentation-frame");
+        let previous = self.egui.data_mut(|data| {
+            let previous = data.get_temp::<u64>(key);
+            data.insert_temp(key, frame);
+            previous
+        });
+        if !discovery_frame_contiguous(previous, frame) {
+            self.cancel_discovery_step();
+        }
+        self.drawn_frame = frame;
+    }
+
     /// Big Picture: current discovery queue state (requests the queue if not loaded).
     pub(crate) fn bp_discovery_state(&mut self, ctx: &Ctx) -> Option<Result<Vec<AppId>, String>> {
-        self.drawn_frame = self.frames;
+        self.touch_bp_discovery();
         self.queue_state(ctx)
     }
 
     /// Big Picture: request or rebuild the discovery queue.
     pub(crate) fn bp_discovery_ask(&mut self, ctx: &Ctx, rebuild: bool) {
-        self.drawn_frame = self.frames;
+        self.touch_bp_discovery();
         self.ask_queue(ctx, rebuild);
     }
 
@@ -172,11 +196,16 @@ impl Store {
         self.discovery_skip.is_some()
     }
 
-    /// Big Picture: clear any pending step-advance and wait state when exiting the queue.
-    pub(crate) fn bp_discovery_cancel(&mut self) {
+    /// An old step has no authority to move a newly visited queue card.
+    fn cancel_discovery_step(&mut self) {
         self.discovery_skip = None;
         self.discovery_bp_pending = None;
         self.discovery_bp_ready = None;
+    }
+
+    /// Big Picture: clear any pending step-advance and wait state when exiting the queue.
+    pub(crate) fn bp_discovery_cancel(&mut self) {
+        self.cancel_discovery_step();
         self.discovery_wait = false;
         self.discovery_asked = None;
         self.discovery_late = false;
@@ -185,14 +214,19 @@ impl Store {
     /// Big Picture: advance one item forward in the discovery queue.
     /// Returns `Some(next_pos)` immediately in demo mode, or `None` while waiting for Steam confirmation.
     pub(crate) fn bp_discovery_advance(&mut self, ctx: &mut Ctx, pos: usize, id: AppId) -> Option<usize> {
-        self.drawn_frame = self.frames;
+        self.touch_bp_discovery();
         if ctx.state.account == "demo" {
             self.discovery_bp_pending = None;
             self.discovery_bp_ready = None;
             return Some(pos + 1);
         }
+        if self.discovery_wait || self.discovery_late {
+            return None;
+        }
         if self.begin_live_discovery_step(ctx, id) {
-            self.discovery_bp_pending = Some((pos, pos + 1));
+            // Keep the actual AppID, not the next numeric position. A
+            // same-position card in a rebuilt queue is a different target.
+            self.discovery_bp_pending = Some((pos, id as usize));
             self.discovery_bp_ready = None;
         }
         None
@@ -200,14 +234,27 @@ impl Store {
 
     /// Big Picture: poll whether an in-flight step-advance has finished or timed out.
     pub(crate) fn bp_discovery_poll_advance(&mut self, ctx: &mut Ctx, pos: usize) -> Option<usize> {
-        self.drawn_frame = self.frames;
+        self.touch_bp_discovery();
+        // This is called before queue_state() by the native page. In
+        // particular a receipt already marked ready must not advance offline.
+        if ctx.state.account != "demo" && !queue_live(ctx.state) {
+            self.bp_discovery_cancel();
+            return None;
+        }
+        if self.discovery_bp_pending.is_some_and(|(from, _)| from != pos) {
+            self.cancel_discovery_step();
+        }
         if let Some((request, started)) = &self.discovery_skip
-            && (!queue_live(ctx.state) || started.elapsed() >= QUEUE_WAIT)
+            && started.elapsed() >= QUEUE_WAIT
         {
             self.finish_skip(ctx, &request.clone(), false);
         }
-        let (from, to) = self.discovery_bp_ready.take()?;
-        (from == pos).then_some(to)
+        let (from, app) = self.discovery_bp_ready.take()?;
+        let queue = self.discovery.as_ref()?.as_ref().ok()?;
+        if self.discovery_wait || self.discovery_late || !discovery_step_matches(queue, from, app, pos) {
+            return None;
+        }
+        Some(pos + 1)
     }
 
     /// Big Picture: whether the user is following `id`.
@@ -237,7 +284,7 @@ impl Store {
     /// Big Picture: request a follow change. The return value is the requested,
     /// not the confirmed, state; live labels still come from the client result.
     pub(crate) fn bp_discovery_toggle_follow(&mut self, ctx: &mut Ctx, id: AppId) -> Option<bool> {
-        self.drawn_frame = self.frames;
+        self.touch_bp_discovery();
         let next = !self.is_followed(ctx, id);
         if ctx.state.account == "demo" {
             self.demo_followed.insert(id, next);
@@ -256,7 +303,7 @@ impl Store {
         pos: usize,
         id: AppId,
     ) -> Option<usize> {
-        self.drawn_frame = self.frames;
+        self.touch_bp_discovery();
         let next = !self.is_ignored(ctx, id);
         if ctx.state.account == "demo" {
             self.demo_ignored.insert(id, next);
@@ -439,6 +486,24 @@ fn queue_commands_require_a_live_signed_in_owner() {
     assert!(queue_live(&state));
     state.steam_id = 0;
     assert!(!queue_live(&state));
+}
+
+#[test]
+fn w42_discovery_presentation_gap_retires_step_even_if_store_stayed_visible() {
+    assert!(discovery_frame_contiguous(Some(10), 10));
+    assert!(discovery_frame_contiguous(Some(10), 11));
+    assert!(!discovery_frame_contiguous(Some(10), 12));
+    assert!(!discovery_frame_contiguous(Some(10), 9));
+    assert!(!discovery_frame_contiguous(None, 10));
+}
+
+#[test]
+fn w42_discovery_step_matches_exact_card_not_reused_index() {
+    assert!(discovery_step_matches(&[91, 92], 0, 91, 0));
+    assert!(!discovery_step_matches(&[93, 92], 0, 91, 0));
+    assert!(!discovery_step_matches(&[92, 91], 0, 91, 1));
+    assert!(!discovery_step_matches(&[], 0, 91, 0));
+    assert!(!discovery_step_matches(&[0], 0, 0, 0));
 }
 
 #[test]
