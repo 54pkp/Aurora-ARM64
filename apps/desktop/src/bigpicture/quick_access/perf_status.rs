@@ -2313,6 +2313,21 @@ impl Panel {
         let show_diagnostics = render_performance_heading(
             rows, &view.battery, &battery_text, battery_eta_note.as_deref(), after_battery,
         );
+        // Keep the actual game's hint separate from scanout telemetry. The
+        // drawer's saved boolean is a request, not a Wayland surface receipt.
+        if super::is_steam_skin(rows.ui.ctx())
+            && f.app.state.phase == client::state::Phase::LoggedIn
+            && let Some((app, playing_revision)) = live_launch
+        {
+            use crate::overlay::TearingView;
+            let context = client::perf_profile::NativePerfContext { owner: f.app.state.steam_id, app, playing_revision };
+            let hint = match crate::overlay::wayland_tearing_view(rows.ui.ctx(), context, f.app.state.launch_epoch) {
+                TearingView::Pending => t!("Pending"),
+                TearingView::Rejected => t!("Rejected"),
+                TearingView::Unconfirmed => t!("Not confirmed"),
+            };
+            status_row(rows, "perf-wayland-tearing-hint", icons::MONITOR, t!("Wayland tearing hint"), hint, false);
+        }
         if !show_diagnostics {
             if let Some(delay) = self.next_repaint_delay(now, demo, isolated, rows.active) {
                 rows.ui.ctx().request_repaint_after(delay);

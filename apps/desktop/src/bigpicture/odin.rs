@@ -394,7 +394,7 @@ pub(super) struct GameMenu {
         Option<mpsc::Receiver<Option<client::perf_profile::PerformanceProfile>>>,
     native_scaling_canonical: Option<client::perf_profile::PerformanceProfile>,
     native_render_selected: Option<client::perf_profile::PerformanceProfile>,
-    native_render_root_selection: Option<(bool, client::perf_profile::FpsLimit)>,
+    native_render_root_selection: Option<NativeRenderChoice>,
     native_scaling_last: Option<game_scaling::Status>,
     warm: Option<WarmLayer>,
     retry: BridgeRetry,
@@ -427,7 +427,7 @@ fn release_idle_controller<B>(target: Playback, controller: &mut Option<B>, draw
 }
 
 type NativeRenderProfile = client::perf_profile::PerformanceProfile;
-type NativeRenderChoice = (bool, client::perf_profile::FpsLimit);
+type NativeRenderChoice = (bool, client::perf_profile::FpsLimit, bool);
 
 fn choose_native_render_profile(
     panel: Option<NativeRenderProfile>,
@@ -437,16 +437,18 @@ fn choose_native_render_profile(
 ) -> Option<NativeRenderProfile> {
     if panel.is_some() { return panel; }
     let Some(saved) = accepted else { return root };
-    let Some((mut root, (was_half, was_fps))) = root.zip(previous_root) else {
+    let Some((mut root, (was_half, was_fps, was_tearing))) = root.zip(previous_root) else {
         return Some(saved);
     };
     let half_changed = root.half_rate_shading != was_half;
     let fps_changed = root.fps_limit != was_fps;
-    if !half_changed && !fps_changed {
+    let tearing_changed = root.allow_tearing != was_tearing;
+    if !half_changed && !fps_changed && !tearing_changed {
         return Some(saved);
     }
     if !half_changed { root.half_rate_shading = saved.half_rate_shading; }
     if !fps_changed { root.fps_limit = saved.fps_limit; }
+    if !tearing_changed { root.allow_tearing = saved.allow_tearing; }
     Some(root)
 }
 
@@ -459,7 +461,7 @@ mod w20_render_intent_selection_tests {
     fn mapped_drawer_wins_and_root_changes_only_its_edited_lane_after_close() {
         let root = NativeRenderProfile { half_rate_shading: false, fps_limit: Off, ..Default::default() };
         let native = NativeRenderProfile { half_rate_shading: true, fps_limit: Fps60, ..root };
-        let root_choice = Some((false, Off));
+        let root_choice = Some((false, Off, root.allow_tearing));
         let selected = choose_native_render_profile(Some(native), Some(root), root_choice, Some(root));
         assert_eq!(selected.map(|p| (p.half_rate_shading, p.fps_limit)), Some((true, Fps60)));
         let closed = choose_native_render_profile(None, Some(root), root_choice, selected);
@@ -467,6 +469,18 @@ mod w20_render_intent_selection_tests {
         let edited = NativeRenderProfile { fps_limit: Fps24, ..root };
         let committed = choose_native_render_profile(None, Some(edited), root_choice, closed);
         assert_eq!(committed.map(|p| (p.half_rate_shading, p.fps_limit)), Some((true, Fps24)));
+    }
+
+    #[test]
+    fn uiw36_fps_edit_does_not_overwrite_native_tearing_and_root_can_explicitly_restore() {
+        let root = NativeRenderProfile { allow_tearing: false, half_rate_shading: false, fps_limit: Off, ..Default::default() };
+        let native = NativeRenderProfile { allow_tearing: true, ..root };
+        let fps = NativeRenderProfile { fps_limit: Fps24, ..root };
+        let keep = choose_native_render_profile(None, Some(fps), Some((false, Off, false)), Some(native)).unwrap();
+        assert!(keep.allow_tearing);
+        assert_eq!(keep.fps_limit, Fps24);
+        let restore = choose_native_render_profile(None, Some(fps), Some((false, Fps24, true)), Some(keep)).unwrap();
+        assert!(!restore.allow_tearing);
     }
 }
 
@@ -624,6 +638,7 @@ impl GameMenu {
 
     fn fence_managed_game_scaling(&mut self, ctx: &Context) {
         crate::overlay::sync_managed_render(ctx, None);
+        crate::overlay::select_wayland_tearing(ctx, None);
         self.game_scaling.revoke();
         self.native_render_selected = None;
         self.native_render_root_selection = None;
@@ -632,6 +647,7 @@ impl GameMenu {
             let context = NativePerfContext { owner, app, playing_revision };
             super::quick_access::perf_profile::publish_native_scaling(ctx, context, None);
             if let Some((visit, panel)) = panel {
+                crate::overlay::unbind_wayland_tearing_drawer(&panel, visit);
                 super::quick_access::perf_profile::retire_native_perf_drawer(&panel, context, visit);
                 super::quick_access::perf_profile::publish_native_scaling(&panel, context, None);
             }
@@ -684,6 +700,7 @@ impl GameMenu {
         let departing_intent = if changed_panel {
             let previous = self.native_scaling_drawer.take().and_then(|(visit, old)| {
                 let saved = native_perf_selection_for_login(&old, context, Some(login), Some(visit));
+                crate::overlay::unbind_wayland_tearing_drawer(&old, visit);
                 retire_native_perf_drawer(&old, context, visit);
                 if saved.is_some() { publish_native_scaling(&old, context, None); }
                 saved
@@ -716,13 +733,18 @@ impl GameMenu {
             .or(from_launcher);
         let previous_root = self.native_render_root_selection;
         if let Some(root) = root_profile.as_ref() {
-            self.native_render_root_selection = Some((root.half_rate_shading, root.fps_limit));
+            self.native_render_root_selection = Some((root.half_rate_shading, root.fps_limit, root.allow_tearing));
         }
         // A ROOT snapshot is not a newer intent merely because a panel
         // closed. Only actual changes to its independent lanes can replace
         // the last accepted native selection after the drawer departs.
+        let mut last_render = self.native_render_selected.take();
+        if let (Some(last), Some(departing)) = (last_render.as_mut(), departing_intent.as_ref()) {
+            // Its last edit can land on the frame in which the mapped drawer closes.
+            last.allow_tearing = departing.allow_tearing;
+        }
         self.native_render_selected = choose_native_render_profile(
-            panel_profile, root_profile, previous_root, self.native_render_selected.take(),
+            panel_profile, root_profile, previous_root, last_render,
         );
         if self.native_render_selected.is_none() && !self.native_scaling_profile_started {
             self.native_scaling_profile_started = true;
@@ -776,10 +798,14 @@ impl GameMenu {
             profile.and_then(|profile| self.game_scaling.managed_render_intent(scope, profile))
         };
         crate::overlay::sync_managed_render(ctx, intent.map(|intent| (login, intent)));
+        crate::overlay::select_wayland_tearing(ctx,
+            intent.zip(profile).map(|(intent, p)| (login, intent.scope, p.allow_tearing)));
         if let Some((visit, panel)) = self.native_scaling_drawer.as_ref() {
             if let Some(intent) = intent {
+                crate::overlay::bind_wayland_tearing_drawer(ctx, panel, *visit);
                 crate::overlay::publish_managed_render_feedback(ctx, panel, login, Some(*visit), intent);
             } else {
+                crate::overlay::unbind_wayland_tearing_drawer(panel, *visit);
                 retire_native_perf_drawer(panel, context, *visit);
             }
         }
