@@ -491,6 +491,14 @@ impl PinLockModal {
 
     pub(crate) fn retire_entry(&mut self) {
         self.wipe_draft();
+        // Attempt copy belongs to the retired draft. Keep policy feedback:
+        // cooldown expiry still needs its prior witness after a skipped paint.
+        self.feedback = self.feedback.filter(|&feedback| {
+            matches!(
+                feedback,
+                PinFeedback::Cooldown { .. } | PinFeedback::ProtectionRetained
+            )
+        });
         self.pending_presses.clear();
         self.clear_batch = PinClearBatch::default();
         self.return_origin = None;
@@ -3066,6 +3074,54 @@ mod tests {
         assert!(!modal.observe_entry_visibility(12, true)); // duplicate pass
         assert!(modal.observe_entry_visibility(14, true)); // skipped presentation
         assert!(modal.digits.is_empty());
+    }
+
+    #[test]
+    fn w46_pin_overlay_restart_discards_only_attempt_feedback() {
+        for (purpose, feedback, keep) in [
+            (
+                PinModalPurpose::Unlock,
+                PinFeedback::WrongAttempts { remaining: 2 },
+                false,
+            ),
+            (
+                PinModalPurpose::ConfigureNew,
+                PinFeedback::ConfirmMismatch,
+                false,
+            ),
+            (
+                PinModalPurpose::ConfigureNew,
+                PinFeedback::ConfirmStepPrompt,
+                false,
+            ),
+            (
+                PinModalPurpose::Unlock,
+                PinFeedback::Cooldown { remaining_secs: 12 },
+                true,
+            ),
+            (
+                PinModalPurpose::VerifyToDisable,
+                PinFeedback::ProtectionRetained,
+                true,
+            ),
+        ] {
+            for (frame, visible) in [(12, false), (13, true)] {
+                let mut modal = PinLockModal::open(purpose, 1);
+                assert!(!modal.observe_entry_visibility(10, true));
+                modal.feedback = Some(feedback);
+                assert!(!modal.observe_entry_visibility(11, true));
+                assert_eq!(modal.feedback, Some(feedback));
+
+                // A hidden frame and a skipped ROOT presentation both retire.
+                assert!(modal.observe_entry_visibility(frame, visible));
+                assert!(!modal.observe_entry_visibility(frame + 1, true));
+                assert_eq!(modal.feedback, keep.then_some(feedback));
+                let ink = modal
+                    .display_steam_feedback(Color32::RED, Color32::WHITE, Color32::GRAY)
+                    .map(|(_, ink)| ink);
+                assert_eq!(ink, keep.then_some(Color32::RED));
+            }
+        }
     }
 
     #[test]
