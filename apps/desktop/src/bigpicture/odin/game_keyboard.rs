@@ -3036,18 +3036,27 @@ mod tests {
 
     fn composing_nihao(draft: String) -> (Editor, impl Fn(&mut Editor, OskInput, f64) -> bool) {
         let ctx = egui::Context::default();
+        crate::bigpicture::steam_skin_switch::publish_active_skin(
+            &ctx, crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+        );
         let theme = Theme::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut e = Editor::new();
         e.change(Status::Active);
         e.osk.allow_pinyin(true);
+        e.osk.instant_menus = false;
+        e.osk.nav_sounds = false;
         e.osk.caret = draft.chars().count();
         e.draft = draft;
 
         let step = move |e: &mut Editor, input, now| {
             let mut changed = false;
             let mut pending = Some(input);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
+            };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+            ctx.run_ui(raw, |ui| {
                 if let Some(input) = pending.take() {
                     let spelling = e.osk.draft_spelling();
                     let actions = osk::draw_overlay(&mut e.osk, ui, &theme, 0.72, screen, now, "Insert text", input);
@@ -3057,7 +3066,28 @@ mod tests {
             changed
         };
 
-        assert!(!step(&mut e, OskInput::default(), 1.0));
+        // Real Steam skin: opening/slide frames cannot edit or submit.
+        // Focus::begin_frame also quarantines the first resumed visible
+        // frame after that unarmed paint. Old fixtures sent the 'n' press
+        // on exactly this reveal-only frame, not a fresh actionable edge.
+        let original = e.draft.clone();
+        let key_n = Id::unique(("bp-osk-k", 3usize, 6usize));
+        e.osk.focus.current = Some(key_n);
+        assert!(!step(&mut e, OskInput { confirm: true, rt: true, ..Default::default() }, 1.0));
+        assert!(!e.osk.composing() && !e.closed && e.take_submission().is_none());
+        assert_eq!(e.draft, original);
+
+        // The first settled paint is reveal-only; its controller confirm
+        // must not enter 'n'. Follow with a neutral registration/release
+        // frame, then the new press below, without bypassing any guard.
+        e.osk.focus.current = Some(key_n);
+        assert!(!step(&mut e, OskInput { confirm: true, ..Default::default() }, 1.20));
+        assert!(!e.osk.composing() && !e.closed && e.take_submission().is_none());
+        assert_eq!(e.draft, original);
+        assert!(!step(&mut e, OskInput::default(), 1.25));
+        assert!(e.osk.focus.exists(key_n), "settled keyboard registered the actual n cap");
+        assert!(!e.osk.composing() && !e.closed && e.take_submission().is_none());
+
         let keys = [
             Id::unique(("bp-osk-k", 3usize, 6usize)), // n
             Id::unique(("bp-osk-k", 1usize, 8usize)), // i
@@ -3068,6 +3098,8 @@ mod tests {
         for (i, id) in keys.into_iter().enumerate() {
             e.osk.focus.current = Some(id);
             assert!(!step(&mut e, OskInput { confirm: true, ..Default::default() }, 1.3 + i as f64 * 0.1));
+            assert_eq!(e.osk.demo_composition().map(|(spelling, _)| spelling),
+                Some(["n", "ni", "nih", "niha", "nihao"][i]));
         }
         assert_eq!(e.osk.demo_composition(), Some(("nihao", 1)));
         (e, step)
