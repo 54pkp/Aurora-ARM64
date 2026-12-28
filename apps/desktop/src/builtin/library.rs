@@ -5425,9 +5425,22 @@ impl Library {
                                 ui.add_enabled_ui(false, |ui| w::button(ui, t, Some(icons::CLOUD_CHECK), t!("Syncing Steam Cloud…"), w::Kind::Play, w::Size::Lg));
                                 ui.add(egui::Spinner::new().color(t.accent));
                             }
-                            Some(_) if ctx.state.launching == Some(id) => {
+                            Some(_game) if ctx.state.launching == Some(id) => {
+                                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                                if let Some(original) = ctx.state.pending_launch_cancel_for_copy(_game) {
+                                    let response = ui.push_id(("library-cancel", original.turn_key()), |ui|
+                                        w::button(ui, t, Some(icons::X), t!("Launching…"), w::Kind::Danger, w::Size::Lg))
+                                        .inner.on_hover_text(t!("Cancel"));
+                                    if response.clicked() && ctx.state.accepts_pending_launch_cancel_for_copy(&original, _game) {
+                                        ctx.send(Command::cancel_launch(original));
+                                    }
+                                } else {
+                                    ui.add_enabled_ui(false, |ui|
+                                        w::button(ui, t, Some(icons::CLOCK), t!("Launching…"), w::Kind::Secondary, w::Size::Lg));
+                                }
+                                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                                 if w::button(ui, t, Some(icons::X), t!("Launching…"), w::Kind::Danger, w::Size::Lg).on_hover_text(t!("Cancel")).clicked() {
-                                    ctx.send(Command::cancel_launch(id));
+                                    ctx.send(Command::StopGame { app_id: id });
                                 }
                                 ui.add(egui::Spinner::new().color(t.accent));
                             }
@@ -8804,7 +8817,7 @@ impl crate::theme_renderer::LibraryHost for Library {
         let avail = ui.available_width();
         let radius = CornerRadius::same(card_radius);
         let mut launch: Option<(AppId, PathBuf)> = None;
-        let mut stop: Option<(AppId, bool)> = None;
+        let mut stop: Option<Command> = None;
         let mut install: Option<AppId> = None;
 
         themed_shelf_scroll(ui, "recent-games-themed", scroll_delta).show(ui, |ui| {
@@ -8815,6 +8828,9 @@ impl crate::theme_renderer::LibraryHost for Library {
                 let finstalled = ctx.local.games.iter().find(|g| g.app_id == *fid).cloned();
                 let fplaying = ctx.state.playing == Some(*fid);
                 let flaunching = !fplaying && ctx.state.launching == Some(*fid);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let cancel_scope = flaunching.then(|| finstalled.as_ref()
+                    .and_then(|game| ctx.state.pending_launch_cancel_for_copy(game))).flatten();
                 let feat_w = featured_width.min(avail).max(1.0);
                 let (rect, resp) = ui.allocate_exact_size(vec2(feat_w, capsule_height), Sense::click());
                 let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
@@ -8833,7 +8849,15 @@ impl crate::theme_renderer::LibraryHost for Library {
 
                 let btn_size = (bar_rect.width() - 16.0).clamp(0.0, 62.0);
                 let btn_rect = Rect::from_center_size(pos2(bar_rect.left() + 8.0 + btn_size * 0.5, bar_rect.center().y), vec2(btn_size, btn_size));
-                let btn_resp = ui.interact(btn_rect, ui.scope_id().with(("feat-play", *fid)), Sense::click());
+                let btn_id = ui.scope_id().with(("feat-play", *fid));
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let btn_id = btn_id.with((fplaying, flaunching, ctx.state.playing_revision,
+                    cancel_scope.map(client::LaunchScope::turn_key)));
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let sense = if flaunching && cancel_scope.is_none() { Sense::hover() } else { Sense::click() };
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let sense = Sense::click();
+                let btn_resp = ui.interact(btn_rect, btn_id, sense);
                 let bhover = ui.ctx().animate_bool_with_time(btn_resp.id, btn_resp.hovered(), 0.08);
                 let (btn_bg, btn_icon, btn_tip) = if fplaying {
                     (t.danger, icons::STOP, t!("Stop"))
@@ -8858,8 +8882,19 @@ impl crate::theme_renderer::LibraryHost for Library {
                     ui.painter().text(btn_rect.center(), Align2::CENTER_CENTER, btn_icon, w::font(20.0), Color32::WHITE);
                 }
                 if btn_resp.on_hover_text(btn_tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    if fplaying || flaunching {
-                        stop = Some((*fid, flaunching));
+                    if fplaying {
+                        stop = Some(Command::StopGame { app_id: *fid });
+                    } else if flaunching {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        if let (Some(original), Some(game)) = (cancel_scope, finstalled.as_ref())
+                            && ctx.state.accepts_pending_launch_cancel_for_copy(&original, game)
+                        {
+                            stop = Some(Command::cancel_launch(original));
+                        }
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        {
+                            stop = Some(Command::StopGame { app_id: *fid });
+                        }
                     } else if let Some(g) = &finstalled {
                         launch = Some((*fid, g.install_dir.clone()));
                     } else {
@@ -8900,8 +8935,8 @@ impl crate::theme_renderer::LibraryHost for Library {
         if let Some((id, dir)) = launch {
             let args = self.launch_args_for(id);
             self.launch_or_notice(ctx, id, dir, args);
-        } else if let Some((id, preparing)) = stop {
-            ctx.send(if preparing { Command::cancel_launch(id) } else { Command::StopGame { app_id: id } });
+        } else if let Some(command) = stop {
+            ctx.send(command);
         } else if let Some(id) = install {
             self.open_install_dialog(ctx, id);
         }

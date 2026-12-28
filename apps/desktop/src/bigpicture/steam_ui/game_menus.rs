@@ -249,6 +249,9 @@ struct DeviceOpen {
     // Gear enters through the existing, typed OpenProperties dispatch. It
     // cannot supply the page token until that exact action is consumed.
     visit: Option<(u64, u64)>,
+    // For pre-paint Esc. Gear's typed dispatch opens General at queued_at.
+    tab: GamePropertiesTab,
+    queued_at: u64,
     origin: DeviceOrigin,
 }
 
@@ -300,9 +303,11 @@ fn device_visit(bp: &BigPicture) -> (u64, u64) {
 }
 
 fn queue_device_preferences(ctx: &egui::Context, request: DeviceOpen) {
+    let open_key = device_open_key(ctx);
+    let sheet_key = device_sheet_key(ctx);
     ctx.data_mut(|d| {
-        d.remove::<DeviceSheet>(device_sheet_key(ctx));
-        d.insert_temp(device_open_key(ctx), request);
+        d.remove::<DeviceSheet>(sheet_key);
+        d.insert_temp(open_key, request);
     });
     ctx.request_repaint();
 }
@@ -338,7 +343,8 @@ pub(crate) fn open_device_preferences(
     let ctx = ui.ctx();
     queue_device_preferences(ctx, DeviceOpen {
         owner, app: id, target, frame: ctx.cumulative_frame_nr(),
-        visit: Some(device_visit(bp)), origin,
+        visit: Some(device_visit(bp)), tab: bp.manage.property_tab,
+        queued_at: now.to_bits(), origin,
     });
 }
 
@@ -421,6 +427,104 @@ fn device_origin_parent(bp: &BigPicture, origin: DeviceOrigin, id: AppId) -> Opt
             || matches!(previous, Page::Tab(super::super::Tab::Home | super::super::Tab::Library)) => Some(previous),
         _ => None,
     }
+}
+
+#[derive(Clone, PartialEq)]
+struct DeviceEscapeReceipt {
+    frame: u64,
+    viewer: Option<model::SteamId>,
+    page: Page,
+    visit: (u64, u64),
+    tab: GamePropertiesTab,
+}
+
+impl DeviceEscapeReceipt {
+    fn current(bp: &BigPicture, ctx: &egui::Context, viewer: Option<model::SteamId>) -> Self {
+        Self {
+            frame: ctx.cumulative_frame_nr(), viewer, page: bp.page(),
+            visit: device_visit(bp), tab: bp.manage.property_tab,
+        }
+    }
+}
+
+/// Keyboard Back bypasses the physical controller arbitration. Give the
+/// independent device picker its own escape before the ordinary dropdown.
+fn dismiss_device_preferences_escape(
+    bp: &mut BigPicture, ctx: &egui::Context, viewer: Option<model::SteamId>,
+) -> bool {
+    let current = DeviceEscapeReceipt::current(bp, ctx, viewer);
+    let receipt_key = Id::unique(("w20-device-preferences-escape", ctx.viewport_id()));
+    if ctx.data(|d| d.get_temp::<DeviceEscapeReceipt>(receipt_key)).as_ref() == Some(&current) {
+        // A repeated render pass must not replay Esc or an old activation on
+        // the returned parent (which may no longer be GameManage).
+        bp.focus.take_press();
+        return true;
+    }
+    let Page::GameManage(app) = current.page else { return false; };
+    // Resolve viewport-dependent IDs before acquiring egui's data lock.
+    let open_key = device_open_key(ctx);
+    let sheet_key = device_sheet_key(ctx);
+    let gear_key = gear_destination_key(app);
+    let (opening, sheet, gear_destination) = ctx.data(|d| (
+        d.get_temp::<DeviceOpen>(open_key), d.get_temp::<DeviceSheet>(sheet_key),
+        d.get_temp::<GearPropertyDestination>(gear_key),
+    ));
+
+    let gear_ticket = opening.filter(|request| {
+        request.app == app && matches!(request.origin, DeviceOrigin::Gear(_))
+            && gear_destination == Some((request.owner, request.tab, request.frame))
+    });
+    // The exact host still owns this escape when auth or its tab is lost; in
+    // that case only retire the device state. A different visit/viewport/app
+    // must never borrow the old token or be sent to its old opener.
+    let (owner, tab, restorable) = if let Some(sheet) = sheet.as_ref().filter(|sheet| {
+        sheet.scope.app == app && sheet.scope.visit == current.visit
+            && sheet.scope.viewport == ctx.viewport_id()
+            && performance_contiguous(sheet.painted, current.frame)
+    }) {
+        let parent = device_origin_parent(bp, sheet.origin, app);
+        (sheet.scope.owner, sheet.scope.tab,
+            sheet.scope.login != 0 && parent == sheet.parent
+                && (matches!(sheet.origin, DeviceOrigin::Properties(_)) || parent.is_some()))
+    } else if sheet.is_none() && let Some(request) = opening.filter(|request| {
+        request.app == app
+            && current.frame.checked_sub(request.frame).is_some_and(|age| age <= 2)
+            && match request.visit {
+                Some(visit) => visit == current.visit,
+                // The Gear action is queued before OpenProperties executes in
+                // the same frame. Require that typed dispatch and arrival,
+                // not merely the same AppID during a later visit.
+                None => gear_ticket.is_some() && request.queued_at == current.visit.1,
+            }
+    }) {
+        (request.owner, request.tab, true)
+    } else {
+        return false;
+    };
+    let can_restore = restorable && owner != 0 && viewer == Some(owner)
+        && tab == current.tab && super::super::handoff::focused(ctx)
+        && !bp.in_game() && bp.menu.is_none() && bp.quick_access.is_none()
+        && bp.game_gear_menu.is_none() && !bp.launch_dialog && !bp.osk_open()
+        && !bp.manage.confirm_uninstall && bp.manage.cleanup_plan.is_none()
+        && bp.manage.beta_preview.is_none() && bp.manage.dlc_plan.is_none()
+        && bp.manage.launch.is_none();
+    if !can_restore || !dismiss_device_preferences_on_back(bp, ctx, owner, app) {
+        ctx.data_mut(|d| {
+            d.remove::<DeviceOpen>(open_key);
+            d.remove::<DeviceSheet>(sheet_key);
+        });
+        bp.focus.pause_frame();
+        ctx.request_repaint();
+    }
+    let receipt = DeviceEscapeReceipt::current(bp, ctx, viewer);
+    ctx.data_mut(|d| {
+        if gear_ticket.is_some() {
+            d.remove::<GearPropertyDestination>(gear_key);
+        }
+        d.insert_temp(receipt_key, receipt);
+    });
+    bp.focus.take_press();
+    true
 }
 
 const DEVICE_PRESETS: [client::device_emulation::DeviceEmulationPreset; 4] = {
@@ -605,6 +709,8 @@ mod w19_device_picker_tests {
             target,
             frame: 41,
             visit: Some(scope.visit),
+            tab,
+            queued_at: 9,
             origin,
         };
         let sheet = DeviceSheet {
@@ -675,6 +781,144 @@ mod w19_device_picker_tests {
         assert_eq!(bp.page(), Page::GameManage(app));
         assert_eq!(bp.manage.property_tab, GamePropertiesTab::Controller);
         assert_eq!(bp.focus.current, Some(row));
+    }
+
+    #[test]
+    fn w20_device_escape_before_and_after_paint_restores_each_exact_opener() {
+        let owner = 701;
+        let app = 83;
+        for painted in [false, true] {
+            for kind in 0..4 {
+                let ctx = egui::Context::default();
+                let row = Id::new(("synthetic-device-escape", kind));
+                let mut bp = BigPicture::default();
+                let gear = GearReturn { frame: 0, owner, app, row, scroll: Scroller::default(),
+                    root_row: None, root_scroll: Scroller::default() };
+                let origin = match kind {
+                    0 => DeviceOrigin::Gear(gear),
+                    1 | 2 => DeviceOrigin::Controller(row),
+                    _ => DeviceOrigin::Properties(row),
+                };
+                let parent = match kind {
+                    0 => Some(Page::Game(app)),
+                    1 | 2 => Some(Page::Controller(app)),
+                    _ => None,
+                };
+                if let Some(parent) = parent.clone() { bp.open(parent, 1.0); }
+                bp.open(Page::GameManage(app), 2.0);
+                let tab = if kind == 3 { GamePropertiesTab::Controller } else { GamePropertiesTab::General };
+                bp.manage.property_tab = tab;
+                let target = if kind == 1 || kind == 3 { DeviceTarget::Face } else { DeviceTarget::Preset };
+                ctx.run_ui(egui::RawInput { focused: true, time: Some(2.1), ..Default::default() }, |ui| {
+                    let frame = ctx.cumulative_frame_nr();
+                    let open_key = device_open_key(&ctx);
+                    let sheet_key = device_sheet_key(&ctx);
+                    let scope = DeviceScope {
+                        owner, login: 8, app, visit: device_visit(&bp), tab, viewport: ctx.viewport_id(),
+                    };
+                    if painted {
+                        ctx.data_mut(|d| d.insert_temp(sheet_key, DeviceSheet {
+                            scope, opened: frame, painted: frame, origin, parent: parent.clone(), target,
+                            saved: client::device_emulation::DeviceEmulationPolicy::default(),
+                        }));
+                    } else {
+                        if kind == 0 {
+                            ctx.data_mut(|d| d.insert_temp(gear_destination_key(app), (owner, tab, frame)));
+                        }
+                        queue_device_preferences(&ctx, DeviceOpen { owner, app, target, frame,
+                            visit: (kind != 0).then_some(scope.visit), tab, queued_at: 2.0_f64.to_bits(), origin });
+                    }
+                    bp.focus.begin(ui, None, true); // old A alongside Escape
+                    assert!(dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(owner)));
+                    assert_eq!(bp.page(), parent.clone().unwrap_or(Page::GameManage(app)));
+                    if kind == 0 {
+                        let menu = bp.game_gear_menu.as_ref().unwrap();
+                        assert!(menu.view == GearMenuView::Manage);
+                        assert_eq!(menu.focus.current, Some(row));
+                        assert!(ctx.data(|d| d.get_temp::<GearPropertyDestination>(gear_destination_key(app))).is_none());
+                    } else {
+                        assert_eq!(bp.focus.current, Some(row));
+                    }
+                    assert!(!bp.focus.take_press());
+                    let returned = device_visit(&bp);
+                    assert!(dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(owner)));
+                    assert_eq!(device_visit(&bp), returned, "duplicate pass cannot pop a second page");
+                    assert!(ctx.data(|d| d.get_temp::<DeviceOpen>(open_key)).is_none());
+                    assert!(ctx.data(|d| d.get_temp::<DeviceSheet>(sheet_key)).is_none());
+                }).textures_delta.clear();
+                ctx.run_ui(egui::RawInput::default(), |_| {
+                    assert!(!dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(owner)),
+                        "a fresh frame does not reuse the consumed Escape");
+                }).textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn w20_device_escape_retires_lost_authority_but_never_borrows_other_scope() {
+        let owner = 701;
+        let app = 83;
+        for mismatch in 0..7 {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.open(Page::GameManage(app), 2.0);
+            bp.manage.property_tab = GamePropertiesTab::Controller;
+            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let frame = ctx.cumulative_frame_nr();
+                let sheet_key = device_sheet_key(&ctx);
+                let visit = device_visit(&bp);
+                let visible = Id::new("current-row");
+                let opener = Id::new("stale-opener");
+                let base = DeviceScope {
+                    owner, login: 8, app, visit, tab: GamePropertiesTab::Controller, viewport: ctx.viewport_id(),
+                };
+                let (scope, painted, viewer) = match mismatch {
+                    0 => (base, frame, None),
+                    1 => (base, frame, Some(owner + 1)),
+                    2 => (DeviceScope { tab: GamePropertiesTab::General, ..base }, frame, Some(owner)),
+                    3 => (DeviceScope { app: app + 1, ..base }, frame, Some(owner)),
+                    4 => (DeviceScope { visit: (visit.0 + 1, visit.1), ..base }, frame, Some(owner)),
+                    5 => (DeviceScope { viewport: egui::ViewportId::from_hash_of("other"), ..base }, frame, Some(owner)),
+                    _ => (base, frame + 1, Some(owner)),
+                };
+                ctx.data_mut(|d| d.insert_temp(sheet_key, DeviceSheet {
+                    scope, opened: frame, painted, origin: DeviceOrigin::Properties(opener), parent: None,
+                    target: DeviceTarget::Face, saved: client::device_emulation::DeviceEmulationPolicy::default(),
+                }));
+                bp.focus.current = Some(visible);
+                bp.focus.begin(ui, None, true);
+                assert_eq!(dismiss_properties_dropdown_on_back(&mut bp, &ctx, viewer), mismatch <= 2);
+                assert_eq!(device_visit(&bp), visit);
+                assert_eq!(bp.focus.current, Some(visible), "never restore any stale focus");
+                if mismatch <= 2 {
+                    assert!(!bp.focus.take_press());
+                    assert!(ctx.data(|d| d.get_temp::<DeviceSheet>(sheet_key)).is_none());
+                }
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w20_device_escape_prepaint_gear_requires_actual_typed_arrival() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let app = 83;
+        let owner = 701;
+        bp.open(Page::Game(app), 1.0);
+        bp.open(Page::GameManage(app), 3.0); // not the dispatch at 2.0
+        bp.manage.property_tab = GamePropertiesTab::General;
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |_| {
+            let frame = ctx.cumulative_frame_nr();
+            let origin = DeviceOrigin::Gear(GearReturn { frame, owner, app, row: Id::new("old-gear"),
+                scroll: Scroller::default(), root_row: None, root_scroll: Scroller::default() });
+            let tab = GamePropertiesTab::General;
+            ctx.data_mut(|d| d.insert_temp(gear_destination_key(app), (owner, tab, frame)));
+            queue_device_preferences(&ctx, DeviceOpen { owner, app, origin, frame, tab, visit: None,
+                queued_at: 2.0_f64.to_bits(), target: DeviceTarget::Preset });
+            assert!(!dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(owner)));
+            assert_eq!(bp.page(), Page::GameManage(app));
+            assert!(bp.game_gear_menu.is_none());
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -2148,7 +2392,8 @@ pub(crate) fn draw_gear_menu(
                         root_scroll: state.root_return_scroll };
                     queue_device_preferences(ctx, DeviceOpen {
                         owner: model.steam_account, app: model.app_id, target: DeviceTarget::Preset,
-                        frame, visit: None, origin: DeviceOrigin::Gear(origin),
+                        frame, visit: None, tab: GamePropertiesTab::General,
+                        queued_at: now.to_bits(), origin: DeviceOrigin::Gear(origin),
                     });
                     // The existing typed dispatcher enters a new Properties
                     // visit; the independent picker owns its first paint.
@@ -3006,8 +3251,16 @@ fn retire_properties_dropdown(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<PropertiesDropdownSession>(properties_dropdown_key()));
 }
 
-/// Host integration point for B/Escape before the Properties page is popped.
+/// ROOT's keyboard Back before the Properties page is popped. The physical
+/// controller path still handles its own modal priorities before the dropdown.
 pub(crate) fn dismiss_properties_dropdown_on_back(
+    bp: &mut BigPicture, ctx: &egui::Context, viewer: Option<model::SteamId>,
+) -> bool {
+    dismiss_device_preferences_escape(bp, ctx, viewer)
+        || dismiss_ordinary_properties_dropdown_on_back(bp, ctx, viewer)
+}
+
+fn dismiss_ordinary_properties_dropdown_on_back(
     bp: &mut BigPicture, ctx: &egui::Context, viewer: Option<model::SteamId>,
 ) -> bool {
     let (Page::GameManage(app), Some(owner)) = (bp.page(), viewer) else { return false };
@@ -3351,7 +3604,7 @@ pub(crate) fn consume_properties_physical_back(
     if owner.is_some_and(|owner| dismiss_device_preferences_on_back(bp, ctx, owner, app)) {
         return true;
     }
-    dismiss_properties_dropdown_on_back(bp, ctx, owner)
+    dismiss_ordinary_properties_dropdown_on_back(bp, ctx, owner)
 }
 
 fn live_properties_dropdown_scope(
@@ -6093,7 +6346,7 @@ fn draw_properties_inner(
             // A stale first/changed-view A or pointer release is not a choice.
             SpDropdownOutcome::Selected(_) => {}
             SpDropdownOutcome::Cancelled => {
-                if dismiss_properties_dropdown_on_back(bp, ui.ctx(), dropdown_owner) {
+                if dismiss_ordinary_properties_dropdown_on_back(bp, ui.ctx(), dropdown_owner) {
                     return parent_extent;
                 }
                 dismiss = true;
@@ -6501,7 +6754,8 @@ fn draw_properties_inner(
                 y = paint::wrapped(
                     ui.painter(),
                     pos2(left, y),
-                    t!("Cloud management, moving and uninstalling use the default copy."),
+                    if client::STANDALONE_ARM && !f.app.demo { t!("Moving and uninstalling use the default copy.") }
+                        else { t!("Cloud management, moving and uninstalling use the default copy.") },
                     w::font(SpTypography::ACTIVITY_META * s),
                     SpPalette::GREYNEUTRAL_12,
                     width,
@@ -6509,7 +6763,9 @@ fn draw_properties_inner(
                 )
                 .bottom()
                     + 12.0 * s;
-            } else if let Some(cloud_cfg) = owned.as_ref().and_then(|o| o.cloud.as_ref()) {
+            }
+            if (!secondary || (client::STANDALONE_ARM && !f.app.demo))
+                && let Some(cloud_cfg) = owned.as_ref().and_then(|o| o.cloud.as_ref()) {
                 if !compact {
                     if odin_body {
                         y += 14.0 * s;
@@ -6542,34 +6798,40 @@ fn draw_properties_inner(
                 let pending = f.app.state.cloud_pending.contains(&id);
                 let global_on = f.app.prefs.cloud;
                 let cloud_on = !snap.cloud_off;
-                let mut checking = false;
-                if let Some(g) = &installed
-                    && global_on
-                    && cloud_on
-                    && live
-                    && !launch_pending
-                    && !op_busy
-                    && !running
-                    && f.app.state.launching != Some(id)
-                    && f.app.state.restoring.is_none()
-                    && !bp.direct_home_manage(id)
-                    && !bp.manage.cloud_checked
-                    && !f.app.state.cloud.contains_key(&id)
-                    && !f.app.state.cloud_syncing.contains(&id)
-                {
-                    checking = true;
-                    bp.manage.cloud_checked = true;
-                    f.app.client.send(Command::CloudSync {
-                        app_id: id,
-                        install_dir: g.install_dir.clone(),
-                        mode: client::cloud::Mode::Check,
-                        keep_local: vec![],
-                        keep_cloud: vec![],
-                        then_launch: None,
-                    });
-                }
-                let report = f.app.state.cloud.get(&id).cloned();
+                let frame = ui.ctx().cumulative_frame_nr();
+                let scoped_copy = client::STANDALONE_ARM && !f.app.demo;
                 let syncing = f.app.state.cloud_syncing.contains(&id);
+                let can_auto_check = global_on && cloud_on && live && !launch_pending && !op_busy && !running
+                    && f.app.state.launching != Some(id) && f.app.state.restoring.is_none()
+                    && !bp.direct_home_manage(id) && !syncing;
+                let selection = installed.as_ref().filter(|_| live && scoped_copy).and_then(|g|
+                    client::CloudReportSource::capture(f.app.state.steam_id, f.app.state.launch_epoch, id, &g.install_dir));
+                bp.manage.cloud_selection.select(selection, bp.page_since.to_bits(), frame);
+                let mut checking = false;
+                if can_auto_check {
+                    if !scoped_copy {
+                        if let Some(g) = &installed && !bp.manage.cloud_checked && !f.app.state.cloud.contains_key(&id) {
+                            bp.manage.cloud_checked = true;
+                            checking = true;
+                            if let Some(cmd) = f.app.state.cloud_recheck_command(id, g.install_dir.clone()) { f.app.client.send(cmd); }
+                        }
+                    } else {
+                        checking = bp.manage.cloud_selection.start(&f.app.client, &f.app.state, frame, true);
+                    }
+                }
+                checking |= bp.manage.cloud_selection.waiting(&f.app.state);
+                let scoped = bp.manage.cloud_selection.report(&f.app.state).map(|(read, r)| (read, r.clone()));
+                let report = if !scoped_copy { f.app.state.cloud.get(&id).cloned() }
+                    else { scoped.as_ref().map(|(_, r)| r.clone()) };
+                let unchanged = !scoped_copy || bp.manage.cloud_selection.ready(frame);
+                let touch_scope = bp.manage.cloud_selection.touch_scope(scoped_copy, scoped.as_ref().map(|(read, _)| *read));
+                let cloud_row_id = |tag| manage::cloud_properties_row_id(tag, id, touch_scope);
+
+                let retry_failed = bp.manage.cloud_selection.failed_request(&f.app.state);
+                if live && scoped_copy && ((bp.manage.cloud_selection.source().is_some() && !unchanged) || checking
+                    || (can_auto_check && bp.manage.cloud_selection.waiting_for_busy_retry(&f.app.state))) {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                }
                 let note = (cloud_on && !global_on).then(|| t!("On (global sync off)"));
                 let cloud_h = if !compact && odin_body {
                     if note.is_some() { card_detail_h } else { card_single_h }
@@ -6612,8 +6874,12 @@ fn draw_properties_inner(
                     .as_ref()
                     .map(|r| ui::bytes(r.cloud_bytes))
                     .unwrap_or_else(|| "—".into());
-                let notice = crate::offline_ui::cloud_notice(live, syncing, pending, report.as_ref());
-                let summary = if let Some(msg) = notice {
+                let notice = crate::offline_ui::cloud_notice(live, if scoped_copy { checking } else { syncing }, pending, report.as_ref());
+                let summary = if retry_failed {
+                    t!("Retry cloud verification").to_string()
+                } else if live && installed.is_some() && scoped_copy && bp.manage.cloud_selection.source().is_none() {
+                    t!("The selected game installation is unavailable.").to_string()
+                } else if let Some(msg) = notice {
                     msg
                 } else if !global_on {
                     t!("Automatic Steam Cloud sync is off in Settings.").to_string()
@@ -6660,7 +6926,7 @@ fn draw_properties_inner(
 
                 if compact { form.text(ui, clip, Band::Quota, &summary, true, true); }
                 if !compact && let Some(g) = &installed {
-                    let cloud_locked = checking
+                    let cloud_locked = !unchanged || checking
                         || !live
                         || launch_pending
                         || syncing
@@ -6671,7 +6937,7 @@ fn draw_properties_inner(
                     let cloud_locked_msg = || {
                         if running {
                             t!("Close the game first.")
-                        } else if syncing || checking {
+                        } else if checking || (syncing && !scoped_copy) {
                             t!("Syncing…")
                         } else if !live {
                             t!("Go online to sync Steam Cloud saves.")
@@ -6680,7 +6946,7 @@ fn draw_properties_inner(
                         }
                     };
 
-                    let refresh_id = Id::unique(("bp-manage-cloud-check", id));
+                    let refresh_id = cloud_row_id("bp-manage-cloud-check");
                     if unfold_on_down && unfold_from == cloud_id {
                         // This branch actually draws Refresh. Select its registered
                         // geometry even if it needs scrolling; never transfer A.
@@ -6715,15 +6981,10 @@ fn draw_properties_inner(
                     if refresh_act {
                         if cloud_locked {
                             manage::notify_locked(bp, f, cloud_locked_msg());
+                        } else if !scoped_copy {
+                            if let Some(cmd) = f.app.state.cloud_recheck_command(id, g.install_dir.clone()) { f.app.client.send(cmd); }
                         } else {
-                            f.app.client.send(Command::CloudSync {
-                                app_id: id,
-                                install_dir: g.install_dir.clone(),
-                                mode: client::cloud::Mode::Check,
-                                keep_local: vec![],
-                                keep_cloud: vec![],
-                                then_launch: None,
-                            });
+                            bp.manage.cloud_selection.start(&f.app.client, &f.app.state, frame, false);
                         }
                     }
 
@@ -6735,24 +6996,26 @@ fn draw_properties_inner(
                     } else {
                         t!("Sync now")
                     };
-                    let sync_act = if cloud_locked {
+                    let sync_act = if secondary {
+                        false
+                    } else if cloud_locked {
                         let h = if odin_body { card_detail_h } else { row_h };
                         let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
                         y += h + if odin_body { card_gap } else { 0.0 };
-                        paint_locked_property(ui, &mut bp.focus, Id::unique(("bp-manage-cloud-sync", id)),
+                        paint_locked_property(ui, &mut bp.focus, cloud_row_id("bp-manage-cloud-sync"),
                             r, clip, t!("Sync now"), cloud_locked_msg(), odin_body, s);
                         false
                     } else if odin_body {
                         let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                         y += card_detail_h + card_gap;
                         paint_properties_card_action(
-                            ui, &mut bp.focus, Id::unique(("bp-manage-cloud-sync", id)), r, clip,
+                            ui, &mut bp.focus, cloud_row_id("bp-manage-cloud-sync"), r, clip,
                             sync_label, None, Some(sync_label), false, s,
                         )
                     } else {
                         let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
                         y += row_h;
-                        let sync_id = Id::unique(("bp-manage-cloud-sync", id));
+                        let sync_id = cloud_row_id("bp-manage-cloud-sync");
                         let hit = primitives::sp_row_action(
                             ui, &mut bp.focus, sync_id, r, clip,
                             sync_label, None, None, false, s,
@@ -6764,6 +7027,7 @@ fn draw_properties_inner(
                         if cloud_locked {
                             manage::notify_locked(bp, f, cloud_locked_msg());
                         } else {
+                            bp.manage.cloud_selection.expect_explicit_sync(&f.app.state);
                             f.app.client.send(Command::CloudSync {
                                 app_id: id,
                                 install_dir: g.install_dir.clone(),
@@ -6804,21 +7068,21 @@ fn draw_properties_inner(
                             let h = if odin_body { card_detail_h } else { row_h + 12.0 * s };
                             let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
                             y += h + if odin_body { card_gap } else { 0.0 };
-                            paint_locked_property(ui, &mut bp.focus, Id::unique(("bp-manage-cloud-review", id)),
+                            paint_locked_property(ui, &mut bp.focus, cloud_row_id("bp-manage-cloud-review"),
                                 r, clip, t!("Review conflict"), cloud_locked_msg(), odin_body, s);
                             false
                         } else if odin_body {
                             let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                             y += card_detail_h + card_gap;
                             paint_properties_card_action(
-                                ui, &mut bp.focus, Id::unique(("bp-manage-cloud-review", id)), r, clip,
+                                ui, &mut bp.focus, cloud_row_id("bp-manage-cloud-review"), r, clip,
                                 t!("Review conflict"), Some(&conflict_sub), Some(t!("Review")), false, s,
                             )
                         } else {
                             let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h + 12.0 * s));
                             y += row_h + 12.0 * s;
                             primitives::sp_row_action(
-                                ui, &mut bp.focus, Id::unique(("bp-manage-cloud-review", id)), r, clip,
+                                ui, &mut bp.focus, cloud_row_id("bp-manage-cloud-review"), r, clip,
                                 t!("Review conflict"), Some(&conflict_sub), None, false, s,
                             ).activated
                         };
@@ -6826,42 +7090,39 @@ fn draw_properties_inner(
                             if cloud_locked {
                                 manage::notify_locked(bp, f, cloud_locked_msg());
                             } else {
-                                bp.cloud_conflict.open_manual(
-                                    f.app.state.steam_id,
-                                    id,
-                                    g.install_dir.clone(),
-                                    rep.clone(),
-                                    drive,
-                                    ui.ctx().cumulative_frame_nr(),
-                                );
+                                if !scoped_copy {
+                                    bp.cloud_conflict.open_manual(f.app.state.steam_id, id, g.install_dir.clone(), rep.clone(), drive, frame);
+                                } else if let Some((source, (read, _))) = bp.manage.cloud_selection.source().cloned().zip(scoped.as_ref()) {
+                                    bp.cloud_conflict.open_manual_scoped(&f.app.state, source, *read, rep, drive, bp.page_since.to_bits(), frame);
+                                }
                                 ui.ctx().request_repaint();
                             }
                         }
                         conflict_act
                     } else { false };
 
-                    if let Some(receipt) =
+                    if !secondary && let Some(receipt) =
                         client::cloud::latest_backup(id, f.app.state.steam_id)
                     {
                         let rollback_act = if cloud_locked || sync_act || conflict_act {
                             let h = if odin_body { card_detail_h } else { row_h };
                             let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
                             y += h + if odin_body { card_gap } else { 0.0 };
-                            paint_locked_property(ui, &mut bp.focus, Id::unique(("bp-manage-cloud-rollback", id)),
+                            paint_locked_property(ui, &mut bp.focus, cloud_row_id("bp-manage-cloud-rollback"),
                                 r, clip, t!("Restore last rollback backup"), cloud_locked_msg(), odin_body, s);
                             false
                         } else if odin_body {
                             let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                             y += card_detail_h + card_gap;
                             paint_properties_card_action(
-                                ui, &mut bp.focus, Id::unique(("bp-manage-cloud-rollback", id)), r, clip,
+                                ui, &mut bp.focus, cloud_row_id("bp-manage-cloud-rollback"), r, clip,
                                 t!("Restore last rollback backup"), None, Some(t!("Restore")), false, s,
                             )
                         } else {
                             let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
                             y += row_h;
                             primitives::sp_row_action(
-                                ui, &mut bp.focus, Id::unique(("bp-manage-cloud-rollback", id)), r, clip,
+                                ui, &mut bp.focus, cloud_row_id("bp-manage-cloud-rollback"), r, clip,
                                 t!("Restore last rollback backup"), None, None, false, s,
                             ).activated
                         };
