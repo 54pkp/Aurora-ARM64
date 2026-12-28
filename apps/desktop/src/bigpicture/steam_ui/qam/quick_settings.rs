@@ -451,6 +451,16 @@ struct QuickTogglePress {
     frame: u64,
 }
 
+fn take_quick_toggle_press(ctx: &egui::Context, key: Id) -> Option<QuickTogglePress> {
+    // Egui's remove_temp requires Default. Copy and remove the existing
+    // ticket under the same data lock without inventing a press.
+    ctx.data_mut(|data| {
+        let press = data.get_temp::<QuickTogglePress>(key);
+        data.remove::<QuickTogglePress>(key);
+        press
+    })
+}
+
 // A click can be attributed by egui to the previous pass's widget rect.
 // Check the current release coordinates and the same physical contact.
 fn toggle_release_matches(
@@ -1110,7 +1120,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let motion_id = ui.id().with(row_id(QUICK_ROWS[index]));
         let motion_lease = motion_id.with("qam-toggle-observed-owner");
         let press_key = motion_id.with("qam-quick-toggle-press");
-        let previous = ui.ctx().data_mut(|data| data.remove_temp::<QuickTogglePress>(press_key));
+        let previous = take_quick_toggle_press(ui.ctx(), press_key);
         let Some(QuickRow { id, rect, enabled }) = layout.rows[index] else {
             ui.ctx().data_mut(|data| data.remove::<u64>(motion_lease));
             return None;
@@ -1414,6 +1424,36 @@ mod tests {
 
     use super::*;
 
+
+    #[test]
+    fn w43_qam_quick_toggle_press_is_consumed_once_without_creating_a_default() {
+        let ctx = egui::Context::default();
+        let key = Id::NULL.with("w43-qam-press");
+        let other_row = key.with("another-row");
+        let rect = Rect::from_min_size(egui::pos2(20.0, 30.0), vec2(100.0, 44.0));
+        assert!(take_quick_toggle_press(&ctx, key).is_none());
+
+        let press = QuickTogglePress {
+            scope: None,
+            rect,
+            readback: true,
+            contact: QamContact::Mouse,
+            frame: 7,
+        };
+        ctx.data_mut(|data| {
+            data.insert_temp(key, press);
+            data.insert_temp(other_row, QuickTogglePress { frame: 8, ..press });
+            data.insert_temp(key, 9_u64);
+        });
+
+        let prior = take_quick_toggle_press(&ctx, key).expect("stored press");
+        assert_eq!(prior.rect, rect);
+        assert!(prior.readback && prior.scope.is_none() && prior.contact == QamContact::Mouse);
+        assert_eq!(prior.frame, 7);
+        assert!(take_quick_toggle_press(&ctx, key).is_none());
+        assert_eq!(ctx.data(|data| data.get_temp::<u64>(key)), Some(9));
+        assert_eq!(take_quick_toggle_press(&ctx, other_row).map(|press| press.frame), Some(8));
+    }
 
     struct RevealHarness {
         ctx: egui::Context,
