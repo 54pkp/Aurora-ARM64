@@ -3260,7 +3260,9 @@ pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f
             app.recording_trim.forget_unconfirmed(view.owner, pending.job.job_id);
             if same_page && let Some(draft) = trim_draft_for_retry(pending.draft, key) {
                 let bp = &mut app.bigpicture;
-                bp.media.remember_asset_return(view.login_epoch,view.page_epoch);
+                if bp.media.album.as_ref().is_some_and(|album|draft.return_focus==steam_tile_id(album.at)){
+                    bp.media.remember_asset_return(view.login_epoch,view.page_epoch);
+                }
                 bp.media.begin_trim(&mut bp.focus, draft);
                 bp.media.trim_review = Some(TrimReview::Failed { key: key.clone(), message });
             } else {
@@ -4623,7 +4625,10 @@ impl Gallery {
                     let image=if returning.is_some()||refocus{a.load_current_nearby()}else{a.load_current()};
                     // Only the new snapshot's actual inspected row supplies a
                     // return witness. The old index is never authority.
-                    let focus_new_clip=(refocus&&(a.inspected.is_some()||a.names.is_empty()))||(return_index.is_some()&&a.inspected.is_some())
+                    let resolved_return=return_index.is_some()&&a.inspected.is_some()
+                        && returning.as_ref().is_some_and(|anchor|a.entry_path(a.at).is_some_and(|path|
+                            path!=anchor.path || a.inspected==Some(anchor.stamp)));
+                    let focus_new_clip=(refocus&&(a.inspected.is_some()||a.names.is_empty()))||resolved_return
                         ||(a.inspected.is_some()&&target_path.as_deref().is_some_and(verified_trim)
                             &&a.entry_path(a.at)==target_path);
                     (a, image, focus_new_clip)
