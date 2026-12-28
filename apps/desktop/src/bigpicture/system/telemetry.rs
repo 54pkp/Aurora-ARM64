@@ -334,7 +334,8 @@ impl SystemStatus {
         (powered,powered && self.health.bluetooth.connected_count()!=0)
     }
 
-    /// Short, non-identifying radio status for native chrome. Unknown query
+    /// Short, non-identifying radio status for native chrome. Passive discovery
+    /// and ordinary reads never imply a pending user operation; unknown query
     /// results are not proof of disconnected/disabled hardware.
     pub(crate) fn header_radio_notice(&self) -> Option<String> {
         use super::controls::RadioError;
@@ -355,7 +356,8 @@ impl SystemStatus {
 
     pub(crate) fn wifi_detail(&self) -> String {
         // A cached association is not proof that the user's current change
-        // succeeded. Suppress stale SSID and signal until a new sample arrives.
+        // succeeded. Suppress stale SSID/signal for real writes, but not for
+        // discovery or ordinary refreshes of independently fresh observations.
         let pending = self.controls.wifi_read_pending();
         let label = if pending {
             t!("Wi-Fi operation pending").to_string()
