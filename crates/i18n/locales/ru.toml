@@ -7058,3 +7058,11 @@
 "Shortcut already in use" = "Сочетание клавиш уже используется"
 "Unbind" = "Снять назначение"
 "Virtual" = "Виртуальный"
+
+# W50: managed Steam Networking privacy choices and future-session confirmation
+"Allow games to share my IP address using Steam Networking for faster connections." = "Разрешить играм делиться моим IP-адресом через сеть Steam для более быстрого соединения."
+"Applies only to future managed game launches; existing privacy protections still apply." = "Применяется только к последующим управляемым запускам игр; действующие меры защиты конфиденциальности сохраняются."
+"Confirm broader network address sharing" = "Подтвердить расширение разрешения на передачу сетевого адреса"
+"Confirmed friends only" = "Только подтверждённые друзья"
+"More" = "Ещё"
+"Steam Networking" = "Сеть Steam"
