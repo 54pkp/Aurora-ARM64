@@ -89,7 +89,7 @@ enum Msg {
     RoomLeaveSettled(VoiceCallScope, bool),
     ExpireInvite(VoiceInviteTicket),
     SetupTimeout(VoiceCallScope),
-    SaveSettings(VoiceSessionScope),
+    SaveSettings(SettingsSave),
     DeviceList(VoiceSessionScope, u64, Option<DeviceLists>),
     OfflineDeviceChecked(VoiceSessionScope, u64, bool, Option<String>, bool),
     Shutdown,
@@ -558,22 +558,105 @@ fn sanitize_settings(mut settings: VoiceSettings) -> VoiceSettings {
     settings
 }
 
-fn load_settings(user: SteamId) -> VoiceSettings {
-    let p = settings_path(crate::store::config_dir_for_read(), user);
-    std::fs::read(p)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettingsSave {
+    session: VoiceSessionScope,
+    revision: u64,
+}
+
+#[derive(Default)]
+struct SettingsSaves {
+    revision: u64,
+    dirty: Option<SettingsSave>,
+    wake: Option<SettingsSave>,
+}
+
+impl SettingsSaves {
+    fn note(&mut self, session: VoiceSessionScope) -> Option<SettingsSave> {
+        // This clock tracks persistence, not the UI readback clock: even an
+        // edit coalesced into an existing wake has a newer write revision.
+        self.revision = self.revision.checked_add(1)?;
+        let save = SettingsSave { session, revision: self.revision };
+        self.dirty = Some(save);
+        if self.wake.is_some_and(|wake| wake.session == session) {
+            return None;
+        }
+        self.wake = Some(save);
+        Some(save)
+    }
+
+    fn take_wake(&mut self, wake: SettingsSave) -> bool {
+        if self.wake != Some(wake) {
+            return false;
+        }
+        self.wake = None;
+        true
+    }
+
+    fn take_dirty(&mut self, session: VoiceSessionScope) -> Option<SettingsSave> {
+        if self.wake.is_some_and(|wake| wake.session == session) {
+            self.wake = None;
+        }
+        if self.dirty.is_some_and(|save| save.session == session) {
+            self.dirty.take()
+        } else {
+            None
+        }
+    }
+}
+
+// A retired CM actor can still be draining its terminal message while the
+// replacement actor opens the same account. Hold the same lock across open +
+// read and eligibility + atomic replace. No ingress or capture path takes it.
+#[derive(Default)]
+struct SettingsWrites(BTreeMap<SteamId, (u64, u64)>);
+
+static SETTINGS_WRITES: Mutex<SettingsWrites> = Mutex::new(SettingsWrites(BTreeMap::new()));
+
+impl SettingsWrites {
+    fn opened(&mut self, session: VoiceSessionScope) {
+        let latest = self.0.entry(session.account).or_default();
+        if session.epoch > latest.0 {
+            *latest = (session.epoch, 0);
+        }
+    }
+
+    fn replace(
+        &mut self,
+        save: SettingsSave,
+        settings: &VoiceSettings,
+        dir: impl FnOnce() -> std::path::PathBuf,
+        write_private: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let Some(latest) = self.0.get_mut(&save.session.account) else {
+            return Ok(());
+        };
+        if save.session.account == 0
+            || save.session.epoch == 0
+            || latest.0 != save.session.epoch
+            || latest.1 >= save.revision
+            || settings.readback.session != Some(save.session)
+        {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
+        write_private(&settings_path(dir(), save.session.account), &bytes)?;
+        latest.1 = save.revision;
+        Ok(())
+    }
+}
+
+fn load_settings(session: VoiceSessionScope) -> VoiceSettings {
+    let mut writes = SETTINGS_WRITES.lock().unwrap();
+    writes.opened(session);
+    let p = settings_path(crate::store::config_dir_for_read(), session.account);
+    let settings = std::fs::read(p)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .map(sanitize_settings)
-        .unwrap_or_default()
-}
-
-fn save_settings(user: SteamId, settings: &VoiceSettings) {
-    let result = serde_json::to_vec_pretty(settings)
-        .map_err(std::io::Error::other)
-        .and_then(|b| std::fs::write(settings_path(crate::store::config_dir(), user), b));
-    if result.is_err() {
-        tracing::warn!("voice: couldn't save audio preferences");
-    }
+        .unwrap_or_default();
+    drop(writes);
+    settings
 }
 
 type DeviceLists = (Vec<AudioDevice>, Vec<AudioDevice>);
@@ -1103,7 +1186,7 @@ struct Runner {
     pending: BTreeMap<SteamId, VoiceInviteTicket>,
     retired: VecDeque<u64>,
     voice_chat: Option<u64>,
-    save_pending: Option<VoiceSessionScope>,
+    settings_saves: SettingsSaves,
     edits: SettingsEdits,
     shown: VoiceState,
     shown_scope: Option<VoiceCallScope>,
@@ -1769,14 +1852,17 @@ impl Runner {
                     });
                 }
                 Action::SaveSettings => {
+                    // The existing receipt describes the live preference, not
+                    // a successful disk write. Persistence is coalesced below.
                     voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
                     if let Some(session) = session
-                        && self.save_pending.replace(session) != Some(session)
+                        && machine.settings.readback.session == Some(session)
+                        && let Some(wake) = self.settings_saves.note(session)
                     {
                         let tx = self.tx.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(SAVE_DELAY).await;
-                            let _ = tx.send(Msg::SaveSettings(session));
+                            let _ = tx.send(Msg::SaveSettings(wake));
                         });
                     }
                 }
@@ -1875,11 +1961,37 @@ impl Runner {
         }
     }
 
-    fn flush_settings(&mut self, machine: &Machine) {
-        if let Some(scope) = self.save_pending.take()
-            && machine.session_scope() == Some(scope)
+    fn flush_settings(&mut self, machine: &Machine, scope: VoiceSessionScope, live_only: bool) {
+        if machine.session_scope() != Some(scope)
+            || machine.settings.readback.session != Some(scope)
+            || self.settings_saves.dirty.is_none_or(|save| save.session != scope)
         {
-            save_settings(scope.account, &machine.settings);
+            return;
+        }
+        let result = {
+            let mut writes = SETTINGS_WRITES.lock().unwrap();
+            // If ingress already retired this epoch, leave its dirty revision
+            // for that exact actor's terminal flush, never a stale timer.
+            if live_only && !self.is_current(machine, scope) {
+                return;
+            }
+            let Some(save) = self.settings_saves.take_dirty(scope) else {
+                return;
+            };
+            writes.replace(
+                save,
+                &machine.settings,
+                crate::store::config_dir_for_read,
+                crate::store::write_private,
+            ).map_err(|error| (save, error))
+        };
+        if let Err((save, _)) = result {
+            tracing::warn!("voice: couldn't save audio preferences");
+            // Preserve the pending revision for a later edit or detach, but
+            // do not start an unbounded retry loop on a full disk.
+            if live_only {
+                self.settings_saves.dirty = Some(save);
+            }
         }
     }
 }
@@ -2447,7 +2559,7 @@ impl Runner {
     }
 
     fn detach(&mut self, machine: &mut Machine, scope: VoiceSessionScope) {
-        self.flush_settings(machine);
+        self.flush_settings(machine, scope, false);
         self.conn = None;
         let actions = machine.revoke_session(scope);
         self.actions(actions, machine);
@@ -2520,7 +2632,7 @@ async fn run(
         pending: BTreeMap::new(),
         retired: VecDeque::new(),
         voice_chat: None,
-        save_pending: None,
+        settings_saves: SettingsSaves::default(),
         edits: SettingsEdits::default(),
         shown: VoiceState::default(),
         shown_scope: None,
@@ -2541,7 +2653,7 @@ async fn run(
                 runner.actions(actions, &machine);
                 runner.conn = Some(conn);
                 (runner.sink)(Event::VoiceSessionScope(Some(scope)));
-                machine.settings = load_settings(scope.account);
+                machine.settings = load_settings(scope);
                 machine.settings.readback.session = Some(scope);
                 voice_event(&runner.sink, VoiceEvent::Settings(machine.settings.clone()));
             }
@@ -2708,8 +2820,8 @@ async fn run(
                 if runner.is_current(&machine, session) => {
                 runner.finish_device(&mut machine, None, request, input, &selection, available, None);
             }
-            Msg::SaveSettings(scope) if runner.save_pending == Some(scope) => {
-                runner.flush_settings(&machine);
+            Msg::SaveSettings(wake) if runner.settings_saves.take_wake(wake) => {
+                runner.flush_settings(&machine, wake.session, true);
             }
             Msg::Shutdown => {
                 if let Some(scope) = machine.session_scope() {
@@ -3145,6 +3257,127 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn w34_voice_prefs_write_failure_keeps_previous_complete_settings() {
+        let scope = VoiceSessionScope { account: 7, epoch: 11 };
+        let mut writes = SettingsWrites::default();
+        writes.opened(scope);
+
+        let mut previous = VoiceSettings::default();
+        previous.push_to_talk = true;
+        previous.push_to_talk_key = "F13".into();
+        previous.input_volume = 0.5;
+        previous.output_volume = 0.8;
+        previous.people_muted.insert(9);
+        previous.set_volume(9, 0.25);
+
+        let mut disk = serde_json::to_vec_pretty(&previous).unwrap();
+        let before = disk.clone();
+        let mut next = previous.clone();
+        next.readback.session = Some(scope);
+        next.readback.revision = 12;
+        next.output_volume = 1.5;
+        next.people_muted.remove(&9);
+        let ticket = SettingsSave { session: scope, revision: 1 };
+        let dir = || std::path::PathBuf::from("synthetic-voice-preferences");
+
+        // No filesystem or devices: only staging is written before ENOSPC.
+        let mut staging = Vec::new();
+        let result = writes.replace(ticket, &next, dir, |path, bytes| {
+            assert_eq!(path, settings_path(dir(), 7).as_path());
+            staging.extend_from_slice(&bytes[..bytes.len() / 2]);
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        });
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::StorageFull);
+        assert!(!staging.is_empty());
+        assert_eq!(disk, before);
+        assert_eq!(serde_json::from_slice::<VoiceSettings>(&disk).unwrap(), previous);
+
+        // A failed attempt did not mark the revision persisted or change the
+        // old bytes. A later eligible flush writes one whole settings object.
+        writes.replace(ticket, &next, dir, |_, bytes| {
+            disk = bytes.to_vec();
+            Ok(())
+        }).unwrap();
+        let reopened = serde_json::from_slice::<VoiceSettings>(&disk).unwrap();
+        assert_eq!(reopened.readback, Default::default());
+        assert!(reopened.push_to_talk);
+        assert_eq!(reopened.push_to_talk_key, "F13");
+        assert_eq!(reopened.input_volume, 0.5);
+        assert_eq!(reopened.output_volume, 1.5);
+        assert_eq!(reopened.volume_of(9), 0.25);
+        assert!(!reopened.muted_for_me(9));
+    }
+
+    #[test]
+    fn w34_voice_prefs_only_exact_wake_or_original_detach_claim_latest_revision() {
+        let old = VoiceSessionScope { account: 7, epoch: 11 };
+        let reconnect = VoiceSessionScope { account: 7, epoch: 12 };
+        let other = VoiceSessionScope { account: 8, epoch: 13 };
+        let mut saves = SettingsSaves::default();
+        let first = saves.note(old).unwrap();
+        assert!(saves.note(old).is_none()); // Same 500 ms window, newer edit.
+        assert!(saves.take_dirty(other).is_none());
+        let detach = saves.take_dirty(old).unwrap();
+        assert_eq!(detach.session, old);
+        assert!(detach.revision > first.revision);
+        assert!(saves.take_dirty(old).is_none());
+
+        let late = saves.note(reconnect).unwrap();
+        assert!(!saves.take_wake(first));
+        assert!(saves.take_wake(late));
+        assert!(!saves.take_wake(late));
+        assert_eq!(saves.take_dirty(reconnect), Some(late));
+
+        let second = saves.note(reconnect).unwrap();
+        assert!(!saves.take_wake(late)); // Same owner and epoch is insufficient.
+        assert!(saves.take_wake(second));
+        assert_eq!(saves.take_dirty(reconnect), Some(second));
+    }
+
+    #[test]
+    fn w34_voice_prefs_same_owner_reopen_fences_old_actor_and_owner() {
+        let old = VoiceSessionScope { account: 7, epoch: 11 };
+        let reconnect = VoiceSessionScope { account: 7, epoch: 12 };
+        let other = VoiceSessionScope { account: 8, epoch: 13 };
+        let mut writes = SettingsWrites::default();
+        let dir = || std::path::PathBuf::from("synthetic-voice-preferences");
+        let mut old_settings = VoiceSettings::default();
+        old_settings.readback.session = Some(old);
+        let mut newer = old_settings.clone();
+        newer.readback.session = Some(reconnect);
+        let mut other_settings = old_settings.clone();
+        other_settings.readback.session = Some(other);
+        let save = |session, revision| SettingsSave { session, revision };
+        let rejected = |_: &std::path::Path, _: &[u8]| -> std::io::Result<()> {
+            panic!("stale or foreign scope must never reach the writer")
+        };
+
+        writes.opened(old);
+        writes.opened(other);
+        // An original, accepted disconnect can still flush its own file while
+        // another account is open; it may not take the other account's bytes.
+        writes.replace(save(old, 1), &old_settings, dir, |path, _| {
+            assert_eq!(path, settings_path(dir(), 7).as_path());
+            Ok(())
+        }).unwrap();
+        writes.replace(save(other, 1), &old_settings, dir, rejected).unwrap();
+
+        writes.opened(reconnect);
+        writes.opened(old); // A delayed old open cannot regress the fence.
+        writes.replace(save(old, 2), &old_settings, dir, rejected).unwrap();
+        writes.replace(save(reconnect, 3), &newer, dir, |path, _| {
+            assert_eq!(path, settings_path(dir(), 7).as_path());
+            Ok(())
+        }).unwrap();
+        writes.replace(save(reconnect, 2), &newer, dir, rejected).unwrap();
+        writes.replace(save(reconnect, 3), &newer, dir, rejected).unwrap();
+        writes.replace(save(other, 1), &other_settings, dir, |path, _| {
+            assert_eq!(path, settings_path(dir(), 8).as_path());
+            Ok(())
+        }).unwrap();
+    }
 
     #[test]
     fn ui_w13_voice_ingress_keeps_ticket_instead_of_reminting_at_enqueue() {
