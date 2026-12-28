@@ -325,8 +325,13 @@ impl PerformanceToggleGlyph {
     }
 }
 
-fn stock_performance_toggle_columns(width: f32, scale: f32) -> PerformanceToggleColumns {
-    let mut columns = performance_toggle_columns(width, scale, true);
+const STOCK_PERFORMANCE_TOGGLE_PITCH: f32 = 42.0;
+
+fn stock_performance_toggle_columns(width: f32, scale: f32, has_glyph: bool) -> PerformanceToggleColumns {
+    // Relative to the complete field: the stock 38-point pill ends 20
+    // points before the edge. Scale down that extra clearance in a narrow pane.
+    let extra_right = (4.0 * scale).min(width.max(0.0) * 0.04);
+    let mut columns = performance_toggle_columns(width - extra_right, scale, has_glyph);
     // Stock performance rows reserve a 36-point icon lane plus 10 points
     // to the caption. Compact fields keep label/switch room before the icon.
     if let Some(glyph) = columns.icon {
@@ -341,12 +346,85 @@ fn stock_performance_toggle_columns(width: f32, scale: f32) -> PerformanceToggle
     columns
 }
 
+fn paint_stock_performance_surface(p: &Painter, rect: Rect, focused: bool, s: f32) {
+    if focused {
+        paint_qam_focused_surface(p, rect, paint::radius((4.0 * s).min(rect.height() * 0.5)), s);
+    }
+    let left = (16.0 * s).min(rect.width() * 0.16);
+    let right = (13.0 * s).min(rect.width() * 0.16);
+    let inside = Rect::from_min_max(rect.min + egui::vec2(left, 0.0),
+        rect.max - egui::vec2(right, 0.0));
+    paint_qam_field_surface(p, inside, false, s);
+}
+
+fn stock_toggle_pill(rect: Rect, switch: Rangef, cy: f32, s: f32) -> (Rect, f32) {
+    let pill_scale = s.min(switch.span() / SpMetrics::TOGGLE_WIDTH);
+    let h = SpMetrics::TOGGLE_HEIGHT * pill_scale;
+    (Rect::from_min_max(pos2(rect.left() + switch.min, cy - h * 0.5),
+        pos2(rect.left() + switch.max, cy + h * 0.5)), pill_scale)
+}
+
+pub(crate) fn stock_performance_toggle_height(p: &Painter, width: f32, icon: &str, label: &str, scale: f32) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    let columns = stock_performance_toggle_columns(width, s, PerformanceToggleGlyph::for_icon(icon).is_some());
+    // Measure both inks once so entering focus or enabling high-contrast
+    // changes no target geometry and cannot rebind an in-flight gesture.
+    let h = [w::font(16.0 * s), w::font_semibold(16.0 * s)].into_iter().map(|font|
+        wrap_performance_field(p, label, font, Color32::PLACEHOLDER, columns.text.span()).size().y)
+        .fold(0.0_f32, f32::max);
+    (h / s + 8.0).ceil().max(STOCK_PERFORMANCE_TOGGLE_PITCH)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_stock_performance_toggle(
+    painter: &Painter, rect: Rect, icon: &str, label: &str, on: bool, focused: bool,
+    scale: f32, palette: &SteamSkinPalette,
+) {
+    let visible = rect.intersect(painter.clip_rect());
+    if !primitives::rect_is_finite(rect) || !visible.is_positive() { return; }
+    let s = primitives::sanitize_scale(scale);
+    let p = painter.with_clip_rect(visible);
+    let glyph = PerformanceToggleGlyph::for_icon(icon);
+    let columns = stock_performance_toggle_columns(rect.width(), s, glyph.is_some());
+    let cy = rect.center().y;
+    paint_stock_performance_surface(&p, rect, focused, s);
+    if let (Some(glyph), Some(slot)) = (glyph, columns.icon) {
+        let clip = Rect::from_min_max(pos2(rect.left() + slot.min, rect.top()),
+            pos2(rect.left() + slot.max, rect.bottom())).intersect(visible);
+        if clip.is_positive() {
+            glyph.paint(&p.with_clip_rect(clip), pos2(rect.left() + slot.center(), cy), s,
+                if focused { palette.text_primary } else { palette.text_secondary });
+        }
+    }
+    let high_contrast = p.ctx().data(|d| {
+        d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+    });
+    let (font, ink) = if focused || high_contrast {
+        (w::font_semibold(16.0 * s), palette.text_primary)
+    } else {
+        (w::font(16.0 * s), SpPalette::FIELD_LABEL)
+    };
+    let tx = rect.left() + columns.text.min;
+    let text_clip = Rect::from_min_max(pos2(tx, rect.top()),
+        pos2(rect.left() + columns.text.max, rect.bottom())).intersect(visible);
+    if text_clip.is_positive() {
+        let galley = wrap_performance_field(&p, label, font, ink, columns.text.span());
+        let y = cy - galley.size().y * 0.5;
+        p.with_clip_rect(text_clip).galley(pos2(tx, y), galley, ink);
+    }
+    let (pill, pill_scale) = stock_toggle_pill(rect, columns.switch, cy, s);
+    let clip = pill.intersect(visible);
+    if clip.is_positive() {
+        primitives::sp_toggle(&p.with_clip_rect(clip), pill, on, focused, if on { 1.0 } else { 0.0 }, pill_scale);
+    }
+}
+
 impl DisabledToggleRow {
     pub(crate) fn measure(p: &Painter, field_width: f32, scale: f32, icon: &str, label: &str, reason: &str) -> Self {
         let scale = primitives::sanitize_scale(scale);
         let palette = SteamSkinPalette::steam_deck_dark();
         let stock = PerformanceToggleGlyph::for_icon(icon).is_some();
-        let columns = if stock { stock_performance_toggle_columns(field_width, scale) }
+        let columns = if stock { stock_performance_toggle_columns(field_width, scale, true) }
             else { performance_toggle_columns(field_width, scale, !icon.is_empty()) };
         let width = columns.text.span();
         let contrast = p.ctx().data(|d| {
@@ -365,7 +443,7 @@ impl DisabledToggleRow {
         let control_y = padding + control_height * 0.5;
         let label_y = control_y - line_height * 0.5;
         let reason_y = (label_y + label.size().y).max(padding + control_height) + reason_gap;
-        let minimum = if stock { 42.0 } else { 48.0 };
+        let minimum = if stock { STOCK_PERFORMANCE_TOGGLE_PITCH } else { 48.0 };
         let height = ((reason_y + reason.size().y + padding) / scale).ceil().max(minimum);
         Self { scale, columns, label, reason, label_y, reason_y, control_y, height }
     }
@@ -385,7 +463,11 @@ impl DisabledToggleRow {
         let mut dim = p.clone();
         dim.set_opacity(opacity * 0.55);
         let palette = SteamSkinPalette::steam_deck_dark();
-        paint_qam_field_surface(&p, rect, false, s);
+        if PerformanceToggleGlyph::for_icon(icon).is_some() {
+            paint_stock_performance_surface(&p, rect, false, s);
+        } else {
+            paint_qam_field_surface(&p, rect, false, s);
+        }
         if let Some(glyph) = self.columns.icon {
             let slot = Rect::from_min_max(
                 pos2(rect.left() + glyph.min, rect.top()),
@@ -411,20 +493,14 @@ impl DisabledToggleRow {
         }
         let switch = self.columns.switch;
         if switch.span() > 0.0 {
-            let pill_height = (SpMetrics::TOGGLE_HEIGHT * s).min(switch.span() * SpMetrics::TOGGLE_HEIGHT / SpMetrics::TOGGLE_WIDTH);
-            let cy = rect.top() + self.control_y;
-            let pill = Rect::from_min_max(
-                pos2(rect.left() + switch.min, cy - pill_height * 0.5),
-                pos2(rect.left() + switch.max, cy + pill_height * 0.5),
-            );
+            let (pill, pill_scale) = stock_toggle_pill(rect, switch, rect.top() + self.control_y, s);
             let clip = visible.intersect(pill);
             if clip.is_positive() {
                 let pill_painter = dim.with_clip_rect(clip);
                 if let Some(on) = selected {
-                    let pill_scale = s.min(switch.span() / SpMetrics::TOGGLE_WIDTH);
                     primitives::sp_toggle(&pill_painter, pill, on, false, if on { 1.0 } else { 0.0 }, pill_scale);
                 } else {
-                    pill_painter.rect_filled(pill, pill_height * 0.5, palette.text_secondary.gamma_multiply(0.35));
+                    pill_painter.rect_filled(pill, pill.height() * 0.5, palette.text_secondary.gamma_multiply(0.35));
                 }
             }
         }
@@ -536,7 +612,35 @@ pub(crate) fn paint_hud_overlay_slider(
     scale: f32,
     motion: Option<primitives::SpSliderFocus>,
 ) -> Rect {
-    paint_performance_slider(p, rect, label, "", fraction, ticks, focused, scale, motion)
+    paint_performance_slider(p, rect, label, "", Some(fraction), ticks, focused, scale, motion)
+}
+
+fn performance_rail_insets(width: f32, s: f32) -> (f32, f32) {
+    ((16.0 * s).min(width * 0.16), (13.0 * s).min(width * 0.16))
+}
+
+fn stacked_performance_header(
+    p: &Painter, available: f32, s: f32, title: &str, caption: &str,
+) -> Option<[std::sync::Arc<egui::Galley>; 2]> {
+    if caption.is_empty() || available <= 0.0 { return None; }
+    let font = w::font(16.0 * s);
+    if paint::text_width(p, title, font.clone()) + paint::text_width(p, caption, font.clone()) + 8.0 * s <= available {
+        return None;
+    }
+    Some([title, caption].map(|text|
+        wrap_performance_field(p, text, font.clone(), Color32::PLACEHOLDER, available)))
+}
+
+fn performance_header_extension(p: &Painter, s: f32, lines: &[std::sync::Arc<egui::Galley>; 2]) -> f32 {
+    let one = p.fonts_mut(|fonts| fonts.row_height(&w::font(16.0 * s)));
+    ((lines[0].size().y + lines[1].size().y + 5.0 * s - one) / s).ceil().max(0.0)
+}
+
+pub(crate) fn paired_performance_row_height(p: &Painter, width: f32, s: f32, title: &str, caption: &str) -> f32 {
+    let s = primitives::sanitize_scale(s);
+    let (left, right) = performance_rail_insets(width, s);
+    76.0 + stacked_performance_header(p, width - left - right, s, title, caption)
+        .map_or(0.0, |lines| performance_header_extension(p, s, &lines))
 }
 
 /// The QAM performance rail uses the same header, complete track face and
@@ -548,7 +652,7 @@ pub(crate) fn paint_performance_slider(
     rect: Rect,
     title: &str,
     caption: &str,
-    fraction: f32,
+    fraction: Option<f32>,
     stops: &[&str],
     focused: bool,
     scale: f32,
@@ -568,31 +672,48 @@ pub(crate) fn paint_performance_slider(
     let title_ink = if idle { SpPalette::FIELD_LABEL } else { palette.text_primary };
     let font = w::font(16.0 * s);
     let header_h = p.fonts_mut(|fonts| fonts.row_height(&font));
-    let left = rect.left() + (16.0 * s).min(rect.width() * 0.16);
-    let right = rect.right() - (13.0 * s).min(rect.width() * 0.16);
+    let (inset_left, inset_right) = performance_rail_insets(rect.width(), s);
+    let left = rect.left() + inset_left;
+    let right = rect.right() - inset_right;
     let width = right - left;
     let header_y = rect.top() + (10.0 * s).max(header_h * 0.5);
-    let header_bottom = header_y + header_h * 0.5;
-    let aside = if caption.is_empty() {
-        0.0
+    let single_bottom = header_y + header_h * 0.5;
+    if caption.is_empty() {
+        paint_qam_field_surface(&p, rect, focused, s);
     } else {
-        (paint::text_width(&p, caption, font.clone()) + 6.0 * s).min(width * 0.56)
+        paint_stock_performance_surface(&p, rect, focused, s);
+    }
+    let extra = if let Some([title, value]) = stacked_performance_header(&p, width, s, title, caption) {
+        let extension = performance_header_extension(&p, s, &[title.clone(), value.clone()]) * s;
+        let top = header_y - header_h * 0.5;
+        let header_clip = Rect::from_min_max(pos2(left, rect.top()), pos2(right, single_bottom + extension))
+            .intersect(visible);
+        if header_clip.is_positive() {
+            let header = p.with_clip_rect(header_clip);
+            let value_y = top + title.size().y + 3.0 * s;
+            header.galley(pos2(left, top), title, title_ink);
+            header.galley(pos2(left, value_y), value, title_ink);
+        }
+        extension
+    } else {
+        let aside = if caption.is_empty() { 0.0 }
+            else { (paint::text_width(&p, caption, font.clone()) + 8.0 * s).min(width) };
+        let title_clip = Rect::from_min_max(pos2(left, rect.top()), pos2(right - aside, single_bottom))
+            .intersect(visible);
+        if title_clip.is_positive() {
+            paint::line(&p.with_clip_rect(title_clip), pos2(left, header_y), Align2::LEFT_CENTER,
+                title, font.clone(), title_ink, (width - aside).max(0.0));
+        }
+        let caption_left = right - aside + 4.0 * s;
+        let caption_clip = Rect::from_min_max(pos2(caption_left, rect.top()), pos2(right, single_bottom))
+            .intersect(visible);
+        if !caption.is_empty() && caption_clip.is_positive() {
+            paint::line(&p.with_clip_rect(caption_clip), pos2(right, header_y), Align2::RIGHT_CENTER,
+                caption, font, title_ink, right - caption_left);
+        }
+        0.0
     };
-
-    paint_qam_field_surface(&p, rect, focused, s);
-    let title_clip = Rect::from_min_max(pos2(left, rect.top()), pos2(right - aside, header_bottom))
-        .intersect(visible);
-    if title_clip.is_positive() {
-        paint::line(&p.with_clip_rect(title_clip), pos2(left, header_y), Align2::LEFT_CENTER,
-            title, font.clone(), title_ink, title_clip.width());
-    }
-    let caption_left = right - aside + 3.0 * s;
-    let caption_clip = Rect::from_min_max(pos2(caption_left, rect.top()), pos2(right, header_bottom))
-        .intersect(visible);
-    if !caption.is_empty() && caption_left < right && caption_clip.is_positive() {
-        paint::line(&p.with_clip_rect(caption_clip), pos2(right, header_y), Align2::RIGHT_CENTER,
-            caption, font, title_ink, right - caption_left);
-    }
+    let header_bottom = single_bottom + extra;
 
     let radius = 0.5 * SpMetrics::SLIDER_HANDLE_DIAMETER * s;
     if width <= 2.0 * radius {
@@ -600,7 +721,7 @@ pub(crate) fn paint_performance_slider(
     }
     let track_height = SpMetrics::SLIDER_TRACK_HEIGHT * s;
     let rail_clip_top = header_bottom + s;
-    let rail_y = (header_y + 28.0 * s).max(rail_clip_top + radius);
+    let rail_y = (header_y + extra + 28.0 * s).max(rail_clip_top + radius);
     if rail_y + radius > rect.bottom() {
         return Rect::NOTHING;
     }
@@ -612,8 +733,16 @@ pub(crate) fn paint_performance_slider(
     // into the title or turn a partly clipped stop into a writable stop.
     let rail_clip = Rect::from_min_max(pos2(rect.left(), rail_clip_top), rect.right_bottom())
         .intersect(visible);
-    let travel = primitives::paint_sp_slider_control(&p.with_clip_rect(rail_clip), rail, fraction,
-        None, focused, false, s, true, motion);
+    let rail_painter = p.with_clip_rect(rail_clip);
+    let travel = if let Some(fraction) = fraction {
+        primitives::paint_sp_slider_control(&rail_painter, rail, fraction,
+            None, focused, false, s, true, motion)
+    } else {
+        // Off is not a selected limit. The remembered step remains in the
+        // host controller, but gives no coloured fill, thumb, or edit target.
+        rail_painter.rect_filled(rail, paint::radius(track_height * 0.5), SpPalette::SLIDER_TRACK_UNFILLED);
+        rail.shrink2(egui::vec2(radius, 0.0))
+    };
     let legend_font = w::font_bold(10.0 * s);
     let legend_h = p.fonts_mut(|fonts| fonts.row_height(&legend_font));
     let legend_y = rail_y + radius;
@@ -631,7 +760,8 @@ pub(crate) fn paint_performance_slider(
             paint::line(&p, pos2(x, legend_y), align, stop, legend_font.clone(), ink, text_width);
         }
     }
-    usable_hud_overlay_travel(travel, rail_clip, radius)
+    if fraction.is_some() { usable_hud_overlay_travel(travel, rail_clip, radius) }
+    else { Rect::NOTHING }
 }
 
 /// The returned rect is also the edit contract. A cut thumb must not hand
@@ -1081,6 +1211,73 @@ mod tests {
                         Shape::LineSegment { points, .. } if (points[0].x - points[1].x).abs() < 0.001 =>
                             panic!("unexpected upright stroke on performance rail"),
                         _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w49_paired_fps_shares_stock_rail_centres_and_off_has_no_target() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 520.0));
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            for width in [129.0, 299.0, 402.0] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let value = "120 FPS (119.88 Hz)";
+                let title = "FPS limit";
+                for fraction in [Some(0.0), Some(0.625), Some(1.0), None] {
+                    let mut bar = Rect::NOTHING;
+                    let mut row = Rect::NOTHING;
+                    let mut overlay = Rect::NOTHING;
+                    let caption = if fraction.is_some() { value } else { "Off (119.88 Hz)" };
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        let height = paired_performance_row_height(ui.painter(), width * s, s, title, caption);
+                        row = Rect::from_min_size(pos2(36.0, 28.0), vec2(width * s, height * s));
+                        if width < 150.0 && fraction.is_some() { assert!(height > 76.0); }
+                        bar = paint_performance_slider(ui.painter(), row, title, caption, fraction,
+                            &["24", "120"], false, s, None);
+                        if width >= 299.0 {
+                            let other = Rect::from_min_size(row.min + vec2(0.0, 160.0), vec2(width * s, 76.0 * s));
+                            overlay = paint_hud_overlay_slider(ui.painter(), other, "Overlay", "", 0.5,
+                                &["Off", "1", "2", "3", "4"], false, s, None);
+                        }
+                    });
+                    out.textures_delta.clear();
+                    let rail = out.shapes.iter().find_map(|draw| match &draw.shape {
+                        Shape::Rect(r) if r.fill == SpPalette::SLIDER_TRACK_UNFILLED
+                            && row.contains_rect(r.rect) && (r.rect.height() - 6.0 * s).abs() < 0.001 => Some(r.rect),
+                        _ => None,
+                    }).expect("full FPS rail painted");
+                    let (left, right) = performance_rail_insets(row.width(), s);
+                    assert!((rail.left() - (row.left() + left)).abs() < 0.001);
+                    assert!((rail.right() - (row.right() - right)).abs() < 0.001);
+                    let value_visible = out.shapes.iter().any(|draw| match &draw.shape {
+                        Shape::Text(t) if t.galley.text() == caption => {
+                            let bounds = Rect::from_min_size(t.pos, t.galley.size());
+                            draw.clip_rect.expand(0.01).contains_rect(bounds) && bounds.bottom() < rail.top()
+                        }
+                        _ => false,
+                    });
+                    assert!(value_visible, "source FPS/Hz words must fit above the rail");
+                    let circles: Vec<_> = out.shapes.iter().filter_map(|draw| match &draw.shape {
+                        Shape::Circle(c) if rail.expand(12.0 * s).contains(c.center) => Some(c.center),
+                        _ => None,
+                    }).collect();
+                    if let Some(fraction) = fraction {
+                        assert!((bar.left() - rail.left() - 12.0 * s).abs() < 0.001);
+                        assert!((rail.right() - bar.right() - 12.0 * s).abs() < 0.001);
+                        assert!(circles.iter().any(|c| (c.x - (bar.left() + bar.width() * fraction)).abs() < 0.001));
+                        if width >= 299.0 {
+                            assert!((overlay.left() - bar.left()).abs() < 0.001);
+                            assert!((overlay.right() - bar.right()).abs() < 0.001);
+                            assert!((overlay.center().y - bar.center().y - 160.0).abs() < 0.001);
+                        }
+                    } else {
+                        assert_eq!(bar, Rect::NOTHING);
+                        assert!(circles.is_empty(), "Off must not depict the remembered target");
                     }
                 }
             }
