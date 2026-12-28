@@ -7374,6 +7374,15 @@ mod tests {
                     .clamp(0.0, (height - view.height()).max(0.0));
                 bp.scroller("page").pos = offset;
                 bp.scroller("page").target = offset;
+                // A moved/clipped DLC row cannot immediately execute. First register the
+                // complete revealed row in neutral frames on the isolated synthetic client.
+                let (_, revealed) = tick(&mut bp, false);
+                assert_eq!(bp.focus.current, Some(apply));
+                assert!(view.contains_rect(revealed.expect("entire DLC Apply row after reveal")));
+                assert!(bp.manage.dlc_plan.is_none(), "revealing must not apply DLC");
+                let (_, settled) = tick(&mut bp, false);
+                assert_eq!(bp.focus.current, Some(apply));
+                assert!(view.contains_rect(settled.expect("settled DLC Apply row")));
                 tick(&mut bp, true);
                 assert!(bp.manage.dlc_plan.is_some());
                 tick(&mut bp, false);

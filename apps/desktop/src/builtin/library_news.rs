@@ -908,10 +908,15 @@ fn library_news_detail_lifts_age_cutoff_while_home_whats_new_preserves_it() {
     assert_eq!(detail_posts.len(), 1);
     assert_eq!(detail_posts[0].2.gid, "gid-tunic-old");
 
+    // The compatibility What's New alias is Home even for one candidate.
+    // The explicit Detail path above still retains the old announcement.
     let (single_posts, single_loading) = lib.whats_new_posts(&[553420]);
     assert!(!single_loading);
-    assert_eq!(single_posts.len(), 1);
-    assert_eq!(single_posts[0].2.gid, "gid-tunic-old");
+    assert!(single_posts.is_empty());
+    let (fresh_single, fresh_loading) = lib.whats_new_posts(&[440]);
+    assert!(!fresh_loading);
+    assert_eq!(fresh_single.len(), 1);
+    assert_eq!(fresh_single[0].2.gid, "gid-tf2-fresh");
 
     // Multi-app What's New home feed still enforces the 45-day DEFAULT_MAX_AGE_SECS cutoff.
     let (home_posts, home_loading) = lib.whats_new_posts(&[553420, 440]);

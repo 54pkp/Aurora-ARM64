@@ -7412,17 +7412,21 @@ mod tests {
             (vec![8, 9], true, None),
         ] {
             let mut state = fixture(owners, excluded);
-            // Membership/ownership alone cannot prove copy availability.
-            // A same-owner, same-family authoritative empty running-apps
-            // snapshot is separate from never receiving a snapshot.
+            // Membership/ownership alone and an omitted app in a same-family
+            // report cannot prove its availability. An explicit idle row can.
             assert_eq!(live_card_badges(Some(&state), &game).group_count, None);
             state.apply(&client::Event::FamilyRunningApps {
-                steam_id: 7, family_id: 43, apps: vec![],
+                steam_id: 7, family_id: 43, apps: vec![model::FamilyRunningApp { app_id: app, playing_members: vec![] }],
             });
             assert_eq!(live_card_badges(Some(&state), &game).group_count, None,
                 "a different family cannot authorize a copy badge");
             state.apply(&client::Event::FamilyRunningApps {
                 steam_id: 7, family_id: 42, apps: vec![],
+            });
+            assert_eq!(live_card_badges(Some(&state), &game).group_count, None,
+                "an omitted app cannot authorize a copy badge");
+            state.apply(&client::Event::FamilyRunningApps {
+                steam_id: 7, family_id: 42, apps: vec![model::FamilyRunningApp { app_id: app, playing_members: vec![] }],
             });
             let badges = live_card_badges(Some(&state), &game);
             assert_eq!(badges.group_count, expected);
@@ -7453,6 +7457,10 @@ mod tests {
         let mut state = fixture(vec![8, 9], false);
         state.apply(&client::Event::FamilyRunningApps {
             steam_id: 7, family_id: 42, apps: vec![],
+        });
+        assert_eq!(live_card_badges(Some(&state), &game).group_count, None);
+        state.apply(&client::Event::FamilyRunningApps {
+            steam_id: 7, family_id: 42, apps: vec![model::FamilyRunningApp { app_id: app, playing_members: vec![] }],
         });
         assert_eq!(live_card_badges(Some(&state), &game).group_count, Some(2));
         game.soundtrack = true;
