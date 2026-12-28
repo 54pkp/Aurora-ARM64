@@ -3602,6 +3602,68 @@ fn footer_exit(rows: &mut DrawerRows<'_>, in_game: bool) -> bool {
     rows.menu_button(menu_id("leave"), icon, label, "", false)
 }
 
+/// A registered logical row can remain offscreen for reveal or restoration.
+/// For post-draw callers, require the actual full interactive rectangle from
+/// this row in addition to the current focus registration. The frame broker
+/// rechecks foreground ownership and reader opt-in before doing anything.
+fn reader_row_visible(rect: Rect, clip: Rect, response: Rect) -> bool {
+    rect.is_finite() && rect.is_positive()
+        && clip.is_finite() && response.is_finite()
+        && clip.contains_rect(rect) && response.contains_rect(rect)
+}
+
+pub(super) fn offer_presented_reader(
+    ui: &Ui, focus: &Focus, active: bool, clip: Rect, id: Id, label: &str,
+) {
+    if !active || !ui.is_enabled() || !ui.is_visible() || ui.ctx().will_discard()
+        || focus.current != Some(id) || !focus.exists(id)
+    {
+        return;
+    }
+    if let Some((rect, Place::Page)) = focus.focused()
+        && let Some(response) = ui.ctx().read_response(id)
+        && response.enabled()
+        && reader_row_visible(rect, clip.intersect(ui.clip_rect()), response.interact_rect)
+    {
+        crate::bigpicture::focus::offer_reader_label(ui.ctx(), id, true, label);
+    }
+}
+
+fn power_reader_label(id: Id, in_game: bool, system_page: bool) -> Option<&'static str> {
+    if system_page {
+        if id == menu_id("back") { return Some(t!("Back")); }
+        return POWER_ACTIONS.into_iter().find(|&action| id == power_row_id(action)).map(power_action_label);
+    }
+    if in_game {
+        return (id == menu_id("leave")).then(|| t!("Return to game"));
+    }
+    for (key, label) in [
+        ("signout", t!("Change Account")), ("exit-big-picture", t!("Exit Big Picture Mode")),
+        ("quit-client", t!("Quit Aurora")), ("restart-steam", t!("Restart Steam")),
+        ("leave", t!("Switch to Desktop")), ("power-cancel", t!("Cancel")),
+    ] {
+        if id == menu_id(key) { return Some(label); }
+    }
+    [PowerAction::Sleep, PowerAction::ShutDown, PowerAction::Restart]
+        .into_iter().find(|&action| id == power_row_id(action)).map(power_action_label)
+}
+
+#[test]
+fn w50_reader_power_only_public_rows_and_full_visible_geometry() {
+    assert_eq!(power_reader_label(menu_id("leave"), true, false), Some(t!("Return to game")));
+    assert_eq!(power_reader_label(menu_id("leave"), false, false), Some(t!("Switch to Desktop")));
+    assert_eq!(power_reader_label(menu_id("signout"), true, false), None);
+    assert_eq!(power_reader_label(power_row_id(PowerAction::Restart), false, true), Some(t!("Restart")));
+    assert_eq!(power_reader_label(menu_id("account-name"), false, false), None);
+    assert_eq!(power_reader_label(menu_id("error"), false, true), None);
+    let r = Rect::from_min_size(pos2(2.0, 3.0), vec2(120.0, 48.0));
+    let partial = Rect::from_min_max(r.min, pos2(r.right(), r.bottom() - 1.0));
+    assert!(reader_row_visible(r, r.expand(2.0), r));
+    assert!(!reader_row_visible(r, partial, r));
+    assert!(!reader_row_visible(r, r, partial));
+    assert!(!reader_row_visible(r, r, Rect::NOTHING));
+}
+
 fn power_action_label(action: PowerAction) -> &'static str {
     match action {
         PowerAction::Lock => t!("Lock"),
@@ -4463,6 +4525,14 @@ fn show_steam_modal(
                 &model,
                 client_ready,
             );
+            // The enabled row is registered by the real modal renderer;
+            // do not speak a newly assigned fallback before its next paint.
+            if !dismissed && item.is_none() && prior_focus == menu.focus.current
+                && let Some(id) = menu.focus.current
+                && let Some(label) = power_reader_label(id, model.in_game, false)
+            {
+                offer_presented_reader(ui, &menu.focus, active, screen, id, label);
+            }
             // Focus::end falls back to Cancel (Return in game) when the
             // opener is no longer selectable. Do not steer the same A press
             // into the fallback; repaint after the renderer has reassigned it.
@@ -4581,6 +4651,15 @@ fn show_steam_modal(
                 active,
                 &model,
             );
+            // A pending request may retain a logical ID, but there is no
+            // painted command to read unless it is an actual available row.
+            if !dismissed && item.is_none()
+                && let Some(id) = menu.focus.current
+                && (id == menu_id("back") || model.available_actions.iter().any(|row| row.0 == id))
+                && let Some(label) = power_reader_label(id, false, true)
+            {
+                offer_presented_reader(ui, &menu.focus, active, screen, id, label);
+            }
             let action = item.map(|item| match item {
                 PowerModalItemAction::ConfirmSystem(action) => {
                     MenuAction::View(View::ConfirmSystem(action))

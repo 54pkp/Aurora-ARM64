@@ -539,6 +539,45 @@ impl RowAdmission<'_> {
     }
 }
 
+/// The menu can render titles, window names, and recording receipts. Never
+/// feed those strings to the reader: only these public commands have a label.
+fn reader_main_menu_label(target: MainMenuTarget) -> Option<&'static str> {
+    use MainMenuTarget as T;
+    Some(match target {
+        T::Tab(Tab::Home) => t!("Home"),
+        T::Tab(Tab::Library) => t!("Library"),
+        T::Tab(Tab::Store) => t!("Store"),
+        T::Tab(Tab::Friends) => t!("Friends & Chat"),
+        T::Tab(Tab::Downloads) => t!("Downloads"),
+        T::Settings => t!("Settings"),
+        T::Media => t!("Media"),
+        T::Power => t!("Power"),
+        T::ResumeGame | T::ResumeShortcut(_) => t!("Resume game"),
+        T::GameDetails(_) | T::ShortcutDetails(_) => t!("View game details"),
+        T::ControllerSettings(_) => t!("Controller settings"),
+        T::Achievements(_) => t!("Achievements"),
+        T::Guides(_) => t!("Guides"),
+        T::Notes(_) => t!("Notes"),
+        T::GameRecording(_) => t!("Game Recording"),
+        T::RecordingMedia(_) => t!("Open recordings in Media"),
+        T::SwitchWindows(_) => t!("Switch Windows"),
+        T::ExitGame(_) => t!("Exit game"),
+        // Running card title, other tabs, dynamic replay receipt/duration.
+        _ => return None,
+    })
+}
+
+#[test]
+fn w50_reader_menu_targets_are_public_commands_only() {
+    assert_eq!(reader_main_menu_label(MainMenuTarget::Tab(Tab::Home)), Some(t!("Home")));
+    assert_eq!(reader_main_menu_label(MainMenuTarget::GameRecording(42)), Some(t!("Game Recording")));
+    assert_eq!(reader_main_menu_label(MainMenuTarget::ResumeGame), Some(t!("Resume game")));
+    assert_eq!(reader_main_menu_label(MainMenuTarget::OpenRunningGame(42)), None);
+    assert_eq!(reader_main_menu_label(MainMenuTarget::OpenRunningGame(99)), None);
+    assert_eq!(reader_main_menu_label(MainMenuTarget::GameDetails(42)), reader_main_menu_label(MainMenuTarget::GameDetails(99)));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_menu_row(
     ui: &Ui,
     focus: Option<&mut Focus>,
@@ -563,6 +602,11 @@ fn paint_menu_row(
         let fully_visible = active && primitives::selection_row_visible(rect, hit_clip)
             && hit_clip.contains_rect(rect);
         let presented = admission.as_mut().is_some_and(|lane| lane.presented(row, rect, fully_visible));
+        if fully_visible && hit.focused && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard()
+            && let Some(label) = reader_main_menu_label(row.target)
+        {
+            crate::bigpicture::focus::offer_reader_label(ui.ctx(), row.id, true, label);
+        }
         let frame=ui.ctx().cumulative_frame_nr();
         let switch_row=matches!(row.target,MainMenuTarget::SwitchWindows(_));
         let plan=if switch_row{

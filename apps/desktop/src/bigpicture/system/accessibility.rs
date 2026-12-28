@@ -1,10 +1,42 @@
 //! Steam Game Mode accessibility settings configuration and localized labels.
 //!
-//! Pure, portable domain logic with no platform-specific I/O so it compiles and
-//! tests identically on Linux ARM64 and Windows.
+//! The persistent domain is pure and portable; the reader submodule isolates
+//! optional Linux process I/O on its background worker.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+pub(crate) mod reader;
+
+/// Voice permission is independent of the legacy visual screen-reader hints.
+/// Store it inside the existing opaque JSON map so old struct literals and
+/// future sibling settings keep their exact persistence format.
+const READER_SETTINGS_KEY: &str = "screen_reader_settings";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReaderSettings {
+    pub(crate) enabled: bool,
+    pub(crate) volume: u8,
+    pub(crate) rate: u8,
+    pub(crate) pitch: u8,
+}
+
+impl Default for ReaderSettings {
+    fn default() -> Self {
+        Self { enabled: false, volume: 80, rate: 50, pitch: 50 }
+    }
+}
+
+impl ReaderSettings {
+    fn bounded(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            volume: self.volume.min(100),
+            rate: self.rate.min(100),
+            pitch: self.pitch.min(100),
+        }
+    }
+}
 
 /// Resolves **fixed** labels requested for a specific language. Production UI
 /// calls use the normal `t!` lookup. The i18n crate only exposes the current
@@ -259,6 +291,43 @@ impl Default for AccessibilityConfig {
 }
 
 impl AccessibilityConfig {
+
+    /// Missing, malformed or legacy visual-hint data never grants speech.
+    pub(crate) fn reader_settings(&self) -> ReaderSettings {
+        let defaults = ReaderSettings::default();
+        let Some(map) = self.opaque_fields.0.get(READER_SETTINGS_KEY).and_then(|v| v.as_object()) else {
+            return defaults;
+        };
+        let number = |key: &str, fallback: u8| {
+            map.get(key).and_then(|v| {
+                v.as_i64().map(|n| n.clamp(0, 100) as u8)
+                    .or_else(|| v.as_u64().map(|n| n.min(100) as u8))
+            }).unwrap_or(fallback)
+        };
+        ReaderSettings {
+            enabled: map.get("enabled").and_then(|v| v.as_bool()) == Some(true),
+            volume: number("volume", defaults.volume),
+            rate: number("rate", defaults.rate),
+            pitch: number("pitch", defaults.pitch),
+        }
+    }
+
+    /// Only the explicit reader control writes these four fields. Preserve all
+    /// other top-level and same-object unknown fields, and the legacy hints.
+    pub(crate) fn set_reader_settings(&mut self, settings: ReaderSettings) {
+        let settings = settings.bounded();
+        let entry = self.opaque_fields.0.entry(READER_SETTINGS_KEY.to_owned())
+            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+        if !entry.is_object() {
+            *entry = serde_json::Value::Object(Default::default());
+        }
+        let map = entry.as_object_mut().expect("reader settings object");
+        map.insert("enabled".into(), serde_json::Value::Bool(settings.enabled));
+        map.insert("volume".into(), settings.volume.into());
+        map.insert("rate".into(), settings.rate.into());
+        map.insert("pitch".into(), settings.pitch.into());
+    }
+
     /// Clamp all bounded fields in place (`ui_text_scale_pct` to `100..=150`,
     /// `colorblind_strength` to `0.0..=1.0` with NaN mapped to `0.0`).
     pub fn sanitize(&mut self) {
@@ -474,6 +543,37 @@ mod tests {
         assert!(!legacy_wire.contains("ui_view_scale"));
         assert!(!legacy_wire.contains("opaque_fields"));
         assert_eq!(AccessibilityConfig::from_json(&legacy_wire).unwrap(), legacy);
+    }
+
+
+    #[test]
+    fn w50_reader_permission_defaults_and_opaque_json_round_trip() {
+        use serde_json::json;
+        let cfg = AccessibilityConfig::from_json(r#"{"screen_reader_hints":true}"#).unwrap();
+        assert_eq!(cfg.reader_settings(), ReaderSettings::default());
+        assert!(cfg.screen_reader_hints);
+        assert!(!cfg.to_json_pretty().unwrap().contains(READER_SETTINGS_KEY));
+        for malformed in [json!(true), json!("true"), json!({"enabled":"true"}), json!({"enabled":1})] {
+            let raw = json!({(READER_SETTINGS_KEY): malformed, "screen_reader_hints": true});
+            let cfg = AccessibilityConfig::from_json(&raw.to_string()).unwrap();
+            assert!(!cfg.reader_settings().enabled);
+        }
+        let raw = json!({
+            "screen_reader_hints": true,
+            "unrelated_future": {"x":[1,2,3]},
+            "screen_reader_settings": {"enabled":true, "volume":-20, "rate":255,
+                                       "pitch":"30", "future_voice":"synthetic"}
+        });
+        let mut cfg = AccessibilityConfig::from_json(&raw.to_string()).unwrap();
+        assert_eq!(cfg.reader_settings(), ReaderSettings { enabled: true, volume: 0, rate: 100, pitch: 50 });
+        cfg.set_reader_settings(ReaderSettings { enabled: false, volume: 255, rate: 33, pitch: 0 });
+        let encoded = cfg.to_json_pretty().unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(saved["unrelated_future"], raw["unrelated_future"]);
+        assert_eq!(saved["screen_reader_settings"]["future_voice"], "synthetic");
+        assert!(cfg.screen_reader_hints);
+        assert_eq!(AccessibilityConfig::from_json(&encoded).unwrap().reader_settings(),
+            ReaderSettings { enabled: false, volume: 100, rate: 33, pitch: 0 });
     }
 
     #[test]
