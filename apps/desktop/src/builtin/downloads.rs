@@ -513,8 +513,7 @@ pub struct Downloads {
     flags: super::settings::SharedFlags,
     /// Regions measured from this PC, fastest first.
     regions: Option<Vec<model::DownloadRegion>>,
-    probing: bool,
-    probe_attempt: Option<std::time::Instant>,
+    region_probe: RegionProbe,
     preferences: PreferenceAttempts,
     settings: DownloadSettings,
     /// Network and disk speed (bytes/s), one sample a second, for the graph.
@@ -729,6 +728,125 @@ impl PreferenceRequest {
 fn region_online(state: &client::State) -> bool {
     state.steam_id != 0 && state.account != "demo"
         && state.phase == client::state::Phase::LoggedIn && state.online()
+}
+
+// The same 60 seconds is the request budget and the local receipt window.
+// The budget survives a logout, reconnect or extension view re-entry.
+const REGION_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+type RegionProbeScope = (model::SteamId, u64);
+
+#[derive(Default)]
+struct RegionProbe {
+    scope: Option<RegionProbeScope>,
+    pending: Option<u64>,
+    attempted: bool,
+    last_attempt: Option<std::time::Instant>,
+}
+
+impl RegionProbe {
+    fn observe(&mut self, scope: Option<RegionProbeScope>) -> bool {
+        if self.scope == scope {
+            return false;
+        }
+        self.invalidate_scope();
+        self.scope = scope;
+        true
+    }
+
+    fn invalidate_scope(&mut self) {
+        self.scope = None;
+        self.pending = None;
+        self.attempted = false;
+    }
+
+    fn in_flight(&self, now: std::time::Instant) -> bool {
+        self.pending.is_some() && self.last_attempt.is_some_and(|at| {
+            now.checked_duration_since(at).is_some_and(|age| age < REGION_PROBE_INTERVAL)
+        })
+    }
+
+    fn cooldown_elapsed(&self, now: std::time::Instant) -> bool {
+        self.last_attempt.is_none_or(|at| {
+            now.checked_duration_since(at).is_some_and(|age| age >= REGION_PROBE_INTERVAL)
+        })
+    }
+
+    fn begin(&mut self, scope: RegionProbeScope, force: bool, now: std::time::Instant) -> Option<u64> {
+        if scope.0 == 0 || scope.1 == 0 || self.scope != Some(scope)
+            || (!force && self.attempted) || !self.cooldown_elapsed(now)
+        {
+            return None;
+        }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // A singleton across page/backend recreation. Exhaustion fails closed.
+        static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+        self.pending = None;
+        let request = NEXT_REQUEST.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+        self.pending = Some(request);
+        self.attempted = true;
+        self.last_attempt = Some(now);
+        Some(request)
+    }
+
+    fn accept(
+        &mut self, scope: Option<RegionProbeScope>, receipt: &client::RegionProbeReceipt,
+        now: std::time::Instant,
+    ) -> bool {
+        let source = (receipt.owner, receipt.epoch);
+        if source.0 == 0 || source.1 == 0 || receipt.request_id == 0
+            || scope != Some(source) || self.scope != Some(source)
+            || self.pending != Some(receipt.request_id) || !self.in_flight(now)
+        {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+}
+
+fn region_probe_scope(state: &client::State) -> Option<RegionProbeScope> {
+    (region_online(state) && state.launch_epoch != 0).then_some((state.steam_id, state.launch_epoch))
+}
+
+fn region_id(row: &model::DownloadRegion) -> Option<String> {
+    if row.cell_id != 0 {
+        Some(row.cell_id.to_string())
+    } else if client::download::valid_region_host(&row.host) {
+        Some(format!("host:{}", row.host))
+    } else {
+        None
+    }
+}
+
+fn region_selection_allowed(previous: &str, picked: &str, verified: Option<&[model::DownloadRegion]>) -> bool {
+    picked != previous && (picked == "auto" || verified.is_some_and(|rows| {
+        rows.iter().any(|row| region_id(row).as_deref() == Some(picked))
+    }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegionProbeStatus {
+    Offline,
+    CheckingSession,
+    NotMeasured,
+    AwaitingReceipt,
+    Unconfirmed,
+    Empty,
+    Measured,
+}
+
+impl RegionProbeStatus {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Offline => t!("Offline"),
+            Self::CheckingSession => t!("Waiting for the current sign-in"),
+            Self::NotMeasured => t!("Region list unavailable."),
+            Self::AwaitingReceipt => t!("Waiting for a region measurement; delivery unconfirmed"),
+            Self::Unconfirmed => t!("No region measurement received. Try refreshing."),
+            Self::Empty => t!("No measured regions are available. Try refreshing."),
+            Self::Measured => t!("Measured from this PC: the closest servers usually download fastest."),
+        }
+    }
 }
 
 /// A worker can publish the control state before its speed counters drain.
@@ -1179,7 +1297,7 @@ impl Downloads {
             capsule: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             reconnect: Default::default(),
-            flags, regions: None, probing: false, probe_attempt: None,
+            flags, regions: None, region_probe: RegionProbe::default(),
             preferences: Default::default(), settings: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             queue_owner: 0,
@@ -1479,15 +1597,8 @@ impl Extension for Downloads {
                     self.preferences.receive(*owner, *epoch, *request_id, result, std::time::Instant::now());
                 }
             }
-            client::Event::Regions(list) => {
-                // Regions is not owner/generation tagged. Accept only during
-                // an outstanding local attempt; game transfers independently
-                // validate the chosen host against their authenticated list.
-                if self.probing && self.preferences.owner == Some(ctx.state.steam_id)
-                    && region_online(ctx.state) {
-                    self.regions = Some(list.clone());
-                    self.probing = false;
-                }
+            client::Event::Regions(receipt) => {
+                self.accept_region_receipt(ctx.state, receipt, std::time::Instant::now());
             }
             client::Event::Download(_) => {
                 self.sample(ctx);
@@ -1647,12 +1758,43 @@ impl Downloads {
         self.rate(bytes_per_sec)
     }
 
-    /// The regions to pick from, fastest first: (id, name). Measures them
-    /// the first time.
-    pub(crate) fn tv_regions(&mut self, ctx: &Ctx) -> Vec<(String, String)> {
+    /// Only the last matching measurement for this live owner can populate
+    /// selectable locations. Automatic is a policy, not a catalog entry.
+    pub(crate) fn tv_regions(&mut self, ctx: &Ctx) -> (Vec<(String, String)>, RegionProbeStatus) {
         self.observe_preference_scope(ctx.state);
-        if self.regions.is_none() { self.request_region_probe(ctx, false); }
-        self.regions.iter().flatten().map(|r| (if r.cell_id == 0 { format!("host:{}", r.host) } else { r.cell_id.to_string() }, r.name.clone())).collect()
+        if self.regions.is_none() {
+            self.request_region_probe(ctx, false);
+        }
+        let status = self.region_probe_status(ctx.state, std::time::Instant::now());
+        let rows = self.regions.iter().flatten().filter_map(|region| {
+            region_id(region).map(|id| (id, region.name.clone()))
+        }).collect();
+        (rows, status)
+    }
+
+    /// Narrow settings action; unlike retrying preferences this cannot resend a
+    /// preference write. Existing catalog choices retire before the new probe.
+    pub(crate) fn tv_refresh_regions(&mut self, ctx: &Ctx) -> bool {
+        self.observe_preference_scope(ctx.state);
+        self.request_region_probe(ctx, true)
+    }
+
+    /// Commit only an explicit, still-current choice from the open picker.
+    pub(crate) fn tv_select_region(
+        &mut self, ctx: &Ctx, owner: model::SteamId, epoch: u64, previous: &str,
+        choice: &str,
+    ) -> bool {
+        self.observe_preference_scope(ctx.state);
+        if region_probe_scope(ctx.state) != Some((owner, epoch))
+            || self.settings.region != previous
+            || !region_selection_allowed(previous, choice, self.regions.as_deref())
+        {
+            return false;
+        }
+        let mut next = self.tv_settings();
+        next.region = choice.to_owned();
+        self.tv_apply(ctx, next);
+        true
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1708,17 +1850,15 @@ impl Downloads {
 
     fn reset_preference_requests(&mut self) {
         self.preferences = PreferenceAttempts::default();
-        self.probing = false;
-        self.probe_attempt = None;
+        self.region_probe.invalidate_scope();
         self.regions = None;
     }
 
     fn observe_preference_scope(&mut self, state: &client::State) {
         let owner = region_online(state).then_some(state.steam_id);
         let epoch = owner.filter(|_| client::STANDALONE_ARM).map_or(0, |_| state.launch_epoch);
-        if self.preferences.observe(owner, epoch) {
-            self.probing = false;
-            self.probe_attempt = None;
+        self.preferences.observe(owner, epoch);
+        if self.region_probe.observe(region_probe_scope(state)) {
             self.regions = None;
         }
     }
@@ -1736,14 +1876,43 @@ impl Downloads {
         }
     }
 
-    fn request_region_probe(&mut self, ctx: &Ctx, force: bool) {
-        if self.preferences.owner.is_none()
-            || (!force && self.probe_attempt.is_some())
-            || self.probe_attempt.is_some_and(|at| at.elapsed().as_secs() < 60)
-        { return; }
-        ctx.send(client::Command::ProbeRegions);
-        self.probing = true;
-        self.probe_attempt = Some(std::time::Instant::now());
+    fn request_region_probe(&mut self, ctx: &Ctx, force: bool) -> bool {
+        let Some(scope) = region_probe_scope(ctx.state) else { return false; };
+        let Some(request_id) = self.region_probe.begin(scope, force, std::time::Instant::now())
+        else { return false; };
+        // Ctx::send has no admission return value. Never label this "queued"
+        // or "measured"; only a matching worker receipt proves completion.
+        self.regions = None;
+        ctx.send(client::Command::ProbeRegions { owner: scope.0, epoch: scope.1, request_id });
+        true
+    }
+
+    fn accept_region_receipt(
+        &mut self, state: &client::State, receipt: &client::RegionProbeReceipt,
+        now: std::time::Instant,
+    ) -> bool {
+        self.observe_preference_scope(state);
+        if !self.region_probe.accept(region_probe_scope(state), receipt, now) {
+            return false;
+        }
+        self.regions = Some(receipt.regions.iter().filter(|r| region_id(r).is_some()).cloned().collect());
+        true
+    }
+
+    fn region_probe_status(&self, state: &client::State, now: std::time::Instant) -> RegionProbeStatus {
+        let Some(scope) = region_probe_scope(state) else {
+            return if region_online(state) { RegionProbeStatus::CheckingSession } else { RegionProbeStatus::Offline };
+        };
+        if self.region_probe.scope != Some(scope) {
+            return RegionProbeStatus::NotMeasured;
+        }
+        match self.regions.as_ref() {
+            Some(rows) if !rows.is_empty() => RegionProbeStatus::Measured,
+            Some(_) => RegionProbeStatus::Empty,
+            None if self.region_probe.in_flight(now) => RegionProbeStatus::AwaitingReceipt,
+            None if self.region_probe.attempted => RegionProbeStatus::Unconfirmed,
+            None => RegionProbeStatus::NotMeasured,
+        }
     }
 
     /// These are three independent observations: region worker readback,
@@ -1792,7 +1961,9 @@ impl Downloads {
             self.preferences.limits = None;
             self.preferences.limits_receipt = None;
         }
-        if self.host_region_status().is_some() { self.request_region_probe(ctx, true); }
+        if self.host_region_status().is_some() {
+            self.tv_refresh_regions(ctx);
+        }
         self.sync_limits(ctx);
     }
 
@@ -2296,9 +2467,11 @@ impl Downloads {
                     ui.label(w::text(t!("Measured from this PC: each region downloads a piece of a real game, fastest first."), 12.5, t.text_dim));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_enabled_ui(region_online(ctx.state) && self.probe_attempt.is_none_or(|at| at.elapsed().as_secs() >= 60), |ui| {
+                    let ready = region_probe_scope(ctx.state).is_some()
+                        && self.region_probe.cooldown_elapsed(std::time::Instant::now());
+                    ui.add_enabled_ui(ready, |ui| {
                         if w::button(ui, t, Some(icons::REFRESH), t!("Measure again"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                            self.request_region_probe(ctx, true);
+                            self.tv_refresh_regions(ctx);
                         }
                     });
                 });
@@ -2349,10 +2522,11 @@ impl Downloads {
             match &self.regions {
                 None if !region_online(ctx.state) => { ui.label(w::text(t!("Offline"), 12.5, t.text_faint)); }
                 None => {
-                    ui.horizontal(|ui| {
-                        ui.label(w::text(if self.probing { t!("Region measurement requested; waiting for result") }
-                            else { t!("Region measurement unavailable") }, 12.5, t.text_faint));
-                    });
+                    let status = self.region_probe_status(ctx.state, std::time::Instant::now());
+                    ui.label(w::text(status.label(), 12.5, t.text_faint));
+                }
+                Some(list) if list.is_empty() => {
+                    ui.label(w::text(RegionProbeStatus::Empty.label(), 12.5, t.text_faint));
                 }
                 Some(list) => {
                     // The whole list, fastest first (no tiny scroll box).
@@ -3422,12 +3596,83 @@ mod download_policy_tests {
     }
 
     #[test]
+    fn ui_w25_region_probe_requires_current_nonzero_receipt_and_consumes_once() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let within = now + Duration::from_secs(1);
+        let scope = (7, 4);
+        let mut p = RegionProbe::default();
+        assert!(p.begin(scope, true, now).is_none());
+        assert!(p.observe(Some(scope)));
+        let id = p.begin(scope, false, now).expect("first admitted local attempt");
+        assert_ne!(id, 0);
+        assert!(p.in_flight(within)); // attempted; no queue success is inferred
+        assert!(p.begin(scope, true, within).is_none());
+
+        let receipt = |owner, epoch, request_id| client::RegionProbeReceipt {
+            owner, epoch, request_id, regions: vec![],
+        };
+        for (owner, epoch, rid) in [(0, 4, id), (8, 4, id), (7, 3, id), (7, 4, 0), (7, 4, id + 1)] {
+            assert!(!p.accept(Some(scope), &receipt(owner, epoch, rid), within));
+        }
+        assert!(!p.accept(None, &receipt(7, 4, id), within));
+        assert!(!p.accept(Some(scope), &receipt(7, 4, id), now + REGION_PROBE_INTERVAL));
+        assert!(p.accept(Some(scope), &receipt(7, 4, id), within));
+        assert!(!p.accept(Some(scope), &receipt(7, 4, id), within));
+
+        let later = now + REGION_PROBE_INTERVAL;
+        assert!(p.begin(scope, false, later).is_none(), "no silent retry loop on repaint");
+        let retry = p.begin(scope, true, later).expect("explicit retry");
+        assert!(retry > id);
+        assert!(!p.accept(Some(scope), &receipt(7, 4, id), later));
+
+        // Logout retires pending; a late result from the old session cannot
+        // reappear under another owner or under a same-owner new generation.
+        assert!(p.observe(None));
+        assert!(p.observe(Some((7, 5))));
+        assert!(p.begin((7, 5), true, later).is_none(), "cooldown survives scope loss");
+        assert!(!p.accept(Some((7, 5)), &receipt(7, 4, retry), later));
+        let mut recreated = RegionProbe::default();
+        recreated.observe(Some(scope));
+        let rebuilt = recreated.begin(scope, true, later).unwrap();
+        assert!(rebuilt > retry, "a rebuilt extension must not reuse request IDs");
+        assert!(!recreated.accept(Some(scope), &receipt(7, 4, retry), later));
+    }
+
+    #[test]
+    fn ui_w25_automatic_is_the_only_catalog_free_region_change() {
+        let rows = [
+            model::DownloadRegion { cell_id: 41, ..Default::default() },
+            model::DownloadRegion { host: "cdn.example.com".into(), ..Default::default() },
+        ];
+        for saved in ["81", "host:disappeared.example.com"] {
+            assert!(region_selection_allowed(saved, "auto", None));
+            assert!(region_selection_allowed(saved, "auto", Some(&[])));
+        }
+        assert!(!region_selection_allowed("auto", "auto", None));
+        for target in ["41", "host:cdn.example.com", "host:other.example.com", "82", ""] {
+            assert!(!region_selection_allowed("auto", target, None));
+            assert!(!region_selection_allowed("auto", target, Some(&[])));
+        }
+        assert!(region_selection_allowed("auto", "41", Some(&rows)));
+        assert!(region_selection_allowed("auto", "host:cdn.example.com", Some(&rows)));
+        assert!(!region_selection_allowed("auto", "host:other.example.com", Some(&rows)));
+        assert!(!region_selection_allowed("auto", "82", Some(&rows)));
+    }
+
+    #[test]
     fn preference_readout_never_claims_worker_acceptance_and_rejects_unlisted_host() {
+        use std::time::{Duration, Instant};
         let mut page = Downloads::new(Default::default());
         let mut state = client::State::default();
         state.steam_id = 7;
         state.phase = client::state::Phase::LoggedIn;
         state.link = client::Link::Online;
+        // A link can be online before the actor has supplied its generation.
+        // Such a view cannot acquire a measured region catalog.
+        assert!(region_probe_scope(&state).is_none());
+        state.launch_epoch = 4;
+        let scope = (state.steam_id, state.launch_epoch);
         page.observe_preference_scope(&state);
         page.preferences.region = Some("auto".into());
         page.preferences.limits = Some(page.settings.effective_limits());
@@ -3437,14 +3682,39 @@ mod download_policy_tests {
         assert_eq!(page.tv_preference_readout(&state).1, PreferenceRequest::LocalOnly);
         page.settings.region = "host:cdn.example.com".into();
         assert_eq!(page.tv_preference_readout(&state).0, PreferenceRequest::WaitingForCatalog);
-        page.regions = Some(vec![model::DownloadRegion { host: "other.example.com".into(), ..Default::default() }]);
+
+        // Exercise the same receipt consumer as Event::Regions, not a catalog
+        // injected without a live nonzero ticket and measurement window.
+        let now = Instant::now();
+        let receipt = |request_id, host: &str| client::RegionProbeReceipt {
+            owner: scope.0, epoch: scope.1, request_id,
+            regions: vec![model::DownloadRegion { host: host.into(), ..Default::default() }],
+        };
+        let first = page.region_probe.begin(scope, false, now).expect("current probe ticket");
+        let first_receipt = receipt(first, "other.example.com");
+        let within = now + Duration::from_secs(1);
+        assert!(page.accept_region_receipt(&state, &first_receipt, within));
+        assert!(!page.accept_region_receipt(&state, &first_receipt, within));
         assert_eq!(page.tv_preference_readout(&state).0, PreferenceRequest::RegionUnavailable);
-        page.regions = Some(vec![model::DownloadRegion { host: "cdn.example.com".into(), ..Default::default() }]);
+        assert!(!region_selection_allowed("auto", &page.settings.region, page.regions.as_deref()));
+
+        let later = now + REGION_PROBE_INTERVAL;
+        let second = page.region_probe.begin(scope, true, later).expect("explicit refresh after cooldown");
+        // Invalidate the prior catalog just as request_region_probe does.
+        page.regions = None;
+        assert!(!page.accept_region_receipt(&state, &first_receipt, later));
+        assert_eq!(page.tv_preference_readout(&state).0, PreferenceRequest::WaitingForCatalog);
+        let second_receipt = receipt(second, "cdn.example.com");
+        assert!(page.accept_region_receipt(&state, &second_receipt, later));
+        assert!(region_selection_allowed("auto", &page.settings.region, page.regions.as_deref()));
+        // A measured location is eligible, not a confirmation of the write.
         assert_eq!(page.tv_preference_readout(&state).0, PreferenceRequest::LocalOnly);
         state.steam_id = 8;
         assert_eq!(page.tv_preference_readout(&state).0, PreferenceRequest::LocalOnly);
         page.observe_preference_scope(&state);
         assert!(page.preferences.region.is_none() && page.regions.is_none());
+        assert!(!page.accept_region_receipt(&state, &second_receipt, later));
+        assert!(page.regions.is_none());
         state.account = "demo".into();
         page.observe_preference_scope(&state);
         assert_eq!(page.preferences.owner, None);

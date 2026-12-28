@@ -712,6 +712,290 @@ fn owner(bp: &BigPicture, f: &Frame) -> Owner {
     }
 }
 
+// The page Focus keeps every card reachable, including off-screen rows. That
+// is a navigation contract, not permission to open a destination. Keep this
+// witness local to the three Search card actions and the actual painted grid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardContactId {
+    Mouse,
+    Touch(egui::TouchDeviceId, egui::TouchId),
+}
+
+#[derive(Clone, Copy)]
+struct CardContact(CardContactId, egui::Pos2);
+
+fn card_contact(
+    events: &[egui::Event], rect: Rect, mut down: Option<CardContact>,
+) -> (Option<CardContact>, bool) {
+    use egui::{Event, PointerButton, TouchPhase};
+    let touch = down.is_some_and(|c| matches!(c.0, CardContactId::Touch(..)))
+        || events.iter().any(|e| matches!(e, Event::Touch { .. }));
+    let mut released = false;
+    let inside = |c: CardContact, id, pos| c.0 == id && rect.contains(pos)
+        && c.1.distance(pos) <= 12.0;
+    for event in events {
+        let (id, phase, pos) = match *event {
+            Event::Touch { device_id, id, phase, pos, .. } =>
+                (CardContactId::Touch(device_id, id), phase, pos),
+            Event::PointerButton { button: PointerButton::Primary, pressed, pos, .. } if !touch =>
+                (CardContactId::Mouse, if pressed { TouchPhase::Start } else { TouchPhase::End }, pos),
+            Event::PointerMoved(pos) if !touch && down.is_some() =>
+                (CardContactId::Mouse, TouchPhase::Move, pos),
+            Event::WindowFocused(false) => return (None, false),
+            Event::PointerGone if !touch && down.is_some() => return (None, false),
+            _ => continue,
+        };
+        match phase {
+            TouchPhase::Start if !released && down.is_none() && rect.contains(pos) =>
+                down = Some(CardContact(id, pos)),
+            TouchPhase::Move if down.is_some_and(|c| inside(c, id, pos)) => (),
+            TouchPhase::End if !released && down.is_some_and(|c| inside(c, id, pos)) => {
+                down = None;
+                released = true;
+            }
+            _ => return (None, false),
+        }
+    }
+    (down, released)
+}
+
+#[derive(Clone, Copy)]
+struct PaintedCard {
+    anchor: FocusAnchor,
+    rect: Rect,
+    focused_since: Option<std::time::Instant>,
+    contact: Option<CardContact>,
+}
+
+#[derive(Clone)]
+struct SearchCardPaint {
+    frame: u64,
+    visit: u64,
+    tab: SearchTab,
+    clip: Rect,
+    pad_tap: Option<std::time::Instant>,
+    cards: Vec<PaintedCard>,
+}
+
+impl SearchCardPaint {
+    fn continuous_with(&self, next: &Self) -> bool {
+        self.frame.checked_add(1) == Some(next.frame) && self.visit == next.visit
+            && self.tab == next.tab && self.clip == next.clip
+    }
+
+    fn shown(&self, anchor: FocusAnchor, rect: Rect) -> Option<PaintedCard> {
+        self.cards.iter().copied().find(|card| card.anchor == anchor && card.rect == rect)
+    }
+}
+
+struct SearchCardActivation {
+    previous: Option<SearchCardPaint>,
+    current: SearchCardPaint,
+    active: bool,
+    settled: bool,
+    controller_owner: Option<Id>,
+    repeated_confirm: bool,
+    pad_release: Option<std::time::Instant>,
+    sampled_at: std::time::Instant,
+}
+
+impl SearchCardActivation {
+    fn new(bp: &mut BigPicture, ui: &Ui, f: &Frame, tab: SearchTab, active: bool) -> Self {
+        let ctx = ui.ctx();
+        let current = SearchCardPaint {
+            frame: ctx.cumulative_frame_nr(),
+            visit: bp.page_focus_epoch,
+            tab,
+            // The content painter can extend under stationary chrome; the
+            // actual page viewport excludes the reserved header and footer.
+            clip: f.view.intersect(ui.clip_rect()).intersect(ctx.content_rect()),
+            pad_tap: bp.handoff_tap,
+            cards: Vec::new(),
+        };
+        let old = ctx.data(|d| d.get_temp::<SearchCardPaint>(Self::cache()));
+        let pad_release = current.pad_tap.filter(|tap| old.as_ref().and_then(|p| p.pad_tap) != Some(*tap));
+        let previous = old.filter(|prev| prev.continuous_with(&current));
+        let (wheel, repeated_confirm) = ui.input(|i| (
+            i.smooth_scroll_delta.y,
+            i.events.iter().any(|event| matches!(event, egui::Event::Key {
+                key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, ..
+            })),
+        ));
+        let scroll = bp.scroller("page");
+        let settled = scroll.pos == scroll.target && f.stick_scroll == 0.0 && wheel == 0.0;
+        if active && !settled {
+            // Scroller::step can snap after painting without requesting the
+            // final pose. Ensure that pose is actually sampled before A.
+            ctx.request_repaint();
+        }
+        Self {
+            previous, current, active: active && ui.is_visible(), settled, controller_owner: bp.focus.current,
+            repeated_confirm, pad_release, sampled_at: std::time::Instant::now(),
+        }
+    }
+
+    fn cache() -> Id {
+        Id::unique("bp-search-card-activation-paint")
+    }
+
+    fn accept(&mut self, bp: &mut BigPicture, ui: &Ui, anchor: FocusAnchor, rect: Rect,
+        hit: &crate::bigpicture::focus::Hit) -> bool
+    {
+        let id = focus_id(anchor);
+        let controller = self.controller_owner == Some(id) && hit.focused;
+        let response = hit.response.as_ref();
+        let pointer_click = response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        let ambiguous_click = response.is_some_and(egui::Response::clicked) && !pointer_click;
+        if !self.active || ui.ctx().will_discard() {
+            return false;
+        }
+
+        let clip = self.current.clip;
+        let full = self.settled && rect.is_finite() && rect.is_positive()
+            && clip.is_finite() && clip.contains_rect(rect)
+            && response.is_some_and(|r| r.enabled() && r.interact_rect == rect);
+        let prior = self.previous.as_ref().and_then(|p| p.shown(anchor, rect)).filter(|_| full);
+        let (contact, released) = prior.map_or((None, false), |old|
+            ui.input(|i| card_contact(&i.events, rect, old.contact)));
+        if full {
+            let focused_since = controller.then(||
+                prior.and_then(|p| p.focused_since).unwrap_or(self.sampled_at));
+            self.current.cards.push(PaintedCard { anchor, rect, focused_since, contact });
+        }
+        if !hit.activated || ui.ctx().current_pass_index() != 0 {
+            return false;
+        }
+        if pointer_click {
+            return released;
+        }
+        if !controller || ambiguous_click || self.repeated_confirm {
+            return false;
+        }
+        // The ordinary native A is a one-shot. Where the host also reports a
+        // timed hardware tap, its release cannot authorize a gesture started
+        // before this exact row was stably visible and focused.
+        let fresh = self.pad_release.is_none_or(|start|
+            prior.and_then(|p| p.focused_since).is_some_and(|visible| start >= visible));
+        if prior.is_some() && fresh {
+            return true;
+        }
+        let sc = bp.scroller("page");
+        let start = rect.top() - clip.top() + sc.pos;
+        sc.reveal(start, start + rect.height(), clip.height(), 0.0);
+        ui.ctx().request_repaint();
+        false
+    }
+
+    fn save(self, ui: &Ui) {
+        if !ui.ctx().will_discard() {
+            ui.ctx().data_mut(|d| d.insert_temp(Self::cache(), self.current));
+        }
+    }
+}
+
+#[cfg(test)]
+mod card_activation_tests {
+    use super::*;
+
+    fn visit() -> Visit {
+        let mut visit = Visit::default();
+        visit.sync(Owner {
+            account: 1, language: "english", country: None, online: true,
+            demo: false, store_allowed: true,
+        }, "synthetic", 1, 1, false);
+        visit
+    }
+
+    #[test]
+    fn w25_a_reveals_clipped_card_without_replaying_hold_or_release() {
+        let anchor = FocusAnchor::Row(visit().key(Source::Library, 42));
+        let id = focus_id(anchor);
+        let mut bp = BigPicture::default();
+        let ctx = egui::Context::default();
+        let now = std::time::Instant::now();
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 200.0));
+        let rect = |x, y| Rect::from_min_size(pos2(x, y), vec2(40.0, 30.0));
+        let at = |tick| now + std::time::Duration::from_millis(tick);
+        let frames = [
+            (rect(40.0, 225.0), true, true, None, false), // fully off-screen
+            (rect(40.0, 185.0), false, true, None, false), // partially clipped, scrolling
+            (rect(285.0, 80.0), true, true, None, false), // clipped on X alone
+            (rect(40.0, 80.0), false, true, None, false), // visible but still scrolling
+            (rect(40.0, 80.0), true, false, None, false), // settled paint; no new A
+            (rect(40.0, 80.0), true, true, Some(at(0)), false), // old physical tap release
+            (rect(40.0, 80.0), true, false, None, false), // no replay
+            (rect(40.0, 80.0), true, true, Some(at(6)), true), // a new tap on this card
+        ];
+        let mut previous: Option<SearchCardPaint> = None;
+        for (tick, (rect, settled, press, release, opens)) in frames.into_iter().enumerate() {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                bp.focus.current = Some(id);
+                bp.focus.begin(ui, None, press);
+                let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+                let current = SearchCardPaint {
+                    frame: tick as u64, visit: 1, tab: SearchTab::All,
+                    clip, pad_tap: release, cards: Vec::new(),
+                };
+                let mut gate = SearchCardActivation {
+                    previous: previous.take().filter(|p| p.continuous_with(&current)),
+                    current, active: true, settled, controller_owner: Some(id),
+                    repeated_confirm: false, pad_release: release, sampled_at: at(tick as u64),
+                };
+                assert_eq!(gate.accept(&mut bp, ui, anchor, rect, &hit), opens, "tick {tick}");
+                if tick == 0 {
+                    assert!(bp.scroller("page").target > 0.0);
+                    assert!(!bp.focus.take_press());
+                }
+                previous = Some(gate.current);
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w25_painted_identity_never_transfers_between_sources_visits_or_queries() {
+        let mut visit = visit();
+        let anchor = |v: &Visit| FocusAnchor::Row(v.key(Source::Library, 42));
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 200.0));
+        let rect = Rect::from_min_size(pos2(40.0, 40.0), vec2(40.0, 30.0));
+        let previous = SearchCardPaint {
+            frame: 10, visit: 4, tab: SearchTab::All, clip, pad_tap: None,
+            cards: vec![PaintedCard { anchor: anchor(&visit), rect, focused_since: None, contact: None }],
+        };
+        assert!(previous.shown(anchor(&visit), rect).is_some());
+        assert!(previous.shown(FocusAnchor::Row(visit.key(Source::Store, 42)), rect).is_none());
+        assert!(previous.shown(anchor(&visit), rect.translate(vec2(1.0, 0.0))).is_none());
+        let mut next = SearchCardPaint { frame: 11, ..previous.clone() };
+        assert!(previous.continuous_with(&next));
+        next.visit = 5;
+        assert!(!previous.continuous_with(&next));
+        visit.sync(Owner {
+            account: 1, language: "english", country: None, online: true,
+            demo: false, store_allowed: true,
+        }, "new query", 2, 1, false);
+        assert!(previous.shown(anchor(&visit), rect).is_none());
+    }
+
+    #[test]
+    fn w25_same_card_contact_accepts_once_and_rejects_outside_drag_or_new_contact() {
+        use egui::{Event, TouchDeviceId, TouchId, TouchPhase};
+        let rect = Rect::from_min_max(pos2(40.0, 40.0), pos2(150.0, 100.0));
+        let center = rect.center();
+        let touch = |id, phase, pos| Event::Touch {
+            device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None,
+        };
+        let down = touch(1, TouchPhase::Start, center);
+        let up = touch(1, TouchPhase::End, center);
+        let (held, opened) = card_contact(&[down.clone()], rect, None);
+        assert!(held.is_some() && !opened);
+        let (done, opened) = card_contact(&[up.clone()], rect, held);
+        assert!(done.is_none() && opened);
+        assert!(!card_contact(&[up.clone()], rect, done).1);
+        assert!(!card_contact(&[touch(2, TouchPhase::End, center)], rect, held).1);
+        assert!(!card_contact(&[down.clone(), touch(1, TouchPhase::Move, center + vec2(20.0, 0.0)), up.clone()], rect, None).1);
+        assert!(!card_contact(&[down, touch(1, TouchPhase::End, pos2(155.0, 75.0))], rect, None).1);
+    }
+}
+
 pub(in crate::bigpicture::screens) struct Entry {
     owner: Owner,
     visit: Visit,
@@ -1143,6 +1427,7 @@ impl Entry {
             // Snapshot the directional input owner before in-loop pointer
             // hover can change focus. A simultaneous hover must not reroute Y.
             let friend_y_owner = bp.focus.current;
+            let mut card_activation = SearchCardActivation::new(bp, ui, f, self.ext.tab, activate);
 
             // 5. Paint continuous 7-column `172×80.5` horizontal card grid.
             if !cards.is_empty() {
@@ -1199,7 +1484,9 @@ impl Entry {
                                     q.grid_paint(&p,start,card,focus_id(anchor));
                                 }
                             }
-                            if activate && hit.activated && self.allowed(bp, f, identity, epoch) {
+                            if card_activation.accept(bp, ui, anchor, card.container, &hit)
+                                && self.allowed(bp, f, identity, epoch)
+                            {
                                 self.visit.remember_focus(anchor);
                                 bp.open(Page::Game(id), f.now);
                                 self.save(ui);
@@ -1262,13 +1549,13 @@ impl Entry {
                                     s,
                                 );
                             }
-                            let chat = f.y && friend_y_owner == Some(fid);
-                            if activate && friend_update != FriendGridUpdate::Replaced
+                            let allowed = activate && friend_update != FriendGridUpdate::Replaced
                                 && ui.ctx().current_pass_index() == 0
-                                && (hit.activated || (hit.focused && chat))
                                 && self.friend_allowed(bp, f, key, epoch, &hit,
-                                    card.container.intersect(clip).is_positive())
-                            {
+                                    card.container.intersect(clip).is_positive());
+                            let chat_ready = allowed && friend_y_owner == Some(fid);
+                            super::publish_search_friend_y(bp, ui, fid, chat_ready);
+                            if allowed && (hit.activated || (f.y && chat_ready)) {
                                 // Both pointer and controller opens store the
                                 // same scoped source before the stack saves it.
                                 self.visit.remember_focus(anchor);
@@ -1296,7 +1583,7 @@ impl Entry {
                                 re5_paint_store_link(&p, card.art_rect, &label, s, qa_covers.as_mut().map(|q| &mut q.counts));
                                 re5_paint_status(&p, card, None, "", hit.focused, s);
                             }
-                            if activate && hit.activated {
+                            if card_activation.accept(bp, ui, anchor, card.container, &hit) {
                                 let current_owner = owner(bp, f);
                                 if open_store_more(bp, &mut self.visit, key, &current_owner, f.now) {
                                     self.save(ui);
@@ -1307,7 +1594,7 @@ impl Entry {
                         UnifiedCard::Store(store_item) => {
                             let identity = self.visit.key(Source::Store, store_item.app_id);
                             let anchor = FocusAnchor::Row(identity);
-                            let mut hit = shelf_hit(browse, || {
+                            let hit = shelf_hit(browse, || {
                                 bp.focus.item(ui, focus_id(anchor), card.container, clip, Place::Page)
                             });
                             if browse && bp.focus.current == Some(focus_id(anchor)) {
@@ -1356,8 +1643,9 @@ impl Entry {
                                     s,
                                 );
                             }
-                            hit.activated &= activate && self.allowed(bp, f, identity, epoch);
-                            if hit.activated {
+                            if card_activation.accept(bp, ui, anchor, card.container, &hit)
+                                && self.allowed(bp, f, identity, epoch)
+                            {
                                 self.visit.remember_focus(anchor);
                                 bp.open(Page::StoreApp(store_item.app_id), f.now);
                                 self.save(ui);
@@ -1369,7 +1657,9 @@ impl Entry {
                 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
                 if let Some(q) = &mut qa_tool { q.observe_grid(bp, &grid.cards); }
                 y = grid.bottom + 24.0 * s;
-            } else {
+            }
+            card_activation.save(ui);
+            if cards.is_empty() {
                 // Empty / status notices for the active tab when zero unified cards exist.
                 match self.ext.tab {
                     SearchTab::Friends => {
