@@ -979,9 +979,53 @@ impl Encoder {
 }
 impl Drop for Encoder{fn drop(&mut self){self.finish();}}
 
+#[derive(Default)]
+struct PcmVideoClock {
+    origin: AtomicU64,
+    latest: AtomicU64,
+}
+
+impl PcmVideoClock {
+    fn origin(&self) -> u64 {
+        self.origin.load(Ordering::Acquire)
+    }
+
+    // Only record() publishes, after FrameOrder has admitted a nonzero PTS.
+    // The origin is the one-time readiness signal, never a separate sample.
+    fn publish(&self, start: u64, pts: u64, before_first_origin: impl FnOnce()) {
+        self.latest.store(pts, Ordering::Release);
+        if self.origin.load(Ordering::Relaxed) == 0 {
+            before_first_origin();
+            // Any consumer acquiring this nonzero origin must see this
+            // latest sample or a later one, never the initial zero.
+            self.origin.store(start, Ordering::Release);
+        }
+    }
+
+    fn pcm_pts_ms(&self, pts: u64, previous: Option<u64>) -> Result<Option<u64>> {
+        let start = self.origin();
+        if start == 0 || pts < start {
+            return Ok(None);
+        }
+        let video = self.latest.load(Ordering::Acquire);
+        if video == 0 || pts.abs_diff(video) > FRESH_NS {
+            return Err(io::Error::other("game audio/video phase diverged"));
+        }
+        relative_pts(start, pts, previous).map(Some)
+    }
+}
+
+fn check_pcm_packet(packet: &recording_audio::TimestampedPcm, epoch: u64, previous: u64) -> Result<()> {
+    if packet.epoch != epoch || packet.pts_ns <= previous || packet.pcm.is_empty()
+        || packet.pcm.len() > MAX_PCM_BYTES || packet.pcm.len() % 4 != 0 {
+        return Err(io::Error::other("invalid current-game PCM packet"));
+    }
+    Ok(())
+}
+
 struct PcmFeed { stop:Arc<AtomicBool>, state:Arc<AtomicU8>, worker:Option<JoinHandle<()>> }
 impl PcmFeed {
-    fn start(mut source:GameAudio,mut pipe:File,grant:CaptureGrant,game:GameStream,epoch:u64,latest:Arc<AtomicU64>,origin:Arc<AtomicU64>)->Result<Self>{
+    fn start(mut source:GameAudio,mut pipe:File,grant:CaptureGrant,game:GameStream,epoch:u64,clock:Arc<PcmVideoClock>)->Result<Self>{
         let stop=Arc::new(AtomicBool::new(false));let flag=stop.clone();
         let state=Arc::new(AtomicU8::new(0));let status=state.clone();
         let worker=thread::Builder::new().name("aurora-rec-game-pcm".into()).spawn(move||{
@@ -991,24 +1035,17 @@ impl PcmFeed {
             let mut partial=false;
             let result=(||->Result<()>{
                 while current(&source){
-                    if origin.load(Ordering::Acquire)!=0 && last_accepted.elapsed()>=TIMEOUT {
+                    if clock.origin()!=0 && last_accepted.elapsed()>=TIMEOUT {
                         return Err(io::ErrorKind::TimedOut.into());
                     }
                     let Some(packet)=source.next_pcm(Instant::now()+TICK)? else {continue;};
                     if !current(&source){return Err(cancelled());}
-                    if packet.epoch!=epoch || packet.pts_ns<=previous || packet.pcm.is_empty()
-                        || packet.pcm.len()>MAX_PCM_BYTES || packet.pcm.len()%4!=0 {
-                        return Err(io::Error::other("invalid current-game PCM packet"));
-                    }
+                    check_pcm_packet(&packet,epoch,previous)?;
                     if !now_monotonic_ns()?.checked_sub(packet.pts_ns).is_some_and(|age|age<=FRESH_NS){
                         return Err(io::Error::other("stale game PCM source"));
                     }
                     previous=packet.pts_ns;
-                    let start=origin.load(Ordering::Acquire);
-                    let video=latest.load(Ordering::Acquire);
-                    if start==0 || packet.pts_ns<start {continue;}
-                    if video==0 || packet.pts_ns.abs_diff(video)>FRESH_NS{return Err(io::Error::other("game audio/video phase diverged"));}
-                    let ms=relative_pts(start,packet.pts_ns,previous_ms)?;
+                    let Some(ms)=clock.pcm_pts_ms(packet.pts_ns,previous_ms)? else {continue;};
                     let prefix=packet_prefix(ms,packet.pcm.len());
                     let header=if sent_header{Vec::new()}else{packet_header(None)?};
                     let until=Instant::now()+Duration::from_nanos(FRESH_NS);
@@ -1072,8 +1109,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
     let mut encoder=None::<Encoder>;
     let mut admitted=None::<Spec>;
     let mut audio=None::<PcmFeed>;
-    let latest=Arc::new(AtomicU64::new(0));
-    let origin=Arc::new(AtomicU64::new(0));
+    let clock=Arc::new(PcmVideoClock::default());
     let mut prior_ms=None;
     let mut partial=false;
     let mut pixels=Vec::new();
@@ -1140,7 +1176,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 if stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live(){return Err(cancelled());}
                 if let Some(source)=audio_src {
                     let fd=pcm.ok_or_else(||io::Error::other("PCM transport unavailable"))?;
-                    audio=Some(PcmFeed::start(source,fd,grant.clone(),game.clone(),epoch,latest.clone(),origin.clone())?);
+                    audio=Some(PcmFeed::start(source,fd,grant.clone(),game.clone(),epoch,clock.clone())?);
                 }
             }
             pixels.resize(size,0);
@@ -1154,13 +1190,13 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 result=>result?,
             }
             let captured_at=Instant::now();
-            let start=match origin.load(Ordering::Acquire){0=>frame.pts_ns,v=>v};
+            let start=match clock.origin(){0=>frame.pts_ns,v=>v};
             let ms=relative_pts(start,frame.pts_ns,prior_ms)?;
             if prior_ms.is_some_and(|last|ms-last>FRESH_NS/1_000_000){return Err(io::Error::other("source video timeline interrupted"));}
             let header=if frames==0{packet_header(Some(spec))?}else{Vec::new()};
             let prefix=packet_prefix(ms,spec.row()?.checked_mul(spec.height as usize).ok_or(io::ErrorKind::InvalidData)?);
             // Let PCM establish its input stream while FFmpeg reads first video packet.
-            origin.store(start,Ordering::Release);latest.store(frame.pts_ns,Ordering::Release);
+            clock.publish(start,frame.pts_ns,||{});
             let out=encoder.as_mut().and_then(|e|e.children.video.stdin.as_mut())
                 .ok_or_else(||io::Error::other("encoder video pipe closed"))?;
             let fd=out.as_raw_fd();
@@ -1268,6 +1304,71 @@ mod tests{
         assert_ne!(packet_prefix(37,16),packet_prefix(112,16));
         assert!(packet_header(None).unwrap().windows(13).any(|b|b==b"A_PCM/INT/LIT"));
     }
+    #[test]
+    fn ui_w34_pcm_waits_for_first_video_origin_even_between_stores() {
+        use std::sync::Barrier;
+
+        let clock = PcmVideoClock::default();
+        let start = 9_000_000_000;
+        assert_eq!(clock.pcm_pts_ms(start,None).unwrap(), None);
+
+        let latest_staged = Barrier::new(2);
+        let reader_done = Barrier::new(2);
+        thread::scope(|scope| {
+            let writer = scope.spawn(|| clock.publish(start,start,|| {
+                latest_staged.wait();
+                reader_done.wait();
+            }));
+            latest_staged.wait();
+            let latest = clock.latest.load(Ordering::Acquire);
+            let origin = clock.origin();
+            let pcm = clock.pcm_pts_ms(start,None);
+            // Release the writer before asserting so a regression can't
+            // strand the worker at the barrier.
+            reader_done.wait();
+            writer.join().unwrap();
+            assert_eq!(latest,start);
+            assert_eq!(origin,0);
+            assert_eq!(pcm.unwrap(),None);
+        });
+        assert_eq!(clock.pcm_pts_ms(start,None).unwrap(),Some(0));
+    }
+
+    #[test]
+    fn ui_w34_pcm_clock_keeps_original_origin_and_exact_phase_limit() {
+        let clock = PcmVideoClock::default();
+        let start = 9_000_000_000;
+        let next = start+37_000_000;
+        clock.publish(start,start,||{});
+        clock.publish(start,next,||panic!("origin was already published"));
+        assert_eq!(clock.origin(),start);
+        assert_eq!(clock.pcm_pts_ms(start-1,None).unwrap(),None);
+        assert_eq!(clock.pcm_pts_ms(next,Some(0)).unwrap(),Some(37));
+        assert_eq!(clock.pcm_pts_ms(next+FRESH_NS,Some(37)).unwrap(),Some(187));
+        assert_eq!(clock.pcm_pts_ms(next+FRESH_NS+1,None).unwrap_err().to_string(),
+            "game audio/video phase diverged");
+        assert!(clock.pcm_pts_ms(next+999_999,Some(37)).is_err());
+    }
+
+    #[test]
+    fn ui_w34_ready_pcm_clock_cannot_admit_old_epoch_or_revoked_grant() {
+        let clock = PcmVideoClock::default();
+        let start = 9_000_000_000;
+        clock.publish(start,start,||{});
+        let packet = recording_audio::TimestampedPcm { epoch: 7, pts_ns: start, pcm: vec![0; 4] };
+        assert!(check_pcm_packet(&packet,7,0).is_ok());
+        assert!(check_pcm_packet(&packet,8,0).is_err());
+
+        let grant = CaptureGrant::new(super::super::RecordingScope {
+            account: 1, app_id: 2, session: 3, output: "SYNTHETIC".into(),
+        },Instant::now());
+        grant.revoke();
+        assert_eq!(clock.pcm_pts_ms(packet.pts_ns,None).unwrap(),Some(0));
+        assert!(!grant.valid());
+        assert_eq!(grant.submit_if_current::<()>(|| panic!("revoked PCM write")).unwrap_err().kind(),
+            io::ErrorKind::Interrupted);
+    }
+
     #[test]
     fn ui_w15_stale_frames_or_silence_cannot_renew_source_deadlines(){
         let t=Instant::now();
