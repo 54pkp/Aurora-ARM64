@@ -23,7 +23,7 @@ use client::pads::action_layers::{
     ActionBinding, ActionLayer, ActionLayerEngine, ActionSet, ActivatorKind, R5Button, R5Press, R5Program,
 };
 use client::pads::emulation::FaceButtonLayout;
-use client::pads::{NativeBindingGroup,NativeSource,NativeTarget,NativeEndpoint,NativeAxisGroup,ScopedAxisTuning};
+use client::pads::{NativeBindingGroup,NativeSource,NativeTarget,NativeEndpoint,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode};
 use client::pads::templates::{self, ControllerTemplateId, GameControllerLayout};
 use client::{BindingChoice, LayoutDocument};
 use egui::{CornerRadius, Id, Rect, Ui, pos2, vec2};
@@ -1471,7 +1471,18 @@ fn gap4_touch_change(store: &mut templates::GameControllerLayoutStore, id: AppId
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum ReviewKind { Native(NativeSource,bool),Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),ActionSet }
+enum ReviewKind { Native(NativeSource,bool),DpadMode,Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),ActionSet }
+const NATIVE_DPAD_CHOICES:[NativeDpadMode;3]=[NativeDpadMode::Unchanged,NativeDpadMode::FourWay,NativeDpadMode::Combined];
+fn native_dpad_mode_label(mode:NativeDpadMode)->&'static str{
+    match mode{
+        NativeDpadMode::Unchanged=>t!("Use layout default"),
+        NativeDpadMode::FourWay=>t!("Four-way priority"),
+        NativeDpadMode::Combined=>t!("Combined directions"),
+    }
+}
+fn scoped_dpad_saved(cfg:&GameControllerConfig,id:AppId,identity:Option<&serde_json::Value>)->Option<NativeDpadMode>{
+    NativeAxisGroup::desired(id,&cfg.native_axes,identity?).map(|v|v.dpad_mode)
+}
 #[derive(Clone,Copy)]
 enum ReviewOrigin { Card(usize,&'static str,usize), Row(usize,usize,bool), Stage(&'static str) }
 impl ReviewOrigin {
@@ -1544,6 +1555,7 @@ struct NativeViewCache {
 struct ConfigReview {
     native_scope:Option<serde_json::Value>,
     endpoint:Option<NativeEndpoint>,
+    axis_ticket:Option<ScopedAxisEdit>,
     native_epochs:(u64,u64,u64),
     kind:ReviewKind,origin:ReviewOrigin,scope:Visit,saved:BindingChoice,
     revision:u64, expected:GameControllerConfig, devices:Vec<CalDevice>,
@@ -1579,12 +1591,12 @@ impl ConfigReview {
         if overview_busy(f,scope.game){return None;}
         let revision=client::ActionSetSummary::selection_revision(scope.game);
         let devices=device_roster()?;
-        let document=if matches!(kind,ReviewKind::ActionSet) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) };
+        let document=if matches!(kind,ReviewKind::ActionSet|ReviewKind::DpadMode) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) };
         let sets=matches!(kind,ReviewKind::ActionSet).then(||ActionSetContext::read_for(bp, f, scope,saved,endpoint)).flatten();
         if client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=revision {return None;}
         let expected=controller_config(scope.game);
-        let native_scope=if matches!(kind,ReviewKind::Native(..)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
-        Some(Self{kind,origin,scope,saved:saved.clone(),revision,expected,devices,document,sets,native_scope,endpoint:endpoint.cloned(),
+        let native_scope=if matches!(kind,ReviewKind::Native(..)|ReviewKind::DpadMode) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
+        Some(Self{kind,origin,scope,saved:saved.clone(),revision,expected,devices,document,sets,native_scope,endpoint:endpoint.cloned(),axis_ticket:None,
             native_epochs:(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()),
             target:game_input::per_game_virtual_target_override(scope.game),face:game_input::virtual_face_layout(scope.game)})
     }
@@ -1601,6 +1613,11 @@ impl ConfigReview {
                 }else{t.label().to_owned()}));
                 (if gear{t!("Edit or clear binding")}else{t!("Select binding")},labels,
                     picked.and_then(|v|NativeTarget::CHOICES.iter().position(|t|*t==v)).map_or(0,|i|i+1))
+            }
+            ReviewKind::DpadMode=>{
+                let picked=self.axis_ticket.as_ref().map(|ticket|ticket.tuning.dpad_mode);
+                (t!("Native D-Pad mode (saved)"),NATIVE_DPAD_CHOICES.iter().map(|&mode|native_dpad_mode_label(mode).to_owned()).collect(),
+                    picked.and_then(|mode|NATIVE_DPAD_CHOICES.iter().position(|&v|v==mode)).unwrap_or(usize::MAX))
             }
             ReviewKind::Trigger=>{
                 let vals=[TriggerCurvePreset::Linear,TriggerCurvePreset::Relaxed,TriggerCurvePreset::Aggressive,TriggerCurvePreset::HairTrigger];
@@ -1640,11 +1657,11 @@ impl ConfigReview {
     fn action_indices(&self)->Vec<usize> {
         self.sets.as_ref().map(|s|(0..s.sets.len()).filter(|&i|s.selectable(i)).collect()).unwrap_or_default()
     }
-    fn apply(&self,bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice,index:usize)->bool {
+    fn apply(&self,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,selected:Option<&NativeEndpoint>,index:usize)->bool {
         if self.scope!=scope || self.saved!=*saved || f.app.state.steam_id!=scope.owner || overview_busy(f,scope.game)
             || client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=self.revision
             || device_roster().as_ref()!=Some(&self.devices)
-            || (if matches!(self.kind,ReviewKind::ActionSet) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) })!=self.document
+            || (if matches!(self.kind,ReviewKind::ActionSet|ReviewKind::DpadMode) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) })!=self.document
             || controller_config(scope.game)!=self.expected { return false; }
         let (_,options,_)=self.options(); if index>=options.len(){return false;}
         if let ReviewKind::Native(source,_) = self.kind {
@@ -1652,6 +1669,13 @@ impl ConfigReview {
             if self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()) ||
                 native_ui_scope(bp,f,scope,saved,&self.expected,&self.devices,self.endpoint.as_ref()).as_ref()!=Some(identity){return false;}
             return save_native_target(scope.game,&self.expected,identity,source,index.checked_sub(1).and_then(|i|NativeTarget::CHOICES.get(i)).copied());
+        }
+        if self.kind==ReviewKind::DpadMode {
+            if !client::STANDALONE_ARM || self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return false;}
+            let Some(ticket)=self.axis_ticket.as_ref()else{return false;};
+            let Some(&dpad_mode)=NATIVE_DPAD_CHOICES.get(index)else{return false;};
+            return scoped_axis_tuning_compare_write(bp,ui,f,scope.game,selected,ticket,
+                ScopedAxisTuning{dpad_mode,..ticket.tuning});
         }
         if self.kind==ReviewKind::ActionSet {
             return self.action_indices().get(index).is_some_and(|&i|self.sets.as_ref().is_some_and(|ctx|save_real_action_set(bp, f, scope,saved,ctx,i)));
@@ -1975,6 +1999,23 @@ impl Picker {
     fn open_config_review(&mut self,kind:ReviewKind,origin:ReviewOrigin,bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice) {
         if self.view!=View::Browse{return;}
         let Some(review)=ConfigReview::capture(kind,origin,scope,saved,bp,f,self.native_endpoint.as_ref()) else {self.record_controller_save(false);return;};
+        self.switch(View::ConfigChoice);
+        self.config_review=Some(review);
+    }
+    /// Native mode is separate from the four direction binding editors. Capture
+    /// a fresh entire saved-config CAS ticket only when this row is activated.
+    fn open_dpad_review(&mut self,origin:ReviewOrigin,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice){
+        if self.view!=View::Browse || !client::STANDALONE_ARM{return;}
+        let Some(ticket)=scoped_axis_tuning_read(bp,ui,f,scope.game,self.native_endpoint.as_ref())else{
+            self.record_controller_save(false);return;
+        };
+        let Some(mut review)=ConfigReview::capture(ReviewKind::DpadMode,origin,scope,saved,bp,f,Some(&ticket.endpoint))else{
+            self.record_controller_save(false);return;
+        };
+        if review.expected!=ticket.expected || review.native_scope.as_ref()!=Some(&ticket.scope){
+            self.record_controller_save(false);return;
+        }
+        review.axis_ticket=Some(ticket);
         self.switch(View::ConfigChoice);
         self.config_review=Some(review);
     }
@@ -3455,6 +3496,26 @@ fn draw_steam_configurator_editor(
             let source = selected_action_document(bp, f, scope, saved);
             let dpad = DpadRows::read(source.as_ref());
             y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, &dpad.behavior);
+            // Source document behavior stays above the separate native setting.
+            // Cached saved scope is display-only; opening must recapture live proof.
+            let mode=if client::STANDALONE_ARM && selected_endpoint(&snapshot,picker.native_endpoint.as_ref()).is_some(){
+                let identity=picker.native_paint_scope(bp,f,scope,saved,cfg);
+                scoped_dpad_saved(cfg,id,identity.as_ref())
+            }else{None};
+            let card=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
+            let control=cfg_paint::BindingRowControlLayout::compute(card,cs).standalone_dropdown;
+            let full=ui.clip_rect().contains_rect(control) && f.view.contains_rect(control);
+            let hit=mode.is_some().then(||bp.focus.item(ui,row_key("drop",0),control,ui.clip_rect(),Place::Page));
+            let focused=hit.as_ref().is_some_and(|h|h.focused);
+            if focused{bp.focus.hide_ring();}
+            cfg_paint::paint_standalone_dropdown_row(ui.painter(),card,cs,focused,t!("Native D-Pad mode (saved)"),
+                mode.map(native_dpad_mode_label).unwrap_or(t!("Unavailable")),
+                if mode.is_none(){State::Disabled}else if focused{State::Focused}else{State::Normal});
+            y+=card_h+card_gap;
+            if ready && full && !bp.focus.moved && hit.is_some_and(|h|h.activated){
+                picker.open_dpad_review(ReviewOrigin::Card(tab_idx,"drop",0),bp,ui,f,scope,saved);
+                ui.ctx().request_repaint();return view.height();
+            }
             for (idx, (ic, lbl)) in [
                 (Icon::DpadUp, t!("D-Pad Up")), (Icon::DpadDown, t!("D-Pad Down")),
                 (Icon::DpadLeft, t!("D-Pad Left")), (Icon::DpadRight, t!("D-Pad Right")),
@@ -4471,12 +4532,15 @@ fn saved_layout_readback(
 /// login/visit, document, endpoint and whole expected saved record private.
 pub(super) struct ScopedAxisEdit {
     visit:Visit,scope:serde_json::Value,endpoint:NativeEndpoint,
+    stamp:(u64,u64,u64,u64),
     expected:GameControllerConfig,pub tuning:ScopedAxisTuning,
 }
 pub(super) fn scoped_axis_tuning_read(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
     device:Option<&NativeEndpoint>)->Option<ScopedAxisEdit>{
     if !overview_interactive(bp,ui,f,id) || overview_busy(f,id){return None;}
     let visit=visit(bp,f,id)?;
+    let stamp=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
+        client::ActionSetSummary::selection_revision(id));
     let endpoint=selected_endpoint(&client::poll_controllers(),device.or(bp.settings.layout.native_endpoint.as_ref()))?;
     let saved=client::app_binding(id);
     let expected=controller_config(id);
@@ -4484,7 +4548,9 @@ pub(super) fn scoped_axis_tuning_read(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
     let roster=device_roster()?;
     let scope=native_ui_scope(bp,f,visit,&saved,&expected,&roster,Some(&endpoint))?;
     let tuning=NativeAxisGroup::desired(id,&expected.native_axes,&scope)?;
-    Some(ScopedAxisEdit{visit,scope,endpoint,expected,tuning})
+    if stamp!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
+        client::ActionSetSummary::selection_revision(id)){return None;}
+    Some(ScopedAxisEdit{visit,scope,endpoint,stamp,expected,tuning})
 }
 pub(super) fn scoped_axis_tuning_compare_write(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
     selected:Option<&NativeEndpoint>,ticket:&ScopedAxisEdit,next:ScopedAxisTuning)->bool{
@@ -4492,7 +4558,7 @@ pub(super) fn scoped_axis_tuning_compare_write(bp:&BigPicture,ui:&Ui,f:&Frame,id
     // selected device; a user selecting B while A's review is open revokes A.
     let Some(current)=scoped_axis_tuning_read(bp,ui,f,id,selected)else{return false;};
     if current.visit!=ticket.visit || current.scope!=ticket.scope || current.expected!=ticket.expected
-        || current.endpoint!=ticket.endpoint || current.tuning!=ticket.tuning || !next.valid(){return false;}
+        || current.endpoint!=ticket.endpoint || current.stamp!=ticket.stamp || current.tuning!=ticket.tuning || !next.valid(){return false;}
     let mut store=controller_config_store().lock().unwrap_or_else(|e|e.into_inner());
     if store.get(id)!=ticket.expected{return false;}
     let mut cfg=ticket.expected.clone();
@@ -4831,6 +4897,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 paint::wrapped(ui.painter(),f.view.left_top()+vec2(f.pad,12.0*s),reason,
                     w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
             }
+            if review.kind==ReviewKind::DpadMode {
+                paint::wrapped(ui.painter(),f.view.left_top()+vec2(f.pad,12.0*s),
+                    t!("Native virtual pad only; saved mode does not confirm game output."),
+                    w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
+            }
             if matches!(review.kind,ReviewKind::Target|ReviewKind::Face) {
                 // Missing checked preference writer is a real OPEN. Keep the
                 // chooser available, expose current value and clear reason.
@@ -4845,7 +4916,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 SpDropdownOutcome::Cancelled=>{picker.back();}
                 SpDropdownOutcome::Selected(i) if ready=>{
                     if i!=cancel {
-                        let apply=||review.apply(bp,f,scope,&saved,i);
+                        let apply=||review.apply(bp,ui,f,scope,&saved,picker.native_endpoint.as_ref(),i);
                         let ok=match (input.as_ref(),wake){(Some(src),Some(stamp))=>src.if_current(stamp,apply).unwrap_or(false),(None,None)=>apply(),_=>false};
                         if !ok {f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));}
                         picker.record_controller_save(ok);
@@ -5626,6 +5697,27 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                 picker.native_endpoint=Some(endpoint);picker.native_view_cache=None;bp.focus.moved=true;ui.ctx().request_repaint();
                                 bp.settings.layout=picker;return Some(y-top);
                             }
+                        }
+                    }
+                    if picker.steam_section==ControllerBindingSection::Dpad {
+                        let mode=if client::STANDALONE_ARM && selected_endpoint(&snapshot,picker.native_endpoint.as_ref()).is_some(){
+                            let identity=picker.native_paint_scope(bp,f,scope,&saved,&cfg);
+                            scoped_dpad_saved(&cfg,id,identity.as_ref())
+                        }else{None};
+                        let row=rect(y);
+                        let full=ui.clip_rect().contains_rect(row) && f.view.contains_rect(row);
+                        let key=stage2_key("native-dpad-mode");
+                        let hit=mode.is_some().then(||bp.focus.item(ui,key,row,ui.clip_rect(),Place::Page));
+                        let focused=hit.as_ref().is_some_and(|h|h.focused);
+                        if focused{bp.focus.hide_ring();}
+                        use cfg_paint::ControlVisualState as State;
+                        cfg_paint::paint_inline_action_row(ui.painter(),row,s,focused,t!("Native D-Pad mode (saved)"),
+                            mode.map(native_dpad_mode_label).unwrap_or(t!("Unavailable")),
+                            if mode.is_none(){State::Disabled}else if focused{State::Focused}else{State::Normal});
+                        y+=step;
+                        if ready && full && !bp.focus.moved && hit.is_some_and(|h|h.activated){
+                            picker.open_dpad_review(ReviewOrigin::Stage("native-dpad-mode"),bp,ui,f,scope,&saved);
+                            ui.ctx().request_repaint();bp.settings.layout=picker;return Some(y-top);
                         }
                     }
                     let section_rows: Vec<(&BindingRowSpec, SteamRowAction)> = spec
@@ -7825,7 +7917,7 @@ mod w25_native_card_tests {
                     assert!(focus.insert(origin.id(visit,4)));
                     let mut p=Picker{view:View::ConfigChoice, config_review:Some(ConfigReview{
                         kind:ReviewKind::Native(s,gear),origin,scope:visit,saved:BindingChoice::Auto,revision:0,
-                        expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,native_epochs:(0,0,0),
+                        expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,axis_ticket:None,native_epochs:(0,0,0),
                         target:None,face:FaceButtonLayout::NintendoABXY}),..Default::default()};
                     assert!(p.back() && p.view==View::Browse);
                     assert!(p.config_review.is_none()); // Back retires the review, not just its view.
@@ -7836,6 +7928,43 @@ mod w25_native_card_tests {
         assert_eq!((sources.len(),focus.len()),(20,40));
         assert!(native_card(Tab::Trackpads,20,false).is_none());
     }
+    #[test]
+    fn w28_native_dpad_mode_options_independent_from_four_direction_cards(){
+        let visit=Visit{owner:7,game:42,opened:1};
+        let origin=ReviewOrigin::Card(1,"drop",0);
+        for idx in 0..4 {
+            let (tab,n)=key_card(DPAD_KEYS[idx]).unwrap();
+            assert_eq!((tab,n),(Tab::Dpad,idx));
+            for tag in ["iprim","igear"] {
+                assert_ne!(origin.id(visit,9),ReviewOrigin::Card(1,tag,idx).id(visit,9));
+            }
+        }
+        assert_eq!(NATIVE_DPAD_CHOICES.len(),3);
+        assert_eq!(NATIVE_DPAD_CHOICES[0],NativeDpadMode::Unchanged);
+        assert_ne!(native_dpad_mode_label(NativeDpadMode::FourWay),native_dpad_mode_label(NativeDpadMode::Combined));
+        assert_eq!(scoped_dpad_saved(&GameControllerConfig::default(),42,None),None);
+        let legacy=serde_json::json!({"game":42,"account":7,"choice":BindingChoice::Auto,"layout_sha256":"a".repeat(64)});
+        assert_eq!(scoped_dpad_saved(&GameControllerConfig::default(),42,Some(&legacy)),None);
+        let owner=76561197960265729u64;
+        let exact=serde_json::json!({"scope_version":2,"game":42,"owner":owner,"login_epoch":1,
+            "account":model::account_id(owner),"choice":BindingChoice::Auto,"layout_sha256":"a".repeat(64),"copy_sha256":"b".repeat(64),
+            "device":{"backend":"SDL3","id":"fixture","generation":7,"epoch":"test","vendor":1,"product":2}});
+        let mut cfg=GameControllerConfig::default();
+        assert_eq!(scoped_dpad_saved(&cfg,42,Some(&exact)),Some(NativeDpadMode::Unchanged));
+        assert!(NativeAxisGroup::set(42,&mut cfg.native_axes,&exact,ScopedAxisTuning::default(),
+            ScopedAxisTuning{dpad_mode:NativeDpadMode::FourWay,..Default::default()}));
+        assert_eq!(scoped_dpad_saved(&cfg,42,Some(&exact)),Some(NativeDpadMode::FourWay));
+        let mut changed=exact;changed["device"]["generation"]=8.into();
+        assert_eq!(scoped_dpad_saved(&cfg,42,Some(&changed)),Some(NativeDpadMode::Unchanged));
+        let mut picker=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
+            kind:ReviewKind::DpadMode,origin,scope:visit,saved:BindingChoice::Auto,revision:0,
+            expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,
+            axis_ticket:None,native_epochs:(0,0,0),target:None,face:FaceButtonLayout::NintendoABXY
+        }),..Default::default()};
+        assert!(picker.back());
+        assert_eq!(picker.config_return.unwrap().id(visit,10),origin.id(visit,10));
+    }
+
     #[test]
     fn sparse_native_entry_preserves_inherit_and_rejects_stale_disk() {
         let tmp=tempfile::tempdir().unwrap();

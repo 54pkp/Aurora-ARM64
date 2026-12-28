@@ -12,13 +12,16 @@ use std::{
     hash::BuildHasher,
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
-    time::SystemTime,
+    sync::{Arc, Condvar, LazyLock, Mutex, atomic::{AtomicU64, Ordering}, mpsc::{SyncSender, TrySendError}},
+    time::{Duration, Instant, SystemTime},
 };
 
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PIXELS: u64 = 32 * 1024 * 1024;
-const MAX_ENTRIES: usize = 4096;
+const MAX_ENTRIES: usize = 512;
+const MAX_CACHED_BYTES: usize = 32 * 1024 * 1024;
+const REVALIDATE: Duration = Duration::from_secs(5);
+const QUEUE_BACKOFF: Duration = Duration::from_millis(160);
 const PREFIX: &str = "file:///aurora-local-art/";
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -39,14 +42,169 @@ struct Fingerprint {
     identity: (u64, u64),
 }
 
+type ArtKey = (model::AppId, &'static str);
+
+#[derive(Clone)]
+struct Wake {
+    ctx: egui::Context,
+    view: egui::ViewportId,
+}
+impl Wake {
+    fn from_context(ctx: &egui::Context) -> Self {
+        Self { ctx: ctx.clone(), view: ctx.viewport_id() }
+    }
+    fn repaint(self) {
+        self.ctx.request_repaint_of(self.view);
+    }
+}
+
+// Legacy art URL helpers have no Ui/Context parameter. Scope a wake target
+// to the paint pass, not to a process-global strong reference to a window.
+thread_local! {
+    static PAINT: std::cell::RefCell<Vec<Wake>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct Source {
+    identity: Registered,
+    uri: String,
+    body: Bytes,
+    size: egui::Vec2,
+}
+
+struct Slot {
+    revision: u64,
+    request: Option<u64>,
+    mutation: Option<u64>,
+    next_probe: Instant,
+    touched: Instant,
+    ready: Option<Source>,
+    waiters: Vec<Wake>,
+}
+impl Slot {
+    fn new(now: Instant) -> Self {
+        Self {
+            revision: ticket(), request: None, mutation: None,
+            next_probe: now, touched: now, ready: None, waiters: Vec::new(),
+        }
+    }
+    fn idle(&self) -> bool {
+        self.request.is_none() && self.mutation.is_none()
+    }
+    fn wait_for(&mut self, wake: &Wake) {
+        if self.waiters.len() < 8 && !self.waiters.iter().any(|w|
+            w.view == wake.view && w.ctx == wake.ctx
+        ) {
+            self.waiters.push(wake.clone());
+        }
+    }
+}
+
 #[derive(Default)]
 struct Registry {
-    entries: HashMap<String, Registered>,
-    order: VecDeque<String>,
+    slots: HashMap<ArtKey, Slot>,
+    uris: HashMap<String, ArtKey>,
+    cached_bytes: usize,
 }
+impl Registry {
+    fn pull_source(&mut self, key: ArtKey) {
+        if let Some(old) = self.slots.get_mut(&key).and_then(|slot| slot.ready.take()) {
+            self.uris.remove(&old.uri);
+            self.cached_bytes -= old.body.len();
+        }
+    }
+
+    fn evict_slot(&mut self) -> bool {
+        let Some((&key, _)) = self.slots.iter().filter(|(_, s)| s.idle())
+            .min_by_key(|(_, s)| s.touched) else { return false };
+        self.pull_source(key);
+        self.slots.remove(&key);
+        true
+    }
+
+    fn slot(&mut self, key: ArtKey, now: Instant) -> Option<&mut Slot> {
+        if !self.slots.contains_key(&key) && self.slots.len() >= MAX_ENTRIES && !self.evict_slot() {
+            return None;
+        }
+        Some(self.slots.entry(key).or_insert_with(|| Slot::new(now)))
+    }
+
+    fn source_for(&self, uri: &str) -> Option<&Source> {
+        let key = self.uris.get(uri)?;
+        let source = self.slots.get(key)?.ready.as_ref()?;
+        (source.uri == uri && (source.identity.app, source.identity.kind) == *key)
+            .then_some(source)
+    }
+
+    fn accepts_probe(&self, job: &Probe) -> bool {
+        self.slots.get(&job.key).is_some_and(|s|
+            s.revision == job.revision && s.request == Some(job.id) && s.mutation.is_none()
+        )
+    }
+
+    fn publish(&mut self, job: &Probe, root: &Path, mut result: Option<Source>, now: Instant) -> Vec<Wake> {
+        if !self.accepts_probe(job) {
+            return Vec::new();
+        }
+        // Also validate the result against the original logical source. No pathname
+        // from the UI or a loader URI can register a different slot.
+        if result.as_ref().is_some_and(|s| {
+            let (app, kind) = job.key;
+            (s.identity.app, s.identity.kind) != job.key
+                || s.identity.path != root.join(app.to_string()).join(format!("{kind}.{}", s.identity.ext))
+        }) {
+            result = None;
+        }
+        self.pull_source(job.key);
+        if let Some(source) = result {
+            // Pending slots are bounded by the queue. If they occupy the budget,
+            // drop only their retained published bodies, not their probe tickets.
+            while self.cached_bytes + source.body.len() > MAX_CACHED_BYTES {
+                let oldest = self.slots.iter().filter(|(_, s)| s.ready.is_some())
+                    .min_by_key(|(_, s)| s.touched).map(|(&k, _)| k);
+                let Some(key) = oldest else { break };
+                self.pull_source(key);
+                if let Some(s) = self.slots.get_mut(&key) {
+                    s.next_probe = now;
+                }
+            }
+            self.cached_bytes += source.body.len();
+            self.uris.insert(source.uri.clone(), job.key);
+            self.slots.get_mut(&job.key).unwrap().ready = Some(source);
+        }
+        let slot = self.slots.get_mut(&job.key).unwrap();
+        slot.request = None;
+        slot.next_probe = now + REVALIDATE;
+        std::mem::take(&mut slot.waiters)
+    }
+
+    fn apply_mutation(&mut self, key: ArtKey, id: u64) {
+        self.pull_source(key);
+        if let Some(slot) = self.slots.get_mut(&key) {
+            slot.revision = id;
+            slot.request = None;
+            slot.mutation = Some(id);
+        }
+    }
+
+    fn finish_mutation(&mut self, key: ArtKey, id: u64, now: Instant) -> Option<Vec<Wake>> {
+        let slot = self.slots.get_mut(&key)?;
+        if slot.mutation != Some(id) || slot.revision != id {
+            return None;
+        }
+        slot.mutation = None;
+        slot.next_probe = now;
+        Some(std::mem::take(&mut slot.waiters))
+    }
+}
+
 static KNOWN: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
 static TOKEN_A: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 static TOKEN_B: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn ticket() -> u64 {
+    SEQUENCE.fetch_add(1, Ordering::Relaxed)
+}
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "untrusted artwork")
@@ -224,57 +382,238 @@ fn secure_open(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-fn token(entry: &Registered) -> String {
-    // The random per-process hash keys keep URI tokens independent of
-    // raw paths and prevent simple guesses of sequential registration IDs.
-    format!("{PREFIX}{:016x}{:016x}.{}", TOKEN_A.hash_one(entry), TOKEN_B.hash_one(entry), entry.ext)
+fn token(entry: &Registered, revision: u64) -> String {
+    let identity = (entry, revision);
+    format!("{PREFIX}{:016x}{:016x}.{}",
+        TOKEN_A.hash_one(identity), TOKEN_B.hash_one(identity), entry.ext)
 }
 
-/// Only the Aurora config custom-art producer can register a known slot.
-/// Never accept a string URL, dynamic filename, directory, or a remote path.
-pub(crate) fn uri(root: &Path, app: model::AppId, kind: &str, ext: &str) -> Option<String> {
+// Disk, full bytes, and decoder header validation belong to the source worker.
+// Preserve all original local-only and same-file checks on that exact handle.
+fn read_source(root: &Path, app: model::AppId, kind: &str, ext: &str, revision: u64) -> Option<Source> {
     let kind = approved_kind(kind)?;
     let ext = approved_ext(ext)?;
     if app == 0 || !root.is_absolute() || root.file_name()?.to_str()? != "custom-art" {
         return None;
     }
     let path = root.join(app.to_string()).join(format!("{kind}.{ext}"));
-    let mut file = secure_open(&path).ok()?;
-    let stamp = fingerprint(&file).ok()?;
+    let file = secure_open(&path).ok()?;
+    let before = fingerprint(&file).ok()?;
     let mut header = [0; 12];
-    file.read_exact(&mut header).ok()?;
+    (&file).read_exact(&mut header).ok()?;
     if !matches_magic(ext, &header) {
         return None;
     }
-    let entry = Registered { path, app, kind, ext, stamp };
-    let uri = token(&entry);
-    let mut known = KNOWN.lock().ok()?;
-    known.order.retain(|key| key != &uri);
-    known.order.push_back(uri.clone());
-    known.entries.insert(uri.clone(), entry);
-    while known.entries.len() > MAX_ENTRIES {
-        let key = known.order.pop_front()?;
-        known.entries.remove(&key);
+    let mut bytes = Vec::with_capacity(before.len as usize);
+    bytes.extend_from_slice(&header);
+    (&file).take(MAX_BYTES + 1 - header.len() as u64).read_to_end(&mut bytes).ok()?;
+    let after = fingerprint(&file).ok()?;
+    if before != after || bytes.len() as u64 != before.len
+        || fingerprint(&secure_open(&path).ok()?).ok()? != before
+    {
+        return None;
     }
-    Some(uri)
+    let dims = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format().ok()?.into_dimensions().ok()?;
+    if dims.0 == 0 || dims.1 == 0 || dims.0 > 8192 || dims.1 > 8192
+        || u64::from(dims.0) * u64::from(dims.1) > MAX_PIXELS
+    {
+        return None;
+    }
+    let identity = Registered { path, app, kind, ext, stamp: before };
+    Some(Source {
+        uri: token(&identity, revision), identity, body: Bytes::from(bytes),
+        size: egui::vec2(dims.0 as f32, dims.1 as f32),
+    })
 }
 
-pub(crate) fn revoke(app: model::AppId, kind: &str) {
-    if let Ok(mut known) = KNOWN.lock() {
-        let keys: Vec<_> = known.entries.iter()
-            .filter(|(_, e)| e.app == app && e.kind == kind)
-            .map(|(key, _)| key.clone()).collect();
-        for key in keys {
-            known.entries.remove(&key);
-            known.order.retain(|existing| existing != &key);
+struct Probe { key: ArtKey, revision: u64, id: u64 }
+struct Mutation { key: ArtKey, id: u64, wake: Wake, apply: Box<dyn FnOnce() + Send> }
+
+static PROBES: LazyLock<SyncSender<Probe>> = LazyLock::new(|| {
+    let (send, recv) = std::sync::mpsc::sync_channel::<Probe>(32);
+    let recv = Arc::new(Mutex::new(recv));
+    for i in 0..2 {
+        let recv = recv.clone();
+        let _ = std::thread::Builder::new().name(format!("aurora-local-art-{i}")).spawn(move || {
+            loop {
+                let Ok(job) = recv.lock().unwrap().recv() else { break };
+                if !KNOWN.lock().unwrap().accepts_probe(&job) {
+                    continue;
+                }
+                let root = client::store::config_dir().join("custom-art");
+                let (app, kind) = job.key;
+                let found = ["png", "jpg", "jpeg", "webp"].iter()
+                    .find_map(|ext| read_source(&root, app, kind, ext, job.revision));
+                let wakes = KNOWN.lock().unwrap().publish(&job, &root, found, Instant::now());
+                for wake in wakes {
+                    wake.repaint();
+                }
+            }
+        });
+    }
+    send
+});
+
+const MAX_MUTATION_KEYS: usize = 8;
+
+#[derive(Default)]
+struct MutationQueue {
+    order: VecDeque<ArtKey>,
+    by_key: HashMap<ArtKey, Mutation>,
+}
+impl MutationQueue {
+    fn push_latest(&mut self, work: Mutation) -> bool {
+        let key = work.key;
+        if self.by_key.contains_key(&key) {
+            self.by_key.insert(key, work);
+            return true;
+        }
+        if self.order.len() >= MAX_MUTATION_KEYS {
+            return false;
+        }
+        self.order.push_back(key);
+        self.by_key.insert(key, work);
+        true
+    }
+
+    fn take(&mut self) -> Option<Mutation> {
+        let key = self.order.pop_front()?;
+        self.by_key.remove(&key)
+    }
+}
+
+struct Mutator {
+    queue: Arc<(Mutex<MutationQueue>, Condvar)>,
+    available: bool,
+}
+
+static MUTATIONS: LazyLock<Mutator> = LazyLock::new(|| {
+    let queue = Arc::new((Mutex::new(MutationQueue::default()), Condvar::new()));
+    let inbox = queue.clone();
+    let worker = std::thread::Builder::new().name("aurora-custom-art-change".into()).spawn(move || {
+        loop {
+            let work = {
+                let (lock, signal) = &*inbox;
+                let mut pending = lock.lock().unwrap();
+                loop {
+                    if let Some(work) = pending.take() {
+                        break work;
+                    }
+                    pending = signal.wait(pending).unwrap();
+                }
+            };
+            let current = KNOWN.lock().unwrap().slots.get(&work.key)
+                .is_some_and(|s| s.mutation == Some(work.id));
+            if !current {
+                continue;
+            }
+            // Preserve the existing guarded persistence helpers. Serial writes
+            // plus latest-per-slot queueing keep a late selection from replacing a reset.
+            (work.apply)();
+            let wakes = KNOWN.lock().unwrap().finish_mutation(work.key, work.id, Instant::now());
+            if let Some(mut wakes) = wakes {
+                work.wake.ctx.forget_all_images();
+                wakes.retain(|w| w.ctx != work.wake.ctx || w.view != work.wake.view);
+                work.wake.repaint();
+                for wake in wakes {
+                    wake.repaint();
+                }
+            }
+        }
+    });
+    Mutator { queue, available: worker.is_ok() }
+});
+
+pub(crate) fn change(ctx: &egui::Context, app: model::AppId, kind: &str, apply: impl FnOnce() + Send + 'static) {
+    let (Some(kind), true) = (approved_kind(kind), app != 0) else { return };
+    if !MUTATIONS.available {
+        return;
+    }
+    let key = (app, kind);
+    let wake = Wake::from_context(ctx);
+    let view = wake.view;
+    let mut known = KNOWN.lock().unwrap();
+    if known.slot(key, Instant::now()).is_none() {
+        return;
+    }
+    let id = ticket();
+    let (lock, signal) = &*MUTATIONS.queue;
+    let mut queue = lock.lock().unwrap();
+    if queue.push_latest(Mutation { key, id, wake, apply: Box::new(apply) }) {
+        // Commit acceptance while holding both locks, before the worker can take it.
+        known.apply_mutation(key, id);
+        drop(known);
+        drop(queue);
+        signal.notify_one();
+        ctx.request_repaint_of(view);
+    }
+}
+
+pub(crate) fn lookup(app: model::AppId, kind: &str) -> Option<String> {
+    let kind = approved_kind(kind)?;
+    if app == 0 {
+        return None;
+    }
+    let wake = PAINT.with(|stack| stack.borrow().last().cloned());
+    let key = (app, kind);
+    let now = Instant::now();
+    let mut known = KNOWN.lock().ok()?;
+    let slot = known.slot(key, now)?;
+    slot.touched = now;
+    let uri = slot.ready.as_ref().map(|s| s.uri.clone());
+    if slot.mutation.is_some() || slot.request.is_some() {
+        if let Some(w) = &wake {
+            slot.wait_for(w);
+        }
+        return uri;
+    }
+    if now < slot.next_probe {
+        return uri;
+    }
+    let id = ticket();
+    let probe = Probe { key, revision: slot.revision, id };
+    let retry = match PROBES.try_send(probe) {
+        Ok(()) => {
+            slot.request = Some(id);
+            if let Some(w) = &wake {
+                slot.wait_for(w);
+            }
+            None
+        }
+        Err(TrySendError::Full(_)) => Some(QUEUE_BACKOFF),
+        Err(TrySendError::Disconnected(_)) => Some(REVALIDATE),
+    };
+    if let Some(retry) = retry {
+        slot.next_probe = now + retry;
+        drop(known);
+        if let Some(w) = wake {
+            w.ctx.request_repaint_after_for(retry, w.view);
         }
     }
+    uri
+}
+
+pub(crate) fn is_registered_uri(uri: &str) -> bool {
+    !uri.starts_with(PREFIX) || KNOWN.lock().ok().is_some_and(|known| known.source_for(uri).is_some())
 }
 
 pub(crate) fn install(ctx: &egui::Context) {
     let loader = LocalArt;
     if !ctx.is_loader_installed(loader.id()) {
         ctx.add_bytes_loader(Arc::new(loader));
+        ctx.on_begin_pass("aurora-local-art-begin", Arc::new(|ui| {
+            PAINT.with(|stack| stack.borrow_mut().push(Wake::from_context(ui.ctx())));
+        }));
+        ctx.on_end_pass("aurora-local-art-end", Arc::new(|ui| {
+            PAINT.with(|stack| {
+                let mut stack = stack.borrow_mut();
+                let view = ui.ctx().viewport_id();
+                if let Some(index) = stack.iter().rposition(|w| w.view == view && &w.ctx == ui.ctx()) {
+                    stack.remove(index);
+                }
+            });
+        }));
     }
 }
 
@@ -287,41 +626,20 @@ impl BytesLoader for LocalArt {
         if !uri.starts_with(PREFIX) {
             return Err(LoadError::NotSupported);
         }
-        let unavailable = || LoadError::Loading("HTTP 404 local artwork unavailable".into());
-        let entry = KNOWN.lock().ok()
-            .and_then(|known| known.entries.get(uri).cloned())
-            .ok_or_else(unavailable)?;
-        let file = secure_open(&entry.path).map_err(|_| unavailable())?;
-        let before = fingerprint(&file).map_err(|_| unavailable())?;
-        if before != entry.stamp {
-            return Err(unavailable());
-        }
-        let mut bytes = Vec::new();
-        (&file).take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|_| unavailable())?;
-        let after = fingerprint(&file).map_err(|_| unavailable())?;
-        if before != after || bytes.len() as u64 != before.len || !matches_magic(entry.ext, &bytes) {
-            return Err(unavailable());
-        }
-        let dims = image::ImageReader::new(std::io::Cursor::new(&bytes))
-            .with_guessed_format().map_err(|_| unavailable())?
-            .into_dimensions().map_err(|_| unavailable())?;
-        if dims.0 == 0 || dims.1 == 0 || dims.0 > 8192 || dims.1 > 8192
-            || u64::from(dims.0) * u64::from(dims.1) > MAX_PIXELS
-        {
-            return Err(unavailable());
-        }
-        // A Change/Reset could revoke the slot while the image was read.
-        if !KNOWN.lock().ok().is_some_and(|known| known.entries.get(uri) == Some(&entry)) {
-            return Err(unavailable());
-        }
-        let mime = match entry.ext { "png" => "image/png", "webp" => "image/webp", _ => "image/jpeg" };
-        Ok(BytesPoll::Ready { size: None, bytes: Bytes::from(bytes), mime: Some(mime.to_owned()) })
+        let known = KNOWN.lock().map_err(|_| LoadError::Loading("local artwork unavailable".into()))?;
+        let source = known.source_for(uri)
+            .ok_or_else(|| LoadError::Loading("HTTP 404 local artwork unavailable".into()))?;
+        let mime = match source.identity.ext { "png" => "image/png", "webp" => "image/webp", _ => "image/jpeg" };
+        Ok(BytesPoll::Ready { size: Some(source.size), bytes: source.body.clone(), mime: Some(mime.into()) })
     }
 
-    // The registry stores metadata only. Egui owns and trims decoded images.
+    // Keep small, bounded compressed sources across texture uploads. A newer
+    // Change/Reset revokes the actual registration independently of egui.
     fn forget(&self, _: &str) {}
     fn forget_all(&self) {}
-    fn byte_size(&self) -> usize { 0 }
+    fn byte_size(&self) -> usize {
+        KNOWN.lock().map_or(0, |known| known.cached_bytes)
+    }
 }
 
 #[cfg(test)]
@@ -334,61 +652,138 @@ mod tests {
         out.into_inner()
     }
 
-    #[test]
-    fn w10_local_art_only_exact_registered_slots_and_revoke() {
+    fn fixture(app: model::AppId) -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("custom-art");
-        let app = 896_101;
         let path = root.join(app.to_string());
         std::fs::create_dir_all(&path).unwrap();
-        let bytes = png();
-        std::fs::write(path.join("capsule.png"), &bytes).unwrap();
-        std::fs::write(path.join("hero.png"), &bytes).unwrap();
-        let ctx = egui::Context::default();
-        install(&ctx);
-        let registered = uri(&root, app, "capsule", "png").unwrap();
-        assert!(registered.starts_with(PREFIX));
-        assert_eq!(uri(&root, app, "capsule", "png"), Some(registered.clone()));
-        assert!(!registered.contains("capsule"));
-        assert!(matches!(ctx.try_load_bytes(&registered), Ok(BytesPoll::Ready { bytes: body, .. }) if body.as_ref() == bytes.as_slice()));
-        for raw in ["file:///tmp/capsule.png", "file://attacker/share/a.png", "file:///aurora-local-art/guess.png",
-            "https://invalid.example/secret.png"] {
-            assert!(ctx.try_load_bytes(raw).is_err());
-        }
-        assert!(uri(&root, app, "../capsule", "png").is_none());
-        assert!(uri(&root, app, "hero", "../png").is_none());
-        assert!(uri(&temp.path(), app, "hero", "png").is_none());
-        assert!(uri(&root, 0, "capsule", "png").is_none());
-        assert!(uri(&root, app, "hero", "jpg").is_none());
-        revoke(app, "capsule");
-        assert!(ctx.try_load_bytes(&registered).is_err());
+        std::fs::write(path.join("capsule.png"), png()).unwrap();
+        (temp, root)
+    }
+
+    fn pending(reg: &mut Registry, key: ArtKey, now: Instant) -> Probe {
+        let slot = reg.slot(key, now).unwrap();
+        let id = ticket();
+        slot.request = Some(id);
+        Probe { key, id, revision: slot.revision }
     }
 
     #[test]
-    fn w10_local_art_rejects_wrong_magic_oversize_and_replacement() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("custom-art");
-        let app = 896_102;
+    fn w28_local_art_misses_do_not_block_and_warm_source_does_not_reopen() {
+        let key = (896_101, "capsule");
+        let (_tmp, root) = fixture(key.0);
+        let mut reg = Registry::default();
+        let now = Instant::now();
+        let probe = pending(&mut reg, key, now);
+        let (entered, in_flight) = std::sync::mpsc::channel();
+        let (allow, slow) = std::sync::mpsc::channel();
+        let revision = probe.revision;
+        let base = root.clone();
+        let worker = std::thread::spawn(move || {
+            entered.send(()).unwrap();
+            slow.recv().unwrap();
+            read_source(&base, key.0, key.1, "png", revision)
+        });
+        in_flight.recv().unwrap();
+        let wake = Wake::from_context(&egui::Context::default());
+        // Repeated paints while synthetic I/O is suspended only add one waiter.
+        for _ in 0..10 {
+            let slot = reg.slots.get_mut(&key).unwrap();
+            assert!(slot.ready.is_none());
+            assert_eq!(slot.request, Some(probe.id));
+            slot.wait_for(&wake);
+        }
+        allow.send(()).unwrap();
+        let source = worker.join().unwrap().unwrap();
+        let uri = source.uri.clone();
+        assert_eq!(reg.publish(&probe, &root, Some(source), now).len(), 1);
+        assert_eq!(reg.source_for(&uri).unwrap().size, egui::vec2(2.0, 2.0));
+        std::fs::write(root.join(key.0.to_string()).join("capsule.png"), b"replacement").unwrap();
+        // Warm source returns the checked immutable bytes. A later probe of the
+        // same file no longer advertises its old revision.
+        assert_eq!(reg.source_for(&uri).unwrap().body.as_ref(), png().as_slice());
+        let newer = pending(&mut reg, key, now + REVALIDATE);
+        reg.publish(&newer, &root, read_source(&root, key.0, key.1, "png", newer.revision), now);
+        assert!(reg.source_for(&uri).is_none());
+    }
+
+    #[test]
+    fn w28_local_art_reselect_reset_and_foreign_slot_discard_late_result() {
+        let key = (896_102, "capsule");
+        let (_tmp, root) = fixture(key.0);
+        let now = Instant::now();
+        let mut reg = Registry::default();
+        let old = pending(&mut reg, key, now);
+        let source = read_source(&root, key.0, key.1, "png", old.revision).unwrap();
+        let uri = source.uri.clone();
+        let change = ticket();
+        let clear = ticket();
+        reg.apply_mutation(key, change);
+        reg.apply_mutation(key, clear);
+        assert!(reg.finish_mutation(key, change, now).is_none());
+        assert!(reg.publish(&old, &root, Some(source), now).is_empty());
+        assert!(reg.source_for(&uri).is_none());
+        assert!(reg.finish_mutation(key, clear, now).is_some());
+        let foreign = pending(&mut reg, (896_103, "capsule"), now);
+        reg.publish(&foreign, &root, read_source(&root, key.0, key.1, "png", foreign.revision), now);
+        assert!(reg.slots[&foreign.key].ready.is_none());
+        // The same AppID in another configured root is still a foreign source.
+        let (_other_tmp, other_root) = fixture(key.0);
+        let rival = pending(&mut reg, key, now);
+        reg.publish(&rival, &root, read_source(&other_root, key.0, key.1, "png", rival.revision), now);
+        assert!(reg.slots[&key].ready.is_none());
+        let newest = pending(&mut reg, key, now);
+        let new = read_source(&root, key.0, key.1, "png", newest.revision).unwrap();
+        assert_ne!(new.uri, uri);
+        reg.publish(&newest, &root, Some(new), now);
+        assert_eq!(reg.uris.len(), 1);
+        assert!(reg.source_for(&uri).is_none());
+    }
+
+    #[test]
+    fn w28_local_art_mutation_queue_coalesces_newest_slot_even_at_capacity() {
+        let ctx = egui::Context::default();
+        let mut queue = MutationQueue::default();
+        let request = |app, id| Mutation {
+            key: (app, "capsule"), id, wake: Wake::from_context(&ctx), apply: Box::new(|| {}),
+        };
+        for app in 1..=MAX_MUTATION_KEYS as model::AppId {
+            assert!(queue.push_latest(request(app, u64::from(app))));
+        }
+        assert!(!queue.push_latest(request(100, 100)));
+        assert!(queue.push_latest(request(1, 101)));
+        assert_eq!(queue.order.len(), MAX_MUTATION_KEYS);
+        assert_eq!(queue.take().unwrap().id, 101);
+        assert_eq!(queue.take().unwrap().id, 2);
+    }
+
+    #[test]
+    fn w28_local_art_only_exact_owned_slots_and_valid_files() {
+        let app = 896_104;
+        let (temp, root) = fixture(app);
         let path = root.join(app.to_string());
-        std::fs::create_dir_all(&path).unwrap();
+        let result = read_source(&root, app, "capsule", "png", 1).unwrap();
+        assert!(result.uri.starts_with(PREFIX));
+        assert!(!result.uri.contains("capsule"));
+        assert!(read_source(&root, app, "../capsule", "png", 1).is_none());
+        assert!(read_source(&root, app, "hero", "../png", 1).is_none());
+        assert!(read_source(temp.path(), app, "hero", "png", 1).is_none());
+        assert!(read_source(&root, 0, "capsule", "png", 1).is_none());
         std::fs::write(path.join("hero.png"), b"not a registered image").unwrap();
-        assert!(uri(&root, app, "hero", "png").is_none());
+        assert!(read_source(&root, app, "hero", "png", 1).is_none());
         let huge = File::create(path.join("logo.png")).unwrap();
         huge.set_len(MAX_BYTES + 1).unwrap();
-        assert!(uri(&root, app, "logo", "png").is_none());
-        drop(huge);
-        std::fs::write(path.join("capsule.png"), png()).unwrap();
-        let registered = uri(&root, app, "capsule", "png").unwrap();
-        std::fs::write(path.join("capsule.png"), b"replacement").unwrap();
+        assert!(read_source(&root, app, "logo", "png", 1).is_none());
         let ctx = egui::Context::default();
         install(&ctx);
-        assert!(ctx.try_load_bytes(&registered).is_err());
-        revoke(app, "capsule");
+        for raw in ["file:///tmp/capsule.png", "file://attacker/share/a.png", "file:///aurora-local-art/guess.png"] {
+            assert!(ctx.try_load_bytes(raw).is_err());
+        }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn w10_local_art_rejects_links_and_path_component_escape() {
+    fn w28_local_art_rejects_links_and_path_component_escape() {
         use std::os::unix::fs::symlink;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("custom-art");
@@ -396,13 +791,13 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("capsule.png"), png()).unwrap();
-        symlink(&outside, root.join("896103")).unwrap();
-        assert!(uri(&root, 896103, "capsule", "png").is_none());
-        let slot = root.join("896104");
+        symlink(&outside, root.join("896105")).unwrap();
+        assert!(read_source(&root, 896105, "capsule", "png", 1).is_none());
+        let slot = root.join("896106");
         std::fs::create_dir(&slot).unwrap();
         symlink(outside.join("capsule.png"), slot.join("capsule.png")).unwrap();
-        assert!(uri(&root, 896104, "capsule", "png").is_none());
+        assert!(read_source(&root, 896106, "capsule", "png", 1).is_none());
         std::fs::hard_link(outside.join("capsule.png"), slot.join("hero.png")).unwrap();
-        assert!(uri(&root, 896104, "hero", "png").is_none());
+        assert!(read_source(&root, 896106, "hero", "png", 1).is_none());
     }
 }

@@ -2883,7 +2883,18 @@ mod categories {
                 REMOTE_READOUT => gap1a::remote_rows(),
                 FAMILY_READOUT => security::family_readout_rows(bp, f, ctx),
                 STORE_SETTINGS => account::store_rows(bp, f, steam_launcher),
-                NOTIFICATIONS => notifications::notification_rows(bp, flags),
+                NOTIFICATIONS => {
+                    // Read live native route facts only; a connection is not
+                    // an acknowledgement that this event was painted.
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let download_scanout_unreachable = crate::bigpicture::odin::download_popup_scanout_scope(
+                        bp, &f.app.state, bp.active && !f.app.demo && !f.app.exiting,
+                        f.app.overlay.ingame.is_some(),
+                    ).is_some();
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let download_scanout_unreachable = false;
+                    notifications::notification_rows(bp, flags, download_scanout_unreachable)
+                },
                 CONTROLLER => controller::controller_rows(bp, f, ctx, steam_skin),
                 OVERLAY => notifications::overlay_rows(flags),
                 APPEARANCE => notifications::appearance_rows(bp, f),
