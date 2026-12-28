@@ -3632,6 +3632,55 @@ fn verified_steam_input_mode(configured: u8, observed: u8) -> Option<u8> {
     (configured == observed && steam_input_choice_index(observed).is_some()).then_some(observed)
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SteamCompatScope {
+    owner: model::SteamId,
+    epoch: u64,
+    app: AppId,
+    visit: (u64, u64),
+    // None denotes a metadata-only app, never an unverified installed copy.
+    copy: Option<(std::path::PathBuf, client::CloudReportSource)>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Default)]
+struct SteamCompatVisit {
+    scope: Option<SteamCompatScope>,
+    show_all: Option<bool>,
+    generation: u64,
+    writable: bool,
+    held_pointer: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl SteamCompatVisit {
+    fn update(
+        &mut self, scope: Option<SteamCompatScope>, writable: bool,
+        pointer_down: bool, pointer_released: bool,
+    ) -> (bool, bool) {
+        let changed = self.scope != scope;
+        if changed {
+            self.scope = scope;
+            self.show_all = None;
+            self.generation = self.generation.wrapping_add(1);
+        }
+        let writable = writable && self.scope.is_some();
+        if changed || self.writable != writable {
+            self.held_pointer |= pointer_down || pointer_released;
+        }
+        self.writable = writable;
+        if writable && self.show_all.is_none() {
+            self.show_all = Some(false);
+        }
+        let input_ready = writable && !changed && !self.held_pointer;
+        if !pointer_down {
+            self.held_pointer = false; // consume the stale release, not the next touch
+        }
+        (changed, input_ready)
+    }
+}
+
 fn compat_picker_block(eligible: bool, busy: bool) -> Option<&'static str> {
     if !eligible { Some(t!("Unavailable")) }
     else if busy { Some(t!("Busy")) } else { None }
@@ -3920,7 +3969,8 @@ fn resolution_label(mode: &str) -> &str {
 #[test]
 fn w194_compat_back_restores_the_real_opener_without_writing() {
     let mut state = manage::ManageState::default();
-    state.gap5_tools = Some(manage::Gap5Tools { owner:7, id:42, path:None, current:None, initial_index:0,
+    state.gap5_tools = Some(manage::Gap5Tools { owner:7, id:42, path:None, current:None,
+        properties_generation:1, initial_index:0,
         options:vec![(None,"Automatic".into()),(Some("stub".into()),"Stub tool".into())], armed:false });
     let mut focus = crate::bigpicture::focus::Focus::default();
     assert!(state.cancel_inline_confirm(&mut focus));
@@ -4466,7 +4516,19 @@ fn paint_properties_card_toggle(
     ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
     label: &str, sub: Option<&str>, on: bool, s: f32,
 ) -> bool {
-    let hit = focus.item(ui, id, rect, clip, Place::Page);
+    paint_properties_card_toggle_mode(ui, focus, id, rect, clip, label, sub, Some(on), true, s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_properties_card_toggle_mode(
+    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
+    label: &str, sub: Option<&str>, on: Option<bool>, active: bool, s: f32,
+) -> bool {
+    let hit = if active {
+        focus.item(ui, id, rect, clip, Place::Page)
+    } else {
+        super::super::focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
+    };
     record_qa_focus_label(id, rect, clip, hit.focused, label);
     if hit.focused {
         focus.hide_ring();
@@ -4489,14 +4551,21 @@ fn paint_properties_card_toggle(
             pos2(rect.right() - pad - track_w * 0.5, track_cy),
             vec2(track_w, track_h),
         );
-        let anim_t = mt38_direct_toggle_phase(
-            ui, id.with("sp-props-card-toggle"), track, p.clip_rect(), on, false,
-        );
-        if hit.focused {
-            let halo = track.expand(3.0 * s);
-            p.rect_filled(halo, primitives::corner_radius(halo.height() * 0.5), SpPalette::GREYNEUTRAL_11);
+        if let Some(on) = on {
+            let anim_t = mt38_direct_toggle_phase(
+                ui, id.with("sp-props-card-toggle"), track, p.clip_rect(), on, false,
+            );
+            if hit.focused {
+                let halo = track.expand(3.0 * s);
+                p.rect_filled(halo, primitives::corner_radius(halo.height() * 0.5), SpPalette::GREYNEUTRAL_11);
+            }
+            primitives::sp_toggle(&p, track, on, hit.focused, anim_t, s);
+        } else {
+            // Keep the switch shape, but no off endpoint for an unknown value.
+            p.rect_filled(track, primitives::corner_radius(track_h * 0.5), SpPalette::GREYNEUTRAL_8);
+            paint::line(&p, track.center(), Align2::CENTER_CENTER, "?",
+                w::font(13.0 * s), SpPalette::FIELD_LABEL, track_w);
         }
-        primitives::sp_toggle(&p, track, on, hit.focused, anim_t, s);
         let text_x = rect.left() + pad;
         let text_w = (track.left() - text_x - 12.0 * s).max(1.0);
         let ink = if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
@@ -4521,7 +4590,19 @@ fn paint_properties_card_dropdown(
     ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
     label: &str, sub: Option<&str>, value: &str, s: f32,
 ) -> bool {
-    let hit = focus.item(ui, id, rect, clip, Place::Page);
+    paint_properties_card_dropdown_mode(ui, focus, id, rect, clip, label, sub, value, true, s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_properties_card_dropdown_mode(
+    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
+    label: &str, sub: Option<&str>, value: &str, active: bool, s: f32,
+) -> bool {
+    let hit = if active {
+        focus.item(ui, id, rect, clip, Place::Page)
+    } else {
+        super::super::focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
+    };
     record_qa_focus_label(id, rect, clip, hit.focused, label);
     if hit.focused {
         focus.hide_ring();
@@ -5283,10 +5364,10 @@ fn paint_steam_play_compatibility_rows(
     width: f32,
     opener: Id,
     all_key: Id,
-    tool_summary: &str,
+    tool_summary: Option<&str>,
     blocked: Option<&str>,
     read_only_navigation: bool,
-    show_all: bool,
+    show_all: Option<bool>,
     odin_body: bool,
     row_h: f32,
     card_metrics: (f32, f32, f32, f32),
@@ -5298,40 +5379,42 @@ fn paint_steam_play_compatibility_rows(
     let show_all_label = i18n::steam_loc_or("#Settings_SteamPlay_ShowAll", t!("Show all compatibility tools"));
     let mut out = SteamPlayCompatOutcome::default();
 
-    // A busy or unauthorized route has no input targets. An otherwise eligible
-    // platform without a compatibility writer still offers navigable status
-    // rows, with no pointer hit target or action. A is consumed, never forwarded.
+    // Keep the dropdown well and switch in both layouts. Nothing in this
+    // paint-only branch can open a sheet or toggle a setting.
+    let tool_summary = tool_summary.unwrap_or(t!("Not confirmed"));
     if let Some(reason) = blocked {
-        if odin_body {
+        let (tool_h, toggle_h, gap, tail) = if odin_body {
             y = paint_properties_subheading(ui, clip, left, y, width, &heading_label, card_sub_h, s);
-            for (id, label, h, gap) in [(opener, &select_label, card_detail_h, card_gap), (all_key, &show_all_label, card_single_h, 0.0)] {
-                let rect = Rect::from_min_size(pos2(left, y), vec2(width, h));
-                if read_only_navigation {
-                    let hit = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
-                    record_qa_focus_label(id, rect, clip, hit.focused, label);
-                }
-                paint_properties_card_info(ui, rect, clip, label, reason, s);
-                y += h + gap;
-            }
-            y += 14.0 * s;
+            (card_detail_h, card_single_h, card_gap, 14.0 * s)
         } else {
-            let p = ui.painter().with_clip_rect(clip);
             let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
-            primitives::sp_section_header(&p, hdr, &heading_label, s);
+            primitives::sp_section_header(&ui.painter().with_clip_rect(clip), hdr, &heading_label, s);
             y = hdr.bottom() + 4.0 * s;
-            for (id, label) in [(opener, &select_label), (all_key, &show_all_label)] {
-                let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                if read_only_navigation {
-                    let hit = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
-                    record_qa_focus_label(id, rect, clip, hit.focused, label);
-                }
-                primitives::sp_row_info(&p, rect, label, reason, s);
-                y += row_h;
+            (row_h, row_h, 0.0, 12.0 * s)
+        };
+        let tool_rect = Rect::from_min_size(pos2(left, y), vec2(width, tool_h));
+        y += tool_h + gap;
+        let all_rect = Rect::from_min_size(pos2(left, y), vec2(width, toggle_h));
+        paint_properties_card_dropdown_mode(
+            ui, focus, opener, tool_rect, clip, &select_label, Some(reason), tool_summary, false, s,
+        );
+        let toggle_label = if show_all.is_none() {
+            format!("{} · {}", show_all_label, t!("Not confirmed"))
+        } else {
+            show_all_label.to_string()
+        };
+        paint_properties_card_toggle_mode(
+            ui, focus, all_key, all_rect, clip, &toggle_label, None, show_all, false, s,
+        );
+        if read_only_navigation {
+            for (id, rect, label) in [(opener, tool_rect, select_label.as_ref()), (all_key, all_rect, toggle_label.as_str())] {
+                let hit = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
+                record_qa_focus_label(id, rect, clip, hit.focused, label);
             }
-            y += 12.0 * s;
         }
-        return (y, out);
+        return (y + toggle_h + tail, out);
     }
+    let show_all = show_all.unwrap_or(false);
 
     if odin_body {
         y = paint_properties_subheading(ui, clip, left, y, width, &heading_label, card_sub_h, s);
@@ -6158,11 +6241,41 @@ fn draw_properties_inner(
         bp.manage.property_tab = GamePropertiesTab::Dlc;
     }
 
-    let compat_block = compat_picker_block(
-        dropdown_owner.is_some_and(|owner| owner == f.app.state.steam_id)
-            && primitives::rect_is_finite(orig_view) && property_view_clear(bp, ui, id, has_inline_confirm),
-        op_busy || running || launch_pending || f.app.state.launching == Some(id),
-    );
+    let compat_busy = op_busy || running || launch_pending || f.app.state.launching == Some(id);
+    let compat_view_clear = primitives::rect_is_finite(orig_view)
+        && property_view_clear(bp, ui, id, has_inline_confirm);
+    #[cfg(target_os = "linux")]
+    let compat_scope = dropdown_owner.and_then(|owner| {
+        let epoch = property_preference_epoch(Some(owner), f.app.state.steam_id, f.app.state.launch_epoch)?;
+        let copy = match installed.as_ref() {
+            Some(g) if g.app_id == id => Some((g.library.clone(),
+                client::CloudReportSource::capture(owner, epoch, id, &g.install_dir)?)),
+            Some(_) => return None,
+            None => None,
+        };
+        Some(SteamCompatScope { owner, epoch, app: id,
+            visit: (bp.page_focus_epoch, bp.page_since.to_bits()), copy })
+    });
+    #[cfg(target_os = "linux")]
+    let compat_eligible = compat_scope.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let compat_eligible = dropdown_owner.is_some_and(|owner| owner == f.app.state.steam_id);
+    let compat_block = compat_picker_block(compat_eligible && compat_view_clear, compat_busy);
+    #[cfg(target_os = "linux")]
+    let compat_visit_key = Id::unique(("w27-steam-compat-visit", ui.ctx().viewport_id()));
+    #[cfg(target_os = "linux")]
+    let (mut compat_visit, compat_scope_changed, compat_input_ready) = {
+        let mut visit = ui.ctx().data(|d| d.get_temp::<SteamCompatVisit>(compat_visit_key)).unwrap_or_default();
+        let (down, released) = ui.ctx().input(|input| (input.pointer.any_down(), input.pointer.any_released()));
+        let (changed, ready) = visit.update(compat_scope.clone(), compat_block.is_none(), down, released);
+        if changed {
+            refresh_steam_compat_display(ui, bp, f.app.state.steam_id, id);
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(compat_visit_key, visit.clone()));
+        (visit, changed, ready)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let compat_scope_changed = false;
     let all_key = Id::unique(("w194-compat-all", f.app.state.steam_id, id));
     let compat_opener = Id::unique(("bp-manage-compat-tool", id));
     // If eligibility changes while a body row was focused, quarantine its input
@@ -6170,7 +6283,7 @@ fn draw_properties_inner(
     let stale_compat_row = |key| key == compat_opener || key == all_key
         || (!super::super::is_bar_id(key)
             && !GamePropertiesTab::ROUTES.iter().any(|tab| tab.id() == key));
-    let compat_focus_retired = compat_block.is_some()
+    let compat_focus_retired = (compat_block.is_some() || compat_scope_changed)
         && bp.manage.property_tab == GamePropertiesTab::Compatibility
         && (bp.focus.current.is_some_and(stale_compat_row)
             || bp.focus.direction_source_id().is_some_and(stale_compat_row));
@@ -6183,7 +6296,8 @@ fn draw_properties_inner(
     let compat_input_key = Id::unique("properties-compat-picker-input");
     #[cfg(target_os = "linux")]
     if let Some(mut sheet) = bp.manage.gap5_tools.take() {
-        let valid = compat_block.is_none() && sheet.id == id && sheet.owner == f.app.state.steam_id
+        let valid = compat_block.is_none() && compat_input_ready && sheet.id == id
+            && sheet.owner == f.app.state.steam_id && sheet.properties_generation == compat_visit.generation
             && sheet.path.as_deref() == installed.as_ref().map(|g| g.install_dir.as_path())
             && bp.manage.property_tab == GamePropertiesTab::Compatibility
             && replay_parent_ink(ui, live_scope, orig_view, orig_s);
@@ -6207,8 +6321,8 @@ fn draw_properties_inner(
                     ui.ctx().data(|d| d.get_temp::<(u64, PropertiesDropdownInput)>(compat_input_key))
                 } else { None }.unwrap_or_default();
                 let opened = if input.shown.is_none() { frame } else { opened };
-                let owner = Id::new(("compat-picker", sheet.owner, sheet.id, &sheet.path,
-                    &sheet.options, &sheet.current, bp.page_since.to_bits(), opened, &select_tool_title));
+                let owner = Id::new(("compat-picker", sheet.properties_generation, sheet.owner, sheet.id,
+                    &sheet.path, &sheet.options, &sheet.current, bp.page_since.to_bits(), opened, &select_tool_title));
                 let outcome = show_properties_adaptive_picker(
                     ui, &mut bp.focus, orig_view, owner, super::gap5_geometry::Menu::Proton,
                     &labels, selected, s, &select_tool_title, &mut input,
@@ -6241,7 +6355,11 @@ fn draw_properties_inner(
                     let choice = &sheet.options[i].0;
                     refresh_steam_compat_display(ui, bp, sheet.owner, id);
                     let fresh = manage::gap5_tool_choices(bp,sheet.owner,id,installed.as_ref(),app,true);
-                    if client::runtime_config::get(id).compat_tool == sheet.current && fresh.options.iter().any(|(k,_)| k == choice) {
+                    if compat_scope.as_ref().is_some_and(|scope| scope.copy.as_ref()
+                        .is_none_or(|(_, copy)| copy.still_current()))
+                        && client::runtime_config::get(id).compat_tool == sheet.current
+                        && fresh.options.iter().any(|(k,_)| k == choice)
+                    {
                         match client::runtime_config::set_compat_tool(id,choice.clone()) {
                             Ok(_) => manage::invalidate_gap5_choice(bp,id,installed.as_ref()),
                             Err(err) => f.actions.push(extensions::Action::Toast(t!("Compatibility tool could not be saved: {err}", err = err.to_string()))),
@@ -7052,6 +7170,10 @@ fn draw_properties_inner(
                 let selection = installed.as_ref().filter(|_| live && scoped_copy).and_then(|g|
                     client::CloudReportSource::capture(f.app.state.steam_id, f.app.state.launch_epoch, id, &g.install_dir));
                 bp.manage.cloud_selection.select(selection, bp.page_since.to_bits(), frame);
+                let activity = bp.manage.cloud_selection.activity(
+                    &f.app.state, id, live && scoped_copy,
+                    launch_pending || running || f.app.state.launching == Some(id) || f.app.state.restoring.is_some(),
+                );
                 let mut checking = false;
                 if can_auto_check {
                     if !scoped_copy {
@@ -7073,7 +7195,7 @@ fn draw_properties_inner(
                 let cloud_row_id = |tag| manage::cloud_properties_row_id(tag, id, touch_scope);
 
                 let retry_failed = bp.manage.cloud_selection.failed_request(&f.app.state);
-                if live && scoped_copy && ((bp.manage.cloud_selection.source().is_some() && !unchanged) || checking
+                if live && scoped_copy && ((bp.manage.cloud_selection.source().is_some() && !unchanged) || checking || activity.locks_actions()
                     || (can_auto_check && bp.manage.cloud_selection.waiting_for_busy_retry(&f.app.state))) {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                 }
@@ -7103,7 +7225,7 @@ fn draw_properties_inner(
                 let cloud_label = if compact { t!("Keep {game} saves in Steam Cloud", game = name.clone()) }
                     else { t!("Keep saves in sync with Steam Cloud").to_owned() };
                 record_qa_focus_label(cloud_id, cloud_rect, clip, bp.focus.current == Some(cloud_id), &cloud_label);
-                if cloud_hit {
+                if cloud_hit && !activity.locks_actions() && !syncing {
                     with_library(f.app, f.actions, |lib, cx| {
                         lib.set_game_cloud(cx, id, !cloud_on)
                     });
@@ -7119,8 +7241,11 @@ fn draw_properties_inner(
                     .as_ref()
                     .map(|r| ui::bytes(r.cloud_bytes))
                     .unwrap_or_else(|| "—".into());
-                let notice = crate::offline_ui::cloud_notice(live, if scoped_copy { checking } else { syncing }, pending, report.as_ref());
-                let summary = if retry_failed {
+                let notice = crate::offline_ui::cloud_notice(live, if scoped_copy { checking } else { syncing }, pending, report.as_ref())
+                    .or_else(|| activity.message().map(str::to_owned));
+                let summary = if let Some(reason) = activity.message().filter(|_| activity.locks_actions()) {
+                    reason.to_owned()
+                } else if retry_failed {
                     t!("Retry cloud verification").to_string()
                 } else if live && installed.is_some() && scoped_copy && bp.manage.cloud_selection.source().is_none() {
                     t!("The selected game installation is unavailable.").to_string()
@@ -7171,7 +7296,7 @@ fn draw_properties_inner(
 
                 if compact { form.text(ui, clip, Band::Quota, &summary, true, true); }
                 if !compact && let Some(g) = &installed {
-                    let cloud_locked = !unchanged || checking
+                    let cloud_locked = !unchanged || checking || activity.locks_actions()
                         || !live
                         || launch_pending
                         || syncing
@@ -7180,9 +7305,11 @@ fn draw_properties_inner(
                         || f.app.state.launching == Some(id)
                         || f.app.state.restoring.is_some();
                     let cloud_locked_msg = || {
-                        if running {
+                        if let Some(reason) = activity.message().filter(|_| activity.locks_actions()) {
+                            reason
+                        } else if running {
                             t!("Close the game first.")
-                        } else if checking || (syncing && !scoped_copy) {
+                        } else if checking || syncing {
                             t!("Syncing…")
                         } else if !live {
                             t!("Go online to sync Steam Cloud saves.")
@@ -7272,15 +7399,20 @@ fn draw_properties_inner(
                         if cloud_locked {
                             manage::notify_locked(bp, f, cloud_locked_msg());
                         } else {
-                            bp.manage.cloud_selection.expect_explicit_sync(&f.app.state);
-                            f.app.client.send(Command::CloudSync {
-                                app_id: id,
-                                install_dir: g.install_dir.clone(),
-                                mode: client::cloud::Mode::Sync,
-                                keep_local: vec![],
-                                keep_cloud: vec![],
-                                then_launch: None,
-                            });
+                            if !scoped_copy {
+                                f.app.client.send(Command::CloudSync {
+                                    app_id: id,
+                                    install_dir: g.install_dir.clone(),
+                                    mode: client::cloud::Mode::Sync,
+                                    keep_local: vec![],
+                                    keep_cloud: vec![],
+                                    then_launch: None,
+                                });
+                            } else if bp.manage.cloud_selection.request_manual_sync(&f.app.client, &f.app.state, frame) {
+                                ui.ctx().request_repaint();
+                            } else {
+                                manage::notify_locked(bp, f, t!("The selected game installation is unavailable."));
+                            }
                         }
                     }
 
@@ -7666,14 +7798,12 @@ fn draw_properties_inner(
             let opener = Id::unique(("bp-manage-compat-tool", id));
             #[cfg(target_os = "linux")]
             {
-                let show_all = ui.ctx().data(|d| d.get_temp::<bool>(all_key)).unwrap_or(false);
-                let summary = if compat_block.is_none() && let Some(app) = owned.as_ref() {
-                    cached_steam_compat_tool_summary(
-                        ui, bp, f.app.state.steam_id, id, installed.as_ref(), app,
-                    )
-                } else {
-                    t!("Automatic").to_owned()
-                };
+                let show_all = compat_visit.show_all;
+                let summary = owned.as_ref().zip(compat_scope.as_ref()).map(|(app, scope)| {
+                    cached_steam_compat_tool_summary(ui, bp, scope.owner, id, installed.as_ref(), app)
+                });
+                let summary = summary.as_deref().filter(|s|
+                    compat_block.is_none() || *s != t!("Unavailable"));
                 let (next_y, outcome) = paint_steam_play_compatibility_rows(
                     ui,
                     &mut bp.focus,
@@ -7683,7 +7813,7 @@ fn draw_properties_inner(
                     width,
                     opener,
                     all_key,
-                    &summary,
+                    summary,
                     compat_block,
                     false,
                     show_all,
@@ -7694,28 +7824,25 @@ fn draw_properties_inner(
                 );
                 y = next_y;
                 if outcome.open_tool_picker
-                    && compat_block.is_none()
+                    && compat_input_ready
                     && let Some(app) = owned.as_ref()
                 {
                     refresh_steam_compat_display(ui, bp, f.app.state.steam_id, id);
-                    bp.manage.gap5_tools = Some(manage::gap5_tool_choices(
-                        bp,
-                        f.app.state.steam_id,
-                        id,
-                        installed.as_ref(),
-                        app,
-                        show_all,
-                    ));
+                    let mut sheet = manage::gap5_tool_choices(
+                        bp, f.app.state.steam_id, id, installed.as_ref(), app, show_all.unwrap_or(false),
+                    );
+                    sheet.properties_generation = compat_visit.generation;
+                    bp.manage.gap5_tools = Some(sheet);
                     ui.ctx().request_repaint();
                 }
-                if outcome.toggled_show_all {
-                    ui.ctx().data_mut(|d| d.insert_temp(all_key, !show_all));
+                if outcome.toggled_show_all && compat_input_ready && let Some(show_all) = show_all {
+                    compat_visit.show_all = Some(!show_all);
+                    ui.ctx().data_mut(|d| d.insert_temp(compat_visit_key, compat_visit));
                     ui.ctx().request_repaint();
                 }
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let show_all = ui.ctx().data(|d| d.get_temp::<bool>(all_key)).unwrap_or(false);
                 let (next_y, outcome) = paint_steam_play_compatibility_rows(
                     ui,
                     &mut bp.focus,
@@ -7725,10 +7852,10 @@ fn draw_properties_inner(
                     width,
                     opener,
                     all_key,
-                    t!("Automatic"),
+                    None,
                     compat_block.or(Some(t!("Unavailable"))),
                     compat_block.is_none(),
-                    show_all,
+                    None,
                     odin_body,
                     row_h,
                     (card_single_h, card_detail_h, card_sub_h, card_gap),
@@ -8576,6 +8703,11 @@ mod tests {
         app.prefs.cloud = true;
         app.state.phase = client::state::Phase::LoggedIn;
         app.state.steam_id = 42;
+        if cloud_only {
+            // The native Properties path requires a live login epoch to bind
+            // cloud actions to the real fixture copy.
+            app.state.launch_epoch = 1;
+        }
         app.state.account = "properties-fixture".into();
         app.state.link = client::Link::Online;
         app.local.steam_root = profile.path().to_owned();
@@ -8977,8 +9109,21 @@ mod tests {
             let overlay = Id::unique(("bp-manage-overlay", id));
             let language = Id::unique(("bp-manage-language", id));
             let cloud = Id::unique(("bp-manage-cloud-toggle", id));
-            let refresh = Id::unique(("bp-manage-cloud-check", id));
-            let sync = Id::unique(("bp-manage-cloud-sync", id));
+            let legacy_refresh = Id::unique(("bp-manage-cloud-check", id));
+            let legacy_sync = Id::unique(("bp-manage-cloud-sync", id));
+            let selection = &self.bp.manage.cloud_selection;
+            if client::STANDALONE_ARM {
+                let source = selection.source().expect("native fixture must bind its installed copy");
+                assert_eq!(source.app_id(), id);
+                assert_eq!(source.install_dir(), self.app.local.games[0].install_dir.as_path());
+            }
+            let scope = selection.touch_scope(client::STANDALONE_ARM, None);
+            let refresh = manage::cloud_properties_row_id("bp-manage-cloud-check", id, scope);
+            let sync = manage::cloud_properties_row_id("bp-manage-cloud-sync", id, scope);
+            if client::STANDALONE_ARM {
+                assert_ne!(refresh, legacy_refresh);
+                assert_ne!(sync, legacy_sync);
+            }
             self.w105_assert_row(overlay, t!("Enable the Steam Overlay while in-game"));
             // Real picker is available even before expanding; the native cloud actions are not.
             assert!(self.bp.focus.exists(language), "compact General must register its language selector");
@@ -8997,6 +9142,10 @@ mod tests {
                 let compact = self.frame(Some(Dir::Down), false, 0);
                 if row == refresh || row == sync {
                     assert!(!compact, "Down from Cloud must reveal the real expanded form");
+                    if client::STANDALONE_ARM {
+                        assert!(!self.bp.focus.exists(legacy_refresh));
+                        assert!(!self.bp.focus.exists(legacy_sync));
+                    }
                     self.w105_assert_row(row, label);
                     if row == refresh {
                         assert!(!self.frame(None, false, 0));
@@ -9976,7 +10125,7 @@ mod tests {
                     let mut f = Focus::default();
                     f.begin(ui, None, false);
                     let (_, action) = paint_steam_play_compatibility_rows(ui, &mut f, viewport,
-                        10.0, 12.0, 700.0, a, b, "NEVER-ACTIVE", Some(reason), false, false, wide,
+                        10.0, 12.0, 700.0, a, b, None, Some(reason), false, None, wide,
                         48.0, (45.0, 62.0, 35.0, 5.0), 1.0);
                     assert!(!action.open_tool_picker && !action.toggled_show_all);
                     assert!(!f.exists(a) && !f.exists(b));
@@ -9987,6 +10136,60 @@ mod tests {
                 assert!(!labels.iter().any(|label| label == "NEVER-ACTIVE"));
             }
         }
+    }
+
+    #[test]
+    fn w27_busy_compatibility_keeps_the_tool_and_both_toggle_states_in_each_layout() {
+        for odin in [false, true] {
+            for show_all in [Some(true), Some(false), None] {
+                let ctx = egui::Context::default();
+                let viewport = Rect::from_min_size(Pos2::ZERO, vec2(940.0, 560.0));
+                let a = Id::unique("w27-compat-select");
+                let b = Id::unique("w27-compat-all");
+                let summary = show_all.map(|_| "Fixture Proton");
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                    let mut focus = Focus::default();
+                    focus.current = Some(b);
+                    focus.begin(ui, None, true);
+                    let (_, action) = paint_steam_play_compatibility_rows(
+                        ui, &mut focus, viewport, 30.0, 48.0, 810.0, a, b, summary,
+                        Some(t!("Busy")), false, show_all, odin, 58.0, (46.0, 64.0, 36.0, 6.0), 1.0,
+                    );
+                    assert_eq!(action, SteamPlayCompatOutcome::default());
+                    assert!(!focus.exists(a) && !focus.exists(b));
+                    assert!(ctx.read_response(a).is_none() && ctx.read_response(b).is_none());
+                });
+                out.textures_delta.clear();
+                let labels = collect_text_strings(&out.shapes);
+                assert!(labels.iter().any(|label| label == t!("Busy")));
+                assert!(labels.iter().any(|label| label == summary.unwrap_or(t!("Not confirmed"))));
+                assert_eq!(labels.iter().any(|label| label == "?"), show_all.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn w27_compatibility_reselect_consumes_old_release_and_never_inherits_expansion() {
+        let first = SteamCompatScope { owner: 7, epoch: 3, app: 42, visit: (1, 2), copy: None };
+        let mut view = SteamCompatVisit::default();
+        assert_eq!(view.update(Some(first.clone()), true, false, false), (true, false));
+        assert_eq!(view.show_all, Some(false));
+        view.show_all = Some(true);
+        let original = view.generation;
+        assert_eq!(view.update(Some(first.clone()), false, true, false), (false, false));
+        assert_eq!(view.show_all, Some(true), "busy keeps the same verified expansion");
+        assert_eq!(view.update(Some(first.clone()), true, false, true), (false, false));
+        assert_eq!(view.update(Some(first.clone()), true, false, false), (false, true));
+        assert_eq!(view.generation, original);
+        let reload = SteamCompatScope { epoch: 4, ..first.clone() };
+        assert_eq!(view.update(Some(reload.clone()), false, false, false), (true, false));
+        assert_ne!(view.generation, original, "a sheet from the old login is stale");
+        assert_eq!(view.show_all, None, "not an automatic Off or reused On");
+        assert_eq!(view.update(Some(reload), true, false, false), (false, true));
+        assert_eq!(view.show_all, Some(false), "fresh readout defaults to its own collapsed choices");
+        assert_eq!(view.update(None, false, true, false), (true, false));
+        assert_eq!(view.update(Some(first), true, false, true), (true, false));
+        assert_eq!(view.show_all, Some(false));
     }
 
     #[test]
@@ -10002,8 +10205,8 @@ mod tests {
                     focus.current = Some(selected);
                     focus.begin(ui, None, press);
                     let (_, action) = paint_steam_play_compatibility_rows(ui, &mut focus, viewport,
-                        10.0, 12.0, 700.0, a, b, "NEVER-ACTIVE", Some(t!("Unavailable")),
-                        true, false, wide, 48.0, (45.0, 62.0, 35.0, 5.0), 1.0);
+                        10.0, 12.0, 700.0, a, b, None, Some(t!("Unavailable")),
+                        true, None, wide, 48.0, (45.0, 62.0, 35.0, 5.0), 1.0);
                     assert_eq!(action, SteamPlayCompatOutcome::default());
                     assert!(focus.exists(a) && focus.exists(b));
                     assert_eq!(focus.current, Some(selected));
@@ -13256,10 +13459,10 @@ mod tests {
                                 width,
                                 Id::unique("re8-compat-tool"),
                                 Id::unique("re8-compat-show-all"),
-                                &summary,
+                                Some(&summary),
                                 None,
                                 false,
-                                true,
+                                Some(true),
                                 true,
                                 58.0,
                                 (46.0, 64.0, 36.0, 6.0),

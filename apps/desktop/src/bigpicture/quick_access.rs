@@ -979,6 +979,30 @@ fn toggle_night_mode(cfg: &mut NightModeConfig) {
     cfg.enabled = !cfg.enabled;
 }
 
+fn qam_night_mode_supported() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { super::system::dock_profile::live_dock_session() }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { false }
+}
+
+fn apply_qam_night_mode(
+    rows: &DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>, current: &mut NightModeConfig,
+    supported: bool, edit: impl FnOnce(&mut NightModeConfig),
+) {
+    let ctx = rows.ui.ctx();
+    if !rows.active || !rows.ui.is_enabled() || f.app.demo || f.app.exiting
+        || !super::handoff::focused(ctx) || ctx.will_discard()
+    {
+        return;
+    }
+    if bp.settings.edit_qam_night_mode(ctx, f.actions, *current, supported, edit) {
+        *current = bp.settings.night_mode_config();
+        play_sound(ctx, bp, f, Cue::Confirm);
+    }
+    ctx.request_repaint();
+}
+
 pub(super) use crate::bigpicture::steam_skin_switch::is_steam_skin_ctx as is_steam_skin;
 
 fn play_qam_input_cue(ctx: &egui::Context, cue: Cue, latest: nav_sound::PlaybackPolicy) -> bool {
@@ -1406,6 +1430,34 @@ struct QamPresetFrameScope {
     viewport: egui::ViewportId,
 }
 
+/// Identity of the actual accepting QAM layer, not the launcher root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct QamFooterScope {
+    instance: u64,
+    opened: u64,
+    visit: u64,
+    tab: Id,
+    help_visit: u64,
+    report_stage: Option<u8>,
+    closing: bool,
+    pub(super) row: Option<Id>,
+    target: Option<[u32; 4]>,
+}
+
+impl QamFooterScope {
+    pub(super) fn target_rect(&self) -> Option<Rect> {
+        let [l, t, r, b] = self.target?.map(f32::from_bits);
+        Some(Rect::from_min_max(pos2(l, t), pos2(r, b)))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct QamFooterWitness {
+    frame: u64,
+    viewport: egui::ViewportId,
+    scope: QamFooterScope,
+}
+
 pub struct QuickAccess {
     pub section: Section,
     tabs: &'static [Section],
@@ -1413,6 +1465,8 @@ pub struct QuickAccess {
     help_state: SectionState,
     help_active: bool,
     help_visit: HelpVisit,
+    footer_help_visit: u64,
+    footer_witness: Option<QamFooterWitness>,
     help_owner: Option<model::SteamId>,
     steam_mode: bool,
     tab_motion: QamTabMotion,
@@ -1522,6 +1576,8 @@ impl QuickAccess {
             help_state: SectionState::default(),
             help_active: false,
             help_visit: HelpVisit::default(),
+            footer_help_visit: 0,
+            footer_witness: None,
             help_owner: None,
             // Input can arrive before the first paint publishes a context skin.
             steam_mode: super::steam_skin_switch::ActiveSkin::default().is_steam_game_mode(),
@@ -1784,6 +1840,103 @@ impl QuickAccess {
         (tab,f.current,f.focused().map(|f|f.0),plugin)
     }
 
+    fn footer_identity(&self) -> QamFooterScope {
+        QamFooterScope {
+            instance: self.instance,
+            opened: self.opened.to_bits(),
+            visit: self.visit,
+            tab: self.active_steam_tab().tab_id(),
+            help_visit: self.footer_help_visit,
+            report_stage: (self.help_active && matches!(self.help_visit, HelpVisit::Report { .. }))
+                .then_some(self.report.stage as u8),
+            closing: self.closing.is_some(),
+            row: self.active_focus().current,
+            target: None,
+        }
+    }
+
+    fn footer_can_select(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.receipt_text_shield || self.decky.has_receipt_text() || self.decky.editing()
+            || (!self.help_active && self.section == Section::Decky
+                && self.active_focus().current == Some(qa_id("p08-open"))
+                && !self.decky.collection_entry_focused())
+        {
+            return false;
+        }
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        if self.pending.recording_back || (!self.help_active && self.section == Section::System
+            && self.steam_recording.manual.review.is_some())
+        {
+            return false;
+        }
+        self.steam_mode && self.closing.is_none() && !self.body_input_gate.blocked()
+            && !self.report.owns_input() && !self.preset_owns_input() && self.stop.0.is_none()
+            && !self.protect_decky && !self.pending.help_back && !self.pending.block_activate
+    }
+
+    /// Publish only the current paint's finite, enabled interaction geometry.
+    /// Focus stores unclipped rows for controller scrolling; these are not
+    /// permission to synthesize Select on an invisible row.
+    fn record_footer_focus(&mut self, ui: &Ui, body_clip: Rect, panel_clip: Rect, active: bool) {
+        self.footer_witness = None;
+        let ctx = ui.ctx();
+        if !active || !self.footer_can_select() || ctx.will_discard()
+            || ui.is_sizing_pass() || !ui.is_visible()
+        {
+            return;
+        }
+        let mut scope = self.footer_identity();
+        let Some((id, (row_rect, place))) = scope.row.zip(self.active_focus().focused()) else {
+            return;
+        };
+        let clip = match place { Place::Page => body_clip, Place::Bar => panel_clip };
+        let Some(response) = ctx.read_response(id).filter(|r| r.enabled()) else { return; };
+        let rect = response.interact_rect.intersect(row_rect).intersect(clip).intersect(ui.clip_rect());
+        if !rect.is_finite() || !rect.is_positive() {
+            return;
+        }
+        scope.target = Some([rect.left(), rect.top(), rect.right(), rect.bottom()].map(f32::to_bits));
+        self.footer_witness = Some(QamFooterWitness {
+            frame: ctx.cumulative_frame_nr(), viewport: ctx.viewport_id(), scope,
+        });
+    }
+
+    pub(super) fn footer_scope(&self, ctx: &egui::Context) -> QamFooterScope {
+        let mut current = self.footer_identity();
+        if self.footer_can_select() && super::handoff::focused(ctx)
+            && let Some(witness) = self.footer_witness
+            && witness.viewport == ctx.viewport_id()
+            && ctx.cumulative_frame_nr().saturating_sub(witness.frame) <= 1
+            && current == (QamFooterScope { target: None, ..witness.scope })
+        {
+            current.target = witness.scope.target;
+        }
+        current
+    }
+
+    #[cfg(test)]
+    pub(super) fn footer_test_paint(&mut self, ui: &Ui, row: Id, rect: Rect, clip: Rect) -> bool {
+        let pressed = std::mem::take(&mut self.pending).press;
+        let focus = self.active_focus_mut();
+        focus.current = Some(row);
+        focus.begin(ui, None, pressed);
+        let hit = focus.item(ui, row, rect, clip, Place::Page);
+        focus.end(&[row], row);
+        self.record_footer_focus(ui, clip, clip, true);
+        hit.activated
+    }
+
+    #[cfg(test)]
+    pub(super) fn footer_test_help_report(&mut self) {
+        self.select_steam_tab(SteamRailTab::Help);
+        self.footer_help_visit += 1;
+        apply_help_nav(&mut self.help_visit, &mut self.help_state,
+            HelpNav::Enter(HelpEntry::Report), HelpSupport::Offline);
+        // This test changes only the synthetic destination, not live report state.
+        self.body_input_gate = QamBodyInputGate::default();
+    }
+
     fn active_focus(&self) -> &Focus {
         if self.help_active {
             &self.help_state.focus
@@ -1804,6 +1957,7 @@ impl QuickAccess {
         if let Some(origin) = self.help_visit.origin() {
             enter_help_view(&mut self.help_state, origin.id());
             self.help_visit = HelpVisit::Root;
+            self.footer_help_visit = self.footer_help_visit.wrapping_add(1);
         }
     }
 
@@ -3250,8 +3404,8 @@ pub(super) fn show_with_native_paint(
     if let Some(cue) = drawer.pending_sound.take() {
         play_sound(ui.ctx(), bp, f, cue);
     }
-    if let Some(cfg) = ui.ctx().data(|d| d.get_temp::<NightModeConfig>(Id::unique("aurora_night_mode_config"))) {
-        drawer.night_mode = cfg;
+    if !drawer.help_active && drawer.section == Section::System {
+        drawer.night_mode = bp.settings.qam_night_mode_preference(ui.ctx());
     }
     if let Some(eng) = ui.ctx().data(|d| d.get_temp::<DisplayColorEngine>(Id::unique("aurora_display_color_engine"))) {
         drawer.display_color = eng;
@@ -4171,6 +4325,7 @@ pub(super) fn show_with_native_paint(
         ui.ctx().memory_mut(|m| m.surrender_focus(qa_id("help-draft-edit")));
         let leaving_report = nav == HelpNav::Back
             && matches!(&drawer.help_visit, HelpVisit::Report { .. });
+        drawer.footer_help_visit = drawer.footer_help_visit.wrapping_add(1);
         apply_help_nav(&mut drawer.help_visit, section, nav, help_support);
         if leaving_report {
             drawer.report.leave();
@@ -4297,6 +4452,12 @@ pub(super) fn show_with_native_paint(
                 && ui.is_rect_visible(footer),
         })
     });
+    drawer.record_footer_focus(
+        ui, body_clip, header_clip,
+        active && modal_clear && !editing && !close && !animating && !body_input_blocked
+            && !f.app.exiting && bp.active && bp.library_filter_drawer.is_none()
+            && bp.shortcut_picker.is_none(),
+    );
     if let Some(origin) = voice_origin {
         bp.qam_voice_return = Some(super::QamVoiceReturn { drawer, origin });
     } else {
@@ -7193,6 +7354,12 @@ fn steam_quick_settings_rows(
         drag,
     );
     rows.y = end_y;
+    let night_supported = qam_night_mode_supported();
+    if !f.app.demo && let Some(note) = bp.settings.qam_night_mode_notice(
+        &bp.sys_status.clock, night_supported, bp.surface == super::PictureSurface::Launcher,
+    ) {
+        rows.note(&note);
+    }
     // Consume exactly this native Quick Settings pass's row reveal once,
     // before any following host/audio/recording rows can consume the same A.
     // The outer scroller receives the already-content-relative rectangle.
@@ -7389,16 +7556,7 @@ fn steam_quick_settings_rows(
             }
         }
         QuickSettingsSectionIntent::ToggleNightMode => {
-            toggle_night_mode(night_mode);
-            let cfg = *night_mode;
-            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
-            let color_settings = ctx
-                .data(|d| d.get_temp::<DisplayColorEngine>(Id::unique("aurora_display_color_engine")))
-                .map(|e| e.settings)
-                .unwrap_or_else(|| bp.settings.color_settings());
-            settings::report_display_color_save(settings::persist_display_color_parts(color_settings, cfg), f.actions);
-            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
-            ctx.request_repaint();
+            apply_qam_night_mode(rows, bp, f, night_mode, night_supported, toggle_night_mode);
         }
         QuickSettingsSectionIntent::ToggleAutoScaleUi => {
             #[cfg(target_os = "linux")]
@@ -8210,63 +8368,25 @@ fn system_rows(
     }
     rows.separator();
     section_caption(rows, steam_skin, palette, t!("Display"));
-    let hdr_active = hdr_env_active();
-    let minute_of_day = super::system::parse_hm_to_minute_of_day(&bp.sys_status.clock)
-        .unwrap_or_else(super::system::local_minute_of_day);
-    let nm_eval = night_mode.evaluate(minute_of_day, hdr_active);
+    let supported = qam_night_mode_supported();
     if toggle_row(
-        rows,
-        steam_skin,
-        palette,
-        qa_id("night-mode"),
-        icons::EYE,
-        t!("Night mode"),
-        night_mode.enabled,
+        rows, steam_skin, palette, qa_id("night-mode"), icons::EYE, t!("Night mode"), night_mode.enabled,
     ) {
-        toggle_night_mode(night_mode);
-        let cfg = *night_mode;
-        rows.ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
-        let color_settings = rows
-            .ui
-            .ctx()
-            .data(|d| d.get_temp::<DisplayColorEngine>(Id::unique("aurora_display_color_engine")))
-            .map(|e| e.settings)
-            .unwrap_or_else(|| bp.settings.color_settings());
-        settings::report_display_color_save(settings::persist_display_color_parts(color_settings, cfg), f.actions);
-        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
-        rows.ui.ctx().request_repaint();
+        apply_qam_night_mode(rows, bp, f, night_mode, supported, toggle_night_mode);
     }
     if toggle_row(
-        rows,
-        steam_skin,
-        palette,
-        qa_id("night-mode-schedule"),
-        icons::CLOCK,
-        t!("Use schedule"),
+        rows, steam_skin, palette, qa_id("night-mode-schedule"), icons::CLOCK, t!("Use schedule"),
         night_mode.use_schedule,
     ) {
-        night_mode.use_schedule = !night_mode.use_schedule;
-        let cfg = *night_mode;
-        rows.ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
-        let color_settings = rows
-            .ui
-            .ctx()
-            .data(|d| d.get_temp::<DisplayColorEngine>(Id::unique("aurora_display_color_engine")))
-            .map(|e| e.settings)
-            .unwrap_or_else(|| bp.settings.color_settings());
-        settings::report_display_color_save(settings::persist_display_color_parts(color_settings, cfg), f.actions);
-        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
-        rows.ui.ctx().request_repaint();
+        apply_qam_night_mode(rows, bp, f, night_mode, supported, |cfg| cfg.use_schedule = !cfg.use_schedule);
     }
-    if nm_eval.is_hdr_bypassed() {
-        rows.note(t!("Night Mode paused while HDR is active."));
+    if let Some(note) = bp.settings.qam_night_mode_notice(
+        &bp.sys_status.clock, supported, bp.surface == super::PictureSurface::Launcher,
+    ) {
+        rows.note(&note);
     } else if night_mode.use_schedule {
-        rows.note(&format!(
-            "{} · {} · {}K",
-            t!("Night Mode Schedule"),
-            night_mode.schedule.format_window(),
-            night_mode.clamped_kelvin()
-        ));
+        rows.note(&format!("{} · {} · {}K", t!("Night Mode Schedule"), night_mode.schedule.format_window(),
+            night_mode.clamped_kelvin()));
     } else if night_mode.enabled {
         rows.note(&format!("{} · {}K", t!("Night mode"), night_mode.clamped_kelvin()));
     }
@@ -8660,11 +8780,7 @@ fn performance_rows(
             display_color.settings.apply_preset(next);
             let eng = *display_color;
             rows.ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
-            let nm = rows
-                .ui
-                .ctx()
-                .data(|d| d.get_temp::<NightModeConfig>(Id::unique("aurora_night_mode_config")))
-                .unwrap_or_else(|| bp.settings.night_mode_config());
+            let nm = bp.settings.night_mode_config();
             settings::report_display_color_save(settings::persist_display_color_parts(eng.settings, nm), f.actions);
             play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             rows.ui.ctx().request_repaint();
@@ -8692,11 +8808,7 @@ fn performance_rows(
         display_color.settings.set_vibrancy(next_vib);
         let eng = *display_color;
         rows.ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
-        let nm = rows
-            .ui
-            .ctx()
-            .data(|d| d.get_temp::<NightModeConfig>(Id::unique("aurora_night_mode_config")))
-            .unwrap_or_else(|| bp.settings.night_mode_config());
+        let nm = bp.settings.night_mode_config();
         settings::report_display_color_save(settings::persist_display_color_parts(eng.settings, nm), f.actions);
         play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
         rows.ui.ctx().request_repaint();
@@ -8725,11 +8837,7 @@ fn performance_rows(
         display_color.settings.set_temperature_k(next_temp);
         let eng = *display_color;
         rows.ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
-        let nm = rows
-            .ui
-            .ctx()
-            .data(|d| d.get_temp::<NightModeConfig>(Id::unique("aurora_night_mode_config")))
-            .unwrap_or_else(|| bp.settings.night_mode_config());
+        let nm = bp.settings.night_mode_config();
         settings::report_display_color_save(settings::persist_display_color_parts(eng.settings, nm), f.actions);
         play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
         rows.ui.ctx().request_repaint();
