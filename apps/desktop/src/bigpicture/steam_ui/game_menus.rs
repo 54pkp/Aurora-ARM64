@@ -53,6 +53,8 @@ use game_menu_row_paint::{GearRowTone, paint_gear_context_chevron, paint_gear_ro
 
 #[path = "general_fold.rs"]
 mod general_fold;
+#[path = "properties_customization.rs"]
+mod properties_customization;
 
 /// Opt-in for this app/frame only: a calibrated General fold or a focused installed action.
 pub(crate) fn general_reveal_margin(ctx: &egui::Context, page: &Page) -> Option<f32> {
@@ -3679,6 +3681,30 @@ fn w17_private_beta_read_does_not_close_and_relogin_scrubs_buffer() {
     }).textures_delta.clear();
 }
 
+#[test]
+fn w50_property_private_editor_receipt_never_crosses_beta_sort_and_hidden_tabs() {
+    let mut bp=BigPicture::default();
+    bp.open(Page::GameManage(42),1.0);
+    bp.manage.property_tab=GamePropertiesTab::Customization;
+    let scope=properties_customization::binding(&bp,Some(7),3).unwrap();
+    let receipt=PrivateBetaBackReceipt {
+        scope, frame:0, opener:properties_customization::field_id(scope),
+        viewport:egui::ViewportId::ROOT,
+        is_live:std::sync::Arc::new(|_|true),close:std::sync::Arc::new(|_|true),
+    };
+    assert_eq!(private_editor_binding(&bp,Some(7),3,&receipt),Some(scope));
+    let beta=PrivateBetaBackReceipt {opener:Id::new("fixture-beta"),..receipt.clone()};
+    assert!(private_editor_binding(&bp,Some(7),3,&beta).is_none());
+    bp.manage.property_tab=GamePropertiesTab::Betas;
+    assert!(private_editor_binding(&bp,Some(7),3,&receipt).is_none());
+    assert_eq!(private_editor_binding(&bp,Some(7),3,&beta),Some(scope));
+    for tab in [GamePropertiesTab::Shortcut,GamePropertiesTab::Feedback] {
+        bp.manage.property_tab=tab;
+        assert!(private_editor_binding(&bp,Some(7),3,&receipt).is_none());
+        assert!(private_editor_binding(&bp,Some(7),3,&beta).is_none());
+    }
+}
+
 fn private_beta_back_key(ctx: &egui::Context) -> Id {
     Id::unique(("w16-private-beta-back", ctx.viewport_id()))
 }
@@ -3701,16 +3727,28 @@ fn private_beta_binding(bp: &BigPicture, owner: Option<model::SteamId>, epoch: u
         .then_some((owner, epoch, app, bp.page_since.to_bits(), bp.page_focus_epoch))
 }
 
+/// The existing private editor input bridge can own either native text field,
+/// but a receipt for one tab cannot be mistaken for the other. Its distinct
+/// opener is part of the binding; beta's original tuple remains unchanged.
+fn private_editor_binding(bp: &BigPicture, owner: Option<model::SteamId>, epoch: u64,
+    receipt: &PrivateBetaBackReceipt) -> Option<(model::SteamId, u64, AppId, u64, u64)> {
+    if let Some(scope) = properties_customization::binding(bp,owner,epoch) {
+        return (receipt.opener == properties_customization::field_id(scope)).then_some(scope);
+    }
+    let scope=private_beta_binding(bp,owner,epoch)?;
+    (receipt.opener != properties_customization::field_id(scope)).then_some(scope)
+}
+
 pub(crate) fn private_beta_editor_active(
     bp: &BigPicture, ctx: &egui::Context, owner: Option<model::SteamId>, epoch: u64,
 ) -> bool {
-    let Some(binding) = private_beta_binding(bp, owner, epoch) else { return false; };
     let frame = ctx.cumulative_frame_nr();
     let key = private_beta_back_key(ctx);
     super::super::handoff::focused(ctx)
         && ctx.data(|d| d.get_temp::<PrivateBetaBackReceipt>(key))
-            .is_some_and(|r| r.viewport == ctx.viewport_id() && r.current(binding, frame)
-                && (r.is_live)(frame))
+            .is_some_and(|r| private_editor_binding(bp,owner,epoch,&r)
+                .is_some_and(|binding| r.viewport==ctx.viewport_id() && r.current(binding,frame)
+                    && (r.is_live)(frame)))
 }
 
 fn private_input_fence_key(ctx: &egui::Context) -> Id {
@@ -3747,6 +3785,9 @@ pub(crate) fn prepare_private_beta_input(
 ) -> bool {
     let key = private_beta_back_key(ctx);
     if uncovered && private_beta_editor_active(bp, ctx, owner, epoch) {
+        if bp.manage.property_tab == GamePropertiesTab::Customization {
+            properties_customization::reserve_enter(ctx);
+        }
         fence_private_beta_input(ctx);
         return true;
     }
@@ -3809,11 +3850,11 @@ fn finish_private_beta_editor_back(bp: &mut BigPicture, ctx: &egui::Context, ope
 pub(crate) fn consume_private_beta_editor_back(
     bp: &mut BigPicture, ctx: &egui::Context, owner: Option<model::SteamId>, epoch: u64,
 ) -> bool {
-    let Some(scope) = private_beta_binding(bp, owner, epoch) else { return false; };
     let frame = ctx.cumulative_frame_nr();
     let key = private_beta_back_key(ctx);
     let receipt = ctx.data(|data| data.get_temp::<PrivateBetaBackReceipt>(key));
-    let Some(receipt) = receipt.filter(|r| r.viewport == ctx.viewport_id() && r.current(scope, frame))
+    let Some(receipt) = receipt.filter(|r| private_editor_binding(bp,owner,epoch,r)
+        .is_some_and(|scope| r.viewport == ctx.viewport_id() && r.current(scope, frame)))
         else { return false; };
     if !(receipt.close)(frame) {
         return false;
@@ -9056,6 +9097,9 @@ fn draw_properties_inner(
             use crate::builtin::library::{
                 choose_custom_art, clear_custom_art, custom_art, game_art_capsule, game_art_hero, game_art_logo,
             };
+            let sort=properties_customization::draw(bp,ui,f,id,properties_owner,has_inline_confirm,
+                left,y,width,clip,s,hit_floor,card_sub_h,card_gap,odin_body,row_h,card_detail_h);
+            y=sort.y;
             if odin_body {
                 y = paint_properties_subheading(ui, clip, left, y, width, t!("Customization"), card_sub_h, s);
             } else {
@@ -9064,7 +9108,7 @@ fn draw_properties_inner(
                 y = hdr.bottom() + 4.0 * s;
             }
 
-            let mut first = true;
+            let mut first = !sort.available && !sort.blocks_art;
             for (kind, label, art) in [
                 ("capsule", t!("Custom cover"), game_art_capsule(id)),
                 ("hero", t!("Custom background"), game_art_hero(id)),
@@ -9084,7 +9128,12 @@ fn draw_properties_inner(
                     first = false;
                 }
                 let is_custom = custom_art(id, kind).is_some();
-                let change_act = if odin_body {
+                let change_act = if sort.blocks_art {
+                    let r=Rect::from_min_size(pos2(left,y),vec2(width,if odin_body {card_detail_h} else {row_h}));
+                    y+=r.height()+if odin_body {card_gap} else {0.0};
+                    paint_properties_action_face(ui,r,clip,label,None,t!("Change"),false,false,false,odin_body,s);
+                    false
+                } else if odin_body {
                     let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                     y += card_detail_h + card_gap;
                     paint_properties_card_action(
@@ -9104,7 +9153,12 @@ fn draw_properties_inner(
                 }
                 if is_custom {
                     let reset_id = Id::unique(("bp-game-reset-art", id, kind));
-                    let reset_act = if odin_body {
+                    let reset_act = if sort.blocks_art {
+                        let r=Rect::from_min_size(pos2(left,y),vec2(width,if odin_body {card_detail_h} else {row_h}));
+                        y+=r.height()+if odin_body {card_gap} else {0.0};
+                        paint_properties_action_face(ui,r,clip,t!("Reset to defaults"),Some(label),t!("Reset"),false,false,false,odin_body,s);
+                        false
+                    } else if odin_body {
                         let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                         y += card_detail_h + card_gap;
                         paint_properties_card_action(

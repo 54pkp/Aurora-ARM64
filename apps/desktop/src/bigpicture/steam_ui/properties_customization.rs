@@ -1,0 +1,863 @@
+//! Native Customization sort-name draft. This is local Prefs data only:
+//! the real authenticated owner/app and current visible visit are authority.
+
+use super::*;
+use std::sync::{Arc, Mutex};
+
+pub(super) type Binding = (model::SteamId, u64, AppId, u64, u64);
+type Handle = Arc<Mutex<Option<Editor>>>;
+const MAX_CHARS: usize = 127;
+
+pub(super) fn binding(
+    bp: &BigPicture,
+    owner: Option<model::SteamId>,
+    epoch: u64,
+) -> Option<Binding> {
+    let (Page::GameManage(app), Some(owner)) = (bp.page(), owner) else {
+        return None;
+    };
+    (bp.manage.property_tab == GamePropertiesTab::Customization
+        && owner != 0
+        && app != 0
+        && epoch != 0)
+        .then_some((
+            owner,
+            epoch,
+            app,
+            bp.page_since.to_bits(),
+            bp.page_focus_epoch,
+        ))
+}
+
+pub(super) fn field_id(binding: Binding) -> Id {
+    Id::unique(("w50-properties-sort-name", binding))
+}
+
+fn editor_key(ctx: &egui::Context) -> Id {
+    Id::new(("w50-sort-name-editor", ctx.viewport_id()))
+}
+
+fn enter_key(ctx: &egui::Context) -> Id {
+    editor_key(ctx).with("physical-enter")
+}
+
+// Called by the existing private editor root before its pad/key batch. An
+// actual physical Enter is not an A on the keyboard's currently focused cap.
+pub(super) fn reserve_enter(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    let first_pass = ctx.current_pass_index() == 0 && !ctx.will_discard();
+    let fresh = ctx.input_mut(|i| {
+        let n = i
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(e,
+            egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. }
+                if modifiers.is_none())
+            })
+            .count();
+        i.events.retain(|e| {
+            !matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    ..
+                }
+            )
+        });
+        first_pass && n == 1
+    });
+    let key = enter_key(ctx);
+    ctx.data_mut(|d| {
+        if fresh {
+            d.insert_temp(key, pass);
+        } else {
+            d.remove::<u64>(key);
+        }
+    });
+}
+
+fn take_enter(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    let key = enter_key(ctx);
+    ctx.data_mut(|d| {
+        let got = d.get_temp::<u64>(key);
+        d.remove::<u64>(key);
+        got == Some(pass)
+    })
+}
+
+fn visible_binding(
+    bp: &BigPicture,
+    ui: &Ui,
+    f: &Frame<'_>,
+    app: AppId,
+    owner: Option<model::SteamId>,
+    inline_confirm: bool,
+) -> Option<Binding> {
+    let state = &f.app.state;
+    if !bp.is_steam_skin()
+        || bp.in_game()
+        || f.app.demo
+        || f.app.exiting
+        || state.account == "demo"
+        || state.phase != client::state::Phase::LoggedIn
+        || !state.online()
+        || owner != Some(state.steam_id)
+        || bp.pin_modal_open()
+        || bp.is_lock_screen_active()
+        || bp.is_surface_pin_restricted(
+            super::super::super::system::family_pin::RestrictedSurface::Settings,
+        )
+        || bp.cloud_conflict.is_open()
+        || bp.activate_product.is_open()
+        || bp.launch_modal_owns_input()
+        || !property_view_clear(bp, ui, app, inline_confirm)
+    {
+        return None;
+    }
+    binding(bp, owner, state.launch_epoch).filter(|scope| scope.2 == app)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Baseline {
+    name: Option<String>,
+    revision: u64,
+}
+
+impl Baseline {
+    fn read(prefs: &crate::app::Prefs, scope: Binding) -> Self {
+        Self {
+            name: prefs
+                .bp_library_sort_as(scope.0, scope.2)
+                .map(str::to_owned),
+            revision: prefs.bp_library_sort_revision(scope.0),
+        }
+    }
+}
+
+// Same rules as the signed Prefs setter, which remains the final authority.
+fn normalized(value: &str) -> Option<&str> {
+    if value.chars().any(char::is_control) {
+        return None;
+    }
+    let value = value.trim();
+    (value.chars().count() <= MAX_CHARS).then_some(value)
+}
+
+fn expected_value(value: &str) -> Option<Option<&str>> {
+    normalized(value).map(|value| (!value.is_empty()).then_some(value))
+}
+
+fn commit_name(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &mut Frame<'_>,
+    scope: Binding,
+    owner: Option<model::SteamId>,
+    inline_confirm: bool,
+    base: &Baseline,
+    value: &str,
+) -> bool {
+    let Some(expected) = expected_value(value) else {
+        return false;
+    };
+    if ui.ctx().current_pass_index() != 0
+        || ui.ctx().will_discard()
+        || visible_binding(bp, ui, f, scope.2, owner, inline_confirm) != Some(scope)
+        || Baseline::read(&f.app.prefs, scope) != *base
+    {
+        return false;
+    }
+    if base.name.as_deref() == expected {
+        return true;
+    }
+    let changed = f.app.prefs.set_bp_library_sort_as(scope.0, scope.2, value);
+    let saved = f.app.prefs.bp_library_sort_as(scope.0, scope.2);
+    if changed && saved == expected {
+        // Only invalidate after a real preference mutation/readback, never
+        // rename the app or update a search/display label.
+        bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+        true
+    } else {
+        false
+    }
+}
+
+struct Editor {
+    scope: Binding,
+    base: Baseline,
+    draft: String,
+    keyboard: osk::OskState,
+    opened: u64,
+    last_frame: u64,
+    last_pass: u64,
+    viewport: egui::ViewportId,
+    invalid: bool,
+}
+
+impl Editor {
+    fn new(scope: Binding, base: Baseline, frame: u64, viewport: egui::ViewportId) -> Self {
+        let draft = base.name.clone().unwrap_or_default();
+        let mut keyboard = osk::OskState::local_draft();
+        keyboard.reset_focus();
+        keyboard.sync_target(field_id(scope), &draft);
+        keyboard.discard_presses();
+        Self {
+            scope,
+            base,
+            draft,
+            keyboard,
+            opened: frame,
+            last_frame: frame,
+            last_pass: 0,
+            viewport,
+            invalid: false,
+        }
+    }
+
+    fn current(&self, scope: Binding, viewport: egui::ViewportId, frame: u64) -> bool {
+        self.scope == scope
+            && self.viewport == viewport
+            && (self.last_frame..=self.last_frame.saturating_add(1)).contains(&frame)
+    }
+}
+
+fn publish(ctx: &egui::Context, editor: &Editor, handle: &Handle, frame: u64) {
+    let scope = editor.scope;
+    let viewport = editor.viewport;
+    let opened = editor.opened;
+    let weak = Arc::downgrade(handle);
+    let check = weak.clone();
+    // The existing global controller/B/Guide private-editor lifecycle is
+    // shared, but this receipt has an exact distinct field origin and tab.
+    publish_private_beta_back(
+        ctx,
+        PrivateBetaBackReceipt {
+            scope,
+            viewport,
+            frame,
+            opener: field_id(scope),
+            is_live: Arc::new(move |frame| {
+                let Some(handle) = check.upgrade() else {
+                    return false;
+                };
+                let slot = handle.lock().unwrap_or_else(|e| e.into_inner());
+                slot.as_ref()
+                    .is_some_and(|ed| ed.opened == opened && ed.current(scope, viewport, frame))
+            }),
+            close: Arc::new(move |_| {
+                let Some(handle) = weak.upgrade() else {
+                    return false;
+                };
+                let mut slot = handle.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.as_ref().is_some_and(|ed| {
+                    ed.scope == scope && ed.opened == opened && ed.viewport == viewport
+                }) {
+                    *slot = None;
+                    true
+                } else {
+                    false
+                }
+            }),
+        },
+    );
+}
+
+fn handle(ctx: &egui::Context) -> Handle {
+    let key = editor_key(ctx);
+    let (handle, register) = ctx.data_mut(|d| {
+        let handle = d.get_temp::<Handle>(key).unwrap_or_else(|| {
+            let handle = Arc::new(Mutex::new(None));
+            d.insert_temp(key, handle.clone());
+            handle
+        });
+        let registration = key.with("end-pass-registered");
+        let register = !d.get_temp::<bool>(registration).unwrap_or(false);
+        if register {
+            d.insert_temp(registration, true);
+        }
+        (handle, register)
+    });
+    if register {
+        let viewport = ctx.viewport_id();
+        ctx.on_end_pass(
+            "w50-sort-name-retire",
+            Arc::new(move |end| {
+                let ctx = end.ctx();
+                if ctx.viewport_id() != viewport || ctx.will_discard() {
+                    return;
+                }
+                let pass = ctx.cumulative_pass_nr();
+                let Some(handle) = ctx.data(|d| d.get_temp::<Handle>(key)) else {
+                    return;
+                };
+                let gone = {
+                    let mut slot = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.as_ref().is_some_and(|ed| {
+                        ed.last_pass != pass || !super::super::super::handoff::focused(ctx)
+                    }) {
+                        slot.take().map(|ed| ed.scope)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(scope) = gone {
+                    let receipt_key = private_beta_back_key(ctx);
+                    ctx.data_mut(|d| {
+                        if d.get_temp::<PrivateBetaBackReceipt>(receipt_key)
+                            .is_some_and(|r| r.scope == scope && r.opener == field_id(scope))
+                        {
+                            d.remove::<PrivateBetaBackReceipt>(receipt_key);
+                        }
+                    });
+                }
+            }),
+        );
+    }
+    handle
+}
+
+struct Layout {
+    row: Rect,
+    field: Rect,
+    title: Arc<egui::Galley>,
+    note: Arc<egui::Galley>,
+    text_left: f32,
+}
+
+fn layout(
+    ui: &Ui,
+    left: f32,
+    y: f32,
+    width: f32,
+    s: f32,
+    hit_floor: f32,
+    title: &str,
+    desc: &str,
+) -> Layout {
+    let pad = (12.0 * s).min(width * 0.06);
+    let field_h = (40.0 * s).max(hit_floor);
+    let stack = width < 460.0 * s;
+    let field_w = if stack {
+        (width - pad * 2.0).max(1.0)
+    } else {
+        (width * 0.30).max(120.0 * s).min((width * 0.45).max(1.0))
+    };
+    let text_width = (width - 2.0 * pad - if stack { 0.0 } else { field_w + pad }).max(1.0);
+    let painter = ui.painter();
+    let title = painter.layout(
+        title.to_owned(),
+        w::font(SpTypography::FIELD_LABEL * s),
+        SpPalette::FIELD_LABEL,
+        text_width,
+    );
+    let note = painter.layout(
+        desc.to_owned(),
+        w::font(SpTypography::FIELD_DESC * s),
+        SpPalette::GREYNEUTRAL_12,
+        text_width,
+    );
+    let copy = title.size().y + 3.0 * s + note.size().y;
+    let height = if stack {
+        (2.0 * pad + copy + pad + field_h).max(64.0 * s)
+    } else {
+        (2.0 * pad + copy.max(field_h)).max(64.0 * s)
+    };
+    let row = Rect::from_min_size(pos2(left, y), vec2(width, height));
+    let field_left = if stack {
+        left + pad
+    } else {
+        row.right() - pad - field_w
+    };
+    let field_top = if stack {
+        y + pad + copy + pad
+    } else {
+        row.center().y - field_h / 2.0
+    };
+    Layout {
+        row,
+        field: Rect::from_min_size(pos2(field_left, field_top), vec2(field_w, field_h)),
+        title,
+        note,
+        text_left: left + pad,
+    }
+}
+
+pub(super) struct Painted {
+    pub y: f32,
+    pub available: bool,
+    pub blocks_art: bool,
+}
+
+fn failure(f: &mut Frame<'_>) {
+    f.actions.push(extensions::Action::Toast(
+        t!("Custom sort name could not be saved. Review it again.").into(),
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame<'_>,
+    app: AppId,
+    owner: Option<model::SteamId>,
+    inline_confirm: bool,
+    left: f32,
+    mut y: f32,
+    width: f32,
+    clip: Rect,
+    s: f32,
+    hit_floor: f32,
+    card_sub_h: f32,
+    card_gap: f32,
+    odin_body: bool,
+    row_h: f32,
+    card_detail_h: f32,
+) -> Painted {
+    let ctx = ui.ctx().clone();
+    let frame = ctx.cumulative_frame_nr();
+    let viewport = ctx.viewport_id();
+    let scope = visible_binding(bp, ui, f, app, owner, inline_confirm);
+    let base = scope.map(|scope| Baseline::read(&f.app.prefs, scope));
+    let title = i18n::steam_loc_or("#AppProperties_Customization_SortOrder", "Custom Sort Name");
+    let desc = i18n::steam_loc_or(
+        "#AppProperties_Customization_SortOrder_Description",
+        "This name will not be displayed, but will be used instead of the displayed name when sorting games in your library. Use this to control the sort order of this game relative to other games.",
+    );
+    let misc = i18n::steam_loc_or("#AppProperties_Customization_MiscSection", "Miscellaneous");
+    if odin_body {
+        y = paint_properties_subheading(ui, clip, left, y, width, &misc, card_sub_h, s);
+    } else {
+        let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+        primitives::sp_section_header(ui.painter(), hdr, &misc, s);
+        y = hdr.bottom() + 4.0 * s;
+    }
+    let l = layout(ui, left, y, width, s, hit_floor, &title, &desc);
+    y = l.row.bottom() + card_gap;
+    let h = handle(&ctx);
+    let mut slot = h.lock().unwrap_or_else(|e| e.into_inner());
+    let old = slot.as_ref().map(|ed| (ed.scope, ed.opened));
+    let fully_visible =
+        complete_row_clip(l.field, clip) && complete_row_clip(l.field, ui.clip_rect());
+    let stable_pass = ctx.current_pass_index() == 0 && !ctx.will_discard();
+    let valid_editor = slot.as_ref().is_some_and(|ed| {
+        Some(ed.scope) == scope
+            && ed.current(ed.scope, viewport, frame)
+            && base.as_ref() == Some(&ed.base)
+            && (fully_visible || !stable_pass)
+    });
+    if old.is_some() && !valid_editor {
+        *slot = None;
+        // No stale owner or hidden/clipped field may retain a keyboard or
+        // submit. Only restore the original field when it still belongs here.
+        if let Some((old_scope, _)) = old {
+            if scope == Some(old_scope) {
+                finish_private_beta_editor_back(bp, &ctx, field_id(old_scope));
+            } else {
+                retire_private_beta_back(&ctx);
+                fence_private_beta_input(&ctx);
+                discard_private_beta_events(&ctx);
+                bp.focus.take_press();
+            }
+        }
+        ctx.request_repaint();
+    }
+    let field = scope.map(field_id);
+    let mut opened = false;
+    let was_editing = slot.is_some();
+    let mut focused = false;
+    if let (Some(scope), Some(base), Some(field)) = (scope, base.as_ref(), field) {
+        bp.preferred = Some(field);
+        if !was_editing {
+            let signature = Id::new((scope, base, viewport));
+            let hit = guarded_complete_property_row(
+                ui,
+                &mut bp.focus,
+                field,
+                l.field,
+                clip,
+                (stable_pass && !private_beta_input_fenced(&ctx)).then_some(signature),
+                |ui, focus| {
+                    let hit = focus.item(ui, field, l.field, clip, Place::Page);
+                    focused = hit.focused;
+                    record_qa_focus_label(field, l.field, clip, focused, &title);
+                    if let Some(resp) = hit.response {
+                        resp.on_hover_cursor(egui::CursorIcon::Text);
+                    }
+                    hit.activated
+                },
+            );
+            if hit
+                && visible_binding(bp, ui, f, app, owner, inline_confirm) == Some(scope)
+                && Baseline::read(&f.app.prefs, scope) == *base
+                && fully_visible
+            {
+                *slot = Some(Editor::new(scope, base.clone(), frame, viewport));
+                opened = true;
+                fence_private_beta_input(&ctx);
+                discard_private_beta_events(&ctx);
+                bp.focus.take_press();
+                ctx.request_repaint();
+            }
+        } else {
+            bp.focus.current = Some(field);
+            focused = true;
+            bp.focus.take_press();
+        }
+    }
+
+    let painter = ui.painter().with_clip_rect(clip.intersect(l.row));
+    let pad = (12.0 * s).min(width * 0.06);
+    painter.rect_filled(
+        l.row,
+        primitives::corner_radius(2.0 * s),
+        SpPalette::GREYNEUTRAL_6,
+    );
+    painter.galley(
+        pos2(l.text_left, l.row.top() + pad),
+        l.title.clone(),
+        SpPalette::FIELD_LABEL,
+    );
+    painter.galley(
+        pos2(l.text_left, l.row.top() + pad + l.title.size().y + 3.0 * s),
+        l.note.clone(),
+        SpPalette::GREYNEUTRAL_12,
+    );
+    painter.rect_filled(
+        l.field,
+        primitives::corner_radius(0.0),
+        Color32::from_rgb(0x38, 0x3a, 0x40),
+    );
+    if focused {
+        painter.rect_stroke(
+            l.field,
+            primitives::corner_radius(2.0 * s),
+            Stroke::new(1.5 * s, SpPalette::HIGH_EMPHASIS),
+            egui::StrokeKind::Inside,
+        );
+        bp.focus.hide_ring();
+    }
+    let inner = l.field.shrink2(vec2(
+        (10.0 * s).min(l.field.width() * 0.10),
+        (5.0 * s).min(l.field.height() * 0.15),
+    ));
+    if let Some(ed) = slot.as_ref() {
+        osk::paint_single_line_field(
+            &painter,
+            inner,
+            &ed.draft,
+            "",
+            w::font(16.0 * s),
+            &f.t,
+            f.now,
+            true,
+            ed.keyboard.caret,
+            ed.keyboard.selected_all,
+        );
+    } else {
+        let value = if let Some(base) = base.as_ref() {
+            base.name.as_deref().unwrap_or("")
+        } else {
+            t!("Unavailable")
+        };
+        paint::line(
+            &painter,
+            inner.left_center(),
+            Align2::LEFT_CENTER,
+            value,
+            w::font(16.0 * s),
+            SpPalette::FIELD_LABEL,
+            inner.width().max(1.0),
+        );
+    }
+
+    let mut close = false;
+    let mut apply = false;
+    if let Some(ed) = slot.as_mut() {
+        ed.last_frame = frame;
+        ed.last_pass = ctx.cumulative_pass_nr();
+        publish(&ctx, ed, &h, frame);
+        let bounds = ctx.content_rect();
+        let armed = stable_pass
+            && fully_visible
+            && bounds.is_positive()
+            && !opened
+            && frame > ed.opened
+            && scope == Some(ed.scope)
+            && base.as_ref() == Some(&ed.base);
+        let (dir, confirm) = take_private_beta_edges(&ctx, Some(ed.scope));
+        let enter = take_enter(&ctx);
+        if armed {
+            let before = ed.draft.clone();
+            let was_composing = ed.keyboard.composing();
+            let before_caret = (ed.keyboard.caret, ed.keyboard.selected_all);
+            osk::edit_template_search_physical(
+                &mut ed.keyboard,
+                &mut ed.draft,
+                &ctx,
+                i18n::language() == i18n::Lang::SimplifiedChinese,
+            );
+            if normalized(&ed.draft).is_none() {
+                ed.draft = before.clone();
+                ed.keyboard.sync_target(field_id(ed.scope), &ed.draft);
+                ed.keyboard.discard_presses();
+                ed.invalid = true;
+            } else if ed.draft != before {
+                ed.invalid = false;
+            }
+            // The actual Enter may submit only a committed, unchanged text
+            // frame, not the same event that selected a Pinyin candidate.
+            let physical_changed =
+                ed.draft != before || (ed.keyboard.caret, ed.keyboard.selected_all) != before_caret;
+            let touching = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+            apply = enter
+                && !was_composing
+                && !ed.keyboard.composing()
+                && !physical_changed
+                && !ed.invalid
+                && dir.is_none()
+                && !confirm
+                && !touching;
+            ed.keyboard.field_rect = Some(l.field);
+            ed.keyboard.sync_target(field_id(ed.scope), &ed.draft);
+            if !apply {
+                let mut overlay = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(field_id(ed.scope).with("sort-name-osk"))
+                        .max_rect(bounds),
+                );
+                overlay.set_clip_rect(bounds);
+                let actions = osk::draw_overlay(
+                    &mut ed.keyboard,
+                    &overlay,
+                    &f.t,
+                    s,
+                    bounds,
+                    f.now,
+                    t!("Apply"),
+                    osk::OskInput {
+                        dir,
+                        confirm: confirm && dir.is_none() && !enter,
+                        ..Default::default()
+                    },
+                );
+                let explicit_single = actions.len() == 1;
+                let before_overlay = ed.draft.clone();
+                for action in actions {
+                    let before = ed.draft.clone();
+                    let out = osk::apply_overlay_action(
+                        &mut ed.keyboard,
+                        &mut ed.draft,
+                        action,
+                        Some(MAX_CHARS),
+                        false,
+                    );
+                    if normalized(&ed.draft).is_none() {
+                        ed.draft = before.clone();
+                        ed.keyboard.sync_target(field_id(ed.scope), &ed.draft);
+                        ed.keyboard.discard_presses();
+                        ed.invalid = true;
+                    } else if ed.draft != before {
+                        ed.invalid = false;
+                    }
+                    if out.hide {
+                        close = true;
+                        break;
+                    }
+                    if out.submitted
+                        && !ed.invalid
+                        && explicit_single
+                        && !physical_changed
+                        && ed.draft == before_overlay
+                    {
+                        apply = true;
+                        break;
+                    }
+                }
+            }
+        } else if stable_pass && !opened && !fully_visible {
+            close = true;
+        } else {
+            // Draw the opening keyboard on the first frame but accept no
+            // opening edge. Its own settle/release guard remains intact.
+            if bounds.is_positive() {
+                ed.keyboard.field_rect = Some(l.field);
+                let mut overlay = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(field_id(ed.scope).with("sort-name-osk"))
+                        .max_rect(bounds),
+                );
+                overlay.set_clip_rect(bounds);
+                let _ = osk::draw_overlay(
+                    &mut ed.keyboard,
+                    &overlay,
+                    &f.t,
+                    s,
+                    bounds,
+                    f.now,
+                    t!("Apply"),
+                    Default::default(),
+                );
+                ed.keyboard.discard_presses();
+            }
+        }
+        if ed.invalid && !close && !apply {
+            // A rejected edit leaves the prior draft intact. No writer ran.
+            // Keep the reason in the actual visible field's vicinity.
+            paint::line(
+                &ui.painter().with_clip_rect(clip),
+                pos2(left, y + 10.0 * s),
+                Align2::LEFT_CENTER,
+                t!("Use up to 127 characters without control characters."),
+                w::font(SpTypography::FIELD_DESC * s),
+                SpPalette::FIELD_LABEL,
+                width,
+            );
+            y += 22.0 * s;
+        }
+    }
+    if apply {
+        let committed = slot.as_ref().is_some_and(|ed| {
+            commit_name(
+                bp,
+                ui,
+                f,
+                ed.scope,
+                owner,
+                inline_confirm,
+                &ed.base,
+                &ed.draft,
+            )
+        });
+        if !committed {
+            failure(f);
+        }
+        close = true;
+    }
+    if close {
+        if let Some(ed) = slot.take() {
+            finish_private_beta_editor_back(bp, &ctx, field_id(ed.scope));
+            bp.preferred = Some(field_id(ed.scope));
+        }
+    }
+    let blocks_art = opened || was_editing || slot.is_some() || private_beta_input_fenced(&ctx);
+    if let (Some(scope), Some(base)) = (scope, base.as_ref().filter(|base| base.name.is_some())) {
+        let reset = field_id(scope).with("reset");
+        let rect = Rect::from_min_size(
+            pos2(left, y),
+            vec2(width, if odin_body { card_detail_h } else { row_h }),
+        );
+        if blocks_art {
+            paint_properties_action_face(
+                ui,
+                rect,
+                clip,
+                t!("Reset to defaults"),
+                Some(&title),
+                t!("Reset"),
+                false,
+                false,
+                false,
+                odin_body,
+                s,
+            );
+        } else if guarded_complete_property_row(
+            ui,
+            &mut bp.focus,
+            reset,
+            rect,
+            clip,
+            stable_pass.then_some(Id::new((scope, base, viewport, "reset"))),
+            |ui, focus| {
+                if odin_body {
+                    paint_properties_card_action(
+                        ui,
+                        focus,
+                        reset,
+                        rect,
+                        clip,
+                        t!("Reset to defaults"),
+                        Some(&title),
+                        Some(t!("Reset")),
+                        false,
+                        s,
+                    )
+                } else {
+                    primitives::sp_row_action(
+                        ui,
+                        focus,
+                        reset,
+                        rect,
+                        clip,
+                        t!("Reset to defaults"),
+                        Some(icons::RESTORE),
+                        Some(&title),
+                        false,
+                        s,
+                    )
+                    .activated
+                }
+            },
+        ) {
+            if !commit_name(bp, ui, f, scope, owner, inline_confirm, base, "") {
+                failure(f);
+            }
+            bp.focus.take_press();
+            bp.focus.current = Some(field_id(scope));
+            bp.focus.set_first_page_entry(false);
+            bp.preferred = Some(field_id(scope));
+            ctx.request_repaint();
+        }
+        y = rect.bottom() + card_gap;
+    }
+    Painted {
+        y,
+        available: scope.is_some(),
+        blocks_art,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn w50_sort_name_editor_rejects_wrong_scope_and_old_frame() {
+        let mut bp = BigPicture::default();
+        bp.open(Page::GameManage(42), 1.0);
+        bp.manage.property_tab = GamePropertiesTab::Customization;
+        let scope = binding(&bp, Some(7), 3).unwrap();
+        let base = Baseline {
+            name: Some("Synthetic".into()),
+            revision: 2,
+        };
+        let viewport = egui::ViewportId::ROOT;
+        let ed = Editor::new(scope, base, 10, viewport);
+        assert!(ed.current(scope, viewport, 11));
+        for other in [
+            (8, scope.1, scope.2, scope.3, scope.4),
+            (7, 4, scope.2, scope.3, scope.4),
+            (7, 3, 43, scope.3, scope.4),
+            (7, 3, 42, scope.3 + 1, scope.4),
+            (7, 3, 42, scope.3, scope.4 + 1),
+        ] {
+            assert!(!ed.current(other, viewport, 11));
+            assert_ne!(field_id(scope), field_id(other));
+        }
+        assert!(!ed.current(scope, viewport, 12));
+        assert!(!ed.current(scope, egui::ViewportId::from_hash_of("another"), 11));
+        bp.manage.property_tab = GamePropertiesTab::Betas;
+        assert!(binding(&bp, Some(7), 3).is_none());
+        assert!(binding(&bp, None, 3).is_none());
+    }
+    #[test]
+    fn w50_sort_name_limit_empty_restore_and_controls_match_prefs() {
+        assert_eq!(expected_value("   "), Some(None));
+        assert_eq!(expected_value("  中文😀  "), Some(Some("中文😀")));
+        assert!(normalized(&"界".repeat(127)).is_some());
+        assert!(normalized(&"界".repeat(128)).is_none());
+        assert!(normalized("no\tcontrol").is_none());
+        assert!(normalized("no\nline").is_none());
+    }
+}

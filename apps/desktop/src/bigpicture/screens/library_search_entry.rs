@@ -29,7 +29,7 @@ use crate::builtin::store::Store;
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use model::SteamId;
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::{BTreeMap, HashSet}, sync::Arc};
 use ui::{icons, widgets as w};
 
 type LibraryHits = Arc<Vec<(AppId, String, bool)>>;
@@ -772,19 +772,75 @@ fn count_idle_library(
 }
 
 // Cache the actual owned projection independently from per-tab counts. The
-// account, collection revision, and player history revision invalidate it.
-#[derive(Clone)]
-struct CachedIdleRows {
+// Steam read-only sort source has its own poll deadline: editing a local
+// preference invalidates only the ordered projection, not the disk cache.
+#[derive(Clone, PartialEq, Eq)]
+struct IdleRowsKey {
     visibility: LibraryVisibility,
     revisions: (u64, u64, u64),
-    sort_path: Option<std::path::PathBuf>,
-    sort_stamp: Option<(u64, std::time::SystemTime)>,
-    checked: std::time::Instant,
+    session: (u64, u64),
+    local_sort_revision: Option<u64>,
+}
+
+#[derive(Clone)]
+struct CachedIdleRows {
+    key: IdleRowsKey,
+    steam_sort: CachedSteamSort,
     rows: LibraryHits,
 }
 
 type SortOverrides = std::collections::HashMap<AppId, String>;
+type SortStamp = (u64, std::time::SystemTime);
 const SORT_CACHE_LIMIT: u64 = 4 * 1024 * 1024;
+const SORT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Clone)]
+struct CachedSteamSort {
+    path: Option<std::path::PathBuf>,
+    stamp: Option<SortStamp>,
+    checked: std::time::Instant,
+    overrides: Arc<SortOverrides>,
+}
+
+impl CachedSteamSort {
+    fn refresh(previous: Option<&Self>, path: Option<std::path::PathBuf>,
+        now: std::time::Instant, mut stamp_of: impl FnMut(&std::path::Path) -> Option<SortStamp>,
+        mut read: impl FnMut(&std::path::Path) -> Option<SortOverrides>) -> Self
+    {
+        let previous = previous.filter(|old| old.path == path);
+        if let Some(old) = previous
+            && now.saturating_duration_since(old.checked) < SORT_POLL_INTERVAL
+        {
+            return old.clone();
+        }
+        let stamp = path.as_deref().and_then(&mut stamp_of);
+        let overrides = if let Some(old) = previous.filter(|old| old.stamp == stamp) {
+            Arc::clone(&old.overrides)
+        } else {
+            Arc::new(stamp.and(path.as_deref()).and_then(&mut read).unwrap_or_default())
+        };
+        Self { path, stamp, checked: now, overrides }
+    }
+}
+
+impl CachedIdleRows {
+    fn matching_session(&self, key: &IdleRowsKey) -> bool {
+        self.key.visibility.owner == key.visibility.owner && self.key.session == key.session
+    }
+
+    fn reconcile(previous: Option<&Self>, key: IdleRowsKey, steam_sort: CachedSteamSort,
+        rebuild: impl FnOnce(&SortOverrides) -> Option<LibraryHits>) -> Option<Self>
+    {
+        let rows = if let Some(old) = previous.filter(|old| old.key == key
+            && Arc::ptr_eq(&old.steam_sort.overrides, &steam_sort.overrides))
+        {
+            Arc::clone(&old.rows)
+        } else {
+            rebuild(&steam_sort.overrides)?
+        };
+        Some(Self { key, steam_sort, rows })
+    }
+}
 
 // Steam AppStore.GetCustomSortAs reads the decimal AppID's "sa" from
 // user-config namespace 3. Its disk envelope is a list of [key, entry]
@@ -813,7 +869,7 @@ fn parse_sort_overrides(bytes: &[u8]) -> SortOverrides {
     out
 }
 
-fn sort_stamp(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+fn sort_stamp(path: &std::path::Path) -> Option<SortStamp> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     (meta.is_file() && meta.len() <= SORT_CACHE_LIMIT).then_some((meta.len(), meta.modified().ok()?))
 }
@@ -826,8 +882,17 @@ fn read_sort_overrides(path: &std::path::Path) -> Option<SortOverrides> {
     (bytes.len() as u64 <= SORT_CACHE_LIMIT).then(|| parse_sort_overrides(&bytes))
 }
 
+fn idle_sort_key<'a>(app: AppId, display: &'a str, local_names: Option<&'a BTreeMap<AppId, String>>,
+    steam_names: &'a SortOverrides) -> &'a str
+{
+    local_names.and_then(|names| names.get(&app)).map(String::as_str)
+        .filter(|name| !name.is_empty())
+        .or_else(|| steam_names.get(&app).map(String::as_str))
+        .unwrap_or(display)
+}
+
 fn idle_rows(state: &client::State, local: &local::LocalState, proof: &LibraryVisibility,
-    overrides: &SortOverrides) -> Option<LibraryHits> {
+    local_names: Option<&BTreeMap<AppId, String>>, overrides: &SortOverrides) -> Option<LibraryHits> {
     if state.steam_id == 0 || state.steam_id != proof.owner || state.apps.is_none() {
         return None;
     }
@@ -836,35 +901,57 @@ fn idle_rows(state: &client::State, local: &local::LocalState, proof: &LibraryVi
         .map(|row| (row.app_id, row.name.to_owned(), row.installed.is_some()))
         .collect();
     rows.sort_unstable_by(|a, b| {
-        let ka = overrides.get(&a.0).unwrap_or(&a.1);
-        let kb = overrides.get(&b.0).unwrap_or(&b.1);
+        let ka = idle_sort_key(a.0, &a.1, local_names, overrides);
+        let kb = idle_sort_key(b.0, &b.1, local_names, overrides);
         crate::bigpicture::search_rank::cmp_normalized(ka, kb).then_with(|| a.0.cmp(&b.0))
     });
     Some(std::sync::Arc::new(rows))
 }
 
+fn idle_sort_authority(state: &client::State, demo: bool, exiting: bool, requested: SteamId) -> Option<SteamId> {
+    // Use the same authenticated viewer contract as the ordinary native
+    // Library. Connecting can keep the previous SteamID and catalog intact,
+    // so equality of the cached ID alone is not authority to read sort names.
+    super::library_sort_name_owner(state, demo, exiting).filter(|owner| *owner == requested)
+}
+
 fn cached_idle_rows(owner: &Owner, ui: &Ui, f: &Frame, visibility: LibraryVisibility) -> Option<LibraryHits> {
-    if owner.demo || owner.account == 0 || owner.account != f.app.state.steam_id {
+    let id = Id::unique("re5-search-owned-idle");
+    if owner.demo || owner.account == 0 || owner.account != f.app.state.steam_id
+        || owner.account != visibility.owner || f.app.state.apps.is_none()
+    {
+        ui.ctx().data_mut(|d| d.remove::<CachedIdleRows>(id));
         return None;
     }
-    let revisions = (f.app.apps_rev, f.app.local_rev, f.app.player_games_rev);
-    let id = Id::unique("re5-search-owned-idle");
-    let path = sort_cache_path(&f.app.local.steam_root, owner.account);
-    let now = std::time::Instant::now();
-    let cached = ui.ctx().data(|d| d.get_temp::<CachedIdleRows>(id)).filter(|v|
-        v.visibility == visibility && v.revisions == revisions && v.sort_path == path);
-    // Avoid filesystem access on every frame of the idle page.
-    if let Some(ref v) = cached && now.duration_since(v.checked).as_secs() < 2 {
-        return Some(v.rows.clone());
-    }
-    let stamp = path.as_deref().and_then(sort_stamp);
-    let rows = if let Some(v) = cached.filter(|v| v.sort_stamp == stamp) { v.rows } else {
-        let overrides = stamp.and(path.as_deref()).and_then(read_sort_overrides).unwrap_or_default();
-        idle_rows(&f.app.state, &f.app.local, &visibility, &overrides)?
+    let sort_owner = idle_sort_authority(&f.app.state, f.app.demo, f.app.exiting, owner.account);
+    let key = IdleRowsKey {
+        visibility,
+        revisions: (f.app.apps_rev, f.app.local_rev, f.app.player_games_rev),
+        session: search_session(f),
+        // C09's owner-specific monotonic stamp changes for real edits including
+        // clearing the last key. None differs from a genuine revision zero
+        // so losing authority immediately retires the previous sort order.
+        // No map cloning/equality/hash in a hot frame.
+        local_sort_revision: sort_owner.map(|owner| f.app.prefs.bp_library_sort_revision(owner)),
     };
-    ui.ctx().data_mut(|d| d.insert_temp(id, CachedIdleRows {
-        visibility, revisions, sort_path: path, sort_stamp: stamp, checked: now, rows: rows.clone(),
-    }));
+    let path = sort_owner.and_then(|owner| sort_cache_path(&f.app.local.steam_root, owner));
+    let cached = ui.ctx().data(|d| d.get_temp::<CachedIdleRows>(id))
+        .filter(|old| old.matching_session(&key));
+    let now = std::time::Instant::now();
+    if let Some(old) = cached.as_ref()
+        && old.key == key && old.steam_sort.path == path
+        && now.saturating_duration_since(old.steam_sort.checked) < SORT_POLL_INTERVAL
+    {
+        return Some(Arc::clone(&old.rows));
+    }
+    let steam_sort = CachedSteamSort::refresh(cached.as_ref().map(|old| &old.steam_sort),
+        path, now, sort_stamp, read_sort_overrides);
+    let current = CachedIdleRows::reconcile(cached.as_ref(), key.clone(), steam_sort, |overrides| {
+        idle_rows(&f.app.state, &f.app.local, &key.visibility,
+            sort_owner.and_then(|owner| f.app.prefs.bp_library_sort_names(owner)), overrides)
+    })?;
+    let rows = Arc::clone(&current.rows);
+    ui.ctx().data_mut(|d| d.insert_temp(id, current));
     Some(rows)
 }
 
@@ -3342,15 +3429,160 @@ mod search_idle_count_tests {
         assert_eq!(overrides.len(), 3);
         let local = local::LocalState::default();
         let proof = LibraryVisibility::new(7, 1, [17].into_iter().collect());
-        let rows = idle_rows(&state, &local, &proof, &overrides).unwrap();
+        let rows = idle_rows(&state, &local, &proof, None, &overrides).unwrap();
         assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [3, 5, 13, 8]);
         assert!(is_tool_app(&state, rows[0].0, &rows[0].1));
-        assert!(idle_rows(&state, &local, &LibraryVisibility::new(9, 1, Default::default()), &overrides).is_none());
+        assert!(idle_rows(&state, &local, &LibraryVisibility::new(9, 1, Default::default()), None, &overrides).is_none());
         let mut typed: Vec<_> = rows.iter().filter(|r| r.1.contains("Portal")).cloned().collect();
         library_search::rank_filtered_entries("portal", &mut typed, |r| (r.0, r.1.as_str(), r.2, 0));
         assert_eq!(typed[0].0, 8, "typed exact match beats the idle override");
         let cache = sort_cache_path(&std::env::temp_dir(), 7).unwrap();
         assert!(cache.ends_with("userdata/7/config/cloud-storage-namespace-3.json"));
+    }
+
+    #[test]
+    fn w50_blank_search_uses_local_sort_revision_without_rescanning_or_polling_steam() {
+        use std::{cell::Cell, time::{Duration, Instant, SystemTime}};
+        let owner: SteamId = 76561197960265735;
+        let other: SteamId = owner + 1;
+        let mut state = client::State::default();
+        state.steam_id = owner;
+        state.apps = Some([(8, "Portal", "game"), (5, "Beta", "game"),
+            (3, "Alpha Tool", "tool"), (17, "Hidden", "game"), (19, "DLC", "dlc")]
+            .into_iter().map(|(app_id, name, kind)| (app_id, model::OwnedApp {
+                app_id, name: name.into(), kind: kind.into(), ..Default::default()
+            })).collect());
+        let local = local::LocalState::default();
+        let visibility = LibraryVisibility::new(owner, 1, [17].into_iter().collect());
+        let synthetic_names = SortOverrides::from([(8, "ZZ".into()), (5, "ZZZ".into())]);
+        // A synthetic path is passed only to mock stat/read closures. This
+        // test does not touch any Steam/root/cache or real user directory.
+        let path = std::path::PathBuf::from("synthetic-namespace-3");
+        let stats = Cell::new(0);
+        let reads = Cell::new(0);
+        let builds = Cell::new(0);
+        let mut prefs = crate::app::Prefs::default();
+        let start = Instant::now();
+        let observed_stamp = (42, SystemTime::UNIX_EPOCH);
+        let project = |previous: Option<&CachedIdleRows>, prefs: &crate::app::Prefs,
+            session: (u64, u64), now: Instant, present: bool, authority: Option<SteamId>|
+        {
+            let key = IdleRowsKey { visibility: visibility.clone(), revisions: (1, 1, 1),
+                session, local_sort_revision: authority.map(|owner| prefs.bp_library_sort_revision(owner)) };
+            let previous = previous.filter(|old| old.matching_session(&key));
+            let steam = CachedSteamSort::refresh(previous.map(|old| &old.steam_sort),
+                authority.map(|_| path.clone()), now,
+                |p| { assert_eq!(p, path.as_path()); stats.set(stats.get()+1);
+                    present.then_some(observed_stamp) },
+                |p| { assert_eq!(p, path.as_path()); reads.set(reads.get()+1);
+                    Some(synthetic_names.clone()) });
+            CachedIdleRows::reconcile(previous, key.clone(), steam, |steam_names| {
+                builds.set(builds.get()+1);
+                idle_rows(&state, &local, &key.visibility,
+                    authority.and_then(|owner| prefs.bp_library_sort_names(owner)), steam_names)
+            }).unwrap()
+        };
+        let ids = |v: &CachedIdleRows| v.rows.iter().map(|r| r.0).collect::<Vec<_>>();
+        let session = (10, 20);
+        let cold = project(None, &prefs, session, start, true, Some(owner));
+        assert_eq!(ids(&cold), [3, 8, 5]);
+        assert_eq!((stats.get(), reads.get(), builds.get()), (1, 1, 1));
+        for frame in 1..=120 {
+            let hot = project(Some(&cold), &prefs, session, start+Duration::from_millis(frame), true, Some(owner));
+            assert!(Arc::ptr_eq(&hot.rows, &cold.rows));
+        }
+        assert_eq!((stats.get(), reads.get(), builds.get()), (1, 1, 1));
+
+        // Another account's local name cannot affect this preview, including
+        // the same AppID. Local names never replace displayed titles.
+        assert!(prefs.set_bp_library_sort_as(other, 8, "AA"));
+        let unaffected = project(Some(&cold), &prefs, session, start+Duration::from_millis(130), true, Some(owner));
+        assert!(Arc::ptr_eq(&unaffected.rows, &cold.rows));
+        assert!(prefs.set_bp_library_sort_as(owner, 8, "AA"));
+        let edited = project(Some(&unaffected), &prefs, session, start+Duration::from_millis(140), true, Some(owner));
+        assert_eq!(ids(&edited), [8, 3, 5]);
+        assert_eq!(edited.rows[0].1, "Portal");
+        assert!(!Arc::ptr_eq(&edited.rows, &cold.rows));
+        assert!(Arc::ptr_eq(&edited.steam_sort.overrides, &cold.steam_sort.overrides));
+        assert_eq!((stats.get(), reads.get(), builds.get()), (1, 1, 2));
+        assert!(!prefs.set_bp_library_sort_as(owner, 8, "AA"));
+        let unchanged = project(Some(&edited), &prefs, session, start+Duration::from_millis(150), true, Some(owner));
+        assert!(Arc::ptr_eq(&unchanged.rows, &edited.rows));
+
+        // A same-length edit, then clearing the last local entry, both
+        // rebuild immediately without filesystem I/O, and fall back to sa.
+        assert!(prefs.set_bp_library_sort_as(owner, 8, "YY"));
+        let renamed = project(Some(&unchanged), &prefs, session, start+Duration::from_millis(160), true, Some(owner));
+        assert_eq!(ids(&renamed), [3, 8, 5]);
+        assert!(!Arc::ptr_eq(&renamed.rows, &unchanged.rows));
+        assert!(prefs.set_bp_library_sort_as(owner, 8, ""));
+        let cleared = project(Some(&renamed), &prefs, session, start+Duration::from_millis(170), true, Some(owner));
+        assert_eq!(ids(&cleared), ids(&cold));
+        assert_eq!(idle_sort_key(8, "Portal", prefs.bp_library_sort_names(owner),
+            &cleared.steam_sort.overrides), "ZZ");
+        assert!(!Arc::ptr_eq(&cleared.rows, &renamed.rows));
+        assert_eq!((stats.get(), reads.get(), builds.get()), (1, 1, 4));
+
+        // Actual Steam stamp polling remains 2s; deletion drops only the
+        // sa override and restores display name. Test uses no actual file.
+        let poll = project(Some(&cleared), &prefs, session, start+Duration::from_secs(2), false, Some(owner));
+        assert_eq!(ids(&poll), [3, 5, 8]);
+        assert!(!Arc::ptr_eq(&poll.rows, &cleared.rows));
+        assert!(poll.steam_sort.overrides.is_empty());
+        assert_eq!(idle_sort_key(8, "Portal", prefs.bp_library_sort_names(owner),
+            &poll.steam_sort.overrides), "Portal");
+        assert_eq!((stats.get(), reads.get(), builds.get()), (2, 1, 5));
+
+        let other_session = project(Some(&poll), &prefs, (11, 20), start+Duration::from_secs(2), false, Some(owner));
+        assert!(!Arc::ptr_eq(&other_session.rows, &poll.rows));
+        assert_eq!((stats.get(), reads.get(), builds.get()), (3, 1, 6));
+        let wrong_owner = IdleRowsKey { visibility: LibraryVisibility::new(other, 1, Default::default()),
+            ..other_session.key.clone() };
+        assert!(!other_session.matching_session(&wrong_owner));
+
+        // Original typed matcher ranks actual titles only, not override text.
+        let mut typed: Vec<_> = edited.rows.iter().filter(|r| r.1.contains("Portal")).cloned().collect();
+        library_search::rank_filtered_entries("portal", &mut typed, |r| (r.0, r.1.as_str(), r.2, 0));
+        assert_eq!(typed.iter().map(|r| r.0).collect::<Vec<_>>(), [8]);
+        assert!(!edited.rows.iter().any(|r| r.1 == "AA"));
+
+        // State::Connecting retains the previous ID/catalog while the
+        // authenticated phase is gone. Use the same actual viewer guard as
+        // the ordinary Library, even when the session/revision has not
+        // changed visibly. No old owner Sort As, no read-only sa disk read.
+        let mut auth = client::State::default();
+        auth.phase = client::state::Phase::LoggedIn;
+        auth.steam_id = owner;
+        auth.account = "synthetic".into();
+        auth.apps = Some(Default::default());
+        let authority = idle_sort_authority(&auth, false, false, owner);
+        assert_eq!(authority, Some(owner));
+        assert_eq!(idle_sort_authority(&auth, false, false, other), None);
+        assert_eq!(idle_sort_authority(&auth, true, false, owner), None);
+        assert_eq!(idle_sort_authority(&auth, false, true, owner), None);
+        assert!(prefs.set_bp_library_sort_as(owner, 8, "AA"));
+        let signed = project(None, &prefs, session, start, true, authority);
+        assert_eq!(ids(&signed), [8, 3, 5]);
+        auth.apply(&client::Event::Connecting);
+        assert_eq!(auth.steam_id, owner);
+        assert!(auth.apps.is_some());
+        let revoked = idle_sort_authority(&auth, false, false, owner);
+        assert_eq!(revoked, None);
+        let before_io = (stats.get(), reads.get());
+        let fallback = project(Some(&signed), &prefs, session, start, true, revoked);
+        assert_eq!(ids(&fallback), [3, 5, 8]);
+        assert_eq!(fallback.key.local_sort_revision, None);
+        assert!(fallback.steam_sort.path.is_none() && fallback.steam_sort.overrides.is_empty());
+        assert!(!Arc::ptr_eq(&fallback.rows, &signed.rows));
+        assert_eq!((stats.get(), reads.get()), before_io);
+        // No new authority is fabricated; after an actual LoggedIn event,
+        // the still-current owner's local ordering may be observed again.
+        auth.apply(&client::Event::LoggedIn { steam_id: owner, account: "synthetic".into() });
+        let authority = idle_sort_authority(&auth, false, false, owner);
+        assert_eq!(authority, Some(owner));
+        let restored = project(Some(&fallback), &prefs, session, start, true, authority);
+        assert_eq!(ids(&restored), [8, 3, 5]);
+        assert!(!Arc::ptr_eq(&restored.rows, &fallback.rows));
     }
 
     #[test]
