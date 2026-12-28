@@ -3,7 +3,7 @@
 use super::{HomeCarouselCard, gap15, home_hero_uri, home_scene_paint, primitives};
 use egui::{
     Color32, Context, Id, Mesh, Rect, TextureHandle, Ui,
-    load::{SizedTexture, TexturePoll},
+    load::{ImagePoll, SizedTexture, TexturePoll},
     vec2,
 };
 use model::AppId;
@@ -29,6 +29,28 @@ struct Art {
     _owner: Option<TextureHandle>,
 }
 
+// The request identity is the Home owner/visit (Scene.scope), app, and full
+// source+bucket. The serial separates demand changes even within one visit.
+#[derive(Clone, PartialEq, Eq)]
+struct HeldUpgrade {
+    scope: Id,
+    app: AppId,
+    demand: String,
+    uri: String,
+    generation: u64,
+}
+
+// SizedLoader keys the literal URI, but parses '+' on each decimal dimension
+// without changing the source, decoded size, aspect, or network URL. Reserve
+// this alternate spelling for Home-held upgrades so reaping one cannot forget
+// a canonical-sized texture/decoder entry that Library or Details also uses.
+// Keep the public/canonical spelling on normal focused and preload lookups.
+pub(super) fn home_upgrade_cache_uri(demand: &str) -> String {
+    let (prefix, pixels) = demand.rsplit_once(',').expect("held resize has a sized URI");
+    let (w, h) = pixels.split_once('x').expect("held resize has a dimension pair");
+    format!("{prefix},+{w}x+{h}")
+}
+
 #[derive(Clone, Default)]
 struct Scene {
     scope: Option<Id>,
@@ -50,7 +72,9 @@ struct Scene {
     outgoing_zoom: f32,
     transition_direction: i8,
     preloaded: Option<String>,
-    failed_held_resize: Option<String>,
+    held_upgrade: Option<HeldUpgrade>,
+    failed_held_resize: Option<HeldUpgrade>,
+    upgrade_generation: u64,
 }
 fn key() -> Id {
     Id::unique("steam-home-bigart-motion")
@@ -58,10 +82,16 @@ fn key() -> Id {
 
 pub(super) fn clear(ctx: &Context) {
     custom::clear(ctx);
-    let state = ctx.data_mut(|d| d.remove_temp::<Scene>(key()));
-    if let Some(uri) = state.and_then(|s| s.preloaded) {
-        ctx.forget_image(&uri);
+    if let Some(mut state) = ctx.data_mut(|d| d.remove_temp::<Scene>(key())) {
+        state.clear_held_upgrade(ctx);
+        // Preload uses the ordinary cache key; a different view may share it.
+        // Drop Home's reference, not the other consumer's global texture.
     }
+}
+
+pub(super) fn backdrop_in_use(ctx: &Context, uri: &str) -> bool {
+    ctx.data(|d| d.get_temp::<Scene>(key()))
+        .is_some_and(|scene| scene.keeps_uri(uri))
 }
 
 /// Home can unmount without drawing another Home frame. A single end-of-pass
@@ -97,6 +127,12 @@ fn mark_home_pass(ctx: &Context) {
 
 // CSS ease is x(t)=Bezier(.25,.25), y(t)=Bezier(.1,1).
 fn ease(t: f32) -> f32 {
+    css_bezier(t, 0.25, 0.1, 0.25)
+}
+
+// CSS ease/ease-in share an endpoint control y of 1. Keep the Hero's
+// established solver; the tab painter supplies its independently measured curve.
+pub(super) fn css_bezier(t: f32, x1: f32, y1: f32, x2: f32) -> f32 {
     if t <= 0.0 || t >= 1.0 {
         return t.clamp(0.0, 1.0);
     }
@@ -106,13 +142,13 @@ fn ease(t: f32) -> f32 {
     let (mut lo, mut hi) = (0.0, 1.0);
     for _ in 0..16 {
         let m = (lo + hi) * 0.5;
-        if cubic(m, 0.25, 0.25) < t {
+        if cubic(m, x1, x2) < t {
             lo = m
         } else {
             hi = m
         }
     }
-    cubic((lo + hi) * 0.5, 0.1, 1.0)
+    cubic((lo + hi) * 0.5, y1, 1.0)
 }
 
 fn zoom(t: f64) -> f32 {
@@ -260,28 +296,69 @@ impl Scene {
         self.active.as_ref().filter(|art| animate || art.app == app)
     }
 
+    fn keeps_uri(&self, uri: &str) -> bool {
+        self.active.as_ref().is_some_and(|a| a.uri == uri)
+            || self.inactive.as_ref().is_some_and(|a| a.uri == uri)
+            || self.preloaded.as_deref() == Some(uri)
+            || self.held_upgrade.as_ref().is_some_and(|u| u.uri == uri)
+    }
+
+    fn retire_held_upgrade(&mut self, ctx: &Context) -> Option<HeldUpgrade> {
+        let old = self.held_upgrade.take()?;
+        if !self.keeps_uri(&old.uri) && !super::home_backdrop_retains(ctx, &old.uri) {
+            ctx.forget_image(&old.uri);
+        }
+        Some(old)
+    }
+
+    fn clear_held_upgrade(&mut self, ctx: &Context) {
+        self.retire_held_upgrade(ctx);
+        self.failed_held_resize = None;
+    }
+
     fn refresh_held_resolution(&mut self, ctx: &Context, size: egui::Vec2) {
-        let Some(art) = self.active.as_mut().filter(|art| art._owner.is_none()) else {
-            self.failed_held_resize = None;
+        let demand = self.scope.zip(self.active.as_ref()
+            .filter(|a| a._owner.is_none())
+            .and_then(|a| held_resize_uri(&a.uri, size, ctx.pixels_per_point())
+                .map(|uri| (a.app, uri))));
+        let Some((scope, (app, demand))) = demand else {
+            // Viewport shrank back to the resident bucket, or selected custom
+            // art now owns this layer. Never poll a retired higher-bucket URI.
+            self.clear_held_upgrade(ctx);
             return;
         };
-        let Some(uri) = held_resize_uri(&art.uri, size, ctx.pixels_per_point()) else {
-            self.failed_held_resize = None;
-            return;
-        };
-        if self.failed_held_resize.as_ref() == Some(&uri) {
+        let matches_demand = |u: &HeldUpgrade| u.scope == scope && u.app == app && u.demand == demand;
+        if self.failed_held_resize.as_ref().is_some_and(matches_demand) {
             return;
         }
-        match ctx.try_load_texture(&uri, egui::TextureOptions::LINEAR, Default::default()) {
+        if !self.held_upgrade.as_ref().is_some_and(matches_demand) {
+            self.clear_held_upgrade(ctx);
+            self.upgrade_generation = self.upgrade_generation.wrapping_add(1);
+            let uri = home_upgrade_cache_uri(&demand);
+            self.held_upgrade = Some(HeldUpgrade {
+                scope, app, demand, uri, generation: self.upgrade_generation,
+            });
+        }
+        let request = self.held_upgrade.as_ref().expect("one current demand").clone();
+        let polled = ctx.try_load_texture(&request.uri, egui::TextureOptions::LINEAR, Default::default());
+        if self.held_upgrade.as_ref() != Some(&request) {
+            return;
+        }
+        match polled {
             Ok(TexturePoll::Ready { texture }) if usable_hero_texture(texture) => {
-                // This is the same app/source and current bucket. Do not call
-                // present: that would retire a paused transition or its layer.
+                // Swap only the surface. No present(), no reset of active/exit
+                // geometry, and no catch-up on the frozen animation clock.
+                let Some(art) = self.active.as_mut().filter(|a| a.app == app) else {
+                    self.clear_held_upgrade(ctx);
+                    return;
+                };
                 art.texture = texture;
-                art.uri = uri;
+                art.uri = request.uri;
+                self.held_upgrade = None;
                 self.failed_held_resize = None;
             }
-            Ok(TexturePoll::Pending { .. }) => self.failed_held_resize = None,
-            _ => self.failed_held_resize = Some(uri),
+            Ok(TexturePoll::Pending { .. }) => {}
+            _ => self.failed_held_resize = self.retire_held_upgrade(ctx),
         }
     }
 
@@ -341,6 +418,25 @@ fn poll(
         Ok(None) => {}
     }
     let urls = gap15::hero_urls(ui, art.map(|(root, rt, _)| (root, rt)), app);
+    if prewarm {
+        // Decode only. TexturePoll would allocate a GPU handle for every
+        // visited neighbor, even if it never becomes the selected Hero.
+        // The image loader's LRU owns these canonical keys, which can be
+        // shared with other views; do not forget them on a Home boundary.
+        if !primitives::rect_is_finite(rect.intersect(ui.clip_rect())) {
+            return (None, None, false);
+        }
+        for url in &urls {
+            let uri = home_hero_uri(url, rect.size(), ui.ctx().pixels_per_point());
+            match ui.ctx().try_load_image(&uri, Default::default()) {
+                Ok(ImagePoll::Ready { image }) if image.size[0] > image.size[1] && image.size[1] > 0 =>
+                    return (None, Some(uri), false),
+                Ok(ImagePoll::Pending { .. }) => return (None, Some(uri), true),
+                _ => {}
+            }
+        }
+        return (None, None, urls.is_empty());
+    }
 
     let (texture, uri, pending) = poll_urls(ui, rect, &urls);
     let ready = texture.zip(uri.as_ref()).map(|(texture, uri)| Art {
@@ -427,9 +523,7 @@ pub(super) fn paint(
         .data_mut(|d| d.remove_temp::<Scene>(key()))
         .unwrap_or_default();
     if scene.scope != Some(scope) {
-        if let Some(uri) = scene.preloaded.take() {
-            ctx.forget_image(&uri);
-        }
+        scene.clear_held_upgrade(ctx);
         custom::clear(ctx);
         super::clear_home_backdrop_cache(ctx, None, None);
         scene = Scene {
@@ -439,10 +533,8 @@ pub(super) fn paint(
     }
     scene.seen = Some((ctx.viewport_id(), ctx.cumulative_pass_nr()));
     let Some(index) = scene.index(cards, focused_index) else {
-        if let Some(uri) = scene.preloaded.take() {
-            ctx.forget_image(&uri);
-        }
-        clear(ctx);
+        scene.clear_held_upgrade(ctx);
+        custom::clear(ctx);
         return None;
     };
     let app = cards[index].app_id;
@@ -464,7 +556,9 @@ pub(super) fn paint(
     let same_selection = scene.selection.is_some_and(|(old, _)| old == app);
     scene.select(app, index, now);
     if !visible {
-        // Keep selection across scrolling below the Hero, don't load or draw.
+        // Keep selection across scrolling below the Hero; a hidden pane
+        // cannot consume a held upgrade and does not start or draw new art.
+        scene.clear_held_upgrade(ctx);
         let uri = scene.visible_active(app, animate).map(|art| art.uri.clone());
         ctx.data_mut(|d| d.insert_temp(key(), scene));
         return uri;
@@ -480,7 +574,7 @@ pub(super) fn paint(
         scene.refresh_held_resolution(ctx, rect.size());
         scene.active.as_ref().map(|a| a.uri.clone())
     } else {
-        scene.failed_held_resize = None;
+        scene.clear_held_upgrade(ctx);
         let (current, picked, pending) = poll(
             ui,
             rect,
@@ -565,16 +659,10 @@ pub(super) fn paint(
             && !scene.active.as_ref().is_some_and(|a| a.app == n)
             && !scene.inactive.as_ref().is_some_and(|a| a.app == n));
     let preload = neighbor.and_then(|id| poll(ui, rect, sources, id, 0.0, false, true).1);
-    if scene.preloaded != preload {
-        if let Some(old) = scene.preloaded.take().filter(|u| {
-            picked.as_ref() != Some(u)
-                && !scene.active.as_ref().is_some_and(|a| a.uri == *u)
-                && !scene.inactive.as_ref().is_some_and(|a| a.uri == *u)
-        }) {
-            ui.ctx().forget_image(&old);
-        }
-        scene.preloaded = preload;
-    }
+    // Canonical preload identities may have consumers outside Home. The
+    // shared loader owns their expiry; only Home's private candidate can be
+    // explicitly forgotten before it ever becomes visible.
+    scene.preloaded = preload;
     let uri = if show_active {
         scene.backdrop_uri(picked)
     } else {
@@ -587,6 +675,125 @@ pub(super) fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[derive(Default)]
+    struct HeldFixture {
+        entries: std::sync::Mutex<Vec<(String, Option<u64>)>>,
+        forgotten: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl egui::load::TextureLoader for HeldFixture {
+        fn id(&self) -> &str { "w18-home-held-bucket-fixture" }
+        fn load(&self, _: &Context, uri: &str, _: egui::TextureOptions, _: egui::load::SizeHint)
+            -> egui::load::TextureLoadResult
+        {
+            match self.entries.lock().unwrap().iter().find(|(u, _)| u == uri) {
+                Some((_, Some(id))) => Ok(TexturePoll::Ready {
+                    texture: SizedTexture { id: egui::TextureId::Managed(*id), size: vec2(1200.0, 540.0) },
+                }),
+                Some((_, None)) => Ok(TexturePoll::Pending { size: None }),
+                None => Err(egui::load::LoadError::NotSupported),
+            }
+        }
+        fn forget(&self, uri: &str) { self.forgotten.lock().unwrap().push(uri.to_owned()); }
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    fn fixture_held_scene() -> Scene {
+        Scene {
+            scope: Some(Id::new("w18 anonymous account / visit")),
+            selection: Some((42, 0)),
+            paused_at: Some(7.25),
+            focused_at: 5.0,
+            transition_at: 7.0,
+            active: Some(Art {
+                app: 42,
+                uri: home_hero_uri("https://fixture.invalid/42/library_hero.jpg",
+                    vec2(620.0, 300.0), 1.0),
+                texture: SizedTexture { id: egui::TextureId::Managed(1), size: vec2(620.0, 300.0) },
+                _owner: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn w18_held_hero_late_b_cannot_displace_a_or_c_and_leaves_shared_b_alone() {
+        let ctx = Context::default();
+        let f = std::sync::Arc::new(HeldFixture::default());
+        ctx.add_texture_loader(f.clone());
+        let mut scene = fixture_held_scene();
+        let a = scene.active.as_ref().unwrap().uri.clone();
+        let b_size = vec2(1000.0, 500.0);
+        let c_size = vec2(1500.0, 750.0);
+        let shared_b = held_resize_uri(&a, b_size, 1.0).unwrap();
+        let shared_c = held_resize_uri(&a, c_size, 1.0).unwrap();
+        let b = home_upgrade_cache_uri(&shared_b);
+        let c = home_upgrade_cache_uri(&shared_c);
+        assert_ne!(b, shared_b);
+        assert_eq!(parse_sized(&b), parse_sized(&shared_b), "use the identical source and decode dimensions");
+        assert_eq!(parse_sized(&c), parse_sized(&shared_c));
+        *f.entries.lock().unwrap() = vec![(b.clone(), None), (c.clone(), None), (shared_b.clone(), Some(22))];
+
+        scene.refresh_held_resolution(&ctx, b_size);
+        let b_generation = scene.held_upgrade.as_ref().unwrap().generation;
+        assert_eq!(scene.active.as_ref().unwrap().uri, a);
+        scene.refresh_held_resolution(&ctx, b_size);
+        assert_eq!(scene.held_upgrade.as_ref().unwrap().generation, b_generation);
+        scene.refresh_held_resolution(&ctx, c_size);
+        assert_ne!(scene.held_upgrade.as_ref().unwrap().generation, b_generation);
+        assert_eq!(f.forgotten.lock().unwrap().as_slice(), std::slice::from_ref(&b));
+
+        f.entries.lock().unwrap()[0].1 = Some(2);
+        scene.refresh_held_resolution(&ctx, c_size);
+        assert_eq!(scene.active.as_ref().unwrap().uri, a, "a late B never replaces resident A");
+        assert_eq!(scene.held_upgrade.as_ref().unwrap().uri, c);
+        f.entries.lock().unwrap()[1].1 = Some(3);
+        scene.refresh_held_resolution(&ctx, c_size);
+        assert_eq!(scene.active.as_ref().unwrap().uri, c);
+        assert_eq!(scene.active.as_ref().unwrap().texture.id, egui::TextureId::Managed(3));
+        assert_eq!((scene.paused_at, scene.focused_at, scene.transition_at), (Some(7.25), 5.0, 7.0));
+        assert!(scene.held_upgrade.is_none());
+
+        let mut reverted = fixture_held_scene();
+        f.entries.lock().unwrap()[0].1 = None;
+        reverted.refresh_held_resolution(&ctx, b_size);
+        reverted.refresh_held_resolution(&ctx, vec2(620.0, 300.0));
+        assert!(reverted.held_upgrade.is_none());
+        f.entries.lock().unwrap()[0].1 = Some(2);
+        reverted.refresh_held_resolution(&ctx, vec2(620.0, 300.0));
+        assert_eq!(reverted.active.as_ref().unwrap().uri, a, "reverting sizing cannot expose late B");
+        assert_eq!(f.forgotten.lock().unwrap().as_slice(), &[b.clone(), b]);
+        assert!(matches!(ctx.try_load_texture(&shared_b, egui::TextureOptions::LINEAR, Default::default()),
+            Ok(TexturePoll::Ready { texture }) if texture.id == egui::TextureId::Managed(22)));
+    }
+
+    #[test]
+    fn w18_held_hero_cleanup_respects_live_and_lru_consumers() {
+        let ctx = Context::default();
+        let f = std::sync::Arc::new(HeldFixture::default());
+        ctx.add_texture_loader(f.clone());
+        let mut scene = fixture_held_scene();
+        let mut shared_lru = None;
+        let demand = held_resize_uri(&scene.active.as_ref().unwrap().uri, vec2(1000.0, 500.0), 1.0).unwrap();
+        let uri = home_upgrade_cache_uri(&demand);
+        let take = HeldUpgrade { scope: scene.scope.unwrap(), app: 42, demand, uri: uri.clone(), generation: 7 };
+        scene.held_upgrade = Some(take.clone());
+        scene.preloaded = Some(uri.clone());
+        scene.clear_held_upgrade(&ctx);
+        assert!(f.forgotten.lock().unwrap().is_empty());
+        scene.preloaded = None;
+        scene.inactive = scene.active.clone().map(|a| Art { uri: uri.clone(), ..a });
+        scene.held_upgrade = Some(take.clone());
+        scene.clear_held_upgrade(&ctx);
+        assert!(f.forgotten.lock().unwrap().is_empty());
+        scene.inactive = None;
+        super::super::sync_home_backdrop(&ctx, &mut shared_lru, Some(uri.clone()));
+        scene.held_upgrade = Some(take);
+        scene.clear_held_upgrade(&ctx);
+        assert!(f.forgotten.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn w17_hero_held_bucket_grows_without_downgrading_the_other_axis() {
         let source = "https://fixture.invalid/42/library_hero.jpg?lang=zh-CN";

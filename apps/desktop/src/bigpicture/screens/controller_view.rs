@@ -50,6 +50,8 @@ pub(super) struct ViewOrigin {
     wake: Option<InputStamp>,
     preference_revision: u64,
     binding_revision: u64,
+    actor_login: u64,
+    ui_login: u64,
     online: bool,
     root: PathBuf,
     install: Option<SelectedInstallation>,
@@ -128,6 +130,8 @@ pub(super) fn live_origin(bp: &BigPicture, ui: &Ui, f: &Frame, game: AppId) -> O
         visit: ViewVisit { owner, game, opened: bp.page_since.to_bits() },
         wake, preference_revision: client::preferences_revision(),
         binding_revision: client::ActionSetSummary::selection_revision(game),
+        actor_login: if f.app.state.online() { f.app.state.launch_epoch } else { 0 },
+        ui_login: f.app.qam_identity_epochs().0,
         online: f.app.state.online(), root: f.app.local.steam_root.clone(),
         install: selected_installation(bp, f, game),
     })
@@ -295,12 +299,15 @@ pub(super) fn open_overview_view(bp: &mut BigPicture, ui: &Ui, f: &Frame, game: 
         if read_origin.install.is_none() && choice == BindingChoice::Auto
             && f.app.local.games.iter().filter(|g|g.app_id==game).take(2).count() > 1 { return None; }
         let install = read_origin.install.as_ref().map_or(std::path::Path::new(""), |selected|selected.path.as_path());
-        let document = client::ActionSetSummary::selected_document(
-            &choice, &read_origin.root, model::account_id(read_origin.visit.owner), game, install,
+        let document = client::ActionSetSummary::selected_document_scoped(
+            &choice, &read_origin.root, read_origin.visit.owner, read_origin.actor_login, game, install,
         );
         if client::app_binding(game) != choice
             || client::ActionSetSummary::selection_revision(game) != read_origin.binding_revision
             || client::preferences_revision() != read_origin.preference_revision
+            || f.app.state.steam_id != read_origin.visit.owner
+            || f.app.qam_identity_epochs().0 != read_origin.ui_login
+            || (if f.app.state.online() { f.app.state.launch_epoch } else { 0 }) != read_origin.actor_login
         {
             return None;
         }
@@ -403,7 +410,8 @@ mod tests {
         scroll.pos = 28.0;
         scroll.target = 40.0;
         (bp, ViewOrigin { visit: ViewVisit { owner: 5, game: 42, opened },
-            wake: None, preference_revision: 11, binding_revision: 2, online: true, root: PathBuf::from("synthetic-no-files"), install: None })
+            wake: None, preference_revision: 11, binding_revision: 2, actor_login: 9, ui_login: 3,
+            online: true, root: PathBuf::from("synthetic-no-files"), install: None })
     }
 
     fn screen() -> Rect { Rect::from_min_size(Pos2::ZERO, vec2(900.0, 640.0)) }
@@ -502,6 +510,23 @@ mod tests {
         bp.back(3.0); // Existing launcher Back route, independent of the batch.
         assert!(!is_open(&bp));
         assert_eq!(bp.page(), Page::Controller(42));
+    }
+
+    #[test]
+    fn w18_view_layout_retires_same_owner_login() {
+        for change_actor in [false,true] {
+            let ctx=Context::default();
+            let (mut bp,origin)=virtual_host(&ctx,ActiveSkin::SteamGameMode);
+            let saved=BindingChoice::LocalFile(PathBuf::from("not-read.vdf"));
+            virtual_open(&ctx,&mut bp,&origin,&saved);
+            let mut next=origin.clone();
+            if change_actor { next.actor_login += 1; } else { next.ui_login += 1; }
+            let mut out=ctx.run_ui(RawInput { screen_rect:Some(screen()),..Default::default() },|ui| {
+                assert_eq!(draw_active(&mut bp,ui,Some(&next),&saved,20.0,14.0,860.0,1.0),Some(0.0));
+            });
+            out.textures_delta.clear();
+            assert!(!is_open(&bp) && bp.settings.layout_view.assets.is_none());
+        }
     }
 
     #[test]

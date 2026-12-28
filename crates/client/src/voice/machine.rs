@@ -14,7 +14,7 @@
 //!    Transmission also needs a fresh, explicit microphone grant for that call.
 
 use model::voice::{
-    Call, CallEnd, CallPhase, CallTarget, Participant, VoiceCallScope, VoiceOp, VoiceSessionScope,
+    Call, CallEnd, CallPhase, CallTarget, Participant, VoiceCallScope, VoiceInviteTicket, VoiceOp, VoiceSessionScope,
     VoiceSettings, VoiceState,
 };
 use model::{SteamId, account_to_steam_id, steam_id_to_account};
@@ -150,7 +150,8 @@ pub struct Machine {
     highest_epoch: u64,
     microphone_grant: Option<VoiceCallScope>,
     active: Option<Active>,
-    incoming: Vec<(SteamId, u64)>,
+    incoming: Vec<VoiceInviteTicket>,
+    next_invite_generation: u64,
     muted: bool,
     deaf: bool,
     ringing: bool,
@@ -161,7 +162,7 @@ impl Machine {
     pub fn new(me: SteamId, settings: VoiceSettings) -> Self {
         Self {
             me, generation: 0, session: None, highest_epoch: 0, microphone_grant: None,
-            active: None, incoming: Vec::new(), muted: true, deaf: false, ringing: false, settings,
+            active: None, incoming: Vec::new(), next_invite_generation: 0, muted: true, deaf: false, ringing: false, settings,
         }
     }
 
@@ -331,7 +332,20 @@ impl Machine {
             mic_problem: a.no_mic.clone(),
             speaker_problem: a.no_speakers.clone(),
         });
-        VoiceState { call, incoming: self.incoming.iter().map(|(f, _)| *f).collect() }
+        VoiceState {
+            call,
+            incoming: self.incoming.iter().map(|ticket| ticket.peer).collect(),
+            incoming_tickets: self.incoming.iter().copied().filter(|ticket|
+                self.session.is_some_and(|scope| ticket.identifies(scope))).collect(),
+        }
+    }
+
+    pub fn invitation(&self, peer: SteamId) -> Option<VoiceInviteTicket> {
+        self.incoming.iter().copied().find(|ticket| ticket.peer == peer && self.matches_invite(*ticket))
+    }
+
+    pub fn matches_invite(&self, ticket: VoiceInviteTicket) -> bool {
+        self.session.is_some_and(|scope| ticket.identifies(scope)) && self.incoming.contains(&ticket)
     }
 
     /// Legacy reducer entry point. Once an authenticated epoch is bound, no
@@ -378,10 +392,12 @@ impl Machine {
     fn op(&mut self, op: VoiceOp, out: &mut Vec<Action>) {
         match op {
             VoiceOp::CallFriend(friend) => {
-                // They're already calling you: this picks up.
-                if let Some(voice_chat) = self.incoming.iter().find(|(f, _)| *f == friend).map(|(_, v)| *v) {
-                    self.accept(friend, voice_chat, out);
-                } else if self.active.as_ref().is_none_or(|a| a.target != CallTarget::Friend(friend)) {
+                // A pending incoming call requires its original explicit ticket;
+                // an outgoing action cannot implicitly pick up a newer invitation.
+                if self.incoming.iter().any(|ticket| ticket.peer == friend) {
+                    return;
+                }
+                if self.active.as_ref().is_none_or(|a| a.target != CallTarget::Friend(friend)) {
                     self.start(CallTarget::Friend(friend), out);
                     out.push(Action::Connect);
                 }
@@ -393,15 +409,15 @@ impl Machine {
                     out.push(Action::Connect);
                 }
             }
-            VoiceOp::Accept(friend) => {
-                if let Some(voice_chat) = self.incoming.iter().find(|(f, _)| *f == friend).map(|(_, v)| *v) {
-                    self.accept(friend, voice_chat, out);
+            VoiceOp::Accept(ticket) => {
+                if self.active.is_none() && self.matches_invite(ticket) {
+                    self.accept(ticket, out);
                 }
             }
-            VoiceOp::Decline(friend) => {
-                if let Some(i) = self.incoming.iter().position(|(f, _)| *f == friend) {
-                    let (friend, voice_chat) = self.incoming.remove(i);
-                    out.push(Action::AnswerCall { friend, voice_chat, accept: false });
+            VoiceOp::Decline(ticket) => {
+                if self.matches_invite(ticket) {
+                    self.incoming.retain(|current| *current != ticket);
+                    out.push(Action::AnswerCall { friend: ticket.peer, voice_chat: ticket.voice_chat, accept: false });
                 }
             }
             VoiceOp::Leave => {
@@ -500,8 +516,9 @@ impl Machine {
     }
 
     /// Pick up: Steam hears first, then the audio connection is set up.
-    fn accept(&mut self, friend: SteamId, voice_chat: u64, out: &mut Vec<Action>) {
-        self.incoming.retain(|(f, _)| *f != friend);
+    fn accept(&mut self, ticket: VoiceInviteTicket, out: &mut Vec<Action>) {
+        let VoiceInviteTicket { peer: friend, voice_chat, .. } = ticket;
+        self.incoming.retain(|current| *current != ticket);
         self.start(CallTarget::Friend(friend), out);
         if let Some(a) = &mut self.active {
             a.voice_chat = Some(voice_chat);
@@ -756,16 +773,17 @@ impl Machine {
                 }
             }
             Notice::CallRequested { voice_chat, from } => {
-                // You're both calling each other: that's a call.
-                if self.active.as_ref().is_some_and(|a| {
-                    a.target == CallTarget::Friend(from)
-                        && !a.answered
-                        && (!a.join_started || a.phase == CallPhase::Ringing)
-                }) {
-                    self.accept(from, voice_chat, out);
-                } else if !self.incoming.iter().any(|(f, _)| *f == from) {
-                    self.incoming.push((from, voice_chat));
-                }
+                // Authenticate the slot before issuing a new, nonreusable ticket.
+                // Unbound reducer display remains compatible, but no public
+                // actionable tickets are projected without a session.
+                if from == 0 || from == self.me || voice_chat == 0
+                    || self.session.is_some() && self.active.is_some()
+                    || self.incoming.iter().any(|ticket| ticket.peer == from || ticket.voice_chat == voice_chat)
+                { return; }
+                let Some(generation) = self.next_invite_generation.checked_add(1) else { return; };
+                self.next_invite_generation = generation;
+                let session = self.session.unwrap_or(VoiceSessionScope { account: self.me, epoch: 0 });
+                self.incoming.push(VoiceInviteTicket { session, peer: from, voice_chat, generation });
             }
             Notice::CallResponse { voice_chat, from, accepted } => {
                 let Some(a) = &mut self.active else { return };
@@ -818,7 +836,7 @@ impl Machine {
                 }
             }
             Notice::Ended { voice_chat } => {
-                self.incoming.retain(|(_, v)| *v != voice_chat);
+                self.incoming.retain(|ticket| ticket.voice_chat != voice_chat);
                 if self.is_ours(voice_chat) {
                     self.finish(CallEnd::Finished, false, out);
                 }
@@ -854,22 +872,43 @@ mod tests {
     }
 
     fn op(m: &mut Machine, o: VoiceOp) -> Vec<Action> {
-        m.handle(Input::Op(o))
+        match m.session_scope() {
+            Some(scope) => m.handle_session(scope, Input::Op(o)),
+            None => m.handle(Input::Op(o)),
+        }
     }
 
     fn notice(m: &mut Machine, n: Notice) -> Vec<Action> {
-        m.handle(Input::Notice(n))
+        match m.session_scope() {
+            Some(_) if matches!(n, Notice::SessionConnected(_) | Notice::Remote { .. }) =>
+                m.handle_call(m.call_scope().unwrap(), Input::Notice(n)),
+            Some(scope) => m.handle_session(scope, Input::Notice(n)),
+            None => m.handle(Input::Notice(n)),
+        }
     }
 
     fn reply(m: &mut Machine, r: Reply) -> Vec<Action> {
-        m.handle(Input::Reply(r))
+        match m.call_scope() {
+            Some(scope) => m.handle_call(scope, Input::Reply(r)),
+            None => m.handle(Input::Reply(r)),
+        }
+    }
+
+    fn scoped_machine() -> Machine {
+        let mut m = machine();
+        m.bind_session(VoiceSessionScope { account: ME_ID, epoch: 1 });
+        m
     }
 
     /// Answer and audio up, both sides.
     fn link_up(m: &mut Machine) -> Vec<Action> {
         let a = reply(m, Reply::Offer(Ok("answer".into())));
         assert_eq!(a, [Action::StartEngine { answer: "answer".into() }]);
-        assert!(m.handle(Input::Engine(EngineEvent::Connected)).is_empty(), "waits for Steam to confirm too");
+        let actions = match m.call_scope() {
+            Some(scope) => m.handle_call(scope, Input::Engine(EngineEvent::Connected)),
+            None => m.handle(Input::Engine(EngineEvent::Connected)),
+        };
+        assert!(actions.is_empty(), "waits for Steam to confirm too");
         notice(m, Notice::SessionConnected(SESSION))
     }
 
@@ -1001,12 +1040,15 @@ mod tests {
 
     #[test]
     fn picking_up_tells_steam_first() {
-        let mut m = machine();
+        let mut m = scoped_machine();
         let a = notice(&mut m, Notice::CallRequested { voice_chat: 55, from: FRIEND });
         assert_eq!(a, [Action::Ring(true)]);
         assert_eq!(m.state().incoming, [FRIEND]);
-        let a = op(&mut m, VoiceOp::Accept(FRIEND));
+        let ticket = m.invitation(FRIEND).unwrap();
+        let a = op(&mut m, VoiceOp::Accept(ticket));
         assert_eq!(a, [Action::AnswerCall { friend: FRIEND, voice_chat: 55, accept: true }, Action::Ring(false)]);
+        assert!(op(&mut m, VoiceOp::Accept(ticket)).is_empty());
+        assert!(!m.microphone_authorized());
         assert!(m.state().incoming.is_empty());
         assert_eq!(reply(&mut m, Reply::Answered(Ok(()))), [Action::Connect]);
         assert_eq!(link_up(&mut m), [Action::Report { voice_chat: 55, session: SESSION }], "no ringing step");
@@ -1016,9 +1058,11 @@ mod tests {
 
     #[test]
     fn declining_only_answers_steam() {
-        let mut m = machine();
+        let mut m = scoped_machine();
         notice(&mut m, Notice::CallRequested { voice_chat: 55, from: FRIEND });
-        let a = op(&mut m, VoiceOp::Decline(FRIEND));
+        let ticket = m.invitation(FRIEND).unwrap();
+        let a = op(&mut m, VoiceOp::Decline(ticket));
+        assert!(op(&mut m, VoiceOp::Decline(ticket)).is_empty());
         assert_eq!(a, [Action::AnswerCall { friend: FRIEND, voice_chat: 55, accept: false }, Action::Ring(false)]);
         assert!(m.state().call.is_none() && m.state().incoming.is_empty());
     }
@@ -1032,20 +1076,22 @@ mod tests {
     }
 
     #[test]
-    fn calling_someone_who_is_calling_you_picks_up() {
-        let mut m = machine();
+    fn outgoing_action_cannot_pick_up_an_incoming_call() {
+        let mut m = scoped_machine();
         notice(&mut m, Notice::CallRequested { voice_chat: 55, from: FRIEND });
-        let a = op(&mut m, VoiceOp::CallFriend(FRIEND));
-        assert!(a.contains(&Action::AnswerCall { friend: FRIEND, voice_chat: 55, accept: true }));
+        let ticket = m.invitation(FRIEND).unwrap();
+        assert!(op(&mut m, VoiceOp::CallFriend(FRIEND)).is_empty());
+        assert_eq!(m.invitation(FRIEND), Some(ticket));
     }
 
     #[test]
-    fn calling_each_other_at_once_connects() {
-        let mut m = machine();
+    fn simultaneous_ring_does_not_implicitly_answer() {
+        let mut m = scoped_machine();
         op(&mut m, VoiceOp::CallFriend(FRIEND));
         link_up(&mut m);
         let a = notice(&mut m, Notice::CallRequested { voice_chat: 55, from: FRIEND });
-        assert!(a.contains(&Action::AnswerCall { friend: FRIEND, voice_chat: 55, accept: true }));
+        assert!(a.is_empty());
+        assert!(m.invitation(FRIEND).is_none());
     }
 
     #[test]
@@ -1058,15 +1104,58 @@ mod tests {
     }
 
     #[test]
-    fn picking_up_leaves_the_channel_youre_in() {
-        let mut m = machine();
-        in_room(&mut m);
+    fn pending_accept_does_not_replace_an_active_room() {
+        let mut m = scoped_machine();
         notice(&mut m, Notice::CallRequested { voice_chat: 55, from: FRIEND });
-        let a = op(&mut m, VoiceOp::Accept(FRIEND));
-        assert!(a.contains(&Action::LeaveRoom { group: 10, room: 20 }));
-        assert!(a.contains(&Action::StopEngine));
-        assert!(a.contains(&Action::AnswerCall { friend: FRIEND, voice_chat: 55, accept: true }));
-        assert_eq!(m.state().call.unwrap().target, CallTarget::Friend(FRIEND));
+        let ticket = m.invitation(FRIEND).unwrap();
+        in_room(&mut m);
+        assert!(op(&mut m, VoiceOp::Accept(ticket)).is_empty());
+        assert_eq!(m.state().call.unwrap().target, ROOM);
+        assert!(!m.microphone_authorized());
+    }
+
+    #[test]
+    fn ui_w18_old_invite_does_not_answer_decline_or_erase_replacement() {
+        let mut m = scoped_machine();
+        notice(&mut m, Notice::CallRequested { voice_chat: 55, from: FRIEND });
+        notice(&mut m, Notice::CallRequested { voice_chat: 99, from: OTHER });
+        let old = m.invitation(FRIEND).unwrap();
+        let other = m.invitation(OTHER).unwrap();
+        notice(&mut m, Notice::Ended { voice_chat: 55 });
+        // Even a reused wire ID in this scoped reducer has a fresh generation.
+        notice(&mut m, Notice::CallRequested { voice_chat: 55, from: FRIEND });
+        let fresh = m.invitation(FRIEND).unwrap();
+        assert_ne!(old, fresh);
+        for action in [VoiceOp::Accept(old), VoiceOp::Decline(old)] {
+            assert!(op(&mut m, action).is_empty());
+            assert_eq!(m.invitation(FRIEND), Some(fresh));
+            assert_eq!(m.invitation(OTHER), Some(other));
+            assert!(m.state().call.is_none());
+            assert!(!m.microphone_authorized());
+        }
+        assert!(op(&mut m, VoiceOp::Accept(fresh)).contains(&Action::AnswerCall {
+            friend: FRIEND, voice_chat: 55, accept: true,
+        }));
+        assert!(op(&mut m, VoiceOp::Accept(fresh)).is_empty());
+        assert!(!m.microphone_authorized());
+    }
+
+    #[test]
+    fn ui_w18_invite_ticket_does_not_cross_relogin() {
+        let mut m = scoped_machine();
+        notice(&mut m, Notice::CallRequested { voice_chat: 55, from: FRIEND });
+        let old = m.invitation(FRIEND).unwrap();
+        let next = VoiceSessionScope { epoch: old.session.epoch + 1, ..old.session };
+        m.bind_session(next);
+        notice(&mut m, Notice::CallRequested { voice_chat: 55, from: FRIEND });
+        let fresh = m.invitation(FRIEND).unwrap();
+        assert_ne!(old, fresh);
+        assert!(op(&mut m, VoiceOp::Accept(old)).is_empty());
+        assert!(op(&mut m, VoiceOp::Decline(old)).is_empty());
+        assert_eq!(m.invitation(FRIEND), Some(fresh));
+        assert!(op(&mut m, VoiceOp::Decline(fresh)).contains(&Action::AnswerCall {
+            friend: FRIEND, voice_chat: 55, accept: false,
+        }));
     }
 
     #[test]

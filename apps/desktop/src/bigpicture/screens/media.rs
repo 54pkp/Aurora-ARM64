@@ -2135,20 +2135,91 @@ impl TrimCompletion {
 #[derive(Default)]
 pub(crate) struct RecordingTrimJobs {
     pending: Option<PendingRecordingTrim>,
+    unconfirmed: Vec<UnconfirmedTrim>,
 }
 
-struct PendingRecordingTrim {
+struct TrimVisit {
     owner: u64,
     login_epoch: u64,
     uid: libc::uid_t,
     steam_root: PathBuf,
     view_game: AppId,
-    source: PathBuf,
-    before: recording::TrimSourceStamp,
-    job_id:u64,
-    permit:recording::PublicationPermit,
+    page_epoch: u64,
+}
+
+impl TrimVisit {
+    fn same_login(&self, owner: Option<u64>, login_epoch: u64, root: &Path) -> bool {
+        owner == Some(self.owner) && login_epoch == self.login_epoch
+            && self.steam_root.as_path() == root && self.uid == recording_trim_uid()
+    }
+
+    fn shows_source(&self, page: &Page, epoch: u64, visible_source: Option<&Path>, key: &TrimReviewKey) -> bool {
+        matches!(page, Page::Media(game) if *game == self.view_game)
+            && epoch == self.page_epoch && visible_source == Some(key.source.as_path()) && key.current()
+    }
+}
+
+#[derive(Default)]
+struct TrimPublicationTrace {
+    scope: std::sync::OnceLock<recording::RecordingScope>,
+    output: std::sync::OnceLock<PathBuf>,
+}
+
+#[derive(Clone)]
+struct TrimJob {
+    key: TrimReviewKey,
+    root: PathBuf,
+    job_id: u64,
+    trace: Arc<TrimPublicationTrace>,
+}
+
+#[derive(Clone)]
+struct UnconfirmedTrim {
+    owner: u64,
+    job: TrimJob,
+}
+
+enum TrimTerminal {
+    Saved(VerifiedTrimCompletion),
+    Failed(&'static str), // the source is still authorized; no publication attempted
+    Unavailable(&'static str), // do not recover a revoked source
+    Unconfirmed,
+    WorkerClosed,
+}
+
+// Always close the receiver before waking the UI, including on worker panic
+// or cancellation before it ever starts. No frame polling loop is required.
+struct TrimWorkerReply {
+    tx: Option<oneshot::Sender<TrimTerminal>>,
+    wake: egui::Context,
+}
+
+impl TrimWorkerReply {
+    fn is_closed(&self) -> bool {
+        self.tx.as_ref().is_none_or(|tx| tx.is_closed())
+    }
+
+    fn send(&mut self, result: TrimTerminal) {
+        if let Some(tx) = self.tx.take() { let _ = tx.send(result); }
+    }
+}
+
+impl Drop for TrimWorkerReply {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        self.wake.request_repaint_of(egui::ViewportId::ROOT);
+    }
+}
+
+struct PendingRecordingTrim {
+    origin: TrimVisit,
+    draft: TrimModalState,
+    job: TrimJob,
+    permit: Option<recording::PublicationPermit>,
     cancelled: Arc<AtomicBool>,
-    rx: oneshot::Receiver<Result<VerifiedTrimCompletion, &'static str>>,
+    reconciling: bool,
+    rx: oneshot::Receiver<TrimTerminal>,
+    wake: egui::Context,
 }
 
 fn recording_trim_uid() -> libc::uid_t {
@@ -2162,114 +2233,266 @@ impl RecordingTrimJobs {
     pub(crate) fn invalidate(&mut self) {
         if let Some(job) = &self.pending {
             job.cancelled.store(true, Ordering::Release);
-            job.permit.revoke_trim_if_idle();
+            if let Some(permit) = &job.permit { permit.revoke_trim_if_idle(); }
+        }
+    }
+
+    fn unconfirmed_for(&self, owner: u64, key: &TrimReviewKey) -> Option<&UnconfirmedTrim> {
+        self.unconfirmed.iter().find(|entry| entry.owner == owner
+            && entry.job.key.source == key.source && entry.job.key.stamp == key.stamp
+            && entry.job.key.range == key.range)
+    }
+
+    fn retain_unconfirmed(&mut self, pending: &PendingRecordingTrim) {
+        // The worker records scope before it can enter the publisher. A missing
+        // scope cannot represent a publication; an absent receipt alone can.
+        if pending.job.trace.scope.get().is_some()
+            && self.unconfirmed_for(pending.origin.owner, &pending.job.key).is_none()
+        {
+            self.unconfirmed.push(UnconfirmedTrim { owner: pending.origin.owner, job: pending.job.clone() });
         }
     }
 
     fn take_terminal(&mut self, owner: Option<u64>, login_epoch: u64, steam_root: &Path)
-        -> Option<(PendingRecordingTrim, Result<VerifiedTrimCompletion, &'static str>)>
+        -> Option<(PendingRecordingTrim, TrimTerminal)>
     {
-        let pending = self.pending.as_mut()?;
-        if Some(pending.owner) != owner || login_epoch != pending.login_epoch
-            || pending.steam_root.as_path() != steam_root
-            || pending.uid != recording_trim_uid()
-        {
-            pending.cancelled.store(true, Ordering::Release);
-            pending.permit.revoke_trim_if_idle();
+        if !self.pending.as_ref()?.origin.same_login(owner, login_epoch, steam_root) {
+            self.invalidate();
         }
-        let result = match pending.rx.try_recv() {
+        let result = match self.pending.as_mut()?.rx.try_recv() {
             Err(oneshot::error::TryRecvError::Empty) => return None,
-            Err(oneshot::error::TryRecvError::Closed) => Err(t!("Clip export worker stopped unexpectedly")),
+            Err(oneshot::error::TryRecvError::Closed) => TrimTerminal::WorkerClosed,
             Ok(result) => result,
         };
         let pending = self.pending.take()?;
-        (!pending.cancelled.load(Ordering::Acquire)).then_some((pending, result))
+        if pending.cancelled.load(Ordering::Acquire) {
+            if matches!(result, TrimTerminal::WorkerClosed | TrimTerminal::Unconfirmed) {
+                self.retain_unconfirmed(&pending);
+            }
+            return None;
+        }
+        Some((pending, result))
     }
 }
 
-fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppId, key: TrimReviewKey) -> bool {
+fn trim_account(app: &SteamApp) -> Option<u64> {
     let owner = app.state.steam_id;
-    if app.demo || app.exiting || app.login.cancelling || app.login.signing_in.is_some()
-        || app.state.phase != client::state::Phase::LoggedIn || owner == 0
-        || !app.state.online() || app.state.launch_epoch == 0 || app.recording_trim.is_pending()
+    (!app.demo && !app.exiting && !app.login.cancelling && app.login.signing_in.is_none()
+        && app.state.phase == client::state::Phase::LoggedIn && owner != 0
+        && app.state.online() && app.state.launch_epoch != 0).then_some(owner)
+}
+
+fn trim_visit(app: &SteamApp, view_game: AppId, page_epoch: u64) -> Option<TrimVisit> {
+    Some(TrimVisit { owner: trim_account(app)?, login_epoch: app.state.launch_epoch, uid: recording_trim_uid(),
+        steam_root: app.local.steam_root.clone(), view_game, page_epoch })
+}
+
+fn verify_trim_output(job: &TrimJob, scope: &recording::RecordingScope, output: PathBuf,
+    view_game: AppId, cancelled: &AtomicBool) -> Result<VerifiedTrimCompletion, &'static str>
+{
+    // Capture the stamp before the owned receipt verifies the actual bytes. A
+    // different stamp at any following step invalidates that same receipt.
+    let published = recording::TrimSourceStamp::read(&output)?;
+    recording::checked_trim_publication(&job.root, scope, job.job_id, &output, cancelled)
+        .ok_or("Recording publication receipt changed")?;
+    let done = TrimCompletion { source: job.key.source.clone(), before: job.key.stamp, output, published };
+    let path = done.verified_path()?;
+    let tagged_app = path.file_name().and_then(|name|
+        local::media_manager::recording_in_scope(name, Some(view_game)))
+        .ok_or(t!("Could not publish clip without overwriting media"))?.0.unwrap_or(0);
+    if tagged_app != scope.app_id || cancelled.load(Ordering::Acquire) {
+        return Err("Recording publication scope changed");
+    }
+    Ok(VerifiedTrimCompletion { source: done.source, before: done.before, path,
+        published: done.published, scope: scope.clone(), job_id: job.job_id, tagged_app })
+}
+
+fn source_trim_receipt(job: &TrimJob, owner: u64, view_game: AppId, cancelled: &AtomicBool,
+    permit: &recording::PublicationPermit) -> Option<recording::RecordingAssetReceipt>
+{
+    let asset = recording::trim_source_receipt(&job.root, owner, &job.key.source, job.key.stamp, cancelled, permit)?;
+    (asset.scope.account == owner && (view_game == 0 || asset.scope.app_id == view_game)).then_some(asset)
+}
+
+fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppId, page_epoch: u64,
+    draft: TrimModalState, key: TrimReviewKey) -> bool
+{
+    let Some(origin) = trim_visit(app, view_game, page_epoch) else { return false; };
+    if app.recording_trim.is_pending() || !draft.reviewed || draft.review_key().as_ref() != Some(&key)
+        || app.recording_trim.unconfirmed_for(origin.owner, &key).is_some()
         || key.source.file_name().and_then(|name|
             local::media_manager::recording_in_scope(name, Some(view_game))).is_none()
     {
         return false;
     }
-    let Some(root)=recording::default_recordings_dir() else{return false};
-    // The reviewed range is frozen in memory; all source/receipt/permission
-    // inspection belongs to the cancellable worker, never the action frame.
-    let login_epoch = app.state.launch_epoch;
+    let Some(root) = recording::default_recordings_dir() else { return false; };
+    let owner = origin.owner;
+    let uid = origin.uid;
     let (tx, rx) = oneshot::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
-    let uid = recording_trim_uid();
-    let job_id=recording::new_trim_job();let permit=recording::new_trim_publication_permit();
+    let permit = recording::new_trim_publication_permit();
+    let job = TrimJob { key, root, job_id: recording::new_trim_job(), trace: Arc::default() };
     app.recording_trim.pending = Some(PendingRecordingTrim {
-        owner, login_epoch, uid, steam_root: app.local.steam_root.clone(), view_game,
-        source: key.source.clone(), before: key.stamp, job_id, permit:permit.clone(),cancelled: Arc::clone(&cancelled), rx,
+        origin, draft, job: job.clone(), permit: Some(permit.clone()),
+        cancelled: Arc::clone(&cancelled), reconciling: false, rx, wake: ctx.clone(),
     });
-    let wake = ctx.clone();
+    let mut reply = TrimWorkerReply { tx: Some(tx), wake: ctx.clone() };
     app._rt.spawn_blocking(move || {
-        if tx.is_closed() || cancelled.load(Ordering::Acquire) || recording_trim_uid() != uid { return; }
-        let TrimReviewKey { source, stamp: before, range, .. } = key;
+        const SOURCE: &str = "Recording source authorization changed";
+        let current = || !reply.is_closed() && !cancelled.load(Ordering::Acquire) && recording_trim_uid() == uid;
         let result = (|| {
-            let asset=recording::trim_source_receipt(&root,owner,&source,before,&cancelled,&permit)
-                .filter(|a| a.scope.account==owner && (view_game==0 || a.scope.app_id==view_game))
-                .ok_or("Recording source authorization changed")?;
-            if recording_trim_uid()!=uid || tx.is_closed() || cancelled.load(Ordering::Acquire) {
-                return Err("Recording source authorization changed");
+            if !current() { return TrimTerminal::Unavailable(SOURCE); }
+            let Some(asset) = source_trim_receipt(&job, owner, view_game, &cancelled, &permit) else {
+                return TrimTerminal::Unavailable(SOURCE);
+            };
+            if !current() || job.trace.scope.set(asset.scope.clone()).is_err() {
+                return TrimTerminal::Unavailable(SOURCE);
             }
-            let output=RecordingManager::trim_clip_owned(&source,before,range,&asset,job_id,&permit,&cancelled)?;
-            let published=recording::checked_trim_publication(&root,&asset.scope,job_id,&output,&cancelled)
-                .ok_or("Recording publication receipt changed")?;
-            let done=TrimCompletion { source,before,output,published:published.stamp };
-            let path=done.verified_path()?;
-            let tagged_app=path.file_name().and_then(|name|
-                local::media_manager::recording_in_scope(name,Some(view_game)))
-                .ok_or(t!("Could not publish clip without overwriting media"))?.0.unwrap_or(0);
-            if tagged_app!=asset.scope.app_id || recording_trim_uid()!=uid || cancelled.load(Ordering::Acquire){
-                return Err("Recording publication scope changed");
+            match RecordingManager::trim_clip_owned(&job.key.source, job.key.stamp, job.key.range,
+                &asset, job.job_id, &permit, &cancelled)
+            {
+                Ok(path) => {
+                    let _ = job.trace.output.set(path.clone());
+                    match verify_trim_output(&job, &asset.scope, path, view_game, &cancelled) {
+                        Ok(done) => TrimTerminal::Saved(done),
+                        Err(_) => TrimTerminal::Unconfirmed,
+                    }
+                }
+                Err(message) if permit.valid() && current() => {
+                    // Still valid means the one-shot publication gate was not
+                    // consumed. Recheck source authorization before re-opening.
+                    if source_trim_receipt(&job, owner, view_game, &cancelled, &permit).as_ref() == Some(&asset) {
+                        TrimTerminal::Failed(message)
+                    } else {
+                        TrimTerminal::Unavailable(SOURCE)
+                    }
+                }
+                Err(_) => TrimTerminal::Unconfirmed,
             }
-            Ok(VerifiedTrimCompletion { source:done.source, before:done.before, path,
-                published:done.published, scope:asset.scope, job_id, tagged_app })
         })();
-        // The shared permit guards final publication itself, not merely toast
-        // delivery. Terminal delivery still revalidates exact owner and job.
-        if !cancelled.load(Ordering::Acquire) && recording_trim_uid() == uid { let _ = tx.send(result); }
-        wake.request_repaint_of(egui::ViewportId::ROOT);
+        if current() { reply.send(result); }
     });
     ctx.request_repaint_of(egui::ViewportId::ROOT);
     true
 }
 
-pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f64) {
-    let Some((job, outcome)) = app.recording_trim.take_terminal(owner, app.state.launch_epoch,
-        &app.local.steam_root) else { return; };
-    // Consume the verified result once. All filesystem/decoder work already
-    // ran on the worker. This frame only checks current owner/generation/job;
-    // the existing album loader still rechecks the published file when read.
-    let outcome = outcome.and_then(|done| {
-        if done.source != job.source || done.before != job.before || done.job_id != job.job_id
-            || done.scope.account != job.owner || done.scope.app_id != done.tagged_app
-            || (job.view_game != 0 && done.scope.app_id != job.view_game)
-        { return Err("Recording publication scope changed"); }
-        Ok((done.path, done.published, done.tagged_app))
+fn reconcile_recording_trim(app: &mut SteamApp, mut pending: PendingRecordingTrim, worker_closed: bool)
+{
+    let (tx, rx) = oneshot::channel();
+    pending.rx = rx;
+    pending.reconciling = true;
+    let uid = pending.origin.uid;
+    let owner = pending.origin.owner;
+    let view_game = pending.origin.view_game;
+    let permit = pending.permit.take();
+    let cancelled = Arc::clone(&pending.cancelled);
+    let job = pending.job.clone();
+    let mut reply = TrimWorkerReply { tx: Some(tx), wake: pending.wake.clone() };
+    reply.wake.request_repaint_of(egui::ViewportId::ROOT);
+    app.recording_trim.pending = Some(pending);
+    app._rt.spawn_blocking(move || {
+        let current = || !reply.is_closed() && !cancelled.load(Ordering::Acquire) && recording_trim_uid() == uid;
+        let result = (|| {
+            if !current() { return TrimTerminal::Unconfirmed; }
+            let scope = job.trace.scope.get();
+            if worker_closed && (scope.is_none() || permit.as_ref().is_some_and(|p| p.valid())) {
+                // Closed before entering, or without consuming, the gate. Only
+                // the still-authorized source can recover an editable draft.
+                let original = permit.as_ref().and_then(|p| source_trim_receipt(&job, owner, view_game, &cancelled, p));
+                if original.as_ref().is_some_and(|a| scope.is_none_or(|s| &a.scope == s)) {
+                    return TrimTerminal::Failed(t!("Clip export worker stopped unexpectedly"));
+                }
+                return TrimTerminal::Unavailable("Recording source authorization changed");
+            }
+            let Some(scope) = scope.filter(|scope| scope.account == owner) else { return TrimTerminal::Unconfirmed; };
+            // No inferred filename, latest file, or new export. If the channel
+            // died before returning a path, select this exact job's owned index
+            // entry, then verify its scope, path, stamp and bytes again.
+            let output = job.trace.output.get().cloned().or_else(|| {
+                recording::owned_recording_assets(&job.root, owner).into_values()
+                    .find(|asset| asset.job_id == job.job_id && &asset.scope == scope).map(|asset| asset.path)
+            });
+            if let Some(path) = output.filter(|_| current())
+                && let Ok(done) = verify_trim_output(&job, scope, path, view_game, &cancelled)
+            {
+                return TrimTerminal::Saved(done);
+            }
+            TrimTerminal::Unconfirmed
+        })();
+        if current() { reply.send(result); }
     });
+}
+
+fn recheck_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppId, page_epoch: u64,
+    draft: TrimModalState, key: &TrimReviewKey) -> bool
+{
+    let Some(origin) = trim_visit(app, view_game, page_epoch) else { return false; };
+    if app.recording_trim.is_pending() { return false; }
+    let Some(entry) = app.recording_trim.unconfirmed_for(origin.owner, key).cloned() else { return false; };
+    let (_, rx) = oneshot::channel();
+    let pending = PendingRecordingTrim { origin, draft, job: entry.job, permit: None,
+        cancelled: Arc::new(AtomicBool::new(false)), reconciling: true, rx, wake: ctx.clone() };
+    reconcile_recording_trim(app, pending, false);
+    true
+}
+
+fn trim_draft_for_retry(mut draft: TrimModalState, key: &TrimReviewKey) -> Option<TrimModalState> {
+    if draft.review_key().as_ref() != Some(key) || !key.current() { return None; }
+    draft.reviewed = false;
+    Some(draft)
+}
+
+pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f64) {
+    let owner = owner.filter(|id| trim_account(app) == Some(*id));
+    let Some((pending, outcome)) = app.recording_trim.take_terminal(owner, app.state.launch_epoch,
+        &app.local.steam_root) else { return; };
+    if !pending.reconciling && matches!(outcome, TrimTerminal::Unconfirmed | TrimTerminal::WorkerClosed) {
+        reconcile_recording_trim(app, pending, matches!(outcome, TrimTerminal::WorkerClosed));
+        return;
+    }
+
+    let view = &pending.origin;
+    let key = &pending.job.key;
+    let same_page = {
+        let bp = &app.bigpicture;
+        let media = &bp.media;
+        let selected = media.album.as_ref().and_then(|album| album.entry_path(album.at));
+        bp.active && !media.shared && !media.fullscreen && !media.media_modal_open()
+            && media.same_scope(app, view.view_game) && media.select_index.is_none()
+            && media.step == 0 && media.page_step == 0
+            && view.shows_source(&bp.page(), bp.page_focus_epoch, selected.as_deref(), key)
+    };
     match outcome {
-        Ok((path, stamp, game)) => {
-            app.recording_ui.mark_published(job.owner, game);
-            let same_page = matches!(app.bigpicture.page(), Page::Shots(id, _) if id == job.view_game)
-                && app.bigpicture.media.same_scope(app, job.view_game)
-                && app.bigpicture.media.album.as_ref().and_then(|a| a.entry_path(a.at)).as_ref() == Some(&job.source);
+        TrimTerminal::Saved(done) if done.source == key.source && done.before == key.stamp
+            && done.job_id == pending.job.job_id && done.scope.account == view.owner
+            && pending.job.trace.scope.get() == Some(&done.scope)
+            && done.scope.app_id == done.tagged_app && (view.view_game == 0 || done.tagged_app == view.view_game) =>
+        {
+            app.recording_trim.unconfirmed.retain(|entry| entry.job.job_id != done.job_id);
+            app.recording_ui.mark_published(view.owner, done.tagged_app);
             if same_page {
                 let media = &mut app.bigpicture.media;
-                media.clip_saved(path.clone(), job.view_game);
-                if media.pending_focus_clip.as_ref() == Some(&path) { media.pending_trim_stamp = Some(stamp); }
+                media.clip_saved(done.path.clone(), view.view_game);
+                if media.pending_focus_clip.as_ref() == Some(&done.path) {
+                    media.pending_trim_stamp = Some(done.published);
+                }
             }
             app.toast(now, t!("Clip saved locally"), "");
         }
-        Err(message) => app.toast(now, message, ""),
+        TrimTerminal::Failed(message) => {
+            if same_page && let Some(draft) = trim_draft_for_retry(pending.draft, key) {
+                let bp = &mut app.bigpicture;
+                bp.media.begin_trim(&mut bp.focus, draft);
+                bp.media.trim_review = Some(TrimReview::Failed { key: key.clone(), message });
+            } else {
+                app.toast(now, message, "");
+            }
+        }
+        TrimTerminal::Unavailable(message) => app.toast(now, message, ""),
+        TrimTerminal::Saved(_) | TrimTerminal::Unconfirmed | TrimTerminal::WorkerClosed => {
+            app.recording_trim.retain_unconfirmed(&pending);
+            app.toast(now, t!("Clip save not confirmed"), "");
+        }
     }
 }
 
@@ -3650,7 +3873,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         if !same {
             bp.media.cancel_trim(&mut bp.focus);ui.ctx().request_repaint();
         } else {
-            bp.media.poll_trim_review(f.app,ui.ctx());
+            let unconfirmed = bp.media.trim.as_ref().and_then(TrimModalState::review_key)
+                .is_some_and(|key| f.app.recording_trim.unconfirmed_for(f.app.state.steam_id, &key).is_some());
+            if unconfirmed {
+                bp.media.trim_review = None;
+            } else {
+                bp.media.poll_trim_review(f.app,ui.ctx());
+            }
             let (label,size,total,range,key,reviewed)={
                 let trim=bp.media.trim.as_ref().unwrap();
                 (trim.label.clone(),trim.size_bytes,trim.total_duration_secs,trim.range,trim.review_key(),trim.reviewed)
@@ -3698,6 +3927,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             } else {
                 let status=match bp.media.trim_review.as_ref() {
                     Some(TrimReview::Failed{message,..})=>*message,
+                    _ if unconfirmed => t!("Clip save not confirmed"),
                     _=>t!("Loading…"),
                 };
                 for r in [first,last] {
@@ -3765,12 +3995,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             }
 
             let retry=matches!(bp.media.trim_review.as_ref(),Some(TrimReview::Failed{..}))&&source_current&&!adjusted;
-            if retry {
+            let check = unconfirmed && source_current && !adjusted;
+            if retry || check {
                 let rect=Rect::from_min_size(pos2(inner.left(),y),vec2(inner.width(),btn_h));
-                if button(bp,trim_retry_id(),rect,t!("Retry"),true,false){
-                    bp.media.trim_review=None;
-                    if let Some(t)=bp.media.trim.as_mut(){t.reviewed=false;}
-                    ui.ctx().request_repaint();
+                let label = if check { t!("Check saved clip") } else { t!("Retry") };
+                if button(bp,trim_retry_id(),rect,label,!check || !f.app.recording_trim.is_pending(),false) {
+                    if check {
+                        if let (Some(draft), Some(current)) = (bp.media.trim.clone(), key.as_ref())
+                            && recheck_recording_trim(f.app, ui.ctx(), id, bp.page_focus_epoch, draft, current)
+                        {
+                            bp.media.cancel_trim(&mut bp.focus);
+                            ui.ctx().request_repaint();
+                            return f.view.height();
+                        }
+                    } else {
+                        // Clear the failed receipt before starting new previews.
+                        // Export is still disabled until the fresh review binds.
+                        bp.media.trim_review=None;
+                        if let Some(t)=bp.media.trim.as_mut(){t.reviewed=false;}
+                        ui.ctx().request_repaint();
+                    }
                 }
                 y+=btn_h+row_gap;
             }
@@ -3779,7 +4023,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             bp.preferred=Some(trim_cancel_id());
             let cancel=button(bp,trim_cancel_id(),cancel_rect,t!("Cancel"),true,false);
             let export_available=matching&&previews_visible&&reviewed&&source_current&&!adjusted
-                &&!f.app.recording_trim.is_pending();
+                && !unconfirmed && !f.app.recording_trim.is_pending();
             let export=button(bp,trim_export_id(),export_rect,t!("Export trimmed clip"),export_available,true);
             // Only a prior complete review can enable export. Changing range
             // or binding in this pass clears the review even on repeated input.
@@ -3792,7 +4036,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 && let Some(current)=bp.media.trim.as_ref().and_then(TrimModalState::review_key)
                 && key.as_ref()==Some(&current)&&exact_review_ready(bp.media.trim_review.as_ref(),&current)
             {
-                if start_recording_trim(f.app, ui.ctx(), id, current) {
+                if let Some(draft) = bp.media.trim.clone()
+                    && start_recording_trim(f.app, ui.ctx(), id, bp.page_focus_epoch, draft, current)
+                {
                     bp.media.cancel_trim(&mut bp.focus);
                     ui.ctx().request_repaint();
                 }
@@ -6725,37 +6971,134 @@ mod tests {
                 MediaTab::Clips,Some(&rec),Some(&assets)).unwrap().is_none());
         }
     }
+    fn w18_trim_fixture(dir: &Path) -> (RecordingTrimJobs, oneshot::Sender<TrimTerminal>) {
+        let source = dir.join("aurora_clip_42_100.mp4");
+        std::fs::write(&source, synthetic_movie(9)).unwrap();
+        let stamp = recording::TrimSourceStamp::read(&source).unwrap();
+        let mut draft = TrimModalState::open(source, "Synthetic recording".into(), 100, 20, steam_tile_id(5)).unwrap();
+        draft.source_stamp = Some(stamp);
+        draft.step_start(5);
+        draft.step_end(-5);
+        draft.reviewed = true;
+        let job = TrimJob { key: draft.review_key().unwrap(), root: dir.to_owned(), job_id: 1, trace: Arc::default() };
+        let (tx, rx) = oneshot::channel();
+        let origin = TrimVisit { owner: 7, login_epoch: 99, uid: recording_trim_uid(),
+            steam_root: dir.to_owned(), view_game: 42, page_epoch: 3 };
+        let pending = PendingRecordingTrim { origin, draft, job,
+            permit: Some(recording::PublicationPermit::new()), cancelled: Arc::new(AtomicBool::new(false)),
+            reconciling: false, rx, wake: egui::Context::default() };
+        (RecordingTrimJobs { pending: Some(pending), unconfirmed: Vec::new() }, tx)
+    }
+
     #[test]
     fn w12_trim_terminal_survives_navigation_but_not_owner_switch() {
         let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("aurora_clip_42_100.mp4");
-        std::fs::write(&source, synthetic_movie(9)).unwrap();
-        let before = recording::TrimSourceStamp::read(&source).unwrap();
-        let fixture = || {
-            let (tx, rx) = oneshot::channel();
-            let mut jobs = RecordingTrimJobs::default();
-            jobs.pending = Some(PendingRecordingTrim { owner: 7, login_epoch: 99, uid: recording_trim_uid(),
-                steam_root: dir.path().to_owned(), view_game: 42, source: source.clone(),
-                before, job_id:1,permit:recording::PublicationPermit::new(),cancelled: Arc::new(AtomicBool::new(false)), rx });
-            (jobs, tx)
-        };
-        let (mut root, tx) = fixture();
+        let (mut root, tx) = w18_trim_fixture(dir.path());
         Gallery::default().reset_for_scope_change(&mut Default::default());
         assert!(root.is_pending());
-        assert!(tx.send(Err("synthetic terminal")).is_ok());
+        assert!(tx.send(TrimTerminal::Failed("synthetic terminal")).is_ok());
         let (job, result) = root.take_terminal(Some(7), 99, dir.path()).unwrap();
-        assert_eq!(job.view_game, 42);
-        assert!(matches!(result, Err("synthetic terminal")));
+        assert_eq!(job.origin.view_game, 42);
+        assert!(matches!(result, TrimTerminal::Failed("synthetic terminal")));
         assert!(root.take_terminal(Some(7), 99, dir.path()).is_none());
-        let (mut relogin, late) = fixture();
+        let (mut relogin, late) = w18_trim_fixture(dir.path());
         assert!(relogin.take_terminal(Some(7), 100, dir.path()).is_none());
-        assert!(late.send(Err("old login generation")).is_ok());
+        assert!(late.send(TrimTerminal::Failed("old login generation")).is_ok());
         assert!(relogin.take_terminal(Some(7), 99, dir.path()).is_none());
-        let (mut root, tx) = fixture();
+        let (mut root, tx) = w18_trim_fixture(dir.path());
         assert!(root.take_terminal(Some(8), 99, dir.path()).is_none());
-        assert!(tx.send(Err("old owner")).is_ok());
+        assert!(tx.send(TrimTerminal::Failed("old owner")).is_ok());
         assert!(root.take_terminal(Some(7), 99, dir.path()).is_none());
         assert!(!root.is_pending());
+    }
+
+    #[test]
+    fn w18_trim_definite_failure_restores_range_without_reusing_review_or_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut root, tx) = w18_trim_fixture(dir.path());
+        assert!(tx.send(TrimTerminal::Failed("synthetic disk failure")).is_ok());
+        let (pending, outcome) = root.take_terminal(Some(7), 99, dir.path()).unwrap();
+        let key = &pending.job.key;
+        let view = &pending.origin;
+        assert!(view.shows_source(&Page::Media(42), 3, Some(&key.source), key));
+        assert!(!view.shows_source(&Page::Shots(42, 0), 3, Some(&key.source), key));
+        assert!(!view.shows_source(&Page::Media(42), 4, Some(&key.source), key));
+        assert!(!view.shows_source(&Page::Media(41), 3, Some(&key.source), key));
+        assert!(!view.shows_source(&Page::Media(42), 3, Some(&dir.path().join("different.mp4")), key));
+        assert!(!view.same_login(Some(7), 99, &dir.path().join("other-steam-root")));
+
+        let TrimTerminal::Failed(message) = outcome else { panic!("expected a recoverable failure"); };
+        let draft = trim_draft_for_retry(pending.draft, key).unwrap();
+        assert_eq!(draft.total_duration_secs, 20);
+        assert_eq!((draft.range.start_secs, draft.range.end_secs), (5, 15));
+        assert!(!draft.reviewed);
+        let mut gallery = Gallery::default();
+        let mut focus = Default::default();
+        gallery.begin_trim(&mut focus, draft);
+        gallery.trim_review = Some(TrimReview::Failed { key: key.clone(), message });
+        assert_eq!(focus.current, Some(trim_cancel_id()));
+        assert!(!exact_review_ready(gallery.trim_review.as_ref(), key));
+        gallery.cancel_trim(&mut focus);
+        assert_eq!(focus.current, Some(steam_tile_id(5)));
+        assert!(gallery.trim_review.is_none());
+
+        // Change the complete source stamp, not just the presentation index.
+        std::fs::write(&key.source, b"a different source and length").unwrap();
+        assert!(!view.shows_source(&Page::Media(42), 3, Some(&key.source), key));
+    }
+
+    #[test]
+    fn w18_trim_late_verified_terminal_does_not_target_another_visit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut root, tx) = w18_trim_fixture(dir.path());
+        let pending = root.pending.as_ref().unwrap();
+        let scope = recording::RecordingScope { account: 7, app_id: 42, session: 6, output: "synthetic".into() };
+        pending.job.trace.scope.set(scope.clone()).unwrap();
+        let path = dir.path().join("aurora_clip_42_100_trim_5_15.mp4");
+        std::fs::write(&path, synthetic_movie(10)).unwrap();
+        let done = VerifiedTrimCompletion {
+            source: pending.job.key.source.clone(), before: pending.job.key.stamp,
+            published: recording::TrimSourceStamp::read(&path).unwrap(), path: path.clone(),
+            scope, job_id: pending.job.job_id, tagged_app: 42,
+        };
+        // Inject only at the verified-worker boundary. This is not a fixture
+        // receipt or a claim that the synthetic file was actually published.
+        assert!(tx.send(TrimTerminal::Saved(done)).is_ok());
+        let (pending, result) = root.take_terminal(Some(7), 99, dir.path()).unwrap();
+        assert!(matches!(result, TrimTerminal::Saved(done) if done.path == path));
+        let key = &pending.job.key;
+        assert!(!pending.origin.shows_source(&Page::Media(42), 4, Some(&key.source), key));
+        assert!(!pending.origin.shows_source(&Page::Shots(42, 0), 3, Some(&key.source), key));
+        assert!(root.take_terminal(Some(7), 99, dir.path()).is_none());
+    }
+
+    #[test]
+    fn w18_trim_closed_channel_is_not_a_failed_or_saved_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut root, tx) = w18_trim_fixture(dir.path());
+        drop(tx);
+        let (pending, outcome) = root.take_terminal(Some(7), 99, dir.path()).unwrap();
+        assert!(matches!(outcome, TrimTerminal::WorkerClosed));
+        let key = &pending.job.key;
+        root.retain_unconfirmed(&pending);
+        assert!(root.unconfirmed_for(7, key).is_none());
+
+        let scope = recording::RecordingScope { account: 7, app_id: 42, session: 6, output: "synthetic".into() };
+        pending.job.trace.scope.set(scope.clone()).unwrap();
+        root.retain_unconfirmed(&pending);
+        root.retain_unconfirmed(&pending);
+        assert_eq!(root.unconfirmed.len(), 1);
+        assert_eq!(root.unconfirmed_for(7, key).unwrap().job.job_id, pending.job.job_id);
+        assert!(root.unconfirmed_for(8, key).is_none());
+        let mut other = key.clone();
+        other.range.end_secs += 1;
+        assert!(root.unconfirmed_for(7, &other).is_none());
+
+        // The exact terminal recheck never treats a guessed output filename as
+        // proof, even when that file contains a structurally valid movie.
+        let output = dir.path().join("aurora_clip_42_100_trim_5_15.mp4");
+        std::fs::write(&output, synthetic_movie(10)).unwrap();
+        assert!(verify_trim_output(&pending.job, &scope, output, 42, &pending.cancelled).is_err());
     }
 
     #[test]

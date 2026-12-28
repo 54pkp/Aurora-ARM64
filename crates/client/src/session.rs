@@ -1071,7 +1071,7 @@ fn download_action(command: &Command) -> bool {
         | Command::SubmitFrozenDlc(_) | Command::CancelFrozenDlc { .. }
         | Command::PauseDownload { .. } | Command::ResumeDownload { .. }
         | Command::CancelDownload { .. } | Command::CancelReviewedDownload { .. } | Command::ReorderDownloads(_)
-        | Command::CancelMove { .. } | Command::CancelVerify { .. }
+        | Command::CancelMove { .. } | Command::CancelMoveScoped { .. } | Command::CancelVerify { .. }
         | Command::RetryQueueSave | Command::MoveGame { .. } | Command::VerifyGame { .. }
         | Command::BackupGame { .. } | Command::CancelBackup { .. }
         | Command::RestoreGame { .. } | Command::CancelRestore)
@@ -1242,7 +1242,7 @@ fn voice_fresh(stamp: Option<u64>, floor: u64, owner: SteamId) -> bool {
     owner != 0 && stamp.is_some_and(|order| order > floor)
 }
 
-use model::voice::{VoiceCallScope, VoiceOp, VoiceSessionScope};
+use model::voice::{VoiceCallScope, VoiceInviteTicket, VoiceOp, VoiceSessionScope};
 
 fn voice_rejected(sink: &Sink, reason: &str) {
     sink(Event::VoiceRejected(reason.into()));
@@ -1268,7 +1268,8 @@ fn voice_session_allowed(scope: VoiceSessionScope, owner: SteamId, op: &VoiceOp)
         && match op {
             VoiceOp::ChangeSettings { ticket, .. } => ticket.session == scope
                 && ticket.request != 0 && ticket.call.is_none_or(|call| call.session == scope),
-            VoiceOp::CallFriend(_) | VoiceOp::Accept(_) | VoiceOp::Decline(_) | VoiceOp::ListDevices => true,
+            VoiceOp::Accept(ticket) | VoiceOp::Decline(ticket) => ticket.identifies(scope),
+            VoiceOp::CallFriend(_) | VoiceOp::ListDevices => true,
             _ => false,
         }
 }
@@ -1283,6 +1284,7 @@ struct VoiceTransport {
     floor: u64,
     actor: Option<(login_events::LoginEvents, crate::voice::Voice, crate::chat_groups::ActiveGroups)>,
     friends_ready: bool,
+    invitations: std::sync::Arc<std::sync::Mutex<Vec<VoiceInviteTicket>>>,
     rooms: crate::VoiceRooms,
     offline_events: Option<login_events::LoginEvents>,
     sink: Sink,
@@ -1290,13 +1292,14 @@ struct VoiceTransport {
 
 impl VoiceTransport {
     fn new(sink: &Sink, rooms: crate::VoiceRooms) -> Self {
-        Self { floor: voice_order(), actor: None, friends_ready: false, rooms, offline_events: Some(login_events::LoginEvents::new(sink)), sink: sink.clone() }
+        Self { floor: voice_order(), actor: None, friends_ready: false, invitations: Default::default(), rooms, offline_events: Some(login_events::LoginEvents::new(sink)), sink: sink.clone() }
     }
 
     fn retire(&mut self) {
         self.floor = voice_order();
         self.rooms.retire();
         self.friends_ready = false;
+        self.invitations = Default::default(); // older actor closure cannot update its successor
         // Offline enumeration can also complete asynchronously; revoke it
         // before rebinding, just like the online actor's callbacks.
         self.offline_events = None;
@@ -1318,7 +1321,20 @@ impl VoiceTransport {
         self.retire();
         if me == 0 { groups.retire(); return; }
         let events = login_events::LoginEvents::new(sink);
-        let actor = crate::voice::Voice::spawn(events.chat.clone());
+        // A connection-specific read-only projection of the exact actor ticket;
+        // queue authorization never reconstructs one from a friend ID. The
+        // actor independently checks its own live pending map again.
+        let projected = self.invitations.clone();
+        let chat = events.chat.clone();
+        let voice_sink: Sink = std::sync::Arc::new(move |event| {
+            if let Event::Voice(model::voice::VoiceEvent::State(state)) = &event {
+                *projected.lock().unwrap_or_else(|e| e.into_inner()) = state.incoming_tickets.clone();
+            } else if matches!(&event, Event::VoiceSessionScope(None)) {
+                projected.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
+            chat(event);
+        });
+        let actor = crate::voice::Voice::spawn(voice_sink);
         let Some(scope) = actor.set_connection(conn, me) else { groups.retire(); return; };
         // Publish the same authenticated registry and actual actor epoch to UI.
         actor.set_groups(groups.clone());
@@ -1326,7 +1342,12 @@ impl VoiceTransport {
         self.actor = Some((events, actor, groups));
     }
 
+    fn current_invite(&self, scope: VoiceSessionScope, ticket: VoiceInviteTicket) -> bool {
+        ticket.identifies(scope) && self.invitations.lock().unwrap_or_else(|e| e.into_inner()).contains(&ticket)
+    }
+
     fn revoke_friend(&self, friend: SteamId) {
+        self.invitations.lock().unwrap_or_else(|e| e.into_inner()).retain(|ticket| ticket.peer != friend);
         if let Some((_, actor, _)) = &self.actor {
             actor.revoke_friend(friend);
         }
@@ -1340,6 +1361,8 @@ impl VoiceTransport {
         if !voice_fresh(stamp, self.floor, owner) {
             return; // Old commands cannot even report errors into the new account.
         }
+        if matches!(&command, Command::VoiceSessionScoped(scope, VoiceOp::Accept(ticket) | VoiceOp::Decline(ticket))
+            if !self.current_invite(*scope, *ticket)) { return; }
         let Some((_, actor, groups)) = self.actor.as_ref().filter(|_| live) else {
             match command {
                 Command::Voice(op) => {
@@ -1382,6 +1405,29 @@ impl Drop for VoiceTransport {
 }
 
 #[cfg(test)]
+#[test]
+fn ui_w18_session_voice_projection_checks_original_invite_and_revoke() {
+    let sink: Sink = std::sync::Arc::new(|_| {});
+    let mut voice = VoiceTransport::new(&sink, Default::default());
+    let session = VoiceSessionScope { account: 7, epoch: 3 };
+    let a = VoiceInviteTicket { session, peer: 9, voice_chat: 44, generation: 1 };
+    let b = VoiceInviteTicket { voice_chat: 45, generation: 2, ..a };
+    *voice.invitations.lock().unwrap() = vec![a];
+    assert!(voice.current_invite(session, a));
+    *voice.invitations.lock().unwrap() = vec![b];
+    assert!(!voice.current_invite(session, a));
+    assert!(voice.current_invite(session, b));
+    assert!(!voice.current_invite(VoiceSessionScope { epoch: 4, ..session }, b));
+    voice.revoke_friend(9);
+    assert!(!voice.current_invite(session, b));
+    *voice.invitations.lock().unwrap() = vec![b];
+    let old_projection = voice.invitations.clone();
+    voice.retire();
+    *old_projection.lock().unwrap() = vec![b];
+    assert!(!voice.current_invite(session, b));
+}
+
+#[cfg(test)]
 mod j1_voice_routing_tests {
     use super::*;
     use model::voice::CallTarget;
@@ -1404,7 +1450,11 @@ mod j1_voice_routing_tests {
         let call = VoiceCallScope { session, generation: 2, target: CallTarget::Friend(9) };
         assert!(!voice_bare_allowed(&VoiceOp::SetMuted(false)));
         assert!(!voice_bare_allowed(&VoiceOp::CallFriend(9)));
-        assert!(!voice_bare_allowed(&VoiceOp::Accept(9)));
+        let invite = VoiceInviteTicket { session: VoiceSessionScope { account: 7, epoch: 1 }, peer: 9, voice_chat: 55, generation: 1 };
+        assert!(!voice_bare_allowed(&VoiceOp::Accept(invite)));
+        assert!(!voice_bare_allowed(&VoiceOp::Decline(invite)));
+        assert!(voice_session_allowed(invite.session, 7, &VoiceOp::Accept(invite)));
+        assert!(!voice_session_allowed(VoiceSessionScope { epoch: 2, ..invite.session }, 7, &VoiceOp::Decline(invite)));
         assert!(!voice_bare_allowed(&VoiceOp::SetSettings(Default::default())));
         assert!(voice_bare_allowed(&VoiceOp::SetMuted(true)));
         assert!(voice_session_allowed(session, 7, &VoiceOp::CallFriend(9)));
@@ -1947,11 +1997,133 @@ enum Login {
 #[derive(Default)]
 struct StorageJobsInner {
     moving: HashMap<AppId, std::sync::Arc<local::manage::Progress>>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    move_tickets: HashMap<AppId, (crate::odin_storage::MoveTicket, std::sync::Arc<local::manage::Progress>)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    move_scope: Option<(SteamId, u64)>,
     backing_up: HashMap<AppId, std::sync::Arc<local::manage::Progress>>,
     restoring: Option<(AppId, std::sync::Arc<local::manage::Progress>)>,
 }
 
 type SharedStorageJobs = std::sync::Arc<std::sync::Mutex<StorageJobsInner>>;
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct StorageMoveScope {
+    jobs: SharedStorageJobs,
+    scope: Option<(SteamId, u64)>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl StorageMoveScope {
+    fn new(jobs: SharedStorageJobs) -> Self { Self { jobs, scope: None } }
+    fn bind(&mut self, owner: SteamId, epoch: u64) {
+        if self.scope == Some((owner, epoch)) { return; }
+        self.retire();
+        if owner != 0 && epoch != 0 {
+            self.scope = Some((owner, epoch));
+            self.jobs.lock().unwrap().move_scope = self.scope;
+        }
+    }
+    fn retire(&mut self) {
+        let Some(scope) = self.scope.take() else { return; };
+        let mut jobs = self.jobs.lock().unwrap();
+        if jobs.move_scope != Some(scope) { return; }
+        jobs.move_scope = None;
+        for (ticket, progress) in jobs.move_tickets.values() {
+            if (ticket.owner(), ticket.login_epoch()) == scope {
+                progress.request_move_cancel(); // atomic phase boundary, not a raw cancel bit
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl Drop for StorageMoveScope { fn drop(&mut self) { self.retire(); } }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn same_move_holder<T: PartialEq>(ticket: &T, progress: &std::sync::Arc<local::manage::Progress>,
+    entry: Option<&(T, std::sync::Arc<local::manage::Progress>)>,
+    active: Option<&std::sync::Arc<local::manage::Progress>>) -> bool {
+    entry.is_some_and(|(current, p)| current == ticket && std::sync::Arc::ptr_eq(p, progress))
+        && active.is_some_and(|p| std::sync::Arc::ptr_eq(p, progress))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn matches_move_holder(jobs: &StorageJobsInner, ticket: &crate::odin_storage::MoveTicket,
+    progress: &std::sync::Arc<local::manage::Progress>) -> bool {
+    same_move_holder(ticket, progress, jobs.move_tickets.get(&ticket.app()), jobs.moving.get(&ticket.app()))
+}
+
+#[cfg(test)]
+#[test]
+fn ui_w18_move_cancel_tick_and_terminal_require_same_ticket_and_progress_arc() {
+    use std::sync::Arc;
+    // These are synthetic in-memory jobs, not files, mounts or real users.
+    let a = Arc::new(local::manage::Progress::default());
+    let b = Arc::new(local::manage::Progress::default());
+    let old = (1u64, a.clone());
+    let new = (2u64, b.clone());
+    assert!(same_move_holder(&1, &a, Some(&old), Some(&a)));
+    assert!(!same_move_holder(&1, &a, Some(&new), Some(&b)));
+    assert!(!same_move_holder(&2, &a, Some(&new), Some(&b)));
+    assert!(!same_move_holder(&2, &b, Some(&new), Some(&a)));
+    assert!(!same_move_holder(&2, &b, Some(&new), None));
+    assert!(same_move_holder(&2, &b, Some(&new), Some(&b)));
+    assert!(b.request_move_cancel());
+    assert_eq!(b.move_phase(), local::manage::MovePhase::StopRequested);
+    assert!(!b.request_move_cancel());
+    assert_eq!(a.move_phase(), local::manage::MovePhase::Preparing);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn current_move_holder(jobs: &StorageJobsInner, ticket: &crate::odin_storage::MoveTicket,
+    progress: &std::sync::Arc<local::manage::Progress>) -> bool {
+    jobs.move_scope == Some((ticket.owner(), ticket.login_epoch()))
+        && matches_move_holder(jobs, ticket, progress)
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn ui_w18_move_fixture(job: u64, login_epoch: u64) -> crate::odin_storage::MoveTicket {
+    fn volume(root: &str, mount: u64) -> local::odin_storage::LibraryId {
+        serde_json::from_value(serde_json::json!({"root":root,"canonical":root,"boot":"fixture-boot",
+            "mount":mount,"unique_mount":mount,"mount_point":"/fixture","device":mount,
+            "root_inode":1,"apps_inode":2,"apps_device":mount})).unwrap()
+    }
+    let from = "/fixture/source";
+    let to = "/fixture/target";
+    let source = model::InstalledGame { app_id: 42, name: "Fixture".into(),
+        install_dir: "/fixture/source/steamapps/common/fixture".into(), library: from.into(),
+        size_on_disk: 32, last_updated: Some(1), last_update_bytes: None, last_played: None,
+        playtime_minutes: None, state: model::InstallState::Installed };
+    let selection = crate::odin_storage::Selection::selected(volume(from, 10), volume(to, 20)).unwrap();
+    crate::odin_storage::MoveTicket::new(10, login_epoch, 42, job, selection, &source)
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn ui_w18_scoped_move_actor_rejects_previous_job_login_and_arc() {
+    use std::sync::Arc;
+    let a = ui_w18_move_fixture(9, 3);
+    let b = ui_w18_move_fixture(10, 3);
+    let c = ui_w18_move_fixture(11, 4);
+    let p = Arc::new(local::manage::Progress::default());
+    let previous = Arc::new(local::manage::Progress::default());
+    let mut jobs = StorageJobsInner::default();
+    jobs.move_scope = Some((10, 3));
+    jobs.moving.insert(42, p.clone());
+    jobs.move_tickets.insert(42, (b.clone(), p.clone()));
+    assert!(!current_move_holder(&jobs, &a, &p));
+    assert!(!current_move_holder(&jobs, &c, &p));
+    assert!(!current_move_holder(&jobs, &b, &previous));
+    assert!(current_move_holder(&jobs, &b, &p));
+    jobs.move_scope = Some((10, 4));
+    assert!(!current_move_holder(&jobs, &b, &p));
+    assert!(matches_move_holder(&jobs, &b, &p)); // completion must only remove its own holder
+    jobs.move_tickets.insert(42, (c.clone(), previous.clone()));
+    jobs.moving.insert(42, previous.clone());
+    assert!(!matches_move_holder(&jobs, &b, &p));
+    assert!(current_move_holder(&jobs, &c, &previous));
+}
 
 fn storage_busy(jobs: &SharedStorageJobs, app_id: AppId) -> bool {
     let g = jobs.lock().unwrap();
@@ -1997,6 +2169,8 @@ fn handle_storage_command(
     cmd: Command,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     owner: Option<SteamId>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    login_epoch: u64,
     jobs: &SharedStorageJobs,
     is_running: impl FnOnce(AppId) -> bool,
     is_downloading: impl FnOnce(AppId) -> bool,
@@ -2029,44 +2203,112 @@ fn handle_storage_command(
             }
             let progress = std::sync::Arc::new(local::manage::Progress::default());
             progress.total_bytes.store(game.size_on_disk.max(1), std::sync::atomic::Ordering::Relaxed);
-            jobs.lock().unwrap().moving.insert(app_id, progress.clone());
-            sink(Event::MoveProgress { app_id, done_bytes: 0, total_bytes: game.size_on_disk.max(1) });
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let ticket = {
+                let Some(owner) = owner.filter(|owner| *owner != 0 && login_epoch != 0) else {
+                    sink(Event::MoveFinished { app_id, result: Err("Sign in before moving this game.".into()) });
+                    return None;
+                };
+                let Ok(selected) = &selection else {
+                    sink(Event::MoveFinished { app_id, result: Err("Choose a valid storage library.".into()) });
+                    return None;
+                };
+                static NEXT_MOVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                use std::sync::atomic::Ordering;
+                let Ok(old_job) = NEXT_MOVE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1)) else {
+                    return None;
+                };
+                let ticket = crate::odin_storage::MoveTicket::new(owner, login_epoch, app_id, old_job + 1, selected.clone(), &game);
+                let mut held = jobs.lock().unwrap();
+                if held.move_scope != Some((owner, login_epoch)) || held.moving.contains_key(&app_id) {
+                    return None;
+                }
+                // The one accepted ticket owns exactly the same Arc used
+                // by the worker, ticker, cancellation and terminal receipt.
+                held.moving.insert(app_id, progress.clone());
+                held.move_tickets.insert(app_id, (ticket.clone(), progress.clone()));
+                sink(Event::MoveAccepted(crate::odin_storage::MoveSnapshot::read(ticket.clone(), &progress)));
+                ticket
+            };
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                jobs.lock().unwrap().moving.insert(app_id, progress.clone());
+                sink(Event::MoveProgress { app_id, done_bytes: 0, total_bytes: game.size_on_disk.max(1) });
+            }
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (p_tick, d_tick, s_tick) = (progress.clone(), done.clone(), sink.clone());
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let terminal = std::sync::Arc::new(std::sync::Mutex::new(false));
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let ticking = terminal.clone();
+            {
+                let (ticket, jobs, progress) = (ticket.clone(), jobs.clone(), progress.clone());
+                spawn_storage_ticker(p_tick, d_tick, move |_, _| {
+                    let held = jobs.lock().unwrap();
+                    if current_move_holder(&held, &ticket, &progress) {
+                        s_tick(Event::MoveProgressScoped(crate::odin_storage::MoveSnapshot::read(ticket.clone(), &progress)));
+                    }
+                });
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             spawn_storage_ticker(p_tick, d_tick, move |done_bytes, total_bytes| {
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let finished = ticking.lock().unwrap();
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if *finished { return; }
                 s_tick(Event::MoveProgress { app_id, done_bytes, total_bytes });
             });
             let (jobs2, sink2) = (jobs.clone(), sink.clone());
             tokio::task::spawn_blocking(move || {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let mut entered_move = false;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let result = (|| {
                     let _cloud = storage_permit(owner, app_id, Some(&game.install_dir))?;
+                    entered_move = true;
                     crate::odin_storage::run(selection, &game, &dest_library, &progress)
                 })();
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let result = local::manage::move_game(&game, &dest_library, &progress);
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                { *terminal.lock().unwrap() = true; }
                 done.store(true, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                jobs2.lock().unwrap().moving.remove(&app_id);
-                sink2(Event::MoveFinished { app_id, result });
+                {
+                    jobs2.lock().unwrap().moving.remove(&app_id);
+                    sink2(Event::MoveFinished { app_id, result });
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                jobs2.lock().unwrap().moving.remove(&app_id);
+                {
+                    let mut held = jobs2.lock().unwrap();
+                    if matches_move_holder(&held, &ticket, &progress) {
+                        if current_move_holder(&held, &ticket, &progress) {
+                            let mut snapshot = crate::odin_storage::MoveSnapshot::read(ticket.clone(), &progress);
+                            // A pre-worker denial may not have set a phase:
+                            // a returned Err is a failure, never evidence of rollback.
+                            if !entered_move && result.is_err() && !snapshot.phase.is_terminal() {
+                                snapshot.phase = local::manage::MovePhase::Failed;
+                            }
+                            sink2(Event::MoveTerminal { snapshot, result: result.clone() });
+                            // Retain the existing completion/rescan path, but
+                            // only for the originating authenticated holder.
+                            sink2(Event::MoveFinished { app_id, result });
+                        }
+                        held.move_tickets.remove(&app_id);
+                        held.moving.remove(&app_id);
+                    }
+                }
             });
             None
         }
         Command::CancelMove { app_id } => {
-            if let Some(p) = jobs.lock().unwrap().moving.get(&app_id) {
+            let held = jobs.lock().unwrap();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if held.move_tickets.contains_key(&app_id) { return None; }
+            if let Some(p) = held.moving.get(&app_id) {
                 p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            None
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Command::CancelMoveScoped { ticket } => {
+            let held = jobs.lock().unwrap();
+            if owner == Some(ticket.owner()) && login_epoch == ticket.login_epoch()
+                && let Some((_, progress)) = held.move_tickets.get(&ticket.app())
+                && current_move_holder(&held, &ticket, progress)
+                && progress.request_move_cancel() {
+                sink(Event::MoveProgressScoped(crate::odin_storage::MoveSnapshot::read(ticket, progress)));
             }
             None
         }
@@ -2246,7 +2488,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             Some(c) => (c, false),
             None => match cmds.recv().await {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Some(c) if matches!(c.command, Command::MoveGame { .. } | Command::CancelMove { .. }
+                Some(c) if matches!(c.command, Command::MoveGame { .. } | Command::CancelMove { .. } | Command::CancelMoveScoped { .. }
                     | Command::VerifyGame { .. } | Command::CancelVerify { .. }
                     | Command::BackupGame { .. } | Command::CancelBackup { .. }
                     | Command::RestoreGame { .. } | Command::CancelRestore) && c.issued <= storage_floor => continue,
@@ -2258,6 +2500,8 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             cmd,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            0,
             &storage, |_| false, |_| false, |_| false, &sink) else {
             continue;
         };
@@ -2318,7 +2562,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             storage_floor = crate::download::held::ticket();
             let jobs = storage.lock().unwrap();
             for job in jobs.moving.values() {
-                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                job.request_move_cancel();
             }
             for active in jobs.backing_up.values().chain(jobs.restoring.iter().map(|(_, p)| p)) {
                 active.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3718,16 +3962,45 @@ enum CloudUpdate {
 // the connection also drops the old job and the right to mark its items.
 #[derive(Default)]
 struct Inbox {
-    // Only this inbox owns a strong reference. Queued events and commands
-    // cannot extend access after replacement, disconnect or signing out.
+    // Only this inbox owns the strong reference. Old UI snapshots and queued
+    // commands cannot extend access past reconnect or a newer refresh.
     ticket: Option<std::sync::Arc<()>>,
     pending: Option<std::pin::Pin<Box<dyn std::future::Future<Output = Option<model::Notifications>> + Send>>>,
     not_before: Option<tokio::time::Instant>,
+    refresh: u64,
+    scheduled: Option<(SteamId, u64, u64)>,
+    published: Option<(SteamId, u64, u64)>,
+    last: Option<model::Notifications>,
+    last_request: u64,
+    reads: Vec<(crate::NotificationReadRequest, u64)>,
 }
 
 impl Inbox {
     fn accepts(&self, ticket: &std::sync::Weak<()>) -> bool {
         self.ticket.as_ref().is_some_and(|current| std::sync::Weak::ptr_eq(&std::sync::Arc::downgrade(current), ticket))
+    }
+
+    fn begin(&mut self, owner: SteamId, epoch: u64) -> Option<u64> {
+        if owner == 0 || epoch == 0 { return None; }
+        let refresh = self.refresh.checked_add(1)?;
+        self.refresh = refresh;
+        self.scheduled = Some((owner, epoch, refresh));
+        Some(refresh)
+    }
+
+    fn can_read(&mut self, ticket: &std::sync::Weak<()>, ids: &[u64],
+        read: &crate::NotificationReadRequest, owner: SteamId, epoch: u64) -> bool {
+        if !read.identifies(owner, epoch) || read.ids.as_slice() != ids || !self.accepts(ticket)
+            || self.published != Some((owner, epoch, read.refresh)) || read.request <= self.last_request
+            || self.reads.iter().any(|(pending, _)| pending.overlaps(read)) {
+            return false;
+        }
+        let Some(data) = &self.last else { return false; };
+        let unread = if ids.is_empty() { data.unread != 0 || data.items.iter().any(|item| !item.read) }
+            else { ids.iter().all(|id| data.items.iter().any(|item| item.id == *id && !item.read))
+                && ids.iter().copied().collect::<HashSet<_>>().len() == ids.len() };
+        if unread { self.last_request = read.request; }
+        unread
     }
 
     async fn next(&mut self) -> Option<model::Notifications> {
@@ -3737,16 +4010,27 @@ impl Inbox {
         }
     }
 
-    fn finish(&mut self, result: Option<model::Notifications>, owner: SteamId, sink: &Sink) {
+    fn finish(&mut self, result: Option<model::Notifications>, owner: SteamId, epoch: u64, sink: &Sink) {
         self.pending = None;
         self.not_before = None;
-        if let Some(data) = result {
+        let Some((origin, login, refresh)) = self.scheduled.take() else { return; };
+        if origin != owner || login != epoch { return; }
+        if let Some(data) = result.as_ref() {
             let ticket = std::sync::Arc::new(());
-            let access = Event::NotificationAccess { owner, ticket: std::sync::Arc::downgrade(&ticket) };
-            self.ticket = Some(ticket);
-            sink(Event::Notifications(data));
-            sink(access);
+            self.ticket = Some(ticket.clone());
+            self.last = Some(data.clone());
+            self.published = Some((owner, epoch, refresh));
+            sink(Event::NotificationSnapshot { owner, login_epoch: epoch, refresh,
+                ticket: std::sync::Arc::downgrade(&ticket), data: data.clone() });
         }
+        self.reads.retain(|(request, after)| {
+            if refresh < *after { return true; }
+            if request.identifies(owner, epoch) {
+                let confirmed = result.as_ref().is_some_and(|data| request.confirmed_by(data));
+                sink(Event::NotificationReadReceipt { request: request.clone(), confirmed });
+            }
+            false
+        });
     }
 }
 
@@ -3757,53 +4041,46 @@ fn notification_read_cannot_follow_an_old_inbox() {
     let out: Sink = std::sync::Arc::new(move |e| tx.send(e).unwrap());
     let mut state = crate::State::default();
     let mut inbox = Inbox::default();
-    let snapshot = || model::Notifications {
-        unread: 1,
-        items: vec![model::Notification { id: 7, ..Default::default() }],
+    let snapshot = |read| model::Notifications {
+        unread: if read { 0 } else { 1 },
+        items: vec![model::Notification { id: 7, read, ..Default::default() }],
         ..Default::default()
     };
-    let login = |steam_id| Event::LoggedIn { steam_id, account: "fixture".into() };
-    state.apply(&login(1));
-    inbox.finish(Some(snapshot()), 1, &out);
-    for e in rx.try_iter() { state.apply(&e); }
-    let Some(Command::MarkNotificationsRead { ticket, ids }) = state.notification_read(None) else { panic!() };
-    assert!(ids.is_empty() && inbox.accepts(&ticket));
-    assert!(state.notification_read(Some(0)).is_none() && state.notification_read(Some(8)).is_none());
-    let Some(Command::MarkNotificationsRead { ids, .. }) = state.notification_read(Some(7)) else { panic!() };
-    assert_eq!(ids, [7]);
-    inbox.finish(Some(snapshot()), 1, &out);
-    assert!(!inbox.accepts(&ticket));
-    assert!(!state.notification_live()); // The UI hasn't consumed the replacement yet.
-    for e in rx.try_iter() { state.apply(&e); }
-    let Some(Command::MarkNotificationsRead { ticket: last, .. }) = state.notification_read(Some(7)) else { panic!() };
-    drop(inbox);
-    assert!(!state.notification_live() && last.strong_count() == 0);
-    state.apply(&Event::Link(Link::Offline));
-    assert!(state.notifications.is_some() && state.notification_read(None).is_none());
     state.apply(&Event::Link(Link::Online));
-    state.apply(&login(1));
+    state.apply(&Event::LoggedIn { steam_id: 1, account: "fixture".into() });
+    state.apply(&Event::LaunchEpoch { owner: 1, epoch: 10 });
+    inbox.begin(1, 10).unwrap();
+    inbox.finish(Some(snapshot(false)), 1, 10, &out);
+    for e in rx.try_iter() { state.apply(&e); }
+    let Some(Command::MarkNotificationsRead { ticket, ids, read }) = state.notification_read(Some(7)) else { panic!() };
+    assert!(inbox.can_read(&ticket, &ids, &read, 1, 10));
+    assert!(!inbox.can_read(&ticket, &ids, &read, 1, 10));
+    state.note_notification_queued(read.clone());
+    let after = inbox.begin(1, 10).unwrap();
+    inbox.reads.push((read, after));
+    inbox.finish(None, 1, 10, &out);
+    for e in rx.try_iter() { state.apply(&e); }
+    assert_eq!(state.notifications.as_ref().unwrap().unread, 1);
+    assert_eq!(state.notification_read_status(Some(7)), crate::NotificationReadStatus::Failed);
+    let Some(Command::MarkNotificationsRead { ticket: retry, ids, read }) = state.notification_read(Some(7)) else { panic!() };
+    assert!(inbox.can_read(&retry, &ids, &read, 1, 10));
+    state.note_notification_queued(read.clone());
+    let after = inbox.begin(1, 10).unwrap();
+    inbox.reads.push((read.clone(), after));
+    inbox.finish(Some(snapshot(true)), 1, 10, &out);
+    for e in rx.try_iter() { state.apply(&e); }
+    assert_eq!(state.notification_read_status(Some(7)), crate::NotificationReadStatus::Read);
+    assert_eq!(state.notifications.as_ref().unwrap().unread, 0);
+    assert!(!inbox.accepts(&ticket));
+    assert!(!inbox.can_read(&retry, &ids, &read, 1, 11));
+    state.apply(&Event::LoggedIn { steam_id: 1, account: "fixture".into() });
+    state.apply(&Event::LaunchEpoch { owner: 1, epoch: 11 });
+    state.apply(&Event::NotificationReadReceipt { request: read, confirmed: true });
+    assert_eq!(state.notification_read_status(Some(7)), crate::NotificationReadStatus::Unknown);
+    state.apply(&Event::Link(Link::Offline));
     assert!(state.notification_read(None).is_none());
-    state.apply(&login(2));
-    assert!(state.notifications.is_none());
-    let mut other = Inbox::default();
-    other.finish(Some(snapshot()), 2, &out);
-    assert!(!other.accepts(&ticket) && !other.accepts(&last));
-    let data = rx.try_recv().unwrap();
-    let access = rx.try_recv().unwrap();
-    state.apply(&data);
-    state.apply(&access);
-    assert!(state.notification_live());
-    state.apply(&Event::LoginCancelled);
-    assert!(state.notification_read(None).is_none());
-    state.apply(&login(1));
-    state.apply(&data);
-    state.apply(&access); // Same ID in another account is insufficient.
-    assert!(!state.notification_live());
-    state.apply(&Event::LoggedIn { steam_id: 2, account: "demo".into() });
-    state.apply(&data);
-    state.apply(&access);
-    assert!(!state.notification_live());
 }
+
 
 type SaleAssetSnapshot = std::sync::Arc<std::sync::OnceLock<HashMap<u64, (String, Option<f64>, u64)>>>;
 
@@ -3841,8 +4118,56 @@ impl ActiveFrozenDlc {
     }
 }
 
+#[derive(Default)]
+struct InspectionEpoch {
+    live: std::sync::Arc<std::sync::Mutex<Option<(SteamId, u64)>>>,
+}
+
+impl InspectionEpoch {
+    fn activate(&self, owner: SteamId, epoch: u64) {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if *live != Some((owner, epoch)) {
+            if let Some((old_owner, old_epoch)) = live.take() {
+                crate::input_config::retire_inspections(old_owner, old_epoch);
+            }
+            *live = Some((owner, epoch));
+        }
+    }
+
+    fn retire(&self) {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((owner, epoch)) = live.take() {
+            crate::input_config::retire_inspections(owner, epoch);
+        }
+    }
+}
+
+impl Drop for InspectionEpoch {
+    fn drop(&mut self) { self.retire(); }
+}
+
+#[cfg(test)]
+#[test]
+fn ui_w18_inspection_scope_retirement_rejects_old_worker_after_same_owner_relogin() {
+    let guard = InspectionEpoch::default();
+    let fixture_owner = u64::MAX - 21;
+    guard.activate(fixture_owner, 7);
+    let old_worker = guard.live.clone();
+    assert_eq!(*old_worker.lock().unwrap(), Some((fixture_owner, 7)));
+    guard.retire();
+    assert_eq!(*old_worker.lock().unwrap(), None);
+    guard.activate(fixture_owner, 8);
+    assert_ne!(*old_worker.lock().unwrap(), Some((fixture_owner, 7)));
+    assert_eq!(*old_worker.lock().unwrap(), Some((fixture_owner, 8)));
+    drop(guard);
+    assert_eq!(*old_worker.lock().unwrap(), None);
+}
+
 struct Online {
     launch_epoch: u64,
+    inspection_epoch: InspectionEpoch,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    move_scope: StorageMoveScope,
     other_device_playing: Option<(bool, std::time::Instant)>,
     handoffs: Handoffs,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6178,6 +6503,9 @@ async fn online(
         cloud_runs: HashMap::new(),
         cloud_reviews: HashMap::new(),
         launch_epoch: next_launch_epoch(),
+        inspection_epoch: InspectionEpoch::default(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        move_scope: StorageMoveScope::new(storage.clone()),
         other_device_playing: None,
         cloud_turn: 0,
         cloud_pending_read: std::sync::atomic::AtomicU64::new(0),
@@ -6331,6 +6659,8 @@ async fn online(
     reconnect_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     if !offline_start {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        st.move_scope.bind(me, st.launch_epoch);
         sink(Event::LoggedIn { steam_id: me, account: account.account_name.clone() });
         sink(Event::LaunchEpoch { owner: me, epoch: st.launch_epoch });
     }
@@ -6795,7 +7125,7 @@ async fn online(
         let chat_sink = &transport_events;
         let mut cloud_review = None;
         tokio::select! {
-            result = st.inbox.next() => st.inbox.finish(result, st.me, sink),
+            result = st.inbox.next() => st.inbox.finish(result, st.me, st.launch_epoch, sink),
             result = st.cart.next() => st.cart.finish(result, sink),
             () = st.inventory_writes.next() => st.inventory_writes.ready(st.me, sink),
             result = st.review_scope.next() => st.review_scope.finish(result, sink),
@@ -6933,9 +7263,17 @@ async fn online(
                     let live = st.live_social();
                     // Current friendship is an additional preflight, never a
                     // replacement for V3's current session/call/incoming check.
-                    if let Command::VoiceSessionScoped(_, VoiceOp::CallFriend(friend) | VoiceOp::Accept(friend) | VoiceOp::Decline(friend)) = &cmd {
+                    let friend = match &cmd {
+                        Command::VoiceSessionScoped(_, VoiceOp::CallFriend(friend)) => Some(*friend),
+                        Command::VoiceSessionScoped(scope, VoiceOp::Accept(ticket) | VoiceOp::Decline(ticket)) => {
+                            if !st.voice.current_invite(*scope, *ticket) { continue; }
+                            Some(ticket.peer)
+                        }
+                        _ => None,
+                    };
+                    if let Some(friend) = friend {
                         if live && voice_fresh(voice_stamp, st.voice.floor, st.me)
-                            && (!st.voice.friends_ready || *friend == 0 || *friend == st.me || st.friends.get(friend) != Some(&Relationship::Friend)) {
+                            && (!st.voice.friends_ready || friend == 0 || friend == st.me || st.friends.get(&friend) != Some(&Relationship::Friend)) {
                             voice_rejected(sink, "Voice is available only with current friends.");
                             continue;
                         }
@@ -7187,7 +7525,8 @@ async fn online(
                 }
                 Some(Command::SyncWorkshop { app_id }) => st.sync_workshop(app_id, Vec::new(), &st.workshop_events.events),
                 Some(Command::InspectInputConfig { key, install_dir }) => {
-                    if key.account != model::account_id(st.me) {
+                    if st.link != Link::Online || key.account != model::account_id(st.me)
+                        || st.me == 0 || st.launch_epoch == 0 || key.request_id == 0 {
                         continue;
                     }
                     let root = st
@@ -7195,10 +7534,20 @@ async fn online(
                         .clone()
                         .or_else(|| launch::reg_string("Software\\Valve\\Steam", "SteamPath").map(|p| std::path::PathBuf::from(p.replace('/', "\\"))))
                         .unwrap_or_default();
-                    let (conn, me, sink) = (st.conn.clone(), st.me, sink.clone());
+                    let (owner, login_epoch) = (st.me, st.launch_epoch);
+                    st.inspection_epoch.activate(owner, login_epoch);
+                    let Some(ticket) = crate::input_config::begin_inspect(owner, login_epoch, key.request_id,
+                        key.app_id, &root, &install_dir) else { continue; };
+                    let (conn, sink, live) = (st.conn.clone(), sink.clone(), st.inspection_epoch.live.clone());
                     tokio::spawn(async move {
-                        let report = crate::input_config::inspect(&conn, key.app_id, me, &root, &install_dir).await;
-                        sink(Event::InputConfigInspected { key, report });
+                        let report = crate::input_config::inspect_scoped(&conn, ticket.clone()).await;
+                        // Bind publication to the originating connection and
+                        // login, not whatever account is current after await.
+                        let scope = live.lock().unwrap_or_else(|e| e.into_inner());
+                        if *scope == Some((owner, login_epoch))
+                            && crate::input_config::inspection_is_current(&ticket) {
+                            sink(Event::InputConfigInspected { key, report });
+                        }
                     });
                 }
                 Some(Command::QueryControllerLayouts { key, cursor }) => {
@@ -8076,9 +8425,11 @@ async fn online(
                     sink(Event::CardSet { steam_id, app_id, foil, result });
                 }),
                 Some(Command::LoadNotifications) => st.load_notifications(),
-                Some(Command::MarkNotificationsRead { ticket, ids }) => {
-                    if st.link == Link::Online && st.inbox.accepts(&ticket) {
-                        st.mark_read(ids);
+                Some(Command::MarkNotificationsRead { ticket, ids, read }) => {
+                    if st.link == Link::Online && st.inbox.can_read(&ticket, &ids, &read, st.me, st.launch_epoch) {
+                        st.mark_read(read, sink);
+                    } else if read.identifies(st.me, st.launch_epoch) {
+                        sink(Event::NotificationReadReceipt { request: read, confirmed: false });
                     }
                 }
                 Some(Command::LoadSupportTickets) => st.support_tickets(sink),
@@ -8591,6 +8942,8 @@ async fn online(
                         other,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         Some(st.me),
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        st.launch_epoch,
                         storage,
                         |id| st.running.contains_key(&id),
                         |id| st.active.as_ref().is_some_and(|(a, _)| *a == id) || st.queue.iter().any(|q| q.app_id == id),
@@ -11257,6 +11610,7 @@ impl Online {
 
     fn load_notifications(&mut self) {
         if self.link != Link::Online { return; }
+        if self.inbox.begin(self.me, self.launch_epoch).is_none() { return; }
         let conn = self.conn.clone();
         let after = self.inbox.not_before;
         // A new refresh supersedes its predecessor, but a push cannot
@@ -11288,18 +11642,27 @@ impl Online {
         }
     }
 
-    fn mark_read(&mut self, ids: Vec<u64>) {
+    fn mark_read(&mut self, read: crate::NotificationReadRequest, sink: &Sink) {
         let req = proto::webui::CSteamNotificationMarkNotificationsReadNotification {
-            mark_all_read: Some(ids.is_empty()),
-            notification_ids: ids,
+            mark_all_read: Some(read.ids.is_empty()),
+            notification_ids: read.ids.clone(),
             ..Default::default()
         };
         if let Err(e) = self.conn.notify_service("SteamNotification.MarkNotificationsRead#1", &req) {
             tracing::warn!("mark read: {e}");
+            sink(Event::NotificationReadReceipt { request: read, confirmed: false });
+            return;
         }
-        // Reload once Steam has applied it, so the counts are right.
+        sink(Event::NotificationReadPending(read.clone()));
+        // A post-mark refresh must start later than every pre-mark snapshot.
         self.inbox.not_before = Some(tokio::time::Instant::now() + Duration::from_millis(800));
+        let before = self.inbox.refresh;
         self.load_notifications();
+        if self.inbox.refresh > before {
+            self.inbox.reads.push((read, self.inbox.refresh));
+        } else {
+            sink(Event::NotificationReadReceipt { request: read, confirmed: false });
+        }
     }
 
     fn support_tickets(&self, sink: &Sink) {
@@ -13005,6 +13368,7 @@ impl Online {
     /// Games keep running; their time from now on is kept here.
     fn drop_connection(&mut self, sink: &Sink, next_link: Link) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
         let offline_mode = next_link == Link::Offline;
+        self.inspection_epoch.retire();
         self.revoke_frozen_dlc(sink);
         for app in self.layout_authority.keys().copied().collect::<Vec<_>>() {
             self.retire_layout_launch(app);
@@ -13108,8 +13472,13 @@ impl Online {
         self.set_link(Link::Online, sink);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = Some((crate::download::held::ticket(), login_events::LoginEvents::new(sink))); }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.move_scope.retire();
         sink(Event::LoggedIn { steam_id: self.me, account: self.account.clone() });
+        self.inspection_epoch.retire();
         self.launch_epoch = next_launch_epoch();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.move_scope.bind(self.me, self.launch_epoch);
         self.other_device_playing = None;
         self.download_settings_seen = [0; 2];
         self.cloud_review_origins.clear();
@@ -13203,8 +13572,13 @@ impl Online {
         let avatar = cache.avatar_hash.clone().or_else(|| saved.and_then(|a| a.avatar_hash));
         self.personas.insert(self.me, Persona { steam_id: self.me, name: name.clone(), state: PersonaState::Offline, avatar_hash: avatar, ..Default::default() });
         sink(Event::Link(Link::Offline));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.move_scope.retire();
         sink(Event::LoggedIn { steam_id: self.me, account: self.account.clone() });
+        self.inspection_epoch.retire();
         self.launch_epoch = next_launch_epoch();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.move_scope.bind(self.me, self.launch_epoch);
         sink(Event::LaunchEpoch { owner: self.me, epoch: self.launch_epoch });
         sink(Event::AccountInfo { persona_name: name, country: cache.country });
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

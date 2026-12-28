@@ -61,16 +61,21 @@ impl HomeBackdropLru {
     }
 }
 
+fn home_backdrop_retains(ctx: &egui::Context, uri: &str) -> bool {
+    ctx.data(|d| d.get_temp::<HomeBackdropLru>(Id::unique("steam-home-backdrop-lru")))
+        .is_some_and(|lru| lru.0.iter().any(|resident| resident == uri))
+}
+
 fn clear_home_backdrop_cache(ctx: &egui::Context, active: Option<&str>, keep: Option<&str>) {
     let id = Id::unique("steam-home-backdrop-lru");
     let old = ctx.data_mut(|d| d.remove_temp::<HomeBackdropLru>(id));
     if let Some(old) = old {
         for uri in old.0 {
-            if Some(uri.as_str()) != keep {
+            if Some(uri.as_str()) != keep && !hero_motion::backdrop_in_use(ctx, &uri) {
                 ctx.forget_image(&uri);
             }
         }
-    } else if let Some(old) = active.filter(|uri| Some(*uri) != keep) {
+    } else if let Some(old) = active.filter(|uri| Some(*uri) != keep && !hero_motion::backdrop_in_use(ctx, uri)) {
         ctx.forget_image(old);
     }
 }
@@ -85,7 +90,7 @@ fn sync_home_backdrop(ctx: &egui::Context, active: &mut Option<String>, next: Op
     }
     if let Some(uri) = next.as_deref() {
         let evicted = ctx.data_mut(|d| d.get_temp_mut_or_default::<HomeBackdropLru>(id).touch(uri));
-        if let Some(uri) = evicted {
+        if let Some(uri) = evicted.filter(|uri| !hero_motion::backdrop_in_use(ctx, uri)) {
             ctx.forget_image(&uri);
         }
     }
@@ -1950,11 +1955,153 @@ impl HomeTabAddonMetrics {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HomeTabTargets {
+    focused: bool,
+    active: bool,
+    hovered: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct HomeTabPaint {
+    bg: [f32; 4],
+    ink: [f32; 4],
+    shadow: f32,
+}
+
+impl HomeTabPaint {
+    fn target(t: HomeTabTargets) -> Self {
+        let bg = if t.focused {
+            SpPalette::FOCUS_BG
+        } else if t.active && t.hovered {
+            // Steam's hovered active pill uses the brighter neutral overlay.
+            Color32::from_rgba_unmultiplied(189, 197, 206, 122)
+        } else if t.active || t.hovered {
+            Color32::from_white_alpha(38)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let ink = if t.focused {
+            Color32::from_rgb(35, 38, 46)
+        } else if t.active || t.hovered {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(220, 222, 223)
+        };
+        Self {
+            bg: bg.to_array().map(f32::from),
+            ink: ink.to_array().map(f32::from),
+            shadow: if t.focused { 1.0 } else { 0.0 },
+        }
+    }
+
+    fn color(channels: [f32; 4]) -> Color32 {
+        let [r, g, b, a] = channels.map(|v| v.round() as u8);
+        Color32::from_rgba_premultiplied(r, g, b, a)
+    }
+
+    fn blend(self, to: Self, bg_t: f32, t: f32) -> Self {
+        let lerp = |a, b, t| a + (b - a) * t;
+        Self {
+            bg: std::array::from_fn(|i| lerp(self.bg[i], to.bg[i], bg_t)),
+            ink: std::array::from_fn(|i| lerp(self.ink[i], to.ink[i], t)),
+            shadow: lerp(self.shadow, to.shadow, t),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HomeTabTiming {
+    visit: u64,
+    now: f64,
+    reduced: bool,
+}
+
+#[derive(Clone, Copy)]
+struct HomeTabMotion {
+    visit: u64,
+    targets: HomeTabTargets,
+    from: HomeTabPaint,
+    to: HomeTabPaint,
+    started: f64,
+    end: f64,
+    hover_bg: bool,
+}
+
+impl HomeTabMotion {
+    fn settled(frame: HomeTabTiming, targets: HomeTabTargets) -> Self {
+        let paint = HomeTabPaint::target(targets);
+        Self { visit: frame.visit, targets, from: paint, to: paint,
+            started: frame.now, end: frame.now, hover_bg: false }
+    }
+
+    fn at(self, now: f64) -> HomeTabPaint {
+        if now >= self.end || self.from == self.to {
+            return self.to;
+        }
+        let elapsed = (now - self.started).max(0.0);
+        let t = hero_motion::css_bezier((elapsed / 0.100).min(1.0) as f32, 0.25, 0.1, 0.25);
+        let bg_t = if self.hover_bg {
+            hero_motion::css_bezier((elapsed / 0.150).min(1.0) as f32, 0.42, 0.0, 1.0)
+        } else { t };
+        self.from.blend(self.to, bg_t, t)
+    }
+
+    fn sample(&mut self, frame: HomeTabTiming, targets: HomeTabTargets)
+        -> (HomeTabPaint, Option<std::time::Duration>)
+    {
+        if self.visit != frame.visit || frame.reduced || !frame.now.is_finite() || !self.end.is_finite() {
+            *self = Self::settled(frame, targets);
+            return (self.to, None);
+        }
+        let now = frame.now.max(self.started);
+        if targets != self.targets {
+            let to = HomeTabPaint::target(targets);
+            if to != self.to {
+                let hover_only = self.targets.focused == targets.focused
+                    && self.targets.active == targets.active;
+                self.from = self.at(now);
+                self.to = to;
+                self.started = now;
+                self.hover_bg = hover_only && self.from.bg != to.bg;
+                self.end = now + if self.hover_bg { 0.150 } else { 0.100 };
+            }
+            self.targets = targets;
+        }
+        let repaint = (self.from != self.to && now < self.end).then(|| {
+            std::time::Duration::from_secs_f64((self.end - now).min(1.0 / 120.0))
+        });
+        (self.at(now), repaint)
+    }
+}
+
+fn home_tab_motion_key(ui: &Ui, id: Id) -> Id {
+    id.with(("steam-home-sticky-tab-motion", ui.ctx().viewport_id()))
+}
+
+fn clear_home_tab_motion(ui: &Ui, tabs: &[SpTabItem<'_>]) {
+    let viewport = ui.ctx().viewport_id();
+    ui.ctx().data_mut(|d| {
+        for tab in tabs {
+            d.remove_temp::<HomeTabMotion>(tab.id.with(("steam-home-sticky-tab-motion", viewport)));
+        }
+    });
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn draw_odin_home_tab_row(
+    ui: &Ui, focus: &mut Focus, row: Rect, clip: Rect, tabs: &[SpTabItem<'_>],
+    active: usize, family: GlyphFamily, scale: f32, style: HomeTabRowStyle,
+) -> Option<usize> {
+    draw_odin_home_tab_row_with_motion(ui, focus, row, clip, tabs, active, family, scale, style, None)
+}
+
 // Odin's normal populated Home has a quiet three-item legend. Stick to the
 // existing tab IDs, focus host and actions; the lower footer still advertises
 // shoulder switching when it applies.
 #[allow(clippy::too_many_arguments)]
-fn draw_odin_home_tab_row(
+fn draw_odin_home_tab_row_with_motion(
     ui: &Ui,
     focus: &mut Focus,
     row: Rect,
@@ -1964,8 +2111,10 @@ fn draw_odin_home_tab_row(
     family: GlyphFamily,
     scale: f32,
     style: HomeTabRowStyle,
+    motion: Option<HomeTabTiming>,
 ) -> Option<usize> {
     if !primitives::rect_is_finite(row) || tabs.is_empty() {
+        clear_home_tab_motion(ui, tabs);
         return None;
     }
     let s = primitives::sanitize_scale(scale);
@@ -1976,6 +2125,10 @@ fn draw_odin_home_tab_row(
     // `RestingCalibrated` uses the exact 12px/26px-gap first-screen legend
     // (`home.topbar.default.layout.json` nodes 64-70).
     let news = style == HomeTabRowStyle::NewsPane;
+    let motion = motion.filter(|_| news && tabs.len() == 3);
+    if motion.is_none() {
+        clear_home_tab_motion(ui, tabs);
+    }
     let cal_resting = style == HomeTabRowStyle::RestingCalibrated;
     let css = if cal_resting { s } else { super::chrome::home_css_unit(s) };
     let tab_gap = if news {
@@ -2038,7 +2191,10 @@ fn draw_odin_home_tab_row(
     let total_w = widths.iter().sum::<f32>()
         + tab_gap * (tabs.len().saturating_sub(1) as f32);
     if let Some(action) = overflow_home_tabs(ui, focus, row, clip, tabs, active, s,
-        if news { 96.0*s } else { 0.0 }, news.then_some(widths.as_slice())) { return action; }
+        if news { 96.0*s } else { 0.0 }, news.then_some(widths.as_slice())) {
+        clear_home_tab_motion(ui, tabs);
+        return action;
+    }
     let cy = row.center().y + if news || cal_resting { 0.0 } else { 3.0 * s };
     if news {
         use super::glyphs::{self, GlyphStyle, SteamGlyph};
@@ -2067,13 +2223,16 @@ fn draw_odin_home_tab_row(
         if hit.activated {
             activated = Some(idx);
         }
+        let hovered = hit.response.as_ref().is_some_and(egui::Response::hovered);
         if let Some(response) = hit.response {
             response.on_hover_cursor(egui::CursorIcon::PointingHand);
         }
-        registered.push((idx, tab, run, target, pill, x, hit.focused));
+        registered.push((idx, tab, run, target, pill, x, hovered));
         slot_x += slot_w + tab_gap;
     }
-    if cal_resting && tabs.len() == 3 && registered.iter().all(|(_, _, _, _, _, _, focused)| !*focused) {
+    // Register all targets before painting; a later pointer item can own this pass.
+    let current = focus.current;
+    if cal_resting && tabs.len() == 3 && tabs.iter().all(|tab| current != Some(tab.id)) {
         paint_home_lower_tabs_legend_shared(
             p,
             row.center().x,
@@ -2085,25 +2244,38 @@ fn draw_odin_home_tab_row(
         );
         return activated;
     }
-    for (idx, tab, run, target, pill, x, focused) in registered {
-        let ink = if focused {
-            focus.hide_ring();
-            let (shape, radius) = if news { (pill, pill.height() * 0.5) } else { (target, 3.0 * s) };
-            if news {
-                home_scene_paint::paint_home_tab_pill_shadow(p, shape, css);
-            }
-            p.rect_filled(shape, primitives::corner_radius(radius), SpPalette::FOCUS_BG);
-            if news { Color32::from_rgb(35, 38, 46) } else { SpPalette::FOCUS_INK }
-        } else if news {
-            if idx == active {
-                p.rect_filled(pill, primitives::corner_radius(pill.height() * 0.5),
-                    Color32::from_white_alpha(38));
-                // The scrolled Home news pane uses white ink for the
-                // selected tab while the content, not the tab, owns focus.
-                Color32::WHITE
+    for (idx, tab, run, target, pill, x, hovered) in registered {
+        let focused = current == Some(tab.id);
+        if focused { focus.hide_ring(); }
+        let ink = if news {
+            // The focus host locates the pointer for future pad navigation,
+            // but a hover-only selection is not Steam's gpfocus state.
+            let targets = HomeTabTargets {
+                focused: focused && !focus.by_pointer,
+                active: idx == active,
+                hovered,
+            };
+            let (pixel, wake) = if let Some(frame) = motion {
+                let key = home_tab_motion_key(ui, tab.id);
+                ui.ctx().data_mut(|d| {
+                    d.get_temp_mut_or_insert_with(key, || HomeTabMotion::settled(frame, targets))
+                        .sample(frame, targets)
+                })
             } else {
-                Color32::from_rgb(220, 222, 223)
+                (HomeTabPaint::target(targets), None)
+            };
+            if pill.intersect(p.clip_rect()).is_positive() {
+                if let Some(wake) = wake { ui.ctx().request_repaint_after(wake); }
+                home_scene_paint::paint_home_tab_pill_shadow(p, pill, css, pixel.shadow);
+                let bg = HomeTabPaint::color(pixel.bg);
+                if bg.a() != 0 {
+                    p.rect_filled(pill, primitives::corner_radius(pill.height() * 0.5), bg);
+                }
             }
+            HomeTabPaint::color(pixel.ink)
+        } else if focused {
+            p.rect_filled(target, primitives::corner_radius(3.0 * s), SpPalette::FOCUS_BG);
+            SpPalette::FOCUS_INK
         } else if cal_resting {
             Color32::from_rgb(169, 171, 174)
         } else if idx == active {
@@ -2154,7 +2326,7 @@ fn draw_odin_home_tab_row(
                 vec2(ink_addon.badge_width(count.size().x), badge_h),
             );
             let reference = style != HomeTabRowStyle::Legacy && !focused;
-            let focused_pane_badge = news && focused;
+            let focused_pane_badge = news && focused && !focus.by_pointer;
             // Official `home.tab.friends.default.layout.json` nodes 111-115:
             // when the Friends tab pill is focused (white `#FFFFFF` pill), the
             // online count pill switches to bright Steam green `#59BF40` with
@@ -2346,9 +2518,14 @@ fn draw_lower_tabs(
         }
     }
     let activated = if odin_tabs {
-        draw_odin_home_tab_row(
+        draw_odin_home_tab_row_with_motion(
             ui, &mut bp.focus, visible_tabs, clip, &tab_items, model.active_tab.index(),
             input.glyph_family, tab_s, row_style,
+            Some(HomeTabTiming {
+                visit: bp.page_since.to_bits(),
+                now: input.now,
+                reduced: input.reduced_motion,
+            }),
         )
     } else if let Some(action) = overflow_home_tabs(ui, &mut bp.focus, visible_tabs, clip,
         &tab_items, model.active_tab.index(), s, 96.0*s, None) { action
@@ -5224,6 +5401,29 @@ mod tests {
     }
 
 
+    impl egui::load::ImageLoader for HeroTestLoader {
+        fn id(&self) -> &str { "steam-home-live-hero-image-fixture" }
+        fn load(&self, _: &egui::Context, uri: &str, _: egui::load::SizeHint)
+            -> egui::load::ImageLoadResult
+        {
+            use egui::load::{ImagePoll, LoadError};
+            let entry = self.assets.lock().unwrap().iter().find(|(u, _)| u == uri).map(|(_, s)| *s);
+            let Some(entry) = entry else { return Err(LoadError::NotSupported); };
+            self.calls.lock().unwrap().push(uri.to_owned());
+            match entry {
+                HeroTestState::Ready(_) | HeroTestState::Portrait => {
+                    let size = if matches!(entry, HeroTestState::Portrait) { [1, 2] } else { [2, 1] };
+                    Ok(ImagePoll::Ready { image: Arc::new(egui::ColorImage::filled(size, Color32::WHITE)) })
+                }
+                HeroTestState::Pending => Ok(ImagePoll::Pending { size: None }),
+                HeroTestState::Missing => Err(LoadError::Loading("test fixture missing".into())),
+            }
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
     #[test]
     fn w115_home_glow_waits_for_authoritative_art_and_rejects_wrong_aspect() {
         use egui::load::ImagePoll;
@@ -5272,6 +5472,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
         let mut render = |index: usize, now: f64, focused: bool| {
             loader.calls.lock().unwrap().clear();
             let mut out = ctx.run_ui(egui::RawInput {
@@ -5323,6 +5524,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
         let mut render = |index: usize, now: f64, reduced_motion: bool| {
             loader.calls.lock().unwrap().clear();
             let mut out = ctx.run_ui(egui::RawInput {
@@ -5392,6 +5594,7 @@ mod tests {
         let urls:Vec<_>=model.carousel.iter().map(|c|home_hero_uri(&art::hero(c.app_id),rect.size(),1.0)).collect();
         let loader=std::sync::Arc::new(HeroTestLoader{assets:std::sync::Mutex::new(urls.iter().enumerate().map(|(n,u)|(u.clone(),HeroTestState::Ready(200+n as u64))).collect()),calls:Default::default()});
         ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
         let run=|i:usize,t:f64,moving:bool| {
             loader.calls.lock().unwrap().clear();
             let mut meshes=Vec::new();
@@ -5430,6 +5633,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
         let render = |index, at| {
             let mut meshes = Vec::new();
             let mut out = ctx.run_ui(egui::RawInput {
@@ -5480,6 +5684,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
         let render = |focus, now, visible| {
             let mut result = (None, Vec::new());
             ctx.run_ui(
@@ -5512,7 +5717,8 @@ mod tests {
         let ctx = egui::Context::default();
         let sizes = [vec2(640.0, 320.0), vec2(1000.0, 500.0), vec2(1500.0, 750.0)];
         let source = art::hero(model.carousel[0].app_id);
-        let uris = sizes.map(|size| home_hero_uri(&source, size, 1.0));
+        let [base, b, c] = sizes.map(|size| home_hero_uri(&source, size, 1.0));
+        let uris = [base, hero_motion::home_upgrade_cache_uri(&b), hero_motion::home_upgrade_cache_uri(&c)];
         let loader = Arc::new(HeroTestLoader {
             assets: std::sync::Mutex::new(vec![
                 (uris[0].clone(), HeroTestState::Ready(1700)),
@@ -5522,6 +5728,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
         let render = |size, focus, now| {
             let rect = Rect::from_min_size(Pos2::ZERO, size);
             let mut output = (None, Vec::new());
@@ -5573,6 +5780,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         // Relative fixture root bypasses private filesystem and network probes.
         let run = |focus: Option<usize>, t, visible, owner, visit| {
@@ -5641,6 +5849,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
         let sources = [local.clone(), cdn];
         for (local_state, cdn_state, picked, texture) in [
             (HeroTestState::Pending, HeroTestState::Ready(42), Some(local.as_str()), None),
@@ -5756,6 +5965,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
         // CSS parent stage is 100vh - 50px at the live Home CSS unit.
         // Check the emitted mesh independently of the decode-key helper:
         // 1009 and 1020 happen to share a bucket, but not a mask.
@@ -5869,6 +6079,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
 
         let initial = compute_home_carousel_layout(view, view.top(), COUNT, 0.0, 1.5);
         assert!(initial.cards[COUNT - 1].rect.left() > view.right(),
@@ -6015,6 +6226,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
         let mut bp = BigPicture::default();
         bp.focus.current = Some(ids[0]);
 
@@ -6087,6 +6299,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
         for (i, (focus, style, enabled, state, requested, paints)) in [
             (Some(game), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), true, true),
             (Some(go_to_library_id()), HomeBackdropStyle::Live, true, HeroTestState::Ready(700), false, true),
@@ -6262,6 +6475,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
         bp.focus.current = Some(game.focus_id);
         let draw = |bp: &mut BigPicture, now, pointer| {
             ctx.run_ui(egui::RawInput {
@@ -6306,6 +6520,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             ui.set_clip_rect(screen);
             for rect in [screen, screen.translate(vec2(0.0, -400.0))] {
@@ -6329,6 +6544,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             ui.set_clip_rect(screen);
             for rect in [Rect::NOTHING, screen.translate(vec2(0.0, 721.0))] {
@@ -6383,6 +6599,7 @@ mod tests {
             calls: Default::default(),
         });
         ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
         bp.focus.current = Some(game.focus_id);
         let draw = |bp: &mut BigPicture, now| {
             ctx.run_ui(egui::RawInput {
@@ -6461,6 +6678,97 @@ mod tests {
         }
         bp.launch_dialog = true;
         assert!(!home_under_drawer(&bp));
+    }
+
+    #[test]
+    fn w18_sticky_home_tab_production_mesh_and_ink_follow_absolute_time() {
+        let ctx = egui::Context::default();
+        let row = Rect::from_min_size(pos2(80.0, 80.0), vec2(760.0, 80.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let tabs = [
+            SpTabItem { id: HomeTab::WhatsNew.id(), label: "News", count: None, unread_dot: true },
+            SpTabItem { id: HomeTab::Friends.id(), label: "Friends", count: Some(3), unread_dot: false },
+            SpTabItem { id: HomeTab::Recommended.id(), label: "Recommended", count: None, unread_dot: false },
+        ];
+        let mut focus = Focus::default();
+        let mut render = |time, visit, to, press, reduced| {
+            let mut result = None;
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
+                ..Default::default() }, |ui| {
+                focus.current = Some(tabs[to].id);
+                focus.begin(ui, None, press);
+                result = draw_odin_home_tab_row_with_motion(
+                    ui, &mut focus, row, screen, &tabs, 0, GlyphFamily::Xbox, 1.5,
+                    HomeTabRowStyle::NewsPane, Some(HomeTabTiming { visit, now: time, reduced }),
+                );
+            });
+            let hit = ctx.read_response(tabs[2].id).unwrap().rect;
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            let ink = shapes.iter().find_map(|shape| match shape {
+                Shape::Text(t) if t.galley.job.text == "Recommended" => Some(t.fallback_color),
+                _ => None,
+            }).unwrap();
+            let pill_h = 34.0 * super::super::chrome::home_css_unit(1.5);
+            let bg = shapes.iter().find_map(|shape| match shape {
+                Shape::Rect(r) if (r.rect.center().x - hit.center().x).abs() < 0.01
+                    && (r.rect.center().y - hit.center().y).abs() < 0.01
+                    && (r.rect.height() - pill_h).abs() < 0.01 => Some(r.fill),
+                _ => None,
+            }).unwrap_or(Color32::TRANSPARENT);
+            let shadow: Vec<_> = shapes.iter().filter_map(|shape| match shape {
+                Shape::Rect(r) if (r.rect.center().x - hit.center().x).abs() < 0.01
+                    && r.rect.center().y > hit.center().y && r.fill.r() == 0
+                    && r.fill.g() == 0 && r.fill.b() == 0 => Some(r.fill.a()),
+                _ => None,
+            }).collect();
+            let mesh = ctx.tessellate(out.shapes, out.pixels_per_point).iter().any(|prim| {
+                matches!(&prim.primitive, egui::epaint::Primitive::Mesh(m)
+                    if m.vertices.iter().any(|v| hit.contains(v.pos) && v.color == bg))
+            });
+            (result, hit, bg, ink, shadow, mesh)
+        };
+
+        let initial = render(1.0, 42, 1_usize, false, false);
+        let zero = render(2.0, 42, 2, true, false);
+        let ms16 = render(2.016, 42, 2, false, false);
+        let ms50 = render(2.050, 42, 2, false, false);
+        let ms50_duplicate = render(2.050, 42, 2, false, false);
+        let ms100 = render(2.100, 42, 2, false, false);
+        let ms101 = render(2.101, 42, 2, false, false);
+        assert_eq!(zero.0, Some(2), "the focus hit is live before animation advances");
+        assert_eq!(zero.1, initial.1, "animation cannot change navigation geometry");
+        assert_eq!((zero.2, zero.3), (initial.2, initial.3));
+        assert_eq!(ms50_duplicate, ms50, "same input-clock passes draw identically");
+        assert!(0 < ms16.2.a() && ms16.2.a() < ms50.2.a() && ms50.2.a() < 255);
+        assert!(ms16.3.r() > ms50.3.r() && ms50.3.r() > 35);
+        assert!(ms16.4.iter().max() < ms50.4.iter().max());
+        assert!(ms16.5 && ms50.5 && ms100.5, "sampled fill reaches actual tessellation");
+        assert_eq!((ms100.2, ms100.3, ms100.4), (SpPalette::FOCUS_BG,
+            Color32::from_rgb(35, 38, 46), vec![14, 26, 42]));
+        assert_eq!((ms101.2, ms101.3), (ms100.2, ms100.3));
+
+        render(3.0, 42, 1, false, false);
+        let fading = render(3.050, 42, 1, false, false);
+        let reverse = render(3.050, 42, 2, false, false);
+        assert_eq!((reverse.2, reverse.3, reverse.4), (fading.2, fading.3, fading.4));
+        let reduced = render(3.051, 42, 1, false, true);
+        assert_eq!((reduced.2, reduced.3), (initial.2, initial.3));
+        assert_eq!(render(3.052, 43, 2, false, false).2, SpPalette::FOCUS_BG);
+    }
+
+    #[test]
+    fn w18_sticky_hover_bg_takes_150_ms_while_ink_has_its_own_100_ms() {
+        let frame = |now| HomeTabTiming { visit: 1, now, reduced: false };
+        let idle = HomeTabTargets { focused: false, active: false, hovered: false };
+        let hovered = HomeTabTargets { hovered: true, ..idle };
+        let mut motion = HomeTabMotion::settled(frame(0.0), idle);
+        assert_eq!(motion.sample(frame(1.0), hovered).0.bg, [0.0; 4]);
+        let (at100, next) = motion.sample(frame(1.100), hovered);
+        assert_eq!(HomeTabPaint::color(at100.ink), Color32::WHITE);
+        assert!(at100.bg[3] > 0.0 && at100.bg[3] < 38.0 && next.is_some());
+        let (at150, next) = motion.sample(frame(1.150), hovered);
+        assert_eq!(HomeTabPaint::color(at150.bg), Color32::from_white_alpha(38));
+        assert!(next.is_none(), "no wake after the last transition settles");
     }
 
     #[test]

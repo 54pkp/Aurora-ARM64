@@ -6577,3 +6577,16 @@
 "Audio device" = "Аудиоустройство"
 "Confirmed device" = "Подтверждённое устройство"
 "Select device" = "Выбрать устройство"
+
+
+# W18 read-only controller template binding details
+"Xbox (ABXY)" = "Xbox (ABXY)"
+"Nintendo (BAYX)" = "Nintendo (BAYX)"
+"Left mouse button" = "Левая кнопка мыши"
+"Right mouse button" = "Правая кнопка мыши"
+"Camera reset" = "Сброс камеры"
+"Left Shift" = "Левый Shift"
+"Space / Enter / Esc / Tab" = "Пробел / Enter / Esc / Tab"
+"Enter / Back / Tab / Refresh" = "Enter / Назад / Tab / Обновить"
+"Click action: {action}" = "Действие при нажатии: {action}"
+"Sensitivity: {percent}%" = "Чувствительность: {percent}%"

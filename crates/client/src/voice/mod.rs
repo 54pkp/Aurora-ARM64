@@ -38,7 +38,7 @@ use machine::{Action, Input, Machine, Notice, Reply, Session};
 use model::SteamId;
 use model::voice::{
     AudioDevice, CallEnd, CallPhase, CallTarget, VoiceCallScope, VoiceEvent, VoiceOp,
-    VoiceRoomTicket, VoiceSessionScope, VoiceSettings, VoiceSettingsChange,
+    VoiceInviteTicket, VoiceRoomTicket, VoiceSessionScope, VoiceSettings, VoiceSettingsChange,
     VoiceSettingsOutcome, VoiceSettingsReceipt, VoiceSettingsTicket, VoiceState,
 };
 use net::{Connection, Packet};
@@ -79,7 +79,7 @@ enum Msg {
     RevokeRoom(VoiceSessionScope, u64, Option<u64>),
     Notice(VoiceSessionScope, Wire),
     ForCall(VoiceCallScope, Input),
-    ExpireInvite(VoiceSessionScope, SteamId, u64),
+    ExpireInvite(VoiceInviteTicket),
     SetupTimeout(VoiceCallScope),
     SaveSettings(VoiceSessionScope),
     DeviceList(VoiceSessionScope, u64, Option<DeviceLists>),
@@ -237,6 +237,9 @@ impl Voice {
     pub fn op_session_scoped(&self, origin: VoiceSessionScope, op: VoiceOp) {
         let ingress = self.ingress.lock().unwrap();
         if ingress.session != Some(origin) { return; }
+        if matches!(&op, VoiceOp::Accept(ticket) | VoiceOp::Decline(ticket) if !ticket.identifies(origin)) {
+            return;
+        }
         if matches!(
             op,
             VoiceOp::CallFriend(_)
@@ -737,7 +740,7 @@ struct Runner {
     engine: Option<(VoiceCallScope, Arc<Engine>)>,
     transport: Option<Transport>,
     ring: Option<Ringer>,
-    pending: BTreeMap<SteamId, u64>,
+    pending: BTreeMap<SteamId, VoiceInviteTicket>,
     retired: VecDeque<u64>,
     voice_chat: Option<u64>,
     save_pending: Option<VoiceSessionScope>,
@@ -1311,11 +1314,17 @@ fn assigned_chat(value: Result<u64, String>) -> Result<u64, String> {
 }
 
 impl Runner {
+    fn current_invite(&self, machine: &Machine, session: VoiceSessionScope, ticket: VoiceInviteTicket) -> bool {
+        self.is_current(machine, session) && invite_matches(machine, &self.pending, session, ticket)
+    }
+
     fn drop_invite(&mut self, machine: &mut Machine, session: VoiceSessionScope, from: SteamId) {
-        if let Some(voice_chat) = self.pending.remove(&from) {
-            self.remember_retired(voice_chat);
-            let actions =
-                machine.handle_session(session, Input::Notice(Notice::Ended { voice_chat }));
+        if let Some(ticket) = self.pending.get(&from).copied()
+            && self.current_invite(machine, session, ticket)
+        {
+            self.pending.remove(&from);
+            self.remember_retired(ticket.voice_chat);
+            let actions = machine.handle_session(session, Input::Notice(Notice::Ended { voice_chat: ticket.voice_chat }));
             self.actions(actions, machine);
         }
     }
@@ -1569,24 +1578,24 @@ impl Runner {
                 self.visits.begin(group, room);
                 VoiceOp::JoinRoom { group, room }
             }
-            VoiceOp::Accept(friend) => {
-                if busy {
+            VoiceOp::Accept(ticket) => {
+                if busy || !self.current_invite(machine, session, ticket) {
                     return;
                 }
-                let Some(&id) = self.pending.get(&friend) else {
-                    return;
-                };
-                self.drop_other_invites(machine, session, Some(friend));
-                picked_up = Some(id);
-                self.pending.remove(&friend);
-                VoiceOp::Accept(friend)
+                // Only the original live invitation can authorize removal of
+                // any other pending invite or the ensuing AnswerCall.
+                self.drop_other_invites(machine, session, Some(ticket.peer));
+                picked_up = Some(ticket.voice_chat);
+                self.pending.remove(&ticket.peer);
+                VoiceOp::Accept(ticket)
             }
-            VoiceOp::Decline(friend) => {
-                let Some(id) = self.pending.remove(&friend) else {
+            VoiceOp::Decline(ticket) => {
+                if !self.current_invite(machine, session, ticket) {
                     return;
-                };
-                self.remember_retired(id);
-                VoiceOp::Decline(friend)
+                }
+                self.pending.remove(&ticket.peer);
+                self.remember_retired(ticket.voice_chat);
+                VoiceOp::Decline(ticket)
             }
             VoiceOp::SetMuted(false) | VoiceOp::GrantMicrophone { .. } | VoiceOp::SetSettings(_) => return,
             VoiceOp::ChangeSettings { ticket, change } => {
@@ -1684,13 +1693,18 @@ impl Runner {
                 ) {
                     return;
                 }
-                self.pending.insert(from, voice_chat);
+                let actions = machine.handle_session(session, Input::Notice(Notice::CallRequested { from, voice_chat }));
+                let Some(ticket) = machine.invitation(from).filter(|ticket| ticket.voice_chat == voice_chat) else {
+                    return;
+                };
+                self.pending.insert(from, ticket);
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(RING_TIMEOUT).await;
-                    let _ = tx.send(Msg::ExpireInvite(session, from, voice_chat));
+                    let _ = tx.send(Msg::ExpireInvite(ticket));
                 });
-                Notice::CallRequested { from, voice_chat }
+                self.actions(actions, machine);
+                return;
             }
             Wire::Call(Notice::CallResponse { voice_chat, .. })
                 if self.retired.contains(&voice_chat) =>
@@ -1699,7 +1713,7 @@ impl Runner {
             }
             Wire::Call(Notice::Rejoin { .. }) => return, // Only the pinned RejoinRoom message may request a move.
             Wire::Call(Notice::Ended { voice_chat }) => {
-                self.pending.retain(|_, id| *id != voice_chat);
+                self.pending.retain(|_, ticket| ticket.voice_chat != voice_chat);
                 if voice_chat != 0 {
                     self.remember_retired(voice_chat);
                 }
@@ -1807,10 +1821,16 @@ impl Runner {
     }
 }
 
+fn invite_matches(machine: &Machine, pending: &BTreeMap<SteamId, VoiceInviteTicket>,
+    session: VoiceSessionScope, ticket: VoiceInviteTicket) -> bool {
+    ticket.identifies(session) && pending.get(&ticket.peer) == Some(&ticket)
+        && machine.matches_invite(ticket)
+}
+
 fn eligible_invite(
     me: SteamId,
     busy: bool,
-    pending: &BTreeMap<SteamId, u64>,
+    pending: &BTreeMap<SteamId, VoiceInviteTicket>,
     retired: &VecDeque<u64>,
     from: SteamId,
     voice_chat: u64,
@@ -1821,7 +1841,7 @@ fn eligible_invite(
         && voice_chat != 0
         && pending.len() < MAX_INVITES
         && !pending.contains_key(&from)
-        && !pending.values().any(|id| *id == voice_chat)
+        && !pending.values().any(|ticket| ticket.voice_chat == voice_chat)
         && !retired.contains(&voice_chat)
 }
 
@@ -1918,6 +1938,11 @@ async fn run(
                 }
             }
             Msg::Op(scope, op) if runner.is_current(&machine, scope) => {
+                // A stale invitation cannot even trigger unrelated room teardown.
+                if matches!(&op, VoiceOp::Accept(ticket) | VoiceOp::Decline(ticket)
+                    if !runner.current_invite(&machine, scope, *ticket)) {
+                    continue;
+                }
                 runner.end_unauthorized_room(&mut machine);
                 runner.op(&mut machine, scope, op);
             }
@@ -1974,10 +1999,8 @@ async fn run(
                     runner.op(&mut machine, scope, VoiceOp::Leave);
                 }
             }
-            Msg::ExpireInvite(scope, friend, voice_chat) if runner.is_current(&machine, scope) => {
-                if runner.pending.get(&friend) == Some(&voice_chat) {
-                    runner.drop_invite(&mut machine, scope, friend);
-                }
+            Msg::ExpireInvite(ticket) if runner.current_invite(&machine, ticket.session, ticket) => {
+                runner.drop_invite(&mut machine, ticket.session, ticket.peer);
             }
             Msg::SetupTimeout(call) if runner.is_current(&machine, call.session) => {
                 if runner.transport.as_ref().is_some_and(|t| {
@@ -2231,13 +2254,35 @@ mod tests {
         let mut pending = BTreeMap::new();
         let retired = VecDeque::from([88]);
         assert!(eligible_invite(1, false, &pending, &retired, 2, 44));
-        pending.insert(2, 44);
+        pending.insert(2, VoiceInviteTicket { session: VoiceSessionScope { account: 1, epoch: 1 }, peer: 2, voice_chat: 44, generation: 1 });
         assert!(!eligible_invite(1, false, &pending, &retired, 2, 45));
         assert!(!eligible_invite(1, false, &pending, &retired, 3, 44));
         assert!(!eligible_invite(1, true, &pending, &retired, 3, 55));
         assert!(!eligible_invite(1, false, &pending, &retired, 3, 88));
         assert!(eligible_invite(1, false, &pending, &retired, 3, 55));
         assert!(assigned_chat(Ok(0)).is_err());
+    }
+
+    #[test]
+    fn ui_w18_actor_pending_and_machine_must_match_before_invite_side_effects() {
+        let session = VoiceSessionScope { account: 1, epoch: 1 };
+        let mut machine = Machine::new(1, VoiceSettings::default());
+        machine.bind_session(session);
+        let incoming = |machine: &mut Machine, voice_chat| {
+            machine.handle_session(session, Input::Notice(Notice::CallRequested { from: 2, voice_chat }));
+            machine.invitation(2).unwrap()
+        };
+        let a = incoming(&mut machine, 44);
+        machine.handle_session(session, Input::Notice(Notice::Ended { voice_chat: 44 }));
+        let b = incoming(&mut machine, 45);
+        let pending = BTreeMap::from([(2, b)]);
+        assert!(!invite_matches(&machine, &pending, session, a));
+        assert!(!invite_matches(&machine, &BTreeMap::from([(2, a)]), session, b));
+        assert!(!invite_matches(&machine, &pending, session, VoiceInviteTicket { generation: a.generation, ..b }));
+        assert!(!invite_matches(&machine, &pending, VoiceSessionScope { epoch: 2, ..session }, b));
+        assert!(invite_matches(&machine, &pending, session, b));
+        machine.handle_session(session, Input::Op(VoiceOp::Decline(b)));
+        assert!(!invite_matches(&machine, &pending, session, b));
     }
 
     #[test]
@@ -2266,7 +2311,7 @@ mod tests {
         let test_sink = events.clone();
         let sink: Sink = Arc::new(move |e| test_sink.lock().unwrap().push(e));
         offline(VoiceOp::ListDevices, &sink);
-        offline(VoiceOp::Accept(2), &sink);
+        offline(VoiceOp::Accept(VoiceInviteTicket { session: VoiceSessionScope { account: 1, epoch: 1 }, peer: 2, voice_chat: 44, generation: 1 }), &sink);
         offline(VoiceOp::SetMuted(false), &sink);
         let events = events.lock().unwrap();
         assert!(matches!(events.as_slice(), [

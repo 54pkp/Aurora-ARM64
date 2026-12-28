@@ -725,9 +725,7 @@ fn notifications_button(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mu
     let badge = (data.unread + waiting) as usize;
     let r = w::icon_button_sized(ui, t, icons::BELL, t!("Notifications"), false, badge, CTRL);
     if let Some(target) = notifications_popup_inner(app, &r, t, &data, actions) {
-        if let Some(cmd) = app.state.mark_notification_read(target) {
-            app.client.send(cmd);
-        }
+        let _ = app.client.request_notification_read(&mut app.state, target);
     }
 }
 
@@ -752,8 +750,16 @@ fn notifications_popup_inner(
             ui.horizontal(|ui| {
                 ui.label(w::text_bold(t!("Notifications"), 16.0, t.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if data.unread > 0 && app.state.notification_live() && ui.link(w::text(t!("Mark all as read"), 12.5, t.accent)).clicked() {
-                        read_request = Some(None);
+                    use client::NotificationReadStatus as Read;
+                    match app.state.notification_read_status(None) {
+                        Read::Unread | Read::Failed => {
+                            let failed = app.state.notification_read_status(None) == Read::Failed;
+                            let link = ui.link(w::text(t!("Mark all as read"), 12.5, t.accent));
+                            let link = if failed { link.on_hover_text(t!("Retry")) } else { link };
+                            if link.clicked() { read_request = Some(None); }
+                        }
+                        Read::Pending => { ui.label(w::text(t!("Pending"), 12.5, t.text_dim)); }
+                        _ => {}
                     }
                 });
             });
@@ -802,8 +808,15 @@ fn notifications_popup_inner(
                     if !n.read {
                         p.circle_filled(egui::pos2(rect.right() - 12.0, rect.center().y), 4.0, t.accent);
                     }
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&text).clicked() {
-                        if !n.read {
+                    use client::NotificationReadStatus as Read;
+                    let status = app.state.notification_read_status(Some(n.id));
+                    let detail = match status {
+                        Read::Pending => format!("{text}\n{}", t!("Pending")),
+                        Read::Failed => format!("{text}\n{}", t!("Retry")),
+                        _ => text.clone(),
+                    };
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(detail).clicked() {
+                        if matches!(status, Read::Unread | Read::Failed) {
                             read_request = Some(Some(n.id));
                         }
                         if open_notification(ui.ctx(), &app.state, n, actions) {
