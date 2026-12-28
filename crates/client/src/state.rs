@@ -39,6 +39,10 @@ pub struct State {
     #[doc(hidden)]
     pub osk_inventory: crate::OskInventory,
     pub phase: Phase,
+    #[doc(hidden)]
+    pub connection_attempt: Option<u64>,
+    #[doc(hidden)]
+    pub connection_attempt_floor: u64,
     /// Voice chat snapshot; never restored from an old authenticated transport.
     pub voice: model::voice::VoiceState,
     pub voice_settings: model::voice::VoiceSettings,
@@ -195,6 +199,9 @@ pub struct State {
     pub group_messages: crate::read_cache::ReadCache<(GroupChatId, ChatRoomId), Vec<GroupMessage>, 128>,
     /// Whether older history pages exist for `(chat_group_id, chat_id)`.
     pub group_more_history: HashMap<(GroupChatId, ChatRoomId), bool>,
+    /// Oldest server-page boundary, distinct from the oldest live row.
+    #[doc(hidden)]
+    pub group_history_frontiers: HashMap<(GroupChatId, ChatRoomId), (u64, u32)>,
     /// Resolved group invite previews keyed by `GroupInviteRef::key()`.
     pub group_invite_previews: HashMap<String, Result<GroupInviteInfo, String>>,
     /// Active invite links per group.
@@ -428,6 +435,7 @@ impl State {
         self.chat_groups.clear();
         self.group_messages.clear();
         self.group_more_history.clear();
+        self.group_history_frontiers.clear();
         self.group_invite_previews.clear();
         self.group_invite_links.clear();
         self.group_bans.clear();
@@ -813,7 +821,51 @@ impl State {
         }
     }
 
+    pub(crate) fn legacy_link_origin(&self) -> Option<crate::LegacyLinkOrigin> {
+        (self.phase == Phase::LoggedIn && self.steam_id != 0 && self.launch_epoch != 0)
+            .then_some(crate::LegacyLinkOrigin {
+                owner: self.steam_id, transport: self.launch_epoch,
+                kind: crate::LegacyLinkKind::of(self.link),
+            })
+    }
+
+    /// Validate before *any* observer or reducer can retire authenticated
+    /// state. Scoped actor events project to the established login UI syntax.
+    pub fn project_login_event<'a>(&self, event: &'a Event) -> Option<std::borrow::Cow<'a, Event>> {
+        use std::borrow::Cow;
+        let pre_auth = matches!(self.phase, Phase::Connecting | Phase::Qr(_) | Phase::Guard(_));
+        match event {
+            Event::ConnectingScoped { attempt } =>
+                (*attempt > self.connection_attempt_floor).then_some(Cow::Owned(Event::Connecting)),
+            Event::ConnectionErrorScoped { attempt, account, message, offline_ready } =>
+                (pre_auth && *attempt != 0 && self.connection_attempt == Some(*attempt)).then(|| Cow::Owned(
+                    Event::ConnectionError { account: account.clone(), message: message.clone(), offline_ready: *offline_ready })),
+            Event::ConnectionError { .. } =>
+                (pre_auth && self.connection_attempt.is_none()).then_some(Cow::Borrowed(event)),
+            Event::Connecting if self.connection_attempt.is_some() => None,
+            _ => Some(Cow::Borrowed(event)),
+        }
+    }
+
     pub fn apply(&mut self, e: &Event) {
+        let Some(projected) = self.project_login_event(e) else { return; };
+        let floor = self.connection_attempt_floor;
+        let prior = self.connection_attempt;
+        self.apply_projected(&projected);
+        // Reducer resets use State::default(); never reset the attempt floor.
+        self.connection_attempt_floor = self.connection_attempt_floor.max(floor);
+        self.connection_attempt = match e {
+            Event::ConnectingScoped { attempt } => {
+                self.connection_attempt_floor = *attempt;
+                Some(*attempt)
+            }
+            Event::Connecting | Event::ConnectionError { .. } | Event::ConnectionErrorScoped { .. }
+            | Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_) => None,
+            _ => prior,
+        };
+    }
+
+    fn apply_projected(&mut self, e: &Event) {
         // A same-account authentication invalidates its old reads immediately,
         // even before the actor publishes the new numeric LaunchEpoch. A
         // transport coming back Online alone does not re-arm the old epoch.
@@ -881,6 +933,9 @@ impl State {
             self.integrity_verify_rejections.clear();
         }
         match e {
+            Event::ConnectingScoped { .. } | Event::ConnectionErrorScoped { .. } => {
+                // The public entry normalizes these only after admission.
+            }
             Event::Connecting => {
                 self.stop_review_binding = None;
                 self.retire_voice();
@@ -1519,31 +1574,42 @@ impl State {
                 self.group_member_search.remove(id);
                 self.group_messages.retain(|(gid, _), _| gid != id);
                 self.group_more_history.retain(|(gid, _), _| gid != id);
+                self.group_history_frontiers.retain(|(gid, _), _| gid != id);
             }
             Event::GroupJoined(_) => {}
             Event::GroupHistory { group_id, chat_id, prepend, more, messages } => {
-                self.group_more_history.insert((*group_id, *chat_id), *more);
-                let chat = self.group_messages.get_or_default((*group_id, *chat_id));
-                let mut merged = if *prepend {
-                    let mut all = messages.clone();
-                    for existing in chat.iter() {
-                        if !all.iter().any(|m| same_group_msg(m, existing, self.steam_id)) {
-                            all.push(existing.clone());
-                        }
+                let room = (*group_id, *chat_id);
+                if !self.group_messages.contains_key(&room) {
+                    self.group_more_history.remove(&room);
+                    self.group_history_frontiers.remove(&room);
+                }
+                let oldest = messages.iter().map(|m| (m.time, m.ordinal)).min();
+                match (oldest, self.group_history_frontiers.get(&room).copied()) {
+                    (Some(page), prior) if prior.is_none_or(|prior| page < prior) => {
+                        self.group_history_frontiers.insert(room, page);
+                        self.group_more_history.insert(room, *more);
                     }
-                    all
-                } else {
-                    let newest_loaded = messages.iter().map(|m| (m.time, m.ordinal)).max().unwrap_or((0, 0));
-                    let mut all = messages.clone();
-                    for existing in chat.iter() {
-                        if (existing.time, existing.ordinal) > newest_loaded && !all.iter().any(|m| same_group_msg(m, existing, self.steam_id)) {
-                            all.push(existing.clone());
-                        }
+                    (Some(page), Some(prior)) if page == prior && !more => {
+                        self.group_more_history.insert(room, false);
                     }
-                    all
-                };
-                merged.sort_by_key(|m| (m.time, m.ordinal));
-                *chat = merged;
+                    (None, _) if *prepend && !more => {
+                        // The server answered the older-page request at end of history.
+                        self.group_more_history.insert(room, false);
+                    }
+                    (None, None) => {
+                        self.group_more_history.entry(room).or_insert(*more);
+                    }
+                    _ => {} // A recent (or empty) refresh cannot move an older frontier forward.
+                }
+                let chat = self.group_messages.get_or_default(room);
+                merge_room_history(chat, messages, self.steam_id, *prepend);
+                // Mirror the bounded room cache when it evicts a room.
+                if self.group_more_history.len() > 128 {
+                    let cached: std::collections::HashSet<_> =
+                        self.group_messages.iter().map(|(room, _)| *room).collect();
+                    self.group_more_history.retain(|room, _| cached.contains(room));
+                    self.group_history_frontiers.retain(|room, _| cached.contains(room));
+                }
             }
             Event::GroupMessage(m) => {
                 let chat = self.group_messages.get_or_default((m.group_id, m.chat_id));
@@ -1900,7 +1966,7 @@ impl State {
             Event::ChatAttachmentFailed(_) | Event::ChatTextUnconfirmed => {}
             Event::Error(msg) => { self.last_error = Some(msg.clone()); }
             Event::StoreError(_) => {} // A store operation does not own a launch turn.
-            Event::KeyActivated(_) | Event::WorkshopUnsubscribed { .. } => {}
+            Event::KeyActivated(_) | Event::WorkshopUnsubscribed { .. } | Event::WorkshopMutationResult { .. } => {}
             Event::WorkshopResults { .. } | Event::WorkshopSubscribed { .. } | Event::WorkshopSync { .. } | Event::FreeLicense { .. } => {}
             // The requesting catalog owns its pending/displayed state. Do not
             // change unrelated launch state or a global error on a query failure.
@@ -2807,6 +2873,62 @@ fn hide_game(p: &mut Persona) {
     p.server = None;
     p.lobby = None;
     p.connect = None;
+}
+
+fn merge_room_history(chat: &mut Vec<GroupMessage>, messages: &[GroupMessage], owner: SteamId, prepend: bool) {
+    // A recent reply is a bounded page, not a complete room snapshot. Match
+    // each incoming row at most once, then keep all non-overlapping cache rows.
+    let mut page = Vec::<GroupMessage>::with_capacity(messages.len());
+    for message in messages {
+        if let Some(same) = page.iter_mut().find(|m| message.ordinal != 0 && (m.time, m.ordinal) == (message.time, message.ordinal)) {
+            same.deleted |= message.deleted;
+        } else {
+            page.push(message.clone());
+        }
+    }
+    let mut matched = vec![false; page.len()];
+    let mut unmatched = Vec::with_capacity(chat.len());
+    // Reserve canonical server identities before considering ordinal-less
+    // local echoes; a fuzzy match cannot steal a later row's exact match.
+    for existing in chat.drain(..) {
+        let exact = page.iter().enumerate().position(|(i, m)|
+            !matched[i] && m.ordinal != 0 && (m.time, m.ordinal) == (existing.time, existing.ordinal));
+        if let Some(i) = exact {
+            matched[i] = true;
+            reconcile_room_history_row(&mut page[i], existing, prepend);
+        } else {
+            unmatched.push(existing);
+        }
+    }
+    for existing in unmatched {
+        let echo = page.iter().enumerate()
+            .filter(|(i, m)| !matched[*i] && (existing.ordinal == 0 || m.ordinal == 0)
+                && same_group_msg(m, &existing, owner))
+            .min_by_key(|(_, m)| existing.time.abs_diff(m.time))
+            .map(|(i, _)| i);
+        if let Some(i) = echo {
+            matched[i] = true;
+            reconcile_room_history_row(&mut page[i], existing, prepend);
+        } else {
+            chat.push(existing);
+        }
+    }
+    chat.append(&mut page);
+    chat.sort_by_key(|m| (m.time, m.ordinal));
+}
+
+fn reconcile_room_history_row(received: &mut GroupMessage, mut existing: GroupMessage, prepend: bool) {
+    // Keep a confirmed server ordinal and a deletion already seen locally.
+    // A historical prepend does not roll back live metadata.
+    let deleted = received.deleted || existing.deleted;
+    if (prepend && (existing.ordinal != 0 || received.ordinal == 0))
+        || (existing.ordinal != 0 && received.ordinal == 0)
+    {
+        existing.deleted = deleted;
+        *received = existing;
+    } else {
+        received.deleted = deleted;
+    }
 }
 
 fn same_group_msg(a: &GroupMessage, b: &GroupMessage, me: SteamId) -> bool {
@@ -3943,6 +4065,38 @@ mod group_tests {
         assert!(s.chats.get(&12).is_none() && s.unread.is_empty());
         assert!(s.group_messages.get(&(8, 9)).is_none() && s.group_more_history.is_empty());
         assert!(s.notifications.is_none() && s.cloud_pending.is_empty());
+    }
+
+    #[test]
+    fn w40_recent_room_pages_do_not_replace_older_pages_or_local_deliveries() {
+        let mut s = State { steam_id: 11, ..Default::default() };
+        let message = |time, ordinal, from, text: &str| GroupMessage {
+            group_id: 8, chat_id: 9, from, time, ordinal, text: text.into(),
+            invite: None, group_invite: None, deleted: false, server_msg: None,
+            reactions: vec![], mentioned_me: false, media: vec![],
+        };
+        let page = |prepend, more, messages| Event::GroupHistory {
+            group_id: 8, chat_id: 9, prepend, more, messages,
+        };
+        let room = (8, 9);
+        // A locally accepted send precedes the newest item in the recent page,
+        // but isn't in that server reply. Its older timestamp is not a deletion.
+        s.apply(&Event::GroupMessage(message(35, 0, 11, "local")));
+        s.apply(&page(true, false, vec![message(10, 1, 12, "older"), message(20, 1, 12, "before")]));
+        s.apply(&Event::GroupMessageDeleted { group_id: 8, chat_id: 9, messages: vec![(20, 1)] });
+        s.apply(&page(false, true, vec![message(20, 1, 12, "before"), message(40, 1, 12, "recent")]));
+        assert_eq!(s.group_more_history.get(&room), Some(&false));
+        let rows = s.group_messages.get(&room).unwrap();
+        assert_eq!(rows.iter().map(|m| m.time).collect::<Vec<_>>(), vec![10, 20, 35, 40]);
+        assert!(rows[1].deleted);
+        s.apply(&page(false, true, vec![message(35, 3, 11, "local"), message(60, 1, 12, "new login")]));
+        s.apply(&page(false, true, vec![]));
+        let rows = s.group_messages.get(&room).unwrap();
+        assert_eq!(rows.iter().map(|m| (m.time, m.ordinal)).collect::<Vec<_>>(),
+            vec![(10, 1), (20, 1), (35, 3), (40, 1), (60, 1)]);
+        assert_eq!(s.group_more_history.get(&room), Some(&false));
+        s.apply(&Event::ChatGroupRemoved(8));
+        assert!(s.group_history_frontiers.is_empty() && s.group_more_history.is_empty());
     }
 
     #[test]
@@ -5114,4 +5268,55 @@ fn w33_store_recs_exact_attempt_language_and_current_epoch() {
     assert!(state.store_recs_for("schinese").is_some());
     state.apply(&Event::LoggedIn { steam_id: 8, account: "other".into() });
     assert!(state.store_recs_for("schinese").is_none());
+}
+
+#[test]
+fn w39_connection_error_attempt_rejects_same_name_replacement_before_all_resets() {
+    let mut state = State::default();
+    let error = |attempt| Event::ConnectionErrorScoped { attempt, account: "same".into(),
+        message: "synthetic network failure".into(), offline_ready: true };
+    state.apply(&Event::ConnectingScoped { attempt: 11 });
+    state.apply(&error(11));
+    assert_eq!(state.last_error.as_deref(), Some("synthetic network failure"));
+    assert_eq!(state.connection_attempt_floor, 11);
+    state.apply(&Event::ConnectingScoped { attempt: 12 });
+    assert!(state.project_login_event(&error(11)).is_none());
+    state.apply(&error(11)); // same account name, wrong attempt
+    assert_eq!(state.phase, Phase::Connecting);
+    assert_eq!(state.connection_attempt, Some(12));
+    assert!(state.last_error.is_none());
+    state.apply(&Event::LoggedIn { steam_id: 42, account: "same".into() });
+    state.apply(&Event::LaunchEpoch { owner: 42, epoch: 91 });
+    let revision = state.playing_revision;
+    let consent = state.download_consent_generation;
+    state.apply(&error(12)); // late even if origin was once current
+    let bare = Event::ConnectionError { account: "same".into(), message: "late bare".into(), offline_ready: false };
+    assert!(state.project_login_event(&bare).is_none());
+    state.apply(&bare);
+    assert_eq!(state.phase, Phase::LoggedIn);
+    assert_eq!(state.steam_id, 42);
+    assert_eq!(state.launch_epoch, 91);
+    assert_eq!(state.playing_revision, revision);
+    assert_eq!(state.download_consent_generation, consent);
+    state.apply(&Event::LoginCancelled);
+    state.apply(&Event::ConnectingScoped { attempt: 11 });
+    assert_eq!(state.phase, Phase::LoggedOut);
+    state.apply(&Event::ConnectingScoped { attempt: 13 });
+    state.apply(&error(13)); // a real current new failure still enters recovery
+    assert_eq!(state.last_error.as_deref(), Some("synthetic network failure"));
+}
+
+#[test]
+fn w39_legacy_connection_error_remains_available_only_for_unscoped_preauth() {
+    let mut state = State::default();
+    let error = Event::ConnectionError { account: "saved".into(), message: "real legacy failure".into(), offline_ready: true };
+    state.apply(&Event::Connecting);
+    assert!(state.project_login_event(&error).is_some());
+    state.apply(&error);
+    assert_eq!(state.last_error.as_deref(), Some("real legacy failure"));
+    state.apply(&Event::ConnectingScoped { attempt: 1 });
+    assert!(state.project_login_event(&error).is_none());
+    state.apply(&error);
+    assert_eq!(state.phase, Phase::Connecting);
+    assert!(state.last_error.is_none());
 }

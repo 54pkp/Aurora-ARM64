@@ -2216,7 +2216,15 @@ pub(super) fn insert_owned_emoticon(state: &mut OskState, text: &mut String, nam
     insert_text_at_caret(state, text, &token, Some(LIMIT), false)
 }
 
-/// Delete one character (or one whitespace-delimited word if `word` is true) before `state.caret`.
+fn delete_caret_span(state: &mut OskState, text: &mut String, start: usize, end: usize) -> bool {
+    text.drain(char_to_byte(text, start)..char_to_byte(text, end));
+    // The adjoining text can now form a new cluster, e.g. a pictograph
+    // ending in ZWJ joins its suffix when the intervening scalar is removed.
+    state.caret = osk_snap_caret(text, start);
+    true
+}
+
+/// Delete one cluster (or one whitespace-delimited word if `word` is true) before `state.caret`.
 pub fn delete_before_caret(state: &mut OskState, text: &mut String, word: bool) -> bool {
     if state.selected_all {
         state.selected_all = false;
@@ -2237,9 +2245,7 @@ pub fn delete_before_caret(state: &mut OskState, text: &mut String, word: bool) 
         state.caret = osk_snap_caret(text, state.caret);
     }
     if !word && let Some((start, end)) = osk_cluster(text, state.caret, true) {
-        text.drain(char_to_byte(text, start)..char_to_byte(text, end));
-        state.caret = start;
-        return true;
+        return delete_caret_span(state, text, start, end);
     }
     let new_caret = if word {
         let chars: Vec<char> = text.chars().collect();
@@ -2257,14 +2263,11 @@ pub fn delete_before_caret(state: &mut OskState, text: &mut String, word: bool) 
     // A word boundary must not cut a joined sequence or CRLF.
     let new_caret = osk_cluster(text, new_caret, false)
         .filter(|&(start, _)| start < new_caret).map_or(new_caret, |(start, _)| start);
-    let start_b = char_to_byte(text, new_caret);
-    let end_b = char_to_byte(text, state.caret);
-    text.drain(start_b..end_b);
-    state.caret = new_caret;
-    true
+    let old_caret = state.caret;
+    delete_caret_span(state, text, new_caret, old_caret)
 }
 
-/// Delete the character immediately at `state.caret` (forward Delete).
+/// Delete the cluster at `state.caret` (forward Delete).
 pub fn delete_after_caret(state: &mut OskState, text: &mut String) -> bool {
     if state.selected_all {
         state.selected_all = false;
@@ -2281,14 +2284,9 @@ pub fn delete_after_caret(state: &mut OskState, text: &mut String) -> bool {
     if state.caret >= cur_chars {
         return false;
     }
-    if let Some((start, end)) = osk_cluster(text, state.caret, false) {
-        text.drain(char_to_byte(text, start)..char_to_byte(text, end));
-        state.caret = start;
-        return true;
-    }
-    let b = char_to_byte(text, state.caret);
-    text.remove(b);
-    true
+    let caret = state.caret;
+    let (start, end) = osk_cluster(text, caret, false).unwrap_or((caret, caret + 1));
+    delete_caret_span(state, text, start, end)
 }
 
 /// Apply an [`OverlayAction`] to `text` and `state`, returning high-level side effects.
@@ -10481,6 +10479,25 @@ mod tests {
     }
 
     #[test]
+    fn w40_deleted_separator_resnaps_caret_after_joined_emoji() {
+        for (action, caret) in [(OverlayAction::Backspace, 4), (OverlayAction::ForwardDelete, 3)] {
+            let mut state = OskState::default();
+            let mut value = "甲\u{1f469}\u{200d}x\u{1f4bb}乙".to_owned();
+            assert_eq!(osk_cluster_spans(&value), [(0, 1), (1, 3), (3, 4), (4, 5), (5, 6)]);
+            state.caret = caret;
+            assert!(apply_overlay_action(&mut state, &mut value, action, None, false).changed);
+            assert_eq!(value, "甲\u{1f469}\u{200d}\u{1f4bb}乙");
+            assert_eq!(state.caret, 4);
+            apply_overlay_action(&mut state, &mut value, OverlayAction::CaretLeft, None, false);
+            assert_eq!(state.caret, 1);
+            apply_overlay_action(&mut state, &mut value, OverlayAction::CaretRight, None, false);
+            assert_eq!(state.caret, 4);
+            assert!(apply_overlay_action(&mut state, &mut value, OverlayAction::Backspace, None, false).changed);
+            assert_eq!((value.as_str(), state.caret), ("甲乙", 1));
+        }
+    }
+
+    #[test]
     fn w12_emoji_recent_never_crosses_field_owner_or_private_domain() {
         let mut state = OskState::default();
         let first = Id::unique("w12-recent-first");
@@ -11736,6 +11753,79 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(actions, vec![OverlayAction::Hide]);
         assert!(state.extended_popup().is_none());
+    }
+
+    #[test]
+    fn w40_scaled_owned_draft_cancel_and_same_label_reopen() {
+        use OverlayAction::{Backspace, CaretLeft, CaretRight, Char, Hide};
+
+        for ppp in [1.0_f32, 1.25, 1.42, 1.5] {
+            let ctx = m5_steam_context();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0) / ppp);
+            let theme = Theme::default();
+            let mut state = OskState::owned_game_layer_draft();
+            state.nav_sounds = false;
+            let label = "名字";
+            let first = Id::unique(("w40-draft", 1, label));
+            let second = Id::unique(("w40-draft", 2, label));
+            assert_ne!(first, second);
+
+            let draw = |state: &mut OskState, now, input| {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
+                };
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+                let mut input = Some(input);
+                let mut actions = Vec::new();
+                let mut frame = ctx.run_ui(raw, |ui| {
+                    if let Some(input) = input.take() {
+                        actions = draw_overlay(state, ui, &theme, 1.0, screen, now, label, input);
+                    }
+                });
+                frame.textures_delta.clear();
+                actions
+            };
+
+            let mut first_draft = "原名".to_owned();
+            state.sync_target(first, &first_draft);
+            assert!(draw(&mut state, 1.0, OskInput::default()).is_empty());
+            assert!(draw(&mut state, 1.3, OskInput::default()).is_empty());
+            preedit(&mut state, "nihao");
+            assert!(state.composing());
+            assert!(draw(&mut state, 1.4, OskInput::default()).is_empty());
+            let back = OskInput { back: true, rt: true, confirm: true, ..Default::default() };
+            let cancelled = draw(&mut state, 1.5, back);
+            assert_eq!(cancelled, [Hide], "scale {ppp}: B must beat word selection and RT");
+            let result = apply_overlay_action(&mut state, &mut first_draft, cancelled[0], None, false);
+            assert!(result.hide && !result.submitted && !result.changed);
+            assert_no_pending_input(&state);
+            assert_eq!(first_draft, "原名");
+
+            // Another owner with the same label starts from its own text.
+            // The synthetic fixture puts the caret through both observable clusters.
+            let mut second_draft = "甲\u{1f469}\u{200d}\u{1f4bb}e\u{301}乙".to_owned();
+            state.sync_target(second, &second_draft);
+            assert_eq!(state.active_target, Some(second));
+            assert_eq!(state.caret, 7);
+            assert!(draw(&mut state, 2.0, OskInput::default()).is_empty());
+            assert!(draw(&mut state, 2.3, OskInput::default()).is_empty());
+            assert!(!state.last_caps.is_empty(), "scale {ppp}: use visible production caps");
+            let left = OskInput { lb: true, ..Default::default() };
+            let right = OskInput { rb: true, ..Default::default() };
+            let erase = OskInput { x: true, rt: true, ..Default::default() };
+            let space = OskInput { y: true, ..Default::default() };
+            for (i, (input, expected, caret)) in [
+                (left, CaretLeft, 6), (left, CaretLeft, 4), (erase, Backspace, 1),
+                (right, CaretRight, 3), (erase, Backspace, 1), (space, Char(' '), 2),
+            ].into_iter().enumerate() {
+                let actions = draw(&mut state, 2.4 + i as f64 * 0.1, input);
+                assert_eq!(actions, [expected], "scale {ppp}, input {i}");
+                let result = apply_overlay_action(&mut state, &mut second_draft, actions[0], None, false);
+                assert!(!result.submitted && !result.hide);
+                assert_eq!(state.caret, caret, "scale {ppp}, input {i}");
+            }
+            assert_eq!((first_draft.as_str(), second_draft.as_str()), ("原名", "甲 乙"));
+        }
     }
 
     #[test]

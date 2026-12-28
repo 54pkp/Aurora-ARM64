@@ -4,6 +4,7 @@
 
 use super::{
     Press,
+    nav_sound,
     osk::{self, OskInput, OskState, OverlayAction},
     paint,
     quick_access::web_input_guard::{
@@ -357,6 +358,13 @@ fn web_shortcuts(mut input: OskInput, composing: bool) -> OskInput {
     input
 }
 
+// All actual editor exits share the existing closed-draft raw input drain.
+// The cue pass belongs to the retired editor, not to the native destination.
+fn retire_web_frame(ctx: &egui::Context) {
+    osk::drain_closed_draft_edges(ctx);
+    nav_sound::seal_input_handoff(ctx);
+}
+
 impl WebInput {
     /// One editor per WebKit process/document. Forward only foreground
     /// keyboard events from a user-activated, writable view. A page request id
@@ -586,6 +594,12 @@ impl WebInput {
         let at = Instant::now();
         let Some(draft) = self.current(focus, at) else {
             keys.clear();
+            // An older frame must not retire a newer draft's authority, but
+            // an actual focus loss or expiry must drain the same raw edges
+            // as explicit cancel/commit before native controls see them.
+            if !self.is_open() {
+                retire_web_frame(ui.ctx());
+            }
             ui.ctx().request_repaint();
             return None;
         };
@@ -593,16 +607,16 @@ impl WebInput {
         let mut active = !keys.is_empty();
         for press in keys.drain(..) {
             if matches!(press, Press::B | Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
-                osk::drain_closed_draft_edges(ui.ctx());
                 self.cancel();
+                retire_web_frame(ui.ctx());
                 ui.ctx().request_repaint();
                 return None;
             }
             input.handle_press(press, false);
         }
         if !screen.is_finite() || !screen.is_positive() || !draft.osk.accepts_input(ui.ctx()) {
-            osk::drain_closed_draft_edges(ui.ctx());
             self.cancel();
+            retire_web_frame(ui.ctx());
             ui.ctx().request_repaint();
             return None;
         }
@@ -624,8 +638,8 @@ impl WebInput {
         );
         draft.physical_preedit = plan.preedit_active;
         if plan.cancel {
-            osk::drain_closed_draft_edges(ui.ctx());
             self.cancel();
+            retire_web_frame(ui.ctx());
             ui.ctx().request_repaint();
             return None;
         }
@@ -703,7 +717,7 @@ impl WebInput {
         }
         let result = self.apply(focus, &actions, Instant::now());
         if !self.is_open() {
-            osk::drain_closed_draft_edges(ui.ctx());
+            retire_web_frame(ui.ctx());
         }
         if let Some(draft) = &mut self.draft
             && draft.too_long
@@ -1392,6 +1406,54 @@ mod tests {
         assert!(pad.frame_with_events(&[Press::Rt], true, vec![escape]).is_none());
         assert!(!pad.editor.is_open());
         assert_eq!(new["value"], "原名");
+    }
+
+    #[test]
+    fn w40_terminal_web_focus_loss_drains_old_raw_release_and_seals_cues() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut editor = WebInput::default();
+        let policy = nav_sound::PlaybackPolicy { ui_nav_sounds: true,
+            do_not_disturb: false, system_muted: false, volume_percent: Some(50) };
+        assert!(editor.open(1, &request()));
+        let raw = || egui::RawInput {
+            screen_rect: Some(screen), events: vec![
+                egui::Event::Text("stale".into()), enter_edge(),
+                egui::Event::PointerButton { pos: pos2(20.0, 20.0),
+                    button: egui::PointerButton::Primary, pressed: false,
+                    modifiers: egui::Modifiers::NONE },
+            ], ..Default::default()
+        };
+        let (_, cues) = nav_sound::record_test_cues(|| {
+            ctx.run_ui(raw(), |ui| {
+                let _frame = nav_sound::input_frame(ui.ctx());
+                let snapshot = nav_sound::set_input_policy(ui.ctx(), policy);
+                let mut keys = vec![Press::B, Press::A, Press::Move(super::super::Dir::Down)];
+                // The real terminal current(None) branch used to clear only
+                // mapped presses, never the raw touch/key stream.
+                assert!(editor.frame(ui, screen, 0.72, &Theme::default(), 1.0,
+                    &mut keys, None, true).is_none());
+                assert!(!editor.is_open());
+                assert!(keys.is_empty());
+                assert!(!ui.ctx().input(|i| i.events.iter().any(|event| matches!(event,
+                    egui::Event::Text(_) | egui::Event::Key { .. } | egui::Event::PointerButton { .. }
+                ))));
+                assert!(!nav_sound::play_with_policy(nav_sound::Cue::Confirm, snapshot));
+            }).textures_delta.clear();
+            assert!(editor.open(2, &request()));
+            ctx.run_ui(raw(), |ui| {
+                let _frame = nav_sound::input_frame(ui.ctx());
+                nav_sound::set_input_policy(ui.ctx(), policy);
+                let mut keys = vec![Press::B];
+                // Old focus generation cannot cancel or seal its successor.
+                assert!(editor.frame(ui, screen, 0.72, &Theme::default(), 2.0,
+                    &mut keys, Some(1), true).is_none());
+                assert!(editor.is_open());
+                assert!(keys.is_empty());
+                assert!(nav_sound::play_input_cue(ui.ctx(), nav_sound::Cue::Back, true));
+            }).textures_delta.clear();
+        });
+        assert_eq!(cues, [nav_sound::Cue::Back]);
     }
 
     #[test]
