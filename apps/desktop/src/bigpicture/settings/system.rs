@@ -3229,7 +3229,12 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             bp.settings.wifi_scanned_once = true;
             bp.system.scan_wifi(ctx);
         }
-        if !f.app.demo && !f.app.exiting { bp.system.refresh_network_details(ctx); }
+        if !f.app.demo && !f.app.exiting {
+            bp.system.refresh_network_details(ctx);
+            if steam_launcher {
+                bp.system.refresh_ethernet_details(ctx);
+            }
+        }
         let scope = RadioSettingsVisit::current(bp, f, ctx);
         reconcile_wifi_inventory(bp, ctx, scope);
         let ctrl = &bp.sys_status.controls;
@@ -3548,6 +3553,16 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
         ]);
     }
     out.extend(offline_rows);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if steam_launcher && !f.app.demo && !f.app.exiting
+        && let Some(ethernet) = bp.sys_status.controls.ethernet_readback()
+    {
+        // Independent read-only section, never a checked Wi-Fi/action row.
+        out.push(Row::Info {
+            label: t!("Ethernet").into(),
+            value: network_details::ethernet_status(ethernet.status).into(),
+        });
+    }
     out
 }
 
@@ -6193,12 +6208,13 @@ pub(super) fn draw_cached_network_details(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     snapshot: &network_details::CachedNetwork<'_>,
 ) {
-    draw_cached_network_details_with_ipv6(bp, ui, view, pad, scale, snapshot, None);
+    draw_cached_network_details_with_ipv6(bp, ui, view, pad, scale, snapshot, None, None);
 }
 
 fn draw_cached_network_details_with_ipv6(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     snapshot: &network_details::CachedNetwork<'_>, ipv6: Option<network_details::CachedIpv6>,
+    ethernet: Option<&crate::bigpicture::system::net_diag::EthernetReadback>,
 ) {
     let s = primitives::sanitize_scale(scale);
     let clip = view.intersect(ui.clip_rect());
@@ -6221,7 +6237,7 @@ fn draw_cached_network_details_with_ipv6(
     let pos = bp.scroller("network-details").pos;
     let origin = body.top() - pos;
     let body_result = network_details::draw_with_ipv6(ui, &mut bp.focus, body,
-        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page, snapshot, ipv6);
+        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page, snapshot, ipv6, ethernet);
     if body_result.action == Some(network_details::DetailsAction::Back) {
         if close_network_details(bp) {
             ui.ctx().request_repaint();
@@ -6250,6 +6266,7 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
     {
         if ui.is_enabled() && !f.app.demo && !f.app.exiting {
             bp.system.refresh_network_details(ui.ctx());
+            bp.system.refresh_ethernet_details(ui.ctx());
         }
         let control = &bp.sys_status.controls;
         let health = &bp.sys_status.health;
@@ -6300,7 +6317,12 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
             }),
             clock_status: clock,
         };
-        draw_cached_network_details_with_ipv6(bp, ui, f.view, f.pad, f.s, &snapshot, Some(ipv6));
+        let ethernet = if !f.app.demo && !f.app.exiting {
+            control.ethernet_readback().cloned()
+        } else {
+            None
+        };
+        draw_cached_network_details_with_ipv6(bp, ui, f.view, f.pad, f.s, &snapshot, Some(ipv6), ethernet.as_ref());
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     draw_cached_network_details(bp, ui, f.view, f.pad, f.s, &network_details::CachedNetwork {
