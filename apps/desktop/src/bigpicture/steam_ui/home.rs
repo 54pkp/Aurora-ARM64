@@ -4757,7 +4757,7 @@ mod tests {
         };
         let paint = |bp: &mut BigPicture, now, events| {
             let mut action = None;
-            let _ = ctx.run_ui(
+            let mut output = ctx.run_ui(
                 egui::RawInput { events, focused: true, time: Some(now), screen_rect: Some(view),
                     ..Default::default() },
                 |ui| {
@@ -4769,6 +4769,7 @@ mod tests {
                     }, &model);
                 },
             );
+            output.textures_delta.clear();
             action
         };
         use egui::TouchPhase::{End, Move, Start};
