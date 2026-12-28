@@ -452,7 +452,8 @@ fn is_adjacent_footer(previous: &SideMarker, current: &SideMarker, viewport_bott
         && previous.rect.bottom() == current.rect.top()
         && current.rect.left() <= previous.rect.left()
         && current.rect.right() >= previous.rect.right()
-        && previous.rect.height() > current.rect.height()
+        // On compact root apertures the body can be shorter than the footer.
+        // Exact same-pass geometry, not a height heuristic, proves the pair.
         && current.rect.bottom() == viewport_bottom
 }
 
@@ -1428,6 +1429,36 @@ mod tests {
                 if intervening { p.rect_filled(body, 0.0, egui::Color32::BLUE); }
                 paint_launcher_side_drawer_blur(&p, footer, 8.0, 1.0, 1.0);
                 assert_eq!(previous.pair.load(Ordering::Acquire), !intervening);
+            });
+            out.textures_delta.clear();
+            assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Callback(_))).count(), 2);
+        }
+    }
+
+    #[test]
+    fn w47_short_body_and_taller_footer_share_one_current_pre_glass_source() {
+        use egui::{RawInput, pos2};
+        let ctx = Context::default();
+        let _gl = PowerBackdrop::new(&ctx, true);
+        let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(207.0, 111.0));
+        let body = Rect::from_min_max(pos2(42.0, 45.0), pos2(207.0, 74.0));
+        let footer = Rect::from_min_max(pos2(0.0, 74.0), full.max);
+        assert!(body.height() < footer.height());
+        for pass in 0..3 {
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(full);
+                paint_launcher_side_drawer_blur(&p, body, 8.0, 1.25, 1.0);
+                let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), ctx.viewport_id()));
+                let prior = ctx.data(|d| d.get_temp::<SideMarker>(key)).unwrap();
+                assert!(!prior.pair.load(Ordering::Acquire));
+                if pass == 1 {
+                    p.rect_filled(body, 0.0, egui::Color32::BLUE);
+                }
+                paint_launcher_side_drawer_blur(&p, footer, 8.0, 1.25, 1.0);
+                assert_eq!(prior.pair.load(Ordering::Acquire), pass != 1);
+                if pass != 1 {
+                    assert!(ctx.data(|d| d.get_temp::<SideMarker>(key)).is_none());
+                }
             });
             out.textures_delta.clear();
             assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Callback(_))).count(), 2);
