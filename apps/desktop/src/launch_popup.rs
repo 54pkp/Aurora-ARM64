@@ -735,6 +735,22 @@ impl LaunchPopup {
         }
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn present_copy_admission_failure(&mut self, failure: CopyAdmissionFailure, now: f64) -> bool {
+        // A rejected *queued* attempt owns its own failure copy. A false
+        // enqueue never reaches this path and keeps the original failure.
+        if !matches!(self.stage, Stage::Launching | Stage::Failed { .. }) { return false; }
+        self.stage = Stage::Failed { message: failure.message().into(), preformatted: true };
+        self.since = now;
+        self.revoke_progress_input();
+        self.failure_focus = FailureFocus::default();
+        self.cancel_request = CancelRequest::Idle;
+        self.cancel_unavailable = false;
+        self.retry_not_queued = false;
+        self.preparation_detail = None;
+        true
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn native_cancel_scope(&self, progress: &LaunchProgress, state: &client::State) -> Option<client::LaunchScope> {
         let bound = progress.scoped_popup?;
@@ -1222,6 +1238,30 @@ fn popup_allows_retry(popup: Option<&LaunchPopup>, app_id: AppId) -> bool {
     popup.is_some_and(|p| p.app_id == app_id && p.retry_allowed && matches!(p.stage, Stage::Failed { .. }))
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyAdmissionFailure { Unavailable, OtherDeviceBusy }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl CopyAdmissionFailure {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Unavailable => t!("Game is unavailable"),
+            Self::OtherDeviceBusy => t!("This Steam account is playing on another device."),
+        }
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn selected_copy_failure(online: bool, expired: bool, same_app: bool,
+    current_attempt_receipt: Option<CopyAdmissionFailure>) -> Option<CopyAdmissionFailure> {
+    // A stale/expired/unavailable attempt cannot borrow the old busy cause.
+    // The caller supplies only the already checked same-attempt receipt,
+    // never a family query, cached observation, or different attempt.
+    if !online || expired || !same_app { Some(CopyAdmissionFailure::Unavailable) }
+    else { current_attempt_receipt }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn copy_owner_valid(state: &client::State, ticket: &client::LaunchCopyTicket) -> bool {
     state.phase == client::state::Phase::LoggedIn && !state.account.is_empty()
@@ -1248,9 +1288,12 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
     }
     let (ticket, policy) = popup.copy_pending.as_ref()?;
     let receipt = state.launch_copy_receipt.as_ref().filter(|r| r.ticket.same_attempt(ticket));
+    let expired = ticket.expired();
+    let online = state.online();
+    let same_app = ticket.app_id()==popup.app_id;
     let accepted = receipt.and_then(|r| match r.status {
-        client::LaunchCopyStatus::Accepted(scope) if state.online() && !ticket.expired()
-            && ticket.app_id()==popup.app_id && scope.app_id==popup.app_id
+        client::LaunchCopyStatus::Accepted(scope) if online && !expired
+            && same_app && scope.app_id==popup.app_id
             && ticket.matches_context(scope.owner,scope.login_epoch)
             && state.launch_scope.is_some_and(|actual| actual.same_turn(&scope))
             && applied.is_none_or(|actual| actual.same_turn(&scope)) => Some(scope),
@@ -1284,12 +1327,28 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
         {
             return progress.observe_scoped(slot,state,&actual,outcome,now);
         }
-    } else if !state.online() || ticket.expired()
-        || receipt.is_some_and(|r| matches!(r.status, client::LaunchCopyStatus::Rejected))
+    } else if let Some(failure) = selected_copy_failure(online, expired, same_app,
+        receipt.and_then(|r| match r.status {
+            client::LaunchCopyStatus::Rejected => Some(CopyAdmissionFailure::Unavailable),
+            client::LaunchCopyStatus::RejectedOtherDeviceBusy => Some(CopyAdmissionFailure::OtherDeviceBusy),
+            client::LaunchCopyStatus::Accepted(_) => None,
+        }))
     {
+        let ticket = ticket.clone();
         popup.copy_pending = None;
-        if matches!(popup.stage, Stage::Launching) {
-            popup.stage = Stage::Failed { message: t!("Game is unavailable").into(), preformatted: true };
+        if popup.present_copy_admission_failure(failure, now) {
+            // This attempt never established a turn. Retire only this
+            // popup's prior accepted proof; an old launch outcome cannot
+            // rewrite the new failure. A subsequent Retry must obtain a
+            // fresh ticket and an actual accepted receipt.
+            popup.copy_origin = same_app.then_some((ticket, None));
+            if !same_app { popup.retry_allowed = false; }
+            let instance=popup.instance;
+            if progress.scoped_popup.is_some_and(|b| b.instance==instance) { progress.scoped_popup=None; }
+            if progress.window_start.is_some_and(|b| b.popup_instance==instance) { progress.window_start=None; }
+            if progress.window_mode.is_some_and(|b| b.popup_instance==instance) { progress.window_mode=None; }
+            if progress.abort_ticket.as_ref().is_some_and(|(b,_,_)| b.popup_instance==instance) { progress.abort_ticket=None; }
+            if progress.progress_modal_owner==Some(instance) { progress.progress_modal_owner=None; }
         }
     }
     None
@@ -1623,8 +1682,9 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                         popup.failure_focus = FailureFocus::default();
                     }
                 }
-                // Keep failed card, including send rejection/timeout; only an
-                // exact applied actor receipt can establish a new launch turn.
+                // A false enqueue keeps the prior failure. A queued retry's
+                // exact rejection (or expiry) supplies its own failure;
+                // only an exact accepted actor receipt establishes a turn.
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if retry_library_launch(app, app_id, true, &mut actions) {
@@ -2836,6 +2896,42 @@ mod tests {
         assert!(preferred.contains(t!("Preferred copy in use")));
         assert!(preferred.contains(t!("View copies")));
         assert_ne!(all, preferred);
+    }
+
+    #[test]
+    fn w27_copy_busy_first_failure_and_retry_show_only_the_current_queued_cause() {
+        use CopyAdmissionFailure::*;
+        let mut p=LaunchPopup::new(42,"Synthetic".into(),0.0);
+        let first=selected_copy_failure(true,false,true,Some(OtherDeviceBusy)).unwrap();
+        assert!(p.present_copy_admission_failure(first,1.0));
+        assert!(matches!(&p.stage,Stage::Failed {message,preformatted:true}
+            if message==OtherDeviceBusy.message()));
+        assert_ne!(OtherDeviceBusy.message(),Unavailable.message());
+        assert_eq!(progress_deadline(&p,None,None),None);
+        // A retry that wasn't queued is not a new actor failure.
+        p.note_retry_enqueue(false);
+        assert!(matches!(&p.stage,Stage::Failed {message,..} if message==OtherDeviceBusy.message()));
+        p.note_retry_enqueue(true);
+        // Old/foreign or not-yet-delivered receipts are filtered to None:
+        // the selected retry waits for its own actor receipt.
+        assert_eq!(selected_copy_failure(true,false,true,None),None);
+        // A real current generic rejection replaces the prior busy text.
+        let second=selected_copy_failure(true,false,true,Some(Unavailable)).unwrap();
+        assert!(p.present_copy_admission_failure(second,2.0));
+        assert!(matches!(&p.stage,Stage::Failed {message,preformatted:true}
+            if message==Unavailable.message()));
+        assert!(!p.retry_not_queued);
+        // A later current retry can report its own busy reason.
+        p.note_retry_enqueue(true);
+        assert!(p.present_copy_admission_failure(selected_copy_failure(true,false,true,
+            Some(OtherDeviceBusy)).unwrap(),3.0));
+        assert!(matches!(&p.stage,Stage::Failed {message,..} if message==OtherDeviceBusy.message()));
+        for (online,expired,same_app) in [(false,false,true),(true,true,true),(true,false,false)] {
+            assert_eq!(selected_copy_failure(online,expired,same_app,Some(OtherDeviceBusy)),Some(Unavailable));
+        }
+        p.stage=Stage::Running(4.0);
+        assert!(!p.present_copy_admission_failure(OtherDeviceBusy,5.0));
+        assert!(matches!(p.stage,Stage::Running(_)));
     }
 
     #[test]

@@ -308,12 +308,25 @@ impl Machine {
     }
 
     pub fn confirmed_device(&mut self, scope: VoiceCallScope, input: bool) -> bool {
-        if self.call_scope() != Some(scope) { return false; }
+        // Selection/enumeration is never a microphone capture receipt.
+        if input || self.call_scope() != Some(scope) { return false; }
         let Some(active) = &mut self.active else { return false; };
         if active.phase != CallPhase::InCall || active.media_lost { return false; }
-        if input { active.no_mic = None; }
-        else { active.no_speakers = None; }
+        active.no_speakers = None;
         true
+    }
+
+    /// Only the actor calls this after exact live pinned stream, grant and
+    /// key-epoch validation. The machine independently requires joined
+    /// current explicit consent; merely choosing a device cannot clear a fault.
+    pub(super) fn confirmed_input_capture(&mut self, scope: VoiceCallScope) -> Option<Vec<Action>> {
+        if self.call_scope() != Some(scope) || self.muted() || !self.microphone_authorized() { return None; }
+        let active = self.active.as_mut()?;
+        if !active.joined || !active.engine_up || active.phase != CallPhase::InCall || active.media_lost { return None; }
+        let changed = active.no_mic.take().is_some();
+        let mut out = Vec::new();
+        if changed { self.send_status(&mut out); }
+        Some(out)
     }
 
     pub fn deaf(&self) -> bool {
@@ -612,7 +625,9 @@ impl Machine {
                 self.try_join(out);
                 self.send_status(out);
             }
-            EngineEvent::InputDeviceApplied { .. } | EngineEvent::OutputDeviceApplied { .. } => {}
+            EngineEvent::InputDeviceApplied { .. } | EngineEvent::OutputDeviceApplied { .. }
+            | EngineEvent::InputCaptureOpened(_) | EngineEvent::InputCaptureClosed(_)
+            | EngineEvent::InputCaptureFault { .. } => {}
             EngineEvent::Failed(why) => self.fail(why, out),
         }
     }
@@ -959,14 +974,22 @@ mod tests {
         assert!(m.confirmed_device(call, false));
         assert!(m.state().call.unwrap().speaker_problem.is_none());
 
+        m.handle_call(call, Input::Engine(EngineEvent::NoMic("input not yet opened".into())));
         m.grant_microphone(call);
         assert!(m.microphone_authorized());
+        assert!(!m.confirmed_device(call, true));
+        assert!(m.state().call.unwrap().mic_problem.is_some());
+        assert!(m.confirmed_input_capture(later).is_none());
+        assert!(m.confirmed_input_capture(call).is_some());
+        assert!(m.state().call.unwrap().mic_problem.is_none());
         assert!(m.handle_session(session, Input::Op(VoiceOp::SetMuted(true))).contains(&Action::Transmit(false)));
         assert!(!m.microphone_authorized());
-        assert!(m.confirmed_device(call, true));
+        assert!(!m.confirmed_device(call, true));
+        assert!(m.confirmed_input_capture(call).is_none());
         assert!(!m.microphone_authorized());
         m.handle_call(call, Input::Engine(EngineEvent::MediaLost));
         assert!(!m.confirmed_device(call, true));
+        assert!(m.confirmed_input_capture(call).is_none());
         m.handle_call(call, Input::Engine(EngineEvent::MediaBack));
         assert!(!m.microphone_authorized());
     }

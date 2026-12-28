@@ -335,6 +335,48 @@ enum PlaybackAction {
     Back,
 }
 
+/// A selection preview is not ordinary playback, nor a substitute for the
+/// trim modal's independent endpoint review. It owns the exact draft key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SelectionPreview {
+    key: TrimReviewKey,
+    launch_epoch: u64,
+}
+
+fn selection_contains(range: ClipTrimRange, seconds: f64) -> bool {
+    seconds.is_finite() && seconds >= f64::from(range.start_secs)
+        && seconds < f64::from(range.end_secs)
+}
+
+fn selection_frame_allowed(range: ClipTrimRange, ticket: u64, frame_ticket: u64,
+    authorized: bool, pts: f64) -> bool {
+    authorized && ticket != 0 && frame_ticket == ticket && selection_contains(range, pts)
+}
+
+fn selection_must_stop(range: ClipTrimRange, ticket: u64, clock: f64, ended: bool,
+    frame: Option<(u64, f64)>, authorized: bool) -> bool
+{
+    ended || !selection_contains(range, clock)
+        || frame.is_some_and(|(frame_ticket, pts)| !selection_frame_allowed(range,
+            ticket, frame_ticket, authorized, pts))
+}
+
+impl SelectionPreview {
+    fn matches(&self, active: Option<&TrimReviewKey>, launch_epoch: u64, source_current: bool) -> bool {
+        source_current && launch_epoch != 0 && self.launch_epoch == launch_epoch
+            && active == Some(&self.key)
+    }
+
+    fn selected(&self, g: &Gallery, app: &SteamApp, scope: AppId, page_epoch: u64) -> bool {
+        let active = g.trim.as_ref().and_then(TrimModalState::review_key);
+        let current = trim_visit(app, scope, page_epoch).is_some()
+            && self.key.current() && g.album.as_ref().and_then(Album::current_local_path).as_ref() == Some(&self.key.source);
+        self.matches(active.as_ref(), app.state.launch_epoch, current)
+    }
+
+    fn bounds_ok(&self, seconds: f64) -> bool { selection_contains(self.key.range, seconds) }
+}
+
 pub(super) struct Session {
     player: video::Player,
     lease: video::LocalPlayback,
@@ -356,6 +398,7 @@ pub(super) struct Session {
     seek_draft: Option<RailDraft>,
     volume_draft: Option<RailDraft>,
     preferred: bool,
+    selection: Option<SelectionPreview>,
 }
 
 struct Login {
@@ -386,10 +429,32 @@ impl Session {
     pub(super) fn open(
         g: &Gallery, app: &SteamApp, ctx: &egui::Context, source: PathBuf, origin: Id, view_epoch: u64,
     ) -> Option<Self> {
+        Self::open_inner(g, app, ctx, source, origin, view_epoch, None)
+    }
+
+    pub(super) fn open_selection(
+        g: &Gallery, app: &SteamApp, ctx: &egui::Context, key: TrimReviewKey,
+        origin: Id, view_epoch: u64,
+    ) -> Option<Self> {
+        let selection = SelectionPreview { key, launch_epoch: app.state.launch_epoch };
+        Self::open_inner(g, app, ctx, selection.key.source.clone(), origin, view_epoch, Some(selection))
+    }
+
+    fn open_inner(
+        g: &Gallery, app: &SteamApp, ctx: &egui::Context, source: PathBuf, origin: Id, view_epoch: u64,
+        selection: Option<SelectionPreview>,
+    ) -> Option<Self> {
         let scope = g.scope.clone()?;
+        let ready = match &selection {
+            None => g.selection_ready(true),
+            Some(preview) => g.pending.is_none() && g.pending_playback.is_none()
+                && g.local_player.is_none() && g.confirm.is_none() && !g.shared
+                && !g.filter_dropdown_open && g.steam_overlay.is_none()
+                && preview.selected(g, app, scope.1, view_epoch),
+        };
         if ctx.viewport_id() != egui::ViewportId::ROOT || app.exiting || app.login.cancelling
             || app.login.signing_in.is_some() || !g.same_scope(app, scope.1)
-            || !g.selection_ready(true) || !can_offer(g.album.as_ref(), g.shared)
+            || !ready || !can_offer(g.album.as_ref(), g.shared)
         {
             return None;
         }
@@ -403,7 +468,9 @@ impl Session {
             return None;
         }
         let asset = recording::owned_recording_assets(root, scope.0).remove(&source)?;
-        if !receipt_matches(&asset, scope.0, scope.1, &source) {
+        if !receipt_matches(&asset, scope.0, scope.1, &source)
+            || selection.as_ref().is_some_and(|p| u64::from(p.key.range.end_secs) * 1000 > asset.duration_ms)
+        {
             return None;
         }
         let name = a.names.get(a.at)?;
@@ -433,13 +500,21 @@ impl Session {
             // checks the authoritative unique manifest and exact open source.
             observed.verify(deadline, &abort).is_some_and(|version| tx.send(version).is_ok())
         }).ok()?;
-        let (player, lease) = video::Player::new_local(ctx, token, video::Options::default()).ok()?;
+        // Set silence before workers exist. new_local already disables
+        // autoplay/looping; no regular seek or mixer control is exposed below.
+        let opts = if selection.is_some() {
+            video::Options { muted: true, volume: 0.0, ..Default::default() }
+        } else { video::Options::default() };
+        let (mut player, lease) = video::Player::new_local(ctx, token, opts).ok()?;
+        if let Some(preview) = &selection {
+            player.seek(f64::from(preview.key.range.start_secs));
+        }
         Some(Self {
             player, lease, origin, scope, view_epoch, uid: recording_trim_uid(),
             login: Login::capture(&app.state), stamp, identity: identity_expected,
             publication, cancelled, initial: Some(InitialCheck { deadline, receipt }), verified: None,
             recheck: None, play_on_frame: true, closing: None, notice: None,
-            seek_draft: None, volume_draft: None, preferred: true,
+            seek_draft: None, volume_draft: None, preferred: true, selection,
         })
     }
 
@@ -448,6 +523,7 @@ impl Session {
             || app.login.signing_in.is_some() || g.shared || page_epoch != self.view_epoch
             || self.uid != recording_trim_uid() || !self.login.matches(&app.state)
             || g.scope.as_ref() != Some(&self.scope) || !g.same_scope(app, self.scope.1)
+            || self.selection.as_ref().is_some_and(|p| !p.selected(g, app, self.scope.1, page_epoch))
         {
             return false;
         }
@@ -509,6 +585,9 @@ impl Session {
             // Advance the decode epoch on active playback so no old PCM plays.
             if !self.player.is_paused() && self.player.status() != video::Status::Ended {
                 let pos = self.player.position();
+                if self.selection.as_ref().is_some_and(|p| !p.bounds_ok(pos)) {
+                    return Revoked(SourceChanged);
+                }
                 self.player.pause();
                 self.player.seek(pos);
                 self.play_on_frame = true;
@@ -541,6 +620,12 @@ impl Session {
     }
 
     fn playback_action(&mut self, action: PlaybackAction) {
+        // Selection preview runs once, silently, with only Back available. A
+        // regular seek, replay-from-zero or mixer command must never escape it.
+        if self.selection.is_some() {
+            if matches!(action, PlaybackAction::Back) { self.close(); }
+            return;
+        }
         match action {
             PlaybackAction::Toggle if self.player.is_paused() || self.player.status() == video::Status::Ended => {
                 self.player.play();
@@ -712,7 +797,29 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             Authorization::Pending => {}
         }
     }
+    // Check actual decoded PTS, not a requested seek target or playback clock.
+    // In particular the native decoder may supply a preceding EOF picture:
+    // that legitimate ordinary-playback fallback is forbidden for a selection.
+    let frame = authorized.then(|| s.player.local_decoded_frame()).flatten();
+    if let Some(preview) = &s.selection && s.closing.is_none() {
+        if !s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx())
+            || !s.player.muted() || s.player.volume() != 0.0
+        {
+            s.stop(Some(PlaybackNotice::SourceChanged));
+        } else if selection_must_stop(preview.key.range, s.lease.ticket(), s.player.position(),
+            s.player.status() == video::Status::Ended,
+            frame.as_ref().map(|f| (f.ticket, f.pts_seconds)), authorized)
+        {
+            s.close();
+        }
+    }
     if s.closing.is_some() {
+        // Clear the viewport before any stopping message: do not leave a
+        // previously rendered frame visible through revocation/worker join.
+        if visible {
+            ui.painter().with_clip_rect(area.intersect(ui.clip_rect()))
+                .rect_filled(area, 0.0, Color32::BLACK);
+        }
         if s.is_quiescent() {
             if valid {
                 let target = s.origin;
@@ -741,14 +848,25 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     }
 
     let scale = f.s.max(0.1);
-    let bar = (108.0 * scale).max(88.0).min(area.height() * 0.42);
-    let stage = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - bar));
+    let preview = s.selection.as_ref();
+    let bar = (if preview.is_some() { (64.0 * scale).max(52.0) }
+        else { (108.0 * scale).max(88.0) }).min(area.height() * 0.42);
+    let header = if preview.is_some() { (40.0 * scale).min(area.height() * 0.15) } else { 0.0 };
+    let stage = Rect::from_min_max(pos2(area.left(), area.top() + header), pos2(area.right(), area.bottom() - bar));
     let clip = ui.clip_rect().intersect(area);
     let painter = ui.painter().with_clip_rect(clip);
     painter.rect_filled(area, 0.0, Color32::BLACK);
+    if let Some(preview) = preview {
+        let range = preview.key.range;
+        let text = format!("{} · {} – {}", t!("Preview selection (muted)"),
+            playback_time(f64::from(range.start_secs)), playback_time(f64::from(range.end_secs)));
+        paint::line(&painter, pos2(area.center().x, area.top() + header * 0.5),
+            Align2::CENTER_CENTER, &text, w::font_bold(16.0 * scale), f.t.text, area.width());
+    }
     let mut proof = None;
-    if let Some(frame) = authorized.then(|| s.player.local_decoded_frame()).flatten()
-        .filter(|frame| frame.ticket == s.lease.ticket())
+    if let Some(frame) = frame.filter(|frame| frame.ticket == s.lease.ticket()
+        && s.selection.as_ref().is_none_or(|p| selection_frame_allowed(p.key.range,
+            s.lease.ticket(), frame.ticket, authorized, frame.pts_seconds)))
         && let Some(verified) = s.verified
     {
         let ratio = (stage.width() / frame.size.x).min(stage.height() / frame.size.y);
@@ -762,12 +880,41 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                     s.play_on_frame = false;
                     if s.player.status() != video::Status::Ended { s.player.play(); }
                 }
+            } else if s.selection.is_some() {
+                // The lease may be revoked between publication check and
+                // paint submission. Obscure this frame before presentation.
+                painter.rect_filled(stage, 0.0, Color32::BLACK);
+                s.close();
             }
         }
     }
     if proof.is_none() {
         paint::line(&painter, stage.center(), Align2::CENTER_CENTER,
             t!("Loading…"), w::font(20.0 * scale), f.t.text_dim, stage.width());
+    }
+
+    if s.selection.is_some() {
+        // The selected interval has no ordinary seek/volume/replay affordance.
+        // System B follows Gallery::cancel_playback, exactly like this Back.
+        let back = s.control(3);
+        bp.preferred = Some(back);
+        if s.preferred {
+            restore_focus(&mut bp.focus, back);
+            s.preferred = false;
+        }
+        let rect = Rect::from_min_max(pos2(area.left(), stage.bottom()), area.max).shrink(4.0 * scale);
+        let active = media_d01_visible(ui, rect, clip);
+        let hit = shelf_hit(active, || bp.focus.item(ui, back, rect, clip, Place::Page));
+        if rect.is_positive() {
+            paint::pill(ui, &f.t, rect, None, t!("Back to trim"), Kind::Secondary, &hit, scale, None);
+        }
+        if active && hit.activated && !bp.focus.moved {
+            s.close();
+            painter.rect_filled(stage, 0.0, Color32::BLACK);
+        }
+        bp.media.local_player = Some(s);
+        ui.ctx().request_repaint_after(SETTLE);
+        return true;
     }
 
     // Read the media clock only in a frame that could actually be submitted.
@@ -895,6 +1042,45 @@ mod tests{
         }}}
         assert!(!can_offer(None,false));assert!(!can_offer(None,true));
     }
+    #[test]
+    fn w27_selection_preview_is_half_open_and_requires_the_real_authorized_frame_ticket() {
+        let range = ClipTrimRange { start_secs: 3, end_secs: 8 };
+        for pts in [3.0, 5.5, 7.999] {
+            assert!(selection_frame_allowed(range, 9, 9, true, pts));
+        }
+        for pts in [f64::NAN, f64::INFINITY, 2.999, 8.0, 9.0] {
+            assert!(!selection_frame_allowed(range, 9, 9, true, pts));
+        }
+        assert!(!selection_frame_allowed(range, 9, 8, true, 5.0));
+        assert!(!selection_frame_allowed(range, 9, 9, false, 5.0));
+        assert!(!selection_frame_allowed(range, 0, 0, true, 5.0));
+        assert!(!selection_must_stop(range, 9, 3.0, false, None, false)); // loading
+        assert!(!selection_must_stop(range, 9, 5.0, false, Some((9, 5.0)), true));
+        assert!(selection_must_stop(range, 9, 8.0, false, Some((9, 7.99)), true));
+        assert!(selection_must_stop(range, 9, 5.0, true, Some((9, 5.0)), true));
+        assert!(selection_must_stop(range, 9, 3.0, false, Some((9, 2.99)), true));
+        assert!(selection_must_stop(range, 9, 5.0, false, Some((8, 5.0)), true));
+        assert!(selection_must_stop(range, 9, 5.0, false, Some((9, 5.0)), false));
+    }
+
+    #[test]
+    fn w27_selection_preview_ticket_dies_on_range_login_source_or_draft_replacement() {
+        let fixture = Fixture::new();
+        let key = TrimReviewKey { source: fixture.a.clone(),
+            stamp: recording::TrimSourceStamp::read(&fixture.a).unwrap(),
+            range: ClipTrimRange { start_secs: 1, end_secs: 3 }, total: 8 };
+        let preview = SelectionPreview { key: key.clone(), launch_epoch: 5 };
+        assert!(preview.matches(Some(&key), 5, true));
+        assert!(!preview.matches(Some(&key), 5, false));
+        assert!(!preview.matches(Some(&key), 6, true));
+        assert!(!preview.matches(None, 5, true));
+        let other = TrimReviewKey { range: ClipTrimRange { start_secs: 1, end_secs: 4 }, ..key.clone() };
+        assert!(!preview.matches(Some(&other), 5, true));
+        let other = TrimReviewKey { source: fixture.root.join("other.mp4"), ..key.clone() };
+        assert!(!preview.matches(Some(&other), 5, true));
+        assert!(!preview.bounds_ok(3.0));
+    }
+
     #[test]
     fn w25_coder10_scrub_clamps_to_real_clock_and_rejects_unknown_or_invalid_bounds() {
         let axis = Rect::from_min_max(pos2(10.0, 0.0), pos2(110.0, 4.0));
