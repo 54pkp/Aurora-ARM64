@@ -1714,7 +1714,7 @@ pub struct SteamApp {
     download_queue_restore_pending: bool,
     window_mode: Option<WindowMode>,
     pub(crate) bigpicture: crate::bigpicture::BigPicture,
-    // Native read-only pad observer; no per-paint SDL poll.
+    // Foreground-only native controller inventory; no action or IMU subscription.
     header_controller_observer: Option<crate::bigpicture::steam_ui::chrome::HeaderControllerObserver>,
     pub(crate) recording_ui: client_lifecycle::RecordingUiLifecycle,
     #[cfg(target_os = "linux")]
@@ -5672,6 +5672,45 @@ impl SteamApp {
     }
 }
 
+impl SteamApp {
+    fn header_controller_scope(
+        &self, ctx: &egui::Context, active: bool,
+    ) -> Option<crate::bigpicture::steam_ui::chrome::HeaderControllerScope> {
+        if ctx.viewport_id() != egui::ViewportId::ROOT || !active
+            || self.demo || self.hidden || self.exiting
+            || !ctx.input(|i| i.raw.focused && i.viewport().minimized != Some(true))
+        {
+            return None;
+        }
+        let (login, game) = self.qam_identity_epochs();
+        Some((self.state.steam_id, login, game))
+    }
+
+    fn sync_header_controller_observer(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        use crate::bigpicture::steam_ui::chrome;
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            return;
+        }
+        let scope = if frame.is_window_attached() { self.header_controller_scope(ctx, self.bigpicture.active) } else { None };
+        if self.header_controller_observer.as_ref()
+            .is_some_and(|observer| scope.is_none_or(|scope| !observer.belongs_to(scope)))
+        {
+            drop(self.header_controller_observer.take());
+        }
+        if let Some(scope) = scope.filter(|_| self.header_controller_observer.is_none()) {
+            self.header_controller_observer = Some(chrome::observe_header_controller_alert(ctx, scope));
+        }
+    }
+
+    pub(crate) fn header_controller_alert_remaining(&self, ctx: &egui::Context, active: bool) -> Option<std::time::Duration> {
+        // bigpicture::show has moved the actual view into its stack frame.
+        // Use that view, not the temporary placeholder in self.bigpicture.
+        let scope = self.header_controller_scope(ctx, active)?;
+        self.header_controller_observer.as_ref().filter(|observer| observer.belongs_to(scope))?
+            .remaining(std::time::Instant::now())
+    }
+}
+
 impl eframe::App for SteamApp {
     /// Runs before every frame, and also while the window gets no frames
     /// (minimized or behind a fullscreen game on Wayland). This drives the
@@ -5690,18 +5729,9 @@ impl eframe::App for SteamApp {
             use crate::bigpicture::steam_ui::chrome;
             let (login, game)=self.qam_identity_epochs();
             chrome::sync_footer_session(ctx,&mut self.bigpicture,(self.state.steam_id,login,game));
-            let observing=self.bigpicture.active && !self.demo && !self.hidden && !self.exiting;
-            if observing && self.header_controller_observer.is_none() {
-                self.header_controller_observer=Some(chrome::observe_header_controller_alert(ctx));
-            } else if !observing {
-                let old=self.header_controller_observer.take();
-                if old.is_some() {
-                    drop(old);
-                    chrome::clear_header_controller_alert(ctx);
-                }
-            }
         }
         self.handle_tray(ctx, frame, &mut actions);
+        self.sync_header_controller_observer(ctx, frame);
         #[cfg(target_os="linux")]
         self.bigpicture.voice_root_tick(ctx,&self.state,!self.hidden && !self.exiting
             && !self.demo && frame.is_window_attached() && self.anti_cheat_notices.is_empty()
@@ -5817,6 +5847,7 @@ impl eframe::App for SteamApp {
         // belong here, once concrete producer/consumer APIs land.
         self.poll_client_lifecycle(ctx, frame.is_window_attached());
         if self.exiting { return; }
+        self.sync_header_controller_observer(ctx, frame);
         self.tick_power_and_battery_policies(ctx);
         self.publish_standalone_hud_launch(ctx);
         crate::overlay::logic(self, ctx);
@@ -5840,6 +5871,7 @@ impl eframe::App for SteamApp {
             }
         }
         // Includes viewport close, shell/tray toggles, navigation and early UI returns.
+        self.sync_header_controller_observer(ctx, frame);
         self.sync_client_wake_routes();
         if ctx.viewport_id() == egui::ViewportId::ROOT && frame.is_window_attached()
             && !self.demo && !self.exiting && self.client_lifecycle.borrow().managed()
@@ -6510,6 +6542,7 @@ impl eframe::App for SteamApp {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         #[cfg(target_os = "linux")]
         self.reset_voice_ptt();
+        drop(self.header_controller_observer.take());
         if !self.demo { crate::bigpicture::revoke_recording_ui(self); }
         #[cfg(target_os = "linux")]
         self.recording_trim.invalidate();

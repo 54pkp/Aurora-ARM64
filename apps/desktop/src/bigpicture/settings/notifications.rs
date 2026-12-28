@@ -25,6 +25,9 @@ thread_local! {
     static NOTIF_FILE_STATE: std::cell::Cell<(NotifRead, bool)> = const {
         std::cell::Cell::new((NotifRead::Saved, false))
     };
+    static NOTIF_VIEW_PATH: std::cell::RefCell<Option<std::path::PathBuf>> = const {
+        std::cell::RefCell::new(None)
+    };
 }
 
 fn load_notif_policy_from_path(path: &std::path::Path) -> std::io::Result<notif_rules::NotificationPolicy> {
@@ -37,6 +40,7 @@ pub(super) fn load_notif_policy_from_disk() -> std::io::Result<notif_rules::Noti
     load_notif_policy_from_path(&client::store::config_dir().join(NOTIF_RULES_FILENAME))
 }
 
+#[cfg(test)]
 fn save_notif_policy_to_path(
     path: &std::path::Path,
     policy: &notif_rules::NotificationPolicy,
@@ -46,22 +50,26 @@ fn save_notif_policy_to_path(
     save_json_atomic(path, &json)
 }
 
-pub(super) fn save_notif_policy_to_disk(policy: &notif_rules::NotificationPolicy) -> std::io::Result<()> {
-    save_notif_policy_to_path(&client::store::config_dir().join(NOTIF_RULES_FILENAME), policy)?;
-    notif_rules::invalidate_live_policy_readback();
-    Ok(())
-}
-
 fn apply_live_notif_change(
     current: &mut notif_rules::NotificationPolicy,
-    change: impl FnOnce(&mut notif_rules::NotificationPolicy),
+    observed: Option<&notif_rules::PolicyObservation>,
+    edit: notif_rules::PolicyEdit,
 ) -> Option<Action> {
-    let mut desired = current.clone();
-    change(&mut desired);
-    if desired == *current { return None; }
     let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
-    match display_ergonomics::persist_preference_fields(&path, current, &desired,
-        notif_rules::NotificationPolicy::default())
+    let result = observed.ok_or(notif_rules::PolicyWriteError::Invalid)
+        .and_then(|observed| notif_rules::transact_policy(&path, observed, edit,
+            |path,json| {
+                if client::store::config_dir().join(NOTIF_RULES_FILENAME) != path {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                save_json_atomic(path,json)
+            }))
+        .and_then(|readback| {
+            if client::store::config_dir().join(NOTIF_RULES_FILENAME) != path {
+                Err(notif_rules::PolicyWriteError::ScopeChanged)
+            } else { Ok(readback) }
+        });
+    match result
     {
         Ok(observed) => {
             *current = observed;
@@ -70,6 +78,9 @@ fn apply_live_notif_change(
             None
         }
         Err(_) => {
+            // Retain the last effective row/focus. A changed or invalid disk
+            // source is refreshed for explicit re-review, not automatically retried.
+            notif_rules::invalidate_live_policy_readback();
             NOTIF_FILE_STATE.set((NOTIF_FILE_STATE.get().0, true));
             Some(Action::Toast(t!("Could not save notification settings. The change was not applied.").into()))
         }
@@ -379,6 +390,7 @@ fn channel_disabled_note(
 // Its ID and order do not depend on focus, DND, current event data or save outcome.
 fn local_notification_cell(
     policy: &notif_rules::NotificationPolicy,
+    observation: Option<&notif_rules::PolicyObservation>,
     key: &'static str,
     label: &'static str,
     category: EventCategory,
@@ -394,51 +406,56 @@ fn local_notification_cell(
             value: disabled.unwrap_or(t!("Unavailable")).into(),
         };
     };
+    let observed = observation.cloned();
     toggle_enabled(
         key, label, disabled.unwrap_or(note), on, disabled.is_none(),
         act(move |bp, f, _| {
-            // Recheck dependencies against the actual settings state at activation.
-            if channel_disabled_note(&bp.settings.notif_policy, category, channel).is_none() {
-                f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy, |next| {
-                    next.toggle_cell(category, channel);
-                }));
-            }
+            // The intended target is the original rendered value, not a toggle
+            // of an asynchronously replaced policy. Storage rechecks sound gates.
+            f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy,
+                observed.as_ref(), notif_rules::PolicyEdit::Cell(category, channel, !on)));
         }),
     )
 }
 
+#[cfg(test)]
 fn local_notification_event_rows(policy: &notif_rules::NotificationPolicy) -> Vec<Row> {
+    local_notification_event_rows_observed(policy, None)
+}
+
+fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPolicy,
+    observation: Option<&notif_rules::PolicyObservation>) -> Vec<Row> {
     let mut rows = Vec::new();
     rows.push(Row::Info {
         label: t!("Client notifications").into(),
         value: t!("Pop-ups and sound").into(),
     });
     rows.extend([
-        local_notification_cell(policy, "notif-achievements",
+        local_notification_cell(policy, observation, "notif-achievements",
             t!("Achievement unlocked pop-ups"), EventCategory::AchievementUnlocked, Channel::Popup,
             t!("Show a toast when you earn an achievement.")),
-        local_notification_cell(policy, "notif-achievements-sound",
+        local_notification_cell(policy, observation, "notif-achievements-sound",
             t!("Achievement unlocked sound"), EventCategory::AchievementUnlocked, Channel::Sound,
             t!("Play a sound for a new confirmed unlock in the current game.")),
-        local_notification_cell(policy, "notif-achievements-ingame",
+        local_notification_cell(policy, observation, "notif-achievements-ingame",
             t!("Achievement pop-ups while playing"), EventCategory::AchievementUnlocked, Channel::WhilePlaying,
             t!("The pop-up and quiet-mode settings still apply.")),
-        local_notification_cell(policy, "notif-downloads",
+        local_notification_cell(policy, observation, "notif-downloads",
             t!("Download complete pop-ups"), EventCategory::DownloadComplete, Channel::Popup,
             t!("Show a toast when a game download finishes.")),
-        local_notification_cell(policy, "notif-downloads-sound",
+        local_notification_cell(policy, observation, "notif-downloads-sound",
             t!("Download complete sound"), EventCategory::DownloadComplete, Channel::Sound,
             t!("Play a sound for a completed download, even when its pop-up is off.")),
-        local_notification_cell(policy, "notif-downloads-ingame",
+        local_notification_cell(policy, observation, "notif-downloads-ingame",
             t!("Download complete pop-ups while playing"), EventCategory::DownloadComplete, Channel::WhilePlaying,
             t!("The pop-up and quiet-mode settings still apply.")),
-        local_notification_cell(policy, "notif-screenshot",
+        local_notification_cell(policy, observation, "notif-screenshot",
             t!("Screenshot saved pop-ups"), EventCategory::ScreenshotSaved, Channel::Popup,
             t!("Show confirmation when a screenshot is saved.")),
-        local_notification_cell(policy, "notif-screenshot-sound",
+        local_notification_cell(policy, observation, "notif-screenshot-sound",
             t!("Screenshot saved sound"), EventCategory::ScreenshotSaved, Channel::Sound,
             t!("Play a sound for a confirmed save, even when its pop-up is off.")),
-        local_notification_cell(policy, "notif-screenshot-ingame",
+        local_notification_cell(policy, observation, "notif-screenshot-ingame",
             t!("Screenshot pop-ups while playing"), EventCategory::ScreenshotSaved, Channel::WhilePlaying,
             t!("Screenshot confirmation can remain visible during Do Not Disturb.")),
     ]);
@@ -447,13 +464,13 @@ fn local_notification_event_rows(policy: &notif_rules::NotificationPolicy) -> Ve
         value: t!("Pop-ups").into(),
     });
     rows.extend([
-        local_notification_cell(policy, "notif-chat-message-toast",
+        local_notification_cell(policy, observation, "notif-chat-message-toast",
             t!("Direct chat message pop-ups"), EventCategory::ChatMessage, Channel::Popup,
             t!("The shared chat, Steam inbox and quiet-mode settings still apply.")),
-        local_notification_cell(policy, "notif-chat-message-sound",
+        local_notification_cell(policy, observation, "notif-chat-message-sound",
             t!("Direct chat message sound"), EventCategory::ChatMessage, Channel::Sound,
             t!("Play a sound for incoming messages without showing their contents.")),
-        local_notification_cell(policy, "notif-chat-message-ingame",
+        local_notification_cell(policy, observation, "notif-chat-message-ingame",
             t!("Chat pop-ups while playing"), EventCategory::ChatMessage, Channel::WhilePlaying,
             t!("The pop-up and quiet-mode settings still apply.")),
     ]);
@@ -461,29 +478,34 @@ fn local_notification_event_rows(policy: &notif_rules::NotificationPolicy) -> Ve
 }
 
 pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row> {
-    if !bp.settings.notif_policy_loaded {
-        bp.settings.notif_policy_loaded = true;
-        let (policy, read) = notif_load_view(load_notif_policy_from_disk(), notif_rules::live_policy);
-        bp.settings.notif_policy = policy;
-        NOTIF_FILE_STATE.set((read, false));
-    } else {
-        // Use the same bounded disk revision cache as the pop-up renderer.
-        // A stale last-good runtime projection isn't a successful disk read.
-        use notif_rules::PolicyReadState::*;
-        let (policy, read) = notif_rules::live_policy_readback();
-        let read = match read {
-            Saved => { bp.settings.notif_policy = policy; NotifRead::Saved }
-            FirstUse => { bp.settings.notif_policy = policy; NotifRead::FirstUse }
-            Invalid => { bp.settings.notif_policy = protected_notif_view(policy); NotifRead::Corrupt }
-            Unreadable => { bp.settings.notif_policy = protected_notif_view(policy); NotifRead::Unreadable }
-        };
-        NOTIF_FILE_STATE.set((read, NOTIF_FILE_STATE.get().1));
-    }
+    let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
+    let path_changed = NOTIF_VIEW_PATH.with(|prior| {
+        let changed = prior.borrow().as_ref() != Some(&path);
+        if changed { *prior.borrow_mut() = Some(path); }
+        changed
+    });
+    let reset = !bp.settings.notif_policy_loaded || path_changed;
+    bp.settings.notif_policy_loaded = true;
+    if reset { notif_rules::invalidate_live_policy_readback(); }
+    // A last-good protected projection is not an edit authorization receipt.
+    use notif_rules::PolicyReadState::*;
+    let (policy, read, observation) = notif_rules::live_policy_observation();
+    let read = match read {
+        Saved => { bp.settings.notif_policy = policy; NotifRead::Saved }
+        FirstUse => { bp.settings.notif_policy = policy; NotifRead::FirstUse }
+        Invalid => { bp.settings.notif_policy = protected_notif_view(policy); NotifRead::Corrupt }
+        Unreadable => { bp.settings.notif_policy = protected_notif_view(policy); NotifRead::Unreadable }
+    };
+    NOTIF_FILE_STATE.set((read, !reset && NOTIF_FILE_STATE.get().1));
     let policy = &bp.settings.notif_policy;
     let schedule = policy.popup_schedule();
     let schedule_idx = PopupSchedule::ALL.iter().position(|mode| *mode == schedule).unwrap_or(0);
     let corner = policy.corner;
     let corner_idx = TOAST_CORNERS.iter().position(|c| *c == corner).unwrap_or(0);
+    let schedule_receipt = observation.clone();
+    let sound_receipt = observation.clone();
+    let corner_receipt = observation.clone();
+    let sound_target = !policy.play_popup_sounds;
     let mut rows = vec![
         choice(
             "notif-popup-schedule",
@@ -492,12 +514,11 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
             popup_schedule_label(schedule).to_string(),
             schedule_idx == 0,
             schedule_idx + 1 >= PopupSchedule::ALL.len(),
-            menu_step(PopupSchedule::ALL.map(popup_schedule_label), Some(schedule_idx), |bp, f, _, change| {
-                let target = change.item(&PopupSchedule::ALL, bp.settings.notif_policy.popup_schedule());
-                if target != bp.settings.notif_policy.popup_schedule() {
-                    f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy, |next| {
-                        next.set_popup_schedule(target);
-                    }));
+            menu_step(PopupSchedule::ALL.map(popup_schedule_label), Some(schedule_idx), move |bp, f, _, change| {
+                let target = change.item(&PopupSchedule::ALL, schedule);
+                if target != schedule {
+                    f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy,
+                        schedule_receipt.as_ref(), notif_rules::PolicyEdit::Schedule(target)));
                 }
             }),
         ),
@@ -506,10 +527,9 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
             t!("Play notification toast sounds"),
             t!("Mute the app's toast sounds without changing individual event preferences."),
             policy.play_popup_sounds,
-            act(|bp, f, _| {
-                f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy, |next| {
-                    next.play_popup_sounds = !next.play_popup_sounds;
-                }));
+            act(move |bp, f, _| {
+                f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy,
+                    sound_receipt.as_ref(), notif_rules::PolicyEdit::MasterSound(sound_target)));
             }),
         ),
         toggle(
@@ -526,10 +546,12 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
             toast_corner_label(corner).to_string(),
             corner_idx == 0,
             corner_idx + 1 >= TOAST_CORNERS.len(),
-            menu_step(TOAST_CORNERS.map(toast_corner_label), Some(corner_idx), |bp, f, _, change| {
-                f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy, |next| {
-                    next.corner = change.item(&TOAST_CORNERS, next.corner);
-                }));
+            menu_step(TOAST_CORNERS.map(toast_corner_label), Some(corner_idx), move |bp, f, _, change| {
+                let target = change.item(&TOAST_CORNERS, corner);
+                if target != corner {
+                    f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy,
+                        corner_receipt.as_ref(), notif_rules::PolicyEdit::Corner(target)));
+                }
             }),
         ),
         toggle(
@@ -554,7 +576,7 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags) -> Vec<Row
             flag(|x| &mut x.toast_notifications),
         ),
     ];
-    rows.extend(local_notification_event_rows(policy));
+    rows.extend(local_notification_event_rows_observed(policy, observation.as_ref()));
     rows.push(Row::Button {
         key: "notif-open-inbox".into(),
         icon: icons::BELL,

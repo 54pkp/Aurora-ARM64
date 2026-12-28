@@ -2005,7 +2005,7 @@ impl Panel {
         if show_advanced {
             let scope = self.store.active_scope(active_app);
             if steam_skin {
-                qa_caption(rows, t!("Performance settings"));
+                performance_settings_title(rows);
                 rows.note(match scope {
                     ProfileScope::Global => t!("Using the default profile"),
                     ProfileScope::PerGame(_) => t!("Using the per-game profile"),
@@ -3270,14 +3270,23 @@ fn armada_power_choice(rows: &mut DrawerRows<'_>, step: Step, value: &str) -> (i
 // Native Steam mode switch is a centered full-width button rather than
 // the icon/value action row used for unrelated QAM controls.
 fn view_mode_button(rows: &mut DrawerRows<'_>, label: &str) -> bool {
+    use super::super::steam_ui::qam::performance;
     let id = qa_id("perf-advanced-view");
-    let rect = rows.next_rect(48.0);
-    rows.y = rect.bottom();
-    let clip = if rows.active && rows.ui.is_enabled() { rows.clip } else { egui::Rect::NOTHING };
-    let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
-    super::super::steam_ui::qam::performance::draw_view_mode_button(
-        rows.ui, rect, rows.clip, rows.s, hit.focused, label);
+    let row = rows.next_rect(performance::VIEW_MODE_ROW_HEIGHT);
+    rows.y = row.bottom();
+    let Some(face) = performance::view_mode_button_face(row, rows.s) else { return false; };
+    let visible_clip = rows.clip.intersect(rows.ui.clip_rect());
+    let hit_clip = if rows.active && rows.ui.is_enabled() { visible_clip } else { egui::Rect::NOTHING };
+    let hit = rows.focus.item(rows.ui, id, face, hit_clip, rows.place);
+    performance::draw_view_mode_button(rows.ui, face, visible_clip, rows.s, hit.focused, label);
     rows.active && rows.ui.is_enabled() && hit.activated
+}
+
+/// Preserve the production heading's layout and following scope/help notes.
+fn performance_settings_title(rows: &mut DrawerRows<'_>) {
+    let rect = rows.next_rect(26.0);
+    super::super::steam_ui::qam::performance::draw_performance_settings_title(
+        rows.ui, rect, rows.clip, rows.s, t!("Performance settings"));
 }
 
 fn profile_heading(rows: &mut DrawerRows<'_>, scope: ProfileScope, no_game: bool, state: &client::State) {
@@ -3285,6 +3294,71 @@ fn profile_heading(rows: &mut DrawerRows<'_>, scope: ProfileScope, no_game: bool
     scope_row(rows, scope, state);
     if no_game {
         rows.note(t!("Launch a game to enable a per-game profile. Changes here apply to the global profile."));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w17_view_mode_real_focus_uses_face_and_consumes_one_activation() {
+    use super::super::{focus::Place, steam_ui::qam::performance};
+    for s in [0.85_f32, 1.0, 1.5] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(800., 600.));
+        let theme = ui::Theme::daylight();
+        let mut focus = super::super::focus::Focus::default();
+        let id = qa_id("perf-advanced-view");
+        focus.current = Some(id);
+        let row = egui::Rect::from_min_size(pos2(210., 160.), vec2(160., 48. * s));
+        let face = performance::view_mode_button_face(row, s).unwrap();
+        let mut basic = false;
+        let mut frame = |press, clip, events| {
+            let mut activated = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                focus.begin(ui, None, press);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip,
+                    span: egui::Rangef::new(row.left(), row.right()), y: row.top(),
+                    s, active: true, place: Place::Page, open_style: true,
+                };
+                activated = view_mode_button(&mut rows, if basic { "Advanced View" } else { "Basic View" });
+                assert!((rows.y - row.bottom()).abs() < 0.001); // allocation stays 48
+                let (registered, place) = rows.focus.focused().unwrap();
+                assert!((registered.top() - face.top()).abs() < 0.001);
+                assert!((registered.bottom() - face.bottom()).abs() < 0.001);
+                assert_eq!(place, Place::Page);
+                performance_settings_title(&mut rows);
+                assert_eq!(rows.focus.current, Some(id));
+                assert_eq!(rows.focus.focused(), Some((registered, place)));
+            });
+            out.textures_delta.clear();
+            if activated { basic = !basic; }
+            activated
+        };
+        assert!(!frame(false, screen, vec![]));
+        assert!(frame(true, screen, vec![]));
+        assert!(!frame(false, screen, vec![]));
+
+        let click = |p, pressed| vec![egui::Event::PointerMoved(p),
+            egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary,
+                pressed, modifiers: egui::Modifiers::NONE }];
+        let upper = pos2(face.center().x, row.top() + s);
+        let lower = pos2(face.center().x, row.bottom() - s);
+        for p in [upper, lower] {
+            assert!(!frame(false, screen, click(p, true)));
+            assert!(!frame(false, screen, click(p, false)));
+        }
+        let clip = egui::Rect::from_min_max(screen.min, pos2(screen.right(), face.center().y));
+        assert!(!frame(false, clip, vec![]));
+        let hidden = pos2(face.center().x, face.bottom() - s);
+        assert!(!frame(false, clip, click(hidden, true)));
+        assert!(!frame(false, clip, click(hidden, false)));
+        let visible = pos2(face.center().x, face.top() + 4. * s);
+        assert!(!frame(false, clip, click(visible, true)));
+        assert!(frame(false, clip, click(visible, false)));
+        assert!(!frame(false, clip, vec![]));
+        assert!(!basic); // exactly one A + one visible click, no blank/clipped clicks
     }
 }
 

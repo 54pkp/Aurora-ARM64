@@ -1163,6 +1163,26 @@ fn pause_or_wake_queued_before_a_same_app_replacement_is_stale() {
     }
 }
 
+// A dropped admission (including any existing busy/cloud guard above Play)
+// must not confirm a failure card or silently dispatch another copy.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct CopyAdmission {
+    ticket: crate::LaunchCopyTicket,
+    sink: Sink,
+    accepted: bool,
+    fresh: bool,
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl Drop for CopyAdmission {
+    fn drop(&mut self) {
+        if !self.accepted {
+            (self.sink)(Event::LaunchCopyReceipt(crate::LaunchCopyReceipt {
+                ticket: self.ticket.clone(), status: crate::LaunchCopyStatus::Rejected,
+            }));
+        }
+    }
+}
+
 // Stamp before enqueueing. A StopGame already waiting in the channel
 // must not apply to a later launch of the same AppId.
 pub(super) struct Queued {
@@ -1439,6 +1459,8 @@ impl Queued {
             Command::CloudPreferences { account, enabled, disabled, steam_root } =>
                 inbox.issue_at(Some(*account), *enabled, disabled, steam_root.as_deref()),
             Command::CloudSettings { disabled, steam_root } => inbox.issue_at(None, true, disabled, steam_root.as_deref()),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::LaunchSelected { .. } => inbox.revision(),
             Command::CloudSync { .. } | Command::CloudDelete { .. } | Command::ReviewCloudChoice { .. } | Command::PlayWithoutCloudChoice { .. }
             | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } => inbox.revision(),
             _ => 0,
@@ -1447,7 +1469,7 @@ impl Queued {
         let issued = if download_action(&command) || workshop_change(&command) || family_request(&command) || matches!(&command, Command::LoadSteamCollections | Command::SaveSteamCollections { .. }) {
             crate::download::held::ticket()
         } else if matches!(command,
-            Command::Launch { .. } | Command::LaunchWithoutCloud { .. } | Command::CloudSync { then_launch: Some(_), .. }
+            Command::LaunchSelected { .. } | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } | Command::CloudSync { then_launch: Some(_), .. }
                 | Command::ReviewCloudChoice { then_launch: Some(_), .. } | Command::PlayWithoutCloudChoice { .. }
             | Command::CancelLaunch { .. } | Command::AbortPendingLaunch(_) | Command::StopGame { .. }
         ) { odin_stop::order() } else { 0 };
@@ -6750,7 +6772,11 @@ async fn online(
         }};
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut last_copy_attempt = 0u64;
     loop {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut copy_admission: Option<CopyAdmission> = None;
         let conn = st.conn.clone();
         #[cfg(target_os = "linux")]
         let mut issued = 0;
@@ -6797,7 +6823,21 @@ async fn online(
                 cloud_review = item.cloud_review;
                 #[cfg(target_os = "linux")]
                 { issued = item.issued; join_scope = item.friend_join; }
-                item.command
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let command = match item.command {
+                    Command::LaunchSelected { ticket, args } => {
+                        let command = Command::Launch { app_id: ticket.app_id(), install_dir: ticket.game.install_dir.clone(),
+                            args: args.with_selected_copy(&ticket.game, ticket.volume.clone()) };
+                        let fresh = ticket.attempt() > last_copy_attempt;
+                        if fresh { last_copy_attempt = ticket.attempt(); }
+                        copy_admission = Some(CopyAdmission { ticket, sink: sink.clone(), accepted: false, fresh });
+                        command
+                    }
+                    other => other,
+                };
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let command = item.command;
+                command
             }) {
                 None => {
                     st.record_active_unconnected_play();
@@ -7053,7 +7093,22 @@ async fn online(
                     }
                 }
                 Some(Command::Launch { app_id, install_dir, args }) => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if let Some(grant) = copy_admission.as_ref() {
+                        let ticket = &grant.ticket;
+                        if !grant.fresh || ticket.expired()
+                            || !ticket.matches_context(st.me, st.launch_epoch)
+                            || st.link != Link::Online || st.other_device_blocks_play()
+                            || !ticket.current_copy() || args.check_selected_copy(app_id, &install_dir).is_err()
+                        { continue; }
+                    }
                     st.cloud_turn += 1;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if let Some(grant) = copy_admission.as_mut() {
+                        grant.accepted = true;
+                        sink(Event::LaunchCopyReceipt(crate::LaunchCopyReceipt { ticket: grant.ticket.clone(),
+                            status: crate::LaunchCopyStatus::Accepted(st.launch_scope(app_id, crate::LaunchPhase::Prepare)) }));
+                    }
                     st.launch_receipt(app_id, crate::LaunchPhase::Prepare, crate::LaunchOutcome::Begun, sink);
                     if st.other_device_blocks_play() {
                         st.launch_failed(app_id, crate::LaunchPhase::Prepare, "This Steam account is playing on another device.".into(), sink);

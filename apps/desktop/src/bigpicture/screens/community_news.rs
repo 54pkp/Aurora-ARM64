@@ -3,7 +3,7 @@
 use super::*;
 use super::super::steam_skin::SpPalette;
 use crate::builtin::hub::rich::{self, Block};
-use client::hub::News;
+use client::hub::{News, NEWS_LIST};
 use egui::{Stroke, StrokeKind};
 use model::SteamId;
 use std::sync::Arc;
@@ -14,7 +14,8 @@ pub(crate) enum View {
     Headlines(AppId),
     // Freeze the selected text once. A late cache replacement must not
     // replace the article under the reader or cause a reparse per frame.
-    Article { app: AppId, gid: u64, title: Arc<str>, text: Arc<str>, alternate: Option<Arc<str>>, revealed: bool },
+    Article { app: AppId, gid: u64, title: Arc<str>, text: Arc<str>, alternate: Option<Arc<str>>, revealed: bool,
+        login: u64, news_scope: u64, language: Arc<str> },
 }
 
 impl std::fmt::Debug for View {
@@ -32,11 +33,12 @@ impl View {
         }
     }
 
-    fn article(app: AppId, gid: u64, news: &News) -> Self {
+    fn article(app: AppId, gid: u64, news: &News, login: u64, news_scope: u64, language: &str) -> Self {
         let doc = rich::parse(bounded(&news.contents, 32 * 1024));
         let (text, spoilers) = body(&doc.blocks, false);
         let alternate = spoilers.then(|| Arc::from(body(&doc.blocks, true).0));
-        Self::Article { app, gid, title: article_title(&news.title).into(), text: text.into(), alternate, revealed: false }
+        Self::Article { app, gid, title: article_title(&news.title).into(), text: text.into(), alternate, revealed: false,
+            login, news_scope, language: language.into() }
     }
 
     pub(crate) fn toggle(&mut self) {
@@ -81,6 +83,9 @@ struct SessionTransition {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct NewsSession {
     owner: SteamId,
+    login: u64,
+    news_scope: u64,
+    language: &'static str,
     online: bool,
     in_flight: Option<(SteamId, AppId)>,
     stale_wait: bool,
@@ -181,7 +186,7 @@ fn bounded(raw: &str, max_bytes: usize) -> &str {
 fn regional_error(error: &str) -> bool {
     let message = bounded(error, 512).to_ascii_lowercase();
     ["not available in your region", "not available in your country", "region restricted", "region-restricted",
-        "restrictedcountry", "unavailable for legal reasons"].iter().any(|marker| message.contains(*marker))
+        "restrictedcountry", "restricted in your region", "unavailable for legal reasons", "http 451"].iter().any(|marker| message.contains(*marker))
 }
 
 fn region_denied(cached: Option<&Result<Vec<News>, String>>) -> bool {
@@ -239,12 +244,14 @@ fn resolve_post_focus(
         .map(|id| post_row_id(owner, app, id))
 }
 
-fn request(f: &mut Frame, owner: SteamId, app: AppId) -> bool {
-    if super::broadcasts::with_home(f, |home, ctx| home.pad_news(ctx, owner, app)).is_none() {
-        f.actions.push(Action::Toast(t!("This page isn't available").into()));
-        return false;
+fn request(f: &mut Frame, owner: SteamId, app: AppId, retry: bool) -> bool {
+    match super::broadcasts::with_home(f, |home, ctx| home.pad_news(ctx, owner, app, retry)) {
+        Some(accepted) => accepted,
+        None => {
+            f.actions.push(Action::Toast(t!("This page isn't available").into()));
+            false
+        }
     }
-    true
 }
 
 // Only render the text. No link handlers, remote images or embedded players.
@@ -333,13 +340,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         return 0.0;
     }
     let online = f.app.state.online();
-    let mut session = ui.ctx().data(|d| d.get_temp::<NewsSession>(session_key())).unwrap_or_default();
-    let transition = session.observe(owner, online);
-    if transition.purge_all {
-        f.app.state.hub.news.clear();
-    } else if transition.purge_errors {
-        f.app.state.hub.news.retain(|_, res| res.is_ok());
+    // qam_login_generation is the signed App event generation, not a game
+    // launch epoch or a SteamId comparison. Both it and the news book must match.
+    let login = f.app.qam_identity_epochs().0;
+    if login == 0 {
+        bp.back(f.now);
+        return 0.0;
     }
+    let news_scope = f.app.state.hub.news_scope();
+    let language = i18n::language().steam_name();
+    let mut session = ui.ctx().data(|d| d.get_temp::<NewsSession>(session_key())).unwrap_or_default();
+    if session.owner != owner || session.login != login || session.news_scope != news_scope || session.language != language {
+        session = NewsSession { owner, login, news_scope, language, online, ..Default::default() };
+    }
+    session.observe(owner, online);
     let active_app = match &view {
         View::Headlines(app) => Some(*app),
         View::Article { app, .. } => Some(*app),
@@ -366,14 +380,23 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         && bp.menu.is_none()
         && bp.quick_access.is_none()
         && super::super::handoff::focused(ui.ctx());
-    if let View::Article { app, title, text, .. } = &view {
+    if let View::Article { app, title, text, login: opened_login, news_scope: opened_scope, language: opened_lang, .. } = &view {
+        if *opened_login != login || *opened_scope != news_scope || opened_lang.as_ref() != language {
+            // Never re-label a frozen article across a same-account re-login
+            // or language change. Go back to the scoped list and fetch there.
+            ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
+            bp.back(f.now);
+            ui.ctx().request_repaint();
+            return 0.0;
+        }
         ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
         // No selectable links in the text reader. Keep the fallback tab
         // from looking like the target of a controller press.
         bp.focus.hide_ring();
         let width = width.min(1100.0 * s);
         // Never keep painting a frozen article after an explicit regional denial.
-        if region_denied(f.app.state.hub.news.get(app)) {
+        let read = f.app.state.hub.news_read(owner, *app, language, NEWS_LIST, false);
+        if read.region || region_denied(read.result.as_deref()) {
             return paint::wrapped(ui.painter(), pos2(left, y),
                 t!("Steam reports that this content is restricted in your region."),
                 w::font(22.0 * s), c_text, width, usize::MAX).bottom() - top + 36.0 * s;
@@ -417,7 +440,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     }
     if !online {
         let banner = match &view {
-            View::Headlines(app) if f.app.state.hub.news.get(app).is_some_and(Result::is_ok) => {
+            View::Headlines(app) if f.app.state.hub.news_read(owner, *app, language, NEWS_LIST, false)
+                .result.as_deref().is_some_and(Result::is_ok) => {
                 t!("Offline. Showing cached news only.")
             }
             View::Games(_) => offline_title(&f.app.state.link),
@@ -433,30 +457,21 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     // once on entry instead of showing a load failure before any request.
     if let View::Headlines(app) = &view
         && online
-        && session.in_flight.is_none()
         && session.auto_started != Some((owner, *app))
-        && !f.app.state.hub.news.contains_key(app)
     {
+        let current = f.app.state.hub.news_read(owner, *app, language, NEWS_LIST, false);
         session.auto_started = Some((owner, *app));
-        session.start_request(owner, *app);
-        if !request(f, owner, *app) {
-            session.finish_request(owner, *app);
+        if current.result.is_none() && current.wait.is_none() {
+            session.start_request(owner, *app);
+            if !request(f, owner, *app, false) { session.finish_request(owner, *app); }
         }
     }
-    // A pending read gets a single timeout wake only when it belongs to this
-    // active (owner, app) and online session. Drawing the list never starts a read.
-    let wait = if let View::Headlines(app) = &view
-        && session.allows_wait(owner, *app)
-        && !f.app.state.hub.news.get(app).is_some_and(Result::is_ok)
-    {
-        super::broadcasts::with_home(f, |home, _| home.pad_news_wait(*app)).flatten()
-    } else {
-        None
-    };
-    if let View::Headlines(app) = &view
-        && wait.is_none()
-        && f.app.state.hub.news.contains_key(app)
-    {
+    // The global read book is the only completion/timeout authority. A
+    // response to a summary, wrong language, or retired attempt cannot clear it.
+    let wait = if let View::Headlines(app) = &view && online {
+        super::broadcasts::with_home(f, |home, ctx| home.pad_news_wait(ctx, owner, *app)).flatten()
+    } else { None };
+    if let View::Headlines(app) = &view && wait.is_none() {
         session.finish_request(owner, *app);
     }
 
@@ -561,8 +576,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 let (_, activated) = row(bp, game_row_id(owner, *app), game, &format!("#{app}"), reveal_return);
                 if activated {
                     next = Some((View::Headlines(*app), Some(*app), None));
-                    if online && !f.app.state.hub.news.contains_key(app) {
-                        fetch = Some(*app);
+                    let read = f.app.state.hub.news_read(owner, *app, language, NEWS_LIST, false);
+                    if online && read.result.is_none() && read.wait.is_none() {
+                        fetch = Some((*app, false));
                     }
                     break;
                 }
@@ -576,7 +592,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 bp.preferred = Some(loading_id);
                 row(bp, loading_id, t!("Loading…"), "", false);
             } else {
-                let cached = f.app.state.hub.news.get(&app);
+                let read = f.app.state.hub.news_read(owner, app, language, NEWS_LIST, false);
+                if let Some(delay) = read.retry_wait {
+                    ui.ctx().request_repaint_after(delay.min(std::time::Duration::from_secs(60)));
+                }
+                let cached = read.result.as_deref();
                 if let Some(Ok(list)) = cached {
                     let gids: Vec<u64> = items(list).map(|(gid, _)| gid).collect();
                     let focused_vanished = session.post_anchor.is_some_and(|(o, a, gid, _)| {
@@ -604,7 +624,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         }
                         if activated && !(online && f.y) {
                             focused_post = Some((app, gid, adjacent_gid(&gids, gid)));
-                            next = Some((View::article(app, gid, post), Some(app), Some(gid)));
+                            next = Some((View::article(app, gid, post, login, news_scope, language), Some(app), Some(gid)));
                             break;
                         }
                     }
@@ -612,6 +632,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 if let Some((label, body_text, can_retry)) =
                     headline_empty_state(online, &f.app.state.link, cached, has_valid)
                 {
+                    let can_retry = can_retry && read.can_retry();
                     let action = if can_retry {
                         Some((icons::REFRESH, t!("Retry")))
                     } else {
@@ -623,15 +644,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         && !bp.focus.moved
                     {
                         if can_retry {
-                            fetch = Some(app);
+                            fetch = Some((app, true));
                         } else {
                             go_back_for = Some(app);
                         }
                     }
                 }
             }
-            if online && active && f.y && !bp.focus.moved && !region_denied(f.app.state.hub.news.get(&app)) {
-                fetch = Some(app);
+            if online && active && f.y && !bp.focus.moved {
+                let read = f.app.state.hub.news_read(owner, app, language, NEWS_LIST, false);
+                if read.can_retry() && !region_denied(read.result.as_deref()) {
+                    fetch = Some((app, true));
+                }
             }
         }
         View::Article { .. } => unreachable!(),
@@ -648,9 +672,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         ui.ctx().request_repaint();
         return height;
     }
-    if let Some(app) = fetch {
+    if let Some((app, retry)) = fetch {
         session.start_request(owner, app);
-        if !request(f, owner, app) {
+        if !request(f, owner, app, retry) {
             session.finish_request(owner, app);
             ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
             return height;
@@ -686,7 +710,7 @@ mod tests {
         bp.scroller("page").pos = 180.0;
         let mut news =
             News { id: "99".into(), title: "First".into(), contents: "First article".into(), ..Default::default() };
-        let snapshot = View::article(12, 99, &news);
+        let snapshot = View::article(12, 99, &news, 1, 2, "english");
         news.contents = "Different article".into();
         let View::Article { text, .. } = &snapshot else { panic!() };
         assert_ne!(text.as_ref(), news.contents.as_str());
@@ -723,7 +747,7 @@ mod tests {
         ];
         let (article, hidden) = body(&blocks, false);
         assert!(hidden);
-        let mut view = View::Article { app: 12, gid: 99, title: "a".into(), text: article.clone().into(),
+        let mut view = View::Article { app: 12, gid: 99, login: 1, news_scope: 2, language: "english".into(), title: "a".into(), text: article.clone().into(),
             alternate: Some(body(&blocks, true).0.into()), revealed: false };
         let anchor = view.key();
         view.toggle();

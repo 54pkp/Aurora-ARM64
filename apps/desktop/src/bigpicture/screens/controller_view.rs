@@ -22,6 +22,28 @@ struct ViewVisit {
     opened: u64,
 }
 
+/// Actual selected installation from the existing detail-page accessor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SelectedInstallation {
+    pub(super) path: PathBuf,
+    version: String,
+}
+
+pub(super) fn selected_installation(bp: &BigPicture, f: &Frame, game: AppId) -> Option<SelectedInstallation> {
+    let selected = bp.installation(f.app, game)?;
+    if selected.install_dir.as_os_str().is_empty() { return None; }
+    // Exactly one observed record must agree with the selected copy. Do not
+    // substitute the first AppID match on another Steam library volume.
+    let mut exact = f.app.local.games.iter().filter(|entry| entry.app_id == game
+        && entry.install_dir == selected.install_dir
+        && entry.library == selected.library && entry.last_updated == selected.last_updated
+        && entry.state == selected.state);
+    exact.next()?;
+    if exact.next().is_some() { return None; }
+    Some(SelectedInstallation { path: selected.install_dir.clone(),
+        version: format!("{:?}/{:?}/{:?}", selected.library, selected.last_updated, selected.state) })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ViewOrigin {
     visit: ViewVisit,
@@ -30,6 +52,7 @@ pub(super) struct ViewOrigin {
     binding_revision: u64,
     online: bool,
     root: PathBuf,
+    install: Option<SelectedInstallation>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -106,6 +129,7 @@ pub(super) fn live_origin(bp: &BigPicture, ui: &Ui, f: &Frame, game: AppId) -> O
         wake, preference_revision: client::preferences_revision(),
         binding_revision: client::ActionSetSummary::selection_revision(game),
         online: f.app.state.online(), root: f.app.local.steam_root.clone(),
+        install: selected_installation(bp, f, game),
     })
 }
 
@@ -268,8 +292,9 @@ pub(super) fn open_overview_view(bp: &mut BigPicture, ui: &Ui, f: &Frame, game: 
     // may decline an unresolved Auto/Workshop source rather than substitute it.
     open_from_hit(bp, ui, origin, rect, true, || {
         let choice = client::app_binding(game);
-        let install = f.app.local.games.iter().find(|g| g.app_id == game)
-            .map_or(std::path::Path::new(""), |g| g.install_dir.as_path());
+        if read_origin.install.is_none() && choice == BindingChoice::Auto
+            && f.app.local.games.iter().filter(|g|g.app_id==game).take(2).count() > 1 { return None; }
+        let install = read_origin.install.as_ref().map_or(std::path::Path::new(""), |selected|selected.path.as_path());
         let document = client::ActionSetSummary::selected_document(
             &choice, &read_origin.root, model::account_id(read_origin.visit.owner), game, install,
         );
@@ -378,7 +403,7 @@ mod tests {
         scroll.pos = 28.0;
         scroll.target = 40.0;
         (bp, ViewOrigin { visit: ViewVisit { owner: 5, game: 42, opened },
-            wake: None, preference_revision: 11, binding_revision: 2, online: true, root: PathBuf::from("synthetic-no-files") })
+            wake: None, preference_revision: 11, binding_revision: 2, online: true, root: PathBuf::from("synthetic-no-files"), install: None })
     }
 
     fn screen() -> Rect { Rect::from_min_size(Pos2::ZERO, vec2(900.0, 640.0)) }

@@ -353,20 +353,44 @@ fn media_tab(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId, 
 
 /// The game's news, newest first; a post opens right here.
 fn news(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId) {
-    let have = io.state.hub.news.contains_key(&app);
-    hv.ask(io, format!("news{app}"), have, || Request::News { app_id: app, count: 20 });
-    let list = match io.state.hub.news.get(&app) {
-        None => return w::loading(ui, t, &t!("Loading…")),
+    let owner = io.state.steam_id;
+    let lang = io.lang();
+    let demo = io.state.account == "demo";
+    let online = io.state.online() && io.state.phase == client::state::Phase::LoggedIn && !demo;
+    let read = io.state.hub.news_read(owner, app, &lang, hub::NEWS_LIST, demo);
+    if let Some(wait) = read.wait.or(read.retry_wait) {
+        ui.ctx().request_repaint_after(wait.min(std::time::Duration::from_secs(60)));
+    }
+    if read.wait.is_some() && online {
+        return w::loading(ui, t, t!("Loading…"));
+    }
+    let list = match read.result.as_deref() {
+        None if online => {
+            if let Some(request) = io.state.hub.request_news(owner, app, &lang, hub::NEWS_LIST, false) {
+                io.send(Command::Hub(request));
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(15));
+            }
+            return w::loading(ui, t, t!("Loading…"));
+        }
+        None => return w::empty(ui, t, NEWSPAPER, t!("Steam offline"), t!("This page needs a connection to Steam.")),
         Some(Err(e)) => {
-            if error(ui, t, e) {
-                hv.retry(io, Request::News { app_id: app, count: 20 });
+            if read.region {
+                w::empty(ui, t, NEWSPAPER, t!("Article unavailable"), t!("Steam reports that this content is restricted in your region."));
+            } else if online && read.can_retry() {
+                if error(ui, t, e) {
+                    if let Some(request) = io.state.hub.request_news(owner, app, &lang, hub::NEWS_LIST, true) {
+                        io.send(Command::Hub(request));
+                    }
+                }
+            } else {
+                w::empty(ui, t, NEWSPAPER, t!("Couldn't load news"), t!("Check back later."));
             }
             return;
         }
         Some(Ok(l)) if l.is_empty() => return w::empty(ui, t, NEWSPAPER, t!("No news yet"), t!("This game hasn't posted any news.")),
-        Some(Ok(l)) => l.clone(),
+        Some(Ok(l)) => l,
     };
-    for n in &list {
+    for n in list.iter().take(hub::NEWS_LIST as usize) {
         let open = hv.news_open.as_deref() == Some(n.id.as_str());
         w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());

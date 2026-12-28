@@ -18,7 +18,7 @@ pub use demo_data::events as demo_events;
 
 use crate::builtin::hub::{self, post};
 use client::feed::{ExploreQuery, Post, PostKind, Section};
-use client::hub::{News, Request};
+use client::hub::{News, Request, NEWS_LIST, NEWS_SUMMARY};
 use client::{Command, Event, State};
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::{Ctx, Extension, Manifest, PageSpec};
@@ -356,6 +356,15 @@ impl CommunityHome {
         }
     }
 
+    fn request_game_news(&self, ctx: &Ctx, app: AppId, count: u32, retry: bool) -> bool {
+        let state = ctx.state;
+        if !state.online() || state.phase != client::state::Phase::LoggedIn || state.account == "demo" { return false; }
+        let lang = i18n::language().steam_name();
+        let Some(request) = state.hub.request_news(state.steam_id, app, lang, count, retry) else { return false; };
+        ctx.send(Command::Hub(request));
+        true
+    }
+
     fn feed_error(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, msg: &str, key: String, request: Request) {
         // Reuse the missing-page throttle. An actual response unlocks retry immediately.
         if let Some(wait) = self.asked.get(&key).and_then(|at| std::time::Duration::from_secs(15).checked_sub(at.elapsed())) {
@@ -395,15 +404,14 @@ impl CommunityHome {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl CommunityHome {
-    pub(crate) fn pad_news_wait(&self, app: AppId) -> Option<std::time::Duration> {
-        let sent = self.asked.get(&format!("news:{app}"))?;
-        std::time::Duration::from_secs(15).checked_sub(sent.elapsed()).filter(|left| !left.is_zero())
+    pub(crate) fn pad_news_wait(&self, ctx: &Ctx, owner: model::SteamId, app: AppId) -> Option<std::time::Duration> {
+        if ctx.state.steam_id != owner || !ctx.state.online() { return None; }
+        ctx.state.hub.news_read(owner, app, i18n::language().steam_name(), NEWS_LIST, false).wait
     }
 
-    pub(crate) fn pad_news(&mut self, ctx: &mut Ctx, owner: model::SteamId, app: AppId) {
-        if app != 0 && ctx.state.steam_id == owner && ctx.state.online() {
-            self.send(ctx, format!("news:{app}"), || Command::Hub(Request::News { app_id: app, count: 20 }));
-        }
+    pub(crate) fn pad_news(&mut self, ctx: &mut Ctx, owner: model::SteamId, app: AppId, retry: bool) -> bool {
+        if app == 0 || ctx.state.steam_id != owner { return false; }
+        self.request_game_news(ctx, app, NEWS_LIST, retry) || self.pad_news_wait(ctx, owner, app).is_some()
     }
 
     pub(crate) fn pad_feed(&mut self, ctx: &mut Ctx, query: ExploreQuery) {
@@ -509,6 +517,14 @@ impl Extension for CommunityHome {
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
+        // Registry delivers these lifecycle events to CommunityHome even when
+        // another view owns the screen. Same-account re-login is a new book.
+        if matches!(event, Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginCancelled
+            | Event::ConnectionError { .. } | Event::LoginFailed(_))
+            || matches!(event, Event::Link(link) if !matches!(link, client::Link::Online))
+        {
+            ctx.state.hub.retire_news();
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.pad_broadcast.is_some()
             && (matches!(event, Event::LoggedIn { .. } | Event::LoginCancelled)
@@ -540,10 +556,6 @@ impl Extension for CommunityHome {
                     self.status.refreshing = false;
                     self.status.posted.clear();
                 }
-            }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Event::Hub(client::hub::Response::News { app_id, .. }) => {
-                self.asked.remove(&format!("news:{app_id}"));
             }
             Event::Hub(client::hub::Response::Explore { key, .. }) => {
                 self.asked.remove(&format!("explore:{key}"));
@@ -970,7 +982,9 @@ pub(crate) fn pad_news_games(state: &State) -> Vec<(AppId, String)> {
     let mut seen = HashSet::new();
     my_games(state).into_iter()
         .filter(|(id, _)| *id != 0 && seen.insert(*id))
-        .filter(|(id, _)| state.online() || state.hub.news.get(id).is_some_and(Result::is_ok))
+        .filter(|(id, _)| state.online() || state.hub.news_read(
+            state.steam_id, *id, i18n::language().steam_name(), NEWS_LIST, state.account == "demo"
+        ).result.as_deref().is_some_and(Result::is_ok))
         .take(NEWS_GAMES)
         .map(|(id, name)| (id, name.to_owned()))
         .collect()
@@ -1410,15 +1424,26 @@ impl CommunityHome {
         }
         let mut news: Vec<Post> = Vec::new();
         let mut loading = false;
+        let mut failed_news = false;
+        let mut retries = Vec::new();
         if self.dev_filter != DevFilter::Followed {
+            let lang = i18n::language().steam_name();
+            let demo = state.account == "demo";
             for (app, name) in my_games(state).into_iter().take(NEWS_GAMES) {
-                match state.hub.news.get(&app) {
+                let read = state.hub.news_read(state.steam_id, app, lang, NEWS_SUMMARY, demo);
+                if let Some(wait) = read.wait.or(read.retry_wait) {
+                    ui.ctx().request_repaint_after(wait.min(std::time::Duration::from_secs(60)));
+                }
+                match read.result.as_deref() {
                     None => {
-                        self.send(ctx, format!("news:{app}"), || Command::Hub(Request::News { app_id: app, count: 3 }));
-                        loading = true;
+                        loading |= read.wait.is_some() || self.request_game_news(ctx, app, NEWS_SUMMARY, false);
+                        if !state.online() && !demo { failed_news = true; }
                     }
-                    Some(Ok(list)) => news.extend(list.iter().map(|n| news_post(app, &name, n))),
-                    Some(Err(_)) => {}
+                    Some(Ok(list)) => news.extend(list.iter().take(NEWS_SUMMARY as usize).map(|n| news_post(app, &name, n))),
+                    Some(Err(_)) => {
+                        failed_news = true;
+                        if read.can_retry() && state.online() && !demo { retries.push(app); }
+                    }
                 }
             }
         }
@@ -1443,10 +1468,19 @@ impl CommunityHome {
             }
         }
         news.sort_by_key(|p| std::cmp::Reverse(p.time));
+        if failed_news {
+            if !retries.is_empty() {
+                if error(ui, t, t!("Couldn't load news")) {
+                    for app in retries { self.request_game_news(ctx, app, NEWS_SUMMARY, true); }
+                }
+            } else {
+                w::empty(ui, t, hub::NEWSPAPER, t!("Couldn't load news"), t!("Check back later."));
+            }
+        }
         if news.is_empty() {
             if loading {
                 skeletons(ui, t);
-            } else {
+            } else if !failed_news {
                 w::empty(ui, t, hub::NEWSPAPER, t!("No news yet"), t!("News from the developers of your games shows here."));
             }
             return;

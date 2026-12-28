@@ -6789,6 +6789,11 @@ impl Library {
             (MainAction::Play, Some(g)) => {
                 let args = self.launch_args_for(id);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if ctx.state.online() && ctx.state.account != "demo" {
+                    self.send_selected_copy(ctx, &g, volume, args);
+                    return;
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let args = match volume {
                     Some(volume) => args.with_selected_copy(&g, volume),
                     None => args,
@@ -6939,6 +6944,53 @@ impl Library {
         client::set_app_controllers(map);
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn send_selected_copy(&mut self, ctx: &mut Ctx, game: &InstalledGame,
+        selected: Option<local::odin_storage::LibraryId>, args: client::LaunchArgs) {
+        let id = game.app_id;
+        let mut rows = ctx.local.installations.iter().filter(|row|
+            row.app_id == id && (row.library == game.library || row.install_dir == game.install_dir));
+        let unique = rows.next().is_some_and(|row| row.library == game.library
+            && row.install_dir == game.install_dir && row.state == model::InstallState::Installed)
+            && rows.next().is_none();
+        if !unique || !ctx.local.incomplete_scans.is_empty() || self.launch_dialog_pending()
+            || self.action_for_copy(ctx, id, Some(game)) != MainAction::Play
+            || is_soundtrack_app(ctx, id) {
+            ctx.toast(t!("Game is unavailable"));
+            return;
+        }
+        let Some(volume) = local::odin_storage::scanned_library(&game.library).ok()
+            .filter(|volume| selected.as_ref().is_none_or(|picked| picked == volume)) else {
+            ctx.toast(t!("Game is unavailable")); return;
+        };
+        let Some(ticket) = client::LaunchCopyTicket::issue(ctx.state.steam_id, ctx.state.launch_epoch, game, volume) else {
+            ctx.toast(t!("Game is unavailable")); return;
+        };
+        crate::launch_popup::note_library_copy(ticket.clone());
+        ctx.send(Command::LaunchSelected { ticket, args });
+        ctx.act(extensions::Action::LibraryLaunchSent(id));
+    }
+
+    // Resolve only the original copy, never the first AppID row. Count
+    // duplicate paths/volumes before filtering state so partial rows fail closed.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn retry_copy_args(&mut self, ctx: &Ctx, original: &client::LaunchCopyTicket,
+    ) -> Option<(InstalledGame, local::odin_storage::LibraryId, client::LaunchArgs)> {
+        let id = original.app_id();
+        if !ctx.state.online() || ctx.state.account == "demo" || ctx.state.phase != client::state::Phase::LoggedIn
+            || !original.matches_context(ctx.state.steam_id, ctx.state.launch_epoch)
+            || !ctx.local.incomplete_scans.is_empty() || self.launch_dialog_pending()
+            || is_soundtrack_app(ctx, id) { return None; }
+        let mut rows = ctx.local.installations.iter().filter(|row| original.matches_row(row));
+        let game = rows.next()?;
+        if rows.next().is_some() || ctx.local.installations.iter().filter(|row|
+            row.app_id == id && (row.library == game.library || row.install_dir == game.install_dir)).count() != 1
+            || self.action_for_copy(ctx, id, Some(game)) != MainAction::Play { return None; }
+        let volume = local::odin_storage::scanned_library(&game.library).ok()?;
+        if !original.retry_candidate(game, &volume) { return None; }
+        Some((game.clone(), volume, self.launch_args_for(id)))
+    }
+
     /// The game's main button, like Steam's: Play, Update, or what's running.
     /// Start a game, or — the first time a Steam-DRM game is launched — show
     /// the one-time notice about the background Steam instance first.
@@ -6951,6 +7003,17 @@ impl Library {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if offline_update_required(ctx.state.online(), ctx.local, id, &install_dir) {
             ctx.toast(t!("Update required"));
+            return;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if ctx.state.online() && ctx.state.account != "demo" {
+            let mut rows = ctx.local.installations.iter().filter(|g| g.app_id == id && g.install_dir == install_dir);
+            let game = rows.next().cloned();
+            if let Some(game) = game.filter(|_| rows.next().is_none()) {
+                self.send_selected_copy(ctx, &game, None, args);
+            } else {
+                ctx.toast(t!("Game is unavailable"));
+            }
             return;
         }
         // ARM confirms the current route in the session. A cold synchronous
