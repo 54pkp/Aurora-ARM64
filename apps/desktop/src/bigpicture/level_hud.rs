@@ -75,9 +75,9 @@ impl Entry {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum LevelTarget {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    Volume(super::system::controls::Output),
+    Volume(super::system::Output),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    Brightness(super::system::controls::Backlight),
+    Brightness(super::system::Backlight),
 }
 fn level_target(s: &SystemStatus, kind: Kind) -> Option<LevelTarget> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
