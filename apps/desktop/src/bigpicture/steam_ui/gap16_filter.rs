@@ -57,6 +57,7 @@ pub(super) struct Navigation {
     pub(super) reveal: Option<Id>,
     anchors: [Option<Id>; 6],
     layout_anchor: Option<(Id, f32)>,
+    steamos_taps: [SteamosRadioTap; 3],
 }
 
 pub(super) fn apply_id() -> Id {
@@ -1044,7 +1045,69 @@ fn paint_steamos_statuses(p: &Painter, slots: [Rect; 3], mode: SteamOsFilter,
     }
 }
 
-fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus, viewport: Rect,
+#[derive(Default)]
+struct SteamosRadioTap {
+    armed: bool,
+}
+
+impl SteamosRadioTap {
+    // egui acquires pointer ownership against the preceding pass. A retained
+    // click ID can otherwise select a row that scrolled away from the finger.
+    fn accepts(&mut self, body: &Ui, hit: Option<&Hit>, eligible: bool) -> bool {
+        if !eligible {
+            self.armed = false;
+            return false;
+        }
+        let Some(hit) = hit else {
+            self.armed = false;
+            return false;
+        };
+        let Some(response) = hit.response.as_ref() else {
+            self.armed = false;
+            return hit.activated;
+        };
+        let to_local = body.ctx().layer_transform_from_global(response.layer_id);
+        let visible = response.interact_rect;
+        let contains = |pos| visible.contains(to_local.map_or(pos, |transform| transform * pos));
+        let released_inside = body.input(|input| {
+            let mut released_inside = false;
+            for event in &input.raw.events {
+                match event {
+                    egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, ..
+                    } => {
+                        if *pressed {
+                            self.armed = contains(*pos);
+                            released_inside = false;
+                        } else {
+                            released_inside = std::mem::take(&mut self.armed) && contains(*pos);
+                        }
+                    }
+                    egui::Event::PointerGone => self.armed = false,
+                    egui::Event::WindowFocused(false) => {
+                        self.armed = false;
+                        released_inside = false;
+                    }
+                    _ => {}
+                }
+            }
+            // A relayout may move a held contact off this radio without any
+            // pointer edge. It cannot re-arm until there is a fresh press.
+            if !input.pointer.primary_down()
+                || !input.pointer.interact_pos().is_some_and(contains)
+            {
+                self.armed = false;
+            }
+            released_inside
+        });
+        // Focus's controller A and egui's keyboard/accessibility activation
+        // do not produce a physical primary click.
+        hit.activated && (!response.clicked_by(egui::PointerButton::Primary) || released_inside)
+    }
+}
+
+fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus,
+    tap: &mut SteamosRadioTap, viewport: Rect,
     y: f32, row_h: f32, s: f32, normal: Color32, mode: SteamOsFilter, label: &str,
     desc: &str, chosen: bool, blocked: bool) -> (Rect, bool) {
     let columns = SteamosRowColumns::new(viewport.width(), s);
@@ -1054,9 +1117,21 @@ fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus, viewport: 
     } else { 0.0 };
     let r = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), label_h + desc_h));
     // Single whole-row radio and interaction. The three icon slots are paint-only.
-    let hit = facet_hit(body, focus, steamos_filter_id(mode), r, viewport, label,
-        egui::Role::RadioButton, chosen, true);
-    let focused = hit.as_ref().is_some_and(|h| h.focused);
+    let id = steamos_filter_id(mode);
+    let clip = viewport.intersect(body.clip_rect()).intersect(p.clip_rect());
+    let clipped_painter = p.with_clip_rect(clip);
+    let p = &clipped_painter;
+    let previous_focus = (focus.current, focus.by_pointer);
+    let hit = facet_hit(body, focus, id, r, clip, label, egui::Role::RadioButton, chosen, true);
+    let eligible = !blocked && body.is_enabled() && actionable(r, clip);
+    let activated = tap.accepts(body, hit.as_ref(), eligible);
+    if !activated && hit.as_ref().and_then(|hit| hit.response.as_ref())
+        .is_some_and(|response| response.clicked_by(egui::PointerButton::Primary))
+    {
+        // A stale release must not steal the logical focus either.
+        (focus.current, focus.by_pointer) = previous_focus;
+    }
+    let focused = focus.current == Some(id);
     let bg = if focused { Color32::WHITE } else { SpPalette::GREYNEUTRAL_6 };
     p.rect_filled(r, CornerRadius::ZERO, bg);
     let ink = if focused { SpPalette::FOCUS_INK } else { normal };
@@ -1071,7 +1146,7 @@ fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus, viewport: 
             if focused { FOCUS } else { MUTED });
     }
     paint_steamos_statuses(p, columns.icons(r), mode, focused, normal);
-    (r, !blocked && actionable(r, viewport) && hit.is_some_and(|h| h.activated) && !chosen)
+    (r, activated && !chosen)
 }
 
 fn actionable(rect: Rect, clip: Rect) -> bool {
@@ -1210,15 +1285,15 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     let heading_h=row_text_height(&paintp,viewport.width(),heading,17.0*s,8.0*s).max(26.0*s);
     wrapped_row_text(&paintp,Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),heading_h)),heading,17.0*s,normal);
     y+=heading_h;
-    for (mode,label) in SteamOsFilter::MODES.into_iter().zip([compatible,untested,all]){
+    for (index, (mode, label)) in SteamOsFilter::MODES.into_iter().zip([compatible,untested,all]).enumerate() {
         let chosen=selection.steamos==mode;
         let desc=match mode{
             SteamOsFilter::Compatible=>t!("Show only games compatible with SteamOS."),
             SteamOsFilter::CompatibleOrUntested=>t!("Show compatible and untested games."),
             SteamOsFilter::All=>t!("Show all games, including those that may not run well on SteamOS."),
         };
-        let (r, activated) = draw_steamos_filter_row(&body, &paintp, &mut state.focus, viewport,
-            y, row_h, s, normal, mode, label, desc, chosen, blocked);
+        let (r, activated) = draw_steamos_filter_row(&body, &paintp, &mut state.focus,
+            &mut state.gap16.steamos_taps[index], viewport, y, row_h, s, normal, mode, label, desc, chosen, blocked);
         if activated&&action.is_none(){
             action=Some(LibraryAction::SetSteamOsFilter(mode));
         }
@@ -1457,14 +1532,17 @@ mod w34_steamos_status_tests {
                     let mut focus = Focus::default();
                     let id = steamos_filter_id(mode);
                     let (mut row, mut activated) = (Rect::NOTHING, false);
+                    let mut tap = SteamosRadioTap::default();
+                    let mut radio = None;
                     let mut out = ctx.run_ui(steamos_status_input(screen, density, vec![]), |ui| {
                         let body = menu::clipped_child(ui, viewport, viewport);
                         focus.current = Some(id);
                         focus.begin_drawer(&body, None, false, |_| false, false);
                         let p = body.painter().with_clip_rect(viewport);
-                        (row, activated) = draw_steamos_filter_row(&body, &p, &mut focus, viewport,
+                        (row, activated) = draw_steamos_filter_row(&body, &p, &mut focus, &mut tap, viewport,
                             viewport.top() + 8.0, 36.0 * scale, scale, INK, mode, label, description,
                             true, false);
+                        radio = body.ctx().read_response(id);
                         focus.end(&[id], id);
                     });
                     // No synthetic renderer owns the font atlas update. Clear before any
@@ -1485,7 +1563,7 @@ mod w34_steamos_status_tests {
                     assert!(matches!(focus.focused(), Some((bounds, Place::Page)) if bounds == row));
                     let visible = row.intersect(viewport);
                     assert!(visible.is_positive());
-                    let radio = ctx.read_response(id).expect("one visible whole-row radio");
+                    let radio = radio.expect("one visible whole-row radio");
                     assert_eq!(radio.rect, visible);
                     assert_eq!(radio.interact_rect, visible);
                     saw_full_row |= visible == row;
@@ -1525,34 +1603,40 @@ mod w34_steamos_status_tests {
             let ctx = egui::Context::default();
             let mut focus = Focus::default();
             let min_hit = paint::MIN_HIT_TARGET_PX;
-            let frame = |focus: &mut Focus, y, press, events| {
+            let mut tap = SteamosRadioTap::default();
+            let mut frame = |focus: &mut Focus, y, press, events| {
                 let (mut row, mut activated) = (Rect::NOTHING, false);
+                let mut response = None;
                 let mut out = ctx.run_ui(steamos_status_input(screen, density, events), |ui| {
                     let body = menu::clipped_child(ui, viewport, viewport);
                     focus.current = Some(id);
                     focus.begin_drawer(&body, None, press, |_| false, false);
                     let p = body.painter().with_clip_rect(viewport);
                     // Force a tall row to cover both sides of the real hit threshold.
-                    (row, activated) = draw_steamos_filter_row(&body, &p, focus, viewport, y,
+                    (row, activated) = draw_steamos_filter_row(&body, &p, focus, &mut tap, viewport, y,
                         3.0 * min_hit, scale, INK, mode, "Compatible and untested",
                         "", false, false);
+                    // end_pass swaps this/prev pass. A lookup after run_ui
+                    // can return the previous row, even though this pass has
+                    // already registered the new visible rectangle.
+                    response = body.ctx().read_response(id);
                     focus.end(&[id], id);
                 });
                 out.textures_delta.clear();
-                (row, activated)
+                (row, activated, response)
             };
             let pointer_event = |at, pressed| vec![egui::Event::PointerMoved(at),
                 egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary,
                     pressed, modifiers: egui::Modifiers::NONE }];
 
-            let (too_short, activated) = frame(&mut focus, viewport.bottom() - min_hit / 2.0, true, vec![]);
+            let (too_short, activated, _) = frame(&mut focus, viewport.bottom() - min_hit / 2.0, true, vec![]);
             assert!(too_short.intersect(viewport).is_positive() && !actionable(too_short, viewport));
             assert!(!activated, "controller A on a clipped sliver must not select");
 
             let y = viewport.bottom() - min_hit - 2.0;
-            let (partial, initial) = frame(&mut focus, y, false, vec![]);
+            let (partial, initial, response) = frame(&mut focus, y, false, vec![]);
             assert!(!initial && actionable(partial, viewport) && !viewport.contains_rect(partial));
-            let response = ctx.read_response(id).expect("only the visible part is interactive");
+            let response = response.expect("only the visible part is interactive");
             assert_eq!(response.interact_rect, partial.intersect(viewport));
             let invisible = pos2(partial.center().x, partial.bottom() - 2.0);
             assert!(partial.contains(invisible) && !viewport.contains(invisible));
@@ -1564,14 +1648,36 @@ mod w34_steamos_status_tests {
             scroll.follow_drawer(&focus, viewport, false);
             assert!(scroll.target > 0.0, "follow must use the complete row, not the cropped hit");
             let revealed_y = y - scroll.target;
-            let (revealed, initial) = frame(&mut focus, revealed_y, false, vec![]);
+            let (revealed, initial, response) = frame(&mut focus, revealed_y, false, vec![]);
             assert!(!initial && viewport.contains_rect(revealed));
-            assert_eq!(ctx.read_response(id).unwrap().interact_rect, revealed);
+            assert_eq!(response.unwrap().interact_rect, revealed);
             let icon = SteamosRowColumns::new(revealed.width(), scale).icons(revealed)[1].center();
             assert!(revealed.contains(icon));
             assert!(!frame(&mut focus, revealed_y, false, pointer_event(icon, true)).1);
             assert!(frame(&mut focus, revealed_y, false, pointer_event(icon, false)).1);
             assert!(!frame(&mut focus, revealed_y, false, vec![]).1);
+
+            let shifted_y = icon.y + 8.0;
+            // Press a visible pixel; the same row slides beneath it before
+            // release. egui still owns the earlier click, but the row must not.
+            assert!(!frame(&mut focus, revealed_y, false, pointer_event(icon, true)).1);
+            let (shifted, activated, response) =
+                frame(&mut focus, shifted_y, false, pointer_event(icon, false));
+            assert!(actionable(shifted, viewport) && !shifted.contains(icon));
+            let response = response.unwrap();
+            assert_eq!(response.interact_rect, shifted.intersect(viewport));
+            assert!(response.clicked_by(egui::PointerButton::Primary), "exercise actual stale egui click");
+            assert!(!activated, "release outside the current visible radio must not select");
+
+            // Conversely a press acquired through old geometry cannot be
+            // repaired by the row moving under it on the release pass.
+            assert!(!frame(&mut focus, revealed_y, false, vec![]).1);
+            assert!(!frame(&mut focus, shifted_y, false, pointer_event(icon, true)).1);
+            let (_, activated, response) =
+                frame(&mut focus, revealed_y, false, pointer_event(icon, false));
+            assert!(response.unwrap().clicked_by(egui::PointerButton::Primary));
+            assert!(!activated, "a press outside the visible radio cannot arm it");
+            assert!(frame(&mut focus, revealed_y, true, vec![]).1, "controller A still selects the revealed row");
         }
     }
 
@@ -1585,28 +1691,31 @@ mod w34_steamos_status_tests {
             let ctx = egui::Context::default();
             let mut focus = Focus::default();
             let mut row = Rect::NOTHING;
+            let mut tap = SteamosRadioTap::default();
             let mut run = |events| {
                 let mut activated = false;
+                let mut response = None;
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events,
                     ..Default::default() }, |ui| {
                     focus.begin_drawer(ui,None,false,|_| false,false);
                     let p = ui.painter().with_clip_rect(viewport);
-                    let (r,a) = draw_steamos_filter_row(ui,&p,&mut focus,viewport,
+                    let (r,a) = draw_steamos_filter_row(ui,&p,&mut focus,&mut tap,viewport,
                         viewport.top()+5.0,36.0,1.0,INK,mode,"Compatible and untested",
                         "Show compatible and untested games.",chosen,blocked);
                     row = r;
                     activated = a;
+                    response = ui.ctx().read_response(id);
                     focus.end(&[id],id);
                 });
                 out.textures_delta.clear();
-                (row,activated)
+                (row,activated,response)
             };
-            let (r, initial) = run(vec![]);
+            let (r, initial, response) = run(vec![]);
             assert!(!initial);
             let pointer = SteamosRowColumns::new(r.width(),1.0).icons(r)[1].center();
             let mut count = 0;
             for pressed in [true,false] {
-                let (_, activated) = run(vec![egui::Event::PointerMoved(pointer),
+                let (_, activated, _) = run(vec![egui::Event::PointerMoved(pointer),
                     egui::Event::PointerButton { pos:pointer, button:egui::PointerButton::Primary,
                         pressed, modifiers:egui::Modifiers::NONE }]);
                 count += if activated { 1 } else { 0 };
@@ -1614,7 +1723,7 @@ mod w34_steamos_status_tests {
             assert_eq!(count, expected, "status marks cannot create a second activation or commit while blocked");
             // The actual one-row response includes the painted slots; the
             // separate Apply/Cancel buttons are still owned by the sheet.
-            assert_eq!(ctx.read_response(id).unwrap().rect,r);
+            assert_eq!(response.unwrap().rect,r);
         }
     }
 }
