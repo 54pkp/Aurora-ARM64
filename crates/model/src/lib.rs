@@ -2998,7 +2998,8 @@ pub mod chat {
         let mut open_img: Option<(Option<String>, String)> = None;
         // An explicit-looking tag inside a quoted, hidden or literal region
         // isn't an attachment. Distinct counters fail closed on mismatched tags.
-        let mut sticker_barriers = [0usize; 6];
+        const STICKER_BARRIERS: &[&str] = &["code", "pre", "noparse", "spoiler", "quote", "url", "img", "emoticon", "stickerjson"];
+        let mut sticker_barriers = [0usize; STICKER_BARRIERS.len()];
         let mut rest = raw;
         while let Some(c) = rest.chars().next() {
             // Steam escapes a literal "[" as "\[".
@@ -3019,8 +3020,7 @@ pub mod chat {
                     let name = tag.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '=').next().unwrap_or("");
                     if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                         let lower_name = name.to_ascii_lowercase();
-                        if let Some(n) = ["code", "noparse", "spoiler", "quote", "url", "img"].iter()
-                            .position(|&v| v == lower_name) {
+                        if let Some(n) = STICKER_BARRIERS.iter().position(|&v| v == lower_name.as_str()) {
                             let depth = &mut sticker_barriers[n];
                             *depth = if closing { depth.saturating_sub(1) } else { depth.saturating_add(1) };
                         }
@@ -3035,7 +3035,7 @@ pub mod chat {
                                 out.push(']');
                                 if let Some(key) = key
                                     && rest[end + 1..].starts_with("[/sticker]")
-                                    && sticker_barriers == [0; 6] && media.len() < MAX_CHAT_MEDIA
+                                    && sticker_barriers.iter().all(|&d| d == 0) && media.len() < MAX_CHAT_MEDIA
                                 {
                                     media.push(ChatMedia { kind: ChatMediaKind::Sticker, url: format!("{STICKER_SOURCE}{key}"),
                                         label: Some(key.to_owned()), trusted: true });
@@ -3219,7 +3219,9 @@ pub mod chat {
                 "[img][sticker type=x][/sticker][/img]", "[code][sticker type=x][/sticker][/code]",
                 "[noparse][sticker type=x][/sticker][/noparse]", "[spoiler][sticker type=x][/sticker][/spoiler]",
                 "[quote][sticker type=x][/sticker][/quote]", "[url][url][/url][sticker type=x][/sticker][/url]",
-                "[sticker type=x limit=0 limit=0][/sticker]", &long,
+                "[sticker type=x limit=0 limit=0][/sticker]",
+                r#"[stickerjson]{"name":"[sticker type=x][/sticker]"}[/stickerjson]"#,
+                "[emoticon][sticker type=x][/sticker][/emoticon]", &long,
             ] {
                 assert!(parse_message(raw).media.iter().all(|m| m.kind != ChatMediaKind::Sticker), "{raw}");
             }
