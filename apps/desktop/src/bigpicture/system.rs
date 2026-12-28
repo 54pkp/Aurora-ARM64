@@ -18,6 +18,10 @@ mod controls;
 mod telemetry;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use controls::{Backlight, Output, RadioError, RadioState, SystemMonitor};
+// QAM reads the existing snapshot type; keep the controls implementation
+// private instead of exposing all of its device-control entry points.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) use controls::Controls;
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 pub use controls::Target;
 

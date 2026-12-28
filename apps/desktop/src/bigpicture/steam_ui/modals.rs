@@ -891,13 +891,14 @@ impl SpConfirmOutcome {
 #[allow(clippy::too_many_arguments)]
 fn paint_uninstall_button(
     ui: &Ui, focus: &mut Focus, clip: Rect, rect: Rect, id: Id,
-    label: &str, destructive: bool, s: f32,
+    label: &str, destructive: bool, s: f32, pointer_blocked: bool,
 ) -> Hit {
     let min_hit = super::super::paint::MIN_HIT_TARGET_PX;
     let hit_rect = Rect::from_center_size(
         rect.center(), vec2(rect.width().max(min_hit), rect.height().max(min_hit)),
     );
-    let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
+    let interaction_clip = if pointer_blocked { Rect::NOTHING } else { clip };
+    let mut hit = focus.item(ui, id, hit_rect, interaction_clip, Place::Page);
     if let Some(response) = hit.response.take() {
         hit.response = Some(response.on_hover_cursor(egui::CursorIcon::PointingHand));
     }
@@ -959,6 +960,7 @@ fn paint_cancel_confirm_pair(
     confirm_ready: bool,
     s: f32,
     presentation: ConfirmPresentation,
+    pointer_blocked: bool,
 ) -> SpConfirmOutcome {
     let gap = (match presentation {
         ConfirmPresentation::Standard => 12.0,
@@ -977,8 +979,8 @@ fn paint_cancel_confirm_pair(
     }
     let (cancel_hit, confirm_hit) = if presentation == ConfirmPresentation::Uninstall {
         (
-            paint_uninstall_button(ui, focus, clip, cancel_rect, cancel_id, cancel_label, false, s),
-            paint_uninstall_button(ui, focus, clip, confirm_rect, confirm_id, confirm_label, destructive, s),
+            paint_uninstall_button(ui, focus, clip, cancel_rect, cancel_id, cancel_label, false, s, pointer_blocked),
+            paint_uninstall_button(ui, focus, clip, confirm_rect, confirm_id, confirm_label, destructive, s, pointer_blocked),
         )
     } else {
         let cancel_hit = primitives::sp_button(
@@ -1049,12 +1051,185 @@ pub(crate) fn draw_confirm_modal(
 ) -> SpConfirmOutcome {
     draw_confirm_modal_with_style(
         ui, focus, scroll, screen, scale, extent, stick_delta, active, spec,
-        ConfirmPresentation::Standard,
+        ConfirmPresentation::Standard, None,
     )
+}
+
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct UninstallTouchView {
+    review: Id,
+    disclosure: Id,
+    body_clip: Rect,
+    viewport: Rect,
+    scale: f32,
+    pixels_per_point: f32,
+}
+
+type UninstallTouchId = (egui::TouchDeviceId, egui::TouchId);
+
+#[derive(Clone, Copy)]
+struct UninstallContact {
+    id: UninstallTouchId,
+    origin: Pos2,
+    last_y: f32,
+    vertical_drag: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct UninstallTouchSample {
+    scroll: f32,
+    block_activation: bool,
+}
+
+#[derive(Clone, Default)]
+struct UninstallBodyTouch {
+    previous: Option<(u64, UninstallTouchView)>,
+    contacts: Vec<UninstallTouchId>,
+    held: Option<UninstallContact>,
+    owned: bool,
+    retire_pointer: bool,
+    blocked_this_frame: bool,
+}
+
+impl UninstallBodyTouch {
+    fn read(
+        &mut self, frame: u64, view: UninstallTouchView, focused: bool,
+        accept_drag: bool, events: &[egui::Event],
+    ) -> UninstallTouchSample {
+        use egui::{Event, PointerButton, TouchPhase};
+        let last = self.previous.replace((frame, view));
+        let uninterrupted = last.is_some_and(|(f, old)| f.saturating_add(1) >= frame && old == view);
+        if last.is_some_and(|(f, _)| f == frame) {
+            // A discarded egui pass must not replay the same raw dx/dy. A
+            // new pose/focus can still revoke a drag in this frame.
+            if !focused || !accept_drag || !uninterrupted {
+                self.blocked_this_frame |= self.owned;
+                self.held = None;
+                self.retire_pointer |= self.owned;
+            }
+            return UninstallTouchSample { scroll: 0.0, block_activation: self.blocked_this_frame };
+        }
+        if last.is_some_and(|(_, old)| old.review != view.review || old.viewport != view.viewport
+            || old.scale != view.scale || old.pixels_per_point != view.pixels_per_point)
+        {
+            self.owned |= !self.contacts.is_empty();
+        }
+        let mut block = self.owned;
+        if !uninterrupted || !focused || !accept_drag {
+            self.held = None;
+        }
+        if !focused || last.is_some_and(|(f, _)| f.saturating_add(1) < frame) {
+            // Native release may have happened while another view owned input.
+            // The projected pointer still needs a new press to regain use.
+            self.retire_pointer |= self.owned || !self.contacts.is_empty();
+            self.contacts.clear();
+            self.owned = false;
+        }
+        let mut scroll = 0.0;
+        let mut first_primary_edge = None;
+        for event in events {
+            if let Event::PointerButton { button: PointerButton::Primary, pressed, .. } = event {
+                first_primary_edge.get_or_insert(*pressed);
+            }
+            let Event::Touch { device_id, id, phase, pos, .. } = event else { continue };
+            let id = (*device_id, *id);
+            let known = self.contacts.contains(&id);
+            match phase {
+                TouchPhase::Start => {
+                    if !known {
+                        self.contacts.push(id);
+                    }
+                    // An overlapping contact may project as the primary pointer
+                    // even if its actual start lies on the footer.
+                    if !focused || known || self.contacts.len() > 1 || self.owned {
+                        self.owned = true;
+                        self.held = None;
+                        scroll = 0.0;
+                    } else if view.body_clip.is_positive() && view.body_clip.contains(*pos) {
+                        self.owned = true;
+                        if accept_drag {
+                            self.held = Some(UninstallContact {
+                                id, origin: *pos, last_y: pos.y, vertical_drag: false,
+                            });
+                        }
+                    }
+                }
+                TouchPhase::Move => {
+                    if !known {
+                        self.contacts.push(id);
+                        self.owned = true;
+                        self.held = None;
+                        scroll = 0.0;
+                    } else if let Some(contact) = self.held.as_mut().filter(|contact| contact.id == id) {
+                        if !view.body_clip.contains(*pos) {
+                            // Once outside, no re-entry or release can turn
+                            // this into a new drag (or an Uninstall/Cancel tap).
+                            self.held = None;
+                            scroll = 0.0;
+                        } else {
+                            let movement = *pos - contact.origin;
+                            if contact.vertical_drag {
+                                scroll += contact.last_y - pos.y;
+                            } else if movement.y.abs() >= 8.0 * view.scale
+                                && movement.y.abs() >= movement.x.abs()
+                            {
+                                contact.vertical_drag = true;
+                                scroll -= movement.y;
+                            }
+                            contact.last_y = pos.y;
+                        }
+                    }
+                }
+                TouchPhase::End | TouchPhase::Cancel => {
+                    if !known || *phase == TouchPhase::Cancel {
+                        block = true;
+                        scroll = 0.0;
+                    }
+                    self.contacts.retain(|contact| *contact != id);
+                    if self.held.is_some_and(|contact| contact.id == id)
+                        || *phase == TouchPhase::Cancel
+                    {
+                        self.held = None;
+                    }
+                }
+            }
+            block |= self.owned;
+            if self.contacts.is_empty() {
+                self.owned = false;
+            }
+        }
+        // Touch is accompanied by emulated primary-pointer edges on eframe.
+        // Eat a trailing release even if it came in a later event batch, but
+        // let the next genuine down regain pointer use.
+        if block {
+            self.retire_pointer = true;
+        } else if first_primary_edge == Some(true) {
+            self.retire_pointer = false;
+        } else if self.retire_pointer && first_primary_edge == Some(false) {
+            block = true;
+        }
+        self.blocked_this_frame = block;
+        UninstallTouchSample { scroll, block_activation: block }
+    }
+}
+
+fn read_uninstall_touch(
+    ui: &Ui, view: UninstallTouchView, accept_drag: bool,
+) -> UninstallTouchSample {
+    let ctx = ui.ctx();
+    let key = Id::new(("steam-uninstall-body-touch", ctx.viewport_id()));
+    let frame = ctx.cumulative_frame_nr();
+    let focused = super::super::handoff::focused(ctx);
+    let mut touch = ctx.data(|data| data.get_temp::<UninstallBodyTouch>(key)).unwrap_or_default();
+    let sample = ctx.input(|i| touch.read(frame, view, focused, accept_drag, &i.events));
+    ctx.data_mut(|data| data.insert_temp(key, touch));
+    sample
 }
 
 /// Uninstall is still an explicit review owned by the game menu. This entry
 /// point only selects the separate appearance observed in o-57.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_uninstall_confirm_modal(
     ui: &mut Ui,
@@ -1069,7 +1244,28 @@ pub(crate) fn draw_uninstall_confirm_modal(
 ) -> SpConfirmOutcome {
     draw_confirm_modal_with_style(
         ui, focus, scroll, screen, scale, extent, stick_delta, active, spec,
-        ConfirmPresentation::Uninstall,
+        ConfirmPresentation::Uninstall, None,
+    )
+}
+
+/// The production Properties path supplies the owner/visit/copy review token.
+/// The original appearance-only entry remains available to older paint fixtures.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_scoped_uninstall_confirm_modal(
+    ui: &mut Ui,
+    focus: &mut Focus,
+    scroll: &mut Scroller,
+    screen: Rect,
+    scale: f32,
+    extent: f32,
+    stick_delta: f32,
+    active: bool,
+    spec: &SpConfirmModalSpec,
+    review_scope: Id,
+) -> SpConfirmOutcome {
+    draw_confirm_modal_with_style(
+        ui, focus, scroll, screen, scale, extent, stick_delta, active, spec,
+        ConfirmPresentation::Uninstall, Some(review_scope),
     )
 }
 
@@ -1085,6 +1281,7 @@ fn draw_confirm_modal_with_style(
     active: bool,
     spec: &SpConfirmModalSpec,
     presentation: ConfirmPresentation,
+    review_scope: Option<Id>,
 ) -> SpConfirmOutcome {
     let s = primitives::sanitize_scale(scale);
     if !primitives::rect_is_finite(screen) {
@@ -1155,11 +1352,32 @@ fn draw_confirm_modal_with_style(
         ui, screen, card, s, active, review_id, true, extent,
     );
     let clip = card.intersect(screen);
-    let offset = scroll_offset(scroll, if active { stick_delta } else { 0.0 }, content_h, card.height());
     let (button_y, visible_button_h) = confirm_footer(card.top(), card.bottom(), pad_y, btn_h);
     let body_bottom = (button_y - button_gap_y).max(clip.top());
     let body_clip = Rect::from_min_max(clip.min, pos2(clip.right(), body_bottom));
-    let p = ui.painter().with_clip_rect(clip.intersect(body_clip));
+    let body_clip = clip.intersect(body_clip).intersect(ui.clip_rect());
+    let body_at_rest_bottom = card.top() + pad_y + title_h + 12.0 * s + body_h + warning_h;
+    let max_body_offset = if body_clip.is_positive() {
+        ((body_at_rest_bottom - body_clip.bottom()).max(0.0) >= 0.01).then_some(body_at_rest_bottom - body_clip.bottom()).unwrap_or(0.0)
+    } else {
+        0.0
+    };
+
+    let touch = review_scope.map_or_else(UninstallTouchSample::default, |review| {
+        read_uninstall_touch(ui, UninstallTouchView {
+            review, disclosure: review_id, body_clip, viewport: screen, scale: s,
+            pixels_per_point: ui.ctx().pixels_per_point(),
+        }, active && entrance.confirmation_allowed() && max_body_offset > 0.0)
+    });
+    let delta = if active { stick_delta + touch.scroll } else { 0.0 };
+    let offset = if uninstall {
+        // The clipped disclosure decides the actual limit. The footer and
+        // buttons never move with either touch, stick or wheel.
+        scroll_offset(scroll, delta, max_body_offset, 0.0)
+    } else {
+        scroll_offset(scroll, delta, content_h, card.height())
+    };
+    let p = ui.painter().with_clip_rect(body_clip);
     let mut y = card.top() - offset + pad_y;
 
     p.galley(pos2(card.left() + pad_x, y), title, SpPalette::HIGH_EMPHASIS);
@@ -1190,6 +1408,8 @@ fn draw_confirm_modal_with_style(
         }
     }
     let buttons = Rect::from_min_size(pos2(card.left() + pad_x, button_y), vec2(inner_w, visible_button_h));
+    // The emulated pointer cannot hit the footer while a body touch owns
+    // the frame. Keep drawing and registering its real controller geometry.
     let outcome = paint_cancel_confirm_pair(
         ui,
         focus,
@@ -1202,9 +1422,10 @@ fn draw_confirm_modal_with_style(
         &spec.confirm_label,
         spec.destructive,
         active,
-        entrance.confirmation_allowed(),
+        entrance.confirmation_allowed() && !touch.block_activation,
         s,
         presentation,
+        touch.block_activation,
     );
     if !active {
         // Keep this frame's button geometry for next-frame directional
@@ -1212,7 +1433,7 @@ fn draw_confirm_modal_with_style(
         // the next begin() does not discard the remembered rows.
         focus.pause_frame();
     }
-    if active && chrome.dismissed_outside {
+    if active && chrome.dismissed_outside && !touch.block_activation {
         // Dismissal is not an approval, even if the controller activated
         // a focused confirm button in the same frame.
         SpConfirmOutcome::dismissed(true)
@@ -4473,6 +4694,185 @@ mod tests {
         }
     }
 
+
+    fn w18_touch(id: u64, phase: egui::TouchPhase, pos: Pos2) -> egui::Event {
+        egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None,
+        }
+    }
+
+    fn w18_primary(pressed: bool, pos: Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn w18_uninstall_touch_retires_multicontact_scope_resize_focus_and_projected_release() {
+        use egui::TouchPhase::{Cancel, End, Move, Start};
+        let clip = Rect::from_min_max(pos2(20.0, 20.0), pos2(380.0, 280.0));
+        let view = UninstallTouchView {
+            review: Id::new("anonymous-review"), disclosure: Id::new("anonymous-copy"),
+            body_clip: clip, viewport: screen(), scale: 1.50, pixels_per_point: 1.0,
+        };
+        let origin = pos2(80.0, 170.0);
+        let moved = pos2(80.0, 100.0);
+        let footer = pos2(340.0, 310.0);
+        let mut drag = UninstallBodyTouch::default();
+        let mut tick = |frame, view, focused, accepts, raw: &[egui::Event]| {
+            drag.read(frame, view, focused, accepts, raw)
+        };
+        let blocked = UninstallTouchSample { scroll: 0.0, block_activation: true };
+        assert_eq!(tick(1, view, true, true, &[w18_touch(7, Start, origin)]), blocked);
+        assert_eq!(tick(2, view, true, true, &[w18_touch(7, Move, pos2(82.0, 165.0))]), blocked);
+        assert_eq!(tick(3, view, true, true, &[w18_touch(7, Move, moved)]).scroll, 70.0);
+        assert_eq!(tick(3, view, true, true, &[w18_touch(7, Move, moved)]), blocked, "no egui replay");
+        assert_eq!(tick(4, view, true, true,
+            &[w18_touch(7, Move, pos2(80.0, 90.0)), w18_touch(8, Start, footer)]), blocked);
+        assert_eq!(tick(5, view, true, true, &[w18_touch(7, Move, origin), w18_touch(8, Cancel, footer)]), blocked);
+        assert_eq!(tick(6, view, true, true, &[w18_touch(7, End, footer)]), blocked);
+        assert_eq!(tick(7, view, true, true, &[w18_primary(false, footer)]), blocked);
+        assert_eq!(tick(8, view, true, true, &[w18_primary(true, footer), w18_touch(9, Start, footer)]).block_activation, false);
+        assert_eq!(tick(9, view, true, true, &[w18_touch(9, End, footer), w18_primary(false, footer)]).block_activation, false);
+
+        for (new_view, focused) in [
+            (UninstallTouchView { review: view.review.with("replacement"), ..view }, true),
+            (UninstallTouchView { body_clip: clip.shrink(5.0), scale: 1.42, ..view }, true),
+            (UninstallTouchView { pixels_per_point: 1.42, ..view }, true),
+            (view, false),
+        ] {
+            let mut drag = UninstallBodyTouch::default();
+            assert_eq!(drag.read(1, view, true, true, &[w18_touch(7, Start, origin)]), blocked);
+            assert_eq!(drag.read(2, new_view, focused, focused, &[w18_touch(7, Move, moved)]), blocked);
+            assert_eq!(drag.read(3, new_view, true, true,
+                &[w18_touch(7, End, footer), w18_primary(false, footer)]), blocked);
+        }
+
+        let mut drag = UninstallBodyTouch::default();
+        assert_eq!(drag.read(1, view, true, true, &[w18_touch(7, Start, origin)]), blocked);
+        assert_eq!(drag.read(2, view, true, true, &[w18_touch(7, Move, footer)]), blocked);
+        assert_eq!(drag.read(3, view, true, true, &[w18_touch(7, Move, moved)]), blocked);
+        assert_eq!(drag.read(4, view, true, true, &[w18_touch(7, End, footer)]), blocked);
+        assert_eq!(drag.read(8, view, true, true, &[]), UninstallTouchSample::default());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn w18_uninstall_fixture_frame(
+        ctx: &egui::Context, focus: &mut Focus, scroll: &mut Scroller, spec: &SpConfirmModalSpec,
+        scale: f32, events: Vec<egui::Event>, axis_and_wheel: f32, accept: bool,
+    ) -> (SpConfirmOutcome, Rect, Option<Rect>, egui::FullOutput) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 400.0));
+        let mut frame = None;
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            focus.begin(ui, None, accept);
+            let result = draw_scoped_uninstall_confirm_modal(
+                ui, focus, scroll, screen, scale, 1.0, axis_and_wheel, true, spec,
+                Id::new("W18 anonymous reviewed copy"),
+            );
+            let id = Id::new(("steam-uninstall-body-touch", ctx.viewport_id()));
+            let (_, view) = ctx.data(|d| d.get_temp::<UninstallBodyTouch>(id)).unwrap().previous.unwrap();
+            frame = Some((result, view.body_clip, ctx.read_response(spec.confirm_id).map(|r| r.rect)));
+        });
+        let (outcome, body, button) = frame.unwrap();
+        (outcome, body, button, out)
+    }
+
+    #[test]
+    fn w18_uninstall_touch_reads_five_long_paths_at_150_and_auto_without_wheel() {
+        use egui::TouchPhase::{End, Move, Start};
+        let paths = ["anonymous-folder", "匿名文件夹fixture", "анонимный-каталог", "dossier-anonyme", "directorio-anónimo"];
+        for scale in [1.42, 1.50] {
+            for directory in paths {
+                let ctx = egui::Context::default();
+                crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+                let mut focus = Focus::default();
+                let mut scroll = Scroller::default();
+                scroll.target = f32::MAX;
+                let path = format!("fixture/{}/end", format!("{directory}/").repeat(36));
+                let spec = uninstall_confirm_spec(42, "Fixture", "1 MB", path, false);
+                let (outcome, body, button, _) = w18_uninstall_fixture_frame(
+                    &ctx, &mut focus, &mut scroll, &spec, scale, vec![], 0.0, false,
+                );
+                assert!(!outcome.confirm_activated && !outcome.cancel_activated);
+                assert_eq!(focus.current, Some(spec.cancel_id));
+                let limit = scroll.pos;
+                let button = button.expect("real footer stays registered");
+                assert!(limit > 0.0 && body.is_positive());
+                let high = pos2(body.center().x, body.top() + 6.0);
+                let low = pos2(body.center().x, body.bottom() - 6.0);
+                for (origin, end, expected) in [(high, low, 0.0), (low, high, limit)] {
+                    for _ in 0..20 {
+                        w18_uninstall_fixture_frame(&ctx, &mut focus, &mut scroll, &spec, scale,
+                            vec![w18_touch(1, Start, origin), w18_touch(1, Move, end), w18_touch(1, End, end)],
+                            0.0, false);
+                        if scroll.pos == expected { break; }
+                    }
+                    assert_eq!(scroll.pos, expected, "{directory} @ {scale}");
+                    let (_, _, last, out) = w18_uninstall_fixture_frame(
+                        &ctx, &mut focus, &mut scroll, &spec, scale, vec![], 0.0, false,
+                    );
+                    assert_eq!(last, Some(button));
+                    let visible = if expected == 0.0 { spec.title.to_uppercase() } else { spec.warning_callout.clone().unwrap() };
+                    assert!(out.shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Text(t)
+                        if t.galley.job.text == visible
+                            && clipped.clip_rect.intersect(Rect::from_min_size(t.pos, t.galley.size())).is_positive())));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w18_uninstall_touch_preserves_cancel_and_eats_cross_footer_confirm() {
+        use egui::TouchPhase::{End, Move, Start};
+        let ctx = egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let spec = uninstall_confirm_spec(
+            42, "Fixture", "1 MB", format!("fixture/{}/end", "anonymous-folder/".repeat(36)), false,
+        );
+        let (_, body, confirm, _) = w18_uninstall_fixture_frame(
+            &ctx, &mut focus, &mut scroll, &spec, 1.42, vec![], 0.0, false,
+        );
+        let a = pos2(body.center().x, body.center().y + 30.0);
+        let b = pos2(a.x, a.y - 40.0);
+        let confirm = confirm.unwrap().center();
+        let (outcome, _, _, _) = w18_uninstall_fixture_frame(
+            &ctx, &mut focus, &mut scroll, &spec, 1.42, vec![
+                w18_primary(true, a), w18_touch(1, Start, a), w18_touch(1, Move, b),
+            ], 17.0 - 5.0, false,
+        );
+        assert!(!outcome.confirm_activated && !outcome.cancel_activated);
+        assert_eq!(scroll.pos, 52.0, "touch, stick and wheel compose once");
+        focus.current = Some(spec.confirm_id);
+        let (outcome, _, _, _) = w18_uninstall_fixture_frame(
+            &ctx, &mut focus, &mut scroll, &spec, 1.42, vec![
+                egui::Event::PointerMoved(confirm), w18_touch(1, Move, confirm),
+                w18_touch(1, End, confirm), w18_primary(false, confirm),
+            ], 0.0, true,
+        );
+        assert!(!outcome.confirm_activated && !outcome.confirm_clicked_primary && !outcome.cancel_activated);
+        assert!(!focus.take_press(), "same-batch controller accept cannot replay");
+        focus.current = Some(spec.confirm_id);
+        assert!(w18_uninstall_fixture_frame(
+            &ctx, &mut focus, &mut scroll, &spec, 1.42, vec![], 0.0, true,
+        ).0.confirm_activated, "a fresh button press remains available");
+
+        let short = uninstall_confirm_spec(42, "Fixture", "1 MB", "fixture/copy".into(), false);
+        focus.current = Some(short.cancel_id);
+        let (_, body, _, _) = w18_uninstall_fixture_frame(
+            &ctx, &mut focus, &mut scroll, &short, 1.42, vec![], 0.0, false,
+        );
+        let a = body.center();
+        let b = pos2(a.x, body.top() + 1.0);
+        let (outcome, _, _, _) = w18_uninstall_fixture_frame(
+            &ctx, &mut focus, &mut scroll, &short, 1.42,
+            vec![w18_touch(2, Start, a), w18_touch(2, Move, b), w18_touch(2, End, b)], 2000.0, true,
+        );
+        assert_eq!(scroll.pos, 0.0);
+        assert!(outcome.cancel_activated && !outcome.confirm_activated);
+    }
+
     #[test]
     fn steam_uninstall_draw_uses_shared_shell_and_cancel_first_without_dispatch() {
         let spec = uninstall_confirm_spec(42, "Fixture app", "1 GB", "fixture/copy".to_owned(), false);
@@ -4834,7 +5234,7 @@ mod tests {
                 |ui| {
                     focus.begin(ui, None, true);
                     let result = draw_confirm_modal_with_style(ui, &mut focus, &mut scroll,
-                        screen(), 1.0, 1.0, 0.0, false, &spec, style);
+                        screen(), 1.0, 1.0, 0.0, false, &spec, style, None);
                     assert_eq!(focus.current, Some(spec.cancel_id));
                     assert!(!result.confirm_focused && !result.confirm_activated && !result.cancel_activated);
                     assert!(!focus.take_press());
