@@ -190,8 +190,8 @@ pub fn sanitize_scale(scale: f32) -> f32 {
 }
 
 /// Keep vertical pitch, typography and controls at the 1.42 reference scale
-/// without double-applying the 1.3 theme scale. The measured horizontal shell
-/// floor is separate; widening the drawer must not enlarge the controls.
+/// without double-applying the 1.3 theme scale. The output-bound shell and
+/// the user-scaled controls are independent.
 pub fn qam_calibrated_scale(
     screen: Rect,
     raw_scale: f32,
@@ -264,13 +264,17 @@ fn qam_width_profile(screen: Rect, ppp: f32, game_drawer: bool) -> QamWidthProfi
 }
 
 fn qam_horizontal_widths(available: f32, scale: f32, profile: QamWidthProfile) -> (f32, f32) {
-    let mut desired = PANEL_DRAWER_WIDTH_CSS * scale;
-    let mut desired_rail = RAIL_DRAWER_WIDTH_CSS * scale;
     if profile == QamWidthProfile::NativeGameDrawer1080 {
-        desired = desired.max(available * NATIVE_DRAWER_WIDTH_RATIO);
-        desired_rail = desired_rail.max(available * NATIVE_RAIL_WIDTH_RATIO);
+        // This profile is selected only for the physical 1920×1080 game
+        // surface. Accessibility grows the controls, not its 660/90px shell.
+        return (
+            available * NATIVE_DRAWER_WIDTH_RATIO,
+            available * NATIVE_RAIL_WIDTH_RATIO,
+        );
     }
+    let desired = PANEL_DRAWER_WIDTH_CSS * scale;
     let width = desired.min(available * 0.90);
+    let desired_rail = RAIL_DRAWER_WIDTH_CSS * scale;
     (width, (desired_rail * (width / desired)).min(width))
 }
 
@@ -908,6 +912,24 @@ pub fn paint_qam_rail_tab(
     paint_qam_rail_tab_scaled(p, slot, icon, selected, rail_focused, orange_dot, unread_count, scale, icon_scale);
 }
 
+/// Fit the label against the whole slot, then test its current painter
+/// clip. An opening drawer must not show a sliced count or move it to the
+/// temporarily exposed edge. Compact rails shrink the badge, not its hitbox.
+fn rail_unread_badge(slot: Rect, visible: Rect, count: usize, scale: f32) -> Option<(Rect, f32, String)> {
+    if count == 0 || !slot.is_positive() || !rect_is_finite(slot) {
+        return None;
+    }
+    let text = if count > 99 { "99+".to_owned() } else { count.to_string() };
+    let height = 16.0_f32;
+    let width = (text.len() as f32 * 7.5 + 8.0).max(height);
+    let s = scale.min(slot.width() / (width + 8.0)).min(slot.height() / (height + 10.0));
+    let badge = Rect::from_min_size(
+        pos2(slot.right() - (width + 4.0) * s, slot.top() + 5.0 * s),
+        vec2(width * s, height * s),
+    );
+    (badge.is_positive() && visible.contains_rect(badge)).then_some((badge, s, text))
+}
+
 /// Live focus progress changes only the centered icon geometry. The rail
 /// underlay, hit band, and unread marker stay at the calibrated positions.
 #[allow(clippy::too_many_arguments)]
@@ -953,24 +975,13 @@ pub(crate) fn paint_qam_rail_tab_scaled(
         let dot_c = pos2(slot.left() + 35.8 * s, slot.top() + 13.0 * s);
         sp.circle_filled(dot_c, dot_r, QamPalette::PLUGIN_DOT_ORANGE);
     }
-    if unread_count > 0 {
-        let badge_text = if unread_count > 99 {
-            "99+".to_owned()
-        } else {
-            unread_count.to_string()
-        };
-        let badge_h = 16.0 * s;
-        let badge_w = (badge_text.len() as f32 * 7.5 * s + 8.0 * s).max(badge_h);
-        let badge = Rect::from_min_size(
-            pos2(slot.right() - badge_w - 4.0 * s, slot.top() + 5.0 * s),
-            vec2(badge_w, badge_h),
-        );
-        sp.rect_filled(badge, corner_radius(3.0 * s), QamPalette::ACCENT_BLUE);
-        sp.text(
+    if let Some((badge, badge_scale, text)) = rail_unread_badge(slot, visible, unread_count, s) {
+        sp.rect_filled(badge, corner_radius(3.0 * badge_scale), QamPalette::ACCENT_BLUE);
+        sp.with_clip_rect(badge).text(
             badge.center(),
             Align2::CENTER_CENTER,
-            badge_text,
-            font_bold(10.0 * s),
+            text,
+            font_bold(10.0 * badge_scale),
             QamPalette::WHITE,
         );
     }
@@ -3063,6 +3074,28 @@ mod tests {
                 assert_eq!(text[0].1, pos);
             }
             previous = Some(text[0].1);
+        }
+    }
+
+    #[test]
+    fn w36_rail_unread_fits_compact_slots_without_moving_inside_slide_clip() {
+        for slot in [
+            Rect::from_min_size(pos2(19.0, 15.0), vec2(90.0, 90.0)),
+            Rect::from_min_size(pos2(19.0, 15.0), vec2(29.0, 24.0)),
+        ] {
+            for scale in [1.0, 1.42, 1.5, 2.13] {
+                assert!(rail_unread_badge(slot, slot, 0, scale).is_none());
+                for (unread, label) in [(1, "1"), (99, "99"), (100, "99+"), (usize::MAX, "99+")] {
+                    let (badge, fitted, actual) = rail_unread_badge(slot, slot, unread, scale).unwrap();
+                    assert_eq!(actual, label);
+                    assert!(slot.contains_rect(badge) && fitted > 0.0 && fitted <= scale);
+                    let sliced = Rect::from_min_max(slot.min, pos2(badge.center().x, slot.bottom()));
+                    assert!(sliced.intersect(badge).is_positive());
+                    assert!(rail_unread_badge(slot, sliced, unread, scale).is_none());
+                    let revealed = Rect::from_min_max(slot.min, pos2(badge.right(), slot.bottom()));
+                    assert_eq!(rail_unread_badge(slot, revealed, unread, scale).unwrap().0, badge);
+                }
+            }
         }
     }
 
