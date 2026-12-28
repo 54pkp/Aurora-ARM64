@@ -54,7 +54,7 @@ fn rejected_after(completed:usize,reason:&'static str)->RunOutcome{
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod odin_install;
 
-/// Script work left for a game, found by [`pending`].
+/// Script work left for a game, found by [`pending_checked`].
 pub struct Pending {
     app: OwnedApp,
     install_dir: PathBuf,

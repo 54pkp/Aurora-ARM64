@@ -1870,6 +1870,11 @@ impl<T> StepReply<T> {
         queued.upgrade().map(|_| ()).ok_or_else(|| "Game launch cancelled.".into())
     }
 
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    fn finish_install(self, outcome: crate::installscript::RunOutcome) {
+        self.finish(outcome.into_result().err().map(str::to_owned));
+    }
+
     fn finish(mut self, error: Option<String>) {
         self.send(error);
     }
@@ -1887,6 +1892,27 @@ impl<T> Drop for StepReply<T> {
         if launch::STANDALONE_ARM && self.message.is_some() {
             self.send(Some("Game launch cancelled.".into()));
         }
+    }
+}
+
+#[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+#[test]
+fn w16_checked_install_step_receipt_only_resumes_completed() {
+    use crate::installscript::RunOutcome;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    for (outcome, expected) in [
+        (RunOutcome::Completed, None),
+        (RunOutcome::Rejected("rejected"), Some("rejected")),
+        (RunOutcome::PartialFailure { completed: 1, reason: "partial" }, Some("partial")),
+        (RunOutcome::ExecutedUnconfirmed { completed: 2, reason: "unconfirmed" }, Some("unconfirmed")),
+    ] {
+        let dir = std::path::PathBuf::from("same-copy");
+        StepReply::new(tx.clone(), (7, 42, dir.clone(), crate::LaunchArgs::default(), (), None))
+            .finish_install(outcome);
+        let (turn, app, reported_dir, _, (), error) = rx.try_recv().unwrap();
+        assert_eq!((turn, app, reported_dir), (7, 42, dir));
+        assert_eq!(error.as_deref(), expected);
+        assert!(rx.try_recv().is_err());
     }
 }
 
@@ -6426,7 +6452,7 @@ async fn online(
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let turn = preparations.turn(app_id).unwrap_or(0);
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            let turn = 0_u64;
+            let turn = st.cloud_turn;
             // Preserve the local-only decision through delayed setup and shader jobs.
             let args = if st.auto_cloud.enabled(app_id) { args } else { args.without_automatic_cloud() };
             let local_only_guard = if args.skip_cloud_upload && !st.running.contains_key(&app_id) {
@@ -6499,17 +6525,17 @@ async fn online(
             // The official client runs its own.
             let busy = st.running.contains_key(&app_id) || st.shaders_busy(app_id);
             let starts_here = !matches!(mode, Some(crate::LaunchMode::OfficialSteam { .. }));
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            let script = app.filter(|_| !busy && starts_here).and_then(|a| crate::installscript::pending(a, &install_dir));
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let script = match app.filter(|_| !busy && starts_here).map(|a| crate::installscript::pending_checked(a, &install_dir)) {
                 Some(crate::installscript::PendingCheck::Pending(p)) => Some(p),
                 Some(crate::installscript::PendingCheck::Rejected(reason)) => {
-                    if let Ok(key) = cloud_policy::CopyKey::new(&install_dir) {
-                        let receipt = st.preparation_ticket(app_id, key.path());
-                        preparation_receipt(sink, &receipt, &install_dir, 1, crate::LaunchPreparationStage::InstallFailed, false);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        if let Ok(key) = cloud_policy::CopyKey::new(&install_dir) {
+                            let receipt = st.preparation_ticket(app_id, key.path());
+                            preparation_receipt(sink, &receipt, &install_dir, 1, crate::LaunchPreparationStage::InstallFailed, false);
+                        }
+                        preparations.finish(app_id);
                     }
-                    preparations.finish(app_id);
                     st.launch_failed(app_id, crate::LaunchPhase::Spawn, reason.into(), sink);
                     continue;
                 }
@@ -6621,9 +6647,14 @@ async fn online(
                     let sink = sink.clone();
                     let reply = StepReply::new(launch_tx.clone(), (turn, app_id, install_dir, args, (), None));
                     tokio::task::spawn_blocking(move || {
-                        crate::installscript::run(p, |s| sink(Event::InstallScript { app_id, step: Some(s.to_string()) }));
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            crate::installscript::run_checked(p, |s| sink(Event::InstallScript { app_id, step: Some(s.to_string()) }))
+                        })).unwrap_or(crate::installscript::RunOutcome::ExecutedUnconfirmed {
+                            completed: 0,
+                            reason: "The installation worker did not finish. Review the installer before trying again.",
+                        });
                         sink(Event::InstallScript { app_id, step: None });
-                        reply.finish(None);
+                        reply.finish_install(outcome);
                     });
                 }
             } else {
@@ -8964,6 +8995,10 @@ async fn online(
                 }
             }
             Some((_turn, app_id, dir, args, (), error)) = launch_rx.recv() => {
+                // A non-ARM worker also belongs to the exact admitted launch turn.
+                // Never replay or publish its failure against a newer request.
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                if _turn != st.cloud_turn { continue; }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
                     if !preparations.owns_files(app_id, _turn) {
