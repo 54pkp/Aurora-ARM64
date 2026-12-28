@@ -19,6 +19,10 @@ use std::time::{Duration, Instant};
 
 const FRAME_BYTES: usize = FRAME * 2;
 const PERIOD: Duration = Duration::from_millis(20);
+// More than twelve normal PCM periods of discontinuity is not a short
+// read/write any more. Do not replay an incomplete old frame into a live
+// stream. This is a conservative continuity guard, not measured latency.
+const PCM_CONTINUITY_LIMIT: Duration = Duration::from_millis(250);
 const TICK: Duration = Duration::from_millis(20);
 const STALL: Duration = Duration::from_secs(2);
 const START_PROBE: Duration = Duration::from_millis(100);
@@ -383,6 +387,10 @@ impl Drop for WriteAdmission<'_> {
 struct Signal {
     stop: AtomicBool,
     write_admission: AtomicU8,
+    callback_admission: AtomicU8,
+    // A complete pipe transfer can be startup silence or pre-proof input.
+    // Only a frame started and completed after route proof qualifies ready.
+    io_pulse: AtomicU64,
     pulse: AtomicU64,
     verified: AtomicBool,
     failure: Mutex<Option<String>>,
@@ -400,6 +408,7 @@ impl Signal {
         // that already pulled samples cannot acquire a fresh Write afterward.
         // No Engine lock, pipe operation, or wait for I/O occurs here.
         self.write_admission.swap(WRITE_RETIRED, Ordering::AcqRel);
+        self.callback_admission.swap(WRITE_RETIRED, Ordering::AcqRel);
         self.stop.store(true, Ordering::Release);
         self.verified.store(false, Ordering::Release);
     }
@@ -413,6 +422,33 @@ impl Signal {
         ).ok().map(|_| WriteAdmission(&self.write_admission))
     }
 
+    fn verify(&self) -> bool {
+        if self.stopping() { return false; }
+        self.verified.store(true, Ordering::Release);
+        if self.stopping() {
+            self.verified.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    fn admit_callback(&self) -> Option<WriteAdmission<'_>> {
+        if self.stopping() || !self.verified.load(Ordering::Acquire) { return None; }
+        self.callback_admission.compare_exchange(
+            WRITE_OPEN, WRITE_IN_FLIGHT, Ordering::AcqRel, Ordering::Acquire,
+        ).ok()?;
+        let permit = WriteAdmission(&self.callback_admission);
+        // The old stream cannot be revived after retirement, and no lock or
+        // device operation is needed in the hot callback path. An already
+        // admitted callback still relies on the Engine's exact generation.
+        if self.stopping() || !self.verified.load(Ordering::Acquire) { return None; }
+        Some(permit)
+    }
+
+    fn failure_reason(&self) -> Option<String> {
+        self.failure.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     fn fail(&self, error: String) {
         let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
         if failure.is_none() {
@@ -422,15 +458,48 @@ impl Signal {
     }
 }
 
-fn read_frame(reader: &mut impl Read, stop: &AtomicBool, frame: &mut [u8; FRAME_BYTES]) -> io::Result<bool> {
+// Keep the existing continuity limit across completed frames too. A
+// delayed wake between frames must not reset the age of queued PCM. This
+// clock belongs to one pump/pipe and is never carried to a new stream.
+#[derive(Default)]
+struct PcmContinuity(Option<Instant>);
+
+impl PcmContinuity {
+    fn deadline(&self, started: Instant) -> Instant {
+        self.0.unwrap_or(started) + PCM_CONTINUITY_LIMIT
+    }
+
+    fn transferred(&mut self, checked_at: Instant) {
+        self.0 = Some(checked_at);
+    }
+}
+
+// Retain the actual clock read at the last transfer boundary. A separate
+// clock read after the frame helper returns could hide a scheduler pause.
+fn pcm_expired(checked_at: &mut Instant, deadline: Instant) -> bool {
+    *checked_at = Instant::now();
+    *checked_at >= deadline
+}
+
+fn frame_timeout(direction: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, format!("PipeWire {direction} PCM frame exceeded continuity budget"))
+}
+
+fn read_frame(reader: &mut impl Read, stop: &AtomicBool, frame: &mut [u8; FRAME_BYTES],
+    mut expired: impl FnMut() -> bool) -> io::Result<bool> {
     let mut filled = 0;
     while filled < frame.len() {
-        if stop.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        match reader.read(&mut frame[filled..]) {
+        if stop.load(Ordering::Acquire) { return Ok(false); }
+        if expired() { return Err(frame_timeout("capture")); }
+        let result = reader.read(&mut frame[filled..]);
+        if stop.load(Ordering::Acquire) { return Ok(false); }
+        // A short read can resume much later, or in the middle of one s16
+        // sample. Do not present old+new bytes as a fresh sample frame.
+        if expired() { return Err(frame_timeout("capture")); }
+        match result {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "PipeWire capture closed")),
-            Ok(n) => filled += n,
+            Ok(n) if n <= frame.len() - filled => filled += n,
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid capture read length")),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
@@ -438,23 +507,46 @@ fn read_frame(reader: &mut impl Read, stop: &AtomicBool, frame: &mut [u8; FRAME_
     Ok(!stop.load(Ordering::Acquire))
 }
 
+/// One fixed-size mono frame on this exact pipe. The supplied time witness
+/// lets offline tests prove discontinuity without sleeping or opening audio.
+fn capture_one_frame(pipe: &mut impl Read, on_frame: &mut OnFrame, signal: &Signal,
+    bytes: &mut [u8; FRAME_BYTES], frame: &mut [f32; FRAME],
+    mut expired: impl FnMut() -> bool) -> io::Result<bool> {
+    let began_verified = signal.verified.load(Ordering::Acquire);
+    if !read_frame(pipe, &signal.stop, bytes, || began_verified && expired())? {
+        return Ok(false);
+    }
+    if signal.stopping() { return Ok(false); }
+    signal.io_pulse.fetch_add(1, Ordering::Relaxed);
+    // The first read may straddle initial proof. Keep byte alignment but
+    // discard the entire frame, never splice it into the next callback.
+    if !began_verified || !signal.verified.load(Ordering::Acquire) { return Ok(true); }
+    for (sample, pair) in frame.iter_mut().zip(bytes.chunks_exact(2)) {
+        *sample = f32::from(i16::from_ne_bytes([pair[0], pair[1]])) / 32768.0;
+    }
+    let Some(_callback) = signal.admit_callback() else { return Ok(!signal.stopping()); };
+    if expired() { return Err(frame_timeout("capture")); }
+    on_frame(frame);
+    if signal.stopping() { return Ok(false); }
+    // The already-admitted callback may have consumed that frame. Do not
+    // call it a timely media proof or drain more old input after a long stall.
+    if expired() { return Err(frame_timeout("capture")); }
+    signal.pulse.fetch_add(1, Ordering::Relaxed);
+    Ok(true)
+}
+
 fn capture(mut pipe: impl Read, mut on_frame: OnFrame, signal: &Signal) -> io::Result<()> {
     let mut bytes = [0; FRAME_BYTES];
     let mut frame = [0.0; FRAME];
-    loop {
-        // A short read may span initial route confirmation. Never splice
-        // samples from before the proof into the first admitted frame.
-        let began_verified = signal.verified.load(Ordering::Acquire);
-        if !read_frame(&mut pipe, &signal.stop, &mut bytes)? { break; }
-        if !began_verified || !signal.verified.load(Ordering::Acquire) { continue; }
-        for (sample, pair) in frame.iter_mut().zip(bytes.chunks_exact(2)) {
-            *sample = f32::from(i16::from_ne_bytes([pair[0], pair[1]])) / 32768.0;
-        }
-        if signal.stopping() {
+    let mut continuity = PcmContinuity::default();
+    while !signal.stopping() {
+        let mut checked_at = Instant::now();
+        let deadline = continuity.deadline(checked_at);
+        if !capture_one_frame(&mut pipe, &mut on_frame, signal, &mut bytes, &mut frame,
+            || pcm_expired(&mut checked_at, deadline))? {
             break;
         }
-        signal.pulse.fetch_add(1, Ordering::Relaxed);
-        on_frame(&frame);
+        continuity.transferred(checked_at);
     }
     Ok(())
 }
@@ -467,11 +559,14 @@ fn encode(samples: &[f32; FRAME], bytes: &mut [u8; FRAME_BYTES]) {
 }
 
 // Do not use Write::write_all: its internal short-write and Interrupted loops
-// cannot see retirement. Every attempted syscall gets its own same-stream
-// permit, released immediately on return (including error and unwinding).
-fn write_playback_frame(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES], signal: &Signal) -> io::Result<bool> {
+// cannot see retirement or a stale PCM suffix. Every attempted syscall gets its
+// own same-stream permit, released immediately on return.
+fn write_playback_frame_before(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES],
+    signal: &Signal, mut expired: impl FnMut() -> bool) -> io::Result<bool> {
     let mut written = 0;
     while written < bytes.len() {
+        if signal.stopping() { return Ok(false); }
+        if expired() { return Err(frame_timeout("playback")); }
         let result = {
             let Some(_admission) = signal.admit_write() else { return Ok(false); };
             pipe.write(&bytes[written..])
@@ -481,9 +576,14 @@ fn write_playback_frame(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES], signal
             // buffering; cancellation is not a claim they were flushed.
             return Ok(false);
         }
+        // A late syscall may have delivered an odd byte or even all of the
+        // old frame. Fail the stream, not the sample: dropping only the suffix
+        // and reusing the pipe would lose its PCM channel/sample alignment.
+        if expired() { return Err(frame_timeout("playback")); }
         match result {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "PipeWire playback closed")),
-            Ok(n) => written += n,
+            Ok(n) if n <= bytes.len() - written => written += n,
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid playback write length")),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
@@ -491,22 +591,55 @@ fn write_playback_frame(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES], signal
     Ok(true)
 }
 
+#[cfg(test)]
+fn write_playback_frame(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES], signal: &Signal) -> io::Result<bool> {
+    write_playback_frame_before(pipe, bytes, signal, || false)
+}
+
+fn playback_one_frame(pipe: &mut impl Write, pull: &mut Pull, signal: &Signal,
+    bytes: &mut [u8; FRAME_BYTES], frame: &mut [f32; FRAME],
+    mut expired: impl FnMut() -> bool) -> io::Result<bool> {
+    // A partial/empty callback outputs zero, never a previous frame tail.
+    // Before proof the sink must still receive silence to establish its link,
+    // but cannot consume the mixer/cue queue or count as post-proof media.
+    let began_verified = signal.verified.load(Ordering::Acquire);
+    frame.fill(0.0);
+    let mut pulled = false;
+    if began_verified
+        && let Some(_callback) = signal.admit_callback()
+    {
+        if expired() { return Err(frame_timeout("playback")); }
+        pull(frame);
+        pulled = true;
+    }
+    if signal.stopping() { return Ok(false); }
+    encode(frame, bytes);
+    if !write_playback_frame_before(pipe, bytes, signal, || began_verified && expired())?
+        || signal.stopping()
+    {
+        return Ok(false);
+    }
+    signal.io_pulse.fetch_add(1, Ordering::Relaxed);
+    if began_verified && pulled && signal.verified.load(Ordering::Acquire) {
+        signal.pulse.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(true)
+}
+
 fn playback(mut pipe: impl Write, mut pull: Pull, signal: &Signal) -> io::Result<()> {
     let mut bytes = [0; FRAME_BYTES];
     let mut frame = [0.0; FRAME];
+    let mut continuity = PcmContinuity::default();
     while !signal.stopping() {
-        let next = Instant::now() + PERIOD;
-        // A partial speaker callback produces silence, never old voice samples.
-        frame.fill(0.0);
-        pull(&mut frame);
-        if signal.stopping() {
+        let started = Instant::now();
+        let next = started + PERIOD;
+        let deadline = continuity.deadline(started);
+        let mut checked_at = started;
+        if !playback_one_frame(&mut pipe, &mut pull, signal, &mut bytes, &mut frame,
+            || pcm_expired(&mut checked_at, deadline))? {
             break;
         }
-        encode(&frame, &mut bytes);
-        if !write_playback_frame(&mut pipe, &bytes, signal)? || signal.stopping() {
-            break;
-        }
-        signal.pulse.fetch_add(1, Ordering::Relaxed);
+        continuity.transferred(checked_at);
         // Do not use a pipe's free capacity to drain the mixer ahead of time.
         // Missed ticks are discarded rather than replayed in a burst.
         while !signal.stopping() && Instant::now() < next {
@@ -514,6 +647,17 @@ fn playback(mut pipe: impl Write, mut pull: Pull, signal: &Signal) -> io::Result
         }
     }
     Ok(())
+}
+
+/// Publish a real terminal I/O error before retirement. An intentional close
+/// already sealed by the owner does not become a fake device failure.
+fn seal_pump_error(signal: &Signal, direction: Direction, result: &io::Result<()>) {
+    if let Err(error) = result
+        && !signal.stopping()
+    {
+        signal.fail(format!("PipeWire {} stopped: {error}", direction.label()));
+        signal.retire();
+    }
 }
 
 enum Pump {
@@ -542,7 +686,7 @@ impl Stream for Running {
     }
 
     fn failure(&self) -> Option<String> {
-        self.signal.failure.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.signal.failure_reason()
     }
 
     fn confirm_output_route(&self, cancelled: &AtomicBool) -> Result<DeviceRoute, String> {
@@ -613,26 +757,19 @@ fn supervise(
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         let builder = thread::Builder::new().name(format!("voice-pw-{}-io", chosen.direction.label()));
         let io = match pump {
-            Pump::Capture(mut callback) => {
+            Pump::Capture(callback) => {
                 let pipe = child.0.stdout.take().ok_or("missing PipeWire capture pipe")?;
                 builder.spawn(move || {
-                    let gate = state.clone();
-                    let guarded: OnFrame = Box::new(move |pcm| {
-                        if gate.verified.load(Ordering::Acquire) && !gate.stopping() { callback(pcm); }
-                    });
-                    let result = capture(pipe, guarded, &state);
+                    let result = capture(pipe, callback, &state);
+                    seal_pump_error(&state, Direction::Input, &result);
                     let _ = done_tx.send(result);
                 })
             }
-            Pump::Playback(mut callback) => {
+            Pump::Playback(callback) => {
                 let pipe = child.0.stdin.take().ok_or("missing PipeWire playback pipe")?;
                 builder.spawn(move || {
-                    let gate = state.clone();
-                    let guarded: Pull = Box::new(move |pcm| {
-                        if gate.verified.load(Ordering::Acquire) && !gate.stopping() { callback(pcm); }
-                        else { pcm.fill(0.0); }
-                    });
-                    let result = playback(pipe, guarded, &state);
+                    let result = playback(pipe, callback, &state);
+                    seal_pump_error(&state, Direction::Output, &result);
                     let _ = done_tx.send(result);
                 })
             }
@@ -652,12 +789,15 @@ fn supervise(
     let pid = child.0.id();
     let started = Instant::now();
     let mut last_pulse = 0;
+    let mut last_io_pulse = 0;
     let mut last_io = started;
     let mut next_probe = started;
     let mut linked_stream = None;
     let fault = loop {
         if signal.stopping() {
-            break None;
+            // A pump can fail closed immediately while the graph supervisor
+            // is waiting for its next poll. Preserve that actual failure.
+            break signal.failure_reason();
         }
         match done.try_recv() {
             Ok(Err(e)) => break Some(format!("PipeWire {} stopped: {e}", chosen.direction.label())),
@@ -688,30 +828,36 @@ fn supervise(
                     linked_stream = Some(identity);
                     last_pulse = signal.pulse.load(Ordering::Relaxed);
                     last_io = Instant::now();
-                    signal.verified.store(true, Ordering::Release);
+                    if !signal.verify() { break signal.failure_reason(); }
                 }
                 Ok(Some(identity)) if linked_stream == Some(identity) => {}
                 Ok(Some(_)) => break Some(format!("PipeWire {} stream was replaced", chosen.direction.label())),
                 Ok(None) if linked_stream.is_none() => {}
                 Ok(None) => break Some(format!("PipeWire {} lost its active route", chosen.direction.label())),
-                Err(_) if signal.stopping() => break None,
+                Err(_) if signal.stopping() => break signal.failure_reason(),
                 Err(error) => break Some(error),
             }
             next_probe = Instant::now() + if signal.verified.load(Ordering::Acquire) { PROBE_PERIOD } else { START_PROBE };
         }
+        let io_pulse = signal.io_pulse.load(Ordering::Relaxed);
+        if io_pulse != last_io_pulse {
+            last_io_pulse = io_pulse;
+            last_io = Instant::now();
+        }
         let pulse = signal.pulse.load(Ordering::Relaxed);
         if pulse != last_pulse {
             last_pulse = pulse;
-            last_io = Instant::now();
-            // Require service proof AND a complete post-proof frame. This is
-            // not a physical loopback measurement.
-            if signal.verified.load(Ordering::Acquire)
+            // Require service proof AND a complete frame whose callback was
+            // admitted after proof. Startup silence only proves pipe liveness,
+            // never ready. This is not a physical loopback measurement.
+            if signal.verified.load(Ordering::Acquire) && !signal.stopping()
                 && let Some(stream) = linked_stream
                 && let Some(tx) = ready.take()
             {
                 let _ = tx.send(Ok(ActiveLink { pid, stream }));
             }
-        } else if last_io.elapsed() >= STALL {
+        }
+        if last_io.elapsed() >= STALL {
             break Some(format!("PipeWire {} stopped transferring frames", chosen.direction.label()));
         }
         thread::park_timeout(TICK);
@@ -1111,6 +1257,7 @@ mod tests {
     #[test]
     fn audio_pipewire_playback_pull_retirement_cannot_admit_encoded_frame() {
         let signal = Arc::new(Signal::default());
+        assert!(signal.verify());
         let cancel = signal.clone();
         let mut sink = Vec::new();
         playback(&mut sink, Box::new(move |pcm| {
@@ -1225,6 +1372,7 @@ mod tests {
             fn flush(&mut self) -> io::Result<()> { Ok(()) }
         }
         let signal = Signal::default();
+        assert!(signal.verify());
         let mut sink = CancellingSink { signal: &signal, bytes: Vec::new() };
         playback(&mut sink, Box::new(|frame| {
             assert_eq!(frame.len(), 960);
@@ -1240,4 +1388,248 @@ mod tests {
         playback(&mut sink, Box::new(|_| panic!("playback after stop")), &signal).unwrap();
         assert_eq!(sink.bytes.len(), FRAME_BYTES);
     }
+
+    #[test]
+    fn w41_inter_frame_stall_faults_before_old_pull_or_capture_read() {
+        let opened = Instant::now();
+        let last = opened + PERIOD;
+        let late = last + PCM_CONTINUITY_LIMIT;
+        let mut continuity = PcmContinuity::default();
+        continuity.transferred(last);
+        assert_eq!(continuity.deadline(late), late);
+
+        let old = Signal::default();
+        assert!(old.verify());
+        let mut sink = Vec::new();
+        let mut pending = Cursor::new([17; FRAME_BYTES]);
+        let mut output: Pull = Box::new(|_| panic!("stale pipe must not consume the mixer"));
+        let mut input: OnFrame = Box::new(|_| panic!("stale pipe must not deliver a callback"));
+        let mut bytes = [17; FRAME_BYTES];
+        let mut frame = [0.75; FRAME];
+        let expired = || late >= continuity.deadline(late);
+        let output_error = playback_one_frame(
+            &mut sink, &mut output, &old, &mut bytes, &mut frame, expired,
+        ).unwrap_err();
+        assert_eq!(output_error.kind(), io::ErrorKind::TimedOut);
+        assert!(sink.is_empty());
+        let input_error = capture_one_frame(
+            &mut pending, &mut input, &old, &mut bytes, &mut frame, expired,
+        ).unwrap_err();
+        assert_eq!(input_error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(pending.position(), 0);
+        assert_eq!(old.pulse.load(Ordering::Relaxed), 0);
+
+        seal_pump_error(&old, Direction::Output, &Err(output_error));
+        assert!(old.stopping());
+        assert!(old.admit_write().is_none());
+        // Fresh pipe, independent clock and a real short/underflow callback.
+        let replacement = Signal::default();
+        assert!(replacement.verify());
+        let fresh = PcmContinuity::default();
+        let mut output: Pull = Box::new(|pcm| pcm[0] = 0.25);
+        frame.fill(0.75);
+        assert!(playback_one_frame(
+            &mut sink, &mut output, &replacement, &mut bytes, &mut frame,
+            || late >= fresh.deadline(late),
+        ).unwrap());
+        assert_eq!(&sink[..2], &8192i16.to_ne_bytes());
+        assert!(sink[2..].iter().all(|&byte| byte == 0));
+        assert_eq!(replacement.pulse.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn w39_output_preproof_silence_never_counts_as_media_or_pulls_even_when_proof_arrives_mid_write() {
+        struct VerifyWhileWriting<'a> { signal: &'a Signal, bytes: Vec<u8> }
+        impl Write for VerifyWhileWriting<'_> {
+            fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+                if self.bytes.is_empty() { assert!(self.signal.verify()); }
+                let n = src.len().min(7); // odd sample boundary is a legitimate short write
+                self.bytes.extend_from_slice(&src[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> { panic!("no PCM flush") }
+        }
+        let signal = Signal::default();
+        let pulls = Arc::new(AtomicU64::new(0));
+        let count = pulls.clone();
+        let mut pull: Pull = Box::new(move |frame| {
+            assert!(frame.iter().all(|s| *s == 0.0));
+            count.fetch_add(1, Ordering::Relaxed);
+            frame[0] = -1.0;
+            frame[1] = 0.5; // intentionally leave the rest untouched
+        });
+        let mut sink = VerifyWhileWriting { signal: &signal, bytes: Vec::new() };
+        let mut bytes = [123; FRAME_BYTES];
+        let mut frame = [0.9; FRAME];
+        assert!(playback_one_frame(&mut sink, &mut pull, &signal, &mut bytes, &mut frame, || false).unwrap());
+        assert_eq!(pulls.load(Ordering::Relaxed), 0);
+        assert_eq!(signal.io_pulse.load(Ordering::Relaxed), 1);
+        assert_eq!(signal.pulse.load(Ordering::Relaxed), 0);
+        assert_eq!(sink.bytes, vec![0; FRAME_BYTES]);
+
+        assert!(playback_one_frame(&mut sink, &mut pull, &signal, &mut bytes, &mut frame, || false).unwrap());
+        assert_eq!(pulls.load(Ordering::Relaxed), 1);
+        assert_eq!(signal.io_pulse.load(Ordering::Relaxed), 2);
+        assert_eq!(signal.pulse.load(Ordering::Relaxed), 1);
+        let second = &sink.bytes[FRAME_BYTES..];
+        assert_eq!(&second[..2], &i16::MIN.to_ne_bytes());
+        assert_eq!(&second[2..4], &16384_i16.to_ne_bytes());
+        assert!(second[4..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn w39_capture_discontinuity_cannot_splice_an_odd_old_sample_into_a_new_pipe() {
+        use std::cell::Cell;
+        struct LateRead<'a> { late: &'a Cell<bool>, reads: usize }
+        impl Read for LateRead<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                out[..7].fill(0x11);
+                self.late.set(true);
+                Ok(7)
+            }
+        }
+        let old = Signal::default();
+        assert!(old.verify());
+        let late = Cell::new(false);
+        let mut pipe = LateRead { late: &late, reads: 0 };
+        let mut callback: OnFrame = Box::new(|_| panic!("partial stale microphone frame admitted"));
+        let mut bytes = [0; FRAME_BYTES];
+        let mut samples = [0.0; FRAME];
+        let result = capture_one_frame(&mut pipe, &mut callback, &old, &mut bytes, &mut samples, || late.get());
+        assert_eq!(result.as_ref().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(pipe.reads, 1);
+        assert_eq!(old.io_pulse.load(Ordering::Relaxed), 0);
+        assert_eq!(old.pulse.load(Ordering::Relaxed), 0);
+        seal_pump_error(&old, Direction::Input, &result.map(|_| ()));
+        assert!(old.stopping() && old.admit_callback().is_none());
+        assert!(old.failure.lock().unwrap().is_some());
+
+        let next = Signal::default();
+        assert!(next.verify());
+        let mut source = [0; FRAME_BYTES];
+        source[..2].copy_from_slice(&i16::MIN.to_ne_bytes());
+        source[2..4].copy_from_slice(&16384_i16.to_ne_bytes());
+        let observed = Arc::new(AtomicU64::new(0));
+        let count = observed.clone();
+        let mut callback: OnFrame = Box::new(move |frame| {
+            assert_eq!(frame.len(), FRAME);
+            assert_eq!(frame[0], -1.0);
+            assert_eq!(frame[1], 0.5);
+            assert!(frame[2..].iter().all(|s| *s == 0.0));
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        // Alternating odd chunks and EINTR still align fixed s16 mono samples.
+        struct InterruptedOdd<R> { reader: R, interrupt: bool }
+        impl<R: Read> Read for InterruptedOdd<R> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.interrupt = !self.interrupt;
+                if self.interrupt { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
+                let n = out.len().min(7);
+                self.reader.read(&mut out[..n])
+            }
+        }
+        let mut source = InterruptedOdd { reader: Cursor::new(source), interrupt: false };
+        assert!(capture_one_frame(&mut source, &mut callback, &next, &mut bytes, &mut samples, || false).unwrap());
+        assert_eq!(observed.load(Ordering::Relaxed), 1);
+        assert_eq!(next.pulse.load(Ordering::Relaxed), 1);
+        old.retire();
+        assert!(!next.stopping());
+    }
+
+    #[test]
+    fn w39_stale_playback_suffix_terminates_old_odd_byte_pipe_and_replacement_is_silent_except_current_pull() {
+        use std::cell::Cell;
+        struct LateWrite<'a> { late: &'a Cell<bool>, bytes: Vec<u8>, calls: usize }
+        impl Write for LateWrite<'_> {
+            fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+                self.calls += 1;
+                let n = src.len().min(7);
+                self.bytes.extend_from_slice(&src[..n]);
+                self.late.set(true);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> { panic!("old PCM must not flush") }
+        }
+        let old = Signal::default();
+        assert!(old.verify());
+        let late = Cell::new(false);
+        let mut sink = LateWrite { late: &late, bytes: Vec::new(), calls: 0 };
+        let mut pull: Pull = Box::new(|frame| frame.fill(0.75));
+        let mut bytes = [0; FRAME_BYTES];
+        let mut samples = [0.0; FRAME];
+        let result = playback_one_frame(&mut sink, &mut pull, &old, &mut bytes, &mut samples, || late.get());
+        assert_eq!(result.as_ref().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(sink.calls, 1);
+        assert_eq!(sink.bytes.len(), 7); // admitted bytes are not retrospectively erased
+        assert_eq!(old.pulse.load(Ordering::Relaxed), 0);
+        seal_pump_error(&old, Direction::Output, &result.map(|_| ()));
+        assert!(old.stopping() && old.admit_write().is_none() && old.admit_callback().is_none());
+        assert!(!write_playback_frame(&mut sink, &bytes, &old).unwrap());
+        assert_eq!(sink.calls, 1);
+
+        let next = Signal::default();
+        assert!(next.verify());
+        let mut fresh = Vec::new();
+        let mut fresh_pull: Pull = Box::new(|frame| frame[0] = -0.5);
+        assert!(playback_one_frame(&mut fresh, &mut fresh_pull, &next, &mut bytes, &mut samples, || false).unwrap());
+        assert_eq!(fresh.len(), FRAME_BYTES);
+        assert_eq!(&fresh[..2], &(-16384_i16).to_ne_bytes());
+        assert!(fresh[2..].iter().all(|b| *b == 0));
+        assert_eq!(next.pulse.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn w39_callback_retirement_is_nonblocking_exact_stream_and_never_reopens_permission() {
+        let old = Signal::default();
+        assert!(old.admit_callback().is_none(), "unverified callback cannot enter");
+        assert!(old.verify());
+        let admitted = old.admit_callback().unwrap();
+        assert!(old.admit_callback().is_none());
+        old.retire(); // independent of the already-admitted callback
+        assert!(old.admit_callback().is_none());
+        assert!(!old.verify());
+        let next = Signal::default();
+        assert!(next.verify());
+        let successor = next.admit_callback().unwrap();
+        drop(admitted);
+        old.retire();
+        assert!(old.admit_callback().is_none());
+        drop(successor);
+        assert!(next.admit_callback().is_some());
+        assert!(!next.stopping());
+    }
+
+    #[test]
+    fn w39_late_callback_cannot_report_ready_or_enqueue_another_old_frame() {
+        let capture_signal = Signal::default();
+        assert!(capture_signal.verify());
+        let elapsed = Arc::new(AtomicBool::new(false));
+        let clock = elapsed.clone();
+        let mut on_frame: OnFrame = Box::new(move |_| clock.store(true, Ordering::Release));
+        let mut bytes = [0; FRAME_BYTES];
+        let mut samples = [0.0; FRAME];
+        let result = capture_one_frame(&mut Cursor::new([0; FRAME_BYTES]), &mut on_frame,
+            &capture_signal, &mut bytes, &mut samples, || elapsed.load(Ordering::Acquire));
+        assert_eq!(result.as_ref().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(capture_signal.io_pulse.load(Ordering::Relaxed), 1);
+        assert_eq!(capture_signal.pulse.load(Ordering::Relaxed), 0);
+        seal_pump_error(&capture_signal, Direction::Input, &result.map(|_| ()));
+        assert!(capture_signal.admit_callback().is_none());
+
+        let output = Signal::default();
+        assert!(output.verify());
+        let elapsed = Arc::new(AtomicBool::new(false));
+        let clock = elapsed.clone();
+        let mut pull: Pull = Box::new(move |out| { out.fill(0.5); clock.store(true, Ordering::Release); });
+        let mut sink = Vec::new();
+        let result = playback_one_frame(&mut sink, &mut pull, &output, &mut bytes, &mut samples,
+            || elapsed.load(Ordering::Acquire));
+        assert_eq!(result.as_ref().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(sink.is_empty(), "late Pull may not enter the PCM pipe");
+        assert_eq!(output.pulse.load(Ordering::Relaxed), 0);
+        seal_pump_error(&output, Direction::Output, &result.map(|_| ()));
+        assert!(output.admit_write().is_none());
+    }
+
 }

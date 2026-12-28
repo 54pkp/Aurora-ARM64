@@ -297,7 +297,7 @@ pub(crate) fn paint_power_backdrop(
 ) {
     shared::paint_power_backdrop(p, rect, picture_scale, extent, |blur| {
         active
-            .then(|| same_frame_callback(p, Surface::Power, blur, false))
+            .then(|| same_frame_callback(p, Surface::Power, blur, false, SideCapture::Independent))
             .flatten()
     });
 }
@@ -307,7 +307,7 @@ pub(crate) fn paint_power_backdrop(
 /// The separate Power opt-in and QAM diagnostic probes stay surface-specific.
 pub(crate) fn paint_dialog_backdrop(p: &Painter, rect: Rect, scale: f32, extent: f32) {
     shared::paint_power_backdrop(p, rect, scale, extent, |blur| {
-        same_frame_callback(p, Surface::Dialog, blur, false)
+        same_frame_callback(p, Surface::Dialog, blur, false, SideCapture::Independent)
     });
 }
 
@@ -327,7 +327,7 @@ pub(crate) fn paint_launcher_qam_backdrop(
 ) {
     shared::paint_launcher_qam_backdrop(p, bounds, panel_left, scale, extent, |blur| {
         allow_blur
-            .then(|| same_frame_callback(p, Surface::BackgroundGlass, blur, extent >= 0.999))
+            .then(|| same_frame_callback(p, Surface::BackgroundGlass, blur, extent >= 0.999, SideCapture::Independent))
             .flatten()
     });
 }
@@ -343,8 +343,80 @@ pub(crate) fn paint_launcher_side_drawer_blur(
     extent: f32,
 ) {
     shared::paint_background_glass_blur(p, exposed, blur_css_px, scale, extent, |blur| {
-        same_frame_callback(p, Surface::BackgroundGlass, blur, extent >= 0.999)
+        let role = side_capture_role(p, exposed.intersect(p.clip_rect()), blur.sigma_points());
+        same_frame_callback(p, Surface::BackgroundGlass, blur, extent >= 0.999, role)
     });
+}
+
+// The left menu's body and footer blur markers are consecutive on one
+// paint layer. Their output rectangles are disjoint but their Gaussian
+// sampling halos overlap. They need one pre-glass source, not the first
+// marker's already blurred result. Never group an intervening draw, another
+// pass/layer/viewport, another sigma, or an unrelated region.
+#[derive(Clone)]
+enum SideCapture {
+    Independent,
+    First(Arc<AtomicBool>),
+    Footer(Arc<AtomicBool>),
+}
+
+#[derive(Clone)]
+struct SideMarker {
+    frame: u64,
+    pass: u64,
+    layer: egui::LayerId,
+    viewport: ViewportId,
+    index: usize,
+    sigma_bits: u32,
+    rect: Rect,
+    pair: Arc<AtomicBool>,
+}
+
+fn take_side_source(source_role: &SideCapture, saved_root: &mut Option<(Arc<AtomicBool>, bool)>) -> Option<bool> {
+    let prior = saved_root.take();
+    match source_role {
+        SideCapture::Footer(pair) => prior.filter(|(owner, _)| Arc::ptr_eq(owner, pair)).map(|(_, blitted)| blitted),
+        _ => None,
+    }
+}
+
+fn is_adjacent_footer(previous: &SideMarker, current: &SideMarker, viewport_bottom: f32) -> bool {
+    previous.frame == current.frame && previous.pass == current.pass
+        && previous.layer == current.layer && previous.viewport == current.viewport
+        && previous.index.checked_add(1) == Some(current.index)
+        && previous.sigma_bits == current.sigma_bits
+        && previous.rect.is_positive() && current.rect.is_positive()
+        && previous.rect.bottom() == current.rect.top()
+        && current.rect.left() <= previous.rect.left()
+        && current.rect.right() >= previous.rect.right()
+        && previous.rect.height() > current.rect.height()
+        && current.rect.bottom() == viewport_bottom
+}
+
+fn side_capture_role(p: &Painter, rect: Rect, sigma: f32) -> SideCapture {
+    let ctx = p.ctx();
+    let layer = p.layer_id();
+    let viewport = ctx.viewport_id();
+    let index = ctx.graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+    let viewport_bottom = ctx.content_rect().bottom();
+    let current = SideMarker {
+        frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr(),
+        layer, viewport, index, sigma_bits: sigma.to_bits(), rect,
+        pair: Arc::new(AtomicBool::new(false)),
+    };
+    let key = Id::unique(("steam-side-glass-last-marker", layer, viewport));
+    ctx.data_mut(|d| {
+        if let Some(previous) = d.get_temp::<SideMarker>(key)
+            && is_adjacent_footer(&previous, &current, viewport_bottom)
+        {
+            previous.pair.store(true, Ordering::Release);
+            d.remove::<SideMarker>(key);
+            return SideCapture::Footer(previous.pair);
+        }
+        let pair = current.pair.clone();
+        d.insert_temp(key, current);
+        SideCapture::First(pair)
+    })
 }
 
 fn same_frame_callback(
@@ -352,6 +424,7 @@ fn same_frame_callback(
     surface: Surface,
     blur: BackdropBlur,
     settled: bool,
+    source_role: SideCapture,
 ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
     let qam = surface.qam();
     let launcher_capture = matches!(surface, Surface::BackgroundGlass | Surface::Dialog);
@@ -384,7 +457,7 @@ fn same_frame_callback(
         let pass = match (kernel, state.lock()) {
             (Some(kernel), Ok(mut state)) => {
                 // Glow is drawing this window right now, before the veil/panel.
-                unsafe { state.paint(painter.gl(), info, &kernel, launcher_capture, probe.as_mut()) }
+                unsafe { state.paint(painter.gl(), info, &kernel, launcher_capture, &source_role, probe.as_mut()) }
             }
             (None, _) => Pass::Kernel,
             (_, Err(_)) => Pass::Context,
@@ -434,6 +507,9 @@ struct Resources {
     source: Option<glow::Texture>,
     temp: Option<glow::Texture>,
     size: [i32; 2],
+    // Only the matching second marker may consume this exact current-root
+    // source. Independent captures invalidate it, including copy failures.
+    side_source: Option<(Arc<AtomicBool>, bool)>,
 }
 impl Resources {
     unsafe fn create(gl: &glow::Context) -> Option<Self> {
@@ -711,6 +787,7 @@ impl Resources {
         info: PaintCallbackInfo,
         kernel: &BlurKernel,
         qam: bool,
+        source_role: &SideCapture,
         mut probe: Option<&mut FrameProbe>,
     ) -> Pass {
         unsafe {
@@ -743,6 +820,7 @@ impl Resources {
                 return Pass::Resources;
             };
             if self.size != [w, h] {
+                self.side_source = None;
                 for texture in [source, temp] {
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                     for param in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
@@ -789,9 +867,25 @@ impl Resources {
             let pad = kernel.radius as i32 + 1; // bilinear edge guard, including fractional DPR
             let [tx, ty, tw, th] = shared::expand_scissor(write, [w, h], 1, pad);
             let input = shared::expand_scissor([tx, ty, tw, th], [w, h], pad, 1);
-            let blitted = match Self::copy_underlay(gl, source, fbo, input, strategy, qam) {
-                Ok(blitted) => blitted,
-                Err(pass) => return pass,
+            let retained = take_side_source(source_role, &mut self.side_source);
+            let blitted = if let Some(blitted) = retained {
+                // Exact adjacent pair, current frame, same owner and size. Do
+                // not resample the already blurred body across the footer halo.
+                blitted
+            } else {
+                // Snapshot the whole bounded root only for a confirmed pair;
+                // independent QAM/detail/power callbacks retain the regional copy.
+                let paired = match source_role {
+                    SideCapture::First(pair) if pair.load(Ordering::Acquire) => Some(pair),
+                    _ => None,
+                };
+                let capture = if paired.is_some() { [0, 0, w, h] } else { input };
+                let blitted = match Self::copy_underlay(gl, source, fbo, capture, strategy, qam) {
+                    Ok(blitted) => blitted,
+                    Err(pass) => return pass,
+                };
+                if let Some(pair) = paired { self.side_source = Some((pair.clone(), blitted)); }
+                blitted
             };
             if let Some(probe) = probe.as_deref_mut() {
                 probe.tile = probe_tile(write);
@@ -878,7 +972,7 @@ impl Resources {
                 clip.width_px,
                 clip.height_px,
             );
-            if qam {
+            if qam || kernel.preserve_destination_alpha {
                 // Preserve destination/window alpha. eframe restores the
                 // painter's color mask before the sharp veil/foreground.
                 gl.color_mask(true, true, true, false);
@@ -908,6 +1002,7 @@ impl Cache {
         info: PaintCallbackInfo,
         kernel: &BlurKernel,
         qam: bool,
+        source_role: &SideCapture,
         probe: Option<&mut FrameProbe>,
     ) -> Pass {
         unsafe {
@@ -936,7 +1031,7 @@ impl Cache {
             let unit = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
             gl.active_texture(glow::TEXTURE0);
             let bound_texture = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
-            let pass = r.draw(gl, info, kernel, qam, probe);
+            let pass = r.draw(gl, info, kernel, qam, source_role, probe);
             // Restore framebuffer and texture state on early failures as well.
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, draw);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, read);
@@ -1098,6 +1193,51 @@ mod tests {
         let dim_idx = menu_out.shapes.iter().position(|s| matches!(&s.shape,
             Shape::Rect(r) if r.rect == bounds && r.fill == veil)).unwrap();
         assert!(cb_idx < dim_idx);
+    }
+
+    #[test]
+    fn w39_side_capture_source_is_single_use_and_cannot_cross_pair() {
+        let a = Arc::new(AtomicBool::new(true));
+        let b = Arc::new(AtomicBool::new(true));
+        let mut source = Some((a.clone(), false));
+        assert_eq!(take_side_source(&SideCapture::Footer(a.clone()), &mut source), Some(false));
+        assert_eq!(take_side_source(&SideCapture::Footer(a.clone()), &mut source), None);
+        source = Some((a.clone(), true));
+        assert_eq!(take_side_source(&SideCapture::Footer(b), &mut source), None);
+        assert!(source.is_none());
+        source = Some((a, true));
+        assert_eq!(take_side_source(&SideCapture::Independent, &mut source), None);
+        assert!(source.is_none());
+    }
+
+    #[test]
+    fn w39_side_glass_pair_requires_adjacent_same_pass_footer() {
+        use egui::{RawInput, pos2};
+        let ctx = Context::default();
+        let _gl = PowerBackdrop::new(&ctx, true);
+        let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 120.0));
+        let body = Rect::from_min_max(pos2(60.0, 0.0), pos2(200.0, 100.0));
+        let footer = Rect::from_min_max(pos2(0.0, 100.0), full.max);
+        for intervening in [false, true] {
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(full);
+                paint_launcher_side_drawer_blur(&p, body, 8.0, 1.0, 1.0);
+                let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), ctx.viewport_id()));
+                let previous = ctx.data(|d| d.get_temp::<SideMarker>(key)).unwrap();
+                assert!(!previous.pair.load(Ordering::Acquire));
+                let wrong_frame = SideMarker { frame: previous.frame + 1, index: previous.index + 1,
+                    rect: footer, ..previous.clone() };
+                assert!(!is_adjacent_footer(&previous, &wrong_frame, full.bottom()));
+                let wrong_pass = SideMarker { pass: previous.pass + 1, frame: previous.frame,
+                    ..wrong_frame.clone() };
+                assert!(!is_adjacent_footer(&previous, &wrong_pass, full.bottom()));
+                if intervening { p.rect_filled(body, 0.0, egui::Color32::BLUE); }
+                paint_launcher_side_drawer_blur(&p, footer, 8.0, 1.0, 1.0);
+                assert_eq!(previous.pair.load(Ordering::Acquire), !intervening);
+            });
+            out.textures_delta.clear();
+            assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Callback(_))).count(), 2);
+        }
     }
 
     #[test]
