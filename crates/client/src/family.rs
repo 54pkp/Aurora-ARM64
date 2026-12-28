@@ -984,21 +984,38 @@ impl FamilyRecheckKey {
 
 /// UI witness additionally binds the real local connection/catalogue edition.
 /// The actor has its own independently-reduced copy of the same facts.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct FamilyRecheckOffer {
     key: FamilyRecheckKey,
     scope: FamilyGuardScope,
     revision: Generation,
+    received: RunningReportStamp,
 }
+// A repeated identical live row renews the same offer, without clearing
+// the current focus/lease. Its arrival is separate from the RPC outcome.
+impl PartialEq for FamilyRecheckOffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.scope == other.scope && self.revision == other.revision
+    }
+}
+impl Eq for FamilyRecheckOffer {}
 impl FamilyRecheckOffer {
     pub fn current(state: &State, app: AppId) -> Option<Self> {
         let key = FamilyRecheckKey::current(state, app)?;
         let scope = family_guard_scope(state)?;
         if !scope.has_connection_identity() { return None; }
-        Some(Self { key, scope, revision: authority_revision(state)? })
+        let (_, witness) = app_running_report(state, current_index(state)?, app)?;
+        Some(Self { key, scope, revision: authority_revision(state)?, received: witness.received })
     }
     pub fn matches(&self, state: &State) -> bool {
         Self::current(state, self.key.app).as_ref() == Some(self)
+    }
+    /// An independently delivered, exact matching live row arrived since
+    /// this offer. It is NOT an identified response to our request.
+    pub fn observed_again(&self, state: &State) -> bool {
+        Self::current(state, self.key.app).is_some_and(|now| now == *self
+            && now.received.monotonic > self.received.monotonic
+            && now.received.wall >= self.received.wall)
     }
 }
 
@@ -1269,6 +1286,16 @@ mod tests {
         assert_eq!(received.try_recv(), Ok(FamilyRecheckResult::Requested));
         assert!(inspect(&ui, 42).is_busy(), "RPC acknowledgement cannot clear occupation");
         assert!(offer.matches(&ui));
+        assert!(!offer.observed_again(&ui), "RPC acknowledgement is not a running-app notification");
+        let later_stamp = RunningReportStamp {
+            monotonic: offer.received.monotonic + Duration::from_secs(1),
+            wall: offer.received.wall + Duration::from_secs(1),
+        };
+        apply_running_report_at(&mut ui, 7, 5, &[FamilyRunningApp { app_id: 42,
+            playing_members: vec![FamilyPlayingMember { member: 8, owner: 8 }] }], later_stamp);
+        assert!(offer.matches(&ui));
+        assert!(offer.observed_again(&ui), "independent identical live row is a distinct observation");
+        assert!(inspect(&ui, 42).is_busy());
 
         let (later, lease2, _) = FamilyRecheckRequest::new(offer.clone());
         ui.apply(&running(9));

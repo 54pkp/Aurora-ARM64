@@ -682,7 +682,7 @@ impl LaunchProgress {
                     missing_executable,
                 });
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                { p.verify_offer = None; }
+                { p.verify_offer = None; p.recheck_offer = None; p.family_recheck = None; }
                 p.stage = Stage::Failed { message, preformatted: true };
                 p.failure_focus = FailureFocus::default();
                 self.scoped_popup = None;
@@ -1097,6 +1097,12 @@ pub struct LaunchPopup {
     verify_offer: Option<VerifyOffer>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     verify_generation: u64,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    recheck_offer: Option<client::family::FamilyRecheckOffer>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    recheck_generation: u64,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    family_recheck: Option<FamilyRecheckUi>,
     cancel_request: CancelRequest,
     cancel_unavailable: bool,
     retry_allowed: bool,
@@ -1303,7 +1309,7 @@ impl LaunchPopup {
         self.stage = Stage::Failed { message: failure.message().into(), preformatted: true };
         self.native_failure = None;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { self.verify_offer = None; }
+        { self.verify_offer = None; self.recheck_offer = None; self.family_recheck = None; }
         self.since = now;
         self.revoke_progress_input();
         self.failure_focus = FailureFocus::default();
@@ -1352,6 +1358,12 @@ impl LaunchPopup {
             verify_offer: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             verify_generation: 0,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            recheck_offer: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            recheck_generation: 0,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            family_recheck: None,
             cancel_request: CancelRequest::Idle,
             cancel_unavailable: false,
             retry_allowed: true,
@@ -1736,13 +1748,14 @@ fn paint_steam_failure_pill(
 enum FailureAction {
     Retry,
     Verify,
+    RecheckFamily,
     #[default]
     Close,
 }
 
 impl FailureAction {
     fn label(self) -> &'static str {
-        match self { Self::Retry => t!("Retry"), Self::Verify => t!("Verify integrity of game files"), Self::Close => t!("Close") }
+        match self { Self::Retry => t!("Retry"), Self::Verify => t!("Verify integrity of game files"), Self::RecheckFamily => t!("Check family copy availability"), Self::Close => t!("Close") }
     }
 }
 
@@ -1806,9 +1819,14 @@ impl FailureFocus {
     }
 
     fn step_options(&mut self, frame: u64, retryable: bool, verifyable: bool, dir: i8, accept: bool, back: bool) -> Option<FailureAction> {
+        self.step_secondary(frame, retryable, verifyable.then_some(FailureAction::Verify), dir, accept, back)
+    }
+
+    fn step_secondary(&mut self, frame: u64, retryable: bool, secondary: Option<FailureAction>, dir: i8, accept: bool, back: bool) -> Option<FailureAction> {
         let armed = frame > *self.opened_frame.get_or_insert(frame);
-        let rows = [FailureAction::Retry, FailureAction::Verify, FailureAction::Close];
-        let enabled = |a| match a { FailureAction::Retry=>retryable, FailureAction::Verify=>verifyable, FailureAction::Close=>true };
+        let rows = [FailureAction::Retry, secondary.unwrap_or(FailureAction::Verify), FailureAction::Close];
+        let enabled = |a| match a { FailureAction::Retry=>retryable,
+            FailureAction::Verify | FailureAction::RecheckFamily=>secondary == Some(a), FailureAction::Close=>true };
         let mut current = rows.iter().position(|&a| a==self.selected && enabled(a)).unwrap_or(2);
         let old_valid = enabled(self.selected);
         if dir < 0 {
@@ -2094,6 +2112,8 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
         popup.stage = Stage::Launching;
         popup.native_failure = None;
         popup.verify_offer = None;
+        popup.recheck_offer = None;
+        popup.family_recheck = None;
         popup.since = now;
         popup.focus = PopupFocus::default();
         popup.failure_focus = FailureFocus::default();
@@ -2283,6 +2303,68 @@ fn family_retry_copy(block: Option<crate::builtin::library::FamilyLaunchBlock>) 
     Some(format!("{reason}\n{} → {}", t!("Game details"), t!("View copies")))
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+enum FamilyRecheckPhase {
+    Waiting { _lease: client::family::FamilyRecheckLease,
+        receipt: tokio::sync::oneshot::Receiver<client::family::FamilyRecheckResult> },
+    Requested,
+    Failed,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct FamilyRecheckUi {
+    offer: client::family::FamilyRecheckOffer,
+    since: std::time::Instant,
+    phase: FamilyRecheckPhase,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl FamilyRecheckUi {
+    fn pending(&self) -> bool { matches!(self.phase, FamilyRecheckPhase::Waiting { .. }) }
+    fn poll(&mut self, ctx: &egui::Context) {
+        use client::family::FamilyRecheckResult;
+        if let FamilyRecheckPhase::Waiting { receipt, .. } = &mut self.phase {
+            let result = match receipt.try_recv() {
+                Ok(FamilyRecheckResult::Requested) => Some(FamilyRecheckPhase::Requested),
+                Ok(FamilyRecheckResult::Failed) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) =>
+                    Some(FamilyRecheckPhase::Failed),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) if self.since.elapsed()
+                    >= std::time::Duration::from_secs(15) => Some(FamilyRecheckPhase::Failed),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result { self.phase = result; }
+            else { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
+        }
+    }
+    fn feedback(&self, state: &client::State) -> &'static str {
+        match self.phase {
+            FamilyRecheckPhase::Waiting { .. } => t!("Checking family copy availability…"),
+            FamilyRecheckPhase::Requested if self.offer.observed_again(state) =>
+                t!("Live family copy report received (not tied to this request)"),
+            FamilyRecheckPhase::Requested => t!("Family copy check requested; awaiting live report"),
+            FamilyRecheckPhase::Failed => t!("Family copy check could not be confirmed"),
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn exact_family_recheck_offer(app: &SteamApp, app_id: AppId) -> Option<client::family::FamilyRecheckOffer> {
+    let popup = app.launch_popup.as_ref()?;
+    if app.demo || popup.app_id != app_id || popup.copy_pending.is_some()
+        || !matches!(popup.stage, Stage::Failed { .. })
+        || !retry_context_clear(app_id, app.state.playing, app.state.launching)
+        || prefix_cleanup_popup_blocked(app.launch_popup.as_ref(), &app.state)
+        || crate::builtin::library::family_launch_block(&app.state, app_id).is_none() {
+        return None;
+    }
+    let owned_failure = popup.native_failure.is_some_and(|f|
+        f.same_card(app.state.steam_id, app.state.launch_epoch, app_id, popup.instance));
+    let owned_copy = popup.copy_origin.as_ref().is_some_and(|(copy, _)|
+        copy.app_id() == app_id && copy_owner_valid(&app.state, copy));
+    if !owned_failure && !owned_copy { return None; }
+    client::family::FamilyRecheckOffer::current(&app.state, app_id)
+}
+
 /// In Big Picture the separate, always-on-top viewport cannot consume
 /// launcher pad events. Keep the error visible until explicitly dismissed.
 pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: bool) {
@@ -2298,6 +2380,8 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     if !native_launch_surface_owned(app, ctx) {
         if let Some(popup) = app.launch_popup.as_mut() {
             popup.failure_focus = FailureFocus::default();
+            popup.recheck_offer = None;
+            popup.family_recheck = None;
         }
         return;
     }
@@ -2379,6 +2463,33 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (verifyable, verify_generation) = (false, 0u64);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let recheck_offer = if steam_skin && !waiting && !prefix_blocked && !verifyable {
+        exact_family_recheck_offer(app, app_id)
+    } else { None };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (recheckable, recheck_generation, recheck_feedback) = {
+        let popup = app.launch_popup.as_mut().expect("checked failure popup");
+        if popup.recheck_offer != recheck_offer {
+            popup.recheck_offer = recheck_offer.clone();
+            popup.recheck_generation = popup.recheck_generation.saturating_add(1);
+            popup.family_recheck = None;
+            popup.failure_focus = FailureFocus::default();
+        }
+        if let Some(check) = popup.family_recheck.as_mut() { check.poll(ctx); }
+        let pending = popup.family_recheck.as_ref().is_some_and(FamilyRecheckUi::pending);
+        let feedback = popup.family_recheck.as_ref().map(|check| check.feedback(&app.state));
+        (popup.recheck_offer.is_some() && !pending && popup.recheck_generation != u64::MAX,
+            popup.recheck_generation, feedback)
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (recheckable, recheck_generation, recheck_feedback) = (false, 0u64, None::<&str>);
+    let guidance = match (guidance, recheck_feedback) {
+        (Some(previous), Some(current)) => Some(format!("{previous}\n{current}")),
+        (previous, current) => previous.or_else(|| current.map(str::to_owned)),
+    };
+    let secondary = if recheckable { Some(FailureAction::RecheckFamily) }
+        else if verifyable { Some(FailureAction::Verify) } else { None };
     let (pointer_down, pointer_released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
     let mut failure = app.launch_popup.as_ref().expect("checked failure popup").failure_focus;
     let frame = ctx.cumulative_frame_nr();
@@ -2387,8 +2498,8 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         if screen.is_finite() && screen.is_positive() && s.is_finite() && s > 0.0 {
             let pal = SteamModalPalette::steam_deck();
             let css_s = chrome::steam_launcher_css_scale(screen, s, ctx.pixels_per_point());
-            let layout = steam_failure_layout(
-                ctx, screen, card_w, css_s, s, retryable || prefix_blocked, verifyable, close_label,
+            let layout = steam_failure_layout_secondary(
+                ctx, screen, card_w, css_s, s, retryable || prefix_blocked, secondary, close_label,
                 &name, &headline, guidance.as_deref(), &pal, retryable,
             );
             let p = app.launch_popup.as_ref().expect("checked failure popup");
@@ -2404,12 +2515,13 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits(),
             ];
             let identity = visit.with((
-                retryable, close_label, prefix_blocked, verifyable, verify_generation,
+                retryable, close_label, prefix_blocked, secondary, verify_generation, recheck_generation,
                 rect_key(screen), rect_key(layout.card), s.to_bits(), css_s.to_bits(),
                 (layout.pad.to_bits(), layout.footer_h.to_bits(), layout.gap.to_bits()),
             ));
             let offered_retry = layout.offers(FailureAction::Retry);
-            let offered_verify = layout.offers(FailureAction::Verify);
+            let offered_secondary = secondary.filter(|&action| layout.offers(action));
+            let offered_verify = offered_secondary.is_some();
             let reduced = crate::bigpicture::is_reduced_motion_ctx(ctx)
                 || app.prefs.bigpicture_instant_menus;
             let ((buttons, keys, back, moved, owner), outside, ready, topmost) = show_steam_d01_failure_modal(
@@ -2420,7 +2532,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                     let keys = failure_keys(ctx, owner, true, pad, dismiss);
                     let previous = failure.selected;
                     let back = if owner {
-                        failure.step_options(frame, offered_retry, offered_verify, keys.direction, false, keys.back)
+                        failure.step_secondary(frame, offered_retry, offered_secondary, keys.direction, false, keys.back)
                     } else { None };
                     let selected = failure.selected;
                     let inner = shown.shrink(layout.pad);
@@ -2486,13 +2598,13 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                         if button.enabled && ui.is_enabled() {
                             match button.action {
                                 FailureAction::Retry => buttons.rects.retry = Some(rect),
-                                FailureAction::Verify => buttons.rects.verify = Some(rect),
+                                FailureAction::Verify | FailureAction::RecheckFamily => buttons.rects.verify = Some(rect),
                                 FailureAction::Close => buttons.rects.close = Some(rect),
                             }
                             if focused_button {
                                 buttons.selected_visible = true;
                                 // The QA hook has Retry/Close labels only.
-                                if button.action != FailureAction::Verify && owner {
+                                if matches!(button.action, FailureAction::Retry | FailureAction::Close) && owner {
                                     crate::bigpicture::record_launch_failure_focus(
                                         app, ui, &response, button.action == FailureAction::Retry,
                                     );
@@ -2589,6 +2701,24 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     // The awaiting card owns only Back/Close, never another Retry.
     if waiting && action != FailureAction::Close { return; }
     match action {
+        FailureAction::RecheckFamily => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if recheckable && let Some(offer) = exact_family_recheck_offer(app, app_id)
+                && app.launch_popup.as_ref().is_some_and(|p| p.instance == instance
+                    && p.recheck_generation == recheck_generation && p.recheck_offer.as_ref() == Some(&offer)
+                    && !p.family_recheck.as_ref().is_some_and(FamilyRecheckUi::pending))
+            {
+                let phase = match app.client.try_recheck_family_copies(offer.clone()) {
+                    Some((lease, receipt)) => FamilyRecheckPhase::Waiting { _lease: lease, receipt },
+                    None => FamilyRecheckPhase::Failed,
+                };
+                let popup = app.launch_popup.as_mut().expect("checked failure popup");
+                popup.family_recheck = Some(FamilyRecheckUi { offer, since: std::time::Instant::now(), phase });
+                popup.failure_focus = FailureFocus::default();
+                // This is strictly a read request. No launch, Retry, preference
+                // mutation or synthetic running-app report may follow it.
+            }
+        }
         FailureAction::Verify => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if verifyable && let Some(expected) = verify_offer.as_ref()
@@ -2805,6 +2935,8 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     settle_copy_admission(app, ctx.input(|i| i.time), None);
     sync_cancel_presentation(app, ctx.input(|i| i.time));
     if let Some(p) = app.launch_popup.as_mut() {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !matches!(p.stage, Stage::Failed { .. }) { p.recheck_offer = None; p.family_recheck = None; }
         p.cancel_request.expire(ctx.input(|i| i.time));
         p.shader_detail = popup_shader_detail(&app.state, &app.launch_progress, p);
         p.preparation_detail = if crate::bigpicture::is_steam_skin_ctx(ctx) {
@@ -3264,6 +3396,15 @@ fn steam_failure_layout(
     css_s: f32, s: f32, retryable: bool, verifyable: bool, close_label: &str, name: &str, headline: &str, guidance: Option<&str>,
     pal: &SteamModalPalette, retry_enabled: bool,
 ) -> SteamFailureLayout {
+    steam_failure_layout_secondary(ctx, screen, inner_width, css_s, s, retryable,
+        verifyable.then_some(FailureAction::Verify), close_label, name, headline, guidance, pal, retry_enabled)
+}
+
+fn steam_failure_layout_secondary(
+    ctx: &egui::Context, screen: egui::Rect, inner_width: f32,
+    css_s: f32, s: f32, retryable: bool, secondary: Option<FailureAction>, close_label: &str,
+    name: &str, headline: &str, guidance: Option<&str>, pal: &SteamModalPalette, retry_enabled: bool,
+) -> SteamFailureLayout {
     let pad = (24.0 * css_s).clamp(16.0, 36.0);
     let width = (inner_width + 2.0 * pad).min((screen.width() - 16.0 * css_s).max(1.0));
     let pad = pad.min(width * 0.2).min((screen.height() * 0.15).max(0.0));
@@ -3285,7 +3426,7 @@ fn steam_failure_layout(
     let spacing = ctx.global_style().spacing.item_spacing;
     let mut labels = Vec::with_capacity(3);
     if retryable { labels.push((FailureAction::Retry, t!("Retry"), retry_enabled)); }
-    if verifyable { labels.push((FailureAction::Verify, t!("Verify integrity of game files"), true)); }
+    if let Some(action) = secondary { labels.push((action, action.label(), true)); }
     labels.push((FailureAction::Close, close_label, true));
     let max_h = (screen.height() - 16.0 * css_s).max(1.0);
     let inner_max_h = (max_h - 2.0 * pad).max(0.0);
@@ -5124,6 +5265,49 @@ mod tests {
         assert!(focus.steam_confirm_allowed(24,true,false,false,false,false));
         // Back is immediate and wins even if an A accompanies it.
         assert_eq!(focus.step(25,true,-1,true,true),Some(FailureAction::Close));
+    }
+
+    #[test]
+    fn w49_family_recheck_has_separate_armed_focus_and_back_wins() {
+        let mut focus = FailureFocus::default();
+        let read = Some(FailureAction::RecheckFamily);
+        assert_eq!(focus.step_secondary(1, false, read, -1, true, false), None);
+        assert_eq!(focus.selected, FailureAction::RecheckFamily);
+        assert_eq!(focus.step_secondary(2, false, read, 0, true, false), read);
+        assert_eq!(focus.step_secondary(3, false, read, 0, true, true), Some(FailureAction::Close));
+        // The old read action is not promoted to a Verify or Retry when the
+        // offer is retired or replaced while its confirmation edge is held.
+        assert_eq!(focus.step_secondary(4, false, Some(FailureAction::Verify), 0, true, false),
+            Some(FailureAction::Close));
+        assert_eq!(focus.selected, FailureAction::Close);
+        assert_eq!(merge_failure_actions(read, Some(FailureAction::Close)), Some(FailureAction::Close));
+        assert_eq!(merge_failure_actions(read, Some(FailureAction::Retry)), None);
+    }
+
+    #[test]
+    fn w49_family_recheck_and_back_are_bounded_on_narrow_translated_card() {
+        let ctx = egui::Context::default();
+        let pal = SteamModalPalette::steam_deck();
+        let guide = "当前家人正在使用此副本。等待新的占用报告；此请求不能自动启动游戏。 ".repeat(20);
+        for scale in [1.0, 1.42, 1.5] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(460.0, 500.0));
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
+                let layout = steam_failure_layout_secondary(&ctx, screen, 320.0, scale, scale,
+                    false, Some(FailureAction::RecheckFamily), "返回游戏详情", "Fixture", &guide,
+                    Some(&guide), &pal, false);
+                assert!(layout.offers(FailureAction::RecheckFamily) && layout.offers(FailureAction::Close));
+                assert!(!layout.offers(FailureAction::Retry) && !layout.offers(FailureAction::Verify));
+                let inner = layout.card.shrink(layout.pad);
+                let footer = egui::Rect::from_min_max(pos2(inner.left(), inner.bottom() - layout.footer_h), inner.max);
+                assert!(screen.contains_rect(layout.card) && footer.top() > inner.top() + layout.gap);
+                assert_eq!(layout.buttons.len(), 2);
+                for button in &layout.buttons {
+                    assert!(footer.expand(0.01).contains_rect(button.local.translate(footer.min.to_vec2())));
+                    assert!(button.local.width() >= button.label.size().x && button.local.height() > button.label.size().y);
+                }
+                assert!(!layout.buttons[0].local.intersect(layout.buttons[1].local).is_positive());
+            }).textures_delta.clear();
+        }
     }
 
     #[test]
