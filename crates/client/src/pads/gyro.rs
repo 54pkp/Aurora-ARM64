@@ -1158,6 +1158,7 @@ impl AimStream {
         // Preserve ordinary duplicate tolerance, but a strict reversal is a
         // discontinuity. Drop its fraction and require another forward anchor
         // without ever rewinding the clock's high water.
+        let mut clock_changed = false;
         if let Some((clock, ns)) = self.high_water {
             if clock == sample.clock {
                 if sample.ns == ns { return (zero, false); }
@@ -1167,9 +1168,7 @@ impl AimStream {
                 }
             } else {
                 self.reset_motion();
-                self.high_water = Some((sample.clock, sample.ns));
-                self.stamp = Some((sample.clock, sample.ns));
-                return (zero, true);
+                clock_changed = true;
             }
         }
         self.high_water = Some((sample.clock, sample.ns));
@@ -1178,8 +1177,8 @@ impl AimStream {
             return (zero, true);
         }
         let previous = self.stamp;
-
         self.stamp = Some((sample.clock, sample.ns));
+        if clock_changed { return (zero, true); }
         let Some((clock, ns)) = previous else { return (zero, false); };
         if clock != sample.clock {
             self.remainder = [0.0; 2];
