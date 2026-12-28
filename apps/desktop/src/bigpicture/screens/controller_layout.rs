@@ -2490,6 +2490,35 @@ impl CatalogOpener {
     }
 }
 
+/// A built-in preview has no BindingChoice or apply authorization. Keep its
+/// exact card and scroll separately from cached/local catalog rows.
+struct TemplateOpener {
+    template: ControllerTemplateId,
+    visit: Visit,
+    login: (u64, u64),
+    scroll: f32,
+}
+
+impl TemplateOpener {
+    fn current(&self, visit: Visit, login: (u64, u64)) -> bool {
+        self.visit == visit && self.login == login
+    }
+}
+
+/// Bind the actual locally parsed item to the worker that supplied the
+/// preview; same title/AppID does not identify another installed/community row.
+struct CatalogPreviewOrigin {
+    visit: Visit,
+    login: (u64, u64),
+    item: Item,
+}
+
+impl CatalogPreviewOrigin {
+    fn current(&self, visit: Visit, login: (u64, u64), item: Option<&Item>) -> bool {
+        self.visit == visit && self.login == login && item == Some(&self.item)
+    }
+}
+
 fn catalog_login(f: &Frame) -> (u64, u64) {
     (f.app.state.launch_epoch, f.app.qam_identity_epochs().0)
 }
@@ -2550,6 +2579,11 @@ pub(in crate::bigpicture) struct Picker {
     notice: Option<Notice>,
     return_choice: Option<BindingChoice>,
     return_template: Option<ControllerTemplateId>,
+    template_opener: Option<TemplateOpener>,
+    return_template_opener: Option<TemplateOpener>,
+    preview_origin: Option<CatalogPreviewOrigin>,
+    verified_preview_document: Option<LayoutDocument>,
+    cached_source_checked: Option<std::time::Instant>,
     return_from_undo: bool,
     return_keep: Option<client::LayoutRequest>,
     return_to_entry: bool,
@@ -2875,6 +2909,7 @@ impl Picker {
     fn finish_layout_commit(&mut self, accepted: Option<BindingChoice>) {
         self.document = None;
         self.selection.preview = None;
+        self.preview_origin = None;
         if let Some(saved) = accepted {
             self.notice = Some(Notice::SelectionPendingPersistence);
             self.catalog_opener = None;
@@ -3050,6 +3085,13 @@ impl Picker {
         self.verifying = false;
         self.displayed_request = None;
         self.return_template = None;
+        self.return_template_opener = None;
+        if !matches!(view, View::TemplatePreview(_)) { self.template_opener = None; }
+        if !matches!(view, View::Loading | View::Preview | View::Confirm | View::Verified | View::Failed | View::CachedCommunity) {
+            self.preview_origin = None;
+        }
+        if !matches!(view, View::Loading | View::Verified) { self.verified_preview_document = None; }
+        if view != View::CachedCommunity { self.cached_source_checked = None; }
         self.epoch = self.epoch.wrapping_add(1);
         self.view = view;
     }
@@ -3106,7 +3148,7 @@ impl Picker {
     }
 
     pub(in crate::bigpicture) fn back(&mut self) -> bool {
-        if self.r5_editor_transition || self.r5_editor_return.is_some() {
+        if self.r5_editor_transition || self.r5_editor_return.is_some() || self.return_template_opener.is_some() {
             // A retired view has not painted its return yet. Consume duplicate Back.
             return true;
         }
@@ -3223,8 +3265,10 @@ impl Picker {
             return true;
         }
         if let View::TemplatePreview(template) = self.view {
+            let opener = self.template_opener.take().filter(|opener| opener.template == template);
             self.switch(View::Templates);
             self.return_template = Some(template);
+            self.return_template_opener = opener;
             return true;
         }
         if matches!(self.view, View::Calibration | View::GyroCalibration) {
@@ -3269,6 +3313,8 @@ impl Picker {
     fn reload_catalog(&mut self, ctx: &egui::Context, root: &Path, scope: Visit) {
         self.selection.preview = None;
         self.document = None;
+        self.preview_origin = None;
+        self.verified_preview_document = None;
         self.notice = None;
         self.return_choice = None;
         self.return_from_undo = false;
@@ -3341,22 +3387,74 @@ impl Picker {
         self.community_review.as_ref().is_some_and(|review| review.matches(visit, (f.app.state.launch_epoch, f.app.qam_identity_epochs().0), &item.choice, device.as_ref()))
     }
 
-    fn community_version_current(&self, visit: Visit, f: &Frame) -> bool {
+    fn cached_preview_matches(&self, actual: Option<&LayoutDocument>) -> bool {
+        self.selection.preview.as_ref().zip(self.document.as_ref()).is_some_and(|(item, preview)|
+            matches!(&item.choice, BindingChoice::Community(_))
+                && actual == Some(&preview.document)
+                && item.matches_header(preview.document.title(), preview.document.mappings().str("controller_type")))
+    }
+
+    /// Only a still-open, identity-bound cached snapshot can be rechecked.
+    /// This uses the existing managed local read, never Workshop networking.
+    fn refresh_cached_preview(&mut self, ui: &Ui, f: &Frame, visit: Visit) -> bool {
+        if self.view != View::CachedCommunity || self.document.is_none() { return false; }
+        let interval = std::time::Duration::from_secs(1);
+        let now = std::time::Instant::now();
+        if self.cached_source_checked.is_none_or(|checked| now.saturating_duration_since(checked) >= interval) {
+            self.cached_source_checked = Some(now);
+            let actual = self.selection.preview.as_ref().filter(|item|
+                self.preview_origin.as_ref().is_some_and(|origin| origin.current(visit, catalog_login(f), Some(item)))
+                    && exact_catalog_index(&self.selection.items, item).is_some())
+                .and_then(|item| client::binding_document(&item.choice, &f.app.local.steam_root,
+                    model::account_id(visit.owner), visit.game));
+            if !self.cached_preview_matches(actual.as_ref()) {
+                // Never replace the reviewed snapshot with unseen contents.
+                // Refresh/Back returns to the original catalog for a new review.
+                self.document = None;
+                self.community_review = None;
+                self.displayed = None;
+                ui.ctx().request_repaint();
+                return true;
+            }
+        }
+        ui.ctx().request_repaint_after(interval);
+        false
+    }
+
+    fn verified_target_matches(&self, actual: Option<&LayoutDocument>) -> bool {
         let Some(item) = self.selection.preview.as_ref() else { return false };
-        if !matches!(&item.choice, BindingChoice::Community(_)) { return true; }
+        if item.choice == BindingChoice::Auto { return actual.is_none(); }
+        let same_document = self.verified_preview_document.as_ref().is_some_and(|expected|
+            actual == Some(expected) && item.matches_header(expected.title(), expected.mappings().str("controller_type")));
+        same_document && (!matches!(&item.choice, BindingChoice::Community(_))
+            || self.community_review.as_ref().is_some_and(|review| review.version_matches(actual)))
+    }
+
+    fn preview_version_current(&self, visit: Visit, f: &Frame) -> bool {
+        let Some(item) = self.selection.preview.as_ref() else { return false };
         if !self.community_action_current(visit, f) { return false; }
+        if item.choice == BindingChoice::Auto { return self.verified_target_matches(None); }
+        // Verification ran on a worker. The source can change between that
+        // result and this final existing save boundary, including local templates.
         let actual = client::binding_document(&item.choice, &f.app.local.steam_root, model::account_id(visit.owner), visit.game);
-        self.community_review.as_ref().is_some_and(|review| review.version_matches(actual.as_ref()))
+        self.verified_target_matches(actual.as_ref())
     }
 
     fn preview(&mut self, ui: &Ui, f: &Frame, visit: Visit) {
         let verifying = self.view == View::Confirm;
         if !verifying {
             self.document = None;
+            self.verified_preview_document = None;
             self.notice = None;
             self.summary_set = 0;
             self.capture_community_review(visit, f);
-        } else if !self.community_action_current(visit, f) {
+            self.preview_origin = self.selection.preview.as_ref().map(|item| CatalogPreviewOrigin {
+                visit, login: catalog_login(f), item: item.clone(),
+            });
+        } else if !self.community_action_current(visit, f)
+            || self.preview_origin.as_ref().is_none_or(|origin|
+                !origin.current(visit, catalog_login(f), self.selection.preview.as_ref()))
+        {
             self.switch(View::Failed);
             return;
         }
@@ -3370,8 +3468,11 @@ impl Picker {
             let root = f.app.local.steam_root.clone();
             let selected = entry.clone();
             let previous = self.document.take();
-            if verifying && let Some(review) = self.community_review.as_mut() {
-                review.verified_document = previous.as_ref().map(|preview| preview.document.clone());
+            if verifying {
+                self.verified_preview_document = previous.as_ref().map(|preview| preview.document.clone());
+                if let Some(review) = self.community_review.as_mut() {
+                    review.verified_document = self.verified_preview_document.clone();
+                }
             }
             self.load(ui.ctx(), move || {
                 let read = client::binding_document(&choice, &root, model::account_id(visit.owner), visit.game);
@@ -5072,14 +5173,18 @@ fn draw_steam_choose_config(
     saved: &BindingChoice,
 ) -> f32 {
     let restored = picker.return_catalog.take().filter(|opener| opener.current(scope, catalog_login(f)));
-    let top = if let Some(opener) = &restored {
-        picker.choose_tab = opener.tab;
+    let template_restored = picker.return_template_opener.take().filter(|opener|
+        opener.current(scope, catalog_login(f)) && picker.return_template == Some(opener.template));
+    let restore_scroll = restored.as_ref().map(|opener| (opener.tab, opener.scroll))
+        .or_else(|| template_restored.as_ref().map(|opener| (0, opener.scroll)));
+    let top = if let Some((tab, position)) = restore_scroll {
+        picker.choose_tab = tab;
         let scroll = bp.scroller("page");
-        let restored_top = top + scroll.pos - opener.scroll;
+        let restored_top = top + scroll.pos - position;
         // Cancel any preview inertia; this is the position of the captured chooser.
         *scroll = Default::default();
-        scroll.pos = opener.scroll;
-        scroll.target = opener.scroll;
+        scroll.pos = position;
+        scroll.target = position;
         ui.ctx().request_repaint();
         restored_top
     } else {
@@ -5090,7 +5195,7 @@ fn draw_steam_choose_config(
     let family = bp.active_glyph_family(bp.pads > 0);
     let tabs = [t!("Templates"), t!("Local Layouts"), t!("Current"), t!("Community")];
     let editing = picker.catalog_search.editing();
-    let ready = ready && !editing && restored.is_none();
+    let ready = ready && !editing && restored.is_none() && template_restored.is_none();
     let return_template = picker.return_template.take();
     // Ignore bumper or release edges belonging to the retired preview.
     if restored.is_none() {
@@ -5117,7 +5222,7 @@ fn draw_steam_choose_config(
         family,
     );
     let mut focused_tab = None;
-    if restored.is_some() {
+    if restored.is_some() || template_restored.is_some() {
         // If the exact card is absent or no longer matches the filter, return
         // to its tab, never to a similarly titled layout.
         restore_template_focus(bp, Id::unique(("bp-steam-choose-tab", scope.owner, id, picker.epoch, active_tab)));
@@ -5348,7 +5453,9 @@ fn draw_steam_choose_config(
         picker.switch(View::PersonalTemplates);
         ui.ctx().request_repaint();
     } else if let Some(tpl_id) = activated_tpl {
+        let scroll = bp.scroller("page").pos.max(0.0);
         picker.switch(View::TemplatePreview(tpl_id));
+        picker.template_opener = Some(TemplateOpener { template: tpl_id, visit: scope, login: catalog_login(f), scroll });
         ui.ctx().request_repaint();
     } else if let Some(selected) = activated_catalog {
         picker.return_from_undo = false;
@@ -5368,6 +5475,10 @@ fn draw_steam_choose_config(
                         .filter(|d| it.matches_header(d.title(), d.mappings().str("controller_type"))))
                     .map(Preview::new);
                 picker.capture_community_review(scope, f);
+                picker.preview_origin = picker.selection.preview.as_ref().map(|item| CatalogPreviewOrigin {
+                    visit: scope, login: catalog_login(f), item: item.clone(),
+                });
+                picker.cached_source_checked = Some(std::time::Instant::now());
                 picker.switch(View::CachedCommunity);
             } else {
                 picker.preview(ui, f, scope);
@@ -6317,6 +6428,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     if picker.selection.bind(scope, &saved)
         || picker.catalog_opener.as_ref().is_some_and(|opener| !opener.current(scope, login))
         || picker.return_catalog.as_ref().is_some_and(|opener| !opener.current(scope, login))
+        || picker.template_opener.as_ref().is_some_and(|opener| !opener.current(scope, login))
+        || picker.return_template_opener.as_ref().is_some_and(|opener| !opener.current(scope, login))
+        || picker.preview_origin.as_ref().is_some_and(|origin| !origin.current(scope, login, picker.selection.preview.as_ref()))
         || !picker.continuous(&f.app.local.steam_root, ui.ctx().cumulative_frame_nr(), wake)
         || input.as_ref().zip(wake).is_some_and(|(source, stamp)| !source.accepts(stamp))
     {
@@ -7090,6 +7204,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 } else { note(ui, f, &mut y, display.caption()); }
             }
             View::CachedCommunity => {
+                let retired = picker.refresh_cached_preview(ui, f, scope);
+                if retired { bp.focus.take_press(); }
                 heading(ui, f, &mut y, t!("Cached community layout (read-only)"));
                 if let Some(item) = picker.selection.preview.as_ref() { note(ui, f, &mut y, &item.label()); }
                 if let Some(preview) = picker.document.as_ref() {
@@ -7127,7 +7243,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             ui.ctx().request_repaint();
                         }
                     }
-                } else { note(ui, f, &mut y, t!("Cached layout unavailable or changed.")); }
+                } else {
+                    note(ui, f, &mut y, t!("Cached layout unavailable or changed."));
+                    let row = rect(y);
+                    let refresh = layout_action_row(bp, ui, f, key(41), row, icons::REFRESH, t!("Refresh"), "");
+                    y += step;
+                    if personal_action_ready(ui, f, ready && !retired, &refresh, row) {
+                        picker.back();
+                        ui.ctx().request_repaint();
+                    }
+                }
                 if matches!(picker.notice, Some(Notice::ControllerSaveFailed)) {
                     note(ui, f, &mut y, t!("Could not verify the saved copy. Reopen the layout."));
                 }
@@ -7230,7 +7355,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 if !rejected || picker.catalog_opener.is_none() {
                     let refresh = layout_action_row(bp, ui, f, key(1), rect(y), icons::REFRESH, t!("Refresh"), "");
                     y += step;
-                    let can_reset = saved != BindingChoice::Auto
+                    let can_reset = picker.catalog_opener.is_none() && saved != BindingChoice::Auto
                         && picker.selection.items.iter().any(|item| item.choice == BindingChoice::Auto);
                     let reset = can_reset && {
                         let hit = layout_action_row(bp, ui, f, key(2), rect(y), icons::RESTORE, t!("Reset to defaults"), "");
@@ -7238,7 +7363,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         hit.activated
                     };
                     if ready && refresh.activated {
-                        picker.reload_catalog(ui.ctx(), &f.app.local.steam_root, scope);
+                        if picker.catalog_opener.is_some() {
+                            // A failed selected row returns through the same tab,
+                            // scroll and exact card before taking any new action.
+                            picker.back();
+                        } else {
+                            picker.reload_catalog(ui.ctx(), &f.app.local.steam_root, scope);
+                        }
                     } else if ready && reset && picker.selection.select_default() {
                         picker.return_from_undo = false;
                         picker.preview(ui, f, scope);
@@ -8330,6 +8461,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     picker.switch(View::PersonalTemplates);
                     ui.ctx().request_repaint();
                 }
+                // A full-skin template may return through this fallback after a
+                // geometry change. Its old scroll is no longer valid here.
+                picker.return_template_opener = None;
                 let return_template = picker.return_template.take();
                 for (idx, tpl_id) in ControllerTemplateId::ALL.into_iter().enumerate() {
                     let card = key(idx + 2);
@@ -8622,7 +8756,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     }
     if picker.view == View::Verified {
         let mut commit = || {
-            if !picker.community_version_current(scope, f) { return false; }
+            if picker.preview_origin.as_ref().is_none_or(|origin|
+                !origin.current(scope, catalog_login(f), picker.selection.preview.as_ref()))
+                || !picker.preview_version_current(scope, f) { return false; }
             picker.selection.commit(scope, &saved, |choice| {
                 with_settings(f, scope, |settings| settings.save_controller_layout(scope.owner, id, &saved, choice))
                     .unwrap_or(false)
@@ -10071,6 +10207,79 @@ mod tests {
         assert!(!opener.current(Visit { opened: 4, ..visit }, (8, 9)));
         assert!(!opener.current(visit, (8, 10)));
         assert!(!p.selection.commit(visit, &saved, |_| panic!("retired confirm must not reissue")));
+    }
+
+    #[test]
+    fn w45_template_catalog_back_keeps_exact_card_scroll_and_actor() {
+        let visit = Visit { owner: 7, game: 42, opened: 3 };
+        let template = ControllerTemplateId::WebBrowser;
+        let mut p = Picker { view: View::TemplatePreview(template),
+            template_opener: Some(TemplateOpener { template, visit, login: (8, 9), scroll: 240.0 }),
+            ..Default::default() };
+        assert!(p.back() && p.back());
+        assert!(p.view == View::Templates);
+        assert_eq!(p.return_template, Some(template));
+        let opener = p.return_template_opener.take().unwrap();
+        assert_eq!((opener.template, opener.scroll), (template, 240.0));
+        assert!(opener.current(visit, (8, 9)));
+        assert!(!opener.current(visit, (10, 9)));
+        assert!(!opener.current(Visit { opened: 4, ..visit }, (8, 9)));
+        assert!(p.back() && p.view == View::Browse);
+    }
+
+    #[test]
+    fn w45_catalog_preview_rejects_same_title_other_item_or_replaced_document() {
+        let visit = Visit { owner: 7, game: 42, opened: 3 };
+        let choice = BindingChoice::Community(17);
+        let mut doc = LayoutDocument::automatic();
+        doc.set_title("Synthetic same title");
+        let item = Item { choice: choice.clone(), title: doc.title().unwrap_or("").to_owned(),
+            kind: doc.mappings().str("controller_type").unwrap_or("").to_owned() };
+        let origin = CatalogPreviewOrigin { visit, login: (8, 9), item: item.clone() };
+        assert!(origin.current(visit, (8, 9), Some(&item)));
+        let other = Item { choice: BindingChoice::Community(18), ..item.clone() };
+        assert!(!origin.current(visit, (8, 9), Some(&other)));
+        assert!(!origin.current(visit, (10, 9), Some(&item)));
+        assert!(!origin.current(visit, (8, 9), None));
+        let saved = BindingChoice::Auto;
+        let mut p = Picker { view: View::CachedCommunity, preview_origin: Some(origin),
+            catalog_opener: Some(test_catalog_opener(choice.clone())), ..Default::default() };
+        p.selection.bind(visit, &saved);
+        p.selection.items = vec![item];
+        assert!(p.selection.select(0));
+        p.document = Some(Preview::new(doc.clone()));
+        assert!(p.cached_preview_matches(Some(&doc)));
+        assert!(!p.cached_preview_matches(None));
+        let mut changed = doc.clone();
+        changed.set_binding(client::Control::A, &client::Output::Key(0x20));
+        assert!(!p.cached_preview_matches(Some(&changed)));
+        assert!(p.back() && p.view == View::Templates && p.catalog_refresh_pending);
+        assert!(p.document.is_none() && p.preview_origin.is_none());
+        assert_eq!(p.return_catalog.map(|opener| opener.choice), Some(choice));
+    }
+
+    #[test]
+    fn w45_verified_local_template_does_not_apply_a_replaced_same_header_document() {
+        let visit = Visit { owner: 7, game: 42, opened: 3 };
+        let choice = BindingChoice::Template(client::TemplateChoice::Installed(
+            "fixture-layout.vdf".to_owned().try_into().unwrap(),
+        ));
+        let mut doc = LayoutDocument::automatic();
+        doc.set_title("Synthetic template");
+        let item = Item { choice, title: doc.title().unwrap_or("").to_owned(),
+            kind: doc.mappings().str("controller_type").unwrap_or("").to_owned() };
+        let mut p = Picker { view: View::Verified, ..Default::default() };
+        p.selection.bind(visit, &BindingChoice::Auto);
+        p.selection.items = vec![item];
+        assert!(p.selection.select(0));
+        p.verified_preview_document = Some(doc.clone());
+        assert!(p.verified_target_matches(Some(&doc)));
+        assert!(!p.verified_target_matches(None));
+        let mut changed = doc.clone();
+        changed.set_binding(client::Control::A, &client::Output::Key(0x20));
+        assert!(!p.verified_target_matches(Some(&changed)));
+        p.switch(View::Failed);
+        assert!(!p.verified_target_matches(Some(&doc)));
     }
 
     #[test]
