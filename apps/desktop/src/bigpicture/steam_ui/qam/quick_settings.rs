@@ -406,6 +406,8 @@ struct QamLevelDrag {
     scope: QuickSettingsDragScope,
     geometry: panel_paint::QuickSliderGeometry,
     contact: QamContact,
+    position: egui::Pos2,
+    volume_mute: Option<bool>,
     frame: u64,
 }
 
@@ -414,6 +416,7 @@ struct LevelStepTarget {
     scope: QuickSettingsDragScope,
     endpoint: u64,
     geometry: panel_paint::QuickSliderGeometry,
+    volume_mute: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -543,6 +546,18 @@ fn drag_contact(
     if pressed { mouse_start.filter(|pos| contains(*pos)).map(|_| QamContact::Mouse) } else { prior }
 }
 
+// An admitted hold alone is not another volume request. In particular,
+// repainting a newly observed value while the contact sits still must not
+// restore the old desired value, and a touch must own its real move event.
+fn new_level_motion(events: &[egui::Event], contact: QamContact, previous: egui::Pos2, now: egui::Pos2) -> bool {
+    previous != now && events.iter().any(|event| match (contact, event) {
+        (QamContact::Mouse, egui::Event::PointerMoved(pos)) => *pos == now,
+        (QamContact::Touch(device, touch), egui::Event::Touch {
+            device_id, id, phase: egui::TouchPhase::Move, pos, ..
+        }) => *device_id == device && *id == touch && *pos == now,
+        _ => false,
+    })
+}
 
 const QUICK_ROWS: [&str; 8] = [
     "brightness", "volume", "microphone", "system-airplane", "system-wifi",
@@ -913,12 +928,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
 ) -> (f32, Option<QuickSettingsSectionIntent>) {
     use QuickSettingsSectionIntent as Intent;
     let s = panel_paint::sanitize_scale(scale);
-    let pad_l = ((panel_paint::CONTENT_PAD_X_CSS + 0.5) * s).min(content_pane.width() * 0.12);
-    let pad_r = ((panel_paint::CONTENT_PAD_X_CSS - 1.0) * s).min(content_pane.width() * 0.12);
-    let span = egui::Rangef::new(
-        content_pane.left() + pad_l,
-        (content_pane.right() - pad_r).max(content_pane.left() + pad_l),
-    );
+    let span = panel_paint::qam_content_span(content_pane, s);
     let active = active && ui.is_enabled() && ui.is_visible();
     let clip = if active {
         viewport.intersect(ui.clip_rect())
@@ -1003,6 +1013,9 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
         let whole = active && visible.contains_rect(rect) && clip.contains_rect(rect);
         let interactive = whole && enabled && pct.is_some();
+        let volume_mute = (key == "volume").then_some(model.volume_muted);
+        let real_geometry = panel_paint::qam_slider_geometry(rect, span, icon, s);
+        let writable = writable && real_geometry.is_adjustable();
         let pending_touch_focus = backlight_touch.filter(|hold| {
             key == "brightness" && whole && keep_backlight_focus && pct.is_none()
                 && availability.brightness_disabled == Some(t!("Busy"))
@@ -1048,7 +1061,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         );
         let step_target = if interactive && writable {
             drag_scope.zip(endpoint).map(|(scope, endpoint)| LevelStepTarget {
-                scope, endpoint, geometry,
+                scope, endpoint, geometry, volume_mute,
             })
         } else {
             None
@@ -1074,22 +1087,32 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let inside = ui.rect_contains_pointer(rect) && pointer_pos.is_some_and(contains);
         let response = hit.as_ref().and_then(|h| h.response.as_ref());
         let prior = may_continue.take_if(|p| p.row == id).filter(|ticket| {
-            Some(ticket.endpoint) == endpoint && ticket.geometry == geometry && writable && response.is_some()
+            Some(ticket.endpoint) == endpoint && ticket.geometry == geometry
+                && ticket.volume_mute == volume_mute && writable && response.is_some()
         });
         let contact = ui.input(|i| drag_contact(&i.events, prior.map(|p| p.contact), pointer_pressed, contains));
         let began = inside && writable && pointer_pressed
             && pointer_origin.is_none_or(contains)
             && response.is_some_and(|r| r.is_pointer_button_down_on() || (!pointer_down && r.clicked_by(egui::PointerButton::Primary)));
-        let dragging = if let (Some(scope), Some(endpoint), Some(contact)) = (drag_scope, endpoint, contact) {
-            if began || prior.is_some_and(|p| p.contact == contact) {
+        let mut pointer_changed = false;
+        let dragging = if let (Some(scope), Some(endpoint), Some(contact), Some(pos)) =
+            (drag_scope, endpoint, contact, pointer_pos)
+        {
+            let admitted = prior.filter(|p| p.contact == contact);
+            if began || admitted.is_some() {
+                pointer_changed = began || admitted.is_some_and(|p|
+                    ui.input(|i| new_level_motion(&i.events, contact, p.position, pos)));
                 if pointer_down {
-                    drag_owner = Some(QamLevelDrag { row: id, endpoint, scope, geometry, contact, frame });
+                    drag_owner = Some(QamLevelDrag {
+                        row: id, endpoint, scope, geometry, contact, position: pos, volume_mute, frame,
+                    });
                 }
                 true
             } else { false }
         } else { false };
         if !writable { return None; }
         if let Some(pos) = pointer_pos.filter(|_| inside && dragging) {
+            if !pointer_changed { return None; }
             let next = ((geometry.fraction_at(pos.x) * 100.0).round() as u8).clamp(min_pct, 100);
             focus.current = Some(id);
             focus.by_pointer = true;
@@ -2093,6 +2116,44 @@ mod tests {
             frame(vec![press(volume, true)]),
             Some(QuickSettingsSectionIntent::SetVolume(_))
         ));
+    }
+
+    #[test]
+    fn w47_quick_volume_touch_needs_fresh_motion_and_retires_on_mute_readback() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let mut h = RevealHarness::new(true, 280.0, 420.0);
+        let id = row_id("volume");
+        h.volume_endpoint = Some(2);
+        h.focus.current = Some(id);
+        assert_eq!(h.frame(0.0, None, false, false).2, None);
+        let row = h.focus.focused().expect("complete real volume row").0;
+        let at = |f: f32| egui::pos2(row.left() + f * row.width(), row.center().y);
+        let touch = |pos, phase| Event::Touch {
+            device_id: TouchDeviceId(1), id: TouchId(1), phase, pos, force: None,
+        };
+        let primary = |pos, pressed| Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+        };
+        let start = at(0.78);
+        let down = vec![touch(start, TouchPhase::Start), Event::PointerMoved(start), primary(start, true)];
+        assert!(matches!(h.frame_with_events(0.0, None, false, false, down).2, Some(QuickSettingsSectionIntent::SetVolume(_))));
+
+        // A real asynchronous readback on a held, stationary contact isn't
+        // permission to replay the cached pointer coordinate.
+        h.model.volume_pct = Some(28);
+        assert_eq!(h.frame(0.0, None, false, false).2, None);
+        let move_events = |pos| vec![touch(pos, TouchPhase::Move), Event::PointerMoved(pos)];
+        assert!(matches!(h.frame_with_events(0.0, None, false, false, move_events(at(0.83))).2,
+            Some(QuickSettingsSectionIntent::SetVolume(_))));
+        h.model.volume_muted = true;
+        assert_eq!(h.frame_with_events(0.0, None, false, false, move_events(at(0.64))).2, None);
+        h.model.volume_muted = false;
+        assert_eq!(h.frame_with_events(0.0, None, false, false, move_events(at(0.77))).2, None);
+        let up = vec![touch(at(0.77), TouchPhase::End), primary(at(0.77), false), Event::PointerGone];
+        assert_eq!(h.frame_with_events(0.0, None, false, false, up).2, None);
+        let fresh = at(0.68);
+        let down = vec![touch(fresh, TouchPhase::Start), Event::PointerMoved(fresh), primary(fresh, true)];
+        assert!(matches!(h.frame_with_events(0.0, None, false, false, down).2, Some(QuickSettingsSectionIntent::SetVolume(_))));
     }
 
     #[test]

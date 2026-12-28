@@ -746,6 +746,32 @@ mod tests {
     }
 
     #[test]
+    fn w47_compact_production_rail_keeps_decky_above_global_footer() {
+        use super::super::panel_paint::{DEFAULT_RAIL_TABS_7, QamTabIcon};
+        for (w, h) in [(960.0, 540.0), (542.0, 306.0), (340.0, 240.0)] {
+            let full = Rect::from_min_size(pos2(19.0, 11.0), vec2(w, h));
+            for zoom in [100, 125, 150] {
+                let footer = 40.0 * f32::from(zoom) / 100.0;
+                let body = Rect::from_min_max(full.min + vec2(0.0, footer),
+                    full.max - vec2(0.0, footer));
+                let frame = LauncherQamFrame {
+                    full, body, picture_scale: 1.42, auto_view: false,
+                };
+                let (layout, scale) = frame.layout(1.0, zoom, false, 1.0);
+                let slots = compute_calibrated_rail_slots(layout.rail_rect, &DEFAULT_RAIL_TABS_7, scale);
+                assert_eq!(slots.len(), DEFAULT_RAIL_TABS_7.len());
+                assert_eq!(slots.last().unwrap().tab, QamTabIcon::Plugins);
+                assert!(slots.iter().all(|slot| slot.rect.is_positive()
+                    && layout.visible_panel().expand(0.001).contains_rect(slot.rect)));
+                assert!(slots.windows(2).all(|pair| pair[0].rect.bottom() <= pair[1].rect.top() + 0.001));
+                let decky = slots.last().unwrap().rect;
+                assert!(decky.bottom() <= body.bottom() && body.contains(decky.center()));
+                assert!(layout.viewport.bottom() < body.bottom());
+            }
+        }
+    }
+
+    #[test]
     fn w42_launcher_manual_view_text_contrast_and_aspect_remain_independent() {
         let near = |actual: f32, expected: f32| {
             assert!((actual - expected).abs() < 0.002, "{actual} != {expected}");
