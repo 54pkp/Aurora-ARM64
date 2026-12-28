@@ -3917,6 +3917,24 @@ pub(super) fn show_with_native_paint(
             Section::Performance => {
                 let perf_app = perf_profile_app(playing, &bp.page());
                 let early_profile = steam_skin && !f.app.demo;
+                if steam_skin {
+                    let owner = Id::new((
+                        f.app.state.steam_id, login, wake_epoch, drawer.instance, drawer.visit,
+                        bp.page_focus_epoch, active_steam_tab.tab_id(),
+                    ))
+                    .with((playing, perf_app, f.app.state.playing_revision, game_instance))
+                    .with((s.to_bits(), ppp.to_bits()));
+                    let settled = rows.active && !animating && modal_clear
+                        && bp.shortcut_picker.is_none() && !f.app.exiting && !preset_owns_frame
+                        && drawer.tab_motion.slide.is_none() && !manual_scroll
+                        && section.scroll.pos == section.scroll.target
+                        && rows.ui.opacity() >= 0.99;
+                    let repeated_a = rows.ui.input(|i| i.raw.events.iter().any(|e| matches!(e,
+                        egui::Event::Key { key: egui::Key::Enter | egui::Key::Space,
+                            pressed: true, repeat: true, .. })));
+                    begin_qam_perf_edits(rows.ui.ctx(), owner, viewport,
+                        QamPerfEditInput::from_pending(&input, settled, prev_focus, repeated_a));
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let defer_color_note = early_profile;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3974,11 +3992,17 @@ pub(super) fn show_with_native_paint(
                 if !early_profile {
                     drawer.perf_profile.show(&mut rows, f, perf_app, step);
                 }
-                if steam_skin && drawer.perf_profile.steam_basic_view() {
+                let close_performance = if steam_skin && drawer.perf_profile.steam_basic_view() {
                     false
                 } else {
                     performance_rows(&mut rows, bp, f, step, steam_skin, &palette, &mut drawer.display_color)
+                };
+                if steam_skin
+                    && let Some((id, rect)) = end_qam_perf_edits(rows.ui.ctx())
+                {
+                    pending_row_reveal = Some((id, rect.translate(vec2(0.0, -top))));
                 }
+                close_performance
             }
             Section::Notifications => notification_rows(
                 &mut rows, bp, f, steam_skin, &palette, &mut drawer.notification_preferences_open,
@@ -4943,6 +4967,239 @@ impl Step {
     }
 }
 
+// Kept local to Steam QAM Performance: Focus still handles ordinary
+// navigation, including selection/reveal of rows outside the body clip.
+#[derive(Clone, Copy)]
+struct QamPerfEditInput {
+    eligible: bool,
+    focus: Option<Id>,
+    a: bool,
+    touch: bool,
+}
+
+impl QamPerfEditInput {
+    fn from_pending(input: &PendingInput, settled: bool, focus: Option<Id>, repeated_a: bool) -> Self {
+        // Directional input suppresses A in the drawer, not the real left or
+        // right delta for a steppable row. A fenced frame with no direction
+        // (e.g. Back or owner handoff) may not certify the viewport.
+        Self {
+            eligible: settled && (!input.block_activate || input.dir.is_some()),
+            focus,
+            a: input.press && !input.block_activate && input.dir.is_none() && !repeated_a,
+            touch: !input.block_activate,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct QamPerfEditFrame {
+    number: u64,
+    owner: Id,
+    profile: Option<(Option<AppId>, bool, bool)>,
+    viewport: Rect,
+    input: QamPerfEditInput,
+    rows: Vec<(Id, Rect)>,
+}
+
+#[derive(Clone, Default)]
+struct QamPerfEditGate {
+    previous: Option<QamPerfEditFrame>,
+    current: Option<QamPerfEditFrame>,
+    used_frame: Option<u64>,
+    reveal: Option<(Id, Rect)>,
+}
+
+fn qam_perf_edit_key() -> Id {
+    Id::unique("w26-qam-perf-edit-gate")
+}
+
+fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: QamPerfEditInput) {
+    let number = ctx.cumulative_frame_nr();
+    ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        gate.reveal = None;
+        gate.current = Some(QamPerfEditFrame {
+            number, owner, profile: None, viewport, input, rows: Vec::new(),
+        });
+    });
+}
+
+fn qam_perf_edit_profile(
+    ctx: &egui::Context, scope: client::perf_profile::ProfileScope, basic: bool, diagnostics: bool,
+) {
+    use client::perf_profile::ProfileScope;
+    let profile = Some((match scope {
+        ProfileScope::Global => None,
+        ProfileScope::PerGame(app) => Some(app),
+    }, basic, diagnostics));
+    ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        if let Some(frame) = &mut gate.current {
+            // Do not certify rows painted under an earlier profile/view this frame.
+            if frame.profile != profile {
+                frame.rows.clear();
+                frame.profile = profile;
+            }
+        }
+    });
+}
+
+fn end_qam_perf_edits(ctx: &egui::Context) -> Option<(Id, Rect)> {
+    let discard = ctx.will_discard();
+    ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        gate.previous = gate.current.take().filter(|_| !discard);
+        gate.reveal.take().filter(|_| !discard)
+    })
+}
+
+fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hit: &Hit) -> Option<i32> {
+    let ctx = rows.ui.ctx();
+    let discard = ctx.will_discard();
+    let clip = rows.clip.intersect(rows.ui.clip_rect());
+    let enabled = rows.active && rows.ui.is_enabled();
+    let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
+    let primary = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let down = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
+    let (number, capture_owner, field, stable, touch_enabled, wake, a, delta) = ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        let frame = gate.current.as_mut()?;
+        // The field paint intentionally bleeds past the pane by one scaled
+        // pixel. Measure the whole *interactive* width, not that decoration,
+        // but never forgive even a partial vertical clip.
+        let field = Rect::from_min_max(
+            pos2(rect.left().max(frame.viewport.left()), rect.top()),
+            pos2(rect.right().min(frame.viewport.right()), rect.bottom()),
+        );
+        let full = enabled && field.is_finite() && field.is_positive() && clip.contains_rect(field);
+        let eligible = full && frame.input.eligible && !discard;
+        let stable = eligible && gate.previous.as_ref().is_some_and(|before| {
+            before.number.checked_add(1) == Some(frame.number)
+                && before.owner == frame.owner && before.profile == frame.profile
+                && before.viewport == frame.viewport && before.rows.contains(&(item, field))
+        });
+        if eligible {
+            frame.rows.push((item, field));
+        }
+        let focused = hit.focused && frame.input.focus == Some(item);
+        let a = frame.input.a && focused && hit.activated && !clicked;
+        let delta = if focused && !frame.input.a { step.for_item(item, false) } else { 0 };
+        if a && !full && rows.active && !discard {
+            gate.reveal = Some((item, field));
+        }
+        let wake = eligible && !stable && (hit.focused || clicked || down);
+        Some((frame.number, frame.owner.with((frame.profile, item)), field, stable,
+            frame.input.touch, wake, a, delta))
+    })?;
+    if wake {
+        ctx.request_repaint();
+    }
+    // Egui's clicked flag (or controller Focus) alone is not a touch proof:
+    // the press, path and release must stay on the same settled scoped field.
+    let (touch, _) = primitives::visible_selection_pointer(
+        rows.ui, capture_owner, field, clip, stable && touch_enabled, primary, down,
+    );
+    if !stable || !(a || touch || delta != 0) {
+        return Some(0);
+    }
+    Some(ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        if gate.used_frame == Some(number) {
+            return 0;
+        }
+        gate.used_frame = Some(number);
+        if delta != 0 { delta } else { 2 }
+    }))
+}
+
+fn qa_value_step(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hit: &Hit) -> i32 {
+    qam_perf_row_edit(rows, step, item, rect, hit).unwrap_or_else(|| {
+        if rows.active && (hit.activated || rect.intersect(rows.clip).is_positive()) {
+            step.for_item(item, hit.activated)
+        } else {
+            0
+        }
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn w26_qam_perf_edit_waits_for_stability_and_tracks_pointer_ownership() {
+    use client::perf_profile::ProfileScope;
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.data_mut(|data| data.insert_temp(Id::unique("aurora_active_skin"),
+        super::steam_skin_switch::ActiveSkin::SteamGameMode));
+    let bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 180.0));
+    let id = qa_id("w26-qa-choice-fixture");
+    let frame = |visit, profile, basic, settled, a, delta, events: Vec<Event>| {
+        let theme = Theme::daylight();
+        let mut focus = Focus::default();
+        let mut applied = 0;
+        let _ = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+            focus.current = Some(id);
+            focus.begin(ui, None, a);
+            let pending = PendingInput {
+                press: a,
+                dir: match delta { -1 => Some(Dir::Left), 1 => Some(Dir::Right), _ => None },
+                block_activate: delta != 0,
+                ..Default::default()
+            };
+            begin_qam_perf_edits(ui.ctx(), Id::new(("test-game/visit", visit)), bounds,
+                QamPerfEditInput::from_pending(&pending, settled, Some(id), false));
+            qam_perf_edit_profile(ui.ctx(), profile, basic, false);
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: bounds,
+                span: Rangef::new(40.0, 280.0), y: 50.0, s: 1.5,
+                active: true, place: Place::Page, open_style: true,
+            };
+            applied = qa_choice(&mut rows, Step { item: Some(id), delta }, id, icons::CHART_BAR, "Fixture", "1");
+            assert!(end_qam_perf_edits(ui.ctx()).is_none(), "row is already fully on-screen");
+        });
+        assert!(focus.was_steppable(id));
+        applied
+    };
+    let global = ProfileScope::Global;
+    let game = ProfileScope::PerGame(553420);
+    let no_pointer = Vec::new;
+    let held = PendingInput { press: true, ..Default::default() };
+    assert!(!QamPerfEditInput::from_pending(&held, true, Some(id), true).a);
+    assert_eq!(frame(1, global, false, true, false, 0, no_pointer()), 0);
+    assert_eq!(frame(1, global, false, true, true, 0, no_pointer()), 2);
+    // A alongside a right-stick/wheel displacement, or before two
+    // consecutive settled paints, cannot be replayed when scrolling stops.
+    assert_eq!(frame(1, global, false, false, true, 0, no_pointer()), 0);
+    assert_eq!(frame(1, global, false, true, true, 0, no_pointer()), 0);
+    assert_eq!(frame(1, global, false, true, false, 0, no_pointer()), 0);
+    assert_eq!(frame(1, global, false, true, false, -1, no_pointer()), -1);
+    assert_eq!(frame(1, global, false, true, false, 1, no_pointer()), 1);
+    assert_eq!(frame(1, game, false, true, true, 0, no_pointer()), 0, "scope switch");
+    assert_eq!(frame(1, game, true, true, true, 0, no_pointer()), 0, "collapsed view");
+    assert_eq!(frame(2, game, false, true, true, 0, no_pointer()), 0, "new game/visit");
+    assert_eq!(frame(2, game, false, true, false, 0, no_pointer()), 0);
+    assert_eq!(frame(2, game, false, true, true, 0, no_pointer()), 2, "fresh A on stable row");
+
+    // A contact leaving the field by just 2pt and returning no longer owns
+    // the edit, even if the native click recognizer still reports a click.
+    let inside = pos2(100.0, 121.0);
+    let outside = pos2(100.0, 123.0);
+    let button = |pressed| Event::PointerButton { pos: inside, button: PointerButton::Primary,
+        pressed, modifiers: Modifiers::NONE };
+    let down = || vec![Event::PointerMoved(inside), button(true)];
+    let up = || vec![button(false)];
+    assert_eq!(frame(2, game, false, true, false, 0, down()), 0);
+    assert_eq!(frame(2, game, false, true, false, 0,
+        vec![Event::PointerMoved(outside), Event::PointerMoved(inside), button(false)]), 0);
+    assert_eq!(frame(2, game, false, true, false, 0, down()), 0);
+    assert_eq!(frame(3, game, false, true, false, 0, no_pointer()), 0);
+    assert_eq!(frame(3, game, false, true, false, 0, up()), 0, "old release in new visit");
+    assert_eq!(frame(3, game, false, true, false, 0, down()), 0);
+    assert_eq!(frame(3, game, false, true, false, 0, up()), 2, "fresh same-row touch");
+    assert_eq!(frame(3, game, false, true, false, 0, no_pointer()), 0);
+}
+
 fn stepped<T: Copy + PartialEq>(choices: &[T], value: T, delta: i32) -> T {
     let index = choices.iter().position(|x| *x == value).unwrap_or(0);
     choices[settings::step_index(choices.len(), index, delta, delta > 1)]
@@ -5083,7 +5340,7 @@ fn qa_choice(
 ) -> i32 {
     rows.focus.mark_steppable(item);
     let formatted = format!("{}  {value}  {}", icons::CARET_LEFT, icons::CARET_RIGHT);
-    let (rect, activated) = if is_steam_skin(rows.ui.ctx()) {
+    let (rect, hit) = if is_steam_skin(rows.ui.ctx()) {
         let palette = SteamSkinPalette::steam_deck_dark();
         let rect = steam_qam_field_rect(rows, 48.0);
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
@@ -5099,18 +5356,14 @@ fn qa_choice(
             rows.s,
             &palette,
         );
-        (rect, hit.activated)
+        (rect, hit)
     } else {
         let rect = rows.next_rect(56.0);
         let hit = rows.tile(item, rect);
         rows.button_text(rect, icon, label, &formatted, rows.theme.text);
-        (rect, hit.activated)
+        (rect, hit)
     };
-    if rows.active && (activated || rect.intersect(rows.clip).is_positive()) {
-        step.for_item(item, activated)
-    } else {
-        0
-    }
+    qa_value_step(rows, step, item, rect, &hit)
 }
 
 // Only the old discrete controller/click steps are returned. A decorative
@@ -5140,11 +5393,7 @@ fn qa_steam_perf_notches(
         rows.s, &SteamSkinPalette::steam_deck_dark(), QamSliderRail::Standard,
         (rows.active && rows.ui.is_enabled()).then_some(primitives::SpSliderFocus { id: item, animate: rect.intersects(rows.clip) }),
     );
-    if rows.active && (hit.activated || rect.intersect(rows.clip).is_positive()) {
-        step.for_item(item, hit.activated)
-    } else {
-        0
-    }
+    qa_value_step(rows, step, item, rect, &hit)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5392,6 +5641,10 @@ fn qa_steam_perf_preset(rows: &mut DrawerRows<'_>, step: Step, label: &str, valu
     rows.focus.mark_steppable(item);
     let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
     qam::panel_paint::paint_qam_dropdown_row(rows.ui.painter(), rect, rows.span, label, value, hit.focused, rows.s);
+    if let Some(delta) = qam_perf_row_edit(rows, step, item, rect, &hit) {
+        // Confirm only opens the existing explicit preview; it does not pick a preset.
+        return if delta > 1 { (0, true) } else { (delta, false) };
+    }
     if rows.active && rect.intersect(rows.clip).is_positive() {
         let delta = step.for_item(item, false);
         (delta, delta == 0 && hit.activated)
@@ -5409,23 +5662,20 @@ fn qa_toggle(
     on: bool,
 ) -> Option<bool> {
     rows.focus.mark_steppable(item);
-    let (rect, activated) = if is_steam_skin(rows.ui.ctx()) {
+    let (rect, hit) = if is_steam_skin(rows.ui.ctx()) {
         let palette = SteamSkinPalette::steam_deck_dark();
         let rect = steam_qam_field_rect(rows, 48.0);
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
         let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
         paint_steam_sp_toggle_row(rows.ui.painter(), rect, item, icon, label, on, hit.focused, rows.s, &palette);
-        (rect, hit.activated)
+        (rect, hit)
     } else {
         let rect = rows.next_rect(56.0);
         let hit = rows.tile(item, rect);
         rows.button_text(rect, icon, label, toggle_value(on), rows.theme.text);
-        (rect, hit.activated)
+        (rect, hit)
     };
-    if !(rows.active && (activated || rect.intersect(rows.clip).is_positive())) {
-        return None;
-    }
-    let delta = step.for_item(item, activated);
+    let delta = qa_value_step(rows, step, item, rect, &hit);
     let next = match delta {
         0 => return None,
         d if d > 1 => !on,
@@ -5574,7 +5824,10 @@ fn toggle_row(
     let clip = if rows.active { rows.clip } else { Rect::NOTHING };
     let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
     paint_steam_sp_toggle_row(rows.ui.painter(), rect, id, icon, label, on, hit.focused, rows.s, palette);
-    hit.activated
+    // Performance also uses this presentation-only button helper for
+    // overlay switches. Keep every other section's input contract unchanged.
+    let no_step = Step { item: None, delta: 0 };
+    qam_perf_row_edit(rows, no_step, id, rect, &hit).map_or(hit.activated, |delta| delta != 0)
 }
 
 /// Native Odin QAM device switches are ~72×42 px at the wide 557px field
