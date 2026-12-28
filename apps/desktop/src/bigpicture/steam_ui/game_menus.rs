@@ -9573,21 +9573,42 @@ mod tests {
                 .map(|(r,value)|(r,value.cloud_files)),Some((read,3)));
             let completed_scope=self.bp.manage.cloud_selection.touch_scope(true,Some(read));
             let completed_sync=manage::cloud_properties_row_id("bp-manage-cloud-sync",id,completed_scope);
-            assert_ne!(sync,completed_sync,"terminal copy receipt rotates the action identity");
-            assert!(!self.bp.focus.exists(sync));
+            let completed_refresh=manage::cloud_properties_row_id("bp-manage-cloud-check",id,completed_scope);
+            // Refresh/Sync are navigation targets for the same selected copy,
+            // not the report-bound Review transaction. The busy frame above
+            // retired their registration and consumed the old action; a
+            // completed read permits a fresh frame, not a replay of that press.
+            assert_eq!(sync,completed_sync,"same-copy Sync retains its navigation identity");
+            assert_eq!(refresh,completed_refresh,"same-copy Refresh retains its navigation identity");
+            let old_review=manage::cloud_properties_row_id("bp-manage-cloud-review",id,scope);
+            let completed_review=manage::cloud_properties_row_id("bp-manage-cloud-review",id,completed_scope);
+            assert_ne!(old_review,completed_review,"a new scoped report retires the old Review ticket");
+            assert!(!self.bp.focus.exists(old_review) && !self.bp.focus.exists(completed_review),
+                "a conflict-free report must not register a Review action");
             self.bp.focus.current=Some(completed_sync);
             self.frame(None,false,0);
             self.w105_assert_row(completed_sync,t!("Sync now"));
+            while let Ok(cmd)=rx.try_recv() {
+                assert!(!matches!(cmd,Command::CloudSync { .. } | Command::CheckCloudCopy { .. }),
+                    "a terminal receipt and restored navigation alone must not replay the previous command");
+            }
             // A new login invalidates the same disk copy and old read/focus
             // ticket, even when the user account and app are unchanged.
             self.app.state.apply(&client::Event::LaunchEpoch { owner,epoch:epoch+1 });
             self.frame(None,true,0);
             let next_scope=self.bp.manage.cloud_selection.touch_scope(true,None);
             let next_sync=manage::cloud_properties_row_id("bp-manage-cloud-sync",id,next_scope);
+            let next_refresh=manage::cloud_properties_row_id("bp-manage-cloud-check",id,next_scope);
             assert_ne!(sync,next_sync);
             assert_ne!(completed_sync,next_sync);
+            assert_ne!(refresh,next_refresh);
+            assert_ne!(completed_refresh,next_refresh);
             assert!(!self.bp.focus.exists(sync) && !self.bp.focus.exists(completed_sync)
-                && !self.bp.focus.exists(next_sync));
+                && !self.bp.focus.exists(next_sync)
+                && !self.bp.focus.exists(refresh) && !self.bp.focus.exists(completed_refresh)
+                && !self.bp.focus.exists(next_refresh),
+                "revoked or not-yet-ready copy actions must not register under either identity");
+            assert!(!self.bp.focus.exists(old_review) && !self.bp.focus.exists(completed_review));
             assert!(self.bp.manage.cloud_selection.report(&self.app.state).is_none());
             while let Ok(cmd)=rx.try_recv() {
                 assert!(!matches!(cmd,Command::CloudSync { .. } | Command::CheckCloudCopy { .. }),
