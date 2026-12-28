@@ -15,13 +15,66 @@ fn remember_family_entry(bp: &mut BigPicture) {
     bp.settings.last_focus = Some(row);
 }
 
-fn pin_row_action(prefix: &str, key: &str, next: &str, purpose: crate::bigpicture::pin_modal::PinModalPurpose) -> Act {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettingsOrigin {
+    scope: Option<family_pin::PinSessionScope>,
+    section: usize,
+    visit: u64,
+    in_game: bool,
+}
+
+impl SettingsOrigin {
+    fn capture(bp: &BigPicture) -> Self {
+        Self { scope: bp.pin_session_scope, section: bp.settings.section,
+            visit: bp.page_focus_epoch, in_game: bp.in_game() }
+    }
+
+    fn same_visit(self, bp: &BigPicture, state: &client::State, demo: bool) -> bool {
+        let actual = family_pin::PinSessionScope::new(crate::offline_ui::session_owner(state), state.launch_epoch);
+        !demo && self.scope.is_some() && actual == self.scope && self == Self::capture(bp)
+    }
+
+    fn current(self, bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+        bp.active && bp.page() == Page::Settings && !bp.pin_modal_open()
+            && ctx.current_pass_index() == 0 && !ctx.will_discard()
+            && crate::bigpicture::handoff::focused(ctx)
+            && self.same_visit(bp, &f.app.state, f.app.demo)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PinWitness {
+    configured: bool,
+    state: family_pin::PinLockState,
+    policy: family_pin::LockScreenPolicy,
+    mandatory: bool,
+}
+impl PinWitness {
+    fn observe(ctrl: &family_pin::PinLockController) -> Self {
+        Self { configured: ctrl.is_configured(), state: ctrl.state(), policy: ctrl.policy(),
+            mandatory: ctrl.mandatory_required() }
+    }
+    fn current(self, ctrl: &family_pin::PinLockController) -> bool {
+        !self.mandatory && self == Self::observe(ctrl)
+    }
+}
+
+fn stale_security(f: &mut Frame, ctx: &egui::Context) {
+    f.actions.push(Action::Toast(t!("Settings changed or could not be saved. Go back and reopen.").into()));
+    ctx.request_repaint();
+}
+
+fn pin_row_action(prefix: &str, key: &str, next: &str, purpose: crate::bigpicture::pin_modal::PinModalPurpose,
+    origin: SettingsOrigin, witness: PinWitness) -> Act {
     let from = format!("{prefix}-{key}");
     let to = format!("{prefix}-{next}");
-    act(move |bp, f, _| {
-        let owner = crate::offline_ui::session_owner(&f.app.state);
-        bp.pin_controller_mut().bind_session_owner(owner);
-        let Some(owner) = owner else { return };
+    act(move |bp, f, ctx| {
+        if !origin.current(bp, f, ctx) { stale_security(f, ctx); return; }
+        let Some(owner) = origin.scope.map(|scope| scope.owner) else { return };
+        let ctrl = bp.pin_controller_mut();
+        ctrl.bind_session_owner(Some(owner));
+        ctrl.tick(net_diag::current_unix_secs().unwrap_or(0));
+        if !witness.current(ctrl) { stale_security(f, ctx); return; }
         let section = bp.settings.section;
         let opener = Id::unique(("bp-set-row", section, from.as_str()));
         let successor = Id::unique(("bp-set-row", section, to.as_str()));
@@ -40,7 +93,9 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
         bp.settings.family_readout.revoke();
         return vec![Row::Info { label: t!("Family data").into(), value: t!("Unavailable").into() }];
     }
-    let account = family_action_session(&f.app.state);
+    let origin = SettingsOrigin::capture(bp);
+    let account = family_action_session(&f.app.state)
+        .filter(|_| origin.same_visit(bp, &f.app.state, f.app.demo));
     if account.is_none() {
         bp.settings.family_readout.revoke();
     }
@@ -57,13 +112,13 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
         // checks, including creation and invitation acceptance for non-members.
         // A stale action from another login cannot navigate into it.
         rows.insert(0, action_row("family-manage", icons::USERS, t!("Manage your Steam Family"),
-            act(move |bp, f, _| {
-                if !bp.in_game() && !f.app.demo
+            act(move |bp, f, ctx| {
+                if !bp.in_game() && origin.current(bp, f, ctx)
                     && family_action_session(&f.app.state) == Some(session)
                     && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings) {
                     remember_family_entry(bp);
                     bp.open(Page::Embedded("bp-family-management".into(), None), f.now);
-                }
+                } else { stale_security(f, ctx); }
             })));
     } else {
         rows.insert(0, Row::Info { label: t!("Manage your Steam Family").into(),
@@ -76,12 +131,13 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
             return rows;
         }
         rows.insert(1, action_row("family-refresh", icons::REFRESH, t!("Refresh Steam Family"),
-            act(move |bp, f, _| {
-                if !bp.in_game() && !f.app.demo && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+            act(move |bp, f, ctx| {
+                if !bp.in_game() && origin.current(bp, f, ctx)
+                    && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
                     && family_action_session(&f.app.state) == Some(session)
                     && bp.settings.family_readout.begin_refresh(&f.app.state, FamilyReceiptStamp::now(), true) {
                     f.app.client.send(Command::LoadFamily { language: i18n::language().steam_name().to_owned() });
-                }
+                } else { stale_security(f, ctx); }
             })));
     }
     rows
@@ -183,9 +239,9 @@ fn policy_toggle_enabled(configured: bool, state: family_pin::PinLockState,
 
 fn policy_row(prefix: &str, suffix: &str, label: &str, note: &str,
     configured: bool, state: family_pin::PinLockState, policy: family_pin::LockScreenPolicy,
-    change: FamilyChange) -> Row {
+    change: FamilyChange, origin: SettingsOrigin, witness: PinWitness) -> Row {
     let on = effective_policy(configured, policy, change);
-    let enabled = policy_toggle_enabled(configured, state, policy, change);
+    let enabled = !witness.mandatory && policy_toggle_enabled(configured, state, policy, change);
     let note = if !configured {
         t!("Set Family View PIN")
     } else if matches!(change, FamilyChange::DesktopSwitch) && policy.restrict_store_and_settings {
@@ -196,19 +252,21 @@ fn policy_row(prefix: &str, suffix: &str, label: &str, note: &str,
         note
     };
     toggle_enabled(format!("{prefix}-{suffix}"), label, note, on, enabled,
-        family_policy_action(prefix, suffix, change))
+        family_policy_action(prefix, suffix, change, origin, witness))
 }
 
-fn family_policy_action(prefix: &str, suffix: &str, change: FamilyChange) -> Act {
+fn family_policy_action(prefix: &str, suffix: &str, change: FamilyChange,
+    origin: SettingsOrigin, witness: PinWitness) -> Act {
     let key = format!("{prefix}-{suffix}");
-    act(move |bp, f, _| {
-        let Some(owner) = crate::offline_ui::session_owner(&f.app.state) else { return };
-        if f.app.demo { return; }
+    act(move |bp, f, ctx| {
+        if !origin.current(bp, f, ctx) { stale_security(f, ctx); return; }
+        let Some(owner) = origin.scope.map(|scope| scope.owner) else { return };
         let ctrl = bp.pin_controller_mut();
         ctrl.bind_session_owner(Some(owner));
+        ctrl.tick(net_diag::current_unix_secs().unwrap_or(0));
         let policy = ctrl.policy();
-        if !policy_toggle_enabled(ctrl.is_configured(), ctrl.state(), policy, change) {
-            return;
+        if !witness.current(ctrl) || !policy_toggle_enabled(ctrl.is_configured(), ctrl.state(), policy, change) {
+            stale_security(f, ctx); return;
         }
         if !ctrl.is_configured() {
             // Configure first; do not commit a policy on cancel or claim an
@@ -231,12 +289,14 @@ fn family_policy_action(prefix: &str, suffix: &str, change: FamilyChange) -> Act
     })
 }
 
-fn family_change(change: FamilyChange) -> Act {
-    act(move |bp, f, _| {
-        let owner = crate::offline_ui::session_owner(&f.app.state);
+fn family_change(change: FamilyChange, origin: SettingsOrigin, witness: PinWitness) -> Act {
+    act(move |bp, f, ctx| {
+        if !origin.current(bp, f, ctx) { stale_security(f, ctx); return; }
+        let Some(owner) = origin.scope.map(|scope| scope.owner) else { return };
         let ctrl = bp.pin_controller_mut();
-        ctrl.bind_session_owner(owner);
-        if owner.is_none() { return; }
+        ctrl.bind_session_owner(Some(owner));
+        ctrl.tick(net_diag::current_unix_secs().unwrap_or(0));
+        if !witness.current(ctrl) { stale_security(f, ctx); return; }
         if let Some(notice) = apply_family_change(ctrl, change, family_pin::PinLockController::save_to_disk) {
             f.actions.push(notice);
         }
@@ -247,8 +307,12 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
     let now_secs = net_diag::current_unix_secs().unwrap_or(0);
     let restricted = bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
         || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Store);
+    let origin = SettingsOrigin::capture(bp);
+    let live = bp.active;
     let pin_ctrl = bp.pin_controller_mut();
+    if live { pin_ctrl.bind_session_owner(origin.scope.map(|scope| scope.owner)); }
     pin_ctrl.tick(now_secs);
+    let witness = PinWitness::observe(pin_ctrl);
     let pin_configured = pin_ctrl.is_configured();
     let pin_state = pin_ctrl.state();
     let pin_policy = pin_ctrl.policy();
@@ -272,6 +336,13 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
         label: t!("Family View PIN").into(),
         value: pin_status,
     }];
+    // Active product surfaces without a current authenticated scope cannot
+    // make a mutation. Inactive row projections may retain shape for layout,
+    // but their captured None scope can never authorize an action.
+    if live && (origin.scope.is_none() || witness.mandatory) {
+        rows.push(Row::Info { label: t!("Local PIN settings").into(), value: t!("Unavailable").into() });
+        return rows;
+    }
 
     if !pin_configured {
         rows.push(Row::Button {
@@ -280,7 +351,7 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
             label: t!("Set Family View PIN").into(),
             danger: false,
             checked: false,
-            act: pin_row_action(key_prefix, "set", "set", crate::bigpicture::pin_modal::PinModalPurpose::ConfigureNew),
+            act: pin_row_action(key_prefix, "set", "set", crate::bigpicture::pin_modal::PinModalPurpose::ConfigureNew, origin, witness),
         });
     } else if matches!(pin_state, family_pin::PinLockState::Unlocked) {
         rows.push(Row::Button {
@@ -289,7 +360,7 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
             label: t!("Lock Family View").into(),
             danger: false,
             checked: false,
-            act: family_change(FamilyChange::Lock),
+            act: family_change(FamilyChange::Lock, origin, witness),
         });
         rows.push(Row::Button {
             key: format!("{key_prefix}-set"),
@@ -297,7 +368,7 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
             label: t!("Set Family View PIN").into(),
             danger: false,
             checked: false,
-            act: pin_row_action(key_prefix, "set", "set", crate::bigpicture::pin_modal::PinModalPurpose::ConfigureNew),
+            act: pin_row_action(key_prefix, "set", "set", crate::bigpicture::pin_modal::PinModalPurpose::ConfigureNew, origin, witness),
         });
         rows.push(Row::Button {
             key: format!("{key_prefix}-remove"),
@@ -305,7 +376,7 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
             label: t!("Remove PIN").into(),
             danger: true,
             checked: false,
-            act: pin_row_action(key_prefix, "remove", "set", crate::bigpicture::pin_modal::PinModalPurpose::VerifyToDisable),
+            act: pin_row_action(key_prefix, "remove", "set", crate::bigpicture::pin_modal::PinModalPurpose::VerifyToDisable, origin, witness),
         });
     } else {
         rows.push(Row::Button {
@@ -314,23 +385,23 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
             label: t!("Unlock Family View").into(),
             danger: false,
             checked: false,
-            act: pin_row_action(key_prefix, "unlock", "lock", crate::bigpicture::pin_modal::PinModalPurpose::Unlock),
+            act: pin_row_action(key_prefix, "unlock", "lock", crate::bigpicture::pin_modal::PinModalPurpose::Unlock, origin, witness),
         });
     }
 
     rows.extend([
         policy_row(key_prefix, "wake", t!("Lock on wake from sleep"),
             t!("Require your Family View PIN after waking the handheld from sleep."),
-            pin_configured, pin_state, pin_policy, FamilyChange::Wake),
+            pin_configured, pin_state, pin_policy, FamilyChange::Wake, origin, witness),
         policy_row(key_prefix, "login", t!("Lock on startup / sign-in"),
             t!("Require PIN before entering Big Picture on startup or sign-in."),
-            pin_configured, pin_state, pin_policy, FamilyChange::Login),
+            pin_configured, pin_state, pin_policy, FamilyChange::Login, origin, witness),
         policy_row(key_prefix, "desktop", t!("Lock when switching to Desktop Mode"),
             t!("Protect switching out of Game Mode with your Lock Screen PIN."),
-            pin_configured, pin_state, pin_policy, FamilyChange::DesktopSwitch),
+            pin_configured, pin_state, pin_policy, FamilyChange::DesktopSwitch, origin, witness),
         policy_row(key_prefix, "restrict", t!("Restrict Store & Settings in Family View"),
             t!("Require PIN unlock to access Store purchases and system settings."),
-            pin_configured, pin_state, pin_policy, FamilyChange::Restrict),
+            pin_configured, pin_state, pin_policy, FamilyChange::Restrict, origin, witness),
     ]);
 
     rows
@@ -449,7 +520,9 @@ mod persistence_tests {
             assert!(!effective_policy(false, defaults, change));
             assert!(policy_toggle_enabled(false, PinLockState::Unlocked, defaults, change));
             let row = policy_row("sec-pin", "fixture", "fixture", "fixture",
-                false, PinLockState::Unlocked, defaults, change);
+                false, PinLockState::Unlocked, defaults, change,
+                SettingsOrigin { scope: None, section: 0, visit: 0, in_game: false },
+                PinWitness { configured: false, state: PinLockState::Unlocked, policy: defaults, mandatory: false });
             assert!(matches!(row, Row::Toggle { on: false, enabled: true, .. }));
         }
         assert!(effective_policy(true, defaults, FamilyChange::Wake));
@@ -506,6 +579,68 @@ mod persistence_tests {
         owner.set_pin(&family_pin::PinCode::from_digits("2468").unwrap());
         assert!(apply_family_change(&mut owner, FamilyChange::Wake, |_| Ok(())).is_none());
     }
+    #[test]
+    fn w39_security_origin_rejects_same_account_relogin_other_owner_and_new_visit() {
+        let mut bp = BigPicture::default();
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "synthetic".into();
+        state.steam_id = 7;
+        state.launch_epoch = 4;
+        bp.pin_session_scope = family_pin::PinSessionScope::new(Some(7), 4);
+        bp.settings.section = FAMILY_READOUT;
+        bp.page_focus_epoch = 12;
+        let origin = SettingsOrigin::capture(&bp);
+        assert!(origin.same_visit(&bp, &state, false));
+        assert!(!origin.same_visit(&bp, &state, true));
+        state.launch_epoch = 5;
+        assert!(!origin.same_visit(&bp, &state, false));
+        bp.pin_session_scope = family_pin::PinSessionScope::new(Some(7), 5);
+        assert!(!origin.same_visit(&bp, &state, false));
+        let latest = SettingsOrigin::capture(&bp);
+        assert!(latest.same_visit(&bp, &state, false));
+        bp.page_focus_epoch += 1;
+        assert!(!latest.same_visit(&bp, &state, false));
+        let fresh = SettingsOrigin::capture(&bp);
+        bp.settings.section += 1;
+        assert!(!fresh.same_visit(&bp, &state, false));
+        state.steam_id = 8;
+        assert!(!SettingsOrigin::capture(&bp).same_visit(&bp, &state, false));
+        state.steam_id = 7;
+        state.phase = client::State::default().phase;
+        assert!(!SettingsOrigin::capture(&bp).same_visit(&bp, &state, false));
+    }
+
+    #[test]
+    fn w39_security_stale_pin_policy_or_lock_snapshot_cannot_relax_or_open_new_review() {
+        let mut ctrl = family_pin::PinLockController::unconfigured();
+        ctrl.set_pin(&family_pin::PinCode::from_digits("1357").unwrap());
+        let old = PinWitness::observe(&ctrl);
+        assert!(old.current(&ctrl));
+        ctrl.lock();
+        assert!(!old.current(&ctrl));
+        let locked = PinWitness::observe(&ctrl);
+        assert!(locked.current(&ctrl));
+        let mut policy = ctrl.policy();
+        policy.lock_on_wake = !policy.lock_on_wake;
+        ctrl.set_policy(policy);
+        assert!(!locked.current(&ctrl));
+    }
+
+    #[test]
+    fn w39_active_security_without_confirmed_session_is_only_readout() {
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.pin_controller_mut().set_pin(&family_pin::PinCode::from_digits("1357").unwrap());
+        assert!(bp.pin_session_scope.is_none());
+        let rows = family_pin_rows(&mut bp, "sec-pin");
+        assert!(rows.iter().all(|r| matches!(r, Row::Info { .. })));
+        assert!(rows.iter().any(|r| matches!(r, Row::Info { value, .. } if value == t!("Unavailable"))));
+        bp.pin_session_scope = family_pin::PinSessionScope::new(Some(7), 2);
+        let rows = family_pin_rows(&mut bp, "sec-pin");
+        assert!(rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == "sec-pin-unlock")));
+        assert!(!rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == "sec-pin-remove")));
+    }
+
 }
 
 // Projection and presentation of the existing Security rows; never create a new PIN action.
@@ -535,8 +670,8 @@ pub(super) fn project<T>(rows: &mut Vec<T>, open: bool, rank: impl Fn(&T) -> u8)
         let Some(n) = counts.get_mut(usize::from(rank(row))) else { return false; };
         *n += 1;
     }
-    rows.sort_by_key(&rank);
     if counts[..3] != [1, 1, 1] || counts[3] == 0 { return false; }
+    rows.sort_by_key(&rank);
     if !open { rows.retain(|row| rank(row) < 3); }
     true
 }
@@ -556,7 +691,8 @@ fn w201_projection_preserves_state_order_and_unknown_rows() {
     let mut rows = source.to_vec();
     assert!(project(&mut rows, true, |r| r.0));
     assert_eq!(rows, [source[4], source[3], source[1], source[0], source[2]]);
-    for shape in [vec![0, 0, 1, 2, 3], vec![0, 1, 3], vec![0, 1, 2], vec![0, 1, 2, 4]] {
+    for shape in [vec![0, 0, 1, 2, 3], vec![0, 1, 3], vec![0, 1, 2], vec![0, 1, 2, 4],
+        vec![3, 0, 2, 0, 1], vec![3, 2, 0]] {
         let mut rows = shape.clone();
         assert!(!project(&mut rows, false, |r| *r));
         assert_eq!(rows, shape);
@@ -574,7 +710,8 @@ fn w201_security_card_uses_real_frame_height_and_grows_when_wrapped() {
 /// The reference card is y262..345 at 1080p; permit growth for translations and real notices.
 pub(super) fn w201_security_summary(p: &Painter, at: egui::Pos2, width: f32, unit: f32,
     value: &str, open: bool, focused: bool) -> Rect {
-    let inset = 23.0 * unit;
+    let width = width.max(1.0);
+    let inset = (23.0 * unit).min(width * 0.25).max(0.0);
     let room = (width - 2.0 * inset).max(1.0);
     let ink = if focused { Color32::WHITE } else { steam_skin_settings::COLOR_SETTING_SECONDARY };
     // No HTML or styled remote content: a single wrapping text disclosure.

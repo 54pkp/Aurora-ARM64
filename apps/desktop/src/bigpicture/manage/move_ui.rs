@@ -173,11 +173,11 @@ fn run_move_preflight(
     dest: &Path,
     running_apps: &[AppId],
     same_mount: bool,
-) -> Result<MovePreflightReport, String> {
+) -> Result<MovePreflightReport, MovePreflightError> {
     storage_breakdown::preflight_move_game_at_selection(
         game, dest, running_apps, Some(move_safety_margin(game.size_on_disk)),
         same_mount.then_some(SAME_MOUNT_MARGIN),
-    ).map_err(|reason| move_preflight_message(reason, &game.library, dest))
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -437,33 +437,6 @@ fn enqueue_confirmed_move(
     }
 }
 
-fn finish_move_enqueue(
-    bp: &mut BigPicture,
-    ctx: &egui::Context,
-    f: &mut Frame,
-    id: AppId,
-    back: Id,
-    result: Result<(), MoveEnqueueError>,
-) {
-    let message = match result {
-        Ok(()) => {
-            // This is only navigation after enqueue, not actor acceptance.
-            // Move status is published only by the actor's scoped receipt.
-            bp.focus.current = Some(Id::unique(("bp-manage-fav", id)));
-            return;
-        }
-        Err(MoveEnqueueError::InputChanged) => t!("Storage or session changed. Review the move again."),
-        Err(MoveEnqueueError::TransportUnavailable) => {
-            t!("The request could not be sent. Review the changes and try again.")
-        }
-    };
-    // The review was already taken. Restore the target, never the confirmation
-    // or command, so retrying requires a new review and explicit confirmation.
-    bp.manage.next_focus = Some(back);
-    f.actions.push(extensions::Action::Toast(message.into()));
-    ctx.request_repaint();
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ReviewedCopy {
     app: AppId,
@@ -486,8 +459,18 @@ impl ReviewedCopy {
     }
 }
 
+// This is a focus anchor, not consent and not the pointer interaction ID.
+// In particular, two copies of the same AppID don't share a return anchor.
+fn move_origin(visit: Visit, copy: &ReviewedCopy, destination: &Path) -> Id {
+    Id::unique(("bp-manage-move-origin", visit.account, visit.login_epoch,
+        visit.page.to_bits(), visit.epoch, copy.app))
+        .with((&copy.source, &copy.folder, copy.updated, copy.bytes, copy.state as u8))
+        .with(destination)
+}
+
 pub(super) struct StartMoveReview {
     visit: Visit,
+    opened_frame: u64,
     copy: ReviewedCopy,
     destination: PathBuf,
     selection: Selection,
@@ -495,6 +478,123 @@ pub(super) struct StartMoveReview {
     space: SpaceProbe,
     shader_cache: ShaderSlot,
     confirming: Option<u64>,
+}
+
+impl StartMoveReview {
+    fn origin(&self) -> Id {
+        move_origin(self.visit, &self.copy, &self.destination)
+    }
+
+    fn button(&self, action: &'static str) -> Id {
+        self.origin().with((self.opened_frame, action))
+    }
+
+    fn matches_origin(&self, visit: Visit, game: &model::InstalledGame) -> bool {
+        visit.same_context(self.visit) && self.copy.still_current(game)
+    }
+}
+
+#[derive(Clone)]
+struct MoveFailure {
+    origin: Id,
+    wake: Option<InputStamp>,
+    selection: Selection,
+    short: &'static str,
+    reason: String,
+}
+
+fn move_failure_key(ctx: &egui::Context) -> Id {
+    Id::unique(("manage-move-retry-reason", ctx.viewport_id()))
+}
+
+fn record_move_failure(ctx: &egui::Context, origin: Id, selection: Selection, visit: Visit,
+    short: &'static str, reason: String,
+) {
+    let key = move_failure_key(ctx);
+    ctx.data_mut(|d| d.insert_temp(key, MoveFailure { origin, wake: visit.wake, selection, short, reason }));
+}
+
+fn invalid_move_reason(title_active: bool, incomplete_scan: bool) -> (&'static str, &'static str) {
+    if title_active {
+        (t!("Busy"), t!("Close the game first."))
+    } else if incomplete_scan {
+        (t!("Scan incomplete"), t!("Some library files could not be read. Check the drive and rescan."))
+    } else {
+        (t!("Storage changed"), t!("Storage or session changed. Review the move again."))
+    }
+}
+
+fn show_move_failure(bp: &mut BigPicture, ctx: &egui::Context, f: &mut Frame,
+    r: &StartMoveReview, visit: Visit, short: &'static str, reason: String,
+) {
+    let origin = r.origin();
+    record_move_failure(ctx, origin, r.selection.clone(), visit, short, reason.clone());
+    bp.manage.next_focus = Some(origin);
+    bp.focus.current = None;
+    bp.focus.take_press();
+    bp.focus.pause_frame();
+    f.actions.push(extensions::Action::Toast(reason));
+    ctx.request_repaint();
+}
+
+fn review_step_refusal(step: ReviewStep) -> Option<(&'static str, String)> {
+    match step {
+        ReviewStep::Refuse(error) => Some((
+            match error {
+                StorageError::LibraryChanged => t!("Storage changed"),
+                StorageError::Unavailable => t!("Drive unavailable"),
+                _ => t!("Unavailable"),
+            }, preflight_error_label(error))),
+        ReviewStep::CapacityChanged => Some((t!("Storage changed"),
+            t!("Storage or session changed. Review the move again.").to_string())),
+        _ => None,
+    }
+}
+
+fn final_capacity_matches(expected: Option<u64>, available: u64) -> bool {
+    available != 0 && expected == Some(available)
+}
+
+fn dispatch_reviewed_move(bp: &mut BigPicture, ctx: &egui::Context, f: &mut Frame,
+    g: &model::InstalledGame, r: StartMoveReview, visit: Visit, input: Option<&Input>,
+) {
+    let changed = || t!("Storage or session changed. Review the move again.").to_string();
+    let running_apps: Vec<AppId> = f.app.state.playing.into_iter().chain(f.app.state.launching).collect();
+    match run_move_preflight(g, &r.destination, &running_apps, r.same_mount) {
+        Err(reason) => {
+            let short = match &reason {
+                MovePreflightError::GameRunning { .. } => t!("Busy"),
+                MovePreflightError::TargetUnmounted(_) | MovePreflightError::SourceUnavailable(_) =>
+                    t!("Drive unavailable"),
+                MovePreflightError::DestinationOccupied(_) => t!("Installed"),
+                MovePreflightError::InsufficientSpace { .. } | MovePreflightError::FreeSpaceUnknown(_) =>
+                    t!("Recheck storage"),
+                _ => t!("Unavailable"),
+            };
+            show_move_failure(bp, ctx, f, &r, visit, short, move_preflight_message(reason, &g.library, &r.destination));
+            return;
+        }
+        Ok(report) if !final_capacity_matches(r.confirming, report.available_bytes)
+            || !authenticated_move(f)
+            || Selection::capture(&g.library, &r.destination).as_ref() != Ok(&r.selection) =>
+        {
+            show_move_failure(bp, ctx, f, &r, visit, t!("Storage changed"), changed());
+            return;
+        }
+        Ok(_) => {}
+    }
+    // Preserve the reviewed paths, mount snapshot and wake stamp all the way
+    // to the existing scoped actor. Queue admission isn't a product receipt.
+    match enqueue_confirmed_move(input, visit.wake, || {
+        f.app.client.try_enqueue_reviewed_move(g.clone(), r.destination.clone(), r.selection.clone())
+    }) {
+        Ok(()) => bp.focus.current = Some(Id::unique(("bp-manage-fav", g.app_id))),
+        Err(MoveEnqueueError::InputChanged) => show_move_failure(bp, ctx, f, &r, visit,
+            t!("Storage changed"), changed()),
+        Err(MoveEnqueueError::TransportUnavailable) => show_move_failure(bp, ctx, f, &r, visit,
+            t!("Unavailable"),
+            t!("The request could not be sent. Review the changes and try again.").into()),
+    }
 }
 
 /// A Stop review is separate from the preflight review and cannot dispatch MoveGame.
@@ -602,7 +702,7 @@ pub(super) fn open_stop_review(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppI
     let Some(snapshot) = stoppable_move(bp, ui, f, id) else { return false };
     let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
     let visit = stop_visit(bp, f, ui.ctx(), input.as_ref());
-    let keep = stop_row_id(&snapshot.ticket).with("keep-moving");
+    let keep = stop_review_button(&snapshot.ticket, visit, visit.frame, "keep-moving");
     bp.manage.review = Some(Review::Stop(StopMoveReview {
         ticket: snapshot.ticket.clone(),
         phase: snapshot.phase,
@@ -612,6 +712,10 @@ pub(super) fn open_stop_review(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppI
     super::enter_move_cancel(bp, keep);
     ui.ctx().request_repaint();
     true
+}
+
+fn stop_review_button(ticket: &MoveTicket, visit: Visit, opened_frame: u64, action: &'static str) -> Id {
+    stop_row_id(ticket).with((visit.page.to_bits(), visit.epoch, opened_frame, action))
 }
 
 fn close_stop_review(bp: &mut BigPicture, ticket: &MoveTicket) {
@@ -641,9 +745,8 @@ fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, m
         return f.view.height();
     }
 
-    let anchor = stop_row_id(&review.ticket);
-    let keep_id = anchor.with("keep-moving");
-    let stop_id = anchor.with("confirm-stop");
+    let keep_id = stop_review_button(&review.ticket, review.visit, review.opened_frame, "keep-moving");
+    let stop_id = stop_review_button(&review.ticket, review.visit, review.opened_frame, "confirm-stop");
     let fresh = visit.frame == review.opened_frame;
     if fresh || !matches!(bp.focus.current, Some(row) if row == keep_id || row == stop_id) {
         super::enter_move_cancel(bp, keep_id);
@@ -953,8 +1056,10 @@ impl BigPicture {
                 {
                     return false;
                 }
-                self.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &review.destination)));
+                self.manage.next_focus = Some(review.origin());
                 self.focus.current = None;
+                self.focus.take_press();
+                self.focus.pause_frame();
                 true
             }
             Review::Stop(review) => {
@@ -1150,20 +1255,35 @@ fn move_targets(ctx: &egui::Context, scope: &TargetScope, f: &Frame, picked: Opt
     paths
 }
 
-#[derive(Clone)]
-struct TargetReadiness {
-    scope: TargetScope,
-    frame: u64,
-    ready: Vec<PathBuf>,
+struct ReadyTarget<T> {
+    destination: PathBuf,
+    selection: T,
+    rect: Rect,
+    fully_visible: bool,
+    contact: Option<super::super::RecordingContactDown>,
+}
+
+struct TargetReadiness<T = Selection> {
+    copy: ReviewedCopy,
+    visit: Visit,
+    ready: Vec<ReadyTarget<T>>,
 }
 
 fn ready_key(ctx: &egui::Context) -> Id {
     Id::unique(("manage-move-ready", ctx.viewport_id()))
 }
 
-fn ready_previously(old: Option<&TargetReadiness>, scope: &TargetScope, frame: u64, destination: &Path) -> bool {
-    old.is_some_and(|old| old.scope == *scope && old.frame.saturating_add(1) == frame
-        && old.ready.iter().any(|path| path == destination))
+fn continuous_target<'a, T: PartialEq>(
+    old: Option<&'a TargetReadiness<T>>, copy: &ReviewedCopy, visit: Visit,
+    destination: &Path, selection: &T,
+) -> Option<&'a ReadyTarget<T>> {
+    old.filter(|old| &old.copy == copy && visit.follows(old.visit))?.ready.iter()
+        .find(|row| row.destination == destination && &row.selection == selection)
+}
+
+
+fn shown_in_previous_frame(previous: Option<u64>, current: u64, fully_visible: bool) -> bool {
+    fully_visible && previous.and_then(|frame| frame.checked_add(1)) == Some(current)
 }
 
 fn target_interaction(activated: bool, visible: bool, moved: bool, pass: usize, allowed: bool) -> bool {
@@ -1429,7 +1549,6 @@ fn render_d01_move_modal(
     use super::super::steam_skin::SpPalette;
     use super::super::steam_ui::modals::zoo;
 
-    let id = g.app_id;
     let s = f.s;
     let view = f.view.intersect(ui.clip_rect());
     if !view.is_positive() {
@@ -1440,8 +1559,8 @@ fn render_d01_move_modal(
         return;
     };
     let target = r.destination.join("steamapps/common").join(folder);
-    let cancel_id = Id::unique(("move-cancel", id));
-    let confirm_id = Id::unique(("move-confirm", id, &r.destination));
+    let cancel_id = r.button("cancel");
+    let confirm_id = r.button("confirm");
     let fresh = next == Some(cancel_id);
     let escaped = !matches!(bp.focus.current, Some(row) if row == cancel_id || row == confirm_id);
     if fresh || escaped {
@@ -1558,50 +1677,24 @@ fn render_d01_move_modal(
         confirm_enabled,
         s,
     );
+    if ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard() {
+        bp.manage.review = Some(Review::Start(r));
+        return;
+    }
     if !confirm_hit.focused || confirm_hit.response.is_none() {
         r.confirming = None;
     }
     let cancel = (!fresh && chrome.dismissed_outside) || (!fresh && !escaped && cancel_hit.activated);
     let step = review_step(cancel, r.confirming, probe);
-    let rejected = match step {
-        ReviewStep::Refuse(error) => Some(preflight_error_label(error)),
-        ReviewStep::CapacityChanged => {
-            Some(t!("Storage or session changed. Review the move again.").to_string())
-        }
-        _ => None,
-    };
+    let rejected = review_step_refusal(step);
     if step == ReviewStep::Cancel {
         bp.manage.review = Some(Review::Start(r));
         bp.cancel_move_review();
         ui.ctx().request_repaint();
-    } else if let Some(message) = rejected {
-        f.actions.push(extensions::Action::Toast(message));
-        bp.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &r.destination)));
-        ui.ctx().request_repaint();
+    } else if let Some((short, message)) = rejected {
+        show_move_failure(bp, ui.ctx(), f, &r, visit, short, message);
     } else if step == ReviewStep::Dispatch {
-        let back = Id::unique(("bp-manage-move", id, &r.destination));
-        let running_apps: Vec<AppId> = f
-            .app
-            .state
-            .playing
-            .into_iter()
-            .chain(f.app.state.launching)
-            .collect();
-        if let Err(preflight_msg) = run_move_preflight(g, &r.destination, &running_apps, r.same_mount) {
-            bp.manage.next_focus = Some(back);
-            f.actions.push(extensions::Action::Toast(preflight_msg));
-            ui.ctx().request_repaint();
-        } else if !authenticated_move(f)
-            || Selection::capture(&g.library, &r.destination).as_ref() != Ok(&r.selection) {
-            bp.manage.next_focus = Some(back);
-            f.actions.push(extensions::Action::Toast(t!("Storage or session changed. Review the move again.").into()));
-            ui.ctx().request_repaint();
-        } else {
-            let result = enqueue_confirmed_move(input.as_ref(), visit.wake, || {
-                f.app.client.try_enqueue_reviewed_move(g.clone(), r.destination, r.selection)
-            });
-            finish_move_enqueue(bp, ui.ctx(), f, id, back, result);
-        }
+        dispatch_reviewed_move(bp, ui.ctx(), f, g, r, visit, input.as_ref());
     } else {
         if matches!(probe, Some(Err(_))) {
             r.confirming = None;
@@ -1706,9 +1799,9 @@ pub(super) fn show_modal(
         .is_some_and(|r| !complete(&r.destination, r.selection.destination()));
     let next = bp.manage.next_focus.take();
     let had_start = matches!(bp.manage.review.as_ref(), Some(Review::Start(_)));
-    let previous_target = bp.manage.review.as_ref().and_then(Review::as_start)
-        .filter(|r| visit.same_context(r.visit))
-        .map(|r| r.destination.clone());
+    let previous = bp.manage.review.as_ref().and_then(Review::as_start)
+        .filter(|r| r.matches_origin(visit, &g) && authenticated_move(f))
+        .map(|r| (r.origin(), r.selection.clone()));
     let review = bp.manage.review.take().and_then(Review::into_start).filter(|r| {
         enabled
             && !scan_failed
@@ -1729,22 +1822,17 @@ pub(super) fn show_modal(
         render_d01_move_modal(bp, ui, f, &g, r, next, visit, input);
         return Some(f.view.height());
     }
-    if let Some(dest) = previous_target {
-        bp.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &dest)));
-    }
     if had_start {
+        bp.manage.next_focus = previous.as_ref().map(|(origin, _)| *origin);
         bp.focus.current = None;
+        bp.focus.take_press();
         bp.focus.pause_frame();
-    }
-    if title_active {
-        f.actions.push(extensions::Action::Toast(t!("Close the game first.").into()));
-    } else if enabled {
-        let message = if scan_failed {
-            t!("Some library files could not be read. Check the drive and rescan.")
-        } else {
-            t!("Storage or session changed. Review the move again.")
-        };
-        f.actions.push(extensions::Action::Toast(message.into()));
+        if let Some((origin, selection)) = previous {
+            let (short, reason) = invalid_move_reason(title_active, scan_failed);
+            record_move_failure(ui.ctx(), origin, selection, visit, short, reason.into());
+            f.actions.push(extensions::Action::Toast(reason.into()));
+        }
+        ui.ctx().request_repaint();
     }
     None
 }
@@ -1804,17 +1892,12 @@ pub(super) fn show(
     };
     let source_lib = local::odin_storage::scanned_library(&g.library).ok();
     let scan_failed = bp.manage.review.as_ref().and_then(Review::as_start).is_some_and(|r| !complete(&r.destination, r.selection.destination()));
-    // Preserve only a path hint, not a review or permission to move.
-    // Scope it to this owner, game and page visit.
-    let remembered = Id::unique((
-        "move-picked-destination", visit.account, visit.login_epoch, id, bp.page_focus_epoch,
-    ));
-    let picked = ui.ctx().data(|d| d.get_temp::<PathBuf>(remembered));
+    let copy = ReviewedCopy::new(g);
     let had_review = bp.manage.review.is_some();
     let mut next = bp.manage.next_focus.take();
-    let previous_target = bp.manage.review.as_ref().and_then(Review::as_start)
-        .filter(|r| visit.same_context(r.visit))
-        .map(|r| r.destination.clone());
+    let previous = bp.manage.review.as_ref().and_then(Review::as_start)
+        .filter(|r| r.matches_origin(visit, g) && authenticated_move(f))
+        .map(|r| (r.origin(), r.selection.clone()));
     let mut review = bp.manage.review.take().and_then(Review::into_start).filter(|r| {
         enabled
             && !scan_failed
@@ -1891,8 +1974,8 @@ pub(super) fn show(
         let row_h = (58.0 * s).max(44.0);
         let row_step = row_h + (8.0 * s).max(6.0);
         let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-        let cancel_id = Id::unique(("move-cancel", id));
-        let confirm_id = Id::unique(("move-confirm", id, &r.destination));
+        let cancel_id = r.button("cancel");
+        let confirm_id = r.button("confirm");
         if next == Some(cancel_id) {
             super::enter_move_cancel(bp, cancel_id);
         }
@@ -1938,6 +2021,11 @@ pub(super) fn show(
         );
         // Navigating to another action while the probe is pending withdraws
         // the click. Keep the fresh probe as information, never auto-submit it.
+        if ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard() {
+            *y += row_step;
+            bp.manage.review = Some(Review::Start(r));
+            return;
+        }
         if !confirm_hit.focused || confirm_hit.response.is_none() {
             r.confirming = None;
         }
@@ -1945,45 +2033,15 @@ pub(super) fn show(
         // Even the first probe can discover a replacement card before the
         // next library scan. Never offer an in-place retry for that identity.
         let step = review_step(cancel, r.confirming, probe);
-        let rejected = match step {
-            ReviewStep::Refuse(error) => Some(preflight_error_label(error)),
-            ReviewStep::CapacityChanged => {
-                Some(t!("Storage or session changed. Review the move again.").to_string())
-            }
-            _ => None,
-        };
+        let rejected = review_step_refusal(step);
         if step == ReviewStep::Cancel {
             bp.manage.review = Some(Review::Start(r));
             bp.cancel_move_review();
             ui.ctx().request_repaint();
-        } else if let Some(message) = rejected {
-            f.actions.push(extensions::Action::Toast(message));
-            bp.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &r.destination)));
-            ui.ctx().request_repaint();
+        } else if let Some((short, message)) = rejected {
+            show_move_failure(bp, ui.ctx(), f, &r, visit, short, message);
         } else if step == ReviewStep::Dispatch {
-            let back = Id::unique(("bp-manage-move", id, &r.destination));
-            let running_apps: Vec<AppId> = f
-                .app
-                .state
-                .playing
-                .into_iter()
-                .chain(f.app.state.launching)
-                .collect();
-            if let Err(preflight_msg) = run_move_preflight(g, &r.destination, &running_apps, r.same_mount) {
-                bp.manage.next_focus = Some(back);
-                f.actions.push(extensions::Action::Toast(preflight_msg));
-                ui.ctx().request_repaint();
-            } else if !authenticated_move(f)
-                || Selection::capture(&g.library, &r.destination).as_ref() != Ok(&r.selection) {
-                bp.manage.next_focus = Some(back);
-                f.actions.push(extensions::Action::Toast(t!("Storage or session changed. Review the move again.").into()));
-                ui.ctx().request_repaint();
-            } else {
-                let result = enqueue_confirmed_move(input.as_ref(), visit.wake, || {
-                    f.app.client.try_enqueue_reviewed_move(g.clone(), r.destination, r.selection)
-                });
-                finish_move_enqueue(bp, ui.ctx(), f, id, back, result);
-            }
+            dispatch_reviewed_move(bp, ui.ctx(), f, g, r, visit, input.as_ref());
         } else {
             // Capacity failures remain visible but withdraw consent.
             if matches!(probe, Some(Err(_))) {
@@ -2015,26 +2073,23 @@ pub(super) fn show(
     }
 
     if had_review {
-        if let Some(dest) = previous_target {
-            next = Some(Id::unique(("bp-manage-move", id, &dest)));
-        }
+        next = previous.as_ref().map(|(origin, _)| *origin);
+        bp.focus.take_press();
         bp.focus.pause_frame();
-        if title_active {
-            f.actions.push(extensions::Action::Toast(t!("Close the game first.").into()));
-        } else if enabled {
-            let message = if scan_failed {
-                t!("Some library files could not be read. Check the drive and rescan.")
-            } else {
-                t!("Storage or session changed. Review the move again.")
-            };
-            f.actions.push(extensions::Action::Toast(message.into()));
+        if let Some((origin, selection)) = previous {
+            let (short, reason) = invalid_move_reason(title_active, scan_failed);
+            record_move_failure(ui.ctx(), origin, selection, visit, short, reason.into());
+            f.actions.push(extensions::Action::Toast(reason.into()));
         }
     }
     let mut focused_note: Option<String> = None;
     let scope = TargetScope::new(bp, f, id, &g.library);
-    let targets = move_targets(ui.ctx(), &scope, f, picked.as_deref());
+    let targets = move_targets(ui.ctx(), &scope, f, None);
     let ready_id = ready_key(ui.ctx());
-    let old_ready = ui.ctx().data(|d| d.get_temp::<TargetReadiness>(ready_id));
+    let old_ready = ui.ctx().data(|d| d.get_temp::<std::sync::Arc<TargetReadiness>>(ready_id));
+    let failure_key = move_failure_key(ui.ctx());
+    let failure = ui.ctx().data(|d| d.get_temp::<MoveFailure>(failure_key))
+        .filter(|notice| notice.wake == visit.wake);
     let mut ready = Vec::new();
     let mut missing_destination = false;
     if targets.is_empty() {
@@ -2077,6 +2132,11 @@ pub(super) fn show(
             busy,
             choice.as_ref().map(|_| ()).map_err(|e| *e),
         );
+        let origin = move_origin(visit, &copy, &dest);
+        let notice = failure.as_ref().filter(|notice| notice.origin == origin);
+        let replacement = notice.is_some_and(|notice| {
+            choice.as_ref().is_ok_and(|current| current != &notice.selection)
+        });
         let status = match (dest_present, state) {
             (false, _) | (_, MoveTargetState::Storage(StorageError::Unavailable)) => {
                 missing_destination = true;
@@ -2086,19 +2146,29 @@ pub(super) fn show(
                 missing_destination = true;
                 t!("Storage changed").to_string()
             }
+            (_, MoveTargetState::Ready) if replacement => t!("Storage changed").to_string(),
+            (_, MoveTargetState::Ready) if notice.is_some() =>
+                notice.map_or_else(|| move_target_status(state), |notice| notice.short.to_string()),
             (_, state) => move_target_status(state),
         };
-        if state == MoveTargetState::Ready { ready.push(dest.clone()); }
-        if next == Some(Id::unique(("bp-manage-move", id, &dest))) {
-            bp.preferred = next;
-            bp.focus.current = None;
+        let selectable = enabled && state == MoveTargetState::Ready;
+        let continuing = choice.as_ref().ok().filter(|_| selectable).and_then(|selection|
+            continuous_target(old_ready.as_deref(), &copy, visit, &dest, selection));
+        // Preserve the stable navigation row used by Properties. Pointer
+        // consent is independently tracked below against the copy and mount.
+        let action_row = Id::unique(("bp-manage-move", id, &dest));
+        if next == Some(origin) {
+            bp.preferred = Some(action_row);
+            bp.focus.current = Some(action_row);
+            bp.focus.by_pointer = false;
+            bp.focus.pause_frame();
         }
         let row_rect = Rect::from_min_size(pos2(left, *y), vec2(width, move_h));
         let hit = super::steam_or_aurora_row(
             bp,
             ui,
             f,
-            Id::unique(("bp-manage-move", id, &dest)),
+            action_row,
             row_rect,
             icons::DRIVES,
             &t!("Move to {path}", path = caption),
@@ -2110,60 +2180,83 @@ pub(super) fn show(
         if hit.focused {
             focused_note = library_content_note(&f.app.state, &f.app.local.installations, &dest, root);
         }
-        // A clipped row can hold controller focus for scroll reveal, but cannot
-        // open a move review until the whole target row has been shown.
-        let visible = hit.response.is_some() && ui.clip_rect().intersect(f.view).contains_rect(row_rect);
-        if target_interaction(hit.activated, visible, bp.focus.moved,
-            ui.ctx().current_pass_index(), !had_review && interactable && authenticated_move(f)) {
-            if state != MoveTargetState::Ready {
-                if let Some(message) = move_refusal_toast(state) {
-                    f.actions.push(extensions::Action::Toast(message));
-                }
-                continue;
-            }
-            // A drive becoming available on this exact frame cannot inherit
-            // an earlier A/press on the disconnected row.
-            if !ready_previously(old_ready.as_ref(), &scope, visit.frame, &dest) {
-                ui.ctx().request_repaint();
-                continue;
-            }
-            if let Ok(selection) = choice {
-                ui.ctx().data_mut(|d| d.insert_temp(remembered, dest.clone()));
-                // Use the full copy budget unless both reviewed steamapps directories
-                // share a kernel mount and device (not merely equal mountpoint strings).
-                let same_mount = targets_same_mount(source_lib.as_ref(), dest_lib.as_ref());
-                // A probe cannot dispatch a move, even if
-                // the page or owner changes while the mount probe is outstanding.
-                let shader_cache = ShaderSlot::default();
-                let space = probe_space(
-                    &selection,
-                    &dest,
-                    g,
-                    same_mount,
-                    Some(shader_cache.clone()),
-                    ui.ctx(),
-                );
-                bp.manage.review = Some(Review::Start(StartMoveReview {
-                    space,
-                    shader_cache,
-                    confirming: None,
-                    visit,
-                    copy: ReviewedCopy::new(g),
-                    destination: dest,
-                    selection,
-                    same_mount,
-                }));
-                bp.manage.next_focus = Some(Id::unique(("move-cancel", id)));
-                ui.ctx().request_repaint();
+        if let Some(notice) = notice {
+            let reason = if replacement {
+                t!("Storage or session changed. Review the move again.")
+            } else { notice.reason.as_str() };
+            let color = if f.is_steam_skin() {
+                crate::bigpicture::steam_skin::SpPalette::AMBER
+            } else { f.t.away };
+            *y = paint::wrapped(ui.painter(), pos2(left, *y), reason,
+                w::font(17.0 * s), color, width, 3).bottom() + 8.0 * s;
+            if hit.focused {
+                super::record_action_margin(ui.ctx(), id, *y - row_rect.bottom());
             }
         }
+        // A clipped row can hold controller focus for scroll reveal. It can't
+        // open a review until this exact copy/mount has been fully shown.
+        let visible = hit.response.is_some() && ui.clip_rect().intersect(f.view).contains_rect(row_rect);
+        let input_allowed = !had_review && next.is_none() && bp.manage.review.is_none()
+            && interactable && !ui.ctx().will_discard() && authenticated_move(f);
+        let activated = target_interaction(hit.activated, visible, bp.focus.moved,
+            ui.ctx().current_pass_index(), input_allowed);
+        if !selectable {
+            if activated && let Some(message) = move_refusal_toast(state) {
+                f.actions.push(extensions::Action::Toast(message));
+            }
+            continue;
+        }
+
+        let Ok(selection) = choice else { continue; };
+        let stable = shown_in_previous_frame(old_ready.as_ref().map(|old| old.visit.frame),
+            visit.frame, continuing.is_some_and(|old| old.fully_visible && old.rect == row_rect));
+        let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        // The widget's stable navigation ID cannot carry a held mouse/finger
+        // over a media replacement. Only contact beginning on this scoped,
+        // fully shown row can release against the same geometry and selection.
+        let can_track_contact = stable && visible && input_allowed && !bp.focus.moved
+            && ui.ctx().current_pass_index() == 0;
+        let (contact, released) = ui.input(|input| super::super::recording_contact_edges(
+            &input.events, row_rect, continuing.and_then(|old| old.contact),
+            can_track_contact,
+        ));
+        if activated && stable && (!clicked || released) {
+            ui.ctx().data_mut(|d| { d.remove::<MoveFailure>(failure_key); });
+            // Use the full copy budget unless both reviewed steamapps directories
+            // share a kernel mount and device (not merely equal mountpoint strings).
+            let same_mount = targets_same_mount(source_lib.as_ref(), dest_lib.as_ref());
+            let shader_cache = ShaderSlot::default();
+            let space = probe_space(&selection, &dest, g, same_mount,
+                Some(shader_cache.clone()), ui.ctx());
+            let review = StartMoveReview {
+                space,
+                shader_cache,
+                confirming: None,
+                visit,
+                opened_frame: visit.frame,
+                copy: copy.clone(),
+                destination: dest,
+                selection,
+                same_mount,
+            };
+            bp.manage.next_focus = Some(review.button("cancel"));
+            bp.manage.review = Some(Review::Start(review));
+            bp.focus.take_press();
+            bp.focus.pause_frame();
+            ui.ctx().request_repaint();
+            continue;
+        }
+        if activated {
+            ui.ctx().request_repaint();
+        }
+        ready.push(ReadyTarget { destination: dest, selection, rect: row_rect, fully_visible: visible, contact });
     }
-    // Store only the previous rendered readiness, never a Selection.
-    // Preserve the previous-frame record across egui's extra layout pass.
-    if ui.ctx().current_pass_index() == 0 {
-        ui.ctx().data_mut(|d| d.insert_temp(ready_id, TargetReadiness {
-            scope: scope.clone(), frame: visit.frame, ready,
-        }));
+    // Only a completed primary render contributes UI readiness. This is
+    // volatile interaction evidence, not an authorization or worker receipt.
+    if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+        ui.ctx().data_mut(|d| d.insert_temp(ready_id, std::sync::Arc::new(TargetReadiness {
+            copy, visit, ready,
+        })));
     }
     if missing_destination {
         let color = if f.is_steam_skin() { crate::bigpicture::steam_skin::SpPalette::AMBER } else { f.t.away };
@@ -2225,6 +2318,46 @@ fn missing_move_source_is_visible_without_a_game_row_and_cannot_replay_confirm()
 }
 
 #[cfg(test)]
+fn w39_example_visit() -> Visit {
+    Visit { account: 17, login_epoch: 4, page: 136.0, epoch: 11, frame: 9, wake: None }
+}
+
+#[cfg(test)]
+fn w39_example_copy() -> ReviewedCopy {
+    ReviewedCopy { app: 91, source: "internal".into(), folder: "internal/Library/Title".into(),
+        updated: Some(12), bytes: 30, state: model::InstallState::Installed }
+}
+
+#[cfg(test)]
+#[test]
+fn w39_move_return_does_not_follow_target_copy_or_visit() {
+    let copy = w39_example_copy();
+    let visit = w39_example_visit();
+    let card = Path::new("card");
+    let origin = move_origin(visit, &copy, card);
+    assert_eq!(origin, move_origin(Visit { frame: 10, ..visit }, &copy, card));
+    assert_ne!(origin, move_origin(visit, &copy, Path::new("other/card")));
+    assert_ne!(origin, move_origin(Visit { page: 137.0, ..visit }, &copy, card));
+    assert_ne!(origin, move_origin(Visit { login_epoch: 5, ..visit }, &copy, card));
+    let alternate = ReviewedCopy { folder: "internal/Other/Title".into(), ..copy.clone() };
+    assert_ne!(origin, move_origin(visit, &alternate, card));
+    let refreshed = ReviewedCopy { updated: Some(13), ..copy.clone() };
+    assert_ne!(origin, move_origin(visit, &refreshed, card));
+}
+
+#[cfg(test)]
+#[test]
+fn w39_final_capacity_requires_exact_displayed_consent_even_with_room_to_move() {
+    assert!(final_capacity_matches(Some(10_000), 10_000));
+    assert!(!final_capacity_matches(Some(10_000), 10_001));
+    assert!(!final_capacity_matches(Some(10_000), 9_999));
+    assert!(!final_capacity_matches(None, 10_000));
+    assert!(!final_capacity_matches(Some(0), 0));
+    // B owns the result before any synchronous submission guard is called.
+    assert_eq!(review_step(true, Some(10_000), Some(&Ok(10_000))), ReviewStep::Cancel);
+}
+
+#[cfg(test)]
 fn fixture_target_scope() -> TargetScope {
     TargetScope { owner: 17, login_epoch: 4, game: 91, page: 11, source: PathBuf::from("internal") }
 }
@@ -2245,16 +2378,38 @@ fn ui_w09_move_missing_unselected_and_configured_paths_remain_stable() {
 #[cfg(test)]
 #[test]
 fn ui_w09_move_reconnected_target_requires_current_readiness_and_new_press() {
-    let scope = fixture_target_scope();
     let card = Path::new("card");
-    let old = TargetReadiness { scope: scope.clone(), frame: 9, ready: vec![card.to_owned()] };
-    assert!(ready_previously(Some(&old), &scope, 10, card));
-    assert!(!ready_previously(Some(&old), &scope, 9, card));
-    assert!(!ready_previously(Some(&old), &scope, 11, card));
-    assert!(!ready_previously(None, &scope, 10, card));
-    assert!(!ready_previously(Some(&old), &TargetScope { owner: 18, ..scope.clone() }, 10, card));
-    assert!(!ready_previously(Some(&old), &TargetScope { login_epoch: 5, ..scope.clone() }, 10, card));
-    assert!(!ready_previously(Some(&old), &TargetScope { page: 12, ..scope.clone() }, 10, card));
+    let copy = w39_example_copy();
+    let before = w39_example_visit();
+    let after = Visit { frame: 10, ..before };
+    let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(120.0, 45.0));
+    let pointer = |pressed| egui::Event::PointerButton {
+        pos: rect.center(), button: egui::PointerButton::Primary, pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let (down, _) = super::super::recording_contact_edges(&[pointer(true)], rect, None, true);
+    assert!(down.is_some());
+    let old = TargetReadiness { copy: copy.clone(), visit: before, ready: vec![
+        ReadyTarget { destination: card.to_owned(), selection: 41u8, rect, fully_visible: true, contact: down },
+    ] };
+    let same = continuous_target(Some(&old), &copy, after, card, &41);
+    assert!(same.is_some());
+    let release = |prior: Option<&ReadyTarget<u8>>| super::super::recording_contact_edges(
+        &[pointer(false)], rect, prior.and_then(|target| target.contact), prior.is_some()
+    ).1;
+    assert!(release(same));
+    assert!(!release(continuous_target(Some(&old), &copy, after, card, &42)));
+    assert!(shown_in_previous_frame(Some(before.frame), after.frame, true));
+    assert!(!shown_in_previous_frame(Some(before.frame), before.frame, true));
+    assert!(!shown_in_previous_frame(Some(before.frame), after.frame, false));
+    assert!(continuous_target(None, &copy, after, card, &41).is_none());
+    assert!(continuous_target(Some(&old), &copy, after, Path::new("other target"), &41).is_none());
+    // Same displayed target path, different target or source mount snapshot.
+    assert!(continuous_target(Some(&old), &copy, after, card, &42).is_none());
+    assert!(continuous_target(Some(&old), &copy, Visit { frame: 11, ..after }, card, &41).is_none());
+    assert!(continuous_target(Some(&old), &copy, Visit { account: 18, ..after }, card, &41).is_none());
+    assert!(continuous_target(Some(&old), &copy, Visit { login_epoch: 5, ..after }, card, &41).is_none());
+    assert!(continuous_target(Some(&old), &copy, Visit { epoch: 12, ..after }, card, &41).is_none());
     assert!(target_interaction(true, true, false, 0, true));
     for bad in [(false, true, false, 0, true), (true, false, false, 0, true),
         (true, true, true, 0, true), (true, true, false, 1, true), (true, true, false, 0, false)] {

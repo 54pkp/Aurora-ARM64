@@ -62,6 +62,8 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         old != friend
     });
     let lang = io.lang();
+    let detail_scope = DetailScope { owner, epoch: scope.epoch, app, friend: friend.filter(|f| *f != 0 && *f != owner) };
+    let selection_id = egui::Id::new(("achievement-selection", ui.ctx().viewport_id(), io.overlay));
     let have = io.state.achievement_list.contains_key(&app);
     // On an exact visit change, give an existing same-owner record a fresh
     // read when online, while keeping it visible. An old request key cannot
@@ -107,7 +109,11 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             }
         });
     }
-    let mine = match resolve_achievement_view(io.state, app) {
+    let view = resolve_achievement_view(io.state, app);
+    if running.is_some() || refresh || comparison_changed || !matches!(&view, AchievementView::Loaded(_)) {
+        ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
+    }
+    let mine = match view {
         AchievementView::Unavailable => return w::empty(ui, t, icons::TROPHY, t!("Sign in to view achievements."), ""),
         AchievementView::Loading { progress } => {
             if let Some((done, total)) = progress { summary_only(ui, t, io.state, done, total); }
@@ -193,6 +199,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     ui.add_space(10.0);
 
     // Compare picker, filter and order.
+    let mut subject_changed = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         ui.label(w::text(t!("Compare with"), 13.0, t.text_dim));
@@ -235,6 +242,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             ui.label(w::text(&current,13.0,t.text_dim));
         }
         if let Some(f)=pick{
+            subject_changed = f != friend;
             if running.is_some() || io.overlay{
                 if let Some(last)=hv.stack.last_mut(){
                     *last=View::Achievements{app,friend:f};
@@ -255,15 +263,20 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             w::segmented(ui,t,&mut hv.ach_sort,&[(0,&t!("Default order")),(1,&t!("Recently unlocked")),(2,&t!("Rarest first"))]);
         }
     });
+    if subject_changed {
+        ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
+        return;
+    }
     ui.add_space(10.0);
 
-    let list = filtered_achievements(&mine, hv.ach_filter, hv.ach_sort);
+    let list = filtered_achievements(&mine, &matched, hv.ach_filter, hv.ach_sort);
     if hv.ach_filter != 0 {
         // The bar above is the whole game's completion, not a falsely perfect
         // filtered subset. Make the displayed subset's denominator explicit.
         ui.label(w::text(t!("Showing {shown} of {total} achievements", shown = list.len(), total = mine.len()), 13.0, t.text_dim));
     }
     if list.is_empty() {
+        ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
         w::empty(ui, t, icons::TROPHY, t!("Nothing to show with this filter."), "");
         if hv.ach_filter != 0 {
             ui.vertical_centered(|ui| {
@@ -274,13 +287,56 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         }
         return;
     }
-    let friend_name = friend.map(|f| io.state.persona(f).name);
+    // The running overlay has a separate native control allowlist. This is a
+    // read-only inline detail, not a new controller action on that surface.
+    let allow_details = running.is_none() && detail_scope.is_bound();
+    let counts = if allow_details { achievement_key_counts(&mine) } else { HashMap::new() };
+    let frame = ui.ctx().cumulative_frame_nr();
+    let held = ui.ctx().data(|d| d.get_temp::<AchievementSelection>(selection_id));
+    let selected = held.as_ref().filter(|_| allow_details).and_then(|held| {
+        selected_achievement(held, detail_scope, frame, &list, &counts, &matched)
+    });
+    ui.ctx().data_mut(|d| {
+        if let (Some(_), Some(mut held)) = (selected, held) {
+            held.frame = frame;
+            d.insert_temp(selection_id, held);
+        } else {
+            d.remove::<AchievementSelection>(selection_id);
+        }
+    });
+
     for (idx, a) in list {
+        let expanded = selected == Some(idx);
         if w::skip_offscreen_row(ui, 72.0) {
+            if expanded {
+                achievement_detail(ui, t, a, matched[idx]);
+            }
             ui.add_space(4.0);
             continue;
         }
-        row(ui, t, a, matched[idx], friend_name.as_deref());
+        let other = matched[idx];
+        let key = detail_key(a, other, &counts);
+        let button_id = key.map(|key| ui.make_persistent_id((
+            "achievement-row", detail_scope, key, a.icon_gray.as_str(), a.description.as_str(),
+        )));
+        if row(ui, t, a, other, friend.is_some(), button_id, expanded) {
+            if let Some((name, icon)) = key {
+                ui.ctx().data_mut(|d| {
+                    if expanded {
+                        d.remove::<AchievementSelection>(selection_id);
+                    } else {
+                        d.insert_temp(selection_id, AchievementSelection {
+                            scope: detail_scope, frame, name: name.to_owned(), icon: icon.to_owned(),
+                            icon_gray: a.icon_gray.clone(), description: a.description.clone(),
+                        });
+                    }
+                });
+                ui.ctx().request_repaint();
+            }
+        }
+        if expanded {
+            achievement_detail(ui, t, a, other);
+        }
         ui.add_space(4.0);
     }
 }
@@ -358,6 +414,74 @@ fn friend_achievement_read(
     state.hub.achievements.get(&(friend, scope.app))
 }
 
+type AchievementKey<'a> = (&'a str, &'a str);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DetailScope {
+    owner: SteamId,
+    epoch: u64,
+    app: AppId,
+    friend: Option<SteamId>,
+}
+
+impl DetailScope {
+    fn is_bound(self) -> bool {
+        self.owner != 0 && self.epoch != 0 && self.app != 0
+    }
+}
+
+#[derive(Clone)]
+struct AchievementSelection {
+    scope: DetailScope,
+    frame: u64,
+    name: String,
+    icon: String,
+    icon_gray: String,
+    description: String,
+}
+
+fn achievement_key(row: &Achievement) -> AchievementKey<'_> {
+    (&row.name, &row.icon)
+}
+
+fn achievement_key_counts(rows: &[Achievement]) -> HashMap<AchievementKey<'_>, usize> {
+    let mut counts = HashMap::new();
+    for row in rows {
+        *counts.entry(achievement_key(row)).or_default() += 1;
+    }
+    counts
+}
+
+fn detail_key<'a>(
+    row: &'a Achievement,
+    friend: Option<&Achievement>,
+    counts: &HashMap<AchievementKey<'a>, usize>,
+) -> Option<AchievementKey<'a>> {
+    let key = achievement_key(row);
+    // The wire/model has no stable achievement ID here. Never guess from a
+    // row offset, icon alone, or an ambiguous visible-name/icon pair.
+    (!key.0.is_empty() && !key.1.is_empty() && counts.get(&key) == Some(&1)
+        && !is_hidden_for_viewer(row, friend)).then_some(key)
+}
+
+fn selected_achievement<'a>(
+    held: &AchievementSelection,
+    scope: DetailScope,
+    frame: u64,
+    list: &[(usize, &'a Achievement)],
+    counts: &HashMap<AchievementKey<'a>, usize>,
+    matched: &[Option<&Achievement>],
+) -> Option<usize> {
+    if !scope.is_bound() || scope != held.scope || frame < held.frame || frame - held.frame > 1 {
+        return None;
+    }
+    list.iter().find_map(|&(idx, row)| {
+        (detail_key(row, matched.get(idx).copied().flatten(), counts)
+            == Some((held.name.as_str(), held.icon.as_str()))
+            && row.icon_gray == held.icon_gray && row.description == held.description).then_some(idx)
+    })
+}
+
 #[derive(Debug)]
 enum AchievementView<'a> {
     Unavailable,
@@ -409,7 +533,8 @@ fn summary_only(ui: &mut Ui, t: &Theme, state: &client::State, done: usize, tota
     });
 }
 
-fn filtered_achievements(mine: &[Achievement], filter: u8, sort: u8) -> Vec<(usize, &Achievement)> {
+fn filtered_achievements<'a>(mine: &'a [Achievement], matched: &[Option<&Achievement>],
+    filter: u8, sort: u8) -> Vec<(usize, &'a Achievement)> {
     let mut rows: Vec<_> = mine.iter().enumerate().filter(|(_, a)| match filter {
         1 => a.unlocked,
         2 => !a.unlocked,
@@ -417,15 +542,38 @@ fn filtered_achievements(mine: &[Achievement], filter: u8, sort: u8) -> Vec<(usi
     }).collect();
     match sort {
         1 => rows.sort_by(|(_, a), (_, b)| b.unlocked.cmp(&a.unlocked).then(b.unlock_time.cmp(&a.unlock_time))),
-        2 => rows.sort_by(|(_, a), (_, b)| match (model_global_percent(a.global_percent), model_global_percent(b.global_percent)) {
-            (Some(a), Some(b)) => a.total_cmp(&b),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        }),
+        2 => rows.sort_by(|(ai, a), (bi, b)| rarity_order(
+            visible_rarity(a, matched.get(*ai).copied().flatten()),
+            visible_rarity(b, matched.get(*bi).copied().flatten()),
+        )),
         _ => {}
     }
     rows
+}
+
+fn observed_global_percent(raw: f32) -> Option<f32> {
+    // The producer currently substitutes zero for an absent/unparseable wire
+    // field, so this UI cannot distinguish it from a genuine exact 0%.
+    model_global_percent(raw)
+}
+
+fn visible_rarity(row: &Achievement, friend: Option<&Achievement>) -> Option<f32> {
+    if is_hidden_for_viewer(row, friend) { None } else { observed_global_percent(row.global_percent) }
+}
+
+fn rarity_order(left: Option<f32>, right: Option<f32>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (left, right) {
+        (Some(left), Some(right)) => left.total_cmp(&right),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn rarity_label(percent: f32) -> String {
+    let pct = if percent < 0.05 { "<0.1".to_owned() } else { format!("{percent:.1}") };
+    t!("{pct}% of players", pct = pct)
 }
 
 fn is_hidden_for_viewer(mine: &Achievement, other: Option<&Achievement>) -> bool {
@@ -464,7 +612,7 @@ fn row_layout(width: f32, compare: bool) -> RowLayout {
     let remaining = (width - 80.0 - 60.0 - if compare { 20.0 } else { 12.0 }).max(0.0);
     let col_w = ((width - 80.0) * if compare { 0.25 } else { 0.34 }).clamp(108.0, 160.0).min(remaining / cols);
     let right_w = col_w * cols + if compare { 20.0 } else { 12.0 };
-    let text_w = (width - 80.0 - right_w).max(60.0);
+    let text_w = (width - 80.0 - right_w).max(0.0);
     let pct_reserve = 96.0;
     let bar_w = if text_w >= pct_reserve + 32.0 {
         (text_w - pct_reserve - 8.0).min(200.0)
@@ -501,12 +649,40 @@ fn summary(ui: &mut Ui, t: &Theme, avatar: &str, who: &str, done: usize, all: us
     });
 }
 
-fn row(ui: &mut Ui, t: &Theme, a: &Achievement, other: Option<&Achievement>, friend: Option<&str>) {
-    let width = ui.available_width();
-    let compare = friend.is_some();
+fn achievement_detail(ui: &mut Ui, t: &Theme, row: &Achievement, friend: Option<&Achievement>) {
+    let (name, description, masked) = display_achievement_copy(row, friend, false);
+    if masked {
+        return;
+    }
+    w::card(t).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add(egui::Label::new(w::text_semibold(name, 15.0, t.text)).wrap());
+        if !description.is_empty() {
+            ui.add(egui::Label::new(w::text(description, 13.0, t.text_dim)).wrap());
+        }
+        if let Some(percent) = visible_rarity(row, friend) {
+            ui.add(egui::Label::new(w::text(rarity_label(percent), 11.5, t.text_faint)).wrap());
+        }
+    });
+}
+
+fn row(
+    ui: &mut Ui, t: &Theme, a: &Achievement, other: Option<&Achievement>,
+    compare: bool, button_id: Option<egui::Id>, expanded: bool,
+) -> bool {
+    let width = ui.available_width().max(0.0);
     let layout = row_layout(width, compare);
-    let (r, resp) = ui.allocate_exact_size(vec2(width, 72.0), Sense::hover());
-    ui.painter().rect_filled(r, t.corner_small(), if resp.hovered() { t.surface_hover } else { t.surface });
+    let (auto_id, r) = ui.allocate_space(vec2(width, 72.0));
+    let (id, sense) = button_id.map_or((auto_id, Sense::hover()), |id| (id, Sense::click()));
+    let resp = ui.interact(r, id, sense);
+    let clicked = button_id.is_some() && resp.clicked() && !ui.ctx().will_discard();
+    let focused = resp.has_focus();
+    let bg = if expanded || resp.hovered() { t.surface_hover } else { t.surface };
+    ui.painter().rect_filled(r, t.corner_small(), bg);
+    if focused || expanded {
+        ui.painter().rect_stroke(r, t.corner_small(), egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+    }
+    let resp = if button_id.is_some() { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
     let icon_rect = Rect::from_min_size(r.min + vec2(8.0, 8.0), vec2(56.0, 56.0));
     let (name, desc, secret) = display_achievement_copy(a, other, false);
     if secret {
@@ -521,27 +697,29 @@ fn row(ui: &mut Ui, t: &Theme, a: &Achievement, other: Option<&Achievement>, fri
     }
     let x = icon_rect.right() + 12.0;
     let text_rect = Rect::from_min_size(egui::pos2(x, r.top()), vec2(layout.text_w, r.height()));
-    let clip = ui.painter().with_clip_rect(text_rect);
+    let clip = ui.painter().with_clip_rect(text_rect.intersect(r));
     let title_color = if a.unlocked { t.text } else { t.text_dim };
     let title_g = truncated_galley(ui, name, w::font_semibold(14.0), title_color, layout.text_w);
     clip.galley(egui::pos2(x, r.top() + 11.0), title_g, title_color);
     let desc_g = truncated_galley(ui, desc, w::font(12.0), t.text_faint, layout.text_w);
     clip.galley(egui::pos2(x, r.top() + 31.0), desc_g, t.text_faint);
-    // Global rarity bar (bounded inside `text_w` so narrow screens never collide with status columns).
-    let global_pct = model_global_percent(a.global_percent);
-    let pct_label = global_pct.map_or_else(|| t!("Global unlock rate unavailable").to_owned(),
-        |pct| t!("{pct}% of players", pct = format!("{pct:.1}")));
-    let label_x = if let Some(global_pct) = global_pct.filter(|_| layout.bar_w > 0.0) {
-        let bar = Rect::from_min_size(egui::pos2(x, r.bottom() - 12.0), vec2(layout.bar_w, 4.0));
-        clip.rect_filled(bar, CornerRadius::same(2), t.raised);
-        clip.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * (global_pct / 100.0), 4.0)), CornerRadius::same(2), t.accent.gamma_multiply(0.7));
-        bar.right() + 8.0
-    } else {
-        x
-    };
-    let pct_w = (x + layout.text_w - label_x).max(1.0);
-    let pct_g = truncated_galley(ui, pct_label, w::font(11.0), t.text_faint, pct_w);
-    clip.galley(egui::pos2(label_x, r.bottom() - 16.0), pct_g, t.text_faint);
+    // Unknown or masked rarity supplies neither a bar nor a fabricated
+    // rarity number. Masked rows never reveal the rarity via sort order.
+    if !is_hidden_for_viewer(a, other) && layout.text_w > 0.0 {
+        let percent = visible_rarity(a, other);
+        let label_x = if let Some(percent) = percent.filter(|_| layout.bar_w > 0.0) {
+            let bar = Rect::from_min_size(egui::pos2(x, r.bottom() - 12.0), vec2(layout.bar_w, 4.0));
+            clip.rect_filled(bar, CornerRadius::same(2), t.raised);
+            clip.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * (percent / 100.0), 4.0)), CornerRadius::same(2), t.accent.gamma_multiply(0.7));
+            bar.right() + 8.0
+        } else {
+            x
+        };
+        let pct_w = (x + layout.text_w - label_x).max(1.0);
+        let label = percent.map_or_else(|| t!("Global unlock rate unavailable").to_owned(), rarity_label);
+        let pct_g = truncated_galley(ui, label, w::font(11.0), t.text_faint, pct_w);
+        clip.galley(egui::pos2(label_x, r.bottom() - 16.0), pct_g, t.text_faint);
+    }
     // Your column (and the friend's).
     let status = |unlocked: bool, time: u64| -> (String, egui::Color32) {
         if unlocked {
@@ -573,8 +751,11 @@ fn row(ui: &mut Ui, t: &Theme, a: &Achievement, other: Option<&Achievement>, fri
         }
         let their_g = truncated_galley(ui, theirs, w::font(11.5), c, layout.col_w);
         their_clip.galley(egui::pos2(x - their_g.size().x, r.center().y + 3.0), their_g, c);
-        ui.painter().vline(r.right() - layout.divider_offset, (r.top() + 10.0)..=(r.bottom() - 10.0), egui::Stroke::new(1.0, t.border));
+        if layout.col_w > 0.0 {
+            ui.painter().vline(r.right() - layout.divider_offset, (r.top() + 10.0)..=(r.bottom() - 10.0), egui::Stroke::new(1.0, t.border));
+        }
     }
+    clicked
 }
 
 #[cfg(test)]
@@ -673,6 +854,19 @@ mod tests {
             assert_eq!(model_global_percent(raw), None);
         }
         assert_eq!(model_global_percent(12.5), Some(12.5));
+        // Non-finite, absent, or out-of-range values never become 0%/100%.
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 0.0, 142.5] {
+            assert_eq!(observed_global_percent(invalid), None);
+        }
+        assert_eq!(observed_global_percent(12.5), Some(12.5));
+        assert_eq!(observed_global_percent(100.0), Some(100.0));
+        assert!(rarity_label(0.001).contains("<0.1"));
+        assert!(rarity_order(Some(42.0), None).is_lt());
+        let mut hidden = ach("Hidden", "hide.png", "", false, true);
+        hidden.global_percent = 2.5;
+        assert_eq!(visible_rarity(&hidden, None), None);
+        hidden.unlocked = true;
+        assert_eq!(visible_rarity(&hidden, None), Some(2.5));
     }
 
     fn owned_fixture() -> client::State {
@@ -691,9 +885,16 @@ mod tests {
         assert!(matches!(resolve_achievement_view(&state, 101), AchievementView::OfflineEmpty));
         state.achievements.insert(102, (4, 10));
         assert!(matches!(resolve_achievement_view(&state, 102), AchievementView::OfflineSummary { done: 4, total: 10 }));
-        state.achievement_list.insert(102, Err("fixture".into()));
+
+        // Failed earlier reads do not become endless loading or mask offline summaries.
+        state.achievement_list.insert(100, Err("earlier transport error".into()));
+        state.achievement_list.insert(102, Err("earlier transport error".into()));
+        assert!(matches!(resolve_achievement_view(&state, 100), AchievementView::OfflineEmpty));
         assert!(matches!(resolve_achievement_view(&state, 102), AchievementView::OfflineSummary { done: 4, total: 10 }));
-        state.achievement_list.insert(103, Ok(vec![ach("Starter", "s.png", "", true, false)]));
+
+        // Offline with full cached achievement list -> readable Loaded list.
+        let cached = vec![ach("Starter", "s.png", "", true, false)];
+        state.achievement_list.insert(103, Ok(cached));
         assert!(matches!(resolve_achievement_view(&state, 103), AchievementView::Loaded(list) if list.len() == 1 && list[0].name == "Starter"));
         // Authority comes from a complete successful list, not the summary.
         state.achievement_list.insert(104, Ok(Vec::new()));
@@ -706,6 +907,7 @@ mod tests {
         state.achievement_list.remove(&102);
         assert!(matches!(resolve_achievement_view(&state, 102), AchievementView::Loading { progress: Some((4, 10)) }));
         assert!(matches!(resolve_achievement_view(&state, 105), AchievementView::Loading { progress: None }));
+        assert!(matches!(resolve_achievement_view(&state, 100), AchievementView::Error { progress: None, .. }));
         state.achievements.insert(106, (11, 10));
         assert!(matches!(resolve_achievement_view(&state, 106), AchievementView::Loading { progress: None }));
     }
@@ -746,11 +948,46 @@ mod tests {
         rows[1].global_percent = 90.0;
         rows[2].global_percent = 1.2;
         rows[3].global_percent = f32::NAN;
-        let all = filtered_achievements(&rows, 0, 2);
+        let all = filtered_achievements(&rows, &[], 0, 2);
         assert_eq!(all.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [2, 1, 0, 3]);
-        assert_eq!(filtered_achievements(&rows, 1, 2).len(), 2);
-        assert_eq!(filtered_achievements(&rows, 2, 2).len(), 2);
+        assert_eq!(filtered_achievements(&rows, &[], 1, 2).len(), 2);
+        assert_eq!(filtered_achievements(&rows, &[], 2, 2).len(), 2);
         let done = rows.iter().filter(|a| a.unlocked).count();
         assert_eq!(completion_stats(done, rows.len()), (2, 4, 50, 0.5));
+    }
+
+    #[test]
+    fn w39_detail_tracks_only_the_current_unique_visible_subject() {
+        let scope = DetailScope { owner: 7, epoch: 11, app: 42, friend: None };
+        let held = AchievementSelection {
+            scope, frame: 15, name: "Starter".into(), icon: "a.png".into(),
+            icon_gray: String::new(), description: "desc-Starter".into(),
+        };
+        let select = |rows: &[Achievement], scope, frame, filtered: Option<usize>, other: Option<&Achievement>| {
+            let list: Vec<_> = rows.iter().enumerate().filter(|(idx, _)| Some(*idx) != filtered).collect();
+            let matched = vec![other; rows.len()];
+            selected_achievement(&held, scope, frame, &list, &achievement_key_counts(rows), &matched)
+        };
+        let a = ach("Starter", "a.png", "", false, false);
+        let b = ach("Other", "b.png", "", false, false);
+        let refreshed = [b.clone(), a.clone()];
+        assert_eq!(select(&refreshed, scope, 16, None, None), Some(1));
+        assert_eq!(select(&refreshed, scope, 16, Some(1), None), None);
+        assert_eq!(select(&refreshed, scope, 17, None, None), None);
+        assert_eq!(select(&[b], scope, 16, None, None), None);
+        let changed_definition = Achievement { description: "New achievement".into(), ..a.clone() };
+        assert_eq!(select(&[changed_definition], scope, 16, None, None), None);
+        assert_eq!(select(&[a.clone(), a.clone()], scope, 16, Some(1), None), None);
+        for changed in [
+            DetailScope { app: 43, ..scope },
+            DetailScope { epoch: 12, ..scope },
+            DetailScope { owner: 8, ..scope },
+            DetailScope { friend: Some(9), ..scope },
+        ] {
+            assert_eq!(select(&refreshed, changed, 16, None, None), None);
+        }
+        let secret = Achievement { hidden: true, ..a.clone() };
+        assert_eq!(select(&[secret.clone()], scope, 16, None, None), None);
+        assert_eq!(select(&[a], scope, 16, None, Some(&secret)), None);
     }
 }

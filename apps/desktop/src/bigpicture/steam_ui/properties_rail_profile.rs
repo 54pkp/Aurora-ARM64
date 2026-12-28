@@ -77,6 +77,18 @@ impl WideBody {
     pub fn version_height(self, _index: usize, floor: f32) -> f32 {
         (54.0 * self.unit).max(floor)
     }
+    /// Overflow text remains in its own column; date can fall below it in a
+    /// very narrow pane without shrinking or moving the radio hit band.
+    pub fn beta_text_width(self, width: f32, left: f32, right: f32, split_date: bool) -> f32 {
+        let reserve = if split_date { width * 0.26 + 5.0 * self.unit } else { 0.0 };
+        (width - left - right - reserve).max(1.0)
+    }
+
+    pub fn beta_wrapped_height(self, minimum: f32, name: f32, description: Option<f32>, stacked_date: Option<f32>) -> f32 {
+        let extra = |lines: Option<f32>| lines.map_or(0.0, |h| h + 2.0 * self.unit);
+        minimum.max(name + extra(description) + extra(stacked_date) + 18.0 * self.unit)
+    }
+
     /// Field caption, optional explanation, inset selector and bottom padding.
     /// Matches `tb1d2.properties.updates`: well at `+38/+66`, height `56`, bottom `+12` CSS px.
     pub fn selector(self, y: f32, help: bool) -> (f32, f32, f32) {
@@ -149,6 +161,25 @@ mod tests {
         }
         let a = super::WideBody { top: 0.0, unit: 0.5 };
         assert_eq!(a.version_height(0, 44.0), 44.0);
+    }
+
+    #[test]
+    fn w39_beta_wrapping_preserves_action_band_and_keeps_date_out_of_the_name() {
+        for unit in [0.71, 1.0, 1.25, 1.42, 1.5, 1.9] {
+            let a = super::WideBody { top: 40.0, unit };
+            let minimum = a.version_height(0, 44.0);
+            for width in [120.0, 325.0, 650.0, 1200.0] {
+                let left = (40.0 * unit).min(width * 0.22);
+                let right = (9.0 * unit).min(width * 0.08);
+                let split = a.beta_text_width(width, left, right, true);
+                let stacked = a.beta_text_width(width, left, right, false);
+                assert!(split > 0.0 && stacked > split);
+                assert!(left + split + width * 0.26 + 5.0 * unit <= width - right + 0.001);
+                assert!(a.beta_wrapped_height(minimum, 14.0 * unit, None, None) >= minimum);
+                let tall = a.beta_wrapped_height(minimum, 220.0 * unit, Some(55.0 * unit), Some(21.0 * unit));
+                assert!(tall > minimum && tall >= (220.0+55.0+21.0+18.0+4.0) * unit - 0.001);
+            }
+        }
     }
 
     #[test]

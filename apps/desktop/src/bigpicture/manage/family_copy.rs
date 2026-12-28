@@ -43,6 +43,9 @@ struct Catalog {
     scope: Option<client::family::FamilyGuardScope>,
     key: Key,
     family: u64,
+    // Membership/role/rejoin changes invalidate a reviewed preference even
+    // when all copies of this particular game still have the same owners.
+    roster: Vec<(SteamId, i32, u64)>,
     preferred: Option<SteamId>,
     copies: Vec<CopyInfo>,
     // Equal counts do not prove that the same DLC was reviewed.
@@ -78,6 +81,14 @@ impl Catalog {
 
     fn copy_use(&self, owner: SteamId) -> CopyUse {
         self.occupancy.as_ref().map_or(CopyUse::Unknown, |pool| pool.copy_use(owner))
+    }
+
+    fn roster(family: &Family) -> Vec<(SteamId, i32, u64)> {
+        let mut roster: Vec<_> = family.members.iter().map(|member| {
+            (member.steam_id, member.role.to_steam(), member.joined)
+        }).collect();
+        roster.sort_unstable();
+        roster
     }
 
     fn build(family: &Family, key: Key) -> Option<Self> {
@@ -123,6 +134,7 @@ impl Catalog {
             scope: None,
             key,
             family: family.id,
+            roster: Self::roster(family),
             preferred: family.preferred_copy(key.1),
             copies,
             common,
@@ -153,6 +165,7 @@ impl Catalog {
             && self.scope == current.scope
             && self.key == current.key
             && self.family == current.family
+            && self.roster == current.roster
             && self.copies == current.copies
             && self.common == current.common
             && self.complete == current.complete
@@ -191,6 +204,12 @@ pub(super) struct Panel {
     // A cached client snapshot alone cannot prove that this visit has seen
     // a report for the active connection (e.g. after the local slot picker).
     fresh_for: Option<SteamId>,
+    fresh_family: Option<u64>,
+    connection: Option<std::sync::Weak<()>>,
+    // Locally issued writes that were superseded by a newer read or
+    // connection. An exact delayed receipt must invalidate only its own
+    // current family's app, even if the review is not presently visible.
+    superseded: std::collections::BTreeMap<u64, Target>,
     // Pending writes can outlive their page. Only a full family snapshot
     // resolves ambiguous failures, including those received while away.
     unverified: std::collections::BTreeSet<Key>,
@@ -223,7 +242,8 @@ impl Panel {
     }
 
     fn expire(&mut self) {
-        if let Some((_, target)) = self.pending.take() {
+        if let Some((request, target)) = self.pending.take() {
+            self.superseded.insert(request, target);
             self.pending_catalog = None;
             // A write can time out while a different game is open.
             self.waiting_since = None;
@@ -232,24 +252,65 @@ impl Panel {
         } else {
             // A read covers the whole family.
             *self = Self {
+                connection: self.connection.take(),
+                superseded: std::mem::take(&mut self.superseded),
+                unverified: std::mem::take(&mut self.unverified),
                 notice: Some(t!("No response. Refresh family copies before trying again.")),
                 ..Default::default()
             };
         }
     }
 
-    fn begin_reload(&mut self) {
-        *self = Self { loading: true, waiting_since: Some(Instant::now()), ..Default::default() };
+    fn retire_pending(&mut self) {
+        if let Some((request, target)) = self.pending.take() {
+            self.superseded.insert(request, target);
+            self.unverified.insert(target.key);
+        }
+        self.pending_catalog = None;
     }
 
-    fn revisit(&mut self, enabled: bool, frame: u64, wake: Option<InputStamp>) {
+    fn begin_reload(&mut self) {
+        self.retire_pending();
+        *self = Self {
+            connection: self.connection.take(),
+            superseded: std::mem::take(&mut self.superseded),
+            unverified: std::mem::take(&mut self.unverified),
+            loading: true, waiting_since: Some(Instant::now()),
+            ..Default::default()
+        };
+    }
+
+    fn revisit(&mut self, enabled: bool, frame: u64, wake: Option<InputStamp>) -> bool {
         if let Some(r) = &mut self.review {
             if !enabled || r.wake != wake || frame < r.seen || frame > r.seen.saturating_add(1) {
+                self.return_focus = Some(r.lender);
                 self.review = None;
+                return true;
             } else {
                 r.seen = frame;
             }
         }
+        false
+    }
+
+    // Roster can change while the card remains visible. Do not leave the old
+    // review armed or show its confirmation until the next input.
+    fn refresh_roster(&mut self, state: &State) -> bool {
+        let Some(book) = &self.catalog else { return false; };
+        let key = book.key;
+        if identity::selectable_family(state, key.1)
+            .is_some_and(|family| Catalog::roster(family) == book.roster)
+        {
+            return false;
+        }
+        let previous = self.review.take();
+        self.catalog = Catalog::read(state, key);
+        self.dlc_pages.clear();
+        if let Some(previous) = previous {
+            self.return_focus = Some(previous.lender);
+            self.notice = Some(t!("Family details changed. Review the copies again."));
+        }
+        true
     }
 
     // Refresh in place for a reused card. If an armed review showed a
@@ -357,6 +418,22 @@ impl ManageState {
                 self.family_details = None;
                 *panel = Panel::default();
             }
+            Event::InventoryAccess { owner, key } if me != 0 && *owner == me => {
+                let next = std::sync::Arc::downgrade(key);
+                if panel.connection.as_ref().is_some_and(|prior| !prior.ptr_eq(&next)) {
+                    // Same numeric user is not the same live grant. Do not
+                    // carry old review/input or success into the replacement.
+                    panel.retire_pending();
+                    self.family_details = None;
+                    *panel = Panel {
+                        connection: Some(next),
+                        superseded: std::mem::take(&mut panel.superseded),
+                        ..Default::default()
+                    };
+                } else {
+                    panel.connection = Some(next);
+                }
+            }
             Event::FamilyAction(Ok(action)) if me != 0 && !matches!(action, model::FamilyActionDone::InviteResent) => {
                 // The client schedules a reload after a successful family mutation.
                 // Do not confirm a selection from the pre-mutation list.
@@ -368,12 +445,13 @@ impl ManageState {
                 panel.loading = false;
                 // A replacement authoritative catalog invalidates an in-flight review
                 // even if the numeric family and lender happen to be unchanged.
-                panel.pending = None;
-                panel.pending_catalog = None;
+                panel.retire_pending();
                 panel.accepted = None;
                 panel.waiting_since = None;
                 panel.unverified.clear();
                 panel.fresh_for = result.is_ok().then_some(me);
+                panel.fresh_family = result.as_ref().ok().and_then(|status| status.family.as_ref())
+                    .map(|family| family.id).filter(|id| *id != 0);
                 if result.is_err() {
                     panel.notice = Some(t!("Unable to load family copies. Try again."));
                 } else if reviewing {
@@ -387,6 +465,19 @@ impl ManageState {
                 let target = Target { key, family: *family_id, lender: *lender };
                 let started = panel.waiting_since;
                 let matched = panel.receipt(*request_id, target);
+                // Retired local request IDs are independent of the open
+                // details page. A reply can land after a refresh or rotation,
+                // invalidate that app's observed preference, and must never
+                // resolve a different current request.
+                if !matched && panel.superseded.get(request_id) == Some(&target) {
+                    panel.superseded.remove(request_id);
+                    if panel.fresh_for == Some(me) && panel.fresh_family == Some(*family_id) {
+                        panel.unverified.insert(key);
+                        if panel.accepted.as_ref().is_some_and(|entry| entry.0.key == key) {
+                            panel.accepted = None;
+                        }
+                    }
+                }
                 // Steam rejection and transport failure arrive as the same
                 // error. Never claim we know the saved copy after either.
                 if matched {
@@ -483,6 +574,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         && bp.menu.is_none()
         && bp.quick_access.is_none()
         && !bp.launch_dialog
+        && !bp.pin_modal_open()
         && bp.manage.review.is_none()
         && !bp.manage.confirm_uninstall
         && bp.manage.launch.is_none()
@@ -490,10 +582,12 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
 
     let scope = identity::copy_access_scope(&f.app.state, key.1);
     let panel = &mut bp.manage.family_copy;
-    panel.revisit(enabled && scope.is_some(), frame, wake);
+    let mut review_retired = panel.revisit(enabled && scope.is_some(), frame, wake);
     if panel.catalog.as_ref().is_some_and(|book| book.key != key || book.scope != scope) {
+        review_retired |= panel.review.is_some();
         panel.clear_view();
-    } else if enabled && panel.refresh_occupancy(&f.app.state) {
+    } else if enabled && (panel.refresh_roster(&f.app.state) || panel.refresh_occupancy(&f.app.state)) {
+        review_retired = true;
         ui.ctx().request_repaint();
     }
     if panel.accepted.as_ref().is_some_and(|entry| entry.0.key == key) {
@@ -717,7 +811,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             let text = if book.common.is_empty() { t!("Base game only") } else { t!("Only the common DLC") };
             note(ui, f, y, left, width, text);
         }
-        if picked && !current && !bp.focus.moved {
+        if picked && !current && !bp.focus.moved && !review_retired {
             choice = Some(copy.owner);
         }
     }
@@ -753,9 +847,11 @@ mod tests {
         state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
         state.apply(&Event::InventoryAccess { owner: 7, key: key.clone() });
         let mut group = group.clone();
-        group.members = [7, 8].into_iter().map(|steam_id| model::FamilyMember {
-            steam_id, role: model::FamilyRole::Adult, ..Default::default()
-        }).collect();
+        if group.members.is_empty() {
+            group.members = [7, 8].into_iter().map(|steam_id| model::FamilyMember {
+                steam_id, role: model::FamilyRole::Adult, ..Default::default()
+            }).collect();
+        }
         state.apply(&Event::Family { steam_id: 7, result: Ok(model::FamilyStatus {
             role: model::FamilyRole::Adult, family: Some(group.clone()), ..Default::default()
         }) });
@@ -773,6 +869,24 @@ mod tests {
         assert!(!before.confirms_readback(&scoped_book(&owner, &group()), 8));
         saved.shared_dlc[1].name = "changed".into();
         assert!(!before.confirms_readback(&scoped_book(&owner, &saved), 8));
+    }
+
+    #[test]
+    fn w41_copy_confirmation_and_readback_dont_adopt_changed_roster() {
+        let key = std::sync::Arc::new(());
+        let before = scoped_book(&key, &group());
+        let mut changed = group();
+        changed.members = [7, 8, 9].into_iter().map(|steam_id| model::FamilyMember {
+            steam_id, role: model::FamilyRole::Adult, ..Default::default()
+        }).collect();
+        let live = scoped_book(&key, &changed);
+        assert!(before.scope == live.scope && before.copies == live.copies);
+        let mut panel = ready();
+        panel.catalog = Some(before.clone());
+        assert!(panel.confirm(Some(&live), 11, None).is_none());
+        assert!(panel.pending.is_none());
+        changed.preferred = vec![(91, 8)];
+        assert!(!before.confirms_readback(&scoped_book(&key, &changed), 8));
     }
 
     #[test]
@@ -974,6 +1088,62 @@ mod tests {
         );
         assert!(state.family_copy.fresh((7, 91)));
         assert!(state.family_copy.notice_for((7, 91)).is_none());
+    }
+
+    #[test]
+    fn w39_superseded_exact_preference_reply_while_away_fences_only_its_app() {
+        let mut state = ManageState::default();
+        state.family_details = Some((7, 91));
+        state.family_copy = ready();
+        let (request_id, target) = state.family_copy.confirm(
+            Catalog::build(&group(), (7, 91)).as_ref(), 11, None).unwrap();
+        let report = Event::Family { steam_id: 7, result: Ok(model::FamilyStatus {
+            family: Some(group()), ..Default::default()
+        }) };
+        state.family_event(&report, 7);
+        assert_eq!(state.family_copy.superseded.get(&request_id), Some(&target));
+        assert!(state.family_copy.fresh((7, 91)));
+        state.dismiss_family();
+        state.family_details = Some((7, 92));
+        let receipt = |family_id, app_id, lender| Event::PreferredCopyChanged {
+            request_id, steam_id: 7, family_id, app_id, lender, result: Ok(()),
+        };
+        state.family_event(&receipt(13, 91, 8), 7);
+        state.family_event(&receipt(12, 92, 8), 7);
+        state.family_event(&receipt(12, 91, 7), 7);
+        assert!(state.family_copy.fresh((7, 91)));
+        state.family_event(&receipt(12, 91, 8), 7);
+        assert!(!state.family_copy.fresh((7, 91)));
+        assert!(state.family_copy.fresh((7, 92)));
+        assert!(state.family_copy.accepted.is_none());
+        assert!(!state.family_copy.superseded.contains_key(&request_id));
+        state.family_event(&report, 7);
+        assert!(state.family_copy.fresh((7, 91)));
+    }
+
+    #[test]
+    fn w39_same_account_inventory_rotation_retires_review_and_old_pending() {
+        let mut state = ManageState::default();
+        state.family_details = Some((7, 91));
+        state.family_copy = ready();
+        let key = std::sync::Arc::new(());
+        state.family_event(&Event::InventoryAccess { owner: 7, key: key.clone() }, 7);
+        state.family_event(&Event::InventoryAccess { owner: 7, key }, 7);
+        assert!(state.family_copy.review.is_some());
+        let (request_id, target) = state.family_copy.confirm(
+            Catalog::build(&group(), (7, 91)).as_ref(), 11, None).unwrap();
+        state.family_event(&Event::InventoryAccess { owner: 8, key: std::sync::Arc::new(()) }, 7);
+        assert!(state.family_copy.pending.is_some());
+        state.family_event(&Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }, 7);
+        assert!(state.family_details.is_none() && state.family_copy.pending.is_none());
+        assert!(state.family_copy.review.is_none() && state.family_copy.accepted.is_none());
+        assert!(!state.family_copy.fresh((7, 91)));
+        assert_eq!(state.family_copy.superseded.get(&request_id), Some(&target));
+        let mut panel = ready();
+        assert!(panel.revisit(false, 11, None));
+        assert!(panel.review.is_none() && panel.return_focus == Some(8));
+        assert!(!panel.revisit(true, 12, None));
+        assert!(panel.confirm(Catalog::build(&group(), (7, 91)).as_ref(), 12, None).is_none());
     }
 
     #[test]
