@@ -1284,11 +1284,14 @@ mod tests {
 
     #[test]
     fn w39_installed_controls_keep_the_scoped_receipt_and_current_geometry_contract() {
-        // Installed Files is an include! expression in the host Properties
-        // page. Pin its real call sites: no test harness owns the verifier.
+        // The installed copy stores the current launch epoch as login_epoch.
+        // Pin the actual typed state field and the receipt at its use site.
+        let _: fn(&client::State) -> u64 = |state| state.launch_epoch;
         let source = include_str!("../../steam_ui/properties_installed.rs");
         for guard in [
-            "launch_epoch: u64",
+            "login_epoch: u64",
+            "login_epoch: f.app.state.launch_epoch",
+            "v.copy.login_epoch==copy.login_epoch",
             "let panel_scope_changed = old.as_ref().is_some_and(|v| v.copy != copy)",
             "hit && fully_visible(target)",
             "hit.activated && fully_visible(target)",
@@ -1298,7 +1301,23 @@ mod tests {
             "properties_integrity_permitted(bp, ui, intent.as_ref(), verify_id,",
             "submit_properties_integrity(bp, f, g, request)",
         ] {
-            assert!(source.contains(guard), "missing production guard: {guard}");
+            assert!(source.contains(guard), "missing Installed Files guard: {guard}");
+        }
+
+        // The include's real verification calls delegate to this shared
+        // implementation; enforce matching copy, current geometry and ticket.
+        let verifier = include_str!("../../manage/install.rs");
+        for guard in [
+            "let (owner, epoch) = (f.app.state.steam_id, f.app.state.launch_epoch);",
+            "copy.owner == owner && copy.epoch == epoch",
+            "integrity_copy_matches(&row.copy, expected, owner, epoch, &volume)",
+            "recording_full_rect(rect, stamp.clip)",
+            "p.frame.checked_add(1) == Some(frame) && p.stamp == stamp",
+            "let Some(view) = properties_integrity_view(bp, f, selected) else { return false; };",
+            "view.copy == *copy && view.can_start && view.ticket == *old",
+            "view.copy == *copy && view.can_cancel && view.ticket.as_ref() == Some(ticket)",
+        ] {
+            assert!(verifier.contains(guard), "missing verifier guard: {guard}");
         }
     }
 

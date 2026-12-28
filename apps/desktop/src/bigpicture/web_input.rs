@@ -1110,6 +1110,34 @@ mod tests {
     }
 
     // Drive real OSK hit testing with synthetic D-pad presses, no hardware.
+    fn choose_rendered_key<T>(
+        fixture: &mut T,
+        id: Id,
+        read_osk: impl Fn(&T) -> &OskState,
+        mut step: impl FnMut(&mut T, &[Press]),
+    ) {
+        let osk = read_osk(fixture);
+        // Opening quarantines the first press; a language change can retain
+        // a logical focus ID while retiring its entire visible-key graph.
+        if osk.rendered_key_bounds().is_none() || osk.focus.focused().is_none() {
+            step(fixture, &[]);
+        }
+        let osk = read_osk(fixture);
+        assert!(osk.rendered_key_bounds().is_some() && osk.focus.focused().is_some(),
+            "neutral frame must register the current keyboard and focus");
+        for _ in 0..32 {
+            let osk = read_osk(fixture);
+            if osk.focus.current == Some(id) {
+                assert!(osk.focus.exists(id), "confirm only an actually registered key");
+                step(fixture, &[Press::A]);
+                return;
+            }
+            let dir = osk.demo_direction(id).expect("reachable visible keyboard key");
+            step(fixture, &[Press::Move(dir)]);
+        }
+        panic!("could not navigate to a keyboard key");
+    }
+
     #[derive(Default)]
     struct Pad {
         ctx: egui::Context,
@@ -1146,20 +1174,8 @@ mod tests {
         }
 
         fn choose(&mut self, id: Id) {
-            // The opening press is quarantined. Let the slide register real
-            // keys before planning the first controller movement.
-            if self.editor.draft.as_ref().unwrap().osk.focus.current.is_none() {
-                assert!(self.frame(&[], true).is_none());
-                assert!(self.editor.draft.as_ref().unwrap().osk.focus.current.is_some());
-            }
-            for _ in 0..32 {
-                let osk = &self.editor.draft.as_ref().unwrap().osk;
-                if osk.focus.current == Some(id) {
-                    return self.press(Press::A);
-                }
-                self.press(Press::Move(osk.demo_direction(id).expect("reachable visible keyboard key")));
-            }
-            panic!("could not navigate to a keyboard key");
+            choose_rendered_key(self, id, |pad| &pad.editor.draft.as_ref().unwrap().osk,
+                |pad, keys| assert!(pad.frame(keys, true).is_none()));
         }
 
         fn type_letters(&mut self, letters: &str) {
@@ -1361,12 +1377,14 @@ mod tests {
         assert_eq!((draft.value.as_str(), draft.osk.caret), ("A😀中", 2));
         pad.press(Press::Lb);
         pad.press(Press::Rb);
+        assert!(pad.frame(&[], true).is_none()); // draw the newly selected candidate page
         pad.choose(Id::unique(("bp-osk-pinyin", 3usize)));
         assert_eq!(pad.editor.draft.as_ref().unwrap().value, "A实中");
         pad.press(Press::X);
         pad.type_letters("nihao");
         pad.press(Press::Rt);
         pad.choose(Id::unique(("bp-osk-k", 4usize, 1usize)));
+        assert_eq!(pad.editor.draft.as_ref().unwrap().osk.qa_language(), "EnUsQwerty");
         pad.type_letters("hi");
         let done = pad.frame(&[Press::Rt], true).unwrap();
         assert_eq!((done.value.as_str(), done.caret), ("A你好hi中", 5));
@@ -1627,6 +1645,15 @@ mod tests {
             .clear();
             reply
         };
+        fn choose_web_key(
+            editor: &mut WebInput,
+            id: Id,
+            run: &mut impl FnMut(&mut WebInput, &[Press], Vec<egui::Event>) -> Option<Value>,
+        ) {
+            choose_rendered_key(editor, id, |editor| &editor.draft.as_ref().unwrap().osk,
+                |editor, keys| assert_eq!(run(editor, keys, Vec::new()), None));
+        }
+
         let bs = || egui::Event::Key {
             key: egui::Key::Backspace,
             physical_key: None,
@@ -1657,8 +1684,7 @@ mod tests {
         assert_eq!(editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
         assert_eq!(run(&mut editor, &[], vec![]), None);
         for (row, col) in [(3usize, 3usize), (1, 3), (2, 2), (2, 6), (1, 8)] {
-            editor.draft.as_mut().unwrap().osk.focus.current = Some(Id::unique(("bp-osk-k", row, col)));
-            assert_eq!(run(&mut editor, &[Press::A], vec![]), None);
+            choose_web_key(&mut editor, Id::unique(("bp-osk-k", row, col)), &mut run);
         }
         assert_eq!(editor.draft.as_ref().unwrap().osk.demo_composition(), Some(("ceshi", 1)));
         // First Enter picks candidate #1 ("测试") and stays open.
@@ -1682,8 +1708,7 @@ mod tests {
         assert!(editor.message_with_ui_language(&cancel_search, ZH).is_none() && editor.is_open());
         assert_eq!(editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
         assert_eq!(run(&mut editor, &[], vec![]), None);
-        editor.draft.as_mut().unwrap().osk.focus.current = Some(Id::unique(("bp-osk-k", 3usize, 3usize)));
-        assert_eq!(run(&mut editor, &[Press::A], vec![]), None);
+        choose_web_key(&mut editor, Id::unique(("bp-osk-k", 3usize, 3usize)), &mut run);
         assert!(editor.draft.as_ref().unwrap().osk.composing());
         assert_eq!(
             run(&mut editor, &[Press::Rt, Press::B], vec![]),
