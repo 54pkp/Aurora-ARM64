@@ -255,8 +255,8 @@ impl Readbacks {
         port.suspend();
         for target in [Target::Os, Target::Client] {
             let lane = &mut self.lanes[target.index()];
-            // Retain the actual unavailable reason, but never initiate a
-            // query while the view has no input focus.
+            // No active provider state is presented on the unfocused page.
+            // The next focused visit must obtain a new observation.
             lane.lookup = match port.contact(target) {
                 Contact::Unavailable(reason) => reason,
                 Contact::Bound(_) => Lookup::Paused,
@@ -264,16 +264,19 @@ impl Readbacks {
         }
     }
 
-    pub(super) fn can_retry(&self, target: Target) -> bool {
+    pub(super) fn can_recheck(&self, port: &NativePort, target: Target) -> bool {
         let lane = &self.lanes[target.index()];
-        lane.pending.is_none() && matches!(lane.lookup,
-            Lookup::NoOsAdapter | Lookup::ManualArchive | Lookup::MissingTrust | Lookup::ProviderGone
-            | Lookup::Refused | Lookup::TimedOut | Lookup::Invalid | Lookup::Expired)
+        !port.discovery_pending(target) && lane.pending.is_none() && matches!(lane.lookup,
+            Lookup::Ready | Lookup::NoOsAdapter | Lookup::ManualArchive | Lookup::MissingTrust
+            | Lookup::ProviderGone | Lookup::Refused | Lookup::TimedOut | Lookup::Invalid | Lookup::Expired)
     }
 
-    pub(super) fn retry_native(&mut self, port: &mut NativePort, target: Target, now: Instant) {
-        if self.can_retry(target) {
-            self.lanes[target.index()].next_due = Some(now);
+    pub(super) fn recheck_native(&mut self, port: &mut NativePort, target: Target, now: Instant) {
+        if self.can_recheck(port, target) {
+            // An explicit recheck starts a new observation, not a re-use of
+            // this target's currently presented channel/candidate. Keep its
+            // anti-rollback watermark and leave the other lane alone.
+            self.lanes[target.index()].clear_visit();
             port.reprobe(target, now);
             self.drive_native(port, now);
         }
@@ -483,7 +486,8 @@ mod tests {
         model.managed.drive(&mut port, now);
         model.poll(now);
         assert!(model.preview.is_none());
-        assert_eq!(model.resolution, Some(Resolution::Invalidated));
+        assert_eq!(model.resolution.as_ref().map(|notice| (notice.target, notice.kind)),
+            Some((Target::Os, Resolution::Invalidated)));
         model.confirm(request, now, |_| panic!("retired service preview dispatched"));
         assert!(model.status(Target::Os).is_none());
     }
