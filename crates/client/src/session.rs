@@ -2662,7 +2662,7 @@ impl Queued {
             Command::CloudSettings { disabled, steam_root } => inbox.issue_at(None, true, disabled, steam_root.as_deref()),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::LaunchSelected { .. } => inbox.revision(),
-            Command::CloudSync { .. } | Command::CheckCloudCopy { .. } | Command::CloudDelete { .. } | Command::ReviewCloudChoice { .. } | Command::PlayWithoutCloudChoice { .. }
+            Command::CloudSync { .. } | Command::CheckCloudCopy { .. } | Command::CheckHeldCloudCopy { .. } | Command::CloudDelete { .. } | Command::ReviewCloudChoice { .. } | Command::PlayWithoutCloudChoice { .. }
             | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } => inbox.revision(),
             _ => 0,
         };
@@ -5580,6 +5580,12 @@ enum CloudWork {
 
 enum CloudUpdate {
     Ready(crate::cloud::Target, cloud_policy::Permit, CloudGuard),
+    HeldChecked {
+        generation: u64, read: u64, scope: crate::LaunchScope,
+        old: std::sync::Arc<()>, source: crate::CloudReportSource, request: u64,
+        permit: cloud_policy::Permit, guard: CloudGuard,
+        report: model::CloudReport, review: crate::cloud::Review, limit: Option<u64>,
+    },
     Finished {
         generation: u64,
         owner: SteamId,
@@ -6067,6 +6073,9 @@ struct Online {
     cloud_review_sources: HashMap<AppId, crate::CloudReportSource>,
     // Actor-issued report identity and exact held launch authority, never inferred from AppID.
     cloud_review_origins: HashMap<AppId, (std::sync::Arc<()>, Option<crate::LaunchScope>, std::path::PathBuf, Option<crate::LaunchArgs>)>,
+    // While an exact held report is refreshing (including a failed refresh),
+    // its old capability is not eligible for another destructive confirmation.
+    cloud_retry_blocked: HashMap<AppId, std::sync::Arc<()>>,
     cloud_choices: HashMap<AppId, (crate::CloudChoiceTicket, Option<crate::LaunchScope>)>,
     download_settings_seen: [u64; 2],
     peer_content_settings: crate::peer_content::Gate,
@@ -8524,6 +8533,7 @@ async fn online(
         cloud_active: HashMap::new(),
         cloud_review_sources: HashMap::new(),
         cloud_review_origins: HashMap::new(),
+        cloud_retry_blocked: HashMap::new(),
         cloud_choices: HashMap::new(),
         download_settings_seen: [0; 2],
         peer_content_settings: Default::default(),
@@ -10151,8 +10161,58 @@ async fn online(
                         st.flush_cloud(sink);
                     }
                 }
+                Some(Command::CheckHeldCloudCopy { source, scope, review: old, request }) => {
+                    let app_id = source.app_id();
+                    let valid = request != 0 && st.held_refresh_current(&source, scope, &old)
+                        && !store::qa_transfers_active() && st.auto_cloud.current(cloud_revision, app_id);
+                    let target = valid.then(|| st.cloud_target_any(app_id, source.install_dir())).flatten();
+                    let permit = st.auto_cloud.preflight(app_id).filter(|_| valid);
+                    let Some((target, permit)) = target.zip(permit) else {
+                        sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                        continue;
+                    };
+                    if st.cloud_active.contains_key(&app_id) || st.cloud_target_busy(app_id, source.install_dir())
+                        || storage_busy(storage, app_id) {
+                        sink(Event::CloudSourceReadRejected { source, request, busy: true });
+                        continue;
+                    }
+                    let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
+                        sink(Event::CloudSourceReadRejected { source, request, busy: true });
+                        continue;
+                    };
+                    if !st.held_refresh_current(&source, scope, &old) || !permit.valid() {
+                        sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                        continue;
+                    }
+                    // The original held args and review stay in the actor; the worker
+                    // receives neither a side choice nor launch authority.
+                    st.cloud_retry_blocked.insert(app_id, old.clone());
+                    st.cloud_report_read = st.cloud_report_read.wrapping_add(1).max(1);
+                    let read = st.cloud_report_read;
+                    st.cloud_active.insert(app_id, (read, None));
+                    let (conn, tx, generation) = (st.conn.clone(), st.cloud_tx.clone(), st.generation);
+                    tokio::spawn(async move {
+                        let mut review = crate::cloud::Review::new(&target, None, None);
+                        let valid = || permit.valid() && source.still_current();
+                        let claim = offline::pending_claim(target.steam_id, app_id, &target.install_dir);
+                        let (report, limit) = if valid() {
+                            crate::cloud::sync_reviewed_with_quota(&conn, &target, crate::cloud::Mode::Check,
+                                &[], &[], &valid, &mut review, &claim, false).await
+                        } else {
+                            (model::CloudReport { app_id, ..Default::default() }, None)
+                        };
+                        let _ = tx.send(CloudUpdate::HeldChecked {
+                            generation, read, scope, old, source, request, permit, guard, report, review, limit,
+                        });
+                    });
+                }
                 Some(Command::CheckCloudCopy { source, request }) => {
                     let app_id = source.app_id();
+                    // An ordinary manual-copy read must never retire a held offer.
+                    if st.cloud_review_origins.get(&app_id).is_some_and(|(_, holder, _, _)| holder.is_some()) {
+                        sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                        continue;
+                    }
                     let target = (request != 0 && st.link == Link::Online
                         && source.is_owner(st.me, st.launch_epoch) && source.still_current())
                         .then(|| st.cloud_target_any(app_id, source.install_dir())).flatten();
@@ -10173,6 +10233,11 @@ async fn online(
                         None, Some((source, request)), sink);
                 }
                 Some(Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch }) => {
+                    if then_launch.is_none() && st.cloud_review_origins.get(&app_id)
+                        .is_some_and(|(_, holder, _, _)| holder.is_some()) {
+                        sink(Event::StoreError("This held cloud review requires a new explicit review action.".into()));
+                        continue;
+                    }
                     // The conflict dialog can stay open across a card swap.
                     // Recheck before touching the chosen copy's saves.
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -16517,10 +16582,24 @@ impl Online {
             || self.shaders_busy(app_id)
     }
 
+    fn held_refresh_current(&self, source: &crate::CloudReportSource, scope: crate::LaunchScope,
+        old: &std::sync::Arc<()>) -> bool {
+        let app = source.app_id();
+        self.link == Link::Online && source.is_owner(self.me, self.launch_epoch)
+            && source.still_current() && scope.turn != 0
+            && scope == self.launch_scope(app, crate::LaunchPhase::Cloud)
+            && !self.cloud_choices.contains_key(&app) && self.cloud_reviews.contains_key(&app)
+            && self.cloud_review_sources.get(&app) == Some(source)
+            && self.cloud_review_origins.get(&app).is_some_and(|(key, holder, dir, args)|
+                std::sync::Arc::ptr_eq(key, old) && *holder == Some(scope)
+                && dir.as_path() == source.install_dir() && args.is_some())
+    }
+
     fn accepts_cloud_choice(&self, ticket: &crate::CloudChoiceTicket, dir: &std::path::Path, then_launch: bool) -> bool {
         let app_id = ticket.app_id();
         self.link == Link::Online && ticket.owner() == self.me && ticket.epoch() == self.launch_epoch
             && !self.cloud_choices.contains_key(&app_id) && !self.cloud_active.contains_key(&app_id)
+            && !self.cloud_retry_blocked.get(&app_id).is_some_and(|key| ticket.exact_report(key))
             && self.cloud_reviews.contains_key(&app_id)
             && then_launch == ticket.origin().is_some()
             && (then_launch || self.cloud_review_sources.get(&app_id)
@@ -16535,6 +16614,7 @@ impl Online {
     fn retire_cloud_choices(&mut self, sink: &Sink) {
         self.cloud_review_origins.clear();
         self.cloud_review_sources.clear();
+        self.cloud_retry_blocked.clear();
         for (_, (ticket, _)) in self.cloud_choices.drain() {
             if ticket.revoked() { continue; }
             let _ = ticket.revoke();
@@ -16584,6 +16664,7 @@ impl Online {
             Some(files)
         };
         self.cloud_review_origins.remove(&app_id);
+        self.cloud_retry_blocked.remove(&app_id);
         let choice_source = self.cloud_review_sources.remove(&app_id).filter(|_| choice.is_some());
         let mut review = crate::cloud::Review::new(&target, self.cloud_reviews.remove(&app_id), receipt);
         self.cloud_report_read = self.cloud_report_read.wrapping_add(1).max(1);
@@ -16679,6 +16760,55 @@ impl Online {
 
     fn finish_cloud(&mut self, update: CloudUpdate, sink: &Sink) -> Option<(AppId, std::path::PathBuf, crate::LaunchArgs)> {
         use crate::cloud::Mode;
+        let update = match update {
+            CloudUpdate::HeldChecked { generation, read, scope, old, source, request,
+                permit, guard, mut report, review, limit } => {
+                let app_id = source.app_id();
+                if generation != self.generation || !source.is_owner(self.me, self.launch_epoch)
+                    || self.cloud_active.get(&app_id) != Some(&(read, None)) {
+                    return None;
+                }
+                self.cloud_active.remove(&app_id);
+                if !permit.valid() || !self.held_refresh_current(&source, scope, &old)
+                    || self.cloud_target_busy(app_id, source.install_dir())
+                    || self.cloud_target_any(app_id, source.install_dir()).is_none()
+                    || report.app_id != app_id || !report.errors.is_empty()
+                    || report.review_changed || report.conflicts.is_empty() {
+                    // No fresh actionable conflict: retain the original held
+                    // launch (and block the old choice). No generic report or
+                    // success receipt that could accidentally release it.
+                    sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                    return None;
+                }
+                let Some(review) = review.publish(&mut report) else {
+                    sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                    return None;
+                };
+                let Some(key) = report.review.clone() else {
+                    sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                    return None;
+                };
+                let Some((_, _, dir, args)) = self.cloud_review_origins.get(&app_id).cloned() else {
+                    sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                    return None;
+                };
+                // Same held turn and args, new capability. Only subsequent
+                // independent confirmation can consume it; never launch here.
+                self.cloud_reviews.insert(app_id, review);
+                self.cloud_review_origins.insert(app_id, (key.clone(), Some(scope), dir, args.clone()));
+                self.cloud_retry_blocked.remove(&app_id);
+                sink(Event::CloudSyncing { app_id });
+                sink(Event::CloudQuotaReadStarted { owner: scope.owner, epoch: scope.login_epoch, app_id, read });
+                sink(Event::CloudReviewOrigin { owner: scope.owner, epoch: scope.login_epoch, app_id,
+                    report: key, origin: Some(scope) });
+                sink(Event::CloudReport { report: report.clone(), held_launch: args });
+                sink(Event::CloudQuotaReadFinished { owner: scope.owner, epoch: scope.login_epoch, app_id, read, limit });
+                sink(Event::CloudSourceRead { source, read, request: Some(request), report });
+                drop(guard);
+                return None;
+            }
+            other => other,
+        };
         let CloudUpdate::Finished { generation, owner, login_epoch, read, applied_limit, source, request, permit, guard,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             files,

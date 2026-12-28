@@ -84,7 +84,7 @@ pub struct State {
     pub cloud_readout_turn: u64,
     pub cloud_readouts: HashMap<AppId, CloudReadoutStamp>,
     cloud_source_reads: HashMap<AppId, (crate::CloudReportSource, u64, Option<u64>, model::CloudReport)>,
-    cloud_source_rejected: HashMap<AppId, (u64, bool)>,
+    cloud_source_rejected: HashMap<AppId, (crate::CloudReportSource, u64, bool)>,
     /// Games whose shaders are compiling before launch: (done, total).
     pub shader_compiling: HashMap<AppId, (u32, u32)>,
     launch_preparation: Option<crate::LaunchPreparationReceipt>,
@@ -1250,8 +1250,9 @@ impl State {
                 if *request != 0 && source.is_owner(self.steam_id, self.launch_epoch)
                     && self.online() && self.phase == Phase::LoggedIn
                 {
-                    let rejected = self.cloud_source_rejected.entry(source.app_id()).or_default();
-                    if rejected.0 < *request { *rejected = (*request, *busy); }
+                    if self.cloud_source_rejected.get(&source.app_id()).is_none_or(|(_, old, _)| *old < *request) {
+                        self.cloud_source_rejected.insert(source.app_id(), (source.clone(), *request, *busy));
+                    }
                 }
             }
             Event::CloudReport { report, held_launch } => {
@@ -2314,12 +2315,12 @@ impl State {
 
     pub fn cloud_check_rejected(&self, source: &crate::CloudReportSource, request: u64) -> bool {
         source.is_owner(self.steam_id, self.launch_epoch)
-            && self.cloud_source_rejected.get(&source.app_id()).is_some_and(|(seq, _)| *seq == request)
+            && self.cloud_source_rejected.get(&source.app_id()).is_some_and(|(issued, seq, _)| issued == source && *seq == request)
     }
 
     pub fn cloud_check_busy(&self, source: &crate::CloudReportSource, request: u64) -> bool {
         source.is_owner(self.steam_id, self.launch_epoch)
-            && self.cloud_source_rejected.get(&source.app_id()) == Some(&(request, true))
+            && self.cloud_source_rejected.get(&source.app_id()).is_some_and(|(issued, seq, busy)| issued == source && *seq == request && *busy)
     }
 
     pub fn cloud_source_for_manual_review(
@@ -2348,6 +2349,15 @@ impl State {
     pub fn cloud_recheck_command(&self, app: AppId, install_dir: std::path::PathBuf) -> Option<crate::Command> {
         if app == 0 || self.steam_id == 0 || self.phase != Phase::LoggedIn || (!self.online() && self.account != "demo")
             || self.cloud_syncing.contains(&app) || install_dir.as_os_str().is_empty() { return None; }
+        if let Some((_, Some(scope))) = self.cloud_review_origins.get(&app) {
+            // A held launch is not a manual AppID check, even in desktop mode.
+            let report = self.cloud.get(&app)?;
+            let (source, _) = self.cloud_source_for_manual_review(app, &install_dir, report)?;
+            if self.launch_scope != Some(*scope)
+                || !self.matches_applied_launch_outcome(scope, &crate::LaunchOutcome::HeldCloudReview)
+                || !source.still_current() { return None; }
+            return crate::held_cloud_copy_command(source, *scope, report).map(|(cmd, _)| cmd);
+        }
         Some(crate::Command::CloudSync { app_id: app, install_dir, mode: crate::cloud::Mode::Check,
             keep_local: Vec::new(), keep_cloud: Vec::new(), then_launch: None })
     }
