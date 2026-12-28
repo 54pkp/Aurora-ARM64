@@ -109,7 +109,14 @@ pub(in crate::bigpicture::settings) fn matrix_scope(bp: &BigPicture, f: &Frame, 
     -> Option<(SteamId, u64, u64, egui::ViewportId)>
 {
     let scope = current_lease(bp, f, ctx)?.scope;
-    Some((scope.owner, scope.epoch, scope.visit, scope.viewport))
+    // Called before the parent consumes the previous matrix receipt for
+    // navigation, not only at paint. Family/owner changes must revoke that
+    // receipt before it can route an old key into a newly laid out row.
+    let generation = sync_matrix_authority(ctx, scope)?;
+    // A caller may already hold a clone of the old receipt before this
+    // function runs. Merely erasing it from ctx is insufficient: the
+    // public tuple must also have a new non-reused presentation generation.
+    Some((scope.owner, scope.epoch, generation, scope.viewport))
 }
 
 fn supported<'a>(
@@ -122,19 +129,32 @@ fn supported<'a>(
     })
 }
 
-fn verified_family_role(state: &client::State) -> FamilyRole {
-    let Some(status) = state.family.as_ref().and_then(|value| value.as_ref().ok()) else {
-        return FamilyRole::Unknown;
-    };
-    let Some(family) = status.family.as_ref().filter(|family| family.id != 0) else {
-        return FamilyRole::Unknown;
-    };
-    let mut members = family.members.iter().filter(|member| member.steam_id == state.steam_id);
-    if members.next().is_some_and(|member| member.role == status.role) && members.next().is_none() {
-        status.role
-    } else {
-        FamilyRole::Unknown
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FamilyBinding {
+    id: u64,
+    role: FamilyRole,
+    joined: u64,
+}
+
+fn family_binding(owner: SteamId, status: Option<&model::FamilyStatus>) -> Option<FamilyBinding> {
+    let status = status?;
+    if owner == 0 || !matches!(status.role, FamilyRole::Adult | FamilyRole::Child) { return None; }
+    let family = status.family.as_ref().filter(|family| family.id != 0)?;
+    let mut members = family.members.iter().filter(|member| member.steam_id == owner);
+    let member = members.next()?;
+    (member.role == status.role && members.next().is_none()).then_some(FamilyBinding {
+        id: family.id,
+        role: status.role,
+        joined: member.joined,
+    })
+}
+
+fn verified_family_binding(state: &client::State) -> Option<FamilyBinding> {
+    family_binding(state.steam_id, state.family.as_ref().and_then(|value| value.as_ref().ok()))
+}
+
+fn role_for(binding: Option<FamilyBinding>) -> FamilyRole {
+    binding.map_or(FamilyRole::Unknown, |binding| binding.role)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +163,54 @@ struct Scope {
     epoch: u64,
     visit: u64,
     viewport: egui::ViewportId,
+    family: Option<FamilyBinding>,
+}
+
+impl Scope {
+    // A regular settings revisit may keep the legitimate account bookmark.
+    // An account/login/family authority transition cannot keep it.
+    fn same_authority(self, next: Self) -> bool {
+        self.owner == next.owner && self.epoch == next.epoch
+            && self.viewport == next.viewport && self.family == next.family
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MatrixAuthority { scope: Scope, generation: u64 }
+
+fn sync_matrix_authority(ctx: &egui::Context, scope: Scope) -> Option<u64> {
+    let viewport = ctx.viewport_id();
+    let key = egui::Id::new(("w50-account-notification-authority", viewport));
+    let receipt = account_matrix_receipt_key(viewport);
+    let bookmark = account_matrix_bookmark_key(viewport);
+    let restore = account_matrix_restore_key(viewport);
+    let (generation, changed) = ctx.data_mut(|d| {
+        let prior = d.get_temp::<MatrixAuthority>(key);
+        if let Some(old) = prior.filter(|old| old.scope == scope) {
+            return ((old.generation != 0).then_some(old.generation), old.generation == 0);
+        }
+        let changed = prior.is_none_or(|old| !old.scope.same_authority(scope));
+        let generation = match prior {
+            None => Some(1),
+            Some(old) if old.generation != 0 => old.generation.checked_add(1),
+            Some(_) => None,
+        };
+        d.remove::<AccountMatrixReceipt>(receipt);
+        d.remove::<AccountNoticeRestore>(restore);
+        if changed || generation.is_none() {
+            d.remove::<AccountNoticeBookmark>(bookmark);
+        }
+        // Zero is a permanent exhausted sentinel, not a presentation
+        // generation. Even returning to the previous authority cannot revive it.
+        d.insert_temp(key, MatrixAuthority { scope, generation: generation.unwrap_or(0) });
+        (generation, changed || generation.is_none())
+    });
+    // Dropping the old watch and the old pending receiver prevents an
+    // unsent actor preflight from using the retired view. A write that has
+    // already reached Steam cannot be claimed revoked; do not replay it or
+    // attach its late receipt to the replacement view.
+    if changed { retire(ctx); }
+    generation
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +239,7 @@ fn current_lease(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Leas
                 epoch: s.launch_epoch,
                 visit: bp.page_focus_epoch,
                 viewport: ctx.viewport_id(),
+                family: verified_family_binding(s),
             },
             frame: ctx.cumulative_frame_nr(),
             pass: ctx.cumulative_pass_nr(),
@@ -241,11 +310,19 @@ fn id(ctx: &egui::Context) -> egui::Id {
 }
 
 fn retire(ctx: &egui::Context) {
-    ctx.data_mut(|data| data.remove::<Handle>(id(ctx)));
+    let handle = current_handle(ctx);
+    let key = id(ctx);
+    ctx.data_mut(|data| data.remove::<Handle>(key));
+    // Explicitly close the old receivers even when a caller still holds an
+    // Arc clone. Never hold an egui data lock while dropping a view.
+    if let Some(handle) = handle {
+        if let Ok(mut guard) = handle.lock() { drop(guard.take()); }
+    }
 }
 
 fn current_handle(ctx: &egui::Context) -> Option<Handle> {
-    ctx.data(|data| data.get_temp::<Handle>(id(ctx)))
+    let key = id(ctx);
+    ctx.data(|data| data.get_temp::<Handle>(key))
 }
 
 fn register_retirement(ctx: &egui::Context) {
@@ -273,7 +350,9 @@ fn info(label: &'static str, value: &'static str) -> Row {
 }
 
 fn activation_is_current(expected: Lease, bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
-    !ctx.will_discard() && !settings_dropdown_open(bp) && !bp.settings.steam_theme_nav.is_open()
+    !ctx.will_discard() && ctx.current_pass_index() == 0
+        && crate::bigpicture::handoff::focused(ctx)
+        && !settings_dropdown_open(bp) && !bp.settings.steam_theme_nav.is_open()
         && current_lease(bp, f, ctx) == Some(expected)
 }
 
@@ -284,6 +363,7 @@ fn retry_row(lease: Lease) -> Row {
         let Ok(mut guard) = handle.lock() else { return; };
         let Some(view) = guard.as_ref() else { return; };
         if view.lease == lease && view.pending.is_none() && matches!(view.read(), PrefState::Unavailable(_)) {
+            drop(guard.take());
             *guard = Some(View::new(lease, &f.app.client));
             ctx.request_repaint();
         }
@@ -308,7 +388,7 @@ fn mask_row(
     let action = match snapshot.filter(|_| !linked).cloned() {
         Some(snapshot) => act(move |bp, f, ctx| {
             if !activation_is_current(lease, bp, f, ctx) || !current_snapshot(&snapshot, lease)
-                || !category.applies(verified_family_role(&f.app.state)) {
+                || !category.applies(role_for(lease.scope.family)) {
                 return;
             }
             let Some(handle) = current_handle(ctx) else { return; };
@@ -318,8 +398,9 @@ fn mask_row(
             // snapshot to the actor. It independently verifies the witness, full
             // preflight GET, login and transport before transmitting any SET.
             if !matches!(view.read(), PrefState::Ready(ref now)
-                if current_snapshot(now, lease) && now.preferences().iter().any(|row|
-                    row.notification_type == category.kind && row.notification_targets == mask)) {
+                if current_snapshot(now, lease) && now.preferences() == snapshot.preferences()
+                    && now.preferences().iter().any(|row|
+                        row.notification_type == category.kind && row.notification_targets == mask)) {
                 return;
             }
             view.notice = None;
@@ -354,16 +435,24 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &BigPicture, f: &mut Frame, ctx: &
         rows.push(info(title, t!("Sign in online to view account notification preferences.")));
         return;
     };
+    if sync_matrix_authority(ctx, lease.scope).is_none() {
+        retire(ctx);
+        rows.push(info(title, t!("Notifications unavailable")));
+        return;
+    }
     register_retirement(ctx);
-    let handle = ctx.data_mut(|data| data.get_temp_mut_or_default::<Handle>(id(ctx)).clone());
+    let key = id(ctx);
+    let handle = ctx.data_mut(|data| data.get_temp_mut_or_default::<Handle>(key).clone());
     let Ok(mut guard) = handle.lock() else {
         rows.push(info(title, t!("Notifications unavailable")));
         return;
     };
-    let view = guard.get_or_insert_with(|| View::new(lease, &f.app.client));
-    if !view.lease.continues(lease) {
-        *view = View::new(lease, &f.app.client);
+    if guard.as_ref().is_some_and(|view| !view.lease.continues(lease)) {
+        // Retire the receiver before requesting a new actor watch. Never
+        // carry a pending receipt across a new visit or family identity.
+        drop(guard.take());
     }
+    let view = guard.get_or_insert_with(|| View::new(lease, &f.app.client));
     view.lease = lease;
     if let Some(receipt) = view.take_receipt() {
         f.actions.push(Action::Toast(receipt.into()));
@@ -393,7 +482,7 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &BigPicture, f: &mut Frame, ctx: &
         }
     };
     let mut group = None;
-    for (category, mask) in supported(current, verified_family_role(&f.app.state)) {
+    for (category, mask) in supported(current, role_for(lease.scope.family)) {
         if group != Some(category.group) {
             rows.push(info(category.group.label(), ""));
             group = Some(category.group);
@@ -425,6 +514,113 @@ mod tests {
     }
 
     #[test]
+    fn w50_family_binding_requires_exact_current_member_role_and_membership() {
+        let owner = 7;
+        let mut status = model::FamilyStatus {
+            role: FamilyRole::Adult,
+            family: Some(model::Family { id: 71, members: vec![model::FamilyMember {
+                steam_id: owner, role: FamilyRole::Adult, joined: 17, ..Default::default()
+            }], ..Default::default() }),
+            ..Default::default()
+        };
+        let adult = family_binding(owner, Some(&status)).unwrap();
+        assert_eq!(adult, FamilyBinding { id: 71, role: FamilyRole::Adult, joined: 17 });
+        assert_eq!(family_binding(8, Some(&status)), None);
+        status.role = FamilyRole::Child;
+        assert_eq!(family_binding(owner, Some(&status)), None);
+        status.family.as_mut().unwrap().members[0].role = FamilyRole::Child;
+        let child = family_binding(owner, Some(&status)).unwrap();
+        assert_ne!(adult, child);
+        status.family.as_mut().unwrap().members[0].joined += 1;
+        assert_ne!(family_binding(owner, Some(&status)), Some(child));
+        status.family.as_mut().unwrap().id += 1;
+        assert_ne!(family_binding(owner, Some(&status)).unwrap().id, child.id);
+        let duplicate = status.family.as_ref().unwrap().members[0].clone();
+        status.family.as_mut().unwrap().members.push(duplicate);
+        assert_eq!(family_binding(owner, Some(&status)), None);
+        assert_eq!(family_binding(owner, None), None);
+    }
+
+    #[test]
+    fn w50_family_transition_retires_cloned_matrix_receipt_bookmark_and_watch() {
+        let ctx = egui::Context::default();
+        let viewport = ctx.viewport_id();
+        let family = FamilyBinding { id: 71, role: FamilyRole::Adult, joined: 17 };
+        let scope = Scope { owner: 7, epoch: 4, visit: 19, viewport, family: Some(family) };
+        let generation = sync_matrix_authority(&ctx, scope).unwrap();
+        assert_eq!(sync_matrix_authority(&ctx, scope), Some(generation));
+        let tuple = (scope.owner, scope.epoch, generation, viewport);
+        let cell = account_matrix_cell(10, 0).unwrap(); // real family-popup cell
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(44.0, 55.0));
+        let witness = (cell, rect, true, true);
+        let prior = AccountMatrixReceipt { scope: tuple, frame: 8, rows: vec![cell], visible: vec![witness] };
+        assert!(prior.presented(tuple, 9, witness));
+        let (tx, rx) = watch::channel(PrefState::Loading);
+        let old_handle = Arc::new(Mutex::new(Some(View {
+            lease: Lease { scope, frame: 8, pass: 8 }, receiver: Some(rx), pending: None, notice: None,
+        })));
+        let watch_key = id(&ctx);
+        let receipt_key = account_matrix_receipt_key(viewport);
+        let bookmark_key = account_matrix_bookmark_key(viewport);
+        let restore_key = account_matrix_restore_key(viewport);
+        ctx.data_mut(|d| {
+            d.insert_temp(watch_key, old_handle.clone());
+            d.insert_temp(receipt_key, prior.clone());
+            d.insert_temp(bookmark_key, AccountNoticeBookmark { owner: scope.owner, login: scope.epoch, viewport, cell });
+            d.insert_temp(restore_key, AccountNoticeRestore { scope: tuple, cell, waiting_at: cell });
+        });
+        let child = Scope { family: Some(FamilyBinding { role: FamilyRole::Child, ..family }), ..scope };
+        let child_generation = sync_matrix_authority(&ctx, child).unwrap();
+        let child_tuple = (child.owner, child.epoch, child_generation, viewport);
+        assert_ne!(generation, child_generation);
+        // The parent page may already have cloned this geometry before
+        // matrix_scope sees the new role. The old witness must still fail.
+        assert!(!prior.presented(child_tuple, 9, witness));
+        assert!(!prior.precedes(child_tuple, 9));
+        assert!(ctx.data(|d| d.get_temp::<AccountMatrixReceipt>(receipt_key)).is_none());
+        assert!(ctx.data(|d| d.get_temp::<AccountNoticeBookmark>(bookmark_key)).is_none());
+        assert!(ctx.data(|d| d.get_temp::<AccountNoticeRestore>(restore_key)).is_none());
+        assert!(tx.is_closed());
+        assert!(old_handle.lock().unwrap().is_none(), "even a retained handle cannot keep the old watch");
+        let back = sync_matrix_authority(&ctx, scope).unwrap();
+        assert_ne!(back, generation, "adult → child → adult must never reuse the old receipt");
+        ctx.data_mut(|d| d.insert_temp(bookmark_key, AccountNoticeBookmark {
+            owner: scope.owner, login: scope.epoch, viewport, cell,
+        }));
+        let revisit = sync_matrix_authority(&ctx, Scope { visit: 20, ..scope }).unwrap();
+        assert_ne!(revisit, back);
+        assert!(ctx.data(|d| d.get_temp::<AccountNoticeBookmark>(bookmark_key)).is_some(),
+            "ordinary same-authority revisit preserves the legitimate cell bookmark");
+        let key = egui::Id::new(("w50-account-notification-authority", viewport));
+        ctx.data_mut(|d| d.insert_temp(key, MatrixAuthority { scope, generation: u64::MAX }));
+        assert_eq!(sync_matrix_authority(&ctx, child), None);
+        assert_eq!(sync_matrix_authority(&ctx, scope), None);
+    }
+
+    #[test]
+    fn w50_delivery_matrix_roundtrips_only_verified_type_and_target_bits() {
+        let bits = [0x08_u32, 0x02, 0x01];
+        for (row, category) in CATEGORIES.iter().enumerate() {
+            for (col, bit) in bits.into_iter().enumerate() {
+                let key = matrix_key(row, col).unwrap();
+                assert_eq!(key, format!("notif-account-{}-{bit}", category.kind));
+                assert_eq!(matrix_position(&key), Some((row, col)));
+                assert_eq!(CHANNELS[col] as u32, bit);
+                for (other, channel) in CHANNELS.into_iter().enumerate() {
+                    assert_eq!(channel.enabled(0x8000_0000 | bit), col == other);
+                }
+            }
+        }
+        assert!(matrix_position("notif-account-6-4").is_none()); // no invented email bit
+        assert!(matrix_position("notif-account-29-1").is_none()); // unverified category
+        assert!(matrix_position("notif-account-06-8").is_none()); // noncanonical key
+        assert!(matrix_key(CATEGORIES.len(), 0).is_none());
+        assert!(matrix_key(0, 3).is_none());
+        assert!(Delivery::Feed.linked_feed(0x08));
+        assert!(!Delivery::Feed.linked_feed(0x01));
+    }
+
+    #[test]
     fn w47_account_preferences_leaving_the_page_drops_the_watch() {
         let ctx = egui::Context::default();
         let (sender, receiver) = watch::channel(PrefState::Loading);
@@ -433,7 +629,7 @@ mod tests {
             let ctx = ui.ctx();
             let Some(receiver) = receiver.take() else { return; };
             let lease = Lease {
-                scope: Scope { owner: 7, epoch: 4, visit: 19, viewport: ctx.viewport_id() },
+                scope: Scope { owner: 7, epoch: 4, visit: 19, viewport: ctx.viewport_id(), family: None },
                 frame: ctx.cumulative_frame_nr(),
                 pass: ctx.cumulative_pass_nr(),
             };
@@ -441,7 +637,8 @@ mod tests {
             let view: Handle = Arc::new(Mutex::new(Some(View {
                 lease, receiver: Some(receiver), pending: None, notice: None,
             })));
-            ctx.data_mut(|data| data.insert_temp(id(ctx), view));
+            let key = id(ctx);
+            ctx.data_mut(|data| data.insert_temp(key, view));
         });
         assert!(!sender.is_closed());
         let _ = ctx.run_ui(Default::default(), |_| {});
@@ -451,7 +648,7 @@ mod tests {
 
     #[test]
     fn w47_account_preferences_lease_rejects_other_frame_owner_login_view_and_viewport() {
-        let scope = Scope { owner: 7, epoch: 4, visit: 19, viewport: egui::ViewportId::ROOT };
+        let scope = Scope { owner: 7, epoch: 4, visit: 19, viewport: egui::ViewportId::ROOT, family: None };
         let seen = Lease { scope, frame: 30, pass: 41 };
         assert!(seen.continues(seen));
         assert!(seen.continues(Lease { frame: 31, ..seen }));
@@ -465,6 +662,7 @@ mod tests {
             Scope { epoch: 5, ..scope },
             Scope { visit: 20, ..scope },
             Scope { viewport: egui::ViewportId::from_hash_of("other"), ..scope },
+            Scope { family: Some(FamilyBinding { id: 5, role: FamilyRole::Adult, joined: 9 }), ..scope },
         ] {
             assert!(!seen.continues(Lease { scope: changed, ..seen }));
         }
