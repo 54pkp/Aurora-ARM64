@@ -9876,17 +9876,27 @@ mod tests {
         let unbound = original.replaced(Which::Guide, None).unwrap();
         assert!(prefs.request_menu_chords(a, prefs.menu_chord_view(Some(a)), unbound.clone()));
         assert_eq!(prefs.menu_chord_view(Some(a)).pair, original); // pending is not committed
+        let mut storage = ShotPrefMemoryStorage::default();
         prefs.save_menu_chords_transaction(Some(a), |p, owner, verify| {
-            assert!(verify);
-            p.bp_menu_chords.get(&owner).cloned()
+            eframe::set_value(&mut storage,"prefs",p);
+            verify.then(|| eframe::get_value::<Prefs>(&storage,"prefs")).flatten()
+                .and_then(|saved| saved.bp_menu_chords.get(&owner).cloned())
         });
         assert_eq!(prefs.menu_chord_view(Some(a)).pair, unbound);
+        let restored = eframe::get_value::<Prefs>(&storage,"prefs").unwrap();
+        assert_eq!(restored.menu_chord_view(Some(a)).pair,unbound);
+        assert_eq!(restored.menu_chord_view(Some(b)).pair,original);
         assert_eq!(prefs.menu_chord_view(Some(b)).pair, original);
         assert!(prefs.request_menu_chords(a, prefs.menu_chord_view(Some(a)), original.clone()));
         prefs.save_menu_chords_transaction(Some(later), |_,_,_| panic!("stale write"));
         assert_eq!(prefs.menu_chord_view(Some(later)).pair,unbound);
         assert!(prefs.request_menu_chords(later,prefs.menu_chord_view(Some(later)),original.clone()));
-        prefs.save_menu_chords_transaction(Some(later), |_,_,_| None);
+        storage.reject=true;
+        prefs.save_menu_chords_transaction(Some(later), |p,owner,verify| {
+            eframe::set_value(&mut storage,"prefs",p);
+            verify.then(|| eframe::get_value::<Prefs>(&storage,"prefs")).flatten()
+                .and_then(|saved| saved.bp_menu_chords.get(&owner).cloned())
+        });
         let failed=prefs.menu_chord_view(Some(later));
         assert_eq!(failed.pair,unbound);
         assert!(failed.failed && !failed.pending);

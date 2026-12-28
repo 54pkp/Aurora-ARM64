@@ -239,6 +239,21 @@ mod tests {
     }
 
     #[test]
+    fn w50_menu_root_gate_leaves_editor_events_and_consumes_exact_admitted_chord() {
+        let ctx=Context::default();
+        let original=edge(Key::Tab,true,true,false);
+        let pair=MenuChords::default();
+        let mut out=ctx.run_ui(egui::RawInput { events:vec![original.clone()],..Default::default() },|ui| {
+            assert_eq!(take_press(ui.ctx(),&pair,false),None);
+            assert!(ui.input(|i|i.events.contains(&original)));
+            assert_eq!(take_press(ui.ctx(),&pair,true),Some(Press::QuickAccess));
+            assert!(!ui.input(|i|i.events.contains(&original)));
+            assert_eq!(take_press(ui.ctx(),&pair,true),None);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
     fn w50_menu_rebind_unbind_reset_and_conflict_never_change_original() {
         let pair = MenuChords::default();
         let mut draft = Draft::new(EditScope { owner: ScreenshotUiScope::synthetic(11,12,Some(13)),
