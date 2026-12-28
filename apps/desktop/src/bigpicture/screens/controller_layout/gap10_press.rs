@@ -58,7 +58,7 @@ pub(super) fn confirm(
     save_r5_to(store, game, Some(p), write)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Sheet {
     parent: Rect,
     choices: Rect,
@@ -105,6 +105,28 @@ impl Sheet {
             pos2(self.parent.left(), self.parent.bottom() - self.row),
             self.parent.max,
         )
+    }
+}
+
+/// A refit (or return after a different surface drew) retires the press
+/// column's old touch owner before accepting a fresh gesture.
+#[derive(Default)]
+pub(super) struct SheetInput {
+    last: Option<(u64, Sheet)>,
+    generation: u64,
+    blocked: Option<u64>,
+}
+
+impl SheetInput {
+    pub(super) fn observe(&mut self, frame: u64, sheet: Sheet) -> (u64, bool) {
+        let continuous = self.last.replace((frame, sheet)).is_some_and(|(last, previous)| {
+            (last == frame || last.checked_add(1) == Some(frame)) && previous == sheet
+        });
+        if !continuous {
+            self.generation = self.generation.wrapping_add(1);
+            self.blocked = Some(frame);
+        }
+        (self.generation, self.blocked != Some(frame))
     }
 }
 
@@ -263,7 +285,9 @@ pub(super) fn draw(
         dismissed |= visible.is_positive()
             && ui.interact(visible, base.with(("press-backdrop", i)), Sense::click()).clicked();
     }
-    if !ready {
+    if !ready || !ui.is_enabled() || ui.ctx().current_pass_index() != 0
+        || ui.ctx().will_discard()
+    {
         None
     } else if back_hit.activated || dismissed || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         Some(Intent::Back)
@@ -293,6 +317,26 @@ mod tests {
             assert!(Sheet::fit(screen, screen.shrink(280.0 * u), u).is_none());
         }
         assert!(Sheet::fit(Rect::NOTHING, Rect::NOTHING, f32::NAN).is_none());
+    }
+
+    #[test]
+    fn w48_refitted_sheet_blocks_all_passes_and_rekeys_returning_geometry() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let a = Sheet::fit(screen, screen, 1.0).unwrap();
+        let b = Sheet::fit(screen, screen, 0.9).unwrap();
+        let mut input = SheetInput::default();
+        let (first, armed) = input.observe(10, a);
+        assert!(!armed);
+        assert_eq!(input.observe(10, a), (first, false));
+        assert_eq!(input.observe(11, a), (first, true));
+        let (refit, armed) = input.observe(12, b);
+        assert_ne!(refit, first);
+        assert!(!armed);
+        let (returned, armed) = input.observe(13, a);
+        assert_ne!(returned, first);
+        assert!(!armed);
+        assert_eq!(input.observe(14, a), (returned, true));
+        assert_ne!(input.observe(16, a), (returned, true));
     }
 
     #[test]
