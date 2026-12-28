@@ -2021,11 +2021,13 @@ mod tests {
                 let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
                 raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
                 let mut painted = None;
-                let out = ctx.run_ui(raw, |ui| {
+                let mut out = ctx.run_ui(raw, |ui| {
                     painted = paint_perf_hud_with_observation(
                         ui.ctx(), level, &lost, HudCorner::BottomRight, HudLocale::En, None, true,
                     );
                 });
+                // Pure painter fixture: no backend consumes the font atlas.
+                out.textures_delta.clear();
                 let layout = painted.unwrap();
                 assert!(layout.sparkline_rect.is_none());
                 assert_eq!(hud_text_rect(&layout), layout.content_rect);
