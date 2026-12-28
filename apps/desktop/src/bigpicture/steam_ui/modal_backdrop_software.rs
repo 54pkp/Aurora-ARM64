@@ -69,7 +69,10 @@ pub(crate) fn blur_rgba8(
                 }
             }
             let off = (y * width + x) * 4;
-            for c in 0..4 {
+            // Match Glow's BackgroundGlass final color mask: kernel RGB is
+            // unchanged; destination alpha is not filtered into the window.
+            let channels = if kernel.preserve_destination_alpha { 3 } else { 4 };
+            for c in 0..channels {
                 rgba[off + c] = out[c].round().clamp(0.0, 255.0) as u8;
             }
         }

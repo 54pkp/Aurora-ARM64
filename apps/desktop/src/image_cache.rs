@@ -595,13 +595,27 @@ impl BytesLoader for ImageCache {
                 KnownMissing(String),
                 Oversize,
                 Miss,
+                Retired,
             }
             let Ok(disk_slot) = disk_slots.acquire_owned().await else { return };
             if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() { return; }
+            let disk_ticket = Arc::downgrade(&ticket);
+            let disk_generation = generation.clone();
             let disk = tokio::task::spawn_blocking(move || {
                 let _disk_slot = disk_slot;
+                // The blocking pool can queue even after admission. A retired
+                // card's probe need not reopen the disk cache when dequeued.
+                if disk_generation.load(Ordering::Acquire) != load_epoch || !disk_ticket.upgrade().is_some_and(|ticket| ticket.active()) {
+                    return DiskHit::Retired;
+                }
                 use std::io::Read as _;
                 if let Ok(file) = std::fs::File::open(&probe_path) {
+                    // Check freshness on the open image, not a second lookup
+                    // of a name that a different context may have replaced.
+                    let fresh = cache_only || file.metadata()
+                        .and_then(|meta| meta.modified())
+                        .ok().and_then(|at| SystemTime::now().duration_since(at).ok())
+                        .is_some_and(|elapsed| elapsed < FRESH_FOR);
                     let mut bytes = Vec::new();
                     if file.take(MAX_READY_BYTES as u64 + 1).read_to_end(&mut bytes).is_err() {
                         return DiskHit::Miss;
@@ -611,7 +625,7 @@ impl BytesLoader for ImageCache {
                     }
                     let meta = read_meta(&probe_path);
                     let header = ArtworkHeader::inspect(&bytes);
-                    if cache_only || age(&probe_path).is_some_and(|a| a < FRESH_FOR) {
+                    if fresh {
                         DiskHit::Fresh(bytes, meta.mime, header)
                     } else {
                         DiskHit::Stale(bytes, meta, header)
@@ -630,6 +644,7 @@ impl BytesLoader for ImageCache {
             .unwrap_or(DiskHit::Miss);
 
             let (has_saved, meta) = match disk {
+                DiskHit::Retired => return,
                 DiskHit::Fresh(bytes, mime, header) => {
                     done(Entry::Ready(Bytes::from(bytes), mime, std::time::Instant::now(), header));
                     return;
@@ -893,6 +908,30 @@ impl TextureLru {
         });
     }
 
+    /// One snapshot of all tracked, live option/size variants. Only use its
+    /// per-URI costs if they reconcile with the underlying loader's total.
+    fn reconciled_costs(
+        &self,
+        manager: &egui::epaint::textures::TextureManager,
+        total: usize,
+    ) -> Option<HashMap<&str, usize>> {
+        let mut seen = HashSet::new();
+        let mut costs = HashMap::with_capacity(self.used.len());
+        let mut sum = 0usize;
+        for (uri, entry) in &self.used {
+            let mut group = 0usize;
+            for &id in &entry.handles {
+                if !seen.insert(id) {
+                    return None;
+                }
+                group = group.checked_add(manager.meta(id)?.bytes_used())?;
+            }
+            sum = sum.checked_add(group)?;
+            costs.insert(uri.as_str(), group);
+        }
+        (sum == total).then_some(costs)
+    }
+
     fn remove(&mut self, uri: &str) -> bool {
         self.used.remove(uri).is_some()
     }
@@ -1045,7 +1084,8 @@ impl UnloadUnused {
         // Check GPU byte ceiling outside `self.lru` lock so spikes past
         // MAX_TEXTURE_BYTES trigger immediate eviction on the same frame
         // (never delayed up to 1s by the periodic sweep throttle).
-        let over_bytes = self.inner.byte_size() > MAX_TEXTURE_BYTES;
+        let mut bytes = self.inner.byte_size();
+        let over_bytes = bytes > MAX_TEXTURE_BYTES;
         let (active_pass, stale, over_entries) = {
             // The inner loader may have released stale size buckets in
             // end_pass. Prune with the real texture manager before counting.
@@ -1065,23 +1105,45 @@ impl UnloadUnused {
             let still_over = lru.handle_count() > MAX_TEXTURE_ENTRIES;
             (active_pass, stale, still_over)
         };
-        for uri in stale {
-            self.inner.forget(&uri);
+        if !stale.is_empty() {
+            for uri in stale {
+                self.inner.forget(&uri);
+            }
+            bytes = self.inner.byte_size();
         }
-        if over_entries || self.inner.byte_size() > MAX_TEXTURE_BYTES {
-            let (candidates, mut lru_len) = {
+        if over_entries || bytes > MAX_TEXTURE_BYTES {
+            let (candidates, mut lru_len, mut accounted) = {
+                let manager = self.manager.as_ref().and_then(Weak::upgrade);
+                let manager = manager.as_ref().map(|m| m.read());
                 let lru = lock_unpoisoned(&self.lru);
-                (lru.lru_candidates(active_pass), lru.handle_count())
+                let costs = manager.as_ref().and_then(|m| lru.reconciled_costs(m, bytes));
+                let candidates: Vec<_> = lru.lru_candidates(active_pass).into_iter()
+                    .map(|uri| {
+                        let freed = costs.as_ref().and_then(|costs| costs.get(uri.as_str()).copied());
+                        (uri, freed)
+                    })
+                    .collect();
+                (candidates, lru.handle_count(), costs.is_some())
             };
-            for uri in candidates {
-                let over_cap = lru_len > TARGET_TEXTURE_ENTRIES
-                    || self.inner.byte_size() > TARGET_TEXTURE_BYTES;
-                if !over_cap {
-                    break;
+            // Avoid rescanning the whole texture loader for every URI in a
+            // pressure sweep. Still verify the measured stop and revert to
+            // measured eviction if the snapshot no longer agrees.
+            for (uri, freed) in candidates {
+                if lru_len <= TARGET_TEXTURE_ENTRIES {
+                    if !accounted || bytes <= TARGET_TEXTURE_BYTES {
+                        bytes = self.inner.byte_size();
+                        if bytes <= TARGET_TEXTURE_BYTES {
+                            break;
+                        }
+                        accounted = false;
+                    }
                 }
                 if let Some(count) = lock_unpoisoned(&self.lru).remove_if_unused(&uri, active_pass) {
                     lru_len = lru_len.saturating_sub(count);
                     self.inner.forget(&uri);
+                    if let Some(freed) = freed.filter(|_| accounted) {
+                        bytes = bytes.saturating_sub(freed);
+                    }
                 }
             }
         }
@@ -2203,6 +2265,28 @@ mod tests {
         assert!(ctx.tex_manager().read().meta(ids[0][0]).is_some());
         assert!(ctx.tex_manager().read().meta(ids[1][0]).is_none());
         assert!(ctx.tex_manager().read().meta(ids[1][1]).is_none());
+    }
+
+    #[test]
+    fn w40_pressure_snapshot_sums_only_live_exact_option_handles() {
+        const PREFIX: &str = "fixture:w40/";
+        let (ctx, cache) = still_texture_fixture(PREFIX, [8, 8]);
+        let a = "fixture:w40/A";
+        let b = "fixture:w40/B";
+        let linear = w28_fixture_texture(&ctx, a, egui::TextureOptions::LINEAR);
+        let nearest = w28_fixture_texture(&ctx, a, egui::TextureOptions::NEAREST);
+        let other = w28_fixture_texture(&ctx, b, egui::TextureOptions::LINEAR);
+        assert_ne!(linear, nearest);
+        let measured = cache.inner.byte_size();
+        let manager = ctx.tex_manager();
+        let manager = manager.read();
+        let lru = lock_unpoisoned(&cache.lru);
+        let costs = lru.reconciled_costs(&manager, measured).unwrap();
+        assert_eq!(costs[a], manager.meta(linear).unwrap().bytes_used()
+            + manager.meta(nearest).unwrap().bytes_used());
+        assert_eq!(costs[b], manager.meta(other).unwrap().bytes_used());
+        assert!(lru.reconciled_costs(&manager, measured + 1).is_none());
+        assert!(lru.lru_candidates(0).is_empty(), "snapshot does not unpin painted textures");
     }
 
     #[test]
