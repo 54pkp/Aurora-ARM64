@@ -23,6 +23,7 @@ const MAX_RADIUS: usize = (MAX_PAIRS - 1) * 2;
 pub(crate) struct BackdropBlur {
     sigma_points: f32,
     launcher_qam: bool,
+    preserve_destination_alpha: bool,
 }
 
 impl BackdropBlur {
@@ -30,11 +31,15 @@ impl BackdropBlur {
 
     pub(crate) fn kernel(self, pixels_per_point: f32) -> Option<BlurKernel> {
         let sigma_points = self.sigma_points();
-        if self.launcher_qam {
+        let mut kernel = if self.launcher_qam {
             BlurKernel::launcher_qam(sigma_points, pixels_per_point)
         } else {
             BlurKernel::new(sigma_points, pixels_per_point)
-        }
+        }?;
+        // The draw-buffer capture compatibility is independent of the
+        // compositor alpha policy, including the ordinary-sized D01 dialog.
+        kernel.preserve_destination_alpha = self.preserve_destination_alpha;
+        Some(kernel)
     }
 }
 
@@ -45,7 +50,19 @@ pub(crate) fn paint_power_backdrop(
     extent: f32,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
-    paint_dimmed_backdrop(painter, rect, points_per_css_px, extent, D01_DIM, D01_BLUR_CSS_PX, callback);
+    paint_dimmed_backdrop(painter, rect, points_per_css_px, extent, D01_DIM, D01_BLUR_CSS_PX, false, callback);
+}
+
+/// D01 dialog has the same verified dim and narrow Gaussian as Power; its
+/// existing root Glow transport retains the window's destination alpha.
+pub(crate) fn paint_dialog_backdrop(
+    painter: &Painter,
+    rect: Rect,
+    points_per_css_px: f32,
+    extent: f32,
+    callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
+) {
+    paint_dimmed_backdrop(painter, rect, points_per_css_px, extent, D01_DIM, D01_BLUR_CSS_PX, true, callback);
 }
 
 fn paint_dimmed_backdrop(
@@ -55,6 +72,7 @@ fn paint_dimmed_backdrop(
     extent: f32,
     dim: f32,
     blur_css_px: f32,
+    preserve_destination_alpha: bool,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
     let rect = rect.intersect(painter.clip_rect());
@@ -68,8 +86,11 @@ fn paint_dimmed_backdrop(
     }
     let p = painter.with_clip_rect(rect);
     let sigma_points = blur_css_px * points_per_css_px * extent;
-    if sigma_points.is_finite() && sigma_points > 0.0 {
-        if let Some(callback) = callback(BackdropBlur { sigma_points, launcher_qam: false }) {
+    // Native callbacks do not inherit Painter's opacity. A faded/occluded
+    // modal must not blur at full strength while its ordinary veil fades.
+    // As for BackgroundGlass, keep only the honest opacity-scaled dim.
+    if p.opacity() >= 0.999 && sigma_points.is_finite() && sigma_points > 0.0 {
+        if let Some(callback) = callback(BackdropBlur { sigma_points, launcher_qam: false, preserve_destination_alpha }) {
             p.add(egui::PaintCallback { rect, callback });
         }
     }
@@ -108,7 +129,7 @@ pub(crate) fn paint_background_glass_blur(
     let rect = exposed.intersect(painter.clip_rect());
     let sigma_points = blur_css_px * scale * extent.clamp(0.0, 1.0);
     if rect.is_positive() && sigma_points > 0.0 && sigma_points.is_finite() {
-        if let Some(callback) = callback(BackdropBlur { sigma_points, launcher_qam: true }) {
+        if let Some(callback) = callback(BackdropBlur { sigma_points, launcher_qam: true, preserve_destination_alpha: true }) {
             painter.with_clip_rect(rect).add(egui::PaintCallback { rect, callback });
         }
     }
@@ -289,6 +310,65 @@ pub(crate) use software::blur_rgba8;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w41_d01_dialog_alpha_policy_matches_its_kernel_without_changing_blur_or_dim() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(60.0, 40.0));
+        let mut kernels = Vec::new();
+        let dim = Color32::from_black_alpha((255.0 * D01_DIM).round() as u8);
+        for dialog in [false, true] {
+            let mut kernel = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(rect);
+                let save = |blur: BackdropBlur| { kernel = blur.kernel(1.0); None };
+                if dialog { paint_dialog_backdrop(&p, rect, 1.0, 1.0, save); }
+                else { paint_power_backdrop(&p, rect, 1.0, 1.0, save); }
+            });
+            assert_eq!(out.shapes.iter().filter(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(r) if r.rect == rect && r.fill == dim)).count(), 1);
+            kernels.push(kernel.unwrap());
+            out.textures_delta.clear();
+        }
+        assert_eq!(kernels[0].radius, kernels[1].radius);
+        assert_eq!(kernels[0].weights, kernels[1].weights);
+        assert!(!kernels[0].preserve_destination_alpha && kernels[1].preserve_destination_alpha);
+        let mut original = vec![0; 12 * 6 * 4];
+        for (i, pixel) in original.chunks_exact_mut(4).enumerate() {
+            pixel.copy_from_slice(&[70, 90, 110, if i % 12 < 6 { 0 } else { 255 }]);
+        }
+        let mut power = original.clone();
+        let mut dialog = original.clone();
+        let sample = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(12.0, 6.0));
+        assert!(blur_rgba8(&mut power, 12, 6, sample, &kernels[0]));
+        assert!(blur_rgba8(&mut dialog, 12, 6, sample, &kernels[1]));
+        assert!(power.chunks_exact(4).zip(dialog.chunks_exact(4)).all(|(a,b)| a[..3] == b[..3]));
+        assert!(dialog.chunks_exact(4).zip(original.chunks_exact(4)).all(|(a,b)| a[3] == b[3]));
+        assert!(power.chunks_exact(4).zip(original.chunks_exact(4)).any(|(a,b)| a[3] != b[3]));
+
+    }
+
+    #[test]
+    fn w41_faded_d01_does_not_emit_unattenuated_callback() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(60.0, 40.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            let mut p = ui.painter().with_clip_rect(rect);
+            p.set_opacity(0.5);
+            paint_dialog_backdrop(&p, rect, 1.0, 1.0, |_| {
+                panic!("callback cannot inherit painter opacity");
+            });
+        });
+        assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Callback(_))));
+        let dims: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.rect == rect && r.fill.r() == 0 && r.fill.g() == 0
+                && r.fill.b() == 0 && r.fill.a() > 0 => Some(r.fill.a()),
+            _ => None,
+        }).collect();
+        assert_eq!(dims.len(), 1);
+        assert!(dims[0] < (255.0 * D01_DIM).round() as u8);
+        out.textures_delta.clear();
+    }
+
     #[test]
     fn unavailable_transport_keeps_a_single_clipped_dim_without_fake_blur() {
         let ctx = egui::Context::default();
@@ -558,7 +638,7 @@ mod tests {
 
 #[test]
 fn qam_high_dpi_retains_exact_sigma_within_bounded_halo() {
-    let marker = BackdropBlur { sigma_points: QAM_BLUR_SIGMA_CSS_PX, launcher_qam: true };
+    let marker = BackdropBlur { sigma_points: QAM_BLUR_SIGMA_CSS_PX, launcher_qam: true, preserve_destination_alpha: true };
     for ppp in [2.0, 2.5, 3.0, 4.0, 5.0] {
         let k = marker.kernel(ppp).unwrap();
         assert_eq!(k.radius, (3.0 * QAM_BLUR_SIGMA_CSS_PX * ppp).ceil() as usize);
