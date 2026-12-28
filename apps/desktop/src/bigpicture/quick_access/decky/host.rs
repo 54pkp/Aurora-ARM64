@@ -553,6 +553,7 @@ pub(super) struct Host {
     gesture_origin: Option<GestureOrigin>,
     last_web_close: Option<CloseReason>,
     pointer: Option<touch::Contact>,
+    wheel: Option<touch::WheelWitness>,
     ctx: egui::Context,
     loopback_view: Option<LoopbackWebView>,
 }
@@ -618,28 +619,33 @@ fn steam_plugin_panel_span(rows: &DrawerRows<'_>) -> egui::Rangef {
 
 /// Paint a non-squeezing status pill docked to the bottom edge of `full_rect`
 /// so non-blocking warnings never shift or rescale the Steam WebView viewport.
-fn paint_steam_overlay_notice(painter: &egui::Painter, full_rect: Rect, notice: &str, s: f32) {
-    if !full_rect.is_positive() || full_rect.width() < 40.0 || full_rect.height() < 40.0 {
-        return;
+fn paint_steam_overlay_notice(painter: &egui::Painter, full_rect: Rect, notice: &str, s: f32) -> Option<Rect> {
+    if !full_rect.is_finite() || !full_rect.is_positive() || !s.is_finite() || s <= 0.0
+        || full_rect.width() < 40.0 || full_rect.height() < 40.0
+    {
+        return None;
     }
     let margin = 12.0 * s;
+    let bounds = full_rect.shrink(margin);
+    if !bounds.is_positive() {
+        return None;
+    }
     let pad_x = 12.0 * s;
     let pad_y = 8.0 * s;
-    let max_w = (full_rect.width() - margin * 2.0).max(40.0);
-    let inner_w = (max_w - pad_x * 2.0 - 4.0 * s).max(24.0);
+    let inner_w = (bounds.width() - pad_x * 2.0 - 4.0 * s).max(1.0);
     let galley = painter.layout(
         notice.to_owned(),
         w::font(13.5 * s),
         crate::bigpicture::steam_skin::SpPalette::HIGH_EMPHASIS,
         inner_w,
     );
-    let banner_h = (galley.size().y + pad_y * 2.0)
-        .min((full_rect.height() - margin * 2.0).max(28.0 * s))
-        .max(28.0 * s);
-    let banner = Rect::from_min_max(
-        pos2(full_rect.left() + margin, (full_rect.bottom() - margin - banner_h).max(full_rect.top() + margin)),
-        pos2(full_rect.right() - margin, full_rect.bottom() - margin),
-    );
+    let banner_h = (galley.size().y + pad_y * 2.0).max(28.0 * s).min(bounds.height());
+    let banner = Rect::from_min_max(pos2(bounds.left(), bounds.bottom() - banner_h), bounds.max);
+    let visible = banner.intersect(painter.clip_rect());
+    if !visible.is_positive() {
+        return None;
+    }
+    let painter = painter.with_clip_rect(visible);
     painter.rect_filled(banner, paint::radius(4.0 * s), super::renderer::presentation::STEAM_SURFACE_BG);
     painter.rect_filled(
         Rect::from_min_size(banner.min, vec2((3.0 * s).max(2.0), banner.height())),
@@ -651,6 +657,7 @@ fn paint_steam_overlay_notice(painter: &egui::Painter, full_rect: Rect, notice: 
         galley,
         crate::bigpicture::steam_skin::SpPalette::HIGH_EMPHASIS,
     );
+    Some(visible)
 }
 
 fn draw_size(width: f32, height: f32) -> [u32; 2] {
@@ -1056,6 +1063,7 @@ impl Host {
             gesture_origin: None,
             last_web_close: None,
             pointer: None,
+            wheel: None,
             ctx: rows.ui.ctx().clone(),
             loopback_view: None,
         }
@@ -1131,6 +1139,7 @@ impl Host {
         self.gesture_origin = None;
         self.last_web_close = None;
         self.pointer = None;
+        self.wheel = None;
         self.loopback_view = None;
     }
     pub(super) fn always_render(&self) -> bool {
@@ -1560,6 +1569,7 @@ impl Host {
     }
 
     pub(super) fn cancel_touch(&mut self) {
+        self.wheel = None;
         let had_contact = if let Some(contact) = self.pointer.take() {
             let [x, y] = contact.last;
             self.page_best_effort("pointer", json!({"kind":"cancel","x":x,"y":y}));
@@ -1573,7 +1583,7 @@ impl Host {
         }
     }
 
-    fn point(&mut self, rows: &DrawerRows<'_>, rect: Rect) {
+    fn point(&mut self, rows: &DrawerRows<'_>, rect: Rect, cover: Option<Rect>) {
         if !rows.active || self.editing() {
             self.cancel_touch();
             return;
@@ -1582,9 +1592,16 @@ impl Host {
             return;
         }
         let mut next = self.pointer;
-        let batch = rows
-            .ui
-            .input(|input| touch::collect(&mut next, input, rect, rows.clip, self.size, rows.s));
+        let mut wheel = self.wheel.take();
+        let surface = touch::Surface {
+            rect,
+            clip: rows.clip.intersect(rows.ui.painter().clip_rect()),
+            cover,
+            size: self.size,
+            scale: rows.s,
+        };
+        let frame = rows.ui.ctx().cumulative_frame_nr();
+        let batch = rows.ui.input(|input| touch::collect(&mut next, &mut wheel, frame, input, surface));
         // Never enqueue only the beginning of a batch. Keep one slot for
         // cancelling a captured contact if the renderer is falling behind.
         let reserve = usize::from(next.is_some());
@@ -1610,6 +1627,9 @@ impl Host {
             && self.actions.as_ref().map_or(0, mpsc::Sender::capacity) > reserve
         {
             self.page_best_effort("pointer", json!({"kind":"wheel","x":x,"y":y,"delta":delta}));
+            if self.actions.is_some() {
+                self.wheel = wheel;
+            }
         }
     }
 
@@ -2167,10 +2187,9 @@ impl Host {
                         Color32::WHITE,
                     );
                     body.y = rect.bottom();
-                    if let Some(notice) = overlay_notice {
-                        paint_steam_overlay_notice(body.ui.painter(), full_rect, notice, body.s);
-                    }
-                    self.point(body, rect);
+                    let cover = overlay_notice
+                        .and_then(|notice| paint_steam_overlay_notice(body.ui.painter(), full_rect, notice, body.s));
+                    self.point(body, rect, cover);
                 } else {
                     let ctx = body.ui.ctx().clone();
                     if let Some(fallback) = self.ensure_steam_fallback_texture(&ctx) {
@@ -2182,7 +2201,7 @@ impl Host {
                         );
                     }
                     if let Some(notice) = overlay_notice {
-                        paint_steam_overlay_notice(body.ui.painter(), full_rect, notice, body.s);
+                        let _ = paint_steam_overlay_notice(body.ui.painter(), full_rect, notice, body.s);
                     }
                     body.y = full_rect.bottom();
                     let remaining = self
@@ -2264,7 +2283,7 @@ impl Host {
             Color32::WHITE,
         );
         rows.y = rect.bottom();
-        self.point(rows, rect);
+        self.point(rows, rect, None);
         None
     }
 }
@@ -2453,6 +2472,7 @@ mod tests {
             gesture_origin: None,
             last_web_close: None,
             pointer: None,
+            wheel: None,
             ctx: egui::Context::default(),
             loopback_view: None,
         };
