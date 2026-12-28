@@ -139,6 +139,55 @@ fn level_rect_scaled(screen: Rect, toast_anchor: Align2, text_factor: f32) -> Op
     Some(Rect::from_min_size(pos2(x, y), vec2(width, height)))
 }
 
+// Value clipping at the right edge can turn 100% into a false 00% on a
+// narrow toast-adjacent card. Keep the measured numeric value intact; fit
+// the value independently and elide the label/reason only if necessary.
+fn paint_level_text(p: &egui::Painter, area: Rect, cy: f32, label: &str, value: &str,
+    font: FontId, color: egui::Color32, numeric: bool)
+{
+    if !area.is_positive() || !area.is_finite() { return; }
+    let gap = 5.0;
+    let full_value = p.layout_no_wrap(value.to_owned(), font.clone(), color);
+    let budget = area.width() * 0.56;
+    let mut value_font = font.clone();
+    if numeric && full_value.size().x > budget {
+        value_font.size = (font.size * budget / full_value.size().x).max(7.0).min(font.size);
+    }
+    let mut value_galley = p.layout_no_wrap(value.to_owned(), value_font.clone(), color);
+    // All current numeric readings have at most four characters. If an
+    // extremely small surface cannot fit even the minimum font, withhold
+    // it rather than paint a prefix or suffix with a different meaning.
+    if numeric && value_galley.size().x > budget {
+        value_galley = p.layout_no_wrap("--".to_owned(), value_font, color);
+    }
+    if !numeric && value_galley.size().x > budget {
+        let mut job = egui::text::LayoutJob::simple(value.to_owned(), font.clone(), color, budget);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        value_galley = p.layout_job(job);
+    }
+    let value_w = value_galley.size().x;
+    if value_w > budget || value_galley.size().y > area.height() { return; }
+    let split = area.right() - value_w;
+    let label_budget = (split - area.left() - gap).max(0.0);
+    let mut label_galley = p.layout_no_wrap(label.to_owned(), font.clone(), color);
+    if label_galley.size().x > label_budget {
+        let mut job = egui::text::LayoutJob::simple(label.to_owned(), font, color, label_budget);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        label_galley = p.layout_job(job);
+    }
+    let p = p.with_clip_rect(area);
+    if label_galley.size().x <= label_budget && label_galley.size().y <= area.height() {
+        p.galley(pos2(area.left(), cy - label_galley.size().y * 0.5) - label_galley.rect.min.to_vec2(),
+            label_galley, color);
+    }
+    p.galley(pos2(split, cy - value_galley.size().y * 0.5) - value_galley.rect.min.to_vec2(),
+        value_galley, color);
+}
+
 impl LevelHud {
     pub(super) fn needs_audio_refresh(&mut self, now: f64) -> bool {
         let now = self.sampled_floor(now);
@@ -380,14 +429,8 @@ impl LevelHud {
                 let extra = size.y - 44.0;
                 let text_rect = Rect::from_min_max(r.min + vec2(16.0, 0.0),
                     pos2(r.right() - 16.0, r.top() + 26.0 + extra));
-                let value_w = p.layout_no_wrap(value.clone(), font.clone(), fg).size().x.min(text_rect.width() * 0.56);
-                let split = text_rect.right() - value_w;
-                let left = Rect::from_min_max(text_rect.min, pos2((split - 5.0).max(text_rect.left()), text_rect.bottom()));
-                let right = Rect::from_min_max(pos2(split, text_rect.top()), text_rect.max);
-                p.with_clip_rect(slot.intersect(left)).text(r.min + vec2(16.0, 14.0 + extra * 0.5),
-                    Align2::LEFT_CENTER, label, font.clone(), fg);
-                p.with_clip_rect(slot.intersect(right)).text(pos2(r.right() - 16.0, r.top() + 14.0 + extra * 0.5),
-                    Align2::RIGHT_CENTER, value, font, fg);
+                paint_level_text(&p, text_rect, r.top() + 14.0 + extra * 0.5,
+                    label, &value, font, fg, percent.is_some() && value.ends_with('%'));
                 let bar = Rect::from_min_max(r.min + vec2(16.0, 29.0 + extra), pos2(r.right() - 16.0, r.top() + 33.0 + extra));
                 p.rect_filled(bar, 2, rail.gamma_multiply(alpha));
                 if let Some(pct) = percent.filter(|&p| p > 0) {
@@ -459,6 +502,39 @@ mod tests {
             assert!(r.height() > last);
             last = r.height();
         }
+    }
+
+    #[test]
+    fn w47_narrow_hardware_card_keeps_the_full_value_at_scaled_size() {
+        let ctx = Context::default();
+        let (_, value, percent) = volume(100).display();
+        assert_eq!(value, "100%");
+        assert_eq!(percent, Some(100));
+        let screen = Rect::from_min_size(pos2(5.0, 5.0), vec2(160.0, 160.0));
+        let area = Rect::from_min_size(pos2(20.0, 20.0), vec2(52.0, 35.0));
+        let color = egui::Color32::WHITE;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| paint_level_text(ui.painter(), area, area.center().y,
+                "Brightness long label", &value, FontId::proportional(21.0), color, true));
+        let mut ink = Vec::new();
+        let mut found = false;
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                let rect = text.galley.rect.translate(text.pos.to_vec2());
+                assert!(area.expand(0.5).contains_rect(rect));
+                assert!(clipped.clip_rect.expand(0.5).contains_rect(rect));
+                if text.galley.text() == "100%" {
+                    assert!(!text.galley.elided);
+                    found = true;
+                } else {
+                    assert_ne!(text.galley.text(), "00%");
+                }
+                assert!(!ink.iter().any(|previous: &Rect| previous.intersect(rect).is_positive()));
+                ink.push(rect);
+            }
+        }
+        assert!(found, "readout must remain whole rather than clipped");
+        out.textures_delta.clear();
     }
 
     #[test]
