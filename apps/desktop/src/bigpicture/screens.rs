@@ -11735,6 +11735,19 @@ fn discovery_queue_view(
     }
 }
 
+fn open_discovery_store_app(
+    bp: &mut BigPicture,
+    id: AppId,
+    opener: Id,
+    now: f64,
+    revoke_step: impl FnOnce(),
+) {
+    revoke_step();
+    // Remember the activated opener even on touch; the parent owns its scroll.
+    bp.focus.current = Some(opener);
+    bp.open(Page::StoreApp(id), now);
+}
+
 fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, pos: usize) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
@@ -11742,12 +11755,12 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
     let mut y = top + 16.0 * s;
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
 
-    if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_poll_advance(cx, pos)).flatten() {
-        bp.replace_top(Page::DiscoveryQueue(next_pos), f.now);
-        return y - top + 90.0 * s;
-    }
-
-    let state = with_store(f.app, f.actions, |st, cx| st.bp_discovery_state(cx));
+    let (state, card, entered) = with_store(f.app, f.actions, |st, cx| {
+        let entered = st.bp_discovery_enter_visit(bp.page_focus_epoch);
+        let state = st.bp_discovery_state(cx);
+        (Some(state), st.bp_discovery_card(pos), entered)
+    })
+    .unwrap_or((None, None, false));
     let (id, total) = match discovery_queue_view(state, pos) {
         DiscoveryQueueView::Item { id, total } => (id, total),
         DiscoveryQueueView::Error(err) => {
@@ -11816,6 +11829,21 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
         }
     };
 
+    let Some(card) = card else {
+        return y - top + 120.0 * s;
+    };
+    let det_id = card.focus_id("bp-dq-details");
+    if entered && bp.slide < 0.0 && bp.focus.current == Some(det_id) {
+        // Back found the exact opener on this card. Preserve the parent
+        // scroller rather than revealing the control again on this arrival.
+        bp.focus.moved = false;
+    }
+    let poll_step = |bp: &mut BigPicture, f: &mut Frame| {
+        if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_poll_advance(cx, card)).flatten() {
+            bp.replace_top(Page::DiscoveryQueue(next_pos), f.now);
+        }
+    };
+
     let progress = t!("{n} of {total}", n = pos + 1, total = total);
     heading(ui, f, &mut y, &format!("{}  ·  {progress}", t!("Your discovery queue")));
 
@@ -11837,23 +11865,25 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
             width,
             usize::MAX,
         ).bottom() + 24.0 * s;
-        let next_id = Id::unique(("bp-dq-next", pos));
+        let next_id = card.focus_id("bp-dq-next");
         bp.preferred = Some(next_id);
         let (r_next, hit_next) = button(bp, ui, f, next_id, pos2(left, y), 0.0, Some(icons::ARROW_RIGHT), next_label, Kind::Primary, None);
         if hit_next.activated && !advancing {
-            if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_advance(cx, pos, id)).flatten() {
+            if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_advance(cx, card)).flatten() {
                 bp.replace_top(Page::DiscoveryQueue(next_pos), f.now);
                 return y - top + 120.0 * s;
             }
         }
-        let (r_allow, hit_allow) = button(bp, ui, f, Id::unique(("bp-dq-allow", pos)), pos2(r_next.right() + 20.0 * s, y), 0.0, Some(icons::STORE), t!("View page"), Kind::Secondary, None);
+        let (r_allow, hit_allow) = button(bp, ui, f, card.focus_id("bp-dq-allow"), pos2(r_next.right() + 20.0 * s, y), 0.0, Some(icons::STORE), t!("View page"), Kind::Secondary, None);
         if hit_allow.activated {
             with_store(f.app, f.actions, |st, _| st.allow_big_picture_page(id));
         }
-        let (_, hit_back) = button(bp, ui, f, Id::unique(("bp-dq-mature-back", pos)), pos2(r_allow.right() + 20.0 * s, y), 0.0, Some(icons::ARROW_LEFT), t!("Back"), Kind::Secondary, None);
+        let (_, hit_back) = button(bp, ui, f, card.focus_id("bp-dq-mature-back"), pos2(r_allow.right() + 20.0 * s, y), 0.0, Some(icons::ARROW_LEFT), t!("Back"), Kind::Secondary, None);
         if hit_back.activated {
             with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
             bp.back(f.now);
+        } else {
+            poll_step(bp, f);
         }
         return y - top + 120.0 * s;
     }
@@ -11903,10 +11933,9 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
             None
         };
 
-        let next_id = Id::unique(("bp-dq-next", pos));
-        let det_id = Id::unique(("bp-dq-details", pos));
-        let wish_id = Id::unique(("bp-dq-wish", pos));
-        let ignore_id = Id::unique(("bp-dq-ignore", pos));
+        let next_id = card.focus_id("bp-dq-next");
+        let wish_id = card.focus_id("bp-dq-wish");
+        let ignore_id = card.focus_id("bp-dq-ignore");
         bp.preferred = Some(next_id);
         let action_ids = [
             (ssse::DiscoveryAction::Next, next_id),
@@ -11967,7 +11996,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
             bp,
             ui,
             f,
-            Id::unique(("bp-dq-follow", pos)),
+            card.focus_id("bp-dq-follow"),
             pos2(extra_x, extra_y),
             0.0,
             Some(follow_icon),
@@ -11984,7 +12013,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
                 bp,
                 ui,
                 f,
-                Id::unique(("bp-dq-prev", pos)),
+                card.focus_id("bp-dq-prev"),
                 pos2(extra_x, extra_y),
                 0.0,
                 Some(icons::ARROW_LEFT),
@@ -12003,7 +12032,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
             bp,
             ui,
             f,
-            Id::unique(("bp-dq-back", pos)),
+            card.focus_id("bp-dq-back"),
             pos2(extra_x, extra_y),
             0.0,
             Some(icons::ARROW_LEFT),
@@ -12021,13 +12050,15 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
         if let Some(act) = activated_action {
             match act {
                 ssse::DiscoveryAction::Next if !advancing => {
-                    if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_advance(cx, pos, id)).flatten() {
+                    if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_advance(cx, card)).flatten() {
                         bp.replace_top(Page::DiscoveryQueue(next_pos), f.now);
                         return extra_y - top + 24.0 * s;
                     }
                 }
                 ssse::DiscoveryAction::ViewStorePage => {
-                    bp.open(Page::StoreApp(id), f.now);
+                    open_discovery_store_app(bp, id, det_id, f.now, || {
+                        with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
+                    });
                     return extra_y - top + 24.0 * s;
                 }
                 ssse::DiscoveryAction::AddToWishlist => {
@@ -12036,7 +12067,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
                     }
                 }
                 ssse::DiscoveryAction::Ignore if !advancing => {
-                    if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_ignore_and_advance(cx, pos, id)).flatten() {
+                    if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_ignore_and_advance(cx, card)).flatten() {
                         bp.replace_top(Page::DiscoveryQueue(next_pos), f.now);
                         return extra_y - top + 24.0 * s;
                     }
@@ -12044,6 +12075,9 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
                 ssse::DiscoveryAction::Next | ssse::DiscoveryAction::Ignore => {}
             }
         }
+        // A View Store Page / Previous / Back activation above wins over a
+        // confirmed old step in the same frame.
+        poll_step(bp, f);
         return extra_y - top + 24.0 * s;
     }
 
@@ -12096,12 +12130,12 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
     }
 
     y = header.bottom() + 36.0 * s;
-    let next_id = Id::unique(("bp-dq-next", pos));
+    let next_id = card.focus_id("bp-dq-next");
     bp.preferred = Some(next_id);
     let mut x = left;
     let (r_next, hit_next) = button(bp, ui, f, next_id, pos2(x, y), 0.0, Some(icons::ARROW_RIGHT), next_label, Kind::Primary, None);
     if hit_next.activated && !advancing {
-        if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_advance(cx, pos, id)).flatten() {
+        if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_advance(cx, card)).flatten() {
             bp.replace_top(Page::DiscoveryQueue(next_pos), f.now);
             return y - top + 120.0 * s;
         }
@@ -12112,9 +12146,11 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
         x = left;
         y += 88.0 * s;
     }
-    let (r_det, hit_det) = button(bp, ui, f, Id::unique(("bp-dq-details", pos)), pos2(x, y), 0.0, Some(icons::STORE), details_label, Kind::Secondary, None);
+    let (r_det, hit_det) = button(bp, ui, f, det_id, pos2(x, y), 0.0, Some(icons::STORE), details_label, Kind::Secondary, None);
     if hit_det.activated {
-        bp.open(Page::StoreApp(id), f.now);
+        open_discovery_store_app(bp, id, det_id, f.now, || {
+            with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
+        });
         return y - top + 120.0 * s;
     }
     x = r_det.right() + 18.0 * s;
@@ -12124,7 +12160,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
             x = left;
             y += 88.0 * s;
         }
-        let (r_prev, hit_prev) = button(bp, ui, f, Id::unique(("bp-dq-prev", pos)), pos2(x, y), 0.0, Some(icons::ARROW_LEFT), prev_label, Kind::Secondary, None);
+        let (r_prev, hit_prev) = button(bp, ui, f, card.focus_id("bp-dq-prev"), pos2(x, y), 0.0, Some(icons::ARROW_LEFT), prev_label, Kind::Secondary, None);
         if hit_prev.activated {
             with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
             bp.replace_top(Page::DiscoveryQueue(pos - 1), f.now);
@@ -12143,7 +12179,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
             x = left;
             y += 88.0 * s;
         }
-        let (r_wish, hit_wish) = button(bp, ui, f, Id::unique(("bp-dq-wish", pos)), pos2(x, y), 0.0, Some(icons::HEART), w_label, Kind::Secondary, None);
+        let (r_wish, hit_wish) = button(bp, ui, f, card.focus_id("bp-dq-wish"), pos2(x, y), 0.0, Some(icons::HEART), w_label, Kind::Secondary, None);
         if hit_wish.activated {
             with_store(f.app, f.actions, |st, cx| st.toggle_wishlist(cx, id, wished));
         }
@@ -12156,7 +12192,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
         x = left;
         y += 88.0 * s;
     }
-    let (r_follow, hit_follow) = button(bp, ui, f, Id::unique(("bp-dq-follow", pos)), pos2(x, y), 0.0, Some(follow_icon), follow_label, Kind::Secondary, None);
+    let (r_follow, hit_follow) = button(bp, ui, f, card.focus_id("bp-dq-follow"), pos2(x, y), 0.0, Some(follow_icon), follow_label, Kind::Secondary, None);
     if hit_follow.activated {
         with_store(f.app, f.actions, |st, cx| st.bp_discovery_toggle_follow(cx, id));
     }
@@ -12168,9 +12204,9 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
         x = left;
         y += 88.0 * s;
     }
-    let (r_ign, hit_ign) = button(bp, ui, f, Id::unique(("bp-dq-ignore", pos)), pos2(x, y), 0.0, Some(ignore_icon), ignore_label, Kind::Secondary, None);
+    let (r_ign, hit_ign) = button(bp, ui, f, card.focus_id("bp-dq-ignore"), pos2(x, y), 0.0, Some(ignore_icon), ignore_label, Kind::Secondary, None);
     if hit_ign.activated && !advancing {
-        if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_ignore_and_advance(cx, pos, id)).flatten() {
+        if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_ignore_and_advance(cx, card)).flatten() {
             bp.replace_top(Page::DiscoveryQueue(next_pos), f.now);
             return y - top + 120.0 * s;
         }
@@ -12181,10 +12217,12 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
         x = left;
         y += 88.0 * s;
     }
-    let (_, hit_back) = button(bp, ui, f, Id::unique(("bp-dq-back", pos)), pos2(x, y), 0.0, Some(icons::ARROW_LEFT), back_label, Kind::Secondary, None);
+    let (_, hit_back) = button(bp, ui, f, card.focus_id("bp-dq-back"), pos2(x, y), 0.0, Some(icons::ARROW_LEFT), back_label, Kind::Secondary, None);
     if hit_back.activated {
         with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
         bp.back(f.now);
+    } else {
+        poll_step(bp, f);
     }
     y - top + 120.0 * s
 }
@@ -23161,11 +23199,23 @@ mod store_and_market_bp_tests {
         bp.replace_top(Page::DiscoveryQueue(2), 4.0);
         assert_eq!(bp.page(), Page::DiscoveryQueue(2));
 
-        // Open details for current queue item, then B/Esc returns to the same queue slot.
-        bp.open(Page::StoreApp(1145360), 5.0);
+        // Touch may not yet own focus. The production open helper retires
+        // the old step and explicitly remembers the touched control.
+        let opener = Id::unique(("bp-dq-details", 1, 2, 1145360));
+        bp.focus.current = Some(Id::unique("old-focused-control"));
+        bp.scroller("page").pos = 250.0;
+        bp.scroller("page").target = 265.0;
+        let origin = bp.page_focus_epoch;
+        let mut revoked = false;
+        super::open_discovery_store_app(&mut bp, 1145360, opener, 5.0, || revoked = true);
+        assert!(revoked);
         assert_eq!(bp.page(), Page::StoreApp(1145360));
+        bp.scroller("page").pos = 18.0;
         bp.back(6.0);
         assert_eq!(bp.page(), Page::DiscoveryQueue(2));
+        assert_ne!(bp.page_focus_epoch, origin);
+        assert_eq!(bp.focus.current, Some(opener));
+        assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (250.0, 265.0));
 
         // B/Esc from Discovery Queue returns cleanly to Store tab with focus restored.
         bp.back(7.0);
