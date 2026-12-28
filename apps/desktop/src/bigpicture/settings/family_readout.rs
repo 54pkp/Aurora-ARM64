@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime};
 
-use client::family::{status_matches_viewer, viewer};
+use client::family::{FamilyGuardScope, copy_occupancy, family_guard_scope, status_matches_viewer, viewer};
 use client::{Event, State};
 use model::{AppId, Family, FamilyRole, FamilyStatus, PersonaState, SharedApp, SteamId};
 
@@ -35,6 +35,8 @@ struct Receipt {
     owner: SteamId,
     received: FamilyReceiptStamp,
     snapshot: Snapshot,
+    // A roster receipt alone is not permission to display live copy use.
+    occupancy_scope: Option<FamilyGuardScope>,
 }
 
 enum Snapshot {
@@ -83,7 +85,13 @@ impl MemberPresentation {
 struct Catalog {
     verified: usize,
     incomplete: bool,
-    titles: Vec<(String, usize)>,
+    titles: Vec<CatalogTitle>,
+}
+
+struct CatalogTitle {
+    app_id: AppId,
+    title: String,
+    owners: Vec<SteamId>,
 }
 
 // Wall elapsed time accounts for suspend; a backward clock correction must
@@ -137,7 +145,7 @@ impl FamilyReadout {
         if me.is_none()
             || self.receipt.as_ref().is_some_and(|r| Some(r.owner) != me)
             || matches!(event, Event::Link(_) | Event::LoggedIn { .. } | Event::LoggedOut { .. }
-                | Event::LoginFailed(_) | Event::ConnectionError { .. } | Event::LoginCancelled
+                | Event::LoginFailed(_) | Event::Connecting | Event::ConnectionError { .. } | Event::LoginCancelled
                 | Event::FamilyAction(Ok(_)))
         {
             self.revoke();
@@ -164,15 +172,20 @@ impl FamilyReadout {
                 .filter(|stamp| remaining(*stamp, now).is_some())
                 .and_then(|received| {
                     let snapshot = Snapshot::verified(*steam_id, result.as_ref().ok()?)?;
-                    Some(Receipt { owner: *steam_id, received, snapshot })
+                    let occupancy_scope = family_guard_scope(state)
+                        .filter(FamilyGuardScope::has_connection_identity);
+                    Some(Receipt { owner: *steam_id, received, snapshot, occupancy_scope })
                 });
         }
     }
 
     pub(super) fn rows(&mut self, ctx: &egui::Context, state: &State, now: FamilyReceiptStamp) -> Vec<Row> {
+        let occupancy_state = self.receipt.as_ref().and_then(|receipt| receipt.occupancy_scope.as_ref())
+            .filter(|scope| family_guard_scope(state).as_ref() == Some(*scope))
+            .map(|_| state);
         if let Some((snapshot, until_stale)) = self.current(state, now) {
             ctx.request_repaint_after(until_stale);
-            return snapshot.rows_at(now);
+            return snapshot.rows_at(now, occupancy_state);
         }
         if let Some((who, at)) = self.last_refresh
             && Some(who) == active_account(state)
@@ -276,10 +289,10 @@ impl Snapshot {
 
     #[cfg(test)]
     fn rows(&self) -> Vec<Row> {
-        self.rows_at(FamilyReceiptStamp::now())
+        self.rows_at(FamilyReceiptStamp::now(), None)
     }
 
-    fn rows_at(&self, now: FamilyReceiptStamp) -> Vec<Row> {
+    fn rows_at(&self, now: FamilyReceiptStamp, occupancy_state: Option<&State>) -> Vec<Row> {
         let (name, roles, personas, shared, incoming, outgoing) = match self {
             Self::Family { name, roles, personas, shared, incoming, outgoing, .. } => (name, roles, personas, shared, incoming, outgoing),
             Self::NoFamily { incoming } => return vec![
@@ -322,7 +335,7 @@ impl Snapshot {
         let label = t!("Shared library");
         match shared {
             None => rows.push(info(label, t!("Unavailable"))),
-            Some(catalog) => catalog.append_rows(&mut rows, label),
+            Some(catalog) => catalog.append_rows(&mut rows, label, occupancy_state),
         }
         rows
     }
@@ -359,22 +372,34 @@ impl Catalog {
             }
             verified += 1;
             if titles.len() < MAX_TITLES {
-                titles.push((title, owners.len()));
+                titles.push(CatalogTitle { app_id: app.app_id, title, owners: owners.into_iter().collect() });
             }
         }
         Self { verified, incomplete, titles }
     }
 
-    fn append_rows(&self, rows: &mut Vec<Row>, label: &str) {
+    fn append_rows(&self, rows: &mut Vec<Row>, label: &str, occupancy_state: Option<&State>) {
         let status = match (self.verified, self.incomplete) {
             (0, false) => t!("No shared games").to_owned(),
             (0, true) => t!("Could not verify games").to_owned(),
             (n, _) => format!("{}: {n}", t!("Verified")),
         };
         rows.push(info(label, status));
-        for (title, n) in &self.titles {
-            let suffix = if *n == 1 { t!("copy") } else { t!("copies") };
-            rows.push(info(title.as_str(), format!("{n} {suffix}")));
+        for title in &self.titles {
+            let n = title.owners.len();
+            let suffix = if n == 1 { t!("copy") } else { t!("copies") };
+            let mut value = format!("{n} {suffix}");
+            // Ratings, family size and persona activity never imply occupancy.
+            // Keep the verified ownership count if the app report is absent,
+            // invalid, or does not fit the exact displayed set of copies.
+            if let Some(pool) = occupancy_state.and_then(|state| copy_occupancy(state, title.app_id))
+                .filter(|pool| pool.matches_owners(&title.owners))
+            {
+                let used = t!("{used} in use by other family members", used = pool.in_use_by_others());
+                value.push_str(" · ");
+                value.push_str(&used);
+            }
+            rows.push(info(title.title.as_str(), value));
         }
         if self.verified > self.titles.len() {
             rows.push(info(t!("Titles shown"), format!("{} / {}", self.titles.len(), self.verified)));
@@ -454,6 +479,53 @@ mod tests {
         assert!(rows.contains(&("Fixture Game".into(), "2 copies".into())));
         assert!(!rows.iter().any(|(l, v)| l.contains('#') || v.contains('#')
             || l.contains("Foreign") || l.contains("Excluded") || l.contains("Duplicate")));
+    }
+
+    #[test]
+    fn w37_shared_titles_only_show_live_occupancy_for_the_receipt_connection_and_owners() {
+        let ctx = egui::Context::default();
+        let now = FamilyReceiptStamp::now();
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        let read = |page: &mut FamilyReadout, state: &State| english(|| page.rows(&ctx, state, now));
+        let receipt = || Event::Family { steam_id: 7, result: Ok(fixture("Shared fixture", 7)) };
+        let inventory = || Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) };
+        let report = |family_id, playing_members| Event::FamilyRunningApps {
+            steam_id: 7, family_id, apps: vec![model::FamilyRunningApp { app_id: 71, playing_members }],
+        };
+        let playing = vec![model::FamilyPlayingMember { member: 9, owner: 9 }];
+        let none = ("Shared fixture".into(), "2 copies".into());
+        let occupied = ("Shared fixture".into(), "2 copies · 1 in use by other family members".into());
+
+        apply(&mut page, &mut state, login(7), None, now);
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, now);
+        apply(&mut page, &mut state, inventory(), None, now);
+        apply(&mut page, &mut state, receipt(), Some(now), now);
+        apply(&mut page, &mut state, report(99, playing.clone()), None, now);
+        assert!(read(&mut page, &state).contains(&none));
+        apply(&mut page, &mut state, report(41, playing.clone()), None, now);
+        assert!(read(&mut page, &state).contains(&occupied));
+
+        // The replacement connection has its own valid report, but may not
+        // reuse the previous stamped settings receipt for live display.
+        apply(&mut page, &mut state, inventory(), None, now);
+        apply(&mut page, &mut state, report(41, playing.clone()), None, now);
+        assert!(read(&mut page, &state).contains(&none));
+        apply(&mut page, &mut state, receipt(), Some(now), now);
+        apply(&mut page, &mut state, report(41, playing.clone()), None, now);
+        assert!(read(&mut page, &state).contains(&occupied));
+        apply(&mut page, &mut state, report(41, vec![playing[0], playing[0]]), None, now);
+        assert!(read(&mut page, &state).contains(&none));
+
+        // A stale title receipt with the same roster cannot project a new
+        // owner's report onto the old set of copies.
+        let mut changed = fixture("Shared fixture", 7);
+        changed.family.as_mut().unwrap().shared[0].owners = vec![9];
+        state.apply(&Event::Family { steam_id: 7, result: Ok(changed) });
+        state.apply(&report(41, playing));
+        assert!(read(&mut page, &state).contains(&none));
+        apply(&mut page, &mut state, Event::Link(Link::Offline), None, now);
+        assert!(!read(&mut page, &state).iter().any(|(label, _)| label == "Shared fixture"));
     }
 
     #[test]

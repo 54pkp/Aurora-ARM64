@@ -2,6 +2,7 @@
 use super::super::{handoff, identity};
 use super::*;
 use crate::odin_resume::{Input, InputStamp};
+use client::family::{self, CopyOccupancy, CopyUse};
 use client::{Event, State};
 use model::{Family, SteamId};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,6 +48,7 @@ struct Catalog {
     // Equal counts do not prove that the same DLC was reviewed.
     common: std::collections::BTreeSet<AppId>,
     complete: bool,
+    occupancy: Option<CopyOccupancy>,
 }
 
 impl Catalog {
@@ -58,7 +60,24 @@ impl Catalog {
         let family = identity::selectable_family(state, key.1)?;
         let mut catalog = Self::build(family, key)?;
         catalog.scope = Some(scope);
+        catalog.refresh_occupancy(state);
         Some(catalog)
+    }
+
+    fn refresh_occupancy(&mut self, state: &State) -> bool {
+        let mut owners: Vec<_> = self.copies.iter().map(|copy| copy.owner).collect();
+        owners.sort_unstable();
+        let live = family::copy_occupancy(state, self.key.1)
+            .filter(|pool| pool.matches_owners(&owners));
+        if self.occupancy == live {
+            return false;
+        }
+        self.occupancy = live;
+        true
+    }
+
+    fn copy_use(&self, owner: SteamId) -> CopyUse {
+        self.occupancy.as_ref().map_or(CopyUse::Unknown, |pool| pool.copy_use(owner))
     }
 
     fn build(family: &Family, key: Key) -> Option<Self> {
@@ -108,6 +127,7 @@ impl Catalog {
             copies,
             common,
             complete,
+            occupancy: None,
         })
     }
 
@@ -232,6 +252,20 @@ impl Panel {
         }
     }
 
+    // Refresh in place for a reused card. If an armed review showed a
+    // different report, retire it, refocus its row and require a new selection.
+    fn refresh_occupancy(&mut self, state: &State) -> bool {
+        if !self.catalog.as_mut().is_some_and(|book| book.refresh_occupancy(state)) {
+            return false;
+        }
+        if let Some(previous) = self.review.take() {
+            self.return_focus = Some(previous.lender);
+            self.notice = Some(t!("Family copy use changed. Review the copies again."));
+            return true;
+        }
+        false
+    }
+
     fn select(&mut self, lender: SteamId, frame: u64, wake: Option<InputStamp>) {
         if self.pending.is_none()
             && !self.loading
@@ -244,7 +278,7 @@ impl Panel {
     }
 
     // A matching row in a later frame is still not proof that its DLC, owner
-    // set, or preferred lender stayed the same. Re-read at the final action.
+    // set, preferred lender, or copy use stayed the same. Re-read at the final action.
     fn confirm(&mut self, live: Option<&Catalog>, frame: u64, wake: Option<InputStamp>) -> Option<(u64, Target)> {
         let review = self.review.take()?;
         if self.pending.is_some()
@@ -317,6 +351,7 @@ impl ManageState {
             | Event::LoggedOut { .. }
             | Event::LoggedIn { .. }
             | Event::LoginFailed(_)
+            | Event::Connecting
             | Event::ConnectionError { .. }
             | Event::LoginCancelled => {
                 self.family_details = None;
@@ -424,6 +459,14 @@ fn deliberate_confirm(activated: bool, moved: bool, already_focused: bool, click
     activated && !moved && (already_focused || clicked)
 }
 
+fn copy_use_note(copy_use: CopyUse) -> &'static str {
+    match copy_use {
+        CopyUse::InUse => t!("In use by another family member"),
+        CopyUse::NotInUseByOther => t!("Not in use by another family member"),
+        CopyUse::Unknown => t!("Copy use not verified"),
+    }
+}
+
 pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mut f32, left: f32, width: f32) {
     let step = 66.0 * f.s;
     let height = 58.0 * f.s;
@@ -448,8 +491,10 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     let scope = identity::copy_access_scope(&f.app.state, key.1);
     let panel = &mut bp.manage.family_copy;
     panel.revisit(enabled && scope.is_some(), frame, wake);
-    if panel.catalog.as_ref().is_some_and(|book| book.scope != scope) {
+    if panel.catalog.as_ref().is_some_and(|book| book.key != key || book.scope != scope) {
         panel.clear_view();
+    } else if enabled && panel.refresh_occupancy(&f.app.state) {
+        ui.ctx().request_repaint();
     }
     if panel.accepted.as_ref().is_some_and(|entry| entry.0.key == key) {
         let live = Catalog::read(&f.app.state, key);
@@ -512,11 +557,18 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     } else {
         note(ui, f, y, left, width, t!("Some DLC details are unavailable."));
     }
+    if let Some(pool) = &book.occupancy {
+        note(ui, f, y, left, width, &t!(
+            "{used} of {total} copies in use by other family members",
+            used = pool.in_use_by_others(), total = book.copies.len()
+        ));
+    }
     let cancel_id = Id::unique(("family-cancel", key));
     if let Some(review) = panel.review {
         let label = identity::label(&f.app.state, review.lender);
         let question = t!("Set the copy from {member} as your preferred copy for this game on Steam?", member = label);
         note(ui, f, y, left, width, &question);
+        note(ui, f, y, left, width, copy_use_note(book.copy_use(review.lender)));
         if let Some((other, current)) = review.difference {
             let summary = if other == 0 && current == 0 {
                 t!("Both copies list the same DLC.").to_owned()
@@ -623,6 +675,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         )
         .activated;
         *y += step;
+        note(ui, f, y, left, width, copy_use_note(book.copy_use(copy.owner)));
         if !copy.extras.is_empty() {
             let pages = copy.page_count();
             let mut page = bp.manage.family_copy.dlc_pages.get(&copy.owner).copied().unwrap_or(0).min(pages - 1);
@@ -1031,6 +1084,53 @@ mod tests {
         // The shared row still names owner 8. The member list no longer does.
         assert!(read(&mut state, &family).is_none());
         assert!(arm(&before).confirm(read(&mut state, &family).as_ref(), 11, None).is_none());
+    }
+
+    #[test]
+    fn w37_reused_copy_card_retires_armed_confirmation_on_report_change() {
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+        let mut family = group();
+        family.members = [7, 8].map(|steam_id| model::FamilyMember {
+            steam_id, role: model::FamilyRole::Adult, ..Default::default()
+        }).to_vec();
+        state.apply(&Event::Family { steam_id: 7, result: Ok(model::FamilyStatus {
+            family: Some(family), role: model::FamilyRole::Adult, ..Default::default()
+        }) });
+        let report = |playing_members| Event::FamilyRunningApps {
+            steam_id: 7, family_id: 12, apps: vec![model::FamilyRunningApp { app_id: 91, playing_members }],
+        };
+        let arm = |catalog: &Catalog| {
+            let mut panel = Panel { fresh_for: Some(7), catalog: Some(catalog.clone()), ..Default::default() };
+            panel.select(8, 10, None);
+            assert!(panel.review.is_some());
+            panel
+        };
+        let unknown = Catalog::read(&state, (7, 91)).unwrap();
+        assert_eq!(unknown.copy_use(8), CopyUse::Unknown);
+        state.apply(&report(vec![]));
+        let available = Catalog::read(&state, (7, 91)).unwrap();
+        assert_eq!(available.copy_use(8), CopyUse::NotInUseByOther);
+        assert!(arm(&available).confirm(Some(&available), 11, None).is_some());
+        let mut panel = arm(&available);
+        state.apply(&report(vec![]));
+        assert!(!panel.refresh_occupancy(&state)); // Equivalent receipt is not a new review.
+
+        state.apply(&report(vec![model::FamilyPlayingMember { member: 8, owner: 8 }]));
+        let busy = Catalog::read(&state, (7, 91)).unwrap();
+        assert_eq!(busy.copy_use(8), CopyUse::InUse);
+        assert!(arm(&available).confirm(Some(&busy), 11, None).is_none()); // Final action alone also re-reads.
+        assert!(panel.refresh_occupancy(&state));
+        assert!(panel.review.is_none());
+        assert_eq!(panel.return_focus, Some(8));
+        assert!(panel.confirm(Some(&busy), 11, None).is_none());
+
+        let mut occupied_card = arm(&busy);
+        state.apply(&report(vec![]));
+        assert!(occupied_card.refresh_occupancy(&state));
+        assert!(occupied_card.review.is_none());
+        assert_eq!(occupied_card.catalog.unwrap().copy_use(8), CopyUse::NotInUseByOther);
     }
 
     #[test]

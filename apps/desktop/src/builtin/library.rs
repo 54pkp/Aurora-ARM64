@@ -11719,7 +11719,7 @@ mod themed_library_tests {
             assert_eq!(library.shortcut_count(), 0);
             assert!(library.shortcut_rows(&ctx).is_empty());
             assert!(library.matching_shortcuts().is_empty());
-            assert!(library.launch_shortcut(key_a_added, &egui,None).is_err());
+            assert!(library.launch_shortcut(key_a_added, &egui, None, None).is_err());
             assert!(library.request_shortcut(key_a_added, &egui, &ctx).is_err());
             assert!(library.set_shortcut_cover(key_a_added, None).is_err());
 
@@ -14282,7 +14282,7 @@ mod w93_a2_plugin_shortcut_tests {
         assert!(library.plugin_selected.is_none(), "removed plugin shortcut must clear selection");
         assert!(library.resolve_shortcut_launch_by_app_id(EMU_A).is_none());
         assert!(library.resolve_shortcut_launch_by_key(key_a).is_none());
-        assert!(library.launch_shortcut(key_a, &egui,None).is_err());
+        assert!(library.launch_shortcut(key_a, &egui, None, None).is_err());
         assert!(library.resolve_shortcut_launch_by_app_id(STORE_B).is_some());
         assert!(!library.imported_shortcut_names(ACCT_A).any(|(id, _)| id == EMU_A));
         assert!(library.imported_shortcut_names(ACCT_A).any(|(id, _)| id == STORE_B));
@@ -14302,7 +14302,7 @@ mod w93_a2_plugin_shortcut_tests {
             assert_eq!(library.shortcut_count(), 0);
             assert!(library.shortcut_rows(&ctx).is_empty());
             assert!(library.resolve_shortcut_launch_by_app_id(STORE_B).is_none());
-            assert!(library.launch_shortcut(key_b, &egui,None).is_err());
+            assert!(library.launch_shortcut(key_b, &egui, None, None).is_err());
         }
 
         // VDF untouched.

@@ -39,6 +39,14 @@ pub struct Progress {
     pub download_total: AtomicU64,
     /// Completed network response bodies, including bodies charged to a retry.
     pub downloaded: AtomicU64,
+    /// Completed and verified wire bytes, by source (never disk reuse).
+    pub verified_peer_bytes: AtomicU64,
+    pub verified_cdn_bytes: AtomicU64,
+    pub peer_refusals: AtomicU64,
+    pub peer_timeouts: AtomicU64,
+    pub peer_bad_bodies: AtomicU64,
+    #[doc(hidden)]
+    pub peer_slot: crate::peer_source::PeerSlot,
     /// Bytes that end up on disk (including reused/skipped).
     pub disk_total: AtomicU64,
     pub disk_done: AtomicU64,
@@ -94,7 +102,7 @@ impl Progress {
 
     // A rejected response still used the network. Add its cost to the budget,
     // leaving the original reservation outstanding until the replacement verifies.
-    fn credit_response(&self, bytes: u64, planned: u64, verified: bool) {
+    pub(crate) fn credit_response(&self, bytes: u64, planned: u64, verified: bool) {
         let replaced = if verified { planned } else { 0 };
         if bytes >= replaced {
             self.download_total.fetch_add(bytes - replaced, Ordering::Relaxed);
@@ -130,6 +138,7 @@ struct Work {
     file: usize,
     chunk_index: usize,
     depot: u32,
+    manifest_gid: u64,
     key: Arc<crypto::DepotKey>,
     chunk: Chunk,
     /// Where an identical chunk sits in the currently installed file.
@@ -162,9 +171,7 @@ pub fn manifest_hash_for_jobs(jobs: &[DepotJob]) -> String {
 
 fn wait_if_paused_sync(progress: &Progress) -> Result<()> {
     loop {
-        if progress.cancel.load(Ordering::Acquire) {
-            return Err(Error::Cancelled);
-        }
+        progress.check_job()?;
         if !progress.paused.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -174,9 +181,7 @@ fn wait_if_paused_sync(progress: &Progress) -> Result<()> {
 
 async fn wait_if_paused_async(progress: &Progress) -> Result<()> {
     loop {
-        if progress.cancel.load(Ordering::Acquire) {
-            return Err(Error::Cancelled);
-        }
+        progress.check_job()?;
         if !progress.paused.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -486,6 +491,7 @@ async fn install_inner(
         Some((parts, finish)) => (Some(parts), finish),
         None => (None, None),
     };
+    let _peer_watch = progress.seal_peer(&jobs)?;
     progress.set_phase(Phase::Checking);
     wait_if_paused_async(&progress).await?;
     let dir_buf = dir.to_path_buf();
@@ -623,7 +629,7 @@ async fn install_inner(
                     if reuse_from.is_none() {
                         progress_plan.download_total.fetch_add(c.compressed as u64, Ordering::Relaxed);
                     }
-                    work.push(Work { file: idx, chunk_index, depot: job.depot, key: key.clone(), chunk: c.clone(), reuse_from, alternate });
+                    work.push(Work { file: idx, chunk_index, depot: job.depot, manifest_gid: job.manifest.gid, key: key.clone(), chunk: c.clone(), reuse_from, alternate });
                 }
                 let planned = f.clone();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -814,6 +820,7 @@ async fn install_inner(
                 }
                 None => download(&cdn, &w, &progress, &clock).await?,
             };
+            wait_if_paused_async(&progress).await?;
             if data.len() != w.chunk.size as usize || !chunk::verify(&data, &w.chunk.sha) {
                 return Err(Error::Format("chunk length or digest differs from manifest".into()));
             }
@@ -898,6 +905,7 @@ async fn install_inner(
         let count = files.len();
         tokio::task::spawn_blocking(move || {
             let _pin = pin;
+            state.check_job()?;
             stage.commit(&state, count)
         }).await.map_err(|e| Error::Format(format!("install commit task failed: {e}")))??;
         true
@@ -921,9 +929,7 @@ async fn install_inner(
                 resolve_inside(dir, rel)?;
                 verify_and_sync_part(path, entry, &progress_finish)?;
             }
-            if progress_finish.cancel.load(Ordering::Acquire) {
-                return Err(Error::Cancelled);
-            }
+            progress_finish.check_job()?;
             // Commit pass 2: promote every verified `.sirpart` into its final destination.
             for (path, rel, _) in files_finish.iter() {
                 resolve_inside(dir, rel)?;
@@ -989,10 +995,80 @@ fn obsolete_files(jobs: &[DepotJob]) -> impl Iterator<Item = &FileEntry> {
         .filter(move |file| !file.directory && !keep.contains(&key(&file.name)))
 }
 
+async fn decode_packet(raw: Vec<u8>, w: &Work) -> std::result::Result<Result<Vec<u8>>, tokio::task::JoinError> {
+    let key = w.key.clone();
+    let sha = w.chunk.sha.clone();
+    let size = w.chunk.size;
+    tokio::task::spawn_blocking(move || {
+        chunk::decode_verified_with_key(&raw, &key, size, &sha, &mut Vec::new())
+    }).await
+}
+
+// One optional packet before the original bounded CDN retry loop. The peer
+// sees only manifest chunk metadata and never supplies paths, keys or URLs.
+async fn try_peer(w: &Work, progress: &Progress, clock: &Mutex<RateClock>) -> Result<Option<Vec<u8>>> {
+    progress.check_job()?;
+    let Some(request) = crate::PeerChunkRequest::for_chunk(w.depot, w.manifest_gid, &w.chunk) else { return Ok(None); };
+    let started = Instant::now();
+    let Some((raw, _permit)) = progress.peer_packet(request).await? else { return Ok(None); };
+    let bytes = raw.len() as u64;
+    let planned = u64::from(request.wire_size);
+    let decoded = if bytes == planned {
+        decode_packet(raw, w).await.map_err(|e| Error::Format(format!("chunk decode task failed: {e}")))?
+    } else { Err(Error::Format("incomplete peer chunk".into())) };
+    let eligible = progress.check_job();
+    let use_body = eligible.is_ok() && decoded.is_ok() && !progress.paused.load(Ordering::Acquire);
+    progress.credit_response(bytes, planned, use_body);
+    eligible?;
+    throttle(progress, bytes, started, clock).await?;
+    progress.check_job()?;
+    if let Ok(body) = decoded {
+        if use_body {
+            progress.verified_peer_bytes.fetch_add(bytes, Ordering::Relaxed);
+            return Ok(Some(body));
+        }
+    } else {
+        progress.peer_bad_bodies.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(None)
+}
+
 async fn download(cdn: &Cdn, w: &Work, progress: &Progress, clock: &Mutex<RateClock>) -> Result<Vec<u8>> {
+    select_download(w, progress, clock, download_cdn(cdn, w, progress, clock)).await
+}
+
+// The existing authorized CDN future is lazy: it is not polled on a verified
+// peer hit, a cancelled install, or a revoked worker lease.
+async fn select_download(
+    w: &Work, progress: &Progress, clock: &Mutex<RateClock>,
+    fallback: impl std::future::Future<Output = Result<Vec<u8>>>,
+) -> Result<Vec<u8>> {
     if w.chunk.sha.len() != 20 || w.chunk.size == 0 || w.chunk.size as usize > chunk::MAX_CHUNK_SIZE {
         return Err(Error::Format("invalid chunk metadata in manifest".into()));
     }
+    wait_if_paused_async(progress).await?;
+    if let Some(body) = try_peer(w, progress, clock).await? { return Ok(body); }
+    wait_if_paused_async(progress).await?;
+    fallback.await
+}
+
+// Keep the existing origin retry signals distinct from transport/join/lease
+// failure. Each completed wire body is charged once, including replacement.
+async fn accept_cdn_body(w: &Work, progress: &Progress, clock: &Mutex<RateClock>,
+    requested: Instant, raw: Vec<u8>) -> Result<Result<Vec<u8>>> {
+    let bytes = raw.len() as u64;
+    let decoded = decode_packet(raw, w).await;
+    let eligible = progress.check_job();
+    progress.credit_response(bytes, u64::from(w.chunk.compressed), eligible.is_ok() && matches!(&decoded, Ok(Ok(_))));
+    eligible?;
+    throttle(progress, bytes, requested, clock).await?;
+    progress.check_job()?;
+    let body = decoded.map_err(|e| Error::Format(format!("chunk decode task failed: {e}")))?;
+    if body.is_ok() { progress.verified_cdn_bytes.fetch_add(bytes, Ordering::Relaxed); }
+    Ok(body)
+}
+
+async fn download_cdn(cdn: &Cdn, w: &Work, progress: &Progress, clock: &Mutex<RateClock>) -> Result<Vec<u8>> {
     let mut last = None;
     let mut bad_origins = Vec::with_capacity(2);
     let mut all_close_delimited_trunc = true;
@@ -1011,22 +1087,11 @@ async fn download(cdn: &Cdn, w: &Work, progress: &Progress, clock: &Mutex<RateCl
         wait_if_paused_async(progress).await?;
         let requested = Instant::now();
         let (raw, meta) = cdn.chunk_from_meta(w.depot, &w.chunk.sha, &bad_origins).await?;
-        let len = raw.len() as u64;
         let looks_truncated_wire = !meta.had_content_length
             && (raw.len() < 32
                 || raw.len() % 16 != 0
                 || (w.chunk.compressed > 0 && raw.len() < w.chunk.compressed as usize));
-        let key = w.key.clone();
-        let sha = w.chunk.sha.clone();
-        let expected_size = w.chunk.size;
-        let decoded = tokio::task::spawn_blocking(move || {
-            let mut scratch = Vec::new();
-            chunk::decode_verified_with_key(&raw, &key, expected_size, &sha, &mut scratch)
-        })
-        .await;
-        progress.credit_response(len, u64::from(w.chunk.compressed), matches!(&decoded, Ok(Ok(_))));
-        throttle(progress, len, requested, clock).await?;
-        match decoded.map_err(|e| Error::Format(format!("chunk decode task failed: {e}")))? {
+        match accept_cdn_body(w, progress, clock, requested, raw).await? {
             Ok(data) => return Ok(data),
             Err(e) => {
                 if !looks_truncated_wire {
@@ -1181,6 +1246,7 @@ fn read_range(path: &Path, offset: u64, len: usize) -> Option<Vec<u8>> {
 
 fn write_file_at(file: &File, mut offset: u64, mut data: &[u8], progress: &Progress) -> Result<()> {
     while !data.is_empty() {
+        progress.check_job()?;
         #[cfg(unix)]
         let next = std::os::unix::fs::FileExt::write_at(file, data, offset);
         #[cfg(windows)]
@@ -1889,6 +1955,111 @@ mod security_tests {
         assert_eq!(report.files, 1);
         assert!(dir.join("ok.txt").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // No HTTP clients, sockets, device probes or disk fixture. Only the lazy
+    // fallback future and source of the already-admitted synthetic job vary.
+    #[tokio::test]
+    async fn managed_peer_selection_is_bound_verified_and_accounted() {
+        struct Memory {
+            bytes: Option<Vec<u8>>,
+            calls: Arc<AtomicUsize>,
+            revoke: Option<Arc<AtomicBool>>,
+        }
+        impl crate::PeerChunkSource for Memory {
+            fn read<'a>(&'a self, request: crate::PeerChunkRequest, dst: &'a mut [u8]) -> crate::PeerRead<'a> {
+                Box::pin(async move {
+                    assert_eq!((request.depot, request.manifest_gid), (7, 41));
+                    assert_eq!(request.wire_size as usize, dst.len());
+                    self.calls.fetch_add(1, Ordering::Relaxed);
+                    if let Some(live) = &self.revoke { live.store(false, Ordering::Release); }
+                    match &self.bytes {
+                        Some(body) => {
+                            dst[..body.len()].copy_from_slice(body);
+                            crate::PeerReadResult::Complete(body.len())
+                        }
+                        None => crate::PeerReadResult::Unavailable,
+                    }
+                })
+            }
+        }
+        let payload = b"synthetic verified block";
+        let key = [0x19; 32];
+        let raw = encrypt_vzstd_chunk(payload, &key, [0x23; 16]);
+        let swapped = encrypt_vzstd_chunk(b"synthetic replaced block", &key, [0x23; 16]);
+        assert_eq!(swapped.len(), raw.len());
+        let ck = Chunk { sha: Sha1::digest(payload).to_vec(), size: payload.len() as u32,
+            compressed: raw.len() as u32, offset: 0 };
+        let jobs = vec![DepotJob { depot: 7, key: key.to_vec(), old: None,
+            manifest: Manifest { depot: 7, gid: 41, files: vec![FileEntry {
+                name: "synth.bin".into(), size: ck.size.into(), sha: ck.sha.clone(), chunks: vec![ck.clone()],
+                link: None, executable: false, directory: false,
+            }], ..Default::default() },
+        }];
+        let w = Work { file: 0, chunk_index: 0, depot: 7, manifest_gid: 41,
+            key: Arc::new(crypto::DepotKey::new(&key).unwrap()), chunk: ck.clone(), reuse_from: None, alternate: None };
+        let clock = Mutex::new(RateClock::default());
+        for (body, good, received, bad) in [
+            (Some(raw.clone()), true, raw.len(), false),
+            (Some(swapped), false, raw.len(), true),
+            (Some(raw[..4].to_vec()), false, 4, true),
+            (None, false, 0, false),
+        ] {
+            let progress = Arc::new(Progress::default());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let source = Memory { bytes: body, calls: calls.clone(), revoke: None };
+            progress.bind_peer_source(&jobs, Box::new(source), || true).unwrap();
+            let _watch = progress.seal_peer(&jobs).unwrap();
+            progress.download_total.store(raw.len() as u64, Ordering::Relaxed);
+            let cdn_calls = AtomicUsize::new(0);
+            let result = select_download(&w, &progress, &clock, async {
+                cdn_calls.fetch_add(1, Ordering::Relaxed);
+                // In-memory authorized-origin fixture; same verification and
+                // accounting as the real CDN response, no socket or URI.
+                accept_cdn_body(&w, &progress, &clock, Instant::now(), raw.clone()).await?
+            }).await;
+            assert_eq!(result.unwrap().as_slice(), &payload[..]);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(cdn_calls.load(Ordering::Relaxed), usize::from(!good));
+            assert_eq!(progress.verified_peer_bytes.load(Ordering::Relaxed), if good { received as u64 } else { 0 });
+            let billed = (raw.len() + if good { 0 } else { received }) as u64;
+            assert_eq!(progress.downloaded.load(Ordering::Relaxed), billed);
+            assert_eq!(progress.download_total.load(Ordering::Relaxed), billed);
+            assert_eq!(progress.peer_bad_bodies.load(Ordering::Relaxed), u64::from(bad));
+            assert_eq!(progress.verified_cdn_bytes.load(Ordering::Relaxed), if good { 0 } else { raw.len() as u64 });
+            assert_eq!(progress.bytes_reused.load(Ordering::Relaxed), 0);
+            assert!(progress.seal_peer(&jobs).is_err());
+        }
+        let denied = Arc::new(Progress::default());
+        let inert = || Box::new(Memory { bytes: None, calls: Arc::new(AtomicUsize::new(0)), revoke: None });
+        assert!(matches!(denied.bind_peer_source(&jobs, inert(), || false), Err(Error::Cancelled)));
+        assert!(denied.check_job().is_err());
+        let changed = Arc::new(Progress::default());
+        changed.bind_peer_source(&jobs, inert(), || true).unwrap();
+        let mut wrong = jobs[0].manifest.clone();
+        wrong.files[0].chunks[0].sha[0] ^= 1;
+        assert!(changed.seal_peer(&[DepotJob { depot: 7, key: key.to_vec(), old: None, manifest: wrong }]).is_err());
+        // The peer cannot expand the admitted manifest or make a late receipt
+        // usable when the session is revoked or the work is cancelled.
+        for revoke in [true, false] {
+            let p = Arc::new(Progress::default());
+            let live = Arc::new(AtomicBool::new(true));
+            let calls = Arc::new(AtomicUsize::new(0));
+            p.bind_peer_source(&jobs, Box::new(Memory { bytes: Some(raw.clone()), calls: calls.clone(),
+                revoke: revoke.then(|| live.clone()) }), move || live.load(Ordering::Acquire)).unwrap();
+            let _watch = p.seal_peer(&jobs).unwrap();
+            let mut foreign = crate::PeerChunkRequest::for_chunk(7, 41, &ck).unwrap();
+            foreign.sha[0] ^= 1;
+            assert!(p.peer_packet(foreign).await.unwrap().is_none());
+            foreign.manifest_gid += 1;
+            assert!(p.peer_packet(foreign).await.unwrap().is_none());
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            if !revoke { p.cancel.store(true, Ordering::Release); }
+            let got = select_download(&w, &p, &clock, async { panic!("must not start CDN") }).await;
+            assert!(matches!(got, Err(Error::Cancelled)));
+            assert!(p.cancel.load(Ordering::Acquire));
+            assert_eq!(p.verified_peer_bytes.load(Ordering::Relaxed), 0);
+        }
     }
 
     fn encrypt_vzstd_chunk(payload: &[u8], key: &[u8; 32], iv: [u8; 16]) -> Vec<u8> {

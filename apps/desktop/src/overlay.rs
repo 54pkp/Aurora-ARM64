@@ -6719,6 +6719,7 @@ mod w36_hud_host_temperature_tests {
     fn inactive_skip_cache_and_missing_or_expired_sensor_does_not_reuse_a_previous_draw() {
         let snapshot = perf_hud_snapshot_for_overlay(Some(60), &Default::default(),
             Some(81.0), true, Default::default());
+        assert_eq!((snapshot.cpu_temp_c, snapshot.gpu_temp_c), (None, None));
         let warm = with_visible_host_temperatures(snapshot, true, |_, visible| {
             assert!(visible); (Some(52.0), Some(48.0))
         });
@@ -6784,8 +6785,12 @@ fn fps_hud(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<A
             true,
             measured,
         );
-        let snapshot = with_visible_host_temperatures(snapshot, level.is_visible(),
-            |now, visible| crate::bigpicture::system::SystemStatus::cached_host_temperatures(now, visible));
+        // The thermal cache exists only on the managed Linux ARM64 host.
+        // Elsewhere the base snapshot already has no temperature readings.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let snapshot = with_visible_host_temperatures(
+            snapshot, level.is_visible(), crate::bigpicture::system::SystemStatus::cached_host_temperatures,
+        );
         crate::bigpicture::quick_access::framegen_status::with_standalone_snapshot(ctx, || {
             let _ = perf_hud_layout::paint_perf_hud_for_managed_game(
                 ctx, level, &snapshot, HudCorner::from_fps_corner(corner).unwrap_or(HudCorner::TopLeft),
