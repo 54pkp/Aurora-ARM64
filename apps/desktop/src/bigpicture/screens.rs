@@ -13847,6 +13847,54 @@ fn video_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, i: usi
 
 /// Before an install: the size, where it goes (with free space) and a
 /// desktop shortcut, like Steam's install dialog.
+pub(super) fn steam_install_modal_metrics(view_height: f32, s: f32) -> (f32, f32, f32, f32) {
+    let ms = s.min((view_height.max(1.0) / 560.0).max(0.75)).max(0.75);
+    let row_h = (46.0 * ms).max(paint::MIN_HIT_TARGET_PX);
+    let row_gap = (6.0 * ms).max(4.0);
+    let summary_h = (52.0 * ms).max(paint::MIN_HIT_TARGET_PX);
+    (ms, row_h, row_gap, summary_h)
+}
+
+fn steam_install_uses_outer_scroll(
+    height: f32, width: f32, pad: f32, vs: f32, scale: f32, warning: bool,
+    platform: bool, fallback_rows: Option<usize>,
+) -> bool {
+    let action = (46.0 * vs).max(paint::MIN_HIT_TARGET_PX);
+    let art = ((210.0 * vs).min(width * 0.34) * (215.0 / 460.0)).max(64.0 * vs);
+    let before_locations = pad + art + 52.0 * vs
+        + if warning { 58.0 * vs } else { 0.0 }
+        + if platform { action + 8.0 * vs } else { 0.0 };
+    let after_locations = 2.0 * action + 34.0 * vs;
+    let locations = if let Some(rows) = fallback_rows {
+        rows as f32 * (action + 4.0 * vs)
+    } else {
+        let (_, row, gap, summary) = steam_install_modal_metrics(height, scale);
+        row + 2.0 * gap + summary
+    };
+    height < before_locations + locations + after_locations
+        || width < 2.0 * paint::MIN_HIT_TARGET_PX + 12.0 * vs
+}
+
+#[test]
+fn w40_short_install_uses_a_single_scroll_owner_without_dropping_actions() {
+    for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+        for warning in [false, true] {
+            for platform in [false, true] {
+                for fallback in [None, Some(7)] {
+                    assert!(steam_install_uses_outer_scroll(160.0, 520.0, 24.0, scale, scale, warning, platform, fallback));
+                }
+            }
+        }
+        assert!(!steam_install_uses_outer_scroll(540.0 * scale, 680.0 * scale, 24.0 * scale, scale, scale, false, false, None));
+        assert!(steam_install_uses_outer_scroll(1000.0, 85.0, 8.0, scale, scale, false, false, None));
+        let (_, row, _, _) = steam_install_modal_metrics(160.0, scale);
+        let short_view = Rect::from_min_size(pos2(10.0, 30.0), vec2(520.0, 160.0));
+        let last = Rect::from_min_size(pos2(10.0, 460.0), vec2(520.0, row));
+        assert!(!super::recording_full_rect(last, short_view));
+        assert!(super::recording_full_rect(last.translate(vec2(0.0, short_view.bottom() - last.bottom())), short_view));
+    }
+}
+
 fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     let s = f.s;
     if is_soundtrack_app(&f.app.state, &f.app.local, id) {
@@ -13929,23 +13977,10 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
         ui.painter().rect_filled(screen, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 115));
         let chrome = sp_modal_dialog_shell(ui, screen, card_rect, 1.0, vs);
         let card = chrome.content_rect;
-        let clip = card.intersect(ui.clip_rect());
+        let card_clip = card.intersect(ui.clip_rect());
         let pad = (24.0 * vs).min(card.width() * 0.10);
         let left = card.left() + pad;
         let width = (card.width() - 2.0 * pad).max(1.0);
-        let mut y = card.top() + pad;
-        let p = ui.painter().with_clip_rect(clip);
-
-        // Modal title + game header art + size/free-space facts.
-        let art_w = (210.0 * vs).min(width * 0.34);
-        let art_h = (art_w * (215.0 / 460.0)).max(64.0 * vs);
-        let header = Rect::from_min_size(pos2(left, y), vec2(art_w, art_h));
-        if !w::paint_cover(ui, header, &art::header(id), egui::CornerRadius::ZERO) {
-            paint::skeleton(ui, &f.t, header, egui::CornerRadius::ZERO);
-        }
-        let tx = header.right() + 18.0 * vs;
-        let tw = (left + width - tx).max(1.0);
-        paint::wrapped(&p, pos2(tx, y), &t!("Install {game}", game = name), w::font_bold(SpTypography::PAGE_TITLE * vs), SpPalette::HIGH_EMPHASIS, tw, 2);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (enough, issue, facts) = {
             let check = plan.picker.checked(&chosen);
@@ -13963,167 +13998,235 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
             (t!("SIZE ON DISK"), if plan.size > 0 { ui::bytes(plan.size) } else { t!("Unknown").to_string() }),
             (t!("FREE SPACE THERE"), if free > 0 { ui::bytes(free) } else { "—".to_string() }),
         ];
-        let mut fx = tx;
-        let fact_y = (y + 52.0 * vs).min(header.bottom() - 36.0 * vs);
-        for (label, value) in facts {
-            p.text(pos2(fx, fact_y), Align2::LEFT_TOP, label, w::font_bold(11.5 * vs), SpPalette::GREYNEUTRAL_11);
-            let r = p.text(pos2(fx, fact_y + 16.0 * vs), Align2::LEFT_TOP, value, w::font_semibold(17.0 * vs), SpPalette::HIGH_EMPHASIS);
-            fx = r.right().max(fx + 130.0 * vs) + 28.0 * vs;
-        }
-        y = header.bottom() + 14.0 * vs;
-        p.line_segment(
-            [pos2(left, y), pos2(left + width, y)],
-            egui::Stroke::new((1.0 * vs).max(1.0), SpPalette::FIELD_SEPARATOR),
-        );
-        y += 12.0 * vs;
-
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if let Some(reason) = issue {
-            let warn_r = Rect::from_min_size(pos2(left, y), vec2(width, 48.0 * vs));
-            sp_warning_callout(&p, warn_r, reason, !chosen.as_os_str().is_empty(), vs);
-            y = warn_r.bottom() + 10.0 * vs;
-        }
+        let (warned, fallback_rows) = (issue.is_some(), None);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        if !enough {
-            let warn_r = Rect::from_min_size(pos2(left, y), vec2(width, 48.0 * vs));
-            sp_warning_callout(&p, warn_r, t!("There isn't enough free space on this drive."), true, vs);
-            y = warn_r.bottom() + 10.0 * vs;
-        }
+        let (warned, fallback_rows) = (!enough, Some(plan.libraries.len()));
+        let compact = steam_install_uses_outer_scroll(
+            card_clip.height(), width, pad, vs, s, warned, plan.choose_platform, fallback_rows,
+        );
+        let salt = ("bp-install-short", f.app.state.steam_id, f.app.state.launch_epoch, bp.page_focus_epoch, id);
+        let activate = |ui: &Ui, r: Rect, clip: Rect| {
+            ui.is_enabled() && (!compact || super::recording_full_rect(r, clip))
+        };
+        let dismiss_outside = chrome.dismissed_outside;
+        let mut draw = |ui: &mut Ui, top: f32| {
+            let clip = ui.clip_rect().intersect(card_clip);
+            let left = if compact { left.max(clip.left()) } else { left };
+            let width = if compact { width.min((clip.right() - left - pad).max(1.0)) } else { width };
+            let mut y = top + pad;
+            let p = ui.painter().with_clip_rect(clip);
+            // Modal title + game header art + size/free-space facts.
+            let art_w = (210.0 * vs).min(width * 0.34);
+            let art_h = (art_w * (215.0 / 460.0)).max(64.0 * vs);
+            let header = Rect::from_min_size(pos2(left, y), vec2(art_w, art_h));
+            if !w::paint_cover(ui, header, &art::header(id), egui::CornerRadius::ZERO) {
+                paint::skeleton(ui, &f.t, header, egui::CornerRadius::ZERO);
+            }
+            let tx = header.right() + 18.0 * vs;
+            let tw = (left + width - tx).max(1.0);
+            paint::wrapped(&p, pos2(tx, y), &t!("Install {game}", game = name), w::font_bold(SpTypography::PAGE_TITLE * vs), SpPalette::HIGH_EMPHASIS, tw, 2);
+            let mut fx = tx;
+            let fact_y = (y + 52.0 * vs).min(header.bottom() - 36.0 * vs);
+            for (label, value) in facts {
+                p.text(pos2(fx, fact_y), Align2::LEFT_TOP, label, w::font_bold(11.5 * vs), SpPalette::GREYNEUTRAL_11);
+                let r = p.text(pos2(fx, fact_y + 16.0 * vs), Align2::LEFT_TOP, value, w::font_semibold(17.0 * vs), SpPalette::HIGH_EMPHASIS);
+                fx = r.right().max(fx + 130.0 * vs) + 28.0 * vs;
+            }
+            y = header.bottom() + 14.0 * vs;
+            p.line_segment(
+                [pos2(left, y), pos2(left + width, y)],
+                egui::Stroke::new((1.0 * vs).max(1.0), SpPalette::FIELD_SEPARATOR),
+            );
+            y += 12.0 * vs;
 
-        let row_h = (46.0 * vs).max(paint::MIN_HIT_TARGET_PX);
-        if plan.choose_platform {
-            let version = if platform == "linux" { t!("Linux (native)") } else { t!("Windows (runs with Proton)") };
-            let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-            if sp_row_action(ui, &mut bp.focus, Id::unique("bp-install-platform"), r, clip, t!("Platform"), None, Some(version), false, vs).activated {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some(reason) = issue {
+                let warn_r = Rect::from_min_size(pos2(left, y), vec2(width, 48.0 * vs));
+                sp_warning_callout(&p, warn_r, reason, !chosen.as_os_str().is_empty(), vs);
+                y = warn_r.bottom() + 10.0 * vs;
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            if !enough {
+                let warn_r = Rect::from_min_size(pos2(left, y), vec2(width, 48.0 * vs));
+                sp_warning_callout(&p, warn_r, t!("There isn't enough free space on this drive."), true, vs);
+                y = warn_r.bottom() + 10.0 * vs;
+            }
+
+            let row_h = (46.0 * vs).min(if compact { clip.height() } else { f32::INFINITY })
+                .max(paint::MIN_HIT_TARGET_PX);
+            if plan.choose_platform {
+                let version = if platform == "linux" { t!("Linux (native)") } else { t!("Windows (runs with Proton)") };
+                let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                if sp_row_action(ui, &mut bp.focus, Id::unique("bp-install-platform"), r, clip, t!("Platform"), None, Some(version), false, vs).activated
+                    && activate(ui, r, clip) {
+                    if let Some(choice) = bp.install.as_mut() {
+                        choice.3 = if platform == "linux" { "windows" } else { "linux" };
+                    }
+                }
+                y = r.bottom() + 8.0 * vs;
+            }
+
+            sp_section_header(&p, Rect::from_min_size(pos2(left, y), vec2(width, 22.0 * vs)), t!("Install location"), vs);
+            y += 26.0 * vs;
+
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let (enough, go_id) = {
+                use super::manage::install::{locations, Location};
+                let saved_view = f.view;
+                let saved_pad = f.pad;
+                f.view = Rect::from_min_max(pos2(left, card_clip.top()), pos2(left + width, card_clip.bottom()));
+                f.pad = 0.0;
+                let result = locations(bp, ui, f, id, &mut y, &mut plan.picker, &chosen, compact);
+                f.view = saved_view;
+                f.pad = saved_pad;
+                if matches!(result, Location::Settings) {
+                    return;
+                }
+                bp.install_plan_cache = Some((id, platform, plan.clone()));
+                match result {
+                    Location::Stable(go) if enough => (true, go),
+                    _ => (false, Id::unique(("bp-install-muted", id))),
+                }
+            };
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            for (lib, free) in &plan.libraries {
+                let on = *lib == chosen;
+                let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                let val = if on {
+                    format!("{}  ·  {}", t!("{free} free", free = ui::bytes(*free)), icons::CHECK)
+                } else {
+                    t!("{free} free", free = ui::bytes(*free))
+                };
+                if sp_row_action(ui, &mut bp.focus, private_ui_id((salt, "location", lib)), r, clip, &lib.display().to_string(), None, Some(&val), false, vs).activated
+                    && activate(ui, r, clip) {
+                    if let Some(choice) = bp.install.as_mut() {
+                        choice.1 = lib.clone();
+                    }
+                }
+                y = r.bottom() + 4.0 * vs;
+            }
+
+            y += 8.0 * vs;
+            let sc_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+            if sp_row_toggle(ui, &mut bp.focus, Id::unique("bp-install-shortcut"), sc_rect, clip, t!("Desktop shortcut"), None, shortcut, vs).activated
+                && activate(ui, sc_rect, clip) {
                 if let Some(choice) = bp.install.as_mut() {
-                    choice.3 = if platform == "linux" { "windows" } else { "linux" };
+                    choice.2 = !choice.2;
                 }
             }
-            y = r.bottom() + 8.0 * vs;
-        }
+            y = sc_rect.bottom() + 18.0 * vs;
 
-        sp_section_header(&p, Rect::from_min_size(pos2(left, y), vec2(width, 22.0 * vs)), t!("Install location"), vs);
-        y += 26.0 * vs;
-
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let (enough, go_id) = {
-            use super::manage::install::{locations, Location};
-            let saved_view = f.view;
-            let saved_pad = f.pad;
-            f.view = Rect::from_min_max(pos2(left, card.top()), pos2(left + width, card.bottom()));
-            f.pad = 0.0;
-            let result = locations(bp, ui, f, id, &mut y, &mut plan.picker, &chosen);
-            f.view = saved_view;
-            f.pad = saved_pad;
-            if matches!(result, Location::Settings) {
-                return f.view.height();
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let go_id = private_ui_id((salt, "go", &chosen, shortcut, platform));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if enough {
+                bp.preferred = Some(go_id);
             }
-            bp.install_plan_cache = Some((id, platform, plan.clone()));
-            match result {
-                Location::Stable(go) if enough => (true, go),
-                _ => (false, Id::unique(("bp-install-muted", id))),
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            { bp.preferred = Some(go_id); }
+
+            let btn_h = row_h;
+            let btn_gap = 12.0 * vs;
+            let stack = compact && width < 2.0 * paint::MIN_HIT_TARGET_PX + btn_gap;
+            let btn_w = if stack { width } else { ((width - btn_gap) * 0.5).max(1.0) };
+            let btn_y = if compact { y } else {
+                y.max(card.bottom() - pad - btn_h).min(card.bottom() - btn_h - 8.0 * vs)
+            };
+            let go_rect = Rect::from_min_size(pos2(left, btn_y), vec2(btn_w, btn_h));
+            let cancel_at = if stack { pos2(left, go_rect.bottom() + btn_gap) }
+                else { pos2(go_rect.right() + btn_gap, btn_y) };
+            let cancel_rect = Rect::from_min_size(cancel_at, vec2(btn_w, btn_h));
+            let go = sp_button(
+                ui,
+                &mut bp.focus,
+                go_id,
+                go_rect,
+                clip,
+                Some(icons::DOWNLOAD),
+                t!("Install"),
+                if enough { SpButtonKind::InstallBlue } else { SpButtonKind::Neutral },
+                None,
+                vs,
+            );
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if go.activated && activate(ui, go_rect, clip) && enough && !f.x && !f.y && !bp.focus.moved
+                && bp.install.as_ref().is_some_and(|(app, path, link, os)| {
+                    *app == id && *path == chosen && *link == shortcut && *os == platform
+                })
+            {
+                if with_library(f.app, f.actions, |lib, cx| lib.install_selected(cx, id, chosen.clone(), shortcut, platform, &plan.picker)) == Some(true) {
+                    bp.install = None;
+                    bp.install_plan_cache = None;
+                    bp.back(f.now);
+                } else if let Some(choice) = bp.install.as_mut() {
+                    bp.focus.current = Some(Id::unique(("bp-install-refresh", id)));
+                    bp.focus.by_pointer = false;
+                    bp.focus.moved = true;
+                    ui.ctx().request_repaint();
+                    plan.picker.refresh(ui, f.app.state.steam_id, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
+                    bp.install_plan_cache = Some((id, platform, plan.clone()));
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            if go.activated && activate(ui, go_rect, clip) && enough && !f.x && !bp.focus.moved
+                && bp.install.as_ref().is_some_and(|(app, path, link, os)| {
+                    *app == id && *path == chosen && *link == shortcut && *os == platform
+                })
+            {
+                let fresh_free = local::manage::available_space(&chosen).unwrap_or(free);
+                if plan.size == 0 || fresh_free == 0 || fresh_free >= plan.size {
+                    with_library(f.app, f.actions, |lib, cx| lib.install_to(cx, id, chosen.clone(), shortcut, platform));
+                    bp.install = None;
+                    bp.install_plan_cache = None;
+                    bp.back(f.now);
+                } else {
+                    bp.install_plan_cache = None;
+                    f.actions.push(Action::Toast(t!("There isn't enough free space on this drive.").into()));
+                }
+            }
+            let cancel = sp_button(
+                ui,
+                &mut bp.focus,
+                Id::unique(("bp-install-cancel", id)),
+                cancel_rect,
+                clip,
+                Some(icons::X),
+                t!("Cancel"),
+                SpButtonKind::Neutral,
+                None,
+                vs,
+            );
+            if (cancel.activated && activate(ui, cancel_rect, clip)) || dismiss_outside {
+                bp.install = None;
+                bp.back(f.now);
+            }
+            if compact {
+                ui.set_min_height((cancel_rect.bottom() + pad - top).max(0.0));
+                if !bp.focus.by_pointer
+                    && (bp.focus.moved || bp.focus.last_dir.is_some() || bp.recording_fresh_a)
+                    && let Some((r, Place::Page)) = bp.focus.focused()
+                    && !super::recording_full_rect(r, clip)
+                {
+                    ui.scroll_to_rect(r, None);
+                }
             }
         };
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        for (k, (lib, free)) in plan.libraries.iter().enumerate() {
-            let on = *lib == chosen;
-            let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-            let val = if on {
-                format!("{}  ·  {}", t!("{free} free", free = ui::bytes(*free)), icons::CHECK)
-            } else {
-                t!("{free} free", free = ui::bytes(*free))
-            };
-            if sp_row_action(ui, &mut bp.focus, Id::unique(("bp-install-lib", k)), r, clip, &lib.display().to_string(), None, Some(&val), false, vs).activated {
-                if let Some(choice) = bp.install.as_mut() {
-                    choice.1 = lib.clone();
-                }
-            }
-            y = r.bottom() + 4.0 * vs;
-        }
-
-        y += 8.0 * vs;
-        let sc_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-        if sp_row_toggle(ui, &mut bp.focus, Id::unique("bp-install-shortcut"), sc_rect, clip, t!("Desktop shortcut"), None, shortcut, vs).activated {
-            if let Some(choice) = bp.install.as_mut() {
-                choice.2 = !choice.2;
-            }
-        }
-        y = sc_rect.bottom() + 18.0 * vs;
-
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let go_id = Id::unique(("bp-install-go", id));
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if enough {
-            bp.preferred = Some(go_id);
-        }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        { bp.preferred = Some(go_id); }
-
-        let btn_h = (46.0 * vs).max(paint::MIN_HIT_TARGET_PX);
-        let btn_gap = 12.0 * vs;
-        let btn_w = ((width - btn_gap) * 0.5).max(1.0);
-        let btn_y = y.max(card.bottom() - pad - btn_h).min(card.bottom() - btn_h - 8.0 * vs);
-        let go_rect = Rect::from_min_size(pos2(left, btn_y), vec2(btn_w, btn_h));
-        let cancel_rect = Rect::from_min_size(pos2(go_rect.right() + btn_gap, btn_y), vec2(btn_w, btn_h));
-        let go = sp_button(
-            ui,
-            &mut bp.focus,
-            go_id,
-            go_rect,
-            clip,
-            Some(icons::DOWNLOAD),
-            t!("Install"),
-            if enough { SpButtonKind::InstallBlue } else { SpButtonKind::Neutral },
-            None,
-            vs,
-        );
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if go.activated && enough && !f.x && !f.y && !bp.focus.moved
-            && bp.install.as_ref().is_some_and(|(app, path, link, os)| {
-                *app == id && *path == chosen && *link == shortcut && *os == platform
-            })
-        {
-            if with_library(f.app, f.actions, |lib, cx| lib.install_selected(cx, id, chosen, shortcut, platform, &plan.picker)) == Some(true) {
-                bp.install = None;
-                bp.install_plan_cache = None;
-                bp.back(f.now);
-            } else if let Some(choice) = bp.install.as_mut() {
-                bp.focus.current = Some(Id::unique(("bp-install-refresh", id)));
-                bp.focus.by_pointer = false;
-                bp.focus.moved = true;
-                ui.ctx().request_repaint();
-                plan.picker.refresh(ui, f.app.state.steam_id, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
-                bp.install_plan_cache = Some((id, platform, plan));
-            }
-        }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        if go.activated && enough {
-            let fresh_free = local::manage::available_space(&chosen).unwrap_or(free);
-            if plan.size == 0 || fresh_free == 0 || fresh_free >= plan.size {
-                with_library(f.app, f.actions, |lib, cx| lib.install_to(cx, id, chosen.clone(), shortcut, platform));
-                bp.install = None;
-                bp.install_plan_cache = None;
-                bp.back(f.now);
-            } else {
-                bp.install_plan_cache = None;
-                f.actions.push(Action::Toast(t!("There isn't enough free space on this drive.").into()));
-            }
-        }
-        let cancel = sp_button(
-            ui,
-            &mut bp.focus,
-            Id::unique(("bp-install-cancel", id)),
-            cancel_rect,
-            clip,
-            Some(icons::X),
-            t!("Cancel"),
-            SpButtonKind::Neutral,
-            None,
-            vs,
-        );
-        if cancel.activated || chrome.dismissed_outside {
-            bp.install = None;
-            bp.back(f.now);
+        if compact && card_clip.is_positive() {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(card_clip), |ui| {
+                ui.set_clip_rect(card_clip);
+                egui::ScrollArea::vertical()
+                    .id_salt(salt)
+                    .max_height(card_clip.height())
+                    .min_scrolled_height(0.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let scroll_top = ui.min_rect().top();
+                        draw(ui, scroll_top);
+                    });
+            });
+        } else {
+            draw(ui, card.top());
         }
         return f.view.height();
     }
@@ -14187,7 +14290,7 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (enough, go_id) = {
         use super::manage::install::{locations, Location};
-        let result = locations(bp, ui, f, id, &mut y, &mut plan.picker, &chosen);
+        let result = locations(bp, ui, f, id, &mut y, &mut plan.picker, &chosen, false);
         if matches!(result, Location::Settings) {
             return y - top;
         }
@@ -20177,9 +20280,104 @@ pub(super) fn friend_chat_id() -> Id {
     Id::unique(("bp-friend-act", "chat"))
 }
 
-/// Only static control IDs may leave private Friend/Chat pages. The invite
-/// producer has at most two options (lobby and connect, or Play fallback).
-/// Never consult dynamically generated button labels or the chat draft.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FriendInviteScope {
+    owner: model::SteamId,
+    login: u64,
+    launch: u64,
+    visit: u64,
+    recipient: model::SteamId,
+}
+
+impl FriendInviteScope {
+    // The source is private; never export identities, lobby IDs or connect
+    // strings to accessibility/debug readback through the widget ID.
+    fn action(self, input: &crate::shell::Invite) -> (u8, Id) {
+        use crate::shell::Invite;
+        let source = ("bp-friend-invite", self);
+        match input {
+            Invite::Lobby(app, lobby) => (0, private_ui_id((source, "lobby", app, lobby))),
+            Invite::Game(app, connect) => (1, private_ui_id((source, "game", app, connect))),
+            Invite::Play(app) => (2, private_ui_id((source, "play", app))),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct FriendInvitePresentation {
+    scope: FriendInviteScope,
+    action: crate::shell::Invite,
+    rect: Rect,
+    clip: Rect,
+}
+
+#[derive(Clone)]
+struct FriendInviteWitness {
+    shown: FriendInvitePresentation,
+    frame: u64,
+    focused: bool,
+    down: Option<super::RecordingContactDown>,
+}
+
+impl FriendInviteWitness {
+    fn continues(&self, shown: &FriendInvitePresentation, frame: u64) -> bool {
+        self.frame.checked_add(1) == Some(frame) && self.shown == *shown
+    }
+}
+
+fn friend_invite_accepts(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, shown: FriendInvitePresentation,
+    lane: u8, hit: &Hit, controller_before: bool,
+) -> bool {
+    if ui.ctx().current_pass_index() != 0 {
+        return false;
+    }
+    let state = &f.app.state;
+    let cache = Id::unique(("bp-friend-invite-witness", ui.ctx().viewport_id(), lane));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let prior = ui.ctx().data(|d| d.get_temp::<FriendInviteWitness>(cache));
+    let full = super::recording_full_rect(shown.rect, shown.clip);
+    let visible = full && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && super::handoff::focused(ui.ctx()) && !ui.ctx().will_discard()
+        && !f.app.demo && !f.app.exiting && state.online()
+        && state.phase == client::state::Phase::LoggedIn
+        && bp.page() == Page::Friend(shown.scope.recipient) && !bp.focus.moved
+        && hit.response.as_ref().is_some_and(|r| r.enabled() && r.interact_rect == shown.rect);
+    let prior = prior.filter(|w| visible && w.continues(&shown, frame));
+    let pointer_allowed = prior.is_some() && !controller_before && !bp.recording_fresh_a;
+    let (pointer_busy, down, released) = ui.input(|input| {
+        let busy = input.pointer.primary_down() || input.pointer.primary_pressed()
+            || input.pointer.primary_released()
+            || input.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+        let (down, released) = super::recording_contact_edges(
+            &input.events, shown.rect, prior.as_ref().and_then(|w| w.down), pointer_allowed,
+        );
+        (busy, down, released)
+    });
+    let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let pad = controller_before && bp.recording_fresh_a && !pointer_busy
+        && hit.focused && prior.as_ref().is_some_and(|w| w.focused);
+    let accept = prior.is_some() && hit.activated && ((!clicked && pad) || (clicked && released));
+    ui.ctx().data_mut(|d| {
+        if visible {
+            d.insert_temp(cache, FriendInviteWitness { shown, frame, focused: hit.focused, down });
+        } else {
+            d.remove::<FriendInviteWitness>(cache);
+        }
+    });
+    if !full && hit.focused && hit.activated {
+        bp.focus.moved = true; // First A on a clipped target only reveals it.
+        ui.ctx().request_repaint();
+    }
+    if hit.focused && visible && prior.is_none() {
+        ui.ctx().request_repaint(); // Establish the fresh frame without a second gesture.
+    }
+    accept
+}
+
+/// Only static control IDs may leave private Friend/Chat pages. The two
+/// historical anonymous invite slots remain readable in archived QA fixtures;
+/// the live, recipient/target-bound invite IDs intentionally aren't exported.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) fn qa_social_page_action_label(page: &Page, id: Id) -> Option<String> {
     match page {
@@ -20197,6 +20395,44 @@ pub(super) fn qa_social_page_action_label(page: &Page, id: Id) -> Option<String>
         Page::Chat(target) if id == chat_send_id(*target) => Some("send".into()),
         _ => None,
     }
+}
+
+#[test]
+fn w40_friend_invite_ids_and_input_do_not_follow_ordinals() {
+    use crate::shell::Invite;
+    let a = FriendInviteScope { owner: 1, login: 2, launch: 3, visit: 4, recipient: 5 };
+    let r = Rect::from_min_size(pos2(20.0, 40.0), vec2(100.0, 50.0));
+    let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 160.0));
+    let lobby = Invite::Lobby(6, 7);
+    let game = Invite::Game(6, "synthetic-target-a".into());
+    let presentation = FriendInvitePresentation { scope: a, action: game.clone(), rect: r, clip };
+    let witness = FriendInviteWitness { shown: presentation.clone(), frame: 20, focused: true, down: None };
+    assert_ne!(a.action(&game), a.action(&lobby));
+    assert_ne!(a.action(&game), a.action(&Invite::Play(6)));
+    for target in [Invite::Game(6, "synthetic-target-b".into()), Invite::Game(9, "synthetic-target-a".into()), lobby] {
+        assert_ne!(a.action(&game), a.action(&target));
+        assert!(!witness.continues(&FriendInvitePresentation { action: target, ..presentation.clone() }, 21));
+    }
+    for scope in [
+        FriendInviteScope { owner: 42, ..a }, FriendInviteScope { recipient: 42, ..a },
+        FriendInviteScope { visit: 42, ..a }, FriendInviteScope { login: 42, ..a },
+        FriendInviteScope { launch: 42, ..a },
+    ] {
+        assert_ne!(a.action(&game), scope.action(&game));
+        assert!(!witness.continues(&FriendInvitePresentation { scope, ..presentation.clone() }, 21));
+    }
+    assert!(witness.continues(&presentation, 21));
+    assert!(!witness.continues(&presentation, 20));
+    assert!(!witness.continues(&presentation, 22));
+    let moved = FriendInvitePresentation { rect: r.translate(vec2(0.0, 70.0)), ..presentation.clone() };
+    assert!(!witness.continues(&moved, 21));
+    assert!(!super::recording_full_rect(r.translate(vec2(0.0, 100.0)), clip));
+    let click = |pressed| egui::Event::PointerButton {
+        pos: r.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    let (down, _) = super::recording_contact_edges(&[click(true)], r, None, true);
+    assert!(super::recording_contact_edges(&[click(false)], r, down, true).1);
+    assert!(!super::recording_contact_edges(&[click(false)], moved.rect, down, false).1);
 }
 
 /// A friend: who they are, what they play, and what you can do together.
@@ -20247,8 +20483,7 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
     let right = f.view.right() - f.pad;
     let available = (right - left).max(1.0);
     let mut x = left;
-    let mut next = |bp: &mut BigPicture, ui: &mut Ui, f: &Frame, key: &str, icon: &str, label: &str, kind: Kind| {
-        let id = if key == "chat" { friend_chat_id() } else { Id::unique(("bp-friend-act", key)) };
+    let mut next = |bp: &mut BigPicture, ui: &mut Ui, f: &Frame, id: Id, icon: &str, label: &str, kind: Kind| {
         let width = paint::pill_width(ui, true, label, s).max(240.0 * s);
         if x > left && x + width > right {
             x = left;
@@ -20259,16 +20494,29 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
         if width > available {
             // An invite may contain an arbitrary game title. Elide it in a bounded row.
             let rect = Rect::from_min_size(at, vec2(available, 72.0 * s));
-            compact_row(bp, ui, f, id, rect, icon, label, "").activated
+            let height = if steam_skin { rect.height().max(paint::MIN_HIT_TARGET_PX) } else { rect.height() };
+            let hit_rect = Rect::from_min_size(rect.min, vec2(rect.width(), height));
+            (hit_rect, compact_row(bp, ui, f, id, rect, icon, label, ""))
         } else {
-            button(bp, ui, f, id, at, width, Some(icon), label, kind, None).1.activated
+            let (slot, hit) = button(bp, ui, f, id, at, width, Some(icon), label, kind, None);
+            let height = if steam_skin {
+                (50.0 * s).max(paint::MIN_HIT_TARGET_PX).min(slot.height())
+            } else {
+                slot.height()
+            };
+            let rect = Rect::from_min_size(
+                pos2(slot.left(), slot.top() + (slot.height() - height) * 0.5),
+                vec2(slot.width(), height),
+            );
+            (rect, hit)
         }
     };
+    let static_action = |key: &'static str| Id::unique(("bp-friend-act", key));
     let game = fr.game_app_id.filter(|_| fr.in_game());
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let game_name = game.map(|g| f.app.state.app_name(g).map(String::from).unwrap_or_else(|| t!("the game").to_string()));
     if let (Some(g), Some(args)) = (game, fr.join_args()) {
-        if next(bp, ui, f, "join", icons::PLAY, t!("Join game"), Kind::Play) {
+        if next(bp, ui, f, static_action("join"), icons::PLAY, t!("Join game"), Kind::Play).1.activated {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             crate::shell::join_friend(f.app, &fr, g, args, f.actions);
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -20283,21 +20531,38 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
             }
         }
     }
-    if next(bp, ui, f, "chat", icons::CHAT, t!("Send a message"), if game.is_some() { Kind::Secondary } else { Kind::Primary }) {
+    if next(bp, ui, f, friend_chat_id(), icons::CHAT, t!("Send a message"), if game.is_some() { Kind::Secondary } else { Kind::Primary }).1.activated {
         open_chat_reviewed(bp,f,ChatTarget::Friend(id));
         return y + 112.0 * s - top;
     }
-    for (i, (invite, label)) in crate::shell::invite_options(&f.app.state).into_iter().enumerate() {
-        if next(bp, ui, f, &format!("invite{i}"), icons::USER_PLUS, &label, Kind::Secondary) {
+    let scope = FriendInviteScope {
+        owner: f.app.state.steam_id,
+        login: f.app.qam_identity_epochs().0,
+        launch: f.app.state.launch_epoch,
+        visit: bp.page_focus_epoch,
+        recipient: id,
+    };
+    let mut sent = false;
+    for (invite, label) in crate::shell::invite_options(&f.app.state) {
+        let (lane, action) = scope.action(&invite);
+        let controller_before = bp.focus.controller_press_on(action);
+        let (rect, hit) = next(bp, ui, f, action, icons::USER_PLUS, &label, Kind::Secondary);
+        let clip = ui.clip_rect().intersect(ui.ctx().content_rect()).intersect(f.view);
+        let shown = FriendInvitePresentation { scope, action: invite, rect, clip };
+        let invite = shown.action.clone();
+        if friend_invite_accepts(bp, ui, f, shown, lane, &hit, controller_before) && !sent {
+            // Leave final relationship, live options and transport checks with
+            // the existing sender. A revealed row alone never sends anything.
             crate::shell::send_invite(f.app, &fr, invite, f.actions);
+            sent = true;
         }
     }
     if let Some(g) = game {
-        if next(bp, ui, f, "game", icons::CONTROLLER, t!("Game details"), Kind::Secondary) {
+        if next(bp, ui, f, static_action("game"), icons::CONTROLLER, t!("Game details"), Kind::Secondary).1.activated {
             open_game(bp, f, g);
         }
     }
-    if next(bp, ui, f, "profile", icons::USER_CIRCLE, t!("View profile"), Kind::Secondary) {
+    if next(bp, ui, f, static_action("profile"), icons::USER_CIRCLE, t!("View profile"), Kind::Secondary).1.activated {
         bp.open(Page::Profile(id), f.now);
     }
     let mut bottom = y + 112.0 * s;
