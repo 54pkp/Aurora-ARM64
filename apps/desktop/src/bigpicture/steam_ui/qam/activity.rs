@@ -92,6 +92,7 @@ pub(crate) struct FriendRowItem {
 
 #[derive(Clone, Debug)]
 pub(crate) struct FriendsModel {
+    pub compact: bool,
     pub friends: Vec<FriendRowItem>,
 }
 
@@ -408,7 +409,15 @@ fn record(slot: &mut Option<ActivityAction>, activated: bool, intent: ActivityAc
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PreviewKind {
     Notice,
+    Friend { compact: bool },
+}
+
+#[derive(Clone, Copy, Hash)]
+enum ActivityPressDomain {
+    Notice,
     Friend,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    AudioOutput,
 }
 
 #[derive(Clone, Copy)]
@@ -471,8 +480,9 @@ impl NoticeContact {
 /// Egui may attribute a release using the previous pass's widget bounds.
 /// The host still validates (index, id) for routing; this visual receipt
 /// additionally prevents an older press following the row through a relayout.
-fn notice_pointer_allows(
+fn activity_pointer_allows(
     ui: &Ui,
+    domain: ActivityPressDomain,
     id: Id,
     rect: Rect,
     active: bool,
@@ -480,7 +490,7 @@ fn notice_pointer_allows(
 ) -> bool {
     let ctx = ui.ctx();
     let frame = ctx.cumulative_frame_nr();
-    let key = ui.id().with(("qam-notice-press", ctx.viewport_id()));
+    let key = ui.id().with(("qam-activity-press", domain, ctx.viewport_id()));
     let (input, down) =
         ui.input(|i| (NoticeContact::from_events(&i.events, rect), i.pointer.primary_down()));
     let clicked = response.is_some_and(|r| r.clicked());
@@ -527,6 +537,13 @@ fn notice_pointer_allows(
             None => input.touch.is_none(),
         }
     })
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn audio_output_pointer_allows(
+    ui: &Ui, id: Id, rect: Rect, active: bool, response: Option<&egui::Response>,
+) -> bool {
+    activity_pointer_allows(ui, ActivityPressDomain::AudioOutput, id, rect, active, response)
 }
 
 struct Preview<'a> {
@@ -592,7 +609,7 @@ impl Rows<'_> {
         let id = qa_id(key);
         let Some(visible) = super::rail::complete_activity_row(rect, self.viewport) else {
             if key == "mark-all" {
-                notice_pointer_allows(self.ui, id, Rect::NOTHING, false, None);
+                activity_pointer_allows(self.ui, ActivityPressDomain::Notice, id, Rect::NOTHING, false, None);
             }
             self.register_for_reveal(id, rect);
             return false;
@@ -604,7 +621,7 @@ impl Rows<'_> {
         // The explicit mark-all action has the same stale-contact risk as a
         // card, but can affect the entire current inbox. Use C49's witness.
         let pointer_ok = key != "mark-all"
-            || notice_pointer_allows(self.ui, id, hit_rect, self.active, hit.response.as_ref());
+            || activity_pointer_allows(self.ui, ActivityPressDomain::Notice, id, hit_rect, self.active, hit.response.as_ref());
         self.active && hit.activated && pointer_ok
     }
 
@@ -659,14 +676,18 @@ impl Rows<'_> {
         paint_image: impl FnOnce(&Ui, Rect),
     ) -> bool {
         let s = self.scale;
-        let friend = kind == PreviewKind::Friend;
+        let friend = matches!(kind, PreviewKind::Friend { .. });
+        let compact_friend = matches!(kind, PreviewKind::Friend { compact: true });
+        let domain = if friend { ActivityPressDomain::Friend } else { ActivityPressDomain::Notice };
         let timeline = !friend && wide_notice_timeline(self.span, s);
-        // Geometry belongs to the row, not to the preview's privacy state.
+        // Preserve calibrated default pitch; the compact preference changes the
+        // actual row registered for both focus and hit testing, not just paint.
         let profile = self.gap12.filter(|_| friend);
-        // Map each real friend to an 83 px pitch. The same rect owns focus,
-        // pointer activation and scrolling; avatars are still resolved by host.
-        let preferred = if let Some(g) = profile { g.px(83.0) / s }
-            else if friend { 56.0 } else if timeline { 89.0 } else { 72.0 };
+        let preferred = if let Some(g) = profile {
+            g.px(if compact_friend { 68.0 } else { 83.0 }) / s
+        } else if friend {
+            if compact_friend { 46.0 } else { 56.0 }
+        } else if timeline { 89.0 } else { 72.0 };
         let viewport = self.viewport;
         let nominal = paint::row_height(preferred, s);
         // An activity row taller than the entire viewport can never settle
@@ -674,9 +695,10 @@ impl Rows<'_> {
         // horizontally/vertically sliced normal row), retaining the 44pt floor.
         let compact_notice = !friend && viewport.height().is_finite()
             && viewport.height() >= paint::MIN_HIT_TARGET_PX && viewport.height() < nominal;
-        let height = if compact_notice {
-            (viewport.height() - 0.5).max(paint::MIN_HIT_TARGET_PX)
+        let height = if friend || compact_notice {
+            super::rail::adaptive_activity_height(nominal, viewport.height())
         } else { nominal };
+        let fitted_friend = friend && (compact_friend || height < nominal);
         let mut rect = Rect::from_min_max(pos2(self.span.min, self.y), pos2(self.span.max, self.y + height));
         self.y = rect.bottom();
         if timeline {
@@ -690,16 +712,15 @@ impl Rows<'_> {
         // it into view. A slice at any edge must not flash a half-card,
         // fetch an avatar, or become an invisible pointer/controller action.
         let Some(visible) = super::rail::complete_activity_row(rect, viewport) else {
-            if !friend {
-                notice_pointer_allows(self.ui, id, Rect::NOTHING, false, None);
-            }
+            activity_pointer_allows(self.ui, domain, id, Rect::NOTHING, false, None);
             self.register_for_reveal(id, rect);
             return false;
         };
         let hit_rect = visible.intersect(self.clip);
         let hit = self.focus.item(self.ui, id, rect, hit_rect, self.place);
-        let pointer_ok = friend
-            || notice_pointer_allows(self.ui, id, hit_rect, self.active, hit.response.as_ref());
+        let pointer_ok = activity_pointer_allows(
+            self.ui, domain, id, hit_rect, self.active, hit.response.as_ref(),
+        );
         {
             let p = self.ui.painter().with_clip_rect(visible);
             if hit.focused {
@@ -719,9 +740,11 @@ impl Rows<'_> {
                 // 84px row pitch. Match the density without changing the
                 // account-scoped model (native Favorites is a different list).
                 let (size, leading) = if let Some(g) = profile {
-                    (g.px(59.0).min(rect.width() * 0.28), g.px(2.0))
+                    (g.px(if compact_friend { 48.0 } else { 59.0 })
+                        .min(rect.height() - 8.0 * s).min(rect.width() * 0.28).max(1.0), g.px(2.0))
                 } else if friend {
-                    ((39.0 * s).min(rect.height() - 8.0 * s).min(rect.width() * 0.28).max(1.0),
+                    ((if compact_friend { 32.0 * s } else { 39.0 * s })
+                        .min(rect.height() - 8.0 * s).min(rect.width() * 0.28).max(1.0),
                      (2.0 * s).min(rect.width() * 0.04))
                 } else if timeline {
                     ((55.5 * s).min(rect.height() - 10.0 * s).min(rect.width() * 0.24).max(1.0), 0.0)
@@ -783,17 +806,24 @@ impl Rows<'_> {
                     let meta_p = p.with_clip_rect(meta_clip);
                     let title_w = (label_right - left).max(1.0);
                     if friend {
-                        // A single-line name keeps arbitrarily long nicknames
-                        // out of the status/readout line at the compact pitch.
+                        let title_font = profile.map_or(SpTypography::FIELD_LABEL * s, |g| g.px(24.0));
+                        let meta_font = profile.map_or(SpTypography::ACTIVITY_META * s, |g| g.px(22.0));
+                        // At a compact pitch or genuinely short viewport each
+                        // one-line band owns its own measured height and clip.
+                        let (title_y, meta_y, title_font, meta_font) = if fitted_friend {
+                            (title_clip.center().y, meta_clip.center().y,
+                             title_font.min(title_clip.height() * 0.78),
+                             meta_font.min(meta_clip.height() * 0.78))
+                        } else {
+                            (rect.center().y - 11.0 * s, rect.center().y + 10.0 * s, title_font, meta_font)
+                        };
                         paint::line(
-                            &title_p, pos2(left, rect.center().y - 11.0 * s), Align2::LEFT_CENTER,
-                            text.title, w::font_medium(profile.map_or(SpTypography::FIELD_LABEL * s, |g| g.px(24.0))),
-                            SpPalette::HIGH_EMPHASIS, title_w,
+                            &title_p, pos2(left, title_y), Align2::LEFT_CENTER,
+                            text.title, w::font_medium(title_font), SpPalette::HIGH_EMPHASIS, title_w,
                         );
                         paint::line(
-                            &meta_p, pos2(left, rect.center().y + 10.0 * s), Align2::LEFT_CENTER,
-                            text.meta, w::font(profile.map_or(SpTypography::ACTIVITY_META * s, |g| g.px(22.0))),
-                            text.status_color, title_w,
+                            &meta_p, pos2(left, meta_y), Align2::LEFT_CENTER,
+                            text.meta, w::font(meta_font), text.status_color, title_w,
                         );
                     } else if compact_notice {
                         // A second wrapped title line would cover the metadata
@@ -1028,7 +1058,7 @@ pub(crate) fn draw_friends(
     for friend in &model.friends {
         let hit = rows.preview(
             Id::unique(("bp-qa-friend", friend.steam_id)),
-            PreviewKind::Friend,
+            PreviewKind::Friend { compact: model.compact },
             Some(Preview {
                 title: &friend.display_name,
                 meta: &friend.status_text,
@@ -1482,7 +1512,7 @@ mod tests {
         for s in [1.0, 1.5] {
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
             let span = Rangef::new(80.0, 380.0);
-            let model = FriendsModel { friends: (0..3).map(|i| FriendRowItem {
+            let model = FriendsModel { compact: false, friends: (0..3).map(|i| FriendRowItem {
                 steam_id: MOCK_FRIEND + i, display_name: format!("Friend {i}"),
                 status_text: "Online".into(), status_color: SpPalette::BLUE_8, unread: 0,
             }).collect() };
@@ -1519,7 +1549,7 @@ mod tests {
         let pane = Rect::from_min_max(pos2(60.0, 80.0), pos2(420.0, 410.0));
         let sliced = Rect::from_min_max(pane.min, pos2(310.0, pane.bottom()));
         let span = Rangef::new(80.0, 400.0);
-        let model = FriendsModel { friends: (0..48).map(|i| FriendRowItem {
+        let model = FriendsModel { compact: false, friends: (0..48).map(|i| FriendRowItem {
             steam_id: MOCK_FRIEND + i,
             display_name: format!("Long fixture friend {i}"),
             status_text: "Online".into(),
@@ -1831,7 +1861,7 @@ mod tests {
         let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let style = super::super::Gap12::for_surface(full, full, 1.0, 1.495, true).unwrap();
         let pane = Rect::from_min_max(pos2(1350.0, 76.0), pos2(1920.0, 1006.0));
-        let model = FriendsModel { friends: [MOCK_FRIEND, MOCK_FRIEND + 1].into_iter()
+        let model = FriendsModel { compact: false, friends: [MOCK_FRIEND, MOCK_FRIEND + 1].into_iter()
             .map(|steam_id| FriendRowItem { steam_id, display_name: "Long synthetic name".repeat(6),
                 status_text: "Online".into(), status_color: SpPalette::BLUE_8, unread: 3 }).collect() };
         let ctx = egui::Context::default();
@@ -1864,8 +1894,7 @@ mod tests {
         let away = Color32::from_rgb(28, 163, 248);
         let names = ["First real fixture", "Second real fixture"];
         let states = ["In game", "Away"];
-        let model = FriendsModel {
-            friends: [playing, away].into_iter().enumerate().map(|(i, status_color)| FriendRowItem {
+        let model = FriendsModel { compact: false, friends: [playing, away].into_iter().enumerate().map(|(i, status_color)| FriendRowItem {
                 steam_id: MOCK_FRIEND + i as u64,
                 display_name: names[i].into(),
                 status_text: states[i].into(),
@@ -1914,9 +1943,65 @@ mod tests {
     }
 
     #[test]
+    fn w49_friend_density_keeps_exact_focus_and_requires_a_whole_fresh_card() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(880.0, 660.0));
+        let span = Rangef::new(40.0, 240.0);
+        let id = MOCK_FRIEND + 1;
+        let target = Id::unique(("bp-qa-friend", id));
+        let friends: Vec<_> = [MOCK_FRIEND, id].into_iter().map(|steam_id| FriendRowItem {
+            steam_id, display_name: "A very long synthetic label".repeat(5),
+            status_text: "Online".into(), status_color: SpPalette::BLUE_8, unread: 3,
+        }).collect();
+        let new_fixture = |compact| FriendsModel { compact, friends: friends.clone() };
+        for s in [1.0, 1.25, 1.5] {
+            for (compact, css) in [(false, 56.0), (true, 46.0)] {
+                let model = new_fixture(compact);
+                let pitch = paint::row_height(css, s);
+                let page_button = paint::row_height(36.0, s);
+                let mut focus = Focus::default();
+                focus.current = Some(target);
+                let full = Rect::from_min_max(pos2(40.0, 80.0), pos2(240.0, 80.0 + pitch + 2.0));
+                let slice = Rect::from_min_max(full.min, pos2(full.right() - 1.0, full.bottom()));
+                let mut frame = |clip: Rect, start, press, expected_pitch, action| {
+                    let mut avatars = Vec::new();
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        focus.begin(ui, None, press);
+                        let (_, result) = draw_friends(ui, &mut focus, clip, span, start, s,
+                            true, Place::Page, &model, None, |_, friend, avatar| avatars.push((friend, avatar)));
+                        assert_eq!(result, action);
+                        assert_eq!(focus.current, Some(target));
+                        let (actual, _) = focus.focused().expect("logical row registered");
+                        assert!((actual.height() - expected_pitch).abs() < 0.02);
+                    });
+                    out.textures_delta.clear();
+                    avatars
+                };
+                let start = full.top() - page_button - pitch + 1.0;
+                assert!(frame(slice, start, true, pitch, None).is_empty());
+                assert!(frame(full, start - 2.0, true, pitch, None).is_empty());
+                let avatar = frame(full, start, false, pitch, None);
+                assert_eq!(avatar.len(), 1);
+                assert_eq!(avatar[0].0, id);
+                let avatar_width = (if compact { 32.0 * s } else { 39.0 * s }).min(span.span() * 0.28);
+                assert!((avatar[0].1.width() - avatar_width).abs() < 0.02);
+                assert_eq!(frame(full, start, true, pitch, Some(ActivityAction::OpenChat(id))).len(), 1);
+                let short = Rect::from_min_max(full.min, pos2(full.right(), full.top() + 44.0));
+                let pitch_fit = super::super::rail::adaptive_activity_height(pitch, 44.0);
+                let avatars = frame(short, short.top() - page_button - pitch_fit, true, pitch_fit,
+                    Some(ActivityAction::OpenChat(id)));
+                assert_eq!(avatars.len(), 1);
+                assert_eq!(avatars[0].0, id);
+                assert!(short.contains_rect(avatars[0].1));
+            }
+        }
+    }
+
+    #[test]
     fn m4_activity_friends_open_only_the_selected_existing_fixture() {
-        let model = FriendsModel {
-            friends: vec![FriendRowItem {
+        let model = FriendsModel { compact: false, friends: vec![FriendRowItem {
                 steam_id: MOCK_FRIEND,
                 display_name: "Offline fixture".into(),
                 status_text: "In game".into(),
