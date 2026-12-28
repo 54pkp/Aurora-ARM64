@@ -2095,7 +2095,7 @@ mod tests {
 
     #[test]
     fn qam_observed_mean_rounds_native_channels_once() {
-        let observed = |raw| parse_pulse_stream_sample(raw).streams[0].observed_pulse_volume();
+        let observed = |raw: &str| parse_pulse_stream_sample(raw).streams[0].observed_pulse_volume();
         let capped = w36_stereo(74, 17476, 52428);
         assert_eq!(parse_pactl_list_sink_inputs(&capped)[0].observed_pulse_volume(), Some(54));
         assert_eq!(observed(&capped), Some(53));
