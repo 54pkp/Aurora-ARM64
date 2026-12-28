@@ -2446,7 +2446,9 @@ pub(crate) async fn run_tracked_frozen(
             let _ = std::fs::write(cache.join(format!("{}_{}.manifest", m.depot, m.gid)), m.to_bytes());
         }
     }
-    write_app_manifest(&req, &app, &folder, &installed, need, owner)?;
+    // platform_for must see the pre-operation on-disk set, not the resulting
+    // retained depots (which may include other platforms).
+    write_app_manifest(&req, &app, &folder, &installed, need, owner, platform_for(&app, &req, &on_disk))?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     odin::cache_manifests(&req, &manifests);
     Ok(report)
@@ -2638,7 +2640,7 @@ fn dir_size(dir: &Path) -> u64 {
     total
 }
 
-fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, depots: &[(u32, u64, u64, Option<AppId>)], size: u64, owner: u64) -> std::io::Result<()> {
+fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, depots: &[(u32, u64, u64, Option<AppId>)], size: u64, owner: u64, platform: &str) -> std::io::Result<()> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let build = app.branches.iter().find(|b| b.name == req.branch).map(|b| b.build_id).unwrap_or(0);
     let mut installed = vdf::Obj::default();
@@ -2653,6 +2655,22 @@ fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, d
     if req.branch != "public" {
         user = user.with("BetaKey", &req.branch);
     }
+    // The actual published main-game depot set, after successful content
+    // installation, is the only authority for a mounted language. A retained
+    // DLC or unrelated OS/manifest cannot acknowledge this request.
+    let actual: Vec<_> = depots.iter().filter(|(_,_,_,dlc)| dlc.is_none())
+        .map(|(id,gid,_,_)| (*id,*gid)).collect();
+    let proves = |language: &str| crate::game_language::content_target(app,platform,&req.branch,language)
+        .is_some_and(|target| crate::game_language::content_proven(&target,&actual));
+    let prior = req.library.join("steamapps/common").join(install_dir);
+    let old = crate::ipc::manifest_language_content(app.app_id,&prior)
+        .filter(|s| s.owner == Some(owner) && s.branch == req.branch);
+    let mounted_language = crate::game_language::canonical_token(&req.language)
+        .filter(|l| proves(l))
+        .or_else(|| old.and_then(|s| s.mounted).filter(|l| proves(l)));
+    let mut mounted = vdf::Obj::default().with("AuroraPlatform", platform);
+    if req.branch != "public" { mounted = mounted.with("BetaKey", &req.branch); }
+    if let Some(lang) = mounted_language { mounted = mounted.with("language", lang); }
     let state = vdf::Obj::default()
         .with("appid", app.app_id.to_string())
         .with("universe", "1")
@@ -2665,8 +2683,8 @@ fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, d
         .with("LastOwner", owner.to_string())
         .with("AutoUpdateBehavior", "0")
         .with_obj("InstalledDepots", installed)
-        .with_obj("UserConfig", user.clone())
-        .with_obj("MountedConfig", user);
+        .with_obj("UserConfig", user)
+        .with_obj("MountedConfig", mounted);
     let doc = vdf::Obj::default().with_obj("AppState", state);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     return odin::publish(req, &vdf::write(&doc));
@@ -2870,7 +2888,7 @@ mod tests {
 
         // Initial install writes appmanifest with v1 buildid and depot manifest 1001.
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        write_app_manifest(&req, &app_v1, "tModLoader", &[(1281931, 1001, 4096, None)], 4096, 76561197960265729).unwrap();
+        write_app_manifest(&req, &app_v1, "tModLoader", &[(1281931, 1001, 4096, None)], 4096, 76561197960265729, "linux").unwrap();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         std::fs::write(
             apps.join("appmanifest_1281930.acf"),
@@ -2897,7 +2915,7 @@ mod tests {
         // After update publishes v2 manifest, installed_manifests reflects the updated gid.
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         {
-            write_app_manifest(&req, &app_v2, "tModLoader", &[(1281931, 1002, 8192, None)], 8192, 76561197960265729).unwrap();
+            write_app_manifest(&req, &app_v2, "tModLoader", &[(1281931, 1002, 8192, None)], 8192, 76561197960265729, "linux").unwrap();
             assert_eq!(installed_manifests(&apps, 1281930), vec![(1281931, 1002)]);
             let acf = std::fs::read_to_string(apps.join("appmanifest_1281930.acf")).unwrap();
             let doc = vdf::parse(&acf).unwrap();
@@ -4623,7 +4641,7 @@ mod loopback_resilience_tests {
                 add_dlc: vec![],
                 platform: String::new(),
             };
-            write_app_manifest(&req, &app, "ResumeGame", &[(5, 901, full.len() as u64, None)], full.len() as u64, 76561197960265729).unwrap();
+            write_app_manifest(&req, &app, "ResumeGame", &[(5, 901, full.len() as u64, None)], full.len() as u64, 76561197960265729, "windows").unwrap();
             let apps = root.path().join("steamapps");
             assert_eq!(installed_manifests(&apps, 1281930), vec![(5, 901)]);
             let leftover_tmps = std::fs::read_dir(&apps)
@@ -4878,6 +4896,7 @@ mod loopback_resilience_tests {
                 &[(5, 1002, v2_manifest.original_size, None)],
                 v2_manifest.original_size,
                 76561197960265729,
+                "windows",
             )
             .unwrap();
             assert_eq!(installed_manifests(&apps, 1281930), vec![(5, 1002)]);

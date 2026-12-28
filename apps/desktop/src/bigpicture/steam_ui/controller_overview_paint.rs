@@ -1,6 +1,7 @@
 //! Passive Controller Layout visuals shared by the live page and diagnostics.
 //! Device evidence, commands, pointer actions and focus remain in the host.
 use super::{SpMetrics, SpPalette, glyphs, icons, paint, primitives, w};
+use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, pos2, vec2};
 
 #[path = "controller_configurator_paint.rs"]
@@ -12,12 +13,30 @@ const COMMUNITY_STRIP: Color32 = Color32::from_rgb(61, 68, 80);
 /// Official SteamOS 1080p Controller captures run at 1353×761 CSS px (DPR 1.42).
 pub(crate) const STEAMOS_CONTROLLER_DPR: f32 = 1.42;
 
-/// Under standard Steam Game Mode (`!high_contrast` and `ui_text_scale_pct == 100`),
-/// clamp automatic handheld enlargement to a single `1.42×` viewport CSS scale so
-/// `bigpicture_scale = 1.3` does not doubly magnify controller surfaces on 1080p
-/// displays. Never shrinks desktop `1.0×` or compact scales, remains invariant
-/// across horizontal slide transitions, and preserves full `scale` when
-/// accessibility or `AuroraDefault` opts out (`standard == false`).
+/// Apply the launcher cap only to an explicitly observed Auto preference.
+pub(in crate::bigpicture) fn launcher_controller_scale_for_mode(
+    screen: Rect,
+    view: Rect,
+    frame_scale: f32,
+    pixels_per_point: f32,
+    standard: bool,
+    preference: Option<ViewScalePreference>,
+) -> f32 {
+    // Frame.s already incorporates the manual multiplier or the existing
+    // fallback for an unknown preference. Do not reapply or infer either.
+    launcher_controller_scale(
+        screen,
+        view,
+        frame_scale,
+        pixels_per_point,
+        standard && preference.is_some_and(ViewScalePreference::is_auto),
+    )
+}
+
+/// Apply the existing single `1.42×` Steam Game Mode viewport cap when the
+/// caller selects it. It does not shrink desktop or compact scales and is
+/// invariant across horizontal slides. Compatibility fixtures and the
+/// legacy calibration wrapper can still opt in without a frame preference.
 pub(crate) fn launcher_controller_scale(
     screen: Rect,
     view: Rect,
@@ -340,6 +359,44 @@ mod tests {
         assert_eq!(launcher_controller_scale(compact, compact, 0.55, 1.0, true), 0.55);
         let uhd = Rect::from_min_size(pos2(0.0, 0.0), vec2(3840.0, 2160.0));
         assert_eq!(launcher_controller_scale(uhd, uhd, 2.0, 1.0, true), 2.0);
+    }
+
+    #[test]
+    fn w32_controller_scale_keeps_manual_dpi_and_caps_only_standard_auto() {
+        let manual_values = [
+            (0.85, 1.173),
+            (0.90, 1.242),
+            (1.00, 1.380),
+            (1.10, 1.518),
+            (1.20, 1.656),
+            (1.25, 1.725),
+            (1.30, 1.794),
+            (1.40, 1.932),
+            (1.50, 2.070),
+        ];
+        for ppp in [1.0_f32, 2.0] {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0) / ppp);
+            for (manual, want_at_1x) in manual_values {
+                let mode = ViewScalePreference::from_manual(manual).unwrap();
+                let frame = crate::bigpicture::picture_scale(
+                    screen, ppp, 1.0, Some(215.0), mode.effective_multiplier(), false,
+                );
+                let s = launcher_controller_scale_for_mode(screen, screen, frame, ppp, true, Some(mode));
+                assert_eq!(s, frame, "ppp={ppp} manual={manual}");
+                if ppp == 1.0 {
+                    assert!((s - want_at_1x).abs() < 0.001, "manual={manual} s={s}");
+                }
+            }
+            let frame = 2.07 / ppp;
+            let manual = ViewScalePreference::Manual(1.5);
+            let auto = manual.request_auto(true).unwrap();
+            assert!((launcher_controller_scale_for_mode(screen, screen, frame, ppp, true, Some(auto))
+                * ppp - 1.42).abs() < 0.001);
+            assert_eq!(launcher_controller_scale_for_mode(screen, screen, frame, ppp, false, Some(auto)), frame);
+            assert_eq!(launcher_controller_scale_for_mode(screen, screen, frame, ppp, true, None), frame);
+            assert_eq!(launcher_controller_scale_for_mode(screen, screen, frame, ppp, true,
+                auto.request_auto(false)), frame);
+        }
     }
 
     #[test]

@@ -1153,10 +1153,250 @@ struct Saved {
 
 pub(crate) use news::Reader;
 
+/// A direct Stop control offers either the pre-existing host action or an
+/// actor-issued native ticket. Missing native authority is not a host route.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibraryStop {
+    Host(AppId),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Reviewed(AppId, client::StopReviewTicket),
+}
+
+impl LibraryStop {
+    fn host(state: &client::State, id: AppId) -> Option<Self> {
+        (!client::STANDALONE_ARM || state.account == "demo").then_some(Self::Host(id))
+    }
+
+    fn offered(state: &client::State, id: AppId) -> Option<Self> {
+        if state.playing != Some(id) {
+            return None;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if state.account != "demo" {
+            return state.stop_review_ticket(id).map(|ticket| Self::Reviewed(id, ticket));
+        }
+        Self::host(state, id)
+    }
+
+    fn command(self, state: &client::State) -> Option<Command> {
+        match self {
+            Self::Host(id) => Self::host(state, id).map(|_| Command::StopGame { app_id: id }),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Self::Reviewed(id, ticket) => {
+                // Compare current authority only. Never send a freshly acquired
+                // replacement ticket on confirmation.
+                (state.playing == Some(id) && state.stop_review_ticket(id) == Some(ticket))
+                    .then_some(Command::StopGameReviewed { ticket })
+            }
+        }
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy)]
+struct StopPresentation<T> {
+    target: Option<T>,
+    first_frame: u64,
+    last_frame: u64,
+    held: bool,
+    first_click: bool,
+    sent_frame: Option<u64>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Default)]
+struct StopInput {
+    pressed: bool,
+    down: bool,
+    released: bool,
+    on_target: bool,
+    clicked: bool,
+    double_clicked: bool,
+    repeating_key: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl<T: Copy + PartialEq> StopPresentation<T> {
+    fn empty() -> Self {
+        Self { target: None, first_frame: 0, last_frame: 0, held: false, first_click: false, sent_frame: None }
+    }
+
+    fn observe(&mut self, frame: u64, target: Option<T>, input: StopInput, double: bool) -> Option<T> {
+        let continuous = target.is_some() && self.target == target
+            && (self.last_frame..=self.last_frame.saturating_add(1)).contains(&frame);
+        if !continuous {
+            self.target = target;
+            self.first_frame = frame;
+            self.held = false;
+            self.first_click = false;
+        }
+        self.last_frame = frame;
+        let presented = continuous && frame > self.first_frame;
+        if input.pressed {
+            self.held = presented && input.on_target;
+        }
+        let pointer = input.pressed || input.down || input.released;
+        let clicked = input.clicked || (double && input.double_clicked);
+        let accept = if pointer {
+            let matched_release = presented && input.released && self.held && clicked;
+            let accepted = matched_release && (!double || (input.double_clicked && self.first_click));
+            if input.released {
+                self.first_click = double && matched_release && !accepted;
+            }
+            accepted
+        } else {
+            // Keyboard and accessibility can activate the same previously
+            // presented control, but cannot synthesize a row double-click.
+            presented && !double && input.clicked && !input.repeating_key
+        };
+        if input.released || !input.down {
+            self.held = false;
+        }
+        if accept && self.sent_frame != Some(frame) {
+            self.sent_frame = Some(frame);
+            self.target
+        } else {
+            None
+        }
+    }
+}
+
+fn activate_library_stop(
+    _ui: &Ui, response: &egui::Response, offer: Option<LibraryStop>, double: bool,
+) -> Option<LibraryStop> {
+    match offer? {
+        host @ LibraryStop::Host(_) => {
+            (if double { response.double_clicked() } else { response.clicked() }).then_some(host)
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        reviewed @ LibraryStop::Reviewed(..) => {
+            let ui = _ui;
+            if ui.is_sizing_pass() || ui.ctx().will_discard() {
+                return None;
+            }
+            let (focused, input) = ui.input(|i| (i.focused, StopInput {
+                pressed: i.pointer.primary_pressed(),
+                down: i.pointer.primary_down(),
+                released: i.pointer.primary_released(),
+                on_target: response.is_pointer_button_down_on()
+                    || response.clicked_by(egui::PointerButton::Primary),
+                clicked: response.clicked(),
+                double_clicked: response.double_clicked(),
+                repeating_key: i.events.iter().any(|event| matches!(event, egui::Event::Key {
+                    key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, ..
+                })),
+            }));
+            let target = (focused && ui.is_visible() && response.enabled()
+                && response.interact_rect.is_positive() && ui.is_rect_visible(response.interact_rect))
+                .then_some((reviewed, response.interact_rect, response.layer_id));
+            let frame = ui.ctx().cumulative_frame_nr();
+            let key = response.id.with(("w32-library-reviewed-stop", double));
+            ui.ctx().data_mut(|d| {
+                let mut state = d.get_temp::<StopPresentation<_>>(key)
+                    .unwrap_or_else(StopPresentation::empty);
+                let confirmed = state.observe(frame, target, input, double);
+                d.insert_temp(key, state);
+                confirmed.map(|(original, _, _)| original)
+            })
+        }
+    }
+}
+
+/// Freeze the route at the actual menu presentation. If the stopped-and-
+/// relaunched AppID changes route while the same popup is open, it never
+/// receives a replacement ticket; closing/reopening is a new review.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn observe_stop_popup<T: Copy + PartialEq>(
+    view: &mut Option<(u64, Option<T>)>, frame: u64, offered: Option<T>,
+) -> Option<T> {
+    let original = match *view {
+        Some((last, original)) if (last..=last.saturating_add(1)).contains(&frame) => original,
+        _ => offered,
+    };
+    *view = Some((frame, original));
+    original.filter(|old| Some(*old) == offered)
+}
+
+#[cfg(test)]
+mod w32_library_stop_tests {
+    use super::{StopInput, StopPresentation, observe_stop_popup};
+
+    fn idle() -> StopInput { StopInput::default() }
+
+    fn down() -> StopInput {
+        StopInput { pressed: true, down: true, on_target: true, ..idle() }
+    }
+
+    fn release(double_clicked: bool) -> StopInput {
+        StopInput { released: true, clicked: true, double_clicked, ..idle() }
+    }
+
+    #[test]
+    fn holds_only_the_original_review_across_press_release() {
+        let mut s = StopPresentation::empty();
+        assert_eq!(s.observe(1, Some(101), idle(), false), None);
+        assert_eq!(s.observe(2, Some(101), down(), false), None);
+        assert_eq!(s.observe(3, Some(102), StopInput { down: true, ..idle() }, false), None);
+        // Same AppID can have a new route during the held press.
+        assert_eq!(s.observe(4, Some(102), release(false), false), None);
+        assert_eq!(s.observe(5, Some(102), down(), false), None);
+        assert_eq!(s.observe(6, Some(102), release(false), false), Some(102));
+        assert_eq!(s.observe(6, Some(102), release(false), false), None);
+    }
+
+    #[test]
+    fn an_unavailable_or_unpainted_ticket_cannot_be_rearmed_by_late_release() {
+        let mut s = StopPresentation::empty();
+        s.observe(1, Some(1), idle(), false);
+        s.observe(2, Some(1), down(), false);
+        s.observe(3, None, idle(), false);
+        s.observe(4, Some(1), StopInput { down: true, ..idle() }, false);
+        assert_eq!(s.observe(5, Some(1), release(false), false), None);
+        s.observe(6, Some(1), down(), false);
+        assert_eq!(s.observe(8, Some(1), release(false), false), None);
+    }
+
+    #[test]
+    fn compact_double_click_does_not_inherit_first_click_from_a_different_route() {
+        let mut s = StopPresentation::empty();
+        s.observe(1, Some(1), idle(), true);
+        s.observe(2, Some(1), down(), true);
+        assert_eq!(s.observe(3, Some(1), release(false), true), None);
+        s.observe(4, Some(2), idle(), true);
+        s.observe(5, Some(2), down(), true);
+        assert_eq!(s.observe(6, Some(2), release(true), true), None);
+        s.observe(7, Some(2), down(), true);
+        assert_eq!(s.observe(8, Some(2), release(true), true), Some(2));
+    }
+
+    #[test]
+    fn a_menu_opened_for_a_missing_or_retired_route_cannot_acquire_its_replacement() {
+        let mut popup = None;
+        assert_eq!(observe_stop_popup(&mut popup, 1, None), None);
+        assert_eq!(observe_stop_popup(&mut popup, 2, Some(1)), None);
+        popup = None; // Reopen for the now-visible route.
+        assert_eq!(observe_stop_popup(&mut popup, 3, Some(1)), Some(1));
+        assert_eq!(observe_stop_popup(&mut popup, 4, Some(2)), None);
+        assert_eq!(observe_stop_popup(&mut popup, 5, Some(2)), None);
+        assert_eq!(observe_stop_popup(&mut popup, 7, Some(2)), Some(2));
+    }
+
+    #[test]
+    fn accessibility_activation_requires_the_same_visible_presented_route() {
+        let mut s = StopPresentation::empty();
+        let key = StopInput { clicked: true, ..idle() };
+        assert_eq!(s.observe(1, Some(1), key, false), None);
+        assert_eq!(s.observe(2, Some(2), key, false), None);
+        assert_eq!(s.observe(3, Some(2), StopInput { repeating_key: true, ..key }, false), None);
+        assert_eq!(s.observe(4, Some(2), key, false), Some(2));
+        assert_eq!(s.observe(4, Some(2), key, false), None);
+    }
+}
+
 #[derive(Clone, Copy)]
 enum MenuAct {
     Play,
-    Stop,
+    Stop(LibraryStop),
     Install,
     PauseDownload,
     ResumeDownload,
@@ -3135,7 +3375,30 @@ impl Library {
         let hid = self.hidden.contains(&id);
         let music = is_soundtrack_app(ctx, id);
         let pick = std::cell::Cell::new(None);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let popup_key = resp.id.with("w32-library-stop-popup");
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let popup_open = std::cell::Cell::new(false);
         resp.context_menu(|ui| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            popup_open.set(true);
+            let offer = LibraryStop::offered(ctx.state, id);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let offer = if ctx.state.account == "demo" {
+                offer
+            } else if ui.is_sizing_pass() || ui.ctx().will_discard() || !ui.is_visible() {
+                None
+            } else {
+                let frame = ui.ctx().cumulative_frame_nr();
+                ui.ctx().data_mut(|d| {
+                    let mut popup = d.get_temp::<(u64, Option<LibraryStop>)>(popup_key);
+                    let original = observe_stop_popup(&mut popup, frame, offer);
+                    if let Some(popup) = popup {
+                        d.insert_temp(popup_key, popup);
+                    }
+                    original
+                })
+            };
             ui.set_min_width(200.0);
             w::menu_spacing(ui);
             let item = |ui: &mut Ui, icon: &str, label: &str, act: MenuAct| {
@@ -3145,7 +3408,13 @@ impl Library {
                 }
             };
             if running {
-                item(ui, icons::X, t!("Stop"), MenuAct::Stop);
+                let response = ui.push_id(("library-menu-stop", id), |ui| {
+                    ui.add_enabled_ui(offer.is_some(), |ui| w::menu_item(ui, t, icons::X, t!("Stop"))).inner
+                }).inner.on_disabled_hover_text(t!("Unavailable"));
+                if let Some(original) = activate_library_stop(ui, &response, offer, false) {
+                    pick.set(Some(MenuAct::Stop(original)));
+                    ui.close();
+                }
             } else if client::STANDALONE_ARM
                 && ctx.state.downloads.get(&id).is_some_and(|d| d.phase == model::DownloadPhase::Finishing)
             {
@@ -3230,6 +3499,10 @@ impl Library {
                 item(ui, icons::SLIDERS, t!("Properties…"), MenuAct::Properties);
             }
         });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !popup_open.get() || pick.get().is_some() {
+            let _ = resp.ctx.data_mut(|d| d.remove_temp::<(u64, Option<LibraryStop>)>(popup_key));
+        }
         if let Some(act) = pick.get() {
             self.menu_request = Some((id, act));
         }
@@ -3247,7 +3520,11 @@ impl Library {
                     }
                 }
             }
-            MenuAct::Stop => ctx.send(Command::StopGame { app_id: id }),
+            MenuAct::Stop(original) => {
+                if let Some(command) = original.command(ctx.state) {
+                    ctx.send(command);
+                }
+            }
             MenuAct::PauseDownload => ctx.send(Command::PauseDownload { app_id: id }),
             MenuAct::ResumeDownload => ctx.send(Command::ResumeDownload { app_id: id }),
             MenuAct::CancelDownload => ctx.send(Command::CancelDownload { app_id: id }),
@@ -6044,8 +6321,16 @@ impl Library {
                                 }
                             }
                             Some(_) if playing => {
-                                if w::button(ui, t, Some(icons::X), t!("Stop"), w::Kind::Danger, w::Size::Lg).on_hover_text(t!("Close the game")).clicked() {
-                                    ctx.send(Command::StopGame { app_id: id });
+                                let offer = LibraryStop::offered(ctx.state, id);
+                                let response = ui.push_id(("library-detail-stop", id), |ui| {
+                                    ui.add_enabled_ui(offer.is_some(), |ui| {
+                                        w::button(ui, t, Some(icons::X), t!("Stop"), w::Kind::Danger, w::Size::Lg)
+                                    }).inner
+                                }).inner.on_hover_text(t!("Close the game")).on_disabled_hover_text(t!("Unavailable"));
+                                if let Some(command) = activate_library_stop(ui, &response, offer, false)
+                                    .and_then(|original| original.command(ctx.state))
+                                {
+                                    ctx.send(command);
                                 }
                             }
                             Some(g) if update_blocks_play(ctx.state, g, || self.needs_update(ctx, g)) => {
@@ -7246,7 +7531,17 @@ impl Library {
                 ui.label(w::text(t!("No matching games."), 13.0, t.text_faint));
             }
             for (id, name, icon_url, installed, owned) in rows {
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 4.0, 32.0), Sense::click());
+                let playing = ctx.state.playing == Some(id);
+                let stop_offer = if playing { LibraryStop::offered(ctx.state, id) } else { None };
+                let size = vec2(ui.available_width() - 4.0, 32.0);
+                let (rect, resp) = if client::STANDALONE_ARM && ctx.state.account != "demo" {
+                    // Do not release a Stop gesture into Play/Install when a
+                    // running row changes action, or onto a recycled row.
+                    let (_, rect) = ui.allocate_space(size);
+                    (rect, ui.interact(rect, ui.scope_id().with(("library-compact", id, playing)), Sense::click()))
+                } else {
+                    ui.allocate_exact_size(size, Sense::click())
+                };
                 if !ui.is_rect_visible(rect) {
                     continue;
                 }
@@ -7274,7 +7569,6 @@ impl Library {
                 } else {
                     t.text_faint
                 };
-                let playing = ctx.state.playing == Some(id);
                 let right_pad = if playing || busy { 56.0 } else { 20.0 };
                 let mut job = egui::text::LayoutJob::simple_singleline(name.clone(), w::font_medium(13.0), color);
                 job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 40.0 - right_pad).max(40.0));
@@ -7286,10 +7580,16 @@ impl Library {
                     ui.painter().text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, format!("{}%", (d.fraction() * 100.0) as u32), w::font(11.0), t.accent);
                 }
                 self.game_menu(t, ctx, &resp, id, installed.is_some(), playing);
-                if resp.double_clicked() {
-                    if playing {
-                        ctx.send(Command::StopGame { app_id: id });
-                    } else if let Some(g) = &installed {
+                if playing {
+                    if let Some(command) = activate_library_stop(ui, &resp, stop_offer, true)
+                        .and_then(|original| original.command(ctx.state))
+                    {
+                        ctx.send(command);
+                    } else if resp.clicked() && !resp.double_clicked() {
+                        self.selected = Some(id);
+                    }
+                } else if resp.double_clicked() {
+                    if let Some(g) = &installed {
                         let args = self.launch_args_for(id);
                         self.launch_or_notice(ctx, id, g.install_dir.clone(), args);
                     } else if owned {
@@ -7486,7 +7786,17 @@ impl Library {
                 };
                 self.launch_or_notice(ctx, id, g.install_dir, args);
             }
-            (MainAction::Running, _) => ctx.send(Command::StopGame { app_id: id }),
+            (MainAction::Running, _) => {
+                // AppID-only callers have no proof of what their user saw.
+                // Native reviewed stops must use a presentation-bound entry.
+                if let Some(command) = LibraryStop::host(ctx.state, id)
+                    .and_then(|original| original.command(ctx.state))
+                {
+                    ctx.send(command);
+                } else {
+                    ctx.toast(t!("Unavailable"));
+                }
+            }
             (MainAction::Update, Some(g)) => self.queue_install(ctx, id, Some(g.library.clone())),
             (MainAction::Busy { paused: true, .. }, _) => ctx.send(Command::ResumeDownload { app_id: id }),
             (MainAction::Busy { verifying: false, .. }, _) => ctx.send(Command::PauseDownload { app_id: id }),
@@ -9520,6 +9830,7 @@ impl crate::theme_renderer::LibraryHost for Library {
                 let (fid, fname, _) = &account_recent[0];
                 let finstalled = ctx.local.games.iter().find(|g| g.app_id == *fid).cloned();
                 let fplaying = ctx.state.playing == Some(*fid);
+                let stop_offer = if fplaying { LibraryStop::offered(ctx.state, *fid) } else { None };
                 let flaunching = !fplaying && ctx.state.launching == Some(*fid);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let cancel_scope = flaunching.then(|| finstalled.as_ref()
@@ -9547,13 +9858,21 @@ impl crate::theme_renderer::LibraryHost for Library {
                 let btn_id = btn_id.with((fplaying, flaunching, ctx.state.playing_revision,
                     cancel_scope.map(client::LaunchScope::turn_key)));
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let sense = if flaunching && cancel_scope.is_none() { Sense::hover() } else { Sense::click() };
+                let sense = if (flaunching && cancel_scope.is_none()) || (fplaying && stop_offer.is_none()) {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                };
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let sense = Sense::click();
                 let btn_resp = ui.interact(btn_rect, btn_id, sense);
                 let bhover = ui.ctx().animate_bool_with_time(btn_resp.id, btn_resp.hovered(), 0.08);
                 let (btn_bg, btn_icon, btn_tip) = if fplaying {
-                    (t.danger, icons::STOP, t!("Stop"))
+                    if stop_offer.is_some() {
+                        (t.danger, icons::STOP, t!("Stop"))
+                    } else {
+                        (t.raised, icons::STOP, t!("Unavailable"))
+                    }
                 } else if flaunching {
                     (t.danger, icons::CLOCK, t!("Launching…"))
                 } else if finstalled.is_some() {
@@ -9574,10 +9893,12 @@ impl crate::theme_renderer::LibraryHost for Library {
                 } else {
                     ui.painter().text(btn_rect.center(), Align2::CENTER_CENTER, btn_icon, w::font(20.0), Color32::WHITE);
                 }
-                if btn_resp.on_hover_text(btn_tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    if fplaying {
-                        stop = Some(Command::StopGame { app_id: *fid });
-                    } else if flaunching {
+                let btn_resp = btn_resp.on_hover_text(btn_tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if fplaying {
+                    stop = activate_library_stop(ui, &btn_resp, stop_offer, false)
+                        .and_then(|original| original.command(ctx.state));
+                } else if btn_resp.clicked() {
+                    if flaunching {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         if let (Some(original), Some(game)) = (cancel_scope, finstalled.as_ref())
                             && ctx.state.accepts_pending_launch_cancel_for_copy(&original, game)
@@ -12270,9 +12591,14 @@ fn w24_family_launch_block_sends_no_launch_and_preserves_stop() {
         let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
         lib.run_main_action(&mut ctx, id);
     }
-    assert!(matches!(commands.try_recv(), Ok(Command::StopGame { app_id }) if app_id == id));
+    if client::STANDALONE_ARM && state.account != "demo" {
+        assert!(matches!(actions.as_slice(), [extensions::Action::Toast(text)] if text == t!("Unavailable")));
+        actions.clear();
+    } else {
+        assert!(matches!(commands.try_recv(), Ok(Command::StopGame { app_id }) if app_id == id));
+        assert!(actions.is_empty());
+    }
     assert!(commands.try_recv().is_err());
-    assert!(actions.is_empty());
     // Released copy follows the unchanged ordinary launch path, not Stop or a replacement.
     state.playing = None;
     w24_family_report(&mut state, id, &[]);
@@ -12311,14 +12637,20 @@ fn w177_bp_play_sends_one_launch_and_opens_the_progress_card() {
     assert!(commands.try_recv().is_err());
     assert!(matches!(actions.as_slice(), [extensions::Action::LibraryLaunchSent(x)] if *x == id));
 
-    // The very same BP button becomes Stop on a running title; no launching UI.
+    // Host BP preserves Stop. An unscoped native activation cannot obtain
+    // a new review ticket, and never launches or stops anything here.
     actions.clear();
     let mut running = state;
     running.playing = Some(id);
     let mut ctx = Ctx::new(&running, &local, &theme, 1.0, &client, &mut registry, &mut actions);
     lib.run_main_action(&mut ctx, id);
-    assert!(matches!(commands.try_recv(), Ok(Command::StopGame { app_id }) if app_id == id));
-    assert!(actions.is_empty());
+    if client::STANDALONE_ARM && running.account != "demo" {
+        assert!(commands.try_recv().is_err());
+        assert!(matches!(actions.as_slice(), [extensions::Action::Toast(text)] if text == t!("Unavailable")));
+    } else {
+        assert!(matches!(commands.try_recv(), Ok(Command::StopGame { app_id }) if app_id == id));
+        assert!(actions.is_empty());
+    }
 
     let mut popup = None;
     crate::launch_popup::on_library_launch_sent(&mut popup, false, id, &game.name, 0.0);

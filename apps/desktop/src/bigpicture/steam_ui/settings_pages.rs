@@ -13,6 +13,127 @@ pub(super) const THEME_CRUMB: &str = "subpage-breadcrumb";
 pub(super) const SKIN: &str = "appearance-interface-skin";
 pub(super) const DEFAULT_THEME: &str = "theme-default";
 
+// A current native Storage shortcut belongs to the actual, whole, focused
+// game-copy row, not its AppID, a previous title, or a generic footer label.
+#[derive(Clone, Debug, PartialEq)]
+struct StorageFooterStamp {
+    viewport: egui::ViewportId,
+    frame: u64,
+    pass: u64,
+    visit: u64,
+    opened: u64,
+    owner: model::SteamId,
+    login: u64,
+    inventory: u64,
+    row: egui::Id,
+    copy: host::storage_details::StorageCopyRow,
+    rect: egui::Rect,
+    clip: egui::Rect,
+    capabilities: (bool, bool),
+}
+
+fn storage_footer_keys(ctx: &egui::Context) -> (egui::Id, egui::Id, egui::Id) {
+    let key = egui::Id::unique(("w32-settings-storage-footer", ctx.viewport_id()));
+    (key, key.with("prior-frame"), key.with("accepted"))
+}
+
+fn begin_storage_footer_pass(ctx: &egui::Context) {
+    let (key, prior, _) = storage_footer_keys(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|data| {
+        if let Some(stamp) = data.remove_temp::<StorageFooterStamp>(key) {
+            if stamp.frame.checked_add(1) == Some(frame) {
+                data.insert_temp(prior, stamp);
+            } else if stamp.frame != frame {
+                data.remove::<StorageFooterStamp>(prior);
+            }
+        }
+    });
+}
+
+fn storage_row_whole(rect: egui::Rect, clip: egui::Rect) -> bool {
+    rect.is_finite() && clip.is_finite() && rect.is_positive()
+        && clip.is_positive() && clip.contains_rect(rect)
+}
+
+fn current_storage_stamp(ctx: &egui::Context, bp: &crate::bigpicture::BigPicture) -> Option<StorageFooterStamp> {
+    let (key, _, _) = storage_footer_keys(ctx);
+    let stamp = ctx.data(|data| data.get_temp::<StorageFooterStamp>(key))?;
+    if stamp.viewport != ctx.viewport_id() || stamp.frame != ctx.cumulative_frame_nr()
+        || stamp.pass != ctx.cumulative_pass_nr() || stamp.visit != bp.page_focus_epoch
+        || stamp.opened != bp.page_since.to_bits() || Some(stamp.row) != bp.focus.current
+        || !storage_row_whole(stamp.rect, stamp.clip.intersect(ctx.content_rect()))
+        || ctx.will_discard() { return None; }
+    Some(stamp)
+}
+
+fn same_storage_edge(old: &StorageFooterStamp, now: &StorageFooterStamp) -> bool {
+    old.frame.checked_add(1) == Some(now.frame) && old.viewport == now.viewport
+        && old.visit == now.visit && old.opened == now.opened && old.owner == now.owner
+        && old.login == now.login && old.inventory == now.inventory && old.row == now.row
+        && old.copy == now.copy && old.rect == now.rect && old.clip == now.clip
+        && old.capabilities == now.capabilities
+        && storage_row_whole(old.rect, old.clip) && storage_row_whole(now.rect, now.clip)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StorageShortcut { Uninstall, Move }
+
+fn storage_shortcut_edge(old: Option<&StorageFooterStamp>, now: &StorageFooterStamp,
+    x: bool, y: bool, blocked: bool) -> Option<StorageShortcut>
+{
+    if blocked || !old.is_some_and(|old| same_storage_edge(old, now)) { return None; }
+    match (x, y) {
+        (true, false) if now.capabilities.0 => Some(StorageShortcut::Uninstall),
+        (false, true) if now.capabilities.1 => Some(StorageShortcut::Move),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StorageActionAccepted { frame: u64, viewport: egui::ViewportId, visit: u64, opened: u64, app: model::AppId }
+
+#[test]
+fn w32_storage_footer_edge_requires_previous_current_complete_same_copy_and_cancel_precedence() {
+    use std::{path::PathBuf, time::{Instant, Duration}};
+    let receipt = Instant::now();
+    let root = PathBuf::from("/synthetic/Library");
+    let volume = host::storage_details::VolumeKey { root: root.clone(), receipt,
+        mount: host::storage_details::MountInstance { canonical:root.clone(), dev:1, inode:2, mount:"mount1".into() } };
+    let copy = host::storage_details::StorageCopyRow {
+        volume: host::storage_details::ReadOnlyLibrarySelection::from_volume(&volume),
+        app_id: 42, install_dir: root.join("steamapps/common/Game"),
+    };
+    let clip = egui::Rect::from_min_size(egui::pos2(0.0,0.0),egui::vec2(200.0,500.0));
+    let rect = egui::Rect::from_min_size(egui::pos2(10.0,50.0),egui::vec2(180.0,48.0));
+    let old = StorageFooterStamp { viewport: egui::ViewportId::ROOT, frame: 100, pass: 110,
+        visit:7,opened:9,owner:17,login:4,inventory:11,row:copy.row_id(),copy,rect,clip,capabilities:(true,true) };
+    let now = StorageFooterStamp { frame:101,pass:111,..old.clone() };
+    assert_eq!(storage_shortcut_edge(Some(&old),&now,true,false,false),Some(StorageShortcut::Uninstall));
+    assert_eq!(storage_shortcut_edge(Some(&old),&now,false,true,false),Some(StorageShortcut::Move));
+    assert_eq!(storage_shortcut_edge(Some(&old),&now,true,true,false),None);
+    assert_eq!(storage_shortcut_edge(Some(&old),&now,true,false,true),None,"Back/mixed/scroll/other action wins");
+    assert_eq!(storage_shortcut_edge(None,&now,true,false,false),None);
+    for changed in [
+        StorageFooterStamp { frame:100,..now.clone() }, StorageFooterStamp { frame:102,..now.clone() },
+        StorageFooterStamp { owner:18,..now.clone() }, StorageFooterStamp { login:5,..now.clone() },
+        StorageFooterStamp { visit:8,..now.clone() }, StorageFooterStamp { inventory:12,..now.clone() },
+        StorageFooterStamp { row:egui::Id::unique("other"),..now.clone() },
+        StorageFooterStamp { rect:rect.translate(egui::vec2(0.0,1.0)),..now.clone() },
+        StorageFooterStamp { clip:clip.shrink(60.0),..now.clone() },
+        StorageFooterStamp { capabilities:(false,true),..now.clone() },
+    ] {
+        assert_eq!(storage_shortcut_edge(Some(&old),&changed,true,false,false),None);
+    }
+    let mut changed = now.clone();
+    changed.copy.volume = host::storage_details::ReadOnlyLibrarySelection::from_volume(
+        &host::storage_details::VolumeKey { receipt:receipt+Duration::from_millis(1),..volume.clone() });
+    assert_eq!(storage_shortcut_edge(Some(&old),&changed,true,false,false),None,"later refresh cannot spend old row ticket");
+    changed.copy.volume = host::storage_details::ReadOnlyLibrarySelection::from_volume(
+        &host::storage_details::VolumeKey { mount:host::storage_details::MountInstance { inode:3,..volume.mount.clone() },..volume });
+    assert_eq!(storage_shortcut_edge(Some(&old),&changed,false,true,false),None,"replacement mount cannot borrow old Y");
+}
+
 // Report only the real Audio row painted in this exact viewport/pass and
 // visit. A focused slider is not a Select action even when unavailable
 // or clipped; its actual left/right step capability is a separate fact.
@@ -2822,6 +2943,28 @@ mod row_renderer {
                             };
                             q.text(pos2(right - 14.0 * btn_s, shown.center().y), Align2::CENTER_CENTER, icons::CHECK, w::font(20.0 * btn_s), check_col);
                         }
+                        // Publish only the current fully visible exact copy. A
+                        // later picked action, focus/mount/scroll change or
+                        // another egui pass cannot borrow this proof.
+                        if steam_skin && steam_launcher && section == STORAGE && body_input.active
+                            && !body_input.scrolling && dir.is_none() && !bp.focus.moved && hit.focused
+                            && child.is_enabled() && super::storage_row_whole(r, row_clip)
+                            && let Act::InspectStorageCopy(copy) = &act
+                            && id == copy.row_id()
+                            && let Some(owner) = crate::offline_ui::session_owner(&f.app.state)
+                            && f.app.state.launch_epoch != 0
+                        {
+                            let capabilities = downloads::storage_shortcut_capabilities(bp, f, child.ctx(), copy);
+                            let stamp = super::StorageFooterStamp {
+                                viewport: child.ctx().viewport_id(), frame: child.ctx().cumulative_frame_nr(),
+                                pass: child.ctx().cumulative_pass_nr(), visit: bp.page_focus_epoch,
+                                opened: bp.page_since.to_bits(), owner, login: f.app.state.launch_epoch,
+                                inventory: f.app.local_rev, row: id, copy: copy.clone(), rect: r, clip: row_clip,
+                                capabilities,
+                            };
+                            let key = super::storage_footer_keys(child.ctx()).0;
+                            child.ctx().data_mut(|data| data.insert_temp(key, stamp));
+                        }
                         let storage_reveal = matches!(&act, Act::InspectStorageCopy(_) | Act::EnterStorageDetails(_));
                         dispatch_body(&child, &mut picked, f.actions, id, &hit, r, Some(primary),
                             !storage_reveal || (!skin_overlay && child.is_enabled() && row_clip.contains_rect(r)),
@@ -4025,7 +4168,7 @@ mod columns {
                 0
             };
             check_storage_return_row(bp, &list_rows);
-            downloads::restore_storage_copy_anchor(bp, f.app.state.steam_id, &list_rows);
+            downloads::restore_storage_copy_anchor(bp, f.app.state.steam_id, f.app.state.launch_epoch, ctx, &list_rows);
             let painted_contents = !list_rows.is_empty() && area.intersect(ui.clip_rect()).is_positive();
             let painted_text = super::settings_paint::settings_text_scale_pct(ctx);
             let wheel = if ui.rect_contains_pointer(area) {
@@ -4140,6 +4283,45 @@ mod columns {
             }
             sc.step(ui);
             let ctx = ui.ctx().clone();
+            // Cancellation/normal row selection, scroll reveal, a mixed
+            // input batch and focus boundary win over X/Y. Only a fresh
+            // edge over the exact previous AND current visible copy may
+            // open a review; never forward the edge into the destination.
+            if steam_skin && steam_launcher && bp.settings.section == STORAGE && (f.x || f.y) {
+                let (key, prior, accepted) = super::storage_footer_keys(&ctx);
+                let previous = ctx.data(|data| data.get_temp::<super::StorageFooterStamp>(prior));
+                let current = super::current_storage_stamp(&ctx, bp);
+                let blocked = picked.is_some() || picked_step.is_some() || reveal_only.is_some()
+                    || entry.is_some() || !body_input.active || body_input.scrolling || dir.is_some()
+                    || bp.focus.moved || f.lb || f.rb || f.start || f.lt || f.rt
+                    || ctx.current_pass_index() != 0 || ctx.will_discard()
+                    || !bp.w21_settings_body_confirm_scope() || !downloads::storage_details_scope(bp);
+                let edge = current.as_ref().and_then(|stamp| {
+                    (crate::offline_ui::session_owner(&f.app.state) == Some(stamp.owner)
+                        && f.app.state.launch_epoch == stamp.login && f.app.local_rev == stamp.inventory)
+                    .then(|| super::storage_shortcut_edge(previous.as_ref(), stamp, f.x, f.y, blocked))
+                    .flatten()
+                });
+                f.x = false;
+                f.y = false;
+                if let (Some(edge), Some(stamp)) = (edge, current) {
+                    // Retire the consumed proof before any page transition.
+                    ctx.data_mut(|data| {
+                        data.remove::<super::StorageFooterStamp>(key);
+                        data.remove::<super::StorageFooterStamp>(prior);
+                    });
+                    if downloads::open_storage_shortcut_review(bp, f, &ctx, stamp.copy, stamp.owner,
+                        stamp.login, edge == super::StorageShortcut::Move)
+                    {
+                        let receipt = super::StorageActionAccepted { frame: ctx.cumulative_frame_nr(),
+                            viewport: ctx.viewport_id(), visit: bp.page_focus_epoch, opened: bp.page_since.to_bits(),
+                            app: match bp.page() { Page::GameManage(id) => id, _ => 0 } };
+                        ctx.data_mut(|data| data.insert_temp(accepted, receipt));
+                        ctx.request_repaint();
+                        return f.view.height();
+                    }
+                }
+            }
             SettingsPageLayout::dispatch_row_action(picked, picked_step, bp, f, ctx);
             f.view.height()
         }
@@ -4158,6 +4340,27 @@ mod page_session {
             if self.in_game() || self.settings.section != AUDIO || !self.w21_settings_body_confirm_scope()
                 || !crate::bigpicture::handoff::focused(ctx) { return None; }
             super::read_audio_footer(ctx, self.focus.current?, self.page_focus_epoch, self.page_since.to_bits())
+        }
+
+        /// Current-pass exact Storage copy capability, in order X (uninstall)
+        /// and Y (move). Chrome may only advertise this real rendered row.
+        pub(in crate::bigpicture) fn settings_storage_footer(&self, ctx: &egui::Context) -> Option<(bool, bool)> {
+            if self.in_game() || self.settings.section != STORAGE || !self.w21_settings_body_confirm_scope()
+                || !downloads::storage_details_scope(self) || !crate::bigpicture::handoff::focused(ctx) {
+                return None;
+            }
+            super::current_storage_stamp(ctx, self).map(|stamp| stamp.capabilities)
+        }
+
+        /// One actual admitted review route on this frame; not a destructive
+        /// operation result. After navigation the page is already GameManage.
+        pub(in crate::bigpicture) fn settings_storage_action_accepted(&self, ctx: &egui::Context) -> bool {
+            let key = super::storage_footer_keys(ctx).2;
+            ctx.data(|data| data.get_temp::<super::StorageActionAccepted>(key))
+                .is_some_and(|receipt| receipt.frame == ctx.cumulative_frame_nr()
+                    && receipt.viewport == ctx.viewport_id()
+                    && receipt.visit == self.page_focus_epoch && receipt.opened == self.page_since.to_bits()
+                    && receipt.app != 0 && self.page() == Page::GameManage(receipt.app))
         }
 
         /// Pre-input ownership for the ordinary Settings body only. The cue
@@ -4368,6 +4571,7 @@ mod page_session {
         ) -> f32 {
             // This invalidates a previous draw in the same pass as well as
             // any readout bypassed by a modal, detail route or pad fixture.
+            super::begin_storage_footer_pass(ui.ctx());
             super::settings_paint::publish_settings_scale_readback(ui.ctx(), None);
             super::settings_paint::publish_settings_text_preview(ui.ctx(), None);
             display::record_settings_page_scale(ui.ctx(), None);

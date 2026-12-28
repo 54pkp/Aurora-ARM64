@@ -872,6 +872,130 @@ use wishlist_sync::Action as WishAction;
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod odin_stop;
+
+// The gate retains its original process-scope proof. A distinct review
+// registry binds each installation to a never-reused route/worker nonce and
+// the exact weak worker identity. Only an accepted GameStarted arms a ticket.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct StopBinding {
+    route_nonce: u64,
+    worker_nonce: u64,
+    run: std::sync::Weak<std::sync::atomic::AtomicBool>,
+    started: bool,
+}
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct StopReviewRegistry {
+    routes: HashMap<AppId, StopBinding>,
+    ready: Option<crate::StopReviewTicket>,
+    last_started_nonce: u64,
+}
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl StopReviewRegistry {
+    fn install(&mut self, app: AppId, run: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Option<crate::StopReviewTicket> {
+        let retired = self.retire(app);
+        self.routes.insert(app, StopBinding { route_nonce: odin_stop::order(), worker_nonce: odin_stop::order(),
+            run: std::sync::Arc::downgrade(run), started: false });
+        retired
+    }
+    fn ready(&mut self, owner: SteamId, epoch: u64, app: AppId,
+        run: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Option<crate::StopReviewTicket> {
+        let binding = self.routes.get_mut(&app)?;
+        let run = run?;
+        if owner == 0 || epoch == 0 || app == 0 || binding.route_nonce == 0 || binding.worker_nonce == 0
+            || binding.route_nonce <= self.last_started_nonce || binding.started
+            || !binding.run.ptr_eq(&std::sync::Arc::downgrade(run))
+            || run.load(std::sync::atomic::Ordering::Acquire) { return None; }
+        let ticket = crate::StopReviewTicket { owner, launch_epoch: epoch, app_id: app,
+            route_nonce: binding.route_nonce, worker_nonce: binding.worker_nonce };
+        binding.started = true;
+        self.last_started_nonce = binding.route_nonce;
+        self.ready = Some(ticket);
+        Some(ticket)
+    }
+    fn claim(&mut self, ticket: crate::StopReviewTicket, owner: SteamId, epoch: u64, issued: u64,
+        run: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>) -> bool {
+        let Some(binding) = self.routes.get(&ticket.app_id) else { return false; };
+        if !ticket.matches(owner, epoch, ticket.app_id) || self.ready != Some(ticket)
+            || !binding.started || ticket.route_nonce != binding.route_nonce
+            || ticket.worker_nonce != binding.worker_nonce || issued <= ticket.route_nonce
+            || run.is_none_or(|r| !binding.run.ptr_eq(&std::sync::Arc::downgrade(r))
+                || r.load(std::sync::atomic::Ordering::Acquire)) { return false; }
+        self.ready = None; // before calling the original one-shot Gate
+        true
+    }
+    fn revoke(&mut self, app: AppId) -> Option<crate::StopReviewTicket> {
+        self.ready.take_if(|ticket| ticket.app_id == app)
+    }
+    fn retire(&mut self, app: AppId) -> Option<crate::StopReviewTicket> {
+        self.routes.remove(&app);
+        self.revoke(app)
+    }
+    fn rebind(&mut self, owner: SteamId, epoch: u64,
+        flags: &HashMap<AppId, std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Option<crate::StopReviewTicket> {
+        let old = self.ready.take()?;
+        let binding = self.routes.get_mut(&old.app_id)?;
+        if owner == 0 || epoch == 0 || old.owner != owner || old.launch_epoch == epoch || !binding.started
+            || binding.route_nonce != old.route_nonce || binding.worker_nonce != old.worker_nonce
+            || flags.get(&old.app_id).is_none_or(|r| !binding.run.ptr_eq(&std::sync::Arc::downgrade(r))
+                || r.load(std::sync::atomic::Ordering::Acquire)) { return None; }
+        let nonce = odin_stop::order();
+        if nonce == 0 { return None; }
+        binding.route_nonce = nonce;
+        self.last_started_nonce = nonce;
+        let ticket = crate::StopReviewTicket { launch_epoch: epoch, route_nonce: nonce, ..old };
+        self.ready = Some(ticket);
+        Some(ticket)
+    }
+}
+
+#[cfg(test)]
+mod w32_stop_review_registry_tests {
+    use super::*;
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    #[test]
+    fn w32_stop_review_exact_actor_worker_same_title_replacement_and_once() {
+        let mut r = StopReviewRegistry::default();
+        let a = Arc::new(AtomicBool::new(false));
+        let b = Arc::new(AtomicBool::new(false));
+        r.install(42, &a);
+        assert!(r.ready(7, 9, 42, Some(&b)).is_none());
+        let old = r.ready(7, 9, 42, Some(&a)).unwrap();
+        assert_eq!(r.install(42, &b), Some(old));
+        assert!(r.ready(7, 9, 42, Some(&a)).is_none());
+        let current = r.ready(7, 9, 42, Some(&b)).unwrap();
+        assert_ne!(old, current);
+        assert!(!r.claim(old, 7, 9, odin_stop::order(), Some(&b)));
+        assert!(!r.claim(current, 8, 9, odin_stop::order(), Some(&b)));
+        assert!(!r.claim(current, 7, 10, odin_stop::order(), Some(&b)));
+        assert!(!r.claim(current, 7, 9, current.route_nonce, Some(&b)));
+        assert!(!r.claim(current, 7, 9, odin_stop::order(), Some(&a)));
+        assert!(r.claim(current, 7, 9, odin_stop::order(), Some(&b)));
+        assert!(!r.claim(current, 7, 9, odin_stop::order(), Some(&b)));
+        assert!(r.ready(7, 9, 42, Some(&b)).is_none());
+        assert!(r.retire(42).is_none());
+        r.install(42, &a); r.install(43, &b);
+        let new_title = r.ready(7, 9, 43, Some(&b)).unwrap();
+        assert!(r.ready(7, 9, 42, Some(&a)).is_none());
+        b.store(true, Ordering::Release);
+        assert!(!r.claim(new_title, 7, 9, odin_stop::order(), Some(&b)));
+    }
+    #[test]
+    fn w32_stop_review_epoch_rebind_requires_same_live_worker() {
+        let mut r = StopReviewRegistry::default();
+        let a = Arc::new(AtomicBool::new(false));
+        r.install(42, &a);
+        let old = r.ready(7, 9, 42, Some(&a)).unwrap();
+        let flags = HashMap::from([(42, a.clone())]);
+        let new = r.rebind(7, 10, &flags).unwrap();
+        assert_ne!(old, new);
+        assert!(!r.claim(old, 7, 10, odin_stop::order(), Some(&a)));
+        assert!(r.claim(new, 7, 10, odin_stop::order(), Some(&a)));
+        assert!(r.rebind(7, 11, &flags).is_none());
+        r.install(42, &a); let _ = r.ready(7, 10, 42, Some(&a)).unwrap();
+        assert!(r.rebind(8, 11, &flags).is_none());
+    }
+}
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_verify;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1694,7 +1818,7 @@ fn community_target(command: &Command) -> Option<CommunityTarget> {
         Command::ClearAliases | Command::ResolveProfileUrl { .. }
         | Command::LoadFriendsGameplayInfo { .. } | Command::LoadAppUserNews { .. }
         | Command::PostStatusToFriends { .. } | Command::PostStatusScoped(_)
-        | Command::ResolveGroupInvite { .. } | Command::JoinChatGroup { .. } => Some(CommunityTarget::Viewer),
+        | Command::ResolveGroupInvite { .. } | Command::JoinChatGroup { .. } | Command::GroupScoped(_) => Some(CommunityTarget::Viewer),
         _ => None,
     }
 }
@@ -2147,7 +2271,7 @@ impl Queued {
         } else if matches!(command,
             Command::LaunchSelected { .. } | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } | Command::CloudSync { then_launch: Some(_), .. }
                 | Command::ReviewCloudChoice { then_launch: Some(_), .. } | Command::PlayWithoutCloudChoice { .. }
-            | Command::CancelLaunch { .. } | Command::AbortPendingLaunch { .. } | Command::StopGame { .. }
+            | Command::CancelLaunch { .. } | Command::AbortPendingLaunch { .. } | Command::StopGame { .. } | Command::StopGameReviewed { .. }
         ) { odin_stop::order() } else { 0 };
         #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
         let issued = 0u64;
@@ -2226,6 +2350,7 @@ impl Cmds {
                             request.finish(crate::GoOnlineResult::Replaced);
                             continue;
                         }
+                        Command::GroupScoped(request) => { request.control.revoke(); continue; }
                         Command::PostStatusScoped(request) => {
                             request.control.revoke();
                             continue;
@@ -3196,6 +3321,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
                 request.finish(crate::GoOnlineResult::Replaced);
                 continue;
             }
+            Command::GroupScoped(request) => { request.control.revoke(); continue; }
             Command::PostStatusScoped(request) => {
                 request.control.revoke();
                 continue;
@@ -5081,6 +5207,8 @@ struct Online {
     pending_play: HashSet<AppId>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     stop_routes: HashMap<AppId, odin_stop::Gate<StopScope>>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    stop_reviews: StopReviewRegistry,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     native_hdr: Option<odin_observer::hdr::Lease>,
     /// Per-game stop flags to cancel launch waits or post-exit grace immediately.
@@ -7434,6 +7562,7 @@ async fn online(
     let mut chat_window = crate::chat_delivery::Window::new();
     let mut community_floor = community_order();
     let mut status_posts = StatusPostWindow::default();
+    let mut group_requests = crate::chat_groups::GroupWindow::default();
     launch::repair_registry();
     let (ipc_server, mut ipc_rx) = crate::ipc::Server::start();
     // Put Valve's steamclient back in the registry however this session ends.
@@ -7482,6 +7611,8 @@ async fn online(
         pending_play: HashSet::new(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         stop_routes: HashMap::new(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        stop_reviews: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         native_hdr: None,
         stop_flags: HashMap::new(),
@@ -7710,6 +7841,7 @@ async fn online(
         ($why:expr) => {{
             tracing::warn!("lost the connection to Steam: {}", $why);
             status_posts.retire();
+            group_requests.retire();
             chat_window.disconnect(chat_sink);
             chat_window = crate::chat_delivery::Window::new();
             let now = tokio::time::Instant::now();
@@ -8253,6 +8385,10 @@ async fn online(
                 // Untagged text links, attachments and invitations also belong
                 // to the transport on which they were queued.
                 Some(_) if social_order.is_some_and(|order| !chat_window.current(order, st.live_social())) => continue,
+                Some(Command::GroupScoped(request)) if !community_stamp.is_some_and(|order|
+                    current_community_request(order, community_floor, st.live_social(), Some(CommunityTarget::Viewer))) => {
+                    request.control.revoke();
+                }
                 Some(Command::PostStatusScoped(request)) if !community_stamp.is_some_and(|order|
                     current_community_request(order, community_floor, st.live_social(), Some(CommunityTarget::Viewer))) => {
                     request.control.revoke();
@@ -8265,6 +8401,7 @@ async fn online(
                     | Command::LoginPassword { .. } | Command::StartOffline { .. })) => {
                     finish_scoped_reconnect(&mut scoped_reconnect, st.me, st.launch_epoch, st.generation, crate::GoOnlineResult::Replaced);
                     status_posts.retire();
+                    group_requests.retire();
                     st.voice.retire();
                     st.active_groups.retire();
                     if !matches!(c, Command::LogOut | Command::CancelLogin) {
@@ -8315,6 +8452,7 @@ async fn online(
                 Some(Command::GoOffline) => {
                     finish_scoped_reconnect(&mut scoped_reconnect, st.me, st.launch_epoch, st.generation, crate::GoOnlineResult::Replaced);
                     status_posts.retire();
+                    group_requests.retire();
                     st.voice.retire();
                     st.active_groups.retire();
                     reconnecting = None;
@@ -9200,34 +9338,37 @@ async fn online(
                     sink(Event::Error(message.into()));
                 }
                 Some(Command::StopGame { app_id }) => {
+                    // ARM64 managed routes require the reviewed exact instance.
+                    // Keep the established non-Odin controls for other platforms.
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    { let _ = app_id; continue; }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    st.stop_legacy_game(app_id);
+                }
+                Some(Command::StopGameReviewed { ticket }) => {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
-                        let Some(route) = st.stop_routes.get_mut(&app_id) else { continue };
+                        let app_id = ticket.app_id;
+                        if !st.running.contains_key(&app_id) || !st.stop_routes.contains_key(&app_id)
+                            || !st.stop_reviews.claim(ticket, st.me, st.launch_epoch, issued, st.stop_flags.get(&app_id)) {
+                            continue;
+                        }
+                        sink(Event::StopReviewRevoked { ticket });
+                        let Some(route) = st.stop_routes.get_mut(&app_id) else { continue; };
                         match route.request(app_id, st.playing, issued) {
-                            odin_stop::Action::Legacy => {}
-                            odin_stop::Action::Ignore => continue,
-                            odin_stop::Action::Unverified => {
-                                sink(Event::Error(odin_stop::UNVERIFIED.into()));
-                                continue;
-                            }
+                            odin_stop::Action::Legacy => st.stop_legacy_game(app_id),
+                            odin_stop::Action::Ignore => {},
+                            odin_stop::Action::Unverified => sink(Event::Error(odin_stop::UNVERIFIED.into())),
                             odin_stop::Action::Run(job) => {
                                 let Some(flag) = st.stop_flags.get(&app_id).cloned() else { continue };
                                 native_stop_intents.insert(app_id, std::sync::Arc::downgrade(&flag));
                                 st.native_hdr = None;
                                 send_verified_stop(app_id, job, flag, exit_tx.clone());
-                                // Only the normal observer may declare the game closed.
-                                continue;
                             }
                         }
                     }
-                    if let Some(flag) = st.stop_flags.get(&app_id) {
-                        flag.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                    if let Some(dir) = st.official.get(&app_id).cloned() {
-                        tokio::task::spawn_blocking(move || launch::kill_in_folder(&dir));
-                    } else if let Some(pid) = st.running.get(&app_id).copied() {
-                        tokio::task::spawn_blocking(move || launch::kill_tree(pid));
-                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let _ = ticket; // No reviewed Odin ticket is issued here.
                 }
                 Some(Command::ForgetAccount { account }) => forget_account_storage(&account),
                 Some(Command::SendMessage { to, text }) => {
@@ -9268,6 +9409,8 @@ async fn online(
                     }
                 }
                 Some(Command::AckGroupMessage { group_id, chat_id, timestamp }) => crate::chat_groups::ack_message(&st.conn, group_id, chat_id, timestamp),
+                Some(Command::GroupScoped(request)) => group_requests.submit(request, st.conn.clone(), st.me,
+                    st.launch_epoch, st.live_social(), st.active_groups.clone(), chat_sink.clone()),
                 Some(Command::CreateChatGroup { name, invitees }) => crate::chat_groups::create_group(st.conn.clone(), st.me, st.active_groups.clone(), name, invitees, chat_sink.clone()),
                 Some(Command::InviteToChatGroup { owner, group_id, chat_id, friend }) => {
                     if st.may_deliver(crate::ChatRecipient::Friend(friend))
@@ -10746,9 +10889,15 @@ async fn online(
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     LaunchUpdate::Observed(receipt) => {
                         if let Some(event) = receipt.take_for(st.stop_flags.get(&app_id)) {
-                            if matches!(&event, Event::GameStarted { app_id: id } if *id == app_id)
-                                && st.download_games.insert(app_id) { st.refresh_active_throttle(sink); }
-                            sink(event);
+                            if matches!(&event, Event::GameStarted { app_id: id } if *id == app_id) {
+                                let Some(ticket) = st.stop_reviews.ready(st.me, st.launch_epoch, app_id,
+                                    st.stop_flags.get(&app_id)) else { continue; };
+                                if st.download_games.insert(app_id) { st.refresh_active_throttle(sink); }
+                                sink(event);
+                                sink(Event::StopReviewReady { ticket });
+                            } else {
+                                sink(event);
+                            }
                         }
                         continue;
                     }
@@ -10776,7 +10925,12 @@ async fn online(
                             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                             {
                                 preparations.finish(app_id);
-                                st.stop_routes.insert(app_id, odin_stop::Gate::game(target));
+                                if let Some(worker) = st.stop_flags.get(&app_id).cloned() {
+                                    st.install_stop_route(app_id, odin_stop::Gate::game(target), &worker, sink);
+                                } else {
+                                    // No valid worker means no review or process authority.
+                                    continue;
+                                }
                             }
                             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                             let _ = target;
@@ -10792,6 +10946,9 @@ async fn online(
                                     st.stop_routes.get_mut(&app_id), st.stop_flags.get(&app_id))
                                     && let odin_stop::Action::Run(job) = gate.abort(intent, st.playing, first, std::time::Instant::now()) {
                                     stopping.insert(app_id, job.serial);
+                                    if let Some(ticket) = st.stop_reviews.revoke(app_id) {
+                                        sink(Event::StopReviewRevoked { ticket });
+                                    }
                                     native_stop_intents.insert(app_id, std::sync::Arc::downgrade(flag));
                                     send_verified_stop(app_id, job, flag.clone(), exit_tx.clone());
                                 } else {
@@ -10850,7 +11007,12 @@ async fn online(
                     }
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                st.stop_routes.remove(&app_id);
+                {
+                    st.stop_routes.remove(&app_id);
+                    if let Some(ticket) = st.stop_reviews.retire(app_id) {
+                        sink(Event::StopReviewRevoked { ticket });
+                    }
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if st.playing == Some(app_id) {
                     st.native_hdr = None;
@@ -11009,6 +11171,7 @@ async fn online(
                         hb.tick().await;
                         chat_window = crate::chat_delivery::Window::new();
                         status_posts.retire();
+                        group_requests.retire();
                         community_floor = community_order();
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         { join_login = odin_stop::order(); }
@@ -11302,6 +11465,9 @@ impl Online {
                 // friends from a previous transport never authorize a new call.
                 if self.live_social() && !list.bincremental() {
                     self.voice.friends_ready = true;
+                }
+                if self.live_social() {
+                    self.active_groups.observe_friends(&self.friends, !list.bincremental());
                 }
                 for id in prior_voice_friends {
                     if self.friends.get(&id) != Some(&Relationship::Friend) {
@@ -13418,7 +13584,7 @@ impl Online {
                 if let Some(run) = cloud_run { self.cloud_runs.insert(app_id, run); }
                 self.auto_cloud.started_with(app_id, exit_permit);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                self.stop_routes.insert(app_id, odin_stop::Gate::legacy());
+                self.install_stop_route(app_id, odin_stop::Gate::legacy(), &stop_flag, sink);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let sink = odin_observer::Receipt::route(app_id, &stop_flag, exit_tx.clone());
                 self.stop_flags.insert(app_id, stop_flag);
@@ -13456,7 +13622,7 @@ impl Online {
                 if let Some(run) = cloud_run { self.cloud_runs.insert(app_id, run); }
                 self.auto_cloud.started_with(app_id, exit_permit);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                self.stop_routes.insert(app_id, odin_stop::Gate::legacy());
+                self.install_stop_route(app_id, odin_stop::Gate::legacy(), &stop_flag, sink);
                 self.stop_flags.insert(app_id, stop_flag.clone());
                 self.official.insert(app_id, dir.to_path_buf());
                 #[cfg(not(windows))]
@@ -13670,7 +13836,7 @@ impl Online {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = probe;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        self.stop_routes.insert(app_id, odin_stop::Gate::legacy());
+        self.install_stop_route(app_id, odin_stop::Gate::legacy(), &stop_flag, sink);
         self.confirm_play(app_id, sink);
         let dir_owned = dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
@@ -13678,6 +13844,26 @@ impl Online {
             let _ = tx.send((id, LaunchUpdate::Exited(None)));
         });
         Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn install_stop_route(&mut self, app: AppId, gate: odin_stop::Gate<StopScope>,
+        worker: &std::sync::Arc<std::sync::atomic::AtomicBool>, sink: &Sink) {
+        if let Some(ticket) = self.stop_reviews.install(app, worker) {
+            sink(Event::StopReviewRevoked { ticket });
+        }
+        self.stop_routes.insert(app, gate);
+    }
+
+    fn stop_legacy_game(&self, app_id: AppId) {
+        if let Some(flag) = self.stop_flags.get(&app_id) {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(dir) = self.official.get(&app_id).cloned() {
+            tokio::task::spawn_blocking(move || launch::kill_in_folder(&dir));
+        } else if let Some(pid) = self.running.get(&app_id).copied() {
+            tokio::task::spawn_blocking(move || launch::kill_tree(pid));
+        }
     }
 
     fn confirm_play(&mut self, app_id: AppId, sink: &Sink) {
@@ -13698,6 +13884,10 @@ impl Online {
             self.unconnected_play.insert(app_id, (unix_now(), self.link == Link::Offline));
         }
         sink(Event::GameStarted { app_id });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(ticket) = self.stop_reviews.ready(self.me, self.launch_epoch, app_id, self.stop_flags.get(&app_id)) {
+            sink(Event::StopReviewReady { ticket });
+        }
     }
 
     fn action_ipc_layout(&self, app: AppId, token: &str, pid: u32)
@@ -14837,6 +15027,10 @@ impl Online {
         self.download_settings_seen = [0; 2];
         self.cloud_review_origins.clear();
         sink(Event::LaunchEpoch { owner: self.me, epoch: self.launch_epoch });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(ticket) = self.stop_reviews.rebind(self.me, self.launch_epoch, &self.stop_flags) {
+            sink(Event::StopReviewReady { ticket });
+        }
         self.connected(sink);
         self.refresh_active_throttle(sink);
         self.flush_offline(sink);

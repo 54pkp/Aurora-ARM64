@@ -479,11 +479,86 @@ mod menu_tests {
     }
 }
 
-/// Destructive input is bound to the game which opened this prompt.
+/// Snapshot the producer's exact launch identity when a Stop review opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GameStopReview<T = client::StopReviewTicket> {
+    Legacy,
+    Reviewed(T),
+}
+
+impl<T: Copy + Eq> GameStopReview<T> {
+    fn capture_route(required: bool, live: Option<T>) -> Option<Self> {
+        match live {
+            Some(ticket) => Some(Self::Reviewed(ticket)),
+            None if !required => Some(Self::Legacy),
+            None => None,
+        }
+    }
+
+    fn matches_route(self, required: bool, live: Option<T>) -> bool {
+        match self {
+            Self::Legacy => !required && live.is_none(),
+            Self::Reviewed(original) => live == Some(original),
+        }
+    }
+}
+
+impl GameStopReview {
+    fn native_ticket_required(state: &client::State, app: AppId) -> bool {
+        // Match the actor's managed observer admission, not a UI theme, and
+        // preserve the explicitly legacy official/host routes on this platform.
+        cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1")
+            && std::env::var_os("AURORA_SWAY_PID").is_some()
+            && std::env::var_os("AURORA_ISOLATED_PROBE").is_none()
+            && std::env::var_os("AURORA_WAYLAND_PROBE").is_none()
+            && !matches!(state.launch_modes.get(&app),
+                Some(client::LaunchMode::OfficialSteam { .. } | client::LaunchMode::HeadlessHost { .. }))
+    }
+
+    pub(crate) fn capture(state: &client::State, app: AppId) -> Option<Self> {
+        Self::capture_route(Self::native_ticket_required(state, app), state.stop_review_ticket(app))
+    }
+
+    pub(crate) fn is_current(self, state: &client::State, app: AppId) -> bool {
+        self.matches_route(Self::native_ticket_required(state, app), state.stop_review_ticket(app))
+    }
+
+    pub(crate) fn command(self, state: &client::State, app: AppId) -> Option<Command> {
+        if !self.is_current(state, app) { return None; }
+        // The live lookup is a comparison only. Never submit the live ticket
+        // in place of the one that was presented to the user.
+        Some(match self {
+            Self::Legacy => Command::StopGame { app_id: app },
+            Self::Reviewed(ticket) => Command::StopGameReviewed { ticket },
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OverlayStopStamp {
+    owner: SteamId,
+    launch: u64,
+    playing: Option<AppId>,
+    revision: u64,
+    login: u64,
+    instance: u64,
+}
+
+impl OverlayStopStamp {
+    fn current(state: &client::State, (login, instance): (u64, u64)) -> Self {
+        Self { owner: state.steam_id, launch: state.launch_epoch, playing: state.playing,
+            revision: state.playing_revision, login, instance }
+    }
+}
+
 struct ConfirmStopPrompt {
-    app_id: AppId,
+    game: (AppId, Instant),
+    stamp: OverlayStopStamp,
+    route: GameStopReview,
     focus: ConfirmStopChoice,
     first_frame: Option<u64>,
+    presented: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1901,21 +1976,30 @@ impl Overlay {
             OverlayMenuItem::GameRecording => {
                 self.recording_toolbar_open = true;
             }
-            OverlayMenuItem::ExitGame => {
-                if self.open && app_id != 0 && self.game.map(|(id, _)| id) == Some(app_id) {
-                    self.confirm_stop = Some(ConfirmStopPrompt { app_id, focus: ConfirmStopChoice::Cancel, first_frame: None });
-                }
-            }
+            // Exit's real drawer entry must supply a reviewed producer route.
+            OverlayMenuItem::ExitGame => {}
         }
     }
 
+    fn open_stop_review(&mut self, app_id: AppId, stamp: OverlayStopStamp, route: GameStopReview) {
+        let Some(game) = self.game.filter(|(id, _)| *id == app_id && *id != 0) else { return; };
+        if !self.open || self.confirm_stop.is_some() { return; }
+        self.confirm_stop = Some(ConfirmStopPrompt { game, stamp, route,
+            focus: ConfirmStopChoice::Cancel, first_frame: None, presented: None });
+    }
+
+    fn stop_review_current(&self, stamp: OverlayStopStamp, state: &client::State) -> bool {
+        self.open && self.confirm_stop.as_ref().is_some_and(|p|
+            self.game == Some(p.game) && p.stamp == stamp && p.route.is_current(state, p.game.0))
+    }
+
     /// `None` means no client command, including both ways to dismiss.
-    fn handle_confirm_stop(&mut self, input: ConfirmStopInput) -> Option<Command> {
-        let prompt = self.confirm_stop.as_mut()?;
-        if !self.open || self.game.map(|(id, _)| id) != Some(prompt.app_id) {
+    fn handle_confirm_stop(&mut self, input: ConfirmStopInput, stamp: OverlayStopStamp, state: &client::State) -> Option<Command> {
+        if !self.stop_review_current(stamp, state) {
             self.confirm_stop = None;
             return None;
         }
+        let prompt = self.confirm_stop.as_mut()?;
         let button = match input {
             ConfirmStopInput::Select(choice) => {
                 prompt.focus = choice;
@@ -1927,10 +2011,11 @@ impl Overlay {
         };
         // Consume the prompt before returning a command: a repeat, second
         // device, or second egui pass cannot stop the same game twice.
-        let app_id = self.confirm_stop.take()?.app_id;
+        let prompt = self.confirm_stop.take()?;
         use crate::bigpicture::steam_skin_overlay::{OverlayFocusTarget, OverlayMenuItem};
         self.steam_drawer_focus = OverlayFocusTarget::MenuItem(OverlayMenuItem::ExitGame);
-        (button == ConfirmStopChoice::Stop).then_some(Command::StopGame { app_id })
+        if button != ConfirmStopChoice::Stop { return None; }
+        prompt.route.command(state, prompt.game.0)
     }
 
     pub(crate) fn is_recording(&self) -> bool {
@@ -3932,11 +4017,29 @@ fn confirm_stop_frame(
     app: &mut SteamApp, ctx: &egui::Context, theme: &Theme, exit: bool,
 ) -> bool {
     let frame = ctx.cumulative_frame_nr();
+    let stamp = OverlayStopStamp::current(&app.state, app.qam_identity_epochs());
+    let (mut key, neutral) = ctx.input_mut(|input| {
+        let neutral = !input.pointer.any_down() && !input.pointer.any_pressed()
+            && !input.pointer.any_released() && !input.key_down(Key::Enter) && !input.key_down(Key::Space)
+            && !input.key_released(Key::Enter) && !input.key_released(Key::Space);
+        (take_confirm_stop_key(&mut input.events), neutral)
+    });
+    if app.exiting || !crate::bigpicture::handoff::focused(ctx)
+        || !app.overlay.stop_review_current(stamp, &app.state)
+    {
+        app.overlay.confirm_stop = None;
+        let id = confirm_stop_dismiss_id(ctx);
+        ctx.data_mut(|d| d.insert_temp(id, frame));
+        ctx.request_repaint();
+        return false;
+    }
     let Some(prompt) = app.overlay.confirm_stop.as_mut() else { return false };
     let first = prompt.first_frame.is_none();
-    let ready = *prompt.first_frame.get_or_insert(frame) < frame;
-    let mut key = ctx.input_mut(|input| take_confirm_stop_key(&mut input.events));
+    let opened = *prompt.first_frame.get_or_insert(frame);
+    let primary_pass = ctx.current_pass_index() == 0 && !ctx.will_discard();
+    let ready = primary_pass && prompt.presented.is_some_and(|shown| frame > shown);
     if exit { key = Some(ConfirmStopInput::Back); }
+    let can_present = primary_pass && frame > opened && neutral && key.is_none();
     let key = key.filter(|action| ready || *action == ConfirmStopInput::Back);
     let focus = match key {
         Some(ConfirmStopInput::Select(choice)) => choice,
@@ -3944,14 +4047,20 @@ fn confirm_stop_frame(
     };
     let move_focus = first || matches!(key, Some(ConfirmStopInput::Select(_)));
     let click = crate::bigpicture::steam_skin_overlay::draw_confirm_stop(ctx, theme, focus, move_focus);
+    let stable = !ctx.will_discard();
+    if can_present && stable && click.is_none() && prompt.presented.is_none() {
+        prompt.presented = Some(frame);
+    }
     // Ignore the edge that opened the prompt even across a second layout pass.
     let input = match key {
-        Some(ConfirmStopInput::Back | ConfirmStopInput::Select(_)) => key,
+        Some(ConfirmStopInput::Back) => key,
+        _ if !stable => None,
+        Some(ConfirmStopInput::Select(_)) => key,
         _ => click.filter(|_| ready).map(ConfirmStopInput::Click).or(key),
     };
     if !ready || input.is_some() { ctx.request_repaint(); }
     if let Some(input) = input {
-        let command = app.overlay.handle_confirm_stop(input);
+        let command = app.overlay.handle_confirm_stop(input, stamp, &app.state);
         if app.overlay.confirm_stop.is_none() {
             let id = confirm_stop_dismiss_id(ctx);
             ctx.data_mut(|d| d.insert_temp(id, frame));
@@ -4095,6 +4204,19 @@ fn content(
                     match target {
                         OverlayFocusTarget::ResumeGame => {
                             drawer_resume = true;
+                        }
+                        OverlayFocusTarget::MenuItem(steam_skin_overlay::OverlayMenuItem::ExitGame) => {
+                            if !exit && !nested && !app.exiting && !app.demo && ui.is_enabled()
+                                && crate::bigpicture::handoff::focused(&ctx)
+                                && ctx.current_pass_index() == 0 && !ctx.will_discard()
+                            {
+                                if let Some(route) = GameStopReview::capture(&app.state, app_id) {
+                                    let stamp = OverlayStopStamp::current(&app.state, app.qam_identity_epochs());
+                                    app.overlay.open_stop_review(app_id, stamp, route);
+                                } else {
+                                    actions.push(Action::Toast(t!("Unavailable").into()));
+                                }
+                            }
                         }
                         OverlayFocusTarget::MenuItem(item) => {
                             app.overlay.open_ingame_panel(item, app_id);
@@ -6285,12 +6407,63 @@ mod overlay_return_tests {
         overlay
     }
 
+    fn fixture_stop_state() -> client::State {
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.playing = Some(570);
+        state.playing_revision = 1;
+        state.launch_modes.insert(570, client::LaunchMode::HeadlessHost { steam_drm: false });
+        state
+    }
+
     fn enter_exit_row(overlay: &mut Overlay) {
         use crate::bigpicture::steam_skin_overlay::{OverlayFocusTarget, OverlayMenuItem};
-        overlay.open_ingame_panel(OverlayMenuItem::ExitGame, 570);
+        let state = fixture_stop_state();
+        let stamp = OverlayStopStamp::current(&state, (1, 1));
+        overlay.steam_drawer_focus = OverlayFocusTarget::MenuItem(OverlayMenuItem::ExitGame);
+        overlay.open_stop_review(570, stamp, GameStopReview::Legacy);
         assert!(overlay.open);
         assert_eq!(overlay.steam_drawer_focus, OverlayFocusTarget::MenuItem(OverlayMenuItem::ExitGame));
-        assert_eq!(overlay.confirm_stop.as_ref().map(|p| (p.app_id, p.focus)), Some((570, ConfirmStopChoice::Cancel)));
+        assert_eq!(overlay.confirm_stop.as_ref().map(|p| (p.game.0, p.focus)), Some((570, ConfirmStopChoice::Cancel)));
+    }
+
+    fn confirm_fixture(overlay: &mut Overlay, input: ConfirmStopInput) -> Option<Command> {
+        let state = fixture_stop_state();
+        overlay.handle_confirm_stop(input, OverlayStopStamp::current(&state, (1, 1)), &state)
+    }
+
+    #[test]
+    fn w32_overlay_stop_retires_old_review_on_same_app_relaunch_or_scope_loss() {
+        let mut overlay = running_stop_overlay();
+        for (login, instance, owner, revision) in [(2, 1, 7, 1), (1, 2, 7, 1), (1, 1, 8, 1), (1, 1, 7, 2)] {
+            enter_exit_row(&mut overlay);
+            let mut state = fixture_stop_state();
+            state.steam_id = owner;
+            state.playing_revision = revision;
+            let stamp = OverlayStopStamp::current(&state, (login, instance));
+            assert!(overlay.handle_confirm_stop(ConfirmStopInput::Click(ConfirmStopChoice::Stop), stamp, &state).is_none());
+            assert!(overlay.confirm_stop.is_none());
+        }
+        enter_exit_row(&mut overlay);
+        let (app, opened) = overlay.game.unwrap();
+        overlay.game = Some((app, opened + std::time::Duration::from_secs(1)));
+        assert!(confirm_fixture(&mut overlay, ConfirmStopInput::Click(ConfirmStopChoice::Stop)).is_none());
+    }
+
+    #[test]
+    fn w32_reviewed_stop_never_rebinds_or_falls_back_to_legacy() {
+        type Route = GameStopReview<u64>;
+        assert!(Route::capture_route(true, None).is_none());
+        let original = Route::capture_route(true, Some(48)).unwrap();
+        assert!(original.matches_route(true, Some(48)));
+        assert!(original.matches_route(false, Some(48)));
+        assert!(!original.matches_route(true, Some(49)));
+        assert!(!original.matches_route(true, None));
+        assert!(!original.matches_route(false, None));
+        let legacy = Route::capture_route(false, None).unwrap();
+        assert!(legacy.matches_route(false, None));
+        assert!(!legacy.matches_route(true, None));
+        assert!(!legacy.matches_route(false, Some(49)));
     }
 
     #[test]
@@ -6300,12 +6473,12 @@ mod overlay_return_tests {
         for keycode in [Key::Enter, Key::Escape, Key::BrowserBack] {
             enter_exit_row(&mut overlay);
             if keycode != Key::Enter {
-                assert!(overlay.handle_confirm_stop(ConfirmStopInput::Select(ConfirmStopChoice::Stop)).is_none());
+                assert!(confirm_fixture(&mut overlay, ConfirmStopInput::Select(ConfirmStopChoice::Stop)).is_none());
             }
             let mut events = vec![key(keycode, false)];
             let input = take_confirm_stop_key(&mut events).unwrap();
             assert!(events.is_empty()); // no second back on the overlay or the game
-            assert!(overlay.handle_confirm_stop(input).is_none());
+            assert!(confirm_fixture(&mut overlay, input).is_none());
             assert!(overlay.confirm_stop.is_none());
             assert!(overlay.open);
             assert_eq!(overlay.steam_drawer_focus, OverlayFocusTarget::MenuItem(OverlayMenuItem::ExitGame));
@@ -6319,28 +6492,28 @@ mod overlay_return_tests {
         let mut same_batch = vec![key(Key::ArrowRight, false), key(Key::Enter, false)];
         let select = take_confirm_stop_key(&mut same_batch).unwrap();
         assert!(same_batch.is_empty());
-        assert!(overlay.handle_confirm_stop(select).is_none());
+        assert!(confirm_fixture(&mut overlay, select).is_none());
         assert_eq!(overlay.confirm_stop.as_ref().unwrap().focus, ConfirmStopChoice::Stop);
         assert!(take_confirm_stop_key(&mut vec![key(Key::Enter, true)]).is_none());
         let accept = take_confirm_stop_key(&mut vec![key(Key::Enter, false)]).unwrap();
-        assert!(matches!(overlay.handle_confirm_stop(accept), Some(Command::StopGame { app_id: 570 })));
-        assert!(overlay.handle_confirm_stop(accept).is_none());
-        assert!(overlay.handle_confirm_stop(ConfirmStopInput::Click(ConfirmStopChoice::Stop)).is_none());
+        assert!(matches!(confirm_fixture(&mut overlay, accept), Some(Command::StopGame { app_id: 570 })));
+        assert!(confirm_fixture(&mut overlay, accept).is_none());
+        assert!(confirm_fixture(&mut overlay, ConfirmStopInput::Click(ConfirmStopChoice::Stop)).is_none());
     }
 
     #[test]
     fn confirm_stop_explicit_pointer_target_and_stale_game_guard() {
         let mut overlay = running_stop_overlay();
         enter_exit_row(&mut overlay);
-        assert!(overlay.handle_confirm_stop(ConfirmStopInput::Click(ConfirmStopChoice::Cancel)).is_none());
+        assert!(confirm_fixture(&mut overlay, ConfirmStopInput::Click(ConfirmStopChoice::Cancel)).is_none());
         assert!(overlay.open);
         enter_exit_row(&mut overlay);
         let stop = ConfirmStopInput::Click(ConfirmStopChoice::Stop);
-        assert!(matches!(overlay.handle_confirm_stop(stop), Some(Command::StopGame { app_id: 570 })));
-        assert!(overlay.handle_confirm_stop(stop).is_none());
+        assert!(matches!(confirm_fixture(&mut overlay, stop), Some(Command::StopGame { app_id: 570 })));
+        assert!(confirm_fixture(&mut overlay, stop).is_none());
         enter_exit_row(&mut overlay);
         overlay.game = Some((42, Instant::now()));
-        assert!(overlay.handle_confirm_stop(stop).is_none());
+        assert!(confirm_fixture(&mut overlay, stop).is_none());
         assert!(overlay.confirm_stop.is_none());
     }
 
@@ -6837,8 +7010,7 @@ mod overlay_page_tests {
         assert!(pinned);
         assert!((opacity - 0.75).abs() < 1e-6);
 
-        overlay.open_ingame_panel(OverlayMenuItem::ExitGame, 570);
-        assert!(overlay.open);
+        enter_exit_row(&mut overlay);
         assert_eq!(overlay.confirm_stop.as_ref().unwrap().focus, ConfirmStopChoice::Cancel);
     }
 

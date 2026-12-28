@@ -68,12 +68,14 @@ pub(crate) struct Update {
     target_build: u64,
     previous: Option<String>,
     depots: Vec<(u32, u64)>,
+    platform: String,
+    target_depots: Vec<(u32,u64)>,
 }
 
 impl Update {
-    fn plan(app: &OwnedApp, game: &InstalledGame, chosen: &str, state: &super::manage::ManageState) -> Option<Self> {
+    fn plan(app: &OwnedApp, game: &InstalledGame, chosen: &str, state: &super::manage::ManageState, owner: model::SteamId) -> Option<Self> {
         let (build, branch) = &state.installed_build;
-        if game.app_id != app.app_id
+        if game.app_id != app.app_id || app.is_dlc() || owner == 0
             || state.app_id != Some(game.app_id)
             || *build == 0
             || state.installed_depots.is_empty()
@@ -87,31 +89,26 @@ impl Update {
         // Use the installation resolver, not the shell locale. A legacy manifest
         // may spell the mounted Steam language as a locale (e.g. zh-CN).
         let canonical = client::game_language::canonical_token(chosen)?;
-        if !choices(app).contains(&canonical)
-            || state.installed_language.as_deref().and_then(client::game_language::canonical_token).as_ref() == Some(&canonical)
-        {
-            return None;
-        }
+        let (source,platform) = state.language_scope(app,game,Some(owner))?;
+        let previous = state.proven_language(Some(app),Some(game),Some(owner));
+        if previous.as_ref() == Some(&canonical) { return None; }
+        let target_depots = client::game_language::content_target(app,platform,&source.branch,&canonical)?;
         let target = app
             .branches
             .iter()
             .find(|b| &b.name == branch && !b.password && b.build_id > 0)?;
         if !app.depots.iter().any(|d| {
-            d.dlc_app.is_none()
-                && d.is_global_realm()
-                && !d.shared_install
-                && !d.low_violence
-                && state.installed_depots.iter().any(|p| p.depot == d.id)
-                && d.manifest(branch).is_some()
-        }) {
-            return None;
-        }
+            d.dlc_app.is_none() && !d.shared_install && d.is_global_realm() && !d.low_violence
+                && (d.os.is_empty() || d.os.split(',').any(|o| o.trim() == platform))
+                && source.depots.iter().any(|p| p.0 == d.id && p.1 != 0)
+                && d.manifest(branch).is_some_and(|(gid,_)| gid != 0)
+        }) { return None; }
         let mut depots: Vec<_> = state.installed_depots.iter().map(|d| (d.depot, d.manifest)).collect();
         depots.sort_unstable();
         Some(Self {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             target: None,
-            owner: 0,
+            owner,
             id: game.app_id,
             language: canonical,
             library: game.library.clone(),
@@ -119,8 +116,10 @@ impl Update {
             branch: branch.clone(),
             installed_build: *build,
             target_build: target.build_id,
-            previous: state.installed_language.clone(),
+            previous,
             depots,
+            platform: platform.to_owned(),
+            target_depots,
         })
     }
 
@@ -145,7 +144,7 @@ impl Update {
             language: self.language.clone(),
             skip_dlc: Vec::new(),
             add_dlc: Vec::new(),
-            platform: String::new(),
+            platform: self.platform.clone(),
         }
     }
 }
@@ -282,9 +281,7 @@ fn next_update(bp: &mut BigPicture, f: &mut Frame, id: AppId, language: &str, bu
     }
     let game = bp.installation(f.app, id)?;
     let app = f.app.state.apps.as_ref()?.get(&id)?;
-    let mut plan = Update::plan(app, game, language, &bp.manage)?;
-    plan.owner = owner;
-    Some(plan)
+    Update::plan(app, game, language, &bp.manage, owner)
 }
 
 // Retain one presentation stamp, never the labels or another game's rows.
@@ -452,7 +449,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         }
         y += step;
     }
-    let installed = bp.manage.installed_language.as_deref().and_then(client::game_language::canonical_token);
+    let language_owner=super::identity::viewer(&f.app.state).filter(|_| !f.app.demo);
+    let installed = bp.manage.proven_language(owned, bp.installation(f.app,id), language_owner);
     for code in std::iter::once("").chain(options.iter().map(String::as_str)) {
         let row = Id::unique(("game-language", id, code));
         let selected = current.eq_ignore_ascii_case(code);
@@ -468,8 +466,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             installed.as_deref().map(label).unwrap_or("")
         } else if installed.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(code)) {
             t!("Installed")
+        } else if bp.manage.language_available(owned,bp.installation(f.app,id),language_owner,code) == Some(false) {
+            t!("Unavailable")
         } else if selected {
-            t!("Selected")
+            t!("Pending")
         } else {
             ""
         };
@@ -880,7 +880,9 @@ mod tests {
         let original = r#""AppState" {
             "appid" "42" "installdir" "Demo" "buildid" "11" "StateFlags" "4"
             "InstalledDepots" { "43" { "manifest" "111" "size" "4096" } }
+            "LastOwner" "11"
             "UserConfig" { "language" "japanese" "BetaKey" "preview" }
+            "MountedConfig" { "language" "japanese" "BetaKey" "preview" "AuroraPlatform" "linux" }
         }"#;
         fs::write(&file, original).unwrap();
         let mut game = InstalledGame {
@@ -919,13 +921,41 @@ mod tests {
             state
         };
         let state = read(&game);
-        let plan = Update::plan(&app, &game, "schinese", &state).unwrap();
+        let plan = Update::plan(&app, &game, "schinese", &state, 11).unwrap();
+        assert_eq!(plan.platform,"linux");
+        assert_eq!(plan.target_depots,vec![(43,222)]);
+        assert!(Update::plan(&app,&game,"schinese",&state,12).is_none());
+        // User preference cannot substitute for the mounted receipt; an
+        // old manifest remains pending, and a same-build catalog change
+        // must change the exact reviewed target.
+        assert!(state.proven_language(Some(&app),Some(&game),Some(11)).is_none());
+        let mut different_target=app.clone();
+        different_target.depots[0].manifests[0].1=333;
+        assert_ne!(Update::plan(&different_target,&game,"schinese",&state,11).as_ref(),Some(&plan));
+        let mut unavailable=app.clone();
+        unavailable.depots.push(model::DepotInfo { id:44, os:"windows".into(),
+            language:"schinese".into(), manifests:vec![("preview".into(),444,1)], ..Default::default() });
+        assert!(Update::plan(&unavailable,&game,"schinese",&state,11).is_none());
+        assert_eq!(state.language_available(Some(&unavailable),Some(&game),Some(11),"schinese"),Some(false));
+        // Same-copy exact current neutral pack legitimately proves its
+        // recorded language; a different viewer/copy cannot borrow it.
+        let current=original.replace("111","222");
+        fs::write(&file,&current).unwrap();
+        let current_state=read(&game);
+        assert_eq!(current_state.proven_language(Some(&app),Some(&game),Some(11)).as_deref(),Some("japanese"));
+        assert!(Update::plan(&app,&game,"japanese",&current_state,11).is_none());
+        assert!(current_state.proven_language(Some(&app),Some(&game),Some(12)).is_none());
+        let mut wrong_copy=game.clone();
+        wrong_copy.library=root.clone();
+        wrong_copy.install_dir=root.join("steamapps/common/Demo");
+        assert!(current_state.proven_language(Some(&app),Some(&wrong_copy),Some(11)).is_none());
+        fs::write(&file,original).unwrap();
         for invalid in ["Demo:extra", "Demo.", "NUL"] {
             let mut candidate = app.clone();
             candidate.install_dir = invalid.to_string();
             let mut install = game.clone();
             install.install_dir = game.library.join("steamapps/common").join(invalid);
-            assert!(Update::plan(&candidate, &install, "schinese", &state).is_none());
+            assert!(Update::plan(&candidate, &install, "schinese", &state, 11).is_none());
         }
         // Clear the per-game override: with the original mounted Japanese build,
         // following the installed game must not stage any language or library move.
@@ -934,9 +964,11 @@ mod tests {
         assert_eq!(lib.game_manage_snapshot(42).language, "schinese");
         lib.set_game_language(42, "");
         let restored = lib.game_manage_snapshot(42).language;
-        assert!(Update::plan(&app, &game, &restored, &state).is_none());
+        assert!(Update::plan(&app, &game, &restored, &state, 11).is_none());
         for menu in ["english", "zh-CN"] {
-            assert_eq!(client::game_language::resolve(Some(&app), &restored, state.installed_language.as_deref(), Some(menu)).current, "japanese");
+            assert!(state.proven_language(Some(&app),Some(&game),Some(11)).is_none());
+            // Runtime preference compatibility is independent of proof on UI.
+            assert_eq!(client::game_language::resolve(Some(&app), &restored, client::ipc::manifest_info(42,&game.install_dir).0.as_deref(), Some(menu)).current, "japanese");
         }
         let req = plan.request(&root);
         assert_eq!(req.library, card);
@@ -948,25 +980,25 @@ mod tests {
             "linux"
         );
         assert_eq!(req.language, "schinese");
-        assert_eq!(Update::plan(&app, &game, "SCHINESE", &state).as_ref(), Some(&plan));
-        assert_eq!(Update::plan(&app, &game, "zh-CN", &state).as_ref(), Some(&plan));
-        for unsupported in ["", "bad,value", "japanese", "JAPANESE", "welsh", "english"] {
-            assert!(Update::plan(&app, &game, unsupported, &state).is_none());
+        assert_eq!(Update::plan(&app, &game, "SCHINESE", &state, 11).as_ref(), Some(&plan));
+        assert_eq!(Update::plan(&app, &game, "zh-CN", &state, 11).as_ref(), Some(&plan));
+        for unsupported in ["", "bad,value", "welsh", "english"] {
+            assert!(Update::plan(&app, &game, unsupported, &state, 11).is_none());
         }
         app.branches[0].password = true;
-        assert!(Update::plan(&app, &game, "schinese", &state).is_none());
+        assert!(Update::plan(&app, &game, "schinese", &state, 11).is_none());
         app.branches[0].password = false;
         app.branches[0].build_id += 1;
-        assert_ne!(Update::plan(&app, &game, "schinese", &state).as_ref(), Some(&plan));
+        assert_ne!(Update::plan(&app, &game, "schinese", &state, 11).as_ref(), Some(&plan));
         app.branches[0].build_id -= 1;
         game.state = InstallState::Downloading;
-        assert!(Update::plan(&app, &game, "schinese", &state).is_none());
+        assert!(Update::plan(&app, &game, "schinese", &state, 11).is_none());
         game.state = InstallState::Installed;
         assert_eq!(fs::read_to_string(&file).unwrap(), original);
         fs::write(&file, original.replace("111", "777")).unwrap();
-        assert_ne!(Update::plan(&app, &game, "schinese", &read(&game)).as_ref(), Some(&plan));
+        assert_ne!(Update::plan(&app, &game, "schinese", &read(&game), 11).as_ref(), Some(&plan));
         fs::rename(&card, tmp.path().join("ejected")).unwrap();
-        assert!(Update::plan(&app, &game, "schinese", &read(&game)).is_none());
+        assert!(Update::plan(&app, &game, "schinese", &read(&game), 11).is_none());
         assert!(!card.exists() && !root.exists());
     }
 
@@ -977,6 +1009,7 @@ mod tests {
             owner: 11, id: 42, language: "german".into(), library: PathBuf::from("card-a"),
             install_dir: PathBuf::from("card-a/steamapps/common/Original"), branch: "public".into(),
             installed_build: 1, target_build: 2, previous: None, depots: vec![(7, 9)],
+            platform:"linux".into(),target_depots:vec![(7,10)],
         }
     }
 

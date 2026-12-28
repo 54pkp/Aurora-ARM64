@@ -138,7 +138,7 @@ pub(crate) enum Wifi {
     Connected,
     Disconnected,
     Connecting,
-    /// Wi-Fi radio is soft-blocked (rfkill or airplane mode).
+    /// Wi-Fi radio is confirmed off (radio readback, rfkill or airplane mode).
     Blocked,
     /// Wi-Fi adapter is absent or hardware-blocked.
     Unavailable,
@@ -188,14 +188,30 @@ pub(crate) struct Health {
 }
 
 impl Health {
+    #[cfg(test)]
     pub fn apply(&self, status: &mut SystemStatus) {
-        status.health = self.clone();
+        self.clone().apply_owned(status);
+    }
+
+    pub(super) fn apply_owned(self, status: &mut SystemStatus) {
         status.battery_percent = match self.battery {
             Battery::Present { percent, .. } => percent,
             _ => None,
         };
         status.battery_charging = self.battery.is_plugged_charging();
+        status.health = self;
     }
+
+    pub(super) fn clear_wifi(&mut self, wifi: Wifi) {
+        self.wifi = wifi;
+        self.wifi_details = WifiDetails::default();
+    }
+
+    pub(super) fn clear_bluetooth(&mut self, power: BluetoothPower) {
+        self.bluetooth.power = power;
+        self.bluetooth.connected_devices.clear();
+    }
+
     pub fn incomplete(&self) -> bool {
         matches!(
             self.battery,
@@ -308,10 +324,7 @@ impl SystemStatus {
     }
 
     pub(crate) fn header_wifi_readback(&self)->(Option<u8>,bool) {
-        if self.controls.loading || self.controls.wifi_busy || self.controls.pending_radio {
-            return (None,false);
-        }
-        (self.health.wifi_details.signal.filter(|_|self.health.wifi==Wifi::Connected),
+        (self.health.wifi_details.signal.filter(|_| self.visible_wifi_link() == Wifi::Connected),
             self.wifi_known_disconnected())
     }
     pub(crate) fn header_bluetooth_readback(&self)->(bool,bool) {
@@ -347,7 +360,7 @@ impl SystemStatus {
         let pending = self.controls.wifi_busy || self.controls.pending_radio;
         let label = if pending {
             t!("Wi-Fi operation pending").to_string()
-        } else { match self.health.wifi {
+        } else { match self.visible_wifi_link() {
             Wifi::Connected => match (&self.health.wifi_details.ssid, self.health.wifi_details.signal) {
                 (Some(ssid), Some(signal)) => format!("{} · {ssid} ({signal}%)", t!("Connected")),
                 (Some(ssid), None) => format!("{} · {ssid}", t!("Connected")),
@@ -364,6 +377,9 @@ impl SystemStatus {
     }
 
     pub(crate) fn effective_bluetooth_power(&self) -> BluetoothPower {
+        if self.controls.unavailable {
+            return BluetoothPower::Unavailable;
+        }
         match self.controls.radios.bluetooth {
             super::controls::RadioState::On => BluetoothPower::On,
             super::controls::RadioState::Off => BluetoothPower::Off,
@@ -456,7 +472,8 @@ impl SystemStatus {
     /// A connectivity glyph, not an estimate of signal strength or Internet access.
     pub(crate) fn paint_wifi(&self, p: &egui::Painter, right: egui::Pos2, s: f32, color: egui::Color32) -> f32 {
         use egui::{Shape, Stroke, vec2};
-        if !matches!(self.health.wifi, Wifi::Connected | Wifi::Disconnected | Wifi::Blocked) {
+        let link = self.visible_wifi_link();
+        if !matches!(link, Wifi::Connected | Wifi::Disconnected | Wifi::Blocked) {
             return 0.0;
         }
         let center = right + vec2(-12.0, 7.0) * s;
@@ -471,7 +488,7 @@ impl SystemStatus {
             p.add(Shape::line(points, stroke));
         }
         p.circle_filled(center, 1.9 * s, color);
-        if matches!(self.health.wifi, Wifi::Disconnected | Wifi::Blocked) {
+        if matches!(link, Wifi::Disconnected | Wifi::Blocked) {
             p.line_segment([center + vec2(-10.0, -16.0) * s, center + vec2(9.0, 1.0) * s], stroke);
         }
         24.0 * s
