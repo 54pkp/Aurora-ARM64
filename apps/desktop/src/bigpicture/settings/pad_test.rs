@@ -579,6 +579,8 @@ fn rounded(v: f32, scale: f32, min: f32, max: f32) -> f32 {
 /// Match the displayed precision so sub-pixel jitter doesn't wake the UI.
 fn visible(live: &LiveInput) -> LiveInput {
     let mut v = live.clone();
+    // The rounded display sample must never advertise authority for its values.
+    v.raw_gyro_report = None;
     for x in [
         &mut v.raw_lx,
         &mut v.raw_ly,
@@ -729,6 +731,7 @@ struct View {
     probe_key_edge: bool,
     motion_capture: super::controller_wizard::MotionCapture,
     gyro_scope: Option<GyroCalibrationScope>,
+    gyro_report: Option<client::pads::GyroReportStamp>,
     motion_back: bool,
     seen: Buttons,
     disconnected: bool,
@@ -831,6 +834,7 @@ impl View {
         self.held = None;
         self.motion_capture.stop();
         self.gyro_scope = None;
+        self.gyro_report = None;
         self.motion_back = false;
     }
 
@@ -900,8 +904,10 @@ impl View {
             let pending = self.opening.get_or_insert(pressed);
             pending.0 &= pressed.0;
             self.seen.0 |= pressed.0 & !pending.0;
-            let scope = (!self.selected_back_only && pad.has_gyro && pad.live.has_motion)
-                .then(|| gyro_calibration_snapshot(&pad.id).map(|(scope, _)| scope)).flatten();
+            self.gyro_report = pad.live.raw_gyro_report.filter(|stamp|
+                !self.selected_back_only && pad.has_gyro && pad.live.has_motion && stamp.is_fresh_at(now));
+            let scope = self.gyro_report
+                .and_then(|_| gyro_calibration_snapshot(&pad.id).map(|(scope, _)| scope));
             if self.gyro_scope != scope {
                 self.motion_capture.stop();
                 self.gyro_scope = scope;
@@ -911,7 +917,7 @@ impl View {
             if self.motion_back {
                 self.motion_capture.stop();
             } else if self.gyro_scope.is_some() {
-                self.motion_capture.publish(Some(pad.live.raw_gyro));
+                self.motion_capture.publish(self.gyro_report, pad.live.raw_gyro, now);
             }
             if let Some(details) = &mut self.details {
                 let motion_capable = pad.has_gyro && self.bound.as_deref()
@@ -948,6 +954,7 @@ impl View {
             if let Some(details) = &mut self.details { *details = details::Tracking::default(); }
             self.motion_capture.stop();
             self.gyro_scope = None;
+            self.gyro_report = None;
             self.seen = Buttons::default();
             self.opening = None;
             self.stale = false;
@@ -996,6 +1003,11 @@ impl View {
         }
         let renewed = previous.details.as_mut().zip(self.details.as_ref())
             .is_some_and(|(old, new)| old.compare_at(new, now));
+        // Idle identical sensor values should not repaint merely because the report id changed.
+        // The capture watermark and scope still wake an active calibration or revocation.
+        if previous.gyro_report.is_some() && self.gyro_report.is_some() {
+            previous.gyro_report = self.gyro_report;
+        }
         renewed || *self != previous
     }
 }
@@ -1391,7 +1403,9 @@ impl LayoutGyroCalibration {
         wizard_motion_gate(pad, &eligible, virtual_target)?;
         let (scope, bias) = gyro_calibration_snapshot(&pad.id)
             .ok_or_else(|| t!("Waiting for live motion input. Try again when a sample is available.").to_owned())?;
-        if !pad.live.has_motion {
+        let started = Instant::now();
+        let report = pad.live.raw_gyro_report.filter(|stamp| pad.live.has_motion && stamp.is_fresh_at(started));
+        if report.is_none() {
             return Err(t!("Waiting for live motion input. Try again when a sample is available.").into());
         }
         let mut cal = GyroCalibrator::with_prior_bias(true, bias);
@@ -1399,9 +1413,11 @@ impl LayoutGyroCalibration {
         let mut view = View {
             transport: Some(pad.connection), exact_gyro_instance: true,
             bound: Some(Arc::new(Device::from(pad))), gyro_scope: Some(scope.clone()),
-            ..View::default()
+            gyro_report: report, ..View::default()
         };
-        view.motion_capture.start();
+        if !view.motion_capture.start(report, started) {
+            return Err(t!("Waiting for live motion input. Try again when a sample is available.").into());
+        }
         let source = Arc::new(Mutex::new((view, None)));
         let received = source.clone();
         let device = Device::from(pad);
@@ -1416,7 +1432,7 @@ impl LayoutGyroCalibration {
             wake.request_repaint_after(Duration::from_millis(16));
         }));
         Ok(Self { scope, device, source, subscription: Some(subscription), cal,
-            started: Instant::now(), virtual_target, status: LayoutGyroState::Sampling })
+            started, virtual_target, status: LayoutGyroState::Sampling })
     }
 
     /// Consume at most one new finite observation and verify the write against
@@ -1440,8 +1456,11 @@ impl LayoutGyroCalibration {
             now, self.started, *observed, same_source, view.disconnected,
         ) {
             reason
-        } else if let Some(bias) = finish_gyro_sample(&mut self.cal, view.motion_capture.take(), false) {
-            let mut write = || apply_gyro_calibration(&self.scope, bias)
+        } else if !view.motion_capture.is_live_at(now) {
+            LayoutGyroState::TimedOut
+        } else if let Some(bias) = finish_gyro_sample(&mut self.cal, view.motion_capture.take(now), false) {
+            let mut write = || view.motion_capture.is_live_at(Instant::now())
+                && apply_gyro_calibration(&self.scope, bias)
                 && gyro_calibration_snapshot(&self.device.id)
                     .is_some_and(|(scope, value)| scope == self.scope && value == bias);
             if authorize(&mut write) {
@@ -1606,15 +1625,14 @@ fn input_test_at_with_clock(
     let calibration_panel = current_controller_panel(bp) == Some(super::controller_wizard::Panel::Tests)
         && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings);
     let test = bp.settings.input_test.as_mut().unwrap();
-    let (view, sample, pad_probe, pad_back, observation_now) = {
+    let (view, pad_probe, pad_back, observation_now) = {
         let mut reader = test.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let sample = reader.motion_capture.take();
         let edge = std::mem::take(&mut reader.probe_key_edge);
         let back = std::mem::take(&mut reader.motion_back);
         // A publication may arrive after the frame's action clock but
         // before we clone the locked reader. Test the snapshot against an
         // observation clock taken *inside* this same acquisition.
-        (reader.clone(), sample, edge, back, observation_clock())
+        (reader.clone(), edge, back, observation_clock())
     };
     if view.details.is_some() && !calibration_panel {
         finish_input_test(bp, ui);
@@ -1635,7 +1653,8 @@ fn input_test_at_with_clock(
     let back_key = presses.iter().any(|(p, key)| *p == Press::B && *key);
     test.leaving |= view.exit || back_key || (test.read_only && view.disconnected);
     let can_calibrate = !test.read_only && !test.leaving && !pad_back && !view.disconnected
-        && view.held.is_none() && test.gyro_scope.is_some() && view.live.as_ref().is_some_and(|live| live.has_motion);
+        && view.held.is_none() && test.gyro_scope.is_some()
+        && view.gyro_report.is_some_and(|stamp| stamp.is_fresh_at(observation_now));
     let gyro_ui = (!test.read_only).then(|| display::GyroCalUi {
         state: test.gyro_calibrator.state(),
         progress: test.gyro_calibrator.progress(),
@@ -1709,29 +1728,40 @@ fn input_test_at_with_clock(
     test.leaving |= clicked;
     if !test.read_only {
         let mut reader = test.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let now = observation_clock();
+        let report = reader.gyro_report;
         let current = test.gyro_scope.is_some() && reader.gyro_scope == test.gyro_scope
             && !reader.disconnected && reader.held.is_none() && !reader.exit
-            && reader.live.as_ref().is_some_and(|live| live.has_motion);
+            && report.is_some_and(|stamp| stamp.is_fresh_at(now));
         let cancel = test.leaving || pad_back || reader.motion_back || !current;
         if cancel {
             _ = finish_gyro_sample(&mut test.gyro_calibrator, None, true);
             reader.motion_capture.stop();
         } else if calibrate_clicked && can_calibrate {
             test.gyro_calibrator.set_has_imu(true);
-            if test.gyro_calibrator.start().is_ok() {
-                reader.motion_capture.start();
+            if reader.motion_capture.start(report, now) && test.gyro_calibrator.start().is_ok() {
+                ui.ctx().request_repaint();
+            } else {
+                reader.motion_capture.stop();
+            }
+        } else if matches!(test.gyro_calibrator.state(), CalibrationState::Sampling { .. }) {
+            if !reader.motion_capture.is_live_at(now) {
+                _ = finish_gyro_sample(&mut test.gyro_calibrator, None, true);
+                reader.motion_capture.stop();
+                ui.ctx().request_repaint();
+            } else if let Some(sample) = reader.motion_capture.take(now) {
+                if let Some(bias) = finish_gyro_sample(&mut test.gyro_calibrator, Some(sample), false) {
+                    let applied = reader.motion_capture.is_live_at(observation_clock())
+                        && test.gyro_scope.as_ref().is_some_and(|scope| apply_gyro_calibration(scope, bias));
+                    reader.motion_capture.stop();
+                    if !applied {
+                        // Host revoked the source between the last UI sample and commit.
+                        test.gyro_scope = None;
+                        test.gyro_calibrator = GyroCalibrator::new(false);
+                    }
+                }
                 ui.ctx().request_repaint();
             }
-        } else if can_calibrate && sample.is_some() {
-            if let Some(bias) = finish_gyro_sample(&mut test.gyro_calibrator, sample, false) {
-                reader.motion_capture.stop();
-                if let Some(scope) = &test.gyro_scope && !apply_gyro_calibration(scope, bias) {
-                    // Host revoked the source between the last UI sample and commit.
-                    test.gyro_scope = None;
-                    test.gyro_calibrator = GyroCalibrator::new(false);
-                }
-            }
-            ui.ctx().request_repaint();
         }
     }
     // Drain the launcher queue and key/pointer releases. The host reader
@@ -2037,7 +2067,11 @@ mod selection_tests {
         view.ingest_pads(&chosen, &[pressed], false, now);
         assert_ne!(view.seen.0, 0);
         view.pulse_requested = true;
-        view.motion_capture.start();
+        let baseline = client::pads::GyroReportStamp {
+            source: client::pads::GyroReportSource::OdinEvdev,
+            generation: 1, timestamp_ns: 1, received_at: now,
+        };
+        assert!(view.motion_capture.start(Some(baseline), now));
         let mut b = odin_deck("sdl-4#ip=odin-0");
         b.live.paddles[1] = true;
         view.ingest_pads(&chosen, std::slice::from_ref(&b), false, now);
@@ -2045,7 +2079,7 @@ mod selection_tests {
         assert_eq!(view.bound.as_ref().unwrap().id, b.id);
         assert_eq!(view.live.as_ref().unwrap().paddles, [false, true, false, false]);
         assert_eq!(view.seen.0, 0); // held on rebind is not a fresh press
-        assert_eq!(view.motion_capture.take(), None);
+        assert_eq!(view.motion_capture.take(now), None);
         b.live.paddles = [false; 4];
         view.ingest_pads(&chosen, &[b], false, now);
         assert_eq!(view.live.as_ref().unwrap().paddles, [false; 4]);
@@ -2478,6 +2512,41 @@ mod selection_tests {
                 target: EmulatedDevice::Xbox360,
             }
         );
+    }
+
+    #[test]
+    fn ui_w19_imu_only_120_independent_reports_offer_a_bias_at_any_poll_rate() {
+        use client::pads::{GyroReportSource, GyroReportStamp};
+        use super::super::controller_wizard::MotionCapture;
+        let start = Instant::now();
+        let rate = [0.25, -0.25, 0.5];
+        for step in [8, 16, 33].map(Duration::from_millis) {
+            let mut capture = MotionCapture::default();
+            let mut cal = GyroCalibrator::new(true);
+            let stamp = |ns, at| GyroReportStamp {
+                source: GyroReportSource::OdinEvdev,
+                generation: 3, timestamp_ns: ns, received_at: at,
+            };
+            let mut previous = stamp(1, start);
+            assert!(capture.start(Some(previous), start));
+            assert!(cal.start().is_ok());
+            for n in 1..=120 {
+                let now = start + step * n;
+                let report = stamp(u64::from(n) + 1, now);
+                for _ in 0..5 { capture.publish(Some(report), rate, now); }
+                capture.publish(Some(previous), rate, now);
+                let candidate = finish_gyro_sample(&mut cal, capture.take(now), false);
+                if n == 120 {
+                    assert_eq!(candidate.unwrap().offset_deg_s, rate);
+                } else {
+                    assert!(candidate.is_none());
+                    assert!(matches!(cal.state(), CalibrationState::Sampling { collected, .. } if collected == n as usize));
+                }
+                capture.publish(Some(report), rate, now);
+                assert!(finish_gyro_sample(&mut cal, capture.take(now), false).is_none());
+                previous = report;
+            }
+        }
     }
 
     #[test]

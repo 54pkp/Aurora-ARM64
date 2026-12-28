@@ -104,7 +104,7 @@ pub(crate) use system::{
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use system::{SystemGroup, WifiModalState};
 use system::{
-    AudioProbeSnapshot, BluetoothProbeSnapshot, BtPairModal, ClockDiagSnapshot, ClockProbeReceipt,
+    BluetoothProbeSnapshot, BtPairModal, ClockDiagSnapshot, ClockProbeReceipt, SettingsAudioReadback,
     EjectConfirmState, HardwareProbeSnapshot, SettingsClockReadback, current_wake_epoch, insert_gap2_clock,
     recording_slider_input_delta, start_hardware_probe, network_details_open, enter_network_details,
     close_network_details, apply_network_transition_focus, enter_bluetooth_overview,
@@ -457,8 +457,7 @@ pub struct SettingsState {
     /// Stage 2: Audio mixer UI preferences, live wpctl/pactl snapshot & device selection state.
     audio_prefs: audio_mixer::AudioUiPrefs,
     audio_prefs_loaded: bool,
-    audio_snapshot: Option<(Instant, AudioProbeSnapshot)>,
-    audio_rx: Option<std::sync::mpsc::Receiver<AudioProbeSnapshot>>,
+    audio_readback: SettingsAudioReadback,
     audio_output_idx: usize,
     audio_input_idx: usize,
     audio_input_muted: bool,
@@ -836,6 +835,7 @@ fn notification_matrix_neighbour(source: Id, dir: Dir, rendered: &[Id]) -> Optio
 }
 
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
+    if bp.settings.section != AUDIO || f.app.demo { bp.settings.audio_readback.retire(); }
     if bp.is_steam_skin() && bp.settings.section == NOTIFICATIONS
         && !bp.focus.by_pointer && !settings_dropdown_open(bp) && !settings_dropdown_closed_this_frame(bp, ui.ctx())
         && !bp.settings.steam_theme_nav.is_open() && bp.settings.controller_hub.is_none()
@@ -848,7 +848,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         bp.settings.rows_paused = None;
         bp.focus.last_dir = None; // Arrived: do not pass the same left/right edge to rail navigation.
     }
-    SettingsPageLayout::draw_page(bp, ui, f)
+    let height = SettingsPageLayout::draw_page(bp, ui, f);
+    if bp.page() != Page::Settings || bp.settings.section != AUDIO || f.app.demo {
+        bp.settings.audio_readback.retire();
+    }
+    height
 }
 
 #[cfg(test)]
