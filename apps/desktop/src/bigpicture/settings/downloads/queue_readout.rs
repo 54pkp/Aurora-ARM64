@@ -44,6 +44,7 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
         }));
         let worker = held.worker().map(|(id, _)| WorkerView {
             id,
+            sampled_this_job: downloads.capsule_worker_seen(state, id),
             pause: PauseHint::from_snapshot(held.paused_for_game(id),
                 held.paused.as_ref().is_some_and(|(app, _)| *app == id)),
         });
@@ -221,7 +222,7 @@ impl PauseHint {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy)]
-struct WorkerView { id: AppId, pause: PauseHint }
+struct WorkerView { id: AppId, pause: PauseHint, sampled_this_job: bool }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,7 +359,7 @@ fn project(
     rate: impl Fn(u64) -> String,
 ) -> Vec<Row> {
     let held = fold_holds(held.iter().map(|&id| (id, HoldTag::Generic)));
-    project_details(state, &held, worker.map(|id| WorkerView { id, pause: PauseHint::None }), rate)
+    project_details(state, &held, worker.map(|id| WorkerView { id, pause: PauseHint::None, sampled_this_job: true }), rate)
 }
 
 #[cfg(test)]
@@ -384,9 +385,11 @@ fn project_with_mode(
     let mut verifying: Vec<_> = state.downloads.iter()
         .filter_map(|(&id, d)| (id != 0 && id == d.app_id && d.verifying()).then_some(d)).collect();
     verifying.sort_unstable_by_key(|d| d.app_id);
-    if let Some(WorkerView { id, pause }) = worker {
+    if let Some(WorkerView { id, pause, sampled_this_job }) = worker {
         visible.insert(id);
-        let status = state.downloads.get(&id);
+        // The cache is keyed by AppID; until this exact job has published a
+        // progress tick, do not borrow bytes, phase, or rates from an old run.
+        let status = state.downloads.get(&id).filter(|_| sampled_this_job);
         let conflict = held.contains_key(&id) || state.download_queue.contains(&id)
             || status.is_some_and(|d| d.app_id != id || d.error.is_some()
                 || matches!(d.phase, Phase::Queued | Phase::Done | Phase::Failed | Phase::Verifying));
@@ -699,7 +702,7 @@ mod tests {
         assert_eq!(PauseHint::from_snapshot(false, false), PauseHint::None);
         // The readout must also honor the marker before the first progress event.
         let rows = project_details(&session(), &BTreeMap::new(),
-            Some(WorkerView { id: 1, pause: PauseHint::Gameplay }), |_| unreachable!());
+            Some(WorkerView { id: 1, pause: PauseHint::Gameplay, sampled_this_job: true }), |_| unreachable!());
         assert!(read(&rows)[1].1.contains(t!("Downloads paused while you play")));
     }
 
@@ -708,7 +711,7 @@ mod tests {
         let mut state = session();
         state.downloads.insert(1, DownloadStatus { app_id: 1, phase: Phase::Downloading,
             downloaded: 10, download_total: 20, speed: 63_000, ..Default::default() });
-        let worker = Some(WorkerView { id: 1, pause: PauseHint::None });
+        let worker = Some(WorkerView { id: 1, pause: PauseHint::None, sampled_this_job: true });
         state.download_queue = vec![1];
         let rows = project_details(&state, &BTreeMap::new(), worker, |_| panic!("conflicted queue"));
         assert_eq!(read(&rows)[0].1, t!("Unknown"));
@@ -720,7 +723,7 @@ mod tests {
         for phase in [Phase::Verifying, Phase::Done, Phase::Failed, Phase::Queued] {
             state.downloads.get_mut(&1).unwrap().phase = phase;
             let rows = project_details(&state, &BTreeMap::new(),
-                Some(WorkerView { id: 1, pause: PauseHint::Gameplay }),
+                Some(WorkerView { id: 1, pause: PauseHint::Gameplay, sampled_this_job: true }),
                 |_| panic!("conflicted status"));
             assert_eq!(read(&rows)[0].1, t!("Unknown"));
             assert_eq!(&read(&rows)[1..], &[("#1", t!("Unknown"))]);
@@ -893,7 +896,7 @@ mod tests {
         state.downloads.insert(9, DownloadStatus { app_id: 9, phase: Phase::Done, ..Default::default() });
         let mode = snapshot_mode(&state, false).unwrap();
         let held = fold_holds([(40, HoldTag::Paused)]);
-        let worker = Some(WorkerView { id: 7, pause: PauseHint::None });
+        let worker = Some(WorkerView { id: 7, pause: PauseHint::None, sampled_this_job: true });
         let rows = project_with_mode(&state, &held, worker, mode, |_| panic!("pending catalog rate"));
         let rows = read(&rows);
         assert_eq!(rows[0], (t!("Downloads"), t!("Loading…")));
@@ -913,7 +916,7 @@ mod tests {
         let rows = project_with_mode(&state, &BTreeMap::new(), None, mode, |_| unreachable!());
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Loading…"))]);
         state.download_queue = vec![7];
-        let worker = Some(WorkerView { id: 7, pause: PauseHint::None });
+        let worker = Some(WorkerView { id: 7, pause: PauseHint::None, sampled_this_job: true });
         let rows = project_with_mode(&state, &BTreeMap::new(), worker, mode, |_| unreachable!());
         let status = format!("{} · {}", t!("Loading…"), t!("Unknown"));
         assert_eq!(read(&rows), vec![(t!("Downloads"), status.as_str()), ("#7", t!("Unknown"))]);
@@ -925,7 +928,7 @@ mod tests {
         state.downloads.insert(7, DownloadStatus { app_id: 7, phase: Phase::Downloading,
             downloaded: 50, download_total: 100, speed: 80_000, ..Default::default() });
         let mode = snapshot_mode(&state, false).unwrap();
-        let worker = Some(WorkerView { id: 7, pause: PauseHint::Gameplay });
+        let worker = Some(WorkerView { id: 7, pause: PauseHint::Gameplay, sampled_this_job: true });
         let rows = project_with_mode(&state, &BTreeMap::new(), worker, mode, |_| panic!("paused stale rate"));
         let rows = disclose_warning(rows, Some("fixture warning"), false, true);
         let rows = read(&rows);
@@ -993,6 +996,19 @@ mod tests {
         assert_eq!(terminal_label(&d), t!("Unknown"));
         d.error = None;
         assert_eq!(terminal_label(&d), t!("Completed"));
+    }
+
+    #[test]
+    fn ui_w13_settings_does_not_borrow_a_restarted_workers_old_bytes() {
+        let mut state = session();
+        state.downloads.insert(91, DownloadStatus {
+            app_id: 91, phase: Phase::Downloading, downloaded: 81,
+            download_total: 100, speed: 99_999, ..Default::default()
+        });
+        let rows = project_details(&state, &BTreeMap::new(), Some(WorkerView {
+            id: 91, pause: PauseHint::None, sampled_this_job: false,
+        }), |_| panic!("previous worker's rate"));
+        assert_eq!(read(&rows)[1], ("#91", t!("Unknown")));
     }
 
     #[test]

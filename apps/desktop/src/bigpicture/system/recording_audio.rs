@@ -50,8 +50,15 @@ impl Key {
     }
 }
 
+// The native ticket is opaque and non-Clone; other platforms cannot mint one.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) use crate::odin_sway::game_capture::RecordingAudioIntent;
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) enum RecordingAudioIntent {}
+
 /// Populated only by the managed launch/lifecycle owner, never by stream name.
 /// Linux verifies all three fields again against the running process.
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct GamePlaybackOwner {
     pid: u32,
     start_ticks: u64,
@@ -63,8 +70,8 @@ impl GamePlaybackOwner {
         if pid <= 1
             || start_ticks == 0
             || !cgroup.starts_with('/')
-            || cgroup == "/"
             || cgroup.len() > 4096
+            || cgroup[1..].split('/').any(|part| matches!(part, "" | "." | ".."))
             || cgroup.chars().any(char::is_control)
         {
             return Err(denied("missing managed game process identity"));
@@ -107,10 +114,10 @@ impl Admission {
     }
 
     fn stop(&self, reason: &'static str) {
+        self.stopped.store(true, Ordering::Release);
         if let Ok(mut fault) = self.fault.lock() {
             fault.get_or_insert(reason);
         }
-        self.stopped.store(true, Ordering::Release);
         #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
         if let Ok(mut pcm) = self.pcm.lock() {
             pcm.purge();
@@ -172,6 +179,15 @@ fn denied(message: &'static str) -> io::Error {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+fn live_process_birth(stat: &str, pid: u32) -> Option<u64> {
+    let (head, fields) = stat.rsplit_once(") ")?;
+    if head.split_once(" (")?.0.parse::<u32>().ok()? != pid { return None; }
+    let mut fields = fields.split_ascii_whitespace();
+    if matches!(fields.next()?, "Z" | "X" | "x") { return None; }
+    fields.nth(18)?.parse::<u64>().ok().filter(|n| *n != 0)
 }
 
 pub(crate) struct TimestampedPcm {
@@ -258,9 +274,7 @@ pub(crate) fn open<S: RecordingAudioScope + ?Sized>(
 impl GameAudio {
     pub(crate) fn is_current(&self, epoch: u64) -> bool {
         if !self.grant.current(epoch) {
-            if epoch == self.grant.epoch {
-                self.grant.stop("game audio scope changed");
-            }
+            self.grant.stop("game audio scope or capture epoch changed");
             return false;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
@@ -659,18 +673,24 @@ mod linux {
             return Err(grant.error());
         }
         let proc_path = format!("/proc/{}", grant.owner.pid);
-        let stat = std::fs::read_to_string(format!("{proc_path}/stat"))
-            .map_err(|_| denied("managed game process disappeared"))?;
-        let birth = stat
-            .rsplit_once(')')
-            .and_then(|(_, fields)| fields.split_whitespace().nth(19))
-            .and_then(|ticks| ticks.parse::<u64>().ok());
+        let birth = || {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: geteuid requires no preconditions. Never accept a
+            // recycled process from another user or an exited task.
+            if std::fs::metadata(&proc_path).ok()?.uid() != unsafe { libc::geteuid() } {
+                return None;
+            }
+            live_process_birth(&std::fs::read_to_string(format!("{proc_path}/stat")).ok()?, grant.owner.pid)
+        };
+        if birth() != Some(grant.owner.start_ticks) {
+            return Err(denied("managed game process disappeared or changed"));
+        }
         let cgroup = std::fs::read_to_string(format!("{proc_path}/cgroup"))
             .map_err(|_| denied("managed game cgroup unavailable"))?;
         let mut paths = cgroup.lines().filter_map(|line| line.strip_prefix("0::"));
-        if birth != Some(grant.owner.start_ticks)
-            || paths.next() != Some(grant.owner.cgroup.as_str())
+        if paths.next() != Some(grant.owner.cgroup.as_str())
             || paths.next().is_some()
+            || birth() != Some(grant.owner.start_ticks)
             || !grant.current(grant.epoch)
         {
             return Err(denied("managed game process generation changed"));
@@ -1057,6 +1077,20 @@ mod tests {
 
     fn owner() -> GamePlaybackOwner {
         GamePlaybackOwner::new(42, 678, "/user.slice/synthetic-game.scope".to_string()).unwrap()
+    }
+
+    #[test]
+    fn w13_recording_audio_rechecks_actual_live_pid_and_cgroup() {
+        let fields = vec!["1"; 18].join(" ");
+        let stat = |state, start| format!("42 (synthetic ) name) {state} {fields} {start}");
+        assert_eq!(live_process_birth(&stat("S", 678), 42), Some(678));
+        assert!(live_process_birth(&stat("S", 678), 41).is_none());
+        assert!(live_process_birth(&stat("Z", 678), 42).is_none());
+        assert!(live_process_birth(&stat("S", 0), 42).is_none());
+        for invalid in ["/", "//user.slice", "/../user.slice", "/slice/.", "/slice//nested", "/slice/"] {
+            assert!(GamePlaybackOwner::new(42, 678, invalid.into()).is_err());
+        }
+        assert!(GamePlaybackOwner::new(42, 678, "/slice/game.scope/nested".into()).is_ok());
     }
 
     #[test]

@@ -182,7 +182,7 @@ diff --git a/sway/game_capture.c b/sway/game_capture.c
 new file mode 100644
 --- /dev/null
 +++ b/sway/game_capture.c
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,500 @@
 +// Private current-game capture. Never read a compositor output or desktop.
 +#ifndef _GNU_SOURCE
 +#define _GNU_SOURCE
@@ -201,6 +201,7 @@ new file mode 100644
 +#include <unistd.h>
 +#include <wayland-server-core.h>
 +#include <wlr/render/wlr_texture.h>
++#include <wlr/render/vulkan.h>
 +#include <wlr/types/wlr_buffer.h>
 +#include <wlr/types/wlr_compositor.h>
 +#include <wlr/types/wlr_xdg_shell.h>
@@ -229,6 +230,23 @@ new file mode 100644
 +	bool approved;
 +};
 +static struct capture *active;
++/* Exactly one capture-owned GPU job, even across revoked epochs. The job
++ * outlives the client/resource if a GPU fence is pending; no late pixels
++ * can reach a new owner. It is never attached to an output or scene.
++ */
++struct pending_frame {
++	struct capture *cap;
++	struct wlr_vk_game_frame *job;
++	struct wl_event_source *timer;
++	uint64_t epoch, commit_no, pts, deadline;
++	uint32_t current, format;
++};
++static struct pending_frame *pending_frame;
++static uint64_t now_ns(void) {
++	struct timespec ts;
++	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
++	return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
++}
 +static uint64_t epoch_counter;
 +static uint64_t join(uint32_t hi, uint32_t lo) {
 +	return ((uint64_t)hi << 32) | lo;
@@ -341,7 +359,8 @@ new file mode 100644
 +	struct wlr_texture *tex = wlr_surface_get_texture(cap->surface);
 +	if (!tex || !tex->width || !tex->height || tex->width > 3840 || tex->height > 2160 ||
 +			cap->surface->current.transform != WL_OUTPUT_TRANSFORM_NORMAL ||
-+			cap->surface->current.viewport.has_src) return R(UNSUPPORTED_BUFFER);
++			cap->surface->current.viewport.has_src || cap->surface->current.viewport.has_dst)
++		return R(UNSUPPORTED_BUFFER);
 +	if (cap->epoch && (cap->width != tex->width || cap->height != tex->height)) return R(SOURCE_LOST);
 +	uint32_t format;
 +	if (!safe_format(cap, &format)) return R(UNSUPPORTED_BUFFER);
@@ -353,6 +372,10 @@ new file mode 100644
 +	cap->epoch = 0;
 +	cap->approved = false;
 +	cap->outstanding = 0;
++	if (pending_frame && pending_frame->cap == cap) {
++		pending_frame->cap = NULL;
++		wlr_vk_game_frame_cancel(pending_frame->job);
++	}
 +	if (active == cap) active = NULL;
 +	wl_list_remove(&cap->commit.link);
 +	wl_list_remove(&cap->destroy.link);
@@ -391,21 +414,13 @@ new file mode 100644
 +	capture_revoke(cap, R(SOURCE_LOST), true); (void)data;
 +}
 +static bool safe_format(struct capture *cap, uint32_t *format) {
-+	struct wlr_client_buffer *buffer = cap->surface->buffer;
-+	struct wlr_shm_attributes shm;
-+	struct wlr_dmabuf_attributes dma;
-+	// Only a compositor-owned SHM-upload texture copy is safe here. Never read
-+	// released mutable client SHM. Imported DMA-BUF needs foreign queue acquire
-+	// and explicit/implicit fence processing: direct texture_read_pixels does
-+	// not do that. A dedicated synchronized offscreen GPU path is OPEN.
-+	if (!buffer || !buffer->source || !wlr_buffer_get_shm(buffer->source, &shm) ||
-+			wlr_buffer_get_dmabuf(buffer->source, &dma)) return false;
-+	struct wlr_texture *tex = wlr_surface_get_texture(cap->surface);
-+	if (!tex) return false;
-+	*format = wlr_texture_preferred_read_format(tex);
-+	return *format == DRM_FORMAT_XRGB8888 || *format == DRM_FORMAT_ARGB8888;
++	/* wlroots verifies exact ordinary XR24/AR24 backing and explicit
++	 * DMA-BUF acquire/release support. SHM stays a compositor-owned
++	 * upload texture, also using asynchronous private readback.
++	 */
++	return wlr_vk_game_frame_supported(cap->surface, format);
 +}
-+static int seal_frame(struct capture *cap, uint32_t format, uint32_t stride) {
++static int seal_frame(struct capture *cap, uint32_t stride, struct wlr_vk_game_frame *job) {
 +	size_t length = (size_t)stride * cap->height;
 +	int fd = memfd_create("aurora-game-frame", MFD_CLOEXEC | MFD_ALLOW_SEALING);
 +	if (fd < 0) return -1;
@@ -413,9 +428,8 @@ new file mode 100644
 +	if (ftruncate(fd, length) != 0) goto done;
 +	void *data = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 +	if (data == MAP_FAILED) goto done;
-+	struct wlr_texture *tex = wlr_surface_get_texture(cap->surface);
-+	bool copied = tex && wlr_texture_read_pixels(tex,
-+		&(struct wlr_texture_read_pixels_options){ .data = data, .format = format, .stride = stride });
++	/* The helper reads only its own private completed staging image. */
++	bool copied = wlr_vk_game_frame_read(job, data, stride);
 +	if (munmap(data, length) != 0 || !copied) goto done;
 +	const int seals = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
 +	if (fcntl(fd, F_ADD_SEALS, seals) < 0) goto done;
@@ -430,6 +444,88 @@ new file mode 100644
 +	close(fd);
 +	return ro;
 +}
++
++static uint32_t pending_reason(struct pending_frame *p) {
++	struct capture *cap = p->cap;
++	if (!cap || active != cap || !cap->approved || cap->epoch != p->epoch ||
++			cap->outstanding || cap->sequence == UINT64_MAX) return R(STALE_EPOCH);
++	uint32_t why = eligibility(cap);
++	if (why) return why;
++	if (cap->surface->current.seq != p->current || cap->commit_no != p->commit_no) return R(SOURCE_LOST);
++	uint32_t format;
++	if (!safe_format(cap, &format) || format != p->format) return R(UNSUPPORTED_BUFFER);
++	return 0;
++}
++static void finish_pending(struct pending_frame *p) {
++	/* Called only when the helper proves terminal; no early source unlock. */
++	wl_event_source_remove(p->timer);
++	wlr_vk_game_frame_destroy(p->job);
++	pending_frame = NULL;
++	free(p);
++}
++static int pending_tick(void *data) {
++	struct pending_frame *p = data;
++	struct capture *cap = p->cap;
++	uint64_t now = now_ns();
++	/* Even a superseded commit's GPU job may stall. Its original epoch
++	 * receives an unavailable receipt at deadline; a newer owner never does. */
++	if ((!now || now >= p->deadline) && active && active->epoch == p->epoch) {
++		capture_revoke(active, R(UNAVAILABLE), true);
++		cap = p->cap; /* revoke atomically detaches this job */
++	}
++	uint32_t why = cap ? pending_reason(p) : R(STALE_EPOCH);
++	bool superseded = cap && cap->surface && cap->surface->current.seq != p->current
++		&& !eligibility(cap);
++	if (cap && (!now || now >= p->deadline)) { why = R(UNAVAILABLE); superseded = false; }
++	if (why) {
++		if (cap && !superseded) capture_revoke(cap, why, true);
++		else p->cap = NULL; /* a valid newer commit is only a dropped frame */
++		wlr_vk_game_frame_cancel(p->job);
++	}
++	enum wlr_vk_game_frame_status status = wlr_vk_game_frame_poll(p->job);
++	if (status == WLR_VK_GAME_FRAME_PENDING) {
++		/* A timeout/revoke detaches delivery, not GPU lifetime. Keep one
++		 * pinned job and poll without waiting on the compositor thread. */
++		if (wl_event_source_timer_update(p->timer, 4) < 0) {
++			if (p->cap) capture_revoke(p->cap, R(UNAVAILABLE), true);
++			wlr_vk_game_frame_cancel(p->job);
++			/* Fail closed and retain this single pinned job until teardown. */
++		}
++		return 0;
++	}
++	cap = p->cap;
++	if (status != WLR_VK_GAME_FRAME_READY) {
++		if (cap) capture_revoke(cap, R(UNAVAILABLE), true);
++		finish_pending(p);
++		return 0;
++	}
++	/* Validate again before touching completed staging bytes. The exact
++	 * epoch, commit, associated source and current eligibility are required.
++	 */
++	if (!cap || pending_reason(p)) {
++		if (cap) capture_revoke(cap, R(SOURCE_LOST), true);
++		finish_pending(p);
++		return 0;
++	}
++	uint32_t stride = cap->width * 4;
++	int fd = seal_frame(cap, stride, p->job);
++	why = pending_reason(p);
++	if (fd < 0 || why) {
++		if (fd >= 0) close(fd);
++		capture_revoke(cap, why ? why : R(UNAVAILABLE), true);
++		finish_pending(p);
++		return 0;
++	}
++	uint64_t seq = ++cap->sequence;
++	cap->outstanding = seq;
++	cap->last_pts = p->pts;
++	aurora_game_capture_v1_send_frame(cap->resource, HI(cap->epoch), LO(cap->epoch),
++		HI(seq), LO(seq), HI(p->commit_no), LO(p->commit_no), HI(p->pts), LO(p->pts),
++		cap->width, cap->height, stride, p->format, fd);
++	close(fd);
++	finish_pending(p);
++	return 0;
++}
 +static void game_commit(struct wl_listener *l, void *data) {
 +	struct capture *cap = wl_container_of(l, cap, commit);
 +	uint32_t why = eligibility(cap);
@@ -440,37 +536,53 @@ new file mode 100644
 +	if (UINT64_MAX - cap->commit_no < delta) { capture_revoke(cap, R(SOURCE_LOST), true); return; }
 +	cap->last_seq = current;
 +	cap->commit_no += delta;
++	/* No sampling before explicit start. A superseded pending frame cannot
++	 * become a newer commit's frame; credit and job limits stay separate. */
++	if (pending_frame) {
++		if (pending_frame->cap == cap) {
++			pending_frame->cap = NULL;
++			wlr_vk_game_frame_cancel(pending_frame->job);
++		}
++		return;
++	}
 +	if (!cap->approved || cap->outstanding ||
 +			!(cap->surface->current.committed & WLR_SURFACE_STATE_BUFFER)) return;
-+	struct timespec time;
-+	if (clock_gettime(CLOCK_MONOTONIC, &time) != 0) {
-+		capture_revoke(cap, R(UNAVAILABLE), true); return;
-+	}
-+	uint64_t pts = (uint64_t)time.tv_sec * 1000000000 + time.tv_nsec;
++	uint64_t pts = now_ns();
++	if (!pts || pts > UINT64_MAX - 250000000) { capture_revoke(cap, R(UNAVAILABLE), true); return; }
 +	if (cap->last_pts && pts - cap->last_pts < 33333333) return;
 +	uint32_t format;
 +	if (!safe_format(cap, &format)) { capture_revoke(cap, R(UNSUPPORTED_BUFFER), true); return; }
-+	uint32_t stride = cap->width * 4;
-+	int fd = seal_frame(cap, format, stride);
-+	if (fd < 0) { capture_revoke(cap, R(UNSUPPORTED_BUFFER), true); return; }
-+	why = eligibility(cap);
-+	if (why || cap->surface->current.seq != current || cap->sequence == UINT64_MAX) {
-+		close(fd);
-+		capture_revoke(cap, why ? why : R(SOURCE_LOST), true); return;
++	struct pending_frame *p = calloc(1, sizeof(*p));
++	if (!p) { capture_revoke(cap, R(UNAVAILABLE), true); return; }
++	p->cap = cap;
++	p->epoch = cap->epoch;
++	p->commit_no = cap->commit_no;
++	p->current = current;
++	p->pts = pts;
++	p->deadline = pts + 250000000;
++	p->format = format;
++	p->timer = wl_event_loop_add_timer(wl_display_get_event_loop(server.wl_display), pending_tick, p);
++	if (!p->timer) { free(p); capture_revoke(cap, R(UNAVAILABLE), true); return; }
++	/* The buffer lock and explicit release merger are captured synchronously
++	 * on this commit, but the GPU work and readback are deferred to a timer. */
++	p->job = wlr_vk_game_frame_begin(cap->surface);
++	if (!p->job) {
++		wl_event_source_remove(p->timer); free(p); capture_revoke(cap, R(UNSUPPORTED_BUFFER), true); return;
 +	}
-+	uint64_t seq = ++cap->sequence;
-+	cap->outstanding = seq;
-+	cap->last_pts = pts;
-+	aurora_game_capture_v1_send_frame(cap->resource, HI(cap->epoch), LO(cap->epoch),
-+		HI(seq), LO(seq), HI(cap->commit_no), LO(cap->commit_no), HI(pts), LO(pts),
-+		cap->width, cap->height, stride, format, fd);
-+	close(fd);
++	pending_frame = p;
++	if (wl_event_source_timer_update(p->timer, 1) < 0) {
++		wlr_vk_game_frame_cancel(p->job);
++		/* Nothing has been submitted here. Poll returns terminal. */
++		wlr_vk_game_frame_poll(p->job);
++		finish_pending(p);
++		capture_revoke(cap, R(UNAVAILABLE), true);
++	}
 +	(void)data;
 +}
 +static void probe_request(struct wl_client *client, struct wl_resource *resource,
 +		uint32_t app_id, uint32_t game_pid) {
 +	struct capture *cap = wl_resource_get_user_data(resource);
-+	if (active && active != cap) { aurora_game_capture_v1_send_unavailable(resource, R(BUSY)); return; }
++	if (pending_frame || (active && active != cap)) { aurora_game_capture_v1_send_unavailable(resource, R(BUSY)); return; }
 +	capture_revoke(cap, R(STOPPED), true);
 +	uint32_t why = R(UNAVAILABLE);
 +	if (!odin_menu_trusted(client) || !app_id || game_pid <= 1 || game_pid > INT_MAX ||

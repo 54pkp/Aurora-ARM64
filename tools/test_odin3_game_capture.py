@@ -7,6 +7,8 @@ ROOT = Path(__file__).resolve().parents[1]
 EXP = ROOT / "packaging/odin3/experiments"
 XML = EXP / "aurora-game-capture-v1.xml"
 PATCH = EXP / "sway-1.12-game-capture.patch"
+WLR = EXP / "wlroots-0.20.2-game-capture.patch"
+WORKFLOW = ROOT / ".github/workflows/odin3-rotation.yml"
 
 
 def new_c():
@@ -14,6 +16,78 @@ def new_c():
     text = patch.split("diff --git a/sway/game_capture.c", 1)[1]
     text = text.split("diff --git", 1)[0]
     return "\n".join(line[1:] for line in text.splitlines() if line.startswith("+") and not line.startswith("+++"))
+
+
+def new_wlr_c():
+    text = WLR.read_text(encoding="utf-8").split("diff --git a/render/vulkan/game_capture.c", 1)[1]
+    return "\n".join(line[1:] for line in text.splitlines() if line.startswith("+") and not line.startswith("+++"))
+
+
+class PrivateJobModel:
+    """Synthetic reference for exact identity/commit and GPU/credit lifetime.
+    No renderer, device, screen or capture input is used by this fixture.
+    """
+    def __init__(self):
+        self.current = None
+        self.approved = False
+        self.job = None
+        self.credit = None
+        self.frames = []
+        self.next_seq = 0
+
+    def start(self, token):
+        assert self.job is None and self.credit is None
+        self.current = token
+        self.approved = True
+
+    def commit(self, token, source):
+        if self.job:
+            # Pending queue is bounded, even under 120Hz producer churn.
+            if token != self.job["token"]:
+                self.job["cancelled"] = True
+            self.current = token
+            return False
+        self.current = token
+        if not self.approved or self.credit is not None:
+            return False
+        self.job = dict(token=token, source=bytes(source), submitted=False, cancelled=False, pinned=True)
+        return True
+
+    def acquire(self, success):
+        if not self.job:
+            return False
+        if self.job["cancelled"] or not success:
+            self.job = None
+            return False
+        self.job["submitted"] = True
+        return True
+
+    def revoke(self):
+        self.approved = False
+        self.current = None
+        self.credit = None
+        if self.job:
+            self.job["cancelled"] = True
+            if not self.job["submitted"]:
+                self.job = None
+
+    def complete(self, fence_ok):
+        if not self.job:
+            return None
+        if not fence_ok:  # timeout/unknown completion is not a release
+            self.revoke()
+            return None
+        job, self.job = self.job, None
+        if not job["submitted"] or job["cancelled"] or not self.approved or job["token"] != self.current:
+            return None
+        self.next_seq += 1
+        self.credit = self.next_seq
+        self.frames.append(job["source"])
+        return self.credit, job["source"]
+
+    def release(self, seq):
+        if self.credit == seq:
+            self.credit = None
 
 
 class Model:
@@ -73,18 +147,39 @@ class Contract(unittest.TestCase):
         self.assertEqual(interface.find("event[@name='frame']/arg[@name='fd']").attrib["type"], "fd")
 
     def test_production_order_and_no_output_copy(self):
-        c = new_c()
+        c, v = new_c(), new_wlr_c()
         for required in ("odin_menu_trusted", "scope_matches(cap)", "pin_pid", "focused_surface != cap->surface",
                          "ws->current.fullscreen != con", "root_for_each_container", "wlr_xdg_surface_for_each_surface",
-                         "wlr_buffer_get_shm", "wlr_buffer_get_dmabuf", "F_SEAL_WRITE", "O_RDONLY | O_CLOEXEC"):
+                         "F_SEAL_WRITE", "O_RDONLY | O_CLOEXEC", "wlr_vk_game_frame_supported"):
             self.assertIn(required, c)
-        for forbidden in ("wlr_output_read_pixels", "wlr_scene_output_commit", "wlr_screencopy"):
-            self.assertNotIn(forbidden, c)
+        for forbidden in ("wlr_output_read_pixels", "wlr_scene_output_commit", "wlr_screencopy", "wlr_texture_read_pixels"):
+            self.assertNotIn(forbidden, c + v)
         commit = c.split("static void game_commit", 1)[1].split("static void probe_request", 1)[0]
         self.assertLess(commit.index("eligibility(cap)"), commit.index("!cap->approved"))
-        self.assertLess(commit.index("!cap->approved"), commit.index("seal_frame(cap"))
-        self.assertLess(commit.index("cap->surface->current.seq != current"), commit.index("send_frame"))
+        self.assertLess(commit.index("!cap->approved"), commit.index("wlr_vk_game_frame_begin"))
+        self.assertNotIn("seal_frame(", commit)
+        self.assertNotIn("wlr_vk_game_frame_read(", commit)
+        self.assertNotIn("vkQueueSubmit", commit)
+        tick = c.split("static int pending_tick", 1)[1].split("static void game_commit", 1)[0]
+        self.assertLess(tick.index("pending_reason(p)"), tick.index("wlr_vk_game_frame_poll"))
+        self.assertLess(tick.index("WLR_VK_GAME_FRAME_READY"), tick.index("seal_frame(cap"))
+        self.assertLess(tick.index("seal_frame(cap"), tick.rindex("pending_reason(p)"))
+        self.assertLess(tick.rindex("pending_reason(p)"), tick.index("send_frame"))
+        reason = c.split("static uint32_t pending_reason(", 1)[1].split("static void finish_pending", 1)[0]
+        for gate in ("active != cap", "!cap->approved", "cap->epoch != p->epoch",
+                     "cap->outstanding", "cap->sequence == UINT64_MAX", "eligibility(cap)",
+                     "cap->surface->current.seq != p->current", "cap->commit_no != p->commit_no",
+                     "format != p->format"):
+            self.assertIn(gate, reason)
+        self.assertIn("wlr_vk_game_frame_cancel(p->job)", tick)
+        probe = c.split("static void probe_request(", 1)[1].split("static void start_request(", 1)[0]
+        self.assertLess(probe.index("if (pending_frame || (active && active != cap))"),
+                        probe.index("capture_revoke(cap, R(STOPPED), true)"))
+        release = c.split("static void release_request(", 1)[1].split("static void stop_request(", 1)[0]
+        self.assertIn("cap->outstanding == join(hi, lo) && peer(client) == cap->owner", release)
         revoke = c.split("static void capture_revoke(", 1)[1].split("void odin_capture_revoke_occluded", 1)[0]
+        self.assertLess(revoke.index("cap->epoch = 0"), revoke.index("pending_frame->cap = NULL"))
+        self.assertLess(revoke.index("pending_frame->cap = NULL"), revoke.index("send_revoked"))
         self.assertLess(revoke.index("cap->epoch = 0"), revoke.index("send_revoked"))
         patch = PATCH.read_text(encoding="utf-8")
         for hook in ("sway/lock.c", "sway/desktop/layer_shell.c", "sway/tree/view.c", "sway/desktop/xdg_shell.c"):
@@ -97,6 +192,98 @@ class Contract(unittest.TestCase):
         self.assertGreater(c.count("capture_revoke("), 1)
         self.assertIn("odin_capture_revoke_occluded(void) { capture_revoke(", c)
         self.assertIn("odin_capture_revoke_locked(void) { capture_revoke(", c)
+
+    def test_private_vulkan_sync_and_release_contract(self):
+        v = new_wlr_c()
+        for required in ("wlr_buffer_get_shm", "wlr_buffer_get_dmabuf", "VK_MEMORY_PROPERTY_PROTECTED_BIT",
+                         "props.memoryTypeBits", "texture->buffer != client->source",
+                         "surface->current.buffer != client->source", "sync->release_merger",
+                         "wlr_buffer_lock(&client->base)", "wlr_linux_drm_syncobj_v1_state_signal_release_with_buffer",
+                         "wlr_drm_syncobj_timeline_check", "SYNC_IOC_FILE_INFO", "info.status == 1",
+                         "VK_QUEUE_FAMILY_FOREIGN_EXT", "VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL",
+                         "vkCmdCopyImage(j->command, texture->image", "vkCmdCopyImageToBuffer(j->command, j->target",
+                         "VK_ACCESS_HOST_READ_BIT", "vkGetFenceStatus", "VK_MEMORY_PROPERTY_HOST_COHERENT_BIT",
+                         "r->stage.last_timeline_point", "vkGetSemaphoreCounterValueKHR"):
+            self.assertIn(required, v)
+        begin = v.split("wlr_vk_game_frame_begin(", 1)[1].split("static int unprotected_mem", 1)[0]
+        self.assertLess(begin.index("wlr_buffer_lock(client->source)"), begin.index("state_signal_release_with_buffer"))
+        poll = v.split("wlr_vk_game_frame_poll(", 1)[1].split("wlr_vk_game_frame_read(", 1)[0]
+        self.assertLess(poll.index("source_ready(j)"), poll.index("!submit(j)"))
+        self.assertLess(poll.index("vkGetFenceStatus"), poll.rindex("release_source(j)"))
+        self.assertIn("VK_NOT_READY) return WLR_VK_GAME_FRAME_PENDING", poll)
+        self.assertNotIn("vkWaitForFences(", v)
+        self.assertNotIn("vkWaitSemaphores", v)
+        self.assertNotIn("vkDeviceWaitIdle(", v)
+        read = v.split("wlr_vk_game_frame_read(", 1)[1].split("static void free_gpu", 1)[0]
+        self.assertLess(read.index("!j->ready"), read.index("vkMapMemory"))
+        self.assertIn("memset(data, 0, bytes)", read)
+        self.assertIn("((uint8_t *)data)[i] = 0", read)
+
+    def test_synthetic_red_green_never_composes_other_window(self):
+        # Colors are synthetic bytes, no image files, renderer or real capture.
+        red = bytes([0, 0, 255, 0]) * 16
+        green = bytes([0, 255, 0, 0]) * 16
+        token = (7, 9, 42, 101, 1001, 8, 1)  # owner/login/app/PID/birth/epoch/commit
+        for game, other in [(red, green), (green, red)]:
+            m = PrivateJobModel(); m.start(token)
+            self.assertTrue(m.commit(token, game))
+            self.assertTrue(m.acquire(True))
+            seq, pixels = m.complete(True)
+            self.assertEqual(pixels, game)
+            self.assertNotEqual(pixels, other)
+            self.assertFalse(m.commit(token, game))  # one outstanding
+            m.release(seq + 1)
+            self.assertFalse(m.commit(token, game))
+            m.release(seq)
+            self.assertTrue(m.commit(token, game))
+
+    def test_synthetic_timeout_revoke_late_completion_and_identity_reuse(self):
+        token = (7, 9, 42, 101, 1001, 8, 1)
+        pixels = bytes([0, 0, 255, 0]) * 16
+        # Reconnect, PID reuse, epoch change, different App, owner, newer commit.
+        for axis in range(len(token)):
+            changed = list(token); changed[axis] += 1; changed = tuple(changed)
+            m = PrivateJobModel(); m.start(token); m.commit(token, pixels); m.acquire(True)
+            self.assertFalse(m.commit(changed, bytes([0, 255, 0, 0]) * 16))
+            self.assertIsNone(m.complete(True))
+            self.assertEqual(m.frames, [])
+        for reason in ("cover", "lock", "disconnect", "timeout", "destroy", "gpu-fault"):
+            m = PrivateJobModel(); m.start(token); m.commit(token, pixels); m.acquire(True)
+            if reason in ("timeout", "gpu-fault"):
+                self.assertIsNone(m.complete(False))
+            else:
+                m.revoke()
+            self.assertTrue(m.job["pinned"])
+            self.assertIsNone(m.complete(True))
+            self.assertIsNone(m.job)
+            self.assertEqual(m.frames, [])
+        m = PrivateJobModel(); m.start(token); m.commit(token, pixels)
+        self.assertFalse(m.acquire(False))  # denied acquire, no submit
+        self.assertIsNone(m.job)
+        self.assertEqual(m.frames, [])
+
+    def test_synthetic_pressure_never_accumulates_jobs(self):
+        m = PrivateJobModel()
+        token = (7, 9, 42, 101, 1001, 8, 1)
+        m.start(token)
+        self.assertTrue(m.commit(token, b"fixture")); m.acquire(True)
+        first = m.job
+        for n in range(2, 1002):
+            next_token = token[:-1] + (n,)
+            self.assertFalse(m.commit(next_token, b"new"))
+            self.assertIs(m.job, first)
+        self.assertIsNone(m.complete(True))
+        self.assertEqual(m.frames, [])
+        self.assertIsNone(m.job)
+
+    def test_workflow_pins_matching_private_pair(self):
+        y = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("wlroots-0.20.2-game-capture.patch", y)
+        self.assertLess(y.index('wlr_capture_patch='), y.index('meson setup wlr-build'))
+        self.assertLess(y.index('menu_patch='), y.index('          capture_patch='))
+        self.assertIn("wlr-capture-apply.log", y)
+        self.assertIn("runtime_capture_test=NOT_RUN_BY_BUILD", y)
+        self.assertIn('sha256sum "$wlr_capture_patch" "$capture_patch" "$capture_xml"', y)
 
     def test_epoch_revoked_before_approval_and_source_change(self):
         m = Model()

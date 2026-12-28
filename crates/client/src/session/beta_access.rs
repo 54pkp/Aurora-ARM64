@@ -1,0 +1,261 @@
+//! An explicit, single-shot Steam app beta check. No automatic retry, grant
+//! cache, branch change, download, or diagnostic rendering of wire contents.
+use model::{AppId, SteamId};
+use net::Connection;
+use prost::Message;
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::{oneshot, watch};
+
+const REQUEST_EMSG: u32 = 5450;
+const RESPONSE_EMSG: u32 = 5451;
+const MAX_INPUT: usize = 256;
+const MAX_RESPONSE: usize = 64 * 1024;
+const MAX_BRANCHES: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppBetaResult {
+    Granted(Vec<String>),
+    Rejected,
+    Unavailable,
+    TimedOut,
+    SessionChanged,
+    InvalidResponse,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppBetaReceipt {
+    pub owner: SteamId,
+    pub epoch: u64,
+    pub app_id: AppId,
+    pub request_id: u64,
+    pub result: AppBetaResult,
+}
+
+/// Shared by command clones so even a duplicate command cannot acquire a second copy.
+#[derive(Clone)]
+pub struct AppBetaRequest(Arc<Mutex<Option<Pending>>>);
+impl std::fmt::Debug for AppBetaRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AppBetaRequest(<redacted>)")
+    }
+}
+
+struct Secret(Vec<u8>);
+impl Secret {
+    fn new(secret: String) -> Self { Self(secret.into_bytes()) }
+    fn into_text(mut self) -> Option<String> {
+        String::from_utf8(std::mem::take(&mut self.0)).ok()
+    }
+}
+impl Drop for Secret {
+    fn drop(&mut self) { self.0.fill(0); }
+}
+
+struct Pending {
+    owner: SteamId,
+    epoch: u64,
+    app_id: AppId,
+    request_id: u64,
+    secret: Secret,
+    reply: oneshot::Sender<AppBetaReceipt>,
+}
+impl Pending {
+    fn receipt(&self, result: AppBetaResult) -> AppBetaReceipt {
+        AppBetaReceipt { owner: self.owner, epoch: self.epoch, app_id: self.app_id, request_id: self.request_id, result }
+    }
+    fn complete(self, result: AppBetaResult) {
+        let out = self.receipt(result);
+        let _ = self.reply.send(out);
+    }
+}
+
+impl AppBetaRequest {
+    pub(crate) fn new(owner: SteamId, epoch: u64, app_id: AppId, request_id: u64, secret: String)
+        -> Option<(Self, oneshot::Receiver<AppBetaReceipt>)> {
+        let secret = Secret::new(secret);
+        if owner == 0 || epoch == 0 || app_id == 0 || request_id == 0
+            || secret.0.is_empty() || secret.0.len() > MAX_INPUT || secret.0.contains(&0) {
+            return None;
+        }
+        let (reply, recv) = oneshot::channel();
+        Some((Self(Arc::new(Mutex::new(Some(Pending { owner, epoch, app_id, request_id, secret, reply })))), recv))
+    }
+    fn take(&self) -> Option<Pending> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+    pub(super) fn reject(&self, result: AppBetaResult) {
+        if let Some(p) = self.take() { p.complete(result); }
+    }
+}
+
+/// Metadata-only view of CMsgClientCheckAppBetaPasswordResponse (5451).
+/// Prost skips every unlisted field. In particular nested tag 2 is never
+/// interpreted/copied into a password string; even description is ignored.
+#[derive(Message)]
+struct ResponseMetadata {
+    #[prost(int32, optional, tag="1")]
+    result: Option<i32>,
+    #[prost(message, repeated, tag="4")]
+    branches: Vec<BranchMetadata>,
+}
+#[derive(Message)]
+struct BranchMetadata {
+    #[prost(string, optional, tag="1")]
+    name: Option<String>,
+}
+fn decode_metadata(emsg: u32, bytes: &[u8]) -> AppBetaResult {
+    if emsg != RESPONSE_EMSG || bytes.len() > MAX_RESPONSE { return AppBetaResult::InvalidResponse; }
+    let Ok(message) = ResponseMetadata::decode(bytes) else { return AppBetaResult::InvalidResponse };
+    match message.result {
+        Some(1) => {
+            if message.branches.is_empty() || message.branches.len() > MAX_BRANCHES { return AppBetaResult::InvalidResponse; }
+            let mut names = std::collections::BTreeSet::new();
+            for branch in message.branches {
+                let Some(name) = branch.name.filter(|n| crate::pics::valid_private_beta_name(n)) else {
+                    return AppBetaResult::InvalidResponse;
+                };
+                names.insert(name);
+            }
+            AppBetaResult::Granted(names.into_iter().collect())
+        }
+        Some(5 | 15) => AppBetaResult::Rejected, // explicit denied/password rejection; never retry
+        Some(_) => AppBetaResult::Unavailable,
+        None => AppBetaResult::InvalidResponse,
+    }
+}
+
+/// The authenticated Online actor owns this admission gate. A disconnect
+/// revokes the captured watch before a late job may publish. At most one
+/// user-triggered request can be in flight; monotonic IDs prevent replay.
+pub(super) struct BetaAccess {
+    revoked: watch::Sender<bool>,
+    last_request: u64,
+    running: Weak<()>,
+}
+impl Default for BetaAccess {
+    fn default() -> Self {
+        let (revoked, _) = watch::channel(false);
+        Self { revoked, last_request: 0, running: Weak::new() }
+    }
+}
+impl BetaAccess {
+    pub(super) fn retire(&mut self) {
+        self.revoked.send_replace(true);
+        *self = Self::default();
+    }
+    pub(super) fn submit(&mut self, request: AppBetaRequest, owner: SteamId, epoch: u64,
+        conn: &Connection, online: bool, may_check: impl FnOnce(AppId) -> bool) {
+        let Some(p) = request.take() else { return; };
+        if p.reply.is_closed() { return; }
+        if !online || owner == 0 || p.owner != owner || p.epoch != epoch
+            || !conn.is_logged_on() || conn.steam_id() != owner {
+            p.complete(AppBetaResult::SessionChanged); return;
+        }
+        if p.request_id <= self.last_request { p.complete(AppBetaResult::Unavailable); return; }
+        self.last_request = p.request_id;
+        if self.running.strong_count() != 0 || !may_check(p.app_id) {
+            p.complete(AppBetaResult::Unavailable); return;
+        }
+        let life = Arc::new(());
+        self.running = Arc::downgrade(&life);
+        let revoked = self.revoked.subscribe();
+        let conn = conn.clone();
+        tokio::spawn(async move { execute(p, conn, revoked, life).await; });
+    }
+}
+impl Drop for BetaAccess {
+    fn drop(&mut self) { self.revoked.send_replace(true); }
+}
+
+async fn execute(p: Pending, conn: Connection, mut revoked: watch::Receiver<bool>, _life: Arc<()>) {
+    let Pending { owner, epoch, app_id, request_id, secret, mut reply } = p;
+    let emit = |result| AppBetaReceipt {owner,epoch,app_id,request_id,result};
+    if *revoked.borrow() || reply.is_closed() {
+        let _ = reply.send(emit(AppBetaResult::SessionChanged)); return;
+    }
+    let Some(password) = secret.into_text() else {
+        let _ = reply.send(emit(AppBetaResult::Unavailable)); return;
+    };
+    // This generated wire request is used once for the explicitly submitted
+    // code. Never put it in a debug/error message or an app/PICS cache.
+    let mut body = proto::CMsgClientCheckAppBetaPassword {
+        app_id: Some(app_id), betapassword: Some(password), language: None,
+    };
+    // Connection::request assigns its own job source and waits for precisely
+    // that target job, even though the response has no application identifier.
+    let result = tokio::select! {
+        biased;
+        _ = revoked.changed() => Some(AppBetaResult::SessionChanged),
+        _ = reply.closed() => None,
+        response = conn.request(REQUEST_EMSG, &body) => Some(match response {
+            Ok(mut packet) => {
+                let result = decode_metadata(packet.emsg, &packet.body);
+                packet.body.fill(0); // best-effort clearing of this owned packet
+                result
+            }
+            Err(net::Error::Timeout) => AppBetaResult::TimedOut,
+            Err(_) => AppBetaResult::Unavailable,
+        }),
+    };
+    if let Some(value) = body.betapassword.take() {
+        value.into_bytes().fill(0); // best-effort; transport buffers have their own lifetime
+    }
+    if let Some(result) = result {
+        let result = if *revoked.borrow() || !conn.is_logged_on() || conn.steam_id() != owner {
+            AppBetaResult::SessionChanged
+        } else { result };
+        let _ = reply.send(emit(result));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(tag: u8, bytes: &[u8]) -> Vec<u8> {
+        assert!(bytes.len() < 128);
+        [vec![tag, bytes.len() as u8], bytes.to_vec()].concat()
+    }
+
+    #[test]
+    fn w13_beta_metadata_only_skips_sensitive_fields() {
+        let mut entry = field(0x0a, b"fixture-preview");
+        // Invalid UTF-8 in the unlisted field proves it was skipped by the
+        // metadata decoder, not decoded as a string or exposed to the UI.
+        entry.extend(field(0x12, &[0xff, 0xfe]));
+        let bytes = [vec![0x08, 1], field(0x22, &entry)].concat();
+        assert_eq!(decode_metadata(RESPONSE_EMSG, &bytes), AppBetaResult::Granted(vec!["fixture-preview".into()]));
+        assert_eq!(decode_metadata(5450, &bytes), AppBetaResult::InvalidResponse);
+        assert_eq!(decode_metadata(RESPONSE_EMSG, &[0x08, 5]), AppBetaResult::Rejected);
+        assert_eq!(decode_metadata(RESPONSE_EMSG, &[0x08, 2]), AppBetaResult::Unavailable);
+        assert_eq!(decode_metadata(RESPONSE_EMSG, &[0x08, 1]), AppBetaResult::InvalidResponse);
+        assert_eq!(decode_metadata(RESPONSE_EMSG, &[0x08]), AppBetaResult::InvalidResponse);
+        let invalid = [vec![0x08, 1], field(0x22, &field(0x0a, b"not/branch"))].concat();
+        assert_eq!(decode_metadata(RESPONSE_EMSG, &invalid), AppBetaResult::InvalidResponse);
+    }
+
+    #[test]
+    fn w13_beta_offline_or_retired_scope_never_dispatches() {
+        let mut gate = BetaAccess::default();
+        let conn = Connection::closed();
+        let (request, mut reply) = AppBetaRequest::new(7, 11, 42, 1, "synthetic".into()).unwrap();
+        gate.submit(request, 7, 12, &conn, false, |_| panic!("closed transport cannot authorize a request"));
+        assert_eq!(reply.try_recv().unwrap().result, AppBetaResult::SessionChanged);
+        assert!(gate.running.upgrade().is_none());
+        let old = gate.revoked.subscribe();
+        gate.retire();
+        assert!(*old.borrow());
+        assert!(!*gate.revoked.borrow());
+    }
+
+    #[test]
+    fn w13_beta_command_clone_is_single_consumption() {
+        let (request, mut recv) = AppBetaRequest::new(7, 11, 42, 3, "synthetic".into()).unwrap();
+        let other = request.clone();
+        assert_eq!(format!("{request:?}"), "AppBetaRequest(<redacted>)");
+        request.reject(AppBetaResult::SessionChanged);
+        other.reject(AppBetaResult::Granted(vec!["must-not-appear".into()]));
+        let receipt = recv.try_recv().expect("synthetic one-shot");
+        assert_eq!(receipt.result, AppBetaResult::SessionChanged);
+        assert_eq!((receipt.owner, receipt.epoch, receipt.app_id, receipt.request_id), (7,11,42,3));
+    }
+}

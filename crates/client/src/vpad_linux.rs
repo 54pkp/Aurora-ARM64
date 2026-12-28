@@ -119,8 +119,12 @@ impl VirtualXboxPad {
         })
     }
     pub fn update(&mut self, state: VirtualPadState) -> Result<(), String> {
+        self.update_written(state).map(|_|())
+    }
+    /// true means a complete event batch was written, not merely deduplicated.
+    pub(crate) fn update_written(&mut self, state: VirtualPadState) -> Result<bool, String> {
         if self.previous == Some(state) {
-            return Ok(());
+            return Ok(false);
         }
         let mut events = [unsafe { std::mem::zeroed::<input_event>() }; 20];
         let mut n = 0;
@@ -148,7 +152,7 @@ impl VirtualXboxPad {
         self.previous = None; // A partial write requires a complete state refresh.
         write_records(&self.file, &events[..n]).map_err(|e| e.to_string())?;
         self.previous = Some(state);
-        Ok(())
+        Ok(true)
     }
     /// Force-write a complete neutral state (all buttons released, all sticks and
     /// triggers centered/zeroed) to `/dev/uinput`, bypassing the delta cache so

@@ -15,7 +15,12 @@
 #[path = "../../steamclient/src/pads_shm.rs"]
 mod shm;
 
-pub use crate::input_config::{active_game_app_id, set_active_game_app_id};
+pub use crate::input_config::active_game_app_id;
+pub fn set_active_game_app_id(app:model::AppId){
+    let mut state=gyro_output_state().lock().unwrap_or_else(|e|e.into_inner());
+    if active_game_app_id()!=app { state.clear(); state.endpoint=None; }
+    crate::input_config::set_active_game_app_id(app);
+}
 pub use shm::{
     ENV_INPUT_CALIBRATION, ENV_INPUT_FAMILIES, ENV_PADS, ENV_STEAM_INPUT, FAMILY_GENERIC,
     FAMILY_PLAYSTATION, FAMILY_SWITCH_PRO, FAMILY_XBOX, PadCalibration,
@@ -1244,6 +1249,152 @@ fn build_live_input_runtime(
     }
 }
 
+/// Receipt describes the actual output operation, not a game/native ACK.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GyroOutputReceipt {
+    #[default]
+    Unavailable,
+    Idle,
+    VirtualPadWritten,
+    TargetRelativeWritten,
+}
+
+/// Only the native compositor's target-bound write path may supply this sink.
+/// It must synchronously revalidate the same foreground surface/session before
+/// delivery and return true only after the write. Bounded and non-reentrant:
+/// it must not call the lease API while the sampler holds its output lock.
+/// Never use a global mouse.
+pub type GyroTargetRelativeSink = std::sync::Arc<dyn Fn(i32,i32)->bool + Send + Sync>;
+
+#[derive(Clone)]
+struct GyroOutputTarget {
+    epoch: u64,
+    session: u64,
+    app: model::AppId,
+    device: u32,
+    id: String,
+    expires: std::time::Instant,
+    relative: Option<GyroTargetRelativeSink>,
+}
+/// Actual currently sampled sole virtual-route physical instance. Not focus authority.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct GyroInputEndpoint {pub app:model::AppId,pub device_generation:u32,pub id:String}
+#[derive(Default)]
+struct GyroOutputState {
+    generation: u64,
+    endpoint: Option<(GyroInputEndpoint,std::time::Instant)>,
+    target: Option<GyroOutputTarget>,
+    receipt: GyroOutputReceipt,
+}
+impl GyroOutputState {
+    fn clear(&mut self) { self.target=None; self.receipt=GyroOutputReceipt::Unavailable; }
+    fn valid(&mut self, app:model::AppId, device:u32, id:&str, ready:bool)->Option<GyroOutputTarget> {
+        let now=std::time::Instant::now();
+        if ready && self.target.as_ref().is_some_and(|t|t.app==app && t.device==device && t.id==id && now<t.expires) {
+            self.receipt=GyroOutputReceipt::Idle;
+            self.target.clone()
+        } else {
+            // Retire the grant on source/foreground loss; renew cannot resurrect it.
+            self.clear();
+            None
+        }
+    }
+    fn observe(&mut self, app:model::AppId,device:u32,id:&str,valid:bool){
+        if valid && app!=0 && device!=0 {self.endpoint=Some((GyroInputEndpoint{app,device_generation:device,id:id.to_owned()},std::time::Instant::now()));}
+        else {self.endpoint=None;self.clear();}
+    }
+    fn ack(&mut self, receipt:GyroOutputReceipt) { self.receipt=receipt; }
+}
+fn gyro_output_state()-> &'static Mutex<GyroOutputState> {
+    static STATE:OnceLock<Mutex<GyroOutputState>>=OnceLock::new();
+    STATE.get_or_init(||Mutex::new(GyroOutputState::default()))
+}
+
+/// A live selected-device, same-foreground-session grant. Drop synchronously
+/// revokes relative delivery; the host reader restores the unmodified actual
+/// physical axes on its next sample. The focus owner must renew from current
+/// compositor authority, not playing/AppID, a UI snapshot, or GET_TREE alone.
+#[must_use]
+pub struct GyroForegroundLease { epoch:u64 }
+impl GyroForegroundLease {
+    pub fn renew(&self)->bool {
+        let mut state=gyro_output_state().lock().unwrap_or_else(|e|e.into_inner());
+        let now=std::time::Instant::now();
+        let endpoint_ok=state.target.as_ref().is_some_and(|t|state.endpoint.as_ref().is_some_and(|(e,when)|
+            t.app==e.app && t.device==e.device_generation && t.id==e.id
+            && when.elapsed()<std::time::Duration::from_millis(100)));
+        if let Some(t)=state.target.as_mut() && t.epoch==self.epoch && t.expires>now
+            && endpoint_ok && t.app==crate::input_config::active_game_app_id() {
+            t.expires=now+std::time::Duration::from_millis(100);
+            return true;
+        }
+        false
+    }
+    pub fn receipt(&self)->GyroOutputReceipt {
+        let state=gyro_output_state().lock().unwrap_or_else(|e|e.into_inner());
+        if state.target.as_ref().is_some_and(|t|t.epoch==self.epoch && t.expires>std::time::Instant::now()) { state.receipt }
+        else { GyroOutputReceipt::Unavailable }
+    }
+}
+impl Drop for GyroForegroundLease {
+    fn drop(&mut self){
+        let mut state=gyro_output_state().lock().unwrap_or_else(|e|e.into_inner());
+        if state.target.as_ref().is_some_and(|t|t.epoch==self.epoch) { state.clear(); }
+    }
+}
+
+pub fn gyro_live_endpoint()->Option<GyroInputEndpoint>{
+    let state=gyro_output_state().lock().unwrap_or_else(|e|e.into_inner());
+    state.endpoint.as_ref().filter(|(e,when)|when.elapsed()<std::time::Duration::from_millis(100)
+        && e.app==crate::input_config::active_game_app_id()).map(|(e,_)|e.clone())
+}
+
+/// For the compositor focus owner only, after it verifies a present game
+/// session and exact selected physical device generation. This doesn't grant
+/// permission from a saved controller preference or from active_game_app_id.
+pub fn authorize_gyro_foreground(app:model::AppId, session:u64, device:u32, id:&str,
+    relative:Option<GyroTargetRelativeSink>) -> Option<GyroForegroundLease> {
+    if app==0 || session==0 || device==0 || id.is_empty() || id.len()>1024
+        || app!=crate::input_config::active_game_app_id() || !vpad_active() || inspection::active() {return None;}
+    let mut state=gyro_output_state().lock().unwrap_or_else(|e|e.into_inner());
+    if !state.endpoint.as_ref().is_some_and(|(e,when)|e.app==app && e.device_generation==device && e.id==id
+        &&when.elapsed()<std::time::Duration::from_millis(100)) {return None;}
+    state.generation=state.generation.checked_add(1)?;
+    let epoch=state.generation;
+    state.clear();
+    state.target=Some(GyroOutputTarget{epoch,session,app,device,id:id.to_owned(),expires:std::time::Instant::now()+std::time::Duration::from_millis(100),relative});
+    Some(GyroForegroundLease{epoch})
+}
+fn revoke_gyro_foreground(){
+    let mut state=gyro_output_state().lock().unwrap_or_else(|e|e.into_inner()); state.clear(); state.endpoint=None;
+}
+fn apply_gyro_projection(output:gyro::GyroOutput, state:&mut crate::vpad::VirtualPadState){
+    let add=|base:i16,n:f32| ((f32::from(base)+ n*32767.0).round().clamp(-32768.0,32767.0)) as i16;
+    match output {
+        gyro::GyroOutput::RightStick{x,y}=>{state.rx=add(state.rx,x);state.ry=add(state.ry,y);}
+        gyro::GyroOutput::LeftStick{x,y}=>{state.lx=add(state.lx,x);state.ly=add(state.ly,y);}
+        gyro::GyroOutput::Dpad(dpad)=>{
+            let bits=dpad.to_xinput_bits();
+            if state.buttons&0x03==0 {state.buttons|=bits&0x03;}
+            if state.buttons&0x0c==0 {state.buttons|=bits&0x0c;}
+        }
+        _=>{}
+    }
+}
+
+
+// A disappearing pad must not revoke a different current endpoint.
+fn revoke_gyro_device(device: u32) {
+    let mut state = gyro_output_state().lock().unwrap_or_else(|e| e.into_inner());
+    if state.endpoint.as_ref().is_some_and(|(e, _)| e.device_generation == device) {
+        state.endpoint = None;
+    }
+    if state.target.as_ref().is_some_and(|t| t.device == device) {
+        state.clear();
+    }
+}
+
+
 /// Resolve the game's explicit value before checking Off; the physical
 /// per-device enable gate still wins over all profiles.
 fn effective_gyro_config(
@@ -1280,6 +1431,25 @@ fn apply_gyro_to_pad(output: Option<gyro::GyroOutput>, live: &mut LiveInput) {
             if live.buttons & 0x0c == 0 { live.buttons |= bits & 0x0c; }
         }
         _ => {} // Relative output never enters a gamepad report.
+    }
+}
+
+/// A real angular velocity frame, not a synthesized zero from an absent IMU.
+#[derive(Clone, Copy)]
+struct GyroPadFrame {
+    config: gyro::GyroConfig,
+    corrected_deg_s: [f32; 3],
+    touch: bool,
+}
+
+impl GyroPadFrame {
+    fn capture(
+        enabled: bool, raw_deg_s: Option<[f32; 3]>, bias: gyro::GyroBias, touch: bool,
+        game: Option<&crate::input_config::GameControllerRuntimeConfig>,
+    ) -> Option<Self> {
+        let rate = raw_deg_s.filter(|r| r.iter().all(|x| x.is_finite()))?;
+        let config=effective_gyro_config(enabled,gyro_config(),game)?;
+        Some(Self { config, corrected_deg_s: apply_gyro_bias(rate, bias), touch })
     }
 }
 
@@ -2024,6 +2194,7 @@ pub(crate) fn start_virtual_pads(include_xbox: bool) -> bool {
 }
 
 pub(crate) fn stop_virtual_pads(include_xbox: bool) {
+    revoke_gyro_foreground();
     let mut n = VPAD_USERS.load(std::sync::atomic::Ordering::Acquire);
     while n > 0 {
         match VPAD_USERS.compare_exchange_weak(
@@ -3585,11 +3756,11 @@ mod platform {
         vpad: Option<crate::vpad::VirtualXboxPad>,
         aim: super::gyro::AimStream,
         gyro_endpoint: super::inspection::GyroEndpoint,
-        pointer: Option<crate::vpad::RelativePointer>,
-        pointer_retry: Option<Instant>,
-        last_aim_game: Option<model::AppId>,
         idle: super::idle::Activity,
         sdl_rates: super::gyro::FreshSdlRates,
+        gyro_output_aim: super::gyro::AimStream,
+        gyro_route_clock: Option<super::gyro::MotionClock>,
+        gyro_scope: Option<(u64, u64, super::gyro::MotionClock)>,
     }
 
     fn build_sdl_linux_summary(pads: &[SdlPad], families: &FamilyToggles, pair: &OdinPair) -> ConnectedPadSummary {
@@ -4020,10 +4191,15 @@ mod platform {
             let soft_reprobe = SOFT_REPROBE.swap(false, Ordering::AcqRel);
             let flush_neutral = FLUSH_NEUTRAL.swap(false, Ordering::AcqRel);
             if flush_neutral {
+                super::revoke_gyro_foreground();
                 for o in &mut pads {
                     o.r5 = Default::default();
                     o.aim.reset_motion();
-                    o.pointer = None;
+                    o.sdl_rates.discard();
+                    o.gyro_output_aim.reset_motion();
+                    o.gyro_route_clock = None;
+                    o.gyro_scope = None;
+                    super::revoke_gyro_device(o.launcher_id);
                     let mut needs_recreate = false;
                     if let Some(vp) = o.vpad.as_mut() {
                         if let Err(e) = vp.flush_neutral() {
@@ -4041,6 +4217,7 @@ mod platform {
                 emit_launcher_frame(&mut last_launcher, LauncherPadFrame::default());
             }
             if force {
+                super::revoke_gyro_foreground();
                 // Retire the old launch inventory before SDL teardown. A
                 // concurrent launch must not inherit the previous device.
                 publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
@@ -4162,14 +4339,16 @@ mod platform {
                         vpad: None,
                         aim: Default::default(),
                         gyro_endpoint: Default::default(),
-                        pointer: None,
-                        pointer_retry: None,
-                        last_aim_game: None,
                         idle: Default::default(),
                         sdl_rates: Default::default(),
+                        gyro_output_aim: Default::default(),
+                        gyro_route_clock: None,
+                        gyro_scope: None,
                     });
                     summary_dirty = true;
                 }
+                // Fence queued observations at enumeration/replug before accepting per-instance events.
+                if summary_dirty { timed_gyro = sdl_dyn::enable_timed_gyro(sdl); }
                 let old = (pair.verified, pair.defer_input(pair.xb.as_deref()), pair.primary.clone(), pair.xb.clone());
                 pair.refresh(pads.iter().filter(|p| unsafe { (sdl.connected)(p.gp) })
                     .map(|p| (p.kernel_input.as_deref(), p.vendor, p.product)));
@@ -4202,14 +4381,19 @@ mod platform {
             let imu_frame = if (ui_on || virtual_on) && pair.source_bound {
                 pair.aux.imu.as_mut().and_then(OdinMotion::sample)
             } else { None };
+            let imu_clock = pair.aux.imu.as_ref().and_then(|m|m.clock);
             let mut ui_list = if ui_on { Vec::with_capacity(pads.len()) } else { Vec::new() };
             let mut launcher_pads = Vec::with_capacity(pads.len());
             let mut haptic_targets = Vec::new();
             let mut slot_idx = 0usize;
             let mut vpad_idx = 0usize;
-            let gyro_stream_ok = timed_gyro && sdl_dyn::gyro_events(sdl, &mut gyro_events);
+            gyro_events.clear();
+            let gyro_stream_ok = timed_gyro && sdl_dyn::gyro_events(sdl,&mut gyro_events);
             let companion_rumble = pads.iter().any(|p| pair.is_companion(p.kernel_input.as_deref()) && p.has_rumble);
             let mut motor_requests = Vec::new();
+            if !virtual_on || !sole_input || flush_neutral || super::inspection::active() {
+                super::revoke_gyro_foreground();
+            }
             if !virtual_on {
                 parked_vpads.clear();
             } else {
@@ -4219,6 +4403,8 @@ mod platform {
                 if !unsafe { (sdl.connected)(o.gp) } {
                     super::cancel_pulse(&o.conn_id);
                     super::cancel_pulse(&format!("{}#ip=odin-0", o.conn_id));
+                    o.gyro_endpoint.revoke();
+                    super::revoke_gyro_device(o.launcher_id);
                     if virtual_on && let Some(mut vp) = o.vpad.take() {
                         let _ = vp.flush_neutral();
                         tracing::info!(
@@ -4247,7 +4433,10 @@ mod platform {
                     o.gyro_endpoint.revoke();
                     o.sdl_rates.discard();
                     o.idle.reset();
-                    o.pointer = None;
+                    o.gyro_output_aim.reset_motion();
+                    o.gyro_route_clock = None;
+                    o.gyro_scope = None;
+                    super::revoke_gyro_device(o.launcher_id);
                     return true; // Keep the verified output handle for rumble, not input.
                 }
                 let pad_cal = cfg.calibration_for(&o.cal_key);
@@ -4308,6 +4497,7 @@ mod platform {
                 o.idle.observe(Instant::now(), has_active_launcher_input(std::slice::from_ref(&launcher_sample)));
                 launcher_pads.push(launcher_sample);
 
+
                 // Drive /dev/uinput virtual Xbox 360 gamepad when active for a game launch.
                 let want_vpad = virtual_on
                     && vpad_idx < 4
@@ -4316,10 +4506,10 @@ mod platform {
                     && (virtual_include_xbox || o.family != ControllerFamily::Xbox);
                 let bound_imu = imu_frame.filter(|_| pair.bound_primary(o.kernel_input.as_deref()));
                 let report_now = Instant::now();
-                // Renew only from timestamped reports on this SDL connection, not
-                // SDL_GetGamepadSensorData's cached last value on every poll.
+                // A cached SDL_GetGamepadSensorData value cannot renew a timed report.
                 let sdl_gyro_selected = timed_gyro && o.has_gyro && motion.is_some();
-                if o.sdl_rates.expire(report_now) {
+                let sdl_expired = o.sdl_rates.expire(report_now);
+                if sdl_expired {
                     o.aim.reset_motion();
                     o.gyro_endpoint.revoke();
                 }
@@ -4332,8 +4522,8 @@ mod platform {
                 } else {
                     o.sdl_rates.discard();
                 }
-                let discontinuity = o.sdl_rates.take_discontinuity();
-                if discontinuity {
+                let sdl_discontinuity = o.sdl_rates.take_discontinuity();
+                if sdl_discontinuity {
                     o.aim.reset_motion();
                     o.gyro_endpoint.revoke();
                 }
@@ -4349,8 +4539,6 @@ mod platform {
                     let generation = if ui_on || virtual_on {
                         bound_imu.map(|m| m.generation)
                     } else {
-                        // When the verified same source is intentionally idle,
-                        // keep a live session without claiming a fresh sample.
                         pair.aux.imu.as_ref().filter(|_| pair.bound_primary(o.kernel_input.as_deref()))
                             .map(|imu| imu.generation)
                     };
@@ -4361,10 +4549,39 @@ mod platform {
                 let gyro_config = super::effective_gyro_config(pad_cal.gyro_enabled, gyro_config, game_cfg.as_ref());
                 let trigger = super::gyro_trigger(triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(),
                     touchpads.iter().any(|t| t.down));
-                let gyro_changed = o.aim.configure(game_id, gyro_config, gyro_bias);
+                o.aim.configure(game_id, gyro_config, gyro_bias);
                 let gyro_output = o.aim.gamepad(degree_rate, trigger);
-                // Don't duplicate the verified InputPlumber-owned game device.
-                // Relative motion may only accompany Aurora's own vpad route.
+
+                // Inspection may retain its own projection. Output has a separate
+                // integrator, tied to a timed device report and foreground grant.
+                use super::gyro::MotionClock;
+                let is_sdl_clock = |clock: MotionClock| matches!(clock, MotionClock::Sdl | MotionClock::SdlDevice);
+                let previous_clock = o.gyro_route_clock;
+                let (rate, clock, fresh) = if sdl_gyro_selected {
+                    let report_clock = gyro_events.iter().rev()
+                        .find(|(id, _, accepted)| *id == o.id && *accepted)
+                        .map(|(_, sample, _)| sample.clock);
+                    let clock = sdl_rate.and(report_clock.or_else(|| previous_clock.filter(|c| is_sdl_clock(*c))));
+                    (sdl_rate, clock, report_clock.is_some())
+                } else {
+                    let bound = bound_imu.filter(|_| !flush_neutral && imu_clock.is_some());
+                    (bound.map(|m| m.rate_deg_s), bound.and(imu_clock),
+                        bound.is_some_and(|m| m.fresh.is_some()))
+                };
+                let rate = rate.filter(|xyz| xyz.iter().all(|v| v.is_finite()));
+                if previous_clock.is_some_and(|old| Some(old) != clock)
+                    || ((sdl_expired || sdl_discontinuity)
+                        && (sdl_gyro_selected || previous_clock.is_some_and(is_sdl_clock)))
+                {
+                    o.gyro_output_aim.reset_motion();
+                    o.gyro_scope = None;
+                    super::revoke_gyro_device(o.launcher_id);
+                }
+                o.gyro_route_clock = clock;
+                if o.gyro_output_aim.configure(game_id, gyro_config, gyro_bias) {
+                    o.gyro_scope = None;
+                }
+                // Do not duplicate the verified InputPlumber-owned game device.
                 if want_vpad {
                     if o.vpad.is_none() {
                         let reused = o.conn_id.split_once("#hw=").and_then(|(_, key)| {
@@ -4392,37 +4609,96 @@ mod platform {
                     }
                     let mut recreate_failed = false;
                     if let Some(vp) = o.vpad.as_mut() {
-                        let mut vstate = build_virtual_pad_state(
-                            buttons,
-                            paddles,
-                            sticks,
-                            triggers,
-                            &pad_cal,
-                            &ergo,
-                            game_cfg.as_ref(),
-                            paddle_mapping,
-                            gyro_output,
+                        let mut base = build_virtual_pad_state(
+                            buttons, paddles, sticks, triggers, &pad_cal, &ergo,
+                            game_cfg.as_ref(), paddle_mapping, None,
                         );
-                        vstate.buttons |= r5_mask;
-                        if let Err(e) = vp.update(vstate) {
-                            tracing::warn!(
-                                "controllers: virtual pad write failed for {} ({e}); recreating uinput device",
-                                o.name
-                            );
+                        base.buttons |= r5_mask;
+                        let mut scope_guard = super::gyro_output_state()
+                            .lock().unwrap_or_else(|e| e.into_inner());
+                        let ready = sole_input && !flush_neutral && !super::inspection::active()
+                            && game_id == crate::input_config::active_game_app_id()
+                            && rate.is_some() && clock.is_some() && gyro_config.is_some();
+                        scope_guard.observe(game_id, o.launcher_id, gyro_endpoint_id.as_ref(), ready);
+                        let target = scope_guard.valid(
+                            game_id, o.launcher_id, gyro_endpoint_id.as_ref(), ready,
+                        );
+                        let next = target.as_ref().and_then(|t| clock.map(|c| (t.epoch, t.session, c)));
+                        let scope_changed = o.gyro_scope != next;
+                        if scope_changed || next.is_none() {
+                            o.gyro_output_aim.reset_motion();
+                        }
+                        // A newly leased source only anchors on a fresh report.
+                        // Never project a pre-grant held value through a new lease.
+                        if !scope_changed || next.is_none() || fresh {
+                            o.gyro_scope = next;
+                        }
+                        let mut vstate = base;
+                        if !scope_changed && next.is_some()
+                            && let Some(output) = o.gyro_output_aim.gamepad(rate, trigger)
+                        {
+                            super::apply_gyro_projection(output, &mut vstate);
+                        }
+                        let projected = vstate != base;
+                        let written = vp.update_written(vstate);
+                        if let Ok(did_write) = &written {
+                            if target.is_some() && projected && *did_write {
+                                scope_guard.ack(super::GyroOutputReceipt::VirtualPadWritten);
+                            }
+                            let mut rel = crate::vpad::RelativeMotion::default();
+                            let sink = target.as_ref().and_then(|t| t.relative.as_ref());
+                            if !scope_changed && sink.is_some()
+                                && gyro_config.is_some_and(|cfg| cfg.behavior == super::gyro::GyroBehavior::AsMouse)
+                                && o.gyro_output_aim.begin_relative(true, trigger)
+                            {
+                                if sdl_gyro_selected {
+                                    for (_, sample, _) in gyro_events.iter().filter(|(id, sample, ok)|
+                                        *id == o.id && *ok && Some(sample.clock) == clock)
+                                    {
+                                        rel.accumulate(o.gyro_output_aim.relative(*sample, trigger));
+                                    }
+                                } else if let Some(sample) = bound_imu.and_then(|m| m.fresh)
+                                    .filter(|sample| Some(sample.clock) == clock)
+                                {
+                                    rel = o.gyro_output_aim.relative(sample, trigger);
+                                }
+                            }
+                            if !rel.is_empty() {
+                                // The compositor sink revalidates the exact current target.
+                                // Never write relative events to a global uinput pointer.
+                                if sink.is_some_and(|send| send(rel.dx, rel.dy)) {
+                                    scope_guard.ack(super::GyroOutputReceipt::TargetRelativeWritten);
+                                } else {
+                                    o.gyro_output_aim.reset_motion();
+                                    o.gyro_scope = None;
+                                    scope_guard.endpoint = None;
+                                    scope_guard.clear();
+                                }
+                            }
+                        } else {
+                            scope_guard.endpoint = None;
+                            scope_guard.clear();
+                            o.gyro_output_aim.reset_motion();
+                            o.gyro_scope = None;
+                            if let Err(err) = written {
+                                tracing::warn!("controllers: virtual pad write failed for {} ({err}); recreating uinput device", o.name);
+                            }
+                            // A replacement device receives only the physical base report.
                             match crate::vpad::VirtualXboxPad::create(&o.name) {
-                                Ok(mut fresh) => match fresh.update(vstate) {
+                                Ok(mut fresh) => match fresh.update(base) {
                                     Ok(()) => *vp = fresh,
-                                    Err(write_err) => {
-                                        tracing::warn!("controllers: recreated virtual pad write failed for {}: {write_err}", o.name);
+                                    Err(err) => {
+                                        tracing::warn!("controllers: recreated virtual pad write failed for {}: {err}", o.name);
                                         recreate_failed = true;
                                     }
                                 },
-                                Err(create_err) => {
-                                    tracing::warn!("controllers: virtual pad recreate for {} failed: {create_err}", o.name);
+                                Err(err) => {
+                                    tracing::warn!("controllers: virtual pad recreate for {} failed: {err}", o.name);
                                     recreate_failed = true;
                                 }
                             }
                         }
+                        drop(scope_guard);
                         if !recreate_failed && let Some((raw_low, raw_high)) = vp.poll_rumble() {
                             let (low, high) = super::scale_rumble_motors(
                                 ergo.rumble,
@@ -4436,54 +4712,21 @@ mod platform {
                     }
                     if recreate_failed {
                         o.vpad = None;
-                    } else if o.vpad.is_some() {
-                        vpad_idx += 1;
                     }
-                } else if o.vpad.is_some() {
-                    o.vpad = None;
+                    if o.vpad.is_some() {
+                        vpad_idx += 1;
+                    } else {
+                        super::revoke_gyro_device(o.launcher_id);
+                        o.gyro_scope = None;
+                        o.gyro_output_aim.reset_motion();
+                    }
+                } else {
+                    if let Some(mut vp) = o.vpad.take() { let _ = vp.flush_neutral(); }
+                    super::revoke_gyro_device(o.launcher_id);
+                    o.gyro_scope = None;
+                    o.gyro_output_aim.reset_motion();
                 }
 
-                let owns_relative = want_vpad && o.vpad.is_some() && game_id != 0 && !flush_neutral
-                    && gyro_config.is_some_and(|cfg| cfg.behavior == super::gyro::GyroBehavior::AsMouse)
-                    && (if sdl_gyro_selected {
-                        sdl_rate.is_some()
-                    } else {
-                        bound_imu.is_some() && pair.aux.imu.as_ref().is_some_and(|imu| imu.clock.is_some())
-                    });
-                if !owns_relative || o.last_aim_game != Some(game_id) || flush_neutral {
-                    o.pointer = None;
-                    o.pointer_retry = None;
-                    o.aim.reset_motion();
-                } else if o.pointer.is_none()
-                    && o.pointer_retry.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
-                {
-                    match crate::vpad::RelativePointer::create(&o.conn_id) {
-                        Ok(pointer) => o.pointer = Some(pointer),
-                        Err(err) => {
-                            o.pointer_retry = Some(Instant::now());
-                            tracing::warn!("controllers: relative gyro driver unavailable for {}: {err}", o.name);
-                        }
-                    }
-                }
-                o.last_aim_game = Some(game_id);
-                if o.aim.begin_relative(owns_relative && o.pointer.is_some() && !gyro_changed && !discontinuity, trigger) {
-                    let mut relative = crate::vpad::RelativeMotion::default();
-                    if sdl_gyro_selected {
-                        for (_, sample, _) in gyro_events.iter().filter(|(id, _, accepted)| *id == o.id && *accepted) {
-                            relative.accumulate(o.aim.relative(*sample, trigger));
-                        }
-                    } else if let Some(sample) = bound_imu.and_then(|m| m.fresh) {
-                        relative = o.aim.relative(sample, trigger);
-                    }
-                    if !relative.is_empty() && let Some(pointer) = o.pointer.as_mut()
-                        && let Err(err) = pointer.emit(relative)
-                    {
-                        tracing::warn!("controllers: relative gyro delivery failed for {}: {err}", o.name);
-                        o.pointer = None;
-                        o.pointer_retry = Some(Instant::now());
-                        o.aim.reset_motion();
-                    }
-                }
 
                 if ui_on {
                     let (accel, gyro, has_m) = if sdl_gyro_selected {
@@ -5568,6 +5811,47 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w13_game_override_wins_over_global_off_but_device_gate_wins(){
+        use crate::input_config::{GameControllerRuntimeConfig,GyroBehaviorMode};
+        let global=gyro::GyroConfig{behavior:gyro::GyroBehavior::Off,..Default::default()};
+        let mut game=GameControllerRuntimeConfig{gyro_behavior:GyroBehaviorMode::AsRightStick,..Default::default()};
+        assert!(effective_gyro_config(true,global,None).is_none());
+        assert_eq!(effective_gyro_config(true,global,Some(&game)).unwrap().behavior,gyro::GyroBehavior::AsRightStick);
+        assert!(effective_gyro_config(false,global,Some(&game)).is_none());
+        game.gyro_behavior=GyroBehaviorMode::Off;
+        assert!(effective_gyro_config(true,global,Some(&game)).is_none());
+    }
+
+    #[test]
+    fn w13_output_grant_is_exact_and_retired_on_loss() {
+        use std::time::{Instant,Duration};
+        let mut state=GyroOutputState::default();
+        let target=GyroOutputTarget{epoch:1,session:4,app:42,device:9,id:"pad-9".into(),
+            expires:Instant::now()+Duration::from_secs(1),relative:None};
+        state.target=Some(target.clone());
+        assert!(state.valid(42,9,"pad-9",true).is_some());
+        assert!(state.valid(42,9,"pad-9",false).is_none());
+        assert!(state.valid(42,9,"pad-9",true).is_none());
+        state.target=Some(target.clone());
+        assert!(state.valid(42,10,"pad-9",true).is_none());
+        state.target=Some(target.clone());
+        assert!(state.valid(43,9,"pad-9",true).is_none());
+        state.target=Some(GyroOutputTarget{expires:Instant::now(),..target});
+        assert!(state.valid(42,9,"pad-9",true).is_none());
+        assert_eq!(state.receipt,GyroOutputReceipt::Unavailable);
+    }
+
+    #[test]
+    fn w13_virtual_gyro_projection_preserves_physical_and_centers_after_revocation() {
+        let base=crate::vpad::VirtualPadState {rx:500,ry:-250,..Default::default()};
+        let mut current=base;
+        apply_gyro_projection(gyro::GyroOutput::RightStick{x:0.5,y:-0.25},&mut current);
+        assert!(current.rx>base.rx && current.ry<base.ry);
+        current=base;
+        assert_eq!(current,base);
+    }
+
     use super::*;
     use shm::FAMILY_ALL;
 

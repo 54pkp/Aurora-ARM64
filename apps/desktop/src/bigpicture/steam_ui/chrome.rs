@@ -18,6 +18,7 @@ use egui::{
 };
 use i18n::t;
 use ui::{icons, widgets as w};
+use crate::builtin::downloads::{CapsulePhase, CapsuleWorker};
 
 use super::super::focus::Place;
 use super::super::input::Press;
@@ -1005,8 +1006,71 @@ fn measured_wifi_strength(signal: Option<u8>, known_disconnected: bool) -> Optio
     }
 }
 
-fn top_download_fraction(completed: u64, total: u64) -> Option<f32> {
-    (total != 0).then(|| (completed as f64 / total as f64).clamp(0.0, 1.0) as f32)
+fn observed_download_fraction(completed: u64, total: u64) -> Option<(f32, u8)> {
+    if total == 0 || completed >= total {
+        return None;
+    }
+    // Floor independently of f32/format rounding: the final nonterminal
+    // sample may be less than one byte-percentage point short of equality.
+    let percent = (u128::from(completed) * 100 / u128::from(total)) as u8;
+    Some(((completed as f64 / total as f64) as f32, percent))
+}
+
+fn header_download(f: &mut Frame<'_>) -> Option<crate::builtin::downloads::CapsuleTransfer> {
+    let app = &mut *f.app;
+    let env = extensions::Env {
+        state: &app.state, local: &app.local, theme: &app.prefs.theme,
+        zoom: app.prefs.zoom, client: &app.client, actions: &mut *f.actions,
+    };
+    app.registry.with_ext::<crate::builtin::downloads::Downloads, _>("downloads", env, |dl, ctx| {
+        dl.header_capsule(ctx.state)
+    }).flatten()
+}
+
+fn capsule_status(phase: CapsulePhase) -> &'static str {
+    match phase {
+        CapsulePhase::Preparing => t!("Preparing…"),
+        CapsulePhase::Network => t!("Downloading"),
+        CapsulePhase::Disk => t!("Writing to disk"),
+        CapsulePhase::Checking => t!("Checking existing files…"),
+        CapsulePhase::Finishing => t!("Finishing…"),
+        CapsulePhase::Unknown => t!("Unknown"),
+        CapsulePhase::Paused => t!("Paused"),
+        CapsulePhase::Failed => t!("Failed"),
+        CapsulePhase::Offline => t!("Offline"),
+    }
+}
+
+#[derive(Clone, Default)]
+struct DownloadLinkGate {
+    frame: Option<u64>,
+    previous: Option<CapsuleWorker>,
+    shown: Option<CapsuleWorker>,
+    pointer: Option<CapsuleWorker>,
+}
+
+impl DownloadLinkGate {
+    fn show(&mut self, frame: u64, target: Option<CapsuleWorker>) {
+        if self.frame != Some(frame) {
+            self.previous = self.frame.filter(|old| old.saturating_add(1) == frame)
+                .and(self.shown);
+            self.frame = Some(frame);
+        }
+        if self.shown != target || target.is_none() {
+            self.pointer = None;
+        }
+        self.shown = target;
+    }
+
+    fn accepts(&self, worker: CapsuleWorker, pointer_click: bool) -> bool {
+        self.previous == Some(worker) && self.shown == Some(worker)
+            && (!pointer_click || self.pointer == Some(worker))
+    }
+}
+
+fn download_worker_hero(worker: CapsuleWorker) -> Id {
+    // Existing native Downloads TopSection ID, including the worker token.
+    Id::unique(("bp-re5-dl-hero", worker.owner, worker.app, Some((worker.app, worker.job))))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1112,13 +1176,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     }
 
     let signed_in = f.app.state.steam_id != 0 && matches!(&f.app.state.phase,client::state::Phase::LoggedIn);
-    let active = f.app.state.downloads.values().filter(|d| !d.paused && !matches!(d.phase,
-        model::DownloadPhase::Queued | model::DownloadPhase::Done | model::DownloadPhase::Failed))
-        .min_by_key(|d| d.app_id);
-    let dl_summary = active.map(|d| {
-        top_download_fraction(d.downloaded, d.download_total)
-            .map(|ratio| (ratio, format!("{:.0}%", ratio * 100.0)))
-    });
+    let dl_summary = (!f.app.demo).then(|| header_download(f)).flatten();
     let recording = bp.playback.profile().filter(|id| signed_in && *id != 0)
         .map_or(HeaderRecording::Stopped, |app_id| {
             let readback = super::super::system::recording::RecordingManager::global()
@@ -1180,6 +1238,17 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let mut voice_focused = None;
     let clip = layout.bar_rect.intersect(ui.clip_rect()).intersect(screen);
     let visible = |rect| visible_header_target(rect, layout.bar_rect, clip);
+    let link = if interactive && ui.is_enabled() && bp.page() == route_page {
+        layout.download_rect.and_then(visible).and_then(|rect| {
+            dl_summary.and_then(|readout| readout.focus_target().map(|worker| (rect, worker, readout.phase)))
+        })
+    } else { None };
+    let gate_id = top_download_id().with("same-worker");
+    let mut gate = ui.ctx().data(|data| data.get_temp::<DownloadLinkGate>(gate_id)).unwrap_or_default();
+    let (primary_pressed, primary_down, pointer_at) = ui.input(|i| (
+        i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(),
+    ));
+
     if interactive && ui.is_enabled() {
         if layout.live.is_some_and(|cells| matches!(cells.left, Re5Left::Icon | Re5Left::Expanded))
             && let Some(rect) = visible(layout.search_rect) {
@@ -1214,15 +1283,38 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             gear_focused = hit.focused;
         }
 
-        if let Some(dl_rect) = layout.download_rect.and_then(visible) {
+        let link = link.filter(|_| bp.page() == route_page);
+        gate.show(ui.ctx().cumulative_frame_nr(), link.map(|(_, worker, _)| worker));
+        if primary_pressed {
+            gate.pointer = link.filter(|(rect, _, _)| pointer_at.is_some_and(|p| rect.contains(p)))
+                .map(|(_, worker, _)| worker);
+        }
+        if let Some((dl_rect, worker, phase)) = link {
+            // A replacement app (including a new job of the same app) must
+            // not inherit either old controller focus or a held touch.
+            if gate.previous != Some(worker) && bp.focus.current == Some(top_download_id()) {
+                bp.focus.current = None;
+            }
             let dl_hit = bp.focus.item(ui, top_download_id(), dl_rect, clip, Place::Bar);
             dl_focused = dl_hit.focused;
-            if dl_hit.focused {
-                bp.focus.hide_ring();
+            if dl_hit.focused { bp.focus.hide_ring(); }
+            let pointer_click = dl_hit.response.as_ref().is_some_and(|r| r.clicked());
+            if let Some(response) = &dl_hit.response {
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t!("Downloads")));
+                let _ = response.clone().on_hover_text(capsule_status(phase));
+                super::super::qa_state::record_focus_label(top_download_id(), dl_rect, t!("Downloads"));
             }
-            if dl_hit.activated {
+            if dl_hit.activated && gate.accepts(worker, pointer_click)
+                && header_download(f).and_then(|r| r.focus_target()) == Some(worker)
+            {
                 bp.switch_tab(Tab::Downloads, f.now, true);
-                nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, bp.nav_sound_policy(f.app));
+                if bp.page() == Page::Tab(Tab::Downloads) {
+                    let scroll_key = format!("{}/page", bp.page().key());
+                    bp.scroll.remove(&scroll_key);
+                    bp.focus.current = Some(download_worker_hero(worker));
+                    bp.focus.by_pointer = false;
+                    nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, bp.nav_sound_policy(f.app));
+                }
             }
         }
 
@@ -1266,6 +1358,11 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         }
     }
 
+    if !interactive || !ui.is_enabled() {
+        gate.show(ui.ctx().cumulative_frame_nr(), None);
+    }
+    if !primary_down { gate.pointer = None; }
+    ui.ctx().data_mut(|data| data.insert_temp(gate_id, gate));
     let status_focus = if bp.page() == route_page {
         draw_home_status_links(bp, ui, &layout, initial_group, f.now)
     } else {
@@ -1371,10 +1468,16 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         bp.sys_status.clock.as_str()
     };
 
-    let download_summary = dl_summary.as_ref().map(|summary| match summary {
-        Some((fraction, label)) => HeaderDownload::Measured { fraction: *fraction, label },
-        None => HeaderDownload::Indeterminate,
+    let download_amount = dl_summary.and_then(|summary| summary.amount)
+        .and_then(|(done, total)| observed_download_fraction(done, total))
+        .map(|(fraction, percent)| (fraction, format!("{percent}%")));
+    let download_summary = dl_summary.map(|summary| HeaderDownload::Task {
+        phase: summary.phase,
+        progress: download_amount.as_ref().map(|(fraction, label)| (*fraction, label.as_str())),
     });
+    if dl_summary.is_some_and(|summary| summary.phase == CapsulePhase::Failed) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+    }
     let placeholder = (appearance.expanded_search && (page != Page::Search || bp.query.is_empty()))
         .then(|| i18n::steam_loc_or("#SearchPlaceholder", "Search for games or profiles..."));
     let search_text = if page == Page::Search && !bp.query.is_empty() {
@@ -2001,10 +2104,10 @@ mod tests {
 
     #[test]
     fn w07_status_probes_keep_zero_busy_and_power_distinct() {
-        assert_eq!(top_download_fraction(0, 50), Some(0.0));
-        assert_eq!(top_download_fraction(10, 0), None);
-        assert_eq!(top_download_fraction(0, 0), None);
-        assert_eq!(top_download_fraction(100, 50), Some(1.0));
+        assert_eq!(observed_download_fraction(0, 50), Some((0.0, 0)));
+        assert_eq!(observed_download_fraction(10, 0), None);
+        assert_eq!(observed_download_fraction(0, 0), None);
+        assert_eq!(observed_download_fraction(100, 50), None);
         assert_eq!(HeaderRecording::from_probe(None), HeaderRecording::Busy);
         assert!(!HeaderRecording::from_probe(Some(false)).is_visible());
         assert_eq!(HeaderRecording::from_probe(Some(true)), HeaderRecording::Recording);
@@ -2026,6 +2129,32 @@ mod tests {
             assert!(!bt.intersect(on.wifi_rect).is_positive());
             assert!(!bt.intersect(on.recording_rect.unwrap()).is_positive());
         }
+    }
+
+    #[test]
+    fn ui_w13_download_link_cannot_retarget_a_held_click_or_focus() {
+        let first = CapsuleWorker { owner: 7, app: 91, job: 11 };
+        let same_app_new_job = CapsuleWorker { job: 12, ..first };
+        let other_account = CapsuleWorker { owner: 8, ..same_app_new_job };
+        let mut gate = DownloadLinkGate::default();
+        gate.show(1, Some(first));
+        assert!(!gate.accepts(first, false));
+        gate.show(2, Some(first));
+        gate.pointer = Some(first);
+        assert!(gate.accepts(first, true));
+        gate.show(3, Some(same_app_new_job));
+        assert!(!gate.accepts(first, true));
+        assert!(!gate.accepts(same_app_new_job, false));
+        gate.show(4, Some(same_app_new_job));
+        assert!(gate.accepts(same_app_new_job, false));
+        assert!(!gate.accepts(same_app_new_job, true));
+        gate.show(5, Some(other_account));
+        assert!(!gate.accepts(other_account, false));
+        gate.show(8, Some(other_account)); // invisible in intervening frames
+        assert!(!gate.accepts(other_account, false));
+        assert_ne!(download_worker_hero(first), download_worker_hero(same_app_new_job));
+        assert_ne!(download_worker_hero(same_app_new_job), download_worker_hero(other_account));
+        assert_eq!(observed_download_fraction(u64::MAX - 1, u64::MAX).unwrap().1, 99);
     }
 
     #[test]

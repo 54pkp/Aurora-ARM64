@@ -10,7 +10,7 @@ use std::{
     os::{fd::{AsRawFd, FromRawFd, OwnedFd, RawFd}, unix::{fs::FileExt, process::CommandExt}},
     path::{Path, PathBuf}, process::{Child, Stdio},
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering}},
-    thread::{self, JoinHandle}, time::{Duration, Instant, SystemTime},
+    thread::{self, JoinHandle}, time::{Duration, Instant},
 };
 
 const FPS: u32 = 30;
@@ -71,7 +71,7 @@ impl Capture {
         let stop=Arc::new(AtomicBool::new(false));let flag=stop.clone();
         let ready=Arc::new(AtomicBool::new(false));let ack=ready.clone();
         let bin=path.to_owned();
-        let expects_audio=grant.audio.is_some();
+        let expects_audio=grant.audio.is_some()||grant.audio_intent.is_some();
         let worker=thread::Builder::new().name("aurora-rec-game".into())
             .spawn(move||record(flag,&bin,quality,target,&ack,&grant))?;
         Ok(Self{stop,ready,worker:Some(worker),finalized:None,expects_audio})
@@ -207,14 +207,14 @@ fn target_roundtrip(path:&Path,spec:Spec,dir:&Path,grant:&CaptureGrant,stop:&Ato
         check(stop,until)?;
         if !grant.valid(){return Err(cancelled());}
         let (w,h)=(spec.width.next_multiple_of(2),spec.height.next_multiple_of(2));
-        let bytes=(w as usize).checked_mul(h as usize).and_then(|v|v.checked_mul(3))
-            .map(|v|v/2).filter(|v|*v<=MAX_FRAME).ok_or(io::ErrorKind::InvalidData)?;
+        let bytes=spec.row()?.checked_mul(spec.height as usize).filter(|v|*v<=MAX_FRAME).ok_or(io::ErrorKind::InvalidData)?;
+        let _=(w,h);
         let temp=tempfile::Builder::new().prefix(".codec-").tempdir_in(dir)?;
         let output=temp.path().join("roundtrip.mkv");
         let mut cmd=media_command(path);
-        cmd.args(["-hide_banner","-v","error","-xerror","-nostdin","-n","-f","rawvideo",
-            "-pix_fmt","yuv420p","-video_size",&format!("{w}x{h}"),"-framerate","30",
-            "-i","pipe:0","-frames:v","3","-an","-c:v",encoder.name(),"-pix_fmt","yuv420p"]);
+        cmd.args(["-hide_banner","-v","error","-xerror","-nostdin","-n","-copyts","-f","matroska",
+            "-i","pipe:0","-frames:v","3","-an","-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-c:v",encoder.name(),"-pix_fmt","yuv420p","-fps_mode","vfr","-enc_time_base","1:1000","-bf","0"]);
         match encoder {
             VideoEncoder::X264=>{cmd.args(["-preset","ultrafast"]);},
             _=>{cmd.args(["-b:v","8000k"]);},
@@ -224,8 +224,10 @@ fn target_roundtrip(path:&Path,spec:Spec,dir:&Path,grant:&CaptureGrant,stop:&Ato
         let fd=input.as_raw_fd();
         let sample=vec![128u8;bytes]; // bounded synthetic pixels; never game or desktop bytes
         let written=set_nonblock(fd).and_then(|_|{
-            for _ in 0..3 {check(stop,until)?;if !grant.valid(){return Err(cancelled());}
-                write_frame(&sample,bytes,bytes,stop,|b|input.write(b),||poll(fd,libc::POLLOUT).map(|_|()))?;
+            let mut send=|data:&[u8]|write_frame(data,data.len(),data.len(),stop,|b|input.write(b),||poll(fd,libc::POLLOUT).map(|_|()));
+            send(&packet_header(Some(spec))?)?;
+            for ms in [0,37,112] {check(stop,until)?;if !grant.valid(){return Err(cancelled());}
+                send(&packet_prefix(ms,bytes))?;send(&sample)?;
             }
             Ok(())
         });
@@ -237,12 +239,21 @@ fn target_roundtrip(path:&Path,spec:Spec,dir:&Path,grant:&CaptureGrant,stop:&Ato
         let mut decode=media_command(path);
         decode.args(["-nostdin","-v","error","-xerror","-protocol_whitelist","file","-f","matroska"]);
         if hard{decode.args(["-c:v","h264_v4l2m2m"]);}
-        decode.arg("-i").arg(&output).args(["-map","0:v:0","-an","-frames:v","1",
+        decode.arg("-i").arg(&output).args(["-map","0:v:0","-an","-frames:v","3",
             "-f","framehash","-hash","sha256","pipe:1"]);
         let result=super::bounded_media_output(&mut decode,until.saturating_duration_since(Instant::now()).min(TIMEOUT));
-        Ok(result.is_some_and(|text|text.lines().any(|line|
+        let decoded=result.is_some_and(|text|text.lines().filter(|line|
             !line.starts_with('#')&&line.rsplit(',').next().is_some_and(|hex|hex.trim().len()==64)
-        )))
+        ).count()==3);
+        let Some(probe)=super::find_executable_in_path("ffprobe") else{return Ok(false)};
+        let mut probe=media_command(&probe);
+        probe.args(["-v","error","-protocol_whitelist","file","-f","matroska","-select_streams","v:0",
+            "-show_entries","packet=pts_time","-of","csv=p=0"]).arg(&output);
+        let times=super::bounded_media_output(&mut probe,until.saturating_duration_since(Instant::now()).min(TIMEOUT));
+        Ok(decoded&&times.is_some_and(|text|{
+            let pts:Vec<_>=text.lines().filter_map(|line|line.trim().parse::<f64>().ok()).map(|v|(v*1000.0).round() as i64).collect();
+            pts.len()==3&&pts[1]-pts[0]==37&&pts[2]-pts[0]==112
+        }))
     };
     for codec in available {
         check(stop,until)?;
@@ -257,22 +268,73 @@ fn target_roundtrip(path:&Path,spec:Spec,dir:&Path,grant:&CaptureGrant,stop:&Ato
     Err(io::Error::other("no encoder/decoder roundtrip at approved game geometry"))
 }
 
+// Single-track streaming Matroska: timestamps are the source monotonic clock,
+// not pipe arrival time. A common video origin also anchors the PCM fd3 stream.
+// EBML uses an eight-byte size to keep bounded packet framing straightforward.
+fn ebml_prefix(out:&mut Vec<u8>, id:u32, size:usize) {
+    let bytes=id.to_be_bytes();
+    out.extend_from_slice(&bytes[id.leading_zeros() as usize/8..]);
+    out.extend_from_slice(&((1u64<<56)|size as u64).to_be_bytes());
+}
+fn element(out:&mut Vec<u8>,id:u32,data:&[u8]){
+    ebml_prefix(out,id,data.len());out.extend_from_slice(data);
+}
+fn uint(out:&mut Vec<u8>,id:u32,value:u64){
+    let b=value.to_be_bytes();let skip=(value.leading_zeros() as usize/8).min(7);
+    element(out,id,&b[skip..]);
+}
+fn packet_header(spec:Option<Spec>)->Result<Vec<u8>>{
+    let mut header=Vec::new();
+    for (i,v) in [(0x4286,1),(0x42F7,1),(0x42F2,4),(0x42F3,8),(0x4287,4),(0x4285,2)]{uint(&mut header,i,v);}
+    element(&mut header,0x4282,b"matroska");
+    let mut stream=Vec::new();element(&mut stream,0x1A45DFA3,&header);
+    stream.extend_from_slice(&[0x18,0x53,0x80,0x67,0x01,0xff,0xff,0xff,0xff,0xff,0xff,0xff]);
+    let mut info=Vec::new();uint(&mut info,0x2AD7B1,1_000_000);
+    element(&mut info,0x4D80,b"Aurora");element(&mut info,0x5741,b"Aurora");
+    element(&mut stream,0x1549A966,&info);
+    let mut track=Vec::new();uint(&mut track,0xD7,1);uint(&mut track,0x73C5,1);
+    uint(&mut track,0x9C,0); // no lacing
+    if let Some(spec)=spec {
+        spec.size()?;uint(&mut track,0x83,1);
+        element(&mut track,0x86,b"V_UNCOMPRESSED");
+        let mut video=Vec::new();uint(&mut video,0xB0,spec.width.into());uint(&mut video,0xBA,spec.height.into());
+        element(&mut video,0x2EB524,b"BGRA");element(&mut track,0xE0,&video);
+    } else {
+        uint(&mut track,0x83,2);element(&mut track,0x86,b"A_PCM/INT/LIT");
+        let mut audio=Vec::new();element(&mut audio,0xB5,&48000f64.to_be_bytes());
+        uint(&mut audio,0x9F,2);uint(&mut audio,0x6264,16);element(&mut track,0xE1,&audio);
+    }
+    let mut tracks=Vec::new();element(&mut tracks,0xAE,&track);element(&mut stream,0x1654AE6B,&tracks);
+    Ok(stream)
+}
+fn packet_prefix(pts_ms:u64,bytes:usize)->Vec<u8>{
+    let mut clock=Vec::new();uint(&mut clock,0xE7,pts_ms);
+    let mut result=Vec::new();
+    ebml_prefix(&mut result,0x1F43B675,clock.len()+1+8+4+bytes);
+    result.extend(clock);ebml_prefix(&mut result,0xA3,4+bytes);
+    result.extend_from_slice(&[0x81,0,0,0x80]);result
+}
+fn relative_pts(origin:u64,pts:u64,previous:Option<u64>)->Result<u64>{
+    let ms=pts.checked_sub(origin).ok_or_else(||io::Error::other("packet predates video origin"))?/1_000_000;
+    if origin==0||previous.is_some_and(|p|ms<=p){return Err(io::Error::other("packet timestamp did not advance"));}
+    Ok(ms)
+}
 fn ffmpeg_args(spec:Spec,encoder:VideoEncoder,quality:RecordingQuality,target:&Target,audio:bool)
     ->Result<Vec<std::ffi::OsString>>{
     let mut args=Vec::new();
     let mut add=|v:&[&str]|args.extend(v.iter().map(std::ffi::OsString::from));
-    add(&["-hide_banner","-loglevel","error","-xerror","-nostdin","-n","-protocol_whitelist","pipe",
-        "-thread_queue_size","4","-f","rawvideo","-pix_fmt",spec.pix_fmt()?,
-        "-video_size",&format!("{}x{}",spec.width,spec.height),"-framerate",&FPS.to_string(),
-        "-use_wallclock_as_timestamps","1","-i","pipe:0"]);
+    spec.size()?;
+    add(&["-hide_banner","-loglevel","error","-xerror","-nostdin","-n","-copyts",
+        "-protocol_whitelist","pipe","-thread_queue_size","4","-analyzeduration","0",
+        "-probesize","32","-f","matroska","-i","pipe:0"]);
     if audio {
-        add(&["-protocol_whitelist","pipe","-thread_queue_size","8","-f","s16le","-ar","48000","-ac","2",
-            "-use_wallclock_as_timestamps","1","-i","pipe:3","-map","0:v:0","-map","1:a:0",
-            "-af","aresample=async=1","-c:a","aac","-b:a","160k"]);
+        add(&["-protocol_whitelist","pipe","-thread_queue_size","8","-analyzeduration","0",
+            "-probesize","32","-f","matroska","-i","pipe:3","-map","0:v:0","-map","1:a:0",
+            "-c:a","aac","-b:a","160k"]);
     }else{add(&["-map","0:v:0","-an"]);}
     // Snapshot rows already describe game presentation, not wl_output transform.
     add(&["-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2","-c:v",encoder.name(),"-pix_fmt","yuv420p",
-        "-fps_mode","vfr","-bf","0"]);
+        "-fps_mode","vfr","-enc_time_base","1:1000","-bf","0"]);
     match encoder{
         VideoEncoder::X264=>add(&["-preset","ultrafast","-tune","zerolatency","-crf",quality.crf()]),
         _=>add(&["-b:v",&format!("{}k",quality.bitrate_kbps())]),
@@ -362,12 +424,13 @@ impl Drop for Encoder{fn drop(&mut self){self.finish();}}
 
 struct PcmFeed { stop:Arc<AtomicBool>, state:Arc<AtomicU8>, worker:Option<JoinHandle<()>> }
 impl PcmFeed {
-    fn start(mut source:GameAudio,mut pipe:File,grant:CaptureGrant,game:GameStream,epoch:u64,latest:Arc<AtomicU64>)->Result<Self>{
+    fn start(mut source:GameAudio,mut pipe:File,grant:CaptureGrant,game:GameStream,epoch:u64,latest:Arc<AtomicU64>,origin:Arc<AtomicU64>)->Result<Self>{
         let stop=Arc::new(AtomicBool::new(false));let flag=stop.clone();
         let state=Arc::new(AtomicU8::new(0));let status=state.clone();
         let worker=thread::Builder::new().name("aurora-rec-game-pcm".into()).spawn(move||{
             let current=|source:&GameAudio|!flag.load(Ordering::Acquire)&&grant.valid()&&game.is_live()&&source.is_current(epoch);
-            let mut previous=0;
+            let mut previous=0;let mut previous_ms=None;let mut sent_header=false;
+            let mut partial=false;
             let result=(||->Result<()>{
                 while current(&source){
                     let Some(packet)=source.next_pcm(Instant::now()+TICK)? else {continue;};
@@ -377,10 +440,15 @@ impl PcmFeed {
                         return Err(io::Error::other("invalid current-game PCM packet"));
                     }
                     previous=packet.pts_ns;
+                    let start=origin.load(Ordering::Acquire);
                     let video=latest.load(Ordering::Acquire);
-                    if video==0 || packet.pts_ns.saturating_add(FRESH_NS)<video{continue;}
-                    if packet.pts_ns>video.saturating_add(FRESH_NS){return Err(io::Error::other("game audio/video phase diverged"));}
-                    let mut bytes=packet.pcm.as_slice();
+                    if start==0 || packet.pts_ns<start {continue;}
+                    if video==0 || packet.pts_ns.abs_diff(video)>FRESH_NS{return Err(io::Error::other("game audio/video phase diverged"));}
+                    let ms=relative_pts(start,packet.pts_ns,previous_ms)?;
+                    let prefix=packet_prefix(ms,packet.pcm.len());
+                    let header=if sent_header{Vec::new()}else{packet_header(None)?};
+                    partial=true;
+                    for mut bytes in [header.as_slice(),prefix.as_slice(),packet.pcm.as_slice()] {
                     let until=Instant::now()+Duration::from_millis(200);
                     while !bytes.is_empty(){
                         if !current(&source){return Err(cancelled());}
@@ -394,11 +462,13 @@ impl PcmFeed {
                             Err(e)=>return Err(e),
                         }
                     }
+                    }
+                    partial=false;sent_header=true;previous_ms=Some(ms);
                     status.store(1,Ordering::Release);
                 }
                 Ok(())
             })();
-            if !flag.load(Ordering::Acquire)&&grant.valid()&&game.is_live(){status.store(2,Ordering::Release);}
+            if partial||(!flag.load(Ordering::Acquire)&&grant.valid()&&game.is_live()){status.store(2,Ordering::Release);}
             source.revoke();
             if let Err(e)=result && e.kind()!=io::ErrorKind::Interrupted {
                 tracing::warn!(kind=?e.kind(),"scoped game PCM stopped");
@@ -427,6 +497,9 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
     let mut admitted=None::<Spec>;
     let mut audio=None::<PcmFeed>;
     let latest=Arc::new(AtomicU64::new(0));
+    let origin=Arc::new(AtomicU64::new(0));
+    let mut prior_ms=None;
+    let mut partial=false;
     let mut pixels=Vec::new();
     let mut frames=0u64;
     let mut last_frame=Instant::now();
@@ -454,16 +527,23 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
             }
             if encoder.is_none(){
                 let epoch=frame.epoch;
+                // Redeem exactly the first immutable frame before releasing it.
+                // The provider checks worker/candidate identity and epoch.
+                let receipt=if let Some(intent)=grant.audio_intent.as_ref(){
+                    let intent=intent.lock().map_err(|_|cancelled())?.take().ok_or_else(cancelled)?;
+                    let game=game.0.lock().map_err(|_|cancelled())?;
+                    Some(game.confirm_game_audio(intent,&frame)?)
+                }else{grant.audio.clone()};
                 drop(frame); // Release metadata probe frame without reading any pixels.
                 admitted=Some(spec);
                 let dir=target.directory().ok_or_else(||io::Error::other("invalid recording directory"))?;
                 let checked=target_roundtrip(path,spec,dir,grant,&stop,startup)?;
                 if !grant.valid()||!game.is_live(){return Err(cancelled());}
-                let audio_src=grant.audio.as_ref().map(|r|recording_audio::open(&grant.scope,epoch,r)).transpose()?;
+                let audio_src=receipt.as_ref().map(|r|recording_audio::open(&grant.scope,epoch,r)).transpose()?;
                 let (enc,pcm)=Encoder::start(path,spec,checked.encode,quality,&target,audio_src.is_some())?;
                 if let Some(source)=audio_src {
                     let fd=pcm.ok_or_else(||io::Error::other("PCM transport unavailable"))?;
-                    audio=Some(PcmFeed::start(source,fd,grant.clone(),game.clone(),epoch,latest.clone())?);
+                    audio=Some(PcmFeed::start(source,fd,grant.clone(),game.clone(),epoch,latest.clone(),origin.clone())?);
                 }
                 codec=Some(checked);encoder=Some(enc);
                 continue; // the next frame must still match the same live epoch.
@@ -472,23 +552,31 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
             input_current(&game,grant,&stop,frame.pts_ns)?;
             frame.file().read_exact_at(&mut pixels,0)?; // exact immutable read-only snapshot supplied by 02
             input_current(&game,grant,&stop,frame.pts_ns)?;
-            let captured_at=Instant::now();let wall=SystemTime::now();
+            let captured_at=Instant::now();
+            let start=match origin.load(Ordering::Acquire){0=>frame.pts_ns,v=>v};
+            let ms=relative_pts(start,frame.pts_ns,prior_ms)?;
+            if prior_ms.is_some_and(|last|ms-last>FRESH_NS/1_000_000){return Err(io::Error::other("source video timeline interrupted"));}
+            let header=if frames==0{packet_header(Some(spec))?}else{Vec::new()};
+            let prefix=packet_prefix(ms,spec.row()?.checked_mul(spec.height as usize).ok_or(io::ErrorKind::InvalidData)?);
+            // Let PCM establish its input stream while FFmpeg reads first video packet.
+            origin.store(start,Ordering::Release);latest.store(frame.pts_ns,Ordering::Release);
             let out=encoder.as_mut().and_then(|e|e.child.stdin.as_mut())
                 .ok_or_else(||io::Error::other("encoder video pipe closed"))?;
             let fd=out.as_raw_fd();
-            let mut first=true;
-            write_frame(&pixels,spec.stride as usize,spec.row()?,&stop,|bytes|{
-                if first {
-                    input_current(&game,grant,&stop,frame.pts_ns)?;
-                    let n=grant.submit_if_current(||{
-                        if !game.is_live(){return Err(cancelled());} out.write(bytes)
-                    })?;
-                    first=n==0;Ok(n)
-                }else{out.write(bytes)}
-            },||poll(fd,libc::POLLOUT).map(|_|()))?;
-            latest.store(frame.pts_ns,Ordering::Release);
+            partial=true;
+            let mut write=|bytes:&[u8]|{
+                input_current(&game,grant,&stop,frame.pts_ns)?;
+                grant.submit_if_current(||{if !game.is_live(){return Err(cancelled());} out.write(bytes)})
+            };
+            for h in [&header,&prefix] {if !h.is_empty(){
+                write_frame(h,h.len(),h.len(),&stop,&mut write,||poll(fd,libc::POLLOUT).map(|_|()))?;
+            }}
+            write_frame(&pixels,spec.stride as usize,spec.row()?,&stop,&mut write,||poll(fd,libc::POLLOUT).map(|_|()))?;
+            partial=false;
+            input_current(&game,grant,&stop,frame.pts_ns)?;
+            if let Some(ledger)=target.replay(){ledger.note_source_frame(captured_at,frame.pts_ns).map_err(io::Error::other)?;}
+            prior_ms=Some(ms);
             drop(frame);
-            if let Some(ledger)=target.replay(){ledger.note_frame(captured_at,wall).map_err(io::Error::other)?;}
             frames=frames.saturating_add(1);last_frame=Instant::now();
             if encoder.as_mut().is_none_or(|e|!e.child.try_wait().is_ok_and(|s|s.is_none())) {return Err(io::Error::other("video encoder stopped"));}
             if audio.as_ref().is_none_or(PcmFeed::ready){ready.store(true,Ordering::Release);}
@@ -501,7 +589,9 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
     let expected=stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live();
     game.cancel();
     let audio_ok=audio.as_mut().is_none_or(PcmFeed::finish);
-    let flushed=encoder.as_mut().is_some_and(Encoder::finish);
+    let flushed=encoder.as_mut().is_some_and(|encoder|{
+        if partial||!audio_ok {super::terminate_and_reap(&mut encoder.child);false}else{encoder.finish()}
+    });
     let end=capture_end(result,expected,ready.load(Ordering::Acquire),flushed&&audio_ok);
     if let Some(ledger)=target.replay(){if end.is_err(){ledger.fail("Replay capture ended unsuccessfully");}else{ledger.finish();}}
     if let Some(codec)=codec {
@@ -530,7 +620,9 @@ mod tests{
             for audio in [false,true]{
                 let args=ffmpeg_args(layout,VideoEncoder::X264,RecordingQuality::Medium,&ring,audio).unwrap();
                 let v:Vec<_>=args.iter().map(|s|s.to_str().unwrap()).collect();
-                assert!(v.windows(2).any(|p|p==["-pix_fmt",name]));
+                assert!(v.windows(2).any(|p|p==["-f","matroska"]));
+                assert!(v.contains(&"-copyts"));assert!(!v.contains(&"-use_wallclock_as_timestamps"));
+                assert!(packet_header(Some(layout)).unwrap().windows(4).any(|b|b==b"BGRA"));
                 assert!(v.windows(2).any(|p|p==["-segment_list","pipe:1"]));
                 assert_eq!(v.contains(&"pipe:3"),audio);
                 assert_eq!(v.contains(&"-an"),!audio);
@@ -540,6 +632,17 @@ mod tests{
         assert!(spec(u32::from_le_bytes(*b"XB24")).size().is_err());
         assert!(Spec{stride:12,..spec(XR24)}.size().is_err());
         assert!(Spec{stride:u32::MAX,..spec(XR24)}.size().is_err());
+    }
+    #[test]
+    fn ui_w13_source_pts_packets_have_common_origin_and_reject_replay(){
+        let start=9_000_000_000;
+        assert_eq!(relative_pts(start,start,None).unwrap(),0);
+        assert_eq!(relative_pts(start,start+37_000_000,Some(0)).unwrap(),37);
+        assert_eq!(relative_pts(start,start+112_000_000,Some(37)).unwrap(),112);
+        assert!(relative_pts(start,start-1,None).is_err());
+        assert!(relative_pts(start,start+37_999_999,Some(37)).is_err());
+        assert_ne!(packet_prefix(37,16),packet_prefix(112,16));
+        assert!(packet_header(None).unwrap().windows(13).any(|b|b==b"A_PCM/INT/LIT"));
     }
     #[test]
     fn ui_w12_recording_rejects_foreign_epoch_replay_and_out_of_order_timestamp(){

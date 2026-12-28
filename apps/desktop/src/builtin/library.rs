@@ -1329,6 +1329,7 @@ pub struct Library {
     naming: Option<(Option<usize>, String, Option<AppId>)>,
     /// Launch waiting on a Steam Cloud conflict choice.
     cloud_hold: Option<CloudHold>,
+    cloud_toast_turns: HashMap<AppId, (SteamId, u64, u64)>,
     flags: Option<super::settings::SharedFlags>,
     /// Present only after a scan was blocked by the local update window.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1715,10 +1716,7 @@ impl Extension for Library {
                 }
             }
             client::Event::CloudChoiceReceipt { .. } => {
-                if let Some(watch) = self.cloud_hold.as_mut().and_then(|hold| hold.watch.as_mut()) {
-                    watch.observe(ctx.state);
-                    if watch.finished() { self.cloud_hold = None; }
-                }
+                self.refresh_terminal_cloud_hold(ctx.state);
             }
             client::Event::CloudHoldCancelRejected { scope, .. } => {
                 if let Some(hold) = self.cloud_hold.as_mut().filter(|hold|
@@ -1738,8 +1736,23 @@ impl Extension for Library {
                         && matches!(status, client::CloudChoiceStatus::Accepted { .. }
                             | client::CloudChoiceStatus::Irrevocable | client::CloudChoiceStatus::CancelRejected(_)))
                     || self.cloud_hold.as_ref().is_some_and(|hold| hold.app == report.app_id && hold.watch.is_some());
+                let stamp = ctx.state.cloud_readout_stamp(report.app_id);
+                let current = ctx.state.cloud.get(&report.app_id).is_some_and(|r|
+                    r.finished == report.finished && r.errors == report.errors
+                        && r.review_changed == report.review_changed
+                        && r.uploaded == report.uploaded && r.downloaded == report.downloaded
+                        && (matches!((&r.review, &report.review), (None, None))
+                            || r.review.as_ref().zip(report.review.as_ref())
+                                .is_some_and(|(a,b)| std::sync::Arc::ptr_eq(a,b))));
+                let notify = if current {
+                    stamp.is_some_and(|st| {
+                        let key = (st.owner, st.epoch, st.turn);
+                        self.cloud_toast_turns.retain(|_, k| k.0 == st.owner && k.1 == st.epoch);
+                        self.cloud_toast_turns.insert(report.app_id, key) != Some(key)
+                    })
+                } else { false };
                 let name = ctx.state.app_name(report.app_id).unwrap_or_default().to_string();
-                if report.review_changed && !report.conflicts.is_empty() {
+                if notify && !typed_active && report.review_changed && report.errors.is_empty() && !report.conflicts.is_empty() {
                     ctx.toast(t!("The saves changed. Review the latest versions and choose again."));
                 }
                 if let Some(args) = held_launch {
@@ -1757,15 +1770,18 @@ impl Extension for Library {
                                 opened_frame: None, draft: None });
                         }
                     }
-                } else if !typed_active && report.errors.is_empty() && report.uploaded > 0 {
+                } else if notify && !typed_active && report.errors.is_empty() && report.uploaded > 0 {
                     ctx.toast(t!("{name}: saves uploaded to Steam Cloud", name = name));
-                } else if !typed_active && report.errors.is_empty() && report.downloaded > 0 {
+                } else if notify && !typed_active && report.errors.is_empty() && report.downloaded > 0 {
                     ctx.toast(t!("{name}: newer saves downloaded from Steam Cloud", name = name));
                 }
-                if !typed_active && let Some((_, e)) = report.errors.first() {
-                    tracing::warn!(app_id = report.app_id, error = %e, "Steam Cloud sync error");
-                    ctx.toast(t!("Steam Cloud: {error}", error = format_generic_io_error(e)));
+                if notify && !typed_active && !report.errors.is_empty()
+                    && let Some(issue) = client::cloud::CloudIssue::from_report(report)
+                {
+                    // Never expose a path, account token or raw transfer error.
+                    ctx.toast(crate::bigpicture::cloud_conflict::issue_reason(issue));
                 }
+                self.refresh_terminal_cloud_hold(ctx.state);
             }
             _ => {}
         }
@@ -2247,16 +2263,31 @@ impl Library {
     }
 
     /// Saves changed both here and in the cloud: ask which to keep, like Steam.
+    fn refresh_terminal_cloud_hold(&mut self, state: &client::State) {
+        let Some(hold) = self.cloud_hold.as_mut() else { return };
+        let Some(watch) = hold.watch.as_mut() else { return };
+        watch.observe(state);
+        let replacement = crate::bigpicture::cloud_conflict::replacement_for_terminal_choice(
+            state, &hold.report, hold.scope, watch).cloned();
+        if let Some(report) = replacement {
+            hold.report = report;
+            hold.watch = None;
+            hold.cancel_wait = None;
+            hold.cancel_rejected = false;
+            hold.opened_frame = None;
+            hold.draft = None;
+        } else if !watch.current(state) || watch.finished() {
+            self.cloud_hold = None;
+        }
+    }
+
     fn cloud_conflict_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         use crate::bigpicture::cloud_conflict::{ChoiceWatch, ConflictAction, ConflictSummary, DriveLocation,
             file_count_label, timestamp_label, verified_origin, conflict_names, cloud_restore_choice};
         if self.cloud_hold.as_ref().is_some_and(|hold| hold.scope.owner != ctx.state.steam_id
             || hold.scope.login_epoch != ctx.state.launch_epoch || !crate::offline_ui::cloud_live(ctx.state))
         { self.cloud_hold = None; }
-        if let Some(watch) = self.cloud_hold.as_mut().and_then(|hold| hold.watch.as_mut()) {
-            watch.observe(ctx.state);
-            if !watch.current(ctx.state) || watch.finished() { self.cloud_hold = None; }
-        }
+        self.refresh_terminal_cloud_hold(ctx.state);
         let Some(hold) = &mut self.cloud_hold else { return };
         if hold.watch.is_none() && hold.cancel_wait.is_none()
             && (verified_origin(ctx.state, &hold.report) != Some(Some(hold.scope))
@@ -2392,9 +2423,11 @@ impl Library {
                         w::button(ui, t, Some(icons::PLAY), t!("Continue"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
                         choice = Some(1);
                     }
-                    if w::button(ui, t, Some(icons::PLAY), t!("Play without syncing"), w::Kind::Ghost, w::Size::Md).clicked() {
-                        choice = Some(3);
-                    }
+                    // Existing hold cannot be consumed through unscoped Play.
+                    ui.add_enabled_ui(false, |ui| {
+                        w::button(ui, t, Some(icons::PLAY), t!("Play without syncing"), w::Kind::Ghost, w::Size::Md);
+                    });
+                    ui.label(w::text(crate::bigpicture::cloud_conflict::scoped_bypass_reason(), 13.5, t.text_dim));
                 }
             });
             if let Some(watch) = &hold.watch {
@@ -2430,9 +2463,11 @@ impl Library {
             if hold.watch.as_ref().is_some_and(ChoiceWatch::failed) && !ctx.state.cloud_syncing.contains(&app)
                 && let Some(install_dir) = display_dir
             {
-                ctx.send(Command::CloudSync { app_id: app, install_dir, mode: client::cloud::Mode::Check,
-                    keep_local: vec![], keep_cloud: vec![], then_launch: None });
-                self.cloud_hold = None;
+                if let Some(cmd) = ctx.state.cloud_recheck_command(app, install_dir) {
+                    ctx.send(cmd);
+                    // The check is non-writing. A fresh report, not enqueue,
+                    // will decide whether the old watch/hold gets replaced.
+                }
             }
             return;
         }
@@ -2450,8 +2485,7 @@ impl Library {
         { return; }
         let Some(dir) = display_dir else { return };
         if choice == 3 {
-            ctx.send(Command::LaunchWithoutCloud { app_id: app, install_dir: dir, args: hold.args.clone().without_automatic_cloud() });
-            self.cloud_hold = None;
+            hold.draft = None;
             return;
         }
         let Some((action, chosen_frame)) = hold.draft else { return };

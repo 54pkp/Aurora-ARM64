@@ -411,10 +411,19 @@ fn scan_filtered(
     tab: MediaTab,
 ) -> std::io::Result<Option<Album>> {
     let rec_dir = recording::default_recordings_dir();
-    scan_filtered_with_recordings(root, owner, game, shared, order, tab, rec_dir.as_deref())
+    // Never infer the owner from a clip's AppID or a shared OS user directory.
+    // A legacy/unindexed clip stays on disk but is not admitted to any account.
+    let assets=rec_dir.as_ref().map_or_else(Default::default,|dir|recording::owned_recording_assets(dir,owner));
+    scan_filtered_impl(root, owner, game, shared, order, tab, rec_dir.as_deref(), Some(&assets))
 }
 
-fn scan_filtered_with_recordings(
+// Historical isolated parser fixtures may exercise the raw directory scanner
+// directly; the production entry point always supplies a non-optional owner index.
+#[cfg(test)]
+fn scan_filtered_with_recordings(root:&Path,owner:u64,game:AppId,shared:bool,order:SortOrder,tab:MediaTab,recordings_root:Option<&Path>)->std::io::Result<Option<Album>>{
+    scan_filtered_impl(root,owner,game,shared,order,tab,recordings_root,None)
+}
+fn scan_filtered_impl(
     root: &Path,
     owner: u64,
     game: AppId,
@@ -422,6 +431,7 @@ fn scan_filtered_with_recordings(
     order: SortOrder,
     tab: MediaTab,
     recordings_root: Option<&Path>,
+    owner_assets:Option<&std::collections::BTreeMap<PathBuf,recording::RecordingAssetReceipt>>,
 ) -> std::io::Result<Option<Album>> {
     let (base, path) = source(root, owner, game, shared, || {
         directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")
@@ -544,6 +554,11 @@ fn scan_filtered_with_recordings(
             for entry in entries {
                 let name = entry.file_name();
                 let name_path = Path::new(&name);
+                if let Some(assets)=owner_assets{
+                    let Some(asset)=assets.get(&rec_root.join(&name)) else{continue};
+                    if asset.scope.account!=owner || (game!=0&&asset.scope.app_id!=game)
+                        || !recording::owned_recording_stamp_current(asset){continue;}
+                }
                 if !is_clip_file(name_path) {
                     continue;
                 }
@@ -2162,6 +2177,8 @@ struct PendingRecordingTrim {
     view_game: AppId,
     source: PathBuf,
     before: recording::TrimSourceStamp,
+    job_id:u64,
+    permit:recording::PublicationPermit,
     cancelled: Arc<AtomicBool>,
     rx: oneshot::Receiver<Result<TrimCompletion, &'static str>>,
 }
@@ -2177,6 +2194,7 @@ impl RecordingTrimJobs {
     pub(crate) fn invalidate(&mut self) {
         if let Some(job) = &self.pending {
             job.cancelled.store(true, Ordering::Release);
+            job.permit.revoke();
         }
     }
 
@@ -2188,6 +2206,7 @@ impl RecordingTrimJobs {
             || pending.uid != recording_trim_uid()
         {
             pending.cancelled.store(true, Ordering::Release);
+            pending.permit.revoke();
         }
         let result = match pending.rx.try_recv() {
             Err(oneshot::error::TryRecvError::Empty) => return None,
@@ -2209,22 +2228,28 @@ fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppI
     {
         return false;
     }
+    let Some(root)=recording::default_recordings_dir() else{return false};
+    let Some(asset)=recording::owned_recording_assets(&root,owner).remove(&key.source) else{return false};
+    if asset.scope.account!=owner||(view_game!=0&&asset.scope.app_id!=view_game){return false;}
     let (tx, rx) = oneshot::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     let uid = recording_trim_uid();
+    let job_id=recording::new_trim_job();let permit=recording::PublicationPermit::new();
     app.recording_trim.pending = Some(PendingRecordingTrim {
         owner, uid, steam_root: app.local.steam_root.clone(), view_game,
-        source: key.source.clone(), before: key.stamp, cancelled: Arc::clone(&cancelled), rx,
+        source: key.source.clone(), before: key.stamp, job_id, permit:permit.clone(),cancelled: Arc::clone(&cancelled), rx,
     });
     let wake = ctx.clone();
     app._rt.spawn_blocking(move || {
         if tx.is_closed() || cancelled.load(Ordering::Acquire) || recording_trim_uid() != uid { return; }
         let TrimReviewKey { source, stamp: before, range, .. } = key;
-        let result = RecordingManager::trim_clip_local_checked(&source, before, range)
-            .and_then(|output| Ok(TrimCompletion { source, before,
-                published: recording::TrimSourceStamp::read(&output)?, output }));
-        // An encoder already inside the helper is not cancellable by this
-        // API. Never surface its result after a logout/owner/UID boundary.
+        let result = recording::owned_recording_asset(&root,owner,&source)
+            .filter(|verified|verified==&asset).ok_or("Recording source authorization changed")
+            .and_then(|verified|RecordingManager::trim_clip_owned(&source,before,range,&verified,job_id,&permit))
+            .and_then(|output| Ok(TrimCompletion { source,before,
+                published: recording::TrimSourceStamp::read(&output)?,output }));
+        // The shared permit guards final publication itself, not merely toast
+        // delivery. Terminal delivery still revalidates exact owner and job.
         if !cancelled.load(Ordering::Acquire) && recording_trim_uid() == uid { let _ = tx.send(result); }
         wake.request_repaint_of(egui::ViewportId::ROOT);
     });
@@ -2239,6 +2264,11 @@ pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f
             return Err(t!("Clip source changed before export"));
         }
         let path = done.verified_path()?;
+        let root=recording::default_recordings_dir().ok_or("Local recording directory is unavailable")?;
+        let published=recording::owned_recording_assets(&root,job.owner).remove(&path)
+            .filter(|receipt|receipt.job_id==job.job_id&&receipt.scope.account==job.owner)
+            .ok_or("Recording publication receipt changed")?;
+        if job.view_game!=0&&published.scope.app_id!=job.view_game{return Err("Recording publication scope changed");}
         let tagged_app = path.file_name().and_then(|name|
             local::media_manager::recording_in_scope(name, Some(job.view_game)))
             .ok_or(t!("Could not publish clip without overwriting media"))?.0.unwrap_or(0);
@@ -6604,6 +6634,17 @@ mod tests {
     }
 
     #[test]
+    fn ui_w13_recordings_without_owner_receipt_are_invisible(){
+        let dir=tempfile::tempdir().unwrap();let rec=dir.path().join("recordings");
+        std::fs::create_dir(&rec).unwrap();
+        std::fs::write(rec.join("aurora_clip_42_100.mp4"),synthetic_movie(7)).unwrap();
+        for owner in [7,8] {
+            let assets=recording::owned_recording_assets(&rec,owner);
+            assert!(scan_filtered_impl(&dir.path().join("steam"),owner,42,false,SortOrder::Name,
+                MediaTab::Clips,Some(&rec),Some(&assets)).unwrap().is_none());
+        }
+    }
+    #[test]
     fn w12_trim_terminal_survives_navigation_but_not_owner_switch() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("aurora_clip_42_100.mp4");
@@ -6614,7 +6655,7 @@ mod tests {
             let mut jobs = RecordingTrimJobs::default();
             jobs.pending = Some(PendingRecordingTrim { owner: 7, uid: recording_trim_uid(),
                 steam_root: dir.path().to_owned(), view_game: 42, source: source.clone(),
-                before, cancelled: Arc::new(AtomicBool::new(false)), rx });
+                before, job_id:1,permit:recording::PublicationPermit::new(),cancelled: Arc::new(AtomicBool::new(false)), rx });
             (jobs, tx)
         };
         let (mut root, tx) = fixture();

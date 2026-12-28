@@ -4,9 +4,9 @@
 //! produce eligibility: the exact app/client PID and current compositor epoch
 //! must also be attested by the private game capture protocol.
 use super::{focus, game_capture, ipc};
-use crate::bigpicture::system::recording::RecordingScope;
+use crate::bigpicture::system::{recording::RecordingScope, recording_audio::{GamePlaybackOwner, RecordingAudioIntent}};
 use std::{env, fs, io, os::unix::{fs::MetadataExt, net::UnixStream}, path::{Path, PathBuf},
-    sync::{Mutex, OnceLock}, time::{Duration, Instant}};
+    sync::{Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 use tokio::{runtime::Runtime, time::timeout};
 
 const OBSERVE_MS: u64 = 180;
@@ -93,13 +93,32 @@ impl ManagedPeer {
     }
 }
 
-pub(super) async fn inspect(key: Key, peer: &ManagedPeer) -> Option<focus::RecordingCandidate> {
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct VerifiedCandidate {
+    pub(super) scene: focus::RecordingCandidate,
+    pub(super) playback_owner: GamePlaybackOwner,
+}
+
+fn playback_owner(scene: &focus::RecordingCandidate, launcher: ProcessStamp, app: u32) -> Option<GamePlaybackOwner> {
+    let pid = scene.view.pid;
+    if pid == launcher.pid || process_stamp(launcher.pid)? != launcher { return None; }
+    let stamp = process_stamp(pid)?;
+    if stamp.born != scene.started || stamp.born < launcher.born { return None; }
+    let file = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let group = focus::recording_cgroup(&file, app, launcher.pid)?;
+    if process_stamp(pid)? != stamp || process_stamp(launcher.pid)? != launcher { return None; }
+    GamePlaybackOwner::new(pid, scene.started, group.to_owned()).ok()
+}
+
+pub(super) async fn inspect(key: Key, peer: &ManagedPeer) -> Option<VerifiedCandidate> {
     if ManagedPeer::current().as_ref() != Some(peer) { return None; }
     timeout(Duration::from_millis(OBSERVE_MS), async {
         let mut socket = ipc::recording_candidate_connection(&peer.socket, peer.compositor.pid).await.ok()?;
         let candidate = |(tree, outputs, seats): (serde_json::Value, serde_json::Value, serde_json::Value)| {
-            focus::recording_candidate(&tree, &outputs, &seats, peer.launcher.pid, key.app,
-                |pid| focus::process(pid, peer.launcher.pid))
+            let scene = focus::recording_candidate(&tree, &outputs, &seats, peer.launcher.pid, key.app,
+                |pid| focus::process(pid, peer.launcher.pid))?;
+            let playback_owner = playback_owner(&scene, peer.launcher, key.app)?;
+            Some(VerifiedCandidate { scene, playback_owner })
         };
         let first = candidate(ipc::recording_candidate_snapshot(&mut socket).await.ok()?)?;
         let second = candidate(ipc::recording_candidate_snapshot(&mut socket).await.ok()?)?;
@@ -173,6 +192,22 @@ pub(super) fn open(scope: &RecordingScope) -> io::Result<game_capture::GameFrame
     state.worker.as_ref().ok_or_else(|| io::Error::other("recording unavailable"))?.open(scope)
 }
 
+/// Call at the user's explicit game-audio confirmation, while this exact
+/// observed recording scope is current. The host's gate is revocation-only,
+/// cheap and nonblocking; no PipeWire probe or capture is run here.
+pub(crate) fn begin_game_audio_intent(
+    scope: &RecordingScope,
+    explicitly_allowed: bool,
+    still_allowed: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> io::Result<RecordingAudioIntent> {
+    if !explicitly_allowed || !still_allowed() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "game audio requires current confirmation"));
+    }
+    let state = observer().lock().map_err(|_| io::Error::other("recording unavailable"))?;
+    state.worker.as_ref().ok_or_else(|| io::Error::other("recording unavailable"))?
+        .begin_audio_intent(scope, still_allowed)
+}
+
 pub(crate) fn unavailable_reason() -> &'static str {
     match availability() {
         Availability::NoOwnedSession => i18n::t!("Recording requires the active game and exclusive output"),
@@ -227,6 +262,22 @@ mod tests {
         assert!(focus::recording_candidate(&tree,&no_power,&seats,10,7,process).is_none());
         assert!(focus::recording_candidate(&tree,&outputs,&json!([{"focus":43}]),10,7,process).is_none());
     }
+    #[test]
+    fn w13_candidate_rejects_duplicate_id_and_retains_full_owned_cgroup() {
+        let (mut tree, outputs, seats) = fixture();
+        let moved = json!({"id":42,"pid":20,"visible":false,"shell":"xdg_shell"});
+        tree["nodes"][0]["nodes"].as_array_mut().unwrap()
+            .push(json!({"id":6,"type":"workspace","nodes":[moved]}));
+        let process = |pid| (pid == 20)
+            .then(|| focus::Process::test_game("user.slice/app-aurora-game7-10.scope", 55));
+        assert!(focus::recording_candidate(&tree, &outputs, &seats, 10, 7, process).is_none());
+        let path = "/user.slice/app-aurora-game7-10.scope/nested/game";
+        assert_eq!(focus::recording_cgroup(&format!("0::{path}"), 7, 10), Some(path));
+        for invalid in ["0::/", "0::/other/app-aurora-game7-11.scope", "0::/user.slice/app-aurora-game9-10.scope",
+            "0::/app-aurora-game7-10.scope//nested", "0::/app-aurora-game7-10.scope\n0::/elsewhere"]
+        { assert!(focus::recording_cgroup(invalid, 7, 10).is_none()); }
+    }
+
     #[test]
     fn revocation_retires_key_and_old_async_receiver() {
         let mut state = Observer::new();

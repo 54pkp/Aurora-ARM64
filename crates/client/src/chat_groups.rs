@@ -83,6 +83,20 @@ impl ActiveGroups {
         self.state.lock().unwrap().lease(group, room)
     }
 
+    /// A queued action never refreshes an originally observed membership lease.
+    pub(crate) fn matches_voice_ticket(&self, session: model::voice::VoiceSessionScope,
+        ticket: model::voice::VoiceRoomTicket) -> bool {
+        ticket.identifies(session) && self.voice_room_lease(ticket.group, ticket.room) == Some(ticket.lease)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_replace_voice_room(&self, group: u64, room: u64) {
+        let revision = self.snapshot_revision();
+        assert!(replace_active(self, revision, &[ChatGroup { id: group,
+            rooms: vec![ChatRoomChannel { id: room, voice_allowed: true, ..Default::default() }],
+            ..Default::default() }]));
+    }
+
     pub(crate) fn arm_voice_capture_stop(&self, group: GroupChatId, room: ChatRoomId, lease: u64,
         revoke: impl Fn() + Send + Sync + 'static) -> bool {
         let mut state = self.state.lock().unwrap();
@@ -1362,6 +1376,30 @@ mod tests {
         let new = active.snapshot_revision();
         assert!(replace_active(&active, new, &[group]));
         assert_ne!(active.voice_room_lease(7, 8), Some(original_lease));
+    }
+
+    #[test]
+    fn ui_w13_voice_room_ticket_dies_on_same_id_reentry_even_before_actor_dispatch() {
+        use model::voice::{VoiceRoomTicket, VoiceSessionScope};
+        let registry = ActiveGroups::default();
+        let scope = VoiceSessionScope { account: 123, epoch: 4 };
+        let group = ChatGroup { id: 7, rooms: vec![ChatRoomChannel { id: 8,
+            voice_allowed: true, ..Default::default() }], ..Default::default() };
+        assert!(replace_active(&registry, registry.snapshot_revision(), &[group.clone()]));
+        let old = VoiceRoomTicket { session: scope, group: 7, room: 8,
+            lease: registry.voice_room_lease(7, 8).unwrap() };
+        assert!(registry.matches_voice_ticket(scope, old));
+        assert!(!registry.matches_voice_ticket(VoiceSessionScope { epoch: 5, ..scope }, old));
+        assert!(!registry.matches_voice_ticket(scope, VoiceRoomTicket { room: 9, ..old }));
+        remove_active(&registry, 7);
+        assert!(!registry.matches_voice_ticket(scope, old));
+        assert!(replace_active(&registry, registry.snapshot_revision(), &[group]));
+        let new = VoiceRoomTicket { lease: registry.voice_room_lease(7, 8).unwrap(), ..old };
+        assert_ne!(old, new);
+        assert!(!registry.matches_voice_ticket(scope, old));
+        assert!(registry.matches_voice_ticket(scope, new));
+        registry.retire();
+        assert!(!registry.matches_voice_ticket(scope, new));
     }
 
     #[test]

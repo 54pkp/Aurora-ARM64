@@ -29,6 +29,14 @@ pub(super) fn rooms(state: &State, group: u64) -> Vec<Room> {
     visible_rooms(snapshot)
 }
 
+pub(super) fn has_unique_room(state: &State, group: u64, room: u64) -> bool {
+    room != 0 && state.chat_groups.get(&group).filter(|g| g.id == group)
+        .is_some_and(|g| {
+            let mut matches = g.rooms.iter().filter(|r| r.id == room);
+            matches.next().is_some_and(|r| r.voice_allowed) && matches.next().is_none()
+        })
+}
+
 fn visible_rooms(group: &model::ChatGroup) -> Vec<Room> {
     let mut seen = std::collections::HashSet::new();
     let mut ambiguous = std::collections::HashSet::new();

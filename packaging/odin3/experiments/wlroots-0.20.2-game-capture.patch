@@ -1,0 +1,437 @@
+diff --git a/include/wlr/render/vulkan.h b/include/wlr/render/vulkan.h
+--- a/include/wlr/render/vulkan.h
++++ b/include/wlr/render/vulkan.h
+@@ -9,6 +9,7 @@
+ #ifndef WLR_RENDER_VULKAN_H
+ #define WLR_RENDER_VULKAN_H
+
++#include <stddef.h>
+ #include <vulkan/vulkan_core.h>
+ #include <wlr/render/wlr_renderer.h>
+
+@@ -32,5 +33,21 @@
+ 	struct wlr_vk_image_attribs *attribs);
+ bool wlr_vk_texture_has_alpha(struct wlr_texture *texture);
+
++/* Private compositor-owned single surface capture. No output/scene pixels.
++ * All calls belong to the compositor thread. Poll is nonblocking. Only read
++ * after READY; destroy only terminal jobs (cancel does not imply completion).
++ */
++struct wlr_surface;
++struct wlr_vk_game_frame;
++enum wlr_vk_game_frame_status {
++	WLR_VK_GAME_FRAME_PENDING, WLR_VK_GAME_FRAME_READY, WLR_VK_GAME_FRAME_FAILED,
++};
++bool wlr_vk_game_frame_supported(struct wlr_surface *surface, uint32_t *format);
++struct wlr_vk_game_frame *wlr_vk_game_frame_begin(struct wlr_surface *surface);
++void wlr_vk_game_frame_cancel(struct wlr_vk_game_frame *job);
++enum wlr_vk_game_frame_status wlr_vk_game_frame_poll(struct wlr_vk_game_frame *job);
++bool wlr_vk_game_frame_read(struct wlr_vk_game_frame *job, void *data, size_t stride);
++void wlr_vk_game_frame_destroy(struct wlr_vk_game_frame *job);
++
+ #endif
+
+diff --git a/include/render/vulkan.h b/include/render/vulkan.h
+--- a/include/render/vulkan.h
++++ b/include/render/vulkan.h
+@@ -464,6 +464,7 @@
+ struct wlr_vk_format_props *vulkan_format_props_from_drm(
+ 	struct wlr_vk_device *dev, uint32_t drm_format);
+ struct wlr_vk_renderer *vulkan_get_renderer(struct wlr_renderer *r);
++void vulkan_game_frame_renderer_finish(struct wlr_vk_renderer *renderer);
+
+ struct wlr_vk_command_buffer *vulkan_acquire_command_buffer(
+ 	struct wlr_vk_renderer *renderer);
+diff --git a/render/vulkan/meson.build b/render/vulkan/meson.build
+--- a/render/vulkan/meson.build
++++ b/render/vulkan/meson.build
+@@ -38,6 +38,7 @@
+
+ wlr_files += files(
+ 	'pass.c',
++	'game_capture.c',
+ 	'renderer.c',
+ 	'texture.c',
+ 	'vulkan.c',
+diff --git a/render/vulkan/renderer.c b/render/vulkan/renderer.c
+--- a/render/vulkan/renderer.c
++++ b/render/vulkan/renderer.c
+@@ -1121,6 +1121,7 @@
+ 	if (res != VK_SUCCESS) {
+ 		wlr_vk_error("vkDeviceWaitIdle", res);
+ 	}
++	vulkan_game_frame_renderer_finish(renderer);
+
+ 	for (size_t i = 0; i < VULKAN_COMMAND_BUFFERS_CAP; i++) {
+ 		struct wlr_vk_command_buffer *cb = &renderer->command_buffers[i];
+diff --git a/render/vulkan/game_capture.c b/render/vulkan/game_capture.c
+new file mode 100644
+--- /dev/null
++++ b/render/vulkan/game_capture.c
+@@ -0,0 +1,366 @@
++#include <drm_fourcc.h>
++#include <linux/sync_file.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++#include <xf86drm.h>
++#include <wlr/render/drm_syncobj.h>
++#include <wlr/render/vulkan.h>
++#include <wlr/types/wlr_buffer.h>
++#include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_linux_drm_syncobj_v1.h>
++#include "render/vulkan.h"
++
++/* Private, one-surface readback. This is not a scene/output capture API.
++ * Sway pins eligibility/epoch/commit and owns delivery. All Vulkan operations
++ * execute on the compositor thread and the renderer's own single queue.
++ * The queue never waits on a producer fence which has not already signalled.
++ */
++struct wlr_vk_game_frame {
++	struct wl_list link;
++	struct wlr_vk_renderer *renderer;
++	struct wlr_vk_texture *texture;
++	struct wlr_buffer *client_buffer, *source;
++	struct wlr_drm_syncobj_timeline *acquire;
++	uint64_t acquire_point;
++	uint32_t width, height, format;
++	VkCommandPool pool;
++	VkCommandBuffer command;
++	VkImage target;
++	VkDeviceMemory target_memory, staging_memory;
++	VkBuffer staging;
++	VkFence fence;
++	bool submitted, ready, failed, cancelled, device_lost;
++};
++static struct wl_list jobs = { &jobs, &jobs };
++
++static bool supported_format(uint32_t format) {
++	return format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_ARGB8888;
++}
++
++/* Only a normal unprotected import is eligible. A FD with unknown or any
++ * protected-compatible memory type is rejected; do not import a replacement
++ * texture or probe it by reading the producer's pixels. The private path has
++ * no protected queue, image, memory, or privileged import fallback.
++ */
++static bool ordinary_dmabuf(struct wlr_vk_renderer *renderer,
++		const struct wlr_dmabuf_attributes *dma) {
++	if (dma->n_planes != 1 || dma->fd[0] < 0 ||
++			dma->modifier == DRM_FORMAT_MOD_INVALID || !supported_format(dma->format)) return false;
++	VkMemoryFdPropertiesKHR props = { .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
++	if (renderer->dev->api.vkGetMemoryFdPropertiesKHR(renderer->dev->dev,
++			VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dma->fd[0], &props) != VK_SUCCESS ||
++			props.memoryTypeBits == 0) return false;
++	VkPhysicalDeviceMemoryProperties memory;
++	vkGetPhysicalDeviceMemoryProperties(renderer->dev->phdev, &memory);
++	uint32_t observed = 0;
++	for (uint32_t i = 0; i < memory.memoryTypeCount; i++) {
++		uint32_t bit = 1u << i;
++		if (!(props.memoryTypeBits & bit)) continue;
++		if (memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_PROTECTED_BIT) return false;
++		observed |= bit;
++	}
++	return observed == props.memoryTypeBits;
++}
++
++bool wlr_vk_game_frame_supported(struct wlr_surface *surface, uint32_t *format) {
++	if (!surface || !format) return false;
++	struct wlr_client_buffer *client = surface->buffer;
++	struct wlr_texture *tex = wlr_surface_get_texture(surface);
++	if (!client || !client->source || !tex || !wlr_texture_is_vk(tex)
++			|| surface->current.transform != WL_OUTPUT_TRANSFORM_NORMAL ||
++			surface->current.viewport.has_src || surface->current.viewport.has_dst ||
++			tex->width == 0 || tex->height == 0 || tex->width > 3840 || tex->height > 2160) return false;
++	struct wlr_vk_texture *texture = vulkan_get_texture(tex);
++	if (!texture->image || !supported_format(texture->format->drm)
++			|| texture->format->vk != VK_FORMAT_B8G8R8A8_UNORM) return false;
++	struct wlr_dmabuf_attributes dma;
++	struct wlr_shm_attributes shm;
++	if (texture->dmabuf_imported) {
++		struct wlr_linux_drm_syncobj_surface_v1_state *sync = wlr_linux_drm_syncobj_v1_get_surface_state(surface);
++		if (!sync || !sync->acquire_timeline || !sync->release_merger ||
++				texture->buffer != client->source || !wlr_buffer_get_dmabuf(client->source, &dma)
++				|| dma.format != texture->format->drm || dma.width != (int32_t)tex->width
++				|| dma.height != (int32_t)tex->height || !ordinary_dmabuf(texture->renderer, &dma)) return false;
++	} else if (!wlr_buffer_get_shm(client->source, &shm)) {
++		return false;
++	}
++	*format = texture->format->drm;
++	return true;
++}
++
++struct wlr_vk_game_frame *wlr_vk_game_frame_begin(struct wlr_surface *surface) {
++	uint32_t format;
++	if (!surface || !(surface->current.committed & WLR_SURFACE_STATE_BUFFER) ||
++			!wlr_vk_game_frame_supported(surface, &format)) return NULL;
++	struct wlr_client_buffer *client = surface->buffer;
++	struct wlr_vk_texture *texture = vulkan_get_texture(wlr_surface_get_texture(surface));
++	/* A failed upload must not reuse yesterday's texture. An in-place SHM
++	 * upload may clear current.buffer; pin its owned texture against mutation.
++	 * For DMA-BUF this must be the actual buffer attached by THIS commit.
++	 */
++	if ((surface->current.buffer && surface->current.buffer != client->source) ||
++			(texture->dmabuf_imported && surface->current.buffer != client->source) ||
++			texture->owned || !wl_list_empty(&texture->renderer->foreign_textures)) return NULL;
++	struct wlr_vk_game_frame *job = calloc(1, sizeof(*job));
++	if (!job) return NULL;
++	job->renderer = texture->renderer;
++	job->texture = texture;
++	job->format = format;
++	job->width = texture->wlr_texture.width;
++	job->height = texture->wlr_texture.height;
++	job->client_buffer = wlr_buffer_lock(&client->base);
++	if (texture->dmabuf_imported) {
++		struct wlr_linux_drm_syncobj_surface_v1_state *sync = wlr_linux_drm_syncobj_v1_get_surface_state(surface);
++		job->source = wlr_buffer_lock(client->source);
++		job->acquire = wlr_drm_syncobj_timeline_ref(sync->acquire_timeline);
++		job->acquire_point = sync->acquire_point;
++		/* Join the actual current commit's release merger BEFORE consuming:
++		 * explicit release is not the same as a wl_buffer lock. This additional
++		 * buffer-release consumer holds the merger until our GPU fence and the
++		 * normal compositor consumers have relinquished this buffer.
++		 */
++		if (!wlr_linux_drm_syncobj_v1_state_signal_release_with_buffer(sync, job->source)) {
++			wlr_drm_syncobj_timeline_unref(job->acquire);
++			wlr_buffer_unlock(job->source);
++			wlr_buffer_unlock(job->client_buffer);
++			free(job);
++			return NULL;
++		}
++	}
++	wl_list_insert(&jobs, &job->link);
++	return job;
++}
++
++static int unprotected_mem(struct wlr_vk_renderer *r, uint32_t bits, VkMemoryPropertyFlags needed) {
++	VkPhysicalDeviceMemoryProperties p;
++	vkGetPhysicalDeviceMemoryProperties(r->dev->phdev, &p);
++	for (uint32_t i = 0; i < p.memoryTypeCount; i++) {
++		VkMemoryPropertyFlags f = p.memoryTypes[i].propertyFlags;
++		if ((bits & (1u << i)) && !(f & VK_MEMORY_PROPERTY_PROTECTED_BIT) && (f & needed) == needed) return (int)i;
++	}
++	return -1;
++}
++static bool alloc_memory(struct wlr_vk_game_frame *j, VkMemoryRequirements req,
++		VkMemoryPropertyFlags flags, VkDeviceMemory *memory) {
++	int type = unprotected_mem(j->renderer, req.memoryTypeBits, flags);
++	if (type < 0) return false;
++	return vkAllocateMemory(j->renderer->dev->dev, &(VkMemoryAllocateInfo){
++		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++		.allocationSize = req.size, .memoryTypeIndex = (uint32_t)type,
++	}, NULL, memory) == VK_SUCCESS;
++}
++
++/* 1 = signalled (not merely submitted), 0 = pending, -1 = failed. No
++ * unbounded vkWait* or poll waits. A failed sync_file is not a ready frame.
++ */
++static int source_ready(struct wlr_vk_game_frame *j) {
++	if (j->acquire) {
++		bool ready;
++		if (!wlr_drm_syncobj_timeline_check(j->acquire, j->acquire_point,
++				DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &ready)) return -1;
++		if (!ready) return 0;
++		int fd = wlr_drm_syncobj_timeline_export_sync_file(j->acquire, j->acquire_point);
++		if (fd < 0) return -1;
++		struct sync_file_info info = {0};
++		int ret = ioctl(fd, SYNC_IOC_FILE_INFO, &info);
++		close(fd);
++		return ret == 0 && info.status == 1 ? 1 : -1;
++	}
++	/* SHM is an owned GPU texture, not released mutable SHM. Wait for
++	 * wlroots' actual batched upload to be submitted and complete. Never
++	 * flush/wait the display's staging queue from a surface commit callback.
++	 */
++	struct wlr_vk_renderer *r = j->renderer;
++	if (r->stage.cb) return 0;
++	uint64_t done = 0;
++	if (r->dev->api.vkGetSemaphoreCounterValueKHR(r->dev->dev, r->timeline_semaphore, &done) != VK_SUCCESS) return -1;
++	return done >= r->stage.last_timeline_point ? 1 : 0;
++}
++
++static VkImageMemoryBarrier image_barrier(VkImage image, VkImageLayout old_layout,
++		VkImageLayout new_layout, VkAccessFlags src, VkAccessFlags dst,
++		uint32_t src_queue, uint32_t dst_queue) {
++	return (VkImageMemoryBarrier){
++		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .image = image,
++		.oldLayout = old_layout, .newLayout = new_layout, .srcAccessMask = src, .dstAccessMask = dst,
++		.srcQueueFamilyIndex = src_queue, .dstQueueFamilyIndex = dst_queue,
++		.subresourceRange = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
++	};
++}
++static bool submit(struct wlr_vk_game_frame *j) {
++	struct wlr_vk_renderer *r = j->renderer;
++	struct wlr_vk_texture *texture = j->texture;
++	VkDevice d = r->dev->dev;
++	if (texture->owned || !wl_list_empty(&r->foreign_textures)) return false;
++	VkExtent3D size = { j->width, j->height, 1 };
++	VkImageCreateInfo image = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++		.imageType = VK_IMAGE_TYPE_2D, .format = texture->format->vk, .extent = size,
++		.mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
++		.tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
++		.sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
++	if (vkCreateImage(d, &image, NULL, &j->target) != VK_SUCCESS) return false;
++	VkMemoryRequirements req;
++	vkGetImageMemoryRequirements(d, j->target, &req);
++	if (!alloc_memory(j, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &j->target_memory)
++			|| vkBindImageMemory(d, j->target, j->target_memory, 0) != VK_SUCCESS) return false;
++	VkBufferCreateInfo buffer = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++		.size = (VkDeviceSize)j->width * j->height * 4, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++		.sharingMode = VK_SHARING_MODE_EXCLUSIVE };
++	if (vkCreateBuffer(d, &buffer, NULL, &j->staging) != VK_SUCCESS) return false;
++	vkGetBufferMemoryRequirements(d, j->staging, &req);
++	if (!alloc_memory(j, req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
++			&j->staging_memory) || vkBindBufferMemory(d, j->staging, j->staging_memory, 0) != VK_SUCCESS) return false;
++	if (vkCreateCommandPool(d, &(VkCommandPoolCreateInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
++			.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, .queueFamilyIndex = r->dev->queue_family }, NULL, &j->pool) != VK_SUCCESS ||
++			vkAllocateCommandBuffers(d, &(VkCommandBufferAllocateInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++			.commandPool = j->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 }, &j->command) != VK_SUCCESS ||
++			vkCreateFence(d, &(VkFenceCreateInfo){ .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }, NULL, &j->fence) != VK_SUCCESS ||
++			vkBeginCommandBuffer(j->command, &(VkCommandBufferBeginInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++			.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }) != VK_SUCCESS) return false;
++	uint32_t foreign = texture->dmabuf_imported ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED;
++	uint32_t local = texture->dmabuf_imported ? r->dev->queue_family : VK_QUEUE_FAMILY_IGNORED;
++	VkImageMemoryBarrier acquire[] = {
++		image_barrier(texture->image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++			texture->dmabuf_imported ? 0 : VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
++			VK_ACCESS_TRANSFER_READ_BIT, foreign, local),
++		image_barrier(j->target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++			0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED),
++	};
++	vkCmdPipelineBarrier(j->command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++		0, 0, NULL, 0, NULL, 2, acquire);
++	/* A single validated XR24/AR24 image, exact extent, no compositor scene,
++	 * blending, crop, scaling, output texture, or other window. Transfer to a
++	 * fresh private image is the single-surface equivalent of sampling 1:1.
++	 */
++	VkImageSubresourceLayers plane = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 };
++	VkImageCopy region = { .srcSubresource = plane, .dstSubresource = plane, .extent = size };
++	vkCmdCopyImage(j->command, texture->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++		j->target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
++	VkImageMemoryBarrier after[] = {
++		image_barrier(texture->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
++			VK_ACCESS_TRANSFER_READ_BIT, texture->dmabuf_imported ? 0 : VK_ACCESS_MEMORY_READ_BIT, local, foreign),
++		image_barrier(j->target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++			VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED),
++	};
++	/* Restores normal wlroots layout and external ownership before signalling. */
++	vkCmdPipelineBarrier(j->command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++		0, 0, NULL, 0, NULL, 2, after);
++	VkBufferImageCopy copy = { .imageSubresource = plane, .imageExtent = size };
++	vkCmdCopyImageToBuffer(j->command, j->target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, j->staging, 1, &copy);
++	VkBufferMemoryBarrier host = { .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
++		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++		.buffer = j->staging, .size = VK_WHOLE_SIZE };
++	vkCmdPipelineBarrier(j->command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++		0, 0, NULL, 1, &host, 0, NULL);
++	if (vkEndCommandBuffer(j->command) != VK_SUCCESS) return false;
++	VkSubmitInfo info = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &j->command };
++	VkResult submitted = vkQueueSubmit(r->dev->queue, 1, &info, j->fence);
++	if (submitted == VK_ERROR_DEVICE_LOST) {
++		/* Completion is unknown until renderer teardown; do not release. */
++		j->submitted = true;
++		j->cancelled = true;
++		return true;
++	}
++	if (submitted != VK_SUCCESS) return false;
++	texture->transitioned = true;
++	j->submitted = true;
++	return true;
++}
++
++static void release_source(struct wlr_vk_game_frame *j) {
++	/* This releases the explicit merger's held source only after capture work
++	 * completed, or before any GPU read was submitted. */
++	wlr_drm_syncobj_timeline_unref(j->acquire);
++	j->acquire = NULL;
++	if (j->source) wlr_buffer_unlock(j->source);
++	j->source = NULL;
++	if (j->client_buffer) wlr_buffer_unlock(j->client_buffer);
++	j->client_buffer = NULL;
++	j->texture = NULL;
++}
++
++void wlr_vk_game_frame_cancel(struct wlr_vk_game_frame *j) { j->cancelled = true; }
++
++enum wlr_vk_game_frame_status wlr_vk_game_frame_poll(struct wlr_vk_game_frame *j) {
++	if (!j->renderer || j->failed) return WLR_VK_GAME_FRAME_FAILED;
++	if (j->ready) return j->cancelled ? WLR_VK_GAME_FRAME_FAILED : WLR_VK_GAME_FRAME_READY;
++	if (!j->submitted) {
++		if (j->cancelled) { j->failed = true; release_source(j); return WLR_VK_GAME_FRAME_FAILED; }
++		int ready = source_ready(j);
++		if (ready == 0) return WLR_VK_GAME_FRAME_PENDING;
++		if (ready < 0 || !submit(j)) { j->failed = true; release_source(j); return WLR_VK_GAME_FRAME_FAILED; }
++		return WLR_VK_GAME_FRAME_PENDING;
++	}
++	VkResult result = vkGetFenceStatus(j->renderer->dev->dev, j->fence);
++	if (result == VK_NOT_READY) return WLR_VK_GAME_FRAME_PENDING;
++	if (result == VK_ERROR_DEVICE_LOST) {
++		j->cancelled = true;
++		if (!j->device_lost) {
++			j->device_lost = true;
++			wl_signal_emit_mutable(&j->renderer->wlr_renderer.events.lost, NULL);
++		}
++		return j->failed ? WLR_VK_GAME_FRAME_FAILED : WLR_VK_GAME_FRAME_PENDING;
++	}
++	if (result != VK_SUCCESS) {
++		/* Unknown completion is not permission to unlock the producer. Keep
++		 * the single job pinned until a proven fence/device teardown. */
++		j->cancelled = true;
++		return WLR_VK_GAME_FRAME_PENDING;
++	}
++	j->ready = true;
++	j->failed = j->cancelled;
++	release_source(j);
++	return j->failed ? WLR_VK_GAME_FRAME_FAILED : WLR_VK_GAME_FRAME_READY;
++}
++
++bool wlr_vk_game_frame_read(struct wlr_vk_game_frame *j, void *data, size_t stride) {
++	if (!j->renderer || !j->ready || j->failed || j->cancelled || !data || stride != (size_t)j->width * 4) return false;
++	void *mapped;
++	size_t bytes = stride * j->height;
++	VkDevice device = j->renderer->dev->dev;
++	if (vkMapMemory(device, j->staging_memory, 0, bytes, 0, &mapped) != VK_SUCCESS) return false;
++	memset(data, 0, bytes);
++	memcpy(data, mapped, bytes);
++	vkUnmapMemory(device, j->staging_memory);
++	/* Never disclose unused X or uninitialised padding. Tight rows only. */
++	if (j->format == DRM_FORMAT_XRGB8888)
++		for (size_t i = 3; i < bytes; i += 4) ((uint8_t *)data)[i] = 0;
++	return true;
++}
++
++static void free_gpu(struct wlr_vk_game_frame *j) {
++	if (!j->renderer) return;
++	VkDevice d = j->renderer->dev->dev;
++	if (j->fence) vkDestroyFence(d, j->fence, NULL);
++	if (j->pool) vkDestroyCommandPool(d, j->pool, NULL);
++	if (j->target) vkDestroyImage(d, j->target, NULL);
++	if (j->target_memory) vkFreeMemory(d, j->target_memory, NULL);
++	if (j->staging) vkDestroyBuffer(d, j->staging, NULL);
++	if (j->staging_memory) vkFreeMemory(d, j->staging_memory, NULL);
++	j->renderer = NULL;
++}
++void wlr_vk_game_frame_destroy(struct wlr_vk_game_frame *j) {
++	/* Call only after poll returns terminal. Never free a live command pool
++	 * or source on the timeout/cancel edge. */
++	if (!j || (j->submitted && !j->ready && !j->failed)) return;
++	release_source(j);
++	free_gpu(j);
++	wl_list_remove(&j->link);
++	free(j);
++}
++void vulkan_game_frame_renderer_finish(struct wlr_vk_renderer *renderer) {
++	/* Called only from renderer destruction, after its existing device-idle
++	 * boundary (or device loss), not on the presentation path. */
++	struct wlr_vk_game_frame *j;
++	wl_list_for_each(j, &jobs, link) {
++		if (j->renderer != renderer) continue;
++		j->failed = true;
++		j->cancelled = true;
++		release_source(j);
++		free_gpu(j);
++	}
++}

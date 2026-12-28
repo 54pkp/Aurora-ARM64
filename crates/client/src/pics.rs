@@ -3511,6 +3511,14 @@ fn parse_depots(info: &vdf::Obj) -> Vec<model::DepotInfo> {
         .collect()
 }
 
+/// A branch name may be presented but never used as a path, shell input or
+/// authorization by itself. The private-beta response is metadata only.
+pub(crate) fn valid_private_beta_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 127 && name != "." && name != ".."
+        && !name.eq_ignore_ascii_case("public")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 fn parse_branches(info: &vdf::Obj) -> Vec<model::Branch> {
     let Some(branches) = info.path(&["depots", "branches"]) else { return Vec::new() };
     let mut out: Vec<model::Branch> = branches

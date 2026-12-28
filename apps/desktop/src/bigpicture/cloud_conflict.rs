@@ -326,6 +326,32 @@ fn review_path_key(name: &str) -> Option<String> {
     Some(key)
 }
 
+/// W14 must provide actor admission of the original held ticket.
+pub(crate) fn scoped_bypass_reason() -> &'static str {
+    t!("Playing without syncing is unavailable for this pending review. Cancel or recheck the saves.")
+}
+
+pub(crate) fn issue_reason(issue: client::cloud::CloudIssue) -> &'static str {
+    use client::cloud::CloudIssue::*;
+    match issue {
+        Interrupted => t!("Steam Cloud sync was interrupted. Refresh after reconnecting."),
+        Cancelled => t!("Cloud operation was cancelled before I/O"),
+        Timeout => t!("Steam Cloud did not respond in time. Check again."),
+        Failed => t!("Steam Cloud did not finish. Check the connection and review both saves again."),
+        ReviewChanged => t!("The saves changed. Review the latest versions and choose again."),
+    }
+}
+
+/// New verified report, not a late completion of the old choice.
+pub(crate) fn replacement_for_terminal_choice<'a>(state: &'a client::State,
+    old: &CloudReport, scope: client::LaunchScope, watch: &ChoiceWatch) -> Option<&'a CloudReport> {
+    if !watch.current(state) || !(watch.failed() || watch.finished()) { return None; }
+    let latest = state.cloud.get(&old.app_id)?;
+    if same_live_report(old, latest) || verified_origin(state, latest) != Some(Some(scope))
+        || !state.matches_applied_launch_outcome(&scope, &client::LaunchOutcome::HeldCloudReview) { return None; }
+    Some(latest)
+}
+
 fn same_live_report(a: &CloudReport, b: &CloudReport) -> bool {
     a.app_id != 0 && a.app_id == b.app_id && report_ready(a) && report_ready(b)
         && matches!((&a.review, &b.review), (Some(x), Some(y)) if Arc::ptr_eq(x, y))
@@ -602,6 +628,10 @@ impl ReviewSession {
     /// Whether an explicit action may be applied without silently dropping or
     /// auto-resolving any conflict.
     pub(crate) fn can_apply(&self, action: ConflictAction) -> bool {
+        // Do not turn this exact held review into an unrelated legacy launch.
+        // Keep the official action visible but unavailable until the actor has
+        // a ticket-bound bypass command.
+        if action == ConflictAction::PlayWithoutSyncing { return false; }
         self.actions().contains(&action) && (action == ConflictAction::CheckAgain && self.watch.as_ref().is_some_and(ChoiceWatch::failed)
             || action_allowed(action, &self.report, self.held_launch.is_some()))
     }
@@ -917,7 +947,9 @@ impl ReviewModal {
                 if !rep.errors.is_empty() {
                     // The backend detail can include local paths. This screen
                     // offers a read-only recheck, never replaying the choice.
-                    let msg = t!("Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy.").to_string();
+                    let msg = client::cloud::CloudIssue::from_report(rep).map(issue_reason)
+                        .unwrap_or(t!("Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy."))
+                        .to_owned();
                     if let Some(res) = session.resolving.as_mut()
                         && res.error.as_deref() != Some(msg.as_str()) {
                         res.error = Some(msg);
@@ -1046,9 +1078,19 @@ pub(crate) fn sync_state(
         if session.login_epoch == 0 { session.login_epoch = epoch; }
         if let Some(watch) = session.watch.as_mut() {
             watch.observe(&app.state);
-            finished = !watch.current(&app.state) || watch.finished();
+            let replacement = session.origin.and_then(|scope|
+                replacement_for_terminal_choice(&app.state, &session.report, scope, watch)).cloned();
+            finished = replacement.is_none() && (!watch.current(&app.state) || watch.finished());
             if matches!(watch.status, Some(client::CloudChoiceStatus::Cancelled)) && watch.current(&app.state) {
                 actions.push(extensions::Action::Toast(t!("Cancellation confirmed. Completed save changes are not undone.").into()));
+            }
+            if let Some(report) = replacement {
+                session.report = report;
+                session.watch = None;
+                session.resolving = None;
+                session.hold_cancel = None;
+                session.hold_cancel_rejected = false;
+                session.reset_controls(frame);
             }
         } else if session.hold_cancel.is_some() {
             finished = session.origin.is_some_and(|scope| app.state.matches_applied_launch_outcome(
@@ -1368,7 +1410,10 @@ pub(crate) fn show(
                 t.away,
             )
         };
-    let note_galley = p.layout(note_text.into_owned(), w::font(15.5 * s), note_color,
+    let note_text = if session.held_launch.is_some() && session.watch.is_none() && session.hold_cancel.is_none() {
+        format!("{}\n{}", note_text, scoped_bypass_reason())
+    } else { note_text.into_owned() };
+    let note_galley = p.layout(note_text, w::font(15.5 * s), note_color,
         (inner_w - 26.0 * s).max(1.0));
     let backup_note_h = note_galley.size().y.max(20.0 * s) + 6.0 * s;
     let total_h = (inner_pad * 2.0
@@ -1656,16 +1701,12 @@ pub(crate) fn show(
             }
             ConflictAction::CheckAgain => {
                 if let Some(session) = bp.cloud_conflict.session.as_mut() {
-                    if let Some(scope) = session.origin.take() {
-                        screens::with_library(f.app, f.actions, |lib, _| lib.clear_scoped_cloud_hold(scope, &session.report));
+                    if let Some(cmd) = f.app.state.cloud_recheck_command(session.app_id, session.install_dir.clone()) {
+                        // Explicitly read-only. Keep old held receipt until the
+                        // new actor report proves what it replaced.
+                        session.begin_resolving(ConflictAction::CheckAgain);
+                        f.app.client.send(cmd);
                     }
-                    session.watch = None;
-                    session.held_launch = None;
-                    session.begin_resolving(ConflictAction::CheckAgain);
-                    f.app.client.send(client::Command::CloudSync {
-                        app_id: session.app_id, install_dir: session.install_dir.clone(),
-                        mode: client::cloud::Mode::Check, keep_local: vec![], keep_cloud: vec![], then_launch: None,
-                    });
                 }
             }
             action @ (ConflictAction::KeepLocalUpload | ConflictAction::UseCloudWithBackup) => {
@@ -1687,17 +1728,10 @@ pub(crate) fn show(
                 }
             }
             ConflictAction::PlayWithoutSyncing => {
-                if let Some(session) = bp.cloud_conflict.take() {
-                    if let Some(scope) = session.origin {
-                        screens::with_library(f.app, f.actions, |lib, _| lib.clear_scoped_cloud_hold(scope, &session.report));
-                    }
-                    if let Some(args) = session.held_launch {
-                        f.app.client.send(client::Command::LaunchWithoutCloud {
-                            app_id: session.app_id,
-                            install_dir: session.install_dir,
-                            args: args.without_automatic_cloud(),
-                        });
-                    }
+                // Defensive even if a pointer or a stale QA event reaches the
+                // dispatch branch: do not clear the hold or send an unbound Play.
+                if let Some(session) = bp.cloud_conflict.session.as_mut() {
+                    session.reset_controls(frame);
                 }
             }
         }
@@ -2271,9 +2305,9 @@ mod tests {
         assert!(modal.is_open());
         assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
 
-        // The guarded offline launch is a separate footer action.
+        // The visible bypass action is unavailable without a scoped actor command.
         modal.handle_press(Press::Move(Dir::Right), 11);
-        assert_eq!(modal.focused(), Some(ConflictAction::PlayWithoutSyncing));
+        assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
 
         // Re-syncing the same receipt keeps the current focus.
         modal.sync_launch_hold(
@@ -2281,7 +2315,7 @@ mod tests {
             Some((440, dir.clone(), report.clone(), client::LaunchArgs::user(String::new()), DriveLocation::SdCard)),
             12,
         );
-        assert_eq!(modal.focused(), Some(ConflictAction::PlayWithoutSyncing));
+        assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
 
         // Switching accounts or going offline closes the modal safely.
         modal.revalidate(50, owner + 1, true, |_| false, None, None, |_| Some(&report));
@@ -2687,7 +2721,7 @@ mod tests {
         );
         assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
         modal.handle_press(Press::Move(Dir::Right), 11);
-        assert_eq!(modal.focused(), Some(ConflictAction::PlayWithoutSyncing));
+        assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
 
         // Same receipt preserves the focused action.
         modal.sync_launch_hold(
@@ -2695,7 +2729,7 @@ mod tests {
             Some((440, dir.clone(), report.clone(), args.clone(), DriveLocation::SdCard)),
             12,
         );
-        assert_eq!(modal.focused(), Some(ConflictAction::PlayWithoutSyncing));
+        assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
 
         // A refreshed receipt reopens on Cancel and ignores a same-frame press.
         let newer = sample_report(true);
@@ -3010,6 +3044,31 @@ mod tests {
         assert!(wcag_contrast_ratio(pal.button_focused_text, pal.button_focused_fill) >= 15.0);
         assert!(wcag_contrast_ratio(pal.button_focused_text, pal.accent_blue) >= 4.5);
     }
+    #[test]
+    fn w13_new_conflict_waits_for_old_exact_terminal_and_cannot_bypass() {
+        use client::{CloudChoiceStatus as S, CloudChoiceTicket, LaunchScope, LaunchPhase, LaunchOutcome};
+        let old = sample_report(true);
+        let fresh = sample_report(true);
+        let scope = LaunchScope { owner: 7, login_epoch: 9, app_id: 440, turn: 11, phase: LaunchPhase::Cloud };
+        let ticket = CloudChoiceTicket::prepare(7, 9, Some(scope), &old).unwrap();
+        let mut watch = ChoiceWatch::new(ticket.clone());
+        let mut state = client::State { steam_id: 7, account: "fixture".into(), launch_epoch: 9,
+            phase: client::state::Phase::LoggedIn, link: client::Link::Online,
+            launch_scope: Some(scope), launch_outcome: Some(LaunchOutcome::HeldCloudReview), ..Default::default() };
+        state.cloud.insert(440, fresh.clone());
+        state.cloud_review_origins.insert(440, (fresh.review.clone().unwrap(), Some(scope)));
+        assert!(replacement_for_terminal_choice(&state, &old, scope, &watch).is_none());
+        state.cloud_choice_receipts.insert(ticket.request_id(), (ticket, S::Failed("fixture".into())));
+        watch.observe(&state);
+        assert!(replacement_for_terminal_choice(&state, &old, scope, &watch)
+            .is_some_and(|rep| same_live_report(rep, &fresh)));
+        assert!(replacement_for_terminal_choice(&state, &old, LaunchScope { turn: 12, ..scope }, &watch).is_none());
+        let session = ReviewSession::open(7, 440, PathBuf::from("fixture"), fresh,
+            Some(client::LaunchArgs::user(String::new())), DriveLocation::Internal, 1);
+        assert!(session.footer_controls().contains(&ReviewControl::Action(ConflictAction::PlayWithoutSyncing)));
+        assert!(!session.can_apply(ConflictAction::PlayWithoutSyncing));
+    }
+
     #[test]
     fn w12_cloud_ticket_late_same_app_completion_does_not_finish_new_choice() {
         use client::{CloudChoiceStatus as S, CloudChoiceTicket, LaunchScope, LaunchPhase};

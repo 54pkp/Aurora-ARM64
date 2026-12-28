@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/odin3-rotation.yml
       - packaging/odin3/experiments/wlroots-0.20.2-rotation.patch
+      - packaging/odin3/experiments/wlroots-0.20.2-game-capture.patch
       - packaging/odin3/experiments/sway-1.12-text-input.patch
       - packaging/odin3/experiments/sway-1.12-presentation.patch
       - packaging/odin3/experiments/sway-1.12-titleless-stack.patch
@@ -58,6 +59,9 @@ jobs:
           echo "$WLR_SHA  wlr.tar.gz" | sha256sum -c -
           tar -xzf wlr.tar.gz
           patch --batch --fuzz=0 -p1 -d wlroots-0.20.2 < packaging/odin3/experiments/wlroots-0.20.2-rotation.patch
+          wlr_capture_patch="packaging/odin3/experiments/wlroots-0.20.2-game-capture.patch"
+          patch --batch --forward --fuzz=0 -p1 -d wlroots-0.20.2 < "$wlr_capture_patch" | tee wlr-capture-apply.log
+          if grep -Eiq 'offset|fuzz|reversed|failed|skipping|saving rejects' wlr-capture-apply.log; then exit 1; fi
           prefix="$PWD/private"
           meson setup wlr-build wlroots-0.20.2 --buildtype=release --wrap-mode=nofallback \
             --prefix="$prefix" --libdir=lib64 -Dexamples=false -Dxwayland=enabled \
@@ -124,12 +128,15 @@ jobs:
           grep -aFq 'AURORA_SWAY_EXECUTABLE' "$name/sway"
           sha256sum "$menu_patch" "$menu_xml" "$name/sway" "$name/swaymsg" "$name/libwlroots-0.20.so"
           grep -aFq 'aurora_game_capture_v1' "$name/sway"
+          readelf --dyn-syms --wide "$name/libwlroots-0.20.so" | grep -F 'wlr_vk_game_frame_begin'
+          readelf --dyn-syms --wide "$name/libwlroots-0.20.so" | grep -F 'wlr_vk_game_frame_poll'
           {
             echo "sway_rev=$SWAY_REV"
             echo "protocol=aurora_game_capture_v1"
             echo "scope=authenticated-current-main-surface"
-            echo "buffer_support=owned-shm-upload-only"
-            sha256sum "$capture_patch" "$capture_xml" "$name/sway" "$name/swaymsg" "$name/libwlroots-0.20.so"
+            echo "buffer_support=vk-strict-private-readback,owned-shm-and-explicit-dmabuf-source-contract"
+            echo "runtime_capture_test=NOT_RUN_BY_BUILD"
+            sha256sum "$wlr_capture_patch" "$capture_patch" "$capture_xml" "$name/sway" "$name/swaymsg" "$name/libwlroots-0.20.so"
           } > "$name.game-capture.txt"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"

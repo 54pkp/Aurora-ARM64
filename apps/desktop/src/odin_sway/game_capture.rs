@@ -1,9 +1,8 @@
 //! Authenticated, metadata-only game capture observation and single-frame stream.
 //! No output capture fallback. Only the explicit RecordingManager grant caller
 //! may open the exact observed epoch.
-use super::recording_scope::{self, Key, ManagedPeer};
-use super::focus::RecordingCandidate;
-use crate::bigpicture::system::recording::RecordingScope;
+use super::recording_scope::{self, Key, ManagedPeer, VerifiedCandidate};
+use crate::bigpicture::system::{recording::RecordingScope, recording_audio::RecordingAudioReceipt};
 use std::{
     fs::File, io,
     os::fd::{AsFd, AsRawFd, OwnedFd},
@@ -31,6 +30,7 @@ const TICK: Duration = Duration::from_millis(20);
 const OBSERVE: Duration = Duration::from_millis(250);
 const LEASE: Duration = Duration::from_millis(650);
 const START_TIMEOUT: Duration = Duration::from_secs(2);
+const AUDIO_INTENT_TTL: Duration = Duration::from_secs(3);
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const XR24: u32 = u32::from_le_bytes(*b"XR24");
 pub(crate) const AR24: u32 = u32::from_le_bytes(*b"AR24");
@@ -103,13 +103,56 @@ impl Sequence {
     }
 }
 
-struct Observation { scope: RecordingScope, eligible: Eligible, at: Instant }
+struct Observation {
+    scope: RecordingScope,
+    eligible: Eligible,
+    candidate: Arc<VerifiedCandidate>,
+    at: Instant,
+}
+
+#[derive(Clone)]
+struct CaptureBinding {
+    scope: RecordingScope,
+    eligible: Eligible,
+    candidate: Arc<VerifiedCandidate>,
+    live: Arc<AtomicBool>,
+    heartbeat: Arc<Mutex<Instant>>,
+    observed: Arc<Mutex<Option<Observation>>>,
+}
+
+impl CaptureBinding {
+    fn same_stream(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.live, &other.live)
+            && Arc::ptr_eq(&self.candidate, &other.candidate)
+            && self.scope == other.scope
+            && self.eligible == other.eligible
+    }
+
+    fn is_live(&self) -> bool { is_live(&self.live, &self.heartbeat) }
+
+    fn is_current(&self) -> bool {
+        self.is_live()
+            && self.observed.lock().is_ok_and(|sample| sample.as_ref().is_some_and(|o|
+                o.at.elapsed() <= LEASE && o.scope == self.scope && o.eligible == self.eligible
+                    && Arc::ptr_eq(&o.candidate, &self.candidate)))
+            && self.is_live()
+    }
+}
+
+/// Opaque, non-Clone and consumed even on failure. Creating it does not
+/// request frames or audio; it cannot authorize another worker or epoch.
+pub(crate) struct RecordingAudioIntent {
+    binding: CaptureBinding,
+    expires: Instant,
+    still_allowed: Arc<dyn Fn() -> bool + Send + Sync>,
+}
 
 pub(super) struct Worker {
     live: Arc<AtomicBool>,
     heartbeat: Arc<Mutex<Instant>>,
     observed: Arc<Mutex<Option<Observation>>>,
     claimed: AtomicBool,
+    audio_intended: AtomicBool,
     commands: mpsc::Sender<Command>,
 }
 impl Worker {
@@ -125,7 +168,8 @@ impl Worker {
         thread::Builder::new().name("aurora-game-capture".into()).spawn(move || {
             let _ = owner.run();
         })?;
-        Ok(Self { live, heartbeat, observed, claimed: AtomicBool::new(false), commands })
+        Ok(Self { live, heartbeat, observed, claimed: AtomicBool::new(false),
+            audio_intended: AtomicBool::new(false), commands })
     }
     pub(super) fn live(&self) -> bool { is_live(&self.live, &self.heartbeat) }
     pub(super) fn touch(&self) {
@@ -138,17 +182,33 @@ impl Worker {
         self.observed.lock().ok()?.as_ref().filter(|m| m.at.elapsed() <= LEASE).map(|m| m.scope.clone())
     }
     pub(super) fn cancel(&self) { self.live.store(false, Ordering::Release); }
-    pub(super) fn open(&self, scope: &RecordingScope) -> io::Result<GameFrames> {
+    fn binding(&self, scope: &RecordingScope) -> io::Result<CaptureBinding> {
         if !self.live() { return Err(invalid()); }
         let observed = self.observed.lock().map_err(|_| invalid())?;
-        let meta = observed.as_ref().filter(|o| o.at.elapsed() <= LEASE && &o.scope == scope)
+        let sample = observed.as_ref().filter(|o| o.at.elapsed() <= LEASE && &o.scope == scope)
             .ok_or_else(invalid)?;
+        Ok(CaptureBinding { scope: sample.scope.clone(), eligible: sample.eligible,
+            candidate: sample.candidate.clone(), live: self.live.clone(), heartbeat: self.heartbeat.clone(),
+            observed: self.observed.clone() })
+    }
+
+    pub(super) fn begin_audio_intent(&self, scope: &RecordingScope,
+        still_allowed: Arc<dyn Fn() -> bool + Send + Sync>) -> io::Result<RecordingAudioIntent> {
+        let binding = self.binding(scope)?;
+        if self.claimed.load(Ordering::Acquire) || self.audio_intended.swap(true, Ordering::AcqRel) {
+            return Err(invalid());
+        }
+        Ok(RecordingAudioIntent { binding, expires: Instant::now() + AUDIO_INTENT_TTL, still_allowed })
+    }
+
+    pub(super) fn open(&self, scope: &RecordingScope) -> io::Result<GameFrames> {
+        let binding = self.binding(scope)?;
         if self.claimed.swap(true, Ordering::AcqRel) { return Err(invalid()); }
         let (tx, rx) = mpsc::sync_channel(1);
-        if self.commands.send(Command::Start { epoch: meta.eligible.epoch, frames: tx }).is_err() {
+        if self.commands.send(Command::Start { epoch: binding.eligible.epoch, frames: tx }).is_err() {
             self.cancel(); return Err(invalid());
         }
-        Ok(GameFrames { live: self.live.clone(), heartbeat: self.heartbeat.clone(), frames: rx })
+        Ok(GameFrames { binding, frames: rx })
     }
 }
 impl Drop for Worker { fn drop(&mut self) { self.cancel(); } }
@@ -176,13 +236,35 @@ pub(crate) fn open_game_frames(scope: &RecordingScope) -> io::Result<GameFrames>
 /// Single consumer. An expired UI heartbeat, local cancel, compositor revoke,
 /// disconnect or invalid frame permanently retires this stream.
 pub(crate) struct GameFrames {
-    live: Arc<AtomicBool>,
-    heartbeat: Arc<Mutex<Instant>>,
+    binding: CaptureBinding,
     frames: mpsc::Receiver<GameFrame>,
 }
 impl GameFrames {
-    pub(crate) fn is_live(&self) -> bool { is_live(&self.live, &self.heartbeat) }
-    pub(crate) fn cancel(&self) { self.live.store(false, Ordering::Release); }
+    pub(crate) fn is_live(&self) -> bool { self.binding.is_live() }
+    pub(crate) fn cancel(&self) { self.binding.live.store(false, Ordering::Release); }
+
+    /// Redeem the companion confirmation only on this stream's first
+    /// validated and delivered immutable frame, never on probe/eligibility.
+    pub(crate) fn confirm_game_audio(&self, intent: RecordingAudioIntent,
+        first_frame: &GameFrame) -> io::Result<RecordingAudioReceipt> {
+        let RecordingAudioIntent { binding, expires, still_allowed } = intent;
+        let epoch = self.binding.eligible.epoch;
+        if Instant::now() >= expires || !self.binding.same_stream(&binding)
+            || !first_frame.first || !Arc::ptr_eq(&first_frame.live, &self.binding.live)
+            || first_frame.epoch != epoch || !binding.is_current()
+        { return Err(invalid()); }
+
+        let owner = binding.candidate.playback_owner.clone();
+        let latched = AtomicBool::new(true);
+        let still_current = Arc::new(move || {
+            if !latched.load(Ordering::Acquire) || !still_allowed() || !binding.is_current() {
+                latched.store(false, Ordering::Release);
+                return false;
+            }
+            latched.load(Ordering::Acquire)
+        });
+        RecordingAudioReceipt::confirm(&self.binding.scope, epoch, owner, true, still_current)
+    }
     pub(crate) fn next_frame(&mut self, timeout: Duration) -> io::Result<Option<GameFrame>> {
         let end = Instant::now().checked_add(timeout).ok_or_else(invalid)?;
         loop {
@@ -214,6 +296,7 @@ pub(crate) struct GameFrame {
     pub(crate) stride: u32,
     pub(crate) format: u32,
     file: File,
+    first: bool,
     commands: mpsc::Sender<Command>,
     live: Arc<AtomicBool>,
 }
@@ -336,16 +419,16 @@ impl Work {
     fn run(&self) -> io::Result<()> {
         let rt = Builder::new_current_thread().enable_io().enable_time().build()?;
         let peer = ManagedPeer::current().ok_or_else(invalid)?;
-        let candidate = rt.block_on(recording_scope::inspect(self.key, &peer)).ok_or_else(invalid)?;
+        let candidate = Arc::new(rt.block_on(recording_scope::inspect(self.key, &peer)).ok_or_else(invalid)?);
         let scope = RecordingScope { account: self.key.owner, app_id: self.key.app,
-            session: self.key.launch, output: candidate.output.clone() };
+            session: self.key.launch, output: candidate.scene.output.clone() };
         let socket = rt.block_on(peer.connect_display()).ok_or_else(invalid)?;
         let conn = Connection::from_socket(socket).map_err(|_| invalid())?;
         let mut queue = conn.new_event_queue::<State>();
         let handle = queue.handle();
         let _registry = conn.display().get_registry(&handle, ());
         conn.display().sync(&handle, ());
-        let mut s = State { app: self.key.app, pid: candidate.view.pid,
+        let mut s = State { app: self.key.app, pid: candidate.scene.view.pid,
             global: None, proxy: None, registry_done: false, probed: false,
             eligible: None, active: false, live: self.live.clone(),
             sequence: Sequence::default(), pending: None };
@@ -356,13 +439,13 @@ impl Work {
         }
         let proxy = s.proxy.clone().ok_or_else(invalid)?;
         s.probed = true;
-        proxy.probe(self.key.app, candidate.view.pid);
+        proxy.probe(self.key.app, candidate.scene.view.pid);
         while s.eligible.is_none() {
             if !is_live(&self.live, &self.heartbeat) || Instant::now() >= limit { return Err(invalid()); }
             pump(&conn, &mut queue, &mut s)?;
         }
         let eligible = s.eligible.ok_or_else(invalid)?;
-        let same = |next: Option<RecordingCandidate>| next.as_ref() == Some(&candidate);
+        let same = |next: Option<VerifiedCandidate>| next.as_ref() == Some(candidate.as_ref());
         if !same(rt.block_on(recording_scope::inspect(self.key, &peer))) { return Err(invalid()); }
         pump(&conn, &mut queue, &mut s)?;
         let mut next = Instant::now();
@@ -376,7 +459,7 @@ impl Work {
                 if !is_live(&self.live, &self.heartbeat) { break; }
                 let now = Instant::now();
                 *self.observed.lock().map_err(|_| invalid())? = Some(Observation {
-                    scope: scope.clone(), eligible, at: now,
+                    scope: scope.clone(), eligible, candidate: candidate.clone(), at: now,
                 });
                 next = now + OBSERVE;
             }
@@ -407,9 +490,11 @@ impl Work {
                 // Pending cannot be replaced: one exact unacknowledged sequence.
                 pump(&conn, &mut queue, &mut s)?;
                 if !is_live(&self.live, &self.heartbeat) { break; }
+                if start_deadline.is_some_and(|end| Instant::now() >= end) { return Err(invalid()); }
                 let frame = GameFrame { epoch: m.epoch, seq: m.seq, commit: m.commit,
                     pts_ns: m.pts_ns, width: m.width, height: m.height, stride: m.stride,
-                    format: m.format, file, commands: self.commands.clone(), live: self.live.clone() };
+                    format: m.format, file, first: start_deadline.is_some(),
+                    commands: self.commands.clone(), live: self.live.clone() };
                 frames.as_ref().ok_or_else(invalid)?.try_send(frame).map_err(|_| invalid())?;
                 start_deadline = None;
             }
@@ -492,12 +577,85 @@ mod tests {
         assert!(s.eligible.is_none());
         assert!(!live.load(Ordering::Acquire));
     }
+    fn fixture_worker() -> (Worker, RecordingScope) {
+        use crate::{odin_sway::focus::{RecordingCandidate, View},
+            bigpicture::system::recording_audio::GamePlaybackOwner};
+        let live = Arc::new(AtomicBool::new(true));
+        let now = Instant::now();
+        let heartbeat = Arc::new(Mutex::new(now));
+        let scope = RecordingScope { account: 1, app_id: 7, session: 9, output: "DSI-1".into() };
+        let m = meta();
+        let candidate = Arc::new(VerifiedCandidate {
+            scene: RecordingCandidate { view: View {id: 9, pid: 20}, started: 55,
+                output: scope.output.clone(), mode: (640, 480, Some(60_000)), workspace: 2 },
+            playback_owner: GamePlaybackOwner::new(20, 55, "/app-aurora-game7-10.scope/nested".into()).unwrap(),
+        });
+        let observed = Arc::new(Mutex::new(Some(Observation { scope: scope.clone(),
+            eligible: Eligible::new(m.epoch, m.width, m.height).unwrap(), candidate, at: now })));
+        let (commands, _) = mpsc::channel();
+        (Worker { live, heartbeat, observed, claimed: AtomicBool::new(false),
+            audio_intended: AtomicBool::new(false), commands }, scope)
+    }
+
+    fn fixture_frame(binding: &CaptureBinding, first: bool) -> GameFrame {
+        let m = meta();
+        let (commands, _) = mpsc::channel();
+        GameFrame { epoch: m.epoch, seq: m.seq, commit: m.commit, pts_ns: m.pts_ns,
+            width: m.width, height: m.height, stride: m.stride, format: m.format,
+            file: synthetic_file(64, true), first, commands, live: binding.live.clone() }
+    }
+
+    #[test]
+    fn w13_game_audio_intent_requires_original_first_frame_and_is_one_shot() {
+        let (worker, scope) = fixture_worker();
+        let mut wrong = scope.clone();
+        wrong.session += 1;
+        assert!(worker.begin_audio_intent(&wrong, Arc::new(|| true)).is_err());
+        let intent = worker.begin_audio_intent(&scope, Arc::new(|| true)).unwrap();
+        assert!(worker.begin_audio_intent(&scope, Arc::new(|| true)).is_err());
+        let (_tx, frames) = mpsc::sync_channel(1);
+        let native = GameFrames { binding: worker.binding(&scope).unwrap(), frames };
+        let frame = fixture_frame(&native.binding, true);
+        let receipt = native.confirm_game_audio(intent, &frame).unwrap();
+        receipt.revoke(); // No PipeWire, device, game or PCM is opened.
+
+        for failure in ["late-frame", "foreign-epoch-source", "wrong-epoch", "expired", "scope-revoked",
+            "declined", "stale-observation", "wrong-candidate"] {
+            let (worker, scope) = fixture_worker();
+            let allowed = Arc::new(AtomicBool::new(true));
+            let check = allowed.clone();
+            let mut intent = worker.begin_audio_intent(&scope, Arc::new(move || check.load(Ordering::Acquire))).unwrap();
+            let (_tx, frames) = mpsc::sync_channel(1);
+            let native = GameFrames { binding: worker.binding(&scope).unwrap(), frames };
+            let mut frame = fixture_frame(&native.binding, true);
+            match failure {
+                "late-frame" => frame.first = false,
+                "foreign-epoch-source" => frame.live = Arc::new(AtomicBool::new(true)),
+                "wrong-epoch" => frame.epoch += 1,
+                "stale-observation" => worker.observed.lock().unwrap().as_mut().unwrap().at = Instant::now() - LEASE - TICK,
+                "wrong-candidate" => {
+                    let mut sample = worker.observed.lock().unwrap();
+                    let sample = sample.as_mut().unwrap();
+                    let mut other = sample.candidate.as_ref().clone();
+                    other.scene.started += 1;
+                    sample.candidate = Arc::new(other);
+                }
+                "expired" => intent.expires = Instant::now() - Duration::from_secs(1),
+                "scope-revoked" => worker.cancel(),
+                "declined" => allowed.store(false, Ordering::Release),
+                _ => unreachable!(),
+            }
+            assert!(native.confirm_game_audio(intent, &frame).is_err(), "{failure}");
+        }
+    }
+
     #[test]
     fn ui_w12_game_capture_cancel_and_timeout_are_irreversible() {
-        let live = Arc::new(AtomicBool::new(true));
-        let heartbeat = Arc::new(Mutex::new(Instant::now()));
+        let (worker, scope) = fixture_worker();
+        let live = worker.live.clone();
+        let heartbeat = worker.heartbeat.clone();
         let (_tx, rx) = mpsc::sync_channel(1);
-        let mut frames = GameFrames { live: live.clone(), heartbeat: heartbeat.clone(), frames: rx };
+        let mut frames = GameFrames { binding: worker.binding(&scope).unwrap(), frames: rx };
         assert!(frames.next_frame(Duration::ZERO).unwrap().is_none());
         *heartbeat.lock().unwrap() = Instant::now() - LEASE - TICK;
         assert!(!frames.is_live());

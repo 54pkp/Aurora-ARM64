@@ -26,6 +26,100 @@ pub use review::{
     BackupEntry, BackupReceipt, ConflictChoice, RestoreOutcome, restore_from_backup,
 };
 
+/// An unknown quota is never a fabricated zero. A successful server read may
+/// legitimately report zero used bytes. A PICS limit is separate from telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloudCapacitySource { #[default] Unknown, Measured, Configured }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CloudCapacity {
+    pub used: Option<u64>,
+    pub limit: Option<u64>,
+    pub used_source: CloudCapacitySource,
+    pub limit_source: CloudCapacitySource,
+}
+
+impl CloudCapacity {
+    /// Only the caller holding a fresh, admitted report may pass it here.
+    pub fn from_fresh_report(config: Option<&CloudConfig>, report: Option<&CloudReport>) -> Self {
+        use CloudCapacitySource::*;
+        let configured = config.map(|c| c.quota).filter(|n| *n > 0);
+        let fresh = report.filter(|r| r.app_id != 0 && r.finished != 0 && r.errors.is_empty()
+            && !r.review_changed && r.uploaded == 0 && r.downloaded == 0
+            && r.cloud_files as usize == r.files.len());
+        let used = fresh.map(|r| r.cloud_bytes);
+        // CloudReport's legacy integer cannot express an explicit zero limit
+        // versus an absent RPC field. Positive server limits are authoritative;
+        // in the ambiguous case label positive PICS fallback as configured.
+        let measured_limit = fresh.map(|r| r.quota_bytes).filter(|n| *n != 0);
+        Self {
+            used, limit: measured_limit.or(configured),
+            used_source: if used.is_some() { Measured } else { Unknown },
+            limit_source: if measured_limit.is_some() { Measured }
+                else if configured.is_some() { Configured } else { Unknown },
+        }
+    }
+}
+
+fn apply_quota_readout(report: &mut CloudReport, q: CCloudClientGetAppQuotaUsageResponse) {
+    if let Some(limit) = q.max_num_bytes { report.quota_bytes = limit; }
+    // Presence matters: explicit zero overrides the list total; absent retains it.
+    if let Some(used) = q.existing_bytes { report.cloud_bytes = used; }
+}
+
+#[cfg(test)]
+mod w13_capacity_tests {
+    use super::*;
+    #[test]
+    fn explicit_zero_usage_overrides_file_list_and_absence_keeps_measured_list() {
+        let mut report = CloudReport { app_id: 9, finished: 1, cloud_bytes: 17,
+            ..Default::default() };
+        apply_quota_readout(&mut report, CCloudClientGetAppQuotaUsageResponse::default());
+        assert_eq!(report.cloud_bytes, 17);
+        apply_quota_readout(&mut report, CCloudClientGetAppQuotaUsageResponse {
+            existing_bytes: Some(0), max_num_bytes: Some(40), ..Default::default()
+        });
+        let result = CloudCapacity::from_fresh_report(None, Some(&report));
+        assert_eq!(result.used, Some(0));
+        assert_eq!(result.limit, Some(40));
+        assert_eq!(result.used_source, CloudCapacitySource::Measured);
+        assert_eq!(result.limit_source, CloudCapacitySource::Measured);
+        // The report's quota is read before transfer: no stale "current" capacity
+        // can be shown after writes/downloads without a new Check.
+        report.uploaded = 1;
+        assert_eq!(CloudCapacity::from_fresh_report(None, Some(&report)).used, None);
+        report.uploaded = 0;
+        report.errors.push((String::new(), "Couldn't reach Steam Cloud: operation timed out".into()));
+        assert_eq!(CloudIssue::from_report(&report), Some(CloudIssue::Timeout));
+        assert_eq!(CloudCapacity::from_fresh_report(None, Some(&report)).used, None);
+        assert_eq!(CloudCapacity::from_fresh_report(None, Some(&report)).limit, None);
+    }
+}
+
+/// Presentation must not convert interruption or failure into a conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudIssue { Interrupted, Cancelled, Timeout, Failed, ReviewChanged }
+
+impl CloudIssue {
+    pub fn from_report(report: &CloudReport) -> Option<Self> {
+        if report.errors.is_empty() {
+            return report.review_changed.then_some(Self::ReviewChanged);
+        }
+        // Match protocol-controlled reasons, never path or account payloads.
+        let reason = report.errors.first()?.1.to_ascii_lowercase();
+        if reason == "cloud operation was cancelled before i/o" {
+            Some(Self::Cancelled)
+        } else if reason == CANCELLED.to_ascii_lowercase()
+            || reason == "steam cloud sync was interrupted."
+            || reason == "cloud operation not started or interrupted."
+            || reason == "steam cloud disconnected during the check. refresh after reconnecting." {
+            Some(Self::Interrupted)
+        } else if reason.contains("timed out") || reason.contains("timeout") {
+            Some(Self::Timeout)
+        } else { Some(Self::Failed) }
+    }
+}
+
 /// Frontends can bind only to a live policy for one authenticated client/login.
 /// A clone contains no path, filename, save bytes, or authorization to transfer.
 #[derive(Clone)]
@@ -112,7 +206,9 @@ impl CloudRuntimeView {
                     else if !report.conflicts.is_empty() { CloudRunResult::Conflicts }
                     else if report.downloaded != 0 || report.uploaded != 0 { CloudRunResult::Transferred }
                     else { CloudRunResult::Checked };
-                if !report.conflicts.is_empty() { s.conflicts.insert(report.app_id); }
+                if report.errors.is_empty() && !report.conflicts.is_empty() {
+                    s.conflicts.insert(report.app_id);
+                }
                 let finished = if report.finished == 0 { now() } else { report.finished };
                 if result == CloudRunResult::Transferred { s.last_transfer = Some((report.app_id, finished)); }
                 s.last = Some((report.app_id, finished, result));
@@ -1617,6 +1713,7 @@ fn finish_live_check(mode: Mode, connection_closed: bool, mut report: CloudRepor
         // A new read-only Check after reconnect gets the new connection/list.
         report.up_to_date = 0;
         report.review = None;
+        report.conflicts.clear();
         return ownership::pause(report, "Steam Cloud disconnected during the check. Refresh after reconnecting.");
     }
     report
@@ -1634,7 +1731,8 @@ async fn sync_reviewed_inner(
     claim: &Result<crate::offline::Claim, &'static str>,
     automatic: bool,
 ) -> CloudReport {
-    let mut report = CloudReport { app_id: t.app_id, finished: now(), quota_bytes: t.config.as_ref().map(|c| c.quota).unwrap_or(0), ..Default::default() };
+    // quota_bytes records ONLY a server readout; PICS remains an independent source.
+    let mut report = CloudReport { app_id: t.app_id, finished: now(), ..Default::default() };
     if revoked(&mut report, valid) {
         return report;
     }
@@ -1713,7 +1811,10 @@ async fn sync_reviewed_inner(
                 if let Err(reason) = insert_remote(&mut remote, key, file) {
                     return ownership::pause(report, reason);
                 }
-                report.cloud_bytes += f.raw_file_size() as u64;
+                let Some(total) = report.cloud_bytes.checked_add(f.raw_file_size() as u64) else {
+                    return ownership::pause(report, "Invalid Steam Cloud byte count.");
+                };
+                report.cloud_bytes = total;
             }
             report.cloud_files = remote.len() as u32;
             report.files = remote.iter().map(|(name, r)| model::CloudFile { raw: r.raw.clone(), name: name.clone(), size: r.size, time: r.time }).collect();
@@ -1729,10 +1830,7 @@ async fn sync_reviewed_inner(
             )
             .await
             {
-                if q.max_num_bytes() > 0 {
-                    report.quota_bytes = q.max_num_bytes();
-                }
-                report.cloud_bytes = report.cloud_bytes.max(q.existing_bytes());
+                apply_quota_readout(&mut report, q);
             }
             list.files.is_empty()
         }
@@ -1751,14 +1849,14 @@ async fn sync_reviewed_inner(
                 if let Err(reason) = insert_remote(&mut remote, key, file) {
                     return ownership::pause(report, reason);
                 }
-                report.cloud_bytes += entry.size;
+                let Some(total) = report.cloud_bytes.checked_add(entry.size) else {
+                    return ownership::pause(report, "Invalid cloud byte count.");
+                };
+                report.cloud_bytes = total;
             }
             report.cloud_files = remote.len() as u32;
             report.files = remote.iter().map(|(name, r)| model::CloudFile { raw: r.raw.clone(), name: name.clone(), size: r.size, time: r.time }).collect();
             report.files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-            if report.quota_bytes == 0 {
-                report.quota_bytes = 10 * 1024 * 1024;
-            }
             is_empty
         }
     };

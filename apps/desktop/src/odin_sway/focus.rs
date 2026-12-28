@@ -89,6 +89,14 @@ pub(super) fn in_game_scope(group: &str, app: u32, launcher: u32) -> bool {
     launch_scope(group, launcher).and_then(|root| launch_unit_id(root.rsplit('/').next()?, launcher)) == Some(app)
 }
 
+// Keep the full unified path, including any descendant cgroup. The canonical
+// launcher scope only establishes ownership; it is not the process's path.
+pub(super) fn recording_cgroup(raw: &str, app: u32, launcher: u32) -> Option<&str> {
+    if !in_game_scope(raw, app, launcher) { return None; }
+    let path = raw.lines().find_map(|line| line.strip_prefix("0::"))?;
+    (!path.chars().any(char::is_control)).then_some(path)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn process(pid: u32, launcher: u32) -> Option<Process> {
     identify(pid, launcher, |group, _| launch_scope(group, launcher).map(str::to_owned))
@@ -1313,6 +1321,7 @@ pub(super) struct RecordingCandidate {
     pub(super) view: View,
     pub(super) started: u64,
     pub(super) output: String,
+    pub(super) mode: (u32, u32, Option<u32>),
     pub(super) workspace: u64,
 }
 pub(super) fn recording_candidate(
@@ -1323,7 +1332,8 @@ pub(super) fn recording_candidate(
     let seats = seats.as_array()?;
     let [seat] = seats.as_slice() else { return None };
     let seat_focus = seat["focus"].as_u64().filter(|&id| id > 0)?;
-    let mut live = outputs.as_array()?.iter().filter(|o| o["active"] != false);
+    let outputs = outputs.as_array()?;
+    let mut live = outputs.iter().filter(|o| o["active"] != false);
     let output = live.next()?;
     // Unknown/additional active outputs are not an exclusive candidate.
     if live.next().is_some() || output["active"] != true || output["power"] != true
@@ -1331,8 +1341,9 @@ pub(super) fn recording_candidate(
     let name = output["name"].as_str()?;
     if name.is_empty() || name.len() > 128 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         || !["DSI-", "eDP-", "DP-", "HDMI-", "DVI-", "VGA-"].iter().any(|p| name.starts_with(p))
-        || output["current_mode"]["width"].as_u64()? == 0 || output["current_mode"]["height"].as_u64()? == 0
+        || outputs.iter().filter(|o| o["name"].as_str() == Some(name)).count() != 1
     { return None; }
+    let mode = super::feedback::current_mode_fields(output)?;
     let out_rect = &output["rect"];
     fn walk<'a>(node: &'a Value, on_output: bool, ws: Option<u64>, name: &str,
         dst: &mut Vec<(&'a Value, bool, Option<u64>)>) {
@@ -1359,7 +1370,9 @@ pub(super) fn recording_candidate(
         ["nodes","floating_nodes"].into_iter().flat_map(|key| node[key].as_array().into_iter().flatten())
             .any(|child| competing(child,ws,wanted,view))
     }
-    if competing(tree,None,*workspace,view.id) { return None; }
+    if unique_game_workspace(tree, view)?["id"].as_u64() != Some(*workspace)
+        || competing(tree, None, *workspace, view.id)
+    { return None; }
     if view.id != seat_focus || node["shell"] != "xdg_shell" || node["visible"] != true
         || node["fullscreen_mode"] != 1 || node["rect"] != *out_rect
         || steam_app_id(node).is_some_and(|label| label != app)
@@ -1370,7 +1383,7 @@ pub(super) fn recording_candidate(
     if !in_game_scope(&format!("0::/{}", process.scope), app, launcher)
         || process.started == 0 || owned_role(node, &process, launcher) != Some(SurfaceRole::Main)
     { return None; }
-    Some(RecordingCandidate { view, started: process.started, output: name.to_owned(), workspace: *workspace })
+    Some(RecordingCandidate { view, started: process.started, output: name.to_owned(), mode, workspace: *workspace })
 }
 
 fn owned_role(node: &Value, process: &Process, launcher: u32) -> Option<SurfaceRole> {

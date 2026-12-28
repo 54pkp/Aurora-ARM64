@@ -66,6 +66,7 @@ pub(crate) mod loopback_webview;
 pub(crate) mod framegen_status;
 pub(crate) mod perf_profile;
 mod perf_status;
+mod help_report;
 
 const OPEN_SECS: f32 = 0.24;
 const STOP_CONFIRM_SECS: f64 = 4.0;
@@ -745,7 +746,7 @@ impl SteamRailTab {
             Self::Friends => t!("Friends"),
             Self::Settings => t!("Quick Settings"),
             Self::Performance => t!("Performance"),
-            Self::Media => t!("Media"),
+            Self::Media => t!("Soundtracks"),
             Self::Help => t!("Help"),
             #[cfg(target_os = "linux")]
             Self::Decky => t!("Decky"),
@@ -896,7 +897,7 @@ impl Section {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Media => t!("Media"),
+            Self::Media => t!("Soundtracks"),
             Self::System => t!("System"),
             Self::Performance => t!("Performance"),
             Self::Notifications => t!("Notifications"),
@@ -1112,22 +1113,63 @@ struct SteamRailActivation {
     enter_decky_body: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StopKey {
+    account: u64, login: u64, app: AppId, revision: u64,
+    game_instance: u64, drawer: u64, visit: u64, page: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StopReview {
+    key: StopKey, expires: f64, opened_frame: u64, presented: Option<u64>,
+}
+
 #[derive(Default)]
-struct StopConfirmation(Option<(AppId, f64)>);
+struct StopConfirmation(Option<StopReview>);
 
 impl StopConfirmation {
-    fn armed(&self, id: AppId, now: f64) -> bool {
-        self.0.is_some_and(|(app, expires)| id == app && now < expires)
+    fn armed(&self, key: StopKey, now: f64) -> bool {
+        self.0.is_some_and(|r| r.key == key && now < r.expires)
     }
-
-    fn select(&mut self, id: AppId, now: f64) -> bool {
-        if self.armed(id, now) {
-            self.0 = None;
-            true
-        } else {
-            self.0 = Some((id, now + STOP_CONFIRM_SECS));
-            false
+    fn observe(&mut self, key: Option<StopKey>, now: f64) {
+        if self.0.is_some_and(|r| Some(r.key) != key || now >= r.expires) { self.0 = None; }
+    }
+    /// No invisible row, same-frame opener, stale/new instance or a held
+    /// pointer may supply a confirmation. The review label must first have
+    /// had a separate, fully visible and neutral rendered frame.
+    fn frame(&mut self, key: StopKey, now: f64, frame: u64, full: bool, pressed: bool, neutral: bool) -> bool {
+        self.observe(Some(key), now);
+        if !full { self.0 = None; return false; }
+        if let Some(review) = &mut self.0 {
+            if pressed {
+                if review.presented.is_some_and(|shown| frame > shown) {
+                    self.0 = None;
+                    return true;
+                }
+            } else if neutral && frame > review.opened_frame {
+                review.presented = Some(frame);
+            }
+        } else if pressed {
+            self.0 = Some(StopReview { key, expires: now + STOP_CONFIRM_SECS, opened_frame: frame, presented: None });
         }
+        false
+    }
+}
+
+#[cfg(test)]
+fn test_stop_key(app: AppId) -> StopKey {
+    StopKey { account: 1, login: 1, app, revision: 1, game_instance: 1, drawer: 1, visit: 1, page: 1 }
+}
+
+static NEXT_DRAWER_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(super) enum QaTabReport {
+    Stock(Section),
+    Help,
+}
+impl std::fmt::Debug for QaTabReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self { Self::Stock(section) => std::fmt::Debug::fmt(section, f), Self::Help => f.write_str("Help") }
     }
 }
 
@@ -1180,6 +1222,9 @@ pub struct QuickAccess {
     // Block the return frame, including pointer clicks on the underlying list.
     protect_decky: bool,
     stop: StopConfirmation,
+    instance: u64,
+    visit: u64,
+    report: help_report::Flow,
     last_wake_epoch: u64,
 }
 
@@ -1274,6 +1319,9 @@ impl QuickAccess {
             pending: PendingInput::default(),
             protect_decky: false,
             stop: StopConfirmation::default(),
+            instance: NEXT_DRAWER_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            visit: 1,
+            report: help_report::Flow::default(),
             last_wake_epoch: current_wake_epoch(),
         }
     }
@@ -1319,6 +1367,7 @@ impl QuickAccess {
         self.closing.get_or_insert(now);
         self.pending = PendingInput::default();
         self.stop.0 = None;
+        self.report.leave();
     }
 
     fn dismiss_outside(&mut self, now: f64, focused: bool, editing: bool) -> bool {
@@ -1411,26 +1460,28 @@ impl QuickAccess {
     }
 
     /// Read without changing focus, requesting input or waking any plugin.
-    pub(super) fn qa_snapshot(&self) -> (Section,Option<Id>,Option<Rect>,Option<String>) {
-        if self.closing.is_some() {return (self.section,None,None,None);}
+    pub(super) fn qa_snapshot(&self) -> (QaTabReport,Option<Id>,Option<Rect>,Option<String>) {
+        let tab = self.active_steam_tab().section().map_or(QaTabReport::Help, QaTabReport::Stock);
+        if self.closing.is_some() {return (tab,None,None,None);}
         #[cfg(target_os="linux")]
-        if self.section==Section::Decky && self.decky.editing(){return (self.section,None,None,None);}
+        if !self.help_active && self.section==Section::Decky && self.decky.editing(){return (tab,None,None,None);}
+        if self.report.owns_input() { return (tab,None,None,None); }
         let f=self.active_focus();
         if self.steam_mode && self.body_input_gate.blocked() {
             // Do not report a focus witness from the invisible/shifted body.
             return if f.current.is_some_and(is_qa_tab)
                 && f.focused().is_some_and(|(_, place)| place == Place::Bar) {
-                (self.section, f.current, f.focused().map(|f| f.0), None)
+                (tab, f.current, f.focused().map(|f| f.0), None)
             } else {
-                (self.section, None, None, None)
+                (tab, None, None, None)
             };
         }
         #[cfg(target_os="linux")]
         if self.section == Section::Decky && !self.help_active && f.current == Some(qa_id("p08-open")) {
             return if self.decky.collection_entry_focused() {
-                (self.section, f.current, f.focused().map(|f| f.0), None)
+                (tab, f.current, f.focused().map(|f| f.0), None)
             } else {
-                (self.section, None, None, None)
+                (tab, None, None, None)
             };
         }
         #[cfg(target_os="linux")]
@@ -1441,7 +1492,7 @@ impl QuickAccess {
         }else{None};
         #[cfg(not(target_os="linux"))]
         let plugin=None;
-        (self.section,f.current,f.focused().map(|f|f.0),plugin)
+        (tab,f.current,f.focused().map(|f|f.0),plugin)
     }
 
     fn active_focus(&self) -> &Focus {
@@ -1473,6 +1524,9 @@ impl QuickAccess {
     }
 
     fn leave_current_section(&mut self) {
+        self.visit = self.visit.wrapping_add(1).max(1);
+        self.report.leave();
+        self.stop.0 = None;
         if self.help_active {
             self.reset_help_visit();
         }
@@ -1606,6 +1660,14 @@ impl QuickAccess {
 
     #[cfg(target_os = "linux")]
     pub(super) fn capture_receipt_text(&mut self, ctx: &egui::Context, owner: Option<u64>) {
+        if self.report.owns_input() {
+            let valid = self.help_active && self.closing.is_none() && super::handoff::focused(ctx)
+                && self.report.scope().is_some_and(|s| owner == Some(s.account));
+            self.report.capture_text(ctx, valid);
+            self.receipt_text_shield = true;
+            self.pending = PendingInput::default();
+            return;
+        }
         let owner = owner.filter(|_| {
             self.section == Section::Decky && !self.help_active && self.closing.is_none()
                 && !self.protect_decky && !self.body_input_gate.blocked() && super::handoff::focused(ctx)
@@ -1691,7 +1753,7 @@ impl QuickAccess {
             return false;
         }
         self.closing.is_none() && !self.protect_decky
-            && !self.preset_owns_input() && self.stop.0.is_none()
+            && !self.preset_owns_input() && !self.report.owns_input() && self.stop.0.is_none()
     }
 
     fn preset_owns_input(&self) -> bool {
@@ -1737,6 +1799,35 @@ impl QuickAccess {
                 if self.closing.is_some() { break; }
             }
             return;
+        }
+        let report_visit = self.help_active
+            && matches!(&self.help_visit, HelpVisit::Report { .. });
+        let toggle = presses.iter().any(|&(press, _)| press == Press::QuickAccess);
+        if self.report.owns_input() {
+            self.pending = PendingInput { block_activate: true, ..Default::default() };
+            if toggle {
+                self.close(now);
+            } else {
+                for &(press, from_keys) in presses {
+                    self.report.editor_press(press, from_keys);
+                }
+            }
+            return;
+        }
+        if (report_visit || self.stop.0.is_some()) && toggle {
+            self.close(now);
+            return;
+        }
+        if presses.iter().any(|&(press, _)| press == Press::B) {
+            if self.stop.0.is_some() {
+                self.stop.0 = None;
+                self.pending = PendingInput { block_activate: true, ..Default::default() };
+                return;
+            }
+            if report_visit {
+                self.queue_help_back();
+                return;
+            }
         }
         #[cfg(target_os = "linux")]
         if self.receipt_text_shield || self.decky.has_receipt_text() {
@@ -2183,7 +2274,7 @@ fn launcher_chrome_rejects_preview_protected_and_closing_drawer() {
     drawer.protect_decky = true;
     assert!(!drawer.ordinary_launcher_chrome());
     drawer.protect_decky = false;
-    drawer.stop.0 = Some((42, 2.0));
+    drawer.stop.0 = Some(StopReview { key: test_stop_key(42), expires: 2.0, opened_frame: 1, presented: None });
     assert!(!drawer.ordinary_launcher_chrome());
     drawer.stop.0 = None;
     drawer.select(Section::Performance);
@@ -2728,10 +2819,10 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         (panel, clicked, panel)
     };
     #[cfg(target_os="linux")]
-    let editing = drawer.receipt_text_shield || drawer.decky.has_receipt_text()
+    let editing = drawer.report.owns_input() || drawer.receipt_text_shield || drawer.decky.has_receipt_text()
         || (!drawer.help_active && drawer.decky.editing());
     #[cfg(not(target_os="linux"))]
-    let editing = false;
+    let editing = drawer.report.owns_input();
     // A game layer's RawInput is synthetic. Use its actual seat focus
     // as well. A seat without a keyboard still accepts controller input.
     let focused = !bp.chat_input_blocked && super::handoff::focused(ui.ctx());
@@ -2823,7 +2914,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none(),
         decky_subpage, &input, active_rail_tabs, section.focus.current,
     );
-    let help_focus = help_active.then(|| drawer.help_visit.default_focus()).flatten();
+    let help_focus = if help_active && matches!(&drawer.help_visit, HelpVisit::Report { .. }) {
+        Some(scoped_help_report_focus(&drawer.report))
+    } else {
+        help_active.then(|| drawer.help_visit.default_focus()).flatten()
+    };
     let preferred_entry = if steam_skin && active && !decky_subpage && input.dir == Some(Dir::Right)
         && section.focus.current.is_some_and(|id| active_rail_ids.contains(&id))
     {
@@ -2934,9 +3029,24 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     } else {
         None
     };
-    if drawer.stop.0.is_some_and(|(id, _)| playing != Some(id) || !drawer.stop.armed(id, now)) {
-        drawer.stop.0 = None;
-    }
+    let (login, game_instance) = f.app.qam_identity_epochs();
+    let logged_in = f.app.state.phase == client::state::Phase::LoggedIn
+        && f.app.state.steam_id != 0 && !f.app.login.cancelling && f.app.login.signing_in.is_none();
+    let modal_clear = !bp.osk_open() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none() && bp.game_gear_menu.is_none();
+    let stop_key = playing.filter(|id| *id != 0 && logged_in && !f.app.demo
+        && f.app.state.playing_revision != 0 && f.app.state.launching.is_none())
+        .map(|app| StopKey { account: f.app.state.steam_id, login, app, revision: f.app.state.playing_revision,
+            game_instance, drawer: drawer.instance, visit: drawer.visit, page: bp.page_focus_epoch });
+    drawer.stop.observe(stop_key, now);
+    let report_scope = logged_in.then_some(help_report::Scope { account: f.app.state.steam_id,
+        login, drawer: drawer.instance, visit: drawer.visit });
+    let restore_report = report_scope.filter(|scope| drawer.report.owner() != Some((scope.account, scope.login)))
+        .and_then(|scope| f.app.qam_report_draft(scope.account, scope.login).map(str::to_owned));
+    drawer.report.observe(report_scope, help_active && focused && modal_clear && !f.app.exiting);
+    if let Some(draft) = restore_report { drawer.report.restore_draft(draft); }
+
 
     let hide_outer_header = steam_skin && steam_tab_hides_outer_header(active_steam_tab);
     let pane_bottom = steam_layout.map_or(content_pane.bottom(), |layout| layout.viewport.bottom());
@@ -2985,7 +3095,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             place: Place::Bar,
             open_style: true,
         };
-        close |= live_banner(&mut rows, bp, f, &mut drawer.stop, playing, download.as_ref());
+        let destructive_ready = active && !animating && !body_input_blocked && bp.active && modal_clear
+            && !f.app.exiting && drawer.closing.is_none() && !drawer.report.owns_input()
+            && rows.ui.opacity() >= 0.99;
+        close |= live_banner(&mut rows, bp, f, &mut drawer.stop, playing, download.as_ref(),
+            stop_key, destructive_ready);
     }
     let top = viewport.top() - section.scroll.pos;
     let body_start_y = if hide_outer_header {
@@ -3001,7 +3115,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         }
     } else if let Some(style) = gap12 {
         let inset = match active_steam_tab {
-            SteamRailTab::Media => 15.0, SteamRailTab::Help => 19.0,
+            SteamRailTab::Media => 35.0, SteamRailTab::Help => 39.0,
             SteamRailTab::Friends => 22.0, SteamRailTab::Notifications => 20.0,
             _ => 16.0,
         };
@@ -3024,7 +3138,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         open_style: true,
     };
     if !pinned {
-        close |= live_banner(&mut rows, bp, f, &mut drawer.stop, playing, download.as_ref());
+        let destructive_ready = active && !animating && !body_input_blocked && bp.active && modal_clear
+            && !f.app.exiting && drawer.closing.is_none() && !drawer.report.owns_input()
+            && rows.ui.opacity() >= 0.99;
+        close |= live_banner(&mut rows, bp, f, &mut drawer.stop, playing, download.as_ref(),
+            stop_key, destructive_ready);
         rows.active &= !close;
     }
     #[cfg(target_os = "linux")]
@@ -3075,8 +3193,19 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     });
     let mut help_nav = None;
     close |= if help_active {
-        let nav = draw_help_visit(&mut rows, gap12, &mut drawer.help_visit, bp, f, pad_mode);
-        help_nav = if input.help_back { Some(HelpNav::Back) } else { nav };
+        help_nav = if matches!(&drawer.help_visit, HelpVisit::Report { .. }) {
+            draw_scoped_help_report(
+                &mut rows,
+                gap12,
+                &mut drawer.report,
+                logged_in,
+                modal_clear && !animating && !body_input_blocked && focused && !close && !f.app.exiting,
+                input.help_back,
+            )
+        } else {
+            let nav = draw_help_visit(&mut rows, gap12, &mut drawer.help_visit, bp, f, pad_mode);
+            if input.help_back { Some(HelpNav::Back) } else { nav }
+        };
         if help_nav == Some(HelpNav::Enter(HelpEntry::Support))
             && let HelpSupport::Local(owner) = help_support
         {
@@ -3195,11 +3324,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             Section::Media => {
                 let browse = t!("Browse soundtracks");
                 let browse_id = qa_id("browse-soundtracks");
-                let open = if let Some(style) = gap12 {
-                    style.action(&mut rows, browse_id, browse)
-                } else {
-                    qa_button(&mut rows, browse_id, icons::NOTE, browse, icons::CARET_RIGHT, false)
-                };
+                let open = help_action(&mut rows, browse_id, browse, true, gap12).0;
                 if open {
                     play_sound(bp, f, Cue::Confirm);
                     bp.switch_tab(Tab::Library, f.now, true);
@@ -3385,7 +3510,17 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     if !close && steam_tab_clicked.is_none() && let Some(nav) = help_nav {
         ui.ctx().memory_mut(|m| m.surrender_focus(qa_id("help-draft-edit")));
+        let leaving_report = nav == HelpNav::Back
+            && matches!(&drawer.help_visit, HelpVisit::Report { .. });
         apply_help_nav(&mut drawer.help_visit, section, nav, help_support);
+        if leaving_report {
+            drawer.report.leave();
+        } else if nav == HelpNav::Enter(HelpEntry::Report)
+            && matches!(&drawer.help_visit, HelpVisit::Report { .. })
+        {
+            drawer.report.open();
+            enter_help_view(section, scoped_help_report_focus(&drawer.report));
+        }
         if steam_skin { drawer.body_input_gate.selected(SteamRailTab::Help); }
         play_sound(bp, f, if nav == HelpNav::Back { Cue::Back } else { Cue::Confirm });
         ui.ctx().request_repaint();
@@ -3476,6 +3611,19 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         }
     } else if !allow_preset_preview || drawer.closing.is_some() {
         drawer.perf_profile.preset_preview.dismiss();
+    }
+    if drawer.report.owns_input() {
+        let valid = focused && bp.active && !close && !animating && drawer.help_active
+            && drawer.closing.is_none() && !body_input_blocked && modal_clear && !f.app.exiting
+            && drawer.report.scope() == report_scope && report_scope.is_some();
+        // On Linux pre-map capture already consumed the raw text; on other
+        // hosts this handles the editor's real physical input directly.
+        drawer.report.capture_text(ui.ctx(), valid);
+        drawer.report.draw_editor(ui, screen, s, &theme, now, valid);
+        drawer.pending = PendingInput { block_activate: true, ..Default::default() };
+    }
+    if let Some(scope) = report_scope.filter(|scope| drawer.report.owner() == Some((scope.account, scope.login))) {
+        f.app.set_qam_report_draft(scope.account, scope.login, drawer.report.draft());
     }
     bp.quick_access = Some(drawer);
 }
@@ -3916,12 +4064,23 @@ fn w200_gap12_selected_rail_changes_only_native_focused_ink() {
     }
 }
 
-fn running_banner_rows(rows: &mut DrawerRows<'_>, state: &client::State, id: AppId, armed: bool) -> (bool, bool) {
+fn full_row_visible(rows: &DrawerRows<'_>, rect: Rect) -> bool {
+    rows.active && rows.ui.is_enabled() && rect.is_positive() && rect.is_finite()
+        && rows.clip.intersect(rows.ui.clip_rect()).contains_rect(rect)
+}
+
+fn running_banner_rows(rows: &mut DrawerRows<'_>, state: &client::State, id: AppId, armed: bool) -> (bool, bool, bool) {
     running_game(rows, state, id);
     let view = qa_button(rows, Id::unique(("bp-qa-view", id)), icons::PLAY, t!("View game"), "", false);
+    let steam = is_steam_skin(rows.ui.ctx());
+    let height = if steam { 48.0 } else if rows.open_style { 56.0 } else { 50.0 };
+    let bleed = if steam { steam_skin_panels::QAM_CONTENT_PAD_X * rows.s } else { 0.0 };
+    let rect = Rect::from_min_max(pos2(rows.span.min - bleed, rows.y),
+        pos2(rows.span.max + bleed, rows.y + height * rows.s));
+    let full = full_row_visible(rows, rect);
     let label = if armed { t!("Select again to stop") } else { t!("Stop game") };
     let stop = qa_button(rows, Id::unique(("bp-qa-stop", id)), icons::STOP, label, "", true);
-    (view, stop)
+    (view, stop, full)
 }
 
 fn live_banner(
@@ -3931,21 +4090,36 @@ fn live_banner(
     stop: &mut StopConfirmation,
     playing: Option<AppId>,
     download: Option<&DownloadStatus>,
+    key: Option<StopKey>,
+    destructive_ready: bool,
 ) -> bool {
     if let Some(id) = playing {
-        let (view, pressed) = running_banner_rows(rows, &f.app.state, id, stop.armed(id, f.now));
+        let (view, pressed, full) = running_banner_rows(rows, &f.app.state, id, key.is_some_and(|key| stop.armed(key, f.now)));
         if view {
+            stop.0 = None;
             bp.open(Page::Game(id), f.now);
             return true;
         }
-        if pressed {
-            if stop.select(id, f.now) {
-                f.app.client.send(Command::StopGame { app_id: id });
+        let frame = rows.ui.ctx().cumulative_frame_nr();
+        let neutral = rows.ui.input(|i| !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released());
+        if let Some(key) = key {
+            if stop.frame(key, f.now, frame, full && destructive_ready, pressed, neutral) {
+                // Exact root state is still the one that was reviewed. No
+                // generic Stop from another tab, cropped row or new launch.
+                let (login, instance) = f.app.qam_identity_epochs();
+                if f.app.state.steam_id == key.account && f.app.state.playing == Some(key.app)
+                    && f.app.state.playing_revision == key.revision && login == key.login && instance == key.game_instance
+                {
+                    f.app.client.send(Command::StopGame { app_id: key.app });
+                    return true;
+                }
             }
+        } else { stop.0 = None; }
+        if pressed || stop.0.is_some_and(|r| r.presented.is_none()) {
             rows.ui.ctx().request_repaint();
         }
-        if let Some((_, expires)) = stop.0 {
-            rows.ui.ctx().request_repaint_after(Duration::from_secs_f64((expires - f.now).max(0.0)));
+        if let Some(review) = stop.0 {
+            rows.ui.ctx().request_repaint_after(Duration::from_secs_f64((review.expires - f.now).max(0.0)));
         }
     } else if let Some(d) = download {
         let s = rows.s;
@@ -7829,6 +8003,152 @@ impl HelpRoute {
     }
 }
 
+fn help_action(rows: &mut DrawerRows<'_>, id: Id, label: &str, enabled: bool, gap12: Option<Gap12>) -> (bool, bool) {
+    let (height, gap, font) = if let Some(style) = gap12 {
+        (style.px(60.0).max(paint::MIN_HIT_TARGET_PX), style.px(30.0), style.px(24.0))
+    } else { (paint::row_height(40.0, rows.s), 20.0 * rows.s, 16.0 * rows.s) };
+    let rect = Rect::from_min_max(pos2(rows.span.min, rows.y), pos2(rows.span.max, rows.y + height));
+    rows.y = rect.bottom() + gap;
+    let full = full_row_visible(rows, rect) && enabled;
+    let hit = enabled.then(|| rows.focus.item(rows.ui, id, rect, if full { rows.clip } else { Rect::NOTHING }, rows.place));
+    let focused = hit.as_ref().is_some_and(|h| h.focused);
+    let p = rows.ui.painter().with_clip_rect(rows.clip.intersect(rect));
+    let bg = if focused { SpPalette::FOCUS_BG } else { Color32::from_rgb(50, 55, 61) };
+    let ink = if !enabled { rows.theme.text_faint } else if focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
+    p.rect_filled(rect, paint::radius(2.0 * rows.s), bg);
+    if focused { rows.focus.hide_ring(); }
+    paint::line(&p, rect.center(), Align2::CENTER_CENTER, label, w::font(font), ink, (rect.width() - 20.0 * rows.s).max(1.0));
+    (full && hit.is_some_and(|h| h.activated), full)
+}
+
+fn report_text(rows: &mut DrawerRows<'_>, text: &str) {
+    let text = if text.is_empty() { t!("No report text yet") } else { text };
+    // The review contains the entire bounded draft, not an ellipsized preview.
+    let r = paint::wrapped(rows.ui.painter(), pos2(rows.span.min, rows.y), text,
+        w::font(17.5 * rows.s), rows.theme.text, rows.span.span().max(1.0), 1024);
+    rows.y = r.bottom() + 20.0 * rows.s;
+}
+
+fn scoped_help_report_focus(report: &help_report::Flow) -> Id {
+    use help_report::Stage;
+    if report.scope().is_none() {
+        return qa_id("help-detail-back");
+    }
+    qa_id(match report.stage {
+        Stage::Home => "help-report-open",
+        Stage::Editing => "help-report-edit",
+        Stage::Review => "help-report-confirm",
+        Stage::Confirm => "help-report-send",
+        Stage::Failed => "help-report-retry",
+        Stage::Sending | Stage::Accepted => "help-detail-back",
+    })
+}
+
+fn draw_scoped_help_report(
+    rows: &mut DrawerRows<'_>,
+    style: Option<Gap12>,
+    report: &mut help_report::Flow,
+    logged_in: bool,
+    foreground: bool,
+    pending_back: bool,
+) -> Option<HelpNav> {
+    use help_report::Stage;
+    let before = rows.active;
+    rows.active &= foreground && !pending_back && !report.owns_input();
+    let frame = rows.ui.ctx().cumulative_frame_nr();
+    let neutral = rows.ui.input(|i| {
+        !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
+    });
+    let action = |rows: &mut DrawerRows<'_>, key: &str, label: &str, enabled: bool| {
+        let (activated, full) = help_action(rows, qa_id(key), label, enabled, style);
+        (rows.active && enabled && activated, full)
+    };
+    rows.caption(&HelpEntry::Report.label());
+    let stage = report.stage;
+    if report.scope().is_none() {
+        if logged_in {
+            rows.note(t!("Report unavailable"));
+        } else {
+            rows.note(t!("Sign in"));
+        }
+    } else {
+        match stage {
+            Stage::Home => {
+                if action(rows, "help-report-open", &HelpEntry::Report.label(), true).0 {
+                    report.open();
+                }
+            }
+            Stage::Editing => {
+                rows.note(t!("Describe the issue. Do not include passwords or personal information."));
+                report_text(rows, report.draft());
+                if action(rows, "help-report-edit", t!("Edit report"), true).0 {
+                    report.edit(frame);
+                }
+                let can_review = !report.owns_input() && !report.draft().trim().is_empty();
+                if action(rows, "help-report-review", t!("Review report"), can_review).0 {
+                    report.review();
+                }
+            }
+            Stage::Review => {
+                rows.note(t!("Review the report before submitting."));
+                report_text(rows, report.draft());
+                let (activated, full) = action(rows, "help-report-confirm", t!("Confirm report"), true);
+                let active = rows.active;
+                report.presented(frame, active && full, active && activated, neutral);
+                if active && activated {
+                    report.confirm(frame);
+                }
+                if action(rows, "help-report-revise", t!("Edit report"), true).0 {
+                    report.edit_from_review();
+                }
+            }
+            Stage::Confirm => {
+                rows.note(t!("No verified report submission service is configured. The report cannot be sent."));
+                report_text(rows, report.draft());
+                let (activated, full) = action(rows, "help-report-send", t!("Check submission availability"), true);
+                let active = rows.active;
+                report.presented(frame, active && full, active && activated, neutral);
+                if active && activated {
+                    report.submit(frame);
+                }
+                if action(rows, "help-report-revise", t!("Edit report"), true).0 {
+                    report.edit_from_review();
+                }
+            }
+            Stage::Sending => {
+                rows.note(t!("Sending report…"));
+            }
+            Stage::Failed => {
+                rows.note(t!("Report not sent. Your draft is retained."));
+                rows.note(t!("Submission is unavailable until a verified service is configured."));
+                if action(rows, "help-report-retry", t!("Try again"), true).0 {
+                    report.retry();
+                }
+                if action(rows, "help-report-revise", t!("Edit report"), true).0 {
+                    report.edit_from_review();
+                }
+            }
+            Stage::Accepted => {
+                if let Some(id) = report.receipt() {
+                    rows.note(&format!("{}: {}", t!("Report accepted"), id));
+                }
+            }
+        }
+    }
+    let back_label = if stage == Stage::Accepted { t!("Done") } else { t!("Back") };
+    let clicked_back = action(rows, "help-detail-back", back_label, !report.owns_input()).0;
+    rows.active = before;
+    if pending_back || clicked_back {
+        if !report.back() || report.stage == Stage::Home {
+            return Some(HelpNav::Back);
+        }
+        rows.focus.current = Some(scoped_help_report_focus(report));
+    } else if report.stage != stage {
+        rows.focus.current = Some(scoped_help_report_focus(report));
+    }
+    None
+}
+
 fn steam_help_rows(rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>, pad_mode: bool) {
     use super::{PictureSurface, input};
     let launcher = bp.surface == PictureSurface::Launcher;
@@ -7880,6 +8200,14 @@ fn steam_help_rows(rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>, pa
     );
 }
 
+#[test]
+fn w13_qam_snapshot_uses_actual_help_and_media_rail() {
+    let mut q = QuickAccess::new(0.0, Section::Media);
+    q.steam_mode = true;
+    assert_eq!(format!("{:?}", q.qa_snapshot().0), "Media");
+    q.select_steam_tab(SteamRailTab::Help);
+    assert_eq!(format!("{:?}", q.qa_snapshot().0), "Help");
+}
 #[test]
 fn m4_help_host_routes_filter_the_receiver_not_just_the_recognized_chord() {
     let family = paint::GlyphFamily::Xbox;
@@ -7933,10 +8261,10 @@ mod tests {
             let mut drawer = QuickAccess::new(0.0, Section::Performance);
             drawer.input(&[(Press::A, keyboard)], 1.0);
             assert!(drawer.pending.press);
-            assert!(!drawer.stop.select(42, 1.0));
+            assert!(!drawer.stop.frame(test_stop_key(42), 1.0, 1, true, true, true));
             drawer.input(&[(Press::Move(Dir::Down), keyboard)], 1.1);
             drawer.input(&[(Press::A, keyboard)], 1.1);
-            assert!(!drawer.pending.press && !drawer.stop.armed(42, 1.1));
+            assert!(!drawer.pending.press && !drawer.stop.armed(test_stop_key(42), 1.1));
             let _ = std::mem::take(&mut drawer.pending);
             drawer.input(&[(Press::Rb, keyboard), (Press::A, keyboard)], 1.2);
             assert!(!drawer.pending.press);
@@ -8059,13 +8387,23 @@ mod tests {
     }
 
     #[test]
-    fn stopping_requires_a_second_selection_for_the_same_game_before_timeout() {
+    fn stopping_requires_visible_review_and_fresh_same_instance_selection() {
         let mut stop = StopConfirmation::default();
-        assert!(!stop.select(42, 0.0));
-        assert!(!stop.select(99, 1.0));
-        assert!(!stop.select(99, 1.0 + STOP_CONFIRM_SECS));
-        assert!(stop.select(99, 2.0 + STOP_CONFIRM_SECS));
-        assert!(!stop.select(99, 3.0 + STOP_CONFIRM_SECS));
+        let a = test_stop_key(42);
+        assert!(!stop.frame(a, 0.0, 1, true, true, true));
+        assert!(!stop.frame(a, 0.0, 1, true, true, true)); // same frame
+        assert!(!stop.frame(a, 0.1, 2, true, true, true)); // no neutral review
+        assert!(!stop.frame(a, 0.2, 3, true, false, true));
+        assert!(!stop.frame(StopKey { revision: 2, ..a }, 0.3, 4, true, true, true));
+        assert!(!stop.frame(a, 0.4, 5, true, true, true));
+        assert!(!stop.frame(a, 0.5, 6, false, false, true)); // clipped clears
+        assert!(stop.0.is_none());
+        assert!(!stop.frame(a, 1.0, 7, true, true, true));
+        assert!(!stop.frame(a, 1.1, 8, true, false, true));
+        assert!(stop.frame(a, 1.2, 9, true, true, true));
+        assert!(stop.0.is_none());
+        assert!(!stop.frame(a, 2.0, 10, true, true, true));
+        assert!(!stop.frame(a, 2.0 + STOP_CONFIRM_SECS, 11, true, true, true));
     }
 
     #[test]

@@ -26,6 +26,26 @@ pub struct VoiceSessionScope {
     pub epoch: u64,
 }
 
+/// A room admission observed at the explicit listening-consent UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VoiceRoomTicket {
+    pub session: VoiceSessionScope,
+    pub group: u64,
+    pub room: u64,
+    pub lease: u64,
+}
+
+impl VoiceRoomTicket {
+    pub fn identifies(self, session: VoiceSessionScope) -> bool {
+        session == self.session && session.account != 0 && session.epoch != 0
+            && self.group != 0 && self.room != 0 && self.lease != 0
+    }
+
+    pub fn target(self) -> CallTarget {
+        CallTarget::Room { group: self.group, room: self.room }
+    }
+}
+
 /// A particular call within an authenticated connection. Never persisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VoiceCallScope {

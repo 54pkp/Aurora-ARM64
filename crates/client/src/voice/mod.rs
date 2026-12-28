@@ -38,7 +38,7 @@ use machine::{Action, Input, Machine, Notice, Reply, Session};
 use model::SteamId;
 use model::voice::{
     AudioDevice, CallEnd, CallPhase, CallTarget, VoiceCallScope, VoiceEvent, VoiceOp,
-    VoiceSessionScope, VoiceSettings, VoiceState,
+    VoiceRoomTicket, VoiceSessionScope, VoiceSettings, VoiceState,
 };
 use net::{Connection, Packet};
 use proto::webui::*;
@@ -70,7 +70,7 @@ enum Msg {
     Disconnected(VoiceSessionScope),
     Groups(VoiceSessionScope, ActiveGroups),
     MembershipChanged(VoiceSessionScope),
-    JoinRoom(VoiceSessionScope, u64, u64, Option<u64>),
+    JoinRoom(VoiceRoomTicket),
     RejoinRoom(VoiceCallScope, u64, u64),
     Op(VoiceSessionScope, VoiceOp),
     CallOp(VoiceCallScope, VoiceOp, u64),
@@ -234,11 +234,6 @@ impl Voice {
     pub fn op_session_scoped(&self, origin: VoiceSessionScope, op: VoiceOp) {
         let ingress = self.ingress.lock().unwrap();
         if ingress.session != Some(origin) { return; }
-        if let VoiceOp::JoinRoom { group, room } = &op {
-            let lease = ingress.groups.as_ref().and_then(|g| g.voice_room_lease(*group, *room));
-            let _ = self.tx.send(Msg::JoinRoom(origin, *group, *room, lease));
-            return;
-        }
         if matches!(
             op,
             VoiceOp::CallFriend(_)
@@ -250,6 +245,20 @@ impl Voice {
         {
             let _ = self.tx.send(Msg::Op(origin, op));
         }
+    }
+
+    /// Only a ticket frozen by the original explicit listening confirmation
+    /// may enter the actor. Re-read the same authenticated registry, never
+    /// replace an expired ticket with the current lease.
+    pub fn join_room_scoped(&self, ticket: VoiceRoomTicket) -> bool {
+        let ingress = self.ingress.lock().unwrap();
+        if ingress.session != Some(ticket.session)
+            || !ingress.groups.as_ref().is_some_and(|groups|
+                groups.matches_voice_ticket(ticket.session, ticket))
+        {
+            return false;
+        }
+        self.tx.send(Msg::JoinRoom(ticket)).is_ok()
     }
 
     /// Capture the scope when presenting an explicit confirmation, never
@@ -1583,11 +1592,24 @@ async fn run(
             Msg::MembershipChanged(scope) if runner.is_current(&machine, scope) => {
                 runner.end_unauthorized_room(&mut machine);
             }
-            Msg::JoinRoom(scope, group, room, lease) if runner.is_current(&machine, scope) => {
+            Msg::JoinRoom(ticket) if runner.is_current(&machine, ticket.session) => {
                 runner.end_unauthorized_room(&mut machine);
                 if machine.call_scope().is_none() {
-                    runner.room_lease = lease.map(|v| (group, room, v));
-                    runner.op(&mut machine, scope, VoiceOp::JoinRoom { group, room });
+                    if runner.groups.as_ref().is_some_and(|groups|
+                        groups.matches_voice_ticket(ticket.session, ticket))
+                    {
+                        runner.room_lease = Some((ticket.group, ticket.room, ticket.lease));
+                        // Internal machine operation is unchanged and has its
+                        // own lease checks before protocol dispatch/egress.
+                        runner.op(&mut machine, ticket.session, VoiceOp::JoinRoom {
+                            group: ticket.group, room: ticket.room,
+                        });
+                    } else {
+                        runner.room_lease = None;
+                        (runner.sink)(Event::VoiceRejected(
+                            "Voice room membership changed; confirm again.".into(),
+                        ));
+                    }
                 }
             }
             Msg::RejoinRoom(call, group, room) if runner.is_current(&machine, call.session) => {
@@ -1692,6 +1714,57 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_w13_voice_ingress_keeps_ticket_instead_of_reminting_at_enqueue() {
+        // No actor runner, CM, media backend, or devices: a synthetic mailbox
+        // exercises exactly the production ingress method and actor predicate.
+        let scope = VoiceSessionScope { account: 7, epoch: 1 };
+        let groups = ActiveGroups::default();
+        groups.test_replace_voice_room(9, 8);
+        let old = VoiceRoomTicket { session: scope, group: 9, room: 8,
+            lease: groups.voice_room_lease(9, 8).unwrap() };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let voice = Voice { tx, ingress: Mutex::new(Ingress { session: Some(scope), groups: Some(groups.clone()) }),
+            epoch: Arc::new(AtomicU64::new(scope.epoch)), capture: Arc::new(CaptureControl::default()) };
+        voice.op_session_scoped(scope, VoiceOp::JoinRoom { group: 9, room: 8 });
+        assert!(rx.try_recv().is_err());
+        assert!(voice.join_room_scoped(old));
+        let queued = rx.try_recv().unwrap();
+        groups.test_replace_voice_room(9, 10);
+        groups.test_replace_voice_room(9, 8);
+        let fresh = VoiceRoomTicket { lease: groups.voice_room_lease(9, 8).unwrap(), ..old };
+        assert_ne!(old, fresh);
+        assert!(matches!(queued, Msg::JoinRoom(ticket) if ticket == old &&
+            !groups.matches_voice_ticket(scope, ticket)));
+        assert!(!voice.join_room_scoped(old));
+        assert!(rx.try_recv().is_err());
+        assert!(voice.join_room_scoped(fresh));
+        assert!(matches!(rx.try_recv(), Ok(Msg::JoinRoom(ticket)) if ticket == fresh));
+        *voice.ingress.lock().unwrap() = Ingress { session: Some(VoiceSessionScope { epoch: 2, ..scope }),
+            groups: Some(groups) };
+        assert!(!voice.join_room_scoped(fresh));
+    }
+
+    #[test]
+    fn ui_w13_voice_failed_room_retry_starts_muted_and_old_call_cannot_grant() {
+        let scope = VoiceSessionScope { account: 7, epoch: 1 };
+        let op = || Input::Op(VoiceOp::JoinRoom { group: 9, room: 8 });
+        let mut machine = Machine::new(0, VoiceSettings::default());
+        machine.bind_session(scope);
+        machine.handle_session(scope, op());
+        let old = machine.call_scope().unwrap();
+        assert!(machine.muted());
+        assert!(!machine.microphone_authorized());
+        machine.handle_call(old, Input::Reply(Reply::Offer(Err("synthetic refused".into()))));
+        assert!(machine.call_scope().is_none());
+        machine.handle_session(scope, op());
+        let fresh = machine.call_scope().unwrap();
+        assert_ne!(old, fresh);
+        assert!(machine.grant_microphone(old).is_empty());
+        assert!(machine.muted());
+        assert!(!machine.microphone_authorized());
+    }
 
     #[test]
     fn ui_w12_untagged_room_move_cannot_restart_repeat_admission() {

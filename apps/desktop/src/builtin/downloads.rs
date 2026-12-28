@@ -156,7 +156,249 @@ impl ReconnectSweep {
     }
 }
 
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CapsuleWorker {
+    pub owner: model::SteamId,
+    pub app: model::AppId,
+    pub job: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CapsulePhase {
+    Preparing,
+    Network,
+    Disk,
+    Checking,
+    Finishing,
+    Unknown,
+    Paused,
+    Failed,
+    Offline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CapsuleTransfer {
+    pub worker: CapsuleWorker,
+    pub phase: CapsulePhase,
+    pub amount: Option<(u64, u64)>,
+}
+
+impl CapsuleTransfer {
+    /// A link to this job is not a Pause/Retry/Resume command. Idle and
+    /// non-active statuses may be painted, but must never register a click.
+    pub(crate) fn focus_target(self) -> Option<CapsuleWorker> {
+        match self.phase {
+            CapsulePhase::Paused | CapsulePhase::Failed | CapsulePhase::Offline => None,
+            _ => Some(self.worker),
+        }
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct CapsuleEvidence {
+    announced: Option<CapsuleWorker>,
+    sampled: Option<CapsuleWorker>,
+    failure: Option<(CapsuleWorker, std::time::Instant)>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl CapsuleEvidence {
+    fn announce(&mut self, worker: Option<CapsuleWorker>) {
+        if self.announced == worker {
+            return;
+        }
+        self.announced = worker;
+        self.sampled = None;
+        // A new worker supersedes the short error indication of a retired one.
+        if worker.is_some() {
+            self.failure = None;
+        }
+    }
+
+    fn sample(&mut self, d: &model::DownloadStatus) {
+        use model::DownloadPhase::*;
+        let Some(worker) = self.announced.filter(|w| w.app == d.app_id) else { return };
+        match d.phase {
+            Preparing | Checking | Downloading | Finishing if d.error.is_none() => {
+                self.sampled = Some(worker);
+            }
+            // A verify tick is independent of the install worker. Do not
+            // certify it, or the old sample previously held under that AppID.
+            Verifying | Queued => { self.sampled = None; }
+            _ => {}
+        }
+    }
+
+    fn ready(&self, worker: CapsuleWorker) -> bool {
+        self.announced == Some(worker) && self.sampled == Some(worker)
+    }
+
+    fn terminal(&mut self, id: model::AppId, failed: bool, now: std::time::Instant) {
+        if let Some(worker) = self.announced.filter(|w| w.app == id) {
+            self.failure = (failed && self.ready(worker)).then_some((worker, now));
+            self.sampled = None;
+        }
+    }
+
+    fn recent_failure(&self, owner: model::SteamId, online: bool, now: std::time::Instant) -> Option<CapsuleTransfer> {
+        let (worker, recorded) = self.failure?;
+        (worker.owner == owner && online
+            && now.saturating_duration_since(recorded) < std::time::Duration::from_secs(4))
+            .then_some(CapsuleTransfer { worker, phase: CapsulePhase::Failed, amount: None })
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn capsule_sample(
+    worker: CapsuleWorker, d: &model::DownloadStatus, online: bool, paused: bool,
+) -> Option<CapsuleTransfer> {
+    use model::DownloadPhase as Phase;
+    if worker.app != d.app_id || matches!(d.phase, Phase::Queued | Phase::Verifying | Phase::Done) {
+        return None;
+    }
+    let remaining = |done, total| (total > 0 && done < total).then_some((done, total));
+    let (phase, amount) = if d.phase == Phase::Failed {
+        (CapsulePhase::Failed, None)
+    } else if d.error.is_some() {
+        return None;
+    } else if paused || d.paused {
+        (CapsulePhase::Paused, None)
+    } else if !online {
+        (CapsulePhase::Offline, None)
+    } else {
+        match d.phase {
+            Phase::Preparing => (CapsulePhase::Preparing, None),
+            // While checking, the planner has not finalized either total.
+            Phase::Checking => (CapsulePhase::Checking, None),
+            Phase::Finishing => (CapsulePhase::Finishing, None),
+            Phase::Downloading => {
+                let net = remaining(d.downloaded, d.download_total);
+                let disk = remaining(d.disk_done, d.disk_total);
+                if net.is_some() {
+                    (CapsulePhase::Network, net)
+                } else if (d.download_total != 0 && d.downloaded == d.download_total
+                    || d.download_total == 0 && d.downloaded == 0)
+                    && (disk.is_some() || (d.disk_total == 0 && d.disk_speed > 0))
+                {
+                    (CapsulePhase::Disk, disk)
+                } else {
+                    // Never turn an unknown / inconsistent / nonterminal
+                    // fully consumed denominator into 0% or 100%.
+                    (CapsulePhase::Unknown, None)
+                }
+            }
+            _ => unreachable!("non-worker phase was rejected above"),
+        }
+    };
+    Some(CapsuleTransfer { worker, phase, amount })
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn capsule_worker(state: &client::State) -> Option<CapsuleWorker> {
+    if state.phase != client::state::Phase::LoggedIn || state.steam_id == 0 || state.account == "demo" {
+        return None;
+    }
+    let (app, job) = state.held.worker()?;
+    (app != 0 && job != 0).then_some(CapsuleWorker { owner: state.steam_id, app, job })
+}
+
+
+#[cfg(test)]
+mod capsule_tests {
+    use super::*;
+    use model::{DownloadPhase as Phase, DownloadStatus};
+
+    const WORKER: CapsuleWorker = CapsuleWorker { owner: 7, app: 91, job: 5 };
+    fn live(app: model::AppId, phase: Phase) -> DownloadStatus {
+        DownloadStatus { app_id: app, phase, downloaded: 33, download_total: 80, ..Default::default() }
+    }
+
+    #[test]
+    fn ui_w13_native_capsule_ignores_old_17_local_verify_and_waits_for_current_91() {
+        let mut e = CapsuleEvidence::default();
+        e.sample(&live(91, Phase::Downloading)); // no authoritative worker yet
+        e.announce(Some(WORKER));
+        e.sample(&live(17, Phase::Downloading));
+        e.sample(&live(91, Phase::Verifying));
+        assert!(!e.ready(WORKER));
+        assert_eq!(capsule_sample(WORKER, &live(17, Phase::Downloading), true, false), None);
+        assert_eq!(capsule_sample(WORKER, &live(91, Phase::Verifying), true, false), None);
+        e.sample(&live(91, Phase::Downloading));
+        assert!(e.ready(WORKER));
+        e.sample(&live(17, Phase::Downloading)); // a second non-owner task cannot replace it
+        assert!(e.ready(WORKER));
+        let replacement = CapsuleWorker { job: 6, ..WORKER };
+        e.announce(Some(replacement));
+        assert!(!e.ready(WORKER));
+        assert!(!e.ready(replacement));
+        e.sample(&live(91, Phase::Checking));
+        assert!(e.ready(replacement));
+        let new_account = CapsuleWorker { owner: 8, ..replacement };
+        e.announce(Some(new_account));
+        assert!(!e.ready(replacement));
+        assert!(!e.ready(new_account));
+    }
+
+    #[test]
+    fn ui_w13_capsule_keeps_network_disk_offline_paused_unknown_and_publish_distinct() {
+        let mut d = live(91, Phase::Downloading);
+        let summary = |d, online, paused| capsule_sample(WORKER, d, online, paused).unwrap();
+        let row = summary(&d, true, false);
+        assert_eq!((row.phase, row.amount, row.focus_target()), (CapsulePhase::Network, Some((33, 80)), Some(WORKER)));
+        for (online, paused, phase) in [(false, false, CapsulePhase::Offline), (true, true, CapsulePhase::Paused)] {
+            let row = summary(&d, online, paused);
+            assert_eq!((row.phase, row.amount, row.focus_target()), (phase, None, None));
+        }
+        d.downloaded = d.download_total;
+        d.disk_done = 22;
+        d.disk_total = 40;
+        let disk = summary(&d, true, false);
+        assert_eq!((disk.phase, disk.amount), (CapsulePhase::Disk, Some((22, 40))));
+        d.phase = Phase::Checking;
+        let check = summary(&d, true, false);
+        assert_eq!((check.phase, check.amount), (CapsulePhase::Checking, None));
+        d.phase = Phase::Finishing;
+        let finish = summary(&d, true, false);
+        assert_eq!((finish.phase, finish.amount), (CapsulePhase::Finishing, None));
+        d.phase = Phase::Downloading;
+        d.download_total = 0;
+        d.disk_total = 0;
+        d.disk_speed = 0;
+        let unknown = summary(&d, true, false);
+        assert_eq!((unknown.phase, unknown.amount), (CapsulePhase::Unknown, None));
+        d.error = Some("fixture".into());
+        assert!(capsule_sample(WORKER, &d, true, false).is_none()); // contradictory tick
+        d.phase = Phase::Failed;
+        let error = summary(&d, true, false);
+        assert_eq!((error.phase, error.amount, error.focus_target()), (CapsulePhase::Failed, None, None));
+    }
+
+    #[test]
+    fn ui_w13_capsule_retired_failure_is_owned_bounded_and_never_actionable() {
+        let mut e = CapsuleEvidence::default();
+        let now = std::time::Instant::now();
+        e.announce(Some(WORKER));
+        e.sample(&live(91, Phase::Downloading));
+        e.terminal(17, true, now);
+        assert!(e.recent_failure(7, true, now).is_none());
+        e.terminal(91, true, now);
+        assert!(!e.ready(WORKER));
+        e.announce(None);
+        let r = e.recent_failure(7, true, now).unwrap();
+        assert_eq!((r.phase, r.focus_target()), (CapsulePhase::Failed, None));
+        assert!(e.recent_failure(7, false, now).is_none());
+        assert!(e.recent_failure(8, true, now).is_none());
+        assert!(e.recent_failure(7, true, now + std::time::Duration::from_secs(4)).is_none());
+        e.announce(Some(CapsuleWorker { job: 6, ..WORKER }));
+        assert!(e.recent_failure(7, true, now).is_none());
+    }
+}
+
 pub struct Downloads {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    capsule: CapsuleEvidence,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     reconnect: ReconnectSweep,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -828,6 +1070,8 @@ impl Downloads {
     pub fn new(flags: super::settings::SharedFlags) -> Self {
         Self {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            capsule: Default::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             reconnect: Default::default(),
             flags, regions: None, probing: false, probe_attempt: None,
             preferences: Default::default(), settings: Default::default(),
@@ -838,6 +1082,79 @@ impl Downloads {
             history: Default::default(), last_sample: None, cancel_review: None, dragging: None, pending_order: None,
             page_cache: PageListCache::default() }
     }
+
+
+    /// Called after client::State applies this same event. The native session
+    /// publishes (owner, app, job) before starting its transfer ticker, and
+    /// stops/joins that ticker before publishing the terminal result and
+    /// dispatching the next worker. Do not accept AppID-only history.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn observe_capsule(&mut self, event: &client::Event, state: &client::State) {
+        use client::Event;
+        let worker = capsule_worker(state);
+        if matches!(event, Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginFailed(_) | Event::LoginCancelled | Event::ConnectionError { .. })
+        {
+            self.capsule = CapsuleEvidence::default();
+            return;
+        }
+        let prior = self.capsule.announced;
+        self.capsule.announce(worker);
+        match event {
+            // A connection transition cannot reuse a pre-transition speed or
+            // resurrect a click. Offline may still display the same observed
+            // job, but reconnect must see a fresh post-link sample.
+            Event::Link(link) => {
+                self.capsule.failure = None;
+                if *link == client::Link::Online { self.capsule.sampled = None; }
+            }
+            Event::Download(d) if worker.is_some() && prior == worker => self.capsule.sample(d),
+            Event::DownloadFinished { app_id, result } if worker.is_some() && prior == worker => {
+                self.capsule.terminal(*app_id, matches!(result, Err(client::DownloadFinishError::Failed(_))), std::time::Instant::now());
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn capsule_worker_seen(&self, state: &client::State, app: model::AppId) -> bool {
+        capsule_worker(state).filter(|w| w.app == app).is_some_and(|w| self.capsule.ready(w))
+    }
+
+    pub(crate) fn header_capsule(&self, state: &client::State) -> Option<CapsuleTransfer> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            if state.phase != client::state::Phase::LoggedIn || state.steam_id == 0 || state.account == "demo" {
+                return None;
+            }
+            let now = std::time::Instant::now();
+            let Some(worker) = capsule_worker(state) else {
+                return self.capsule.recent_failure(state.steam_id, state.online(), now);
+            };
+            if let Some(error) = self.capsule.recent_failure(state.steam_id, state.online(), now)
+                .filter(|error| error.worker == worker)
+            {
+                return Some(error);
+            }
+            if !self.capsule.ready(worker) || state.download_queue.contains(&worker.app)
+                || state.download_held(worker.app)
+            {
+                return None;
+            }
+            let observed_pause = state.held.paused_for_game(worker.app)
+                || state.held.paused.as_ref().is_some_and(|(app, _)| *app == worker.app);
+            let live = state.downloads.get(&worker.app)?;
+            capsule_sample(worker, live, state.online(), observed_pause)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            // This path has no native owner/job publication. Do not invent
+            // a capsule target from a queue entry or a local verifier.
+            let _ = state;
+            None
+        }
+    }
+
 
     fn sync_page_lists(&mut self, ctx: &Ctx) {
         use std::hash::{Hash, Hasher};
@@ -925,6 +1242,8 @@ impl Extension for Downloads {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.observe_capsule(event, ctx.state);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let owner = ctx.state.steam_id;

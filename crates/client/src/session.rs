@@ -427,6 +427,7 @@ const PERSONA_FLAGS: u32 = 1 | 2 | 16 | 64 | 256 | 4096;
 
 mod achievement_reads;
 mod cloud_policy;
+pub(super) mod beta_access;
 pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
 mod cart_scope;
@@ -1243,7 +1244,7 @@ fn voice_bare_allowed(op: &VoiceOp) -> bool {
 }
 fn voice_session_allowed(scope: VoiceSessionScope, owner: SteamId, op: &VoiceOp) -> bool {
     owner != 0 && scope.account == owner && scope.epoch != 0
-        && matches!(op, VoiceOp::CallFriend(_) | VoiceOp::JoinRoom { .. } | VoiceOp::Accept(_) | VoiceOp::Decline(_) | VoiceOp::ListDevices | VoiceOp::SetSettings(_))
+        && matches!(op, VoiceOp::CallFriend(_) | VoiceOp::Accept(_) | VoiceOp::Decline(_) | VoiceOp::ListDevices | VoiceOp::SetSettings(_))
 }
 fn voice_call_allowed(scope: VoiceCallScope, owner: SteamId, op: &VoiceOp) -> bool {
     owner != 0 && scope.session.account == owner && scope.session.epoch != 0
@@ -1256,17 +1257,19 @@ struct VoiceTransport {
     floor: u64,
     actor: Option<(login_events::LoginEvents, crate::voice::Voice, crate::chat_groups::ActiveGroups)>,
     friends_ready: bool,
+    rooms: crate::VoiceRooms,
     offline_events: Option<login_events::LoginEvents>,
     sink: Sink,
 }
 
 impl VoiceTransport {
-    fn new(sink: &Sink) -> Self {
-        Self { floor: voice_order(), actor: None, friends_ready: false, offline_events: Some(login_events::LoginEvents::new(sink)), sink: sink.clone() }
+    fn new(sink: &Sink, rooms: crate::VoiceRooms) -> Self {
+        Self { floor: voice_order(), actor: None, friends_ready: false, rooms, offline_events: Some(login_events::LoginEvents::new(sink)), sink: sink.clone() }
     }
 
     fn retire(&mut self) {
         self.floor = voice_order();
+        self.rooms.retire();
         self.friends_ready = false;
         // Offline enumeration can also complete asynchronously; revoke it
         // before rebinding, just like the online actor's callbacks.
@@ -1290,9 +1293,10 @@ impl VoiceTransport {
         if me == 0 { groups.retire(); return; }
         let events = login_events::LoginEvents::new(sink);
         let actor = crate::voice::Voice::spawn(events.chat.clone());
-        if actor.set_connection(conn, me).is_none() { groups.retire(); return; }
-        // The actor receives membership from this exact authenticated transport.
+        let Some(scope) = actor.set_connection(conn, me) else { groups.retire(); return; };
+        // Publish the same authenticated registry and actual actor epoch to UI.
         actor.set_groups(groups.clone());
+        self.rooms.bind(scope, groups.clone());
         self.actor = Some((events, actor, groups));
     }
 
@@ -1310,7 +1314,7 @@ impl VoiceTransport {
         if !voice_fresh(stamp, self.floor, owner) {
             return; // Old commands cannot even report errors into the new account.
         }
-        let Some((_, actor, _)) = self.actor.as_ref().filter(|_| live) else {
+        let Some((_, actor, groups)) = self.actor.as_ref().filter(|_| live) else {
             match command {
                 Command::Voice(op) => {
                     if let Some(events) = &self.offline_events {
@@ -1322,6 +1326,14 @@ impl VoiceTransport {
             return;
         };
         match command {
+            Command::VoiceRoomJoinScoped(ticket) => {
+                if !self.rooms.matches(ticket)
+                    || !groups.matches_voice_ticket(ticket.session, ticket)
+                    || ticket.session.account != owner
+                    || !actor.join_room_scoped(ticket) {
+                    voice_rejected(sink, "The voice room membership changed; confirm again.");
+                }
+            }
             Command::Voice(op) if voice_bare_allowed(&op) => actor.op(op),
             // These two methods are the explicit V3 integration seam. The
             // actor must compare the captured scope with Machine's currently
@@ -1433,7 +1445,8 @@ impl Queued {
             transaction_review: None,
             social_order: crate::chat_delivery::stamp(&command),
             community_order: community_target(&command).is_some().then(community_order),
-            voice_order: matches!(&command, Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..)).then(voice_order),
+            voice_order: matches!(&command, Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..)
+                | Command::VoiceRoomJoinScoped(_)).then(voice_order),
             command,
             sleep: None,
             auto_connect: false,
@@ -1470,6 +1483,7 @@ struct Cmds {
     deferred: std::collections::VecDeque<Queued>,
     rx: mpsc::UnboundedReceiver<Queued>,
     cloud: CloudInbox,
+    voice_rooms: crate::VoiceRooms,
     auto_downloads: bool,
     remember_login: bool,
 }
@@ -1492,6 +1506,10 @@ impl Cmds {
                         | Command::StartOffline { .. } | Command::LoginQr => *next = Some(item.command),
                         Command::SetRememberLogin(remember) => {
                             self.remember_login = remember;
+                            continue;
+                        }
+                        Command::CheckAppBeta(request) => {
+                            request.reject(crate::AppBetaResult::SessionChanged);
                             continue;
                         }
                         _ => {
@@ -1528,7 +1546,7 @@ mod login_wait_tests {
 
     fn commands() -> (mpsc::UnboundedSender<Queued>, Cmds) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (tx, Cmds { rx, cloud: CloudInbox::default(), auto_downloads: true, remember_login: true, deferred: Default::default() })
+        (tx, Cmds { rx, cloud: CloudInbox::default(), voice_rooms: Default::default(), auto_downloads: true, remember_login: true, deferred: Default::default() })
     }
 
     #[test]
@@ -2146,8 +2164,8 @@ fn forget_account_storage(account: &str) {
     }
 }
 
-pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: CloudInbox) {
-    let mut cmds = Cmds { rx, auto_downloads: true, remember_login: true, cloud, deferred: Default::default() };
+pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: CloudInbox, voice_rooms: crate::VoiceRooms) {
+    let mut cmds = Cmds { rx, auto_downloads: true, remember_login: true, cloud, voice_rooms, deferred: Default::default() };
     // A login command that arrived while another login was waiting.
     let mut next: Option<Command> = None;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2208,7 +2226,11 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             // Signed out: do not dispatch any carried-over account command,
             // including device requests. A logged-in offline session handles
             // explicit account-independent device enumeration below.
-            Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..) => continue,
+            Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..) | Command::VoiceRoomJoinScoped(_) => continue,
+            Command::CheckAppBeta(request) => {
+                request.reject(crate::AppBetaResult::SessionChanged);
+                continue;
+            }
             _ => continue,
         };
         // A saved login that can't reach Steam isn't a failed login: offer
@@ -2569,7 +2591,7 @@ mod initial_connect_retry_tests {
 
     fn test_commands() -> (mpsc::UnboundedSender<Queued>, Cmds) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (tx, Cmds { rx, cloud: CloudInbox::default(), auto_downloads: true, remember_login: true, deferred: Default::default() })
+        (tx, Cmds { rx, cloud: CloudInbox::default(), voice_rooms: Default::default(), auto_downloads: true, remember_login: true, deferred: Default::default() })
     }
 
     fn dns_lookup_error() -> Error {
@@ -3724,6 +3746,7 @@ struct Online {
     conn: Connection,
     conn_tx: tokio::sync::watch::Sender<Connection>,
     voice: VoiceTransport,
+    beta_access: beta_access::BetaAccess,
     me: SteamId,
     account: String,
     friends: HashMap<SteamId, Relationship>,
@@ -5732,6 +5755,7 @@ mod reconnect_backoff_tests {
             let mut cmds = Cmds {
                 rx,
                 cloud: CloudInbox::default(),
+                voice_rooms: Default::default(),
                 auto_downloads: true,
                 remember_login: true,
                 deferred: Default::default(),
@@ -6004,7 +6028,8 @@ async fn online(
     let mut st = Online {
         conn: conn.clone(),
         conn_tx,
-        voice: VoiceTransport::new(sink),
+        voice: VoiceTransport::new(sink, cmds.voice_rooms.clone()),
+        beta_access: beta_access::BetaAccess::default(),
         me,
         account: account.account_name.clone(),
         friends: HashMap::new(),
@@ -6622,7 +6647,13 @@ async fn online(
                 Some(ref cmd) if join_scope.is_some_and(|scope|
                     !friend_join::allow_launch(&st, cmd, scope, join_login, issued, sink)) => continue,
                 Some(ref cmd) if st.inventory_writes.rejects(cmd, st.link, st.wallet_currency) => continue,
-                Some(cmd @ (Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..))) => {
+                Some(Command::CheckAppBeta(request)) => {
+                    let apps = &st.apps;
+                    let current_catalog = st.apps_fresh;
+                    st.beta_access.submit(request, st.me, st.launch_epoch, &st.conn, st.link == Link::Online,
+                        |app_id| current_catalog && apps.contains_key(&app_id));
+                }
+                Some(cmd @ (Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..) | Command::VoiceRoomJoinScoped(_))) => {
                     let live = st.live_social();
                     // Current friendship is an additional preflight, never a
                     // replacement for V3's current session/call/incoming check.
@@ -12168,6 +12199,7 @@ impl Online {
         if self.link != link {
             if link!=Link::Online {
                 self.other_device_playing = None;
+                self.beta_access.retire();
                 self.retire_cloud_choices(sink);
                 self.download_settings_seen = [0; 2];
                 self.retire_manual_intent();

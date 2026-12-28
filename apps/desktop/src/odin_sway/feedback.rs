@@ -127,6 +127,37 @@ fn mode_refresh_mhz(output: &Value) -> Option<u32> {
     (mhz > 0).then_some(mhz as u32)
 }
 
+/// Only public compositor mode metadata, not the logical rect, a game buffer,
+/// a saved preference, or evidence that a frame was presented.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CurrentOutputMode {
+    pub(crate) connector: String,
+    pub(crate) width_px: u32,
+    pub(crate) height_px: u32,
+    pub(crate) refresh_mhz: u32,
+}
+
+pub(super) fn current_mode_fields(output: &Value) -> Option<(u32, u32, Option<u32>)> {
+    let mode = output.get("current_mode")?;
+    let dimension = |k: &str| u32::try_from(mode.get(k)?.as_u64()?).ok().filter(|n| (1..=16384).contains(n));
+    Some((dimension("width")?, dimension("height")?, mode_refresh_mhz(output)))
+}
+
+fn current_output_mode(data: &Value) -> Option<CurrentOutputMode> {
+    let outputs = data.as_array()?;
+    let mut active = outputs.iter().filter(|o| o["active"] != false);
+    let selected = active.next()?;
+    if active.next().is_some() || selected["active"] != true || selected["power"] != true {
+        return None;
+    }
+    let name = selected["name"].as_str().filter(|name| sane_output_name(name))?;
+    if !["DSI-", "eDP-", "DP-", "HDMI-", "DVI-", "VGA-"].iter().any(|p| name.starts_with(p))
+        || outputs.iter().filter(|o| o["name"].as_str() == Some(name)).count() != 1
+    { return None; }
+    let (width_px, height_px, refresh_mhz) = current_mode_fields(selected)?;
+    Some(CurrentOutputMode { connector: name.to_owned(), width_px, height_px, refresh_mhz: refresh_mhz? })
+}
+
 fn parse_summary(data: &Value, virtual_output: bool) -> Option<OutputSummary> {
     let outputs = data.as_array()?;
     let view = parse(data, virtual_output);
@@ -304,6 +335,18 @@ impl Request {
         parse_summary(&self.outputs().await?, self.demo)
     }
 
+    /// Read-only. Available without a recording grant; never returns scene or
+    /// account identity. Ambiguous topology, fixture and missing mode yield None.
+    pub(crate) async fn read_current_mode(self) -> Option<CurrentOutputMode> {
+        if self.demo { return None; }
+        let peer = super::recording_scope::ManagedPeer::current()?;
+        let outputs = self.outputs().await?;
+        if super::recording_scope::ManagedPeer::current().as_ref() != Some(&peer) {
+            return None;
+        }
+        current_output_mode(&outputs)
+    }
+
     pub(crate) async fn read_panel_hz(self) -> Option<String> {
         if self.demo {
             return None;
@@ -331,6 +374,28 @@ impl Request {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn w13_current_mode_uses_only_one_powered_physical_connector_and_current_mode() {
+        let p = json!({"name":"DSI-1","active":true,"power":true,
+            "rect":{"width":1280,"height":720},"modes":[{"width":3840,"height":2160,"refresh":120000}],
+            "current_mode":{"width":1080,"height":1920,"refresh":59940}});
+        assert_eq!(current_output_mode(&json!([p.clone()])), Some(CurrentOutputMode {
+            connector:"DSI-1".into(), width_px:1080, height_px:1920, refresh_mhz:59940,
+        }));
+        let mut bad = p.clone();
+        bad["name"] = json!("HEADLESS-1");
+        assert!(current_output_mode(&json!([bad])).is_none());
+        let mut stale = p.clone();
+        stale["active"] = json!(false);
+        assert!(current_output_mode(&json!([p.clone(),stale])).is_none());
+        assert!(current_output_mode(&json!([p.clone(),{"name":"DP-1","power":true}])).is_none());
+        for key in ["width", "height", "refresh"] {
+            let mut invalid = p.clone();
+            invalid["current_mode"][key] = json!(0);
+            assert!(current_output_mode(&json!([invalid])).is_none());
+        }
+    }
 
     #[test]
     fn panel_mode_uses_only_powered_dsi_current_refresh() {

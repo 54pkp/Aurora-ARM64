@@ -1035,6 +1035,29 @@ fn sanitize_or_default(v: f32, default: f32, min: f32, max: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w13_relative_fraction_yields_counts_once_and_resets_on_lost_scope(){
+        let mut aim=AimStream::default();
+        let cfg=GyroConfig{behavior:GyroBehavior::AsMouse,activation:GyroActivation::AlwaysOn,
+            deadzone_deg_s:0.0,sensitivity:1.0,..Default::default()};
+        aim.configure(42,Some(cfg),GyroBias{calibrated:true,offset_deg_s:[0.,-1.,0.]});
+        let input=GyroTriggerState::default();
+        let at=|ms|TimedRate{clock:MotionClock::SdlDevice,ns:ms*1_000_000,degrees_per_second:[0.,-9.,0.]};
+        let mut total=crate::vpad::RelativeMotion::default();
+        for ms in [10u64,60,110,160,210] {
+            total.accumulate(aim.relative(at(ms),input));
+        }
+        assert!(total.dx!=0||total.dy!=0);
+        assert!(aim.relative(at(210),input).is_empty());
+        assert!(!aim.begin_relative(false,input));
+        assert!(aim.relative(at(230),input).is_empty());
+        let next=TimedRate{clock:MotionClock::Evdev(9),..at(240)};
+        assert!(aim.relative(next,input).is_empty());
+        let mut replacement=AimStream::default();
+        replacement.configure(42,Some(cfg),GyroBias::default());
+        assert!(replacement.relative(at(250),input).is_empty());
+    }
+
     use super::*;
 
     fn mouse_cfg() -> GyroConfig {

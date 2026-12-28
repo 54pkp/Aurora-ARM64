@@ -110,8 +110,11 @@ pub(crate) struct TopBarLayout {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum HeaderDownload<'a> {
+    #[cfg(test)]
     Measured { fraction: f32, label: &'a str },
+    #[cfg(test)]
     Indeterminate,
+    Task { phase: CapsulePhase, progress: Option<(f32, &'a str)> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1215,26 +1218,47 @@ fn paint_download_capsule(
     };
     p.rect_filled(rect, r_sm, bg);
 
-    let HeaderDownload::Measured { fraction, label } = progress else {
-        // The active transfer has no measured total. Retain its action but
-        // do not paint a fabricated percentage or progress fill.
-        p.text(
-            rect.center(), Align2::CENTER_CENTER, icons::DOWNLOAD, w::font(13.0 * s),
-            if focused { fg } else { SpPalette::BLUE_8 },
-        );
+    let (icon, ink, progress) = match progress {
+        #[cfg(test)]
+        HeaderDownload::Measured { fraction, label } => (icons::DOWNLOAD, SpPalette::BLUE_8, Some((fraction, label))),
+        #[cfg(test)]
+        HeaderDownload::Indeterminate => (icons::DOWNLOAD, SpPalette::BLUE_8, None),
+        HeaderDownload::Task { phase, progress } => match phase {
+            CapsulePhase::Network => (icons::DOWNLOAD, SpPalette::BLUE_8, progress),
+            CapsulePhase::Disk => (icons::DRIVES, SpPalette::PLAY_GREEN, progress),
+            CapsulePhase::Checking => (icons::SEARCH, fg, None),
+            CapsulePhase::Preparing => (icons::CLOCK, fg, None),
+            CapsulePhase::Finishing => (icons::REFRESH, fg, None),
+            CapsulePhase::Unknown => (icons::DOWNLOAD, SpPalette::BLUE_8, None),
+            CapsulePhase::Failed => (icons::WARNING, SpPalette::DANGER, None),
+            CapsulePhase::Offline => (icons::PLUGS, fg, None),
+            CapsulePhase::Paused => {
+                let block = (2.0 * s).min(rect.width() * 0.12);
+                let height = (10.0 * s).min(rect.height() * 0.6);
+                for side in [-1.0, 1.0] {
+                    let center = rect.center() + vec2(side * block, 0.0);
+                    p.rect_filled(Rect::from_center_size(center, vec2(block, height)), 0, fg);
+                }
+                return;
+            }
+        }
+    };
+    let Some((fraction, label)) = progress else {
+        p.text(rect.center(), Align2::CENTER_CENTER, icon, w::font(13.0 * s),
+            if focused { fg } else { ink });
         return;
     };
     let frac = fraction.clamp(0.0, 1.0);
     if !focused && frac > 0.005 {
         let fill_rect = Rect::from_min_size(rect.min, vec2(rect.width() * frac, rect.height()));
         p.with_clip_rect(fill_rect)
-            .rect_filled(rect, r_sm, SpPalette::BLUE_8.gamma_multiply(0.55));
+            .rect_filled(rect, r_sm, ink.gamma_multiply(0.55));
     }
     if !focused {
         p.rect_stroke(
             rect,
             r_sm,
-            Stroke::new(1.0, SpPalette::BLUE_8.gamma_multiply(0.75)),
+            Stroke::new(1.0, ink.gamma_multiply(0.75)),
             StrokeKind::Inside,
         );
     }
@@ -1243,9 +1267,9 @@ fn paint_download_capsule(
     p.text(
         pos2(rect.left() + 8.0 * s, cy),
         Align2::LEFT_CENTER,
-        icons::DOWNLOAD,
+        icon,
         w::font(13.0 * s),
-        if focused { fg } else { SpPalette::BLUE_8 },
+        if focused { fg } else { ink },
     );
     paint::line(
         p,

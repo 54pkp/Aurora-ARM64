@@ -18,6 +18,19 @@ pub enum Phase {
     LoggedIn,
 }
 
+/// UI readout identity. The actor already rejects stale connection generation
+/// and checks current cloud_active/choice; this pairs the surviving event with
+/// the same login epoch and observed start. It never authorizes I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloudReadoutStamp {
+    pub owner: SteamId,
+    pub epoch: u64,
+    pub app_id: AppId,
+    pub turn: u64,
+    pub finished: bool,
+    pub issue: Option<crate::cloud::CloudIssue>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct State {
     pub phase: Phase,
@@ -59,6 +72,8 @@ pub struct State {
     /// Last Steam Cloud result per game, and games syncing right now.
     pub cloud: HashMap<AppId, model::CloudReport>,
     pub cloud_syncing: std::collections::HashSet<AppId>,
+    pub cloud_readout_turn: u64,
+    pub cloud_readouts: HashMap<AppId, CloudReadoutStamp>,
     /// Games whose shaders are compiling before launch: (done, total).
     pub shader_compiling: HashMap<AppId, (u32, u32)>,
     /// Games whose install script is running before they start: the step.
@@ -339,6 +354,9 @@ impl State {
     }
 
     fn retire_cloud_choice_views(&mut self) {
+        self.cloud_syncing.clear();
+        self.cloud.clear();
+        self.cloud_readouts.clear();
         self.cloud_review_origins.clear();
         self.cloud_choice_receipts.clear();
         self.cloud_hold_cancel_rejected = None;
@@ -627,19 +645,38 @@ impl State {
                 }
             },
             Event::CloudSyncing { app_id } => {
+                if *app_id == 0 || self.steam_id == 0 || (!self.online() && self.account != "demo") || self.phase != Phase::LoggedIn { return; }
                 self.cloud_review_origins.remove(app_id);
+                self.cloud.remove(app_id);
                 self.cloud_syncing.insert(*app_id);
+                self.cloud_readout_turn = self.cloud_readout_turn.wrapping_add(1).max(1);
+                self.cloud_readouts.insert(*app_id, CloudReadoutStamp { owner: self.steam_id,
+                    epoch: self.launch_epoch, app_id: *app_id, turn: self.cloud_readout_turn,
+                    finished: false, issue: None });
             }
             Event::CloudReport { report, held_launch } => {
-                if !self.cloud_review_origins.get(&report.app_id).is_some_and(|(key, _)|
-                    report.review.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(key, r))) {
-                    self.cloud_review_origins.remove(&report.app_id);
+                let id = report.app_id;
+                if id == 0 || self.steam_id == 0 || (!self.online() && self.account != "demo") || self.phase != Phase::LoggedIn { return; }
+                let origin = self.cloud_review_origins.get(&id).is_some_and(|(key, _)|
+                    report.review.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(key, r)));
+                let paired = self.cloud_readouts.get(&id).is_some_and(|s| self.cloud_stamp_current(s) && !s.finished)
+                    && self.cloud_syncing.contains(&id);
+                if self.account != "demo" && !paired && !origin {
+                    // No matching begin or exact ReviewOrigin: this can be a duplicate or a
+                    // pre-dispatch cancellation. Do not replace the current readout/choice.
+                    // The actor's launch receipt remains independent.
+                    return;
                 }
-                self.cloud_syncing.remove(&report.app_id);
-                if held_launch.is_some() && self.launching == Some(report.app_id) {
+                if !origin { self.cloud_review_origins.remove(&id); }
+                self.cloud_syncing.remove(&id);
+                if let Some(stamp) = self.cloud_readouts.get_mut(&id) {
+                    stamp.finished = true;
+                    stamp.issue = crate::cloud::CloudIssue::from_report(report);
+                }
+                if held_launch.is_some() && self.launching == Some(id) {
                     self.launching = None;
                 }
-                self.cloud.insert(report.app_id, report.clone());
+                self.cloud.insert(id, report.clone());
             }
             Event::NotificationAccess { owner, ticket } => {
                 if self.steam_id == *owner && self.signed_in_for_notifications() && ticket.strong_count() != 0 {
@@ -1461,6 +1498,34 @@ impl State {
                 self.session_coplay.truncate(200);
             }
         }
+    }
+
+    fn cloud_stamp_current(&self, s: &CloudReadoutStamp) -> bool {
+        self.online() && self.phase == Phase::LoggedIn
+            && self.steam_id != 0 && self.steam_id == s.owner
+            && self.launch_epoch == s.epoch
+    }
+
+    /// Exact current display readout. No cache or a disconnected generation is not zero.
+    pub fn cloud_readout_stamp(&self, app: AppId) -> Option<CloudReadoutStamp> {
+        self.cloud_readouts.get(&app).filter(|s| self.cloud_stamp_current(s) && s.finished).copied()
+    }
+
+    pub fn cloud_capacity(&self, app: AppId) -> crate::cloud::CloudCapacity {
+        let cfg = self.apps.as_ref().and_then(|a| a.get(&app)).and_then(|a| a.cloud.as_ref());
+        let report = (self.cloud_readout_stamp(app).is_some() && !self.cloud_syncing.contains(&app)
+            && crate::cloud::ownership::supports_cloud(cfg))
+            .then(|| self.cloud.get(&app)).flatten();
+        crate::cloud::CloudCapacity::from_fresh_report(cfg, report)
+    }
+
+    /// The existing actor handles Check as read-only. No keep-local/remote
+    /// selection, no upload/download, no launch continuation and no fallback Sync.
+    pub fn cloud_recheck_command(&self, app: AppId, install_dir: std::path::PathBuf) -> Option<crate::Command> {
+        if app == 0 || self.steam_id == 0 || self.phase != Phase::LoggedIn || (!self.online() && self.account != "demo")
+            || self.cloud_syncing.contains(&app) || install_dir.as_os_str().is_empty() { return None; }
+        Some(crate::Command::CloudSync { app_id: app, install_dir, mode: crate::cloud::Mode::Check,
+            keep_local: Vec::new(), keep_cloud: Vec::new(), then_launch: None })
     }
 
     /// Connected to Steam (not offline mode, not reconnecting).
@@ -3102,5 +3167,68 @@ mod ui_w08_j1_voice_state_tests {
         assert!(st.voice_call_scope.is_none());
         st.apply(&Event::Voice(VoiceEvent::Ended(CallEnd::Finished)));
         assert_eq!(st.last_error.as_deref(), Some("unrelated fixture"));
+    }
+}
+
+
+#[cfg(test)]
+mod w13_cloud_readout_tests {
+    use super::*;
+    use crate::{cloud::{CloudCapacitySource, CloudIssue, Mode}, Command};
+
+    #[test]
+    fn capacity_uses_only_current_paired_readout_and_drops_old_epoch() {
+        let app = 42;
+        let mut state = State { phase: Phase::LoggedIn, steam_id: 7, account: "fixture".into(),
+            link: crate::Link::Online, launch_epoch: 2, ..Default::default() };
+        state.apps = Some(BTreeMap::from([(app, OwnedApp { app_id: app, cloud: Some(model::CloudConfig {
+            quota: 1000, max_files: 5, save_files: vec![], root_overrides: vec![],
+        }), ..Default::default() })]));
+        let event = Event::CloudReport { report: model::CloudReport {
+            app_id: app, finished: 11, cloud_bytes: 0, quota_bytes: 800, ..Default::default()
+        }, held_launch: None };
+        assert_eq!(state.cloud_capacity(app).used, None);
+        assert_eq!(state.cloud_capacity(app).limit_source, CloudCapacitySource::Configured);
+        state.apply(&event); // unpaired old result
+        assert!(state.cloud_readout_stamp(app).is_none());
+        state.apply(&Event::CloudSyncing { app_id: app });
+        state.apply(&event);
+        let stamp = state.cloud_readout_stamp(app).unwrap();
+        assert_eq!(state.cloud_capacity(app).used, Some(0));
+        assert_eq!(state.cloud_capacity(app).limit, Some(800));
+        assert_eq!(state.cloud_capacity(app).limit_source, CloudCapacitySource::Measured);
+        state.apply(&event);
+        assert_eq!(state.cloud_readout_stamp(app), Some(stamp)); // duplicate has no new notification turn
+        state.apply(&Event::Link(crate::Link::Offline));
+        state.apply(&Event::Link(crate::Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 3 });
+        state.apply(&event);
+        assert_eq!(state.cloud_capacity(app).used, None);
+        assert!(state.cloud_readout_stamp(app).is_none());
+        state.apply(&Event::CloudSyncing { app_id: app });
+        state.apply(&Event::CloudReport { report: model::CloudReport {
+            app_id: app, finished: 12, errors: vec![(String::new(), "Steam Cloud sync was interrupted.".into())],
+            ..Default::default()
+        }, held_launch: None });
+        let stamp2 = state.cloud_readout_stamp(app).unwrap();
+        assert_ne!(stamp, stamp2);
+        assert_eq!(stamp2.issue, Some(CloudIssue::Interrupted));
+        assert_eq!(state.cloud_capacity(app).used, None);
+        assert!(state.cloud[&app].conflicts.is_empty());
+    }
+
+    #[test]
+    fn recheck_never_selects_sides_and_cannot_continue_launch() {
+        let mut s = State { phase: Phase::LoggedIn, steam_id: 7, link: crate::Link::Online,
+            ..Default::default() };
+        let dir = std::path::PathBuf::from("fixture");
+        assert!(matches!(s.cloud_recheck_command(42, dir.clone()), Some(Command::CloudSync {
+            app_id: 42, mode: Mode::Check, keep_local, keep_cloud, then_launch: None, ..
+        }) if keep_local.is_empty() && keep_cloud.is_empty()));
+        s.cloud_syncing.insert(42);
+        assert!(s.cloud_recheck_command(42, dir.clone()).is_none());
+        s.cloud_syncing.clear();
+        s.apply(&Event::Link(crate::Link::Offline));
+        assert!(s.cloud_recheck_command(42, dir).is_none());
     }
 }

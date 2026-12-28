@@ -13,7 +13,7 @@ use crate::bigpicture::paint;
 use i18n::t;
 use model::{Relationship, SteamId};
 use model::voice::{AudioDevice, Call, CallEnd, CallPhase, CallTarget, VoiceCallScope, VoiceOp,
-    VoiceSessionScope, VoiceSettings};
+    VoiceRoomTicket, VoiceSessionScope, VoiceSettings};
 use client::{Command, State};
 use ui::widgets as w;
 
@@ -37,6 +37,7 @@ impl View {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Confirm {
     Start(CallTarget),
+    JoinRoom(VoiceRoomTicket),
     Accept(SteamId),
     Microphone(VoiceCallScope),
 }
@@ -92,8 +93,7 @@ fn can_start(state: &State, target: CallTarget) -> bool {
 fn target_allowed(state: &State, target: CallTarget) -> bool {
     match target {
         CallTarget::Friend(id) => is_friend(state, id),
-        CallTarget::Room { group, room } =>
-            state.chat_groups.get(&group).is_some_and(|g| g.voice_channels().any(|r| r.id == room)),
+        CallTarget::Room { group, room } => super::group_voice::has_unique_room(state, group, room),
     }
 }
 
@@ -109,17 +109,23 @@ fn may_grant(expected: VoiceSessionScope, live: Option<VoiceSessionScope>,
 
 // Invoked only for one activated row. Re-read the authoritative owner, call,
 // friend/channel membership and participant rather than trusting old row text.
-fn route(state: &State, expected: VoiceSessionScope, intent: Intent) -> Option<Command> {
+fn current_room_ticket(state: &State, client: &client::Client, ticket: VoiceRoomTicket) -> bool {
+    session_scope(state) == Some(ticket.session)
+        && target_allowed(state, ticket.target())
+        && client.voice_room_ticket(ticket.session, ticket.group, ticket.room) == Some(ticket)
+}
+
+fn route(state: &State, expected: VoiceSessionScope, intent: Intent,
+    live_room: impl Fn(VoiceRoomTicket) -> bool) -> Option<Command> {
     let session = session_scope(state)?;
     if session != expected { return None; }
     let out = match intent {
-        Intent::Confirmed(Confirm::Start(target)) if can_start(state, target) => {
-            let op = match target {
-                CallTarget::Friend(id) => VoiceOp::CallFriend(id),
-                CallTarget::Room { group, room } => VoiceOp::JoinRoom { group, room },
-            };
-            Command::VoiceSessionScoped(session, op)
-        }
+        Intent::Confirmed(Confirm::Start(CallTarget::Friend(id)))
+            if can_start(state, CallTarget::Friend(id)) =>
+            Command::VoiceSessionScoped(session, VoiceOp::CallFriend(id)),
+        Intent::Confirmed(Confirm::JoinRoom(ticket)) if ticket.identifies(session)
+            && can_start(state, ticket.target()) && live_room(ticket) =>
+            Command::VoiceRoomJoinScoped(ticket),
         Intent::Confirmed(Confirm::Accept(id)) if state.voice.call.is_none()
             && is_friend(state, id) && state.voice.incoming.contains(&id) =>
             Command::VoiceSessionScoped(session, VoiceOp::Accept(id)),
@@ -227,9 +233,11 @@ fn target_name(state: &State, target: CallTarget) -> String {
     }
 }
 
-fn confirm_allowed(state: &State, action: Confirm) -> bool {
+fn confirm_allowed(state: &State, action: Confirm, live_room: impl Fn(VoiceRoomTicket) -> bool) -> bool {
     match action {
-        Confirm::Start(target) => can_start(state, target),
+        Confirm::Start(target @ CallTarget::Friend(_)) => can_start(state, target),
+        Confirm::Start(CallTarget::Room { .. }) => false,
+        Confirm::JoinRoom(ticket) => can_start(state, ticket.target()) && live_room(ticket),
         Confirm::Accept(id) => state.voice.call.is_none() && is_friend(state, id)
             && state.voice.incoming.contains(&id),
         Confirm::Microphone(scope) => state.voice.call.as_ref().is_some_and(|c|
@@ -258,8 +266,18 @@ impl Controls {
         let key = voice_id("confirmation");
         let enabled = ui.is_enabled() && ui.input(|input| input.raw.focused) && !f.app.demo;
         let session = enabled.then(|| session_scope(&f.app.state)).flatten();
-        let mut pending = ui.ctx().data(|d| d.get_temp::<Pending>(key))
-            .filter(|p| p.valid(view, session, visit, frame) && confirm_allowed(&f.app.state, p.action));
+        let previous = ui.ctx().data(|d| d.get_temp::<Pending>(key));
+        let mut pending = previous.filter(|p| p.valid(view, session, visit, frame)
+            && confirm_allowed(&f.app.state, p.action,
+                |ticket| current_room_ticket(&f.app.state, &f.app.client, ticket)));
+        if pending.is_none() && previous.is_some_and(|p| p.valid(view, session, visit, frame)
+            && matches!(p.action, Confirm::JoinRoom(_))) {
+            // An expired consent disappears instead of being rebound to the
+            // fresh member lease; explain the rejection in this visit only.
+            if let Some(session) = session {
+                ui.ctx().data_mut(|d| d.insert_temp(voice_id("room-join-rejected"), (view, session, visit)));
+            }
+        }
         if let Some(p) = pending.as_mut() { p.seen_frame = frame; }
         Self { view, session, frame, visit, key, pending, intent: None, enabled }
     }
@@ -286,6 +304,10 @@ impl Controls {
                 panel.text(ui, &target_name(&f.app.state, target), true);
                 t!("Start voice in listening mode? Your microphone stays off.")
             }
+            Confirm::JoinRoom(ticket) => {
+                panel.text(ui, &target_name(&f.app.state, ticket.target()), true);
+                t!("Start voice in listening mode? Your microphone stays off.")
+            }
             Confirm::Accept(peer) => {
                 panel.text(ui, &target_name(&f.app.state, CallTarget::Friend(peer)), true);
                 t!("Answer in listening mode? Your microphone stays off.")
@@ -298,7 +320,7 @@ impl Controls {
         panel.text(ui, description, false);
         let cancel = panel.row(bp, ui, voice_id("confirm-cancel"), t!("Cancel"), None, None, false, true);
         let label = match p.action {
-            Confirm::Start(_) => t!("Confirm and start listening"),
+            Confirm::Start(_) | Confirm::JoinRoom(_) => t!("Confirm and start listening"),
             Confirm::Accept(_) => t!("Confirm and answer"),
             Confirm::Microphone(_) => t!("Allow microphone for this call"),
         };
@@ -325,14 +347,18 @@ impl Controls {
             let dispatch_key = voice_id("last-dispatched-frame");
             let dispatched = ui.ctx().data(|d| d.get_temp::<u64>(dispatch_key));
             if dispatched != Some(self.frame) {
-                if let Some(cmd) = route(&f.app.state, session, intent) {
+                let room_intent = matches!(&intent, Intent::Confirmed(Confirm::JoinRoom(_)));
+                let feedback = voice_id("room-join-rejected");
+                if let Some(cmd) = route(&f.app.state, session, intent,
+                    |ticket| current_room_ticket(&f.app.state, &f.app.client, ticket)) {
                     ui.ctx().data_mut(|d| d.insert_temp(dispatch_key, self.frame));
                     // Stop any old held PTT at the actual authorized dispatch,
                     // without waiting for an asynchronous readback. The native
                     // root adapter still quarantines an old physical down.
                     let revoke_ptt = match &cmd {
                         Command::VoiceScoped(_, VoiceOp::Leave | VoiceOp::SetMuted(_))
-                        | Command::VoiceSessionScoped(_, VoiceOp::CallFriend(_) | VoiceOp::JoinRoom { .. } | VoiceOp::Accept(_)) => true,
+                        | Command::VoiceSessionScoped(_, VoiceOp::CallFriend(_) | VoiceOp::Accept(_))
+                        | Command::VoiceRoomJoinScoped(_) => true,
                         Command::VoiceSessionScoped(_, VoiceOp::SetSettings(next)) => {
                             let old = &f.app.state.voice_settings;
                             old.push_to_talk != next.push_to_talk || old.push_to_talk_key != next.push_to_talk_key
@@ -341,8 +367,21 @@ impl Controls {
                         _ => false,
                     };
                     if revoke_ptt { crate::bigpicture::input::reset_voice_ptt(); }
-                    f.app.client.send(cmd);
+                    match cmd {
+                        Command::VoiceRoomJoinScoped(ticket) => {
+                            // The final Client queue check compares the very
+                            // same ticket; no fallback to bare JoinRoom.
+                            let queued = f.app.client.try_join_voice_room(ticket);
+                            ui.ctx().data_mut(|d| {
+                                if queued { d.remove::<(View, VoiceSessionScope, u64)>(feedback); }
+                                else { d.insert_temp(feedback, (self.view, session, self.visit)); }
+                            });
+                        }
+                        other => f.app.client.send(other),
+                    }
                     ui.ctx().request_repaint();
+                } else if room_intent {
+                    ui.ctx().data_mut(|d| d.insert_temp(feedback, (self.view, session, self.visit)));
                 }
             }
         }
@@ -540,7 +579,14 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         return (panel.y - top).max(f.view.height());
     }
     // Never echo backend free-form errors; they may contain private details.
-    if state.voice_problem.is_some() {
+    let feedback = voice_id("room-join-rejected");
+    let local_rejected = controls.session.is_some_and(|session|
+        ui.ctx().data(|d| d.get_temp::<(View, VoiceSessionScope, u64)>(feedback))
+            == Some((view, session, controls.visit)));
+    if !local_rejected {
+        ui.ctx().data_mut(|d| d.remove::<(View, VoiceSessionScope, u64)>(feedback));
+    }
+    if state.voice_problem.is_some() || local_rejected {
         panel.text(ui, t!("Voice request rejected. Check the current session and retry."), false);
     }
     if let Some(ended) = state.voice_ended.as_ref() {
@@ -596,13 +642,21 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             let rooms = super::group_voice::rooms(state, group);
             if rooms.is_empty() { panel.text(ui, t!("No voice channels available"), false); }
             for room in rooms {
-                let key = voice_id((controls.session, group, room.id, "room"));
+                let ticket = controls.session.and_then(|session|
+                    f.app.client.voice_room_ticket(session, group, room.id))
+                    .filter(|ticket| current_room_ticket(state, &f.app.client, *ticket));
+                let key = voice_id((controls.session, group, room.id, ticket, "room"));
                 let members = t!("{n} people in voice", n = room.members);
                 let target = CallTarget::Room { group, room: room.id };
                 if state.voice.call.as_ref().is_some_and(|call| call.target == target) { continue; }
                 if panel.row(bp, ui, key, &room.name, Some(&members), Some(t!("Join voice")), false,
-                    state.voice.call.is_none()) {
-                    controls.activate(bp, key, Confirm::Start(target));
+                    state.voice.call.is_none() && ticket.is_some()) {
+                    if let Some(ticket) = ticket {
+                        controls.activate(bp, key, Confirm::JoinRoom(ticket));
+                    }
+                }
+                if ticket.is_none() {
+                    panel.text(ui, t!("Voice session is not ready. Please reconnect."), false);
                 }
             }
         }
@@ -634,6 +688,41 @@ mod tests {
         assert!(!pending.valid(View::Friend(Some(9)), Some(original.session), 5, 12));
     }
     #[test]
+    fn ui_w13_voice_room_confirmation_does_not_refresh_lease_or_follow_focus() {
+        let session = VoiceSessionScope { account: 7, epoch: 1 };
+        let ticket = VoiceRoomTicket { session, group: 9, room: 8, lease: 10 };
+        let pending = Pending { view: View::Group(9), session, action: Confirm::JoinRoom(ticket),
+            visit: 4, armed_frame: 10, seen_frame: 10, origin: Id::NULL };
+        let fresh = VoiceRoomTicket { lease: 11, ..ticket };
+        assert!(pending.valid(View::Group(9), Some(session), 4, 11));
+        assert!(!pending.accept(10));
+        assert!(pending.accept(11));
+        assert!(!pending.valid(View::Group(9), None, 4, 11));
+        assert!(!pending.valid(View::Group(9), Some(session), 5, 11));
+        assert!(!pending.valid(View::Group(9), Some(VoiceSessionScope { epoch: 2, ..session }), 4, 11));
+        assert_ne!(pending.action, Confirm::JoinRoom(fresh));
+        assert!(!ticket.identifies(VoiceSessionScope { epoch: 2, ..session }));
+        assert!(!(VoiceRoomTicket { lease: 0, ..ticket }).identifies(session));
+
+        let mut state = State { link: client::Link::Online, steam_id: session.account,
+            voice_session_scope: Some(session), ..Default::default() };
+        state.chat_groups.insert(9, model::ChatGroup { id: 9,
+            rooms: vec![model::ChatRoomChannel { id: 8, voice_allowed: true, ..Default::default() }],
+            ..Default::default() });
+        let intent = || Intent::Confirmed(Confirm::JoinRoom(ticket));
+        assert!(confirm_allowed(&state, pending.action, |shown| shown == ticket));
+        assert!(!confirm_allowed(&state, pending.action, |shown| shown == fresh));
+        assert!(matches!(route(&state, session, intent(), |shown| shown == ticket),
+            Some(Command::VoiceRoomJoinScoped(sent)) if sent == ticket));
+        assert!(route(&state, session, intent(), |shown| shown == fresh).is_none());
+        assert!(route(&state, session, Intent::Confirmed(Confirm::Start(ticket.target())),
+            |_| true).is_none());
+        state.chat_groups.get_mut(&9).unwrap().rooms.push(model::ChatRoomChannel {
+            id: 8, voice_allowed: false, ..Default::default()
+        });
+        assert!(route(&state, session, intent(), |_| true).is_none());
+    }
+    #[test]
     fn ui_w08_voice_microphone_requires_exact_current_connected_generation() {
         let original = scope(7, 1, 1);
         assert!(may_grant(original.session, Some(original.session), original, Some(original), CallPhase::InCall, true));
@@ -655,7 +744,7 @@ mod tests {
             Intent::Scoped(original, VoiceOp::Leave),
             Intent::Devices, Intent::Settings(VoiceSettings::default()),
         ] {
-            assert!(route(&state, original.session, intent).is_none());
+            assert!(route(&state, original.session, intent, |_| false).is_none());
         }
     }
     #[test]

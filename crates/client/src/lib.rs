@@ -99,6 +99,7 @@ pub use pads::{
 pub use launch::{LaunchArgs, LaunchMode, STEAM_DRM, HandoffFailureKind, HANDOFF_IMMEDIATE_CRASH_SECS, classify_handoff_failure, handoff_failure_notice, handoff_failure_notice_zh, diagnose_ordinary_launch_error, offline_launch_prompt, localized_launch_guidance_zh, stale_compat_preference_prompt, reset_compat_preference, acknowledge_anti_cheat, app_overlay_enabled, mode as launch_mode, mode_cached as launch_mode_cached, mode_peek as launch_mode_peek, overlay_enabled, proton_builds, proton_override, app_proton, app_protons, default_proton, native_build, NATIVE, DEFAULT_PROTON, non_steam_compat_data, runtime_config, safe_connect_args, set_app_overlay, set_app_proton, try_set_app_proton, set_app_protons, set_anti_cheat_acknowledged, set_overlay_disabled_apps, set_overlay_enabled, set_overlay_hotkeys, set_prefer_official as launch_through_steam, set_proton_override, set_steam_setting, steam_setting, steam_settings_locked, steamclient_dll_for_app, SteamSetting, apply_steam_prefs, gameplay_downloads, set_gameplay_downloads, spawn_non_steam, format_missing_compat_tool, missing_compat_tool_name};
 pub use launch::runtime_config::OrdinaryLaunchFault;
 pub use state::State;
+pub use session::beta_access::{AppBetaReceipt, AppBetaRequest, AppBetaResult};
 pub use store::SavedAccount;
 
 use model::{
@@ -573,6 +574,8 @@ pub enum Command {
     VoiceScoped(model::voice::VoiceCallScope, model::voice::VoiceOp),
     /// Initiating/ringing actions carry the actual displayed authenticated session.
     VoiceSessionScoped(model::voice::VoiceSessionScope, model::voice::VoiceOp),
+    VoiceRoomJoinScoped(model::voice::VoiceRoomTicket),
+    CheckAppBeta(AppBetaRequest),
     LogOut,
 }
 
@@ -806,6 +809,8 @@ impl std::fmt::Debug for Command {
             Command::Voice(_) => f.write_str("Voice(..)"),
             Command::VoiceScoped(_, _) => f.write_str("VoiceScoped(..)"),
             Command::VoiceSessionScoped(_, _) => f.write_str("VoiceSessionScoped(..)"),
+            Command::VoiceRoomJoinScoped(_) => f.write_str("VoiceRoomJoinScoped(..)"),
+            Command::CheckAppBeta(_) => f.write_str("CheckAppBeta(<redacted>)"),
             Command::LogOut => f.write_str("LogOut"),
         }
     }
@@ -1338,7 +1343,7 @@ mod sleep_transfer_origin_tests {
     fn engine() -> (Client, mpsc::UnboundedReceiver<session::Queued>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Client { tx: ClientTx::Engine(tx, session::CloudInbox::default()),
-            transfer_origin: Default::default(), generations: Default::default() }, rx)
+            transfer_origin: Default::default(), generations: Default::default(), voice_rooms: Default::default() }, rx)
     }
 
     fn grant(rx: &mut mpsc::UnboundedReceiver<session::Queued>) -> SleepGrant {
@@ -1439,11 +1444,37 @@ mod sleep_transfer_origin_tests {
 }
 
 /// Handle used to send commands to the running engine. Cheap to clone.
+/// Shared readout of the exact authenticated voice actor and its membership
+/// registry. Session is the sole writer; UI cannot synthesize a lease.
+#[derive(Clone, Default)]
+pub(crate) struct VoiceRooms(Arc<std::sync::Mutex<Option<(model::voice::VoiceSessionScope, chat_groups::ActiveGroups)>>>);
+impl VoiceRooms {
+    pub(crate) fn bind(&self, session: model::voice::VoiceSessionScope, groups: chat_groups::ActiveGroups) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some((session, groups));
+    }
+    pub(crate) fn retire(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+    pub(crate) fn ticket(&self, expected: model::voice::VoiceSessionScope, group: u64, room: u64)
+        -> Option<model::voice::VoiceRoomTicket> {
+        if expected.account == 0 || expected.epoch == 0 || group == 0 || room == 0 { return None; }
+        let lock = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let (actual, groups) = lock.as_ref()?;
+        if *actual != expected { return None; }
+        let lease = groups.voice_room_lease(group, room).filter(|lease| *lease != 0)?;
+        Some(model::voice::VoiceRoomTicket { session: expected, group, room, lease })
+    }
+    pub(crate) fn matches(&self, ticket: model::voice::VoiceRoomTicket) -> bool {
+        self.ticket(ticket.session, ticket.group, ticket.room) == Some(ticket)
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     tx: ClientTx,
     transfer_origin: Arc<std::sync::Mutex<TransferOrigin>>,
     generations: Arc<std::sync::Mutex<launch::LaunchGenerations>>,
+    voice_rooms: VoiceRooms,
 }
 
 #[derive(Clone)]
@@ -1458,13 +1489,14 @@ impl Client {
     pub fn spawn(rt: &tokio::runtime::Handle, sink: Sink) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let inbox = session::CloudInbox::default();
-        rt.spawn(session::run(rx, sink, inbox.clone()));
-        Self { tx: ClientTx::Engine(tx, inbox), transfer_origin: Default::default(), generations: Default::default() }
+        let voice_rooms = VoiceRooms::default();
+        rt.spawn(session::run(rx, sink, inbox.clone(), voice_rooms.clone()));
+        Self { tx: ClientTx::Engine(tx, inbox), transfer_origin: Default::default(), generations: Default::default(), voice_rooms }
     }
 
     /// Create a client whose commands go to a custom channel (e.g. demo mode or tests).
     pub fn from_sender(tx: mpsc::UnboundedSender<Command>) -> Self {
-        Self { tx: ClientTx::Custom(tx), transfer_origin: Default::default(), generations: Default::default() }
+        Self { tx: ClientTx::Custom(tx), transfer_origin: Default::default(), generations: Default::default(), voice_rooms: Default::default() }
     }
 
     /// Event-driven mirror of the actual GUI state revision, never a polling clock.
@@ -1527,6 +1559,9 @@ impl Client {
         if matches!(&command, Command::LoginSaved { .. } | Command::StartOffline { .. }) {
             self.transfer_origin.lock().unwrap_or_else(|e| e.into_inner()).observe(0, None);
         }
+        if matches!(&command, Command::LoginSaved { .. } | Command::StartOffline { .. } | Command::GoOffline) {
+            self.voice_rooms.retire();
+        }
         self.send_with_review(command, None)
     }
 
@@ -1535,7 +1570,36 @@ impl Client {
             && self.send_with_review(Command::ApplyDownloadSettings { owner, epoch, request_id, settings }, None)
     }
 
+    /// Explicit one-time beta-code check. None means not admitted to the real
+    /// engine. The receipt contains only the same request's status/branch names.
+    /// Callers must drop the receiver when leaving or switching accounts.
+    pub fn try_check_app_beta(&self, owner: SteamId, epoch: u64, app_id: AppId, request_id: u64, secret: String)
+        -> Option<tokio::sync::oneshot::Receiver<AppBetaReceipt>> {
+        let (request, reply) = AppBetaRequest::new(owner, epoch, app_id, request_id, secret)?;
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None };
+        tx.send(session::Queued::new(Command::CheckAppBeta(request), inbox)).ok()?;
+        Some(reply)
+    }
+
+    pub fn voice_room_ticket(&self, expected: model::voice::VoiceSessionScope, group: u64, room: u64)
+        -> Option<model::voice::VoiceRoomTicket> {
+        self.voice_rooms.ticket(expected, group, room)
+    }
+    pub fn try_join_voice_room(&self, ticket: model::voice::VoiceRoomTicket) -> bool {
+        matches!(&self.tx, ClientTx::Engine(..)) && self.voice_rooms.matches(ticket)
+            && self.send_with_review(Command::VoiceRoomJoinScoped(ticket), None)
+    }
+
     pub fn send(&self, cmd: Command) {
+        if let Command::VoiceRoomJoinScoped(ticket) = &cmd {
+            let _ = self.try_join_voice_room(*ticket);
+            return;
+        }
+        if matches!(&cmd, Command::CheckAppBeta(_)) { return; } // sole deliberate one-shot API above
+        if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
+            | Command::LoginPassword { .. } | Command::StartOffline { .. } | Command::GoOffline) {
+            self.voice_rooms.retire();
+        }
         if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
             | Command::LoginPassword { .. } | Command::StartOffline { .. }) {
             let mut guard = self.transfer_origin.lock().unwrap_or_else(|e| e.into_inner());
@@ -1669,3 +1733,20 @@ fn preferences_changed() {
 }
 
 mod detail_social;
+
+#[cfg(test)]
+mod w13_explicit_admission_tests {
+    use super::*;
+    #[test]
+    fn w13_beta_and_room_admission_reject_custom_channels_without_dispatch() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = Client::from_sender(tx);
+        assert!(client.try_check_app_beta(7, 11, 42, 3, "synthetic".into()).is_none());
+        let scope = model::voice::VoiceSessionScope { account: 7, epoch: 11 };
+        assert!(client.voice_room_ticket(scope, 2, 3).is_none());
+        assert!(!client.try_join_voice_room(model::voice::VoiceRoomTicket {
+            session: scope, group: 2, room: 3, lease: 4,
+        }));
+        assert!(rx.try_recv().is_err());
+    }
+}

@@ -1767,6 +1767,10 @@ pub struct SteamApp {
     applied_native_artwork: Option<Arc<ui::native_style::NativeControlArtwork>>,
     drained_in_logic: bool,
     last_synced_active_game_app_id: Option<model::AppId>,
+    // Root event generations survive multiple logout/start events between draws.
+    qam_login_generation: u64,
+    qam_game_instance: u64,
+    qam_report_draft: Option<(u64, u64, String)>,
 }
 
 // Only localized read results are filtered. Never drop mutation receipts or unlock events.
@@ -2251,6 +2255,9 @@ impl SteamApp {
             applied_native_artwork: None,
             drained_in_logic: false,
             last_synced_active_game_app_id: None,
+            qam_login_generation: 1,
+            qam_game_instance: 1,
+            qam_report_draft: None,
         };
         // `--page=inventory --arg=listings`: open a page at startup (handy with --demo).
         let flag = |name: &str| std::env::args().find_map(|a| a.strip_prefix(&format!("--{name}=")).map(String::from));
@@ -2667,6 +2674,7 @@ impl SteamApp {
             self.bigpicture.before_decky_event(&e, &self.state);
             let was_online = self.state.online();
             let prev_steam_id = self.state.steam_id;
+            let prior_login = self.state.phase == client::state::Phase::LoggedIn;
             let prior_play_revision = self.state.playing_revision;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let prior_playing = self.state.playing;
@@ -2695,6 +2703,21 @@ impl SteamApp {
                     | Event::GameLaunching { .. } | Event::GameStarted { .. } | Event::GameStopped { .. })
             {
                 self.client_lifecycle_session = self.client_lifecycle_session.saturating_add(1);
+            }
+            // QAM's account/login and game identities are independent of the
+            // supervised client-lifecycle fence. A same-account LoggedIn is a
+            // new authenticated login even if the numeric account is unchanged.
+            if prev_steam_id != self.state.steam_id
+                || prior_login != (self.state.phase == client::state::Phase::LoggedIn)
+                || matches!(&e, Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_))
+            {
+                self.qam_login_generation = self.qam_login_generation.wrapping_add(1).max(1);
+                self.qam_report_draft = None;
+            }
+            // State increments playing_revision for every GameStarted, and
+            // only matching GameStopped, including a relaunch of the same AppId.
+            if prior_play_revision != self.state.playing_revision || prev_steam_id != self.state.steam_id {
+                self.qam_game_instance = self.qam_game_instance.wrapping_add(1).max(1);
             }
             #[cfg(target_os = "linux")]
             if matches!(&e, Event::Voice(model::voice::VoiceEvent::State(_) | model::voice::VoiceEvent::Settings(_))
@@ -3235,7 +3258,9 @@ impl SteamApp {
                 armada_power::queue_game_power_transition(target_app);
             }
         }
-        // The AppID may stay unchanged across a fresh launch; observe every real State.
+        // Unlike the AppID-only input mirror, this observation must see
+        // every actual State revision, including a restart of the same AppID
+        // with QAM closed. The writer retires its old GPU and CPU leases.
         #[cfg(target_os = "linux")]
         if !self.demo && client::store::preview_root().is_none()
             && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1")
@@ -3243,6 +3268,27 @@ impl SteamApp {
             crate::bigpicture::system::armada_power::observe_tuning_context(
                 self.state.steam_id, self.state.playing, self.state.playing_revision,
             );
+        }
+    }
+
+    pub(crate) fn qam_identity_epochs(&self) -> (u64, u64) {
+        (self.qam_login_generation, self.qam_game_instance)
+    }
+
+    // Local memory only. No reports, logs or attachments are persisted or
+    // exported by the draft editor; same-account relogin retires its draft.
+    pub(crate) fn qam_report_draft(&self, account: u64, login: u64) -> Option<&str> {
+        self.qam_report_draft.as_ref().filter(|(a,l,_)| *a == account && *l == login
+            && account != 0 && account == self.state.steam_id && login == self.qam_login_generation
+            && self.state.phase == client::state::Phase::LoggedIn)
+            .map(|(_,_,draft)| draft.as_str())
+    }
+
+    pub(crate) fn set_qam_report_draft(&mut self, account: u64, login: u64, draft: &str) {
+        if account != 0 && account == self.state.steam_id && login == self.qam_login_generation
+            && self.state.phase == client::state::Phase::LoggedIn && draft.chars().count() <= 1024
+        {
+            self.qam_report_draft = Some((account, login, draft.to_owned()));
         }
     }
 
