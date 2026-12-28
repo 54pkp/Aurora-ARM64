@@ -2,14 +2,19 @@
 //!
 //! Browses Steam's catalog of profile items, avatars, frames, backgrounds,
 //! stickers, chat effects, keyboards, and startup movies via `ILoyaltyRewardsService`.
-//! Clicking an item opens Steam's Points Shop page in the browser for redeeming.
+//! Actual definition-keyed inline public details; explicit known Points Shop links only.
 
 use super::{Load, Shared, Store, View};
 use egui::{Align, Align2, CornerRadius, Layout, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use extensions::Ctx;
 use i18n::t;
 use model::AppId;
-use store::points::{RewardItem, RewardPage, class};
+use store::points::{RewardItem, RewardKey, RewardPage, class};
+use std::collections::{HashMap,HashSet};
+use crate::bigpicture::{focus::Dir,input::Press};
+#[path="point_reward_preview.rs"]
+mod point_reward_preview;
+use point_reward_preview::{Preview,Choice};
 use ui::{Theme, icons, widgets as w};
 
 const PAGE: u32 = 24;
@@ -80,6 +85,7 @@ fn fmt_points(n: u64) -> String {
 }
 
 fn canonical_apps(mut apps: Vec<AppId>) -> Vec<AppId> {
+    apps.retain(|&id|id!=0);
     apps.sort_unstable();
     apps.dedup();
     apps.truncate(50);
@@ -111,24 +117,206 @@ fn page_footer(pages: &[Page]) -> Footer<'_> {
     if retry { Footer::Retry(cursor) } else { Footer::More(cursor) }
 }
 
+#[derive(Clone,PartialEq,Eq)]
+struct CatalogKey {
+    shelf:Shelf, apps:Vec<AppId>, owner:model::SteamId, login:u64,
+    country:String, language:String, online:bool, native_visit:Option<u64>,
+}
+
+#[derive(Clone,Copy,PartialEq,Eq,Hash,Debug)]
+enum Target { Shelf(Shelf), Item(RewardKey), More }
+
+#[derive(Clone)]
+struct Cell { target:Target, rect:Rect, item:Option<RewardItem> }
+#[derive(Clone)]
+struct Painted { frame:u64, generation:u64, cells:Vec<Cell> }
+#[derive(Clone,Copy)]
+struct Contact { target:Target, rect:Rect, origin:egui::Pos2, frame:u64 }
+
+#[derive(Clone,Copy)]
+struct Pointer {
+    pressed:Option<egui::Pos2>, pos:Option<egui::Pos2>, held:bool, released:bool,
+}
+impl Pointer {
+    fn read(ui:&Ui)->Self {
+        ui.input(|i|Self{
+            pressed:i.events.iter().find_map(|e|match e {
+                egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:true,..}=>Some(*pos),
+                _=>None,
+            }),
+            pos:i.pointer.interact_pos(),held:i.pointer.primary_down(),released:i.pointer.primary_released(),
+        })
+    }
+}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct NativeScope { owner:model::SteamId, login:u64, visit:u64, viewport:egui::ViewportId }
+#[derive(Clone,Copy)]
+struct NativeFrame {
+    scope:NativeScope,frame:u64,active:bool,restricted:bool,dir:Option<Dir>,confirm:bool,back:bool,
+}
+#[derive(Clone,Copy)]
+struct NativePreviewPaint {scope:NativeScope,frame:u64,detail:bool}
+fn native_input_key()->egui::Id {egui::Id::new("w49-points-native-input")}
+fn native_preview_key()->egui::Id {egui::Id::new("w49-points-native-preview")}
+fn native_frame(ctx:&egui::Context)->Option<NativeFrame>{
+    let frame=ctx.cumulative_frame_nr();
+    let vp=ctx.viewport_id();
+    ctx.data(|d|d.get_temp::<NativeFrame>(native_input_key()))
+        .filter(|n|n.frame==frame&&n.scope.viewport==vp)
+}
+
+/// Preserve true public catalog order, but never choose between contradictory
+/// definitions from overlapping/stale pages. Identical overlap is one card.
+fn current_items(pages:&[Page])->Vec<&RewardItem>{
+    let mut first=HashMap::<u64,&RewardItem>::new();
+    let mut conflicts=HashSet::new();
+    let mut ordered=Vec::new();
+    for item in pages.iter().filter_map(|p|p.as_ref()?.as_ref().ok()).flat_map(|p|p.items.iter()){
+        let Some(key)=item.key() else{continue;};
+        if let Some(old)=first.get(&key.defid){
+            if **old!=*item{conflicts.insert(key.defid);}
+        }else{first.insert(key.defid,item);ordered.push(item);}
+    }
+    ordered.retain(|item|!conflicts.contains(&item.defid));
+    ordered
+}
+
+/// Only known category routes from local official UI, or the existing
+/// nonzero game Points Shop page. This is never described as a reward URL.
+fn shop_url(item:&RewardItem)->String {
+    match item.class{
+        class::EMOTICON=>"https://store.steampowered.com/points/shop/c/emoticons".into(),
+        class::STICKER=>"https://store.steampowered.com/points/shop/c/stickers".into(),
+        class::CHAT_EFFECT=>"https://store.steampowered.com/points/shop/c/chateffects".into(),
+        _ if item.app_id!=0=>format!("https://store.steampowered.com/points/shop/app/{}",item.app_id),
+        _=>"https://store.steampowered.com/points/shop".into(),
+    }
+}
+fn target_id(ui:&Ui,generation:u64,target:Target)->egui::Id {
+    egui::Id::new(("w49-points",ui.ctx().viewport_id(),generation,target))
+}
+
+fn move_target(current:Target,dir:Dir,keys:&[RewardKey],per:usize,shelf:Shelf,more:bool)->Option<Target>{
+    let shelves=groups().into_iter().flat_map(|(_,list)|list.into_iter().map(|(s,_)|s)).collect::<Vec<_>>();
+    match current{
+        Target::Shelf(s)=>match dir{
+            Dir::Right=>keys.first().copied().map(Target::Item).or_else(||more.then_some(Target::More)),
+            Dir::Up|Dir::Down=>{
+                let i=shelves.iter().position(|&x|x==s)?;
+                let j=if dir==Dir::Up{i.checked_sub(1)?}else{i.checked_add(1)?};
+                shelves.get(j).copied().map(Target::Shelf)
+            }
+            _=>None,
+        },
+        Target::Item(key)=>{
+            let i=keys.iter().position(|&k|k==key)?;
+            match dir{
+                Dir::Left if i%per==0=>Some(Target::Shelf(shelf)),
+                Dir::Left=>keys.get(i-1).copied().map(Target::Item),
+                Dir::Right if i%per+1<per=>keys.get(i+1).copied().map(Target::Item),
+                Dir::Down=>keys.get(i+per).copied().map(Target::Item).or_else(||more.then_some(Target::More)),
+                Dir::Up=>i.checked_sub(per).and_then(|j|keys.get(j)).copied().map(Target::Item),
+                _=>None,
+            }
+        }
+        Target::More if dir==Dir::Up=>keys.last().copied().map(Target::Item),
+        Target::More if dir==Dir::Left=>Some(Target::Shelf(shelf)),
+        _=>None,
+    }
+}
+
+/// Exact same card/control, quote and shape in consecutive actual frames.
+/// A dragged or retargeted pointer cannot act on whichever item now occupies
+/// an old row index; this is independent of egui's click heuristic.
+fn stable_cell(previous:Option<&Painted>, current:&Painted,cell:&Cell)->bool {
+    previous.is_some_and(|p|p.generation==current.generation&&p.frame.checked_add(1)==Some(current.frame)
+        &&p.cells.iter().any(|old|old.target==cell.target&&old.rect==cell.rect&&old.item==cell.item))
+}
+
+struct Turn {
+    active:bool, confirm:bool, dir:Option<Dir>, pointer:Pointer,
+    old:Option<Painted>, next:Painted, spent:bool,
+}
+impl Turn {
+    fn visit(&mut self,ui:&Ui,response:&egui::Response,target:Target,item:Option<&RewardItem>,
+        focus:&mut Option<Target>,restore:&mut Option<Target>,contact:&mut Option<Contact>,generation:u64)->bool
+    {
+        if self.next.generation!=generation {return false;}
+        let rect=response.rect;
+        let visible=self.active && rect.is_positive() && ui.clip_rect().contains_rect(rect);
+        let cell=Cell{target,rect,item:item.cloned()};
+        let stable=visible&&stable_cell(self.old.as_ref(),&self.next,&cell);
+        if visible{self.next.cells.push(cell);}
+        if *restore==Some(target) {
+            response.scroll_to_me(Some(Align::Center));
+            response.request_focus();
+            *focus=Some(target);
+            if visible{*restore=None;}
+            else{ui.ctx().request_repaint();}
+        }else if response.has_focus() && !self.pointer.held && self.dir.is_none(){
+            *focus=Some(target);
+        }
+        if let Some(pos)=self.pointer.pressed && stable && rect.contains(pos) && response.contains_pointer(){
+            *contact=Some(Contact{target,rect,origin:pos,frame:self.next.frame});
+        }
+        let mut pointer_commit=false;
+        if let Some(old)=contact.filter(|old|old.target==target) {
+            let valid=stable&&old.rect==rect&&self.next.frame.saturating_sub(old.frame)<=1
+                &&self.pointer.pos.is_some_and(|pos|rect.contains(pos)&&pos.distance(old.origin)<=6.0);
+            if !valid || self.pointer.released || !self.pointer.held{
+                *contact=None;
+                pointer_commit=valid&&self.pointer.released&&response.clicked_by(egui::PointerButton::Primary);
+            }else{*contact=Some(Contact{frame:self.next.frame,..old});}
+        }
+        let selected=*focus==Some(target) || response.has_focus();
+        let allowed=stable && !self.spent && self.dir.is_none()
+            && (pointer_commit || (self.confirm&&selected&&!self.pointer.held&&!self.pointer.released));
+        if allowed{self.spent=true;*focus=Some(target);}
+        allowed
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Points {
     pub shelf: Shelf,
     pages: Vec<Shared<std::sync::Arc<RewardPage>>>,
-    key: Option<(Shelf, Vec<AppId>)>,
+    key: Option<CatalogKey>,
+    generation:u64,
+    balance_scope:Option<(model::SteamId,u64)>,
     balance_asked: bool,
+    preview:Option<Preview>,
+    focus:Option<Target>,
+    restore:Option<Target>,
+    painted:Option<Painted>,
+    contact:Option<Contact>,
+    last_frame:Option<(egui::ViewportId,u64)>,
+}
+impl Points {
+    fn retire_view(&mut self){
+        self.preview=None;self.focus=None;self.restore=None;self.painted=None;self.contact=None;
+    }
+    fn reconcile(&mut self,key:CatalogKey)->bool{
+        if self.key.as_ref()==Some(&key){return false;}
+        self.key=Some(key);
+        self.generation=self.generation.wrapping_add(1);
+        self.pages.clear();self.retire_view();
+        true
+    }
 }
 
 impl Store {
     pub(super) fn open_points_game(&mut self, id: AppId) {
+        if id==0{return;}
         self.points.shelf = Shelf::Game(id);
         self.points.key = None;
         self.open(View::Points);
     }
 
     fn points_more(&mut self, cursor: Option<String>) {
-        let Some((shelf, apps)) = self.points.key.clone() else { return };
-        let classes: Vec<u32> = match shelf {
+        let Some(key) = self.points.key.clone() else { return };
+        let apps=key.apps;
+        let classes: Vec<u32> = match key.shelf {
             Shelf::Kind(c) => vec![c],
             _ => Vec::new(),
         };
@@ -137,160 +325,262 @@ impl Store {
         self.points.pages.push(slot);
     }
 
+    /// Native owner routes only the exact points visit. No subpage Back
+    /// marker means B remains with the original launcher stack.
+    pub(crate) fn route_native_points_input(ctx:&egui::Context,owner:model::SteamId,login:u64,visit:u64,
+        active:bool,restricted:bool,presses:&mut Vec<(Press,bool)>)
+    {
+        let scope=NativeScope{owner,login,visit,viewport:ctx.viewport_id()};
+        let frame=ctx.cumulative_frame_nr();
+        let old=ctx.data(|d|d.get_temp::<NativePreviewPaint>(native_preview_key()));
+        let covered=presses.iter().any(|(p,_)|matches!(p,Press::Guide|Press::QuickAccess|Press::ToggleOsk|Press::Start));
+        let active=active&&!covered&&!restricted;
+        let back_edge=active&&presses.iter().any(|(p,_)|*p==Press::B);
+        let back=back_edge&&old.is_some_and(|p|p.scope==scope&&p.frame.checked_add(1)==Some(frame)&&p.detail);
+        let dir=if active&&!back_edge {presses.iter().rev().find_map(|(p,_)|match p{Press::Move(dir)=>Some(*dir),_=>None})}else{None};
+        let confirm=active&&!back_edge&&dir.is_none()&&presses.iter().any(|(p,_)|*p==Press::A);
+        if active{
+            presses.retain(|(p,_)|!matches!(p,Press::Move(_)|Press::A)&&!(back&&*p==Press::B));
+        }else if restricted&&!covered{
+            // Restricted exact Points surface is passive. Keep B/Guide for
+            // the existing launcher/PIN owner, not old activation/navigation.
+            presses.retain(|(p,_)|!matches!(p,Press::Move(_)|Press::A));
+        }
+        ctx.data_mut(|d|d.insert_temp(native_input_key(),NativeFrame{scope,frame,active,restricted,dir,confirm,back}));
+    }
+
+    pub(crate) fn native_points_present(ctx:&egui::Context)->bool{native_frame(ctx).is_some()}
+    pub(crate) fn native_points_allowed(ctx:&egui::Context)->bool{native_frame(ctx).is_some_and(|n|n.active&&!n.restricted)}
+    pub(crate) fn native_points_restricted(ctx:&egui::Context)->bool{native_frame(ctx).is_some_and(|n|n.restricted)}
+    pub(crate) fn native_points_visit(ctx:&egui::Context)->Option<u64>{native_frame(ctx).map(|n|n.scope.visit)}
+    pub(super) fn retire_points_visit(&mut self) {self.points.retire_view();self.points.last_frame=None;}
+
     pub(super) fn points_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        if !self.points.balance_asked && ctx.state.steam_id != 0 {
-            self.points.balance_asked = true;
-            ctx.send(client::Command::LoadPointsBalance);
+        let native=native_frame(ui.ctx());
+        let vp=ui.ctx().viewport_id();
+        let frame=ui.ctx().cumulative_frame_nr();
+        let active=ui.is_enabled()&&ui.is_visible()&&!ui.ctx().will_discard()
+            &&ui.ctx().current_pass_index()==0&&native.is_none_or(|n|n.active);
+        if !self.points.last_frame.is_some_and(|(v,old)|v==vp&&(old==frame||old.checked_add(1)==Some(frame))){
+            self.points.retire_view();
+        }
+        self.points.last_frame=Some((vp,frame));
+        if native.is_some_and(|n|!n.active){self.points.retire_view();return;}
+        let owner=ctx.state.steam_id;let login=ctx.state.launch_epoch;
+        if native.is_some_and(|n|n.scope.owner!=owner||n.scope.login!=login){
+            self.points.retire_view();return;
+        }
+        if self.points.balance_scope!=Some((owner,login)){
+            self.points.balance_scope=Some((owner,login));self.points.balance_asked=false;
+        }
+        if !self.points.balance_asked && owner!=0 && login!=0 && ctx.state.online() {
+            self.points.balance_asked=true;ctx.send(client::Command::LoadPointsBalance);
+        }
+        let catalog_key=|shelf:Shelf|{
+            let apps=match shelf{
+                Shelf::Game(id) if id!=0=>vec![id],
+                Shelf::YourGames if self.owned.is_empty()&&owner!=0=>canonical_apps(ctx.state.apps.as_ref().map(|m|m.keys().copied().collect()).unwrap_or_default()),
+                Shelf::YourGames=>canonical_apps(self.owned.iter().copied().collect()),
+                _=>Vec::new(),
+            };
+            CatalogKey{shelf,apps,owner,login,country:self.locale.0.clone(),language:self.locale.1.clone(),online:ctx.state.online(),native_visit:native.map(|n|n.scope.visit)}
+        };
+        let key=catalog_key(self.points.shelf);
+        let empty=matches!(key.shelf,Shelf::Game(0))||key.shelf==Shelf::YourGames&&key.apps.is_empty();
+        if self.points.reconcile(key)&&!empty{self.points_more(None);}
+        let pointer=Pointer::read(ui);
+        let manual_scroll=ui.input(|i|i.smooth_scroll_delta.y!=0.0 ||
+            i.pointer.primary_down()&&i.pointer.press_origin().zip(i.pointer.interact_pos())
+                .is_some_and(|(from,to)|from.distance(to)>6.0));
+        if manual_scroll{self.points.restore=None;self.points.contact=None;}
+        let raw_confirm=ui.input(|i|i.raw.events.iter().any(|e|matches!(e,
+            egui::Event::Key{key:egui::Key::Enter|egui::Key::Space,pressed:true,repeat:false,modifiers,..}
+                if modifiers.is_none())));
+        let desktop_card_focused=self.points.focus.is_some_and(|focus|ui.memory(|m|m.focused())
+            ==Some(target_id(ui,self.points.generation,focus)));
+        let desktop_dir=if native.is_none()&&desktop_card_focused&&self.points.preview.is_none(){
+            ui.input_mut(|i|[(egui::Key::ArrowUp,Dir::Up),(egui::Key::ArrowDown,Dir::Down),
+                (egui::Key::ArrowLeft,Dir::Left),(egui::Key::ArrowRight,Dir::Right)].into_iter()
+                .find_map(|(key,dir)|i.consume_key(egui::Modifiers::NONE,key).then_some(dir)))
+        }else{None};
+        let dir=native.and_then(|n|n.dir).or(desktop_dir);
+        let confirm=active&&native.map_or(raw_confirm&&desktop_card_focused,|n|n.confirm);
+        let pages=self.points.pages.iter().map(|p|match &*p.lock().unwrap(){
+            Load::Loading=>None,Load::Ready(r)=>Some(Ok(r.clone())),Load::Failed(e)=>Some(Err(e.clone()))
+        }).collect::<Vec<Page>>();
+        let items=current_items(&pages);
+        let mut retired=None;
+        if self.points.preview.as_ref().is_some_and(|p|!p.current(self.points.generation,&items)){
+            retired=self.points.preview.take().map(|p|p.key());
+        }
+        if let Some(key)=retired {
+            self.points.restore=items.iter().any(|item|item.key()==Some(key)).then_some(Target::Item(key));
+            self.points.focus=self.points.restore;self.points.painted=None;self.points.contact=None;
         }
 
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(w::text_bold(t!("Points Shop"), 22.0, t.text));
-                ui.label(w::text(t!("Make your profile and chats your own with Points Shop items."), 13.0, t.text_dim));
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if w::button(ui, t, Some(icons::EXTERNAL), t!("Open on Steam"), w::Kind::Secondary, w::Size::Sm)
-                    .on_hover_text(t!("Your points balance is on Steam's Points Shop page (opens in your browser)."))
-                    .clicked()
-                {
-                    let url = match self.points.shelf {
-                        Shelf::Game(id) => format!("https://store.steampowered.com/points/shop/app/{id}"),
-                        _ => "https://store.steampowered.com/points/shop".into(),
-                    };
-                    crate::links::open_http(&url);
+        // The detail owns this view, not the catalog's buttons underneath.
+        if let Some(preview)=self.points.preview.as_mut(){
+            let back=native.is_some_and(|n|n.back)
+                || (native.is_none()&&ui.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Escape)));
+            let horiz=dir.and_then(|d|match d {Dir::Left=>Some(-1),Dir::Right=>Some(1),_=>None});
+            let horiz=if native.is_none(){
+                ui.input_mut(|i|if i.consume_key(egui::Modifiers::NONE,egui::Key::ArrowLeft){Some(-1)}
+                    else if i.consume_key(egui::Modifiers::NONE,egui::Key::ArrowRight){Some(1)}else{None})
+            }else{horiz};
+            let neutral=!pointer.held&&!pointer.released&&dir.is_none()&&!raw_confirm&&!confirm
+                &&!ui.input(|i|i.key_down(egui::Key::Enter)||i.key_down(egui::Key::Space));
+            let key=preview.key();
+            let choice=point_reward_preview::show(ui,t,preview,back,confirm&&native.is_some(),horiz,active,neutral);
+            match choice{
+                Choice::Back=>{self.points.preview=None;self.points.restore=Some(Target::Item(key));
+                    self.points.focus=self.points.restore;self.points.painted=None;self.points.contact=None;ui.ctx().request_repaint();}
+                Choice::OpenShop(url)=>{
+                    if crate::links::external_browser_blocked_in_session(){
+                        // Explicit choice only; keep native game mode intact.
+                        ui.ctx().copy_text(url);ctx.toast(t!("Copy link"));
+                    }else if !crate::links::open_http(&url){
+                        ctx.toast(t!("Couldn't open the browser. Check your default browser and try again."));
+                    }
                 }
-                if let Some(pts) = ctx.state.points_balance {
-                    w::pill(
-                        ui,
-                        &format!("{}  {} {}", icons::SPARKLE, fmt_points(pts), t!("points")),
-                        t.accent,
-                        t.accent.gamma_multiply(0.15),
-                    );
+                Choice::Stay=>{}
+            }
+            if let Some(n)=native && active{
+                let detail=self.points.preview.is_some();
+                ui.ctx().data_mut(|d|d.insert_temp(native_preview_key(),NativePreviewPaint{scope:n.scope,frame,detail}));
+            }
+            return;
+        }
+
+        ui.horizontal(|ui|{
+            ui.vertical(|ui|{
+                ui.label(w::text_bold(t!("Points Shop"),22.0,t.text));
+                ui.label(w::text(t!("Make your profile and chats your own with Points Shop items."),13.0,t.text_dim));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                if owner!=0&&login!=0&&ctx.state.online() && let Some(pts)=ctx.state.points_balance{
+                    w::pill(ui,&format!("{}  {} {}",icons::SPARKLE,fmt_points(pts),t!("points")),t.accent,t.accent.gamma_multiply(0.15));
                 }
             });
         });
         ui.add_space(12.0);
-
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 18.0;
-            // Sidebar
-            ui.allocate_ui_with_layout(vec2(210.0, ui.available_height()), Layout::top_down(Align::Min), |ui| {
-                w::panel(t).show(ui, |ui| {
+        let keys=items.iter().filter_map(|i|i.key()).collect::<Vec<_>>();
+        if matches!(self.points.focus,Some(Target::Item(key)) if !keys.contains(&key)){
+            self.points.focus=None;self.points.restore=None;self.points.contact=None;self.points.painted=None;
+        }
+        let footer=page_footer(&pages);
+        let first_failed=matches!(pages.first(),Some(Some(Err(_))));
+        let more=first_failed||matches!(footer,Footer::More(_)|Footer::Retry(_));
+        if self.points.focus==Some(Target::More) && !more && footer!=Footer::Loading {
+            self.points.restore=keys.last().copied().map(Target::Item);
+            self.points.focus=self.points.restore;
+        }
+        let sidebar=210.0_f32.min((ui.available_width()*0.35).max(1.0));
+        let column_gap=18.0_f32.min((ui.available_width()*0.04).max(0.0));
+        let width=(ui.available_width()-sidebar-column_gap).max(1.0);
+        let per=(((width+14.0)/224.0).floor() as usize).max(1);
+        if self.points.focus.is_none()&&native.is_some(){
+            self.points.restore=keys.first().copied().map(Target::Item)
+                .or_else(||more.then_some(Target::More)).or(Some(Target::Shelf(self.points.shelf)));
+            self.points.focus=self.points.restore;
+        }
+        if let Some(focus)=self.points.focus && let Some(dir)=dir
+            && let Some(target)=move_target(focus,dir,&keys,per,self.points.shelf,more){
+            self.points.focus=Some(target);self.points.restore=Some(target);self.points.contact=None;
+        }
+        let generation=self.points.generation;
+        let mut turn=Turn{active:active&&!manual_scroll,confirm,dir,pointer,old:self.points.painted.clone(),
+            next:Painted{frame,generation,cells:Vec::new()},spent:false};
+        if !active||(!pointer.held&&!pointer.released&&pointer.pressed.is_none()){self.points.contact=None;}
+        let mut shelf_pick=None;let mut detail_pick=None;let mut footer_pick=None;let mut retry_first=false;
+        ui.horizontal_top(|ui|{
+            ui.spacing_mut().item_spacing.x=column_gap;
+            ui.allocate_ui_with_layout(vec2(sidebar,ui.available_height()),Layout::top_down(Align::Min),|ui|{
+                w::panel(t).show(ui,|ui|{
                     ui.set_width(ui.available_width());
-                    for (heading, entries) in groups() {
-                        ui.label(w::caption_text(t, &heading.to_uppercase()));
-                        ui.add_space(4.0);
-                        for (shelf, label) in entries {
-                            let selected = self.points.shelf == shelf;
-                            if list_row(ui, t, label, selected).clicked() {
-                                self.points.shelf = shelf;
+                    for (heading,entries) in groups(){
+                        ui.label(w::caption_text(t,&heading.to_uppercase()));ui.add_space(4.0);
+                        for (shelf,label) in entries{
+                            let target=Target::Shelf(shelf);
+                            let response=list_row(ui,t,label,self.points.shelf==shelf,target_id(ui,generation,target));
+                            if turn.visit(ui,&response,target,None,&mut self.points.focus,&mut self.points.restore,&mut self.points.contact,generation){
+                                shelf_pick=Some(shelf);
                             }
                         }
                         ui.add_space(10.0);
                     }
                 });
             });
-
-            // Reconcile after the sidebar click so a new shelf never displays the previous page.
-            let apps = match self.points.shelf {
-                Shelf::Game(id) => vec![id],
-                Shelf::YourGames if self.owned.is_empty() && ctx.state.steam_id != 0 => {
-                    canonical_apps(ctx.state.apps.as_ref().map(|m| m.keys().copied().collect()).unwrap_or_default())
-                }
-                Shelf::YourGames => canonical_apps(self.owned.iter().copied().collect()),
-                _ => Vec::new(),
-            };
-            let empty = self.points.shelf == Shelf::YourGames && apps.is_empty();
-            let want_key = (self.points.shelf, apps);
-            if self.points.key.as_ref() != Some(&want_key) {
-                self.points.key = Some(want_key);
-                self.points.pages.clear();
-                if !empty {
-                    self.points_more(None);
-                }
-            }
-
-            // Main grid
-            ui.vertical(|ui| {
-                if empty {
-                    w::empty(ui, t, icons::GIFT, t!("No games found"), t!("Sign in to browse Points Shop items from games you own."));
+            ui.vertical(|ui|{
+                if shelf_pick.is_some(){return;} // never activate old catalog on a shelf switch
+                if empty{w::empty(ui,t,icons::GIFT,t!("No games found"),t!("Sign in to browse Points Shop items from games you own."));return;}
+                if let Some(Some(Err(e)))=pages.first(){
+                    w::empty(ui,t,icons::WARNING,t!("The Points Shop didn't load"),e);
+                    let response=list_row(ui,t,t!("Try again"),self.points.focus==Some(Target::More),
+                        target_id(ui,generation,Target::More));
+                    retry_first=turn.visit(ui,&response,Target::More,None,&mut self.points.focus,&mut self.points.restore,&mut self.points.contact,generation);
                     return;
                 }
-                let pages: Vec<Page> = self
-                    .points
-                    .pages
-                    .iter()
-                    .map(|p| match &*p.lock().unwrap() {
-                        Load::Loading => None,
-                        Load::Ready(r) => Some(Ok(r.clone())),
-                        Load::Failed(e) => Some(Err(e.clone())),
-                    })
-                    .collect();
-
-                if let Some(Some(Err(e))) = pages.first() {
-                    w::empty(ui, t, icons::WARNING, t!("The Points Shop didn't load"), e);
-                    ui.add_space(8.0);
-                    if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked() {
-                        self.points.key = None;
-                    }
-                    return;
+                if items.is_empty()&&footer==Footer::Done{
+                    w::empty(ui,t,icons::GIFT,t!("Nothing here yet"),t!("Steam has no items of this kind right now."));return;
                 }
-
-                let items: Vec<_> = pages.iter().filter_map(|p| p.as_ref()?.as_ref().ok()).flat_map(|p| p.items.iter()).collect();
-                let footer = page_footer(&pages);
-                if items.is_empty() && footer == Footer::Done {
-                    w::empty(ui, t, icons::GIFT, t!("Nothing here yet"), t!("Steam has no items of this kind right now."));
-                    return;
-                }
-
-                let gap = 14.0;
-                let width = ui.available_width();
-                let per = (((width + gap) / (210.0 + gap)).floor() as usize).max(1);
-                let cw = ((width - gap * (per as f32 - 1.0)) / per as f32).floor();
-                for row in items.chunks(per) {
-                    if w::skip_offscreen_row(ui, (cw - 20.0).max(60.0) + 96.0) {
-                        ui.add_space(gap);
-                        continue;
-                    }
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for it in row {
-                            if reward_card(ui, t, it, cw).clicked() {
-                                crate::links::open_http(&format!("https://store.steampowered.com/points/shop/app/{}", it.app_id));
-                            }
+                let gap=14.0;
+                let cw=((ui.available_width()-gap*(per as f32-1.0))/per as f32).floor().max(1.0);
+                for row in items.chunks(per){
+                    let forced=row.iter().any(|it|it.key().is_some_and(|key|self.points.restore==Some(Target::Item(key))));
+                    if !forced&&w::skip_offscreen_row(ui,card_metrics(cw).2){ui.add_space(gap);continue;}
+                    ui.horizontal_top(|ui|{
+                        ui.spacing_mut().item_spacing.x=gap;
+                        for item in row{
+                            let Some(key)=item.key()else{continue;};let target=Target::Item(key);
+                            let response=reward_card(ui,t,item,cw,target_id(ui,generation,target),self.points.focus==Some(target));
+                            if turn.visit(ui,&response,target,Some(*item),&mut self.points.focus,&mut self.points.restore,&mut self.points.contact,generation)
+                            {detail_pick=Some((**item).clone());}
                         }
-                    });
-                    ui.add_space(gap);
+                    });ui.add_space(gap);
                 }
-
-                match footer {
-                    Footer::Loading => w::loading(ui, t, t!("Loading…")),
-                    Footer::More(cursor) | Footer::Retry(cursor) => {
-                        let retry = matches!(footer, Footer::Retry(_));
-                        ui.vertical_centered(|ui| {
-                            let (icon, label) = if retry {
-                                ui.label(w::text(t!("Couldn't load more items"), 13.0, t.text));
-                                (icons::REFRESH, t!("Try again"))
-                            } else {
-                                (icons::CARET_DOWN, t!("Show more"))
-                            };
-                            if w::button(ui, t, Some(icon), label, w::Kind::Secondary, w::Size::Md).clicked() {
-                                if retry {
-                                    self.points.pages.pop();
-                                }
-                                self.points_more(Some(cursor.to_owned()));
+                match footer{
+                    Footer::Loading=>w::loading(ui,t,t!("Loading…")),
+                    Footer::More(cursor)|Footer::Retry(cursor)=>{
+                        let retry=matches!(footer,Footer::Retry(_));
+                        ui.vertical_centered(|ui|{
+                            if retry{ui.label(w::text(t!("Couldn't load more items"),13.0,t.text));}
+                            let label=if retry{t!("Try again")}else{t!("Show more")};
+                            let r=list_row(ui,t,label,self.points.focus==Some(Target::More),
+                                target_id(ui,generation,Target::More));
+                            if turn.visit(ui,&r,Target::More,None,&mut self.points.focus,&mut self.points.restore,&mut self.points.contact,generation){
+                                footer_pick=Some((cursor.to_owned(),retry));
                             }
                         });
                     }
-                    Footer::Done => {}
+                    Footer::Done=>{}
                 }
             });
         });
+        if let Some(shelf)=shelf_pick{
+            self.points.shelf=shelf;self.points.key=None;self.points.retire_view();ui.ctx().request_repaint();
+        }else if retry_first{
+            self.points.key=None;self.points.retire_view();ui.ctx().request_repaint();
+        }else if let Some(item)=detail_pick{
+            self.points.preview=Preview::new(&item,generation);
+            self.points.contact=None;self.points.painted=None;ui.ctx().request_repaint();
+        }else{
+            if let Some((cursor,retry))=footer_pick{
+                if retry{self.points.pages.pop();}self.points_more(Some(cursor));
+            }
+            if pointer.released {self.points.contact=None;}
+            if active{self.points.painted=Some(turn.next);}
+        }
+        if let Some(n)=native && active{
+            let detail=self.points.preview.is_some();
+            ui.ctx().data_mut(|d|d.insert_temp(native_preview_key(),NativePreviewPaint{scope:n.scope,frame,detail}));
+        }
     }
+
 }
 
-fn list_row(ui: &mut Ui, t: &Theme, label: &str, selected: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+fn list_row(ui: &mut Ui, t: &Theme, label: &str, selected: bool,id:egui::Id) -> egui::Response {
+    let (_,rect)=ui.allocate_space(vec2(ui.available_width(),28.0));
+    let resp=ui.interact(rect,id,Sense::click());
     if selected {
         ui.painter().rect_filled(rect, t.corner_small(), w::active_fill(t));
     } else if resp.hovered() {
@@ -301,17 +591,22 @@ fn list_row(ui: &mut Ui, t: &Theme, label: &str, selected: bool) -> egui::Respon
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn reward_card(ui: &mut Ui, t: &Theme, it: &RewardItem, width: f32) -> egui::Response {
-    let pad = 10.0;
-    let img = (width - pad * 2.0).max(60.0);
-    let h = pad * 2.0 + img + 76.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
+fn card_metrics(width:f32)->(f32,f32,f32){
+    let pad=10.0_f32.min(width*0.15);
+    let img=(width-2.0*pad).max(1.0);
+    (pad,img,pad*2.0+img+76.0)
+}
+fn reward_card(ui: &mut Ui, t: &Theme, it: &RewardItem, width: f32,id:egui::Id,focused:bool) -> egui::Response {
+    let (pad,img,h)=card_metrics(width);
+    let (_,rect)=ui.allocate_space(vec2(width,h));
+    let resp=ui.interact(rect,id,Sense::click());
     if !ui.is_rect_visible(rect) {
         return resp;
     }
     let fill = if resp.hovered() { t.surface_hover } else { t.surface };
     ui.painter().rect_filled(rect, t.corner_small(), fill);
-    ui.painter().rect_stroke(rect, t.corner_small(), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(rect,t.corner_small(),Stroke::new(if focused||resp.has_focus(){2.0}else{1.0},
+        if focused||resp.has_focus(){t.accent}else{t.border}),egui::StrokeKind::Inside);
 
     let pic = Rect::from_min_size(rect.min + vec2(pad, pad), vec2(img, img));
     if it.image.is_empty() || !w::paint_cover(ui, pic, &it.image, CornerRadius::same(4)) {
@@ -330,7 +625,7 @@ fn reward_card(ui: &mut Ui, t: &Theme, it: &RewardItem, width: f32) -> egui::Res
     b.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         ui.label(w::text_bold(icons::SPARKLE, 12.5, t.accent));
-        ui.label(w::text_semibold(fmt_points(it.cost), 13.0, t.text));
+        ui.label(w::text_semibold(point_reward_preview::price(it), 13.0, t.text));
     });
 
     let resp = if it.description.is_empty() { resp } else { resp.on_hover_text(&it.description) };
@@ -343,6 +638,66 @@ mod tests {
 
     fn page(next: &str) -> Page {
         Some(Ok(std::sync::Arc::new(RewardPage { next: Some(next.into()), ..Default::default() })))
+    }
+
+    #[test]
+    fn w49_native_points_child_back_and_family_scope_do_not_replay() {
+        let ctx=egui::Context::default();
+        let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,480.0));
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let ctx=ui.ctx();let mut p=vec![(Press::A,false)];
+            Store::route_native_points_input(ctx,7,9,11,true,false,&mut p);
+            assert!(p.is_empty());
+            let n=native_frame(ctx).unwrap();assert!(n.confirm&&!n.back);
+            ctx.data_mut(|d|d.insert_temp(native_preview_key(),NativePreviewPaint{scope:n.scope,frame:n.frame,detail:true}));
+        });out.textures_delta.clear();
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let ctx=ui.ctx();let mut p=vec![(Press::B,false),(Press::A,false),(Press::Move(Dir::Right),false)];
+            Store::route_native_points_input(ctx,7,9,11,true,false,&mut p);
+            let n=native_frame(ctx).unwrap();assert!(n.back&&!n.confirm&&n.dir.is_none());assert!(p.is_empty());
+            ctx.data_mut(|d|d.insert_temp(native_preview_key(),NativePreviewPaint{scope:n.scope,frame:n.frame,detail:false}));
+        });out.textures_delta.clear();
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let ctx=ui.ctx();let mut p=vec![(Press::B,false)];
+            Store::route_native_points_input(ctx,7,9,11,true,false,&mut p);
+            assert_eq!(p,[(Press::B,false)]);assert!(!native_frame(ctx).unwrap().back);
+            let n=native_frame(ctx).unwrap();
+            ctx.data_mut(|d|d.insert_temp(native_preview_key(),NativePreviewPaint{scope:n.scope,frame:n.frame,detail:true}));
+        });out.textures_delta.clear();
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let ctx=ui.ctx();let mut p=vec![(Press::B,false),(Press::A,false)];
+            Store::route_native_points_input(ctx,7,10,11,true,true,&mut p);
+            assert_eq!(p,[(Press::B,false)]);
+            assert!(Store::native_points_restricted(ctx)&&!Store::native_points_allowed(ctx));
+            assert!(!native_frame(ctx).unwrap().back);
+        });out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w49_catalog_identity_conflict_and_scroll_shape_fail_closed() {
+        let item=RewardItem {defid:7,app_id:440,class:class::STARTUP_MOVIE,cost:Some(100),..Default::default()};
+        let next=RewardItem {defid:8,..item.clone()};
+        let mut changed=item.clone();changed.cost=Some(0);
+        let pg=|items|Some(Ok(std::sync::Arc::new(RewardPage{items,..Default::default()})));
+        let pages=vec![pg(vec![item.clone(),next.clone()]),pg(vec![item.clone()])];
+        let keys=current_items(&pages).iter().filter_map(|i|i.key()).collect::<Vec<_>>();
+        assert_eq!(keys,[item.key().unwrap(),next.key().unwrap()]);
+        let conflicting=vec![pg(vec![item.clone(),next.clone()]),pg(vec![changed.clone()])];
+        assert_eq!(current_items(&conflicting).iter().filter_map(|item|item.key()).collect::<Vec<_>>(),vec![next.key().unwrap()]);
+        let first=Target::Item(keys[0]);let second=Target::Item(keys[1]);
+        assert_eq!(move_target(first,Dir::Right,&keys,2,Shelf::Featured,true),Some(second));
+        assert_eq!(move_target(second,Dir::Down,&keys,2,Shelf::Featured,true),Some(Target::More));
+        assert_eq!(move_target(Target::More,Dir::Up,&keys,2,Shelf::Featured,true),Some(second));
+        let rect=Rect::from_min_size(egui::Pos2::ZERO,vec2(100.0,120.0));
+        let old=Painted{frame:7,generation:3,cells:vec![Cell{target:first,rect,item:Some(item.clone())}]};
+        let current=Painted{frame:8,generation:3,cells:Vec::new()};
+        assert!(stable_cell(Some(&old),&current,&Cell{target:first,rect,item:Some(item.clone())}));
+        assert!(!stable_cell(Some(&old),&current,&Cell{target:first,rect:rect.translate(vec2(0.0,12.0)),item:Some(item.clone())}));
+        assert!(!stable_cell(Some(&old),&current,&Cell{target:first,rect,item:Some(changed)}));
+        let global=RewardItem{app_id:0,defid:99,..item.clone()};
+        assert_eq!(shop_url(&global),"https://store.steampowered.com/points/shop");
+        assert_eq!(shop_url(&item),"https://store.steampowered.com/points/shop/app/440");
+        assert!(!shop_url(&next).contains("/reward/"));
     }
 
     #[test]
