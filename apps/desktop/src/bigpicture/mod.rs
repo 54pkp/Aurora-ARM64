@@ -2455,6 +2455,7 @@ impl BigPicture {
     }
 
     fn leave_unchecked(&mut self, ctx: &egui::Context) {
+        dispatch_accessibility_reader(focus::reader::retire(ctx));
         self.startup_movie.leave(ctx);
         input::reset_voice_ptt();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6514,6 +6515,7 @@ pub(crate) fn side_pad(screen: Rect, s: f32, deck_mode: bool, zoom: f32) -> f32 
 }
 
 pub fn show_login(app: &mut SteamApp, ui: &mut Ui) {
+    dispatch_accessibility_reader(focus::reader::retire(ui.ctx()));
     app.bigpicture.startup_movie.retire(ui.ctx());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     app.bigpicture.guard_decky(false, &app.state);
@@ -6521,8 +6523,47 @@ pub fn show_login(app: &mut SteamApp, ui: &mut Ui) {
     login::show(app, ui);
 }
 
+// Only explicit public-label arbitration can issue this local side effect.
+// Synthetic tests exercise its reducer and never invoke the speech backend.
+fn dispatch_accessibility_reader(effect: focus::reader::Effect) {
+    #[cfg(not(test))]
+    match effect {
+        focus::reader::Effect::Speak(label) => system::accessibility::reader::speak(&label),
+        focus::reader::Effect::Cancel => system::accessibility::reader::cancel(),
+        focus::reader::Effect::None => {}
+    }
+    #[cfg(test)]
+    let _ = effect;
+}
+
+fn set_accessibility_reader(ctx: &egui::Context, settings: system::accessibility::ReaderSettings) {
+    if ctx.viewport_id() != egui::ViewportId::ROOT { return; }
+    #[cfg(not(test))]
+    system::accessibility::reader::set_current(settings);
+    if !settings.enabled {
+        dispatch_accessibility_reader(focus::reader::retire(ctx));
+    }
+}
+
+fn install_accessibility_reader_retained_pass(ctx: &egui::Context) {
+    if ctx.viewport_id() != egui::ViewportId::ROOT { return; }
+    let key = Id::new("w50-reader-retained-pass-installed");
+    let install = ctx.data_mut(|d| {
+        if d.get_temp::<bool>(key).unwrap_or(false) { return false; }
+        d.insert_temp(key, true);
+        true
+    });
+    if install {
+        ctx.on_end_pass("w50-public-focus-retained", std::sync::Arc::new(|ui| {
+            let ctx = ui.ctx();
+            dispatch_accessibility_reader(focus::reader::end(ctx, handoff::focused(ctx)));
+        }));
+    }
+}
+
 /// Draw Big Picture over the whole window.
 pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    install_accessibility_reader_retained_pass(ui.ctx());
     // App UI can drain newer actor events after App logic's ROOT poll; do not
     // authorize menu input against the earlier state in that same frame.
     if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
@@ -6536,6 +6577,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         // Do not let an already-open decoder keep playing under another
         // successful full-frame owner. The saver does not own real power.
         app.bigpicture.startup_movie.leave(ui.ctx());
+        dispatch_accessibility_reader(focus::reader::retire(ui.ctx()));
         return;
     }
     let mut bp = std::mem::take(&mut app.bigpicture);
@@ -6567,7 +6609,15 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         };
         paint::qa_allow_game_title(title_id.filter(|id| *id > 0 && *id < 0x8000_0000).and_then(|id| app.state.app_name(id)));
     }
+    let mut speech_settings = bp.settings.ensure_accessibility_loaded().reader_settings();
+    speech_settings.enabled &= bp.active && bp.is_steam_skin() && !app.demo && !app.exiting;
+    set_accessibility_reader(ui.ctx(), speech_settings);
+    focus::reader::begin(ui.ctx(), speech_settings.enabled && !app.demo && !app.exiting);
     bp.frame(app, ui, actions);
+    // Same-pass setting edits must retire an old queued utterance immediately.
+    let mut speech_settings = bp.settings.ensure_accessibility_loaded().reader_settings();
+    speech_settings.enabled &= bp.active && bp.is_steam_skin() && !app.demo && !app.exiting;
+    set_accessibility_reader(ui.ctx(), speech_settings);
     if qa {
         qa_state::publish_frame(&bp, app, ui.ctx());
         qa_state::begin_search_frame(false);
@@ -7350,6 +7400,43 @@ impl BigPicture {
         true
     }
 
+    fn reader_sensitive_cover(&self, ctx: &egui::Context) -> bool {
+        self.pin_modal_open() || self.is_lock_screen_active() || self.activate_product.is_open()
+            || self.cloud_conflict.is_open() || self.launch_dialog || self.launch_modal_owns_input()
+            || self.osk_open() || self.shortcut_picker.is_some() || self.guide_chord_sheet
+            || self.game_gear_menu.is_some() || self.library_filter_drawer.is_some()
+            || self.chat_emoticon_picker || settings::settings_dropdown_visible(self)
+            || steam_ui::game_menus::private_beta_input_fenced(ctx)
+    }
+
+    fn public_reader_scope(&self, ctx: &egui::Context, app: &SteamApp,
+        layer: focus::reader::Layer) -> Option<focus::reader::Scope> {
+        use focus::reader::Layer;
+        use focus_arbitrator::ForegroundLayer;
+        if ctx.viewport_id() != egui::ViewportId::ROOT || !handoff::focused(ctx)
+            || !self.active || !self.is_steam_skin() || app.demo || app.exiting
+            || app.launch_popup.is_some() || self.reader_sensitive_cover(ctx)
+        {
+            return None;
+        }
+        let allowed = match layer {
+            Layer::Page => self.focus_arbitrator.active_layer() == ForegroundLayer::LauncherBase
+                && !self.in_game() && self.menu.is_none() && self.quick_access.is_none()
+                && self.page() == Page::Settings && self.settings.section == settings::ACCESSIBILITY,
+            Layer::Menu => self.focus_arbitrator.active_layer() == ForegroundLayer::LeftSteamMenu
+                && self.menu.is_some() && self.quick_access.is_none(),
+            Layer::Qam => self.focus_arbitrator.active_layer() == ForegroundLayer::RightQam
+                && self.quick_access.is_some(),
+        };
+        if !allowed || app.state.launch_epoch == 0 { return None; }
+        Some(focus::reader::Scope {
+            owner: crate::offline_ui::session_owner(&app.state)?,
+            login: app.state.launch_epoch,
+            visit: self.page_focus_epoch,
+            layer,
+        })
+    }
+
     fn frame(&mut self, app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         self.recording_fresh_a = false;
         self.bind_chat_account_with_notice(app.state.steam_id, actions);
@@ -7384,6 +7471,9 @@ impl BigPicture {
         let conflict_open = self.cloud_conflict.is_open();
         let activate_open = self.activate_product.is_open();
         let pin_open = self.pin_modal.is_some();
+        // A sensitive owner present at the start of this paint may close on
+        // this very input edge; never speak its underlying pre-reveal frame.
+        let speech_sensitive_at_start = self.reader_sensitive_cover(&ctx) || app.launch_popup.is_some();
         let t = steam_skin_switch::resolved_frame_theme(&app.prefs.theme, self.skin.active_skin());
         let screen = ui.max_rect();
         let ppi = self.system.display_ppi();
@@ -8666,6 +8756,9 @@ impl BigPicture {
         // Capture the actual painted visit after any input-time navigation.
         let painted_page = self.page();
         let painted_focus_epoch = self.page_focus_epoch;
+        let speech_page_scope = (!speech_sensitive_at_start && !overlay_blocks_bg && !view_layout_frame)
+            .then(|| self.public_reader_scope(&ctx, f.app, focus::reader::Layer::Page)).flatten();
+        focus::reader::begin_layer(&ctx, speech_page_scope);
         let motion_layer=content.layer_id();
         let top_paint=self.top_level_motion.scope.is_some().then(||ctx.graphics_mut(|g| {
             let list=g.entry(motion_layer);
@@ -8935,6 +9028,9 @@ impl BigPicture {
         let drawer_screen = Rect::from_min_max(screen.min, pos2(screen.right(), view.bottom().max(screen.top())));
         let modal_covers_drawers = self.pin_modal_open() || self.cloud_conflict.is_open() || self.launch_dialog || self.activate_product.is_open();
         if !modal_covers_drawers && self.menu.is_some() {
+            let speech_menu_scope = (!speech_sensitive_at_start && !launch_menu_input.blocks_activation())
+                .then(|| self.public_reader_scope(&ctx, f.app, focus::reader::Layer::Menu)).flatten();
+            focus::reader::begin_layer(&ctx, speech_menu_scope);
             // Use the aperture reserved for the painted ROOT bars, not a
             // second header calculation on the already shortened drawer rect.
             let chrome_body = steam_ui::chrome::root_launcher_geometry_scale(&ctx).map(|_| view);
@@ -8948,6 +9044,9 @@ impl BigPicture {
             }
         }
         if !modal_covers_drawers && self.quick_access.is_some() {
+            let speech_qam_scope = (!speech_sensitive_at_start && !launch_menu_input.blocks_activation())
+                .then(|| self.public_reader_scope(&ctx, f.app, focus::reader::Layer::Qam)).flatten();
+            focus::reader::begin_layer(&ctx, speech_qam_scope);
             // Once per process on the first native launcher QAM admission.
             // The rail is measured separately by the actual Settings renderer.
             static FIRST_QAM_GATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -9413,6 +9512,26 @@ impl BigPicture {
         let now_ms = (now.max(0.0) * 1_000.0) as u64;
         let plan = self.frame_pacer.plan_repaint(now_ms);
         plan.apply(&ctx);
+
+        // Only the last painted owner can supply the final focused, fully
+        // visible row. A later owner or sensitive modal retires old offers.
+        use focus::reader::Layer as SpeechLayer;
+        let speech_focus = if speech_sensitive_at_start || modal_covers_drawers || osk_active || view_layout_transition
+            || private_beta_fenced || self.reader_sensitive_cover(&ctx)
+            || !self.page_focus_frame_current(&painted_page, painted_focus_epoch)
+        {
+            None
+        } else if let Some(qam) = self.quick_access.as_ref() {
+            self.public_reader_scope(&ctx, f.app, SpeechLayer::Qam)
+                .zip(qam.active_focus().reader_visible_focus(&ctx))
+        } else if let Some(menu) = self.menu.as_ref() {
+            self.public_reader_scope(&ctx, f.app, SpeechLayer::Menu)
+                .zip(menu.focus().reader_visible_focus(&ctx))
+        } else {
+            self.public_reader_scope(&ctx, f.app, SpeechLayer::Page)
+                .zip(self.focus.reader_visible_focus(&ctx))
+        };
+        focus::reader::select(&ctx, speech_focus);
     }
 
     pub(crate) fn paint_backdrop(&self, ui: &mut Ui, t: &Theme, screen: Rect) {
