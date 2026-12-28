@@ -3152,7 +3152,7 @@ mod tests {
             let mut found = false;
             let mut warning_y = None;
             for frame in 0..40 {
-                let output = ctx.run_ui(egui::RawInput {
+                let mut output = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), time: Some(frame as f64 / 60.0), ..Default::default()
                 }, |ui| {
                     let galley = ui.painter().layout(warning.into(), w::font(15.5 * s),
@@ -3171,6 +3171,9 @@ mod tests {
                         paint_conflict_content(ui, &next, &mut reading, s, Color32::WHITE, Color32::GRAY, Color32::BLUE);
                     });
                 });
+                // Keep the actual shapes, retire each atlas delta in this
+                // renderer-free geometry fixture before inspecting/dropping.
+                output.textures_delta.clear();
                 for shape in &output.shapes {
                     if let egui::Shape::Text(text) = &shape.shape {
                         if text.galley.job.text == warning {
