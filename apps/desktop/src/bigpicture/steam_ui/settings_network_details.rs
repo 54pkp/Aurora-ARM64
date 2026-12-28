@@ -559,6 +559,22 @@ mod tests {
         });
     }
 
+    #[test]
+    fn w37_full_length_unbroken_ssid_keeps_real_focus_and_scrollable_tail() {
+        // 32 ASCII bytes, no real network identity or connection operation.
+        let ssid = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+        let dns = Vec::new();
+        let mut cached = fixture(&dns);
+        cached.observed_ssid = Some(ssid);
+        cached.cache_active_ssid = Some(ssid);
+        assert_eq!(project(&cached)[1].value, ssid);
+        check_long_cached_readout(info_id("ssid"), "SSID", ssid, 3, |ui, focus, pane, span, origin, s| {
+            let body = draw(ui, focus, pane, span, origin, s, true, Place::Page, &cached);
+            assert_eq!(body.action, None);
+            body.next_y
+        });
+    }
+
     fn has_value(shape: &Shape, text: &str) -> bool {
         match shape {
             Shape::Text(g) => g.galley.job.text == text && !g.galley.elided,
