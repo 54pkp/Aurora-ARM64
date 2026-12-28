@@ -52,9 +52,8 @@ jobs:
             'pkgconfig(libdisplay-info)' 'pkgconfig(libseat)' 'pkgconfig(hwdata)' \
             'pkgconfig(libliftoff)' 'pkgconfig(lcms2)' 'pkgconfig(xwayland)' \
             'pkgconfig(xcb-renderutil)'
-          curl -fsSL --retry 3 --proto "=https" --proto-redir "=https" \
-            -w "HTTP %{response_code} type=%{content_type} bytes=%{size_download} redirects=%{num_redirects}\n" \
-            "https://gitlab.freedesktop.org/wlroots/wlroots/-/archive/0.20.2/wlroots-0.20.2.tar.gz" -o wlr.tar.gz
+          # Use the unchanged W131-pinned upstream archive checked into this repository.
+          cp packaging/odin3/experiments/vendor/wlroots-0.20.2.tar.gz wlr.tar.gz
           sha256sum wlr.tar.gz
           echo "$WLR_SHA  wlr.tar.gz" | sha256sum -c -
           tar -xzf wlr.tar.gz
