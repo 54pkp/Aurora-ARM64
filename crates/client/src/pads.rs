@@ -191,6 +191,7 @@ pub mod chords;
 pub mod haptics;
 mod idle;
 mod sdl_mapping;
+pub mod transport_origin;
 
 pub(crate) use sdl_mapping::repair_sdl_mapping_line;
 
@@ -735,6 +736,9 @@ pub struct LiveInput {
     pub raw_gyro: [f32; 3],
     /// None for cached values without a verified source stamp, or without motion.
     pub raw_gyro_report: Option<GyroReportStamp>,
+    /// Display-only transport observation from this exact open input
+    /// instance, never an input permission or binding/slot identity.
+    pub transport_origin: Option<transport_origin::Observation>,
 }
 
 impl LiveInput {
@@ -757,6 +761,15 @@ pub struct DetectedController {
     pub has_rumble: bool,
     pub has_gyro: bool,
     pub live: LiveInput,
+}
+
+impl DetectedController {
+    /// Pure display projection of the current published observation. Old
+    /// snapshots expire even when the worker stopped or has not yet scanned.
+    pub fn observed_transport_origin(&self) -> transport_origin::TransportOrigin {
+        self.live.transport_origin.map_or(transport_origin::TransportOrigin::Unknown,
+            |proof| proof.current_at(std::time::Instant::now()))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -990,6 +1003,7 @@ fn build_live_input(
         gyro,
         raw_gyro,
         raw_gyro_report: None,
+        transport_origin: None,
     }
 }
 
@@ -1550,6 +1564,7 @@ fn build_live_input_runtime(
         gyro,
         raw_gyro,
         raw_gyro_report: None,
+        transport_origin: None,
     }
 }
 
@@ -5867,6 +5882,8 @@ mod platform {
         has_gyro: bool,
         has_rumble: bool,
         kernel_input: Option<PathBuf>,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        transport_origin: super::transport_origin::Binding,
         deck_proof_required: bool,
         deck_open: Option<DeckHidraw>,
         deck_generation: Option<u32>,
@@ -6024,6 +6041,8 @@ mod platform {
             id: id.into(), name: "Twin".into(), family: ControllerFamily::Generic,
             vendor_id: 1, product_id: 2, connection: ConnectionKind::Wired,
             kernel_path: Some(id.into()), launcher_id: 0, event_node: Some(event.into()), js_node: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            transport_origin: Default::default(),
         };
         let key = Path::new("input-b");
         let mut pads = vec![make("input-a", "event0"), make("input-b", "event1")];
@@ -6438,6 +6457,19 @@ mod platform {
                     Vec::new()
                 };
                 sdl_dyn::log_unmapped_joysticks(sdl, &list, &mut seen_unmapped);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                for pad in &mut pads {
+                    // Only the existing enumeration cadence: SDL's exact
+                    // still-connected handle and its path, no extra reader.
+                    if !list.contains(&pad.id) || !unsafe { (sdl.connected)(pad.gp) } {
+                        pad.transport_origin.retire();
+                        continue;
+                    }
+                    let path = sdl.get_path.map(|f| sdl_dyn::cstr_lossy(unsafe { f(pad.gp) }))
+                        .unwrap_or_default();
+                    pad.transport_origin.refresh(Path::new(&path), pad.kernel_input.as_deref(),
+                        None, Instant::now());
+                }
                 for id in list {
                     // An old disconnected handle is still in the vector
                     // until retain_mut below. Do not skip a new instance
@@ -6522,6 +6554,9 @@ mod platform {
                         has_gyro,
                         has_rumble: sdl_dyn::has_rumble(sdl, gp) || advertises_ff_rumble(kernel_input.as_deref()),
                         kernel_input,
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        transport_origin: super::transport_origin::Binding::opened(
+                            Path::new(&path_str), evdev_kernel.as_deref(), None, Instant::now()),
                         deck_proof_required, deck_open, deck_generation: None,
                         deck_button_gate: Default::default(),
                         vpad: None,
@@ -7310,6 +7345,8 @@ mod platform {
                     live.set_raw_gyro_report(report.filter(|_| !flush_neutral));
                     live.gyro = live.gyro.map(f32::to_radians); // preserve existing SDL display/inspection units
                     live.buttons |= r5_mask;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    { live.transport_origin = o.transport_origin.observation(); }
                     ui_list.push(DetectedController {
                         id: gyro_endpoint_id,
                         name: o.name.clone(),
@@ -7419,6 +7456,8 @@ mod platform {
         launcher_id: u32,
         pub event_node: Option<PathBuf>,
         pub js_node: Option<PathBuf>,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        transport_origin: super::transport_origin::Binding,
     }
 
     /// Check if a bit in Linux `/sys/class/input/*/device/capabilities/key` is set.
@@ -7520,6 +7559,8 @@ mod platform {
                 launcher_id: 0,
                 event_node: Some(ev_path),
                 js_node,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                transport_origin: Default::default(),
             });
         }
         Ok(out)
@@ -7890,6 +7931,23 @@ mod platform {
         unsafe { libc::ioctl(fd.as_raw_fd(), request, report.as_mut_ptr()) >= 0 }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn refresh_native_origin(pad: &mut SysfsPad, node: &OpenNode, opened: bool) {
+        // JS fallback and metadata-only records do not own a confirmed event
+        // descriptor. Do not borrow their sibling event node's provenance.
+        let (Some(path), Some(kernel), OpenNode::Evdev { file, .. }) =
+            (pad.event_node.as_deref(), pad.kernel_path.as_deref(), node)
+        else { pad.transport_origin.retire(); return; };
+        // The existing open fd's metadata must agree with the enumerated
+        // node, not merely a reused /dev/input/eventN filename.
+        if opened {
+            pad.transport_origin = super::transport_origin::Binding::opened(
+                path, Some(kernel), Some(file), Instant::now());
+        } else {
+            pad.transport_origin.refresh(path, Some(kernel), Some(file), Instant::now());
+        }
+    }
+
     /// A slot is presentation order, not identity. Devices shift slots when a
     /// lower-index pad is unplugged and the kernel can reuse eventN after a
     /// reconnect. Preserve the reader and its edge/repeat state only while the
@@ -7913,6 +7971,11 @@ mod platform {
                 let (previous, node) = nodes.swap_remove(pos);
                 if !force {
                     pad.launcher_id = previous.launcher_id;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        pad.transport_origin = previous.transport_origin;
+                        refresh_native_origin(&mut pad, &node, false);
+                    }
                     next.push((pad, node));
                     continue;
                 }
@@ -7921,12 +7984,16 @@ mod platform {
                 drop(node);
                 pad.launcher_id = previous.launcher_id;
                 let reopened = open_node(&pad);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                refresh_native_origin(&mut pad, &reopened, true);
                 next.push((pad, reopened));
                 continue;
             }
             *serial = serial.wrapping_add(1).max(1);
             pad.launcher_id = *serial;
             let node = open_node(&pad);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            refresh_native_origin(&mut pad, &node, true);
             let kind = match node {
                 OpenNode::Evdev { .. } => "evdev",
                 OpenNode::Js { .. } => "js",
@@ -7958,6 +8025,8 @@ mod platform {
             launcher_id: 0,
             event_node: None,
             js_node: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            transport_origin: Default::default(),
         };
         let mut nodes = Vec::new();
         let mut serial = 0;
@@ -8267,6 +8336,8 @@ mod platform {
                     super::apply_gyro_to_pad(output, &mut live);
                     live.set_raw_gyro_report(report);
                     live.gyro = live.gyro.map(f32::to_radians);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    { live.transport_origin = pad.transport_origin.observation(); }
                     list.push(DetectedController {
                         id: bound
                             .map(|id| id.into_owned())
