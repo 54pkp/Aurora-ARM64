@@ -233,6 +233,8 @@ pub struct ReaderTicket {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ReaderTarget {
     Guides(FileQuery),
+    /// Public, non-sensitive screenshots or artwork from the ticket's app only.
+    PublicMedia { kind: FileKind, page: u32 },
     Guide { file_id: u64, creator: SteamId },
     Comments { file_id: u64, creator: SteamId, start: u32 },
     Topics { forum: String, page: u32 },
@@ -242,10 +244,48 @@ pub enum ReaderTarget {
 #[derive(Debug, Clone)]
 pub enum ReaderPage {
     Guides(FilePage),
+    PublicMedia(PublicMediaPage),
     Guide(Guide),
     Comments(model::Comments),
     Topics(TopicPage),
     Thread(Thread),
+}
+
+/// Dedicated public image receipt, deliberately without profile identity,
+/// comments, links, descriptions, action capabilities or private file metadata.
+pub const PUBLIC_MEDIA_PAGE_SIZE: u32 = 12;
+pub const PUBLIC_MEDIA_MAX_PAGE: u32 = 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicMediaEntry {
+    pub id: u64,
+    pub app: AppId,
+    pub kind: FileKind,
+    pub title: String,
+    pub preview: String,
+    pub image: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicMediaPage {
+    pub kind: FileKind,
+    pub page: u32,
+    pub total: u32,
+    pub items: Vec<PublicMediaEntry>,
+    /// The service listed more records than we can safely show, or gave
+    /// an incomplete page. This is not proof of an empty community.
+    pub incomplete: bool,
+}
+
+impl PublicMediaPage {
+    pub fn genuine_empty(&self) -> bool {
+        self.page == 1 && self.total == 0 && self.items.is_empty() && !self.incomplete
+    }
+
+    pub fn next_page(&self) -> Option<u32> {
+        (self.page < PUBLIC_MEDIA_MAX_PAGE
+            && self.page < self.total.div_ceil(PUBLIC_MEDIA_PAGE_SIZE)).then(|| self.page + 1)
+    }
 }
 
 /// One entry in a list of shared files.
@@ -1095,6 +1135,107 @@ async fn files(conn: &Connection, q: &FileQuery) -> Result<FilePage, String> {
     Ok(FilePage { total: r.total() as u64, items })
 }
 
+/// Same approved HTTPS image origins as the read-only native reader.
+/// Reject unknown origin, userinfo, nonstandard ports, fragment and URL
+/// ambiguities before any image loader ever sees the URL.
+pub fn public_media_url(raw: &str) -> Option<String> {
+    if raw.contains('\\') || raw.chars().any(char::is_control) { return None; }
+    let clean = valid_http_url(raw)?;
+    if clean.get(8..)?.split(['/', '?', '#']).next()?.contains('@') { return None; }
+    let url = reqwest::Url::parse(&clean).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
+        || url.port().is_some() || url.fragment().is_some()
+        || !matches!(url.host_str(), Some("avatars.steamstatic.com" | "avatars.akamai.steamstatic.com"
+            | "cdn.akamai.steamstatic.com" | "clan.akamai.steamstatic.com" | "shared.akamai.steamstatic.com"
+            | "shared.fastly.steamstatic.com" | "shared.cloudflare.steamstatic.com"
+            | "steamuserimages-a.akamaihd.net" | "images.steamusercontent.com"))
+    {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+fn public_media_type(kind: FileKind) -> Option<u32> {
+    match kind {
+        FileKind::Screenshots => Some(5),
+        FileKind::Art => Some(3),
+        _ => None,
+    }
+}
+
+fn public_media_entry(app: AppId, kind: FileKind, d: &PublishedFileDetails) -> Option<PublicMediaEntry> {
+    // An omitted result is legal on QueryFiles' successful envelope, but
+    // public visibility, app and exact file type must be explicitly present.
+    if app == 0 || d.consumer_appid != Some(app) || d.visibility != Some(0)
+        || d.file_type != Some(public_media_type(kind)?)
+        || d.result.is_some_and(|r| r != 1) || d.publishedfileid() == 0
+        || d.creator() == 0 || d.banned() || d.maybe_inappropriate_sex()
+        || d.maybe_inappropriate_violence() || d.spoiler_tag()
+        || !d.content_descriptorids.is_empty()
+    {
+        return None;
+    }
+    let preview = public_media_url(d.preview_url());
+    let image = public_media_url(d.image_url())
+        .or_else(|| (kind == FileKind::Screenshots).then(|| public_media_url(d.file_url())).flatten())
+        .or_else(|| preview.clone())?;
+    let preview = preview.unwrap_or_else(|| image.clone());
+    Some(PublicMediaEntry {
+        id: d.publishedfileid(), app, kind,
+        title: d.title().chars().filter(|c| !c.is_control()).take(180).collect(),
+        preview, image,
+    })
+}
+
+fn public_media_page(
+    app: AppId, kind: FileKind, page: u32, response: CPublishedFileQueryFilesResponse,
+) -> Result<PublicMediaPage, String> {
+    if app == 0 || public_media_type(kind).is_none() || !(1..=PUBLIC_MEDIA_MAX_PAGE).contains(&page) {
+        return Err("Not available in the read-only community reader.".into());
+    }
+    let total = response.total.ok_or_else(|| "Steam didn't send a community content count.".to_string())?;
+    let offset = (page - 1).saturating_mul(PUBLIC_MEDIA_PAGE_SIZE);
+    let expected = total.saturating_sub(offset).min(PUBLIC_MEDIA_PAGE_SIZE) as usize;
+    let raw_count = response.publishedfiledetails.len();
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    // Do not present inconsistent or extra unrequested records as a valid page.
+    if raw_count <= expected {
+        for row in &response.publishedfiledetails {
+            if let Some(e) = public_media_entry(app, kind, row)
+                && seen.insert(e.id)
+            {
+                items.push(e);
+            }
+        }
+    }
+    let incomplete = raw_count != expected || items.len() != expected;
+    Ok(PublicMediaPage { kind, page, total, items, incomplete })
+}
+
+async fn public_media(conn: &Connection, ticket: &ReaderTicket, kind: FileKind, page: u32) -> Result<PublicMediaPage, String> {
+    if public_media_type(kind).is_none() || !(1..=PUBLIC_MEDIA_MAX_PAGE).contains(&page) {
+        return Err("Not available in the read-only community reader.".into());
+    }
+    // No profile query, adult override, arbitrary filters, external link or
+    // write. The authenticated connection's existing community access applies.
+    let req = CPublishedFileQueryFilesRequest {
+        query_type: Some(1), page: Some(page), numperpage: Some(PUBLIC_MEDIA_PAGE_SIZE),
+        appid: Some(ticket.app), filetype: Some(kind.matching()),
+        language: Some(language_id(&ticket.language)),
+        excluded_content_descriptors: vec![1, 2, 3, 4, 5],
+        return_previews: Some(true), return_details: Some(true),
+        ..Default::default()
+    };
+    let response = conn.call::<_, CPublishedFileQueryFilesResponse>("PublishedFile.QueryFiles#1", &req).await
+        .map_err(|e| match e {
+            net::Error::EResult(code, _) if code == net::eresult::ACCESS_DENIED =>
+                "Community content access was denied.".to_string(),
+            _ => "Could not load community content.".to_string(),
+        })?;
+    public_media_page(ticket.app, kind, page, response)
+}
+
 async fn details(conn: &Connection, ids: Vec<u64>, language: &str, full: bool) -> Result<Vec<PublishedFileDetails>, String> {
     let req = CPublishedFileGetDetailsRequest {
         publishedfileids: ids,
@@ -1294,6 +1435,9 @@ async fn read_reader_page(conn: &Connection, web: &Web, t: &ReaderTicket) -> Res
     match &t.target {
         ReaderTarget::Guides(q) if q.app_id == t.app && q.kind == FileKind::Guides && !q.mature => {
             files(conn, q).await.map(ReaderPage::Guides)
+        }
+        ReaderTarget::PublicMedia { kind, page } => {
+            public_media(conn, t, *kind, *page).await.map(ReaderPage::PublicMedia)
         }
         ReaderTarget::Guide { file_id, creator } if *file_id != 0 && *creator != 0 => {
             let url = guide_url(*file_id, &t.language);
@@ -2017,6 +2161,87 @@ fn home_activity_isolated_by_owner_and_language_and_cleared_after_post() {
 #[cfg(test)]
 mod w14_reader_tests {
     use super::*;
+
+    #[test]
+    fn w29_public_media_receipt_rejects_wrong_scope_type_sensitivity_and_unsafe_image() {
+        let safe_url = "https://images.steamusercontent.com/test-only";
+        let row = PublishedFileDetails {
+            result: Some(1), publishedfileid: Some(31), creator: Some(40),
+            consumer_appid: Some(17), visibility: Some(0), file_type: Some(5),
+            preview_url: Some(safe_url.into()), title: Some("anonymous fixture".into()),
+            ..Default::default()
+        };
+        assert!(public_media_entry(17, FileKind::Screenshots, &row).is_some());
+        assert!(public_media_entry(18, FileKind::Screenshots, &row).is_none());
+        assert!(public_media_entry(17, FileKind::Art, &row).is_none());
+        for bad in [
+            PublishedFileDetails { visibility: None, ..row.clone() },
+            PublishedFileDetails { visibility: Some(1), ..row.clone() },
+            PublishedFileDetails { visibility: Some(2), ..row.clone() },
+            PublishedFileDetails { visibility: Some(3), ..row.clone() },
+            PublishedFileDetails { file_type: None, ..row.clone() },
+            PublishedFileDetails { banned: Some(true), ..row.clone() },
+            PublishedFileDetails { maybe_inappropriate_sex: Some(true), ..row.clone() },
+            PublishedFileDetails { maybe_inappropriate_violence: Some(true), ..row.clone() },
+            PublishedFileDetails { content_descriptorids: vec![5], ..row.clone() },
+            PublishedFileDetails { spoiler_tag: Some(true), ..row.clone() },
+            PublishedFileDetails { result: Some(15), ..row.clone() },
+            PublishedFileDetails { preview_url: Some("https://images.steamusercontent.com.evil.invalid/".into()), ..row.clone() },
+        ] {
+            assert!(public_media_entry(17, FileKind::Screenshots, &bad).is_none());
+        }
+        assert!(public_media_entry(17, FileKind::Art, &PublishedFileDetails {
+            file_type: Some(3), ..row.clone()
+        }).is_some());
+        for bad in ["http://images.steamusercontent.com/a", "https://x@images.steamusercontent.com/a",
+            "https://images.steamusercontent.com:9000/a", "https://images.steamusercontent.com.evil.invalid/a",
+            "https://images.steamusercontent.com/a#fragment", "file:///private/image"] {
+            assert!(public_media_url(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn w29_public_media_empty_partial_page_and_receipt_dimensions() {
+        let empty = public_media_page(17, FileKind::Art, 1,
+            CPublishedFileQueryFilesResponse { total: Some(0), ..Default::default() }).unwrap();
+        assert!(empty.genuine_empty());
+        assert!(empty.next_page().is_none());
+        let filtered = public_media_page(17, FileKind::Art, 1,
+            CPublishedFileQueryFilesResponse { total: Some(20), ..Default::default() }).unwrap();
+        assert!(filtered.incomplete && !filtered.genuine_empty());
+        assert_eq!(filtered.next_page(), Some(2));
+        assert!(public_media_page(17, FileKind::Art, 1, Default::default()).is_err());
+        assert!(public_media_page(17, FileKind::Guides, 1, Default::default()).is_err());
+        assert!(public_media_page(17, FileKind::Screenshots, 0, Default::default()).is_err());
+        let row = PublishedFileDetails { result: Some(1), publishedfileid: Some(31),
+            creator: Some(40), consumer_appid: Some(17), visibility: Some(0), file_type: Some(3),
+            preview_url: Some("https://images.steamusercontent.com/fixture".into()), ..Default::default() };
+        let private = PublishedFileDetails { publishedfileid: Some(32), visibility: Some(2), ..row.clone() };
+        let response = CPublishedFileQueryFilesResponse { total: Some(3),
+            publishedfiledetails: vec![row.clone(), private, row.clone()], ..Default::default() };
+        let partial = public_media_page(17, FileKind::Art, 1, response).unwrap();
+        assert!(partial.incomplete && !partial.genuine_empty());
+        assert_eq!(partial.items.iter().map(|item| item.id).collect::<Vec<_>>(), vec![31]);
+        let contradictory = public_media_page(17, FileKind::Art, 1, CPublishedFileQueryFilesResponse {
+            total: Some(0), publishedfiledetails: vec![row], ..Default::default()
+        }).unwrap();
+        assert!(contradictory.incomplete && contradictory.items.is_empty() && !contradictory.genuine_empty());
+
+        let ticket = ReaderTicket { owner: 11, login_generation: 4, app: 17,
+            language: "english".into(), attempt: 1,
+            target: ReaderTarget::PublicMedia { kind: FileKind::Art, page: 1 } };
+        let mut cache = Cache::default();
+        cache.apply(&Response::Reader { ticket: ticket.clone(), result: Ok(ReaderPage::PublicMedia(empty)) });
+        for other in [
+            ReaderTicket { owner: 12, ..ticket.clone() },
+            ReaderTicket { login_generation: 5, ..ticket.clone() },
+            ReaderTicket { app: 18, ..ticket.clone() },
+            ReaderTicket { language: "schinese".into(), ..ticket.clone() },
+            ReaderTicket { attempt: 2, ..ticket.clone() },
+            ReaderTicket { target: ReaderTarget::PublicMedia { kind: FileKind::Screenshots, page: 1 }, ..ticket.clone() },
+            ReaderTicket { target: ReaderTarget::PublicMedia { kind: FileKind::Art, page: 2 }, ..ticket.clone() },
+        ] { assert!(cache.reader(&other).is_none()); }
+    }
 
     fn ticket(start: u32, attempt: u64, language: &str) -> ReaderTicket {
         ReaderTicket { owner: 11, login_generation: 4, app: 17, language: language.into(), attempt,

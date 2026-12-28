@@ -1199,6 +1199,59 @@ pub mod local {
         /// stable Shelf ID (not display name, ordinal or Steam collection key).
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         title_rules: BTreeMap<u64, TitleRule>,
+        // Atomic alongside stable group ID, name, generation and rule. The
+        // numeric Entry.games projection contains native-only compatibility IDs.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        typed_members: BTreeMap<u64, BTreeSet<Member>>,
+    }
+
+    /// Aurora-only resolved identity. A shortcut ID is not a Steam AppID;
+    /// its source namespace and stable entity are part of equality.
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    pub enum Member {
+        Steam(AppId),
+        Shortcut { owner: u64, app_id: AppId, source: ShortcutSource, entity: String },
+        /// Historical untyped membership: never infer a shortcut from it.
+        Legacy(AppId),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    pub enum ShortcutSource { UserImport, Plugin }
+
+    impl Member {
+        pub fn app_id(&self) -> AppId {
+            match self { Self::Steam(id) | Self::Legacy(id) => *id, Self::Shortcut { app_id, .. } => *app_id }
+        }
+
+        pub fn valid(&self, owner: u64) -> bool {
+            if owner == 0 || self.app_id() == 0 { return false; }
+            match self {
+                Self::Shortcut { owner: actual, entity, .. } => *actual == owner && entity.len() == 64
+                    && entity.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                _ => true,
+            }
+        }
+
+        /// Legacy high-bit shortcuts are unproven and must not enter ordinary
+        /// game routing. Low legacy IDs still need a current owned Steam row.
+        pub fn native_projection(&self) -> Option<AppId> {
+            match self {
+                Self::Steam(id) if *id != 0 => Some(*id),
+                Self::Legacy(id) if *id != 0 && *id < 0x8000_0000 => Some(*id),
+                _ => None,
+            }
+        }
+
+        pub fn resolved_identity(&self) -> Option<Self> {
+            match self {
+                Self::Legacy(_) => self.native_projection().map(Self::Steam),
+                _ => Some(self.clone()),
+            }
+        }
+    }
+
+    fn native_projection(members: &BTreeSet<Member>) -> BTreeSet<AppId> {
+        members.iter().filter_map(Member::native_projection).collect()
     }
 
     /// An Aurora-local literal title rule. No Steam filterSpec interpretation.
@@ -1225,6 +1278,24 @@ pub mod local {
                 if id == 0 || !seen.insert(id) { return Err(Error::Stale); }
                 if canonical_name(name).contains(&needle) {
                     members.insert(id);
+                    if members.len() > MAX_CREATE_MEMBERS { return Err(Error::Limit); }
+                }
+            }
+            Ok(members)
+        }
+
+        pub fn project_members<'a>(&self, owner: u64,
+            catalog: impl IntoIterator<Item = (Member, &'a str)>) -> Result<BTreeSet<Member>, Error> {
+            if Self::new(self.query()).as_ref() != Ok(self) { return Err(Error::Name); }
+            if owner == 0 { return Err(Error::Account); }
+            let needle = canonical_name(self.query());
+            let mut seen = BTreeSet::new();
+            let mut members = BTreeSet::new();
+            for (member, name) in catalog {
+                if !member.valid(owner) || matches!(member, Member::Legacy(_))
+                    || !seen.insert(member.clone()) { return Err(Error::Stale); }
+                if canonical_name(name).contains(&needle) {
+                    members.insert(member);
                     if members.len() > MAX_CREATE_MEMBERS { return Err(Error::Limit); }
                 }
             }
@@ -1314,14 +1385,33 @@ pub mod local {
     impl Shelf {
         pub fn groups(&self) -> &[Entry] { &self.groups }
 
+        pub fn members(&self, id: u64) -> Result<BTreeSet<Member>, Error> {
+            let index = self.index(id)?;
+            Ok(self.typed_members.get(&id).cloned().unwrap_or_else(||
+                self.groups[index].games.iter().copied().map(Member::Legacy).collect()))
+        }
+
+        pub fn member_count(&self, id: u64) -> Result<usize, Error> { Ok(self.members(id)?.len()) }
+
+        pub fn native_member_ids(&self, id: u64) -> Result<BTreeSet<AppId>, Error> {
+            Ok(native_projection(&self.members(id)?))
+        }
+
+        fn set_members(&mut self, id: u64, members: BTreeSet<Member>) -> Result<(), Error> {
+            let index = self.index(id)?;
+            self.groups[index].games = native_projection(&members);
+            self.typed_members.insert(id, members);
+            Ok(())
+        }
+
         /// Count distinct non-zero apps across all local shelves, split into
         /// `(unique_visible, unique_hidden_overlap)` so apps shared by multiple
         /// shelves or marked hidden are never double-counted or under-counted.
         pub fn count_visible_members(&self, hidden: &std::collections::BTreeSet<AppId>) -> (usize, usize) {
             let mut visible = std::collections::BTreeSet::new();
             let mut hidden_overlap = std::collections::BTreeSet::new();
-            for group in &self.groups {
-                for &id in &group.games {
+            for (i, _) in self.groups.iter().enumerate() {
+                for id in self.native_member_ids(self.id(i)).unwrap_or_default() {
                     if id == 0 {
                         continue;
                     }
@@ -1346,7 +1436,7 @@ pub mod local {
                 return Err(Error::Account);
             }
             let mut data: Shelf = match input {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Shelf { owner, groups: vec![], ids: vec![], generation: 0, title_rules: BTreeMap::new() },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Shelf { owner, groups: vec![], ids: vec![], generation: 0, title_rules: BTreeMap::new(), typed_members: BTreeMap::new() },
                 Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
                     tracing::warn!(reason = "invalid_json", "collections::local: snapshot decode failed");
                     Error::Storage
@@ -1388,10 +1478,27 @@ pub mod local {
                 );
                 return Err(Error::Storage);
             }
+            // The old envelope has no type evidence. Keep all historical
+            // raw memberships as Legacy, exposing only low native candidates
+            // to old APIs; no old ordinal may become a shortcut identity.
+            for (&id, members) in &data.typed_members {
+                let index = data.index(id).map_err(|_| Error::Storage)?;
+                if members.len() > MAX_CREATE_MEMBERS || members.iter().any(|m| !m.valid(owner))
+                    || native_projection(members) != data.groups[index].games
+                { return Err(Error::Storage); }
+            }
+            for i in 0..data.groups.len() {
+                let id = data.id(i);
+                if !data.typed_members.contains_key(&id) {
+                    let members: BTreeSet<_> = data.groups[i].games.iter().copied().map(Member::Legacy).collect();
+                    if members.len() > MAX_CREATE_MEMBERS { return Err(Error::Storage); }
+                    data.set_members(id, members).map_err(|_| Error::Storage)?;
+                }
+            }
             for (&id, rule) in &data.title_rules {
                 let index = data.index(id).map_err(|_| Error::Storage)?;
                 if TitleRule::new(rule.query()).as_ref() != Ok(rule)
-                    || data.groups[index].games.len() > MAX_CREATE_MEMBERS
+                    || data.member_count(data.id(index))? > MAX_CREATE_MEMBERS
                 {
                     return Err(Error::Storage);
                 }
@@ -1430,6 +1537,36 @@ pub mod local {
             Ok(CreatedCollection { id: self.id(index), members: self.groups[index].games.len(), generation: self.generation })
         }
 
+        fn create_members_snapshot(&self, owner: u64, expected_generation: u64, raw: &str,
+            members: &BTreeSet<Member>) -> Result<Self, Error> {
+            if owner == 0 || owner != self.owner { return Err(Error::Account); }
+            if expected_generation != self.generation || members.is_empty()
+                || members.iter().any(|m| !m.valid(owner) || matches!(m, Member::Legacy(_)))
+            { return Err(Error::Stale); }
+            if members.len() > MAX_CREATE_MEMBERS || self.groups.len() >= MAX_SHELVES { return Err(Error::Limit); }
+            let name = raw.trim();
+            if !valid_edit_name(name) { return Err(Error::Name); }
+            if self.groups.iter().any(|g| canonical_name(&g.name) == canonical_name(name)) {
+                return Err(Error::Duplicate);
+            }
+            let mut next = self.clone();
+            let id = self.generation.checked_add(LEGACY_ID_BASE).ok_or(Error::Storage)?;
+            next.ids.push(id);
+            next.groups.push(Entry { name: name.into(), games: native_projection(members) });
+            next.typed_members.insert(id, members.clone());
+            next.generation = self.generation.checked_add(1).ok_or(Error::Storage)?;
+            Ok(next)
+        }
+
+        pub fn create_members(&mut self, owner: u64, generation: u64, name: &str,
+            members: &BTreeSet<Member>) -> Result<CreatedCollection, Error> {
+            let next = self.create_members_snapshot(owner, generation, name, members)?;
+            let id = next.id(next.groups.len() - 1);
+            self.commit_at(owner, next, &Self::path(owner), crate::store::write_private)?;
+            if self.members(id)? != *members { return Err(Error::Storage); }
+            Ok(CreatedCollection { id, members: members.len(), generation: self.generation })
+        }
+
         pub fn title_rule(&self, id: u64) -> Option<&TitleRule> {
             self.title_rules.get(&id)
         }
@@ -1440,16 +1577,33 @@ pub mod local {
             if generation != self.generation || members.contains(&0) { return Err(Error::Stale); }
             if TitleRule::new(rule.query()).as_ref() != Ok(&rule) { return Err(Error::Name); }
             if members.len() > MAX_CREATE_MEMBERS { return Err(Error::Limit); }
-            let index = self.index(id)?;
+            // The numeric compatibility entry cannot silently discard a
+            // typed shortcut or an unresolved old high-bit member.
+            if self.members(id)?.iter().any(|m| m.native_projection().is_none()) { return Err(Error::Stale); }
+            self.title_member_snapshot(owner, generation, id, rule, members.into_iter().map(Member::Steam).collect())
+        }
+
+        fn title_member_snapshot(&self, owner: u64, generation: u64, id: u64,
+            rule: TitleRule, members: BTreeSet<Member>) -> Result<Self, Error> {
+            if owner == 0 || owner != self.owner { return Err(Error::Account); }
+            if generation != self.generation || members.iter().any(|m| !m.valid(owner)
+                || matches!(m, Member::Legacy(_))) { return Err(Error::Stale); }
+            if TitleRule::new(rule.query()).as_ref() != Ok(&rule) { return Err(Error::Name); }
+            if members.len() > MAX_CREATE_MEMBERS { return Err(Error::Limit); }
             let mut next = self.clone();
+            next.set_members(id, members)?;
             next.title_rules.insert(id, rule);
-            // Rule and exact projection are one transaction; never re-union
-            // removed members or persist a rule without its resulting set.
-            next.groups[index].games = members;
             if next != *self {
                 next.generation = self.generation.checked_add(1).ok_or(Error::Storage)?;
             }
             Ok(next)
+        }
+
+        pub fn recompute_title_members(&mut self, owner: u64, generation: u64, id: u64,
+            rule: TitleRule, members: BTreeSet<Member>) -> Result<CreatedCollection, Error> {
+            let next = self.title_member_snapshot(owner, generation, id, rule, members)?;
+            self.commit_at(owner, next, &Self::path(owner), crate::store::write_private)?;
+            Ok(CreatedCollection { id, members: self.member_count(id)?, generation: self.generation })
         }
 
         /// Persist the reviewed local projection and rule as one transaction.
@@ -1484,8 +1638,10 @@ pub mod local {
                         return Err(Error::Duplicate);
                     }
                     if next.groups.len() >= MAX_SHELVES { return Err(Error::Limit); }
-                    next.ids.push(self.generation.checked_add(LEGACY_ID_BASE).ok_or(Error::Storage)?);
+                    let key = self.generation.checked_add(LEGACY_ID_BASE).ok_or(Error::Storage)?;
+                    next.ids.push(key);
                     next.groups.push(Entry { name: name.into(), games: [id].into_iter().collect() });
+                    next.typed_members.insert(key, [Member::Steam(id)].into_iter().collect());
                 }
                 Edit::CreateMany(raw, ids) => {
                     if ids.is_empty() || ids.contains(&0) { return Err(Error::Stale); }
@@ -1496,8 +1652,12 @@ pub mod local {
                         return Err(Error::Duplicate);
                     }
                     if next.groups.len() >= MAX_SHELVES { return Err(Error::Limit); }
-                    next.ids.push(self.generation.checked_add(LEGACY_ID_BASE).ok_or(Error::Storage)?);
-                    next.groups.push(Entry { name: name.into(), games: ids.into_iter().collect() });
+                    if ids.len() > MAX_CREATE_MEMBERS { return Err(Error::Limit); }
+                    let key = self.generation.checked_add(LEGACY_ID_BASE).ok_or(Error::Storage)?;
+                    next.ids.push(key);
+                    let members: BTreeSet<_> = ids.into_iter().map(Member::Steam).collect();
+                    next.groups.push(Entry { name: name.into(), games: native_projection(&members) });
+                    next.typed_members.insert(key, members);
                 }
                 Edit::Rename(key, raw) => {
                     let index = self.index(key)?;
@@ -1514,21 +1674,37 @@ pub mod local {
                     next.ids.remove(index);
                     next.groups.remove(index);
                     next.title_rules.remove(&key);
+                    next.typed_members.remove(&key);
                 }
                 Edit::Set(key, id, add) => {
-                    let entry = &mut next.groups[self.index(key)?];
-                    if add { entry.games.insert(id); } else { entry.games.remove(&id); }
+                    let mut members = self.members(key)?;
+                    if add {
+                        if Member::Legacy(id).native_projection().is_some() { members.remove(&Member::Legacy(id)); }
+                        members.insert(Member::Steam(id));
+                    } else {
+                        if Member::Legacy(id).native_projection().is_some() { members.remove(&Member::Legacy(id)); }
+                        members.remove(&Member::Steam(id));
+                    }
+                    if members.len() > MAX_CREATE_MEMBERS { return Err(Error::Limit); }
+                    next.set_members(key, members)?;
                 }
                 Edit::ReplaceMembers(key, ids) => {
                     if ids.contains(&0) { return Err(Error::Stale); }
-                    next.groups[self.index(key)?].games = ids;
+                    if ids.len() > MAX_CREATE_MEMBERS { return Err(Error::Limit); }
+                    if self.members(key)?.iter().any(|m| m.native_projection().is_none()) {
+                        return Err(Error::Stale); // exact typed review is required for non-native members
+                    }
+                    next.set_members(key, ids.into_iter().map(Member::Steam).collect())?;
                 }
                 Edit::SetMany(key, ids) => {
                     if ids.contains(&0) { return Err(Error::Stale); }
-                    let entry = &mut next.groups[self.index(key)?];
+                    let mut members = self.members(key)?;
                     for id in ids {
-                        entry.games.insert(id);
+                        if Member::Legacy(id).native_projection().is_some() { members.remove(&Member::Legacy(id)); }
+                        members.insert(Member::Steam(id));
                     }
+                    if members.len() > MAX_CREATE_MEMBERS { return Err(Error::Limit); }
+                    next.set_members(key, members)?;
                 }
             }
             if next != *self {
@@ -1695,6 +1871,64 @@ pub mod local {
         use super::*;
         fn empty(owner: u64) -> Shelf {
             Shelf::decode(owner, Err(io::Error::from(io::ErrorKind::NotFound))).unwrap()
+        }
+
+        fn shortcut(owner: u64, id: AppId, source: ShortcutSource, entity: char) -> Member {
+            Member::Shortcut { owner, app_id: id, source, entity: entity.to_string().repeat(64) }
+        }
+
+        #[test]
+        fn w29_typed_shelf_atomic_identity_native_projection_and_rollback() {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("typed-shelf.json");
+            let mut shelf = empty(41);
+            let local = shortcut(41, 7, ShortcutSource::UserImport, 'a');
+            let plugin = shortcut(41, 7, ShortcutSource::Plugin, 'b');
+            let set = BTreeSet::from([Member::Steam(7), local.clone(), plugin.clone()]);
+            assert_eq!(shelf.create_members_snapshot(41, 0, "Mixed", &BTreeSet::from([
+                shortcut(42, 7, ShortcutSource::UserImport, 'a')])).unwrap_err(), Error::Stale);
+            let next = shelf.create_members_snapshot(41, 0, "Mixed", &set).unwrap();
+            let id = next.id(0);
+            assert_eq!(next.members(id).unwrap(), set);
+            assert_eq!(next.member_count(id).unwrap(), 3);
+            assert_eq!(next.groups()[0].games, BTreeSet::from([7]));
+            let before = shelf.clone();
+            assert_eq!(shelf.commit_at(41, next.clone(), &path,
+                |_, _| Err(io::ErrorKind::PermissionDenied.into())), Err(Error::Storage));
+            assert_eq!(shelf, before);
+            assert_eq!(shelf.commit_at(41, next.clone(), &path, |_, _| Ok(())), Err(Error::Storage));
+            assert_eq!(shelf, before);
+            shelf.commit_at(41, next, &path, crate::store::write_private).unwrap();
+            assert_eq!(Shelf::decode(41, std::fs::read(&path)).unwrap(), shelf);
+            let native_removed = shelf.edited(41, Edit::Set(id, 7, false)).unwrap();
+            assert_eq!(native_removed.members(id).unwrap(), BTreeSet::from([local, plugin]));
+            assert!(native_removed.groups()[0].games.is_empty());
+            assert_eq!(shelf.edited(41, Edit::ReplaceMembers(id, BTreeSet::new())), Err(Error::Stale));
+            assert!(shelf.edited(41, Edit::Delete(id)).unwrap().members(id).is_err());
+        }
+
+        #[test]
+        fn w29_legacy_raw_ids_keep_unresolved_high_bit_and_title_rule_is_typed() {
+            let raw = br#"{"owner":41,"groups":[{"name":"Old","games":[7,2147483649]}]}"#.to_vec();
+            let old = Shelf::decode(41, Ok(raw)).unwrap();
+            let id = old.id(0);
+            assert_eq!(old.members(id).unwrap(), BTreeSet::from([Member::Legacy(7), Member::Legacy(2147483649)]));
+            assert_eq!(old.groups()[0].games, BTreeSet::from([7]));
+            assert_eq!(Member::Legacy(7).resolved_identity(), Some(Member::Steam(7)));
+            assert_eq!(Member::Legacy(2147483649).resolved_identity(), None);
+            let first = shortcut(41, 2147483649, ShortcutSource::Plugin, 'a');
+            let second = shortcut(41, 2147483649, ShortcutSource::Plugin, 'b');
+            let rule = TitleRule::new("cat").unwrap();
+            let members = rule.project_members(41, [(Member::Steam(7), "Cat Game"),
+                (first.clone(), "Cat Tool"), (second, "Other")]).unwrap();
+            assert_eq!(members, BTreeSet::from([Member::Steam(7), first]));
+            let next = old.title_member_snapshot(41, old.generation(), id, rule.clone(), members.clone()).unwrap();
+            assert_eq!(next.members(id).unwrap(), members);
+            assert_eq!(next.title_rule(id), Some(&rule));
+            assert_eq!(next.groups()[0].games, BTreeSet::from([7]));
+            assert_eq!(Shelf::decode(41, Ok(serde_json::to_vec(&next).unwrap())).unwrap(), next);
+            let empty = next.title_member_snapshot(41, next.generation(), id, rule, BTreeSet::new()).unwrap();
+            assert!(empty.members(id).unwrap().is_empty());
         }
 
         #[test]

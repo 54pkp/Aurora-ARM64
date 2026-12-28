@@ -92,12 +92,9 @@ impl EventState {
                 self.last = Some(snapshot);
                 self.phase = EventPhase::Ready;
             }
-            fallback => {
-                // Never replace an in-memory authoritative snapshot with older
-                // disk bytes. On cold offline fallback, keep only stale data.
-                if self.last.is_none() && let Some(read) = fallback {
-                    self.last = Some(NewsSnapshot::new(read, now, unix));
-                }
+            _ => {
+                // A disk fallback has no current publication rights, even
+                // when cold. Never retain its body as an ordinal witness.
                 if let Some(last) = &mut self.last { last.prune_ended(unix); }
                 let attempt = request.attempt;
                 self.phase = EventPhase::Failed {
@@ -188,6 +185,9 @@ struct NewsFrameReads {
     scope: Option<(u64, String)>,
     language: &'static str,
     rows: Vec<(AppId, EventState)>,
+    // Multiple reads of one app in a frame may straddle a worker replacement.
+    // Ordinal-only legacy clickers cannot identify which list they saw.
+    conflicted: Vec<AppId>,
 }
 fn news_reads_id() -> egui::Id { egui::Id::unique("aurora.library.news.frame-reads") }
 fn news_limit_id() -> egui::Id { egui::Id::unique("aurora.library.news.in-flight-limit") }
@@ -204,6 +204,37 @@ struct NewsRequests {
 fn news_requests_id() -> egui::Id { egui::Id::unique("aurora.library.news.requests") }
 fn news_scope_id() -> egui::Id { egui::Id::unique("aurora.library.news.account-region") }
 fn reader_anchor_id() -> egui::Id { egui::Id::unique("aurora.library.news.reader-gid") }
+
+fn same_news_snapshot(a: &EventState, b: &EventState) -> bool {
+    match (a.current(), b.current()) {
+        (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl NewsFrameReads {
+    fn remember(&mut self, app: AppId, snapshot: EventState) {
+        if let Some(row) = self.rows.iter_mut().find(|(id, _)| *id == app) {
+            if row.1.current().is_some() && !same_news_snapshot(&row.1, &snapshot)
+                && !self.conflicted.contains(&app) {
+                self.conflicted.push(app);
+            }
+            row.1 = snapshot;
+        } else {
+            self.rows.push((app, snapshot));
+        }
+    }
+
+    // None means no clickable frame witness; an empty Some is an explicit
+    // ambiguous/invalid ordinal and must never select another article.
+    fn reader_gid(&self, app: AppId, index: usize) -> Option<String> {
+        if self.conflicted.contains(&app) { return Some(String::new()); }
+        let events = self.rows.iter().find(|(id, _)| *id == app)?.1.current()?;
+        Some(events.get(index).filter(|event| unique_reader_index(&events, &event.gid) == Some(index))
+            .map(|event| event.gid.clone()).unwrap_or_default())
+    }
+}
 
 fn unique_reader_index(events: &[GameEvent], gid: &str) -> Option<usize> {
     if gid.trim().is_empty() { return None; }
@@ -350,16 +381,36 @@ impl Library {
                 let scope = d.get_temp::<(u64, String)>(news_scope_id());
                 let reads = d.get_temp_mut_or_default::<NewsFrameReads>(news_reads_id());
                 if reads.frame != frame || reads.language != language || reads.scope != scope {
-                    *reads = NewsFrameReads { frame, scope, language, rows: Vec::new() };
+                    *reads = NewsFrameReads { frame, scope, language, ..Default::default() };
                 }
-                if let Some(row) = reads.rows.iter_mut().find(|(app, _)| *app == id) {
-                    row.1 = snapshot.clone();
-                } else {
-                    reads.rows.push((id, snapshot.clone()));
-                }
+                reads.remember(id, snapshot.clone());
             });
         }
         snapshot
+    }
+
+    // Revalidate at the point of input, never wait for a worker or use a
+    // cached frame clone as an authority after a replacement.
+    fn peek_news(&self, id: AppId) -> Option<EventState> {
+        let mut state = self.events.get(&id)?.try_lock().ok()?;
+        state.advance(Instant::now(), news_unix_now());
+        Some(state.clone())
+    }
+
+    fn live_news_index(&self, app: AppId, gid: &str) -> Option<usize> {
+        let events = self.peek_news(app)?.current()?;
+        unique_reader_index(&events, gid)
+    }
+
+    fn frame_reader_gid(&self, ctx: &egui::Context, app: AppId, index: usize) -> Option<String> {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data(|d| {
+            let reads = d.get_temp::<NewsFrameReads>(news_reads_id())?;
+            let scope = d.get_temp::<(u64, String)>(news_scope_id());
+            (reads.frame == frame && reads.language == self.news_language
+                && reads.scope == scope).then_some(())?;
+            reads.reader_gid(app, index)
+        })
     }
 
     fn live_news_scope(&self, state: &client::State) -> bool {
@@ -389,20 +440,25 @@ impl Library {
         let mut failed = false;
         let mut exhausted = false;
         let mut articles = Vec::new();
-        for (app, mut read) in reads.rows {
-            // A hard wall-clock boundary can pass between model collection
-            // and input gating in the same frame.
-            read.advance(Instant::now(), news_unix_now());
-            if let Some(events) = read.current() {
+        for (app, read) in reads.rows {
+            // If a replacement or hard expiry crossed the model/input gap,
+            // the existing card cannot authorize a click at its old ordinal.
+            let Some(live) = self.peek_news(app) else {
+                pending = true; ctx.request_repaint(); continue;
+            };
+            if reads.conflicted.contains(&app) || !same_news_snapshot(&read, &live) {
+                pending = true; ctx.request_repaint(); continue;
+            }
+            if let Some(events) = live.current() {
                 for (index, event) in events.iter().enumerate() {
                     // Only current authoritative GIDs qualify, not retained stale bytes.
                     if !event.gid.is_empty() && events.iter().filter(|e| e.gid == event.gid).count() == 1 {
                         articles.push((app, index, event.gid.clone()));
                     }
                 }
-            } else if read.failed() {
+            } else if live.failed() {
                 failed = true;
-                exhausted |= read.retryable();
+                exhausted |= live.retryable();
             } else {
                 pending = true;
             }
@@ -584,7 +640,11 @@ impl Library {
             ui.label(w::text(t!("No news for this game yet."), 13.5, t.text_faint));
             return;
         }
-        for (i, e) in events.iter().enumerate() {
+        for e in events.iter() {
+            if self.peek_news(id).is_none_or(|live| !same_news_snapshot(&observed, &live)) {
+                ui.ctx().request_repaint();
+                break;
+            }
             ui.label(w::caption_text(&t, &date(e.time)));
             ui.add_space(4.0);
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 160.0), Sense::click());
@@ -608,8 +668,10 @@ impl Library {
             f.label(w::text(format!("{}  {}", icons::THUMBS_UP, e.votes_up), 12.5, t.text_faint));
             f.label(w::text(format!("{}  {}", icons::CHAT, e.comments), 12.5, t.text_faint));
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                self.reader = Some(Reader { app: id, index: i });
-                ui.ctx().data_mut(|d| d.insert_temp(reader_anchor_id(), (id, i, e.gid.clone())));
+                if let Some(index) = self.live_news_index(id, &e.gid) {
+                    self.reader = Some(Reader { app: id, index });
+                    ui.ctx().data_mut(|d| d.insert_temp(reader_anchor_id(), (id, index, e.gid.clone())));
+                } else { ui.ctx().request_repaint(); }
             }
             ui.add_space(14.0);
         }
@@ -631,11 +693,27 @@ impl Library {
             ui.ctx().data_mut(|d| d.remove::<(AppId, usize, String)>(reader_anchor_id()));
             return;
         };
-        let observed = self.observe_news(app);
+        // Legacy Home/Detail clickers supply an ordinal. Resolve the actual
+        // GID from the card's frame BEFORE a fresh observation can overwrite
+        // it. A removed or ambiguous GID never falls back to a new ordinal.
         let anchor = ui.ctx().data(|d| d.get_temp::<(AppId, usize, String)>(reader_anchor_id()))
             .filter(|(a, i, _)| *a == app && *i == wanted)
-            .map(|(_, _, gid)| gid);
+            .map(|(_, _, gid)| gid)
+            .or_else(|| self.frame_reader_gid(ui.ctx(), app, wanted));
+        if let Some(gid) = &anchor {
+            ui.ctx().data_mut(|d| d.insert_temp(reader_anchor_id(), (app, wanted, gid.clone())));
+        }
+        let observed = self.observe_news(app);
         let Some(events) = observed.current() else {
+            // A known previous publication end invalidates the visit even
+            // while refreshing. A transport failure alone never proves one.
+            if let Some(gid) = &anchor
+                && (gid.is_empty() || observed.last.as_ref().is_some_and(|last|
+                    unique_reader_index(&last.events, gid).is_none())) {
+                self.reader = None;
+                ui.ctx().data_mut(|d| d.remove::<(AppId, usize, String)>(reader_anchor_id()));
+                return;
+            }
             // Keep the visit identity for recovery, rather than reading a
             // different ordinal or certifying an old body during refresh.
             if anchor.is_none() && observed.last.is_some() {
@@ -654,7 +732,10 @@ impl Library {
         let index = if let Some(gid) = anchor {
             unique_reader_index(&events, &gid)
         } else {
-            (!events.is_empty()).then(|| wanted.min(events.len() - 1))
+            // A direct "latest news" menu has no card witness. It can open
+            // the current first row, not a guessed stale nonzero ordinal.
+            events.first().filter(|event| wanted == 0
+                && unique_reader_index(&events, &event.gid) == Some(0)).map(|_| 0)
         };
         let Some(index) = index else {
             self.reader = None;
@@ -665,6 +746,13 @@ impl Library {
             r.index = index;
         }
         let e = &events[index];
+        ui.ctx().data_mut(|d| d.insert_temp(reader_anchor_id(), (app, index, e.gid.clone())));
+        // Do not paint an already superseded snapshot. The anchor survives so
+        // the next frame can resolve a reordered or withdrawn article exactly.
+        if self.peek_news(app).is_none_or(|live| !same_news_snapshot(&observed, &live)) {
+            ui.ctx().request_repaint();
+            return;
+        }
         let mut close = false;
         let mut step: i32 = 0;
         let screen = ui.ctx().content_rect();
@@ -745,10 +833,25 @@ impl Library {
         if close {
             self.reader = None;
             ui.ctx().data_mut(|d| d.remove::<(AppId, usize, String)>(reader_anchor_id()));
-        } else if let Some(r) = &mut self.reader {
-            r.index = (index as i32 + step).max(0) as usize;
-            if let Some(event) = events.get(r.index) {
-                ui.ctx().data_mut(|d| d.insert_temp(reader_anchor_id(), (app, r.index, event.gid.clone())));
+        } else {
+            // Recheck current GID and any navigation target after painting:
+            // a concurrent refresh cannot consume the old list's ordinal.
+            let live = self.peek_news(app).and_then(|state| state.current());
+            if let Some(live) = live {
+                if let Some(current) = unique_reader_index(&live, &e.gid) {
+                    let target = (index as i32 + step).max(0) as usize;
+                    let next = events.get(target).and_then(|event| unique_reader_index(&live, &event.gid))
+                        .unwrap_or(current);
+                    if let Some(r) = &mut self.reader { r.index = next; }
+                    ui.ctx().data_mut(|d| d.insert_temp(reader_anchor_id(), (app, next, live[next].gid.clone())));
+                } else {
+                    self.reader = None;
+                    ui.ctx().data_mut(|d| d.remove::<(AppId, usize, String)>(reader_anchor_id()));
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                // Pending/backoff are not permission to use stale bytes.
+                ui.ctx().request_repaint();
             }
         }
     }
@@ -846,6 +949,47 @@ fn w27_news_malformed_or_stale_empty_cannot_withdraw_but_valid_empty_can() {
     assert_eq!(unique_reader_index(&[second.clone(), a.clone()], "101"), Some(1));
     assert_eq!(unique_reader_index(&[second], "101"), None);
     assert_eq!(unique_reader_index(&[a.clone(), a], "101"), None);
+}
+
+#[test]
+fn w29_frame_ordinal_witness_cannot_follow_reorder_or_withdrawal() {
+    let now = Instant::now();
+    let mut state = EventState::default();
+    let request = state.begin().unwrap();
+    let a = sample_news_event("71", "first", 100);
+    let b = sample_news_event("72", "second", 101);
+    state.finish(request, Some(EventRead { verified:true, events:vec![a.clone(),b.clone()], ..Default::default() }),now,100);
+    let mut frame = NewsFrameReads::default();
+    frame.remember(55,state.clone());
+    assert_eq!(frame.reader_gid(55,0).as_deref(),Some("71"));
+    assert!(state.advance(now+NEWS_TTL,400));
+    let refresh = state.begin().unwrap();
+    state.finish(refresh, Some(EventRead { verified:true, events:vec![b.clone(),a.clone()], ..Default::default() }),now+NEWS_TTL,400);
+    assert!(!same_news_snapshot(&frame.rows[0].1,&state));
+    assert_eq!(unique_reader_index(&state.current().unwrap(),"71"),Some(1));
+    frame.remember(55,state.clone());
+    assert_eq!(frame.reader_gid(55,0).as_deref(),Some(""));
+    assert!(state.advance(now+NEWS_TTL+NEWS_TTL,700));
+    let withdrawn = state.begin().unwrap();
+    state.finish(withdrawn,Some(EventRead { verified:true,events:vec![b],..Default::default() }),now+NEWS_TTL+NEWS_TTL,700);
+    assert_eq!(unique_reader_index(&state.current().unwrap(),"71"),None);
+    // Late same-app older successful response must not resurrect the article.
+    state.finish(refresh,Some(EventRead { verified:true,events:vec![a],..Default::default() }),now+NEWS_TTL+NEWS_TTL,700);
+    assert_eq!(unique_reader_index(&state.current().unwrap(),"71"),None);
+}
+
+#[test]
+fn w29_cold_disk_bytes_are_not_authority_or_reader_ordinal_witness() {
+    let mut state = EventState::default();
+    let now = Instant::now();
+    let request = state.begin().unwrap();
+    state.finish(request,Some(EventRead { verified:false,events:vec![sample_news_event("7","old disk",1)],..Default::default() }),now,100);
+    assert!(state.failed());
+    assert!(state.current().is_none());
+    assert!(state.last.is_none());
+    let mut frame=NewsFrameReads::default();
+    frame.remember(5,state);
+    assert_eq!(frame.reader_gid(5,0),None);
 }
 
 #[test]

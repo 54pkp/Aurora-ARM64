@@ -503,6 +503,7 @@ struct Re5Indicators {
 struct Re5Cells {
     left: Re5Left, controller: Option<Rect>, settings: Option<Rect>,
     support: Option<Rect>, chat: Option<Rect>, party: Option<Rect>, avatar_hit: Option<Rect>, battery_text: bool,
+    reason: Option<Rect>,
 }
 
 /// Allocate from the trailing edge in reverse presentation order. Do not leave a stub
@@ -513,8 +514,16 @@ fn re5_header_layout(screen: Rect, scale: f32, left: Re5Left, flags: Re5Indicato
     re5_header_layout_with_battery_text(screen, scale, left, flags, false)
 }
 
+#[cfg(test)]
 fn re5_header_layout_with_battery_text(
     screen: Rect, scale: f32, left: Re5Left, flags: Re5Indicators, battery_text: bool,
+) -> TopBarLayout {
+    re5_header_layout_with_reason(screen, scale, left, flags, battery_text, None)
+}
+
+fn re5_header_layout_with_reason(
+    screen: Rect, scale: f32, left: Re5Left, flags: Re5Indicators, battery_text: bool,
+    reason_width: Option<f32>,
 ) -> TopBarLayout {
     let s = primitives::sanitize_scale(scale);
     let mut out = TopBarLayout { live:None,status_unit:s,bar_rect:Rect::NOTHING,search_rect:Rect::NOTHING,
@@ -537,16 +546,26 @@ fn re5_header_layout_with_battery_text(
     let margin = (20.0 * nominal).min(bar.width() * 0.08);
     let space = (bar.width() - margin).max(0.0);
     let desired = widths.map(|w| w * nominal);
+    // Real connection text participates in the same allocator as every
+    // badge. With no actual message the old geometry remains unchanged.
+    let reason_desired = reason_width.filter(|w| w.is_finite() && *w > 0.0)
+        .map_or(0.0, |w| w.clamp(32.0 * nominal, 320.0 * nominal));
+    let reason_floor = reason_desired.min(84.0 * nominal);
+    let left_reserve = if reason_desired > 0.0
+        && matches!(left, Re5Left::Expanded | Re5Left::Title | Re5Left::Browser)
+    { (38.0 * nominal).min(space * 0.18) } else { 0.0 };
+    let allocation_space = (space - left_reserve).max(0.0);
     // Under pressure, decorative cells/i.e. text surrender width before
     // gamepad/touch targets. The same disjoint cells drive paint and hit testing.
     let floors: [f32; 14] = std::array::from_fn(|i| {
         if !shown[i] { return 0.0; }
         desired[i].min(if actionable[i] { 32.0 } else { 12.0 })
     });
-    let ideal: f32 = desired.iter().zip(shown).filter(|(_, on)| *on).map(|(w, _)| *w).sum();
-    let minimum: f32 = floors.iter().sum();
-    let compression = ((space - minimum) / (ideal - minimum).max(0.001)).clamp(0.0, 1.0);
-    let reduced = (space / minimum.max(0.001)).min(1.0);
+    let ideal = desired.iter().zip(shown).filter(|(_, on)| *on).map(|(w, _)| *w).sum::<f32>() + reason_desired;
+    let minimum = floors.iter().sum::<f32>() + reason_floor;
+    let compression = ((allocation_space - minimum) / (ideal - minimum).max(0.001)).clamp(0.0, 1.0);
+    let reduced = (allocation_space / minimum.max(0.001)).min(1.0);
+    let reason_cell_width = (reason_floor + (reason_desired - reason_floor) * compression) * reduced;
     let cells: [f32; 14] = std::array::from_fn(|i| {
         if !shown[i] { return 0.0; }
         (floors[i] + (desired[i] - floors[i]) * compression) * reduced
@@ -576,16 +595,60 @@ fn re5_header_layout_with_battery_text(
     let settings = cell(3);
     out.download_rect = cell(2);
     let controller = cell(1);
-    let icon = cell(0);
+    // Right cluster is allocated first. End that borrow before reserving the
+    // reason and then the Icon cell, so the text cannot overwrite any hit.
+    drop(cell);
+    let reason = (reason_cell_width > 0.0).then(|| {
+        let right = x;
+        x = (x - reason_cell_width).max(bar.left());
+        Rect::from_min_max(pos2(x, bar.top()), pos2(right, bar.bottom()))
+    }).filter(|r| r.is_positive());
+    let icon = if shown[0] {
+        let right = x;
+        x = (x - cells[0]).max(bar.left());
+        Some(Rect::from_min_max(pos2(x, bar.top()), pos2(right, bar.bottom())))
+    } else { None };
     out.search_rect = match left {
         Re5Left::Icon => icon.unwrap(),
         Re5Left::Hidden => Rect::NOTHING,
         _ => Rect::from_min_max(bar.min, pos2(x.min(bar.left()+1069.5*css).max(bar.left()),bar.bottom())),
     };
     out.status_unit = css;
-    out.live = Some(Re5Cells { left, controller, settings, support, chat, party, avatar_hit, battery_text });
+    out.live = Some(Re5Cells { left, controller, settings, support, chat, party, avatar_hit, battery_text, reason });
     out
 }
+
+    #[cfg(test)]
+    #[test]
+    fn w29_header_reason_has_positive_exclusive_cell_with_icon_and_every_badge() {
+        let flags = Re5Indicators { controller:true, download:true, settings:true, support:true,
+            bell:true, chat:true, recording:true, party:true, bluetooth:true, battery:true, avatar:true };
+        for width in [500.0, 960.0, 1353.5, 1920.0] {
+            for scale in [1.0, 1.25, 1.5] {
+                let screen = Rect::from_min_size(pos2(17.0,5.0), vec2(width, 720.0));
+                for left in [Re5Left::Icon, Re5Left::Expanded, Re5Left::Title, Re5Left::Browser] {
+                    let normal = re5_header_layout_with_battery_text(screen, scale, left, flags, true);
+                    assert!(normal.live.unwrap().reason.is_none());
+                    for reason_width in [110.0, 600.0] {
+                        let layout = re5_header_layout_with_reason(screen, scale, left, flags, true, Some(reason_width));
+                        let c = layout.live.unwrap();
+                        let reason = c.reason.expect("a real reason always has a current exclusive cell");
+                        assert!(reason.is_positive() && layout.bar_rect.contains_rect(reason));
+                        assert!(layout.search_rect.is_positive());
+                        for badge in [Some(layout.search_rect), c.controller, layout.download_rect,
+                            c.settings, c.support, Some(layout.bell_rect), c.chat, layout.recording_rect,
+                            c.party, layout.bt_rect, Some(layout.wifi_rect), layout.battery_rect,
+                            Some(layout.clock_rect), c.avatar_hit].into_iter().flatten()
+                        {
+                            assert!(badge.is_positive() && layout.bar_rect.contains_rect(badge));
+                            assert!(!reason.intersect(badge).is_positive());
+                        }
+                        assert!(layout.search_rect.right() <= reason.left() + 0.01);
+                    }
+                }
+            }
+        }
+    }
 
     #[cfg(test)]
     #[test]
@@ -1056,6 +1119,7 @@ fn paint_search_bar(
     home_edge: bool,
     appearance: ChromeAppearance,
 ) {
+    if !rect.is_finite() || !rect.is_positive() { return; }
     let inline_library = appearance.expanded_search;
     let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
     let cy = rect.center().y;
@@ -1095,6 +1159,7 @@ fn paint_search_bar(
                 pos2((rect.right() - 8.0 * s).max(text_x + 1.0), rect.bottom()),
             )
             .intersect(p.clip_rect());
+            if !text_clip.is_positive() || text_clip.right() <= text_x { return; }
             let tp = p.with_clip_rect(text_clip);
             if appearance.search_has_query {
                 let byte_idx = placeholder
@@ -1117,7 +1182,7 @@ fn paint_search_bar(
                 }
                 tp.galley(text_pos, galley, SpPalette::FOCUS_INK);
                 if appearance.search_show_caret && !appearance.search_selected_all {
-                    let cx = (text_x + prefix_w - scroll_x).clamp(text_x, text_clip.right() - 1.0);
+                    let cx = (text_x + prefix_w - scroll_x).clamp(text_x, (text_clip.right() - 1.0).max(text_x));
                     tp.vline(
                         cx,
                         (cy - font_size * 0.65)..=(cy + font_size * 0.65),
