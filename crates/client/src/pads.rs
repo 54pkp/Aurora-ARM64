@@ -39,6 +39,9 @@ static NATIVE_ENDPOINTS:OnceLock<Mutex<NativeEndpointSnapshot>>=OnceLock::new();
 type NativeGyroSnapshot=(ActionDeviceInstant,Vec<NativeEndpoint>,Vec<GyroActivationCapabilities>);
 static NATIVE_GYRO_ENDPOINTS:OnceLock<Mutex<NativeGyroSnapshot>>=OnceLock::new();
 
+mod gyro_overview;
+pub use gyro_overview::{gyro_overview, GyroOverview};
+
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub enum GyroActivationCapability {
     #[default]
