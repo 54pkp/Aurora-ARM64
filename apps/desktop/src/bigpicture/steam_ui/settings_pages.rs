@@ -34,8 +34,8 @@ fn global_recording_mode_index(mode: crate::bigpicture::system::recording::Recor
 
 fn steam_recording_session_row(row: &Row) -> bool {
     matches!(row, Row::Info { .. })
-        || matches!(row, Row::Button { key, .. } if key.starts_with("rec-consent-")
-            || key.starts_with("rec-manual-") || matches!(key.as_str(), "rec-sealed-save" | "rec-revoke"))
+        || matches!(row, Row::Button { key, .. } if recording_button_for_key(key)
+            .is_some_and(|button| !matches!(button, RecordingSettingsButton::Manage | RecordingSettingsButton::Help)))
 }
 
 fn recording_manual_ticket(control: &crate::bigpicture::RecordingControlSnapshot) -> Option<u64> {
@@ -44,8 +44,249 @@ fn recording_manual_ticket(control: &crate::bigpicture::RecordingControlSnapshot
     if control.mode == RecordingMode::Manual && !control.reviewing && !control.awaiting_return
         && !control.review_elsewhere && !matches!(&control.recent, Some(RecentRecordingState::Saving))
         && !control.can_revoke {
-        control.manual_ticket
+        control.manual_ticket.filter(|ticket| *ticket != 0)
     } else { None }
+}
+
+use crate::app::client_lifecycle::{RecordingIdentity, RecentRecordingState, RecordingSurface};
+use crate::bigpicture::{RecordingControlSnapshot, RecordingUiAction};
+use crate::bigpicture::system::recording::{RecordingMode, RecordingScope, RecordingState};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordingSettingsButton {
+    Manage, Help, Review, Confirm, Cancel, SaveManual(u64),
+    AskDiscard(u64), ConfirmDiscard(u64), CancelDiscard(u64), SaveRecent, Stop, RevokeSealed,
+}
+
+impl RecordingSettingsButton {
+    fn base_key(self) -> String {
+        match self {
+            Self::Manage => "rec-manage".into(),
+            Self::Help => "rec-help".into(),
+            Self::Review => "rec-consent-review".into(),
+            Self::Confirm => "rec-consent-approve".into(),
+            Self::Cancel => "rec-consent-cancel".into(),
+            Self::SaveManual(ticket) => format!("rec-manual-save-{ticket}"),
+            Self::AskDiscard(ticket) => format!("rec-manual-discard-{ticket}"),
+            Self::ConfirmDiscard(ticket) => format!("rec-manual-confirm-discard-{ticket}"),
+            Self::CancelDiscard(ticket) => format!("rec-manual-cancel-discard-{ticket}"),
+            Self::SaveRecent => "rec-sealed-save".into(),
+            Self::Stop => "rec-revoke".into(),
+            Self::RevokeSealed => "rec-revoke-sealed".into(),
+        }
+    }
+
+    fn scoped_key(self, lease: u64) -> String { format!("{}@{lease}", self.base_key()) }
+
+    fn action(self) -> Option<RecordingUiAction> {
+        match self {
+            Self::Review => Some(RecordingUiAction::Review),
+            Self::Confirm => Some(RecordingUiAction::Confirm),
+            Self::Cancel => Some(RecordingUiAction::Cancel),
+            Self::SaveManual(ticket) => Some(RecordingUiAction::SaveManual(ticket)),
+            Self::ConfirmDiscard(ticket) => Some(RecordingUiAction::DiscardManual(ticket)),
+            Self::SaveRecent => Some(RecordingUiAction::SaveRecent),
+            Self::Stop | Self::RevokeSealed => Some(RecordingUiAction::Revoke),
+            Self::Manage | Self::Help | Self::AskDiscard(_) | Self::CancelDiscard(_) => None,
+        }
+    }
+
+    fn cta(self) -> &'static str {
+        match self {
+            Self::Manage => t!("Manage"),
+            Self::Help => t!("View FAQ"),
+            Self::Review => t!("Continue"),
+            Self::Confirm => t!("Confirm"),
+            Self::Cancel | Self::CancelDiscard(_) => t!("Cancel"),
+            Self::SaveManual(_) | Self::SaveRecent => t!("Save"),
+            Self::AskDiscard(_) | Self::ConfirmDiscard(_) => {
+                if i18n::language() == i18n::Lang::SimplifiedChinese { "丢弃" } else { t!("Discard") }
+            }
+            Self::Stop => t!("Stop"),
+            Self::RevokeSealed => recording_missing_text(RecordingMissingText::Revoke),
+        }
+    }
+
+    fn title(self, mode: RecordingMode) -> &'static str {
+        match self {
+            Self::Manage => t!("Manage recordings"),
+            Self::Help => t!("View FAQ"),
+            Self::Review => recording_missing_text(RecordingMissingText::Review),
+            Self::Confirm => t!("Allow video recording for this game"),
+            Self::Cancel | Self::CancelDiscard(_) => t!("Cancel"),
+            Self::SaveManual(_) => recording_missing_text(RecordingMissingText::SaveManual),
+            Self::AskDiscard(_) | Self::ConfirmDiscard(_) => recording_missing_text(RecordingMissingText::DiscardManual),
+            Self::SaveRecent => t!("Save 30s clip"),
+            Self::Stop if mode == RecordingMode::Manual => t!("Stop and save recording"),
+            Self::Stop => t!("Stop recording"),
+            Self::RevokeSealed => recording_missing_text(RecordingMissingText::RevokePermission),
+        }
+    }
+}
+
+fn recording_button_for_key(key: &str) -> Option<RecordingSettingsButton> {
+    use RecordingSettingsButton as B;
+    let key = key.strip_suffix(".disabled").unwrap_or(key);
+    let (base, lease) = key.split_once('@').map_or((key, None), |(base, suffix)| (base, Some(suffix)));
+    if lease.is_some_and(|s| s.parse::<u64>().ok().filter(|n| *n != 0).is_none()) { return None; }
+    let number = |prefix| base.strip_prefix(prefix).and_then(|s| s.parse::<u64>().ok()).filter(|n| *n != 0);
+    Some(match base {
+        "rec-manage" => B::Manage, "rec-help" => B::Help,
+        "rec-consent-review" => B::Review, "rec-consent-approve" => B::Confirm, "rec-consent-cancel" => B::Cancel,
+        "rec-sealed-save" => B::SaveRecent, "rec-revoke" => B::Stop, "rec-revoke-sealed" => B::RevokeSealed,
+        _ => {
+            if let Some(n) = number("rec-manual-save-") { B::SaveManual(n) }
+            else if let Some(n) = number("rec-manual-confirm-discard-") { B::ConfirmDiscard(n) }
+            else if let Some(n) = number("rec-manual-cancel-discard-") { B::CancelDiscard(n) }
+            else { B::AskDiscard(number("rec-manual-discard-")?) }
+        }
+    })
+}
+
+#[derive(Clone, Copy)]
+enum RecordingMissingText { Review, SaveManual, DiscardManual, ConfirmDiscard, RevokePermission, Revoke, Changed }
+fn recording_missing_text(text: RecordingMissingText) -> &'static str {
+    // These precise distinctions are absent in the current catalogs. As in
+    // QAM's manual recording review, provide the native Chinese UI wording
+    // until B4 synchronizes localization; all other locales use i18n fallback.
+    use RecordingMissingText::*;
+    if i18n::language() == i18n::Lang::SimplifiedChinese {
+        return match text {
+            Review => "查看录制授权", SaveManual => "保存录制", DiscardManual => "丢弃录制",
+            ConfirmDiscard => "确定丢弃本次录制吗？此操作无法撤销。",
+            RevokePermission => "撤销录制授权", Revoke => "撤销", Changed => "录制状态已变化，请重新选择",
+        };
+    }
+    match text {
+        Review => t!("Review recording permission"), SaveManual => t!("Save recording"),
+        DiscardManual => t!("Discard recording"), ConfirmDiscard => t!("Discard this recording? This cannot be undone."),
+        RevokePermission => t!("Revoke recording permission"), Revoke => t!("Revoke"), Changed => t!("Recording state changed"),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordingSettingsAuthority {
+    login: u64,
+    launch: Option<RecordingIdentity>,
+    target: Option<RecordingScope>,
+    sealed_scope: Option<RecordingScope>,
+    sealed_ticket: Option<std::time::Instant>,
+    manual_ticket: Option<u64>,
+    active: Option<(Option<u32>, u64)>,
+    mode: RecordingMode,
+    reviewing: bool,
+    awaiting_return: bool,
+    review_elsewhere: bool,
+    can_review: bool,
+    can_save: bool,
+    can_revoke: bool,
+}
+
+impl RecordingSettingsAuthority {
+    fn from_control(login: u64, launch: Option<RecordingIdentity>, target: Option<RecordingScope>,
+        sealed_scope: Option<RecordingScope>, sealed_ticket: Option<std::time::Instant>,
+        control: &RecordingControlSnapshot) -> Self {
+        let active = match &control.state {
+            Some(RecordingState::Recording { started_unix_secs, app_id }) => Some((*app_id, *started_unix_secs)),
+            _ => None,
+        };
+        Self { login, launch, target, sealed_scope, sealed_ticket, manual_ticket: recording_manual_ticket(control),
+            active, mode: control.mode, reviewing: control.reviewing, awaiting_return: control.awaiting_return,
+            review_elsewhere: control.review_elsewhere, can_review: control.can_review, can_save: control.can_save,
+            can_revoke: control.can_revoke }
+    }
+
+    fn available(&self) -> bool { self.login != 0 && self.launch.is_some() && self.target.is_some() }
+
+    fn same_consent_target(&self, previous: &Self) -> bool {
+        self.available() && self.login == previous.login && self.launch == previous.launch
+            && self.target == previous.target && self.mode == previous.mode
+    }
+
+    fn review_open(&self) -> bool { self.reviewing || self.awaiting_return || self.review_elsewhere }
+}
+
+#[derive(Clone, Debug)]
+struct SettingsRecordingVisit {
+    lease: u64,
+    frame: u64,
+    page_epoch: u64,
+    authority: RecordingSettingsAuthority,
+    // Local, visible ownership of a Review or destructive discard review.
+    consent_started: Option<u64>,
+    discard_review: Option<(u64, u64)>,
+}
+
+fn next_recording_lease() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl SettingsRecordingVisit {
+    fn new(frame: u64, page_epoch: u64, authority: RecordingSettingsAuthority) -> Self {
+        Self { lease: next_recording_lease(), frame, page_epoch, authority,
+            consent_started: None, discard_review: None }
+    }
+
+    fn observe(&mut self, frame: u64, page_epoch: u64, authority: RecordingSettingsAuthority, on_rail: bool) {
+        let continuous = self.page_epoch == page_epoch && frame.wrapping_sub(self.frame) <= 1;
+        let changed = self.authority != authority;
+        if !continuous || changed || (on_rail && (self.discard_review.is_some() || self.consent_started.is_some())) {
+            let consent = if continuous && !on_rail && authority.reviewing
+                && self.authority.same_consent_target(&authority)
+                && self.authority.can_review && !self.authority.review_open() {
+                self.consent_started
+            } else { None };
+            self.lease = next_recording_lease();
+            self.authority = authority;
+            self.consent_started = consent;
+            self.discard_review = None;
+        }
+        self.frame = frame;
+        self.page_epoch = page_epoch;
+    }
+
+    fn current(&self, lease: u64, frame: u64, page_epoch: u64, authority: &RecordingSettingsAuthority) -> bool {
+        self.lease == lease && self.frame == frame && self.page_epoch == page_epoch && &self.authority == authority
+    }
+
+    fn permits(&self, button: RecordingSettingsButton, frame: u64) -> bool {
+        use RecordingSettingsButton as B;
+        let a = &self.authority;
+        // Revocation and cancellation are fail-safe controls: requiring a fresh
+        // acquisition target when the capture is stopping would remove Stop.
+        (a.login != 0 && a.launch.is_some()) && match button {
+            B::Review => a.available() && a.can_review && !a.review_open(),
+            B::Confirm => a.available() && a.reviewing && self.consent_started.is_some_and(|opened| frame > opened),
+            B::Cancel => a.review_open(),
+            B::SaveManual(ticket) | B::AskDiscard(ticket) => a.sealed_scope.is_some()
+                && a.manual_ticket == Some(ticket) && self.discard_review.is_none(),
+            B::ConfirmDiscard(ticket) => a.sealed_scope.is_some() && a.manual_ticket == Some(ticket)
+                && self.discard_review.is_some_and(|(expected, opened)| expected == ticket && frame > opened),
+            B::CancelDiscard(ticket) => a.sealed_scope.is_some() && a.manual_ticket == Some(ticket)
+                && self.discard_review.is_some_and(|(expected, _)| expected == ticket),
+            B::SaveRecent => a.can_save && a.sealed_scope.is_some() && a.sealed_ticket.is_some(),
+            // The backend's can_revoke is authoritative even during starting/
+            // stopping transitions when the presentation state is not Recording.
+            B::Stop => a.can_revoke && (a.active.is_some() || a.sealed_scope.is_none()),
+            B::RevokeSealed => a.can_revoke && a.active.is_none() && a.sealed_scope.is_some(),
+            B::Manage | B::Help => false,
+        }
+    }
+
+    fn open_discard(&mut self, ticket: u64, frame: u64) {
+        self.discard_review = Some((ticket, frame));
+        self.lease = next_recording_lease(); // a fresh positive edge must use the new widgets
+    }
+
+    fn close_discard(&mut self) {
+        self.discard_review = None;
+        self.lease = next_recording_lease();
+    }
+}
+
+fn recording_settings_visit_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("bp-recording-settings-visit", ctx.viewport_id()))
 }
 
 /// The leading groups follow official Odin 3 shots o-76/o-78..o-82.
@@ -324,6 +565,183 @@ mod tests {
         }
         assert!(!steam_recording_session_row(&button("rec-help")));
         assert!(!steam_recording_parameter_visible(Off, Some("rec-quality")));
+    }
+
+    fn recording_authority_fixture() -> RecordingSettingsAuthority {
+        let scope = RecordingScope { account: 7, app_id: 42, session: 9, output: "fixture-output".into() };
+        RecordingSettingsAuthority {
+            login: 11, launch: Some((7,42,9)), target: Some(scope.clone()), sealed_scope: Some(scope),
+            sealed_ticket: None, manual_ticket: Some(123), active: None, mode: RecordingMode::Manual,
+            reviewing: false, awaiting_return: false, review_elsewhere: false,
+            can_review: false, can_save: false, can_revoke: false,
+        }
+    }
+
+    #[test]
+    fn w27_recording_cta_keys_match_typed_actions_never_default_start() {
+        use RecordingSettingsButton as B;
+        for (button, action) in [
+            (B::Review, Some(RecordingUiAction::Review)), (B::Confirm, Some(RecordingUiAction::Confirm)),
+            (B::Cancel, Some(RecordingUiAction::Cancel)), (B::SaveManual(17), Some(RecordingUiAction::SaveManual(17))),
+            (B::AskDiscard(17), None), (B::ConfirmDiscard(17), Some(RecordingUiAction::DiscardManual(17))),
+            (B::CancelDiscard(17), None), (B::SaveRecent, Some(RecordingUiAction::SaveRecent)),
+            (B::Stop, Some(RecordingUiAction::Revoke)), (B::RevokeSealed, Some(RecordingUiAction::Revoke)),
+            (B::Manage, None), (B::Help, None),
+        ] {
+            assert_eq!(recording_button_for_key(&button.scoped_key(5)), Some(button));
+            assert_eq!(button.action(), action);
+            assert_ne!(button.cta(), t!("Start"), "{button:?}");
+            if !matches!(button, B::Manage | B::Help) {
+                assert!(steam_recording_session_row(&button_fixture(&button.scoped_key(5))));
+            }
+        }
+        assert_eq!(B::Confirm.cta(), t!("Confirm"));
+        assert_eq!(B::Cancel.cta(), t!("Cancel"));
+        assert_eq!(B::SaveRecent.cta(), t!("Save"));
+        assert_eq!(B::Stop.title(RecordingMode::Manual), t!("Stop and save recording"));
+        assert!(recording_button_for_key("rec-manual-save-0@7").is_none());
+        assert!(recording_button_for_key("rec-sealed-save@0").is_none());
+        assert!(recording_button_for_key("rec-unspecified").is_none());
+    }
+
+    fn button_fixture(key: &str) -> Row { button(key) }
+
+    #[test]
+    fn w27_recording_visit_fences_manual_and_sealed_tickets_approval_and_b_return() {
+        use RecordingSettingsButton as B;
+        let authority = recording_authority_fixture();
+        let mut visit = SettingsRecordingVisit::new(10, 90, authority.clone());
+        let first = visit.lease;
+        assert!(visit.permits(B::SaveManual(123), 10));
+        assert!(!visit.permits(B::SaveManual(124), 10));
+        assert!(visit.permits(B::AskDiscard(123), 10));
+        assert!(!visit.permits(B::ConfirmDiscard(123), 10));
+        visit.open_discard(123, 10);
+        let review = visit.lease;
+        assert_ne!(review, first);
+        assert!(!visit.current(first, 10, 90, &authority));
+        assert!(!visit.permits(B::ConfirmDiscard(123), 10), "opening press cannot discard");
+        visit.observe(11, 90, authority.clone(), false);
+        assert!(visit.current(review, 11, 90, &authority));
+        assert!(visit.permits(B::ConfirmDiscard(123), 11));
+        assert!(visit.permits(B::CancelDiscard(123), 11));
+        // B to category rail removes local destructive review even when the
+        // same recording is still present; returning needs a new positive edge.
+        visit.observe(12, 90, authority.clone(), true);
+        assert!(visit.discard_review.is_none());
+        assert!(!visit.current(review, 12, 90, &authority));
+        assert!(!visit.permits(B::ConfirmDiscard(123), 12));
+        assert!(visit.permits(B::AskDiscard(123), 12));
+        visit.open_discard(123, 12);
+        let stale = visit.lease;
+        let mut replacement = authority.clone(); replacement.manual_ticket = Some(124);
+        visit.observe(13, 90, replacement.clone(), false);
+        assert!(!visit.current(stale, 13, 90, &replacement));
+        assert!(!visit.permits(B::ConfirmDiscard(123), 13));
+        assert!(visit.permits(B::SaveManual(124), 13));
+        let prior = visit.lease;
+        visit.observe(15, 91, replacement.clone(), false);
+        assert_ne!(visit.lease, prior, "new page/paint visit");
+        let mut changed_account = replacement.clone(); changed_account.login += 1;
+        assert!(!visit.current(visit.lease, 15, 91, &changed_account));
+
+        let mut background = authority.clone();
+        background.mode = RecordingMode::Background; background.manual_ticket = None;
+        background.can_save = true; background.can_revoke = true;
+        background.sealed_ticket = Some(std::time::Instant::now());
+        visit.observe(16, 91, background.clone(), false);
+        let seal = visit.lease;
+        assert!(visit.permits(B::SaveRecent, 16));
+        assert!(visit.permits(B::RevokeSealed, 16), "revoke remains immediate");
+        background.sealed_ticket = background.sealed_ticket.map(|t| t + std::time::Duration::from_secs(2));
+        visit.observe(17, 91, background.clone(), false);
+        assert!(!visit.current(seal, 17, 91, &background));
+        assert!(visit.permits(B::RevokeSealed, 17));
+
+        let mut review_authority = authority;
+        review_authority.manual_ticket = None; review_authority.sealed_scope = None;
+        review_authority.can_review = true;
+        visit.observe(18, 91, review_authority.clone(), false);
+        assert!(visit.permits(B::Review, 18));
+        visit.consent_started = Some(18); // synthetic successful Review, never actual capture
+        review_authority.can_review = false; review_authority.reviewing = true;
+        visit.observe(18, 91, review_authority.clone(), false);
+        assert!(!visit.permits(B::Confirm, 18));
+        visit.observe(19, 91, review_authority.clone(), false);
+        assert!(visit.permits(B::Confirm, 19));
+        visit.observe(20, 91, review_authority.clone(), true);
+        assert!(!visit.permits(B::Confirm, 20));
+        assert!(visit.permits(B::Cancel, 20), "cancel remains immediate");
+        let mut stop = review_authority;
+        stop.reviewing = false; stop.can_revoke = true; stop.target = None;
+        visit.observe(21, 91, stop, false);
+        assert!(visit.permits(B::Stop, 21), "backend permits stop even before Recording state projects");
+    }
+
+    #[test]
+    fn w27_recording_w21_real_confirm_requires_visible_target_and_new_edge() {
+        use host::dropdowns::{W21BodyActivation as A, W21BodyInput};
+        use egui::{pos2, vec2, Rect, Id};
+        let ctx = egui::Context::default();
+        let rect = |x,y,w,h| Rect::from_min_size(pos2(x,y),vec2(w,h));
+        let id = Id::unique(RecordingSettingsButton::ConfirmDiscard(123).scoped_key(3));
+        let clip = rect(0.,0.,240.,100.);
+        let hidden = rect(0.,-10.,240.,40.);
+        let core = rect(160.,5.,70.,20.);
+        let visible = rect(0.,10.,240.,40.);
+        let hit = host::Hit { focused:true, activated:true, glow:1., response:None };
+        let input = |scrolling| W21BodyInput {
+            native:true, active:true, scrolling, direction:None, clip, reveal:std::cell::Cell::new(None)
+        };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let body = input(false);
+            assert!(body.activate(ui,id,&hit,hidden,Some(core)) == A::None);
+            assert_eq!(body.reveal.get(),Some((id,hidden)));
+            assert!(body.activate(ui,id,&hit,visible,Some(core)) == A::None);
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(input(true).activate(ui,id,&hit,visible,Some(core)) == A::None);
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let body = input(false);
+            let tall = rect(0.,-100.,240.,220.);
+            assert!(body.activate(ui,id,&hit,tall,Some(core)) == A::Confirm);
+            assert!(body.activate(ui,id,&hit,tall,Some(core)) == A::None);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w27_recording_w21_pointer_lease_rejects_drag_and_replaced_ticket() {
+        use host::dropdowns::W21BodyInput;
+        use egui::{pos2, vec2, Rect, Id, Event, PointerButton, Modifiers, Sense};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.,0.),vec2(320.,200.));
+        let row = Rect::from_min_size(pos2(30.,30.),vec2(240.,50.));
+        let at = row.center();
+        let outside = pos2(15.,145.);
+        let old = Id::unique(RecordingSettingsButton::SaveManual(123).scoped_key(10));
+        let new = Id::unique(RecordingSettingsButton::SaveManual(124).scoped_key(11));
+        let click = |pos, pressed| Event::PointerButton {pos, button:PointerButton::Primary, pressed, modifiers:Modifiers::NONE};
+        let paint = |id, events, report_clicked| {
+            let mut accepted = false;
+            let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen), events, ..Default::default()}, |ui| {
+                let response = ui.interact(row,id,Sense::click());
+                let input = W21BodyInput { native:true, active:true, scrolling:false, direction:None,
+                    clip:screen, reveal:std::cell::Cell::new(None) };
+                accepted = input.pointer(ui,id,row,Some(&response),report_clicked);
+            });
+            out.textures_delta.clear();
+            accepted
+        };
+        assert!(!paint(old,vec![Event::PointerMoved(at)],false));
+        assert!(!paint(old,vec![click(at,true)],false));
+        assert!(!paint(old,vec![Event::PointerMoved(outside)],false));
+        assert!(!paint(old,vec![Event::PointerMoved(at),click(at,false)],true), "dragged release cannot save");
+        assert!(!paint(old,vec![click(at,true)],false));
+        assert!(!paint(new,vec![click(at,false)],true), "old gesture cannot activate a new recording ticket");
     }
 
     #[test]
@@ -1926,36 +2344,42 @@ mod row_renderer {
                             y = r.bottom() + row_gap;
                             continue;
                         }
-                        if steam_skin && section == GAME_RECORDING && key.starts_with("rec-") {
+                        if steam_skin && section == GAME_RECORDING && let Some(kind) = super::recording_button_for_key(&key) {
                             let disabled = key.ends_with(".disabled");
-                            let cta = if key.starts_with("rec-manage") {t!("Manage")}
-                                else if key.starts_with("rec-help") {t!("View FAQ")}
-                                else if key.starts_with("rec-stop") {t!("Stop")} else {t!("Start")};
-                            let u=control_scale;
-                            let inset=12.0*u;
-                            let button_w=(160.0*u).min(width*0.42).max(1.0);
-                            let label_w=(width-button_w-3.0*inset).max(1.0);
-                            let galley=layout_wrapped(&q,&label,field_label_font.clone(),SpPalette::HIGH_EMPHASIS,label_w,usize::MAX);
-                            let h=(galley.size().y+2.0*inset).max(64.0*u).max(paint::MIN_HIT_TARGET_PX);
-                            let rect=Rect::from_min_size(pos2(x,y),vec2(width,h));
+                            let cta = kind.cta();
+                            let u = control_scale;
+                            let inset = 12.0*u;
+                            let button_w = (160.0*u).min(width*0.42).max(1.0);
+                            let label_w = (width-button_w-3.0*inset).max(1.0);
+                            let label_ink = if disabled { SpPalette::GREYNEUTRAL_11 } else if danger {
+                                steam_skin_settings::COLOR_SETTING_DANGER
+                            } else { SpPalette::HIGH_EMPHASIS };
+                            let galley = layout_wrapped(&q,&label,field_label_font.clone(),label_ink,label_w,usize::MAX);
+                            let h = (galley.size().y+2.0*inset).max(64.0*u).max(paint::MIN_HIT_TARGET_PX);
+                            let rect = Rect::from_min_size(pos2(x,y),vec2(width,h));
+                            let button = Rect::from_center_size(pos2(rect.right()-inset-button_w/2.0,rect.center().y),
+                                vec2(button_w,(40.0*u).max(paint::MIN_HIT_TARGET_PX).min(h)));
                             let focused = if disabled {
                                 q.rect_filled(rect,paint::radius(2.0*u),Color32::from_rgb(35,38,46));
                                 false
                             } else {
-                                let (_,hit,_) = register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,&key,rect,&label);
-                                route_settings_action(&mut picked,f.actions,hit.activated,None,act);
+                                // Both the logical row and actual action core
+                                // participate in the same production W21 lease.
+                                let (id,hit,_) = register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,&key,rect,&label);
+                                if let Some(response) = &hit.response {
+                                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, child.is_enabled(), &label));
+                                }
+                                dispatch_body(&mut picked, f.actions, id, &hit, rect, Some(button),
+                                    !skin_overlay && child.is_enabled() && !child.ctx().will_discard(), None, act);
                                 hit.focused
                             };
-                            let button=Rect::from_center_size(pos2(rect.right()-inset-button_w/2.0,rect.center().y),
-                                vec2(button_w,(40.0*u).max(paint::MIN_HIT_TARGET_PX).min(h)));
                             q.rect_filled(button,paint::radius(2.0*u),if disabled {Color32::from_rgb(30,33,38)}
                                 else if focused {SpPalette::FOCUS_BG} else {Color32::from_rgb(66,69,76)});
-                            let ink=if disabled {SpPalette::GREYNEUTRAL_11} else if focused {SpPalette::FOCUS_INK} else {SpPalette::HIGH_EMPHASIS};
+                            let ink = if disabled {SpPalette::GREYNEUTRAL_11} else if focused {SpPalette::FOCUS_INK} else {SpPalette::HIGH_EMPHASIS};
                             paint::line(&q,button.center(),Align2::CENTER_CENTER,cta,field_label_font.clone(),ink,(button.width()-8.0*u).max(1.0));
-                            let label_h=galley.size().y;
-                            q.galley(pos2(rect.left()+inset,rect.center().y-label_h/2.0),galley,
-                                if disabled {SpPalette::GREYNEUTRAL_11} else {SpPalette::HIGH_EMPHASIS});
-                            y=rect.bottom()+row_gap;
+                            let label_h = galley.size().y;
+                            q.galley(pos2(rect.left()+inset,rect.center().y-label_h/2.0),galley,label_ink);
+                            y = rect.bottom()+row_gap;
                             continue;
                         }
 
@@ -2302,7 +2726,7 @@ mod categories {
             use recording::{RecordingManager, RecordingMode};
             // Keep the Steam layout, but share the authorization-sensitive
             // mode/status/session rows with the classic settings surface.
-            let (mut base, mode) = Self::scoped_recording_rows(f);
+            let (mut base, mode) = Self::scoped_recording_rows(bp, f, ctx);
             // Remove only the shared *status* row. Preserve the remaining
             // game/override/review and actual session result readouts.
             let status = if matches!(base.first(), Some(Row::Info { .. })) {
@@ -2343,8 +2767,10 @@ mod categories {
             out.push(info(if mode == RecordingMode::Off { t!("Background recording is off") } else { t!("Recording status") },
                 format!("{status}\n{}",t!("Existing recordings remain on this device."))));
             out.push(info(t!("Current total usage"), usage_text));
-            let button = |key:&str,label:&str,reason:Option<&str>,action:Act| Row::Button {
-                key: if reason.is_some() {format!("{key}.disabled")} else {key.into()},
+            let lease = ctx.data(|data| data.get_temp::<super::SettingsRecordingVisit>(super::recording_settings_visit_id(ctx)))
+                .map_or_else(super::next_recording_lease, |visit| visit.lease);
+            let button = |kind: super::RecordingSettingsButton,label:&str,reason:Option<&str>,action:Act| Row::Button {
+                key: if reason.is_some() {format!("{}.disabled", kind.scoped_key(lease))} else {kind.scoped_key(lease)},
                 icon: icons::CAMERA, label: reason.map_or_else(||label.into(), |why|format!("{label} · {why}")),
                 danger:false,checked:false,act:action,
             };
@@ -2354,8 +2780,8 @@ mod categories {
             #[cfg(target_os = "linux")]
             {
                 let reason = (f.app.demo || f.app.state.steam_id==0 || bp.in_game()).then_some(t!("Available in the launcher"));
-                out.push(button("rec-manage",t!("Manage recordings"),reason,act(|bp,f,_|{
-                    if !f.app.demo && f.app.state.steam_id!=0 && !bp.in_game() {
+                out.push(button(super::RecordingSettingsButton::Manage,t!("Manage recordings"),reason,act(move |bp,f,ctx|{
+                    if Self::recording_navigation_current(bp, ctx, lease) && !f.app.demo && f.app.state.steam_id!=0 && !bp.in_game() {
                         bp.open(Page::Media(f.app.state.playing.unwrap_or(0)),f.now);
                     }
                 })));
@@ -2364,9 +2790,11 @@ mod categories {
             out.push(info(t!("Manage recordings"),t!("Unavailable").into()));
             let help_id = Id::unique("bp-rec-local-help");
             let show_help = ctx.data(|d| d.get_temp::<bool>(help_id)).unwrap_or(false);
-            out.push(button("rec-help",t!("View FAQ"),None,act(move|_,_,ctx|{
-                ctx.data_mut(|d| d.insert_temp(help_id,!show_help));
-                ctx.request_repaint();
+            out.push(button(super::RecordingSettingsButton::Help,t!("View FAQ"),None,act(move|bp,_,ctx|{
+                if Self::recording_navigation_current(bp, ctx, lease) {
+                    ctx.data_mut(|d| d.insert_temp(help_id,!show_help));
+                    ctx.request_repaint();
+                }
             })));
             if show_help {
                 out.push(info(t!("Learn more about game recording"),
@@ -2407,18 +2835,90 @@ mod categories {
                 SECURITY => family_pin_rows(bp, "sec-pin"),
                 KEYBOARD => notifications::keyboard_rows(bp, ctx),
                 GAME_RECORDING if steam_skin => Self::recording_steam_rows(bp, f, ctx),
-                GAME_RECORDING => Self::scoped_recording_rows(f).0,
+                GAME_RECORDING => Self::scoped_recording_rows(bp, f, ctx).0,
                 _ => account::general_rows(bp, f, flags),
             }
         }
 
-        fn scoped_recording_rows(f: &Frame) -> (Vec<Row>, recording::RecordingMode) {
+        fn recording_navigation_current(bp: &BigPicture, ctx: &egui::Context, lease: u64) -> bool {
+            bp.page() == Page::Settings && bp.settings.section == GAME_RECORDING && !ctx.will_discard()
+                && ctx.data(|data| data.get_temp::<super::SettingsRecordingVisit>(super::recording_settings_visit_id(ctx)))
+                    .is_some_and(|visit| visit.lease == lease && visit.frame == ctx.cumulative_frame_nr()
+                        && visit.page_epoch == bp.page_focus_epoch)
+        }
+
+        fn recording_authority(f: &Frame, control: &super::RecordingControlSnapshot) -> super::RecordingSettingsAuthority {
+            use crate::bigpicture::recording_identity;
+            let observed = recording_identity(f.app);
+            let launch = observed.filter(|&(owner, _, _)| f.app.recording_ui.matches_session(
+                owner, f.app.state.launch_epoch, observed));
+            let now = Instant::now();
+            super::RecordingSettingsAuthority::from_control(f.app.state.launch_epoch, launch,
+                f.app.recording_ui.target(launch).cloned(),
+                f.app.recording_ui.sealed(launch, now).cloned(),
+                control.sealed_ticket.or_else(|| f.app.recording_ui.sealed_ticket(launch, now)), control)
+        }
+
+        fn dispatch_recording_button(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
+            lease: u64, button: super::RecordingSettingsButton) {
+            use crate::bigpicture::{recording_controls, request_recording_control};
+            use super::RecordingSettingsButton as B;
+            let surface = super::RecordingSurface::Settings;
+            if bp.page() != Page::Settings || bp.settings.section != GAME_RECORDING || ctx.will_discard() { return; }
+            let frame = ctx.cumulative_frame_nr();
+            let key = super::recording_settings_visit_id(ctx);
+            let Some(mut visit) = ctx.data(|data| data.get_temp::<super::SettingsRecordingVisit>(key)) else { return; };
+            let live = Self::recording_authority(f, &recording_controls(f.app, surface));
+            if !visit.current(lease, frame, bp.page_focus_epoch, &live) || !visit.permits(button, frame) {
+                f.actions.push(Action::Toast(super::recording_missing_text(super::RecordingMissingText::Changed).into()));
+                return;
+            }
+            let focus = |bp: &mut BigPicture, row: B, lease: u64| {
+                let id = Id::unique(("bp-set-row", GAME_RECORDING, row.scoped_key(lease)));
+                bp.focus.current = Some(id);
+                bp.settings.last_focus = Some(id);
+                bp.settings.last_row_index = None;
+            };
+            match button {
+                B::AskDiscard(ticket) => {
+                    visit.open_discard(ticket, frame);
+                    focus(bp, B::CancelDiscard(ticket), visit.lease);
+                }
+                B::CancelDiscard(ticket) => {
+                    visit.close_discard();
+                    focus(bp, B::AskDiscard(ticket), visit.lease);
+                }
+                other => {
+                    let Some(action) = other.action() else { return; };
+                    if let Err(reason) = request_recording_control(f.app, surface, action) {
+                        f.actions.push(Action::Toast(i18n::tr(reason).into()));
+                        return;
+                    }
+                    if other == B::Review { visit.consent_started = Some(frame); }
+                    else { visit.consent_started = None; }
+                    if matches!(other, B::ConfirmDiscard(_)) { visit.close_discard(); }
+                }
+            }
+            ctx.data_mut(|data| data.insert_temp(key, visit));
+            ctx.request_repaint();
+        }
+
+        fn scoped_recording_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> (Vec<Row>, recording::RecordingMode) {
             use crate::app::client_lifecycle::{RecentRecordingState, RecordingSurface};
-            use crate::bigpicture::{GameRecordingPolicy, RecordingUiAction, game_recording_policy,
-                recording_controls, recording_identity, request_recording_control};
+            use crate::bigpicture::{GameRecordingPolicy, game_recording_policy,
+                recording_controls, recording_identity};
+            use super::RecordingSettingsButton as B;
             use crate::bigpicture::system::recording::{RecordingManager, RecordingMode, RecordingState};
             let surface = RecordingSurface::Settings;
             let control = recording_controls(f.app, surface);
+            let authority = Self::recording_authority(f, &control);
+            let frame = ctx.cumulative_frame_nr();
+            let visit_key = super::recording_settings_visit_id(ctx);
+            let mut visit = ctx.data(|data| data.get_temp::<super::SettingsRecordingVisit>(visit_key))
+                .unwrap_or_else(|| super::SettingsRecordingVisit::new(frame, bp.page_focus_epoch, authority.clone()));
+            let on_rail = (0..Self::sections().len()).any(|section| bp.focus.current == Some(nav_id(section)));
+            visit.observe(frame, bp.page_focus_epoch, authority, on_rail);
+            ctx.data_mut(|data| data.insert_temp(visit_key, visit.clone()));
             let mode = control.mode;
             let global_mode = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner()).config().mode;
             let mut rows = system::game_recording_rows();
@@ -2502,40 +3002,40 @@ mod categories {
                 };
                 rows.push(Row::Info { label: t!("Recording status").into(), value });
             }
-            let mut add = |key: &str, label: &'static str, icon: &'static str, action| {
+            let lease = visit.lease;
+            let discard = visit.discard_review;
+            if discard.is_some_and(|(expected, _)| super::recording_manual_ticket(&control) == Some(expected)) {
+                rows.push(Row::Info { label: super::recording_missing_text(super::RecordingMissingText::ConfirmDiscard).into(),
+                    value: String::new() });
+            }
+            let mut add = |button: B, icon: &'static str, danger: bool| {
                 rows.push(Row::Button {
-                    key: key.into(), icon, label: label.into(), danger: false, checked: false,
-                    act: act(move |_, f, _| {
-                        if let Err(reason) = request_recording_control(f.app, surface, action) {
-                            f.actions.push(Action::Toast(i18n::tr(reason).into()));
-                        }
-                    }),
+                    key: button.scoped_key(lease), icon, label: button.title(mode).into(), danger, checked: false,
+                    act: act(move |bp, f, ctx| Self::dispatch_recording_button(bp, f, ctx, lease, button)),
                 });
             };
             if control.reviewing || control.awaiting_return || control.review_elsewhere {
-                add("rec-consent-cancel", t!("Cancel"), icons::X, RecordingUiAction::Cancel);
-                if control.reviewing {
-                    add("rec-consent-approve", t!("Allow video recording for this game"), icons::CHECK, RecordingUiAction::Confirm);
-                }
+                if visit.permits(B::Cancel, frame) { add(B::Cancel, icons::X, false); }
+                if visit.permits(B::Confirm, frame) { add(B::Confirm, icons::CHECK, false); }
             } else if let Some(ticket) = super::recording_manual_ticket(&control) {
-                // The actual closed tail has a distinct, one-use manual
-                // ticket. Preserve that ticket in focus identity and action,
-                // never use SaveRecent or generic Revoke for this tail.
-                add(&format!("rec-manual-save-{ticket}"), t!("Save"), icons::DOWNLOAD,
-                    RecordingUiAction::SaveManual(ticket));
-                add(&format!("rec-manual-discard-{ticket}"), t!("Discard"), icons::X,
-                    RecordingUiAction::DiscardManual(ticket));
+                // Keep the actual one-use manual ticket on both steps. The
+                // first Discard only opens a local review; a fresh confirmation
+                // can discard the same sealed tail, never a replacement.
+                if discard.is_some_and(|(expected, _)| expected == ticket) {
+                    if visit.permits(B::CancelDiscard(ticket), frame) { add(B::CancelDiscard(ticket), icons::CARET_LEFT, false); }
+                    if visit.permits(B::ConfirmDiscard(ticket), frame) { add(B::ConfirmDiscard(ticket), icons::X, true); }
+                } else {
+                    if visit.permits(B::SaveManual(ticket), frame) { add(B::SaveManual(ticket), icons::DOWNLOAD, false); }
+                    if visit.permits(B::AskDiscard(ticket), frame) { add(B::AskDiscard(ticket), icons::X, true); }
+                }
             } else if !matches!(&control.recent, Some(RecentRecordingState::Saving)) {
-                if control.can_review {
-                    add("rec-consent-review", t!("Start recording"), icons::CAMERA, RecordingUiAction::Review);
-                }
-                if control.can_save {
-                    add("rec-sealed-save", t!("Save 30s clip"), icons::DOWNLOAD, RecordingUiAction::SaveRecent);
-                }
-                if control.can_revoke {
-                    add("rec-revoke", t!("Stop recording"), icons::STOP, RecordingUiAction::Revoke);
-                }
+                if visit.permits(B::Review, frame) { add(B::Review, icons::CAMERA, false); }
+                if visit.permits(B::SaveRecent, frame) { add(B::SaveRecent, icons::DOWNLOAD, false); }
             }
+            // Revocation/stop is independent of a busy save or local review;
+            // it is never an extra confirmation or a delayed action.
+            if visit.permits(B::Stop, frame) { add(B::Stop, icons::STOP, false); }
+            else if visit.permits(B::RevokeSealed, frame) { add(B::RevokeSealed, icons::STOP, false); }
             (rows, global_mode)
         }
 

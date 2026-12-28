@@ -4783,56 +4783,284 @@ struct SteamLibrarySources {
     shortcut_stops: Vec<(Id, super::steam_ui::library::ShortcutStop)>,
 }
 
-type ShortcutDiscovery = (
-    model::SteamId,
-    u64,
-    std::path::PathBuf,
-    usize,
-    std::time::Instant,
-    std::sync::Arc<Vec<super::shortcuts::DiscoveredImport>>,
-);
+type ShortcutDiscoveryRows = std::sync::Arc<Vec<super::shortcuts::DiscoveredImport>>;
+type ShortcutDiscovery = std::sync::Arc<std::sync::Mutex<ShortcutDiscoveryCache>>;
+const SHORTCUT_DISCOVERY_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShortcutDiscoveryScope {
+    owner: model::SteamId,
+    login: u64,
+    root: std::path::PathBuf,
+    root_revision: u64,
+    imported: usize,
+    import_revision: u64,
+}
+
+#[derive(Default)]
+struct ShortcutDiscoveryCache {
+    scope: Option<ShortcutDiscoveryScope>,
+    generation: u64,
+    flight: Option<u64>,
+    rows: Option<ShortcutDiscoveryRows>,
+    next_attempt: Option<std::time::Instant>,
+    failed: bool,
+    notice: bool,
+}
+
+impl ShortcutDiscoveryCache {
+    fn select(&mut self, scope: Option<ShortcutDiscoveryScope>) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.generation = self.generation.wrapping_add(1);
+            self.rows = None;
+            self.next_attempt = None;
+            self.failed = false;
+            self.notice = false;
+            // Do not retire the single worker slot until its real completion.
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.next_attempt = None;
+        // A picker returning to the SAME scope can retain its last known rows
+        // and focus. A fresh picker selection still rechecks the actual VDF.
+    }
+
+    fn begin(&mut self, now: std::time::Instant) -> Option<(u64, ShortcutDiscoveryScope)> {
+        if self.flight.is_some() || self.next_attempt.is_some_and(|at| now < at) {
+            return None;
+        }
+        let scope = self.scope.clone()?;
+        self.generation = self.generation.wrapping_add(1);
+        self.flight = Some(self.generation);
+        Some((self.generation, scope))
+    }
+
+    // This is called after I/O, never while holding the lock during I/O.
+    // A retired result releases the one slot, but cannot publish or wake.
+    fn complete(&mut self, ticket: u64, result: Result<ShortcutDiscoveryRows, ()>,
+        now: std::time::Instant) -> bool {
+        if self.flight != Some(ticket) { return false; }
+        self.flight = None;
+        if ticket != self.generation || self.scope.is_none() { return false; }
+        self.next_attempt = Some(now + SHORTCUT_DISCOVERY_TTL);
+        match result {
+            Ok(rows) => {
+                self.rows = Some(rows);
+                self.failed = false;
+                self.notice = false;
+            }
+            Err(()) => {
+                // Failure is a distinct state, not an empty successful list.
+                // Retain only this scope's last successful snapshot.
+                self.notice |= !self.failed;
+                self.failed = true;
+            }
+        }
+        true
+    }
+
+    fn next_wake(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        self.scope.as_ref()?;
+        if let Some(ticket) = self.flight {
+            // A stale worker is still occupying our one slot. It cannot wake
+            // the new scope itself; a modest visible-page recheck handles it.
+            return (ticket != self.generation).then_some(std::time::Duration::from_millis(200));
+        }
+        // No periodic idle tick on a successful warm display. Failure retries
+        // are paced and only requested by an actually observed library page.
+        self.failed.then(|| self.next_attempt.map(|at| at.saturating_duration_since(now))).flatten()
+    }
+}
+
+fn shortcut_discovery_cache(ctx: &egui::Context) -> ShortcutDiscovery {
+    ctx.data_mut(|d| {
+        let id = Id::unique(LIBRARY_SHORTCUT_DISCOVERY);
+        if let Some(cache) = d.get_temp::<ShortcutDiscovery>(id) { return cache; }
+        let cache: ShortcutDiscovery = Default::default();
+        d.insert_temp(id, cache.clone());
+        cache
+    })
+}
 
 fn invalidate_import_discovery(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.remove::<ShortcutDiscovery>(Id::unique(LIBRARY_SHORTCUT_DISCOVERY)));
+    let cache = shortcut_discovery_cache(ctx);
+    cache.lock().unwrap().invalidate();
+}
+
+fn observe_shortcut_discovery(ui: &Ui, f: &mut Frame,
+    scope: Option<ShortcutDiscoveryScope>) -> ShortcutDiscoveryRows {
+    static EMPTY: std::sync::OnceLock<ShortcutDiscoveryRows> = std::sync::OnceLock::new();
+    let cache = shortcut_discovery_cache(ui.ctx());
+    let now = std::time::Instant::now();
+    let (start, rows, notice, next_wake) = {
+        let mut state = cache.lock().unwrap();
+        state.select(scope);
+        let start = state.begin(now);
+        let rows = state.rows.clone().unwrap_or_else(|| EMPTY.get_or_init(Default::default).clone());
+        let notice = std::mem::take(&mut state.notice);
+        (start, rows, notice, state.next_wake(now))
+    };
+    if notice {
+        f.actions.push(Action::Toast(t!("Could not refresh Steam shortcuts. Retrying.").into()));
+    }
+    if let Some(delay) = next_wake {
+        ui.ctx().request_repaint_after(delay);
+    }
+    if let Some((ticket, scope)) = start {
+        // Clone only this owner's matching inputs, and only when a worker has
+        // acquired the slot. Do not read VDF data (or wait for it) in paint.
+        let root_revision = f.app.local_rev;
+        let matches = with_library(f.app, f.actions, |lib, ctx| {
+            if root_revision != scope.root_revision || ctx.state.steam_id != scope.owner
+                || ctx.state.launch_epoch != scope.login
+                || ctx.local.steam_root != scope.root
+                || lib.bp_shortcut_count_for(scope.owner) != Some(scope.imported) { return None; }
+            lib.bp_shortcut_discovery_matches(ctx, scope.import_revision)
+        }).flatten();
+        let ctx = ui.ctx().clone();
+        let viewport = ctx.viewport_id();
+        let worker = cache.clone();
+        let wake = ctx.clone();
+        let spawned = std::thread::Builder::new().name("library-shortcut-discovery".into()).spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let matches = matches.ok_or(())?;
+                let raw = local::shortcuts::load_account_discovery(&scope.root, scope.owner as u32)?;
+                Ok(std::sync::Arc::new(super::shortcuts::discover_library_imports(matches.classify(raw))))
+            })).unwrap_or(Err(()));
+            let accepted = worker.lock().unwrap().complete(ticket, result, std::time::Instant::now());
+            if accepted {
+                wake.request_repaint_of(viewport);
+            }
+        });
+        if spawned.is_err() {
+            let accepted = cache.lock().unwrap().complete(ticket, Err(()), std::time::Instant::now());
+            if accepted { ctx.request_repaint_of(viewport); }
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+mod w27_shortcut_discovery_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn scope() -> ShortcutDiscoveryScope {
+        ShortcutDiscoveryScope { owner: 42, login: 17, root: "fixture-root".into(),
+            root_revision: 3, imported: 1, import_revision: 11 }
+    }
+
+    fn rows() -> ShortcutDiscoveryRows { Default::default() }
+
+    #[test]
+    fn w27_warm_120hz_does_not_reschedule_or_poll_disk() {
+        let mut cache = ShortcutDiscoveryCache::default();
+        let origin = Instant::now();
+        let mut worker_reads = 0;
+        for frame in 0..7200u64 {
+            let now = origin + Duration::from_millis(frame * 1000 / 120);
+            cache.select(Some(scope()));
+            if let Some((ticket, _)) = cache.begin(now) {
+                worker_reads += 1;
+                assert!(cache.complete(ticket, Ok(rows()), now));
+            }
+            assert!(cache.rows.is_some());
+            assert!(cache.next_wake(now).is_none());
+        }
+        // Six worker reads, never one per draw. No measured wall-clock claim.
+        assert_eq!(worker_reads, 6);
+    }
+
+    #[test]
+    fn w27_slow_worker_one_slot_and_stale_owner_login_root_revision_fenced() {
+        let origin = Instant::now();
+        let mut cache = ShortcutDiscoveryCache::default();
+        cache.select(Some(scope()));
+        let (retired, _) = cache.begin(origin).unwrap();
+        for i in 1..2400 {
+            assert!(cache.begin(origin + Duration::from_millis(i)).is_none());
+        }
+        // Each mutation is a separate scope boundary; even returning to A
+        // after B must not resurrect A's old in-flight ticket.
+        for s in [
+            ShortcutDiscoveryScope { owner: 43, ..scope() },
+            ShortcutDiscoveryScope { login: 18, ..scope() },
+            ShortcutDiscoveryScope { root: "other-root".into(), ..scope() },
+            ShortcutDiscoveryScope { root_revision: 4, ..scope() },
+            ShortcutDiscoveryScope { import_revision: 12, ..scope() },
+            scope(),
+        ] {
+            cache.select(Some(s));
+            assert!(cache.rows.is_none());
+            assert!(cache.begin(origin).is_none());
+            assert_eq!(cache.next_wake(origin), Some(Duration::from_millis(200)));
+        }
+        assert!(!cache.complete(retired, Ok(rows()), origin));
+        assert!(cache.rows.is_none());
+        let (live, _) = cache.begin(origin).unwrap();
+        assert_ne!(live, retired);
+        let expected = rows();
+        assert!(cache.complete(live, Ok(expected.clone()), origin));
+        assert!(std::sync::Arc::ptr_eq(cache.rows.as_ref().unwrap(), &expected));
+        cache.select(None);
+        assert!(cache.rows.is_none());
+        assert!(cache.begin(origin).is_none());
+    }
+
+    #[test]
+    fn w27_failure_preserves_only_same_scope_and_is_paced_not_empty_success() {
+        let origin = Instant::now();
+        let mut cache = ShortcutDiscoveryCache::default();
+        cache.select(Some(scope()));
+        let (cold, _) = cache.begin(origin).unwrap();
+        assert!(cache.complete(cold, Err(()), origin));
+        assert!(cache.rows.is_none());
+        assert!(cache.failed && cache.notice);
+        assert_eq!(cache.next_wake(origin), Some(SHORTCUT_DISCOVERY_TTL));
+        assert!(cache.begin(origin + Duration::from_secs(9)).is_none());
+        let now = origin + SHORTCUT_DISCOVERY_TTL;
+        let (retry, _) = cache.begin(now).unwrap();
+        let good = rows();
+        assert!(cache.complete(retry, Ok(good.clone()), now));
+        assert!(!cache.failed && !cache.notice);
+        // An explicit picker invalidation preserves same-scope focus until
+        // the new display receipt; authoritative pick validation is separate.
+        cache.invalidate();
+        let (refresh, _) = cache.begin(now).unwrap();
+        assert!(cache.complete(refresh, Err(()), now));
+        assert!(std::sync::Arc::ptr_eq(cache.rows.as_ref().unwrap(), &good));
+        assert!(cache.failed && cache.notice);
+        cache.select(Some(ShortcutDiscoveryScope { owner: 43, ..scope() }));
+        assert!(cache.rows.is_none());
+        assert!(!cache.failed && !cache.notice);
+    }
 }
 
 fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrarySources {
     let owner = f.app.state.steam_id;
     let visible = !f.app.demo && super::identity::viewer(&f.app.state).is_some();
-    let (favorites, hidden, collections, collection_rev, imported) =
+    let (favorites, hidden, collections, collection_rev, imported, import_revision) =
         with_library(f.app, f.actions, |lib, ctx| (lib.favorites_set(), lib.hidden_set(),
             if visible { lib.bp_account_collection_rows(ctx.state) } else { Vec::new() },
             lib.collections_rev(),
-            if visible { lib.bp_shortcut_count_for(owner) } else { None })).unwrap_or_default();
+            if visible { lib.bp_shortcut_count_for(owner) } else { None },
+            if visible { lib.bp_shortcut_discovery_revision(ctx) } else { None })).unwrap_or_default();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let dynamic = if !f.app.demo && owner != 0 {
         with_library(f.app, f.actions, |lib, ctx| lib.bp_dynamic_collection_sources(ctx.state)).unwrap_or_default()
     } else { Vec::new() };
 
-    // Keep the ten-second display TTL, but never share a cached source across
-    // login generations. The actual picker open rechecks a fresh source list.
-    let login = f.app.state.launch_epoch;
-    let cache_id = Id::unique(LIBRARY_SHORTCUT_DISCOVERY);
-    let discovered = if let Some(count) = imported {
-        let cached = ui.ctx().data(|d| d.get_temp::<ShortcutDiscovery>(cache_id))
-            .filter(|(who, observed_login, path, n, when, _)| *who == owner && *observed_login == login
-                && path == &f.app.local.steam_root && *n == count
-                && when.elapsed() < std::time::Duration::from_secs(10));
-        if let Some((_, _, _, _, _, rows)) = cached { rows } else {
-            let rows = std::sync::Arc::new(with_library(f.app, f.actions, |lib, ctx| {
-                super::shortcuts::discover_library_imports(lib.steam_shortcuts(ctx))
-            }).unwrap_or_default());
-            ui.ctx().data_mut(|d| d.insert_temp(cache_id, (owner, login, f.app.local.steam_root.clone(),
-                count, std::time::Instant::now(), rows.clone())));
-            rows
-        }
-    } else {
-        invalidate_import_discovery(ui.ctx());
-        // No VDF probe for an unavailable account.
-        static EMPTY: std::sync::OnceLock<std::sync::Arc<Vec<super::shortcuts::DiscoveredImport>>>
-            = std::sync::OnceLock::new();
-        EMPTY.get_or_init(Default::default).clone()
-    };
+    // Ten-second display TTL, but no main-thread VDF reads on any library tab.
+    // Only the current signed-in scope may supply rows. Actual picker open and
+    // import confirmation still synchronously revalidate the selected source.
+    let scope = imported.zip(import_revision).map(|(imported, import_revision)| ShortcutDiscoveryScope {
+        owner, login: f.app.state.launch_epoch, root: f.app.local.steam_root.clone(),
+        root_revision: f.app.local_rev, imported, import_revision,
+    });
+    let discovered = observe_shortcut_discovery(ui, f, scope);
     let shortcut_rows = if imported.is_some() && bp.steam_library_tab == super::steam_ui::library::LibraryTab::NonSteam {
         super::shortcuts::matching_rows(bp, f).0
     } else { Vec::new() };

@@ -137,8 +137,36 @@ impl LayoutDocument {
             unreachable!()
         };
         if let Some((_, Value::Obj(bindings))) = mappings.0.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("aurora_bindings")) {
-            bindings.0.retain(|(key, _)| !key.eq_ignore_ascii_case(input.name()));
+            bindings.0.retain(|(key, _)| Control::named(key) != Some(input));
         }
+    }
+
+    /// A control that is referenced by an active native action in any preset
+    /// must not be silently presented as a legacy-only editable binding.
+    /// The document remains unchanged; ambiguous duplicate group IDs are
+    /// conservatively checked rather than selecting an arbitrary group.
+    pub fn has_native_control(&self, control: Control) -> bool {
+        let (source, input_name) = control.steam();
+        let m = self.mappings();
+        m.iter().filter(|(key, _)| key.eq_ignore_ascii_case("preset"))
+            .filter_map(|(_, v)| v.as_obj())
+            .filter_map(|preset| preset.obj("group_source_bindings"))
+            .flat_map(Obj::iter)
+            .any(|(id, binding)| {
+                let mut words = binding.as_str().unwrap_or_default().split_whitespace();
+                if words.next() != Some(source) || words.next() != Some("active") {
+                    return false;
+                }
+                m.iter().filter(|(key, _)| key.eq_ignore_ascii_case("group"))
+                    .filter_map(|(_, v)| v.as_obj())
+                    .filter(|group| group.str("id") == Some(id))
+                    .any(|group| group.obj("gameactions").is_some()
+                        || group.obj("inputs").into_iter().flat_map(Obj::iter)
+                            .filter(|(name, _)| name.eq_ignore_ascii_case(input_name))
+                            .filter_map(|(_, v)| v.as_obj())
+                            .flat_map(commands)
+                            .any(|command| matches!(Output::parse(command), Some(Output::Native(..)))))
+            })
     }
 
     /// Collect all distinct `(action_set, action_name)` pairs defined or
@@ -254,7 +282,7 @@ impl LayoutDocument {
         let (_, Value::Obj(bindings)) = mappings.0.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("aurora_bindings")).unwrap() else {
             unreachable!()
         };
-        bindings.0.retain(|(key, _)| !key.eq_ignore_ascii_case(input.name()));
+        bindings.0.retain(|(key, _)| Control::named(key) != Some(input));
         bindings.0.push((input.name().into(), Value::Str(output.encode())));
     }
 
@@ -525,4 +553,82 @@ pub fn key_code(key: &str) -> Option<u16> {
         },
     };
     (matches!(code, 0x08 | 0x09 | 0x0d | 0x10..=0x12 | 0x1b | 0x20..=0x28 | 0x2d..=0x2e | 0x30..=0x39 | 0x41..=0x5a | 0x60..=0x87 | 0xba..=0xc0 | 0xdb..=0xde)).then_some(code)
+}
+
+#[cfg(test)]
+mod w27_controller_tests {
+    use super::*;
+    use Control::*;
+
+    #[test]
+    fn independent_shoulder_overrides_and_four_directions_round_trip() {
+        let mut doc = LayoutDocument::automatic();
+        for (source, target) in [(Up, Down), (Down, Up), (Left, Right), (Right, Left),
+            (LB, A), (RB, B)] {
+            doc.set_binding(source, &Output::Pad(target));
+        }
+        let initial = doc.legacy_map();
+        assert_eq!(initial.0.len(), 6);
+        let readback = LayoutDocument::parse(&doc.write()).unwrap();
+        assert_eq!(readback, doc);
+        assert_eq!(readback.legacy_map(), initial);
+        let mut edited = readback.clone();
+        edited.clear_binding(LB);
+        assert!(!edited.legacy_map().0.contains_key(&LB));
+        for direction in [RB, Up, Down, Left, Right] {
+            assert_eq!(edited.legacy_map().0.get(&direction), initial.0.get(&direction));
+        }
+        let mut edited = readback.clone();
+        edited.set_binding(RB, &Output::Pad(Y));
+        assert_eq!(edited.legacy_map().0.get(&LB), initial.0.get(&LB));
+        for direction in [Up, Down, Left, Right] {
+            assert_eq!(edited.legacy_map().0.get(&direction), initial.0.get(&direction));
+        }
+        assert_eq!(LayoutDocument::parse(&edited.write()).unwrap(), edited);
+    }
+
+    #[test]
+    fn imported_alias_edit_and_clear_affect_only_the_requested_digital_control() {
+        let mut doc = LayoutDocument::parse(r#""controller_mappings" {
+            "aurora_bindings" {
+                "LEFT_BUMPER" "pad A" "RIGHT_BUMPER" "pad B"
+                "DPAD_UP" "pad DPAD_DOWN" "unknown" "preserve"
+            }
+        }"#).unwrap();
+        doc.set_binding(LB, &Output::Pad(Y));
+        assert_eq!(doc.overrides().filter(|(key, _)| *key == LB).count(), 1);
+        assert_eq!(doc.legacy_map().0.get(&RB), Some(&vec![Output::Pad(B)]));
+        // Existing aliases and unknown fields survive edits to other controls.
+        assert!(doc.mappings().obj("aurora_bindings").unwrap().str("unknown").is_some());
+        doc.clear_binding(RB);
+        assert!(!doc.legacy_map().0.contains_key(&RB));
+        assert_eq!(doc.legacy_map().0.get(&LB), Some(&vec![Output::Pad(Y)]));
+        assert_eq!(doc.mappings().obj("aurora_bindings").unwrap().str("DPAD_UP"), Some("pad DPAD_DOWN"));
+        assert_eq!(LayoutDocument::parse(&doc.write()).unwrap(), doc);
+    }
+
+    #[test]
+    fn native_shoulder_is_detected_without_marking_opposite_shoulder_or_changing_actions() {
+        let source = r#""controller_mappings"
+        {
+            "group" { "id" "1" "mode" "switches"
+                "inputs" {
+                    "left_bumper" { "activators" { "full_press" { "bindings" { "binding" "game_action game jump" } } } }
+                    "right_bumper" { "activators" { "full_press" { "bindings" { "binding" "gamepad_button RIGHT_BUMPER" } } } }
+                }
+            }
+            "preset" { "id" "0" "group_source_bindings" { "1" "switch active" } }
+        }"#;
+        let mut doc = LayoutDocument::parse(source).unwrap();
+        assert!(doc.has_native_control(LB));
+        assert!(!doc.has_native_control(RB));
+        assert!(!doc.has_native_control(Up));
+        let native_actions = doc.native_actions();
+        assert!(!native_actions.is_empty());
+        doc.set_binding(RB, &Output::Pad(Y));
+        let parsed = LayoutDocument::parse(&doc.write()).unwrap();
+        assert!(parsed.has_native_control(LB));
+        assert_eq!(parsed.native_actions(), native_actions);
+        assert_eq!(parsed.legacy_map().0.get(&RB), Some(&vec![Output::Pad(Y)]));
+    }
 }

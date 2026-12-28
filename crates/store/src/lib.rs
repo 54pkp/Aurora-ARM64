@@ -251,14 +251,23 @@ impl StoreClient {
         &self, req: reqwest::RequestBuilder, max_age: std::time::Duration,
         namespace: &str, decode: impl Fn(&serde_json::Value) -> Result<R>,
     ) -> Result<R> {
+        self.cached_json_checked_observed(req, Some(max_age), namespace, decode).await.map(|(value, _)| value)
+    }
+
+    // A caller with independently managed freshness can bypass the disk hit.
+    // False means validated old bytes on transport failure, not revalidation.
+    pub(crate) async fn cached_json_checked_observed<R>(
+        &self, req: reqwest::RequestBuilder, max_age: Option<std::time::Duration>,
+        namespace: &str, decode: impl Fn(&serde_json::Value) -> Result<R>,
+    ) -> Result<(R, bool)> {
         let req = req.build()?;
         let key = format!("{namespace}|{}|{}", self.country.to_ascii_uppercase(), req.url());
         let parse = |bytes: &[u8]| -> Result<R> {
             let value: serde_json::Value = serde_json::from_slice(bytes)?;
             decode(&value)
         };
-        if let Some(v) = disk::read(&key, max_age).and_then(|b| parse(&b).ok()) {
-            return Ok(v);
+        if let Some(v) = max_age.and_then(|age| disk::read(&key, age)).and_then(|b| parse(&b).ok()) {
+            return Ok((v, true));
         }
         let fetched: Result<Vec<u8>> = async {
             Ok(self.http()?.execute(req).await?.error_for_status()?.bytes().await?.to_vec())
@@ -267,9 +276,10 @@ impl StoreClient {
             Ok(bytes) => {
                 let v = parse(&bytes)?;
                 disk::write(&key, &bytes);
-                Ok(v)
+                Ok((v, true))
             }
-            Err(e) => disk::read_any(&key).and_then(|b| parse(&b).ok()).ok_or(e),
+            Err(e) => disk::read_any(&key).and_then(|b| parse(&b).ok())
+                .map(|v| (v, false)).ok_or(e),
         }
     }
 
