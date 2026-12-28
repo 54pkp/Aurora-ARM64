@@ -725,6 +725,14 @@ fn save_game_resolution_cap(path: &std::path::Path, preset: crate::app::Resoluti
     display_ergonomics::save_json_atomic_private(path, &json)
 }
 
+fn saved_game_resolution_cap_note(preset: crate::app::ResolutionPreset) -> &'static str {
+    if preset == crate::app::ResolutionPreset::Default {
+        t!("No global game resolution cap. Per-game settings take priority.")
+    } else {
+        t!("Saved external-display cap. Per-game overrides and internal-display permission take priority.")
+    }
+}
+
 pub(super) fn resolution_choice(prefs: crate::app::DisplayResolutionPrefs, game: bool) -> Row {
     let current = if game { prefs.game_max } else { prefs.manual };
     let idx = RESOLUTION_PRESETS.iter().position(|p| *p == current).unwrap_or(0);
@@ -735,10 +743,10 @@ pub(super) fn resolution_choice(prefs: crate::app::DisplayResolutionPrefs, game:
     };
     let note = if !game {
         t!("Saved display preference; this does not change the active display mode.")
-    } else if current != crate::app::ResolutionPreset::Default && client::odin_sway_direct_resolution() {
-        t!("External display preference saved but not applied. Adjust resolution in-game.")
     } else {
-        t!("Default maximum resolution for games on external displays; per-game settings take priority.")
+        // This row is a saved global preference, not an observation of a
+        // running title or a request to change the physical display mode.
+        saved_game_resolution_cap_note(current)
     };
     choice(key, title, note, resolution_label(current, game).to_owned(),
         idx == 0, idx + 1 == RESOLUTION_PRESETS.len(),
@@ -1039,6 +1047,16 @@ mod w06_display_controls_tests {
 #[cfg(test)]
 mod resolution_contract_tests {
     use super::*;
+    #[test]
+    fn w23_global_resolution_cap_is_saved_scope_not_live_buffer() {
+        use crate::app::ResolutionPreset::*;
+        assert_eq!(saved_game_resolution_cap_note(Default), t!("No global game resolution cap. Per-game settings take priority."));
+        for preset in [Hd, Wxga, FullHd, Qhd, Uhd] {
+            assert_eq!(saved_game_resolution_cap_note(preset), t!("Saved external-display cap. Per-game overrides and internal-display permission take priority."));
+        }
+        assert_eq!(resolution_label(Default, true), t!("Default"));
+        assert_eq!(resolution_label(Default, false), t!("Native"));
+    }
     #[test]
     fn launch_contract_keeps_default_absent_and_never_overrides_internal_panel() {
         let dir = std::env::temp_dir().join(format!("aurora-slot07-cap-{}", std::process::id()));

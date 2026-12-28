@@ -70,6 +70,7 @@ const VIRTUAL_MENU_ACTIONS: [&str; 8] = [
 #[serde(rename_all = "snake_case")]
 enum GyroBehaviorMode {
     #[default]
+    Inherit,
     Off,
     AsRightStick,
     AsMouse,
@@ -77,17 +78,19 @@ enum GyroBehaviorMode {
 
 impl GyroBehaviorMode {
     // Only modes that the per-game controller model really supports.
-    const CHOICES: [Self; 3] = [Self::Off, Self::AsMouse, Self::AsRightStick];
+    const CHOICES: [Self; 4] = [Self::Inherit, Self::Off, Self::AsMouse, Self::AsRightStick];
     const fn next(self) -> Self {
         match self {
+            Self::Inherit => Self::Off,
             Self::Off => Self::AsRightStick,
             Self::AsRightStick => Self::AsMouse,
-            Self::AsMouse => Self::Off,
+            Self::AsMouse => Self::Inherit,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
+            Self::Inherit => t!("Inherit"),
             Self::Off => t!("Off"),
             Self::AsRightStick => t!("As Right Stick"),
             Self::AsMouse => t!("As Mouse"),
@@ -261,7 +264,7 @@ impl Default for GameControllerConfig {
             action_set_history: Vec::new(),
             action_set_only: false,
             extended_buttons_enabled: true,
-            gyro_behavior: GyroBehaviorMode::Off,
+            gyro_behavior: GyroBehaviorMode::Inherit,
             stick_deadzone_pct: 10,
             trigger_curve: TriggerCurvePreset::Linear,
             back_paddles: BackPaddleBindings::default(),
@@ -804,7 +807,7 @@ fn build_steam_controller_spec(
         cfg.gyro_behavior.label(),
         Some(t!("Cycle").to_owned()),
     );
-    gyro_row.is_modified = cfg.gyro_behavior != GyroBehaviorMode::Off;
+    gyro_row.is_modified = cfg.gyro_behavior != GyroBehaviorMode::Inherit;
     rows.push(gyro_row);
     actions.push((ControllerBindingSection::Gyro, SteamRowAction::CycleGyroBehavior));
 
@@ -6291,15 +6294,48 @@ mod tests {
         let mut store = GameControllerConfigStore::default();
         assert!(!save_gyro_to(&mut store,0,GyroBehaviorMode::AsMouse,|_| panic!("zero id")));
         assert!(!save_gyro_to(&mut store,42,GyroBehaviorMode::AsMouse,|_| Err(std::io::Error::other("stub"))));
-        assert_eq!(store.get(42).gyro_behavior,GyroBehaviorMode::Off);
+        assert_eq!(store.get(42).gyro_behavior,GyroBehaviorMode::Inherit);
         assert!(save_gyro_to(&mut store,42,GyroBehaviorMode::AsMouse,|_| Ok(())));
         assert_eq!(store.get(42).gyro_behavior,GyroBehaviorMode::AsMouse);
-        assert_eq!(store.get(43).gyro_behavior,GyroBehaviorMode::Off);
+        assert_eq!(store.get(43).gyro_behavior,GyroBehaviorMode::Inherit);
         let mut picker = Picker { view: View::GyroChoices, gyro_from_overview: true,..Default::default() };
         assert!(picker.back() && picker.return_to_entry && picker.view == View::Closed);
         picker.gyro_from_overview = false;
         picker.switch(View::GyroIntro);
         assert!(picker.back() && picker.restore_gyro_focus && picker.view == View::Browse);
+    }
+
+    #[test]
+    fn w23_gyro_inherit_is_distinct_from_legacy_explicit_off_and_other_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("game_controller_config.json");
+        let mut store: GameControllerConfigStore = serde_json::from_str(
+            r#"{"games":{"41":{},"42":{"gyro_behavior":"off"},"43":{"gyro_behavior":"as_mouse"},"44":{"gyro_behavior":"as_right_stick"},"45":{"stick_deadzone_pct":20}}}"#
+        ).unwrap();
+        assert_eq!(store.get(41).gyro_behavior, GyroBehaviorMode::Inherit);
+        assert_eq!(store.get(45).gyro_behavior, GyroBehaviorMode::Inherit);
+        assert_eq!(store.get(42).gyro_behavior, GyroBehaviorMode::Off);
+        assert_eq!(store.get(43).gyro_behavior, GyroBehaviorMode::AsMouse);
+        assert_eq!(store.get(44).gyro_behavior, GyroBehaviorMode::AsRightStick);
+        let program = r5_effective(&store.get(46));
+        assert!(save_r5_to(&mut store,46,Some(program),|cfg| save_controller_config_to_path(&path,cfg)));
+        let reopened = read_controller_config_strict(&path).unwrap();
+        assert!(reopened.get(46).r5_program.is_some());
+        assert_eq!(reopened.get(46).gyro_behavior, GyroBehaviorMode::Inherit);
+        let mut deadzone = store.get(47);
+        deadzone.stick_deadzone_pct = 20;
+        assert!(store.set(47, deadzone));
+        save_controller_config_to_path(&path,&store).unwrap();
+        assert_eq!(read_controller_config_strict(&path).unwrap().get(47).gyro_behavior,GyroBehaviorMode::Inherit);
+        assert!(save_gyro_to(&mut store,48,GyroBehaviorMode::Off,|cfg| {
+            assert_eq!(cfg.get(48).gyro_behavior,GyroBehaviorMode::Off);
+            save_controller_config_to_path(&path,cfg)
+        }));
+        let reopened = read_controller_config_strict(&path).unwrap();
+        assert_eq!(reopened.get(48).gyro_behavior,GyroBehaviorMode::Off);
+        assert_eq!(reopened.get(42).gyro_behavior,GyroBehaviorMode::Off);
+        assert!(save_gyro_to(&mut store,48,GyroBehaviorMode::Inherit,|cfg| save_controller_config_to_path(&path,cfg)));
+        assert_eq!(read_controller_config_strict(&path).unwrap().get(48).gyro_behavior,GyroBehaviorMode::Inherit);
     }
 
     #[test]
