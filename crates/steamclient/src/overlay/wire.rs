@@ -293,6 +293,45 @@ const FRAME: u8 = 10;
 const SET_OPEN: u8 = 11;
 const CONFIG: u8 = 12;
 const TAKE_SCREENSHOT: u8 = 13;
+const PUBLIC_SHOT_CONFIG_V1:&[u8;4]=b"APS\x01";
+const NORMAL_CONFIG_BYTES:usize=11;
+const PUBLIC_SHOT_CONFIG_BYTES:usize=NORMAL_CONFIG_BYTES+4+24;
+
+/// A version marker is only a protocol feature, never an authorization or
+/// user action. Old Config decoders apply the same four hotkeys and ignore it.
+pub fn public_shot_config(body:&[u8])->Option<(u64,u64,u64)>{
+    if body.len()!=PUBLIC_SHOT_CONFIG_BYTES||body[0]!=CONFIG
+        || &body[NORMAL_CONFIG_BYTES..NORMAL_CONFIG_BYTES+4]!=PUBLIC_SHOT_CONFIG_V1
+        || !real_public_shot_hotkeys(&body[..NORMAL_CONFIG_BYTES]){return None;}
+    let mut r=R(&body[NORMAL_CONFIG_BYTES+4..]);
+    let connection=r.nonzero().ok()?;
+    let chain=r.nonzero().ok()?;
+    let cancel=r.u64().ok()?;
+    r.end().ok()?;
+    Some((connection,chain,cancel))
+}
+
+pub fn is_config_message(kind:u8)->bool{kind==CONFIG}
+
+pub(crate) fn real_public_shot_hotkeys(body:&[u8])->bool{
+    if body.len()!=NORMAL_CONFIG_BYTES||body[0]!=CONFIG{return false;}
+    // Both zero VKs are an ignored/probe configuration, not a real key
+    // update. Never use such a packet as a public-shot capability probe.
+    let overlay=u32::from_le_bytes(body[2..6].try_into().unwrap());
+    let shot=u32::from_le_bytes(body[7..11].try_into().unwrap());
+    overlay!=0||shot!=0
+}
+
+pub fn encode_public_shot_config(base:&[u8],connection:u64,chain:u64,cancel_request:u64)->Option<Vec<u8>>{
+    if !real_public_shot_hotkeys(base)||connection==0||chain==0{return None;}
+    let mut out=Vec::with_capacity(PUBLIC_SHOT_CONFIG_BYTES);
+    out.extend_from_slice(base);
+    out.extend_from_slice(PUBLIC_SHOT_CONFIG_V1);
+    out.extend_from_slice(&connection.to_le_bytes());
+    out.extend_from_slice(&chain.to_le_bytes());
+    out.extend_from_slice(&cancel_request.to_le_bytes());
+    Some(out)
+}
 
 struct W(Vec<u8>);
 
@@ -1094,6 +1133,38 @@ mod tests {
         set:&[TexSet],free:&[u64],meshes:&[Mesh])->Vec<u8>{
         let mut w=W(vec![19]);write_shot_ticket(&mut w,connection,chain,request);
         write_frame(&mut w,ppp,cursor,set,free,meshes);w.0
+    }
+
+    #[test]
+    fn public_shot_config_extension_strict_and_old_hotkeys_unchanged(){
+        let cfg=ToGame::Config{overlay_mods:MOD_SHIFT,overlay_vk:9,shot_mods:MOD_CTRL,shot_vk:0x7b};
+        let base=cfg.encode();
+        assert_eq!(base.len(),11);
+        assert!(public_shot_config(&base).is_none());
+        for request in [0,7,u64::MAX]{
+            let b=encode_public_shot_config(&base,19,3,request).unwrap();
+            assert_eq!(b.len(),39);assert_eq!(&b[..11],&base);
+            assert_eq!(&b[11..15],b"APS\x01");
+            assert_eq!(public_shot_config(&b),Some((19,3,request)));
+            assert_eq!(ToGame::decode(&b).unwrap(),cfg);
+            for cut in 0..b.len(){assert!(public_shot_config(&b[..cut]).is_none());}
+            let mut tail=b.clone();tail.push(0);assert!(public_shot_config(&tail).is_none());
+            let mut version=b.clone();version[14]=2;assert!(public_shot_config(&version).is_none());
+            for start in [15,23]{
+                let mut zero=b.clone();zero[start..start+8].fill(0);assert!(public_shot_config(&zero).is_none());
+            }
+        }
+        assert!(encode_public_shot_config(&base,0,3,0).is_none());
+        assert!(encode_public_shot_config(&base,19,0,0).is_none());
+        let zeros=ToGame::Config{overlay_mods:0,overlay_vk:0,shot_mods:0,shot_vk:0}.encode();
+        assert!(encode_public_shot_config(&zeros,19,3,0).is_none());
+        let mut spoof=zeros.clone();spoof.extend_from_slice(PUBLIC_SHOT_CONFIG_V1);
+        spoof.extend_from_slice(&19u64.to_le_bytes());spoof.extend_from_slice(&3u64.to_le_bytes());spoof.extend_from_slice(&0u64.to_le_bytes());
+        assert!(public_shot_config(&spoof).is_none());
+        let ticket=RenderTicket{connection_generation:1,launch_generation:2,output_generation:3,chain_generation:4,request_id:5};
+        let probe=ToGame::RenderRequest{ticket,lane:RenderLane::PresentIntervals,target:0};
+        assert!(public_shot_config(&probe.encode()).is_none());
+        assert_eq!(ToGame::decode(&probe.encode()).unwrap(),probe);
     }
 
     #[test]

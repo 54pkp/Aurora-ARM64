@@ -33,6 +33,7 @@ const PUBLIC_SHOT_RGB_CAP: usize = 3840 * 2160 * 3;
 const PUBLIC_SHOT_MAX_PACKETS: usize = 1024;
 const PUBLIC_SHOT_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 const PUBLIC_SHOT_CAPABILITY_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
+const PUBLIC_SHOT_REFRESH:std::time::Duration=std::time::Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PublicShotTicket {
@@ -60,6 +61,8 @@ struct PublicShotState {
     last_request: u64,
     offer_at: Option<std::time::Instant>,
     offer_had_lane: bool,
+    offer_withdrawn:bool,
+    advertised_at:Option<std::time::Instant>,
     ready_at: Option<std::time::Instant>,
     ready_pending: bool,
     pending: Option<PendingPublicShot>,
@@ -68,7 +71,12 @@ struct PublicShotState {
 impl PublicShotState {
     fn revoke(&mut self) {
         self.offer_at = None;
-        self.offer_had_lane = false;
+        self.revoke_capability();
+        // Preserve a seen true→all-false withdrawal through expiry.
+    }
+
+    fn revoke_capability(&mut self){
+        self.advertised_at=None;
         self.ready_at = None;
         self.ready_pending = false;
         self.pending = None;
@@ -82,6 +90,9 @@ impl PublicShotState {
         {
             self.revoke();
             return;
+        }
+        if self.advertised_at.is_some_and(|at|now.saturating_duration_since(at)>=PUBLIC_SHOT_CAPABILITY_TTL){
+            self.revoke_capability();
         }
         if self.ready_at.is_some_and(|at| now.saturating_duration_since(at) >= PUBLIC_SHOT_CAPABILITY_TTL) {
             self.ready_at = None;
@@ -108,18 +119,35 @@ impl PublicShotState {
             self.revoke();
             self.chain = chain;
             self.last_request = 0;
+            self.offer_had_lane=false;
+            self.offer_withdrawn=false;
         } else if self.offer_had_lane && !any_lane {
-            // The existing renderer may publish a final all-false offer for
-            // an ended chain; require fresh explicit public capability again.
+            // A true→all-false terminal offer cannot re-advertise the ended
+            // chain. An initial all-false offer can still be a real chain.
             self.revoke();
+            self.offer_withdrawn=true;
+            self.offer_had_lane=false;
+            return;
         }
+        if self.offer_withdrawn&&!any_lane{return;}
+        self.offer_withdrawn=false;
         self.offer_at = Some(now);
         self.offer_had_lane = any_lane;
     }
 
+    fn offer_current(&self,generation:u64,connection:u64,chain:u64,now:std::time::Instant)->bool{
+        generation!=0&&generation==connection&&connection==self.connection&&chain!=0&&chain==self.chain
+            &&!self.offer_withdrawn&&self.offer_at.is_some_and(|at|now.saturating_duration_since(at)<PUBLIC_SHOT_CAPABILITY_TTL)
+    }
+    fn mark_advertised(&mut self,generation:u64,connection:u64,chain:u64,now:std::time::Instant)->bool{
+        if !self.offer_current(generation,connection,chain,now){return false;}
+        self.advertised_at=Some(now);
+        true
+    }
     fn ready(&self, generation: u64, connection: u64, chain: u64) -> bool {
         generation != 0 && generation == connection && connection == self.connection
-            && chain != 0 && chain == self.chain && self.offer_at.is_some() && self.ready_at.is_some()
+            && chain != 0 && chain == self.chain && self.offer_at.is_some() && !self.offer_withdrawn
+            && self.advertised_at.is_some() && self.ready_at.is_some()
     }
 
     fn begin(&mut self, ticket: PublicShotTicket, generation: u64, now: std::time::Instant) -> bool {
@@ -153,7 +181,8 @@ impl PublicShotState {
         let fits = body_len != 0 && body_len.checked_add(4).is_some_and(|n| n < MAX_FROM_GAME_BYTES);
         if let FromGame::PublicShotReady { connection, chain } = &m {
             if !fits || *connection != generation || generation == 0 || self.connection != *connection
-                || *chain == 0 || self.chain != *chain || self.offer_at.is_none()
+                || *chain == 0 || self.chain != *chain || !self.offer_current(generation,*connection,*chain,now)
+                || !self.advertised_at.is_some_and(|at|now.saturating_duration_since(at)<PUBLIC_SHOT_CAPABILITY_TTL)
             { return false; }
             let first = self.ready_at.is_none();
             self.ready_at = Some(now);
@@ -228,14 +257,27 @@ impl PublicShotState {
 
     fn deadline(&self) -> Option<std::time::Instant> {
         [self.offer_at.map(|v| v + PUBLIC_SHOT_CAPABILITY_TTL),
+            self.advertised_at.map(|v|v+PUBLIC_SHOT_CAPABILITY_TTL),
             self.ready_at.map(|v| v + PUBLIC_SHOT_CAPABILITY_TTL),
             self.pending.as_ref().map(|p| p.expires)].into_iter().flatten().min()
     }
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum PublicConfigWork {
+    Actual{revision:u64,eligible:bool},
+    Advertise{connection:u64,chain:u64,revision:u64},
+    Cancel(PublicShotTicket),
+    Revoke{connection:u64,chain:u64},
+}
+impl PublicConfigWork {
+    fn urgent(self)->bool{matches!(self,Self::Cancel(_)|Self::Revoke{..})}
+}
+
 struct QueuedOverlay {
     body: Vec<u8>,
     public: Option<PublicShotTicket>,
+    config:Option<PublicConfigWork>,
 }
 
 /// Transport defends the separate public-only frame format: every used
@@ -304,12 +346,43 @@ struct OutboundState {
     latest_frame: Option<Vec<u8>>,
     closed: bool,
     public_shot: PublicShotState,
+    config_revision:u64,
+    latest_config:Option<(u64,Vec<u8>,bool)>,
+    // One replaceable control plus at most one in-flight serial writer work.
+    // Urgent revocation wins over a refresh; never a separate unbounded queue.
+    config_control:Option<PublicConfigWork>,
+    config_inflight:Option<PublicConfigWork>,
 }
 
 impl OutboundState {
+    fn queue_config_control(&mut self,work:PublicConfigWork){
+        if self.closed||self.latest_config.is_none(){return;}
+        if self.config_inflight==Some(work){return;}
+        // One explicit cancel owns the outstanding ticket. A global revoke
+        // supersedes it, but a refresh may never replace either revocation.
+        if matches!(self.config_control,Some(PublicConfigWork::Revoke{..})){return;}
+        if self.config_control.is_some_and(PublicConfigWork::urgent)&&!matches!(work,PublicConfigWork::Revoke{..}){return;}
+        self.config_control=Some(work);
+    }
+
     fn expire_public(&mut self, allowed: bool, generation: u64, now: std::time::Instant) {
+        let old_scope=(self.public_shot.connection,self.public_shot.chain);
+        let advertised=self.public_shot.advertised_at.is_some();
+        let dispatched=self.public_shot.pending.as_ref().filter(|p|p.dispatched).map(|p|p.ticket);
         self.public_shot.expire(allowed && !self.closed, generation, now);
+        if advertised&&self.public_shot.advertised_at.is_none(){
+            self.queue_config_control(PublicConfigWork::Revoke{connection:old_scope.0,chain:old_scope.1});
+        }else if let Some(ticket)=dispatched.filter(|_|self.public_shot.pending.is_none()){
+            self.queue_config_control(PublicConfigWork::Cancel(ticket));
+        }
         self.purge_public_queue();
+    }
+
+    fn pop_config_control(&mut self)->Option<QueuedOverlay>{
+        let kind=self.config_control.take()?;
+        let (_,body,_)=self.latest_config.as_ref()?;
+        self.config_inflight=Some(kind);
+        Some(QueuedOverlay{body:body.clone(),public:None,config:Some(kind)})
     }
 
     fn purge_public_queue(&mut self) {
@@ -319,11 +392,16 @@ impl OutboundState {
     }
 
     fn pop_outbound(&mut self) -> Option<QueuedOverlay> {
+        if self.config_control.is_some_and(PublicConfigWork::urgent){
+            return self.pop_config_control();
+        }
         if let Some(msg) = self.reliable.pop_front() {
             self.reliable_bytes = self.reliable_bytes.saturating_sub(msg.body.len());
             Some(msg)
+        } else if self.config_control.is_some(){
+            self.pop_config_control()
         } else {
-            self.latest_frame.take().map(|body| QueuedOverlay { body, public: None })
+            self.latest_frame.take().map(|body| QueuedOverlay { body, public: None,config:None })
         }
     }
 }
@@ -352,6 +430,7 @@ impl Outbound {
                 latest_frame: None,
                 closed: false,
                 public_shot: PublicShotState::default(),
+                config_revision:0,latest_config:None,config_control:None,config_inflight:None,
             }),
             notify: tokio::sync::Notify::new(),
             closed_notify: tokio::sync::Notify::new(),
@@ -388,6 +467,7 @@ impl Outbound {
             s.reliable_bytes = 0;
             s.latest_frame = None;
             s.public_shot.revoke();
+            s.config_control=None;s.config_inflight=None;s.latest_config=None;
             drop(s);
             self.notify.notify_waiters();
             self.closed_notify.notify_waiters();
@@ -398,7 +478,7 @@ impl Outbound {
             s.latest_frame = None;
         }
         s.reliable_bytes = next_bytes;
-        s.reliable.push_back(QueuedOverlay { body, public: None });
+        s.reliable.push_back(QueuedOverlay { body, public: None,config:None });
         drop(s);
         self.notify.notify_one();
         true
@@ -411,6 +491,7 @@ impl Outbound {
         s.reliable_bytes = 0;
         s.latest_frame = None;
         s.public_shot.revoke();
+        s.config_control=None;s.config_inflight=None;s.latest_config=None;
         drop(s);
         self.notify.notify_waiters();
         self.closed_notify.notify_waiters();
@@ -437,19 +518,125 @@ impl Outbound {
 
     fn public_offer(&self, allowed: bool, connection: u64, chain: u64, any_lane: bool, now: std::time::Instant) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let allowed = allowed && !s.closed;
-        s.public_shot.observe_offer(allowed, self.generation(), connection, chain, any_lane, now);
+        let generation=self.generation();
+        let allowed=allowed&&!s.closed&&self.render_peer_birth.load(std::sync::atomic::Ordering::Acquire)!=0;
+        s.expire_public(allowed,generation,now);
+        let old=(s.public_shot.connection,s.public_shot.chain,s.public_shot.advertised_at.is_some());
+        s.public_shot.observe_offer(allowed,generation,connection,chain,any_lane,now);
+        if old.2&&s.public_shot.advertised_at.is_none(){
+            s.queue_config_control(PublicConfigWork::Revoke{connection:old.0,chain:old.1});
+        }
+        if allowed&&s.public_shot.offer_current(generation,connection,chain,now)
+            &&s.public_shot.advertised_at.is_none_or(|at|now.saturating_duration_since(at)>=PUBLIC_SHOT_REFRESH)
+        {
+            if let Some((revision,_,true))=s.latest_config.as_ref(){
+                let revision=*revision;
+                s.queue_config_control(PublicConfigWork::Advertise{connection,chain,revision});
+            }
+        }
         s.purge_public_queue();
         drop(s);
+        self.notify.notify_one();
         self.public_notify.notify_one();
     }
 
     fn revoke_public(&self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let old=(s.public_shot.connection,s.public_shot.chain,s.public_shot.advertised_at.is_some());
         s.public_shot.revoke();
+        if old.2 {s.queue_config_control(PublicConfigWork::Revoke{connection:old.0,chain:old.1});}
         s.purge_public_queue();
         drop(s);
+        self.notify.notify_one();
         self.public_notify.notify_one();
+    }
+
+    fn push_actual_config(&self,allowed:bool,eligible:bool,body:Vec<u8>,now:std::time::Instant)->bool{
+        let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        s.expire_public(allowed,self.generation(),now);
+        if s.closed{return false;}
+        let next_bytes=s.reliable_bytes.saturating_add(body.len());
+        if s.reliable.len()>=MAX_RELIABLE_QUEUE||(!s.reliable.is_empty()&&next_bytes>MAX_OUTBOUND_BYTES){
+            drop(s);self.close();return false;
+        }
+        let Some(revision)=s.config_revision.checked_add(1)else{return false;};
+        s.config_revision=revision;
+        let eligible=eligible&&allowed&&wire::real_public_shot_hotkeys(&body);
+        // A zero/disabled/unmanaged real config withdraws the local capability
+        // immediately; the queued ordinary packet then revokes the guest.
+        if !eligible{s.public_shot.revoke_capability();s.purge_public_queue();}
+        s.latest_config=Some((revision,body.clone(),eligible));
+        s.reliable_bytes=s.reliable.iter().map(|m|m.body.len()).sum::<usize>().saturating_add(body.len());
+        s.reliable.push_back(QueuedOverlay{body,public:None,
+            config:Some(PublicConfigWork::Actual{revision,eligible})});
+        drop(s);self.notify.notify_one();self.public_notify.notify_one();true
+    }
+
+    // Last chance before the existing reliable write: no lock across await.
+    // A queued stale advertisement cannot grant anything; actual hotkey
+    // updates still travel as ordinary Config, with the existing QA guard.
+    fn prepare_config(&self,allowed:bool,work:PublicConfigWork,body:Vec<u8>,now:std::time::Instant)
+        ->Option<(Vec<u8>,Option<(u64,u64,u64)>)>{
+        let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        let g=self.generation();
+        s.expire_public(allowed,g,now);
+        if s.closed{return None;}
+        let managed=g!=0&&self.render_peer_birth.load(std::sync::atomic::Ordering::Acquire)!=0;
+        let scope=(s.public_shot.connection,s.public_shot.chain);
+        let current=allowed&&managed&&s.public_shot.offer_current(g,scope.0,scope.1,now);
+        let (latest_revision,latest_body,eligible)=s.latest_config.as_ref()?.clone();
+        let plain=|b:&[u8]|encode_parent_overlay_message(allowed,&ToGame::decode(b).ok()?);
+        match work{
+            PublicConfigWork::Actual{revision,eligible:actual_eligible}=>{
+                let base=plain(&body)?;
+                if current&&actual_eligible&&eligible&&revision==latest_revision{
+                    if let Some(extended)=wire::encode_public_shot_config(&base,scope.0,scope.1,0){
+                        return Some((extended,Some((scope.0,scope.1,revision))));
+                    }
+                }
+                s.public_shot.revoke_capability();s.purge_public_queue();
+                Some((base,None))
+            }
+            PublicConfigWork::Advertise{connection,chain,revision}=>{
+                if !current||!eligible||scope!=(connection,chain)||revision!=latest_revision
+                    ||s.public_shot.advertised_at.is_some_and(|at|now.saturating_duration_since(at)<PUBLIC_SHOT_REFRESH){return None;}
+                wire::encode_public_shot_config(&latest_body,connection,chain,0)
+                    .map(|b|(b,Some((connection,chain,revision))))
+            }
+            PublicConfigWork::Cancel(ticket)=>{
+                if !managed||scope!=(ticket.connection,ticket.chain)||ticket.request==0{return None;}
+                let base=plain(&latest_body)?;
+                if current&&eligible{
+                    if let Some(extended)=wire::encode_public_shot_config(&base,ticket.connection,ticket.chain,ticket.request){
+                        return Some((extended,None));
+                    }
+                }
+                // A loss of authorization/offer revokes the entire old scope
+                // via ordinary guarded Config, never sends an affirmative flag.
+                s.public_shot.revoke_capability();s.purge_public_queue();
+                Some((base,None))
+            }
+            PublicConfigWork::Revoke{connection,chain}=>{
+                if !managed||scope!=(connection,chain){return None;}
+                let base=plain(&latest_body)?;
+                s.public_shot.revoke_capability();s.purge_public_queue();
+                Some((base,None))
+            }
+        }
+    }
+
+    fn finish_config(&self,allowed:bool,work:PublicConfigWork,advertised:Option<(u64,u64,u64)>,now:std::time::Instant){
+        let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
+        if s.config_inflight==Some(work){s.config_inflight=None;}
+        let g=self.generation();
+        s.expire_public(allowed,g,now);
+        if let Some((connection,chain,revision))=advertised.filter(|_|allowed&&!s.closed
+            &&self.render_peer_birth.load(std::sync::atomic::Ordering::Acquire)!=0){
+            if s.latest_config.as_ref().is_some_and(|(r,_,eligible)|*r==revision&&*eligible){
+                s.public_shot.mark_advertised(g,connection,chain,now);
+            }
+        }
+        drop(s);self.notify.notify_one();self.public_notify.notify_one();
     }
 
     fn push_public(&self, allowed: bool, ticket: PublicShotTicket, body: Vec<u8>, now: std::time::Instant) -> bool {
@@ -458,11 +645,12 @@ impl Outbound {
         s.expire_public(allowed, g, now);
         let next_bytes = s.reliable_bytes.saturating_add(body.len());
         if s.closed || !allowed || body.is_empty() || next_bytes > MAX_OUTBOUND_BYTES
+            || s.config_control.is_some_and(PublicConfigWork::urgent)||s.config_inflight.is_some_and(PublicConfigWork::urgent)
             || s.reliable.len() >= MAX_RELIABLE_QUEUE || !s.public_shot.begin(ticket, g, now)
         { return false; }
         // Neither coalesce into nor supersede the ordinary frame/texture lane.
         s.reliable_bytes = next_bytes;
-        s.reliable.push_back(QueuedOverlay { body, public: Some(ticket) });
+        s.reliable.push_back(QueuedOverlay { body, public: Some(ticket),config:None });
         drop(s);
         self.notify.notify_one();
         self.public_notify.notify_one();
@@ -502,9 +690,12 @@ impl Outbound {
 
     fn cancel_public(&self, ticket: PublicShotTicket) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dispatched=s.public_shot.pending.as_ref().is_some_and(|p|p.ticket==ticket&&p.dispatched);
         let cancelled = s.public_shot.cancel(ticket);
+        if cancelled&&dispatched{s.queue_config_control(PublicConfigWork::Cancel(ticket));}
         s.purge_public_queue();
         drop(s);
+        self.notify.notify_one();
         self.public_notify.notify_one();
         cancelled
     }
@@ -517,6 +708,7 @@ impl Outbound {
                 let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if s.closed { return; }
                 s.expire_public(parent_screenshot_allowed(), self.generation(), std::time::Instant::now());
+                if s.config_control.is_some(){self.notify.notify_one();}
                 s.public_shot.deadline()
             };
             if let Some(deadline) = deadline {
@@ -621,6 +813,11 @@ impl Conn {
         }
         if matches!(m,ToGame::RenderChallenge{..}|ToGame::RenderWelcome(_)){return false;} // transport handshake only
         let Some(body)=encode_parent_overlay_message(allowed,m) else {return false;};
+        if matches!(m,ToGame::Config{..}){
+            let eligible=allowed&&self.app_id!=0&&self.managed_layer_generation(self.pid).is_some()
+                &&self.to_game.render_peer_birth.load(std::sync::atomic::Ordering::Acquire)!=0;
+            return self.to_game.push_actual_config(allowed,eligible,body,std::time::Instant::now());
+        }
         match m {
             ToGame::Frame { set, free, .. } if set.is_empty() && free.is_empty() => {
                 self.to_game.push_frame_only(body)
@@ -634,6 +831,16 @@ impl Conn {
 
     /// Queue an already encoded message.
     pub fn send_encoded(&self, body: Vec<u8>) -> bool {
+        if body.first().is_some_and(|v|wire::is_config_message(*v)){
+            // Raw callers may not smuggle a managed version extension. Exact
+            // legacy Config goes through the typed current-permission path;
+            // existing PROBE_V1 decodes to its original managed RenderRequest.
+            return ToGame::decode(&body).is_ok_and(|m|match &m{
+                ToGame::Config{..} if body.len()==11=>self.send(&m),
+                ToGame::RenderRequest{..}=>self.send(&m),
+                _=>false,
+            });
+        }
         if body.first().is_some_and(|v| wire::is_managed_to_game(*v)) {
             return ToGame::decode(&body).is_ok_and(|m| !matches!(&m, ToGame::PublicShotFrame { .. }) && self.send(&m));
         }
@@ -1008,15 +1215,25 @@ where
             _ = writer_lifetime.changed() => {},
             _ = writer_out.expire_public_shots() => {},
             _ = async {
-                while let Some(QueuedOverlay { body, public }) = writer_out.recv_queued().await {
+                while let Some(QueuedOverlay { mut body, public, config }) = writer_out.recv_queued().await {
                     if let Some(ticket) = public
                         && !writer_out.begin_public_write(parent_screenshot_allowed(), ticket, std::time::Instant::now())
                     { continue; }
+                    let mut advertised=None;
+                    if let Some(work)=config{
+                        let Some((prepared,advertise))=writer_out.prepare_config(parent_screenshot_allowed(),work,body,std::time::Instant::now())else{
+                            writer_out.finish_config(parent_screenshot_allowed(),work,None,std::time::Instant::now());continue;
+                        };
+                        body=prepared;advertised=advertise;
+                    }
                     let mut buf = Vec::with_capacity(body.len() + 4);
                     buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
                     buf.extend_from_slice(&body);
                     if w.write_all(&buf).await.is_err() || w.flush().await.is_err() {
                         break;
+                    }
+                    if let Some(work)=config{
+                        writer_out.finish_config(parent_screenshot_allowed(),work,advertised,std::time::Instant::now());
                     }
                 }
             } => {},
@@ -1048,8 +1265,8 @@ where
             }
             Ok(m @ (FromGame::RenderOffer { .. } | FromGame::RenderReply(..))) => {
                 if let FromGame::RenderOffer { connection, chain, half_rate, pacing, tearing } = &m {
-                    outbound.public_offer(parent_screenshot_allowed(), *connection, *chain,
-                        *half_rate || *pacing || *tearing, std::time::Instant::now());
+                    outbound.public_offer(parent_screenshot_allowed()&&app_id!=0&&generation!=0&&lifetime.has_changed().is_ok(),
+                        *connection,*chain,*half_rate||*pacing||*tearing,std::time::Instant::now());
                 }
                 // Timestamp on ingress, never when a stalled UI eventually polls.
                 // Overflow invalidates the connection (and its permits) rather
@@ -1845,6 +2062,8 @@ mod tests {
     fn setup_shot(now: std::time::Instant) -> PublicShotState {
         let mut s = PublicShotState::default();
         s.observe_offer(true, 19, 19, 3, true, now);
+        assert!(!s.receive(19,17,shot_ready(19,3),now)); // Offer does not prove a written Config.
+        assert!(s.mark_advertised(19,19,3,now));
         assert!(s.receive(19, 17, shot_ready(19,3), now));
         assert_eq!(s.take_packets(19), vec![shot_ready(19,3)]);
         s
@@ -1895,6 +2114,93 @@ mod tests {
         }
     }
 
+    fn mock_actual_config()->ToGame{
+        ToGame::Config{overlay_mods:wire::MOD_SHIFT,overlay_vk:9,shot_mods:0,shot_vk:0x7b}
+    }
+
+    // The pure in-memory queue/writer boundary: only call finish after the
+    // simulated successful flush, never use a real IPC/socket/guest.
+    fn mock_config_write(out:&Outbound,allowed:bool,now:std::time::Instant)->Option<(Vec<u8>,PublicConfigWork)>{
+        let msg=out.state.lock().unwrap().pop_outbound()?;
+        let work=msg.config.expect("mock expects a real config/control work");
+        let prepared=out.prepare_config(allowed,work,msg.body,now);
+        out.finish_config(allowed,work,prepared.as_ref().and_then(|(_,ad)|*ad),now);
+        prepared.map(|(b,_)|(b,work))
+    }
+
+    #[test]
+    fn w50_public_shot_config_real_hotkeys_refresh_revocation_and_exact_cancel(){
+        let live=tokio::sync::watch::channel(());
+        let conn=Conn{app_id:7,pid:73,size:(8,8),from_game:std::sync::mpsc::channel().1,
+            to_game:Outbound::new(),lifetime:live.1};
+        let out=&conn.to_game;
+        let now=std::time::Instant::now();
+        let cfg=mock_actual_config();
+        let base=cfg.encode();
+        assert!(conn.send_with_permission(true,&cfg)); // unmanaged legacy
+        let (b,_)=mock_config_write(out,true,now).unwrap();
+        assert_eq!(b,base);assert!(wire::public_shot_config(&b).is_none());
+        // A synthetic managed connection still requires real latest Config
+        // belonging to that authorization, and current Offer.
+        out.render_generation.store(19,std::sync::atomic::Ordering::Release);
+        out.render_peer_birth.store(4317,std::sync::atomic::Ordering::Release);
+        out.public_offer(true,19,3,false,now); // independent legitimate initial offer
+        assert!(out.state.lock().unwrap().config_control.is_none());
+        assert!(!out.public_receive(true,17,shot_ready(19,3),now));
+        assert!(conn.send_with_permission(true,&cfg));
+        {
+            let m=out.state.lock().unwrap().pop_outbound().unwrap();
+            let work=m.config.unwrap();
+            let (extended,ad)=out.prepare_config(true,work,m.body,now).unwrap();
+            assert_eq!(wire::public_shot_config(&extended),Some((19,3,0)));
+            assert_eq!(ToGame::decode(&extended).unwrap(),cfg);
+            assert!(!out.public_receive(true,17,shot_ready(19,3),now)); // not yet written
+            out.finish_config(true,work,ad,now);
+        }
+        assert!(out.public_receive(true,17,shot_ready(19,3),now));
+        assert!(out.public_ready(true,19,3,now));
+        assert!(!conn.send_encoded(wire::encode_public_shot_config(&base,19,3,0).unwrap()));
+        let short=now+std::time::Duration::from_millis(499);
+        out.public_offer(true,19,3,true,short);
+        assert!(out.state.lock().unwrap().config_control.is_none());
+        let refresh=now+PUBLIC_SHOT_REFRESH;
+        out.public_offer(true,19,3,true,refresh);
+        out.public_offer(true,19,3,true,refresh);
+        let (b,_)=mock_config_write(out,true,refresh).unwrap();
+        assert_eq!(wire::public_shot_config(&b),Some((19,3,0)));assert_eq!(ToGame::decode(&b).unwrap(),cfg);
+        assert!(out.state.lock().unwrap().config_control.is_none());
+        let ticket=shot_token(19,3,1);
+        assert!(out.push_public(true,ticket,public_frame(19,3,1).encode(),refresh));
+        let m=out.state.lock().unwrap().pop_outbound().unwrap();assert_eq!(m.public,Some(ticket));
+        assert!(out.begin_public_write(true,ticket,refresh));
+        assert!(!out.cancel_public(shot_token(19,3,2)));
+        assert!(out.cancel_public(ticket));
+        assert!(!out.push_public(true,shot_token(19,3,2),public_frame(19,3,2).encode(),refresh));
+        let (cancel,_)=mock_config_write(out,true,refresh).unwrap();
+        assert_eq!(wire::public_shot_config(&cancel),Some((19,3,1)));
+        assert!(out.public_ready(true,19,3,refresh)); // cancel never grants/extends readiness
+        let withdraw=refresh+PUBLIC_SHOT_REFRESH;
+        out.public_offer(true,19,3,false,withdraw);
+        let (ordinary,_)=mock_config_write(out,true,withdraw).unwrap();
+        assert_eq!(ordinary,base);assert!(!out.public_ready(true,19,3,withdraw));
+        out.public_offer(true,19,3,false,withdraw);
+        assert!(!out.public_receive(true,17,shot_ready(19,3),withdraw));
+        assert!(out.state.lock().unwrap().config_control.is_none());
+        out.public_offer(true,19,4,false,withdraw);
+        let (new,_)=mock_config_write(out,true,withdraw).unwrap();
+        assert_eq!(wire::public_shot_config(&new),Some((19,4,0)));
+        assert!(!out.public_receive(true,17,shot_ready(19,3),withdraw));
+        assert!(out.public_receive(true,17,shot_ready(19,4),withdraw));
+        // Existing parent permission denies both ACKs and extension sends.
+        assert!(!out.public_ready(false,19,4,withdraw));
+        let (qa,_)=mock_config_write(out,false,withdraw).unwrap();
+        assert!(wire::public_shot_config(&qa).is_none());
+        assert_eq!(ToGame::decode(&qa).unwrap(),ToGame::Config{
+            overlay_mods:wire::MOD_SHIFT,overlay_vk:9,shot_mods:0,shot_vk:QA_DISABLED_SCREENSHOT_VK});
+        assert!(!out.public_receive(false,17,shot_ready(19,4),withdraw));
+        drop(live.0);
+    }
+
     #[test]
     fn w50_public_shot_typed_only_reliable_once_and_ordinary_frame_still_coalesces() {
         let live = tokio::sync::watch::channel(());
@@ -1908,6 +2214,10 @@ mod tests {
         conn.to_game.public_offer(true, 19, 3, true, now);
         assert!(!conn.send_with_permission(true, &frame)); // offer is not explicit Ready
         assert!(!conn.to_game.public_receive(true, 17, shot_ready(18,3), now));
+        assert!(!conn.to_game.public_receive(true,17,shot_ready(19,3),now)); // requires actual Config too
+        assert!(conn.send_with_permission(true,&mock_actual_config()));
+        let (ad,_)=mock_config_write(&conn.to_game,true,now).unwrap();
+        assert_eq!(wire::public_shot_config(&ad),Some((19,3,0)));
         assert!(conn.to_game.public_receive(true, 17, shot_ready(19,3), now));
         assert!(!conn.to_game.public_ready(true,18,3,now));
         assert!(!conn.to_game.public_ready(true,19,2,now));
@@ -1915,6 +2225,11 @@ mod tests {
         assert!(!conn.send_with_permission(false, &frame)); // QA deny also revokes ready
         assert!(!conn.to_game.public_ready(true,19,3,now));
         conn.to_game.public_offer(true,19,3,true,now);
+        let (revoke,_)=mock_config_write(&conn.to_game,true,now).unwrap();
+        assert!(wire::public_shot_config(&revoke).is_none());
+        conn.to_game.public_offer(true,19,3,true,now);
+        let (ad,_)=mock_config_write(&conn.to_game,true,now).unwrap();
+        assert_eq!(wire::public_shot_config(&ad),Some((19,3,0)));
         assert!(conn.to_game.public_receive(true,17,shot_ready(19,3),now));
         assert!(!conn.send_with_permission(true, &public_frame(18,3,1)));
         assert!(!conn.send_with_permission(true, &public_frame(19,4,1)));
@@ -1942,6 +2257,9 @@ mod tests {
         assert!(!conn.cancel_public_shot(19,3,2));
         assert!(conn.cancel_public_shot(19,3,1));
         assert!(!conn.send_with_permission(true, &frame)); // never reuse cancelled ticket
+        assert!(!conn.send_with_permission(true,&public_frame(19,3,2))); // exact cancel still pending
+        let (cancel,_)=mock_config_write(&conn.to_game,true,now).unwrap();
+        assert_eq!(wire::public_shot_config(&cancel),Some((19,3,1)));
         assert!(conn.send_with_permission(true, &public_frame(19,3,2)));
         conn.to_game.revoke_public(); // resize/withdrawal purges only public
         assert!(conn.to_game.state.lock().unwrap().reliable.is_empty());
@@ -2034,6 +2352,7 @@ mod tests {
         assert!(!s.ready(19,19,3));
         let later=now+PUBLIC_SHOT_TTL;
         s.observe_offer(true,19,19,3,true,later);
+        assert!(s.mark_advertised(19,19,3,later));
         assert!(s.receive(19,17,shot_ready(19,3),later));
         assert!(!s.begin(t,19,later)); // no replay after revoke
         let t2=shot_token(19,3,2);
@@ -2044,6 +2363,8 @@ mod tests {
         let later=later+PUBLIC_SHOT_TTL;
         s.observe_offer(true,19,19,4,true,later);
         assert!(!s.receive(19,17,shot_ready(19,3),later));
+        assert!(!s.receive(19,17,shot_ready(19,4),later));
+        assert!(s.mark_advertised(19,19,4,later));
         assert!(s.receive(19,17,shot_ready(19,4),later));
         s.observe_offer(true,19,19,3,true,later); // no rewind
         let t=shot_token(19,4,1);
@@ -2052,6 +2373,7 @@ mod tests {
         assert!(!s.dispatch(t));
         assert!(s.take_packets(20).is_empty());
         s.observe_offer(true,20,20,1,true,later);
+        assert!(s.mark_advertised(20,20,1,later));
         assert!(s.receive(20,17,shot_ready(20,1),later));
         assert!(s.begin(shot_token(20,1,1),20,later)); // new binding recovers
 
@@ -2060,6 +2382,7 @@ mod tests {
         for tick in 1..=10 {
             let at = later + std::time::Duration::from_millis(tick * 500);
             s.observe_offer(true,20,20,1,true,at);
+            assert!(s.mark_advertised(20,20,1,at));
             let _ = s.receive(20,17,shot_ready(20,1),at);
         }
         assert!(s.pending.is_none());
