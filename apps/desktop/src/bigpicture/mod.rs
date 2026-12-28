@@ -2471,6 +2471,60 @@ fn id_pair(arg: &str) -> Option<(GroupChatId, ChatRoomId)> {
     Some((group.parse().ok()?, room.parse().ok()?))
 }
 
+// A page reader and its covering drawer cannot own the same input batch.
+// Keep capture shortcuts independent; never replay the rest into either layer.
+fn reader_drawer_opening_batch(
+    presses: &mut Vec<(Press, bool)>, page_owns_start: bool, force_quit_can_open: bool,
+) -> bool {
+    let opener = presses.iter().rev().find(|&&(p, _)| match p {
+        Press::Guide | Press::QuickAccess => true,
+        Press::Start => !page_owns_start,
+        Press::ForceQuitPrompt => force_quit_can_open,
+        _ => false,
+    }).copied();
+    let Some(opener) = opener else { return false; };
+    presses.retain(|(p, _)| matches!(p, Press::Screenshot | Press::SaveClip));
+    presses.push(opener);
+    true
+}
+
+fn direct_reader_page(page: &Page) -> bool {
+    match page {
+        Page::Review(..) | Page::News(..) | Page::Video(..) | Page::Chat(..) => true,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::CommunityNews(_, screens::community_news::View::Article { .. }) => true,
+        _ => false,
+    }
+}
+
+fn reader_frame_key(ctx: &egui::Context, purpose: &'static str) -> Id {
+    Id::new(("native-reader-input", ctx.viewport_id(), purpose))
+}
+
+fn reader_frame_marked(ctx: &egui::Context, purpose: &'static str) -> bool {
+    let key = reader_frame_key(ctx, purpose);
+    ctx.data(|d| d.get_temp::<u64>(key)) == Some(ctx.cumulative_frame_nr())
+}
+
+fn mark_reader_frame(ctx: &egui::Context, purpose: &'static str) {
+    let key = reader_frame_key(ctx, purpose);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(key, frame));
+}
+
+// A second layout pass may redraw, but must not apply another scroll/toggle.
+fn take_direct_reader_edges(ctx: &egui::Context) -> bool {
+    if reader_frame_marked(ctx, "edges") { return false; }
+    mark_reader_frame(ctx, "edges");
+    true
+}
+
+fn launch_draft_overlay_action_allowed(
+    action: osk::OverlayAction, scope_current: bool, physical_edit: bool,
+) -> bool {
+    scope_current && (!physical_edit || !matches!(action, osk::OverlayAction::Submit))
+}
+
 // A vertical D-pad repeat at the edge of registered items should move through the
 // activity feed. Reveals after a successful focus move stay in the normal scroller.
 fn detail_edge_step(dir: Option<Dir>, moved: bool, height: f32, viewport: f32, scale: f32) -> f32 {
@@ -4691,6 +4745,7 @@ impl BigPicture {
         self.recording_fresh_a = false;
         self.bind_chat_account_with_notice(app.state.steam_id, actions);
         let ctx = ui.ctx().clone();
+        let _nav_frame = nav_sound::input_frame(&ctx);
         let now = ctx.input(|i| i.time);
         self.sync_voice_routes(&app.state, now);
         self.drafts.select(self.stack.last().and_then(Page::chat_target));
@@ -4761,6 +4816,10 @@ impl BigPicture {
             || self.library_filter_drawer.is_some();
         let page = self.page();
         let input_page_epoch = self.page_focus_epoch;
+        let launch_edit_scope = if let Page::GameManage(id) = page {
+            self.manage.launch.as_ref().filter(|edit| edit.app == id)
+                .map(|_| (app.state.steam_id, app.state.launch_epoch))
+        } else { None };
         let chat = matches!(page, Page::Chat(_));
         let was_composing = chat && self.osk.composing();
         // The compositor need not repeat a preedit on the next frame. Never store IME text.
@@ -4857,7 +4916,9 @@ impl BigPicture {
                 _ => true,
             }
         };
-        while typing && (activate_open || !chat || self.drafts.accepts_editor_input(&app.state))
+        let owns_launch_edit = !activate_open && launch_edit_scope.is_some();
+        while typing && (!owns_launch_edit || handoff::focused(&ctx))
+            && (activate_open || !chat || self.drafts.accepts_editor_input(&app.state))
             && let Some(id) = typing_target_id(self, &page)
             && let Some((osk, field)) = split_osk_field(self, &page)
         {
@@ -4866,6 +4927,11 @@ impl BigPicture {
                 osk, field, &ctx, osk_active || !field_focused, false, !activate_open, !activate_open && page == Page::ProfileEdit,
             );
             if edited {
+                if owns_launch_edit {
+                    // The signed OSK helper fences the same-frame RT/Enter and
+                    // stale overlay clicks; B can still cancel the editor.
+                    osk.reserve_physical_draft_frame(&ctx);
+                }
                 if activate_open {
                     self.activate_product.on_key_edited();
                 } else if page == Page::Search {
@@ -4993,8 +5059,29 @@ impl BigPicture {
             presses.clear();
             presses.push(back);
         }
+        let native_reader = self.is_steam_skin() && !self.in_game() && direct_reader_page(&page);
+        let reader_cover_at_start = drawer_open || osk_active || conflict_open || activate_open || pin_open
+            || self.launch_dialog || self.launch_modal_owns_input() || self.guide_chord_sheet
+            || self.shortcut_picker.is_some() || self.is_lock_screen_active();
+        let reader_was_covered_this_frame = native_reader && reader_frame_marked(&ctx, "covered");
+        let reader_window_focused = !native_reader || handoff::focused(&ctx);
+        if reader_was_covered_this_frame {
+            // A discarded/duplicate pass must not reopen a layer just dismissed
+            // by B or run any action against the old page.
+            presses.clear();
+        } else if !reader_window_focused && !reader_cover_at_start {
+            presses.retain(|(p, _)| matches!(p, Press::Screenshot | Press::SaveClip));
+        }
+        let reader_opening = native_reader && !reader_was_covered_this_frame && !reader_cover_at_start
+            && reader_window_focused && reader_drawer_opening_batch(
+                &mut presses, self.should_route_start_to_page(&page), app.state.playing.is_some(),
+            );
+        if native_reader && (drawer_open || reader_opening) {
+            mark_reader_frame(&ctx, "covered");
+        }
+        let reader_frame_covered = native_reader && reader_frame_marked(&ctx, "covered");
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if self.is_steam_skin() && !self.in_game_normal_play()
+        if !reader_frame_covered && self.is_steam_skin() && !self.in_game_normal_play()
             && !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open
             && !self.launch_dialog && !self.guide_chord_sheet && self.shortcut_picker.is_none()
             && !self.launch_modal_owns_input() && !app.exiting && !app.demo
@@ -5037,8 +5124,11 @@ impl BigPicture {
         } else {
             Vec::new()
         };
-        let nav_sounds = self.nav_sound_policy(app);
-        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_nav_sound_policy"), nav_sounds));
+        let nav_sounds = nav_sound::set_input_policy(
+            &ctx, self.nav_sound_policy(app).with_local_enabled(
+                !private_beta_fenced && handoff::focused(&ctx),
+            ),
+        );
         let had_user_input = !presses.is_empty();
         let settings_dropdown_frame = settings::capture_settings_dropdown(
             self, &ctx, &mut presses,
@@ -5065,23 +5155,9 @@ impl BigPicture {
                 self.open_quick_access(&ctx, quick_access::Section::System, now);
                 nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
             } else {
-                for (p, _) in &presses {
-                    match p {
-                        Press::Move(_) => {
-                            nav_sound::play_with_policy(nav_sound::Cue::FocusMove, nav_sounds);
-                        }
-                        Press::A => {
-                            nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
-                        }
-                        Press::B | Press::Start | Press::Guide => {
-                            nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
-                        }
-                        _ => {}
-                    }
-                }
                 if steam_launcher {
-                    m.input_steam_launcher(&presses, now);
-                } else if m.input(&presses, now) == menu::Outcome::LeaveBigPicture {
+                    m.input_steam_launcher_for_frame(&presses, now, nav_sounds);
+                } else if m.input_for_frame(&presses, now, nav_sounds) == menu::Outcome::LeaveBigPicture {
                     // Legacy skin only: leave still requires an explicit confirmation.
                     m.ask_leave();
                     ctx.request_repaint();
@@ -5181,6 +5257,7 @@ impl BigPicture {
                             self.open_quick_access(&ctx, quick_access::Section::System, now);
                         }
                     }
+                    Press::Rt if owns_launch_edit && self.osk.physical_draft_frame(&ctx) => {}
                     _ => osk_input.handle_press(p, from_keys),
                 }
             }
@@ -5370,6 +5447,22 @@ impl BigPicture {
             (x, y, lt, rt, lb, rb, start) = (false, false, false, false, false, false, false);
             stick_scroll = 0.0;
         }
+        // Check the resulting owner before any direct page side effect. The
+        // ordinary focus gate later in the frame is too late for these paths.
+        if native_reader {
+            let reader_current = !reader_frame_covered && !reader_cover_at_start && self.page() == page
+                && self.page_focus_epoch == input_page_epoch && reader_window_focused
+                && self.menu.is_none() && self.quick_access.is_none() && self.game_gear_menu.is_none()
+                && self.library_filter_drawer.is_none() && !self.osk_open()
+                && !self.launch_dialog && !self.launch_modal_owns_input()
+                && !settings_dropdown_frame.blocks_background && !app.exiting;
+            let direct_input = dir.is_some() || press || stick_scroll != 0.0;
+            if !reader_current || (direct_input && !take_direct_reader_edges(&ctx)) {
+                dir = None;
+                press = false;
+                stick_scroll = 0.0;
+            }
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let watching = self.watching_broadcast();
@@ -5447,7 +5540,7 @@ impl BigPicture {
             || self.game_gear_menu.is_some()
             || self.library_filter_drawer.is_some();
         let mut overlay_blocks_bg = drawer_open || osk_active || conflict_open || activate_open || pin_open
-            || settings_dropdown_frame.blocks_background;
+            || settings_dropdown_frame.blocks_background || reader_frame_covered;
         // A single viewer consumer arbitrates controller, pointer and wheel.
         // Never mutate the page index here or let old-page input open a shot.
         self.shot_step = None;
@@ -5704,12 +5797,19 @@ impl BigPicture {
         #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
         let view_layout_transition = false;
         // Scroll the page: follow the focus, right-stick, or mouse wheel (only while no drawer/OSK blocks background).
-        if !drawer_open && !view_layout_transition
+        if !drawer_open && !view_layout_transition && !reader_frame_covered
             && !steam_ui::game_menus::private_beta_input_fenced(&ctx)
             && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
         {
             let page_has_own_scroll = matches!(self.page(), Page::Settings | Page::ProfileEdit);
-            let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+            let mut wheel = ui.input(|i| i.smooth_scroll_delta.y);
+            if native_reader && wheel != 0.0 && ui.rect_contains_pointer(view) && !page_has_own_scroll {
+                if reader_frame_marked(&ctx, "wheel") {
+                    wheel = 0.0;
+                } else {
+                    mark_reader_frame(&ctx, "wheel");
+                }
+            }
             let moved = self.focus.moved;
             let focused = self.focus.focused();
             let home_news_anchor = if self.is_steam_home_page() && !osk_active && !overlay_blocks_bg
@@ -5985,6 +6085,17 @@ impl BigPicture {
             };
             for action in osk::draw_overlay(&mut self.osk, ui, &t, s, screen, now, go_label, osk_input) {
                 ctx.request_repaint();
+                if matches!(page, Page::GameManage(_)) && !self.activate_product.is_open() {
+                    let (owner, login_epoch) = (f.app.state.steam_id, f.app.state.launch_epoch);
+                    let scope_current = owner != 0 && launch_edit_scope == Some((owner, login_epoch))
+                        && self.page() == page && self.page_focus_epoch == input_page_epoch
+                        && handoff::focused(&ctx);
+                    if !launch_draft_overlay_action_allowed(
+                        action, scope_current, self.osk.physical_draft_frame(&ctx),
+                    ) {
+                        continue;
+                    }
+                }
                 self.osk.queue_function_key(action);
                 if let Some(outcome) = apply_field_overlay_action(self, &page, action, &ctx, f.app.state.steam_id, &f.app.client, visible_h) {
                     if outcome.submitted && let Page::GameManage(id) = page && self.page() == page {
@@ -6546,23 +6657,27 @@ impl BigPicture {
         for (i, tab) in TABS.iter().enumerate() {
             let r = Rect::from_min_size(pos2(x, bar.center().y - tab_h / 2.0), vec2(widths[i], tab_h));
             x += widths[i] + gap;
-            let hit = self.focus.item(ui, tab_id(*tab), r, screen, Place::Bar);
+            let hit = {
+                let _owned_cue = nav_sound::mute_generic_focus_cues(ui.ctx());
+                self.focus.item(ui, tab_id(*tab), r, screen, Place::Bar)
+            };
             if hit.focused {
                 self.focus.ring_around(r, tab_h / 2.0);
             }
             let selected = *tab == self.tab;
-            if hit.focused && !selected && !self.focus.by_pointer {
+            if hit.focused && !hit.activated && !selected && !self.focus.by_pointer {
                 // Moving along the tabs (D-pad, keys) shows each one; the
                 // mouse only highlights a tab until it's clicked.
                 self.switch_tab(*tab, f.now, false);
-                nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, self.nav_sound_policy(f.app));
+                nav_sound::play_input_cue(ui.ctx(), nav_sound::Cue::TabSwitch, ui.is_enabled() && ui.is_visible());
             }
             if hit.activated {
                 if !self.stack.is_empty() || !selected {
                     // Clicking the current tab from a subpage returns to its root.
                     self.switch_tab(*tab, f.now, true);
-                    nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, self.nav_sound_policy(f.app));
+                    nav_sound::play_input_cue(ui.ctx(), nav_sound::Cue::TabSwitch, ui.is_enabled() && ui.is_visible());
                 } else {
+                    nav_sound::play_input_cue(ui.ctx(), nav_sound::Cue::Confirm, ui.is_enabled() && ui.is_visible());
                     // A on the current tab goes into its page without an Id::NULL focus flash.
                     self.focus.current = self.memory.get(&Page::Tab(*tab).key()).copied().or(self.preferred);
                     self.focus.moved = true;
@@ -8107,6 +8222,98 @@ mod guide_tests {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn w19_reader_opening_retires_both_press_orders_and_preserves_global_capture() {
+        for page in [
+            Page::Review(7, String::new()), Page::News(7, 1),
+            Page::Video(7, 1), Page::Chat(ChatTarget::Friend(3)),
+        ] {
+            assert!(direct_reader_page(&page));
+            for opener in [Press::Guide, Press::QuickAccess] {
+                for (edge, from_keys) in [
+                    (Press::Move(Dir::Up), false), (Press::Move(Dir::Down), true),
+                    (Press::Move(Dir::Left), false), (Press::Move(Dir::Right), true), (Press::A, false),
+                ] {
+                    for opener_first in [true, false] {
+                        let mut batch = vec![(edge, from_keys), (opener, false)];
+                        if opener_first { batch.reverse(); }
+                        batch.extend([(Press::Screenshot, false), (Press::SaveClip, false)]);
+                        assert!(reader_drawer_opening_batch(&mut batch, true, false));
+                        assert_eq!(batch, [(Press::Screenshot, false), (Press::SaveClip, false), (opener, false)]);
+                    }
+                }
+            }
+        }
+        let mut reader = vec![(Press::Move(Dir::Down), false), (Press::Start, false)];
+        assert!(!reader_drawer_opening_batch(&mut reader, true, false));
+        assert_eq!(reader.len(), 2);
+    }
+
+    #[test]
+    fn w19_reader_edges_and_dismissal_fence_do_not_replay() {
+        let ctx = egui::Context::default();
+        let mut passes = 0;
+        ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            if passes == 0 {
+                assert!(take_direct_reader_edges(ctx));
+                mark_reader_frame(ctx, "covered");
+                ctx.request_discard("synthetic drawer dismissal");
+            } else {
+                assert!(reader_frame_marked(ctx, "covered"));
+                assert!(!take_direct_reader_edges(ctx));
+            }
+            passes += 1;
+        }).textures_delta.clear();
+        assert!(passes >= 2);
+        ctx.run_ui(Default::default(), |ui| {
+            assert!(!reader_frame_marked(ui.ctx(), "covered"));
+            assert!(take_direct_reader_edges(ui.ctx()));
+            assert!(!take_direct_reader_edges(ui.ctx()));
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w19_launch_physical_text_paste_and_backspace_reserve_save_frame() {
+        use egui::{Event, Key, Modifiers};
+        let key = |key| Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        };
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        for edit in [Event::Text("z".into()), Event::Paste("w".into()), key(Key::Backspace)] {
+            let ctx = egui::Context::default();
+            let mut osk = osk::OskState::default();
+            let mut text = String::from("fixture");
+            osk.sync_target(Id::new("w19-launch-draft"), &text);
+            let mut writes = 0;
+            for (now, events, rt, scope_current, expected_writes) in [
+                (1.0, vec![], false, true, 0),
+                (1.2, vec![edit], true, true, 0),
+                (1.4, vec![], true, false, 0), // old owner/window has no write authority
+                (1.6, vec![], true, true, 1), // only a fresh RT after the edit frame
+                (1.8, vec![], false, true, 1),
+            ] {
+                let mut edge = Some(rt);
+                ctx.run_ui(egui::RawInput { events, screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let Some(rt) = edge.take() else { return; };
+                    let (edited, _) = osk::edit_physical_segment(
+                        &mut osk, &mut text, ui.ctx(), true, false, true, false,
+                    );
+                    if edited { osk.reserve_physical_draft_frame(ui.ctx()); }
+                    let input = osk::OskInput { rt, ..Default::default() };
+                    for action in osk::draw_overlay(&mut osk, ui, &Theme::default(), 0.72, screen, now, "Save", input) {
+                        if launch_draft_overlay_action_allowed(action, scope_current, osk.physical_draft_frame(ui.ctx()))
+                            && matches!(action, osk::OverlayAction::Submit)
+                        {
+                            writes += 1;
+                        }
+                    }
+                }).textures_delta.clear();
+                assert_eq!(writes, expected_writes);
+            }
+        }
+    }
 
     #[test]
     fn scale_preserves_desktop_geometry_and_enlarges_handheld_ui() {
@@ -10669,6 +10876,14 @@ mod qa_state {
         actual_page_scale: f32,
         physical_page_scale: f32,
         root_policy_validated: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        settings_text_scale_pct: Option<u8>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        settings_actual_page_scale: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        settings_physical_page_scale: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        settings_scale_preview: Option<bool>,
     }
 
     /// Called only in the paint pass that really consumed the effective
@@ -10684,10 +10899,20 @@ mod qa_state {
         else { return; };
         let actual_physical = page * ctx.pixels_per_point();
         if !actual_physical.is_finite() { return; }
+        // Independent of ROOT's loaded preferences. Only Settings' own live
+        // painter can report the actual CSS scale and unsaved-preview bit.
+        let settings = super::steam_ui::settings_paint::settings_scale_readback(ctx)
+            .filter(|(_, page, physical, _)| page.is_finite() && *page > 0.0
+                && physical.is_finite() && *physical > 0.0);
         let sample = RenderReadback { text_scale_pct: text,
             view_auto: view.is_auto(), view_manual_restore: view.manual_restore_value(),
             actual_picture_scale: picture, actual_page_scale: page,
-            physical_page_scale: actual_physical, root_policy_validated: true };
+            physical_page_scale: actual_physical, root_policy_validated: true,
+            settings_text_scale_pct: settings.map(|(text, _, _, _)| text),
+            settings_actual_page_scale: settings.map(|(_, page, _, _)| page),
+            settings_physical_page_scale: settings.map(|(_, _, physical, _)| physical),
+            settings_scale_preview: settings.map(|(_, _, _, preview)| preview),
+        };
         store_render_readback(ctx, sample);
     }
 
@@ -10706,7 +10931,12 @@ mod qa_state {
         let key = egui::Id::unique("aurora-qa-root-render-readback");
         let sample = RenderReadback { text_scale_pct: 120, view_auto: true, view_manual_restore: 1.25,
             actual_picture_scale: 1.5, actual_page_scale: 1.2,
-            physical_page_scale: 2.4, root_policy_validated: true };
+            physical_page_scale: 2.4, root_policy_validated: true,
+            settings_text_scale_pct: None,
+            settings_actual_page_scale: None,
+            settings_physical_page_scale: None,
+            settings_scale_preview: None,
+        };
         for first in [true, false] {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ctx = ui.ctx();

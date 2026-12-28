@@ -1721,9 +1721,16 @@ pub fn apply_overlay_action(
     out
 }
 
+fn play_osk_cue(state: &OskState, ui: &Ui, cue: super::nav_sound::Cue) {
+    super::nav_sound::play_input_cue(
+        ui.ctx(), cue, state.nav_sounds && ui.is_enabled() && ui.is_visible(),
+    );
+}
+
 /// Draw a compact, touch-friendly desktop on-screen keyboard inside `ui`.
 /// Uses the same base layers as the desktop sign-in screen.
 pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str) -> Option<Key> {
+    let _own_cues = super::nav_sound::mute_generic_focus_cues(ui.ctx());
     let mut out = None;
     state.sync_prefs(ui.ctx());
     let steam_skin = is_steam_skin(ui.ctx());
@@ -1761,7 +1768,7 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
             let r = Rect::from_min_max(pos2(x, y), pos2(right, y + key_h));
             let label = ch.to_string();
             if desktop_key_cap(ui, t, &osk_colors, Id::unique(("desk-osk-key", ri, ci)), r, &label, false, false, false) {
-                super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
+                play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
                 out = Some(Key::Char(ch));
             }
         }
@@ -1788,7 +1795,7 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
         let r = Rect::from_min_max(pos2(x, y), pos2(right, y + key_h));
         let is_modifier = *what != " ";
         if desktop_key_cap(ui, t, &osk_colors, Id::unique(("desk-osk-special", i)), r, label, *accent, *active, is_modifier) {
-            super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
+            play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
             match *what {
                 " " => out = Some(Key::Char(' ')),
                 "del" => out = Some(Key::Del),
@@ -2641,6 +2648,7 @@ pub fn draw_overlay(
     go_label: &str,
     mut input: OskInput,
 ) -> Vec<OverlayAction> {
+    let _own_cues = super::nav_sound::mute_generic_focus_cues(ui.ctx());
     // Never acknowledge unconsumed input in a later render/owner.
     state.pending_emoji_edit = None;
     if !state.accepts_input(ui.ctx()) {
@@ -2779,12 +2787,12 @@ pub fn draw_overlay(
         state.cancel_confirm();
     }
     if input.toggle {
-        super::nav_sound::play(super::nav_sound::Cue::Back, state.nav_sounds);
+        play_osk_cue(state, ui, super::nav_sound::Cue::Back);
         state.reset_focus();
         return vec![OverlayAction::Hide];
     }
     if input.back {
-        super::nav_sound::play(super::nav_sound::Cue::Back, state.nav_sounds);
+        play_osk_cue(state, ui, super::nav_sound::Cue::Back);
         if state.game_layer_back_cancels() {
             state.reset_focus();
             state.discard_presses();
@@ -2814,14 +2822,11 @@ pub fn draw_overlay(
         state.reset_focus();
         return vec![OverlayAction::Hide];
     }
-    if input.dir.is_some() {
-        super::nav_sound::play(super::nav_sound::Cue::FocusMove, state.nav_sounds);
-    }
     if state.extended_popup.is_none()
         && state.steam_extra_page == SteamExtraPage::Keyboard
         && (input.lt || input.l3)
     {
-        super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
+        play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
         // Both controller modifiers change the meaning of held character
         // caps (including a held touch whose base has no alternate).
         state.discard_presses();
@@ -3070,12 +3075,13 @@ fn draw_panel(
     if popup_at_start {
         if let Some(dir) = input.dir.take() {
             if state.extended_popup_step(dir) {
+                play_osk_cue(state, ui, super::nav_sound::Cue::FocusMove);
                 ui.ctx().request_repaint();
             }
         }
         if input.confirm && !popup_navigation_batch {
             if let Some(ch) = state.extended_popup_confirm() {
-                super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
+                play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
                 extended_chosen = Some(ch);
                 ui.ctx().request_repaint();
             }
@@ -3129,6 +3135,9 @@ fn draw_panel(
         state.focus.by_pointer = false;
         state.focus.changed_at = now;
         panel_ui.ctx().request_repaint();
+    }
+    if armed && input.dir.is_some() && state.focus.moved && state.focus.current != before_step {
+        play_osk_cue(state, ui, super::nav_sound::Cue::FocusMove);
     }
 
     let mut caps: Vec<RenderedCap> = Vec::with_capacity(80);
@@ -4350,7 +4359,7 @@ fn draw_panel(
                         let region = |pos| pill_rects.iter().position(|r| complete_cap(*r, clip) && r.contains(pos));
                         if let Some(idx) = region(from).filter(|&idx| region(to) == Some(idx)) {
                             if let Some(&ch) = popup.variants.get(idx) {
-                                super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
+                                play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
                                 extended_chosen = Some(ch);
                                 state.extended_popup = None;
                                 ui.ctx().request_repaint();
@@ -4906,7 +4915,7 @@ fn paint_key_cap_with_face(
         && if clicked { click_ok && !secondary_already_fired } else { state.focus.last_dir.is_none() };
     let reduced_motion = is_reduced_motion(ui.ctx(), state);
     if activated {
-        super::nav_sound::play(super::nav_sound::Cue::Confirm, state.nav_sounds);
+        play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
         if !reduced_motion {
             state.key_pop = Some((id, now));
         }
@@ -10156,4 +10165,81 @@ mod tests {
         assert!(m5_run_real_overlay(&ctx, &mut state, 3.2, OskInput::default(), true).is_empty());
         assert_eq!(state.focus.current, Some(Id::unique(("bp-osk-k", 2usize, 5usize))));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w19_nav_policy_osk_same_frame_and_local_silence() {
+    use super::nav_sound::{self, Cue, PlaybackPolicy};
+    let ctx = egui::Context::default();
+    super::steam_skin_switch::publish_active_skin(
+        &ctx, super::steam_skin_switch::ActiveSkin::SteamGameMode,
+    );
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+    let allowed = PlaybackPolicy { ui_nav_sounds: true, do_not_disturb: false,
+        system_muted: false, volume_percent: Some(60) };
+    let mut all_cues = Vec::new();
+    for (case, (enabled, policy)) in [(false, allowed), (true, PlaybackPolicy::SILENT), (true, allowed)].into_iter().enumerate() {
+        let mut state = OskState::default();
+        state.nav_sounds = enabled;
+        state.apply_preferences(OskPreferences { position: OskPositionMode::DockBottom,
+            key_hover_haptics: false, ..Default::default() });
+        let mut back = OskInput::default();
+        back.handle_press(super::input::Press::B, false);
+        let start = 2.0 + case as f64;
+        let (_, cues) = nav_sound::record_test_cues(|| {
+            let frame = |state: &mut OskState, now: f64, input: OskInput,
+                         disabled: bool, clipped: bool, duplicate: bool| {
+                let mut pending = Some(input);
+                let mut outcome = None;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
+                }, |ui| {
+                    let _frame = nav_sound::input_frame(ui.ctx());
+                    nav_sound::set_input_policy(ui.ctx(), policy);
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        if disabled { ui.disable(); }
+                        if clipped {
+                            ui.set_clip_rect(Rect::from_min_size(screen.min, vec2(screen.width(), 65.0)));
+                        }
+                        if let Some(input) = pending.take() {
+                            let actions = draw_overlay(state, ui, &Theme::default(), 1.0,
+                                screen, now, "Done", input);
+                            if duplicate {
+                                assert_eq!(actions, vec![OverlayAction::Hide]);
+                                // The actual Hide must already have claimed Back
+                                // when allowed; a manual cue cannot make the test pass.
+                                assert!(!nav_sound::play_input_cue(ui.ctx(), Cue::Back,
+                                    state.nav_sounds && ui.is_enabled() && ui.is_visible()),
+                                    "a second Back cue in this input pass must not play");
+                            }
+                            outcome = Some(actions);
+                        }
+                    });
+                });
+                output.textures_delta.clear();
+                outcome.expect("real OSK frame must run")
+            };
+
+            // A fresh launcher keyboard may not accept B before its original
+            // 160 ms input gate. Only the owned game layer has immediate cancel.
+            assert!(frame(&mut state, start, back, false, false, false).is_empty());
+            assert_eq!(state.opened_at, Some(start));
+            assert!(state.last_caps.is_empty());
+            assert!(frame(&mut state, start + 0.32, OskInput::default(), false, false, false).is_empty());
+            assert!(!state.last_caps.is_empty(), "settled keyboard must own visible caps");
+            assert!(frame(&mut state, start + 0.36, back, true, false, false).is_empty());
+            assert!(frame(&mut state, start + 0.40, back, false, true, false).is_empty());
+
+            // A new B on the same live, visible keyboard must really dismiss
+            // it. This is the frame that owns both the policy and the cue.
+            let actions = frame(&mut state, start + 0.44, back, false, false, true);
+            assert_eq!(actions, vec![OverlayAction::Hide]);
+            assert!(state.focus.current.is_none() && state.opened_at.is_none() && state.last_caps.is_empty());
+        });
+        let expected = if enabled && policy == allowed { vec![Cue::Back] } else { Vec::new() };
+        assert_eq!(cues, expected, "case {case}: local/global silence or owned Back cue");
+        all_cues.extend(cues);
+    }
+    assert_eq!(all_cues, vec![Cue::Back]);
 }

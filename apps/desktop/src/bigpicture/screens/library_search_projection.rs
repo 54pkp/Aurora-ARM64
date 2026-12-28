@@ -76,11 +76,21 @@ pub(super) struct StoreRetryKey {
     attempt: u64,
 }
 
-/// Native result identity, not a geometry/index guess. The retry control
-/// has an independent Store attempt key and no AppID.
+/// A SteamID is not an AppID. Bind it to the logged-in owner and exact visit
+/// generation before using it as either an interaction ID or a Back target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(super) struct FriendKey {
+    owner: u64,
+    generation: u64,
+    pub(super) steam_id: u64,
+}
+
+/// Native result identity, not a geometry/index guess. A friend's prior slot
+/// is only a reveal/fallback hint; it is never used to address an action.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(super) enum FocusAnchor {
     Row(RowKey),
+    Friend { key: FriendKey, slot: usize },
     Retry(StoreRetryKey),
     StoreMore(StoreRetryKey),
 }
@@ -261,6 +271,49 @@ impl Visit {
             attempt: if source == Source::Store { self.store_attempt } else { 0 } }
     }
 
+    pub(super) fn friend_key(&self, steam_id: u64) -> Option<FriendKey> {
+        let owner = self.owner.as_ref()?;
+        (owner.account != 0 && !owner.demo && steam_id != 0
+            && matches!(self.scope, Scope::All | Scope::Friends))
+            .then_some(FriendKey { owner: owner.account, generation: self.generation, steam_id })
+    }
+
+    pub(super) fn friend_current(
+        &self, key: FriendKey, owner: &Owner, query: &str, edit_epoch: u64,
+    ) -> bool {
+        self.friend_key(key.steam_id) == Some(key)
+            && self.owner.as_ref() == Some(owner) && self.query == query
+            && self.edit_epoch == edit_epoch
+    }
+
+    /// Resolve in the current unified grid, including any non-friend cards
+    /// before or between friends. Prefer identity even after crossing rows;
+    /// only a disappeared friend permits a geometry-based *focus* fallback.
+    pub(super) fn restore_friend_focus(
+        &self, prior: FocusAnchor, friends: impl IntoIterator<Item = (usize, u64)>,
+        columns: usize,
+    ) -> Option<FocusAnchor> {
+        let FocusAnchor::Friend { key, slot } = prior else { return None };
+        if !self.anchor_current(prior) || columns == 0 {
+            return None;
+        }
+        let mut nearest = None;
+        for (candidate_slot, id) in friends {
+            let Some(candidate) = self.friend_key(id) else { continue };
+            let anchor = FocusAnchor::Friend { key: candidate, slot: candidate_slot };
+            if candidate == key {
+                return Some(anchor);
+            }
+            let rows = (candidate_slot / columns).abs_diff(slot / columns);
+            let cols = (candidate_slot % columns).abs_diff(slot % columns);
+            let distance = (rows.saturating_add(cols), candidate_slot.abs_diff(slot), candidate_slot);
+            if nearest.is_none_or(|(best, _)| distance < best) {
+                nearest = Some((distance, anchor));
+            }
+        }
+        nearest.map(|(_, anchor)| anchor)
+    }
+
     pub(super) fn focus_anchor(&self) -> Option<FocusAnchor> {
         self.focus_anchor
     }
@@ -269,6 +322,7 @@ impl Visit {
         match anchor {
             FocusAnchor::Row(key) => self.owner.as_ref().is_some_and(|owner|
                 self.current(key, owner, &self.query, self.edit_epoch)),
+            FocusAnchor::Friend { key, .. } => self.friend_key(key.steam_id) == Some(key),
             FocusAnchor::Retry(key) => self.store_retry_key() == Some(key),
             FocusAnchor::StoreMore(key) => self.store_more_key() == Some(key),
         }
@@ -281,8 +335,9 @@ impl Visit {
     }
 
     /// actual must come from the current registered, genuine result rows.
-    /// Never substitute a neighboring AppID, switch source or move a focus
-    /// that the user has already moved. Return only a non-result scope anchor.
+    /// No geometry-based AppID substitution or cross-source fallback. The
+    /// renderer may first resolve a still-selected Friend anchor against its
+    /// current friend rows. Return only a non-result scope anchor here.
     pub(super) fn reconcile_focus(
         &mut self, actual: Option<FocusAnchor>, old_still_focused: bool,
     ) -> Option<Scope> {
@@ -466,6 +521,28 @@ mod tests {
     fn owner(account: u64, language: &'static str) -> Owner {
         Owner { account, language, country: Some("us".into()), online: true,
             demo: false, store_allowed: true }
+    }
+
+    #[test]
+    fn w19_friend_search_actions_require_current_owner_query_scope_and_full_id() {
+        let logged = owner(42, "english");
+        let id = 0x1_0000_0077_u64;
+        let mut visit = Visit::default();
+        visit.sync(logged.clone(), "a", 1, 1, false);
+        let initial = visit.friend_key(id).unwrap();
+        let namesake = visit.friend_key(0x2_0000_0077).unwrap();
+        assert_ne!(initial, namesake); // equal low 32 bits are not equal SteamIDs
+        assert!(visit.friend_current(initial, &logged, "a", 1));
+        assert!(!visit.friend_current(initial, &owner(43, "english"), "a", 1));
+        assert!(visit.friend_key(0).is_none());
+        visit.scope = Scope::Library;
+        assert!(!visit.friend_current(initial, &logged, "a", 1));
+        visit.scope = Scope::Friends;
+        assert!(visit.friend_current(initial, &logged, "a", 1));
+        visit.sync(logged.clone(), "b", 2, 1, false);
+        visit.sync(logged.clone(), "a", 3, 1, false);
+        assert!(!visit.friend_current(initial, &logged, "a", 3));
+        assert!(visit.friend_current(visit.friend_key(id).unwrap(), &logged, "a", 3));
     }
 
     #[test]
